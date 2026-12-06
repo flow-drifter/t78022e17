@@ -342,6 +342,8 @@ pub struct FakeState {
     pub list_after_delay: Duration,
     /// Optional one-shot hook run at the end of `ipset_list` (after all rows are emitted).
     pub on_list_after: Option<ListHook>,
+    /// Optional hook run after each applied 64-entry chunk in `ipset_del_ctl_before` (chunk index).
+    pub on_del_ctl_chunk: Option<Box<dyn FnMut(usize) + Send>>,
     /// Sets whose creation fails with a netlink timeout.
     pub create_fail: Vec<String>,
     /// Sets whose listing fails with a netlink timeout.
@@ -430,6 +432,7 @@ impl FakeBackend {
                 list_dgram_rows: 1,
                 list_after_delay: Duration::ZERO,
                 on_list_after: None,
+                on_del_ctl_chunk: None,
                 create_fail: Vec::new(),
                 list_fail: Vec::new(),
                 list_header_override: BTreeMap::new(),
@@ -672,10 +675,17 @@ impl FakeBackend {
         }
     }
 
-    /// Advances the fake clock by `delay` within an optional absolute monotonic `deadline`,
-    /// simulating a clamped socket timeout: if `deadline` is already reached or `delay` exceeds
-    /// the remaining budget, advances at most to `deadline` and returns `Err(IpsetError::Timeout)`.
-    fn advance_before(&self, delay: Duration, deadline: Option<Duration>) -> Result<(), IpsetError> {
+    /// Advances the fake clock by `delay` within an optional absolute monotonic `deadline` and
+    /// cancellation flag, simulating a clamped socket timeout.
+    fn advance_before(
+        &self,
+        delay: Duration,
+        deadline: Option<Duration>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<(), IpsetError> {
+        if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(IpsetError::Timeout);
+        }
         let Some(limit) = deadline else {
             self.advance_if_nonzero(delay);
             return Ok(());
@@ -693,7 +703,14 @@ impl FakeBackend {
         Ok(())
     }
 
-    fn acquire_ctl_before(&self, deadline: Option<Duration>) -> Result<(), IpsetError> {
+    fn acquire_ctl_before(
+        &self,
+        deadline: Option<Duration>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<(), IpsetError> {
+        if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(IpsetError::Timeout);
+        }
         let lock_delay = {
             let mut st = self.st();
             if deadline.is_some() {
@@ -701,10 +718,17 @@ impl FakeBackend {
             }
             st.ctl_lock_delays.pop_front().unwrap_or(st.ctl_lock_delay)
         };
-        self.advance_before(lock_delay, deadline)
+        self.advance_before(lock_delay, deadline, cancelled)
     }
 
-    fn ensure_ctl_open_before(&self, deadline: Option<Duration>) -> Result<(), IpsetError> {
+    fn ensure_ctl_open_before(
+        &self,
+        deadline: Option<Duration>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<(), IpsetError> {
+        if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(IpsetError::Timeout);
+        }
         let (need_open, open_delay) = {
             let st = self.st();
             (!st.ctl_socket_open, st.ctl_open_delay)
@@ -712,7 +736,7 @@ impl FakeBackend {
         if !need_open {
             return Ok(());
         }
-        self.advance_before(open_delay, deadline)?;
+        self.advance_before(open_delay, deadline, cancelled)?;
         let mut st = self.st();
         st.ctl_socket_open = true;
         st.ctl_socket_opens += 1;
@@ -740,12 +764,15 @@ impl FakeBackend {
         fault: Option<(usize, IpsetError)>,
         chunk_delay: Duration,
         deadline: Option<Duration>,
+        cancelled: Option<&AtomicBool>,
     ) -> Vec<Result<(), IpsetError>> {
         const CHUNK: usize = 64;
         let mut out = Vec::with_capacity(ops.len());
         let mut offset = 0usize;
-        for chunk in ops.chunks(CHUNK) {
-            if deadline.is_some_and(|d| self.mono() >= d) {
+        for (chunk_idx, chunk) in ops.chunks(CHUNK).enumerate() {
+            if cancelled.is_some_and(|c| c.load(Ordering::Acquire))
+                || deadline.is_some_and(|d| self.mono() >= d)
+            {
                 out.extend(std::iter::repeat_n(
                     Err(IpsetError::Timeout),
                     ops.len() - out.len(),
@@ -756,7 +783,7 @@ impl FakeBackend {
             let hit = fault
                 .as_ref()
                 .and_then(|(at, err)| (*at < end).then(|| (at.saturating_sub(offset), err.clone())));
-            let timed_out = self.advance_before(chunk_delay, deadline).is_err();
+            let timed_out = self.advance_before(chunk_delay, deadline, cancelled).is_err();
             if timed_out {
                 out.extend(std::iter::repeat_n(
                     Err(IpsetError::Timeout),
@@ -770,6 +797,9 @@ impl FakeBackend {
                 break;
             }
             out.extend(self.do_del(chunk));
+            if let Some(hook) = self.st().on_del_ctl_chunk.as_mut() {
+                hook(chunk_idx);
+            }
             offset = end;
         }
         out
@@ -781,18 +811,22 @@ impl FakeBackend {
         fault: Option<(usize, IpsetError)>,
         delay: Duration,
         deadline: Option<Duration>,
+        cancelled: Option<&AtomicBool>,
     ) -> Vec<Result<(), IpsetError>> {
+        if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return vec![Err(IpsetError::Timeout); ops.len()];
+        }
         match fault {
             Some((at, err)) => {
                 let split = at.min(ops.len());
                 let mut r = self.do_del(&ops[..split]);
                 r.extend(std::iter::repeat_n(Err(err), ops.len() - split));
                 // Clamp simulated timeout delay to remaining request deadline.
-                self.advance_before(delay, deadline).ok();
+                self.advance_before(delay, deadline, cancelled).ok();
                 r
             }
             None => {
-                if let Err(e) = self.advance_before(delay, deadline) {
+                if let Err(e) = self.advance_before(delay, deadline, cancelled) {
                     return vec![Err(e); ops.len()];
                 }
                 self.do_del(ops)
@@ -847,12 +881,16 @@ impl FakeBackend {
         timed: bool,
         cfg: &ListConfig,
         deadline: Option<Duration>,
+        cancelled: Option<&AtomicBool>,
         sink: &mut dyn FnMut(Member, Duration),
     ) -> Result<(), IpsetError> {
         let mut decoded = Vec::with_capacity(cfg.dgram_rows);
         for (chunk_idx, chunk) in members.chunks(cfg.dgram_rows).enumerate() {
+            if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(IpsetError::Timeout);
+            }
             if chunk_idx > 0 {
-                self.advance_before(cfg.per_row_delay, deadline)?;
+                self.advance_before(cfg.per_row_delay, deadline, cancelled)?;
             } else if deadline.is_some_and(|d| self.mono() >= d) {
                 return Err(IpsetError::Timeout);
             }
@@ -869,7 +907,7 @@ impl FakeBackend {
                     });
                 }
             }
-            self.advance_before(cfg.decode_delay, deadline)?;
+            self.advance_before(cfg.decode_delay, deadline, cancelled)?;
             for m in decoded.drain(..) {
                 sink(m, obs);
             }
@@ -1027,21 +1065,22 @@ struct AgedCtlConfig {
 
 impl Backend for FakeBackend {
     fn ipset_header(&self, name: &str) -> Result<Option<SetHeader>, IpsetError> {
-        self.ipset_header_before(name, None)
+        self.ipset_header_before(name, None, None)
     }
 
     fn ipset_header_before(
         &self,
         name: &str,
         deadline: Option<Duration>,
+        cancelled: Option<&AtomicBool>,
     ) -> Result<Option<SetHeader>, IpsetError> {
-        self.acquire_ctl_before(deadline)?;
-        self.ensure_ctl_open_before(deadline)?;
+        self.acquire_ctl_before(deadline, cancelled)?;
+        self.ensure_ctl_open_before(deadline, cancelled)?;
         let delay = {
             let mut st = self.st();
             st.header_delays.pop_front().unwrap_or(st.header_delay)
         };
-        if let Err(e) = self.advance_before(delay, deadline) {
+        if let Err(e) = self.advance_before(delay, deadline, cancelled) {
             self.st().ctl_socket_open = false;
             return Err(e);
         }
@@ -1090,34 +1129,36 @@ impl Backend for FakeBackend {
         name: &str,
         sink: &mut dyn FnMut(Member, Duration),
     ) -> Result<SetHeader, IpsetError> {
-        self.ipset_list_observed_before(name, None, sink)
+        self.ipset_list_observed_before(name, None, None, sink)
     }
 
     fn ipset_list_observed_before(
         &self,
         name: &str,
         deadline: Option<Duration>,
+        cancelled: Option<&AtomicBool>,
         sink: &mut dyn FnMut(Member, Duration),
     ) -> Result<SetHeader, IpsetError> {
-        self.acquire_ctl_before(deadline)?;
-        self.ensure_ctl_open_before(deadline)?;
+        self.acquire_ctl_before(deadline, cancelled)?;
+        self.ensure_ctl_open_before(deadline, cancelled)?;
         let cfg = self.list_config(name);
         if cfg.fail {
             self.st().ctl_socket_open = false;
             return Err(IpsetError::Timeout);
         }
-        if let Err(e) = self.advance_before(cfg.before_delay, deadline) {
+        if let Err(e) = self.advance_before(cfg.before_delay, deadline, cancelled) {
             self.st().ctl_socket_open = false;
             return Err(e);
         }
         let (h, members) = self.load_list_snapshot(name)?;
         if let Some(members) = members
-            && let Err(e) = self.emit_list_members(&members, h.timeout.is_some(), &cfg, deadline, sink)
+            && let Err(e) =
+                self.emit_list_members(&members, h.timeout.is_some(), &cfg, deadline, cancelled, sink)
         {
             self.st().ctl_socket_open = false;
             return Err(e);
         }
-        if let Err(e) = self.advance_before(cfg.after_delay, deadline) {
+        if let Err(e) = self.advance_before(cfg.after_delay, deadline, cancelled) {
             self.st().ctl_socket_open = false;
             return Err(e);
         }
@@ -1265,17 +1306,22 @@ impl Backend for FakeBackend {
         out
     }
     fn ipset_del_ctl(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>> {
-        self.ipset_del_ctl_before(ops, None)
+        self.ipset_del_ctl_before(ops, None, None)
     }
 
-    fn ipset_del_ctl_before(&self, ops: &[SetOp], deadline: Option<Duration>) -> Vec<Result<(), IpsetError>> {
+    fn ipset_del_ctl_before(
+        &self,
+        ops: &[SetOp],
+        deadline: Option<Duration>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Vec<Result<(), IpsetError>> {
         if ops.is_empty() {
             return Vec::new();
         }
-        if let Err(e) = self.acquire_ctl_before(deadline) {
+        if let Err(e) = self.acquire_ctl_before(deadline, cancelled) {
             return vec![Err(e); ops.len()];
         }
-        if let Err(e) = self.ensure_ctl_open_before(deadline) {
+        if let Err(e) = self.ensure_ctl_open_before(deadline, cancelled) {
             self.st().ctl_socket_open = false;
             return vec![Err(e); ops.len()];
         }
@@ -1289,18 +1335,19 @@ impl Backend for FakeBackend {
             self.st().ctl_socket_open = false;
             return r;
         }
-        let (fault, chunk_delay, batch_delay) = {
+        let (fault, chunk_delay, batch_delay, has_chunk_hook) = {
             let mut st = self.st();
             (
                 st.del_ctl_faults.pop_front(),
                 st.del_ctl_chunk_delay,
                 st.del_ctl_delay,
+                st.on_del_ctl_chunk.is_some(),
             )
         };
-        let r = if !chunk_delay.is_zero() {
-            self.del_ctl_chunked(ops, fault, chunk_delay, deadline)
+        let r = if !chunk_delay.is_zero() || has_chunk_hook {
+            self.del_ctl_chunked(ops, fault, chunk_delay, deadline, cancelled)
         } else {
-            self.del_ctl_whole(ops, fault, batch_delay, deadline)
+            self.del_ctl_whole(ops, fault, batch_delay, deadline, cancelled)
         };
         if r.iter().any(|x| x.as_ref().is_err_and(IpsetError::is_transport)) {
             self.st().ctl_socket_open = false;

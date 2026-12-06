@@ -97,7 +97,10 @@ pub mod shadow;
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -306,6 +309,15 @@ pub enum OpResult {
     Unreachable,
 }
 
+/// RAII guard tracking one fast-path op from queue admission until `complete()` finishes.
+struct FastOpToken(Arc<AtomicUsize>);
+
+impl Drop for FastOpToken {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Release);
+    }
+}
+
 struct Op {
     kind: OpKind,
     key: FwKey,
@@ -319,6 +331,8 @@ struct Op {
     /// How often the key's set had been recreated when the op was queued
     /// ([`FwClient::repairs`]).
     epoch: u32,
+    /// Tracks this op in [`FwClient::pending_fast`] while queued or in flight.
+    pending: Option<FastOpToken>,
 }
 
 /// What an answer's `ensure` records once acked.
@@ -565,11 +579,13 @@ impl<'a> Outbox<'a> {
         }
     }
 
-    fn send(&mut self, op: Op) {
-        if let Err(e) = self.c.fast_tx.try_send(op) {
-            self.refuse(match e {
-                mpsc::error::TrySendError::Full(o) | mpsc::error::TrySendError::Closed(o) => o,
-            });
+    fn send(&mut self, mut op: Op) {
+        match self.c.fast_tx.try_reserve() {
+            Ok(place) => {
+                op.pending = Some(self.c.track_fast_op(op.key.set));
+                place.send(op);
+            }
+            Err(_) => self.refuse(op),
         }
     }
 
@@ -589,6 +605,7 @@ impl<'a> Outbox<'a> {
             Ok(place) => {
                 op.tag = sh.tag(&op.key);
                 op.epoch = self.c.repairs(op.key.set);
+                op.pending = Some(self.c.track_fast_op(op.key.set));
                 place.send(op);
             }
             Err(_) => {
@@ -667,6 +684,12 @@ pub struct FwClient {
     /// [`SetId::index`], so one unclean set never blocks healthy sets, early seeded sets survive
     /// reconnects, and a revoked unseeded set never adopts surviving kernel rows as DNS grants.
     seeded_sets: [AtomicU8; 4],
+    /// Per-set count of fast-path ops currently queued or awaiting completion (bounded O(1) state).
+    pending_fast: [Arc<AtomicUsize>; 4],
+    /// Per-set latch set when a revoked-unseeded reconcile pass was deferred due to incomplete
+    /// comparison (`skipped_incomplete`), so `complete()` wakes one immediate verification when
+    /// pending fast ops drain without spinning on permanently failing bulk ops.
+    reconcile_deferred: [AtomicBool; 4],
     /// Whether the one-shot post-seed `replay_allows` task has been started.
     allow_replay_started: AtomicBool,
     /// The fast connection's first `hello` matched: with `seeded`, startup may count the helper
@@ -803,6 +826,8 @@ impl FwClient {
             mon_rejects: AtomicU64::new(0),
             seeded: AtomicBool::new(false),
             seeded_sets: Default::default(),
+            pending_fast: std::array::from_fn(|_| Arc::new(AtomicUsize::new(0))),
+            reconcile_deferred: Default::default(),
             allow_replay_started: AtomicBool::new(false),
             fast_hello: AtomicBool::new(false),
             fast_up: AtomicBool::new(false),
@@ -1091,6 +1116,61 @@ impl FwClient {
             reply,
             tag: 0,
             epoch: 0,
+            pending: None,
+        }
+    }
+
+    fn pending_fast_count(&self, set: SetId) -> usize {
+        self.pending_fast[set.index()].load(Acquire)
+    }
+
+    fn track_fast_op(&self, set: SetId) -> FastOpToken {
+        let counter = Arc::clone(&self.pending_fast[set.index()]);
+        counter.fetch_add(1, Release);
+        FastOpToken(counter)
+    }
+
+    /// Classifies a fast-path refusal from the helper:
+    /// - On `Delete`, any refusal except `NO_SET` (including `BUSY`) leaves a revoked entry
+    ///   potentially present in the kernel, so it retains unseeded revocation authority and
+    ///   schedules a rate-limited reconcile.
+    /// - On `Ensure`, definite pre-dispatch / validation / capacity refusals (`BUSY`, `NO_SET`,
+    ///   `set_full`, `INVALID`, etc.) never touch the kernel and therefore do NOT discard unseeded
+    ///   adoption; only recordless `BUSY` schedules reconcile so shadow state reaches the kernel.
+    /// - Ambiguous/post-dispatch failures (`netlink_timeout`, `netlink_io`, `internal`, etc.) may
+    ///   have modified the kernel and therefore retain unseeded revocation authority + reconcile.
+    fn note_fast_failure(&self, kind: OpKind, set: SetId, has_record: bool, res: &OpResult) {
+        let OpResult::Failed(reason) = res else {
+            return;
+        };
+        if kind == OpKind::Delete {
+            if reason != error_code::NO_SET {
+                self.note_unseeded_revocation(set);
+                self.dropped.store(true, Relaxed);
+            }
+            return;
+        }
+        if is_definite_ensure_refusal(reason) {
+            if reason == error_code::BUSY && !has_record {
+                self.dropped.store(true, Relaxed);
+            }
+            return;
+        }
+        self.note_unseeded_revocation(set);
+        self.dropped.store(true, Relaxed);
+    }
+
+    fn finish_op_tracking(&self, set: SetId, pending: Option<FastOpToken>, had_flight: bool) {
+        let had_pending = pending.is_some();
+        drop(pending);
+        if self.set_seed_state(set) != SEED_REVOKED_UNSEEDED {
+            return;
+        }
+        let drained_deferred = had_pending
+            && self.pending_fast_count(set) == 0
+            && self.reconcile_deferred[set.index()].swap(false, Relaxed);
+        if had_flight || drained_deferred {
+            self.reconcile_soon();
         }
     }
 
@@ -1103,17 +1183,7 @@ impl FwClient {
     /// helper says so on the other connection): its ack records the entry as any ack does, but
     /// the key stays unconfirmed and is sent again.
     /// Never call it with the shadow map's lock held.
-    fn note_ambiguous_fast_result(&self, set: SetId, res: &OpResult) {
-        if matches!(
-            res,
-            OpResult::Failed(r) if r != error_code::NO_SET && r != "set_full"
-        ) {
-            self.note_unseeded_revocation(set);
-            self.dropped.store(true, Relaxed);
-        }
-    }
-
-    fn complete(&self, op: Op, res: &OpResult) {
+    fn complete(&self, mut op: Op, res: &OpResult) {
         let mut result = res.clone();
         let mut follow = Outbox::new(self);
         if op.kind == OpKind::Ensure {
@@ -1280,6 +1350,7 @@ impl FwClient {
             drop(sh);
             follow.finish();
             let had_flight = flight.is_some();
+            self.finish_op_tracking(op.key.set, op.pending.take(), had_flight);
             if let Some(f) = flight {
                 f.tx.send_replace(Some(FlightResult {
                     generation: f.generation,
@@ -1288,16 +1359,12 @@ impl FwClient {
                     acked: op.record.filter(|_| !repaired).map_or(0, |r| r.sent_exp),
                 }));
             }
-            if had_flight && self.set_seed_state(op.key.set) == SEED_REVOKED_UNSEEDED {
-                // Re-run verification promptly if an earlier reconcile deferred marking this
-                // revoked unseeded set clean while this key was in flight.
-                self.reconcile_soon();
-            }
         } else {
             if *res != OpResult::Ok && !matches!(res, OpResult::Failed(r) if r == error_code::NO_SET) {
                 self.note_unseeded_revocation(op.key.set);
             }
             follow.finish();
+            self.finish_op_tracking(op.key.set, op.pending.take(), false);
         }
         if let Some(r) = op.reply {
             #[expect(
@@ -1362,6 +1429,7 @@ impl FwClient {
                         op.tag = sh.tag(&key);
                         op.epoch = self.repairs(key.set);
                     }
+                    op.pending = Some(self.track_fast_op(key.set));
                     permit.send(op);
                     rxs.push(rx);
                 }
@@ -2276,6 +2344,7 @@ impl FwClient {
                 let allow = restore.map_or(0, |e| e.allow_exp);
                 let exp = cur.dns_exp.max(allow);
                 if exp < cur.exp() {
+                    self.note_unseeded_revocation(k.set);
                     self.undercut(k);
                 }
                 if exp <= now {
@@ -2401,7 +2470,12 @@ impl FwClient {
             if secs.is_none() {
                 self.note_unseeded_revocation(k.set);
             }
-            let Some(e) = sh.get(k).copied() else { continue };
+            let Some(e) = sh.get(k).copied() else {
+                // A re-time for a key absent from an unseeded shadow map must prevent a delayed
+                // dump from adopting a stale longer kernel TTL.
+                self.note_unseeded_revocation(k.set);
+                continue;
+            };
             if let Some(owner) = guard {
                 // A re-time that would keep the allow on longer skips an address another
                 // device owns now (its move's cleanup takes the entry); one that ends it
@@ -2418,8 +2492,11 @@ impl FwClient {
             if new == old {
                 continue;
             }
-            if send && new < old {
-                self.undercut(k);
+            if new < old {
+                self.note_unseeded_revocation(k.set);
+                if send {
+                    self.undercut(k);
+                }
             }
             if new <= now {
                 sh.remove(k);
@@ -2592,6 +2669,7 @@ impl FwClient {
                 recorded.is_none() && g.insert(ip, mac).is_none_or(|old| old == mac)
             };
             let other_stored_owner = all_listing.iter().any(|a| a.device != owner_text);
+            let adopt = adopt && !other_stored_owner;
             let seen_other = prev_seen.is_some_and(|old| old != mac);
             let moved_allows: Vec<crate::allows::StoredAllow> = all_listing
                 .into_iter()
@@ -2965,40 +3043,190 @@ impl FwClient {
         }
     }
 
+    /// Snapshot of stored IP allow owners indexed by canonical source address (read outside locks).
+    fn stored_allow_owners_by_ip(&self) -> HashMap<IpAddr, Vec<u64>> {
+        let mut by_ip: HashMap<IpAddr, Vec<u64>> = HashMap::new();
+        let snap = self.allows.snapshot();
+        for a in &snap.allows {
+            if a.kind != picket_api::logs::AllowKind::Ip {
+                continue;
+            }
+            let owner = owner_of(&a.device);
+            for raw in &a.addresses {
+                let Ok(ip) = raw.parse::<IpAddr>() else {
+                    continue;
+                };
+                let owners = by_ip.entry(ip.to_canonical()).or_default();
+                if !owners.contains(&owner) {
+                    owners.push(owner);
+                }
+            }
+        }
+        by_ip
+    }
+
+    fn has_conflicting_flight(inf: &Flights, src: &IpAddr, expected: Option<u64>) -> bool {
+        inf.by_src.get(src).is_some_and(|keys| {
+            keys.iter().any(|k| {
+                inf.get(k).is_some_and(|f| {
+                    f.revoked
+                        || match expected {
+                            Some(owner) => f.dns_owner.is_some_and(|o| o != owner),
+                            None => f.dns_owner.is_some(),
+                        }
+                })
+            })
+        })
+    }
+
+    fn has_conflicting_shadow_owner(sh: &Shadow, src: &IpAddr, expected: Option<u64>, now: u64) -> bool {
+        sh.keys_from(src).any(|k| {
+            sh.live(&k, now).is_some_and(|e| match expected {
+                Some(owner) => {
+                    (e.dns_exp > now && e.dns_owner.is_some_and(|o| o != owner))
+                        || (e.allow_exp > now && e.allow_owner.is_some_and(|o| o != owner))
+                }
+                None => e.dns_exp > now && e.dns_owner.is_some(),
+            })
+        })
+    }
+
+    /// Synchronized ownership check for a pair source address during `seed_entries`, held under
+    /// `(shadow, inflight)`. Returns `Err(())` when ownership is disputed or conflicts with prior
+    /// sightings, watch records, committed stored allows, shadow owners, or active flights.
+    fn resolve_seed_pair_owner(
+        &self,
+        sh: &Shadow,
+        inf: &mut Flights,
+        src: IpAddr,
+        now: u64,
+        stored_owners: &HashMap<IpAddr, Vec<u64>>,
+    ) -> Result<Option<Mac>, ()> {
+        let prev_seen = self
+            .last_seen
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&src)
+            .map(|&(m, _)| m);
+        let (live_mac, _) = self.observe(inf, src, true);
+        let departed = live_mac
+            .is_none()
+            .then(|| self.neighbours.departed(&src))
+            .flatten();
+        let recorded = (live_mac.is_none() && departed.is_none())
+            .then(|| self.last_owner(&src))
+            .flatten();
+        let mac = live_mac.or(departed).or(recorded);
+        if mac.is_some_and(|m| is_disputed(&m)) {
+            return Err(());
+        }
+        let watch_owner = self
+            .addr_owner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&src)
+            .copied();
+        let Some(m) = mac else {
+            let multi_stored = stored_owners.get(&src).is_some_and(|owners| owners.len() > 1);
+            if multi_stored
+                || Self::has_conflicting_flight(inf, &src, None)
+                || Self::has_conflicting_shadow_owner(sh, &src, None, now)
+            {
+                return Err(());
+            }
+            return Ok(None);
+        };
+        let owner = owner_of_mac(&m);
+        let stored_conflict = stored_owners
+            .get(&src)
+            .is_some_and(|owners| owners.iter().any(|&o| o != owner));
+        if prev_seen.is_some_and(|old| old != m)
+            || watch_owner.is_some_and(|old| old != m)
+            || stored_conflict
+            || Self::has_conflicting_flight(inf, &src, Some(owner))
+            || Self::has_conflicting_shadow_owner(sh, &src, Some(owner), now)
+        {
+            return Err(());
+        }
+        Ok(Some(m))
+    }
+
+    /// Attempts to adopt one dumped entry into `sh`. Returns `true` when readiness of the set
+    /// must be deferred (e.g. pending flight, unconfirmed/expired shadow entry, or owner conflict).
+    fn seed_one_entry(&self, ctx: &mut SeedCtx<'_>, k: FwKey, t: u32) -> bool {
+        if t == 0 {
+            return false; // permanent: not Picket's; the reconcile deletes it
+        }
+        if ctx.inf.contains_key(&k) {
+            return true;
+        }
+        // An answer's `ensure` or allow mutation touched this key while the dump was out: keep
+        // the shadow map's state, and defer readiness if the entry is expired/unconfirmed/ext.
+        if let Some(e) = ctx.sh.get(&k) {
+            return e.exp() <= ctx.now || e.unconfirmed || e.ext != 0;
+        }
+        let mac = match k.src {
+            Some(src) => {
+                let res = *ctx.resolved_srcs.entry(src).or_insert_with(|| {
+                    self.resolve_seed_pair_owner(ctx.sh, ctx.inf, src, ctx.now, ctx.stored_owners)
+                });
+                match res {
+                    Ok(mac) => mac,
+                    Err(()) => return true,
+                }
+            }
+            None => None,
+        };
+        let exp = ctx.now + u64::from(t).min(ctx.cap);
+        let owner_text = k.src.map(|s| s.to_string()).unwrap_or_default();
+        let owner = match mac {
+            Some(m) => {
+                ctx.sh.grant(m, k.set, k.dst, exp);
+                owner_of_mac(&m)
+            }
+            None => owner_of(&owner_text),
+        };
+        let dns_owner = mac.map(|_| owner);
+        ctx.sh.upsert_dns(k, exp, owner, dns_owner, ctx.now);
+        // Not changed by the edge: the reconcile right after seeding compares it, so
+        // kernel entries over the cap are trimmed then (edge-firewall.md §3 Seeding).
+        ctx.sh.mark_seeded(&k);
+        false
+    }
+
     /// Seeds one timed set into the shadow map from its dumped entries and marks it ready.
-    /// Re-checks `SEED_UNSEEDED` under the shadow lock so a revocation arriving while the dump
-    /// was in flight prevents adoption atomically.
+    /// Re-checks `SEED_UNSEEDED` under `(shadow, inflight)` so revocations, pending fast ops, or
+    /// conflicting committed owners observed before neighbour notifications prevent unsafe adoption
+    /// atomically and defer readiness until a clean complete reconcile passes.
     fn seed_entries(&self, set: SetId, entries: &[(FwKey, u32)]) -> bool {
         let cap = self.view.load().cap_s.max(1);
+        let stored_owners = if set.is_pair() && !entries.is_empty() {
+            self.stored_allow_owners_by_ip()
+        } else {
+            HashMap::new()
+        };
         let now = self.now_s();
         let mut sh = self.shadow();
+        let mut inf = self.inflight();
         if self.set_seed_state(set) != SEED_UNSEEDED {
             return false;
         }
+        let mut deferred = self.pending_fast_count(set) > 0 || inf.keys().any(|k| k.set == set);
+        let mut resolved_srcs: HashMap<IpAddr, Result<Option<Mac>, ()>> = HashMap::new();
+        let mut ctx = SeedCtx {
+            sh: &mut sh,
+            inf: &mut inf,
+            stored_owners: &stored_owners,
+            resolved_srcs: &mut resolved_srcs,
+            now,
+            cap,
+        };
         for &(k, t) in entries {
-            if t == 0 {
-                continue; // permanent: not Picket's; the reconcile deletes it
-            }
-            // An answer's `ensure` was acked while the dump was out: the map has what the
-            // kernel was given since, the dump an older state (never a later expiry).
-            if sh.live(&k, now).is_some() {
-                continue;
-            }
-            let exp = now + u64::from(t).min(cap);
-            let owner_text = k.src.map(|s| s.to_string()).unwrap_or_default();
-            let mac = k.src.and_then(|s| self.neighbours.mac_of(&s));
-            let owner = match mac {
-                Some(m) => {
-                    sh.grant(m, k.set, k.dst, exp);
-                    owner_of_mac(&m)
-                }
-                None => owner_of(&owner_text),
-            };
-            let dns_owner = mac.map(|_| owner);
-            sh.upsert_dns(k, exp, owner, dns_owner, now);
-            // Not changed by the edge: the reconcile right after seeding compares it, so
-            // kernel entries over the cap are trimmed then (edge-firewall.md §3 Seeding).
-            sh.mark_seeded(&k);
+            deferred |= self.seed_one_entry(&mut ctx, k, t);
+        }
+        if deferred {
+            self.note_unseeded_revocation(set);
+            return false;
         }
         self.mark_set_seeded(set);
         true
@@ -3065,18 +3293,20 @@ impl FwClient {
 
     fn settle_revoked_sets(&self, awaiting_clean: &[SetId], d: &Diff) -> (bool, Vec<SetId>) {
         let mut verify_clean_after = false;
-        let mut deferred_inflight = Vec::new();
+        let mut deferred_incomplete = Vec::new();
         for &s in awaiting_clean {
             let has_drift = d.deletes.iter().any(|k| k.set == s) || d.ensures.iter().any(|(k, _)| k.set == s);
             if has_drift {
                 verify_clean_after = true;
-            } else if d.skipped_inflight[s.index()] {
-                deferred_inflight.push(s);
+            } else if d.skipped_incomplete[s.index()] {
+                self.reconcile_deferred[s.index()].store(true, Relaxed);
+                deferred_incomplete.push(s);
             } else {
+                self.reconcile_deferred[s.index()].store(false, Relaxed);
                 self.mark_set_seeded(s);
             }
         }
-        (verify_clean_after, deferred_inflight)
+        (verify_clean_after, deferred_incomplete)
     }
 
     async fn collect_reconcile_sets(
@@ -3125,6 +3355,7 @@ impl FwClient {
         full_pass: bool,
     ) -> Result<Vec<SetId>, ConnError> {
         let asked = full_pass.then(|| self.reconcile_asked.load(Relaxed));
+        let pending_before = SetId::ALL.map(|s| self.pending_fast_count(s) > 0);
         let start = self.now_s();
         let dumps = self.collect_reconcile_sets(c, sets).await?;
         let now = self.now_s();
@@ -3139,7 +3370,12 @@ impl FwClient {
             .collect();
         let d = {
             let mut sh = self.shadow();
-            let d = reconcile_diff(&sh, &dumps.kernel, now, start, &inflight);
+            let mut d = reconcile_diff(&sh, &dumps.kernel, now, start, &inflight);
+            for s in SetId::ALL {
+                if pending_before[s.index()] || self.pending_fast_count(s) > 0 {
+                    d.skipped_incomplete[s.index()] = true;
+                }
+            }
             // The kernel lacks these, or holds them for less, until the re-send below is
             // acked: answers meanwhile send their own `ensure` and wait for it.
             for k in &d.short {
@@ -3148,7 +3384,7 @@ impl FwClient {
             sh.prune(now.saturating_sub(RECONCILE_SLACK));
             d
         };
-        let (verify_clean_after, deferred_inflight) = self.settle_revoked_sets(&dumps.awaiting_clean, &d);
+        let (verify_clean_after, deferred_incomplete) = self.settle_revoked_sets(&dumps.awaiting_clean, &d);
         // The ops carry no expiry: each takes the key's when its chunk goes out.
         let mut ops: Vec<(OpKind, FwKey)> = d.deletes.iter().map(|k| (OpKind::Delete, *k)).collect();
         ops.extend(d.ensures.iter().map(|(k, _)| (OpKind::Ensure, *k)));
@@ -3167,7 +3403,7 @@ impl FwClient {
             self.reconcile_served.fetch_max(asked, Relaxed);
         }
         let mut retry_sets = dumps.failed_sets;
-        for s in deferred_inflight {
+        for s in deferred_incomplete {
             if !retry_sets.contains(&s) {
                 retry_sets.push(s);
             }
@@ -3517,26 +3753,19 @@ impl FwClient {
                 };
                 match r {
                     Ok(resp) => {
-                        if k == OpKind::Delete && resp.failed.iter().any(|f| f.reason != error_code::NO_SET) {
-                            // A fast delete failed (e.g. netlink transport error or helper refusal)
-                            // so the revoked entry may remain in the kernel; schedule a rate-limited
-                            // reconcile once the fast queue drains rather than waiting for the
-                            // periodic interval.
-                            self.dropped.store(true, Relaxed);
-                        }
                         for (i, op) in batch.into_iter().enumerate() {
                             let res = match resp.failed.iter().find(|f| f.index == i) {
                                 Some(f) => OpResult::Failed(crate::diag::truncate(&f.reason, 64)),
                                 None => OpResult::Ok,
                             };
-                            self.note_ambiguous_fast_result(op.key.set, &res);
+                            self.note_fast_failure(op.kind, op.key.set, op.record.is_some(), &res);
                             self.complete(op, &res);
                         }
                     }
                     Err(ConnError::Helper { code, .. }) => {
                         let res = OpResult::Failed(code);
                         for op in batch {
-                            self.note_ambiguous_fast_result(op.key.set, &res);
+                            self.note_fast_failure(op.kind, op.key.set, op.record.is_some(), &res);
                             self.complete(op, &res);
                         }
                     }
@@ -3656,6 +3885,33 @@ impl FwClient {
     }
 }
 
+/// Scratch state held under `(shadow, inflight)` across a single `seed_entries` pass.
+struct SeedCtx<'a> {
+    sh: &'a mut Shadow,
+    inf: &'a mut Flights,
+    stored_owners: &'a HashMap<IpAddr, Vec<u64>>,
+    resolved_srcs: &'a mut HashMap<IpAddr, Result<Option<Mac>, ()>>,
+    now: u64,
+    cap: u64,
+}
+
+/// Whether a helper refusal on `Ensure` definitely rejected the op before modifying the kernel.
+fn is_definite_ensure_refusal(reason: &str) -> bool {
+    matches!(
+        reason,
+        error_code::NO_SET
+            | error_code::BUSY
+            | error_code::INVALID
+            | error_code::UNKNOWN_TYPE
+            | error_code::FORBIDDEN
+            | "set_full"
+            | "invalid_set"
+            | "invalid_family"
+            | "missing_src"
+            | "unexpected_src"
+    )
+}
+
 /// What a reconcile found, and the ops that put the kernel right.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Diff {
@@ -3666,9 +3922,10 @@ struct Diff {
     deletes: Vec<FwKey>,
     /// The keys counted in `missing`.
     short: Vec<FwKey>,
-    /// Per timed set: whether at least one in-flight key belonged to that set during comparison
-    /// (preventing a revoked unseeded set from marking ready before a complete unskipped pass).
-    skipped_inflight: [bool; 4],
+    /// Per timed set: whether comparison skipped any in-flight key, recent shadow mutation
+    /// (`recent(e)`), or overlapped an outstanding fast op (preventing a revoked unseeded set from
+    /// marking ready before a complete unskipped pass).
+    skipped_incomplete: [bool; 4],
 }
 
 /// Compares a dump of the timed sets (`kernel`: remaining timeouts at `now`) with the shadow map
@@ -3742,7 +3999,7 @@ fn reconcile_diff(
 ) -> Diff {
     let mut d = Diff::default();
     for k in inflight {
-        d.skipped_inflight[k.set.index()] = true;
+        d.skipped_incomplete[k.set.index()] = true;
     }
     let recent = |e: &shadow::Entry| u64::from(e.changed) >= start;
     for (set, entries) in kernel {
@@ -3752,7 +4009,9 @@ fn reconcile_diff(
                 continue;
             }
             match sh.get(k) {
-                Some(e) if recent(e) => {}
+                Some(e) if recent(e) => {
+                    d.skipped_incomplete[set.index()] = true;
+                }
                 Some(e) if e.exp() > now => {
                     let k_exp = now + u64::from(*t);
                     if *t != 0 && k_exp > e.exp() + RECONCILE_SLACK {
@@ -3774,6 +4033,7 @@ fn reconcile_diff(
         }
         for (k, exp) in sh.live_keys(*set, now) {
             if inflight.contains(&k) || sh.get(&k).is_some_and(recent) {
+                d.skipped_incomplete[set.index()] = true;
                 continue;
             }
             let missing = match held.get(&k) {
@@ -3886,7 +4146,6 @@ fn timeout_s(secs: u64) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
 
     use bytes::Bytes;
     use futures_util::{SinkExt, StreamExt};
@@ -3930,6 +4189,8 @@ mod tests {
         fail_src: Vec<IpAddr>,
         /// Entries to these destinations fail, each with its reason.
         fail_dst: Vec<(IpAddr, String)>,
+        /// Frame-level helper error `(code, message)` returned before touching fast entries.
+        fail_fast: Option<(String, String)>,
         /// Hold the next ensure's acknowledgement after recording the installed entries.
         pause_ensure: Option<Arc<Notify>>,
         /// Drop the fast connection once on `ensure` after recording entries (simulates a lost ack).
@@ -4099,56 +4360,62 @@ mod tests {
                             kind::STATUS => serde_json::json!({"rules_ok": true, "rejects": 2}),
                             kind::ENSURE | kind::DELETE => {
                                 let r: EnsureRequest = f.parse_data().unwrap();
-                                let (delay, fail_src, fail_dst, pause, drop_ensure) = {
-                                    let mut g = st.lock().unwrap();
-                                    let is_e = f.kind == kind::ENSURE;
-                                    g.log.extend(r.entries.iter().cloned().map(|e| (is_e, e)));
-                                    if f.kind == kind::ENSURE {
-                                        g.ensured.extend(r.entries.iter().cloned());
-                                    } else {
-                                        g.deleted.extend(r.entries.iter().cloned());
-                                    }
-                                    let pause = if is_e { g.pause_ensure.take() } else { None };
-                                    let drop_ensure = is_e && std::mem::take(&mut g.drop_ensure_once);
-                                    (
-                                        g.delay,
-                                        g.fail_src.clone(),
-                                        g.fail_dst.clone(),
-                                        pause,
-                                        drop_ensure,
-                                    )
-                                };
-                                if f.kind == kind::ENSURE {
-                                    e1.fetch_add(1, Relaxed);
-                                    e2.fetch_add(r.entries.len(), Relaxed);
-                                }
-                                if drop_ensure {
-                                    st.lock().unwrap().closed += 1;
-                                    return;
-                                }
-                                if let Some(pause) = pause {
-                                    pause.notified().await;
-                                }
-                                tokio::time::sleep(delay).await;
-                                let failed: Vec<serde_json::Value> = r
-                                    .entries
-                                    .iter()
-                                    .enumerate()
-                                    .filter_map(|(i, e)| {
-                                        let reason = if e.dst == "9.9.9.9".parse::<IpAddr>().unwrap()
-                                            || e.src.is_some_and(|s| fail_src.contains(&s))
-                                        {
-                                            Some("set_full")
+                                let fail_fast = st.lock().unwrap().fail_fast.clone();
+                                if let Some((code, message)) = fail_fast {
+                                    reply_kind = kind::ERROR.into();
+                                    serde_json::json!({"code": code, "message": message})
+                                } else {
+                                    let (delay, fail_src, fail_dst, pause, drop_ensure) = {
+                                        let mut g = st.lock().unwrap();
+                                        let is_e = f.kind == kind::ENSURE;
+                                        g.log.extend(r.entries.iter().cloned().map(|e| (is_e, e)));
+                                        if f.kind == kind::ENSURE {
+                                            g.ensured.extend(r.entries.iter().cloned());
                                         } else {
-                                            fail_dst
-                                                .iter()
-                                                .find(|(d, _)| *d == e.dst)
-                                                .map(|(_, r)| r.as_str())
-                                        };
-                                        reason.map(|r| serde_json::json!({"index": i, "reason": r}))
-                                    })
-                                    .collect();
-                                serde_json::json!({"ok": failed.is_empty(), "failed": failed})
+                                            g.deleted.extend(r.entries.iter().cloned());
+                                        }
+                                        let pause = if is_e { g.pause_ensure.take() } else { None };
+                                        let drop_ensure = is_e && std::mem::take(&mut g.drop_ensure_once);
+                                        (
+                                            g.delay,
+                                            g.fail_src.clone(),
+                                            g.fail_dst.clone(),
+                                            pause,
+                                            drop_ensure,
+                                        )
+                                    };
+                                    if f.kind == kind::ENSURE {
+                                        e1.fetch_add(1, Relaxed);
+                                        e2.fetch_add(r.entries.len(), Relaxed);
+                                    }
+                                    if drop_ensure {
+                                        st.lock().unwrap().closed += 1;
+                                        return;
+                                    }
+                                    if let Some(pause) = pause {
+                                        pause.notified().await;
+                                    }
+                                    tokio::time::sleep(delay).await;
+                                    let failed: Vec<serde_json::Value> = r
+                                        .entries
+                                        .iter()
+                                        .enumerate()
+                                        .filter_map(|(i, e)| {
+                                            let reason = if e.dst == "9.9.9.9".parse::<IpAddr>().unwrap()
+                                                || e.src.is_some_and(|s| fail_src.contains(&s))
+                                            {
+                                                Some("set_full")
+                                            } else {
+                                                fail_dst
+                                                    .iter()
+                                                    .find(|(d, _)| *d == e.dst)
+                                                    .map(|(_, r)| r.as_str())
+                                            };
+                                            reason.map(|r| serde_json::json!({"index": i, "reason": r}))
+                                        })
+                                        .collect();
+                                    serde_json::json!({"ok": failed.is_empty(), "failed": failed})
+                                }
                             }
                             _ => serde_json::json!({}),
                         };
@@ -8519,5 +8786,453 @@ mod tests {
                 .is_set(condition_kind::FW_DRIFT, None))
             .await
         );
+    }
+
+    #[tokio::test]
+    async fn seed_entries_defers_pending_fast_ensure_and_rejects_conflicting_committed_owner_before_notification()
+     {
+        // Part A: conflicting committed owner in `allows.json` + moved neighbour table entry
+        // BEFORE any `neighbour_event` arrives. `seed_entries` must reject all rows for that
+        // source, preserve unrelated safe rows, and actively delete the conflicting rows.
+        let f = fake(Duration::ZERO);
+        let (mac_a, mac_b) = ([0x02, 0, 0, 0, 1, 1], [0x02, 0, 0, 0, 1, 2]);
+        let ip_moved: IpAddr = "192.168.1.60".parse().unwrap();
+        let k_conflict_1 = pkey("192.168.1.60", "4.4.9.1");
+        let k_conflict_2 = pkey("192.168.1.60", "4.4.9.2");
+        let k_safe = pkey("192.168.1.61", "4.4.9.3");
+        let k_g4 = FwKey {
+            set: SetId::G4,
+            src: None,
+            dst: "8.8.4.4".parse().unwrap(),
+        };
+        {
+            let mut st = f.st();
+            st.dump.insert(
+                sets::PICKET4.into(),
+                vec![
+                    k_conflict_1.entry(240),
+                    k_conflict_2.entry(240),
+                    k_safe.entry(240),
+                ],
+            );
+            st.dump.insert(sets::PICKET_G4.into(), vec![k_g4.entry(180)]);
+        }
+
+        let (c, _ctl) = client_t(&f.path, |t| {
+            t.seed_wait = Duration::from_millis(100);
+            t.reconnect = (Duration::from_millis(40), Duration::from_millis(80));
+            t.drop_reconcile_every = Duration::from_millis(80);
+        });
+        // Committed stored allow lists `mac_a` on `ip_moved`, while the neighbour table already
+        // maps `ip_moved` to `mac_b` with NO `neighbour_event` delivered yet.
+        let mut stored = crate::allows::tests::allow("a-moved", picket_api::logs::AllowKind::Ip, 600);
+        stored.device = crate::neighbours::format_mac(&mac_a);
+        stored.source_addr = ip_moved.to_string();
+        stored.addresses = vec![ip_moved.to_string()];
+        c.allows.upsert(stored).unwrap();
+        c.neighbours.replace(&[(ip_moved, mac_b)]);
+
+        c.prepare(&cfg(1000)).await.unwrap();
+        c.config_active(&cfg(1000));
+        assert!(until(Duration::from_secs(5), || c.set_seeded(SetId::G4)).await);
+        assert!(
+            until(Duration::from_secs(5), || {
+                let st = f.st();
+                st.deleted
+                    .iter()
+                    .any(|e| e.src == Some(ip_moved) && e.dst == k_conflict_1.dst)
+                    && st
+                        .deleted
+                        .iter()
+                        .any(|e| e.src == Some(ip_moved) && e.dst == k_conflict_2.dst)
+            })
+            .await,
+            "reconcile must actively delete all conflicting-owner rows without waiting for neighbour_event"
+        );
+        assert!(
+            c.live_exp(&k_conflict_1).is_none(),
+            "conflict row 1 never adopted"
+        );
+        assert!(
+            c.live_exp(&k_conflict_2).is_none(),
+            "conflict row 2 never adopted"
+        );
+        assert!(c.live_exp(&k_safe).is_some(), "unrelated safe row preserved");
+        assert!(
+            !f.st().deleted.iter().any(|e| e.dst == k_safe.dst),
+            "unrelated safe row not deleted"
+        );
+        assert_eq!(c.set_seed_state(SetId::P4), SEED_REVOKED_UNSEEDED);
+
+        f.st().dump.insert(sets::PICKET4.into(), vec![k_safe.entry(240)]);
+        assert!(until(Duration::from_secs(5), || c.seeded.load(Relaxed)).await);
+        assert_eq!(c.set_seed_state(SetId::P4), SEED_READY);
+
+        // Part B: pending fast ensure in `inflight`/`pending_fast` during `seed_entries` skips
+        // adopting the pending key, preserves pre-existing safe rows, defers readiness until the
+        // flight settles, and deletes the stray unacked key after a failing ACK.
+        let f2 = fake(Duration::ZERO);
+        let k_pre = pkey("192.168.1.70", "4.4.9.10");
+        let k_pend = pkey("192.168.1.10", "4.4.9.11");
+        let hold = Arc::new(Notify::new());
+        {
+            let mut st = f2.st();
+            st.fail_dump.insert(
+                sets::PICKET4.into(),
+                (error_code::INTERNAL.into(), "dump timed out".into()),
+            );
+            st.dump
+                .insert(sets::PICKET4.into(), vec![k_pre.entry(240), k_pend.entry(240)]);
+            st.pause_ensure = Some(Arc::clone(&hold));
+            st.fail_dst = vec![(k_pend.dst, "netlink_timeout".into())];
+        }
+        let (c2, _ctl2) = client_t(&f2.path, |t| {
+            t.seed_wait = Duration::from_millis(100);
+            t.reconnect = (Duration::from_millis(40), Duration::from_millis(80));
+            t.drop_reconcile_every = Duration::from_millis(80);
+        });
+        c2.prepare(&cfg(1000)).await.unwrap();
+        c2.config_active(&cfg(1000));
+        assert!(until(Duration::from_secs(5), || c2.set_seeded(SetId::G4)).await);
+        assert!(until(Duration::from_secs(5), || c2.fast_up.load(Relaxed)).await);
+        assert_eq!(c2.set_seed_state(SetId::P4), SEED_UNSEEDED);
+
+        let c2_bg = Arc::clone(&c2);
+        let ans = tokio::spawn(async move {
+            let fw = ProfileFirewall {
+                confirm_before_answer: true,
+                ..ProfileFirewall::default()
+            };
+            ensure(&c2_bg, &fw, "4.4.9.11", 240).await
+        });
+        assert!(until(Duration::from_secs(5), || c2.inflight().contains_key(&k_pend)).await);
+        assert!(until(Duration::from_secs(5), || f2.ensures.load(Relaxed) >= 1).await);
+        assert!(c2.pending_fast_count(SetId::P4) >= 1);
+
+        // Allow delayed seed dump to run while `k_pend` is still pending.
+        let p4_before = f2
+            .st()
+            .dump_sets
+            .iter()
+            .filter(|s| s.as_str() == sets::PICKET4)
+            .count();
+        f2.st().fail_dump.remove(sets::PICKET4);
+        c2.reconcile_soon();
+        assert!(
+            until(Duration::from_secs(5), || f2
+                .st()
+                .dump_sets
+                .iter()
+                .filter(|s| s.as_str() == sets::PICKET4)
+                .count()
+                >= p4_before + 2)
+            .await
+        );
+        assert!(c2.live_exp(&k_pre).is_some(), "pre-existing safe row adopted");
+        assert!(
+            c2.live_exp(&k_pend).is_none(),
+            "pending fast ensure key must not be adopted during seed_entries"
+        );
+        assert_eq!(
+            c2.set_seed_state(SetId::P4),
+            SEED_REVOKED_UNSEEDED,
+            "pending fast ensure defers readiness"
+        );
+        assert!(!c2.seeded.load(Relaxed));
+
+        // Release pending ensure (fails with netlink_timeout): reconcile deletes stray `k_pend`
+        // while keeping `k_pre`, then marks ready on clean pass.
+        hold.notify_waiters();
+        let _ = ans.await.unwrap();
+        assert!(until(Duration::from_secs(5), || c2.inflight().is_empty()).await);
+        f2.st().fail_dst.clear();
+        assert!(
+            until(Duration::from_secs(5), || f2
+                .st()
+                .deleted
+                .iter()
+                .any(|e| e.dst == k_pend.dst))
+            .await
+        );
+        assert!(c2.live_exp(&k_pre).is_some());
+        assert!(c2.live_exp(&k_pend).is_none());
+        f2.st().dump.insert(sets::PICKET4.into(), vec![k_pre.entry(240)]);
+        assert!(until(Duration::from_secs(5), || c2.seeded.load(Relaxed)).await);
+        assert_eq!(c2.set_seed_state(SetId::P4), SEED_READY);
+    }
+
+    #[tokio::test]
+    async fn definite_pre_dispatch_busy_on_ensure_preserves_unseeded_adoption_unlike_transport_failure() {
+        // Part A: pre-dispatch helper BUSY on `Ensure` leaves `P4` in `SEED_UNSEEDED` so delayed
+        // seed still adopts pre-existing kernel rows without revoking them.
+        let f = fake(Duration::ZERO);
+        let k_pre = pkey("192.168.1.80", "4.4.9.20");
+        {
+            let mut st = f.st();
+            st.fail_dump.insert(
+                sets::PICKET4.into(),
+                (error_code::INTERNAL.into(), "dump timed out".into()),
+            );
+            st.dump.insert(sets::PICKET4.into(), vec![k_pre.entry(240)]);
+            st.fail_fast = Some((error_code::BUSY.into(), "busy".into()));
+        }
+        let (c, _ctl) = client_t(&f.path, |t| {
+            t.seed_wait = Duration::from_millis(100);
+            t.reconnect = (Duration::from_millis(40), Duration::from_millis(80));
+            t.drop_reconcile_every = Duration::from_millis(80);
+        });
+        c.prepare(&cfg(1000)).await.unwrap();
+        c.config_active(&cfg(1000));
+        assert!(until(Duration::from_secs(5), || c.set_seeded(SetId::G4)).await);
+        assert!(until(Duration::from_secs(5), || c.fast_up.load(Relaxed)).await);
+        assert_eq!(c.set_seed_state(SetId::P4), SEED_UNSEEDED);
+
+        let fw = ProfileFirewall {
+            confirm_before_answer: true,
+            ..ProfileFirewall::default()
+        };
+        let out = ensure(&c, &fw, "4.4.9.21", 240).await;
+        assert!(out.servfail(), "BUSY refuses confirmed answer: {out:?}");
+        assert_eq!(out.helper.as_deref(), Some(error_code::BUSY));
+        assert!(until(Duration::from_secs(5), || c.pending_fast_count(SetId::P4) == 0).await);
+        assert_eq!(
+            c.set_seed_state(SetId::P4),
+            SEED_UNSEEDED,
+            "definite pre-dispatch BUSY on Ensure must not discard unseeded adoption"
+        );
+
+        {
+            let mut st = f.st();
+            st.fail_fast = None;
+            st.fail_dump.remove(sets::PICKET4);
+        }
+        assert!(until(Duration::from_secs(5), || c.seeded.load(Relaxed)).await);
+        assert!(
+            c.live_exp(&k_pre).is_some(),
+            "delayed seed must still adopt pre-existing row after Ensure BUSY"
+        );
+        assert!(
+            !f.st().deleted.iter().any(|e| e.dst == k_pre.dst),
+            "pre-existing row must not be deleted"
+        );
+
+        // Part B: helper BUSY on `Delete` still retains revocation authority (`SEED_REVOKED_UNSEEDED`)
+        // because the revoked entry may remain in the kernel.
+        let f2 = fake(Duration::ZERO);
+        let k_del = pkey("192.168.1.81", "4.4.9.22");
+        {
+            let mut st = f2.st();
+            st.fail_dump.insert(
+                sets::PICKET4.into(),
+                (error_code::INTERNAL.into(), "dump timed out".into()),
+            );
+            st.dump.insert(sets::PICKET4.into(), vec![k_del.entry(240)]);
+            st.fail_fast = Some((error_code::BUSY.into(), "busy".into()));
+        }
+        let (c2, _ctl2) = client_t(&f2.path, |t| {
+            t.seed_wait = Duration::from_millis(100);
+            t.reconnect = (Duration::from_millis(40), Duration::from_millis(80));
+            t.drop_reconcile_every = Duration::from_millis(80);
+        });
+        c2.prepare(&cfg(1000)).await.unwrap();
+        c2.config_active(&cfg(1000));
+        assert!(until(Duration::from_secs(5), || c2.fast_up.load(Relaxed)).await);
+        assert_eq!(c2.set_seed_state(SetId::P4), SEED_UNSEEDED);
+
+        let failed = c2.send_bulk(vec![(OpKind::Delete, k_del)]).await;
+        assert_eq!(failed, 1, "BUSY fails the delete op");
+        assert_eq!(
+            c2.set_seed_state(SetId::P4),
+            SEED_REVOKED_UNSEEDED,
+            "BUSY on Delete must retain revocation authority"
+        );
+
+        {
+            let mut st = f2.st();
+            st.fail_fast = None;
+            st.fail_dump.remove(sets::PICKET4);
+        }
+        assert!(
+            until(Duration::from_secs(5), || f2
+                .st()
+                .deleted
+                .iter()
+                .any(|e| e.dst == k_del.dst))
+            .await,
+            "reconcile must actively delete entry whose earlier Delete got BUSY"
+        );
+        assert!(c2.live_exp(&k_del).is_none());
+    }
+
+    #[tokio::test]
+    async fn skipped_recent_mutation_and_outstanding_allow_retime_defer_readiness_without_blocking_healthy_sets()
+     {
+        // Unit check: `reconcile_diff` marks `skipped_incomplete` on `recent(e)` skips for BOTH
+        // kernel-present entries and shadow-only live entries, isolated to that set only.
+        let mut sh = Shadow::default();
+        let k_kern = pkey("192.168.1.90", "4.4.9.30");
+        let k_sh = pkey("192.168.1.90", "4.4.9.31");
+        let now = 50u64;
+        sh.upsert(k_kern, 0, Some(now + 60), owner_of("dev-a"), now);
+        let d_kern = reconcile_diff(
+            &sh,
+            &[(SetId::P4, vec![(k_kern, 3600)]), (SetId::G4, vec![])],
+            now,
+            now,
+            &Default::default(),
+        );
+        assert!(d_kern.skipped_incomplete[SetId::P4.index()]);
+        assert!(!d_kern.skipped_incomplete[SetId::G4.index()]);
+        assert_eq!(d_kern.longer, 0, "recent(e) skipped kernel comparison");
+
+        sh.upsert(k_sh, 0, Some(now + 60), owner_of("dev-a"), now);
+        let d_sh = reconcile_diff(
+            &sh,
+            &[(SetId::P4, vec![]), (SetId::G4, vec![])],
+            now,
+            now,
+            &Default::default(),
+        );
+        assert!(d_sh.skipped_incomplete[SetId::P4.index()]);
+        assert!(!d_sh.skipped_incomplete[SetId::G4.index()]);
+        assert_eq!(d_sh.missing, 0, "recent(e) skipped shadow-only comparison");
+
+        // End-to-end: outstanding allow re-time + `recent(e)` skip on unseeded `P4` defers `P4`
+        // readiness without blocking `P6`/`G4`/`G6`, then catches stale `3600 s` TTL once the
+        // re-time fails and `recent(e)` expires.
+        let f = fake(Duration::ZERO);
+        let src: IpAddr = "192.168.1.10".parse().unwrap();
+        let dst: IpAddr = "4.4.9.35".parse().unwrap();
+        let k_allow = FwKey {
+            set: SetId::P4,
+            src: Some(src),
+            dst,
+        };
+        let k_g4 = FwKey {
+            set: SetId::G4,
+            src: None,
+            dst: "8.8.4.4".parse().unwrap(),
+        };
+        {
+            let mut st = f.st();
+            st.fail_dump.insert(
+                sets::PICKET4.into(),
+                (error_code::INTERNAL.into(), "dump timed out".into()),
+            );
+            st.dump.insert(sets::PICKET_G4.into(), vec![k_g4.entry(180)]);
+        }
+        let (c, _ctl) = client_t(&f.path, |t| {
+            t.seed_wait = Duration::from_millis(100);
+            t.reconnect = (Duration::from_millis(40), Duration::from_millis(80));
+            t.drop_reconcile_every = Duration::from_millis(80);
+        });
+        c.prepare(&cfg(1000)).await.unwrap();
+        c.config_active(&cfg(1000));
+        // Healthy sets (`P6`, `G4`, `G6`) mark ready independently while `P4` is still unseeded.
+        assert!(
+            until(Duration::from_secs(5), || {
+                c.set_seeded(SetId::P6) && c.set_seeded(SetId::G4) && c.set_seeded(SetId::G6)
+            })
+            .await
+        );
+        assert!(until(Duration::from_secs(5), || c.fast_up.load(Relaxed)).await);
+        assert_eq!(c.set_seed_state(SetId::P4), SEED_UNSEEDED);
+
+        // Grant an allow for 3600 s so shadow & kernel both hold `k_allow` with 3600 s.
+        let granted = c.grant_allow("dev-a", &[src], dst, 3600).await.unwrap();
+        assert_eq!(granted, vec![k_allow]);
+        assert!(until(Duration::from_secs(5), || c.pending_fast_count(SetId::P4) == 0).await);
+
+        // Pause and fail the upcoming shortening `retime_allow` (3600 s -> 60 s) so the kernel
+        // still holds 3600 s while the fast ensure is outstanding and after it fails.
+        let hold = Arc::new(Notify::new());
+        {
+            let mut st = f.st();
+            st.dump.insert(sets::PICKET4.into(), vec![k_allow.entry(3600)]);
+            st.pause_ensure = Some(Arc::clone(&hold));
+            st.fail_dst = vec![(dst, "netlink_timeout".into())];
+        }
+        c.retime_allow("dev-a", &[k_allow], 60);
+        assert_eq!(
+            c.set_seed_state(SetId::P4),
+            SEED_REVOKED_UNSEEDED,
+            "shortening allow re-time on unseeded set must retain revocation authority"
+        );
+        assert!(c.pending_fast_count(SetId::P4) >= 1);
+        assert!(c.set_seeded(SetId::P6) && c.set_seeded(SetId::G4) && c.set_seeded(SetId::G6));
+
+        // Let `P4` dumps succeed while the shortening re-time is still paused: reconcile must NOT
+        // mark `P4` ready (even when `recent(e)` skips `k_allow`).
+        let p4_before = f
+            .st()
+            .dump_sets
+            .iter()
+            .filter(|s| s.as_str() == sets::PICKET4)
+            .count();
+        f.st().fail_dump.remove(sets::PICKET4);
+        c.reconcile_soon();
+        assert!(
+            until(Duration::from_secs(5), || f
+                .st()
+                .dump_sets
+                .iter()
+                .filter(|s| s.as_str() == sets::PICKET4)
+                .count()
+                >= p4_before + 2)
+            .await
+        );
+        assert_eq!(
+            c.set_seed_state(SetId::P4),
+            SEED_REVOKED_UNSEEDED,
+            "outstanding allow re-time / recent(e) skip must defer P4 readiness"
+        );
+        assert!(!c.seeded.load(Relaxed));
+        assert!(c.conditions.is_set(condition_kind::FW_DRIFT, None));
+
+        // Release paused re-time (fails with `netlink_timeout`, leaving 3600 s in kernel), then
+        // allow repair ensures to succeed. Once `recent(e)` ages past `start`, reconcile detects
+        // the stale 3600 s kernel entry and re-sends the shortened ~60 s timeout.
+        let ensured_before = f.st().ensured.len();
+        hold.notify_waiters();
+        assert!(until(Duration::from_secs(5), || c.pending_fast_count(SetId::P4) == 0).await);
+        f.st().fail_dst.clear();
+        assert!(
+            until(Duration::from_secs(5), || f
+                .st()
+                .ensured
+                .iter()
+                .skip(ensured_before)
+                .any(|e| e.dst == dst && e.timeout_s <= 65))
+            .await,
+            "reconcile must catch stale 3600 s kernel TTL after recent(e) expires and shorten it"
+        );
+        assert_eq!(c.set_seed_state(SetId::P4), SEED_REVOKED_UNSEEDED);
+
+        // Reflect the shortened 60 s entry in kernel dump: next complete unskipped pass marks P4 ready.
+        f.st().dump.insert(sets::PICKET4.into(), vec![k_allow.entry(60)]);
+        assert!(
+            until(Duration::from_secs(5), || c.seeded.load(Relaxed)).await,
+            "clean unskipped comparison marks P4 ready"
+        );
+        assert_eq!(c.set_seed_state(SetId::P4), SEED_READY);
+        assert!(
+            until(Duration::from_secs(5), || !c
+                .conditions
+                .is_set(condition_kind::FW_DRIFT, None))
+            .await
+        );
+
+        // Also confirm `retime_allow` on an absent key of an unseeded set transitions it to
+        // `SEED_REVOKED_UNSEEDED` so delayed seed cannot adopt a stale longer TTL.
+        let f3 = fake(Duration::ZERO);
+        f3.st().fail_dump.insert(
+            sets::PICKET4.into(),
+            (error_code::INTERNAL.into(), "dump timed out".into()),
+        );
+        let (c3, _ctl3) = client_t(&f3.path, |t| t.seed_wait = Duration::from_millis(100));
+        c3.prepare(&cfg(1000)).await.unwrap();
+        assert_eq!(c3.set_seed_state(SetId::P4), SEED_UNSEEDED);
+        c3.retime_allow("dev-a", &[k_allow], 60);
+        assert_eq!(c3.set_seed_state(SetId::P4), SEED_REVOKED_UNSEEDED);
     }
 }

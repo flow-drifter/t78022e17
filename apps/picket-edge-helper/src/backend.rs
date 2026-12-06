@@ -7,6 +7,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -36,13 +37,16 @@ pub struct AgedAddOp {
 pub trait Backend: Send + Sync + 'static {
     // ipset, control path (its own netlink socket)
     fn ipset_header(&self, name: &str) -> Result<Option<SetHeader>, IpsetError>;
-    /// Reads `name`'s header within an optional absolute monotonic `deadline` (`mono()`).
+    /// Reads `name`'s header within an optional absolute monotonic `deadline` (`mono()`) and
+    /// cancellation flag.
     fn ipset_header_before(
         &self,
         name: &str,
         deadline: Option<Duration>,
+        cancelled: Option<&AtomicBool>,
     ) -> Result<Option<SetHeader>, IpsetError> {
-        if deadline.is_some_and(|d| self.mono() >= d) {
+        if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) || deadline.is_some_and(|d| self.mono() >= d)
+        {
             return Err(IpsetError::Timeout);
         }
         self.ipset_header(name)
@@ -60,14 +64,17 @@ pub trait Backend: Send + Sync + 'static {
         name: &str,
         sink: &mut dyn FnMut(Member, Duration),
     ) -> Result<SetHeader, IpsetError>;
-    /// Lists `name` within an optional absolute monotonic `deadline` (`mono()`).
+    /// Lists `name` within an optional absolute monotonic `deadline` (`mono()`) and cancellation
+    /// flag.
     fn ipset_list_observed_before(
         &self,
         name: &str,
         deadline: Option<Duration>,
+        cancelled: Option<&AtomicBool>,
         sink: &mut dyn FnMut(Member, Duration),
     ) -> Result<SetHeader, IpsetError> {
-        if deadline.is_some_and(|d| self.mono() >= d) {
+        if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) || deadline.is_some_and(|d| self.mono() >= d)
+        {
             return Err(IpsetError::Timeout);
         }
         self.ipset_list_observed(name, sink)
@@ -83,9 +90,16 @@ pub trait Backend: Send + Sync + 'static {
         timeout_at: &mut dyn FnMut(usize, Duration) -> Option<u32>,
     ) -> Vec<AgedAddResult>;
     fn ipset_del_ctl(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>>;
-    /// Deletes entries on the control socket within an optional absolute monotonic `deadline`.
-    fn ipset_del_ctl_before(&self, ops: &[SetOp], deadline: Option<Duration>) -> Vec<Result<(), IpsetError>> {
-        if deadline.is_some_and(|d| self.mono() >= d) {
+    /// Deletes entries on the control socket within an optional absolute monotonic `deadline` and
+    /// cancellation flag.
+    fn ipset_del_ctl_before(
+        &self,
+        ops: &[SetOp],
+        deadline: Option<Duration>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Vec<Result<(), IpsetError>> {
+        if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) || deadline.is_some_and(|d| self.mono() >= d)
+        {
             return vec![Err(IpsetError::Timeout); ops.len()];
         }
         self.ipset_del_ctl(ops)
@@ -173,26 +187,39 @@ impl CtlSlot {
         &self,
         mut now: impl FnMut() -> Duration,
         deadline: Option<Duration>,
+        cancelled: Option<&AtomicBool>,
     ) -> Result<CtlGuard<'_>, IpsetError> {
-        let Some(limit) = deadline else {
+        let is_cancelled = || cancelled.is_some_and(|c| c.load(Ordering::Acquire));
+        if is_cancelled() {
+            return Err(IpsetError::Timeout);
+        }
+        if deadline.is_none() && cancelled.is_none() {
             return Ok(self.acquire());
-        };
+        }
         let mut g = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
+            if is_cancelled() {
+                return Err(IpsetError::Timeout);
+            }
             if !g.busy {
-                if now() >= limit {
+                if deadline.is_some_and(|limit| now() >= limit) {
                     return Err(IpsetError::Timeout);
                 }
                 g.busy = true;
                 let sock = g.sock.take();
                 return Ok(CtlGuard { slot: self, sock });
             }
-            let Some(rem) = limit.checked_sub(now()).filter(|d| !d.is_zero()) else {
-                return Err(IpsetError::Timeout);
+            let wait = match deadline {
+                Some(limit) => match limit.checked_sub(now()).filter(|d| !d.is_zero()) {
+                    Some(rem) if cancelled.is_some() => rem.min(Duration::from_millis(50)),
+                    Some(rem) => rem,
+                    None => return Err(IpsetError::Timeout),
+                },
+                None => Duration::from_millis(50),
             };
             let (next, _) = self
                 .cv
-                .wait_timeout(g, rem)
+                .wait_timeout(g, wait)
                 .unwrap_or_else(PoisonError::into_inner);
             g = next;
         }
@@ -270,15 +297,24 @@ impl RealBackend {
         slot: &CtlSlot,
         origin: Instant,
         deadline: Option<Duration>,
-        f: impl FnOnce(&mut NetlinkIpset) -> Result<T, IpsetError>,
+        cancelled: Option<&AtomicBool>,
+        f: impl FnOnce(&mut NetlinkIpset, &mut dyn FnMut() -> Duration, Option<Duration>) -> Result<T, IpsetError>,
     ) -> Result<T, IpsetError> {
-        let mut g = slot.acquire_before(|| origin.elapsed(), deadline)?;
+        let mut g = slot.acquire_before(|| origin.elapsed(), deadline, cancelled)?;
+        let eff_deadline = deadline.or_else(|| cancelled.map(|_| Duration::MAX));
+        let mut eff_now = || {
+            if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+                Duration::MAX
+            } else {
+                origin.elapsed()
+            }
+        };
         let sock = match g.sock.take() {
             Some(s) => s,
-            None => NetlinkIpset::open_before(&mut || origin.elapsed(), deadline)?,
+            None => NetlinkIpset::open_before(&mut eff_now, eff_deadline)?,
         };
         let sock = g.sock.insert(sock);
-        let r = f(sock);
+        let r = f(sock, &mut eff_now, eff_deadline);
         if r.as_ref().is_err_and(IpsetError::is_transport) || sock.reset_timeout().is_err() {
             g.sock = None;
         }
@@ -290,24 +326,33 @@ impl RealBackend {
         origin: Instant,
         ops: &[SetOp],
         deadline: Option<Duration>,
+        cancelled: Option<&AtomicBool>,
     ) -> Vec<Result<(), IpsetError>> {
         if ops.is_empty() {
             return Vec::new();
         }
-        let mut g = match slot.acquire_before(|| origin.elapsed(), deadline) {
+        let mut g = match slot.acquire_before(|| origin.elapsed(), deadline, cancelled) {
             Ok(g) => g,
             Err(e) => return vec![Err(e); ops.len()],
         };
+        let eff_deadline = deadline.or_else(|| cancelled.map(|_| Duration::MAX));
+        let mut eff_now = || {
+            if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+                Duration::MAX
+            } else {
+                origin.elapsed()
+            }
+        };
         let sock = match g.sock.take() {
             Some(s) => s,
-            None => match NetlinkIpset::open_before(&mut || origin.elapsed(), deadline) {
+            None => match NetlinkIpset::open_before(&mut eff_now, eff_deadline) {
                 Ok(s) => s,
                 Err(e) => return vec![Err(e); ops.len()],
             },
         };
         let sock = g.sock.insert(sock);
         let v: Vec<(&str, Elem)> = ops.iter().map(|o| (o.set, o.elem)).collect();
-        let r = sock.del_before(&v, &mut || origin.elapsed(), deadline);
+        let r = sock.del_before(&v, &mut eff_now, eff_deadline);
         if r.iter().any(|x| x.as_ref().is_err_and(IpsetError::is_transport)) || sock.reset_timeout().is_err()
         {
             g.sock = None;
@@ -335,10 +380,11 @@ impl Backend for RealBackend {
         &self,
         name: &str,
         deadline: Option<Duration>,
+        cancelled: Option<&AtomicBool>,
     ) -> Result<Option<SetHeader>, IpsetError> {
         let origin = self.origin;
-        Self::with_deadline(&self.ctl, origin, deadline, |s| {
-            s.header_before(name, &mut || origin.elapsed(), deadline)
+        Self::with_deadline(&self.ctl, origin, deadline, cancelled, |s, now, dl| {
+            s.header_before(name, now, dl)
         })
     }
     fn ipset_create(&self, spec: &CreateSpec) -> Result<(), IpsetError> {
@@ -352,17 +398,18 @@ impl Backend for RealBackend {
         name: &str,
         sink: &mut dyn FnMut(Member, Duration),
     ) -> Result<SetHeader, IpsetError> {
-        self.ipset_list_observed_before(name, None, sink)
+        self.ipset_list_observed_before(name, None, None, sink)
     }
     fn ipset_list_observed_before(
         &self,
         name: &str,
         deadline: Option<Duration>,
+        cancelled: Option<&AtomicBool>,
         sink: &mut dyn FnMut(Member, Duration),
     ) -> Result<SetHeader, IpsetError> {
         let origin = self.origin;
-        Self::with_deadline(&self.ctl, origin, deadline, |s| {
-            s.list_observed_before(name, &mut || origin.elapsed(), deadline, sink)
+        Self::with_deadline(&self.ctl, origin, deadline, cancelled, |s, now, dl| {
+            s.list_observed_before(name, now, dl, sink)
         })
     }
     fn ipset_list_sets(&self, name: &str, sink: &mut dyn FnMut(SetMember)) -> Result<SetHeader, IpsetError> {
@@ -401,8 +448,13 @@ impl Backend for RealBackend {
     fn ipset_del_ctl(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>> {
         Self::batch(&self.ctl, ops, false)
     }
-    fn ipset_del_ctl_before(&self, ops: &[SetOp], deadline: Option<Duration>) -> Vec<Result<(), IpsetError>> {
-        Self::batch_del_before(&self.ctl, self.origin, ops, deadline)
+    fn ipset_del_ctl_before(
+        &self,
+        ops: &[SetOp],
+        deadline: Option<Duration>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Vec<Result<(), IpsetError>> {
+        Self::batch_del_before(&self.ctl, self.origin, ops, deadline, cancelled)
     }
     fn ipset_add(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>> {
         Self::batch(&self.fast, ops, true)
@@ -569,7 +621,7 @@ mod tests {
         let origin = Instant::now();
 
         // Already-elapsed deadline fails immediately even when uncontended.
-        let expired = slot.acquire_before(|| origin.elapsed(), Some(Duration::ZERO));
+        let expired = slot.acquire_before(|| origin.elapsed(), Some(Duration::ZERO), None);
         assert!(matches!(expired, Err(IpsetError::Timeout)));
 
         // While held by another caller, `acquire_before` waits only up to `deadline` and returns
@@ -579,7 +631,7 @@ mod tests {
         let handle = std::thread::spawn(move || {
             let start = Instant::now();
             let deadline = origin.elapsed() + Duration::from_millis(40);
-            let res = waiter_slot.acquire_before(|| origin.elapsed(), Some(deadline));
+            let res = waiter_slot.acquire_before(|| origin.elapsed(), Some(deadline), None);
             (
                 res.is_err(),
                 matches!(res, Err(IpsetError::Timeout)),
@@ -593,10 +645,29 @@ mod tests {
             "bounded wait must not hang on held ctl slot: {waited:?}"
         );
 
+        // Cancellation while contended aborts promptly even with a generous deadline.
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let cancel_bg = std::sync::Arc::clone(&cancel);
+        let waiter_slot2 = std::sync::Arc::clone(&slot);
+        let handle2 = std::thread::spawn(move || {
+            let start = Instant::now();
+            let deadline = origin.elapsed() + Duration::from_secs(5);
+            let res = waiter_slot2.acquire_before(|| origin.elapsed(), Some(deadline), Some(&cancel_bg));
+            (matches!(res, Err(IpsetError::Timeout)), start.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        cancel.store(true, Ordering::Release);
+        let (timed_out, waited2) = handle2.join().unwrap();
+        assert!(timed_out);
+        assert!(
+            waited2 < Duration::from_secs(1),
+            "cancelled wait must stop promptly: {waited2:?}"
+        );
+
         // Once released, a subsequent bounded acquisition succeeds cleanly.
         drop(guard);
         let deadline = origin.elapsed() + Duration::from_secs(2);
-        let ok = slot.acquire_before(|| origin.elapsed(), Some(deadline));
+        let ok = slot.acquire_before(|| origin.elapsed(), Some(deadline), None);
         assert!(ok.is_ok());
     }
 }

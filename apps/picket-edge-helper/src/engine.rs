@@ -303,140 +303,267 @@ impl CidrIndex {
     }
 }
 
-fn push_ancestor<T: Ord + Copy>(stack: &mut Vec<(T, T, usize)>, item: (T, T, usize)) {
-    while stack.last().is_some_and(|top| top.1 < item.0) {
-        stack.pop();
-    }
-    stack.push(item);
+const NO_NODE: u32 = u32::MAX;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NodeKind {
+    Add,
+    Del,
 }
 
-/// Emits every pair `(parent_id, child_id)` where dyadic interval `parent` contains `child`
-/// (`strict == false`: inclusive; `strict == true`: strict containment only).
-/// Both slices must be sorted by `(start ASC, end DESC)`. Because CIDR ranges are dyadic, the
-/// active ancestor stack stays monotonically non-increasing in `end`, so breaking on `pe < ce`
-/// visits each emitted edge in O(1) amortized time.
-fn sweep_ancestors<T: Ord + Copy>(
-    parents: &[(T, T, usize)],
-    children: &[(T, T, usize)],
-    strict: bool,
-    emit: &mut impl FnMut(usize, usize),
-) {
-    let mut pi = 0usize;
-    let mut stack: Vec<(T, T, usize)> = Vec::new();
-    for &(cs, ce, c_id) in children {
-        while pi < parents.len() && parents[pi].0 <= cs {
-            let item = parents[pi];
-            pi += 1;
-            if item.1 >= cs {
-                push_ancestor(&mut stack, item);
-            }
-        }
-        while stack.last().is_some_and(|top| top.1 < cs) {
-            stack.pop();
-        }
-        for &(ps, pe, p_id) in &stack {
-            if pe < ce {
-                break;
-            }
-            if !strict || ps != cs || pe != ce {
-                emit(p_id, c_id);
-            }
-        }
-    }
+fn to_u32(v: usize) -> u32 {
+    u32::try_from(v).unwrap_or(NO_NODE - 1)
 }
 
-fn sweep_overlaps<T: Ord + Copy>(
-    mut adds: Vec<(T, T, usize)>,
-    mut dels: Vec<(T, T, usize)>,
-    edges: &mut Vec<(usize, usize)>,
+/// Builds parent pointers for one address family's dyadic CIDR intervals sorted by
+/// `(start ASC, end DESC, Add before Del)` using a monotone ancestor stack (height <= 33 for IPv4,
+/// <= 129 for IPv6). Every node appears after its parent so `0..len` is top-down and reverse is
+/// bottom-up topological order.
+fn append_family_nodes<T: Ord + Copy>(
+    mut items: Vec<(T, T, NodeKind, u32)>,
+    kind: &mut Vec<NodeKind>,
+    item_id: &mut Vec<u32>,
+    parent: &mut Vec<u32>,
 ) {
-    if adds.is_empty() || dels.is_empty() {
+    if items.is_empty() {
         return;
     }
-    adds.sort_unstable_by_key(|&(s, e, _)| (s, std::cmp::Reverse(e)));
-    dels.sort_unstable_by_key(|&(s, e, _)| (s, std::cmp::Reverse(e)));
-    sweep_ancestors(&adds, &dels, false, &mut |a_id, d_id| edges.push((a_id, d_id)));
-    sweep_ancestors(&dels, &adds, true, &mut |d_id, a_id| edges.push((a_id, d_id)));
+    items.sort_unstable_by_key(|&(s, e, k, id)| {
+        (s, std::cmp::Reverse(e), usize::from(k == NodeKind::Del), id)
+    });
+    let mut stack: Vec<(T, u32)> = Vec::new();
+    for (s, e, k, id) in items {
+        let _ = s;
+        while stack.last().is_some_and(|&(top_end, _)| top_end < e) {
+            stack.pop();
+        }
+        let u = to_u32(kind.len());
+        let p = stack.last().map_or(NO_NODE, |&(_, pu)| pu);
+        kind.push(k);
+        item_id.push(id);
+        parent.push(p);
+        stack.push((e, u));
+    }
 }
 
-fn build_csr(
-    node_count: usize,
-    pairs: impl Iterator<Item = (usize, usize)> + Clone,
-) -> (Vec<usize>, Vec<usize>) {
-    let mut offsets = vec![0usize; node_count + 1];
-    for (u, _) in pairs.clone() {
-        offsets[u + 1] += 1;
+fn build_children_csr(parent: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    let n = parent.len();
+    let mut offsets = vec![0u32; n + 1];
+    for &p in parent {
+        if p != NO_NODE {
+            offsets[p as usize + 1] += 1;
+        }
     }
-    for i in 0..node_count {
+    for i in 0..n {
         offsets[i + 1] += offsets[i];
     }
-    let total = offsets[node_count];
-    let mut adj = vec![0usize; total];
-    let mut cursor = offsets[..node_count].to_vec();
-    for (u, v) in pairs {
-        adj[cursor[u]] = v;
-        cursor[u] += 1;
+    let total = offsets[n] as usize;
+    let mut nodes = vec![0u32; total];
+    let mut cursor = offsets[..n].to_vec();
+    for (u, &p) in parent.iter().enumerate() {
+        if p != NO_NODE {
+            let slot = cursor[p as usize] as usize;
+            nodes[slot] = to_u32(u);
+            cursor[p as usize] += 1;
+        }
     }
-    (offsets, adj)
+    (offsets, nodes)
 }
 
-/// Compact CSR bipartite graph of CIDR overlaps between pending refill adds and unblocked dels.
-struct OverlapGraph {
-    add_offsets: Vec<usize>,
-    add_dels: Vec<usize>,
-    del_offsets: Vec<usize>,
-    del_adds: Vec<usize>,
+/// Implicit dyadic prefix forest over active adds and unblocked dels (`K = A + D` nodes).
+///
+/// Uses strictly `O(A + D)` memory with zero explicit overlap edges even when nested IPv6
+/// prefixes create millions of pairwise overlaps (e.g. 128 nested prefixes over 65,408 `/128`s).
+struct PrefixForest {
+    kind: Vec<NodeKind>,
+    active: Vec<bool>,
+    item_id: Vec<u32>,
+    parent: Vec<u32>,
+    child_offsets: Vec<u32>,
+    child_nodes: Vec<u32>,
+    /// Active Add count in subtree (including self).
+    sub_adds: Vec<u32>,
+    /// XOR of active Add `item_id`s in subtree (including self).
+    sub_adds_xor: Vec<u32>,
+    /// Active Del count in subtree (including self).
+    sub_dels: Vec<u32>,
+    /// Active `DirectUnlock` Add count in subtree (including self).
+    sub_direct: Vec<u32>,
+    add_node: Vec<u32>,
+    del_node: Vec<u32>,
 }
 
-impl OverlapGraph {
+fn push_family_ops(
+    ops: &[SetOp],
+    kind: NodeKind,
+    v4: &mut Vec<(u32, u32, NodeKind, u32)>,
+    v6: &mut Vec<(u128, u128, NodeKind, u32)>,
+) {
+    for (idx, op) in ops.iter().enumerate() {
+        let id = to_u32(idx);
+        match elem_cidr(&op.elem) {
+            (IpAddr::V4(ip), len) => {
+                let (s, e) = v4_range(ip, len);
+                v4.push((s, e, kind, id));
+            }
+            (IpAddr::V6(ip), len) => {
+                let (s, e) = v6_range(ip, len);
+                v6.push((s, e, kind, id));
+            }
+        }
+    }
+}
+
+impl PrefixForest {
     fn build(adds: &[SetOp], dels: &[SetOp]) -> Self {
-        let mut v4_a = Vec::new();
-        let mut v6_a = Vec::new();
-        for (idx, op) in adds.iter().enumerate() {
-            match elem_cidr(&op.elem) {
-                (IpAddr::V4(ip), len) => {
-                    let (s, e) = v4_range(ip, len);
-                    v4_a.push((s, e, idx));
+        let mut v4: Vec<(u32, u32, NodeKind, u32)> = Vec::new();
+        let mut v6: Vec<(u128, u128, NodeKind, u32)> = Vec::new();
+        push_family_ops(adds, NodeKind::Add, &mut v4, &mut v6);
+        push_family_ops(dels, NodeKind::Del, &mut v4, &mut v6);
+        let total = adds.len() + dels.len();
+        let mut kind = Vec::with_capacity(total);
+        let mut item_id = Vec::with_capacity(total);
+        let mut parent = Vec::with_capacity(total);
+        append_family_nodes(v4, &mut kind, &mut item_id, &mut parent);
+        append_family_nodes(v6, &mut kind, &mut item_id, &mut parent);
+        let (child_offsets, child_nodes) = build_children_csr(&parent);
+
+        let mut add_node = vec![NO_NODE; adds.len()];
+        let mut del_node = vec![NO_NODE; dels.len()];
+        let mut sub_adds = vec![0u32; total];
+        let mut sub_adds_xor = vec![0u32; total];
+        let mut sub_dels = vec![0u32; total];
+        for u in 0..total {
+            let id = item_id[u] as usize;
+            match kind[u] {
+                NodeKind::Add => {
+                    add_node[id] = to_u32(u);
+                    sub_adds[u] = 1;
+                    sub_adds_xor[u] = item_id[u];
                 }
-                (IpAddr::V6(ip), len) => {
-                    let (s, e) = v6_range(ip, len);
-                    v6_a.push((s, e, idx));
+                NodeKind::Del => {
+                    del_node[id] = to_u32(u);
+                    sub_dels[u] = 1;
                 }
             }
         }
-        let mut v4_d = Vec::new();
-        let mut v6_d = Vec::new();
-        for (idx, op) in dels.iter().enumerate() {
-            match elem_cidr(&op.elem) {
-                (IpAddr::V4(ip), len) => {
-                    let (s, e) = v4_range(ip, len);
-                    v4_d.push((s, e, idx));
-                }
-                (IpAddr::V6(ip), len) => {
-                    let (s, e) = v6_range(ip, len);
-                    v6_d.push((s, e, idx));
-                }
+        // Reverse order is guaranteed bottom-up topological order (parents precede children).
+        for u in (0..total).rev() {
+            let p = parent[u];
+            if p != NO_NODE {
+                let pi = p as usize;
+                sub_adds[pi] += sub_adds[u];
+                sub_adds_xor[pi] ^= sub_adds_xor[u];
+                sub_dels[pi] += sub_dels[u];
             }
         }
-        let mut edges = Vec::new();
-        sweep_overlaps(v4_a, v4_d, &mut edges);
-        sweep_overlaps(v6_a, v6_d, &mut edges);
-        let (add_offsets, add_dels) = build_csr(adds.len(), edges.iter().copied());
-        let (del_offsets, del_adds) = build_csr(dels.len(), edges.iter().map(|&(a, d)| (d, a)));
+
         Self {
-            add_offsets,
-            add_dels,
-            del_offsets,
-            del_adds,
+            kind,
+            active: vec![true; total],
+            item_id,
+            parent,
+            child_offsets,
+            child_nodes,
+            sub_adds,
+            sub_adds_xor,
+            sub_dels,
+            sub_direct: vec![0u32; total],
+            add_node,
+            del_node,
         }
     }
 
-    fn dels_of_add(&self, a: usize) -> &[usize] {
-        &self.add_dels[self.add_offsets[a]..self.add_offsets[a + 1]]
+    fn children(&self, u: usize) -> &[u32] {
+        &self.child_nodes[self.child_offsets[u] as usize..self.child_offsets[u + 1] as usize]
     }
 
-    fn adds_of_del(&self, d: usize) -> &[usize] {
-        &self.del_adds[self.del_offsets[d]..self.del_offsets[d + 1]]
+    fn is_active_add(&self, u: usize) -> bool {
+        self.active[u] && self.kind[u] == NodeKind::Add
+    }
+
+    fn is_active_del(&self, u: usize) -> bool {
+        self.active[u] && self.kind[u] == NodeKind::Del
+    }
+
+    /// Returns `(active_add_ancestors, xor_of_active_add_ancestors, active_del_ancestors)`
+    /// strictly above `u` (bounded by tree height <= 32 IPv4 / <= 128 IPv6).
+    fn ancestor_summary(&self, u: usize) -> (u32, u32, u32) {
+        let (mut add_cnt, mut add_xor, mut del_cnt) = (0u32, 0u32, 0u32);
+        let mut p = self.parent[u];
+        while p != NO_NODE {
+            let pi = p as usize;
+            if self.active[pi] {
+                match self.kind[pi] {
+                    NodeKind::Add => {
+                        add_cnt += 1;
+                        add_xor ^= self.item_id[pi];
+                    }
+                    NodeKind::Del => {
+                        del_cnt += 1;
+                    }
+                }
+            }
+            p = self.parent[pi];
+        }
+        (add_cnt, add_xor, del_cnt)
+    }
+
+    fn adjust_sub_direct(&mut self, mut u: u32, delta: i32) {
+        while u != NO_NODE {
+            let ui = u as usize;
+            self.sub_direct[ui] = self.sub_direct[ui].saturating_add_signed(delta);
+            u = self.parent[ui];
+        }
+    }
+
+    /// Walks down from `root` to the first active `Add` matching `prefer_direct` in `O(height)`.
+    fn first_descendant_add(
+        &self,
+        root: usize,
+        prefer_direct: bool,
+        add_unlock_count: &[u32],
+    ) -> Option<usize> {
+        let mut cur = root;
+        loop {
+            let mut next = None;
+            for &c in self.children(cur) {
+                let ci = c as usize;
+                let has = if prefer_direct {
+                    self.sub_direct[ci] > 0
+                } else {
+                    self.sub_adds[ci] > 0
+                };
+                if has {
+                    next = Some(ci);
+                    break;
+                }
+            }
+            let ci = next?;
+            if self.is_active_add(ci) {
+                let a = self.item_id[ci] as usize;
+                if !prefer_direct || add_unlock_count[a] > 0 {
+                    return Some(a);
+                }
+            }
+            cur = ci;
+        }
+    }
+
+    #[cfg(test)]
+    fn heap_bytes(&self) -> usize {
+        self.kind.capacity() * std::mem::size_of::<NodeKind>()
+            + self.active.capacity() * std::mem::size_of::<bool>()
+            + self.item_id.capacity() * std::mem::size_of::<u32>()
+            + self.parent.capacity() * std::mem::size_of::<u32>()
+            + self.child_offsets.capacity() * std::mem::size_of::<u32>()
+            + self.child_nodes.capacity() * std::mem::size_of::<u32>()
+            + self.sub_adds.capacity() * std::mem::size_of::<u32>()
+            + self.sub_adds_xor.capacity() * std::mem::size_of::<u32>()
+            + self.sub_dels.capacity() * std::mem::size_of::<u32>()
+            + self.sub_direct.capacity() * std::mem::size_of::<u32>()
+            + self.add_node.capacity() * std::mem::size_of::<u32>()
+            + self.del_node.capacity() * std::mem::size_of::<u32>()
     }
 }
 
@@ -447,32 +574,29 @@ enum AddTier {
     Unrelated,
 }
 
-fn add_tier(unlock_count: usize, overlap_count: usize) -> AddTier {
+fn add_tier(unlock_count: u32, has_overlap: bool) -> AddTier {
     if unlock_count > 0 {
         AddTier::DirectUnlock
-    } else if overlap_count > 0 {
+    } else if has_overlap {
         AddTier::Progress
     } else {
         AddTier::Unrelated
     }
 }
 
-/// Incremental `O((A + D) log(A + D) + |E| log(A + D))` static/exempt replacement planner.
+/// Incremental `O(A + D)`-memory static/exempt replacement planner backed by [`PrefixForest`].
 ///
-/// Tracks exact overlap dependencies incrementally on every add or delete so newly safe deletions
-/// unlock immediately after every swap at any scale (`STATIC_MAX = 65,536`), and spare capacity
+/// Tracks exact CIDR overlap dependencies without allocating pairwise overlap edges, immediately
+/// unlocks newly safe deletions after every swap at any scale (`STATIC_MAX = 65,536`), and
 /// prefers additions that unlock overlapping old members over unrelated additions.
 struct StaticSyncPlanner {
     adds: Vec<Option<SetOp>>,
     dels: Vec<Option<SetOp>>,
-    graph: OverlapGraph,
-    del_dep_count: Vec<usize>,
-    /// XOR of active overlapping add IDs for each `d`; equals the sole blocker when `del_dep_count[d] == 1`.
-    del_dep_xor: Vec<usize>,
+    forest: PrefixForest,
     ready_dels: BTreeSet<usize>,
     overlapping_dels: BTreeSet<usize>,
-    add_unlock_count: Vec<usize>,
-    add_overlap_count: Vec<usize>,
+    add_unlock_count: Vec<u32>,
+    add_has_overlap: Vec<bool>,
     /// Tier 1: installing this add immediately makes at least one overlapping old member safe to delete.
     direct_unlock_adds: BTreeSet<usize>,
     /// Tier 2: installing this add reduces remaining overlap blockers on an old member.
@@ -480,80 +604,143 @@ struct StaticSyncPlanner {
     /// Tier 3: unrelated addition overlapping no pending deletion.
     unrelated_adds: BTreeSet<usize>,
     pending_adds: usize,
+    /// Reusable DFS stack for downward lazy-pruned propagation (bounded by `K`, zero per-op alloc).
+    walk_stack: Vec<u32>,
+    /// Count of downward propagation node visits (verified linear in tests).
+    #[cfg(test)]
+    prop_visits: usize,
+}
+
+struct ForestAncestors {
+    adds: Vec<u32>,
+    adds_xor: Vec<u32>,
+    dels: Vec<u32>,
+}
+
+struct InitialDeps {
+    ready_dels: BTreeSet<usize>,
+    overlapping_dels: BTreeSet<usize>,
+    add_unlock_count: Vec<u32>,
+    add_has_overlap: Vec<bool>,
+}
+
+fn filter_unblocked_dels(candidate_dels: Vec<SetOp>, blocked_adds: &[(IpAddr, u8)]) -> Vec<SetOp> {
+    if blocked_adds.is_empty() {
+        return candidate_dels;
+    }
+    let blocked_idx = CidrIndex::build(blocked_adds.iter().copied());
+    candidate_dels
+        .into_iter()
+        .filter(|op| !blocked_idx.overlaps(elem_cidr(&op.elem)))
+        .collect()
+}
+
+fn compute_forest_ancestors(forest: &PrefixForest) -> ForestAncestors {
+    let k = forest.kind.len();
+    let mut adds = vec![0u32; k];
+    let mut adds_xor = vec![0u32; k];
+    let mut dels = vec![0u32; k];
+    for u in 0..k {
+        let p = forest.parent[u];
+        if p == NO_NODE {
+            continue;
+        }
+        let pi = p as usize;
+        let p_add = u32::from(forest.kind[pi] == NodeKind::Add);
+        let p_del = u32::from(forest.kind[pi] == NodeKind::Del);
+        adds[u] = adds[pi] + p_add;
+        adds_xor[u] = adds_xor[pi] ^ (p_add * forest.item_id[pi]);
+        dels[u] = dels[pi] + p_del;
+    }
+    ForestAncestors { adds, adds_xor, dels }
+}
+
+fn init_planner_deps(forest: &PrefixForest, anc: &ForestAncestors, n_a: usize) -> InitialDeps {
+    let mut ready_dels = BTreeSet::new();
+    let mut overlapping_dels = BTreeSet::new();
+    let mut add_unlock_count = vec![0u32; n_a];
+    let mut add_has_overlap = vec![false; n_a];
+    for u in 0..forest.kind.len() {
+        let id = forest.item_id[u] as usize;
+        if forest.kind[u] == NodeKind::Add {
+            add_has_overlap[id] = anc.dels[u] > 0 || forest.sub_dels[u] > 0;
+            continue;
+        }
+        let dep = anc.adds[u] + forest.sub_adds[u];
+        if dep == 0 {
+            ready_dels.insert(id);
+        } else {
+            overlapping_dels.insert(id);
+            if dep == 1 {
+                let sole = (anc.adds_xor[u] ^ forest.sub_adds_xor[u]) as usize;
+                add_unlock_count[sole] += 1;
+            }
+        }
+    }
+    InitialDeps {
+        ready_dels,
+        overlapping_dels,
+        add_unlock_count,
+        add_has_overlap,
+    }
+}
+
+fn init_add_tiers(
+    forest: &mut PrefixForest,
+    add_unlock_count: &[u32],
+    add_has_overlap: &[bool],
+) -> (BTreeSet<usize>, BTreeSet<usize>, BTreeSet<usize>) {
+    let mut direct_unlock_adds = BTreeSet::new();
+    let mut progress_adds = BTreeSet::new();
+    let mut unrelated_adds = BTreeSet::new();
+    for a in 0..add_unlock_count.len() {
+        match add_tier(add_unlock_count[a], add_has_overlap[a]) {
+            AddTier::DirectUnlock => {
+                direct_unlock_adds.insert(a);
+                forest.sub_direct[forest.add_node[a] as usize] = 1;
+            }
+            AddTier::Progress => {
+                progress_adds.insert(a);
+            }
+            AddTier::Unrelated => {
+                unrelated_adds.insert(a);
+            }
+        }
+    }
+    for u in (0..forest.kind.len()).rev() {
+        let p = forest.parent[u];
+        if p != NO_NODE {
+            forest.sub_direct[p as usize] += forest.sub_direct[u];
+        }
+    }
+    (direct_unlock_adds, progress_adds, unrelated_adds)
 }
 
 impl StaticSyncPlanner {
     fn build(refill_adds: Vec<SetOp>, candidate_dels: Vec<SetOp>, blocked_adds: &[(IpAddr, u8)]) -> Self {
-        let dels: Vec<SetOp> = if blocked_adds.is_empty() {
-            candidate_dels
-        } else {
-            let blocked_idx = CidrIndex::build(blocked_adds.iter().copied());
-            candidate_dels
-                .into_iter()
-                .filter(|op| !blocked_idx.overlaps(elem_cidr(&op.elem)))
-                .collect()
-        };
+        let dels = filter_unblocked_dels(candidate_dels, blocked_adds);
         let n_a = refill_adds.len();
-        let n_d = dels.len();
-        let graph = OverlapGraph::build(&refill_adds, &dels);
-        let mut del_dep_count = vec![0usize; n_d];
-        let mut del_dep_xor = vec![0usize; n_d];
-        let mut ready_dels = BTreeSet::new();
-        let mut overlapping_dels = BTreeSet::new();
-        let mut add_unlock_count = vec![0usize; n_a];
-        let mut add_overlap_count = vec![0usize; n_a];
-
-        for d in 0..n_d {
-            let blockers = graph.adds_of_del(d);
-            let mut xor = 0usize;
-            for &a in blockers {
-                xor ^= a;
-            }
-            del_dep_count[d] = blockers.len();
-            del_dep_xor[d] = xor;
-            if blockers.is_empty() {
-                ready_dels.insert(d);
-            } else {
-                overlapping_dels.insert(d);
-                if blockers.len() == 1 {
-                    add_unlock_count[xor] += 1;
-                }
-            }
-        }
-
-        let mut direct_unlock_adds = BTreeSet::new();
-        let mut progress_adds = BTreeSet::new();
-        let mut unrelated_adds = BTreeSet::new();
-        for a in 0..n_a {
-            let ov = graph.dels_of_add(a).len();
-            add_overlap_count[a] = ov;
-            match add_tier(add_unlock_count[a], ov) {
-                AddTier::DirectUnlock => {
-                    direct_unlock_adds.insert(a);
-                }
-                AddTier::Progress => {
-                    progress_adds.insert(a);
-                }
-                AddTier::Unrelated => {
-                    unrelated_adds.insert(a);
-                }
-            }
-        }
+        let mut forest = PrefixForest::build(&refill_adds, &dels);
+        let anc = compute_forest_ancestors(&forest);
+        let deps = init_planner_deps(&forest, &anc, n_a);
+        let (direct_unlock_adds, progress_adds, unrelated_adds) =
+            init_add_tiers(&mut forest, &deps.add_unlock_count, &deps.add_has_overlap);
 
         Self {
             adds: refill_adds.into_iter().map(Some).collect(),
             dels: dels.into_iter().map(Some).collect(),
-            graph,
-            del_dep_count,
-            del_dep_xor,
-            ready_dels,
-            overlapping_dels,
-            add_unlock_count,
-            add_overlap_count,
+            forest,
+            ready_dels: deps.ready_dels,
+            overlapping_dels: deps.overlapping_dels,
+            add_unlock_count: deps.add_unlock_count,
+            add_has_overlap: deps.add_has_overlap,
             direct_unlock_adds,
             progress_adds,
             unrelated_adds,
             pending_adds: n_a,
+            walk_stack: Vec::new(),
+            #[cfg(test)]
+            prop_visits: 0,
         }
     }
 
@@ -565,18 +752,38 @@ impl StaticSyncPlanner {
         }
     }
 
-    fn update_add_counts(&mut self, a: usize, d_unlock: isize, d_overlap: isize) {
+    fn apply_tier_change(&mut self, a: usize, old: AddTier, new: AddTier) {
+        if old == new {
+            return;
+        }
+        self.tier_set_mut(old).remove(&a);
+        self.tier_set_mut(new).insert(a);
+        let u = self.forest.add_node[a];
+        if old != AddTier::DirectUnlock && new == AddTier::DirectUnlock {
+            self.forest.adjust_sub_direct(u, 1);
+        } else if old == AddTier::DirectUnlock && new != AddTier::DirectUnlock {
+            self.forest.adjust_sub_direct(u, -1);
+        }
+    }
+
+    fn adjust_add_unlock(&mut self, a: usize, delta: i32) {
         if self.adds[a].is_none() {
             return;
         }
-        let old = add_tier(self.add_unlock_count[a], self.add_overlap_count[a]);
-        self.add_unlock_count[a] = self.add_unlock_count[a].saturating_add_signed(d_unlock);
-        self.add_overlap_count[a] = self.add_overlap_count[a].saturating_add_signed(d_overlap);
-        let new = add_tier(self.add_unlock_count[a], self.add_overlap_count[a]);
-        if old != new {
-            self.tier_set_mut(old).remove(&a);
-            self.tier_set_mut(new).insert(a);
+        let old = add_tier(self.add_unlock_count[a], self.add_has_overlap[a]);
+        self.add_unlock_count[a] = self.add_unlock_count[a].saturating_add_signed(delta);
+        let new = add_tier(self.add_unlock_count[a], self.add_has_overlap[a]);
+        self.apply_tier_change(a, old, new);
+    }
+
+    fn clear_add_overlap(&mut self, a: usize) {
+        if self.adds[a].is_none() || !self.add_has_overlap[a] {
+            return;
         }
+        let old = add_tier(self.add_unlock_count[a], true);
+        self.add_has_overlap[a] = false;
+        let new = add_tier(self.add_unlock_count[a], false);
+        self.apply_tier_change(a, old, new);
     }
 
     fn remove_add(&mut self, a: usize) -> bool {
@@ -584,8 +791,13 @@ impl StaticSyncPlanner {
             return false;
         }
         self.pending_adds = self.pending_adds.saturating_sub(1);
-        let tier = add_tier(self.add_unlock_count[a], self.add_overlap_count[a]);
+        let tier = add_tier(self.add_unlock_count[a], self.add_has_overlap[a]);
         self.tier_set_mut(tier).remove(&a);
+        let u = self.forest.add_node[a];
+        if tier == AddTier::DirectUnlock {
+            self.forest.adjust_sub_direct(u, -1);
+        }
+        self.forest.active[u as usize] = false;
         true
     }
 
@@ -626,15 +838,69 @@ impl StaticSyncPlanner {
         Some((d, self.dels[d]?))
     }
 
-    /// Selects the highest-priority active replacement overlapping `d` (preferring one that
-    /// directly unlocks an overlapping deletion, then lowest deterministic index).
+    fn consider_preferred(&self, best: &mut Option<(bool, usize)>, a: usize) {
+        let key = (self.add_unlock_count[a] == 0, a);
+        if best.is_none_or(|b| key < b) {
+            *best = Some(key);
+        }
+    }
+
+    /// Selects a deterministic active replacement overlapping `d` in `O(height)` without scanning
+    /// all overlapping pairs, preferring `DirectUnlock` additions first.
     fn preferred_add_for_del(&self, d: usize) -> Option<usize> {
-        self.graph
-            .adds_of_del(d)
-            .iter()
-            .copied()
-            .filter(|&a| self.adds[a].is_some())
-            .min_by_key(|&a| (self.add_unlock_count[a] == 0, a))
+        let u = self.forest.del_node[d] as usize;
+        let mut best: Option<(bool, usize)> = None;
+        let mut p = self.forest.parent[u];
+        while p != NO_NODE {
+            let pi = p as usize;
+            if self.forest.is_active_add(pi) {
+                self.consider_preferred(&mut best, self.forest.item_id[pi] as usize);
+            }
+            p = self.forest.parent[pi];
+        }
+        if self.forest.sub_direct[u] > 0
+            && let Some(a) = self.forest.first_descendant_add(u, true, &self.add_unlock_count)
+        {
+            self.consider_preferred(&mut best, a);
+        }
+        if best.is_none_or(|(not_direct, _)| not_direct)
+            && self.forest.sub_adds[u] > 0
+            && let Some(a) = self.forest.first_descendant_add(u, false, &self.add_unlock_count)
+        {
+            self.consider_preferred(&mut best, a);
+        }
+        best.map(|(_, a)| a)
+    }
+
+    /// Picks the batch size for the next refill round so acknowledgments that promote a new
+    /// `DirectUnlock` add are re-evaluated before spending remaining spare slots on lower tiers.
+    fn next_refill_batch_len(
+        &self,
+        available_slots: usize,
+        preferred: Option<usize>,
+        dels_empty: bool,
+        budget_left: usize,
+    ) -> usize {
+        if budget_left == 0 || self.pending_adds == 0 {
+            return 0;
+        }
+        if preferred.is_some() {
+            return 1;
+        }
+        if dels_empty {
+            return self.pending_adds.min(budget_left);
+        }
+        if !self.direct_unlock_adds.is_empty() {
+            return available_slots
+                .min(self.direct_unlock_adds.len())
+                .min(budget_left);
+        }
+        if !self.progress_adds.is_empty() {
+            // Send one progress add and re-evaluate immediately after its ACK so a newly promoted
+            // sole blocker (`DirectUnlock`) takes the next spare slot.
+            return 1;
+        }
+        available_slots.min(self.unrelated_adds.len()).min(budget_left)
     }
 
     fn extend_from_tier(tier: &BTreeSet<usize>, limit: usize, skip: Option<usize>, out: &mut Vec<usize>) {
@@ -665,67 +931,247 @@ impl StaticSyncPlanner {
         (ids, ops)
     }
 
-    /// Marks `a` installed and immediately unlocks any overlapping deletions whose last blocker
-    /// just landed, or promotes the remaining sole blocker of 2->1 deletions into `DirectUnlock`.
-    fn on_add_installed(&mut self, a: usize) {
-        if !self.remove_add(a) {
-            return;
-        }
-        let start = self.graph.add_offsets[a];
-        let end = self.graph.add_offsets[a + 1];
+    fn push_del_children(&mut self, parent_u: usize) {
+        let start = self.forest.child_offsets[parent_u] as usize;
+        let end = self.forest.child_offsets[parent_u + 1] as usize;
         for idx in start..end {
-            let d = self.graph.add_dels[idx];
-            if self.dels[d].is_none() {
-                continue;
-            }
-            self.del_dep_count[d] -= 1;
-            self.del_dep_xor[d] ^= a;
-            match self.del_dep_count[d] {
-                0 => {
-                    self.overlapping_dels.remove(&d);
-                    self.ready_dels.insert(d);
-                }
-                1 => {
-                    let sole = self.del_dep_xor[d];
-                    self.update_add_counts(sole, 1, 0);
-                }
-                _ => {}
+            let c = self.forest.child_nodes[idx];
+            if self.forest.sub_dels[c as usize] > 0 {
+                self.walk_stack.push(c);
             }
         }
     }
 
-    /// Marks `d` resolved (deleted, permanently rejected, or permanently blocked) and decrements
-    /// overlap/unlock counts on its remaining active add neighbors.
+    /// Propagates the `2 -> 1` active-Add-ancestor transition into `root`'s unshielded subtree,
+    /// stopping at any active `Add` (which keeps descendants at `>= 2` active Add ancestors).
+    fn propagate_one_anc_add(&mut self, root: usize, sole_anc: usize) {
+        let base = self.walk_stack.len();
+        self.push_del_children(root);
+        while self.walk_stack.len() > base {
+            let Some(c) = self.walk_stack.pop() else { break };
+            let ci = c as usize;
+            #[cfg(test)]
+            {
+                self.prop_visits += 1;
+            }
+            if self.forest.is_active_add(ci) {
+                continue;
+            }
+            let self_del = u32::from(self.forest.is_active_del(ci));
+            if self_del == 1 && self.forest.sub_adds[ci] == 0 {
+                self.adjust_add_unlock(sole_anc, 1);
+            }
+            if self.forest.sub_dels[ci] > self_del {
+                self.push_del_children(ci);
+            }
+        }
+    }
+
+    /// Propagates the `1 -> 0` active-Add-ancestor transition into `root`'s unshielded subtree,
+    /// unlocking `dep == 0` deletions immediately and promoting `2 -> 1` descendants.
+    fn propagate_zero_anc_adds(&mut self, root: usize) {
+        let base = self.walk_stack.len();
+        self.push_del_children(root);
+        while self.walk_stack.len() > base {
+            let Some(c) = self.walk_stack.pop() else { break };
+            let ci = c as usize;
+            #[cfg(test)]
+            {
+                self.prop_visits += 1;
+            }
+            if self.forest.is_active_add(ci) {
+                let ca = self.forest.item_id[ci] as usize;
+                self.propagate_one_anc_add(ci, ca);
+                continue;
+            }
+            let self_del = u32::from(self.forest.is_active_del(ci));
+            if self_del == 1 {
+                let d = self.forest.item_id[ci] as usize;
+                match self.forest.sub_adds[ci] {
+                    0 => {
+                        self.overlapping_dels.remove(&d);
+                        self.ready_dels.insert(d);
+                    }
+                    1 => {
+                        let sole = self.forest.sub_adds_xor[ci] as usize;
+                        self.adjust_add_unlock(sole, 1);
+                    }
+                    _ => {}
+                }
+            }
+            if self.forest.sub_dels[ci] > self_del {
+                self.push_del_children(ci);
+            }
+        }
+    }
+
+    /// Marks `a` installed and immediately unlocks any overlapping deletions whose last blocker
+    /// just landed, or promotes newly single-blocked deletions into `DirectUnlock`.
+    fn on_add_installed(&mut self, a: usize) {
+        let u = self.forest.add_node[a] as usize;
+        let (above_cnt, above_xor, _) = self.forest.ancestor_summary(u);
+        if !self.remove_add(a) {
+            return;
+        }
+        let a_u32 = to_u32(a);
+        self.forest.sub_adds[u] -= 1;
+        self.forest.sub_adds_xor[u] ^= a_u32;
+
+        // Step A: update `sub_adds` up ancestors and transition any active Del ancestor.
+        let (mut cur_anc_cnt, mut cur_anc_xor) = (above_cnt, above_xor);
+        let mut p = self.forest.parent[u];
+        while p != NO_NODE {
+            let pi = p as usize;
+            self.forest.sub_adds[pi] -= 1;
+            self.forest.sub_adds_xor[pi] ^= a_u32;
+            if self.forest.is_active_add(pi) {
+                cur_anc_cnt -= 1;
+                cur_anc_xor ^= self.forest.item_id[pi];
+            } else if self.forest.is_active_del(pi) {
+                let d = self.forest.item_id[pi] as usize;
+                let dep = cur_anc_cnt + self.forest.sub_adds[pi];
+                if dep == 0 {
+                    self.overlapping_dels.remove(&d);
+                    self.ready_dels.insert(d);
+                } else if dep == 1 {
+                    let sole = (cur_anc_xor ^ self.forest.sub_adds_xor[pi]) as usize;
+                    self.adjust_add_unlock(sole, 1);
+                }
+            }
+            p = self.forest.parent[pi];
+        }
+
+        // Step B: propagate downward only when `above_cnt <= 1` (each node visited <= 2x total).
+        if above_cnt == 0 {
+            self.propagate_zero_anc_adds(u);
+        } else if above_cnt == 1 {
+            self.propagate_one_anc_add(u, above_xor as usize);
+        }
+    }
+
+    fn push_add_children(&mut self, parent_u: usize) {
+        let start = self.forest.child_offsets[parent_u] as usize;
+        let end = self.forest.child_offsets[parent_u + 1] as usize;
+        for idx in start..end {
+            let c = self.forest.child_nodes[idx];
+            if self.forest.sub_adds[c as usize] > 0 {
+                self.walk_stack.push(c);
+            }
+        }
+    }
+
+    fn propagate_zero_anc_dels(&mut self, root: usize) {
+        let base = self.walk_stack.len();
+        self.push_add_children(root);
+        while self.walk_stack.len() > base {
+            let Some(c) = self.walk_stack.pop() else { break };
+            let ci = c as usize;
+            if self.forest.is_active_del(ci) {
+                continue;
+            }
+            let self_add = u32::from(self.forest.is_active_add(ci));
+            if self_add == 1 && self.forest.sub_dels[ci] == 0 {
+                let a = self.forest.item_id[ci] as usize;
+                self.clear_add_overlap(a);
+            }
+            if self.forest.sub_adds[ci] > self_add {
+                self.push_add_children(ci);
+            }
+        }
+    }
+
+    /// Marks `d` resolved (deleted, permanently rejected, or permanently blocked) and updates
+    /// unlock/overlap tiers on its remaining active add neighbors.
     fn on_del_resolved(&mut self, d: usize) {
         if self.dels[d].take().is_none() {
             return;
         }
-        if self.del_dep_count[d] == 0 {
+        let u = self.forest.del_node[d] as usize;
+        let (anc_add_cnt, anc_add_xor, anc_del_cnt) = self.forest.ancestor_summary(u);
+        let dep = anc_add_cnt + self.forest.sub_adds[u];
+        if dep == 0 {
             self.ready_dels.remove(&d);
-            return;
+        } else {
+            self.overlapping_dels.remove(&d);
+            if dep == 1 {
+                let sole = (anc_add_xor ^ self.forest.sub_adds_xor[u]) as usize;
+                self.adjust_add_unlock(sole, -1);
+            }
         }
-        self.overlapping_dels.remove(&d);
-        let d_unlock = if self.del_dep_count[d] == 1 { -1 } else { 0 };
-        let start = self.graph.del_offsets[d];
-        let end = self.graph.del_offsets[d + 1];
-        for idx in start..end {
-            let other_a = self.graph.del_adds[idx];
-            self.update_add_counts(other_a, d_unlock, -1);
+        self.forest.active[u] = false;
+        self.forest.sub_dels[u] -= 1;
+
+        let mut cur_anc_dels = anc_del_cnt;
+        let mut p = self.forest.parent[u];
+        while p != NO_NODE {
+            let pi = p as usize;
+            self.forest.sub_dels[pi] -= 1;
+            if self.forest.is_active_del(pi) {
+                cur_anc_dels -= 1;
+            } else if self.forest.is_active_add(pi) && self.forest.sub_dels[pi] == 0 && cur_anc_dels == 0 {
+                let a = self.forest.item_id[pi] as usize;
+                self.clear_add_overlap(a);
+            }
+            p = self.forest.parent[pi];
+        }
+        if anc_del_cnt == 0 && self.forest.sub_adds[u] > 0 {
+            self.propagate_zero_anc_dels(u);
         }
     }
 
     /// Marks `a` permanently blocked for this pass (non-`set_full`, non-transport failure) and
     /// preserves every overlapping old member by removing it from deletion queues.
     fn on_add_blocked(&mut self, a: usize) {
+        if self.adds[a].is_none() {
+            return;
+        }
+        let u = self.forest.add_node[a] as usize;
+        let mut to_block: Vec<usize> = Vec::new();
+        let mut p = self.forest.parent[u];
+        while p != NO_NODE {
+            let pi = p as usize;
+            if self.forest.is_active_del(pi) {
+                to_block.push(self.forest.item_id[pi] as usize);
+            }
+            p = self.forest.parent[pi];
+        }
+        let base = self.walk_stack.len();
+        self.push_del_children(u);
+        while self.walk_stack.len() > base {
+            let Some(c) = self.walk_stack.pop() else { break };
+            let ci = c as usize;
+            let self_del = u32::from(self.forest.is_active_del(ci));
+            if self_del == 1 {
+                to_block.push(self.forest.item_id[ci] as usize);
+            }
+            if self.forest.sub_dels[ci] > self_del {
+                self.push_del_children(ci);
+            }
+        }
+        for d in to_block {
+            self.on_del_resolved(d);
+        }
         if !self.remove_add(a) {
             return;
         }
-        let start = self.graph.add_offsets[a];
-        let end = self.graph.add_offsets[a + 1];
-        for idx in start..end {
-            let d = self.graph.add_dels[idx];
-            self.on_del_resolved(d);
+        let a_u32 = to_u32(a);
+        let mut cur = to_u32(u);
+        while cur != NO_NODE {
+            let ci = cur as usize;
+            self.forest.sub_adds[ci] -= 1;
+            self.forest.sub_adds_xor[ci] ^= a_u32;
+            cur = self.forest.parent[ci];
         }
+    }
+
+    #[cfg(test)]
+    fn heap_bytes(&self) -> usize {
+        self.forest.heap_bytes()
+            + self.adds.capacity() * std::mem::size_of::<Option<SetOp>>()
+            + self.dels.capacity() * std::mem::size_of::<Option<SetOp>>()
+            + self.add_unlock_count.capacity() * std::mem::size_of::<u32>()
+            + self.add_has_overlap.capacity() * std::mem::size_of::<bool>()
+            + self.walk_stack.capacity() * std::mem::size_of::<u32>()
     }
 }
 
@@ -736,6 +1182,14 @@ struct StaticSyncState {
     capacity_error: Option<String>,
     refill_transport_error: Option<String>,
     transport_failed: bool,
+    /// Persistent transport failure count across all refill rounds in this pass.
+    refill_transport_failures: usize,
+    /// Set once refill transport retries are exhausted so remaining disjoint deletes can finish
+    /// productively without repeating doomed refill submissions.
+    refill_transport_exhausted: bool,
+    /// Total refill ops submitted in this pass, capped linearly by `max_refill_submissions`.
+    refill_submissions: usize,
+    max_refill_submissions: usize,
 }
 
 /// Maximum bounded fresh-socket retries for transport-interrupted static/exempt batches.
@@ -1173,6 +1627,10 @@ impl<B: Backend> Engine<B> {
             capacity_error: None,
             refill_transport_error: None,
             transport_failed: false,
+            refill_transport_failures: 0,
+            refill_transport_exhausted: false,
+            refill_submissions: 0,
+            max_refill_submissions: 0,
         };
         if add_cidrs.is_empty() {
             return st;
@@ -1213,6 +1671,10 @@ impl<B: Backend> Engine<B> {
     /// replacements), and falling back to an unavoidable single swap only when full with no
     /// disjoint deletions left.
     fn run_static_dels_and_refill(&self, planner: &mut StaticSyncPlanner, st: &mut StaticSyncState) {
+        st.max_refill_submissions = planner
+            .pending_adds_len()
+            .saturating_mul(MAX_STATIC_DEL_RETRIES + 1)
+            .max(MAX_STATIC_DEL_RETRIES + 1);
         let mut available_slots = 0usize;
         let mut del_retries = 0usize;
 
@@ -1271,6 +1733,8 @@ impl<B: Backend> Engine<B> {
         if *available_slots > 0
             || !planner.has_pending_adds()
             || st.refill_transport_error.is_some()
+            || st.refill_transport_exhausted
+            || st.refill_submissions >= st.max_refill_submissions
             || st.capacity_error.is_none()
         {
             return false;
@@ -1387,6 +1851,7 @@ impl<B: Backend> Engine<B> {
         preferred_add: Option<usize>,
     ) -> (usize, bool, Option<String>) {
         let (ids, ops) = planner.take_refill_batch(send_len, preferred_add);
+        st.refill_submissions = st.refill_submissions.saturating_add(ops.len());
         let mut results = self.b.ipset_add_ctl(&ops).into_iter();
         let mut resolved = 0usize;
         let mut hit_full = false;
@@ -1426,30 +1891,39 @@ impl<B: Backend> Engine<B> {
         available_slots: &mut usize,
         mut preferred_add: Option<usize>,
     ) {
-        let mut refill_retries = 0usize;
         while *available_slots > 0 && planner.has_pending_adds() {
+            if st.refill_transport_exhausted || st.refill_submissions >= st.max_refill_submissions {
+                return;
+            }
             let dels_empty = planner.all_dels_empty();
-            let send_len = if dels_empty {
-                planner.pending_adds_len()
-            } else {
-                (*available_slots).min(planner.pending_adds_len())
-            };
+            let pref = preferred_add.take();
+            let budget_left = st.max_refill_submissions.saturating_sub(st.refill_submissions);
+            let send_len = planner.next_refill_batch_len(*available_slots, pref, dels_empty, budget_left);
+            if send_len == 0 {
+                return;
+            }
             let (resolved, hit_full, round_transport) =
-                self.run_static_refill_round(planner, st, send_len, available_slots, preferred_add.take());
+                self.run_static_refill_round(planner, st, send_len, available_slots, pref);
             if hit_full {
                 *available_slots = 0;
                 return;
             }
             if let Some(reason) = round_transport {
                 st.refill_transport_error = Some(reason);
-                if !dels_empty || should_stop_static_retry(refill_retries, resolved, false) {
+                let stop =
+                    should_stop_static_retry(st.refill_transport_failures, resolved, st.transport_failed);
+                st.refill_transport_failures += 1;
+                if stop || st.refill_transport_failures > MAX_STATIC_DEL_RETRIES {
+                    st.refill_transport_exhausted = true;
                     return;
                 }
-                refill_retries += 1;
+                if !dels_empty {
+                    return;
+                }
                 continue;
             }
             st.refill_transport_error = None;
-            if dels_empty {
+            if dels_empty && pref.is_none() {
                 return;
             }
         }
@@ -2305,5 +2779,140 @@ mod tests {
         assert!(p.all_dels_empty());
         let (ids, _) = p.take_refill_batch(1, None);
         assert_eq!(ids, vec![0], "unrelated add remains available last");
+    }
+
+    #[test]
+    fn nested_ipv6_prefixes_stay_strictly_bounded_in_memory_and_propagation_work() {
+        // 1a. 113 nested IPv6 adds (`::/0 .. ::/112`) ALL containing all 65,423 `/128` dels
+        // (`::0/128 .. ::ff8e/128`): 7,392,799 exact pairwise overlaps (>236 MiB with explicit
+        // edges). Every leaf has depth 113, so the first 111 installs stay completely shielded.
+        const NESTED_ALL: usize = 113;
+        const LEAVES_ALL: usize = STATIC_MAX as usize - NESTED_ALL; // 65,423 leaves
+        let nested_adds: Vec<SetOp> = (0..NESTED_ALL)
+            .map(|len| SetOp {
+                set: sets::STATIC6,
+                elem: Elem::net(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), len as u8),
+                timeout: None,
+            })
+            .collect();
+        let leaf_dels: Vec<SetOp> = (0..LEAVES_ALL)
+            .map(|i| SetOp {
+                set: sets::STATIC6,
+                elem: Elem::net(
+                    IpAddr::V6(std::net::Ipv6Addr::from(u128::try_from(i).unwrap())),
+                    128,
+                ),
+                timeout: None,
+            })
+            .collect();
+        let mut p = StaticSyncPlanner::build(nested_adds, leaf_dels, &[]);
+        // Without edge expansion, peak heap stays far below MemoryMax=64M (vs >236 MiB with edges).
+        assert!(
+            p.heap_bytes() < 12 << 20,
+            "nested IPv6 planner heap must stay bounded: {} bytes",
+            p.heap_bytes()
+        );
+        assert!(p.ready_dels.is_empty());
+        assert_eq!(p.overlapping_dels.len(), LEAVES_ALL);
+        assert!(p.direct_unlock_adds.is_empty());
+        assert_eq!(p.progress_adds.len(), NESTED_ALL);
+
+        // Removing the first 111 prefixes visits only O(1) shielded nodes (never scanning leaves).
+        for a in 0..(NESTED_ALL - 2) {
+            p.on_add_installed(a);
+            assert!(p.ready_dels.is_empty());
+            assert!(p.direct_unlock_adds.is_empty());
+        }
+        assert!(
+            p.prop_visits < 256,
+            "shielded nested installs must not scan descendants: {}",
+            p.prop_visits
+        );
+        // Removing prefix #111 drops all 65,423 leaves from 2->1 blockers, promoting prefix #112.
+        p.on_add_installed(NESTED_ALL - 2);
+        assert!(p.ready_dels.is_empty());
+        assert!(p.direct_unlock_adds.contains(&(NESTED_ALL - 1)));
+        assert_eq!(p.add_unlock_count[NESTED_ALL - 1] as usize, LEAVES_ALL);
+
+        // Removing prefix #112 unlocks all 65,423 leaves immediately into `ready_dels`.
+        p.on_add_installed(NESTED_ALL - 1);
+        assert_eq!(p.ready_dels.len(), LEAVES_ALL);
+        assert!(p.overlapping_dels.is_empty());
+        assert!(
+            p.prop_visits <= 2 * (NESTED_ALL + LEAVES_ALL) + 256,
+            "total downward visits must be <= 2K (got {} for 7.39M overlaps)",
+            p.prop_visits
+        );
+
+        // 1b. Full 128-deep tower (`::/0 .. ::/127`) overlapping 65,408 `/128` dels (`::0..::ff7f`):
+        // each `/128` unlocks as soon as its deepest covering prefix installs, with <= 2K visits.
+        const NESTED_128: usize = 128;
+        const LEAVES_128: usize = STATIC_MAX as usize - NESTED_128;
+        let tower_adds: Vec<SetOp> = (0..NESTED_128)
+            .map(|len| SetOp {
+                set: sets::STATIC6,
+                elem: Elem::net(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), len as u8),
+                timeout: None,
+            })
+            .collect();
+        let tower_dels: Vec<SetOp> = (0..LEAVES_128)
+            .map(|i| SetOp {
+                set: sets::STATIC6,
+                elem: Elem::net(
+                    IpAddr::V6(std::net::Ipv6Addr::from(u128::try_from(i).unwrap())),
+                    128,
+                ),
+                timeout: None,
+            })
+            .collect();
+        let mut p_tower = StaticSyncPlanner::build(tower_adds, tower_dels, &[]);
+        assert!(
+            p_tower.heap_bytes() < 12 << 20,
+            "128-deep nested IPv6 heap must stay bounded: {} bytes",
+            p_tower.heap_bytes()
+        );
+        for a in 0..NESTED_128 {
+            p_tower.on_add_installed(a);
+        }
+        assert_eq!(p_tower.ready_dels.len(), LEAVES_128);
+        assert!(p_tower.overlapping_dels.is_empty());
+        assert!(
+            p_tower.prop_visits <= 2 * (NESTED_128 + LEAVES_128) + 256,
+            "128-deep tower downward visits must be <= 2K (got {})",
+            p_tower.prop_visits
+        );
+
+        // 2. Reverse direction: 113 nested IPv6 dels (`::/0 .. ::/112`) overlapping 65,423 `/128` adds.
+        let nested_dels: Vec<SetOp> = (0..NESTED_ALL)
+            .map(|len| SetOp {
+                set: sets::STATIC6,
+                elem: Elem::net(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), len as u8),
+                timeout: None,
+            })
+            .collect();
+        let leaf_adds: Vec<SetOp> = (0..LEAVES_ALL)
+            .map(|i| SetOp {
+                set: sets::STATIC6,
+                elem: Elem::net(
+                    IpAddr::V6(std::net::Ipv6Addr::from(u128::try_from(i).unwrap())),
+                    128,
+                ),
+                timeout: None,
+            })
+            .collect();
+        let mut p2 = StaticSyncPlanner::build(leaf_adds, nested_dels, &[]);
+        assert!(
+            p2.heap_bytes() < 12 << 20,
+            "reverse nested IPv6 heap must stay bounded: {} bytes",
+            p2.heap_bytes()
+        );
+        for a in 0..(LEAVES_ALL - 1) {
+            p2.on_add_installed(a);
+        }
+        assert!(p2.direct_unlock_adds.contains(&(LEAVES_ALL - 1)));
+        assert_eq!(p2.add_unlock_count[LEAVES_ALL - 1] as usize, NESTED_ALL);
+        p2.on_add_installed(LEAVES_ALL - 1);
+        assert_eq!(p2.ready_dels.len(), NESTED_ALL);
+        assert_eq!(p2.prop_visits, 0);
     }
 }

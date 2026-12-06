@@ -23,7 +23,7 @@
 use std::io;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -38,12 +38,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Semaphore, oneshot, watch};
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use tokio_util::codec::{Decoder, Encoder, LengthDelimitedCodec};
 
 use crate::apply::Apply;
 use crate::backend::Backend;
-use crate::dump::{self, DumpStore};
+use crate::dump::{self, DumpGate, DumpStore};
 use crate::engine::Cmd;
 use crate::fast::{FastHandle, Job, MAX_ENTRIES};
 use crate::ipset::IpsetError;
@@ -105,11 +105,50 @@ impl Default for ServerConfig {
     }
 }
 
-struct CancelOnDrop(Arc<AtomicBool>);
+struct DumpReplyGuard {
+    gate: Arc<DumpGate>,
+    store: Arc<Mutex<DumpStore>>,
+    armed: bool,
+}
 
-impl Drop for CancelOnDrop {
+impl DumpReplyGuard {
+    fn new(gate: Arc<DumpGate>, store: Arc<Mutex<DumpStore>>) -> Self {
+        Self {
+            gate,
+            store,
+            armed: true,
+        }
+    }
+
+    fn commit(mut self) {
+        self.armed = false;
+        self.gate.commit();
+    }
+}
+
+impl Drop for DumpReplyGuard {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
+        if self.armed {
+            self.gate.cancel_and_release(&self.store);
+        }
+    }
+}
+
+struct Reply {
+    payload: Vec<u8>,
+    /// Optional absolute write deadline (for `dump`: shares the end-to-end request budget).
+    write_deadline: Option<Instant>,
+    /// Cancels/releases any published dump cursor if writing the response fails or times out.
+    dump_guard: Option<DumpReplyGuard>,
+}
+
+impl Reply {
+    fn plain(payload: Vec<u8>) -> Self {
+        Self {
+            payload,
+            write_deadline: None,
+            dump_guard: None,
+        }
     }
 }
 
@@ -337,9 +376,9 @@ impl<B: Backend> Server<B> {
                 match codec.decode(&mut buf) {
                     Ok(Some(f)) => {
                         started = None;
-                        let out = self.handle(uid, &f, &mut mailbox).await;
+                        let reply = self.handle(uid, &f, &mut mailbox).await;
                         drop(f);
-                        self.write(&mut wr, out).await?;
+                        self.write_reply(&mut wr, reply).await?;
                         if buf.capacity() > BIG_FRAME && buf.len() < 4096 {
                             buf = BytesMut::from(&buf[..]);
                         }
@@ -378,14 +417,53 @@ impl<B: Backend> Server<B> {
     }
 
     async fn write(&self, wr: &mut OwnedWriteHalf, payload: Vec<u8>) -> Result<(), String> {
+        self.write_with_timeout(wr, payload, self.cfg.write_timeout).await
+    }
+
+    async fn write_with_timeout(
+        &self,
+        wr: &mut OwnedWriteHalf,
+        payload: Vec<u8>,
+        limit: Duration,
+    ) -> Result<(), String> {
         let mut out = BytesMut::with_capacity(payload.len() + 4);
         codec()
             .encode(Bytes::from(payload), &mut out)
             .map_err(|e| e.to_string())?;
-        match timeout(self.cfg.write_timeout, wr.write_all(&out)).await {
+        match timeout(limit, wr.write_all(&out)).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(e.to_string()),
             Err(_) => Err("peer not reading: write timed out".into()),
+        }
+    }
+
+    async fn write_reply(&self, wr: &mut OwnedWriteHalf, reply: Reply) -> Result<(), String> {
+        let Reply {
+            payload,
+            write_deadline,
+            dump_guard,
+        } = reply;
+        let res = match write_deadline {
+            Some(dl) => match dl.checked_duration_since(Instant::now()) {
+                Some(rem) if !rem.is_zero() => {
+                    self.write_with_timeout(wr, payload, rem.min(self.cfg.write_timeout))
+                        .await
+                }
+                _ => Err("dump response write deadline exceeded".into()),
+            },
+            None => self.write(wr, payload).await,
+        };
+        match res {
+            Ok(()) => {
+                if let Some(g) = dump_guard {
+                    g.commit();
+                }
+                Ok(())
+            }
+            Err(e) => {
+                drop(dump_guard);
+                Err(e)
+            }
         }
     }
 
@@ -435,28 +513,43 @@ impl<B: Backend> Server<B> {
         }
     }
 
-    async fn dump_call(&self, id: Option<u64>, req: DumpRequest) -> Vec<u8> {
+    async fn dump_call(&self, id: Option<u64>, req: DumpRequest) -> Reply {
         let budget = self.cfg.dump_timeout;
-        let deadline = self.b.mono().saturating_add(budget);
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
-        let cancel_worker = Arc::clone(&cancelled);
+        let wall_deadline = Instant::now() + budget;
+        let mono_deadline = self.b.mono().saturating_add(budget);
+        let gate = Arc::new(DumpGate::new());
+        let guard = DumpReplyGuard::new(Arc::clone(&gate), Arc::clone(&self.dumps));
+        let gate_worker = Arc::clone(&gate);
         let (b, store) = (self.b.clone(), self.dumps.clone());
         let task = tokio::task::spawn_blocking(move || {
-            dump::page_before(&store, &*b, &req, Some(deadline), Some(&cancel_worker))
+            dump::page_before_gated(&store, &*b, &req, Some(mono_deadline), &gate_worker)
         });
-        match timeout(budget, task).await {
-            Ok(Ok(Ok(r))) => frame(kind::DUMP, id, &r),
-            Ok(Ok(Err(e))) => frame(kind::ERROR, id, &e),
-            Ok(Err(_)) => err_frame(id, error_code::INTERNAL, "dump failed"),
+        match timeout_at(wall_deadline, task).await {
+            Ok(Ok(Ok(r))) if Instant::now() < wall_deadline => Reply {
+                payload: frame(kind::DUMP, id, &r),
+                write_deadline: Some(wall_deadline),
+                dump_guard: Some(guard),
+            },
+            Ok(Ok(Ok(_))) => {
+                drop(guard);
+                Reply::plain(err_frame(id, error_code::INTERNAL, "dump request timed out"))
+            }
+            Ok(Ok(Err(e))) => {
+                drop(guard);
+                Reply::plain(frame(kind::ERROR, id, &e))
+            }
+            Ok(Err(_)) => {
+                drop(guard);
+                Reply::plain(err_frame(id, error_code::INTERNAL, "dump failed"))
+            }
             Err(_) => {
-                cancelled.store(true, Ordering::Release);
-                err_frame(id, error_code::INTERNAL, "dump request timed out")
+                drop(guard);
+                Reply::plain(err_frame(id, error_code::INTERNAL, "dump request timed out"))
             }
         }
     }
 
-    async fn handle(&self, uid: u32, f: &[u8], mailbox: &mut Option<Arc<Mailbox>>) -> Vec<u8> {
+    async fn handle(&self, uid: u32, f: &[u8], mailbox: &mut Option<Arc<Mailbox>>) -> Reply {
         let parsed = {
             // Large frames are decoded at most two at a time; the permit covers the decode only.
             let _permit = if f.len() > BIG_FRAME {
@@ -468,7 +561,7 @@ impl<B: Backend> Server<B> {
         };
         let (id, req) = match parsed {
             Ok(x) => x,
-            Err((id, e)) => return frame(kind::ERROR, id, &e),
+            Err((id, e)) => return Reply::plain(frame(kind::ERROR, id, &e)),
         };
         match req {
             Request::Hello(req) => {
@@ -476,7 +569,7 @@ impl<B: Backend> Server<B> {
                     *mailbox = Some(self.shared.subscribe());
                 }
                 let s = self.shared.snapshot();
-                frame(
+                Reply::plain(frame(
                     kind::HELLO,
                     id,
                     &HelloResponse {
@@ -487,7 +580,7 @@ impl<B: Backend> Server<B> {
                         rules_ok: s.rules_ok,
                         conditions: s.conditions,
                     },
-                )
+                ))
             }
             Request::Apply(d) => {
                 let (tx, rx) = oneshot::channel();
@@ -499,34 +592,34 @@ impl<B: Backend> Server<B> {
                 {
                     drop(self.shared.take_apply());
                 }
-                match timeout(self.cfg.engine_timeout, rx).await {
+                Reply::plain(match timeout(self.cfg.engine_timeout, rx).await {
                     Ok(Ok(r)) => frame(kind::APPLY, id, &r),
                     _ => err_frame(id, error_code::INTERNAL, "the engine did not answer"),
-                }
+                })
             }
             // The emergency switch is the CLI's alone (edge.md §15): an edge can neither lift an
             // admin's `disable` nor set one.
-            Request::Disable | Request::Enable if uid != self.cfg.admin_uid => err_frame(
+            Request::Disable | Request::Enable if uid != self.cfg.admin_uid => Reply::plain(err_frame(
                 id,
                 error_code::FORBIDDEN,
                 "disable and enable are for root (picket-edge-helper disable | enable)",
-            ),
-            Request::Disable => match self.engine_call(id, Cmd::Disable).await {
+            )),
+            Request::Disable => Reply::plain(match self.engine_call(id, Cmd::Disable).await {
                 Ok(r) => frame(kind::DISABLE, id, &r),
                 Err(f) => f,
-            },
-            Request::Enable => match self.engine_call(id, Cmd::Enable).await {
+            }),
+            Request::Enable => Reply::plain(match self.engine_call(id, Cmd::Enable).await {
                 Ok(r) => frame(kind::ENABLE, id, &r),
                 Err(f) => f,
-            },
-            Request::Ensure(req) => {
+            }),
+            Request::Ensure(req) => Reply::plain(
                 self.fast_call(id, kind::ENSURE, |tx| Job::Ensure(req.entries, tx))
-                    .await
-            }
-            Request::Delete(req) => {
+                    .await,
+            ),
+            Request::Delete(req) => Reply::plain(
                 self.fast_call(id, kind::DELETE, |tx| Job::Delete(req.entries, tx))
-                    .await
-            }
+                    .await,
+            ),
             Request::Dump(req) => self.dump_call(id, req).await,
             Request::Status => {
                 let s = self.shared.snapshot();
@@ -553,7 +646,7 @@ impl<B: Backend> Server<B> {
                 .await
                 .ok()
                 .flatten();
-                frame(
+                Reply::plain(frame(
                     kind::STATUS,
                     id,
                     &StatusResponse {
@@ -565,7 +658,7 @@ impl<B: Backend> Server<B> {
                         mon_rejects,
                         pending: s.pending,
                     },
-                )
+                ))
             }
         }
     }
@@ -720,7 +813,7 @@ mod apply_tests {
     }
 
     async fn call(s: &Server<FakeBackend>, f: &[u8]) -> serde_json::Value {
-        serde_json::from_slice(&s.handle(EDGE, f, &mut None).await).unwrap()
+        serde_json::from_slice(&s.handle(EDGE, f, &mut None).await.payload).unwrap()
     }
 
     #[tokio::test]

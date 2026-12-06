@@ -3104,3 +3104,228 @@ fn full_set_65536_one_for_one_replacements_end_to_end_v4_and_v6() {
     assert!(installed.contains(&net("2001:db8:0:ffff::1/128")));
     assert!(!installed.contains(&net("2001:db8:0:0::/64")));
 }
+
+#[test]
+fn full_set_nested_ipv6_replacement_end_to_end() {
+    let mut g = unifi("filter-block-all-reject.rules");
+    let mut r = lan();
+    // 127 nested IPv6 prefixes (`::/1 .. ::/127`) overlapping 16,384 leaf `/128`s inside `::/114`
+    // (~1.87 million pairwise overlaps) replaced cleanly through normal `Engine::apply` on a full
+    // 65,536-entry set.
+    let n = STATIC_MAX as usize;
+    let nested = 127usize;
+    let leaves = 16_384usize;
+    let stable = n - nested - leaves;
+
+    let mut base: Vec<String> = Vec::with_capacity(n);
+    for i in 0..leaves {
+        base.push(format!("::{i:x}/128"));
+    }
+    for i in 0..nested {
+        base.push(format!("fc00:ffff::{i:x}/128"));
+    }
+    for i in 0..stable {
+        base.push(format!("fc00:1000:{:x}::{:x}/128", i >> 8, i & 255));
+    }
+    r.always_reachable = base.clone();
+    assert!(g.apply(&r).rules_ok);
+
+    // Replace the 127 disjoint `fc00:ffff::` entries + 16,384 `::0..::3fff` leaves with 127
+    // nested prefixes (`::/1 .. ::/127`) plus 16,384 new disjoint `fc00:2000::` `/128`s.
+    let mut want: Vec<String> = Vec::with_capacity(n);
+    for len in 1..=nested {
+        want.push(format!("::/{len}"));
+    }
+    for i in 0..leaves {
+        want.push(format!("fc00:2000::{i:x}/128"));
+    }
+    want.extend_from_slice(&base[(leaves + nested)..]);
+    {
+        let mut st = g.b.st();
+        st.ctl_add_calls = 0;
+        st.ctl_add_ops = 0;
+        st.ctl_del_calls = 0;
+        st.ctl_del_ops = 0;
+    }
+    r.always_reachable = want;
+    let resp = g.apply(&r);
+    assert!(resp.rules_ok && resp.pending.is_empty(), "{resp:?}");
+    let installed: std::collections::HashSet<_> =
+        g.b.members(sets::STATIC6).into_iter().map(|(e, _)| e).collect();
+    assert_eq!(installed.len(), n);
+    assert!(installed.contains(&net("::/1")));
+    assert!(installed.contains(&net("::/127")));
+    assert!(!installed.contains(&net("::0/128")));
+    assert!(installed.contains(&net("fc00:2000::0/128")));
+}
+
+#[test]
+fn full_set_multi_spare_slot_reevaluates_refill_priority_after_ack() {
+    use picket_edge_helper::fake::CtlLog;
+
+    let mut g = unifi("filter-block-all-reject.rules");
+    // Full set with 2 disjoint revocations (creating 2 spare slots!) + two 2-blocker overlapping
+    // replacements:
+    // - `10.0.0.0/16` replaced by `10.0.0.0/24` (a0) and `10.0.200.0/24` (a3, sorts LAST!)
+    // - `10.1.0.0/24` replaced by `10.1.0.0/25` (a1) and `10.1.0.128/25` (a2, sort BETWEEN a0 & a3!)
+    // Installing `10.0.0.0/24` promotes `10.0.200.0/24` to DirectUnlock; re-evaluating priority
+    // after ACK must use spare slot #2 for `10.0.200.0/24` (unlocking `10.0.0.0/16` with ZERO
+    // single-swaps) rather than batching `[10.0.0.0/24, 10.1.0.0/25]` and unlocking neither!
+    let mut base: Vec<String> = vec![
+        "10.0.0.0/16".into(),
+        "10.1.0.0/24".into(),
+        "192.0.2.1/32".into(),
+        "192.0.2.2/32".into(),
+    ];
+    for i in 0..(STATIC_MAX as usize - 4) {
+        base.push(format!("10.{}.{}.{}/32", 10 + (i >> 16), (i >> 8) & 255, i & 255));
+    }
+    let mut r = lan();
+    r.always_reachable = base.clone();
+    assert!(g.apply(&r).rules_ok);
+
+    let mut want = base;
+    want[0] = "10.0.0.0/24".into();
+    want[1] = "10.0.200.0/24".into();
+    want[2] = "10.1.0.0/25".into();
+    want[3] = "10.1.0.128/25".into();
+
+    g.b.st().ctl_log = Some(Vec::new());
+    r.always_reachable = want;
+    let resp = g.apply(&r);
+    assert!(resp.rules_ok && resp.pending.is_empty(), "{resp:?}");
+    let log = g.b.st().ctl_log.take().unwrap();
+    let s4_calls: Vec<_> = log
+        .iter()
+        .filter(|c| match c {
+            CtlLog::Add { set, .. } | CtlLog::Del { set, .. } => *set == sets::STATIC4,
+        })
+        .collect();
+    // 0: initial add (4, set_full)
+    // 1: disjoint del [192.0.2.1/32, 192.0.2.2/32] -> 2 spare slots
+    // 2: refill #1 sends ONLY [10.0.0.0/24] (1 progress add) -> promotes 10.0.200.0/24 to DirectUnlock!
+    // 3: refill #2 sends [10.0.200.0/24] (DirectUnlock!) -> unlocks 10.0.0.0/16!
+    // 4: safe del [10.0.0.0/16] (with BOTH replacements already installed!) -> 1 spare slot
+    assert!(s4_calls.len() >= 5, "{s4_calls:?}");
+    match s4_calls[2] {
+        CtlLog::Add { elems, .. } => assert_eq!(
+            elems,
+            &vec![net("10.0.0.0/24")],
+            "must send 1 progress add before re-evaluating priority"
+        ),
+        other => panic!("expected Add(10.0.0.0/24), got {other:?}"),
+    }
+    match s4_calls[3] {
+        CtlLog::Add { elems, .. } => assert_eq!(
+            elems,
+            &vec![net("10.0.200.0/24")],
+            "re-evaluated priority must use slot #2 for newly promoted DirectUnlock add"
+        ),
+        other => panic!("expected Add(10.0.200.0/24), got {other:?}"),
+    }
+    match s4_calls[4] {
+        CtlLog::Del { elems, before, .. } => {
+            assert_eq!(elems, &vec![net("10.0.0.0/16")]);
+            assert!(before.contains(&net("10.0.0.0/24")));
+            assert!(before.contains(&net("10.0.200.0/24")));
+        }
+        other => panic!("expected safe Del(10.0.0.0/16), got {other:?}"),
+    }
+}
+
+#[test]
+fn full_set_persistent_refill_transport_budget_caps_retries_while_disjoint_dels_finish() {
+    use picket_edge_helper::ipset::IpsetError;
+
+    let mut g = unifi("filter-block-all-reject.rules");
+    let mut base: Vec<String> = (0..STATIC_MAX)
+        .map(|i| format!("10.{}.{}.{}/32", (i >> 16) & 255, (i >> 8) & 255, i & 255))
+        .collect();
+    let mut r = lan();
+    r.always_reachable = base.clone();
+    assert!(g.apply(&r).rules_ok);
+
+    // 1. Recurring partial refill transport timeouts (1 entry resolves per timeout across 100
+    //    replacements): persistent refill failure budget MUST cap total refill attempts to
+    //    MAX_STATIC_DEL_RETRIES + 1 (4) rather than retrying 100 times quadratically, while
+    //    disjoint deletions finish productively and the pass stays visibly pending.
+    for (i, slot) in base.iter_mut().enumerate().take(100) {
+        *slot = format!("198.51.100.{i}/32");
+    }
+    {
+        let mut st = g.b.st();
+        st.ctl_add_calls = 0;
+        st.ctl_add_ops = 0;
+        st.ctl_del_calls = 0;
+        // Slot 0: initial add (100, full set -> real set_full via at=100).
+        // Slots 1..10: recurring partial timeouts installing only 1 entry per call.
+        st.add_ctl_faults.push_back((100, IpsetError::Timeout));
+        for _ in 0..10 {
+            st.add_ctl_faults.push_back((1, IpsetError::Timeout));
+        }
+    }
+    r.always_reachable = base.clone();
+    let resp = g.apply(&r);
+    assert!(!resp.rules_ok, "{resp:?}");
+    assert!(
+        resp.pending
+            .contains(&"entries:picket-static4:netlink_timeout".to_string()),
+        "{resp:?}"
+    );
+    {
+        let st = g.b.st();
+        assert_eq!(
+            st.ctl_add_calls, 5,
+            "1 initial add + at most 4 transport-failing refill rounds across the pass"
+        );
+        assert!(
+            st.ctl_add_ops <= 100 + 4 * 100,
+            "refill submissions must stay linearly bounded: {}",
+            st.ctl_add_ops
+        );
+        assert_eq!(st.ctl_del_calls, 1, "all 100 disjoint deletes ran productively");
+    }
+    g.b.st().add_ctl_faults.clear();
+    let rep = g.e.pass(Mode::Reassert);
+    assert!(rep.rules_ok && rep.pending.is_empty(), "{rep:?}");
+
+    // 2. Persistent zero-progress refill timeouts across multiple delete chunks: disjoint deletes
+    //    continue across all chunks while refill stops after its bounded probe (not once per
+    //    delete chunk).
+    for (i, slot) in base.iter_mut().enumerate().take(200) {
+        *slot = format!("203.0.113.{i}/32");
+    }
+    {
+        let mut st = g.b.st();
+        st.ctl_add_calls = 0;
+        st.ctl_del_calls = 0;
+        st.del_ctl_faults.push_back((64, IpsetError::Timeout));
+        st.del_ctl_faults.push_back((64, IpsetError::Timeout));
+        st.del_ctl_faults.push_back((64, IpsetError::Timeout));
+        st.add_ctl_faults.push_back((200, IpsetError::Timeout)); // initial full set_full
+        for _ in 0..6 {
+            st.add_ctl_faults.push_back((0, IpsetError::Timeout));
+        }
+    }
+    r.always_reachable = base.clone();
+    let resp = g.apply(&r);
+    assert!(!resp.rules_ok, "{resp:?}");
+    {
+        let st = g.b.st();
+        assert_eq!(
+            st.ctl_del_calls, 4,
+            "disjoint deletes must still run productively across all 4 chunks"
+        );
+        assert_eq!(
+            st.ctl_add_calls, 3,
+            "1 initial add + 2 zero-progress refill probes must exhaust refill budget across chunks"
+        );
+    }
+    // All 200 obsolete disjoint entries were revoked despite the refill outage.
+    assert_eq!(g.b.members(sets::STATIC4).len(), STATIC_MAX as usize - 200);
+    g.b.st().add_ctl_faults.clear();
+    g.b.st().del_ctl_faults.clear();
+    let rep = g.e.pass(Mode::Reassert);
+    assert!(rep.rules_ok && rep.pending.is_empty(), "{rep:?}");
+    assert_eq!(g.b.members(sets::STATIC4).len(), STATIC_MAX as usize);
+}

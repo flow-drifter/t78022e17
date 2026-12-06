@@ -748,3 +748,83 @@ async fn dump_enforces_ctl_lock_contention_budget_over_socket() {
     assert_eq!(g4["type"], "dump", "{g4}");
     assert_eq!(g4["data"]["entries"].as_array().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn dump_response_write_timeout_bounds_to_dump_budget_and_releases_cursor() {
+    use picket_edge_helper::backend::{Backend, SetOp};
+    use picket_edge_helper::ipset::Elem;
+
+    // Give `write_timeout` a much larger budget (10 s) than `dump_timeout` (250 ms) so we prove
+    // writing a large dump page is bounded by the remaining `dump_timeout`, NOT `write_timeout`,
+    // and releases the published cursor from `DumpStore` when the stalled peer times out.
+    let h = harness(ServerConfig {
+        dump_timeout: Duration::from_millis(250),
+        write_timeout: Duration::from_secs(10),
+        admin_conns: 4,
+        ..admin_cfg()
+    });
+    let ops: Vec<SetOp> = (0..10_000u32)
+        .map(|i| {
+            let src: std::net::Ipv6Addr = format!("fd12:3456:789a:ffff:ffff:ffff:ffff:{:x}", i)
+                .parse()
+                .unwrap();
+            let dst: std::net::Ipv6Addr = "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap();
+            SetOp {
+                set: "picket6",
+                elem: Elem::host_pair(src.into(), dst.into()),
+                timeout: Some(picket_api::helper::MAX_TIMEOUT_S),
+            }
+        })
+        .collect();
+    assert!(h.b.ipset_add(&ops).iter().all(|r| r.is_ok()));
+
+    // First, establish a live cursor on a healthy client so DumpStore has 1/2 slots used.
+    let mut healthy = Client::connect(&h).await;
+    let p1 = healthy.call("dump", json!({"set": "picket6", "limit": 1})).await;
+    assert_eq!(p1["type"], "dump", "{p1}");
+    let healthy_cursor = p1["data"]["next_cursor"].as_str().unwrap().to_string();
+
+    // Second client sends a large 4096-entry dump page (~700 KiB > Unix socket send buffer) and
+    // refuses to read. The server must time out the response write at `dump_timeout` (250 ms, well
+    // under `write_timeout` = 10 s), release the stalled client's published cursor, and close it.
+    let mut stalled = Client::connect(&h).await;
+    let start = tokio::time::Instant::now();
+    stalled
+        .send("dump", json!({"set": "picket6", "limit": 4096}))
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Drain whatever buffered bytes fit in the socket before the server closed it, then verify EOF
+    // arrived well before `write_timeout`.
+    let mut sink = [0u8; 65_536];
+    let closed_early = timeout(Duration::from_secs(2), async {
+        loop {
+            match stalled.s.read(&mut sink).await {
+                Ok(0) | Err(_) => return true,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        closed_early && start.elapsed() < Duration::from_secs(3),
+        "stalled dump response write must abort at dump_timeout, not write_timeout ({:?})",
+        start.elapsed()
+    );
+
+    // Healthy client's cursor was NOT evicted AND a new second dump fits without evicting it,
+    // proving the stalled peer's published cursor was released cleanly on write timeout.
+    let mut c2 = Client::connect(&h).await;
+    let p2_other = c2.call("dump", json!({"set": "picket6", "limit": 1})).await;
+    assert_eq!(p2_other["type"], "dump", "{p2_other}");
+    let resume = healthy
+        .call(
+            "dump",
+            json!({"set": "picket6", "limit": 1, "cursor": healthy_cursor}),
+        )
+        .await;
+    assert_eq!(
+        resume["type"], "dump",
+        "stalled peer's cursor must have been released so healthy cursor survives a second dump: {resume}"
+    );
+}
