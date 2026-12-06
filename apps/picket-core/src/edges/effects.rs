@@ -8,6 +8,8 @@
 //! read once, now, so only the configuration differs), or when it names a bundle that is built
 //! again. A change that differs in nothing an edge or a build reads has `none`.
 
+use std::collections::BTreeMap;
+
 use crate::compiler::spec::Spec;
 use crate::config::Model;
 use crate::config::store::{Effects, Outcome};
@@ -15,25 +17,33 @@ use crate::error::CoreResult;
 use crate::state::SharedState;
 
 /// The bundles whose compiler view differs between `before` and `after` (a new bundle among
+/// them; a deleted one builds nothing), together with each changed bundle's new definition hash.
+pub fn builds_with_definitions(before: &Model, after: &Model) -> (Vec<String>, BTreeMap<String, String>) {
+    let mut builds = Vec::new();
+    let mut definitions = BTreeMap::new();
+    for (id, def) in &after.bundles {
+        let now = Spec::of(def, after);
+        if before
+            .bundles
+            .get(id)
+            .is_none_or(|old| Spec::of(old, before) != now)
+        {
+            builds.push(id.clone());
+            definitions.insert(id.clone(), now.def_hash);
+        }
+    }
+    (builds, definitions)
+}
+
+/// The bundles whose compiler view differs between `before` and `after` (a new bundle among
 /// them; a deleted one builds nothing).
 pub fn builds(before: &Model, after: &Model) -> Vec<String> {
-    after
-        .bundles
-        .iter()
-        .filter(|(id, def)| {
-            let now = Spec::of(def, after);
-            before
-                .bundles
-                .get(*id)
-                .is_none_or(|old| Spec::of(old, before) != now)
-        })
-        .map(|(id, _)| id.clone())
-        .collect()
+    builds_with_definitions(before, after).0
 }
 
 /// The effects of a change from `before` to `after`.
 pub async fn of(state: &SharedState, before: &Model, after: &Model) -> CoreResult<Effects> {
-    let builds = builds(before, after);
+    let (builds, build_definitions) = builds_with_definitions(before, after);
     // Writes nothing: `after` may be a preview's model that is never committed (the publisher
     // ends the holds it no longer needs when it renders the committed one).
     let shared = crate::edges::publish::SharedInputs::peek(state, after).await?;
@@ -61,7 +71,12 @@ pub async fn of(state: &SharedState, before: &Model, after: &Model) -> CoreResul
         }
     }
     let none = builds.is_empty() && edges.is_empty();
-    Ok(Effects { builds, edges, none })
+    Ok(Effects {
+        builds,
+        build_definitions,
+        edges,
+        none,
+    })
 }
 
 /// Fills `out.effects` from the models its change recorded; left null when it recorded none or

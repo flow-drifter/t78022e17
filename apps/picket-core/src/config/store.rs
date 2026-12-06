@@ -1149,6 +1149,10 @@ pub struct Effects {
     /// Bundles whose definition as the compiler reads it changed (members, their rule types
     /// and tiers, the action, the limits): each is built again before its edges get it.
     pub builds: Vec<String>,
+    /// For each bundle in `builds`, the definition hash produced by this write so callers can
+    /// bind follow tracking to this write's definition rather than a later superseding edit.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub build_definitions: BTreeMap<String, String>,
     /// Edges whose configuration object changes: now, or once one of `builds` has a new head
     /// (the edge's config names that bundle).
     pub edges: Vec<String>,

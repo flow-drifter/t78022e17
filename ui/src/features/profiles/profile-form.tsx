@@ -101,13 +101,13 @@ export function useProfileForm({
       const key = profileFollowKey(values.id);
       const write = async (args: Parameters<typeof save.mutateAsync>[0], what: string) => {
         // What each edge is served now, to tell the configuration this save produces from it.
-        followConfigChange(key, what, edges);
+        const followId = followConfigChange(key, what, edges);
         try {
           const outcome = await save.mutateAsync(args);
-          followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects);
+          followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects, followId);
           setWarnings(((outcome as { warnings?: Issue[] }).warnings ?? []).filter((w) => w.severity !== "error"));
         } catch (e) {
-          endFollow(key);
+          endFollow(key, followId);
           throw e;
         }
         void qc.invalidateQueries({ queryKey: qk.changes });

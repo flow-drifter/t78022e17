@@ -275,6 +275,9 @@ pub struct ExplainMatch {
 pub struct BuildQueued {
     pub bundle: String,
     pub queued: bool,
+    /// Restart-safe identity for this accepted build request (`<incarnation>:<seq>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
 }
 
 async fn all_status(State(s): State<SharedState>) -> ApiResult<Json<Vec<super::BundleStatus>>> {
@@ -285,21 +288,23 @@ async fn bundle_status(
     State(s): State<SharedState>,
     ApiPath(id): ApiPath<String>,
 ) -> ApiResult<Json<BundleDetail>> {
-    let all = super::statuses(&super::BuildCx::of(&s)).await?;
-    let building: std::collections::BTreeSet<String> = all
-        .iter()
-        .filter(|b| b.building)
-        .map(|b| b.bundle.clone())
-        .collect();
-    let status = all
-        .into_iter()
-        .find(|b| b.bundle == id)
-        .ok_or_else(|| ApiError::not_found("no such bundle"))?;
+    let building = s.compiler.busy_bundles();
     let model = s.config.model().await?;
+    if !model.bundles.contains_key(&id) {
+        return Err(ApiError::not_found("no such bundle"));
+    }
     let b = id.clone();
-    let (shards, ip_shards, dry_run, safety_checks) = s
+    let (status, shards, ip_shards, dry_run, safety_checks) = s
         .db
         .read(move |c| {
+            let def = &model.bundles[&b];
+            let row = super::store::build_row(c, &b)?;
+            let open_alerts: i64 = c.query_row(
+                "SELECT count(*) FROM alerts WHERE state = 'open' AND bundle_id = ?1",
+                [&b],
+                |r| r.get(0),
+            )?;
+            let status = super::status_from_row(def, row.as_ref(), building.contains(&b), open_alerts);
             let mut st = c.prepare(
                 "SELECT part, shard, keys, base_blake3, deltas, overlay_entries, mem_bytes, disk_bytes, created_at
                  FROM bundle_shards WHERE bundle_id = ?1 ORDER BY part DESC, shard",
@@ -337,7 +342,7 @@ async fn bundle_status(
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let dry = super::tier::last_dry_run(c, &b)?;
             let checks = super::warn::safety_checks(c, &model, &b, &building)?;
-            Ok::<_, anyhow::Error>((shards, ips, dry, checks))
+            Ok::<_, anyhow::Error>((status, shards, ips, dry, checks))
         })
         .await?;
     let edges = crate::edges::rollout::fleet(&s)
@@ -683,16 +688,26 @@ async fn build_now(
     State(s): State<SharedState>,
     ApiPath(id): ApiPath<String>,
 ) -> ApiResult<impl IntoResponse> {
-    let model = s.config.model().await?;
-    if !model.bundles.contains_key(&id) {
+    let b = id.clone();
+    let accepted =
+        s.db.write(move |c| {
+            let tx = c.transaction()?;
+            let req = super::store::accept_build_request(&tx, &b)?;
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(req)
+        })
+        .await?;
+    let Some((incarnation, seq)) = accepted else {
         return Err(ApiError::not_found("no such bundle"));
-    }
+    };
+    let request_id = super::store::format_request_id(incarnation, seq);
     s.compiler.request(
         &super::BuildCx::of(&s),
         &id,
         super::Request {
             reasons: ["build now (UI)".into()].into(),
             force: true,
+            request_seq: Some((incarnation, seq)),
             ..super::Request::default()
         },
         Priority::P0,
@@ -702,6 +717,7 @@ async fn build_now(
         Json(BuildQueued {
             bundle: id,
             queued: true,
+            request_id: Some(request_id),
         }),
     ))
 }

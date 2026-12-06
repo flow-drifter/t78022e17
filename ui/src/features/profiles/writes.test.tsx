@@ -1,14 +1,20 @@
 // Writes to one profile take turns (api.md §7: core has no version check). The profile's form and
 // a trial's Enforce both save with the profile they were made from as `base`; this is what keeps
 // one from undoing the other when both are under way.
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { QueryClientProvider } from "@tanstack/react-query";
-import { act, renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { StaleEntity, useSaveEntity } from "@/api/queries";
 import type { ProfileDef } from "@/api/types";
+import { clearFollows, startFollow, useFollow } from "@/features/rollout/follow";
 import { makeQueryClient } from "@/lib/query-client";
+import { reply } from "@/test/mock-api";
+import { renderApp } from "@/test/render";
 import { enforceTrial } from "./model";
 import { KIDS, T, core, puts } from "./testing";
+
+afterEach(() => clearFollows());
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -55,5 +61,33 @@ describe("writes to one profile", () => {
     expect(await enforce).toBeInstanceOf(StaleEntity);
     expect(puts(c.calls)).toHaveLength(1);
     expect(c.profile("kids")).toMatchObject({ name: "Kids renamed", block: ["block-common"], trial_bundles: ["block-new"] });
+  });
+
+  it("keeps a newer writer's follow on profile:kids when an in-flight profile-form save fails or finishes late", async () => {
+    const user = userEvent.setup();
+    const c = core(undefined, [
+      { method: "PUT", path: "/profiles/kids", refuses: true, body: () => reply(503, { error: { code: "unavailable", message: "core is busy" } }) },
+    ]);
+    const hold = holdFirst(c.fetchMock, (req) => req.method === "PUT" && new URL(req.url).pathname.endsWith("/profiles/kids"));
+    try {
+      renderApp("/profiles/kids?tab=settings");
+      const nameInput = await screen.findByLabelText("Name", undefined, T);
+      await user.clear(nameInput);
+      await user.type(nameInput, "Kids edited");
+      await user.click(screen.getByRole("button", { name: "Save profile" }));
+      await waitFor(() => expect(hold.held()).toBe(true), T);
+
+      // While the profile-form save is in flight, a newer writer takes over `profile:kids`.
+      act(() => {
+        startFollow("profile:kids", { what: "block-new enforced" });
+      });
+
+      // The older profile-form save now fails; its scoped endFollow(key, followId) must leave the newer follow intact.
+      await act(async () => hold.release());
+      expect(await screen.findByText(/core is busy/, undefined, T)).toBeInTheDocument();
+      expect(renderHook(() => useFollow("profile:kids")).result.current).toMatchObject({ what: "block-new enforced" });
+    } finally {
+      vi.stubGlobal("fetch", c.fetchMock);
+    }
   });
 });

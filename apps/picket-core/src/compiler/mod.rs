@@ -71,7 +71,7 @@ pub mod store;
 pub mod tier;
 pub mod warn;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -91,12 +91,6 @@ const SWEEP_EVERY: Duration = Duration::from_secs(30);
 /// The compaction backstop and the re-rank run this often (bundles.md §2, §5).
 const DAILY: Duration = Duration::from_secs(86_400);
 
-#[derive(Clone, Debug, Default)]
-struct Attempt {
-    seq: u64,
-    definition_hash: Option<String>,
-}
-
 #[derive(Default)]
 struct Inner {
     running: HashSet<String>,
@@ -104,12 +98,6 @@ struct Inner {
     requests: HashMap<String, Request>,
     priorities: HashMap<String, Priority>,
     retry_at: HashMap<String, tokio::time::Instant>,
-    attempts: HashMap<String, Attempt>,
-}
-
-struct StatusSnapshot {
-    busy: HashSet<String>,
-    attempts: HashMap<String, Attempt>,
 }
 
 /// How a build ended, as [`Compiler::events`] reports it. Sent once its result is in core.db and
@@ -584,43 +572,26 @@ impl Compiler {
         self.touch();
     }
 
-    /// Records a completed build attempt (commit, failure, or up-to-date) against the definition
-    /// hash it compiled, incrementing the per-bundle monotonic attempt sequence.
-    pub(crate) fn record_attempt(&self, bundle: &str, definition_hash: Option<String>) {
+    /// Drops any retry timer for a retired bundle without discarding queued requests for a
+    /// newly recreated bundle with the same id.
+    fn clear_retired(&self, bundle: &str) {
         if let Ok(mut g) = self.inner.lock() {
-            let entry = g.attempts.entry(bundle.to_string()).or_default();
-            entry.seq += 1;
-            entry.definition_hash = definition_hash;
+            g.retry_at.remove(bundle);
         }
     }
 
-    /// Clears a retired bundle's recorded attempt definition hash while keeping `seq` monotonic.
-    pub(crate) fn clear_attempt_hash(&self, bundle: &str) {
-        if let Ok(mut g) = self.inner.lock()
-            && let Some(entry) = g.attempts.get_mut(bundle)
-        {
-            entry.definition_hash = None;
-        }
-    }
-
-    /// Atomically snapshots busy flags and completed attempt metadata before reading `core.db`,
-    /// avoiding torn status reads where a newer attempt count pairs with an older database row.
-    fn status_snapshot(&self) -> StatusSnapshot {
+    /// Snapshots the set of bundles currently running or waiting for a build.
+    pub(crate) fn busy_bundles(&self) -> BTreeSet<String> {
         self.inner
             .lock()
             .map(|g| {
-                let mut busy = g.running.clone();
+                let mut busy = BTreeSet::new();
+                busy.extend(g.running.iter().cloned());
                 busy.extend(g.queued.iter().cloned());
                 busy.extend(g.requests.keys().cloned());
-                StatusSnapshot {
-                    busy,
-                    attempts: g.attempts.clone(),
-                }
+                busy
             })
-            .unwrap_or_else(|_| StatusSnapshot {
-                busy: HashSet::new(),
-                attempts: HashMap::new(),
-            })
+            .unwrap_or_default()
     }
 
     /// True while a build of `bundle` runs or waits.
@@ -672,14 +643,21 @@ impl Drop for RunGuard {
 /// Records a failed build: the previous version stays, `bundle_build_failed` is raised, the work
 /// rows go, and a retry is scheduled (bundles.md §2; core.md §9).
 pub async fn fail(cx: &BuildCx, bundle: &str, error: &str) {
-    fail_attempt(cx, bundle, error, None).await;
+    fail_attempt(cx, bundle, error, None, None).await;
 }
 
-pub(crate) async fn fail_attempt(cx: &BuildCx, bundle: &str, error: &str, definition_hash: Option<String>) {
+pub(crate) async fn fail_attempt(
+    cx: &BuildCx,
+    bundle: &str,
+    error: &str,
+    definition_hash: Option<String>,
+    request_seq: Option<(i64, u64)>,
+) {
     let b = bundle.to_string();
     let msg = crate::util::sanitize_for_message(error, 1000);
     let alerts = cx.alerts.clone();
     let clock = Arc::clone(&cx.clock);
+    let def_hash_for_db = definition_hash.clone();
     // The write may run after this future is gone (a stop): it holds the directory's lock.
     let lock = Arc::clone(&cx.lock);
     let r = cx
@@ -689,7 +667,7 @@ pub(crate) async fn fail_attempt(cx: &BuildCx, bundle: &str, error: &str, defini
             // Stamped inside the write, as the failure is recorded, not when it was queued.
             let now = clock.now_ts();
             let tx = c.transaction()?;
-            store::record_failure(&tx, &b, &msg, &now)?;
+            store::record_failure_attempt(&tx, &b, &msg, &now, def_hash_for_db, request_seq)?;
             store::clear_work(&tx, &b)?;
             let mut ch = Changes::default();
             let spec = RaiseSpec::new(
@@ -708,10 +686,7 @@ pub(crate) async fn fail_attempt(cx: &BuildCx, bundle: &str, error: &str, defini
         .await;
     cx.keys.end_build(bundle);
     match r {
-        Ok(ch) => {
-            cx.compiler.record_attempt(bundle, definition_hash.clone());
-            cx.alerts.announce(ch);
-        }
+        Ok(ch) => cx.alerts.announce(ch),
         Err(e) => tracing::warn!(bundle = %bundle, error = %format!("{e:#}"), "cannot record a failed build"),
     }
     // A definition saved while this build ran, other than the one that failed (#168): build the
@@ -762,7 +737,7 @@ pub async fn retire(cx: &BuildCx, bundle: &str) -> anyhow::Result<()> {
         })
         .await?;
     cx.keys.end_build(bundle);
-    cx.compiler.clear_attempt_hash(bundle);
+    cx.compiler.clear_retired(bundle);
     cx.alerts.announce(ch);
     tracing::info!(bundle = %bundle, "a deleted bundle's compiled state was retired");
     // Edges get configs without it at once, then its warnings resolve (bundles.md §3: no block
@@ -795,6 +770,10 @@ impl crate::feeds::dirty::BuildSink for Sink {
 
 /// Requests a build of every bundle whose recorded state is behind its feeds or definition.
 pub async fn derive_pending(cx: &BuildCx, reason: &str) -> anyhow::Result<usize> {
+    derive_pending_inner(cx, reason, false).await
+}
+
+async fn derive_pending_inner(cx: &BuildCx, reason: &str, recover_requests: bool) -> anyhow::Result<usize> {
     let model = cx.config.model().await?;
     let specs: Vec<spec::Spec> = model
         .bundles
@@ -808,13 +787,19 @@ pub async fn derive_pending(cx: &BuildCx, reason: &str) -> anyhow::Result<usize>
         .db
         .read(move |c| {
             let rows = store::build_rows(c)?;
-            let mut due = Vec::new();
+            let incs = if recover_requests {
+                store::incarnations(c)?
+            } else {
+                BTreeMap::new()
+            };
+            let mut due: Vec<(String, Option<(i64, u64)>)> = Vec::new();
             for s in &specs2 {
                 // The split a build would apply now: a proposed one waits for its dry run.
                 let (s, _) = tier::effective_in(c, s, now)?;
                 let s = &s;
                 let runs = spec::snapshot(&entries, s).runs;
-                let behind = match rows.get(&s.id) {
+                let row = rows.get(&s.id);
+                let behind = match row {
                     None => true,
                     Some(r) => {
                         r.definition_hash != s.def_hash
@@ -824,8 +809,23 @@ pub async fn derive_pending(cx: &BuildCx, reason: &str) -> anyhow::Result<usize>
                                 .any(|(f, run)| r.feed_runs.get(f).copied().unwrap_or(0) < *run)
                     }
                 };
-                if behind {
-                    due.push(s.id.clone());
+                let pending_req = if recover_requests
+                    && let Some(r) = row
+                    && let Some(&inc) = incs.get(&s.id)
+                {
+                    let done_seq = r
+                        .state
+                        .last_request
+                        .as_ref()
+                        .and_then(|o| store::parse_request_id(&o.id))
+                        .filter(|(i, _)| *i == inc)
+                        .map_or(0, |(_, seq)| seq);
+                    (r.state.next_request_id > done_seq).then_some((inc, r.state.next_request_id))
+                } else {
+                    None
+                };
+                if behind || pending_req.is_some() {
+                    due.push((s.id.clone(), pending_req));
                 }
             }
             let ids: HashSet<&str> = specs2.iter().map(|s| s.id.as_str()).collect();
@@ -840,12 +840,14 @@ pub async fn derive_pending(cx: &BuildCx, reason: &str) -> anyhow::Result<usize>
     for b in &gone {
         retire(cx, b).await?;
     }
-    for b in &due {
+    for (b, pending_req) in &due {
         cx.compiler.request(
             cx,
             b,
             Request {
                 reasons: [reason.to_string()].into(),
+                force: pending_req.is_some(),
+                request_seq: *pending_req,
                 ..Request::default()
             },
             Priority::P0,
@@ -869,7 +871,7 @@ pub async fn recover(cx: &BuildCx) -> anyhow::Result<usize> {
         })
         .await?;
     cx.keys.end_builds();
-    derive_pending(cx, "start").await
+    derive_pending_inner(cx, "start", true).await
 }
 
 /// A bundle whose key set is damaged: the mark is recorded in its row (a restart keeps it) and
@@ -1095,17 +1097,18 @@ pub struct BundleStatus {
     pub failed_at: Option<String>,
     /// A build is running or waiting.
     pub building: bool,
-    /// Monotonic count of completed build attempts for this bundle in this core process
-    /// (incremented on commit, failure, and up-to-date).
+    /// Durable monotonic count of completed build attempts for this bundle incarnation
+    /// (persisted across core restarts and cleared when the bundle retires).
     #[serde(default)]
     pub attempt: u64,
-    /// The effective definition hash core currently wants built for this bundle.
-    pub desired_definition_hash: Option<String>,
     /// The definition hash of the last committed build (null when never built).
     pub built_definition_hash: Option<String>,
-    /// The definition hash targeted by the most recent completed build attempt in this process
-    /// (or the last committed build when no attempt has finished yet and status is `ok`).
+    /// The effective definition hash targeted by the most recent completed build attempt
+    /// (or the last committed build when no attempt hash was recorded and status is `ok`).
     pub attempt_definition_hash: Option<String>,
+    /// The most recently completed explicit `Build now` request and its terminal outcome,
+    /// preserved across subsequent automatic retries and core restarts.
+    pub last_request: Option<store::BuildRequestOutcome>,
     /// The head core names (null: no edge bundle, or none yet).
     pub head: Option<String>,
     pub built_at: Option<String>,
@@ -1119,72 +1122,84 @@ pub struct BundleStatus {
     pub open_alerts: i64,
 }
 
+fn has_browser_list(def: &crate::config::model::BundleDef) -> bool {
+    !matches!(
+        def.purpose,
+        crate::config::model::BundlePurpose::Reference | crate::config::model::BundlePurpose::LookupScope
+    ) && def.feeds.iter().any(|f| {
+        f.rule_types
+            .as_ref()
+            .is_none_or(|ts| ts.contains(&crate::config::model::RuleType::Browser))
+    })
+}
+
+/// Builds one [`BundleStatus`] view from its definition, durable `bundle_builds` row, busy mark,
+/// and open alert count without cloning or hashing other bundles.
+pub(crate) fn status_from_row(
+    def: &crate::config::model::BundleDef,
+    r: Option<&store::BuildRow>,
+    building: bool,
+    open_alerts: i64,
+) -> BundleStatus {
+    let built_definition_hash = r
+        .filter(|r| !r.definition_hash.is_empty())
+        .map(|r| r.definition_hash.clone());
+    let attempt_definition_hash = r
+        .and_then(|r| r.state.attempt_definition_hash.clone())
+        .or_else(|| {
+            r.is_some_and(|r| r.status == "ok")
+                .then(|| built_definition_hash.clone())
+                .flatten()
+        });
+    BundleStatus {
+        bundle: def.id.clone(),
+        purpose: def.purpose.as_str().into(),
+        status: r.map_or("never".into(), |r| r.status.clone()),
+        error: r.and_then(|r| r.error.clone()),
+        failed_at: r.and_then(|r| r.failed_at.clone()),
+        building,
+        attempt: r.map_or(0, |r| r.state.attempt),
+        built_definition_hash,
+        attempt_definition_hash,
+        last_request: r.and_then(|r| r.state.last_request.clone()),
+        head: r.and_then(|r| r.head_id.clone()),
+        built_at: r.and_then(|r| r.built_at.clone()),
+        feed_runs: r.map(|r| r.feed_runs.clone()).unwrap_or_default(),
+        stats: r.and_then(|r| r.stats.clone()),
+        browser_list: has_browser_list(def).then(|| format!("/lists/{}.txt", def.id)),
+        open_alerts,
+    }
+}
+
 /// Every bundle's status.
 pub async fn statuses(cx: &BuildCx) -> anyhow::Result<Vec<BundleStatus>> {
-    // Snapshot compiler state before reading `core.db` so a completed attempt counter can never
-    // pair with a pre-commit database row.
-    let snap = cx.compiler.status_snapshot();
+    // Snapshot busy marks before reading `core.db` so a cleared busy mark always pairs with its
+    // committed `bundle_builds` row.
+    let busy = cx.compiler.busy_bundles();
     let model = cx.config.model().await?;
-    let specs: Vec<spec::Spec> = model
-        .bundles
-        .values()
-        .map(|d| spec::Spec::of(d, &model))
-        .collect();
-    let now = cx.clock.now();
-    let (rows, desired, open) = cx
+    let (rows, open) = cx
         .db
-        .read(move |c| {
+        .read(|c| {
             let rows = store::build_rows(c)?;
-            let mut desired = BTreeMap::new();
-            for s in &specs {
-                let (eff, _) = tier::effective_in(c, s, now)?;
-                desired.insert(s.id.clone(), eff.def_hash);
-            }
             let mut st = c.prepare(
                 "SELECT bundle_id, count(*) FROM alerts WHERE state = 'open' AND bundle_id IS NOT NULL GROUP BY bundle_id",
             )?;
             let open = st
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
                 .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
-            Ok::<_, anyhow::Error>((rows, desired, open))
+            Ok::<_, anyhow::Error>((rows, open))
         })
         .await?;
     Ok(model
         .bundles
         .values()
         .map(|d| {
-            let s = spec::Spec::of(d, &model);
-            let r = rows.get(&d.id);
-            let att = snap.attempts.get(&d.id);
-            let attempt = att.map_or(0, |a| a.seq);
-            let built_definition_hash = r
-                .filter(|r| !r.definition_hash.is_empty())
-                .map(|r| r.definition_hash.clone());
-            let attempt_definition_hash = if attempt > 0 {
-                att.and_then(|a| a.definition_hash.clone())
-            } else if r.is_some_and(|r| r.status == "ok") {
-                built_definition_hash.clone()
-            } else {
-                None
-            };
-            BundleStatus {
-                bundle: d.id.clone(),
-                purpose: d.purpose.as_str().into(),
-                status: r.map_or("never".into(), |r| r.status.clone()),
-                error: r.and_then(|r| r.error.clone()),
-                failed_at: r.and_then(|r| r.failed_at.clone()),
-                building: snap.busy.contains(&d.id),
-                attempt,
-                desired_definition_hash: desired.get(&d.id).cloned(),
-                built_definition_hash,
-                attempt_definition_hash,
-                head: r.and_then(|r| r.head_id.clone()),
-                built_at: r.and_then(|r| r.built_at.clone()),
-                feed_runs: r.map(|r| r.feed_runs.clone()).unwrap_or_default(),
-                stats: r.and_then(|r| r.stats.clone()),
-                browser_list: s.has_browser_list().then(|| format!("/lists/{}.txt", d.id)),
-                open_alerts: open.get(&d.id).copied().unwrap_or(0),
-            }
+            status_from_row(
+                d,
+                rows.get(&d.id),
+                busy.contains(&d.id),
+                open.get(&d.id).copied().unwrap_or(0),
+            )
         })
         .collect())
 }

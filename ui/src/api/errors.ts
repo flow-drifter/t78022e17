@@ -1,5 +1,6 @@
 import type { components } from "./schema";
 import { isNotBuiltEndpoint, isNotBuiltSeries, unknownSeriesOf } from "./availability";
+import { nextOrder } from "./order";
 import { noteUnauthenticated } from "./session";
 
 export type Issue = components["schemas"]["Issue"];
@@ -41,6 +42,8 @@ export class ApiError extends Error {
  * class's name, which a production build renames.
  */
 export class StaleEntity<T = unknown> extends Error {
+  /** Page order when the stale conflict was detected; only reads started strictly after this are fresh for it. */
+  readonly at = nextOrder();
   constructor(readonly current: T) {
     super("It changed since you started editing: reload it or keep your changes, then save again.");
   }

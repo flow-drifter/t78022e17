@@ -402,8 +402,8 @@ describe("adding feeds to a bundle", () => {
       }),
     ).toEqual({ waiting: true });
 
-    // An overlapping earlier build that finished with a different built_definition_hash than
-    // desired_definition_hash cannot settle the newer saved config even if head/built_at/attempt advanced.
+    // An overlapping earlier build that finished with a different definition hash than this write's
+    // `effects.build_definitions` cannot settle the follow even if head/built_at/attempt advanced.
     expect(
       followBuildState({
         id: "b-ads",
@@ -413,12 +413,16 @@ describe("adding feeds to a bundle", () => {
           head: "h-prior-overlap",
           built_at: "2026-11-23T10:00:00Z",
           attempt: 2,
-          desired_definition_hash: "def-2",
           built_definition_hash: "def-1",
           attempt_definition_hash: "def-1",
         },
-        follow: { id: 4, what: "Bundle saved", since: 4000 },
-        baseline: { ...okBaseline, attempt: 1, desiredDefinitionHash: "def-1", builtDefinitionHash: "def-1", attemptDefinitionHash: "def-1" },
+        follow: {
+          id: 4,
+          what: "Bundle saved",
+          since: 4000,
+          effects: { builds: ["b-ads"], build_definitions: { "b-ads": "def-2" }, edges: [], none: false },
+        },
+        baseline: { ...okBaseline, attempt: 1, builtDefinitionHash: "def-1", attemptDefinitionHash: "def-1" },
         fromPreSave: true,
         sawBuilding: true,
         buildingSeenAt: 0,
@@ -426,7 +430,35 @@ describe("adding feeds to a bundle", () => {
       }),
     ).toEqual({ waiting: true });
 
-    // A replacement failing identically after a core restart (attempt reset, failed_at changed) settles once hashes match.
+    // A superseding later edit with the same feed IDs committing a newer definition hash ("def-3")
+    // must NOT settle a follow bound to this write's "def-2".
+    expect(
+      followBuildState({
+        id: "b-ads",
+        bundle: sameFeeds,
+        d: {
+          ...okPrev,
+          head: "h-v3",
+          built_at: "2026-11-23T11:00:00Z",
+          attempt: 3,
+          built_definition_hash: "def-3",
+          attempt_definition_hash: "def-3",
+        },
+        follow: {
+          id: 4,
+          what: "Bundle saved",
+          since: 4000,
+          effects: { builds: ["b-ads"], build_definitions: { "b-ads": "def-2" }, edges: [], none: false },
+        },
+        baseline: { ...okBaseline, attempt: 1, builtDefinitionHash: "def-1", attemptDefinitionHash: "def-1" },
+        fromPreSave: true,
+        sawBuilding: true,
+        buildingSeenAt: 0,
+        report: { job: "bundle_build:b-ads", kind: "bundle_build", target: "b-ads", phase: "end", outcome: "ok", ms: 200, seen: 6 } as never,
+      }),
+    ).toEqual({ waiting: true });
+
+    // A replacement failing identically after a core restart (failed_at changed) settles once hashes match.
     expect(
       followBuildState({
         id: "b-ads",
@@ -435,10 +467,14 @@ describe("adding feeds to a bundle", () => {
           ...failedPrev,
           attempt: 1,
           failed_at: "2026-11-23T10:05:00.000000Z",
-          desired_definition_hash: "def-2",
           attempt_definition_hash: "def-2",
         },
-        follow: { id: 5, what: "Feeds saved", since: 5000 },
+        follow: {
+          id: 5,
+          what: "Feeds saved",
+          since: 5000,
+          effects: { builds: ["b-ads"], build_definitions: { "b-ads": "def-2" }, edges: [], none: false },
+        },
         baseline: {
           status: "failed",
           head: "h-old",
@@ -447,12 +483,40 @@ describe("adding feeds to a bundle", () => {
           failedAt: "2026-11-23T09:00:00.000000Z",
           building: false,
           attempt: 1,
-          desiredDefinitionHash: "def-1",
           attemptDefinitionHash: "def-1",
           feedRuns: { "manual-block": 7 },
           readAt: 0,
         },
         fromPreSave: true,
+        sawBuilding: false,
+        buildingSeenAt: 0,
+        report: undefined,
+      }),
+    ).toEqual({ waiting: false, failed: true });
+
+    // A first-build failure on a newly created bundle settles immediately even without a pre-save baseline.
+    expect(
+      followBuildState({
+        id: "b-new",
+        bundle: { id: "b-new", purpose: "block", feeds: [] },
+        d: {
+          ...failedPrev,
+          bundle: "b-new",
+          head: null,
+          built_at: null,
+          attempt: 1,
+          built_definition_hash: null,
+          attempt_definition_hash: "def-new",
+          feed_runs: {},
+        },
+        follow: {
+          id: 6,
+          what: "Bundle created",
+          since: 6000,
+          effects: { builds: ["b-new"], build_definitions: { "b-new": "def-new" }, edges: [], none: false },
+        },
+        baseline: null,
+        fromPreSave: false,
         sawBuilding: false,
         buildingSeenAt: 0,
         report: undefined,
@@ -464,6 +528,7 @@ describe("adding feeds to a bundle", () => {
     const user = userEvent.setup();
     const base = mockApi().fixtures;
     const baseStatus = base["/bundles/block-common/status"] as Rec;
+    let bundleDoc: Rec = { purpose: "block", feeds: [{ feed: "manual-block" }], hot_max_mib: null, id: "b-ads", max_shard_keys: 1_000_000, name: "Ads" };
     let statusBody: Rec = {
       ...baseStatus,
       bundle: "b-ads",
@@ -472,7 +537,6 @@ describe("adding feeds to a bundle", () => {
       error: null,
       failed_at: null,
       attempt: 1,
-      desired_definition_hash: "def-1",
       built_definition_hash: "def-1",
       attempt_definition_hash: "def-1",
       head: "h-old",
@@ -480,7 +544,23 @@ describe("adding feeds to a bundle", () => {
       feed_runs: { "manual-block": 7 },
       edges: {},
     };
-    const { fetchMock } = core([{ method: "GET", path: "/bundles/b-ads/status", body: () => ({ ...statusBody }) }]);
+    const { fetchMock } = core([
+      { method: "GET", path: "/bundles/b-ads", pure: true, body: () => bundleDoc },
+      {
+        method: "PUT",
+        path: "/bundles/b-ads",
+        body: (c: Call) => {
+          bundleDoc = c.body as Rec;
+          return {
+            id: "b-ads",
+            entity: bundleDoc,
+            warnings: [],
+            effects: { builds: ["b-ads"], build_definitions: { "b-ads": "def-2" }, edges: [], none: false },
+          };
+        },
+      },
+      { method: "GET", path: "/bundles/b-ads/status", body: () => ({ ...statusBody }) },
+    ]);
     let holdPostEnd = false;
     let postEndStarted = false;
     let releasePostEnd!: () => void;
@@ -500,7 +580,6 @@ describe("adding feeds to a bundle", () => {
 
       const candidates = await screen.findByRole("table", { name: "Feeds that can be added" }, T);
       await user.click(within(candidates).getByRole("button", { name: "Add OISD small" }));
-      statusBody = { ...statusBody, desired_definition_hash: "def-2" };
       await user.click(screen.getByRole("button", { name: "Save feeds" }));
       await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting"), T);
 
@@ -534,6 +613,7 @@ describe("adding feeds to a bundle", () => {
     const user = userEvent.setup();
     const base = mockApi().fixtures;
     const baseStatus = base["/bundles/block-common/status"] as Rec;
+    let bundleDoc: Rec = { purpose: "block", feeds: [{ feed: "manual-block" }], hot_max_mib: null, id: "b-ads", max_shard_keys: 1_000_000, name: "Ads" };
     let statusBody: Rec = {
       ...baseStatus,
       bundle: "b-ads",
@@ -542,7 +622,6 @@ describe("adding feeds to a bundle", () => {
       error: null,
       failed_at: null,
       attempt: 1,
-      desired_definition_hash: "def-1",
       built_definition_hash: "def-1",
       attempt_definition_hash: "def-1",
       head: "h-old",
@@ -550,7 +629,23 @@ describe("adding feeds to a bundle", () => {
       feed_runs: { "manual-block": 7 },
       edges: {},
     };
-    const { calls } = core([{ method: "GET", path: "/bundles/b-ads/status", body: () => ({ ...statusBody }) }]);
+    const { calls } = core([
+      { method: "GET", path: "/bundles/b-ads", pure: true, body: () => bundleDoc },
+      {
+        method: "PUT",
+        path: "/bundles/b-ads",
+        body: (c: Call) => {
+          bundleDoc = c.body as Rec;
+          return {
+            id: "b-ads",
+            entity: bundleDoc,
+            warnings: [],
+            effects: { builds: ["b-ads"], build_definitions: { "b-ads": "def-2" }, edges: [], none: false },
+          };
+        },
+      },
+      { method: "GET", path: "/bundles/b-ads/status", body: () => ({ ...statusBody }) },
+    ]);
     renderApp("/bundles/b-ads");
     const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
     await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
@@ -561,7 +656,6 @@ describe("adding feeds to a bundle", () => {
     const nameInput = await screen.findByLabelText("Name", undefined, T);
     await user.clear(nameInput);
     await user.type(nameInput, "Ads and trackers updated");
-    statusBody = { ...statusBody, desired_definition_hash: "def-2" };
     await user.click(screen.getByRole("button", { name: "Save bundle" }));
     await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
 
@@ -589,6 +683,144 @@ describe("adding feeds to a bundle", () => {
     await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
   });
 
+  it("does not let a superseding build with the same feed list settle an earlier followed save", async () => {
+    const user = userEvent.setup();
+    const base = mockApi().fixtures;
+    const baseStatus = base["/bundles/block-common/status"] as Rec;
+    let bundleDoc: Rec = { purpose: "block", feeds: [{ feed: "manual-block" }], hot_max_mib: null, id: "b-ads", max_shard_keys: 1_000_000, name: "Ads" };
+    let statusBody: Rec = {
+      ...baseStatus,
+      bundle: "b-ads",
+      building: false,
+      status: "ok",
+      error: null,
+      failed_at: null,
+      attempt: 1,
+      built_definition_hash: "def-0",
+      attempt_definition_hash: "def-0",
+      head: "h-v0",
+      built_at: "2026-11-23T09:00:00Z",
+      feed_runs: { "manual-block": 7 },
+      edges: {},
+    };
+    const { calls } = core([
+      { method: "GET", path: "/bundles/b-ads", pure: true, body: () => bundleDoc },
+      {
+        method: "PUT",
+        path: "/bundles/b-ads",
+        body: (c: Call) => {
+          bundleDoc = c.body as Rec;
+          return {
+            id: "b-ads",
+            entity: bundleDoc,
+            warnings: [],
+            effects: { builds: ["b-ads"], build_definitions: { "b-ads": "def-v1" }, edges: [], none: false },
+          };
+        },
+      },
+      { method: "GET", path: "/bundles/b-ads/status", body: () => ({ ...statusBody }) },
+    ]);
+    renderApp("/bundles/b-ads");
+    const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
+    await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
+    openSocket();
+
+    await user.click(screen.getByRole("tab", { name: "Settings" }));
+    const nameInput = await screen.findByLabelText("Name", undefined, T);
+    await user.clear(nameInput);
+    await user.type(nameInput, "Ads v1");
+    await user.click(screen.getByRole("button", { name: "Save bundle" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+
+    await user.click(screen.getByRole("tab", { name: "Overview" }));
+    await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting"), T);
+
+    // Another writer supersedes with V2 (same feed list!) and core builds def-v2 instead of def-v1:
+    // this follow is bound to def-v1 from its own Outcome.effects.build_definitions, so def-v2 must not settle it.
+    statusBody = {
+      ...statusBody,
+      building: false,
+      status: "ok",
+      attempt: 2,
+      head: "h-v2",
+      built_at: "2026-11-23T11:00:00Z",
+      built_definition_hash: "def-v2",
+      attempt_definition_hash: "def-v2",
+    };
+    const beforeSuperseding = calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length;
+    act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 400, outcome: "ok" })));
+    await waitFor(() => expect(calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length).toBeGreaterThan(beforeSuperseding), T);
+    expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting");
+  });
+
+  it("reports a newly created bundle's first-build failure recorded before navigation instead of treating it as its own baseline", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const user = userEvent.setup();
+      const base = mockApi().fixtures;
+      const baseStatus = base["/bundles/block-common/status"] as Rec;
+      let created: Rec | null = null;
+      const { calls } = core([
+        {
+          method: "POST",
+          path: "/bundles",
+          status: 201,
+          body: (c: Call) => {
+            created = c.body as Rec;
+            const id = typeof created.id === "string" ? created.id : "new-broken";
+            return {
+              id,
+              entity: created,
+              warnings: [],
+              effects: { builds: [id], build_definitions: { [id]: "def-new" }, edges: [], none: false },
+            };
+          },
+        },
+        { method: "GET", path: "/bundles/new-broken", pure: true, body: () => created ?? reply(404, { error: { code: "not_found", message: "missing" } }) },
+        {
+          method: "GET",
+          path: "/bundles/new-broken/status",
+          body: () => ({
+            ...baseStatus,
+            bundle: "new-broken",
+            building: false,
+            status: "failed",
+            error: "bad rule",
+            failed_at: "2026-11-23T10:00:00.000000Z",
+            attempt: 1,
+            head: null,
+            built_at: null,
+            built_definition_hash: null,
+            attempt_definition_hash: "def-new",
+            feed_runs: {},
+            edges: {},
+          }),
+        },
+        { path: "/bundles/new-broken/versions", body: { items: [], next_cursor: null } },
+        { path: "/bundles/new-broken/safety-findings", body: base["/bundles/block-common/safety-findings"] },
+      ]);
+      renderApp("/new/bundle");
+      const nameInput = await screen.findByLabelText("Name", undefined, T);
+      await user.type(nameInput, "New broken");
+      await user.click(screen.getByRole("button", { name: "Create bundle" }));
+      await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+
+      // First status read after navigation already shows the first-build failure: Built reports failed and polling stops.
+      const chain = await screen.findByRole("list", { name: "Delivery to edges" }, T);
+      await waitFor(() => expect(within(chain).getByText("Built").closest("li")).toHaveAttribute("data-state", "failed"), T);
+      expect(screen.getByText("bad rule")).toBeInTheDocument();
+
+      const statusReads = () => calls.filter((c) => c.method === "GET" && c.path === "/bundles/new-broken/status").length;
+      const settledReads = statusReads();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(FOLLOW_POLL_MS + 500);
+      });
+      expect(statusReads()).toBe(settledReads);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("distinguishes an identical replacement failure between polls with the socket closed via attempt and definition hash", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
@@ -596,6 +828,7 @@ describe("adding feeds to a bundle", () => {
       const base = mockApi().fixtures;
       const baseStatus = base["/bundles/block-common/status"] as Rec;
       const frozenFailedAt = "2026-11-23T09:00:00.000000Z";
+      let bundleDoc: Rec = { purpose: "block", feeds: [{ feed: "manual-block" }], hot_max_mib: null, id: "b-ads", max_shard_keys: 1_000_000, name: "Ads" };
       let statusBody: Rec = {
         ...baseStatus,
         bundle: "b-ads",
@@ -604,7 +837,6 @@ describe("adding feeds to a bundle", () => {
         error: "out of memory",
         failed_at: frozenFailedAt,
         attempt: 1,
-        desired_definition_hash: "def-1",
         built_definition_hash: "def-0",
         attempt_definition_hash: "def-1",
         head: "h-old",
@@ -613,14 +845,29 @@ describe("adding feeds to a bundle", () => {
         edges: {},
       };
       // Socket intentionally never opened (closed socket / polling-only path).
-      const { calls } = core([{ method: "GET", path: "/bundles/b-ads/status", body: () => ({ ...statusBody }) }]);
+      const { calls } = core([
+        { method: "GET", path: "/bundles/b-ads", pure: true, body: () => bundleDoc },
+        {
+          method: "PUT",
+          path: "/bundles/b-ads",
+          body: (c: Call) => {
+            bundleDoc = c.body as Rec;
+            return {
+              id: "b-ads",
+              entity: bundleDoc,
+              warnings: [],
+              effects: { builds: ["b-ads"], build_definitions: { "b-ads": "def-2" }, edges: [], none: false },
+            };
+          },
+        },
+        { method: "GET", path: "/bundles/b-ads/status", body: () => ({ ...statusBody }) },
+      ]);
       renderApp("/bundles/b-ads");
       const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
       await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "failed"), T);
 
       const candidates = await screen.findByRole("table", { name: "Feeds that can be added" }, T);
       await user.click(within(candidates).getByRole("button", { name: "Add OISD small" }));
-      statusBody = { ...statusBody, desired_definition_hash: "def-2" };
       await user.click(screen.getByRole("button", { name: "Save feeds" }));
       await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting"), T);
 

@@ -310,8 +310,28 @@ export function useListsForm<K extends ListsKind>({
       const id = (values as { id?: string }).id ?? "";
       const key = followKey(id);
       const send = async (args: WriteArgs<K>) => {
-        const beforeBundle = kind === "bundles" && id ? bundleBaseline(qc.getQueryData<BundleDetail>(qk.bundle(id, "status"))) : undefined;
-        const followId = followConfigChange(key, creating ? `${what} created` : `${what} saved`, edges, beforeBundle ? { bundle: beforeBundle } : undefined);
+        const beforeBundle =
+          kind === "bundles" && id
+            ? creating
+              ? {
+                  status: "never",
+                  head: null,
+                  builtAt: null,
+                  error: null,
+                  failedAt: null,
+                  building: false,
+                  attempt: 0,
+                  builtDefinitionHash: null,
+                  attemptDefinitionHash: null,
+                  feedRuns: {},
+                  readAt: 0,
+                }
+              : bundleBaseline(qc.getQueryData<BundleDetail>(qk.bundle(id, "status")))
+            : undefined;
+        const followId = followConfigChange(key, creating ? `${what} created` : `${what} saved`, edges, {
+          ...(beforeBundle ? { bundle: beforeBundle } : {}),
+          pendingWrite: true,
+        });
         try {
           const write = (a: WriteArgs<K>) => mutation.mutateAsync(a);
           const outcome = saveOver ? await saveOver(args, write) : await write(args);

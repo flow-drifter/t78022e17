@@ -15,7 +15,6 @@ export interface BundleBuildBaseline {
   failedAt?: string | null;
   building: boolean;
   attempt?: number | null;
-  desiredDefinitionHash?: string | null;
   builtDefinitionHash?: string | null;
   attemptDefinitionHash?: string | null;
   feedRuns: Record<string, number>;
@@ -35,9 +34,11 @@ export interface Follow {
    */
   baseline?: Map<string, string | null>;
   /** What core said the save sets in motion (`Outcome.effects`), once its answer is in. */
-  effects?: { builds: string[]; edges: string[]; none: boolean };
+  effects?: { builds: string[]; build_definitions?: Record<string, string>; edges: string[]; none: boolean };
   /** For a bundle change: the bundle's build status read just before the save. */
   bundle?: BundleBuildBaseline;
+  /** True while a prestarted follow's write is still in flight (cleared by `followEffects`). */
+  pendingWrite?: boolean;
 }
 
 /** How long a rollout is polled before the page stops asking and says what is still open. */
@@ -62,9 +63,10 @@ export function startFollow(key: string, follow: Omit<Follow, "since" | "id"> & 
 /** Adds what core said the followed save sets in motion: the edges it changes, the bundles it builds. */
 export function followEffects(key: string, effects: Follow["effects"] | null | undefined, id?: number) {
   const f = follows.get(key);
-  if (!f || !effects) return;
+  if (!f) return;
   if (id !== undefined && f.id !== id) return;
-  follows.set(key, { ...f, effects });
+  if (!effects && !f.pendingWrite) return;
+  follows.set(key, { ...f, ...(effects ? { effects } : {}), pendingWrite: false });
   emit();
 }
 

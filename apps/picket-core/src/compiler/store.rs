@@ -35,6 +35,26 @@ pub fn part_kind(p: Part) -> PartKind {
     }
 }
 
+/// The terminal outcome of an explicit `Build now` request (`bundle_builds.state_json`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct BuildRequestOutcome {
+    /// Restart-safe identity `<incarnation>:<seq>` returned by `POST /bundles/{id}/build`.
+    pub id: String,
+    /// `ok` or `failed`: the outcome of the attempt that ran this request.
+    pub outcome: String,
+}
+
+/// Formats a restart-safe build request identity from the bundle incarnation and sequence.
+pub fn format_request_id(incarnation: i64, seq: u64) -> String {
+    format!("{incarnation}:{seq}")
+}
+
+/// Parses `<incarnation>:<seq>` back into `(incarnation, seq)`.
+pub fn parse_request_id(id: &str) -> Option<(i64, u64)> {
+    let (inc, seq) = id.split_once(':')?;
+    Some((inc.parse().ok()?, seq.parse().ok()?))
+}
+
 /// What a build continues from besides the head (`bundle_builds.state_json`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -53,6 +73,14 @@ pub struct BuildState {
     /// The head's side index ([`super::side_index`]): the blob its next build applies its
     /// changes to. `None`: none yet (the next build of an edge bundle is a fresh one).
     pub override_index: Option<String>,
+    /// Durable monotonic count of completed build attempts for this bundle incarnation.
+    pub attempt: u64,
+    /// The effective definition hash targeted by the most recent completed build attempt.
+    pub attempt_definition_hash: Option<String>,
+    /// Highest `Build now` request sequence accepted for this bundle incarnation.
+    pub next_request_id: u64,
+    /// Most recently completed explicit `Build now` request and its terminal outcome.
+    pub last_request: Option<BuildRequestOutcome>,
 }
 
 /// A rank: the later of a key's last hit and first seen (RFC 3339), then its hash (hex), most
@@ -98,57 +126,159 @@ pub struct BuildRow {
     pub state: BuildState,
 }
 
+fn decode_build_row(r: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<BuildRow> {
+    Ok(BuildRow {
+        feed_runs: super::spec::parse_runs(&r.get::<_, String>(offset)?),
+        definition_hash: r.get(offset + 1)?,
+        head_id: r.get(offset + 2)?,
+        built_at: r.get(offset + 3)?,
+        status: r.get(offset + 4)?,
+        error: r.get(offset + 5)?,
+        failed_at: r.get(offset + 6)?,
+        stats: r
+            .get::<_, Option<String>>(offset + 7)?
+            .and_then(|s| serde_json::from_str(&s).ok()),
+        state: r
+            .get::<_, Option<String>>(offset + 8)?
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default(),
+    })
+}
+
 pub fn build_row(c: &Connection, bundle: &str) -> rusqlite::Result<Option<BuildRow>> {
     c.query_row(
         "SELECT feed_runs_json, definition_hash, head_id, built_at, status, error, failed_at, stats_json, state_json
          FROM bundle_builds WHERE bundle_id = ?1",
         [bundle],
+        |r| decode_build_row(r, 0),
+    )
+    .optional()
+}
+
+/// Reads only a bundle's persisted [`BuildState`] (`state_json`).
+pub fn build_state(c: &Connection, bundle: &str) -> rusqlite::Result<Option<BuildState>> {
+    c.query_row(
+        "SELECT state_json FROM bundle_builds WHERE bundle_id = ?1",
+        [bundle],
         |r| {
-            Ok(BuildRow {
-                feed_runs: super::spec::parse_runs(&r.get::<_, String>(0)?),
-                definition_hash: r.get(1)?,
-                head_id: r.get(2)?,
-                built_at: r.get(3)?,
-                status: r.get(4)?,
-                error: r.get(5)?,
-                failed_at: r.get(6)?,
-                stats: r
-                    .get::<_, Option<String>>(7)?
-                    .and_then(|s| serde_json::from_str(&s).ok()),
-                state: r
-                    .get::<_, Option<String>>(8)?
-                    .and_then(|s| serde_json::from_str(&s).ok())
-                    .unwrap_or_default(),
-            })
+            Ok(r.get::<_, Option<String>>(0)?
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default())
         },
     )
     .optional()
 }
 
-/// Every bundle's build row.
+/// Every bundle's build row in a single query.
 pub fn build_rows(c: &Connection) -> rusqlite::Result<BTreeMap<String, BuildRow>> {
-    let ids: Vec<String> = {
-        let mut st = c.prepare("SELECT bundle_id FROM bundle_builds")?;
-        st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
-    };
+    let mut st = c.prepare(
+        "SELECT bundle_id, feed_runs_json, definition_hash, head_id, built_at, status, error, failed_at, stats_json, state_json
+         FROM bundle_builds",
+    )?;
     let mut out = BTreeMap::new();
-    for id in ids {
-        if let Some(r) = build_row(c, &id)? {
-            out.insert(id, r);
-        }
+    for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, decode_build_row(r, 1)?)))? {
+        let (id, b) = row?;
+        out.insert(id, b);
     }
     Ok(out)
+}
+
+/// Durably allocates the next restart-safe `Build now` request identity `(incarnation, seq)`
+/// for a live bundle, returning `None` if the bundle does not exist.
+pub fn accept_build_request(tx: &Transaction<'_>, bundle: &str) -> rusqlite::Result<Option<(i64, u64)>> {
+    let Some(inc) = incarnation(tx, bundle)? else {
+        return Ok(None);
+    };
+    let mut st = build_state(tx, bundle)?.unwrap_or_default();
+    st.next_request_id = st.next_request_id.saturating_add(1);
+    let seq = st.next_request_id;
+    let state_s = serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
+    tx.execute(
+        "INSERT INTO bundle_builds(bundle_id, status, state_json) VALUES (?1, 'never', ?2)
+         ON CONFLICT(bundle_id) DO UPDATE SET state_json = ?2",
+        params![bundle, state_s],
+    )?;
+    Ok(Some((inc, seq)))
 }
 
 /// Records a failed build: the previous version stays (bundles.md §2; core.md §9
 /// `bundle_build_failed`).
 pub fn record_failure(tx: &Transaction<'_>, bundle: &str, error: &str, now: &str) -> rusqlite::Result<()> {
+    record_failure_attempt(tx, bundle, error, now, None, None)
+}
+
+/// Records a failed build attempt together with its durable attempt count, definition hash, and
+/// optional explicit `Build now` request outcome.
+pub fn record_failure_attempt(
+    tx: &Transaction<'_>,
+    bundle: &str,
+    error: &str,
+    now: &str,
+    definition_hash: Option<String>,
+    request_seq: Option<(i64, u64)>,
+) -> rusqlite::Result<()> {
+    let current_inc = incarnation(tx, bundle)?;
+    let mut st = build_state(tx, bundle)?.unwrap_or_default();
+    st.attempt = st.attempt.saturating_add(1);
+    st.attempt_definition_hash = definition_hash;
+    if let Some((req_inc, seq)) = request_seq
+        && current_inc == Some(req_inc)
+    {
+        st.next_request_id = st.next_request_id.max(seq);
+        st.last_request = Some(BuildRequestOutcome {
+            id: format_request_id(req_inc, seq),
+            outcome: "failed".into(),
+        });
+    }
+    let state_s = serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
     tx.execute(
-        "INSERT INTO bundle_builds(bundle_id, status, error, failed_at) VALUES (?1, 'failed', ?2, ?3)
-         ON CONFLICT(bundle_id) DO UPDATE SET status = 'failed', error = ?2, failed_at = ?3",
-        params![bundle, error, now],
+        "INSERT INTO bundle_builds(bundle_id, status, error, failed_at, state_json) VALUES (?1, 'failed', ?2, ?3, ?4)
+         ON CONFLICT(bundle_id) DO UPDATE SET status = 'failed', error = ?2, failed_at = ?3, state_json = ?4",
+        params![bundle, error, now, state_s],
     )?;
     Ok(())
+}
+
+/// Records an up-to-date check attempt durably in `state_json` for the live incarnation.
+pub fn record_up_to_date(
+    tx: &Transaction<'_>,
+    bundle: &str,
+    expected_incarnation: i64,
+    definition_hash: &str,
+    request_seq: Option<(i64, u64)>,
+) -> rusqlite::Result<()> {
+    if incarnation(tx, bundle)? != Some(expected_incarnation) {
+        return Ok(());
+    }
+    let mut st = build_state(tx, bundle)?.unwrap_or_default();
+    st.attempt = st.attempt.saturating_add(1);
+    st.attempt_definition_hash = Some(definition_hash.to_string());
+    if let Some((req_inc, seq)) = request_seq
+        && req_inc == expected_incarnation
+    {
+        st.next_request_id = st.next_request_id.max(seq);
+        st.last_request = Some(BuildRequestOutcome {
+            id: format_request_id(req_inc, seq),
+            outcome: "ok".into(),
+        });
+    }
+    let state_s = serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
+    tx.execute(
+        "UPDATE bundle_builds SET state_json = ?2 WHERE bundle_id = ?1",
+        params![bundle, state_s],
+    )?;
+    Ok(())
+}
+
+/// Every live bundle's incarnation in a single query.
+pub fn incarnations(c: &Connection) -> rusqlite::Result<BTreeMap<String, i64>> {
+    let mut st = c.prepare("SELECT id, incarnation FROM bundles")?;
+    let mut out = BTreeMap::new();
+    for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+        let (id, inc) = row?;
+        out.insert(id, inc);
+    }
+    Ok(out)
 }
 
 /// The incarnation of the bundle defined as `bundle` now (`bundles.incarnation`: drawn when its

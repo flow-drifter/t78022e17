@@ -3233,6 +3233,15 @@ export interface components {
         BuildQueued: {
             bundle: string;
             queued: boolean;
+            /** @description Restart-safe identity for this accepted build request (`<incarnation>:<seq>`). */
+            request_id?: string | null;
+        };
+        /** @description The terminal outcome of an explicit `Build now` request (`bundle_builds.state_json`). */
+        BuildRequestOutcome: {
+            /** @description Restart-safe identity `<incarnation>:<seq>` returned by `POST /bundles/{id}/build`. */
+            id: string;
+            /** @description `ok` or `failed`: the outcome of the attempt that ran this request. */
+            outcome: string;
         };
         BundleDef: {
             /** @default [] */
@@ -3271,14 +3280,14 @@ export interface components {
         BundleDetail: {
             /**
              * Format: uint64
-             * @description Monotonic count of completed build attempts for this bundle in this core process
-             *     (incremented on commit, failure, and up-to-date).
+             * @description Durable monotonic count of completed build attempts for this bundle incarnation
+             *     (persisted across core restarts and cleared when the bundle retires).
              * @default 0
              */
             attempt?: number;
             /**
-             * @description The definition hash targeted by the most recent completed build attempt in this process
-             *     (or the last committed build when no attempt has finished yet and status is `ok`).
+             * @description The effective definition hash targeted by the most recent completed build attempt
+             *     (or the last committed build when no attempt hash was recorded and status is `ok`).
              */
             attempt_definition_hash?: string | null;
             /** @description The browser list's URL path, when the bundle has one. */
@@ -3289,8 +3298,6 @@ export interface components {
             /** @description The definition hash of the last committed build (null when never built). */
             built_definition_hash?: string | null;
             bundle: string;
-            /** @description The effective definition hash core currently wants built for this bundle. */
-            desired_definition_hash?: string | null;
             /**
              * @description A block bundle's last tiering dry run: how many blocks of the log window would have
              *     come from cold under its proposed split (bundles.md §2 Tiering).
@@ -3314,6 +3321,11 @@ export interface components {
             /** @description The head core names (null: no edge bundle, or none yet). */
             head?: string | null;
             ip_shards: components["schemas"]["IpShardView"][];
+            /**
+             * @description The most recently completed explicit `Build now` request and its terminal outcome,
+             *     preserved across subsequent automatic retries and core restarts.
+             */
+            last_request?: components["schemas"]["BuildRequestOutcome"] | null;
             /**
              * Format: int64
              * @description Open guardrail and build alerts of the bundle.
@@ -3396,14 +3408,14 @@ export interface components {
         BundleStatus: {
             /**
              * Format: uint64
-             * @description Monotonic count of completed build attempts for this bundle in this core process
-             *     (incremented on commit, failure, and up-to-date).
+             * @description Durable monotonic count of completed build attempts for this bundle incarnation
+             *     (persisted across core restarts and cleared when the bundle retires).
              * @default 0
              */
             attempt?: number;
             /**
-             * @description The definition hash targeted by the most recent completed build attempt in this process
-             *     (or the last committed build when no attempt has finished yet and status is `ok`).
+             * @description The effective definition hash targeted by the most recent completed build attempt
+             *     (or the last committed build when no attempt hash was recorded and status is `ok`).
              */
             attempt_definition_hash?: string | null;
             /** @description The browser list's URL path, when the bundle has one. */
@@ -3414,8 +3426,6 @@ export interface components {
             /** @description The definition hash of the last committed build (null when never built). */
             built_definition_hash?: string | null;
             bundle: string;
-            /** @description The effective definition hash core currently wants built for this bundle. */
-            desired_definition_hash?: string | null;
             error?: string | null;
             /** @description When the last failed build was recorded (RFC 3339 UTC; null unless the last build failed). */
             failed_at?: string | null;
@@ -3425,6 +3435,11 @@ export interface components {
             };
             /** @description The head core names (null: no edge bundle, or none yet). */
             head?: string | null;
+            /**
+             * @description The most recently completed explicit `Build now` request and its terminal outcome,
+             *     preserved across subsequent automatic retries and core restarts.
+             */
+            last_request?: components["schemas"]["BuildRequestOutcome"] | null;
             /**
              * Format: int64
              * @description Open guardrail and build alerts of the bundle.
@@ -4573,6 +4588,13 @@ export interface components {
          *     change and stop when it is done.
          */
         Effects: {
+            /**
+             * @description For each bundle in `builds`, the definition hash produced by this write so callers can
+             *     bind follow tracking to this write's definition rather than a later superseding edit.
+             */
+            build_definitions?: {
+                [key: string]: string;
+            };
             /**
              * @description Bundles whose definition as the compiler reads it changed (members, their rule types
              *     and tiers, the action, the limits): each is built again before its edges get it.

@@ -1717,11 +1717,36 @@
           },
           "queued": {
             "type": "boolean"
+          },
+          "request_id": {
+            "description": "Restart-safe identity for this accepted build request (`<incarnation>:<seq>`).",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
           "bundle",
           "queued"
+        ],
+        "type": "object"
+      },
+      "BuildRequestOutcome": {
+        "description": "The terminal outcome of an explicit `Build now` request (`bundle_builds.state_json`).",
+        "properties": {
+          "id": {
+            "description": "Restart-safe identity `<incarnation>:<seq>` returned by `POST /bundles/{id}/build`.",
+            "type": "string"
+          },
+          "outcome": {
+            "description": "`ok` or `failed`: the outcome of the attempt that ran this request.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "outcome"
         ],
         "type": "object"
       },
@@ -1806,13 +1831,13 @@
         "properties": {
           "attempt": {
             "default": 0,
-            "description": "Monotonic count of completed build attempts for this bundle in this core process\n(incremented on commit, failure, and up-to-date).",
+            "description": "Durable monotonic count of completed build attempts for this bundle incarnation\n(persisted across core restarts and cleared when the bundle retires).",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
           },
           "attempt_definition_hash": {
-            "description": "The definition hash targeted by the most recent completed build attempt in this process\n(or the last committed build when no attempt has finished yet and status is `ok`).",
+            "description": "The effective definition hash targeted by the most recent completed build attempt\n(or the last committed build when no attempt hash was recorded and status is `ok`).",
             "type": [
               "string",
               "null"
@@ -1844,13 +1869,6 @@
           },
           "bundle": {
             "type": "string"
-          },
-          "desired_definition_hash": {
-            "description": "The effective definition hash core currently wants built for this bundle.",
-            "type": [
-              "string",
-              "null"
-            ]
           },
           "dry_run": {
             "anyOf": [
@@ -1903,6 +1921,17 @@
               "$ref": "#/components/schemas/IpShardView"
             },
             "type": "array"
+          },
+          "last_request": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BuildRequestOutcome"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The most recently completed explicit `Build now` request and its terminal outcome,\npreserved across subsequent automatic retries and core restarts."
           },
           "open_alerts": {
             "description": "Open guardrail and build alerts of the bundle.",
@@ -2093,13 +2122,13 @@
         "properties": {
           "attempt": {
             "default": 0,
-            "description": "Monotonic count of completed build attempts for this bundle in this core process\n(incremented on commit, failure, and up-to-date).",
+            "description": "Durable monotonic count of completed build attempts for this bundle incarnation\n(persisted across core restarts and cleared when the bundle retires).",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
           },
           "attempt_definition_hash": {
-            "description": "The definition hash targeted by the most recent completed build attempt in this process\n(or the last committed build when no attempt has finished yet and status is `ok`).",
+            "description": "The effective definition hash targeted by the most recent completed build attempt\n(or the last committed build when no attempt hash was recorded and status is `ok`).",
             "type": [
               "string",
               "null"
@@ -2132,13 +2161,6 @@
           "bundle": {
             "type": "string"
           },
-          "desired_definition_hash": {
-            "description": "The effective definition hash core currently wants built for this bundle.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
           "error": {
             "type": [
               "string",
@@ -2166,6 +2188,17 @@
               "string",
               "null"
             ]
+          },
+          "last_request": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BuildRequestOutcome"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The most recently completed explicit `Build now` request and its terminal outcome,\npreserved across subsequent automatic retries and core restarts."
           },
           "open_alerts": {
             "description": "Open guardrail and build alerts of the bundle.",
@@ -4663,6 +4696,13 @@
       "Effects": {
         "description": "What a configuration change sets in motion (UI need A-3), so a page can follow exactly this\nchange and stop when it is done.",
         "properties": {
+          "build_definitions": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "For each bundle in `builds`, the definition hash produced by this write so callers can\nbind follow tracking to this write's definition rather than a later superseding edit.",
+            "type": "object"
+          },
           "builds": {
             "description": "Bundles whose definition as the compiler reads it changed (members, their rule types\nand tiers, the action, the limits): each is built again before its edges get it.",
             "items": {

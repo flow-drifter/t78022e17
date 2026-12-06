@@ -235,4 +235,74 @@ describe("Build now follows a build whose events come before its request's answe
       vi.stubGlobal("fetch", fetchMock);
     }
   }, 20000);
+
+  it("binds Build now to its durable request_id so an older run's end cannot settle it and a later retry cannot rewrite its failure", async () => {
+    const user = userEvent.setup();
+    const { fixtures } = mockApi();
+    // Incarnation > Number.MAX_SAFE_INTEGER to exercise string-preserving parsing of 64-bit SQLite random().
+    const inc = "9007199254740993";
+    const st: Record<string, unknown> = {
+      ...(fixtures["/bundles/block-common/status"] as object),
+      building: true,
+      status: "ok",
+      error: null,
+      failed_at: null,
+      attempt: 1,
+      last_request: { id: `${inc}:1`, outcome: "ok" },
+    };
+    const { calls } = mockApi([
+      {
+        method: "POST",
+        path: "/bundles/block-common/build",
+        status: 202,
+        body: () => ({ queued: true, request_id: `${inc}:2` }),
+      },
+      { method: "GET", path: "/bundles/block-common/status", body: () => ({ ...st }) },
+    ]);
+    renderApp("/bundles/block-common");
+    const buildNow = await screen.findByRole("button", { name: /Build now/ }, T);
+    openSocket();
+    await user.click(buildNow);
+    const progress = await screen.findByLabelText("Build progress", undefined, T);
+    await waitFor(() => expect(within(progress).getByText("Building now")).toBeInTheDocument(), T);
+
+    // An older run finishes and emits end/ok; status still only reflects :1, so :2 must NOT settle.
+    st.attempt = 2;
+    const statusReads = () => calls.filter((c) => c.method === "GET" && c.path === "/bundles/block-common/status").length;
+    const beforeOlderEnd = statusReads();
+    act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 900, outcome: "ok" })));
+    await waitFor(() => expect(statusReads()).toBeGreaterThan(beforeOlderEnd), T);
+    expect(within(progress).queryByText(/Finished/)).toBeNull();
+    expect(within(progress).queryByText(/Failed/)).toBeNull();
+    expect(within(progress).getByText("Building now")).toBeInTheDocument();
+
+    // The accepted request (:2) now runs and fails durably.
+    act(() => socket().emit(job("bundle_build", "block-common", "start")));
+    st.building = false;
+    st.status = "failed";
+    st.error = "out of memory";
+    st.failed_at = "2026-11-24T09:00:00.000000Z";
+    st.attempt = 3;
+    st.last_request = { id: `${inc}:2`, outcome: "failed" };
+    act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 1500, outcome: "ok" })));
+    expect(await within(progress).findByText(/Failed after 2 s/, undefined, T)).toBeInTheDocument();
+    expect(within(progress).queryByText(/Finished/)).toBeNull();
+
+    // A later automatic retry succeeds and emits end/ok while preserving last_request (:2, "failed"):
+    // Build now retains its own failed outcome instead of being rewritten to "Finished",
+    // while the bundle's Delivery to edges panel reflects the retried build's ok status.
+    st.building = false;
+    st.status = "ok";
+    st.error = null;
+    st.failed_at = null;
+    st.attempt = 4;
+    st.head = "h-retried";
+    const beforeRetryEnd = statusReads();
+    act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 400, outcome: "ok" })));
+    await waitFor(() => expect(statusReads()).toBeGreaterThan(beforeRetryEnd), T);
+    expect(within(progress).getByText(/Failed after 2 s/)).toBeInTheDocument();
+    expect(within(progress).queryByText(/Finished/)).toBeNull();
+    const chain = screen.getByRole("list", { name: "Delivery to edges" });
+    await waitFor(() => expect(within(chain).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
+  }, 20000);
 });

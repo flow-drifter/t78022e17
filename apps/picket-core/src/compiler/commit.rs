@@ -169,12 +169,12 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
         "findings_dropped": findings.dropped,
     });
     let stats_s = stats.to_string();
-    let state_s = serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
     let cold_capable = ctx.spec.cold_capable();
     let hot_over = st.tier.as_ref().is_some_and(|t| t.hot_tier_over);
     let hot_max = ctx.spec.hot_max_mib;
     // A build that just applied new cutoffs never asks for another re-rank (no loop).
     let reranked = ctx.request.rerank;
+    let request_seq = ctx.request.request_seq;
     let touched_browser = ctx.touched.browser;
     let touched_ip = ctx.touched.ip;
     let changed_keys =
@@ -342,6 +342,22 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                     published = Some(hb.id.clone());
                 }
             }
+            let cur_state = store::build_state(tx, &b)?.unwrap_or_default();
+            let mut next_state = st.clone();
+            next_state.attempt = cur_state.attempt.saturating_add(1);
+            next_state.attempt_definition_hash = Some(def_hash.clone());
+            next_state.next_request_id = cur_state.next_request_id.max(next_state.next_request_id);
+            next_state.last_request = match request_seq {
+                Some((req_inc, seq)) if req_inc == incarnation => {
+                    next_state.next_request_id = next_state.next_request_id.max(seq);
+                    Some(store::BuildRequestOutcome {
+                        id: store::format_request_id(req_inc, seq),
+                        outcome: "ok".into(),
+                    })
+                }
+                _ => cur_state.last_request,
+            };
+            let state_s = serde_json::to_string(&next_state).unwrap_or_else(|_| "{}".into());
             tx.execute(
                 "INSERT INTO bundle_builds(bundle_id, feed_runs_json, definition_hash, head_id, built_at, status, error,
                     failed_at, stats_json, state_json) VALUES (?1, ?2, ?3, ?4, ?5, 'ok', NULL, NULL, ?6, ?7)
@@ -432,7 +448,6 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
             return super::retire(cx, bundle).await;
         }
     };
-    cx.compiler.record_attempt(bundle, Some(built_hash.clone()));
     cx.alerts.announce(ch);
     tracing::info!(bundle = %bundle, mode = mode.as_str(), head = ?head_id.as_deref().map(picket_api::ids::short_id),
         changed = changed_keys, ms = picket_api::duration::as_millis_u64(started.elapsed()), "bundle built");

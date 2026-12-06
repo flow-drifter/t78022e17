@@ -169,6 +169,8 @@ pub struct Request {
     /// bundle's build found them the largest overlays on an edge past its `overlay_budget_mib`
     /// (bundles.md §5).
     pub compact: BTreeSet<String>,
+    /// Accepted UI `Build now` request `(bundle_incarnation, seq)` satisfied by this build.
+    pub request_seq: Option<(i64, u64)>,
 }
 
 impl Request {
@@ -177,6 +179,11 @@ impl Request {
         self.rerank |= o.rerank;
         self.force |= o.force;
         self.compact.extend(o.compact);
+        self.request_seq = match (self.request_seq, o.request_seq) {
+            (Some((i1, s1)), Some((i2, s2))) if i1 == i2 => Some((i1, s1.max(s2))),
+            (_, Some(r)) => Some(r),
+            (r, None) => r,
+        };
     }
 }
 
@@ -313,6 +320,8 @@ pub struct BuildJob {
     /// The effective definition hash this build attempt is compiling (captured before failures so
     /// status readers can distinguish which definition an attempt targeted).
     attempt_def_hash: Option<String>,
+    /// Explicit UI `Build now` request `(incarnation, seq)` carried by this attempt.
+    attempt_request: Option<(i64, u64)>,
     started: std::time::Instant,
     /// Holds the bundle's "building" mark; dropping it (end, failure, panic) clears it.
     guard: Option<super::RunGuard>,
@@ -326,6 +335,7 @@ impl BuildJob {
             phase: Phase::Setup,
             ctx: None,
             attempt_def_hash: None,
+            attempt_request: None,
             started: std::time::Instant::now(),
             guard: None,
         }
@@ -499,6 +509,7 @@ impl BuildJob {
         };
         self.guard = Some(guard);
         let request = self.cx.compiler.take_request(&self.bundle);
+        self.attempt_request = request.request_seq;
         if let Some(error) = self.cx.compiler.take_injected_failure(&self.bundle) {
             self.attempt_def_hash = super::commit::current_hash(&self.cx, &self.bundle).await;
             anyhow::bail!(error);
@@ -618,9 +629,28 @@ impl BuildJob {
                 && super::tier::pending_promotions(&self.cx, &self.bundle, &state).await?)
         {
             tracing::debug!(bundle = %self.bundle, "bundle up to date");
-            self.cx
-                .compiler
-                .record_attempt(&self.bundle, Some(spec.def_hash.clone()));
+            let b = self.bundle.clone();
+            let def_hash = spec.def_hash.clone();
+            let req = self.attempt_request.take();
+            let lock = Arc::clone(&self.cx.lock);
+            if let Err(e) = self
+                .cx
+                .db
+                .write(move |c| {
+                    let _held = &lock;
+                    let tx = c.transaction()?;
+                    store::record_up_to_date(&tx, &b, incarnation, &def_hash, req)?;
+                    tx.commit()?;
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await
+            {
+                tracing::warn!(
+                    bundle = %self.bundle,
+                    error = %format!("{e:#}"),
+                    "cannot record up-to-date build attempt"
+                );
+            }
             self.cx.compiler.announce(super::BuildEvent::UpToDate {
                 bundle: self.bundle.clone(),
             });
@@ -1956,6 +1986,7 @@ impl HeavyJob for BuildJob {
                     tracing::info!(bundle = %self.bundle, error = %format!("{e:#}"), "a build step failed after its bundle was deleted");
                     self.ctx = None;
                     self.attempt_def_hash = None;
+                    self.attempt_request = None;
                     self.phase = Phase::Done;
                     super::retire(&self.cx, &self.bundle).await?;
                     self.guard = None;
@@ -1964,7 +1995,14 @@ impl HeavyJob for BuildJob {
                 Err(e) => {
                     let msg = format!("{e:#}");
                     tracing::warn!(bundle = %self.bundle, error = %msg, "bundle build failed; the previous version stays");
-                    super::fail_attempt(&self.cx, &self.bundle, &msg, self.attempt_def_hash.take()).await;
+                    super::fail_attempt(
+                        &self.cx,
+                        &self.bundle,
+                        &msg,
+                        self.attempt_def_hash.take(),
+                        self.attempt_request.take(),
+                    )
+                    .await;
                     self.ctx = None;
                     self.phase = Phase::Done;
                     self.guard = None;

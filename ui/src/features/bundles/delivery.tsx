@@ -15,7 +15,7 @@ import { formatRelative } from "@/lib/format";
 import { BUNDLE_PURPOSE, label } from "@/lib/terms";
 import { FOLLOW_MAX_MS, useFollow, useFollowClock, type BundleBuildBaseline, type Follow } from "@/features/rollout/follow";
 import { bundleBaseline, bundleRollout, publishedStage, rolloutSettled, useEdgeStatuses } from "@/features/rollout/rollout";
-import type { BuildAsk, BuildProgress } from "./data";
+import { buildRequestOutcome, type BuildAsk, type BuildProgress } from "./data";
 
 /** How a profile uses a bundle: it blocks with it, allows with it, or has it on trial. */
 export type BundleUse = "block" | "allow" | "trial";
@@ -115,7 +115,9 @@ export function followBuildState(opts: {
       case "queued":
         return { waiting: true };
       case "failed":
-        return { waiting: false, failed: true };
+        return d.status === "ok" && build.ask.requestId && buildRequestOutcome(build.ask.requestId, d.last_request) === "failed"
+          ? undefined
+          : { waiting: false, failed: true };
       case "done":
         return d.status === "failed" ? { waiting: false, failed: true } : undefined;
       case "superseded":
@@ -124,6 +126,7 @@ export function followBuildState(opts: {
   }
 
   if (!follow) return undefined;
+  if (follow.pendingWrite) return { waiting: true };
   const expectsBuild = follow.effects ? follow.effects.builds.includes(id) : true;
   if (!expectsBuild) return undefined;
   if (d.building) return { waiting: true, running: true };
@@ -135,11 +138,14 @@ export function followBuildState(opts: {
     return { waiting: true };
   }
 
-  const desiredHash = d.desired_definition_hash ?? null;
+  // Bind to THIS write's definition hash from `Outcome.effects.build_definitions`, never a later
+  // superseding edit's hash: a newer change with the same feed IDs must not settle this follow.
+  const targetDefHash = follow.effects?.build_definitions?.[id] ?? null;
   const builtHash = d.built_definition_hash ?? null;
   const attemptHash = d.attempt_definition_hash ?? null;
-  const staleAttemptDef = desiredHash !== null && attemptHash !== null && attemptHash !== desiredHash;
-  const staleBuiltDef = desiredHash !== null && builtHash !== null && builtHash !== desiredHash;
+  const wrongAttemptDef = targetDefHash !== null && attemptHash !== null && attemptHash !== targetDefHash;
+  const wrongBuiltDef = targetDefHash !== null && builtHash !== null && builtHash !== targetDefHash;
+  const matchedAttemptDef = targetDefHash !== null && attemptHash === targetDefHash;
 
   if (report?.phase === "start") {
     if (!reportOver(report, read, d.building)) return { waiting: true, running: true };
@@ -149,7 +155,7 @@ export function followBuildState(opts: {
     // so an `end` event waits for a status refetch sent after it arrived before judging the outcome.
     if (read > 0 && read <= report.seen) return { waiting: true };
     if (report.outcome === "failed") {
-      return staleAttemptDef ? { waiting: true } : { waiting: false, failed: true };
+      return wrongAttemptDef ? { waiting: true } : { waiting: false, failed: true };
     }
     // Scheduler `end`/`ok`: fall through to determine the actual outcome from `d`, so neither a
     // compiler failure nor a delayed prior `end`/`ok` settles this save falsely.
@@ -166,16 +172,20 @@ export function followBuildState(opts: {
     (report?.phase === "start" && reportOver(report, read, d.building));
 
   if (d.status === "failed") {
-    if (staleAttemptDef) return { waiting: true };
+    if (wrongAttemptDef) return { waiting: true };
+    if (targetDefHash !== null && attemptHash === null && !attemptAdvanced && !failedAtChanged) {
+      return { waiting: true };
+    }
     const isNewFailure =
       attemptAdvanced ||
       failedAtChanged ||
+      (baseline === null && (matchedAttemptDef || (!d.built_at && !d.head))) ||
       (!sameAttempt && endedFromRunning) ||
       (!sameAttempt && baseline !== null && (baseline.status !== "failed" || (d.error ?? null) !== baseline.error));
     return isNewFailure ? { waiting: false, failed: true } : { waiting: true };
   }
   if (d.status === "never" || !d.built_at) return { waiting: true };
-  if (unbuilt || staleBuiltDef || staleAttemptDef) return { waiting: true };
+  if (unbuilt || wrongBuiltDef || wrongAttemptDef) return { waiting: true };
 
   const samePreviousOk =
     !attemptAdvanced &&
@@ -236,7 +246,19 @@ export function BundleDelivery({
   }>({ followId: null, settled: false, sawBuilding: false, buildingSeenAt: 0, fallbackBaseline: null });
   const reset = track.followId !== followId;
   const settled = reset ? false : track.settled;
-  const fallbackBaseline = reset ? (follow && !follow.bundle ? (bundleBaseline(d) ?? null) : null) : track.fallbackBaseline;
+  // Never adopt a first-build failure recorded before navigation (or a build already matching
+  // this write's own definition hash) as a pre-save baseline.
+  const targetDefHash = follow?.effects?.build_definitions?.[id] ?? null;
+  const isOwnOutcomeWithoutBaseline =
+    targetDefHash !== null
+      ? d.attempt_definition_hash === targetDefHash ||
+        (d.attempt_definition_hash == null && d.status === "failed" && !d.built_at && !d.head)
+      : d.status === "failed" && !d.built_at && !d.head;
+  const fallbackBaseline = reset
+    ? follow && !follow.bundle && !isOwnOutcomeWithoutBaseline
+      ? (bundleBaseline(d) ?? null)
+      : null
+    : track.fallbackBaseline;
   const baseline = follow?.bundle ?? fallbackBaseline;
   const read = readOrder(d);
   const isPostBaselineRead = baseline === null || baseline.readAt === 0 || read === 0 || read > baseline.readAt;

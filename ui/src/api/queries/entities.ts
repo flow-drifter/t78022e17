@@ -1,11 +1,64 @@
 // Config entities: reads, and writes serialised per entity.
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import * as React from "react";
+import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { deepEqual } from "@/lib/merge";
 import { createEntity, deleteEntity, entityId, getEntity, listEntities, updateEntity, type EntityKind, type EntityTypes, type SaveFlags } from "../entities";
 import { StaleEntity } from "../errors";
 import { client, unwrap } from "../http";
+import { nextOrder } from "../order";
 import type { Outcome } from "../types";
 import { qk } from "./keys";
+
+interface EntityReadStore {
+  /** Highest `nextOrder()` at which a successful GET of `${kind}/${id}` started. */
+  started: Map<string, number>;
+  listeners: Set<() => void>;
+}
+
+const entityReads = new WeakMap<QueryClient, EntityReadStore>();
+
+function readStoreOf(qc: QueryClient): EntityReadStore {
+  let s = entityReads.get(qc);
+  if (!s) {
+    s = { started: new Map(), listeners: new Set() };
+    entityReads.set(qc, s);
+  }
+  return s;
+}
+
+function recordEntityRead(qc: QueryClient, kind: EntityKind, id: string, startedAt: number) {
+  const s = readStoreOf(qc);
+  const k = entityKey(kind, id);
+  const prev = s.started.get(k) ?? 0;
+  if (startedAt > prev) {
+    s.started.set(k, startedAt);
+    s.listeners.forEach((fn) => fn());
+  }
+}
+
+/** Highest page order (`api/order.ts`) at which a successful `GET` of `(kind, id)` started in `qc`. */
+export function latestEntityReadOrder(qc: QueryClient, kind: EntityKind, id: string): number {
+  return readStoreOf(qc).started.get(entityKey(kind, id)) ?? 0;
+}
+
+/**
+ * Subscribes to the newest successful `GET` start order for `(kind, id)` in this QueryClient.
+ * Survives TanStack Query cache GC so conflict guards can require a fresh read started strictly
+ * after a conflict even across remounts or GC.
+ */
+export function useEntityReadOrder(kind: EntityKind, id: string | undefined): number {
+  const qc = useQueryClient();
+  const k = id ? entityKey(kind, id) : "";
+  return React.useSyncExternalStore(
+    (fn) => {
+      const s = readStoreOf(qc);
+      s.listeners.add(fn);
+      return () => void s.listeners.delete(fn);
+    },
+    () => (k ? (readStoreOf(qc).started.get(k) ?? 0) : 0),
+    () => 0,
+  );
+}
 
 export function useEntities<K extends EntityKind>(kind: K, opts: { enabled?: boolean; refetchInterval?: number } = {}) {
   return useQuery({
@@ -19,7 +72,12 @@ export function useEntities<K extends EntityKind>(kind: K, opts: { enabled?: boo
 export function useEntity<K extends EntityKind>(kind: K, id: string | undefined) {
   return useQuery({
     queryKey: qk.entity(kind, id ?? ""),
-    queryFn: ({ signal }) => getEntity(kind, id ?? "", signal),
+    queryFn: async ({ client: queryClient, signal }) => {
+      const startedAt = nextOrder();
+      const v = await getEntity(kind, id ?? "", signal);
+      if (!signal.aborted) recordEntityRead(queryClient, kind, id ?? "", startedAt);
+      return v;
+    },
     enabled: !!id,
   });
 }

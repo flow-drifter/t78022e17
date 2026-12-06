@@ -1,9 +1,10 @@
 // A trial's page (DESIGN §9 journey 5, §11 area 2): what a block bundle would have blocked in a
 // profile, how far those figures go, and the decision to stop or enforce it, against core's
 // captured trial results (test/core-w5.ts).
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { qk } from "@/api/queries";
 import { W5 } from "@/test/core-w5";
 import { reply, type Call } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
@@ -439,5 +440,98 @@ describe("deciding a trial", () => {
     await user.click(within(again).getByRole("button", { name: "Enforce for the whole profile" }));
     await waitFor(() => expect(puts(c.calls)).toHaveLength(1), T);
     expect(puts(c.calls)[0]!.body).toMatchObject({ name: "Children", block: ["block-extra", "block-common", "block-new"], trial_bundles: ["block-extra"] });
+  });
+
+  it("does not release a trial conflict guard on a pre-conflict read, and releases cleanly after cache GC", async () => {
+    const user = userEvent.setup();
+    let failRefetch = false;
+    let conflictReadSeen = false;
+    let holdPreConflict = false;
+    let preConflictStarted = false;
+    let releasePreConflict!: () => void;
+    const preConflictGate = new Promise<void>((r) => (releasePreConflict = r));
+    let currentKids: Rec = { ...KIDS, trial_bundles: ["block-new", "block-extra"] };
+    const def: Rec = { ...DEFAULT, trial_bundles: ["block-new"] };
+    const c = core([def, VALIDATOR, currentKids], [
+      {
+        method: "GET",
+        path: "/profiles/kids",
+        body: () => {
+          if (failRefetch) {
+            if (!conflictReadSeen) {
+              conflictReadSeen = true;
+              return currentKids;
+            }
+            return reply(503, { error: { code: "unavailable", message: "core is busy" } });
+          }
+          return currentKids;
+        },
+      },
+    ]);
+    vi.stubGlobal("fetch", async (req: Request) => {
+      if (holdPreConflict && req.method === "GET" && new URL(req.url).pathname.endsWith("/profiles/kids")) {
+        holdPreConflict = false;
+        preConflictStarted = true;
+        const staleSnapshot = { ...KIDS, trial_bundles: ["block-new", "block-extra"] };
+        await preConflictGate;
+        return new Response(JSON.stringify(staleSnapshot), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return c.fetchMock(req);
+    });
+    try {
+      const { router, queryClient } = renderApp(TRIAL);
+      await screen.findByRole("button", { name: "Enforce…" }, T);
+      // Perform an extra read before the conflict so TanStack Query's dataUpdateCount reaches 2
+      // (verifying that GC resetting dataUpdateCount back to 1 will not wedge the guard later).
+      await act(async () => {
+        await queryClient.refetchQueries({ queryKey: qk.entity("profiles", "kids") });
+      });
+
+      // Start an in-flight GET /profiles/kids strictly BEFORE the conflict occurs.
+      holdPreConflict = true;
+      void queryClient.refetchQueries({ queryKey: qk.entity("profiles", "kids") });
+      await waitFor(() => expect(preConflictStarted).toBe(true), T);
+
+      await user.click(screen.getByRole("button", { name: "Enforce…" }));
+      const dialog = await screen.findByRole("alertdialog", { name: "Enforce block-new for the whole profile Kids?" }, T);
+
+      // Profile changed elsewhere and post-conflict refetches fail.
+      currentKids = { ...currentKids, name: "Children", block: ["block-extra", "block-common"] };
+      c.elsewhere("kids", () => currentKids);
+      failRefetch = true;
+      await user.click(within(dialog).getByRole("button", { name: "Enforce for the whole profile" }));
+      expect(await screen.findByRole("alert", undefined, T)).toHaveTextContent(/It could not be read again, so this decision waits until a fresh read succeeds\./);
+
+      // Releasing the pre-conflict GET (which started before StaleEntity) must NOT release the conflict guard.
+      await act(async () => {
+        releasePreConflict();
+        await new Promise((r) => setTimeout(r, 50));
+      });
+      expect(screen.getByRole("alert")).toHaveTextContent(/It could not be read again, so this decision waits until a fresh read succeeds\./);
+      expect(screen.getByRole("button", { name: "Enforce…" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Stop trial…" })).toBeDisabled();
+      expect(puts(c.calls)).toHaveLength(0);
+
+      // Navigate away and simulate TanStack Query cache GC removing the cached profile query.
+      await act(() => router.navigate({ to: "/profiles/$profileId/trials/$bundleId", params: { profileId: "default", bundleId: "block-new" } }));
+      await waitFor(() => expect(screen.getByRole("link", { name: "Profile: default" })).toBeInTheDocument(), T);
+      act(() => {
+        queryClient.removeQueries({ queryKey: qk.entity("profiles", "kids") });
+      });
+
+      // Once core recovers and we navigate back after cache GC, the single fresh post-conflict GET
+      // (dataUpdateCount === 1) must cleanly release the guard instead of staying wedged.
+      failRefetch = false;
+      await act(() => router.navigate({ to: "/profiles/$profileId/trials/$bundleId", params: { profileId: "kids", bundleId: "block-new" } }));
+      await waitFor(() => expect(screen.getByRole("link", { name: "Profile: kids" })).toBeInTheDocument(), T);
+      await waitFor(() => expect(screen.getByRole("button", { name: "Enforce…" })).toBeEnabled(), T);
+      await user.click(screen.getByRole("button", { name: "Enforce…" }));
+      const again = await screen.findByRole("alertdialog", { name: "Enforce block-new for the whole profile Children?" }, T);
+      await user.click(within(again).getByRole("button", { name: "Enforce for the whole profile" }));
+      await waitFor(() => expect(puts(c.calls)).toHaveLength(1), T);
+      expect(puts(c.calls)[0]!.body).toMatchObject({ name: "Children", block: ["block-extra", "block-common", "block-new"], trial_bundles: ["block-extra"] });
+    } finally {
+      vi.stubGlobal("fetch", c.fetchMock);
+    }
   });
 });
