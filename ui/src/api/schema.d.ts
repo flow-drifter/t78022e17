@@ -1493,7 +1493,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Discard the held or rejected update (#126): the feed keeps what it has, a gate change no longer judges it again, and feed_held is resolved; answers the run's row, also to a retried discard (even while a run of the feed is in progress). 409 busy while a run of the feed is in progress, superseded when it is not the newest download, not_waiting for a run that does not wait */
+        /** Discard the held or rejected update. The feed keeps its current content and resolves feed_held. Once the discard commits, a retry returns the saved run even while the feed is busy. An overlapping request before commit can return 409 busy. A newer download can return superseded, and a run that is no longer waiting can return not_waiting. */
         post: operations["discardFeedRun"];
         delete?: never;
         options?: never;
@@ -14298,7 +14298,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
-            /** @description busy (never for a retried discard), superseded or not_waiting */
+            /** @description busy before the discard commits, superseded or not_waiting */
             409: {
                 headers: {
                     [name: string]: unknown;

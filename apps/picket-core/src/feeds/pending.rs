@@ -19,9 +19,10 @@
 //! - **Discard** (`POST …/discard`) ends the wait: a held update becomes rejected (gate
 //!   `discarded`), a rejected one is marked so a gate change no longer judges it again; the
 //!   feed keeps what it had and its `feed_held` alert is resolved. It takes the feed for the
-//!   write, so while a run of the feed is in progress or queued it is `409 busy`; a retried
-//!   discard answers the row its first one saved, even then (a read: it neither waits for nor
-//!   takes the feed).
+//!   write, so while a run of the feed is in progress or queued it is `409 busy`. Once a
+//!   discard has committed, a retry answers the row it saved, even then (a read: it neither
+//!   waits for nor takes the feed); a request overlapping one not yet committed is still
+//!   `409 busy`.
 //!
 //! Every end of a wait is recorded on the run's row ([`Resolution`]), and a waiting run that is
 //! applied moves to a new id with `source_run` naming the old one, which `GET
@@ -399,14 +400,34 @@ pub async fn accept(s: &SharedState, feed: &str, run: i64, blob: String) -> ApiR
     })
 }
 
-/// The feed's run `run` when a discard already ended its wait: what a retried discard answers.
-/// A read, so a run of the feed in progress doesn't hold it up.
+/// The feed's run `run` when a committed discard ended its wait: what a retried discard answers
+/// while the feed is busy. A read, so a run of the feed in progress doesn't hold it up. Only the
+/// row of this feed with this id is read, and only its resolution is decoded before it is known
+/// to be discarded: another feed's run, or one not discarded (whatever else its row holds),
+/// leaves the answer `409 busy`.
 async fn discarded(s: &SharedState, feed: &str, run: i64) -> ApiResult<Option<RunRow>> {
     let f = feed.to_string();
+    let sql = format!(
+        "SELECT {} FROM feed_runs WHERE id = ?1 AND feed_id = ?2",
+        store::RUN_COLUMNS
+    );
     let row =
-        s.db.read(move |c| Ok::<_, anyhow::Error>(store::run_by_id(c, run)?.filter(|r| r.feed_id == f)))
-            .await?;
-    Ok(row.filter(|r| r.resolution.as_ref().is_some_and(|r| r.how == "discarded")))
+        s.db.read(move |c| {
+            c.query_row(&sql, params![run, f], |row| {
+                let rusqlite::types::ValueRef::Text(bytes) = row.get_ref("resolution_json")? else {
+                    return Ok(None);
+                };
+                if serde_json::from_slice::<Resolution>(bytes).is_ok_and(|r| r.how == "discarded") {
+                    return store::row_to_run(row).map(Some);
+                }
+                Ok(None)
+            })
+            .optional()
+            .map(Option::flatten)
+            .map_err(anyhow::Error::from)
+        })
+        .await?;
+    Ok(row)
 }
 
 /// `POST /feeds/{id}/runs/{run}/discard`: the run's row as it is now.
@@ -414,8 +435,9 @@ pub async fn discard(s: &SharedState, feed: &str, run: i64) -> ApiResult<RunRow>
     // The feed is taken for the write, so no run of it (an accept, a confirmation) judges the
     // update while it is discarded.
     if !s.feeds.try_take(feed) {
-        // A retried discard writes nothing: it answers the row its first one saved even while a
-        // run holds the feed (#115), as it does below when the feed is free.
+        // A retried discard writes nothing: once a discard committed, it answers the row that
+        // discard saved even while a run holds the feed (#115), as it does below when the feed
+        // is free. Before that commit, an overlapping request is busy.
         if let Some(row) = discarded(s, feed, run).await? {
             return Ok(row);
         }
