@@ -532,10 +532,11 @@ e2_at() { # core base URL, package-transitions.py arguments
 # Reads the first line of a file directly when the current user can read it (e.g.
 # the non-root contents stage), and uses as_root for root-owned lifecycle files.
 read_first_line() { # path
-	if [ -f "$1" ] && [ -r "$1" ]; then
-		head -n 1 "$1"
+	first_line_path=$1
+	if [ -f "$first_line_path" ] && [ -r "$first_line_path" ]; then
+		head -n 1 "$first_line_path"
 	else
-		as_root head -n 1 "$1"
+		as_root head -n 1 "$first_line_path"
 	fi
 }
 
