@@ -259,7 +259,10 @@ impl Hub {
         // The new registry first, then the sessions: a session registering meanwhile either sees
         // the new registry (and is refused) or is closed below (it checks under the same lock).
         {
-            let mut g = self.registry_gen.lock().unwrap_or_else(|p| p.into_inner());
+            let mut g = self
+                .registry_gen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.registry.store(Arc::new(map));
             *g += 1;
         }
@@ -287,7 +290,10 @@ impl Hub {
     /// The registry's refresh count: read it before the database read that
     /// [`Hub::note_registered`] reports.
     pub fn registry_generation(&self) -> u64 {
-        *self.registry_gen.lock().unwrap_or_else(|p| p.into_inner())
+        *self
+            .registry_gen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Adds an edge the database says is registered (the edge port's admission) to the registry
@@ -297,7 +303,10 @@ impl Hub {
     /// generation on too: an old key read just before a key change committed, and noted after
     /// the new key was, would otherwise put the old key back (#102).
     pub fn note_registered(&self, e: &Registered, generation: u64) {
-        let mut g = self.registry_gen.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self
+            .registry_gen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if *g != generation || self.registry.load().get(&e.fingerprint) == Some(e) {
             return;
         }
