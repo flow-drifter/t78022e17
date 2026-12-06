@@ -2434,6 +2434,113 @@ async fn hellos_from_a_replaced_key_spend_none_of_the_edges_tokens() {
     );
 }
 
+/// Sends a hello on each of `edge`'s waiting sessions at once; each is closed for its key (1008),
+/// none for the rate (1013).
+async fn refused_for_the_key(edge: &FakeEdge, waiting: &mut [common::edge::Ws]) {
+    for (i, ws) in waiting.iter_mut().enumerate() {
+        send(ws, json!({"type": "hello", "data": hello(&format!("{}-{i}", edge.id))})).await;
+    }
+    for ws in waiting.iter_mut() {
+        assert_eq!(common::edge::close_code(ws).await, Some(1008), "closed for the key");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_change_takes_effect_with_its_commit() {
+    // #102: the key registry refreshes on the writer with the commit, so a replaced key, or a
+    // deleted edge's, is refused from the moment the change commits. Its hellos, all sent at
+    // once, are each closed for the key (1008), never for the rate (1013): none registers or
+    // spends the edge's tokens on a registry the change hasn't reached, and the new key gets its
+    // session.
+    let c = common::start_core(plain()).await;
+    let hub = &c.state.edges.hub;
+    let burst = picket_core::edges::hub::HELLO_BURST as usize;
+
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let mut waiting = Vec::new();
+    for _ in 0..burst {
+        waiting.push(a.connect().await);
+    }
+    let new = FakeEdge::new(&c, "edge-a");
+    replace_key(&c, &a.id, &new.fingerprint).await;
+    assert!(
+        !hub.pins(&a.id, &a.fingerprint),
+        "the old key is refused as soon as the change commits"
+    );
+    assert!(hub.pins(&a.id, &new.fingerprint));
+    refused_for_the_key(&a, &mut waiting).await;
+    assert_eq!(hub.hellos_refused(), 0, "refused for the key, never for the rate");
+    let mut ws = new.connect().await;
+    send(&mut ws, json!({"type": "hello", "data": hello("b1")})).await;
+    assert!(
+        common::edge::recv_type(&mut ws, "welcome").await.is_some(),
+        "the new key gets its session"
+    );
+
+    let d = FakeEdge::registered(&c, "edge-d").await;
+    let mut waiting = Vec::new();
+    for _ in 0..burst {
+        waiting.push(d.connect().await);
+    }
+    c.state
+        .config
+        .apply(EntityKind::Edge, Op::Delete(d.id.clone()), Actor::cli(), None)
+        .await
+        .unwrap();
+    assert!(
+        !hub.pins(&d.id, &d.fingerprint),
+        "a deleted edge's key is refused as soon as the deletion commits"
+    );
+    refused_for_the_key(&d, &mut waiting).await;
+    assert_eq!(hub.hellos_refused(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_registry_asks_the_database() {
+    // #102: when a commit's refresh fails, the registry may still pin a replaced key. Marked
+    // stale, it vouches for nothing: the old key's hellos are closed for the key (1008) before
+    // they take a token, the new key and another edge get their sessions, confirmed by the
+    // database.
+    let c = common::start_core(plain()).await;
+    let hub = &c.state.edges.hub;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let b = FakeEdge::registered(&c, "edge-b").await;
+    let mut waiting = Vec::new();
+    for _ in 0..picket_core::edges::hub::HELLO_BURST as usize {
+        waiting.push(a.connect().await);
+    }
+    let new = FakeEdge::new(&c, "edge-a");
+    replace_key(&c, &a.id, &new.fingerprint).await;
+    // The watch has handled the change, so nothing refreshes the registry below.
+    let committed = *c.state.config.subscribe().borrow();
+    let mut seen = c.state.edges.config_seen.subscribe();
+    tokio::time::timeout(Duration::from_secs(10), seen.wait_for(|g| *g >= committed))
+        .await
+        .expect("the edge watch handles the key change")
+        .unwrap();
+    // The registry as a failed refresh leaves it: the old key still pinned, marked stale.
+    hub.note_registered(
+        &picket_core::edges::hub::Registered {
+            id: a.id.clone(),
+            name: "edge-a".into(),
+            fingerprint: a.fingerprint.clone(),
+        },
+        &hub.registry_generation(),
+    );
+    hub.mark_registry_stale();
+    assert!(hub.pins(&a.id, &a.fingerprint) && hub.registry_stale());
+    refused_for_the_key(&a, &mut waiting).await;
+    assert_eq!(hub.hellos_refused(), 0, "refused for the key, never for the rate");
+    for (edge, boot) in [(&new, "n1"), (&b, "b1")] {
+        let mut ws = edge.connect().await;
+        send(&mut ws, json!({"type": "hello", "data": hello(boot)})).await;
+        assert!(
+            common::edge::recv_type(&mut ws, "welcome").await.is_some(),
+            "{boot}: confirmed by the database"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_heartbeat_interval_runs_from_arrival_not_from_a_late_commit() {
     // README §2 Bounded, api.md §3 (CC7): a heartbeat is stored when the interval has passed

@@ -25,7 +25,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
@@ -194,6 +194,20 @@ pub struct Registered {
     pub fingerprint: String,
 }
 
+/// Where the registry stood when an admission read the database ([`Hub::registry_generation`]):
+/// its refreshes, and the notes each edge has had since the last one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RegistryGeneration {
+    refreshes: u64,
+    notes: Arc<HashMap<String, u64>>,
+}
+
+impl RegistryGeneration {
+    fn notes_of(&self, edge: &str) -> u64 {
+        self.notes.get(edge).copied().unwrap_or(0)
+    }
+}
+
 /// Sessions, live state and the key registry.
 pub struct Hub {
     sessions: Mutex<HashMap<String, Slot>>,
@@ -201,9 +215,12 @@ pub struct Hub {
     next: AtomicU64,
     /// Fingerprint → edge, refreshed from `edges` after every configuration commit.
     registry: ArcSwap<HashMap<String, Registered>>,
-    /// Counts registry refreshes; held while the registry is replaced, so an admission's early
-    /// entry and a refresh never interleave.
-    registry_gen: Mutex<u64>,
+    /// What the registry has been through; held while the registry is replaced, so an
+    /// admission's early entry and a refresh never interleave.
+    registry_gen: Mutex<RegistryGeneration>,
+    /// Set when a commit's refresh failed: the registry may still hold a key the commit replaced
+    /// or deleted, so admissions ask the database instead until a refresh succeeds.
+    registry_stale: AtomicBool,
     sessions_replaced: AtomicU64,
     /// When each edge's last heartbeat was stored (monotonic).
     stored_heartbeat: Mutex<HashMap<String, tokio::time::Instant>>,
@@ -220,7 +237,8 @@ impl Default for Hub {
             live: Default::default(),
             next: AtomicU64::new(0),
             registry: Default::default(),
-            registry_gen: Mutex::new(0),
+            registry_gen: Default::default(),
+            registry_stale: AtomicBool::new(false),
             sessions_replaced: AtomicU64::new(0),
             stored_heartbeat: Default::default(),
             heartbeat_every_ms: AtomicU64::new(picket_api::duration::as_millis_u64(HEARTBEAT_STORE_EVERY)),
@@ -241,27 +259,76 @@ impl Hub {
     /// changed (api.md §1 Key change: the old key is refused from now on).
     pub fn refresh_registry(&self, c: &Connection) -> rusqlite::Result<()> {
         let mut st = c.prepare("SELECT id, name, key_sha256 FROM edges")?;
-        let map: HashMap<String, Registered> = st
-            .query_map([], |r| {
-                Ok(Registered {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    fingerprint: r.get(2)?,
-                })
-            })?
-            .filter_map(Result::ok)
-            .map(|e| (e.fingerprint.clone(), e))
-            .collect();
+        let mut map: HashMap<String, Registered> = HashMap::new();
+        let mut unreadable = None;
+        for row in st.query_map([], |r| {
+            Ok(Registered {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                fingerprint: r.get(2)?,
+            })
+        })? {
+            match row {
+                Ok(e) => {
+                    map.insert(e.fingerprint.clone(), e);
+                }
+                Err(e) => {
+                    unreadable.get_or_insert(e);
+                }
+            }
+        }
         let by_id: HashMap<String, String> = map
             .values()
             .map(|e| (e.id.clone(), e.fingerprint.clone()))
             .collect();
+        // A row that can't be read fails the refresh (the registry stays as it was, marked
+        // stale), never a map missing that edge, which would read as its deletion. The rows that
+        // were read still end the sessions of keys they replaced, as a full refresh would; and
+        // the ids and keys, read on their own, end the sessions of edges deleted and of an
+        // unreadable row's edge whose key is readable and changed. Only an edge whose key can't
+        // be read keeps its session; so does every edge missing from the rows when an id can't
+        // be read either, as a deleted edge can't be told from it then.
+        if let Some(e) = unreadable {
+            let present: Option<HashMap<String, Option<String>>> = c
+                .prepare("SELECT id, key_sha256 FROM edges")
+                .and_then(|mut st| {
+                    st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1).ok())))?
+                        .collect::<rusqlite::Result<_>>()
+                })
+                .ok();
+            if let Ok(mut s) = self.sessions.lock() {
+                s.retain(|edge, slot| {
+                    let keep = match (by_id.get(edge), &present) {
+                        (Some(fp), _) => *fp == slot.fingerprint,
+                        (None, None) => true,
+                        (None, Some(p)) => match p.get(edge) {
+                            None => false,
+                            Some(Some(key)) => *key == slot.fingerprint,
+                            Some(None) => true,
+                        },
+                    };
+                    if !keep {
+                        slot.close.cancel();
+                    }
+                    keep
+                });
+            }
+            if let (Some(p), Ok(mut l)) = (&present, self.live.lock()) {
+                l.retain(|edge, _| p.contains_key(edge));
+            }
+            return Err(e);
+        }
         // The new registry first, then the sessions: a session registering meanwhile either sees
         // the new registry (and is refused) or is closed below (it checks under the same lock).
         {
-            let mut g = self.registry_gen.lock().unwrap_or_else(|p| p.into_inner());
+            let mut g = self
+                .registry_gen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.registry.store(Arc::new(map));
-            *g += 1;
+            g.refreshes += 1;
+            g.notes = Default::default();
+            self.registry_stale.store(false, Ordering::Release);
         }
         if let Ok(mut s) = self.sessions.lock() {
             s.retain(|edge, slot| {
@@ -284,26 +351,74 @@ impl Hub {
         Ok(())
     }
 
-    /// The registry's refresh count: read it before the database read that
+    /// Where the registry stands: read it before the database read that
     /// [`Hub::note_registered`] reports.
-    pub fn registry_generation(&self) -> u64 {
-        *self.registry_gen.lock().unwrap_or_else(|p| p.into_inner())
+    pub fn registry_generation(&self) -> RegistryGeneration {
+        self.registry_gen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Adds an edge the database says is registered (the edge port's admission) to the registry
     /// before the next refresh would. `generation` is [`Hub::registry_generation`] from before
-    /// that database read: when a refresh ran since, the read may predate a key change the
-    /// refresh already applied, so nothing is added (the refresh's registry is newer).
-    pub fn note_registered(&self, e: &Registered, generation: u64) {
-        let g = self.registry_gen.lock().unwrap_or_else(|p| p.into_inner());
-        if *g != generation || self.registry.load().get(&e.fingerprint) == Some(e) {
+    /// that database read. When a refresh ran since, or a failed one ([`Hub::mark_registry_stale`]),
+    /// or another note for the same edge, the read may predate a key change already applied, so
+    /// nothing is added (that registry is newer). Without the last, an old key read just before a
+    /// key change committed, and noted after the new key was, would put the old key back (#102).
+    /// Notes for other edges don't count: they can't change this edge's key.
+    pub fn note_registered(&self, e: &Registered, generation: &RegistryGeneration) {
+        let mut g = self
+            .registry_gen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.refreshes != generation.refreshes
+            || g.notes_of(&e.id) != generation.notes_of(&e.id)
+            || self.registry.load().get(&e.fingerprint) == Some(e)
+        {
             return;
         }
         let mut m = HashMap::clone(&self.registry.load());
         m.retain(|_, v| v.id != e.id);
         m.insert(e.fingerprint.clone(), e.clone());
         self.registry.store(Arc::new(m));
+        *Arc::make_mut(&mut g.notes).entry(e.id.clone()).or_default() += 1;
         drop(g);
+    }
+
+    /// A commit's refresh failed: until a refresh succeeds the registry may hold a key the commit
+    /// replaced or deleted, so admissions ask the database ([`Hub::registry_stale`]), and a
+    /// database read from before the commit can't be noted.
+    /// Set under the sessions lock, as [`Hub::register`] checks it: a session registers either
+    /// before the mark, as a hello just before the commit would, or sees it.
+    pub fn mark_registry_stale(&self) {
+        let _sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut g = self
+            .registry_gen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.refreshes += 1;
+        g.notes = Default::default();
+        self.registry_stale.store(true, Ordering::Release);
+    }
+
+    /// What the registry says of `fingerprint`, read as one registry with its stale mark (under
+    /// the lock every change to either holds): `None` while it's stale and vouches for nothing,
+    /// so the caller asks the database; else the edge holding the key, if any.
+    pub fn vouched(&self, fingerprint: &str) -> Option<Option<Registered>> {
+        let _g = self
+            .registry_gen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (!self.registry_stale()).then(|| self.registered(fingerprint))
+    }
+
+    /// True from a failed refresh ([`Hub::mark_registry_stale`]) until one succeeds.
+    pub fn registry_stale(&self) -> bool {
+        self.registry_stale.load(Ordering::Acquire)
     }
 
     /// True while the registry pins `fingerprint` to `edge`.
@@ -343,17 +458,33 @@ impl Hub {
     /// check runs under the sessions lock, after which a registry refresh closes the session.
     /// Only then does the hello take one of the edge's tokens ([`Hub::admit_hello`]), so hellos
     /// of a replaced key never spend the edge's share (README §2, Bounded), and a refused hello
-    /// replaces nothing.
+    /// replaces nothing. While the registry is stale ([`Hub::registry_stale`]) its pins vouch for
+    /// nothing: only a key the database confirmed during this hello registers, `confirmed` being
+    /// [`Hub::registry_generation`] from before that read, and only while no refresh (failed or
+    /// not) has run since: a read from before a key change's commit confirms nothing.
     pub fn register(
         &self,
         edge: &str,
         fingerprint: &str,
+        confirmed: Option<&RegistryGeneration>,
         addr: SocketAddr,
         boot: &str,
     ) -> Result<SessionHandle, Refused> {
         let mut sessions = self.sessions.lock().map_err(|_| Refused::NotRegistered)?;
-        if !self.pins(edge, fingerprint) {
-            return Err(Refused::NotRegistered);
+        {
+            // One view of the registry: a refresh replaces the map, moves the count on and clears
+            // the stale mark under this lock, a note replaces the map under it, and the stale mark
+            // is set under it (and the sessions lock held here). So the pin, the mark and the
+            // count read below are the same registry's, never an old pin with a newer mark.
+            let g = self
+                .registry_gen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !self.pins(edge, fingerprint)
+                || (self.registry_stale() && confirmed.is_none_or(|c| c.refreshes != g.refreshes))
+            {
+                return Err(Refused::NotRegistered);
+            }
         }
         if !self.admit_hello(edge) {
             return Err(Refused::TooManyHellos);
@@ -638,7 +769,7 @@ mod tests {
         };
         let seen = hub.registry_generation();
         hub.refresh_registry(&edges(&[("e1", "SHA256:new")])).unwrap();
-        hub.note_registered(&old, seen);
+        hub.note_registered(&old, &seen);
         assert!(hub.registered("SHA256:old").is_none());
         assert!(hub.pins("e1", "SHA256:new"));
         // Without a refresh in between, the note is kept.
@@ -648,8 +779,125 @@ mod tests {
             name: "e2".into(),
             fingerprint: "SHA256:e2".into(),
         };
-        hub.note_registered(&other, seen);
+        hub.note_registered(&other, &seen);
         assert!(hub.pins("e2", "SHA256:e2"));
+    }
+
+    #[test]
+    fn notes_for_one_edge_never_restore_its_old_key_nor_drop_another_edges() {
+        // #102: an old key read before a key change and noted after the new key was is dropped
+        // (with no refresh between them: the commit's refresh failed), while a note for another
+        // edge read at the same time still lands.
+        let hub = Hub::new();
+        hub.refresh_registry(&edges(&[])).unwrap();
+        let reg = |id: &str, fp: &str| Registered {
+            id: id.into(),
+            name: id.into(),
+            fingerprint: fp.into(),
+        };
+        let (old_read, new_read, other_read) = (
+            hub.registry_generation(),
+            hub.registry_generation(),
+            hub.registry_generation(),
+        );
+        hub.note_registered(&reg("e1", "SHA256:new"), &new_read);
+        hub.note_registered(&reg("e1", "SHA256:old"), &old_read);
+        hub.note_registered(&reg("e2", "SHA256:e2"), &other_read);
+        assert!(hub.pins("e1", "SHA256:new"));
+        assert!(hub.registered("SHA256:old").is_none());
+        assert!(hub.pins("e2", "SHA256:e2"), "another edge's note still lands");
+    }
+
+    #[test]
+    fn a_row_that_cant_be_read_fails_the_refresh() {
+        // #102: a refresh missing an edge would read as its deletion (its session closed, its
+        // retention input gone) and clear the stale mark: a row that can't be read fails it.
+        let hub = Hub::new();
+        hub.refresh_registry(&edges(&[
+            ("e1", "SHA256:e1"),
+            ("e2", "SHA256:e2"),
+            ("e3", "SHA256:e3"),
+            ("e4", "SHA256:e4"),
+        ]))
+        .unwrap();
+        let rotated = hub.register("e1", "SHA256:e1", None, addr(), "b1").unwrap();
+        let unread = hub.register("e2", "SHA256:e2", None, addr(), "b1").unwrap();
+        let deleted = hub.register("e3", "SHA256:e3", None, addr(), "b1").unwrap();
+        let unread_rotated = hub.register("e4", "SHA256:e4", None, addr(), "b1").unwrap();
+        let c = edges(&[("e1", "SHA256:e1-new")]);
+        c.execute("INSERT INTO edges VALUES ('e2', NULL, 'SHA256:e2')", [])
+            .unwrap();
+        c.execute("INSERT INTO edges VALUES ('e4', NULL, 'SHA256:e4-new')", [])
+            .unwrap();
+        assert!(hub.refresh_registry(&c).is_err());
+        assert!(hub.pins("e2", "SHA256:e2"), "the registry stays as it was");
+        assert!(
+            rotated.close.is_cancelled(),
+            "a key the rows read replaced still ends its session"
+        );
+        assert!(
+            deleted.close.is_cancelled(),
+            "an edge deleted still ends its session"
+        );
+        assert!(
+            unread_rotated.close.is_cancelled(),
+            "an unreadable row whose key reads and changed still ends its session"
+        );
+        assert!(
+            !unread.close.is_cancelled(),
+            "an edge whose row wasn't read keeps its session"
+        );
+        assert_eq!(
+            hub.vouched("SHA256:e2").flatten().map(|r| r.id),
+            Some("e2".into())
+        );
+        hub.mark_registry_stale();
+        assert!(hub.vouched("SHA256:e2").is_none(), "stale: vouches for nothing");
+    }
+
+    #[test]
+    fn a_failed_refresh_marks_the_registry_stale_until_one_succeeds() {
+        // #102: a read from before a commit whose refresh failed is never noted, and admissions
+        // ask the database until a refresh succeeds.
+        let hub = Hub::new();
+        hub.refresh_registry(&edges(&[("e1", "SHA256:old")])).unwrap();
+        let before = hub.registry_generation();
+        hub.mark_registry_stale();
+        assert!(hub.registry_stale());
+        hub.note_registered(
+            &Registered {
+                id: "e2".into(),
+                name: "e2".into(),
+                fingerprint: "SHA256:e2".into(),
+            },
+            &before,
+        );
+        assert!(
+            hub.registered("SHA256:e2").is_none(),
+            "read before the failed refresh"
+        );
+        // Its pins vouch for nothing: a hello that found its key pinned before the mark (and so
+        // asked no database), or whose database read came before it, is refused when it
+        // registers after it, before it takes a token; only a key the database confirmed since
+        // registers.
+        assert_eq!(
+            hub.register("e1", "SHA256:old", None, addr(), "b1").err(),
+            Some(Refused::NotRegistered)
+        );
+        assert_eq!(
+            hub.register("e1", "SHA256:old", Some(&before), addr(), "b1")
+                .err(),
+            Some(Refused::NotRegistered),
+            "confirmed by a read from before the mark"
+        );
+        let since = hub.registry_generation();
+        assert!(
+            hub.register("e1", "SHA256:old", Some(&since), addr(), "b2")
+                .is_ok()
+        );
+        hub.refresh_registry(&edges(&[("e1", "SHA256:new")])).unwrap();
+        assert!(!hub.registry_stale());
+        assert!(hub.pins("e1", "SHA256:new"));
     }
 
     #[test]
@@ -659,19 +907,19 @@ mod tests {
         let hub = Hub::new();
         hub.refresh_registry(&edges(&[("e1", "SHA256:old"), ("e2", "SHA256:e2")]))
             .unwrap();
-        let before = hub.register("e1", "SHA256:old", addr(), "b1").unwrap();
+        let before = hub.register("e1", "SHA256:old", None, addr(), "b1").unwrap();
         hub.refresh_registry(&edges(&[("e1", "SHA256:new")])).unwrap();
         assert!(before.close.is_cancelled());
         assert_eq!(
-            hub.register("e1", "SHA256:old", addr(), "b1").err(),
+            hub.register("e1", "SHA256:old", None, addr(), "b1").err(),
             Some(Refused::NotRegistered)
         );
         assert_eq!(
-            hub.register("e2", "SHA256:e2", addr(), "b1").err(),
+            hub.register("e2", "SHA256:e2", None, addr(), "b1").err(),
             Some(Refused::NotRegistered),
             "deleted"
         );
-        assert!(hub.register("e1", "SHA256:new", addr(), "b2").is_ok());
+        assert!(hub.register("e1", "SHA256:new", None, addr(), "b2").is_ok());
     }
 
     #[test]

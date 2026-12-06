@@ -103,7 +103,14 @@ pub struct ConfigStore {
     generation: Arc<watch::Sender<u64>>,
     /// Reads the shared references again after a publication failed to ([`Publisher`]).
     refs_retry: Arc<RefsRetry>,
+    /// Runs on the writer after every commit, before the generation moves on ([`Self::on_commit`]).
+    on_commit: Arc<std::sync::OnceLock<CommitHook>>,
 }
+
+/// State another part of core keeps from core.db and must never let lag a commit: it reads it
+/// again on the writer, from the connection that just committed, before anything sees the new
+/// generation ([`ConfigStore::on_commit`]).
+pub type CommitHook = Arc<dyn Fn(&rusqlite::Connection) + Send + Sync>;
 
 /// Reading the shared references again, in the background, after a commit's publication failed
 /// to read them: until a read succeeds, core's resolver and the cross-check stay stopped and the
@@ -229,7 +236,19 @@ impl ConfigStore {
                 running: Default::default(),
                 settings,
             }),
+            on_commit: Default::default(),
         }
+    }
+
+    /// Installs the hook every later commit runs on the writer, right after it commits: before the
+    /// settings and the shared references are read again, and before the generation moves on. One
+    /// per store; a
+    /// second install is ignored (false). The edge runtime refreshes its key registry here, so a
+    /// replaced or deleted key stops working with the commit that replaced it (api.md §1 Key
+    /// change), not when a task woken by the generation gets round to it (#102).
+    #[must_use = "a hook that isn't installed never runs"]
+    pub fn on_commit(&self, hook: CommitHook) -> bool {
+        self.on_commit.set(hook).is_ok()
     }
 
     /// Reads the shared references from core.db (at start; commits publish them afterwards).
@@ -286,6 +305,7 @@ impl ConfigStore {
             generation: self.generation.clone(),
             db: self.db.clone(),
             retry: self.refs_retry.clone(),
+            on_commit: self.on_commit.clone(),
         }
     }
 
@@ -493,9 +513,11 @@ impl ConfigStore {
                 if !after(&out) {
                     return Ok::<_, CoreError>((out, false));
                 }
+                // The hook first, as every publication runs it, then the settings read back.
+                p.run_hook(c);
                 let settings = crate::settings::load(c);
                 let failed = settings.as_ref().err().map(|e| format!("{e:#}"));
-                p.publish_read(c, Some(settings));
+                p.publish_after_hook(c, Some(settings));
                 if let Some(e) = failed {
                     return Err(CoreError::Other(anyhow::anyhow!(
                         "the change was committed, but its settings couldn't be read back ({e}); core stops what depends on them until they are"
@@ -620,6 +642,7 @@ struct Publisher {
     generation: Arc<watch::Sender<u64>>,
     db: Db,
     retry: Arc<RefsRetry>,
+    on_commit: Arc<std::sync::OnceLock<CommitHook>>,
 }
 
 impl Publisher {
@@ -634,6 +657,21 @@ impl Publisher {
     /// fails closed with the references, so the runtime never pairs the commit's references with
     /// the settings from before it; both are read again in the background ([`RefsRetry`]).
     fn publish_read(&self, c: &rusqlite::Connection, settings: Option<anyhow::Result<Settings>>) {
+        self.run_hook(c);
+        self.publish_after_hook(c, settings);
+    }
+
+    /// The commit hook ([`ConfigStore::on_commit`]), once per publication and first: ahead of
+    /// the settings and the shared references, which it needs neither of, since the sooner it
+    /// runs after the commit the less a revoked key can do.
+    fn run_hook(&self, c: &rusqlite::Connection) {
+        if let Some(hook) = self.on_commit.get() {
+            hook(c);
+        }
+    }
+
+    /// [`Publisher::publish_read`] once [`Publisher::run_hook`] has run.
+    fn publish_after_hook(&self, c: &rusqlite::Connection, settings: Option<anyhow::Result<Settings>>) {
         // Unread references mean an earlier publication failed to read them or its settings: the
         // settings running may be older than what is committed, so this one reads them too
         // rather than pairing the committed references with them.
@@ -714,6 +752,33 @@ mod tests {
         assert_eq!(c.settings().web.allow_networks, private);
         assert!(c.refs().allow.web.contains(&"10.0.0.0/8".parse().unwrap()));
         assert!(gen_rx.has_changed().unwrap(), "subscribers are told");
+    }
+
+    /// The commit hook runs on the writer with each commit, before subscribers hear of it, and
+    /// only one can be installed (#102: edges' key registry follows the commit itself).
+    #[tokio::test]
+    async fn the_commit_hook_runs_before_the_generation_moves_on() {
+        let (_d, c) = store();
+        let mut gen_rx = c.subscribe();
+        // Each run records whether the generation had already moved on when it ran.
+        let runs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (seen, early) = (runs.clone(), c.subscribe());
+        assert!(c.on_commit(Arc::new(move |_| {
+            seen.lock().unwrap().push(early.has_changed().unwrap());
+        })));
+        assert!(!c.on_commit(Arc::new(|_| {})), "a second hook is refused");
+        c.patch_settings(
+            serde_json::json!({"web": {"allow_networks": [{"network": "private"}]}}),
+            Actor::cli(),
+        )
+        .await
+        .unwrap();
+        gen_rx.changed().await.unwrap();
+        assert_eq!(
+            *runs.lock().unwrap(),
+            [false],
+            "ran once, before the generation moved on"
+        );
     }
 
     /// A publication that can't read the shared references fails closed, and they are read
