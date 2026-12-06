@@ -1,9 +1,10 @@
 //! Settings (core.md §11) with their defaults, typed accessors and validation.
 //!
 //! Stored in `core.db` `settings(key, value_json)`, one row per setting key in [`KEYS`] (dotted
-//! paths such as `web.port`, or whole objects such as `crosscheck`). A missing row means the
-//! default. The UI API reads the whole nested [`Settings`] and writes a partial nested object;
-//! `null` at a setting key resets it to its default.
+//! paths such as `web.port`, or whole objects such as `resolver`). A missing row means the
+//! default, so a setting nobody set follows a release's new default (#71). The UI API reads the
+//! whole nested [`Settings`] and writes a partial nested object; `null` at a setting key resets
+//! it to its default, and `null` at a section (`{"crosscheck": null}`) resets every key in it.
 //!
 //! Cross-entity rules (`default_profile`, `dnssec.group`, `web.names` under `lanca.zones`,
 //! the cross-check resolver's independence from the upstreams) are checked with the whole model
@@ -67,7 +68,12 @@ pub const KEYS: &[&str] = &[
     "dnssec.group",
     "dnssec.dedupe_window",
     "dnssec.max_per_minute",
-    "crosscheck",
+    "crosscheck.enabled",
+    "crosscheck.group",
+    "crosscheck.negative",
+    "crosscheck.sinkhole",
+    "crosscheck.dedupe_window",
+    "crosscheck.max_per_minute",
     "alerts.evidence_per_alert",
     "alerts.evidence_total_mib",
     "alerts.delays",
@@ -698,10 +704,18 @@ fn collect_changes(v: &Value, prefix: &str, out: &mut Vec<RowChange>) -> Result<
         } else {
             format!("{prefix}.{k}")
         };
+        let section = format!("{key}.");
         if KEYS.contains(&key.as_str()) {
             out.push((key, if val.is_null() { None } else { Some(val.clone()) }));
-        } else if KEYS.iter().any(|known| known.starts_with(&format!("{key}."))) && val.is_object() {
+        } else if KEYS.iter().any(|known| known.starts_with(&section)) && val.is_object() {
             collect_changes(val, &key, out)?;
+        } else if val.is_null() && KEYS.iter().any(|known| known.starts_with(&section)) {
+            // A section reset: every key under it back to its default.
+            out.extend(
+                KEYS.iter()
+                    .filter(|known| known.starts_with(&section))
+                    .map(|known| ((*known).to_string(), None)),
+            );
         } else {
             bail!("unknown setting {key}");
         }
@@ -920,13 +934,16 @@ pub fn validate(s: &Settings) -> Vec<SettingIssue> {
     }
     let c = &s.crosscheck;
     match c.group.as_deref().map(str::trim) {
-        Some("") => err("crosscheck", "name the cross-check's upstream group".into()),
-        None if c.enabled => err("crosscheck", "the cross-check needs an upstream group".into()),
+        Some("") => err("crosscheck.group", "name the cross-check's upstream group".into()),
+        None if c.enabled => err(
+            "crosscheck.group",
+            "the cross-check needs an upstream group".into(),
+        ),
         _ => {}
     }
-    check_window("crosscheck", c.dedupe_window, &mut err);
+    check_window("crosscheck.dedupe_window", c.dedupe_window, &mut err);
     if !(1..=100_000).contains(&c.max_per_minute) {
-        err("crosscheck", "max_per_minute must be between 1 and 100000".into());
+        err("crosscheck.max_per_minute", "must be between 1 and 100000".into());
     }
     if !(10..=100_000).contains(&s.alerts.evidence_per_alert) {
         err(
@@ -1132,11 +1149,25 @@ mod tests {
         assert!(s4.crosscheck.enabled);
         assert_eq!(s4.crosscheck.group.as_deref(), Some("quad9-10"));
         assert!(validate(&s4).is_empty());
-        let (s5, _) = apply_patch(&s, &serde_json::json!({"crosscheck": {"enabled": true}}), false).unwrap();
+        let (s5, rows) =
+            apply_patch(&s, &serde_json::json!({"crosscheck": {"enabled": true}}), false).unwrap();
         assert!(
             validate(&s5)
                 .iter()
-                .any(|(k, m)| k == "crosscheck" && m.contains("upstream group"))
+                .any(|(k, m)| k == "crosscheck.group" && m.contains("upstream group"))
+        );
+        // #71: one field is one row; the others keep following their defaults.
+        assert_eq!(
+            rows,
+            [("crosscheck.enabled".to_string(), Some(serde_json::json!(true)))]
+        );
+        // A section reset puts every key in it back.
+        let (s6, rows) = apply_patch(&s4, &serde_json::json!({"crosscheck": null}), false).unwrap();
+        assert_eq!(s6.crosscheck, Crosscheck::default());
+        assert_eq!(rows.len(), 6);
+        assert!(
+            rows.iter()
+                .all(|(k, v)| k.starts_with("crosscheck.") && v.is_none())
         );
     }
 
@@ -1152,7 +1183,12 @@ mod tests {
         }];
         let issues = validate(&s);
         let keys: Vec<&str> = issues.iter().map(|(k, _)| k.as_str()).collect();
-        for k in ["web.names", "edge_api.port", "crosscheck", "edges.min_firmware"] {
+        for k in [
+            "web.names",
+            "edge_api.port",
+            "crosscheck.group",
+            "edges.min_firmware",
+        ] {
             assert!(keys.contains(&k), "{k} in {issues:?}");
         }
     }

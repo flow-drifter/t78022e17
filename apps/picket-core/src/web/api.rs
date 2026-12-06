@@ -593,9 +593,11 @@ async fn add_edge(
     peer: Option<axum::Extension<PeerAddr>>,
     ApiJson(body): ApiJson<Value>,
 ) -> ApiResult<Response> {
-    let edge: EdgeDef =
-        serde_json::from_value(body).map_err(|e| ApiError::unprocessable(format!("invalid edge: {e}")))?;
-    let out = crate::edges::add(&s.config, edge, actor(peer)).await?;
+    // The body is the edge's intent (#71): a setting it leaves out inherits.
+    if !body.is_object() {
+        return Err(ApiError::unprocessable("invalid edge: a JSON object"));
+    }
+    let out = crate::edges::add_intent(&s.config, body, actor(peer)).await?;
     Ok((StatusCode::CREATED, Json(out)).into_response())
 }
 
@@ -1030,12 +1032,9 @@ async fn approve_pending(
     ApiJson(body): ApiJson<ApproveEdge>,
 ) -> ApiResult<Response> {
     let key = fp_from_path(&fp)?;
-    let edge = EdgeDef {
-        name: body.name,
-        platform: body.platform.unwrap_or_default(),
-        ..Default::default()
-    };
-    let out = crate::edges::approve_pending(&s.config, &key, edge, actor(peer)).await?;
+    // The edge's intent (#71): its name and platform; every setting inherits.
+    let edge = serde_json::json!({"name": body.name, "platform": body.platform.unwrap_or_default()});
+    let out = crate::edges::approve_pending_intent(&s.config, &key, edge, actor(peer)).await?;
     Ok((StatusCode::CREATED, Json(out)).into_response())
 }
 
@@ -2148,6 +2147,7 @@ pub fn routes() -> Routes {
         .merge(crate::logs::api::routes())
         .merge(crate::lookups::api::routes())
         .merge(crate::web::net_live::routes())
+        .merge(crate::web::local_live::routes())
         .merge(crate::dnssec::api::routes())
         .merge(crate::alerts::kinds::routes())
 }

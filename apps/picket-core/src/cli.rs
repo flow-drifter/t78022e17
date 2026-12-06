@@ -562,16 +562,12 @@ fn edges_add(
         serde_json::from_value(serde_json::Value::String(platform.into()))
             .map_err(|_| ExitError::new(2, "--platform is unifi or debian"))?;
     let key = crate::edges::normalize_key(key).map_err(|e| ExitError::new(2, e.to_string()))?;
-    let edge = crate::config::model::EdgeDef {
-        name: name.into(),
-        key: key.clone(),
-        platform,
-        ..Default::default()
-    };
+    // The edge's intent (#71): every setting inherits.
+    let edge = serde_json::json!({"name": name, "key": key, "platform": platform});
     let opts = crate::db::DbOptions::core(data_dir);
     let mut conn =
         crate::db::open_connection(&opts, 2048).map_err(|e| ExitError::new(1, format!("{e:#}")))?;
-    let body = serde_json::to_value(&edge).map_err(|e| ExitError::new(1, e.to_string()))?;
+    let body = edge;
     let out = crate::config::store::with_tx(&mut conn, |tx| {
         let out = crate::config::store::apply_selected(
             tx,

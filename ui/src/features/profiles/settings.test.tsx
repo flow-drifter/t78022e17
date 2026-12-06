@@ -46,7 +46,8 @@ describe("a profile's settings", () => {
     expect(fieldOf("Blocked reply lifetime")).toHaveTextContent("Default would be 10 seconds.");
     // Closed again, the section names what is set in it.
     await user.click(screen.getByRole("button", { name: /^Blocked replies/, expanded: true }));
-    expect(section(/^Blocked replies/)).toHaveTextContent("Changed from default: Blocked reply lifetime 60 seconds");
+    // A blocked reply is set here whole (#71): its type with its lifetime.
+    expect(section(/^Blocked replies/)).toHaveTextContent(/Changed from default: .*Blocked reply lifetime 60 seconds/);
     await user.click(section(/^Blocked replies/));
     await user.click(screen.getByRole("button", { name: "Reset Blocked reply lifetime" }));
     expect(screen.getByLabelText("Blocked reply lifetime")).toHaveValue(10);
@@ -134,7 +135,9 @@ describe("a profile's settings", () => {
 
     await user.click(screen.getByRole("button", { name: "Save profile" }));
     await waitFor(() => expect(puts(calls)).toHaveLength(1), T);
-    expect((puts(calls)[0]!.body as Rec).firewall).toMatchObject({ add_entries: true, grace_s: 300, confirm_before_answer: true });
+    // What is set here (#71): the answers opening the firewall are inherited, so not sent.
+    expect((puts(calls)[0]!.body as Rec).firewall).toMatchObject({ grace_s: 300, confirm_before_answer: true });
+    expect((puts(calls)[0]!.body as Rec).firewall).not.toHaveProperty("add_entries");
   });
 
   it("says which lookup providers alert now when the setting means every security provider", async () => {
@@ -205,7 +208,8 @@ describe("the limits core checks on every save", () => {
     await waitFor(() => expect(puts(calls)).toHaveLength(1), T);
     const body = puts(calls)[0]!.body as Rec;
     // The saved profile's limits, and core's default grace is what the saved profile had.
-    expect(body.temporary_allows).toEqual({ self_service: false, ips: false, max_active: 7, max_duration: "2h", rate_per_hour: 3 });
+    // What the profile sets here (#71): its own limits and the switch just turned; addresses inherit.
+    expect(body.temporary_allows).toEqual({ self_service: false, max_active: 7, max_duration: "2h", rate_per_hour: 3 });
     expect(body.firewall).toMatchObject({ add_entries: false, grace_s: 120 });
     expect(JSON.stringify(body)).not.toMatch(/"(max_active|rate_per_hour|grace_s)":null/);
     expect(await screen.findByText("Profile saved", undefined, T)).toBeInTheDocument();

@@ -497,9 +497,26 @@ pub fn normalize_key(key: &str) -> CoreResult<String> {
 }
 
 /// Registers an edge by name and key (UI "Edges → Add", `picket-core edges add`).
-pub async fn add(config: &ConfigStore, mut edge: EdgeDef, actor: Actor) -> CoreResult<Outcome> {
-    edge.key = normalize_key(&edge.key)?;
+pub async fn add(config: &ConfigStore, edge: EdgeDef, actor: Actor) -> CoreResult<Outcome> {
     let body = serde_json::to_value(&edge).map_err(anyhow::Error::from)?;
+    add_intent(config, body, actor).await
+}
+
+/// [`add`] with the edge as `POST edges` takes it: its intent (#71, `config::edge_live`), so a
+/// setting it leaves out follows the release's defaults and its platform's.
+pub async fn add_intent(
+    config: &ConfigStore,
+    mut body: serde_json::Value,
+    actor: Actor,
+) -> CoreResult<Outcome> {
+    let key = body
+        .get("key")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let key = normalize_key(key)?;
+    if let Some(o) = body.as_object_mut() {
+        o.insert("key".into(), serde_json::Value::String(key));
+    }
     // The save also drops the key from the pending list, in its transaction.
     config
         .apply(EntityKind::Edge, Op::Create(body), actor, None)
@@ -594,7 +611,19 @@ pub async fn delete_pending(db: &Db, key: &str) -> CoreResult<bool> {
 pub async fn approve_pending(
     config: &ConfigStore,
     key: &str,
-    mut edge: EdgeDef,
+    edge: EdgeDef,
+    actor: Actor,
+) -> CoreResult<Outcome> {
+    let body = serde_json::to_value(&edge).map_err(anyhow::Error::from)?;
+    approve_pending_intent(config, key, body, actor).await
+}
+
+/// [`approve_pending`] with the edge's intent (#71): what the approval names, and nothing the
+/// edge would otherwise inherit.
+pub async fn approve_pending_intent(
+    config: &ConfigStore,
+    key: &str,
+    mut body: serde_json::Value,
     actor: Actor,
 ) -> CoreResult<Outcome> {
     let key = normalize_key(key)?;
@@ -614,8 +643,10 @@ pub async fn approve_pending(
     if !exists {
         return Err(CoreError::NotFound("no pending edge with that key".into()));
     }
-    edge.key = key;
-    add(config, edge, actor).await
+    if let Some(o) = body.as_object_mut() {
+        o.insert("key".into(), serde_json::Value::String(key));
+    }
+    add_intent(config, body, actor).await
 }
 
 /// The registered edge holding `key`, if any (the edge API pins by it).

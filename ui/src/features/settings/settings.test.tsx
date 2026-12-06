@@ -509,7 +509,8 @@ describe("the tabs", () => {
     expect(screen.queryByText("Core refuses this group for the cross-check")).toBeNull();
     await save(user);
     await waitFor(() => expect(puts(calls)).toHaveLength(1), T);
-    expect(puts(calls)[0]!.body).toEqual({ crosscheck: { ...VIEW.settings.crosscheck, enabled: true, group: "quad9" } });
+    // #71: the cross-check's fields are stored one by one; the ones that changed are sent.
+    expect(puts(calls)[0]!.body).toEqual({ crosscheck: { enabled: true, group: "quad9" } });
   });
 
   it("Audits names the DNSSEC audit's upstream group: Cloudflare's by default, any encrypted group, with no listener or source addresses (#72)", async () => {

@@ -204,6 +204,41 @@ fn leaves(v: &Value, prefix: &str, declared: &[&str], out: &mut Vec<String>) {
     }
 }
 
+/// A stored intent's first path outside `known`, at any depth down to a declared leaf (`leaves`:
+/// its path and the keys it may hold), by dotted path: a field no release reads is refused
+/// rather than stored.
+pub fn unknown_path(
+    stored: &Value,
+    known: &Value,
+    leaves: &[(&str, &[&str])],
+    prefix: &str,
+) -> Option<String> {
+    let (Some(s), Some(k)) = (stored.as_object(), known.as_object()) else {
+        return None;
+    };
+    for (key, v) in s {
+        let path = join(prefix, key);
+        if let Some((_, keys)) = leaves.iter().find(|(p, _)| *p == path) {
+            if let Some(o) = v.as_object()
+                && let Some(x) = o.keys().find(|x| !keys.contains(&x.as_str()))
+            {
+                return Some(join(&path, x));
+            }
+            continue;
+        }
+        match k.get(key) {
+            None => return Some(path),
+            Some(kv) if kv.is_object() => {
+                if let Some(p) = unknown_path(v, kv, leaves, &path) {
+                    return Some(p);
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    None
+}
+
 /// An object resolved from its layers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Resolved {

@@ -4,11 +4,11 @@
 // list, who a profile reaches, and how far a trial's figures can be trusted.
 import type { Provenance } from "@/components/patterns/setting-field";
 import type { DataValue } from "@/components/patterns/data-state";
-import type { BundleDef, BundleStatus, ClientDef, ConfigChange, ListenerDef, LookupProviderDef, ProfileDef, SeenDevice, SourceRef } from "@/api/types";
+import type { BundleDef, BundleStatus, ClientDef, ConfigChange, ListenerDef, LookupProviderDef, ProfileDef, ResolvedView, SeenDevice, SourceRef } from "@/api/types";
 import { formatNumber, parseDuration } from "@/lib/format";
 import { isProfileId, profileIdFromName } from "@/lib/ids";
 import { deepEqual } from "@/lib/merge";
-import { schemaDefault, schemaProvenance } from "@/lib/provenance";
+import { schemaDefault } from "@/lib/provenance";
 import { BLOCK_RESPONSE, CATEGORY, FW_GRANULARITY, FW_CONFIRM, FW_ON_FULL, LOOKUP_TIMING, PRIVATE_REVERSE, QUERY_LOG, RESPONSE_CHECKS, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { devicesUsingProfile } from "@/features/devices/protection";
@@ -48,12 +48,88 @@ export interface ProfileValues {
   /** Networks and client entries, as references (decision record 0220, "Networks"). */
   admitted_sources: SourceRef[];
   browser_list: { enabled: boolean };
+  /**
+   * The behaviour the profile sets here (#71, core's `config::profile_live`), by intent path
+   * (`query_log`, `firewall.grace_s`, a whole `block_response` or `ttl`), sorted. Everything else
+   * it inherits from the release's defaults, and a save leaves it out.
+   */
+  $overrides: string[];
+}
+
+// ---------------------------------------------------------------------------------------------
+// Live defaults (#71, decision record 0220): a profile stores its intent.
+
+/** A profile's identity and relationships: never inherited, always sent. */
+export const PROFILE_MANAGED = ["id", "name", "admitted_sources", "allow", "block", "upstream_group", "forward_zones", "lookup_providers", "trial_bundles"] as const;
+
+/** The objects a profile sets or inherits whole. */
+export const PROFILE_LEAVES = ["block_response", "ttl"] as const;
+
+const isManaged = (top: string) => (PROFILE_MANAGED as readonly string[]).includes(top) || top === "system";
+
+/** The intent path a field's value is set under: the whole object for a leaf; null for an identity or relationship field. */
+export function overrideKey(path: string): string | null {
+  const top = path.split(".")[0] ?? path;
+  if (isManaged(top)) return null;
+  if ((PROFILE_LEAVES as readonly string[]).includes(top)) return top;
+  return path;
+}
+
+const isPlainObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
+
+/** The paths a stored intent sets (core's `stored`), in the form's terms: a leaf whole, managed fields left out. */
+export function overridesOf(stored: unknown): string[] {
+  const out = new Set<string>();
+  const walk = (v: unknown, prefix: string) => {
+    if (prefix && overrideKey(prefix) === null) return;
+    if (prefix && (PROFILE_LEAVES as readonly string[]).includes(prefix)) {
+      out.add(prefix);
+      return;
+    }
+    if (isPlainObject(v) && Object.keys(v).length > 0) {
+      for (const [k, x] of Object.entries(v)) walk(x, prefix ? `${prefix}.${k}` : k);
+    } else if (prefix) out.add(prefix);
+  };
+  walk(stored, "");
+  return [...out].sort((a, b) => a.localeCompare(b));
+}
+
+/** Whether the profile sets the value at a field path here (it, or the leaf around it). */
+export function isSet(path: string, v: Pick<ProfileValues, "$overrides">): boolean {
+  const key = overrideKey(path);
+  if (key === null) return false;
+  return v.$overrides.some((o) => o === key || o.startsWith(`${key}.`) || key.startsWith(`${o}.`));
+}
+
+/** The form's values with the path set here, or no longer set here. */
+export function withOverride(v: ProfileValues, path: string, set: boolean): ProfileValues {
+  const key = overrideKey(path);
+  if (key === null) return v;
+  const rest = v.$overrides.filter((o) => o !== key && !o.startsWith(`${key}.`));
+  const next = set ? [...rest, key].sort((a, b) => a.localeCompare(b)) : rest;
+  return deepEqual(next, v.$overrides) ? v : { ...v, $overrides: next };
+}
+
+/**
+ * A whole profile as its intent (#71): its identity and relationships from `p`, and only the
+ * behaviour its stored intent (core's `stored`) sets, so a change that moves a bundle (a trial
+ * enforced or stopped) never turns what the profile inherits into an override.
+ */
+export function intentOf(p: ProfileDef, stored: unknown): ProfileDef {
+  const out: Record<string, unknown> = isPlainObject(stored) ? { ...stored } : {};
+  for (const k of PROFILE_MANAGED) if (p[k] !== undefined) out[k] = p[k];
+  return out;
+}
+
+/** What a profile inherits (core's `inherited`, or the release's defaults for a new one), as the form holds it. */
+export function inheritedValues(view: Pick<ResolvedView, "inherited"> | undefined): ProfileValues {
+  return valuesOf((view?.inherited as Partial<ProfileDef> | undefined) ?? undefined);
 }
 
 const DEFAULTS = schemaDefault(PROFILE_SCHEMA) as Required<ProfileDef>;
 
-/** The profile's values with core's defaults where it sets none. */
-export function valuesOf(p: Partial<ProfileDef> | undefined): ProfileValues {
+/** The profile's values with core's defaults where it sets none, and the paths it sets here (`$overrides`). */
+export function valuesOf(p: Partial<ProfileDef> | undefined, overrides: readonly string[] = []): ProfileValues {
   const d = DEFAULTS;
   const br = { ...d.block_response, ...(p?.block_response ?? {}) };
   const by = { ...d.temporary_allows, ...(p?.temporary_allows ?? {}) };
@@ -82,11 +158,14 @@ export function valuesOf(p: Partial<ProfileDef> | undefined): ProfileValues {
     ttl: { min: ttl.min ?? 0, max: ttl.max ?? 300 },
     admitted_sources: (p?.admitted_sources ?? d.admitted_sources).map((r) => ({ ...r })),
     browser_list: { enabled: p?.browser_list?.enabled ?? false },
+    $overrides: [...overrides].sort((a, b) => a.localeCompare(b)),
   };
 }
 
 /**
- * What a save sends: the saved profile's own keys kept (`system`), the form's values on top.
+ * What a save sends (#71): the profile's intent, its identity and relationships and the paths it
+ * sets here, so what it leaves out keeps following the release's defaults and saving an
+ * unrelated edit never turns an inherited value into an override.
  *
  * Core reads a profile's limits as plain numbers and a plain duration and checks every one of
  * them whatever the profile's other choices are, so an empty one is a save refused with "invalid
@@ -98,10 +177,32 @@ export function valuesOf(p: Partial<ProfileDef> | undefined): ProfileValues {
  */
 export function bodyOf(v: ProfileValues, saved?: ProfileDef): ProfileDef {
   const sent = soundValues(v, saved);
-  return { ...(saved ?? {}), ...sent, name: sent.name.trim() } as ProfileDef;
+  const body: Record<string, unknown> = {};
+  for (const k of PROFILE_MANAGED) body[k] = k === "name" ? sent.name.trim() : sent[k];
+  for (const path of sent.$overrides) {
+    const value = valueAt(sent, path);
+    if (value === undefined) continue;
+    const keys = path.split(".");
+    let cur = body;
+    for (const k of keys.slice(0, -1)) {
+      if (!isPlainObject(cur[k])) cur[k] = {};
+      cur = cur[k] as Record<string, unknown>;
+    }
+    const last = keys[keys.length - 1] ?? path;
+    cur[last] = path === "block_response" ? blockResponseOf(sent.block_response) : value;
+  }
+  return body;
 }
 
-/** A copy to start a new profile from: everything but what identifies the original. */
+/** A blocked reply as core stores it: the addresses only where they are given. */
+function blockResponseOf(b: ProfileValues["block_response"]): Record<string, unknown> {
+  const out: Record<string, unknown> = { type: b.type, ttl: b.ttl };
+  if (b.ipv4) out.ipv4 = b.ipv4;
+  if (b.ipv6) out.ipv6 = b.ipv6;
+  return out;
+}
+
+/** A copy to start a new profile from: everything but what identifies the original. Its intent comes with it (`overridesOf` the original's `stored`): what the original inherits, the copy inherits. */
 export function copyOf(p: ProfileDef): Partial<ProfileDef> {
   const { id: _id, system: _system, ...rest } = p;
   const name = p.name ? `${p.name} copy` : "";
@@ -216,7 +317,6 @@ const SAY: Record<string, (def: never) => string> = {
   "ttl.max": (d: number) => seconds(d),
   response_checks: (d: string) => label(RESPONSE_CHECKS, d),
   private_reverse: (d: string) => label(PRIVATE_REVERSE, d),
-  admitted_sources: () => "Everyone",
   "browser_list.enabled": (d: boolean) => onOff(d),
 };
 
@@ -240,20 +340,26 @@ export function durationWords(d: string | null | undefined): string {
 }
 
 /**
- * Where a field's value comes from, for `SettingField`. A field whose default is a reference to
- * another object (the upstream group), a name, or a list of objects has no provenance: undefined,
- * and the field shows no tag. Otherwise Default or Set here by the default core's document states
- * (lib/provenance.ts; API-NEEDS A-11).
+ * Where a field's value comes from, for `SettingField` (#71): Set here when the profile's intent
+ * sets it (core's `stored`, kept in `$overrides`), with what Reset brings back, even when that
+ * equals the inherited value; Default otherwise. Identity and relationships (the upstream group,
+ * the bundles, the admitted sources) have no provenance: undefined, and the field shows no tag.
+ * `inherited` is what the profile inherits (core's `inherited`).
  */
-export function provenanceOf(path: string, v: ProfileValues): Provenance | undefined {
+export function provenanceOf(path: string, v: ProfileValues, inherited: ProfileValues = INHERITED_DEFAULTS): Provenance | undefined {
   const say = SAY[path];
-  if (!say) return undefined;
-  return schemaProvenance(PROFILE_SCHEMA, path, valueAt(v, path), say as (def: unknown) => string) ?? undefined;
+  if (!say || overrideKey(path) === null) return undefined;
+  if (!isSet(path, v)) return { source: "default" };
+  return { source: "override", inherited: (say as (def: unknown) => string)(valueAt(inherited, path)) };
 }
 
-/** The value Reset writes back: the default core's document states. */
-export function defaultOf(path: string): unknown {
-  return schemaDefault(PROFILE_SCHEMA, path);
+/** What a new profile inherits: the release's defaults, as core's document states them. */
+const INHERITED_DEFAULTS = valuesOf(undefined);
+
+/** The value Reset writes back: what the profile inherits (the release's default). */
+export function defaultOf(path: string, inherited: ProfileValues = INHERITED_DEFAULTS): unknown {
+  const v = valueAt(inherited, path);
+  return v === undefined ? schemaDefault(PROFILE_SCHEMA, path) : structuredClone(v);
 }
 
 /** A setting's value in words, for a collapsed section's "Changed from default" list. */

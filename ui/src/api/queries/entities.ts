@@ -81,13 +81,15 @@ export function useSaveEntity<K extends EntityKind>(kind: K) {
 }
 
 /**
- * The kinds whose save is their intent (#70, decision record 0220): what a read-modify-write starts
+ * The kinds whose save is their intent (#70, #71, decision record 0220): what a read-modify-write starts
  * from is the stored intent (the entity's own fields and what is set on it), so a change of one of
  * its own fields (on, off, its excluded files) never turns an inherited value into one set here.
  */
 const INTENT_READ: Partial<Record<EntityKind, (id: string) => Promise<unknown>>> = {
   feeds: (id) => unwrap(client.GET("/api/ui/v1/feeds/{id}/resolved", { params: { path: { id } } })).then((v) => v.stored),
   "feed-providers": (id) => unwrap(client.GET("/api/ui/v1/feed-providers/{id}/resolved", { params: { path: { id } } })).then((v) => v.stored),
+  // #71: a profile's identity, relationships and the behaviour it sets.
+  profiles: (id) => unwrap(client.GET("/api/ui/v1/profiles/{id}/resolved", { params: { path: { id } } })).then((v) => v.stored),
 };
 
 /** The result of a read-modify-write: the outcome, or null when the change was already there. */

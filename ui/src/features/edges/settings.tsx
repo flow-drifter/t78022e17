@@ -14,8 +14,11 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { client, unwrap } from "@/api/http";
-import { edgeDef, saveEdge, useEdgeInterfaceCheck, useEdgeMutation, useEntities, useSettings } from "@/api/queries";
-import type { EdgeDef, EdgeStatusView, EdgeView, ListenerDef, NetworkRef } from "@/api/types";
+import { saveEdge, useEdgeInterfaceCheck, useEdgeMutation, useEntities, useSettings } from "@/api/queries";
+import type { EdgeDef, EdgeStatusView, EdgeView, ListenerDef, NetworkRef, ResolvedView } from "@/api/types";
+import { QueryView } from "@/components/patterns/states";
+import { useQuery } from "@tanstack/react-query";
+import { qk } from "@/api/queries";
 import { schemaDefault } from "@/lib/provenance";
 import { FW_MODE, PLATFORM, label, options } from "@/lib/terms";
 import { endFollow, followEffects } from "@/features/rollout/follow";
@@ -72,7 +75,39 @@ type EdgeValues = Record<NumberField, string> & {
   redirect_ipv6: boolean;
   /** Empty: no limit beyond the SSD's free space. */
   "logging.ssd_spool_max_mib": string;
+  /** The settings this edge sets here (#71, core's `config::edge_live`), by path, sorted; the others it inherits. */
+  $overrides: string[];
 };
+
+/** The settings an edge inherits (#71): from the release's defaults, the overlay budget from its platform. */
+export const INHERITED_FIELDS = [...NUMBER_FIELDS, "auto_update", "overlay_budget_mib", "logging.query_waterfall", "logging.ssd_spool_max_mib"] as const;
+type InheritedField = (typeof INHERITED_FIELDS)[number];
+const isInherited = (k: string): k is InheritedField => (INHERITED_FIELDS as readonly string[]).includes(k);
+
+/** The paths a stored intent (core's `stored`) sets, among the settings the form shows. */
+export function edgeOverridesOf(stored: unknown): string[] {
+  return INHERITED_FIELDS.filter((f) => {
+    let cur: unknown = stored;
+    for (const k of f.split(".")) cur = cur !== null && typeof cur === "object" && !Array.isArray(cur) ? (cur as Record<string, unknown>)[k] : undefined;
+    return cur !== undefined;
+  }).sort((a, b) => a.localeCompare(b));
+}
+
+/** What the edge inherits at a path (core's `inherited`), the overlay budget from the draft's platform. */
+function inheritedAt(view: Pick<ResolvedView, "inherited"> | undefined, path: InheritedField, platform: Platform): unknown {
+  if (path === "overlay_budget_mib") return overlayDefault(platform);
+  let cur: unknown = view?.inherited;
+  for (const k of path.split(".")) cur = cur !== null && typeof cur === "object" ? (cur as Record<string, unknown>)[k] : undefined;
+  return cur === undefined ? schemaDefault("EdgeDef", path) : cur;
+}
+
+/** The text a field shows for an inherited value. */
+function inheritedText(view: Pick<ResolvedView, "inherited"> | undefined, path: InheritedField, platform: Platform): string | boolean {
+  if (path === "overlay_budget_mib") return "";
+  const x = inheritedAt(view, path, platform);
+  if (path === "auto_update" || path === "logging.query_waterfall") return x === true;
+  return typeof x === "number" ? String(x) : "";
+}
 
 const LABELS: Record<string, string> = {
   name: "Name",
@@ -110,15 +145,17 @@ const num = (path: NumberField, v: unknown): string => {
   return typeof d === "number" || typeof d === "string" ? String(d) : "";
 };
 
-function valuesOf(e: EdgeView): EdgeValues {
+function valuesOf(e: EdgeView, overrides: readonly string[] = []): EdgeValues {
   return {
+    $overrides: [...overrides].sort((a, b) => a.localeCompare(b)),
     name: e.name ?? "",
     key: e.key ?? "",
     platform: e.platform ?? "unifi",
     auto_update: e.auto_update ?? true,
     "logging.query_waterfall": e.logging?.query_waterfall ?? false,
     bundle_budget_mib: num("bundle_budget_mib", e.bundle_budget_mib),
-    overlay_budget_mib: typeof e.overlay_budget_mib === "number" ? String(e.overlay_budget_mib) : "",
+    // Empty while inherited: the field shows the draft's platform's budget as its placeholder.
+    overlay_budget_mib: overrides.includes("overlay_budget_mib") && typeof e.overlay_budget_mib === "number" ? String(e.overlay_budget_mib) : "",
     verdict_budget_mib: num("verdict_budget_mib", e.verdict_budget_mib),
     "firewall.interfaces": (e.firewall?.interfaces ?? []).map((i) => ({ name: i.name ?? "", mode: i.mode ?? "monitor" })),
     "firewall.always_reachable": (e.firewall?.always_reachable ?? []).map((r) => ({ network: r.network })),
@@ -174,58 +211,64 @@ export function validateEdge(v: EdgeValues, edge: string, listeners: ListenerDef
   return out;
 }
 
-function bodyOf(v: EdgeValues, edge: EdgeView): EdgeDef {
-  const def = edgeDef(edge);
-  const n = (f: NumberField) => wholeNumber(v[f], NUMBERS[f].min, NUMBERS[f].max) ?? 0;
-  return {
-    ...def,
+/**
+ * What a save sends (#71): the edge's intent. Its identity, platform and host fields (the
+ * networks and interfaces it covers, the redirect check), and the settings it sets here only, so
+ * what it leaves out keeps following the release's defaults and its platform's, and saving an
+ * unrelated edit never turns an inherited value into an override.
+ */
+function bodyOf(v: EdgeValues): EdgeDef {
+  const body: Record<string, unknown> = {
     name: v.name.trim(),
     key: v.key.trim(),
     platform: v.platform,
-    auto_update: v.auto_update,
-    bundle_budget_mib: n("bundle_budget_mib"),
-    overlay_budget_mib: v.overlay_budget_mib.trim() === "" ? null : wholeNumber(v.overlay_budget_mib, 1, 4096),
-    verdict_budget_mib: n("verdict_budget_mib"),
-    firewall: { interfaces: v["firewall.interfaces"], always_reachable: v["firewall.always_reachable"], exempt_sources: v["firewall.exempt_sources"], ack_wait_ms: n("firewall.ack_wait_ms") },
+    firewall: { interfaces: v["firewall.interfaces"], always_reachable: v["firewall.always_reachable"], exempt_sources: v["firewall.exempt_sources"] },
     // The redirect check exists on UniFi only; on another platform it is not sent.
     unifi: { redirect: v.platform === "unifi" && v.redirect ? { interfaces: v["unifi.redirect.interfaces"], ipv6: v.redirect_ipv6 } : null },
-    cache: { size_mib: n("cache.size_mib"), stale_ttl_s: n("cache.stale_ttl_s"), stale_max_s: n("cache.stale_max_s"), prefetch_min_hits: n("cache.prefetch_min_hits") },
-    logging: {
-      ...def.logging,
-      query_waterfall: v["logging.query_waterfall"],
-      spool_after_s: n("logging.spool_after_s"),
-      spool_max_mib: n("logging.spool_max_mib"),
-      ssd_spool_max_mib: v["logging.ssd_spool_max_mib"].trim() === "" ? null : wholeNumber(v["logging.ssd_spool_max_mib"], 1, 1_048_576),
-      batch_max: n("logging.batch_max"),
-    },
-    limits: { client_qps: n("limits.client_qps"), client_inflight: n("limits.client_inflight"), max_rrset_records: n("limits.max_rrset_records") },
   };
+  for (const f of v.$overrides) {
+    if (!isInherited(f)) continue;
+    let value: unknown;
+    if (f === "auto_update" || f === "logging.query_waterfall") value = v[f];
+    else if (f === "overlay_budget_mib") value = wholeNumber(v[f], 1, 4096);
+    else if (f === "logging.ssd_spool_max_mib") value = v[f].trim() === "" ? null : wholeNumber(v[f], 1, 1_048_576);
+    else value = wholeNumber(v[f], NUMBERS[f].min, NUMBERS[f].max) ?? 0;
+    // An emptied overlay budget is not set here: the platform's applies.
+    if (f === "overlay_budget_mib" && value === null) continue;
+    const [top, sub] = f.split(".") as [string, string | undefined];
+    if (sub === undefined) body[top] = value;
+    else body[top] = { ...((body[top]) ?? {}), [sub]: value };
+  }
+  return body;
 }
 
 const withUnit = (n: number, unit: string) => `${n.toLocaleString("en-US")} ${unit}`;
 
 /**
- * Where an edge setting's value comes from: the one place the Settings form asks. Core does not
- * say which fields were set by a person (API-NEEDS A-11), so "Default" means "equal to the default
- * core's document states". What the document cannot tell is decided here: the overlay budget's
- * default depends on the platform, and the log retention is managed from Settings.
+ * Where an edge setting's value comes from (#71): Set here when the edge's intent sets it (core's
+ * `stored`, kept in `$overrides`), even when that equals what it inherits, with what Reset brings
+ * back; otherwise From preset (the overlay budget, from the platform) or Default. The log
+ * retention is managed from Settings and has no provenance here.
  */
-export function edgeProvenance(path: NumberField | "overlay_budget_mib" | "logging.ssd_spool_max_mib" | "auto_update", text: string, platform: Platform): Provenance | undefined {
-  if (path === "overlay_budget_mib") {
-    return text.trim() === "" ? { source: "default" } : { source: "override", inherited: withUnit(overlayDefault(platform), "MiB"), inheritedFrom: `The ${label(PLATFORM, platform)} default` };
-  }
-  if (path === "logging.ssd_spool_max_mib") return text.trim() === "" ? { source: "default" } : { source: "override", inherited: "no limit beyond the SSD's free space" };
-  if (path === "auto_update") return text === "true" ? { source: "default" } : { source: "override", inherited: "on" };
-  const d = schemaDefault("EdgeDef", path);
-  if (typeof d !== "number") return undefined;
-  return text.trim() === String(d) ? { source: "default" } : { source: "override", inherited: withUnit(d, NUMBERS[path].unit) };
+export function edgeProvenance(path: InheritedField, v: Pick<EdgeValues, "$overrides" | "platform">, view: Pick<ResolvedView, "inherited"> | undefined): Provenance | undefined {
+  const platformDefault = `The ${label(PLATFORM, v.platform)} default`;
+  if (!v.$overrides.includes(path)) return path === "overlay_budget_mib" ? { source: "preset", preset: label(PLATFORM, v.platform), id: v.platform } : { source: "default" };
+  const x = inheritedAt(view, path, v.platform);
+  if (path === "overlay_budget_mib") return { source: "override", inherited: withUnit(Number(x), "MiB"), inheritedFrom: platformDefault };
+  if (path === "logging.ssd_spool_max_mib") return { source: "override", inherited: typeof x === "number" ? withUnit(x, "MiB") : "no limit beyond the SSD's free space" };
+  if (path === "auto_update" || path === "logging.query_waterfall") return { source: "override", inherited: x === true ? "on" : "off" };
+  return { source: "override", inherited: typeof x === "number" ? withUnit(x, NUMBERS[path].unit) : undefined };
 }
 
-function NumberSetting({ form, name, help, platform }: { form: FormApi<EdgeValues>; name: NumberField; help: React.ReactNode; platform: Platform }) {
-  const d = schemaDefault("EdgeDef", name);
-  const fallback = typeof d === "number" || typeof d === "string" ? String(d) : "";
+/** Live defaults for the edge form (#71): what Reset brings back, and marking a change as set here. */
+interface EdgeLive {
+  view: ResolvedView | undefined;
+  reset: (path: InheritedField) => void;
+}
+
+function NumberSetting({ form, name, help, live }: { form: FormApi<EdgeValues>; name: NumberField; help: React.ReactNode; live: EdgeLive }) {
   return (
-    <SettingField label={LABELS[name] ?? name} help={help} provenance={edgeProvenance(name, form.values[name], platform)} onReset={() => form.set(name, fallback)} {...form.field(name)}>
+    <SettingField label={LABELS[name] ?? name} help={help} provenance={edgeProvenance(name, form.values, live.view)} onReset={() => live.reset(name)} {...form.field(name)}>
       {(control) => <UnitInput {...control} value={form.values[name]} onChange={(x) => form.set(name, x)} unit={NUMBERS[name].unit} />}
     </SettingField>
   );
@@ -242,9 +285,9 @@ function GroupError({ form, name }: { form: FormApi<EdgeValues>; name: string })
   );
 }
 
-/** The settings of a section that are not at their default, for its collapsed summary. */
-function changed(v: EdgeValues, fields: (NumberField | "overlay_budget_mib" | "logging.ssd_spool_max_mib")[], platform: Platform): SectionNote[] {
-  return fields.filter((f) => edgeProvenance(f, v[f], platform)?.source === "override").map((f) => ({ label: LABELS[f] ?? f, value: Object.hasOwn(NUMBERS, f) ? withUnit(Number(v[f]) || 0, NUMBERS[f as NumberField].unit) : `${v[f]} MiB` }));
+/** The settings of a section set here (#71), for its collapsed summary. */
+function changed(v: EdgeValues, fields: (NumberField | "overlay_budget_mib" | "logging.ssd_spool_max_mib")[]): SectionNote[] {
+  return fields.filter((f) => v.$overrides.includes(f)).map((f) => ({ label: LABELS[f] ?? f, value: Object.hasOwn(NUMBERS, f) ? withUnit(Number(v[f]) || 0, NUMBERS[f as NumberField].unit) : v[f] === "" ? "no limit" : `${v[f]} MiB` }));
 }
 
 const errorsIn = (form: FormApi<EdgeValues>, prefix: string) => Object.keys(form.errors).filter((k) => k === prefix || k.startsWith(`${prefix}.`)).length;
@@ -279,7 +322,28 @@ function edgeImpact(v: EdgeValues, edge: EdgeView) {
  * limits. Sections for UniFi are shown on UniFi only. Saving is followed to the edge with the
  * shared rollout chain; deleting says which listeners lose this edge.
  */
-export function EdgeSettings({ edge, status, statusLoading, active, guard, onDeleted }: Readonly<{ edge: EdgeView; status: EdgeStatusView | undefined; statusLoading?: boolean; active: boolean; guard: ReturnType<typeof usePageDraftGuard>; onDeleted: () => void }>) {
+export function EdgeSettings(props: Readonly<{ edge: EdgeView; status: EdgeStatusView | undefined; statusLoading?: boolean; active: boolean; guard: ReturnType<typeof usePageDraftGuard>; onDeleted: () => void }>) {
+  const resolved = useEdgeResolved(props.edge.id ?? "");
+  return (
+    <QueryView query={resolved} what="Where the edge's settings come from" rows={8}>
+      {(view) => <EdgeSettingsForm {...props} view={view} />}
+    </QueryView>
+  );
+}
+
+/** The key of an edge's resolved view (#71): under the edges' key, so a save that reads the edges again reads it too. */
+export const edgeResolvedKey = (id: string) => [...qk.edges, id, "resolved"] as const;
+
+/** `GET edges/{id}/resolved`: the edge's intent, what it inherits from the defaults and its platform, and where each setting comes from. */
+export function useEdgeResolved(id: string) {
+  return useQuery({
+    queryKey: edgeResolvedKey(id),
+    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/edges/{id}/resolved", { params: { path: { id } }, signal })),
+    enabled: id !== "",
+  });
+}
+
+function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, onDeleted }: Readonly<{ edge: EdgeView; view: ResolvedView; status: EdgeStatusView | undefined; statusLoading?: boolean; active: boolean; guard: ReturnType<typeof usePageDraftGuard>; onDeleted: () => void }>) {
   const id = edge.id ?? "";
   const listeners = useEntities("listeners");
   const profiles = useEntities("profiles");
@@ -290,8 +354,8 @@ export function EdgeSettings({ edge, status, statusLoading, active, guard, onDel
   const remove = useEdgeMutation(() => unwrap(client.DELETE("/api/ui/v1/edges/{id}", { params: { path: { id } } })), { removes: true });
   const out = useOutcome();
   const [deleting, setDeleting] = React.useState(false);
-  const start = React.useMemo(() => valuesOf(edge), [edge]);
-  const form = useFormState<EdgeValues, EdgeView>({
+  const start = React.useMemo(() => valuesOf(edge, edgeOverridesOf(view.stored)), [edge, view]);
+  const raw = useFormState<EdgeValues, EdgeView>({
     initial: start,
     // The edge the draft was started from: a save checks that its settings are still the ones
     // core has (its status and listeners change by themselves and are not compared), so a change
@@ -302,7 +366,7 @@ export function EdgeSettings({ edge, status, statusLoading, active, guard, onDel
       const key = edgeFollowKey(id);
       followConfigChange(key, "Edge settings saved", statuses);
       try {
-        const outcome = await save.mutateAsync({ body: bodyOf(v, edge), base: overwrite ? undefined : base });
+        const outcome = await save.mutateAsync({ body: bodyOf(v), base: overwrite ? undefined : base });
         followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects);
       } catch (e) {
         endFollow(key);
@@ -310,6 +374,30 @@ export function EdgeSettings({ edge, status, statusLoading, active, guard, onDel
       }
     },
   });
+  // A setting changed here is set here (#71), even to the value it inherits.
+  const mark = (path: string, on: boolean) => {
+    if (!isInherited(path)) return;
+    raw.update((x) => {
+      const rest = x.$overrides.filter((o) => o !== path);
+      const next = on ? [...rest, path].sort((a, b) => a.localeCompare(b)) : rest;
+      return next.length === x.$overrides.length ? x : { ...x, $overrides: next };
+    });
+  };
+  const form: FormApi<EdgeValues> = {
+    ...raw,
+    set: (field, value) => {
+      raw.set(field, value);
+      // An emptied overlay budget goes back to the platform's.
+      mark(field, !(field === "overlay_budget_mib" && value === ""));
+    },
+  };
+  const live: EdgeLive = {
+    view,
+    reset: (path) => {
+      raw.set(path, inheritedText(view, path, raw.values.platform));
+      mark(path, false);
+    },
+  };
   const v = form.values;
   const unifi = v.platform === "unifi";
   const fw = v["firewall.interfaces"];
@@ -335,10 +423,10 @@ export function EdgeSettings({ edge, status, statusLoading, active, guard, onDel
       "firewall.interfaces",
       names.map((n) => fw.find((i) => i.name === n) ?? { name: n, mode: "monitor" }),
     );
-  const budgetNotes = changed(v, ["bundle_budget_mib", "overlay_budget_mib", "verdict_budget_mib"], v.platform);
-  const cacheNotes = changed(v, ["cache.size_mib", "cache.stale_ttl_s", "cache.stale_max_s", "cache.prefetch_min_hits"], v.platform);
-  const limitNotes = changed(v, ["limits.client_qps", "limits.client_inflight", "limits.max_rrset_records"], v.platform);
-  const logNotes = changed(v, ["logging.spool_after_s", "logging.spool_max_mib", "logging.ssd_spool_max_mib", "logging.batch_max"], v.platform);
+  const budgetNotes = changed(v, ["bundle_budget_mib", "overlay_budget_mib", "verdict_budget_mib"]);
+  const cacheNotes = changed(v, ["cache.size_mib", "cache.stale_ttl_s", "cache.stale_max_s", "cache.prefetch_min_hits"]);
+  const limitNotes = changed(v, ["limits.client_qps", "limits.client_inflight", "limits.max_rrset_records"]);
+  const logNotes = changed(v, ["logging.spool_after_s", "logging.spool_max_mib", "logging.ssd_spool_max_mib", "logging.batch_max"]);
   if (v["logging.query_waterfall"]) logNotes.push({ label: "Request waterfalls", value: "On" });
   return (
     <>
@@ -377,8 +465,8 @@ export function EdgeSettings({ edge, status, statusLoading, active, guard, onDel
           <SettingField
             label="Software updates"
             help="Whether the edge installs a new Picket release by itself when core offers one. When off, the update waits for the Install button on this page."
-            provenance={edgeProvenance("auto_update", String(v.auto_update), v.platform)}
-            onReset={() => form.set("auto_update", true)}
+            provenance={edgeProvenance("auto_update", v, view)}
+            onReset={() => live.reset("auto_update")}
             {...form.field("auto_update")}
           >
             {(control) => (
@@ -452,7 +540,7 @@ export function EdgeSettings({ edge, status, statusLoading, active, guard, onDel
           <NumberSetting
             form={form}
             name="firewall.ack_wait_ms"
-            platform={v.platform}
+            live={live}
             help="How long an answer waits for the firewall to let its addresses through before it is sent anyway. Longer avoids a first connection that fails; shorter keeps answers fast when the firewall is slow."
           />
         </FormSection>
@@ -497,12 +585,12 @@ export function EdgeSettings({ edge, status, statusLoading, active, guard, onDel
         </When>
 
         <FormSection title="Memory" advanced description="How much of the edge's memory Picket's data may take." notes={budgetNotes} errors={errorsIn(form, "bundle_budget_mib") + errorsIn(form, "overlay_budget_mib") + errorsIn(form, "verdict_budget_mib")} warning={over ? `Lookup providers checked before answering may take ${total} MiB, above the ${budget} MiB planned here.` : null}>
-          <NumberSetting form={form} name="bundle_budget_mib" platform={v.platform} help="The most memory the edge uses for the bundles it holds in memory. A bundle version that would pass it is not applied on this edge: the edge keeps the version it had and reports the failure." />
+          <NumberSetting form={form} name="bundle_budget_mib" live={live} help="The most memory the edge uses for the bundles it holds in memory. A bundle version that would pass it is not applied on this edge: the edge keeps the version it had and reports the failure." />
           <SettingField
             label={LABELS.overlay_budget_mib ?? "Overlay budget"}
             help="The most memory for what changed in bundles and lookup verdicts since their last full version."
-            provenance={edgeProvenance("overlay_budget_mib", v.overlay_budget_mib, v.platform)}
-            onReset={() => form.set("overlay_budget_mib", "")}
+            provenance={edgeProvenance("overlay_budget_mib", v, view)}
+            onReset={() => live.reset("overlay_budget_mib")}
             effective={v.overlay_budget_mib.trim() === "" ? `${overlayDefault(v.platform)} MiB, the default on ${label(PLATFORM, v.platform)}.` : undefined}
             {...form.field("overlay_budget_mib")}
           >
@@ -511,7 +599,7 @@ export function EdgeSettings({ edge, status, statusLoading, active, guard, onDel
           <NumberSetting
             form={form}
             name="verdict_budget_mib"
-            platform={v.platform}
+            live={live}
             help={
               <>
                 The memory planned for cached verdicts of lookup providers that are checked before answering. It limits nothing by itself: Picket warns when those providers together are allowed more.{" "}
@@ -528,22 +616,22 @@ export function EdgeSettings({ edge, status, statusLoading, active, guard, onDel
 
         <FormSection title="Answer cache" advanced description="The answers the edge keeps to answer repeated queries without asking an upstream." notes={cacheNotes} errors={errorsIn(form, "cache")}>
           <GroupError form={form} name="cache" />
-          <NumberSetting form={form} name="cache.size_mib" platform={v.platform} help="Memory for cached answers. When it is full the least used answers make room." />
-          <NumberSetting form={form} name="cache.stale_max_s" platform={v.platform} help="How long an answer is kept after it expired, to be used when every upstream fails or when a group serves expired answers while refreshing." />
-          <NumberSetting form={form} name="cache.stale_ttl_s" platform={v.platform} help="The lifetime a device is told for an expired answer, so it asks again soon." />
-          <NumberSetting form={form} name="cache.prefetch_min_hits" platform={v.platform} help="An answer used at least this often shortly before it expires is refreshed in the background, so the next query does not wait." />
+          <NumberSetting form={form} name="cache.size_mib" live={live} help="Memory for cached answers. When it is full the least used answers make room." />
+          <NumberSetting form={form} name="cache.stale_max_s" live={live} help="How long an answer is kept after it expired, to be used when every upstream fails or when a group serves expired answers while refreshing." />
+          <NumberSetting form={form} name="cache.stale_ttl_s" live={live} help="The lifetime a device is told for an expired answer, so it asks again soon." />
+          <NumberSetting form={form} name="cache.prefetch_min_hits" live={live} help="An answer used at least this often shortly before it expires is refreshed in the background, so the next query does not wait." />
         </FormSection>
 
         <FormSection title="Limits per device" advanced description="What one device may ask of the edge. A query over a limit is refused and not logged." notes={limitNotes} errors={errorsIn(form, "limits")}>
           <GroupError form={form} name="limits" />
-          <NumberSetting form={form} name="limits.client_qps" platform={v.platform} help="Sustained queries a second from one device. Short bursts, as when a page loads, are let through." />
-          <NumberSetting form={form} name="limits.client_inflight" platform={v.platform} help="Queries of one device that may be waiting for an answer at the same time." />
-          <NumberSetting form={form} name="limits.max_rrset_records" platform={v.platform} help="The most records of one name and type the edge accepts from an upstream. A larger answer is refused and the device gets a failure. 0 means no limit of its own." />
+          <NumberSetting form={form} name="limits.client_qps" live={live} help="Sustained queries a second from one device. Short bursts, as when a page loads, are let through." />
+          <NumberSetting form={form} name="limits.client_inflight" live={live} help="Queries of one device that may be waiting for an answer at the same time." />
+          <NumberSetting form={form} name="limits.max_rrset_records" live={live} help="The most records of one name and type the edge accepts from an upstream. A larger answer is refused and the device gets a failure. 0 means no limit of its own." />
         </FormSection>
 
         <FormSection title="Query log delivery" advanced description="How the edge sends its query log to core, and how much it keeps while core cannot be reached." notes={logNotes} errors={errorsIn(form, "logging")}>
           <GroupError form={form} name="logging" />
-          <SettingField label="Record request waterfalls" help="Keep operation timings with each query its profile logs. This increases log size." {...form.field("logging.query_waterfall")}>
+          <SettingField label="Record request waterfalls" help="Keep operation timings with each query its profile logs. This increases log size." provenance={edgeProvenance("logging.query_waterfall", v, view)} onReset={() => live.reset("logging.query_waterfall")} {...form.field("logging.query_waterfall")}>
             {(control) => <Checkbox {...control} checked={v["logging.query_waterfall"]} onCheckedChange={(c) => form.set("logging.query_waterfall", c === true)} />}
           </SettingField>
           <SettingField
@@ -559,19 +647,19 @@ export function EdgeSettings({ edge, status, statusLoading, active, guard, onDel
               </>
             }
           />
-          <NumberSetting form={form} name="logging.spool_after_s" platform={v.platform} help="When core has not taken a batch for this long, the edge writes the waiting records to disk and keeps them there until core takes them." />
-          <NumberSetting form={form} name="logging.spool_max_mib" platform={v.platform} help="Disk space for those records in the edge's data folder. When it is full the oldest records are dropped and the query log has a gap." />
+          <NumberSetting form={form} name="logging.spool_after_s" live={live} help="When core has not taken a batch for this long, the edge writes the waiting records to disk and keeps them there until core takes them." />
+          <NumberSetting form={form} name="logging.spool_max_mib" live={live} help="Disk space for those records in the edge's data folder. When it is full the oldest records are dropped and the query log has a gap." />
           <SettingField
             label={LABELS["logging.ssd_spool_max_mib"] ?? "SSD space for waiting log records"}
             help="The same on the edge's SSD, where it has one."
-            provenance={edgeProvenance("logging.ssd_spool_max_mib", v["logging.ssd_spool_max_mib"], v.platform)}
-            onReset={() => form.set("logging.ssd_spool_max_mib", "")}
+            provenance={edgeProvenance("logging.ssd_spool_max_mib", v, view)}
+            onReset={() => live.reset("logging.ssd_spool_max_mib")}
             effective={v["logging.ssd_spool_max_mib"].trim() === "" ? "No limit beyond the SSD's free space." : undefined}
             {...form.field("logging.ssd_spool_max_mib")}
           >
             {(control) => <UnitInput {...control} value={v["logging.ssd_spool_max_mib"]} onChange={(x) => form.set("logging.ssd_spool_max_mib", x)} unit="MiB" placeholder="No limit" />}
           </SettingField>
-          <NumberSetting form={form} name="logging.batch_max" platform={v.platform} help="The most log records sent to core in one request." />
+          <NumberSetting form={form} name="logging.batch_max" live={live} help="The most log records sent to core in one request." />
         </FormSection>
 
         <FormSection title="Replace the key" advanced description="For a reinstalled machine that has a new key." notes={v.key !== (edge.key ?? "") ? [{ label: "Key fingerprint", value: "changed" }] : []} errors={errorsIn(form, "key")}>

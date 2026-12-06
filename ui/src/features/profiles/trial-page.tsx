@@ -30,9 +30,9 @@ import { deviceLabel, sourceAddressOf } from "@/features/devices/mac";
 import { stageText } from "@/features/queries/reason";
 import { endFollow } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
-import { CHANGES_READ, TRIAL_SERIES, profileFollowKey, trialCount, trialLines, useNewestChanges, useReach, useTrialCounts, useTrialResults } from "./data";
+import { CHANGES_READ, TRIAL_SERIES, getProfileResolved, profileFollowKey, trialCount, trialLines, useNewestChanges, useReach, useTrialCounts, useTrialResults } from "./data";
 import { endpointLine, reachConsumers, reachLines } from "./impact";
-import { TRIAL_FACTS, awaitingFirstBuild, enforceTrial, stopTrial, trialCoverage, trialDevices, trialNames, trialStart, trialTotal, unknownLimits } from "./model";
+import { TRIAL_FACTS, awaitingFirstBuild, enforceTrial, intentOf, stopTrial, trialCoverage, trialDevices, trialNames, trialStart, trialTotal, unknownLimits } from "./model";
 import type { TrialSearch } from "./search";
 
 type TrialName = TrialResults["names"][number];
@@ -71,7 +71,9 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
         async () => {
           try {
             // Sent only while the profile is still the one this page showed: never merged here.
-            await save.mutateAsync({ id, body: next, base: profile });
+            // Its intent (#71): the bundles moved, its behaviour as it sets it, nothing it inherits.
+            const view = await getProfileResolved(id);
+            await save.mutateAsync({ id, body: intentOf(next, view.stored), base: profile });
             return false;
           } catch (e) {
             endFollow(key);

@@ -155,6 +155,16 @@ pub fn refresh_effective(tx: &Transaction<'_>, modules: &crate::modules::Catalog
     for g in m.upstream_groups.values().filter(|g| !unreadable(&g.stored)) {
         write_group(tx, g)?;
     }
+    // Profiles and edges (#71, `profile_live`, `edge_live`), the same way: a row with no
+    // recorded intent gets one, holding every value it has as set here.
+    let m = load_parts(tx, Some(EntityKind::Profile))?;
+    for p in m.profiles.values().filter(|p| !unreadable(&p.stored)) {
+        write_profile(tx, p)?;
+    }
+    let m = load_parts(tx, Some(EntityKind::Edge))?;
+    for e in m.edges.values().filter(|e| !unreadable(&e.stored)) {
+        write_edge(tx, e)?;
+    }
     Ok(changed)
 }
 
@@ -246,8 +256,9 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
     };
 
     if want(EntityKind::Edge) {
-        let mut st =
-            conn.prepare("SELECT id, name, key_sha256, platform, settings_json, created_at FROM edges")?;
+        let mut st = conn.prepare(
+            "SELECT id, name, key_sha256, platform, settings_json, created_at, intent_json FROM edges",
+        )?;
         let rows = st.query_map([], |r| {
             Ok(EdgeDef {
                 id: r.get(0)?,
@@ -256,10 +267,13 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 platform: parse_enum(&r.get::<_, String>(3)?),
                 settings: json("edge settings", r.get(4)?),
                 created_at: r.get(5)?,
+                stored: intent_json(r.get(6)?),
             })
         })?;
         for e in rows {
-            let e = e?;
+            // Live defaults (#71): resolved again from its intent with this release's defaults
+            // and its platform's.
+            let e = super::edge_live::refreshed(e?);
             m.edges.insert(e.id.clone(), e);
         }
     }
@@ -318,21 +332,25 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
     }
 
     if want(EntityKind::Profile) {
-        let mut st = conn.prepare("SELECT id, name, system, body_json FROM profiles")?;
+        let mut st = conn.prepare("SELECT id, name, system, body_json, intent_json FROM profiles")?;
         let rows = st.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, i64>(2)?,
                 r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
             ))
         })?;
         for row in rows {
-            let (id, name, system, body) = row?;
+            let (id, name, system, body, intent) = row?;
             let mut p: ProfileDef = json("profile body", Some(body));
             p.id = id;
             p.name = name;
             p.system = system != 0;
+            p.stored = intent_json(intent);
+            // Live defaults (#71): resolved again from its intent with this release's defaults.
+            let p = super::profile_live::refreshed(p);
             m.profiles.insert(p.id.clone(), p);
         }
     }
@@ -636,21 +654,33 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
 // ---------------------------------------------------------------------------------------------
 // Writing rows (no validation: callers validate first)
 
+/// Writes an edge's row: its effective settings and its intent (#71, `edge_live`). An intent that
+/// can't be read is kept as it is, with the last settings.
 pub fn write_edge(tx: &Transaction<'_>, e: &EdgeDef) -> Result<()> {
     tx.execute(
-        "INSERT INTO edges(id, name, key_sha256, platform, settings_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        "INSERT INTO edges(id, name, key_sha256, platform, settings_json, created_at, intent_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(id) DO UPDATE SET name = excluded.name, key_sha256 = excluded.key_sha256,
-            platform = excluded.platform, settings_json = excluded.settings_json",
+            platform = excluded.platform, settings_json = excluded.settings_json,
+            intent_json = excluded.intent_json",
         params![
             e.id,
             e.name,
             e.key,
             enum_str(&e.platform),
             to_json(&e.settings)?,
-            e.created_at.clone().unwrap_or_else(crate::util::now_ts)
+            e.created_at.clone().unwrap_or_else(crate::util::now_ts),
+            intent_text(&e.stored, || super::edge_live::stored_of(e))?
         ],
     )?;
     Ok(())
+}
+
+/// What an `intent_json` column holds: an unreadable intent's own text, else the intent (`of`).
+fn intent_text(stored: &Option<Value>, of: impl FnOnce() -> Value) -> Result<String> {
+    match stored {
+        Some(Value::String(raw)) => Ok(raw.clone()),
+        _ => to_json(&of()),
+    }
 }
 
 pub fn write_listener(tx: &Transaction<'_>, l: &ListenerDef) -> Result<()> {
@@ -704,6 +734,7 @@ pub fn write_client(tx: &Transaction<'_>, c: &ClientDef) -> Result<()> {
     Ok(())
 }
 
+/// Writes a profile's row: its effective definition and its intent (#71, `profile_live`).
 pub fn write_profile(tx: &Transaction<'_>, p: &ProfileDef) -> Result<()> {
     let mut body = serde_json::to_value(p)?;
     if let Value::Object(m) = &mut body {
@@ -712,9 +743,16 @@ pub fn write_profile(tx: &Transaction<'_>, p: &ProfileDef) -> Result<()> {
         m.remove("system");
     }
     tx.execute(
-        "INSERT INTO profiles(id, name, system, body_json) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(id) DO UPDATE SET name = excluded.name, body_json = excluded.body_json",
-        params![p.id, p.name, p.system as i64, serde_json::to_string(&body)?],
+        "INSERT INTO profiles(id, name, system, body_json, intent_json) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(id) DO UPDATE SET name = excluded.name, body_json = excluded.body_json,
+            intent_json = excluded.intent_json",
+        params![
+            p.id,
+            p.name,
+            p.system as i64,
+            serde_json::to_string(&body)?,
+            intent_text(&p.stored, || super::profile_live::stored_of(p))?
+        ],
     )?;
     Ok(())
 }

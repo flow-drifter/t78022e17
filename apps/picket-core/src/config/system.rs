@@ -122,6 +122,8 @@ pub fn default_profile() -> ProfileDef {
             upstream_group: CLOUDFLARE_GROUP.into(),
             ..Profile::default()
         },
+        // It sets none of its behaviour: each follows the release's defaults (#71).
+        stored: Some(serde_json::json!({})),
         ..ProfileDef::default()
     }
 }

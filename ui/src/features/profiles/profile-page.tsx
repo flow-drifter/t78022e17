@@ -18,13 +18,13 @@ import { ObjectTabs, tabPanelProps, useTab } from "@/components/patterns/tabs";
 import { SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
 import { useDeleteEntity, useEntity } from "@/api/queries";
-import type { ProfileDef } from "@/api/types";
+import type { ProfileDef, ResolvedView } from "@/api/types";
 import { endFollow } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
-import { profileFollowKey, useReach } from "./data";
+import { profileFollowKey, useProfileResolved, useReach } from "./data";
 import { ProfileHistory } from "./history";
 import { ProfileImpact } from "./impact";
-import { FIELDS, bodyOf, copyOf, fieldOf } from "./model";
+import { FIELDS, bodyOf, copyOf, fieldOf, overridesOf } from "./model";
 import { ProfileOverview } from "./overview";
 import { useProfileForm, type ProfileFormApi } from "./profile-form";
 import { PROFILES_FOLLOW } from "./profiles-page";
@@ -132,10 +132,10 @@ function DeleteProfile({ profile, api }: { profile: ProfileDef; api: ProfileForm
   );
 }
 
-function ProfileBody({ profile }: { profile: ProfileDef }) {
+function ProfileBody({ profile, view }: { profile: ProfileDef; view: ResolvedView }) {
   const id = profile.id ?? "";
   const tab = useTab(TAB_IDS);
-  const api = useProfileForm({ saved: profile, onSaved: () => undefined, tab });
+  const api = useProfileForm({ saved: profile, view, onSaved: () => undefined, tab });
   const tabs = [
     TAB_IDS[0],
     { id: "protection", label: marked("Protection", api.marks.protection) },
@@ -184,6 +184,8 @@ function ProfileBody({ profile }: { profile: ProfileDef }) {
 export function ProfilePage() {
   const { profileId = "" } = useParams({ strict: false });
   const profile = useEntity("profiles", profileId);
+  // What it sets here and what it inherits (#71): the form's provenance and what a save sends.
+  const resolved = useProfileResolved(profileId);
   const { defaultProfile } = useReach(profileId);
   const p = profile.data;
   return (
@@ -210,16 +212,21 @@ export function ProfilePage() {
           </Button>
         }
       />
-      <QueryView query={profile} what="The profile" rows={8}>
-        {(saved) => <ProfileBody key={saved.id} profile={saved} />}
+      {/* The profile and where its settings come from are read together: a refresh that fails says so once, and Retry reads both. */}
+      <QueryView query={{ data: profile.data, isPending: profile.isPending, error: profile.error ?? (profile.data === undefined ? null : resolved.error), refetch: () => Promise.all([profile.refetch(), resolved.refetch()]) }} what="The profile" rows={8}>
+        {(saved) => (
+          <QueryView query={{ data: resolved.data, isPending: resolved.isPending, refetch: resolved.refetch, error: resolved.data === undefined ? resolved.error : null }} what="Where the profile's settings come from" rows={8}>
+            {(view) => <ProfileBody key={saved.id} profile={saved} view={view} />}
+          </QueryView>
+        )}
       </QueryView>
     </div>
   );
 }
 
-function NewProfileForm({ initial }: { initial?: Partial<ProfileDef> }) {
+function NewProfileForm({ initial, initialOverrides }: { initial?: Partial<ProfileDef>; initialOverrides?: string[] }) {
   const navigate = useNavigate();
-  const api = useProfileForm({ initial, onSaved: (id) => void navigate({ to: "/profiles/$profileId", params: { profileId: id } }) });
+  const api = useProfileForm({ initial, initialOverrides, onSaved: (id) => void navigate({ to: "/profiles/$profileId", params: { profileId: id } }) });
   return (
     <div className="space-y-4" onClickCapture={api.onProblemLink}>
       <FormShell form={api.form} label="New profile" labels={api.labels} unshown={api.unshown} saveLabel="Create profile" savingLabel="Creating…" guard={api.guard}>
@@ -236,9 +243,12 @@ function NewProfileForm({ initial }: { initial?: Partial<ProfileDef> }) {
 export function NewProfilePage() {
   const search: NewProfileSearch = useSearch({ strict: false });
   const source = useEntity("profiles", search.from);
+  // The copy sets here what the original sets, and inherits what it inherits (#71).
+  const sourceView = useProfileResolved(search.from);
   // The form starts from the copied profile once it is read; one that cannot be read starts empty.
-  const waiting = !!search.from && source.data === undefined && !source.error;
+  const waiting = !!search.from && ((source.data === undefined && !source.error) || (sourceView.data === undefined && !sourceView.error));
   const initial = React.useMemo(() => (source.data ? copyOf(source.data) : undefined), [source.data]);
+  const initialOverrides = React.useMemo(() => (source.data && sourceView.data ? overridesOf(sourceView.data.stored) : undefined), [source.data, sourceView.data]);
   return (
     <div className="space-y-4">
       <PageHeader
@@ -252,7 +262,7 @@ export function NewProfilePage() {
         </Explain>
       )}
       {search.from && source.error && !source.data ? <Explain>The profile to copy could not be read, so the form starts empty.</Explain> : null}
-      {waiting ? <LoadingState rows={6} /> : <NewProfileForm key={source.data?.id ?? ""} initial={initial} />}
+      {waiting ? <LoadingState rows={6} /> : <NewProfileForm key={source.data?.id ?? ""} initial={initial} initialOverrides={initialOverrides} />}
     </div>
   );
 }

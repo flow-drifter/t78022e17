@@ -14,6 +14,7 @@ import { LISTED, hex, iso, type DemoBundle, type DemoState } from "./seed";
 import { rolloutFromNamed, rolloutItem } from "../src/test/rollout";
 import { deviceAnswers, type EntryFor } from "../src/test/device-answers";
 import { resolveLayers } from "../src/test/layers";
+import { edgeIntentView, edgeView as edgeResolvedView, profileIntentView, profileView } from "../src/test/local-core";
 
 /** The demo's client matcher: a MAC, else an IPv4 address in an entry's range (the app's own matcher has IPv6 too). */
 const demoEntryFor: EntryFor = (d, clients) => {
@@ -363,6 +364,15 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
       const st = edgeStatus(s, seg[1], s.fixtures["/edges/e-cacc845b/status"] as Record<string, unknown>);
       return st ? ok(st) : notFound("edge");
     }
+    // Profiles and edges with live defaults (#71): what each sets here, what it inherits.
+    if (seg[0] === "profiles" && seg[2] === "resolved") {
+      const p = s.profiles.find((x) => x.id === seg[1]);
+      return p ? ok(profileView(p as Record<string, unknown>)) : notFound("profile");
+    }
+    if (seg[0] === "edges" && seg[2] === "resolved") {
+      const e = s.edges.find((x) => x.def.id === seg[1]);
+      return e ? ok(edgeResolvedView(edgeView(e) as Record<string, unknown>)) : notFound("edge");
+    }
     if (path === "/profiles") return ok(page(s.profiles));
     if (seg[0] === "profiles" && seg.length === 2) {
       const p = s.profiles.find((x) => x.id === seg[1]);
@@ -503,6 +513,8 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
   }
   // A `dns` draft's view (#12): its overrides applied over what it inherits. Saving a provider is
   // not part of the demo; a preset the demo cannot build is not supported (the answer at the end).
+  if (method === "POST" && path === "/profile-drafts/resolve") return ok(profileIntentView((body ?? {}) as Record<string, unknown>));
+  if (method === "POST" && path === "/edge-drafts/resolve") return ok(edgeIntentView((body ?? {}) as Record<string, unknown>));
   if (method === "POST" && path === "/lookup-modules/dns/resolve") {
     const view = dnsDraft(s.fixtures, body);
     if (view) return ok(view);

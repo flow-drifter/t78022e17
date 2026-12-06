@@ -12,12 +12,12 @@ import { useFormState, type FormApi } from "@/components/patterns/form-shell";
 import type { Provenance } from "@/components/patterns/setting-field";
 import { getEntity } from "@/api/entities";
 import { qk, useEntities, useSaveEntity } from "@/api/queries";
-import type { Issue, ProfileDef } from "@/api/types";
+import type { Issue, ProfileDef, ResolvedView } from "@/api/types";
 import { COUPLED_FIELDS, mergeKeepingMine } from "@/lib/merge";
 import { endFollow, followEffects } from "@/features/rollout/follow";
 import { followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
-import { profileFollowKey } from "./data";
-import { FIELDS, bodyOf, changeLines, changedFields, defaultOf, fieldOf, hiddenWhy, provenanceOf, validateProfile, valueWords, valuesOf, type ProfileField, type ProfileTab, type ProfileValues } from "./model";
+import { getProfileResolved, profileFollowKey } from "./data";
+import { FIELDS, bodyOf, changeLines, changedFields, defaultOf, fieldOf, hiddenWhy, inheritedValues, overrideKey, overridesOf, provenanceOf, validateProfile, valueWords, valuesOf, withOverride, type ProfileField, type ProfileTab, type ProfileValues } from "./model";
 
 /** The reader chose not to save over a change made elsewhere: nothing was written, the choice stays open. */
 class KeptOpen extends Error {
@@ -38,7 +38,7 @@ export interface ProfileFormApi {
   /** What a `Field` needs for the field at a path: the id the error summary links to, and its problem. */
   field: (path: string) => { id: string; error: string | null };
   prov: (path: string) => Provenance | undefined;
-  /** Writes the default back. */
+  /** Puts back what the profile inherits (#71): the value, and the path no longer set here (a blocked reply or the TTL range whole). */
   reset: (path: string) => void;
   /** Problems inside a section, for its head. */
   errorsIn: (section: string) => number;
@@ -67,13 +67,19 @@ export interface ProfileFormApi {
  */
 export function useProfileForm({
   saved,
+  view,
   initial,
+  initialOverrides,
   onSaved,
   tab,
 }: {
   saved?: ProfileDef;
+  /** Core's view of the saved profile (`GET profiles/{id}/resolved`, #71): what it sets here and what it inherits. */
+  view?: ResolvedView;
   /** What a new profile starts from (a copy of another). */
   initial?: Partial<ProfileDef>;
+  /** The paths a new profile starts out setting here: a copy's original's (#71). */
+  initialOverrides?: string[];
   onSaved: (id: string) => void;
   /** The tab shown now, when the page has tabs. */
   tab?: string;
@@ -86,8 +92,11 @@ export function useProfileForm({
   // The form stays mounted across the page's tabs: switching one is not leaving.
   const guard = usePageDraftGuard({ staysOnPage: true });
   const creating = saved === undefined;
-  const start = React.useMemo(() => valuesOf(saved ?? initial), [saved, initial]);
-  const savedValues = React.useMemo(() => valuesOf(saved), [saved]);
+  const savedOverrides = React.useMemo(() => overridesOf(view?.stored), [view]);
+  const start = React.useMemo(() => valuesOf(saved ?? initial, saved ? savedOverrides : (initialOverrides ?? [])), [saved, initial, savedOverrides, initialOverrides]);
+  const savedValues = React.useMemo(() => valuesOf(saved, savedOverrides), [saved, savedOverrides]);
+  // What the profile inherits: Reset brings it back, and "Set here" says it beside the value.
+  const inherited = React.useMemo(() => inheritedValues(view), [view]);
   const existingIds = React.useMemo(() => (profiles.data ?? []).map((p) => p.id ?? ""), [profiles.data]);
   const [asking, setAsking] = React.useState<{ lines: string[]; answer: (ok: boolean) => void } | null>(null);
   const [warnings, setWarnings] = React.useState<Issue[]>([]);
@@ -127,15 +136,19 @@ export function useProfileForm({
         // the trial list and the lookup providers are checked together by core, so they are taken
         // from one side as a whole; when that replaces a change made elsewhere (an enforcement,
         // say), it is said in words first.
-        const current = await getEntity("profiles", id);
-        const merged = mergeKeepingMine(valuesOf(against), values, valuesOf(current), COUPLED_FIELDS.profiles);
+        const [current, currentView] = await Promise.all([getEntity("profiles", id), getProfileResolved(id)]);
+        const theirs = valuesOf(current, overridesOf(currentView.stored));
+        const merged = mergeKeepingMine(valuesOf(against, savedOverrides), values, theirs, COUPLED_FIELDS.profiles);
         if (merged.replaced.length > 0) {
-          const ok = await new Promise<boolean>((answer) => setAsking({ lines: changeLines(valuesOf(current), merged.value), answer }));
+          const ok = await new Promise<boolean>((answer) => setAsking({ lines: changeLines(theirs, merged.value), answer }));
           setAsking(null);
           if (!ok) throw new KeptOpen();
         }
+        // What either side sets here stays set, but what this draft reset (#71).
+        const dropped = savedOverrides.filter((o) => !values.$overrides.includes(o));
+        const kept = [...new Set([...values.$overrides, ...theirs.$overrides])].filter((o) => !dropped.includes(o));
         against = current;
-        body = bodyOf(merged.value, current);
+        body = bodyOf({ ...merged.value, $overrides: kept.sort((a, b) => a.localeCompare(b)) }, current);
       }
       await write({ id, body, base: against }, "Profile saved");
       // The page reads the profile again before another save can start from it.
@@ -145,7 +158,15 @@ export function useProfileForm({
   });
 
   const v = form.values;
-  const set = React.useCallback(
+  // Whether a path is set here, from the values as this event's earlier changes left them.
+  const mark = React.useCallback(
+    (path: string, set: boolean) => {
+      if (overrideKey(path) === null) return;
+      form.update((x) => withOverride(x, path, set));
+    },
+    [form],
+  );
+  const write = React.useCallback(
     (path: string, value: unknown) => {
       const at = path.indexOf(".");
       if (at < 0) {
@@ -157,6 +178,22 @@ export function useProfileForm({
     },
     [form],
   );
+  // A value changed here is set here (#71), even one equal to what the profile inherits.
+  const set = React.useCallback(
+    (path: string, value: unknown) => {
+      write(path, value);
+      mark(path, true);
+    },
+    [write, mark],
+  );
+  const reset = (path: string) => {
+    const key = overrideKey(path);
+    if (key !== null && key !== path) {
+      // A blocked reply or the TTL range is inherited whole.
+      form.set(key as keyof ProfileValues, defaultOf(key, inherited) as never);
+    } else write(path, defaultOf(path, inherited));
+    mark(path, false);
+  };
 
   // Core's problems by the field that shows them; the form's own are keyed by field already. A
   // problem whose field the form does not show with the profile's choices as they are, or that
@@ -249,12 +286,12 @@ export function useProfileForm({
     creating,
     set,
     field,
-    prov: (path) => provenanceOf(path, v),
-    reset: (path) => set(path, defaultOf(path)),
+    prov: (path) => provenanceOf(path, v, inherited),
+    reset,
     errorsIn,
     notesIn: (paths) =>
       paths
-        .filter((p) => provenanceOf(p, v)?.source === "override")
+        .filter((p) => provenanceOf(p, v, inherited)?.source === "override")
         .map((p) => {
           const f = fieldOf(p);
           return { label: f ? FIELDS[f].label : p, value: valueWords(p, v) };

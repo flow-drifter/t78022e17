@@ -117,6 +117,7 @@ describe("an edge's settings, checked before saving", () => {
   const base = { ...(EDGE as unknown as EdgeView) };
   const values = (over: Record<string, unknown> = {}) =>
     ({
+      $overrides: [],
       name: "gw",
       key: base.key ?? "",
       platform: "unifi",
@@ -174,15 +175,18 @@ describe("an edge's settings, checked before saving", () => {
     expect(validateEdge(values({ ...on, platform: "debian" }), EDGE_ID, [])).toEqual({});
   });
 
-  it("says Default or Set here, with what the document cannot tell decided for edges", () => {
-    expect(edgeProvenance("bundle_budget_mib", "384", "unifi")).toEqual({ source: "default" });
-    expect(edgeProvenance("bundle_budget_mib", "512", "unifi")).toEqual({ source: "override", inherited: "384 MiB" });
-    // The overlay budget's default is the platform's, not one number.
-    expect(edgeProvenance("overlay_budget_mib", "", "debian")).toEqual({ source: "default" });
-    expect(edgeProvenance("overlay_budget_mib", "8", "debian")).toEqual({ source: "override", inherited: "4 MiB", inheritedFrom: "The Debian default" });
-    expect(edgeProvenance("overlay_budget_mib", "8", "unifi")).toMatchObject({ inherited: "16 MiB", inheritedFrom: "The UniFi gateway default" });
-    expect(edgeProvenance("logging.ssd_spool_max_mib", "", "unifi")).toEqual({ source: "default" });
-    expect(edgeProvenance("auto_update", "false", "unifi")).toEqual({ source: "override", inherited: "on" });
+  it("says Default, From preset or Set here by the edge's intent (#71), with what it inherits", () => {
+    const at = (platform: "unifi" | "debian", $overrides: string[] = []) => ({ platform, $overrides });
+    const view = { inherited: { bundle_budget_mib: 384, auto_update: true, logging: { ssd_spool_max_mib: null } } };
+    expect(edgeProvenance("bundle_budget_mib", at("unifi"), view)).toEqual({ source: "default" });
+    // Set here, even at the value it inherits.
+    expect(edgeProvenance("bundle_budget_mib", at("unifi", ["bundle_budget_mib"]), view)).toEqual({ source: "override", inherited: "384 MiB" });
+    // The overlay budget comes from the platform, the preset layer.
+    expect(edgeProvenance("overlay_budget_mib", at("debian"), view)).toEqual({ source: "preset", preset: "Debian", id: "debian" });
+    expect(edgeProvenance("overlay_budget_mib", at("debian", ["overlay_budget_mib"]), view)).toEqual({ source: "override", inherited: "4 MiB", inheritedFrom: "The Debian default" });
+    expect(edgeProvenance("overlay_budget_mib", at("unifi", ["overlay_budget_mib"]), view)).toMatchObject({ inherited: "16 MiB", inheritedFrom: "The UniFi gateway default" });
+    expect(edgeProvenance("logging.ssd_spool_max_mib", at("unifi"), view)).toEqual({ source: "default" });
+    expect(edgeProvenance("auto_update", at("unifi", ["auto_update"]), view)).toEqual({ source: "override", inherited: "on" });
   });
 });
 
@@ -1072,15 +1076,15 @@ describe("an edge's settings", () => {
     await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
     const put = mutations(calls)[0]!;
     expect(`${put.method} ${put.path}`).toBe(`PUT /edges/${EDGE_ID}`);
-    expect(put.body).toMatchObject({
-      id: EDGE_ID,
+    // The edge's intent (#71): what it is and covers, and the settings set here only.
+    expect(put.body).toEqual({
       name: NAME,
+      key: (put.body as { key?: string }).key,
       platform: "unifi",
       bundle_budget_mib: 512,
-      overlay_budget_mib: null,
-      firewall: { interfaces: [{ name: "br0", mode: "monitor" }], ack_wait_ms: 20 },
+      firewall: { interfaces: [{ name: "br0", mode: "monitor" }], always_reachable: [], exempt_sources: [] },
       unifi: { redirect: null },
-      logging: { query_waterfall: true, retention_h: 72, spool_max_mib: 256, ssd_spool_max_mib: null },
+      logging: { query_waterfall: true },
     });
     // What the list adds for display is not sent back.
     expect(put.body).not.toHaveProperty("status");

@@ -2,10 +2,22 @@
 import { useQuery } from "@tanstack/react-query";
 import { client, unwrap } from "@/api/http";
 import { qk, useEntities, useMetrics, useSettings } from "@/api/queries";
-import type { ChartLine, Window } from "@/api/types";
+import type { ChartLine, ResolvedView, Window } from "@/api/types";
 import { sumLine } from "@/components/charts/series";
 import { useSeenDevices } from "@/features/devices/devices-page";
 import { reachOf, type Reach } from "./model";
+
+/** The key of a profile's resolved view (#71): under its entity's, so whatever reads the profile again reads it too. */
+export const profileResolvedKey = (id: string) => [...qk.entity("profiles", id), "resolved"] as const;
+
+/** `GET profiles/{id}/resolved`: its intent, what it inherits, what it runs with, and where each field comes from. */
+export function getProfileResolved(id: string, signal?: AbortSignal): Promise<ResolvedView> {
+  return unwrap(client.GET("/api/ui/v1/profiles/{id}/resolved", { params: { path: { id } }, signal }));
+}
+
+export function useProfileResolved(id: string | undefined) {
+  return useQuery({ queryKey: profileResolvedKey(id ?? ""), queryFn: ({ signal }) => getProfileResolved(id ?? "", signal), enabled: id !== undefined && id !== "" });
+}
 
 /** The key a profile's saved change is followed under on its way to the edges (features/rollout/follow.ts). */
 export const profileFollowKey = (id: string) => `profile:${id}`;

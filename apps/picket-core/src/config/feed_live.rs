@@ -113,37 +113,8 @@ fn managed_of(v: Value, keys: &[&str]) -> Map<String, Value> {
     out
 }
 
-/// A stored intent's paths outside `known`, at any depth down to a declared leaf, whose keys
-/// `leaf_keys` names: the first one, by dotted path.
 fn unknown_field(stored: &Value, known: &Value, leaves: &[(&str, &[&str])], prefix: &str) -> Option<String> {
-    let (Some(s), Some(k)) = (stored.as_object(), known.as_object()) else {
-        return None;
-    };
-    for (key, v) in s {
-        let path = if prefix.is_empty() {
-            key.clone()
-        } else {
-            format!("{prefix}.{key}")
-        };
-        if let Some((_, keys)) = leaves.iter().find(|(p, _)| *p == path) {
-            if let Some(o) = v.as_object()
-                && let Some(x) = o.keys().find(|x| !keys.contains(&x.as_str()))
-            {
-                return Some(format!("{path}.{x}"));
-            }
-            continue;
-        }
-        match k.get(key) {
-            None => return Some(path),
-            Some(kv) if kv.is_object() => {
-                if let Some(p) = unknown_field(v, kv, leaves, &path) {
-                    return Some(p);
-                }
-            }
-            Some(_) => {}
-        }
-    }
-    None
+    layers::unknown_path(stored, known, leaves, prefix)
 }
 
 // ---------------------------------------------------------------------------------------------

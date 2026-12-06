@@ -1,7 +1,10 @@
-//! Edges (core.md §4): registered by name and key.
+//! Edges (core.md §4): registered by name and key. Live defaults (#71): the body is the edge's
+//! intent ([`edge_live`]): its identity, platform and host fields, and the settings it sets; what
+//! it leaves out follows the release's defaults and its platform's.
 //!
-//! - **Validation.** A create without an id gets `e-` and random hex. `created_at` is kept.
-//! - **Storage.** The `edges` row. A delete takes everything kept for the edge: its listener
+//! - **Validation.** The intent resolves against the code defaults and its platform; an unknown
+//!   setting is refused. A create without an id gets `e-` and random hex. `created_at` is kept.
+//! - **Storage.** The `edges` row: the effective settings and the intent. A delete takes everything kept for the edge: its listener
 //!   assignments, status, requests, grants, pins, keys, envelopes and manifests.
 //! - **Sets off.** Registering a key ends its pending entry ([`SetOff::EdgeKeyRegistered`]).
 //!   The edge's configuration object follows from the model ([`crate::edges::effects`]).
@@ -10,7 +13,8 @@ use anyhow::Result;
 use rusqlite::Transaction;
 use serde_json::Value;
 
-use super::{Cascade, Decode, Handler, SetOff, parse};
+use super::{Cascade, Decode, Handler, SetOff, object, unresolved};
+use crate::config::edge_live;
 use crate::config::model::{EdgeDef, EntityKind, Model};
 use crate::config::store::write_edge;
 use crate::error::CoreResult;
@@ -23,7 +27,11 @@ impl Handler for Edge {
     const EDGE_MODULES: bool = true;
 
     fn decode(_m: &Model, body: Value, cx: &mut Decode) -> CoreResult<EdgeDef> {
-        let mut e: EdgeDef = parse(Self::KIND, body)?;
+        object(Self::KIND, &body)?;
+        let (managed, stored) = edge_live::split(&body);
+        let mut e = edge_live::resolve(&managed, &stored)
+            .map_err(|e| unresolved(&e))?
+            .0;
         if cx.path_id.is_none() && e.id.is_empty() {
             e.id = format!("e-{}", crate::util::random_hex(4));
         }

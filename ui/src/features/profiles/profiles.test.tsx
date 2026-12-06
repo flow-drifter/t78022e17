@@ -59,7 +59,9 @@ describe("creating a profile", () => {
     const post = mutations(calls).find((c) => c.path === "/profiles")!;
     expect(post.headers.get("x-picket-ui")).toBe("1");
     expect(post.headers.get("content-type")).toMatch(/application\/json/);
-    expect(post.body).toMatchObject({ id: "tablets", name: "Kids' Tablets!", upstream_group: "cloudflare", query_log: "all", block: [], trial_bundles: [] });
+    // Its intent (#71): what it is and uses; every behaviour it does not set inherits.
+    expect(post.body).toMatchObject({ id: "tablets", name: "Kids' Tablets!", upstream_group: "cloudflare", block: [], trial_bundles: [] });
+    expect(post.body).not.toHaveProperty("query_log");
     // The new profile's page follows the change to the edges.
     expect(await screen.findByRole("region", { name: "This profile's way to the edges" }, T)).toHaveTextContent("Profile created");
   });

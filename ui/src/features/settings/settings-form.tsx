@@ -113,7 +113,16 @@ export function useSettingsForm(view: SettingsView | undefined): SettingsFormApi
       form.set(key, defaultOf(key));
       if (!resetKeys(v).includes(key)) form.set(RESET, [...resetKeys(v), key]);
     },
-    prov: (key) => (isDefault(key, v[key]) ? { source: "default" } : { source: "override", inherited: defaultWords(key) }),
+    // Real provenance (#71): a setting core stores (`SettingsView.stored`; for the cross-check, any
+    // of its fields), or one this draft changes, is set here, even to its default; a Reset one
+    // follows the default again.
+    // Without core's list (an answer that leaves it out), "Default" means equal to the default.
+    prov: (key) => {
+      const list = view?.stored;
+      const set =
+        list === undefined ? !isDefault(key, v[key]) : !resetKeys(v).includes(key) && (list.some((s) => s === key || s.startsWith(`${key}.`)) || changed.includes(key));
+      return set ? { source: "override", inherited: defaultWords(key) } : { source: "default" };
+    },
     field: form.field,
     changed,
     moved: form.dirty ? elsewhere.map((key) => ({ key, now: valueWords(key, saved[key]), clash: changed.includes(key) && !sameValue(key, v[key], saved[key]) })) : [],
