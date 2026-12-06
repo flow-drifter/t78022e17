@@ -2073,6 +2073,15 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                     with self.assertRaisesRegex(vc.ValidationError, "does not match machine.txt"):
                         vc.validate_stage(stage, runner="hosted-x86", expected_repeats=5, schema="current")
 
+    def test_live_storage_rejects_a_substitute_btrfs_member_tree(self):
+        with _temp_root() as root:
+            with self.assertRaisesRegex(vc.ValidationError, "system Btrfs"):
+                vc.resolve_storage_lineage(
+                    "/dev/nvme0n1p1", "btrfs", "nvme0n1",
+                    mount_options="rw,relatime", target_path=root,
+                    sys_fs_btrfs_dir=root / "members",
+                )
+
     def test_check_storage_requires_mount_options(self):
         with _temp_root() as root:
             sys_block = _make_mock_sys_block(root, "nvme0n1")

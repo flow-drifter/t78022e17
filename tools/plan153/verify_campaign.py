@@ -1416,6 +1416,30 @@ def resolve_storage_lineage(
     source_kind = _classify_mount_source(stripped_src, ctx)
     rel_src = stripped_src[len("/dev/"):]
 
+    # Validate live evidence roots before reading any disk topology.
+    live_host_mode = (
+        os.path.realpath(sys_block_dir) == os.path.realpath("/sys/block")
+        and os.path.realpath(dev_root) == os.path.realpath("/dev")
+    )
+    if live_host_mode:
+        if target_path is None:
+            raise ValidationError(
+                f"{ctx}: live host storage verification requires --target-path"
+            )
+        if target_st_dev is not None or btrfs_fs_info is not None:
+            raise ValidationError(
+                f"{ctx}: test-only mount identity overrides are forbidden in live host mode"
+            )
+        if os.path.realpath(mountinfo_path) != os.path.realpath("/proc/self/mountinfo") or (
+            os.path.realpath(sys_dev_block_dir) != os.path.realpath("/sys/dev/block")
+        ):
+            raise ValidationError(
+                f"{ctx}: non-system mountinfo or /sys/dev/block overrides are forbidden in live host mode"
+            )
+
+        if os.path.realpath(sys_fs_btrfs_dir) != os.path.realpath("/sys/fs/btrfs"):
+            raise ValidationError(f"{ctx}: live host storage verification requires the system Btrfs root")
+
     sys_block = Path(sys_block_dir)
     dev_sys = sys_block / block_dev
     stat_path = dev_sys / "stat"
@@ -1455,27 +1479,6 @@ def resolve_storage_lineage(
         raise ValidationError(
             f"{ctx}: logical_block_size must be a power of two >= {SECTOR_BYTES}, got {lbs}"
         )
-
-    # Resolve symlinks and block device nodes under `dev_root` (default `/dev`).
-    live_host_mode = (
-        os.path.realpath(sys_block_dir) == os.path.realpath("/sys/block")
-        and os.path.realpath(dev_root) == os.path.realpath("/dev")
-    )
-    if live_host_mode:
-        if target_path is None:
-            raise ValidationError(
-                f"{ctx}: live host storage verification requires --target-path"
-            )
-        if target_st_dev is not None or btrfs_fs_info is not None:
-            raise ValidationError(
-                f"{ctx}: test-only mount identity overrides are forbidden in live host mode"
-            )
-        if os.path.realpath(mountinfo_path) != os.path.realpath("/proc/self/mountinfo") or (
-            os.path.realpath(sys_dev_block_dir) != os.path.realpath("/sys/dev/block")
-        ):
-            raise ValidationError(
-                f"{ctx}: non-system mountinfo or /sys/dev/block overrides are forbidden in live host mode"
-            )
 
     host_dev_root = Path(os.path.realpath(dev_root))
     candidate = Path(dev_root) / rel_src
