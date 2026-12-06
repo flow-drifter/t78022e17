@@ -1225,7 +1225,7 @@ describe("manual file recovery on GET /file failure", () => {
 
     // Case 3: Import opened while BOTH healthy GET /file and GET /status are still pending binds
     // via subscribeDisplayedBase to first displayed editor version A across replacement to B.
-    {
+    for (const dismiss of [true, false]) {
       const core = manualCore();
       const versionA = core.st.version;
       let holdFirst = true;
@@ -1294,6 +1294,7 @@ describe("manual file recovery on GET /file failure", () => {
       const statusReads = core.st.statusReads;
       await user.click(within(dialog).getByRole("button", { name: "Import" }));
       await waitFor(() => expect(core.st.statusReads).toBeGreaterThan(statusReads), T);
+      if (dismiss) await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
       await act(async () => releaseFirst());
       await screen.findByTestId("code-editor", undefined, T);
 
@@ -1301,6 +1302,13 @@ describe("manual file recovery on GET /file failure", () => {
       act(() => resync(queryClient, true));
       holdStatus = false;
       await act(async () => releaseStatus());
+      if (dismiss) {
+        await waitFor(() => expect(queryClient.isMutating()).toBe(0), T);
+        expect(sentVersions).toEqual([]);
+        expect(core.st.version).toBe(backupB);
+        unmount();
+        continue;
+      }
       await waitFor(() => expect(editorView().state.doc.toString()).toBe("||replaced-healthy-b.example^\n"), T);
 
       expect(await within(dialog).findByText(/The file changed since this page read it/, undefined, T)).toBeInTheDocument();

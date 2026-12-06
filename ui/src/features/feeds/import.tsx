@@ -175,6 +175,15 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
   const [src, setSrc] = React.useState<ImportSourceValue>(EMPTY_SOURCE);
   const [mode, setMode] = React.useState<"replace" | "merge">(manual ? "replace" : "merge");
   const [failed, setFailed] = React.useState<string | null>(null);
+  const open = React.useRef(true);
+  React.useLayoutEffect(() => {
+    open.current = true;
+    return () => { open.current = false; };
+  }, []);
+  const close = () => {
+    open.current = false;
+    onClose();
+  };
   // Keep the first base shown to this dialog, including recovery or editor data that arrives
   // after opening or choosing a source. An explicit retry after a 409 can read the current version.
   const boundBase = React.useRef(manual ? displayedBaseVersion(qc, id, line) : null);
@@ -198,23 +207,20 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
       // A file core could not take is refused before it is read (api.md §7).
       const tooLarge = await importSizeProblem(src, await downloadCap(qc));
       if (tooLarge) throw new Error(tooLarge);
-      if (!manual) {
+      const post = async (observed?: string | null) => {
         const { body, kind: sent } = await importBody(src);
-        const r = await request<Imported>("POST", `/feeds/${encodeURIComponent(id)}/import`, { query: { mode, ...importIntoQuery(sent, feed) }, body });
-        return { result: r, repaired: false };
-      }
+        if (!open.current) throw new DOMException("Import cancelled", "AbortError");
+        // The first displayed version can arrive while status or the upload body is being read.
+        const base = manual && !retryFresh && boundBase.current ? boundBase.current.version : observed;
+        return request<Imported>("POST", `/feeds/${encodeURIComponent(id)}/import`, { query: { mode, base_version: base ?? undefined, ...importIntoQuery(sent, feed) }, body });
+      };
+      if (!manual) return { result: await post(), repaired: false };
       // A save of the page (manual-line.ts): as it lands, the line takes it and an open editor
       // reloads (or warns while it holds edits) and shows its update; one opened later reads the
       // file again.
       return pageWrite(
         line,
-        async () => {
-          const observed = await importBaseVersion(qc, id, line, retryFresh, boundBase.current);
-          const { body, kind: sent } = await importBody(src);
-          // The first displayed version can arrive while status or the upload body is being read.
-          const base = !retryFresh && boundBase.current ? boundBase.current.version : observed;
-          return request<Imported>("POST", `/feeds/${encodeURIComponent(id)}/import`, { query: { mode, base_version: base ?? undefined, ...importIntoQuery(sent, feed) }, body });
-        },
+        async () => post(await importBaseVersion(qc, id, line, retryFresh, boundBase.current)),
         (r) => {
           const state = qc.getQueryState<FeedFile | null>(qk.manualFile(id));
           const hadRecovery = getRecoveryBase(line) !== null || (state?.data === undefined && !!state?.error);
@@ -235,6 +241,9 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
       );
     },
     onSuccess: ({ result: r, repaired }) => {
+      invalidateConfig(qc, "feeds");
+      void qc.invalidateQueries({ queryKey: ["feeds", id] });
+      if (!open.current) return;
       // A feed that is off gets no update (feeds.md §1): its saves are read once it is on.
       onDone(
         !manual
@@ -247,11 +256,10 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
                 ? "Imported: the update's result follows."
                 : "Imported. No update follows while the feed is off.",
       );
-      invalidateConfig(qc, "feeds");
-      void qc.invalidateQueries({ queryKey: ["feeds", id] });
-      onClose();
+      close();
     },
     onError: (e) => {
+      if (!open.current) return;
       if (manual && e instanceof ApiError && e.status === 409) {
         // A stale base_version (api.md §7): the next try inside this dialog reads core's current
         // version without unpinning or disturbing a recovery screen behind the dialog.
@@ -274,7 +282,7 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
   const declaredAs = declaredDomainsAs(declared);
   const mismatch = importMismatch(declared, feed);
   return (
-    <Dialog open onOpenChange={(o) => !o && onClose()}>
+    <Dialog open onOpenChange={(o) => !o && close()}>
       <DialogContent wide>
         <DialogHeader>
           <DialogTitle>Import into {escapeControl(feed.name || id)}</DialogTitle>
@@ -347,7 +355,7 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
             </p>
           )}
           <DialogFooter>
-            <Button type="button" variant="ghost" onClick={onClose}>
+            <Button type="button" variant="ghost" onClick={close}>
               Cancel
             </Button>
             <Button type="submit" disabled={!hasSource(src) || m.isPending || mismatch !== null}>
