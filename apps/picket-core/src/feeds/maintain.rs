@@ -477,9 +477,13 @@ async fn scrub_step(cx: &MaintainCx) -> Result<bool> {
             };
             // The file as the store's view holds it; a store that changed since the row was
             // read is looked at again by the next pass.
-            let Some(view) = reg.view(dir).filter(|_| !reg.is_damaged(dir)) else {
+            let Some(view) = reg.view(dir) else {
                 return Ok(false);
             };
+            // Damage reported after selection is in the next step's skip list.
+            if reg.is_damaged(dir) {
+                return Ok(true);
+            }
             let Some(seg) = view.segs.iter().find(|s| file_name(s) == row.file) else {
                 return Ok(false);
             };
