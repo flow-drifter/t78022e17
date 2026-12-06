@@ -136,9 +136,10 @@ async fn run(state: SharedState, peer: EdgePeer, socket: WebSocket) -> anyhow::R
         fingerprint: peer.fingerprint.clone(),
     };
     let hub = &state.edges.hub;
-    let stale = hub.registry_stale();
+    let vouched = hub.vouched(&reg.fingerprint);
+    let stale = vouched.is_none();
     let mut confirmed = None;
-    if stale || hub.registered(&reg.fingerprint).is_none() {
+    if !matches!(vouched, Some(Some(_))) {
         // A key may be missing from the registry (never noted), or the registry stale (a
         // commit's refresh failed and its retry hasn't run): ask the database.
         let generation = hub.registry_generation();

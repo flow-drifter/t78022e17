@@ -513,9 +513,11 @@ impl ConfigStore {
                 if !after(&out) {
                     return Ok::<_, CoreError>((out, false));
                 }
+                // The hook first, as every publication runs it, then the settings read back.
+                p.run_hook(c);
                 let settings = crate::settings::load(c);
                 let failed = settings.as_ref().err().map(|e| format!("{e:#}"));
-                p.publish_read(c, Some(settings));
+                p.publish_after_hook(c, Some(settings));
                 if let Some(e) = failed {
                     return Err(CoreError::Other(anyhow::anyhow!(
                         "the change was committed, but its settings couldn't be read back ({e}); core stops what depends on them until they are"
@@ -655,11 +657,21 @@ impl Publisher {
     /// fails closed with the references, so the runtime never pairs the commit's references with
     /// the settings from before it; both are read again in the background ([`RefsRetry`]).
     fn publish_read(&self, c: &rusqlite::Connection, settings: Option<anyhow::Result<Settings>>) {
-        // First, ahead of the settings and the shared references: the hook (edges' key registry)
-        // needs neither, and the sooner it runs after the commit the less a revoked key can do.
+        self.run_hook(c);
+        self.publish_after_hook(c, settings);
+    }
+
+    /// The commit hook ([`ConfigStore::on_commit`]), once per publication and first: ahead of
+    /// the settings and the shared references, which it needs neither of, since the sooner it
+    /// runs after the commit the less a revoked key can do.
+    fn run_hook(&self, c: &rusqlite::Connection) {
         if let Some(hook) = self.on_commit.get() {
             hook(c);
         }
+    }
+
+    /// [`Publisher::publish_read`] once [`Publisher::run_hook`] has run.
+    fn publish_after_hook(&self, c: &rusqlite::Connection, settings: Option<anyhow::Result<Settings>>) {
         // Unread references mean an earlier publication failed to read them or its settings: the
         // settings running may be older than what is committed, so this one reads them too
         // rather than pairing the committed references with them.

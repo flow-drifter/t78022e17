@@ -259,6 +259,8 @@ impl Hub {
     /// changed (api.md §1 Key change: the old key is refused from now on).
     pub fn refresh_registry(&self, c: &Connection) -> rusqlite::Result<()> {
         let mut st = c.prepare("SELECT id, name, key_sha256 FROM edges")?;
+        // A row that can't be read fails the refresh (the registry stays as it was, or stale),
+        // never a map missing that edge, which would read as its deletion.
         let map: HashMap<String, Registered> = st
             .query_map([], |r| {
                 Ok(Registered {
@@ -267,9 +269,8 @@ impl Hub {
                     fingerprint: r.get(2)?,
                 })
             })?
-            .filter_map(Result::ok)
-            .map(|e| (e.fingerprint.clone(), e))
-            .collect();
+            .map(|e| e.map(|e| (e.fingerprint.clone(), e)))
+            .collect::<rusqlite::Result<_>>()?;
         let by_id: HashMap<String, String> = map
             .values()
             .map(|e| (e.id.clone(), e.fingerprint.clone()))
@@ -359,6 +360,17 @@ impl Hub {
         g.refreshes += 1;
         g.notes = Default::default();
         self.registry_stale.store(true, Ordering::Release);
+    }
+
+    /// What the registry says of `fingerprint`, read as one registry with its stale mark (under
+    /// the lock every change to either holds): `None` while it's stale and vouches for nothing,
+    /// so the caller asks the database; else the edge holding the key, if any.
+    pub fn vouched(&self, fingerprint: &str) -> Option<Option<Registered>> {
+        let _g = self
+            .registry_gen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (!self.registry_stale()).then(|| self.registered(fingerprint))
     }
 
     /// True from a failed refresh ([`Hub::mark_registry_stale`]) until one succeeds.
@@ -751,6 +763,26 @@ mod tests {
         assert!(hub.pins("e1", "SHA256:new"));
         assert!(hub.registered("SHA256:old").is_none());
         assert!(hub.pins("e2", "SHA256:e2"), "another edge's note still lands");
+    }
+
+    #[test]
+    fn a_row_that_cant_be_read_fails_the_refresh() {
+        // #102: a refresh missing an edge would read as its deletion (its session closed, its
+        // retention input gone) and clear the stale mark: a row that can't be read fails it.
+        let hub = Hub::new();
+        hub.refresh_registry(&edges(&[("e1", "SHA256:e1"), ("e2", "SHA256:e2")]))
+            .unwrap();
+        let c = edges(&[("e1", "SHA256:e1")]);
+        c.execute("INSERT INTO edges VALUES ('e2', NULL, 'SHA256:e2')", [])
+            .unwrap();
+        assert!(hub.refresh_registry(&c).is_err());
+        assert!(hub.pins("e2", "SHA256:e2"), "the registry stays as it was");
+        assert_eq!(
+            hub.vouched("SHA256:e2").flatten().map(|r| r.id),
+            Some("e2".into())
+        );
+        hub.mark_registry_stale();
+        assert!(hub.vouched("SHA256:e2").is_none(), "stale: vouches for nothing");
     }
 
     #[test]
