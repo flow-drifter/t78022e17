@@ -195,7 +195,7 @@ WRAPPER
         --work-dir "$ht_work/run-work"; then
       run_count=$(cat "$ht_work/run-count" 2>/dev/null || echo 0)
       wrapper_pid=$(cat "$ht_work/restarted-wrapper-pid" 2>/dev/null || echo 0)
-      ht_run_json="$ht_work/workload/${target_short}-heaptrack/run-1.json"
+      ht_run_json="$ht_work/workload/run-1.json"
       prof_file=$(ls -1 "$ht_work"/picket-core-run-2.* 2>/dev/null | head -n 1 || true)
       pid_ok=0
       if [[ -f "$ht_run_json" && "$wrapper_pid" -gt 0 ]]; then
