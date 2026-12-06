@@ -454,6 +454,10 @@ pub struct SessionView {
     pub expires_at: String,
     /// `web.session_idle` in seconds: the session ends this long after its last request.
     pub idle_timeout_s: u64,
+    /// This session's identifier: not a credential (derived one way from the session's key, it
+    /// signs in as nothing and reveals nothing of the token), so a page can name the session a
+    /// sign-out is for (`DELETE session?session=`). Two sessions don't share one.
+    pub id: String,
 }
 
 impl SessionView {
@@ -469,8 +473,16 @@ impl SessionView {
                 .map(|t| crate::util::ts(&t))
                 .unwrap_or_default(),
             idle_timeout_s: limits.idle.as_secs(),
+            id: session_id(&a.key),
         }
     }
+}
+
+/// The identifier of the session with key `key` (`SessionView::id`): 128 bits derived one way
+/// from the key (itself a hash of the token), in base64url.
+pub fn session_id(key: &Key) -> String {
+    let derived = blake3::derive_key("picket-core 2026-12 UI session identifier", key);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&derived[..16])
 }
 
 /// The answer to a refused sign-in: `401 invalid_credentials`, or `429`/`503` with `Retry-After`.
@@ -581,16 +593,56 @@ pub async fn current(
     Ok(Json(SessionView::of(&a.0, Limits::of(&s.settings()))))
 }
 
-/// `DELETE session`: signs out. Ends the session the request presents, if any, and clears the
-/// cookie either way (the only answer that does: [`unauthenticated`]).
+/// `DELETE session`'s query string.
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+pub struct SignOutQuery {
+    /// The session this sign-out is for (`SessionView::id`), when it retries one that wasn't
+    /// confirmed: core then ends only that session. When the request presents another current
+    /// session (another tab signed in since, replacing the browser's cookie), nothing is ended and
+    /// no cookie is set: `409 session_mismatch`. Left out: the session the request presents.
+    pub session: Option<String>,
+}
+
+/// `DELETE session`: signs out. Ends the session the request presents, if any (with `session`,
+/// only that one: [`SignOutQuery`]), and clears the cookie, the only answer that does
+/// ([`unauthenticated`]). A request that presents no current session ends nothing and clears the
+/// stale cookie: whatever it was for has ended. `409 session_mismatch` ends nothing and sets no
+/// cookie.
 pub async fn logout(
     State(s): State<SharedState>,
     peer: Option<axum::Extension<PeerAddr>>,
     conn: Option<axum::Extension<super::ConnTls>>,
     headers: HeaderMap,
+    super::error::ApiQuery(q): super::error::ApiQuery<SignOutQuery>,
 ) -> Response {
     let tls = conn_tls(&s, conn.as_ref().map(|c| &c.0));
-    if let Auth::Ok(a) = authenticate(&s, &headers, tls, false) {
+    let limits = Limits::of(&s.settings());
+    // Every current session the request presents (a browser may send several cookies of the name,
+    // at most `MAX_PRESENTED` read), in the order presented.
+    let live: Vec<Authenticated> = tokens(&headers, tls)
+        .iter()
+        .filter_map(|t| match s.auth.sessions.check(t, limits, false) {
+            Check::Valid(a) => Some(a),
+            Check::Ended => None,
+        })
+        .collect();
+    let ending = match q.session.as_deref() {
+        None => live.first(),
+        Some(id) => match live.iter().find(|a| session_id(&a.key) == id) {
+            Some(a) => Some(a),
+            None if live.is_empty() => None,
+            // The browser holds another session than the one named: it is left alone, cookie and all.
+            None => {
+                return ApiError::new(
+                    StatusCode::CONFLICT,
+                    "session_mismatch",
+                    "this browser's session is not the one the sign-out names; nothing was signed out",
+                )
+                .into_response();
+            }
+        },
+    };
+    if let Some(a) = ending {
         s.auth.sessions.end(&a.key);
         tracing::info!(peer = %peer_ip(peer), user = %a.identity.subject, "signed out of the UI");
     }

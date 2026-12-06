@@ -12,7 +12,7 @@ import { formatTime } from "@/lib/format";
 import { passwordRefusal } from "./password";
 
 const T = { timeout: 8000 };
-const SESSION = { user: "admin", provider: "local", created_at: "2026-11-24T01:00:00.000000Z", expires_at: "2026-11-24T13:00:00.000000Z", idle_timeout_s: 3600 };
+const SESSION = { user: "admin", provider: "local", created_at: "2026-11-24T01:00:00.000000Z", expires_at: "2026-11-24T13:00:00.000000Z", idle_timeout_s: 3600, id: "c2Vzc2lvbi1BLWlkLTAwMQ" };
 const gets = (calls: Call[], path: string) => calls.filter((c) => c.method === "GET" && c.path === path);
 const refusal = (status: number, code: string, message: string) => reply(status, { error: { code, message } });
 
@@ -149,7 +149,7 @@ describe("Settings → Password", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  it.each(["a lost response", "an unexpected HTTP 200"] as const)("checks the replacement session after %s to the password POST", async (failure) => {
+  it.each(["a lost response", "an unexpected HTTP 200", "a gateway timeout"] as const)("checks the replacement session after %s to the password POST", async (failure) => {
     const user = userEvent.setup();
     const replacement = { ...SESSION, created_at: "2026-11-24T02:00:00.000000Z" };
     let applied = false;
@@ -158,6 +158,7 @@ describe("Settings → Password", () => {
       { method: "POST", path: "/account/password", refuses: true, body: () => {
         applied = true;
         if (failure === "a lost response") throw new TypeError("connection closed");
+        if (failure === "a gateway timeout") return reply(504, "Gateway Timeout");
         return reply(200, {});
       } },
     ]);

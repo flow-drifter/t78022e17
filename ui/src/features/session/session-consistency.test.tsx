@@ -13,6 +13,7 @@ import fixtures from "@/test/fixtures/core.json";
 import { formatTime } from "@/lib/format";
 import { sessionCheck } from "@/api/events";
 import { passwordChange } from "@/features/settings/password";
+import { signOutDeadline } from "@/features/session/sign-in";
 
 /**
  * A read of the attention summary (sent first) and a read of the session (sent after it), both
@@ -55,7 +56,7 @@ async function twoReads(later: typeof SESSION, extra: Parameters<typeof mockApi>
 const T = { timeout: 8000 };
 /** Core's identity as a real core answered it (the captured fixture). */
 const IDENTITY = (fixtures as Record<string, unknown>)["/identity"];
-const SESSION = { user: "admin", provider: "local", created_at: "2026-11-24T01:00:00.000000Z", expires_at: "2026-11-24T13:00:00.000000Z", idle_timeout_s: 3600 };
+const SESSION = { user: "admin", provider: "local", created_at: "2026-11-24T01:00:00.000000Z", expires_at: "2026-11-24T13:00:00.000000Z", idle_timeout_s: 3600, id: "c2Vzc2lvbi1BLWlkLTAwMQ" };
 const expired = () => reply(401, { error: { code: "session_expired", message: "the session ended" } });
 const socket = () => FakeWebSocket.instances.at(-1)!;
 const gets = (calls: Call[], path: string) => calls.filter((c) => c.method === "GET" && c.path === path);
@@ -1511,8 +1512,6 @@ describe("answers that don't come", () => {
 
   it("a password change whose answer stalls: its outcome is unknown at the deadline, the sign-out queued behind it goes, and a late answer claims nothing", async () => {
     const user = userEvent.setup();
-    const before = passwordChange.timeoutMs;
-    passwordChange.timeoutMs = 300;
     let lateAnswer!: () => void;
     try {
       const { calls } = mockApi([
@@ -1524,11 +1523,13 @@ describe("answers that don't come", () => {
       await user.type(within(form).getByLabelText("Current password"), "the old password");
       await user.type(within(form).getByLabelText("New password"), "a new long password");
       await user.type(within(form).getByLabelText("Repeat the new password"), "a new long password");
-      await user.click(within(form).getByRole("button", { name: "Change password" }));
-      await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
-      await user.click(screen.getByRole("button", { name: "Sign out" }));
-      // Held behind the change until its deadline; then it goes.
-      expect(mutations(calls)).toHaveLength(1);
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      await act(async () => { fireEvent.submit(form); });
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Sign out" })); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(passwordChange.timeoutMs - 1); });
+      expect(mutations(calls).map((c) => c.method)).toEqual(["POST"]);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      vi.useRealTimers();
       // The queued sign-out can already have made the form inert beneath the sign-in dialog.
       const alert = await within(form).findByRole("alert", { hidden: true }, T);
       expect(alert).toHaveTextContent("Password change unconfirmed");
@@ -1537,10 +1538,9 @@ describe("answers that don't come", () => {
       expect(await screen.findByRole("dialog", { name: "Sign in to Picket" }, T)).toBeInTheDocument();
       expect(mutations(calls).map((c) => `${c.method} ${c.path}`)).toEqual(["POST /account/password", "DELETE /session"]);
       await act(async () => lateAnswer());
-      await new Promise((r) => setTimeout(r, 200));
       expect(screen.queryByText(/Password changed\./)).toBeNull();
     } finally {
-      passwordChange.timeoutMs = before;
+      vi.useRealTimers();
     }
   });
 
@@ -1621,6 +1621,171 @@ describe("Try again with the session known", () => {
     expect(await screen.findByRole("dialog", { name: "Sign in to Picket" }, T)).toBeInTheDocument();
     expect(mutations(calls).map((c) => `${c.method} ${c.path}`)).toEqual(["DELETE /session", "DELETE /session"]);
     deletes = [];
+  });
+});
+
+/**
+ * Core's sessions as a mock: the browser's one cookie (`jar`), shared by its tabs, names a session
+ * (`A`, `B`) or nothing; ended sessions stay ended. DELETE /session applies core's precondition: with
+ * `session`, it ends the presented session only if that is the one named, and answers 409
+ * `session_mismatch` (nothing ended, no cookie set) when the cookie names another live one.
+ */
+function sessionsCore(first: (() => unknown) | null = null) {
+  const views = {
+    A: SESSION,
+    B: { ...SESSION, created_at: "2026-11-24T02:30:00.000000Z", expires_at: "2026-11-24T14:30:00.000000Z", id: "c2Vzc2lvbi1CLWlkLTAwMg" },
+  };
+  const core = { jar: "A" as "A" | "B" | null, ended: new Set<string>(), first };
+  const live = () => (core.jar !== null && !core.ended.has(core.jar) ? core.jar : null);
+  const routes = [
+    // No cookie at all (a sign-out cleared it): `unauthenticated`; an ended one: `session_expired`.
+    { method: "GET", path: "/session", refuses: true, body: () => (live() ? views[live()!] : core.jar === null ? reply(401, { error: { code: "unauthenticated", message: "sign in first" } }) : expired()) },
+    {
+      method: "DELETE",
+      path: "/session",
+      refuses: true,
+      body: (c: Call) => {
+        const failure = core.first;
+        core.first = null;
+        if (failure) return failure();
+        const named = c.query.get("session");
+        const presented = live();
+        if (named !== null && presented !== null && views[presented].id !== named) return reply(409, { error: { code: "session_mismatch", message: "this browser's session is not the one the sign-out names; nothing was signed out" } });
+        if (presented) core.ended.add(presented);
+        core.jar = null;
+        return reply(204, undefined);
+      },
+    },
+  ];
+  return { core, views, routes };
+}
+
+describe("Try again names the session it is for", () => {
+  const unavailable = () => reply(503, { error: { code: "starting", message: "core is starting" } });
+  const tryAgain = async (user: ReturnType<typeof userEvent.setup>) => {
+    const note = await screen.findByRole("alert", undefined, T);
+    await user.click(within(note.closest("[data-slot=sign-out-unconfirmed]") as HTMLElement).getByRole("button", { name: "Try again" }));
+  };
+
+  it("for the session the browser still holds: it names it, and core signs it out", async () => {
+    const user = userEvent.setup();
+    const m = sessionsCore(unavailable);
+    const { calls } = mockApi(m.routes);
+    renderApp("/system");
+    await user.click(await screen.findByRole("button", { name: "Sign out" }, T));
+    await tryAgain(user);
+    expect(await screen.findByRole("dialog", { name: "Sign in to Picket" }, T)).toBeInTheDocument();
+    const deletes = calls.filter((c) => c.method === "DELETE");
+    expect(deletes.map((c) => c.query.get("session"))).toEqual([null, SESSION.id]);
+  });
+
+  it("after another tab signed in, unseen here: core ends nothing, the page says so, stays signed in, and checks its session", async () => {
+    const user = userEvent.setup();
+    const m = sessionsCore(unavailable);
+    const { calls } = mockApi(m.routes);
+    renderApp("/system");
+    await user.click(await screen.findByRole("button", { name: "Sign out" }, T));
+    await screen.findByRole("alert", undefined, T);
+    m.core.jar = "B";
+    await tryAgain(user);
+    const note = await screen.findByRole("alert", undefined, T);
+    await waitFor(() => expect(note).toHaveTextContent("Not signed out"), T);
+    expect(m.core.ended.has("B")).toBe(false);
+    expect(m.core.jar).toBe("B");
+    expect(screen.queryByRole("dialog", { name: /Sign in to Picket|Your session ended/ })).toBeNull();
+    await waitFor(() => expect(gets(calls, "/session").some((c) => c.query.get("activity") === "false")).toBe(true), T);
+    await waitFor(() => expect(session.view()).toEqual(m.views.B), T);
+    // A fresh Sign out ends B, as asked now.
+    await user.click(within(note.closest("[data-slot=sign-out-unconfirmed]") as HTMLElement).getByRole("button", { name: "Close" }));
+    await user.click(screen.getByRole("button", { name: "Sign out" }));
+    expect(await screen.findByRole("dialog", { name: "Sign in to Picket" }, T)).toBeInTheDocument();
+    expect(m.core.ended.has("B")).toBe(true);
+  });
+
+  it("another tab signs in after a check showed A, before the retried DELETE: core still ends nothing", async () => {
+    const user = userEvent.setup();
+    const m = sessionsCore(unavailable);
+    mockApi(m.routes);
+    const { queryClient } = renderApp("/system");
+    await user.click(await screen.findByRole("button", { name: "Sign out" }, T));
+    await screen.findByRole("alert", undefined, T);
+    await act(() => queryClient.invalidateQueries({ queryKey: qk.session }));
+    expect(session.view()).toEqual(SESSION);
+    m.core.jar = "B";
+    await tryAgain(user);
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("Not signed out"), T);
+    expect(m.core.ended.has("B")).toBe(false);
+  });
+
+  it("for a session already ended (the first DELETE's answer was lost): core clears the stale cookie, and the page is signed out", async () => {
+    const user = userEvent.setup();
+    const m = sessionsCore(() => {
+      m.core.ended.add("A");
+      throw new TypeError("connection closed");
+    });
+    mockApi(m.routes);
+    renderApp("/system");
+    await user.click(await screen.findByRole("button", { name: "Sign out" }, T));
+    await tryAgain(user);
+    expect(await screen.findByRole("dialog", { name: "Sign in to Picket" }, T)).toBeInTheDocument();
+    expect(m.core.jar).toBeNull();
+  });
+});
+
+describe("a sign-out whose answer stalls", () => {
+  it("is unconfirmed at its deadline, with page and session as they were; what was queued after it goes; a late 204 claims nothing", async () => {
+    const user = userEvent.setup();
+    const before = signOutDeadline.timeoutMs;
+    signOutDeadline.timeoutMs = 300;
+    let late!: () => void;
+    let changed: (() => void) | null = null;
+    try {
+      const { calls } = mockApi([
+        { method: "DELETE", path: "/session", refuses: true, body: () => new Promise((resolve) => (late = () => resolve(reply(204, undefined)))) },
+        { method: "POST", path: "/account/password", refuses: true, body: () => new Promise((resolve) => (changed = () => resolve(reply(204, undefined)))) },
+      ]);
+      renderApp("/settings?tab=password");
+      const form = await screen.findByRole("form", { name: "Change the administrator password" }, T);
+      await user.click(await screen.findByRole("button", { name: "Sign out" }, T));
+      // A password change asked for meanwhile waits behind the sign-out, then goes.
+      await user.type(within(form).getByLabelText("Current password"), "the old password");
+      await user.type(within(form).getByLabelText("New password"), "a new long password");
+      await user.type(within(form).getByLabelText("Repeat the new password"), "a new long password");
+      fireEvent.submit(form);
+      await waitFor(() => expect(document.querySelector("[data-slot=sign-out-unconfirmed]")).toHaveTextContent("did not answer the sign-out in time"), T);
+      expect(session.view()).toEqual(SESSION);
+      expect(screen.queryByRole("dialog", { name: /Sign in to Picket|Your session ended/ })).toBeNull();
+      await waitFor(() => expect(mutations(calls).map((c) => `${c.method} ${c.path}`)).toEqual(["DELETE /session", "POST /account/password"]), T);
+      // The DELETE's 204 comes after its deadline: it claims nothing.
+      await act(async () => late());
+      await new Promise((r) => setTimeout(r, 200));
+      expect(screen.queryByRole("dialog", { name: "Sign in to Picket" })).toBeNull();
+      expect(document.querySelector("[data-slot=sign-out-unconfirmed]")).not.toBeNull();
+      await act(async () => changed!());
+      expect(await within(form).findByText(/Password changed\./, undefined, T)).toBeInTheDocument();
+    } finally {
+      signOutDeadline.timeoutMs = before;
+    }
+  });
+
+  it("holds the socket's check behind it only until its deadline: then the socket is checked and reconnects", async () => {
+    const user = userEvent.setup();
+    const before = signOutDeadline.timeoutMs;
+    signOutDeadline.timeoutMs = 300;
+    try {
+      const { calls } = mockApi([{ method: "DELETE", path: "/session", refuses: true, body: () => new Promise(() => undefined) }]);
+      renderApp("/system");
+      await screen.findByRole("button", { name: "Sign out" }, T);
+      act(() => socket().open());
+      await user.click(screen.getByRole("button", { name: "Sign out" }));
+      const opened = FakeWebSocket.instances.length;
+      act(() => socket().onclose?.({ code: 1006 }));
+      await waitFor(() => expect(gets(calls, "/session").some((c) => c.query.get("activity") === "false")).toBe(true), T);
+      await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(opened + 1), T);
+      expect(document.querySelector("[data-slot=sign-out-unconfirmed]")).not.toBeNull();
+    } finally {
+      signOutDeadline.timeoutMs = before;
+    }
   });
 });
 

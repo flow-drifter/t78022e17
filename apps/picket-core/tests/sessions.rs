@@ -272,7 +272,77 @@ async fn every_ui_api_answer_is_no_store() {
     assert!(r.headers().get("cache-control").is_none());
 }
 
-/// Sign-in is read before there is a session, and the password change checks a password: their
+/// #131: a retried sign-out names the session it is for (`DELETE session?session=<id>`). Core ends
+/// only that session: when the browser now presents another (another tab signed in and replaced the
+/// cookie), nothing is ended and no cookie is set (`409 session_mismatch`); when it presents no
+/// current session, the stale cookie is cleared (`204`), which is true of the session named.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retried_sign_out_ends_only_the_session_it_names() {
+    let c = start_core(plain()).await;
+    let base = c.base("http");
+    let cookie = |t: &str| format!("picket-session={t}");
+    let sign_in_as = || async { set_session(&sign_in(&base, &c.init.password).await).unwrap() };
+    let id_of = |t: String| {
+        let base = base.clone();
+        async move {
+            let v: Value = get_session(&base, &format!("picket-session={t}")).await.json().await.unwrap();
+            v["id"].as_str().unwrap().to_string()
+        }
+    };
+    let retry = |cookies: String, id: String| {
+        let base = base.clone();
+        async move {
+            client()
+                .delete(format!("{base}/api/ui/v1/session?session={id}"))
+                .header("X-Picket-UI", "1")
+                .header("cookie", cookies)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    let a = sign_in_as().await;
+    let b = sign_in_as().await;
+    let (id_a, id_b) = (id_of(a.clone()).await, id_of(b.clone()).await);
+    assert_eq!(id_a.len(), 22);
+    assert_ne!(id_a, id_b);
+    // The id is no credential: presented as a cookie, it names nothing.
+    assert_eq!(code(get_session(&base, &cookie(&id_a)).await).await, "session_expired");
+
+    // The browser now holds B (another tab's sign-in): a retry for A ends nothing, sets no cookie.
+    let r = retry(cookie(&b), id_a.clone()).await;
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    assert!(r.headers().get("set-cookie").is_none());
+    assert_eq!(r.headers()["cache-control"], "no-store");
+    assert_eq!(code(r).await, "session_mismatch");
+    assert_eq!(get_session(&base, &cookie(&a)).await.status(), StatusCode::OK);
+    assert_eq!(get_session(&base, &cookie(&b)).await.status(), StatusCode::OK);
+
+    // Both cookies presented at once: only the named session ends.
+    let r = retry(format!("{}; {}", cookie(&b), cookie(&a)), id_a.clone()).await;
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    assert!(set_cookie(&r).contains("Max-Age=0"));
+    assert_eq!(code(get_session(&base, &cookie(&a)).await).await, "session_expired");
+    assert_eq!(get_session(&base, &cookie(&b)).await.status(), StatusCode::OK);
+
+    // A retry for A, already ended, while the browser still presents A's cookie: true of A, the
+    // stale cookie is cleared.
+    let r = retry(cookie(&a), id_a.clone()).await;
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    assert!(set_cookie(&r).contains("Max-Age=0"));
+    assert_eq!(get_session(&base, &cookie(&b)).await.status(), StatusCode::OK);
+
+    // A retry for B with B's cookie ends B; a sign-out naming nothing signs out what it presents.
+    let r = retry(cookie(&b), id_b).await;
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    assert_eq!(code(get_session(&base, &cookie(&b)).await).await, "session_expired");
+    let d = sign_in_as().await;
+    let r = sign_out(&base, Some(&cookie(&d))).await;
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    assert_eq!(code(get_session(&base, &cookie(&d)).await).await, "session_expired");
+}
+
+/// Sign-in is read before there is a session,/// Sign-in is read before there is a session, and the password change checks a password: their
 /// bodies are bounded at 8 KiB and 16 KiB rather than the API's 1 MiB, so stalled ones can't
 /// hold much memory. A password at its length limit fits even with every character escaped.
 #[tokio::test(flavor = "multi_thread")]

@@ -10,7 +10,7 @@ import { FakeWebSocket } from "@/test/setup";
 
 const T = { timeout: 8000 };
 
-const SESSION = { user: "admin", provider: "local", created_at: "2026-11-24T01:00:00.000000Z", expires_at: "2026-11-24T13:00:00.000000Z", idle_timeout_s: 3600 };
+const SESSION = { user: "admin", provider: "local", created_at: "2026-11-24T01:00:00.000000Z", expires_at: "2026-11-24T13:00:00.000000Z", idle_timeout_s: 3600, id: "c2Vzc2lvbi1BLWlkLTAwMQ" };
 const ended = { name: "Your session ended" };
 const socket = () => FakeWebSocket.instances.at(-1)!;
 

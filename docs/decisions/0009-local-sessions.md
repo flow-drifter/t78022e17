@@ -66,7 +66,12 @@ there. The page never holding the token keeps it out of reach of script running 
   sets the cookie: `__Host-picket-session` (`Secure; Path=/; HttpOnly; SameSite=Strict`) over
   TLS, or `picket-session` (the same without `Secure`) with `web.tls = off`. Core reads only the
   name that matches the connection's scheme, so a cookie set over plain HTTP is never used over
-  TLS. `GET session` shows the current session. `DELETE session` ends it and clears the cookie.
+  TLS. `GET session` shows the current session. `DELETE session` ends it and clears the cookie. Each session has an `id` (in `GET session` and
+  the sign-in's answer): 128 bits derived one way from its key, no credential. A sign-out retried
+  by the UI names it (`DELETE session?session=<id>`): core then ends only that session, and when
+  the request presents another current one (another tab signed in since, replacing the shared
+  cookie) it ends nothing and sets no cookie (`409 session_mismatch`). A request that presents no
+  current session gets `204` and the stale cookie cleared.
 - Behind a proxy that ends TLS, core runs with `web.tls = off` and the browser's page is
   `https://`. The `Origin` rule accepts that page, and the cookie keeps the plain name (the one
   core reads on its plain connection) but gets `Secure` whenever the sign-in's or password

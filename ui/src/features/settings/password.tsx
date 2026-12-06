@@ -30,7 +30,7 @@ async function postPasswordChange(current: string, next: string, signal: AbortSi
   try {
     await unwrap(sent);
   } catch (error) {
-    if (error instanceof ApiError && error.status === 0) throw new OutcomeUnknown(PASSWORD_UNKNOWN);
+    if (error instanceof ApiError && (error.status === 0 || error.status === 504)) throw new OutcomeUnknown(PASSWORD_UNKNOWN);
     throw error;
   }
   // A proxy can return a successful HTTP page without confirming the change. Core confirms with 204.
@@ -75,25 +75,29 @@ function passwordOutcome(outcome: Outcome | null): Outcome | null {
 
 function SessionFacts() {
   const { query: s, view } = useSessionDetails();
+  let details;
+  if (view) {
+    details = (
+      <Facts
+        items={[
+          ["Account", view.user],
+          ["Signed in", formatTime(view.created_at)],
+          ["Ends at the latest", formatTime(view.expires_at)],
+          ["Ends after inactivity of", formatSeconds(view.idle_timeout_s)],
+        ]}
+      />
+    );
+  } else if (s.isError) {
+    details = <ErrorState error={s.error} onRetry={() => void s.refetch()} />;
+  } else {
+    details = <Skeleton className="h-16 w-full" />;
+  }
   return (
     <Panel
       title="This browser's sign-in"
       description="It ends after its inactivity time without a request from any open tab, at its latest end however active, at sign-out, when the password changes and when picket-core restarts. The times are set under Access."
     >
-      {view ? (
-        <Facts
-          items={[
-            ["Account", view.user],
-            ["Signed in", formatTime(view.created_at)],
-            ["Ends at the latest", formatTime(view.expires_at)],
-            ["Ends after inactivity of", formatSeconds(view.idle_timeout_s)],
-          ]}
-        />
-      ) : !s.isError ? (
-        <Skeleton className="h-16 w-full" />
-      ) : (
-        <ErrorState error={s.error} onRetry={() => void s.refetch()} />
-      )}
+      {details}
     </Panel>
   );
 }

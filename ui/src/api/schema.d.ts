@@ -2247,7 +2247,7 @@ export interface paths {
         put?: never;
         /** Sign in (needs no session): checks the password and starts a session, whose token comes only in the HttpOnly session cookie (`__Host-picket-session` over TLS, `picket-session` with web.tls off; SameSite=Strict). A session the request presented ends */
         post: operations["signIn"];
-        /** Sign out (needs no session): ends the session the request presents, if any, and clears its cookie. Only this 204 confirms the sign-out */
+        /** Sign out (needs no session): ends the session the request presents, if any, and clears its cookie. Only this 204 confirms the sign-out. With session, only the session it names is ended */
         delete: operations["signOut"];
         options?: never;
         head?: never;
@@ -8858,6 +8858,12 @@ export interface components {
             created_at: string;
             /** @description When it ends however active it is: `created_at` plus `web.session_lifetime` as set now. */
             expires_at: string;
+            /**
+             * @description This session's identifier: not a credential (derived one way from the session's key, it
+             *     signs in as nothing and reveals nothing of the token), so a page can name the session a
+             *     sign-out is for (`DELETE session?session=`). Two sessions don't share one.
+             */
+            id: string;
             /**
              * Format: uint64
              * @description `web.session_idle` in seconds: the session ends this long after its last request.
@@ -16768,7 +16774,15 @@ export interface operations {
     };
     signOut: {
         parameters: {
-            query?: never;
+            query?: {
+                /**
+                 * @description The session this sign-out is for (`SessionView::id`), when it retries one that wasn't
+                 *     confirmed: core then ends only that session. When the request presents another current
+                 *     session (another tab signed in since, replacing the browser's cookie), nothing is ended and
+                 *     no cookie is set: `409 session_mismatch`. Left out: the session the request presents.
+                 */
+                session?: string;
+            };
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
             };
@@ -16783,6 +16797,15 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description `session_mismatch`: the request presents another current session than the one `session` names (another tab signed in since); nothing was signed out and no cookie was set. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
             };
             /** @description Error */
             default: {

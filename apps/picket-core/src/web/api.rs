@@ -1751,11 +1751,13 @@ pub fn routes() -> Routes {
             Op::delete(
                 "/session",
                 "signOut",
-                "Sign out (needs no session): ends the session the request presents, if any, and clears its cookie. Only this 204 confirms the sign-out",
+                "Sign out (needs no session): ends the session the request presents, if any, and clears its cookie. Only this 204 confirms the sign-out. With session, only the session it names is ended",
                 "session",
             )
             .public()
-            .no_content(),
+            .query::<session::SignOutQuery>()
+            .no_content()
+            .err("409", "`session_mismatch`: the request presents another current session than the one `session` names (another tab signed in since); nothing was signed out and no cookie was set."),
             session::logout,
         )
         .route_with(

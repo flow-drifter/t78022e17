@@ -9,7 +9,7 @@ import { Input } from "@/components/ui/input";
 import { ApiError, errorMessage } from "@/api/errors";
 import { request } from "@/api/http";
 import { qk, useSession } from "@/api/queries";
-import { isSessionView, noteSessionView, session, SKIPPED, type SessionMark, type SessionState } from "@/api/session";
+import { isSessionView, noteSessionView, session, SKIPPED, withDeadline, type SessionMark, type SessionState } from "@/api/session";
 
 // Signing in and out with core's cookie session (API-NEEDS A-21, docs/decisions/0009):
 // POST /session {user, password}, DELETE /session, and GET /session once at startup, which tells
@@ -139,31 +139,72 @@ export function SignInDialog() {
 }
 
 /**
- * Where a sign-out stands: none asked, waiting for core, or core's answer said it failed, never
- * arrived or wasn't its 204. A pending or unconfirmed one belongs to the cookie its DELETE was sent
- * with (`mark`, api/session.ts `isCurrent`): once a later request is known to carry another (a
- * sign-in or password change here, another tab's replacement that core showed) or the page stopped
- * being signed in, it is over. A replacement core showed for an earlier request doesn't end it:
- * its DELETE carried the new cookie already.
+ * Where a sign-out stands: none asked, waiting for core, core's answer said it failed, never
+ * arrived or wasn't its 204 (unconfirmed), or core refused a retry because this browser holds
+ * another session now (superseded). A pending or unconfirmed one belongs to the cookie its DELETE
+ * was sent with (`mark`, api/session.ts `isCurrent`): once a later request is known to carry another
+ * (a sign-in or password change here, another tab's replacement that core showed) or the page
+ * stopped being signed in, it is over. `sessionId` is the session the page knew its DELETE was for
+ * (`SessionView.id`), when it knew one: only then can Try again name it to core.
  */
-type SignOut = { state: "idle" } | { state: "pending"; mark: SessionMark } | { state: "unconfirmed"; mark: SessionMark; reason: string };
+type SignOut =
+  | { state: "idle" }
+  | { state: "pending"; mark: SessionMark }
+  | { state: "unconfirmed"; mark: SessionMark; sessionId: string | null; reason: string }
+  | { state: "superseded"; mark: SessionMark };
+
+/** Core's answer to a retried sign-out: the browser holds another session than the one it names, which core left alone. */
+export class SignOutSuperseded extends Error {
+  constructor() {
+    super("This browser holds another sign-in now (from another tab). Nothing was signed out.");
+    this.name = "SignOutSuperseded";
+  }
+}
 
 /**
  * The one answer that confirms a sign-out is core's `204` (DELETE /session); any other is not a
  * confirmation. Its failure, a 401 included, is the sign-out's own outcome (`notesSession`): it
- * says nothing about the page's session, which other answers keep telling.
+ * says nothing about the page's session, which other answers keep telling. A retry names the
+ * session it is for (`sessionId`): core ends only that one, and answers `409 session_mismatch`
+ * without ending anything when the browser's cookie names another (`SignOutSuperseded`).
  */
-export async function signOutConfirmed(): Promise<void> {
-  const r = await request<Response>("DELETE", "/session", { raw: true, notesSession: false });
+export async function signOutConfirmed(sessionId?: string): Promise<void> {
+  let r: Response;
+  const abort = new AbortController();
+  try {
+    // The whole answer within the deadline (`signOutDeadline`): a sign-out that stalls is
+    // unconfirmed, and the sign-ins and changes queued after it go on. A late answer is ignored.
+    r = await withDeadline(
+      request<Response>("DELETE", "/session", { raw: true, notesSession: false, query: { session: sessionId }, signal: abort.signal }).then(async (res) => {
+        // Read the body too: a 204 has none, anything else is drained here, so a stalled body counts.
+        if (res.status !== 204) await res.text().catch(() => undefined);
+        return res;
+      }),
+      signOutDeadline.timeoutMs,
+      () => new Error("Core did not answer the sign-out in time."),
+      () => abort.abort(),
+    );
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 409 && e.code === "session_mismatch") throw new SignOutSuperseded();
+    throw e;
+  }
   if (r.status === 204) return;
   // Something other than core's own answer (a proxy's page, say): what happened is unknown.
-  void r.body?.cancel().catch(() => undefined);
   throw new Error(`The answer to the sign-out was not core's confirmation (HTTP ${r.status}).`);
 }
+
+/** How long a sign-out waits for core's whole answer before it counts as unconfirmed (policy). */
+export const signOutDeadline = { timeoutMs: 15_000 };
 
 /** Re-renders whenever what `session.isCurrent` answers may change. */
 function useSessionChanges(): number {
   return React.useSyncExternalStore((l) => session.subscribe(l), () => session.generation(), () => session.generation());
+}
+
+/** What a sign-out's failure becomes: core said the browser holds another session, or the sign-out is unconfirmed. */
+function failedSignOut(e: unknown, mark: SessionMark, sessionId: string | null): SignOut {
+  if (e instanceof SignOutSuperseded) return { state: "superseded", mark };
+  return { state: "unconfirmed", mark, sessionId, reason: errorMessage(e) };
 }
 
 /**
@@ -172,11 +213,12 @@ function useSessionChanges(): number {
  * has one to change) and the sign-out. The page counts as signed out only once core confirmed it
  * (DELETE /session answered 204): core ended the session and cleared the cookie. When the
  * DELETE fails, its answer is lost or it is anything but that 204, this browser may still hold
- * the session, so the page stays as it is and says so, with Try again. A sign-out waits for a
- * sign-in or password change sent before it (api/session.ts `changeCookie`); only the latest
- * attempt's outcome is shown, and only while the cookie its DELETE carried is still this
- * browser's and the page is signed in: after the session was replaced or ended, nothing of it is
- * shown or retried.
+ * the session, so the page stays as it is and says so, with Try again when the page knew which
+ * session the DELETE was for. A retry names that session, so core never ends another tab's that
+ * replaced the cookie meanwhile (it says so instead, and the page checks its session). A sign-out
+ * waits for a sign-in or password change sent before it (api/session.ts `changeCookie`); only the
+ * latest attempt's outcome is shown, and only while the cookie its DELETE carried is still this
+ * browser's and the page is signed in.
  */
 export function SignOutButton() {
   const state = useSessionState();
@@ -186,47 +228,55 @@ export function SignOutButton() {
   const [stored, setSignOut] = React.useState<SignOut>({ state: "idle" });
   const attempts = React.useRef(0);
   if (state !== "ok" || !current.data) return null;
-  // About a cookie the browser no longer holds, or a session that ended: over.
-  const signOut: SignOut = stored.state !== "idle" && session.isCurrent(stored.mark) ? stored : { state: "idle" };
+  // About a cookie the browser no longer holds, or a session that ended: over. Saying that another
+  // session replaced it lasts while the page stays signed in: that replacement is what it is about.
+  const lasts = (o: Exclude<SignOut, { state: "idle" }>) => (o.state === "superseded" ? session.stillSignedIn(o.mark) : session.isCurrent(o.mark));
+  const signOut: SignOut = stored.state !== "idle" && lasts(stored) ? stored : { state: "idle" };
   /**
    * Sends a sign-out. A fresh one (the button) goes with whatever cookie the browser holds when
-   * its turn comes, after any change queued before it. A retry (Try again) is about the cookie
-   * its warning's DELETE carried (`retryOf`): once that is no longer this browser's (a change here
-   * or in another tab that a later request showed, the session ended), a click that still reaches
-   * the button (its exit animation) does nothing, and a retry queued behind a change that replaced
-   * it is skipped when its turn comes: nothing is sent and nothing it showed changes.
+   * its turn comes, after any change queued before it, naming no session. A retry (Try again)
+   * names the session its warning's DELETE was for (`retryOf`): once its cookie is no longer this
+   * browser's as far as the page knows, a click that still reaches the button (its exit animation)
+   * does nothing, and a retry queued behind a change that replaced it is skipped when its turn
+   * comes. When another tab replaced the cookie unseen, core refuses it and ends nothing.
    */
-  const send = (retryOf?: SessionMark) => {
-    if (retryOf !== undefined && !session.isCurrent(retryOf)) return;
+  const send = (retryOf?: { mark: SessionMark; sessionId: string }) => {
+    if (retryOf !== undefined && !session.isCurrent(retryOf.mark)) return;
     const attempt = ++attempts.current;
     const latest = () => attempt === attempts.current;
-    // What the DELETE goes with: marked again as it is sent, after any change queued before it.
-    let sentWith = retryOf ?? session.mark();
+    // What the DELETE goes with: marked again as it is sent, after any change queued before it,
+    // with the session the page knows then.
+    let sentWith = retryOf?.mark ?? session.mark();
+    let sentFor: string | null = retryOf?.sessionId ?? null;
     setSignOut({ state: "pending", mark: sentWith });
     session
       .changeCookie(
         () => {
           sentWith = session.mark();
+          sentFor = retryOf?.sessionId ?? session.view()?.id ?? null;
           if (latest()) setSignOut({ state: "pending", mark: sentWith });
-          return signOutConfirmed();
+          return signOutConfirmed(retryOf?.sessionId);
         },
         () => {
           // What was read belongs to the session that ended.
           queryClient.clear();
           session.set("signed_out");
         },
-        retryOf === undefined ? undefined : () => session.isCurrent(retryOf),
+        retryOf === undefined ? undefined : () => session.isCurrent(retryOf.mark),
       )
       .then(
         (out) => {
           if (out !== SKIPPED && latest()) setSignOut({ state: "idle" });
         },
         (e: unknown) => {
-          if (latest()) setSignOut({ state: "unconfirmed", mark: sentWith, reason: errorMessage(e) });
+          // Another session holds the cookie now: which one, the page asks core.
+          if (e instanceof SignOutSuperseded) void session.confirm();
+          if (latest()) setSignOut(failedSignOut(e, sentWith, sentFor));
         },
       );
   };
   const pending = signOut.state === "pending";
+  const retryable = stored.state === "unconfirmed" && stored.sessionId !== null ? { mark: stored.mark, sessionId: stored.sessionId } : null;
   return (
     <>
       {current.data.provider === "local" && (
@@ -236,31 +286,53 @@ export function SignOutButton() {
           </Link>
         </Button>
       )}
-      <Popover open={signOut.state === "unconfirmed"} onOpenChange={(open) => !open && setSignOut({ state: "idle" })}>
+      <Popover open={signOut.state === "unconfirmed" || signOut.state === "superseded"} onOpenChange={(open) => !open && setSignOut({ state: "idle" })}>
         <PopoverAnchor asChild>
           <Button variant="ghost" size="icon-sm" aria-label={pending ? "Signing out…" : "Sign out"} title="Sign out" disabled={pending} aria-busy={pending || undefined} onClick={() => send()}>
             <LogOutIcon />
           </Button>
         </PopoverAnchor>
         <PopoverContent align="end" data-slot="sign-out-unconfirmed" className="space-y-2">
-          <div role="alert" className="space-y-1">
-            <p className="text-body font-medium">Sign-out not confirmed</p>
-            <p className="text-small text-muted-foreground">
-              {signOut.state === "unconfirmed" ? `${signOut.reason} ` : ""}
-              Core did not confirm that this browser's session ended, so it may still be signed in. Try again, or close this browser before leaving it.
-            </p>
-          </div>
+          {/* What the attempt said, kept as it was while the popover closes; Try again acts only while it is current. */}
+          <SignOutNote signOut={stored} />
           <div className="flex justify-end gap-2">
             <Button size="sm" variant="ghost" onClick={() => setSignOut({ state: "idle" })}>
               Close
             </Button>
-            {/* Bound to the cookie the warning's DELETE carried: a click after it went stale (its exit animation) does nothing. */}
-            <Button size="sm" onClick={() => stored.state === "unconfirmed" && send(stored.mark)}>
-              Try again
-            </Button>
+            {/* Bound to the session the warning's DELETE was for: a click after it went stale (its exit animation) does nothing. */}
+            {retryable && (
+              <Button size="sm" onClick={() => send(retryable)}>
+                Try again
+              </Button>
+            )}
           </div>
         </PopoverContent>
       </Popover>
     </>
+  );
+}
+
+/** What the sign-out popover says. */
+function SignOutNote({ signOut }: { signOut: SignOut }) {
+  if (signOut.state === "superseded")
+    return (
+      <div role="alert" className="space-y-1">
+        <p className="text-body font-medium">Not signed out</p>
+        <p className="text-small text-muted-foreground">
+          This browser holds another sign-in now, from another tab, and core left it as it is. Sign out again to end that one.
+        </p>
+      </div>
+    );
+  const known = signOut.state === "unconfirmed" && signOut.sessionId !== null;
+  return (
+    <div role="alert" className="space-y-1">
+      <p className="text-body font-medium">Sign-out not confirmed</p>
+      <p className="text-small text-muted-foreground">
+        {signOut.state === "unconfirmed" ? `${signOut.reason} ` : ""}
+        {known
+          ? "Core did not confirm that this browser's session ended, so it may still be signed in. Try again, or close this browser before leaving it."
+          : "Core did not confirm that this browser's session ended, so it may still be signed in. Sign out again, or close this browser before leaving it."}
+      </p>
+    </div>
   );
 }

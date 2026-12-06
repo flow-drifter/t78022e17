@@ -22,7 +22,7 @@ afterEach(() => {
 });
 
 /** core's `GET /session` (and `POST /session`) answer (web/session.rs `SessionView`). */
-const SESSION = { user: "admin", provider: "local", created_at: "2026-11-24T01:00:00.000000Z", expires_at: "2026-11-24T13:00:00.000000Z", idle_timeout_s: 3600 };
+const SESSION = { user: "admin", provider: "local", created_at: "2026-11-24T01:00:00.000000Z", expires_at: "2026-11-24T13:00:00.000000Z", idle_timeout_s: 3600, id: "c2Vzc2lvbi1BLWlkLTAwMQ" };
 
 const alert = (id: number) => ({ id, type: "operational", severity: "warning", state: "open", kind: "edge_offline", area: areaOfKind("edge_offline"), title: `Alert ${id}`, count: 1, first_seen: "2026-11-24T02:00:00.000000Z", last_seen: "2026-11-24T02:00:00.000000Z", details: {} });
 

@@ -1064,7 +1064,11 @@ describe("deadlines", () => {
     noteSessionView(A, session.mark());
     const before = session.mark();
     const unknown = session.changeCookie(() => Promise.reject(new OutcomeUnknown("no answer in time")));
-    const next = session.changeCookie(() => Promise.resolve("sent"));
+    const next = session.changeCookie(() => {
+      expect(session.view()).toBeNull();
+      expect(session.isCurrent(before)).toBe(false);
+      return Promise.resolve("sent");
+    });
     await expect(unknown).rejects.toBeInstanceOf(OutcomeUnknown);
     await expect(next).resolves.toBe("sent");
     expect(session.isCurrent(before)).toBe(false);

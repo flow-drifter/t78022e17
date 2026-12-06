@@ -16441,6 +16441,10 @@
             "description": "When it ends however active it is: `created_at` plus `web.session_lifetime` as set now.",
             "type": "string"
           },
+          "id": {
+            "description": "This session's identifier: not a credential (derived one way from the session's key, it\nsigns in as nothing and reveals nothing of the token), so a page can name the session a\nsign-out is for (`DELETE session?session=`). Two sessions don't share one.",
+            "type": "string"
+          },
           "idle_timeout_s": {
             "description": "`web.session_idle` in seconds: the session ends this long after its last request.",
             "format": "uint64",
@@ -16461,7 +16465,8 @@
           "provider",
           "created_at",
           "expires_at",
-          "idle_timeout_s"
+          "idle_timeout_s",
+          "id"
         ],
         "type": "object"
       },
@@ -30221,12 +30226,31 @@
         "operationId": "signOut",
         "parameters": [
           {
+            "description": "The session this sign-out is for (`SessionView::id`), when it retries one that wasn't\nconfirmed: core then ends only that session. When the request presents another current\nsession (another tab signed in since, replacing the browser's cookie), nothing is ended and\nno cookie is set: `409 session_mismatch`. Left out: the session the request presents.",
+            "in": "query",
+            "name": "session",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "$ref": "#/components/parameters/UiMutationHeader"
           }
         ],
         "responses": {
           "204": {
             "description": "Success"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`session_mismatch`: the request presents another current session than the one `session` names (another tab signed in since); nothing was signed out and no cookie was set."
           },
           "default": {
             "content": {
@@ -30244,7 +30268,7 @@
             "ui": []
           }
         ],
-        "summary": "Sign out (needs no session): ends the session the request presents, if any, and clears its cookie. Only this 204 confirms the sign-out",
+        "summary": "Sign out (needs no session): ends the session the request presents, if any, and clears its cookie. Only this 204 confirms the sign-out. With session, only the session it names is ended",
         "tags": [
           "session"
         ]

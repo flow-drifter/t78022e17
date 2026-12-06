@@ -501,6 +501,8 @@ export const session = {
    * an earlier request showed doesn't count: this request carried the new cookie already.
    */
   isCurrent: (mark: SessionMark): boolean => mark.seq >= cookieFrom && mark.ends === ends,
+  /** Whether the page hasn't stopped being signed in since `mark` was taken (whatever cookie it holds). */
+  stillSignedIn: (mark: SessionMark): boolean => mark.ends === ends,
   /**
    * Moves on whenever `isCurrent` may answer otherwise (a cookie change here, a replacement core
    * showed) or the state changes: for `useSyncExternalStore`, and for tests that something changed.
