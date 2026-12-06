@@ -111,12 +111,21 @@ queries whose profile lists a split bundle, including union-mode and transitiona
 
 The hosted-runner campaign of [§7](../plans/153-activation-plan.md)
 ([`section7.md`](../../tools/plan153/section7.md), at `main` `aa1b531`) settles IP range deltas and
-whole-base replacement, above. It does not settle the rest, and #29 stays open for it: whether the
-gzip binary domain deltas regress the update window (the campaign compared each update with an
-idle window on the same build, never with `d309166` or another codec), cold-probe CPU on a
-UniFi-class gateway (its arm64 runner timed reads, not CPU, and isn't one), physical writes with
-the journal and fixed partitions, batch counts, per-batch peaks and the revert on real configs and
-a cold store (the campaign padded every case and reverted from a warm one), and the activation
-counts from deployed edges. Whether `BATCH_RESERVE` covers what it should is #88 (the RSS it was
-measured against also grew with the query traffic). #67 holds the rich-rule memory and parse cost;
-#68 has landed.
+whole-base replacement, above. It accepts the update window on its absolute cost: median 44–69 ms of
+CPU for a delta and 149 ms for a base replacement (scheduler CPU, which can read low when a thread
+exits mid-window), a median RSS rise of 0.6–0.9 MiB and 1.9 MiB (2.2 MiB at most), and no query
+timed out or got the wrong response code (the campaign compared response codes, not answers). There
+is no uncontended machine to compare it with `d309166`, and no window held enough queries for a real
+p99 (66–282: the recorded figure is one of its slowest few). Counts from deployed edges are closed,
+since Picket won't have any.
+
+A later run on the supported Cortex-A73 gateway (#107, #108) settles cold-probe CPU. Front coding
+adds 5.0–5.3 µs of CPU to a cold hit, about 21–24 µs against 16–19 µs, while a cold miss costs under
+2 µs either way (medians of round means), the filter answering all but about 0.4% of misses without
+a read. Pages a third the size are worth that, so front-coded pages stand.
+
+#29 stays open for physical writes with the journal and fixed partitions; for batch counts,
+per-batch peaks and the revert on real configs and a cold store (the campaign padded every case and
+reverted from a warm one); and for a scripted boot that fires the `status.activations` counters that
+never fired. Whether `BATCH_RESERVE` covers what it should is #88 (the RSS it was measured against
+also grew with the query traffic). #67 holds the rich-rule memory and parse cost; #68 has landed.
