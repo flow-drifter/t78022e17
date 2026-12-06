@@ -67,15 +67,16 @@ impl RetentionHook for LogRetention {
 
     fn step<'a>(&'a self, cx: &'a crate::retention::RetentionCx) -> BoxFuture<'a, anyhow::Result<Step>> {
         Box::pin(async move {
+            let now = cx.clock.now();
             let window = cx.settings.retention.query_logs.as_duration();
-            let cutoff = crate::util::window_start(jiff::Timestamp::now(), window);
+            let cutoff = crate::util::window_start(now, window);
             let writer = self.writer.clone();
             let store = writer.store().clone();
             let list = tokio::task::spawn_blocking(move || store.list()).await??;
             for (hour, _) in list {
                 // A partition holds an hour's records; it goes once that whole hour is past the
                 // window (ingest drops records older than the window on arrival).
-                if picket_api::time::saturating_add(hour, jiff::SignedDuration::from_hours(1)) <= cutoff {
+                if partition::hour_end(&hour) <= cutoff {
                     writer.delete(hour).await?;
                     // The progress kept for the partition goes with it (logs::analysis,
                     // logs::retro, logs::trial).
@@ -84,23 +85,36 @@ impl RetentionHook for LogRetention {
                 }
             }
             // Progress a stop left behind for partitions already deleted.
-            analysis::prune_progress(&self.db, &cx.settings, self.writer.store()).await?;
+            analysis::prune_progress_at(&self.db, &cx.settings, self.writer.store(), now).await?;
             // Retro-match's record of feed runs: a run older than the window follows no
             // retained answer (core.md §6).
             let c = crate::util::ts(&picket_api::time::saturating_sub(
                 cutoff,
                 jiff::SignedDuration::from_hours(1),
             ));
-            self
-                .db
-                .write(move |db| {
-                    db.execute(
-                        "DELETE FROM retro_runs WHERE at < ?1 AND run_id < (SELECT max(run_id) FROM retro_runs)",
-                        [c],
-                    )?;
-                    Ok::<_, anyhow::Error>(())
-                })
-                .await?;
+            if let Some((year, rest)) = crate::blobs::parse_negative_year_ts(&c) {
+                let rest = rest.to_string();
+                let sql = format!(
+                    "DELETE FROM retro_runs WHERE {} AND run_id < (SELECT max(run_id) FROM retro_runs)",
+                    crate::blobs::negative_year_before_sql("at", "?1", "?2"),
+                );
+                self.db
+                    .write(move |db| {
+                        db.execute(&sql, rusqlite::params![year, rest])?;
+                        Ok::<_, anyhow::Error>(())
+                    })
+                    .await?;
+            } else {
+                self.db
+                    .write(move |db| {
+                        db.execute(
+                            "DELETE FROM retro_runs WHERE at < ?1 AND run_id < (SELECT max(run_id) FROM retro_runs)",
+                            [c],
+                        )?;
+                        Ok::<_, anyhow::Error>(())
+                    })
+                    .await?;
+            }
             Ok(Step::Done)
         })
     }

@@ -320,29 +320,35 @@ impl crate::retention::RetentionHook for EdgesRetention {
                     let tx = c.transaction()?;
                     // Expire activation windows once both their boundary (`closed_at`, or
                     // `started_at` for an open window whose close event was lost) and their newest
-                    // retained query record have passed `query_logs` retention (#153 §4).
+                    // retained query record have passed `query_logs` retention (#153 §4). Also
+                    // check `first_query_at` so unmigrated rows whose negative-year query bounds
+                    // were reversed by earlier lexical min/max keep live pins until expired.
                     if let Some((year, rest)) = crate::blobs::parse_negative_year_ts(&cutoff) {
                         let win_sql = format!(
                             "DELETE FROM activation_windows
-                             WHERE {} AND {}",
+                             WHERE {} AND {} AND (first_query_at IS NULL OR {})",
                             crate::blobs::negative_year_before_sql("coalesce(closed_at, started_at)", "?1", "?2"),
                             crate::blobs::negative_year_before_sql("coalesce(last_query_at, started_at)", "?1", "?2"),
+                            crate::blobs::negative_year_before_sql("first_query_at", "?1", "?2"),
                         );
                         tx.prepare_cached(&win_sql)?.execute(params![year, rest])?;
                         let bounds_sql = format!(
-                            "DELETE FROM activation_query_bounds WHERE {}",
+                            "DELETE FROM activation_query_bounds WHERE {} AND {}",
                             crate::blobs::negative_year_before_sql("last_query_at", "?1", "?2"),
+                            crate::blobs::negative_year_before_sql("first_query_at", "?1", "?2"),
                         );
                         tx.prepare_cached(&bounds_sql)?.execute(params![year, rest])?;
                     } else {
                         tx.execute(
                             "DELETE FROM activation_windows
                              WHERE coalesce(closed_at, started_at) < ?1
-                               AND coalesce(last_query_at, started_at) < ?1",
+                               AND coalesce(last_query_at, started_at) < ?1
+                               AND (first_query_at IS NULL OR first_query_at < ?1)",
                             [&cutoff],
                         )?;
                         tx.execute(
-                            "DELETE FROM activation_query_bounds WHERE last_query_at < ?1",
+                            "DELETE FROM activation_query_bounds
+                             WHERE last_query_at < ?1 AND first_query_at < ?1",
                             [&cutoff],
                         )?;
                     }

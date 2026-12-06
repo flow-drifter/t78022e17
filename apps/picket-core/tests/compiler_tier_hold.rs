@@ -352,3 +352,256 @@ async fn controlled_clock_places_tier_hold_release_and_dry_run_timestamps() {
         "failed finished_at uses core's clock"
     );
 }
+
+/// #130/#144: tier proposal hold/expiry (`HoldRow::releases`) and multi-step dry-run replay
+/// (`step_run` / `replay_chunk` partition filtering, `done_through` progress, and per-partition
+/// SQL window predicates) must work temporally across negative years (`-6 -> -5`) and across the
+/// negative-to-year-zero boundary (`-1 -> 0000`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn negative_year_tier_hold_and_replay_cross_signed_years_and_year_zero() {
+    use std::time::Duration;
+
+    use common::bundles::{build, manual_feed, put_entity, save};
+    use picket_core::clock::ManualTime;
+    use picket_core::compiler::BuildCx;
+    use picket_core::compiler::spec::Spec;
+    use picket_core::compiler::tier::{self, DRY_RUN_HOLD, DryRunJob};
+    use picket_core::scheduler::{HeavyJob, Priority, Step};
+
+    let origin: Timestamp = "-000005-01-01T12:30:00Z".parse().unwrap();
+    let time = ManualTime::starting_at(origin);
+    let c = common::start_core_at(Some(json!({"web": {"tls": "off"}})), &time).await;
+    common::wait::park_analysis(&c).await;
+    common::settled(&c).await;
+
+    manual_feed(&c, "f-cold", json!({})).await;
+    save(&c, "f-cold", "||a.example^\n||b.example^\n||c.example^\n").await;
+    put_entity(
+        &c,
+        "bundles",
+        "b1",
+        json!({"id": "b1", "name": "b1", "feeds": [{"feed": "f-cold"}]}),
+    )
+    .await;
+    build(&c, "b1").await.expect("initial hot head");
+    common::settled(&c).await;
+
+    let spec_of = |c: &common::Core| {
+        let st = c.state.clone();
+        async move {
+            let model = st.config.model().await.unwrap();
+            Spec::of(model.bundles.get("b1").unwrap(), &model)
+        }
+    };
+    let dry_run_row = |c: &common::Core| {
+        let st = c.state.clone();
+        async move {
+            st.db
+                .read(|db| Ok::<_, anyhow::Error>(tier::last_dry_run(db, "b1")?))
+                .await
+                .unwrap()
+        }
+    };
+
+    // 1. Hold/expiry in negative year -5: a fresh proposal registered at -000005-01-01T12:30:00Z
+    // must NOT release immediately (previously `parse_ts` returned None and released at once).
+    let (entered_tx, entered) = tokio::sync::oneshot::channel::<()>();
+    let (unblock_tx, unblock) = tokio::sync::oneshot::channel::<()>();
+    c.state
+        .scheduler
+        .heavy
+        .submit_fn("test", "hold-neg5-dry-run", Priority::P0, move || async move {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "test synchronization channel where peer may already have exited"
+            )]
+            let _ = entered_tx.send(());
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "test synchronization channel where peer may already have exited"
+            )]
+            let _ = unblock.await;
+            Ok(())
+        });
+    tokio::time::timeout(common::wait::LIMIT, entered)
+        .await
+        .expect("blocker started")
+        .unwrap();
+
+    put_entity(
+        &c,
+        "bundles",
+        "b1",
+        json!({"id": "b1", "name": "b1", "feeds": [{"feed": "f-cold", "tier": "cold"}]}),
+    )
+    .await;
+    let generation = *c.state.config.subscribe().borrow();
+    common::wait::Signals::of(&c.state)
+        .until("compiler registers negative-year cold proposal", || async {
+            c.state.compiler.config_seen() >= generation
+        })
+        .await;
+
+    let row = dry_run_row(&c).await.expect("proposal registered in year -5");
+    assert_eq!(row.status, "running");
+    assert_eq!(row.started_at, picket_core::util::ts(&origin));
+
+    let cold_spec = spec_of(&c).await;
+    let cx = BuildCx::of(&c.state);
+    let eff = tier::effective_spec(&cx, cold_spec.clone()).await.unwrap();
+    assert_ne!(
+        eff.def_hash, cold_spec.def_hash,
+        "fresh negative-year tier proposal must hold instead of releasing immediately"
+    );
+
+    time.advance(DRY_RUN_HOLD - Duration::from_secs(1));
+    let eff = tier::effective_spec(&cx, cold_spec.clone()).await.unwrap();
+    assert_ne!(
+        eff.def_hash, cold_spec.def_hash,
+        "negative-year tier proposal stays held 1 s before DRY_RUN_HOLD"
+    );
+
+    time.advance(Duration::from_secs(1));
+    let eff = tier::effective_spec(&cx, cold_spec.clone()).await.unwrap();
+    assert_eq!(
+        eff.def_hash, cold_spec.def_hash,
+        "negative-year tier proposal releases at DRY_RUN_HOLD"
+    );
+
+    c.state.compiler.set_dry_runs_paused(true);
+    unblock_tx.send(()).unwrap();
+    common::settled(&c).await;
+
+    // 2. Multi-step replay with `done_through` progress across `-6 -> -5`:
+    // Window is 72 h ending at `-000005-01-01T12:30:00Z` -> `from = -000006-12-29T12:30:00Z`.
+    time.step_wall(origin - time.now());
+    c.state.compiler.set_step_rows(Some(1));
+    let store = c.state.logs.writer().store().clone();
+    let seed_event = |at_str: &str, seq: i64, key: &str| {
+        let at: Timestamp = at_str.parse().unwrap();
+        let hour = picket_core::logs::partition::hour_start(&at);
+        let p = store.open(&hour, true).unwrap().unwrap();
+        p.conn
+            .execute(
+                "INSERT INTO events(edge_id, boot, seq, ts, bundle, decision, rule_key, match_kind)
+                 VALUES ('e1', 'boot1', ?1, ?2, 'b1', 'block', ?3, 'exact')",
+                rusqlite::params![seq, picket_core::util::ts(&at), key],
+            )
+            .unwrap();
+    };
+    // Outside window (before `from`, in an earlier partition and in `from`'s boundary hour).
+    seed_event("-000006-12-28T00:00:00Z", 1, "c.example");
+    seed_event("-000006-12-29T12:29:59Z", 2, "c.example");
+    // Qualifying rows across -6 boundary hour, -6 late hour, and -5 hour.
+    seed_event("-000006-12-29T12:30:00Z", 3, "a.example");
+    seed_event("-000006-12-31T23:15:00Z", 4, "b.example");
+    seed_event("-000005-01-01T12:30:00Z", 5, "a.example");
+    // Outside window (after `to`, in `to`'s boundary hour and in a later partition).
+    seed_event("-000005-01-01T12:30:01Z", 6, "c.example");
+    seed_event("-000005-01-01T13:00:00Z", 7, "c.example");
+
+    c.state
+        .db
+        .write(|db| {
+            db.execute("DELETE FROM tier_dry_runs WHERE bundle_id = 'b1'", [])?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
+    let mut job = DryRunJob::new(cx.clone(), cold_spec.clone());
+    let mut steps = 0usize;
+    let mut saw_progress = false;
+    while job.step().await.unwrap() == Step::More {
+        steps += 1;
+        let prog: Option<String> = c
+            .state
+            .db
+            .read(|db| {
+                use rusqlite::OptionalExtension;
+                Ok::<_, anyhow::Error>(
+                    db.query_row(
+                        "SELECT progress_json FROM tier_dry_runs WHERE bundle_id = 'b1'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .flatten(),
+                )
+            })
+            .await
+            .unwrap();
+        if prog
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .is_some_and(|v| v["done_through"].is_string())
+        {
+            saw_progress = true;
+        }
+    }
+    assert!(
+        steps >= 3,
+        "expected multi-partition replay across -6 and -5, got {steps} steps"
+    );
+    assert!(
+        saw_progress,
+        "expected intermediate done_through progress across negative-year partitions"
+    );
+    let done = dry_run_row(&c).await.expect("completed -6..-5 dry run");
+    assert_eq!(done.status, "done", "{done:?}");
+    assert_eq!(
+        done.blocks,
+        Some(3),
+        "only qualifying rows in [-6-12-29T12:30, -5-01-01T12:30] count"
+    );
+    assert_eq!(done.cold_blocks, Some(3));
+    assert_eq!(
+        done.window_from.as_deref(),
+        Some("-000006-12-29T12:30:00.000000Z")
+    );
+    assert_eq!(done.window_to.as_deref(), Some("-000005-01-01T12:30:00.000000Z"));
+    let detail = done.detail.expect("dry run detail");
+    assert_eq!(detail["by_tier"]["cold"], 3, "{detail}");
+
+    // 3. Multi-step replay crossing `-000001` into year `0000`:
+    // Window is 72 h ending at `0000-01-01T06:30:00Z` -> `from = -000001-12-29T06:30:00Z`.
+    let y0_now: Timestamp = "0000-01-01T06:30:00Z".parse().unwrap();
+    time.step_wall(y0_now - time.now());
+    seed_event("-000001-12-29T06:29:59Z", 10, "c.example");
+    seed_event("-000001-12-29T06:30:00Z", 11, "a.example");
+    seed_event("-000001-12-31T23:45:00Z", 12, "b.example");
+    seed_event("0000-01-01T06:30:00Z", 13, "a.example");
+    seed_event("0000-01-01T06:30:01Z", 14, "c.example");
+
+    c.state
+        .db
+        .write(|db| {
+            db.execute("DELETE FROM tier_dry_runs WHERE bundle_id = 'b1'", [])?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
+    let mut y0_job = DryRunJob::new(cx, cold_spec);
+    let mut y0_steps = 0usize;
+    while y0_job.step().await.unwrap() == Step::More {
+        y0_steps += 1;
+    }
+    assert!(
+        y0_steps >= 3,
+        "expected multi-partition replay across -1 and year 0"
+    );
+    let done_y0 = dry_run_row(&c).await.expect("completed -1..0000 dry run");
+    assert_eq!(done_y0.status, "done", "{done_y0:?}");
+    assert_eq!(
+        done_y0.blocks,
+        Some(3),
+        "only qualifying rows across -1..0000 count"
+    );
+    assert_eq!(done_y0.cold_blocks, Some(3));
+    assert_eq!(
+        done_y0.window_from.as_deref(),
+        Some("-000001-12-29T06:30:00.000000Z")
+    );
+    assert_eq!(done_y0.window_to.as_deref(), Some("0000-01-01T06:30:00.000000Z"));
+}

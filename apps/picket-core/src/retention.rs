@@ -574,17 +574,33 @@ impl HeavyJob for RetentionJob {
                     let window = (rule.window)(&self.cx.settings);
                     let cutoff = crate::util::window_start(self.cx.clock.now(), window);
                     let cutoff = crate::util::ts(&cutoff);
-                    let sql = format!(
-                        "DELETE FROM {t} WHERE {k} IN (SELECT {cols} FROM {t} WHERE {c} LIMIT {CHUNK})",
-                        t = rule.table,
-                        k = rule.key,
-                        cols = rule.key.trim_start_matches('(').trim_end_matches(')'),
-                        c = rule.condition
-                    );
-                    let n = self
-                        .db
-                        .write(move |c| Ok::<_, anyhow::Error>(c.execute(&sql, [cutoff])?))
-                        .await?;
+                    let cols = rule.key.trim_start_matches('(').trim_end_matches(')');
+                    let n = if rule.table == "log_clamped"
+                        && let Some((year, rest)) = crate::blobs::parse_negative_year_ts(&cutoff)
+                    {
+                        let rest = rest.to_string();
+                        let sql = format!(
+                            "DELETE FROM {t} WHERE {k} IN (SELECT {cols} FROM {t} WHERE {c} LIMIT {CHUNK})",
+                            t = rule.table,
+                            k = rule.key,
+                            c = crate::blobs::negative_year_before_sql("hour", "?1", "?2"),
+                        );
+                        self.db
+                            .write(move |c| {
+                                Ok::<_, anyhow::Error>(c.execute(&sql, rusqlite::params![year, rest])?)
+                            })
+                            .await?
+                    } else {
+                        let sql = format!(
+                            "DELETE FROM {t} WHERE {k} IN (SELECT {cols} FROM {t} WHERE {c} LIMIT {CHUNK})",
+                            t = rule.table,
+                            k = rule.key,
+                            c = rule.condition,
+                        );
+                        self.db
+                            .write(move |c| Ok::<_, anyhow::Error>(c.execute(&sql, [cutoff])?))
+                            .await?
+                    };
                     if crate::util::sat_i64(n) >= CHUNK {
                         self.tasks.push_front(Task::Table(i)); // more to delete
                     }

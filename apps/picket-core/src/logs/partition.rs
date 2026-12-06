@@ -251,9 +251,19 @@ pub fn parse_partition_name(name: &str) -> Option<Timestamp> {
 
 /// The start of `t`'s hour.
 pub fn hour_start(t: &Timestamp) -> Timestamp {
-    // Truncated in whole seconds: `Timestamp::round` would round half up (11:42 → 12:00).
-    let s = t.as_second();
-    Timestamp::from_second(s - s.rem_euclid(3600)).unwrap_or(*t)
+    // Floor in whole seconds toward -infinity: `Timestamp::as_second` truncates toward zero (so a
+    // pre-epoch timestamp like `XX:59:59.999999Z` has the next whole second with a negative
+    // `subsec_nanosecond`), and `Timestamp::round` would round half up (11:42 → 12:00).
+    let s = t.as_second() - i64::from(t.subsec_nanosecond() < 0);
+    Timestamp::from_second(s - s.rem_euclid(3600)).unwrap_or(Timestamp::MIN)
+}
+
+/// The exclusive end of `t`'s hour (the next whole-hour boundary, saturating at `Timestamp::MAX`).
+pub(crate) fn hour_end(t: &Timestamp) -> Timestamp {
+    let s = t.as_second() - i64::from(t.subsec_nanosecond() < 0);
+    let secs_left = 3600 - s.rem_euclid(3600);
+    let floor = Timestamp::from_second(s).unwrap_or(Timestamp::MIN);
+    picket_api::time::saturating_add(floor, jiff::SignedDuration::from_secs(secs_left))
 }
 
 /// The directory of partitions.
@@ -588,5 +598,41 @@ mod tests {
         assert_eq!(store.list().unwrap().len(), 1);
         store.delete(&hour).unwrap();
         assert!(store.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn hour_start_and_hour_end_handle_pre_epoch_subseconds_and_extremes() {
+        let us = jiff::SignedDuration::from_micros(1);
+        let cases = [
+            Timestamp::MIN,
+            "-000006-12-31T23:00:00Z".parse().unwrap(),
+            "-000001-12-31T23:00:00Z".parse().unwrap(),
+            "0000-01-01T00:00:00Z".parse().unwrap(),
+            "1969-12-31T23:00:00Z".parse().unwrap(),
+            "1970-01-01T00:00:00Z".parse().unwrap(),
+            "2026-12-06T15:00:00Z".parse().unwrap(),
+        ];
+        for hour in cases {
+            assert_eq!(hour_start(&hour), hour, "hour_start({hour})");
+            let first_after = picket_api::time::saturating_add(hour, us);
+            assert_eq!(hour_start(&first_after), hour, "hour_start({first_after})");
+            let end = hour_end(&hour);
+            assert!(end > hour, "hour_end({hour}) = {end}");
+            let last_micro = picket_api::time::saturating_sub(end, us);
+            assert_eq!(
+                hour_start(&last_micro),
+                hour,
+                "last microsecond {last_micro} must remain in hour {hour}"
+            );
+            assert_eq!(hour_start(&end), end, "next hour boundary {end}");
+        }
+        // `Timestamp::MIN`'s partial first hour ends at `-009999-01-02T02:00:00Z`.
+        assert_eq!(
+            hour_end(&Timestamp::MIN),
+            "-009999-01-02T02:00:00Z".parse::<Timestamp>().unwrap()
+        );
+        // `Timestamp::MAX` saturates cleanly without panicking.
+        let max_hour = hour_start(&Timestamp::MAX);
+        assert_eq!(hour_end(&max_hour), Timestamp::MAX);
     }
 }

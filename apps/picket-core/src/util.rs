@@ -29,6 +29,22 @@ pub fn parse_ts(s: &str) -> Option<Timestamp> {
     picket_api::time::parse(s).ok()
 }
 
+/// Parses a Core-stored timestamp written by [`ts`]: uses [`parse_ts`] on the ordinary 4-digit
+/// non-negative fast path and accepts Core's canonical signed-year UTC storage form
+/// (`-YYYYYY-MM-DDTHH:MM:SS.ffffffZ`) across the supported [`Timestamp`] range while leaving
+/// public RFC 3339 wire validation ([`parse_ts`]) unchanged.
+pub(crate) fn parse_stored_ts(s: &str) -> Option<Timestamp> {
+    if !s.starts_with('-') {
+        return parse_ts(s);
+    }
+    let (_, rest) = crate::blobs::parse_negative_year_ts(s)?;
+    if !rest.ends_with('Z') || rest.contains('[') {
+        return None;
+    }
+    let t: Timestamp = s.parse().ok()?;
+    (ts(&t) == s).then_some(t)
+}
+
 /// `end - len` for a window from settings (a retention, expiry or lookback window), saturating
 /// at the start of the timestamp range (jiff's is narrower than chrono's, and `-` would panic).
 pub fn window_start(end: Timestamp, len: std::time::Duration) -> Timestamp {
@@ -272,6 +288,43 @@ mod tests {
         let a = ts(&parse_ts("2026-01-01T00:00:00Z").unwrap());
         let b = ts(&parse_ts("2026-01-01T00:00:00.5Z").unwrap());
         assert!(a < b);
+    }
+
+    #[test]
+    fn parse_stored_ts_round_trips_signed_years_without_widening_parse_ts() {
+        let samples = [
+            Timestamp::MIN,
+            "-001000-06-01T03:00:00Z".parse().unwrap(),
+            "-000005-06-15T12:34:56.789012Z".parse().unwrap(),
+            "-000001-12-31T23:59:59.999999Z".parse().unwrap(),
+            "0000-01-01T00:00:00Z".parse().unwrap(),
+            "2026-12-06T16:00:00.123456Z".parse().unwrap(),
+            Timestamp::MAX,
+        ];
+        for t in samples {
+            let stored = ts(&t);
+            let parsed = parse_stored_ts(&stored).unwrap_or_else(|| panic!("parse_stored_ts({stored})"));
+            assert_eq!(ts(&parsed), stored, "round-trip stored timestamp {stored}");
+            if stored.starts_with('-') {
+                assert_eq!(
+                    parse_ts(&stored),
+                    None,
+                    "public RFC 3339 parse_ts must continue rejecting signed year {stored}"
+                );
+            } else {
+                assert_eq!(parse_ts(&stored), Some(parsed));
+            }
+        }
+        // Non-canonical signed inputs remain rejected.
+        for bad in [
+            "-0005-01-01T00:00:00.000000Z",
+            "-000005-01-01T00:00:00Z",
+            "-000005-01-01T00:00:00.000000+00:00",
+            "-000005-01-01T00:00:00.000000Z[UTC]",
+            "-not-a-timestamp",
+        ] {
+            assert_eq!(parse_stored_ts(bad), None, "reject non-canonical {bad:?}");
+        }
     }
 
     #[test]

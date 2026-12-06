@@ -172,27 +172,82 @@ pub(crate) fn ts_min_sql(a: &str, b: &str) -> String {
     )
 }
 
-/// SQLite expression returning the temporally later of two nullable RFC 3339 / ISO 8601 UTC
-/// timestamp expressions `a` and `b`. Preserves the direct SQLite `max(a, b)` fast path whenever
-/// either operand is non-negative.
-pub(crate) fn ts_max_sql(a: &str, b: &str) -> String {
+/// Monotonic SQLite TEXT sort key for any stored RFC 3339 / ISO 8601 UTC timestamp across the
+/// supported `-9999..=9999` year range (`0` + `10000 + year` for negative years, `1` + timestamp
+/// for non-negative years). Only evaluated on the negative-year slow path.
+fn ts_order_key_sql(x: &str) -> String {
     format!(
         "CASE \
-            WHEN ({a}) IS NULL THEN ({b}) \
-            WHEN ({b}) IS NULL THEN ({a}) \
-            WHEN ({a}) >= '-' AND ({a}) < '.' AND ({b}) >= '-' AND ({b}) < '.' \
-                 AND instr(substr(({a}), 2), '-') > 1 AND instr(substr(({b}), 2), '-') > 1 THEN \
-                CASE \
-                    WHEN CAST(substr(({a}), 1, instr(substr(({a}), 2), '-')) AS INTEGER) \
-                       > CAST(substr(({b}), 1, instr(substr(({b}), 2), '-')) AS INTEGER) \
-                      OR (CAST(substr(({a}), 1, instr(substr(({a}), 2), '-')) AS INTEGER) \
-                        = CAST(substr(({b}), 1, instr(substr(({b}), 2), '-')) AS INTEGER) \
-                        AND substr(({a}), instr(substr(({a}), 2), '-') + 2) \
-                          > substr(({b}), instr(substr(({b}), 2), '-') + 2)) \
-                    THEN ({a}) \
-                    ELSE ({b}) \
-                END \
-            ELSE max(({a}), ({b})) \
+            WHEN ({x}) >= '-' AND ({x}) < '.' AND instr(substr(({x}), 2), '-') > 1 \
+            THEN printf('0%04d-%s', 10000 + CAST(substr(({x}), 1, instr(substr(({x}), 2), '-')) AS INTEGER), \
+                        substr(({x}), instr(substr(({x}), 2), '-') + 2)) \
+            ELSE '1' || ({x}) \
+        END"
+    )
+}
+
+/// SQLite expression returning the temporally earliest non-null timestamp among an existing
+/// `(cur_first, cur_last)` bound pair and a new `new_first` bound. Preserves the direct
+/// `min(cur_first, new_first)` fast path whenever all three values are non-negative or `NULL`,
+/// while healing pre-existing rows whose `(cur_first, cur_last)` were reversed by earlier lexical
+/// `min`/`max` across negative years.
+pub(crate) fn ts_bounds_min_sql(cur_first: &str, cur_last: &str, new_first: &str) -> String {
+    let kf = ts_order_key_sql(cur_first);
+    let kl = ts_order_key_sql(cur_last);
+    let kn = ts_order_key_sql(new_first);
+    format!(
+        "CASE \
+            WHEN (({cur_first}) IS NULL OR ({cur_first}) >= '0') \
+             AND (({cur_last}) IS NULL OR ({cur_last}) >= '0') \
+             AND (({new_first}) IS NULL OR ({new_first}) >= '0') \
+            THEN CASE \
+                WHEN ({new_first}) IS NULL THEN ({cur_first}) \
+                WHEN ({cur_first}) IS NULL THEN ({new_first}) \
+                ELSE min(({cur_first}), ({new_first})) \
+            END \
+            ELSE CASE \
+                WHEN ({cur_first}) IS NOT NULL \
+                 AND (({cur_last}) IS NULL OR {kf} <= {kl}) \
+                 AND (({new_first}) IS NULL OR {kf} <= {kn}) \
+                THEN ({cur_first}) \
+                WHEN ({cur_last}) IS NOT NULL \
+                 AND (({new_first}) IS NULL OR {kl} <= {kn}) \
+                THEN ({cur_last}) \
+                ELSE ({new_first}) \
+            END \
+        END"
+    )
+}
+
+/// SQLite expression returning the temporally latest non-null timestamp among an existing
+/// `(cur_first, cur_last)` bound pair and a new `new_last` bound. Preserves the direct
+/// `max(cur_last, new_last)` fast path whenever all three values are non-negative or `NULL`,
+/// while healing pre-existing rows whose `(cur_first, cur_last)` were reversed by earlier lexical
+/// `min`/`max` across negative years.
+pub(crate) fn ts_bounds_max_sql(cur_first: &str, cur_last: &str, new_last: &str) -> String {
+    let kf = ts_order_key_sql(cur_first);
+    let kl = ts_order_key_sql(cur_last);
+    let kn = ts_order_key_sql(new_last);
+    format!(
+        "CASE \
+            WHEN (({cur_first}) IS NULL OR ({cur_first}) >= '0') \
+             AND (({cur_last}) IS NULL OR ({cur_last}) >= '0') \
+             AND (({new_last}) IS NULL OR ({new_last}) >= '0') \
+            THEN CASE \
+                WHEN ({new_last}) IS NULL THEN ({cur_last}) \
+                WHEN ({cur_last}) IS NULL THEN ({new_last}) \
+                ELSE max(({cur_last}), ({new_last})) \
+            END \
+            ELSE CASE \
+                WHEN ({cur_last}) IS NOT NULL \
+                 AND (({cur_first}) IS NULL OR {kl} >= {kf}) \
+                 AND (({new_last}) IS NULL OR {kl} >= {kn}) \
+                THEN ({cur_last}) \
+                WHEN ({cur_first}) IS NOT NULL \
+                 AND (({new_last}) IS NULL OR {kf} >= {kn}) \
+                THEN ({cur_first}) \
+                ELSE ({new_last}) \
+            END \
         END"
     )
 }
@@ -950,16 +1005,27 @@ mod tests {
         ];
         let c = rusqlite::Connection::open_in_memory().unwrap();
         let min_sql = format!("SELECT {}", ts_min_sql("?1", "?2"));
-        let max_sql = format!("SELECT {}", ts_max_sql("?1", "?2"));
+        let bmin_sql = format!("SELECT {}", ts_bounds_min_sql("?1", "?1", "?2"));
+        let bmax_sql = format!("SELECT {}", ts_bounds_max_sql("?1", "?1", "?2"));
         let ge_sql = format!("SELECT {}", ts_ge_sql("?1", "?2"));
         for (i, a) in ordered.iter().enumerate() {
             for (j, b) in ordered.iter().enumerate() {
                 assert_eq!(cmp_ts(a, b), i.cmp(&j), "cmp_ts({a}, {b})");
                 let got_min: String = c.query_row(&min_sql, [a, b], |r| r.get(0)).unwrap();
-                let got_max: String = c.query_row(&max_sql, [a, b], |r| r.get(0)).unwrap();
+                let got_bmin: String = c.query_row(&bmin_sql, [a, b], |r| r.get(0)).unwrap();
+                let got_bmax: String = c.query_row(&bmax_sql, [a, b], |r| r.get(0)).unwrap();
                 let got_ge: i64 = c.query_row(&ge_sql, [a, b], |r| r.get(0)).unwrap();
                 assert_eq!(got_min, if i <= j { *a } else { *b }, "ts_min_sql({a}, {b})");
-                assert_eq!(got_max, if i >= j { *a } else { *b }, "ts_max_sql({a}, {b})");
+                assert_eq!(
+                    got_bmin,
+                    if i <= j { *a } else { *b },
+                    "ts_bounds_min_sql({a}, {b})"
+                );
+                assert_eq!(
+                    got_bmax,
+                    if i >= j { *a } else { *b },
+                    "ts_bounds_max_sql({a}, {b})"
+                );
                 assert_eq!(got_ge != 0, i >= j, "ts_ge_sql({a}, {b})");
             }
         }
@@ -970,7 +1036,7 @@ mod tests {
             .query_row(&min_sql, rusqlite::params![none, sample], |r| r.get(0))
             .unwrap();
         let r2: Option<String> = c
-            .query_row(&max_sql, rusqlite::params![sample, none], |r| r.get(0))
+            .query_row(&bmax_sql, rusqlite::params![sample, none], |r| r.get(0))
             .unwrap();
         let r3: Option<String> = c
             .query_row(&min_sql, rusqlite::params![none, none], |r| r.get(0))
@@ -993,6 +1059,42 @@ mod tests {
                 assert_eq!(got_ge != 0, i >= j, "ts_ge_sql hour({a}, {b})");
             }
         }
+
+        // Simultaneous UPDATE/UPSERT using `ts_bounds_min_sql`/`ts_bounds_max_sql` heals reversed
+        // pre-existing rows (`first = -5`, `last = -6`) without losing the later `-5` timestamp.
+        c.execute_batch("CREATE TABLE bounds_test (id INTEGER PRIMARY KEY, first_at TEXT, last_at TEXT);")
+            .unwrap();
+        let upd_sql = format!(
+            "UPDATE bounds_test SET first_at = {}, last_at = {} WHERE id = ?1",
+            ts_bounds_min_sql("first_at", "last_at", "?2"),
+            ts_bounds_max_sql("first_at", "last_at", "?3"),
+        );
+        let neg7 = "-000007-01-01T00:00:00.000000Z";
+        let neg6 = "-000006-12-31T23:00:00.000000Z";
+        let neg5 = "-000005-01-01T06:00:00.000000Z";
+        let y0 = "0000-01-01T01:00:00.000000Z";
+        c.execute(
+            "INSERT INTO bounds_test(id, first_at, last_at) VALUES (1, ?1, ?2), (2, ?1, ?2), (3, ?1, ?2)",
+            rusqlite::params![neg5, neg6],
+        )
+        .unwrap();
+        // New earlier query (-7) into reversed (-5, -6) must heal to (-7, -5).
+        c.execute(&upd_sql, rusqlite::params![1, neg7, neg7]).unwrap();
+        // NULL update into reversed (-5, -6) must heal to (-6, -5).
+        c.execute(&upd_sql, rusqlite::params![2, none, none]).unwrap();
+        // Year-0 query into reversed (-5, -6) must heal to (-6, 0000).
+        c.execute(&upd_sql, rusqlite::params![3, y0, y0]).unwrap();
+        let pair = |id: i64| -> (Option<String>, Option<String>) {
+            c.query_row(
+                "SELECT first_at, last_at FROM bounds_test WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(pair(1), (Some(neg7.into()), Some(neg5.into())));
+        assert_eq!(pair(2), (Some(neg6.into()), Some(neg5.into())));
+        assert_eq!(pair(3), (Some(neg6.into()), Some(y0.into())));
     }
 }
 

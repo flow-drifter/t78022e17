@@ -204,9 +204,10 @@ pub fn pinned_revisions(c: &Connection, log_cutoff: &str) -> rusqlite::Result<Pi
                 "SELECT edge_id, boot, prev_object_id, target_object_id, leftover_objects_json
                  FROM activation_windows
                  WHERE status IN ('open', 'pending')
-                   AND ({} OR {})",
+                   AND ({} OR {} OR (first_query_at IS NOT NULL AND {}))",
                 crate::blobs::negative_year_at_or_after_sql(BOUNDARY_EXPR, "?1", "?2"),
                 crate::blobs::negative_year_at_or_after_sql(QUERY_EXPR, "?1", "?2"),
+                crate::blobs::negative_year_at_or_after_sql("first_query_at", "?1", "?2"),
             ))?;
             st.query_map(params![year, rest], map_row)?
                 .collect::<rusqlite::Result<_>>()?
@@ -215,7 +216,9 @@ pub fn pinned_revisions(c: &Connection, log_cutoff: &str) -> rusqlite::Result<Pi
                 "SELECT edge_id, boot, prev_object_id, target_object_id, leftover_objects_json
                  FROM activation_windows
                  WHERE status IN ('open', 'pending')
-                   AND (coalesce(closed_at, started_at) >= ?1 OR coalesce(last_query_at, started_at) >= ?1)",
+                   AND (coalesce(closed_at, started_at) >= ?1
+                        OR coalesce(last_query_at, started_at) >= ?1
+                        OR (first_query_at IS NOT NULL AND first_query_at >= ?1))",
             )?;
             st.query_map([log_cutoff], map_row)?
                 .collect::<rusqlite::Result<_>>()?
@@ -531,8 +534,8 @@ pub fn mark_attempts_dirty_in(
                  END,
                  status = CASE WHEN status IN ('checked', 'unavailable') THEN 'pending' ELSE status END
              WHERE edge_id = ?1 AND attempt_id = ?2",
-            crate::blobs::ts_min_sql("first_query_at", "?3"),
-            crate::blobs::ts_max_sql("last_query_at", "?4"),
+            crate::blobs::ts_bounds_min_sql("first_query_at", "last_query_at", "?3"),
+            crate::blobs::ts_bounds_max_sql("first_query_at", "last_query_at", "?4"),
             crate::blobs::ts_ge_sql("scan_hour", "?5"),
         )
     });
@@ -549,11 +552,16 @@ pub fn mark_attempts_dirty_in(
                  transition_counts_json = excluded.transition_counts_json,
                  transition_only_count = excluded.transition_only_count,
                  transition_only_not_kept = excluded.transition_only_not_kept",
-            crate::blobs::ts_min_sql(
+            crate::blobs::ts_bounds_min_sql(
                 "activation_query_bounds.first_query_at",
-                "excluded.first_query_at"
+                "activation_query_bounds.last_query_at",
+                "excluded.first_query_at",
             ),
-            crate::blobs::ts_max_sql("activation_query_bounds.last_query_at", "excluded.last_query_at"),
+            crate::blobs::ts_bounds_max_sql(
+                "activation_query_bounds.first_query_at",
+                "activation_query_bounds.last_query_at",
+                "excluded.last_query_at",
+            ),
         )
     });
     let mut upd = tx.prepare_cached(&MARK_WINDOW_SQL)?;
@@ -619,6 +627,13 @@ fn consume_pending_query_bounds_in(
     let Some((first_ts, last_ts, bounds_counts)) = found else {
         return Ok(());
     };
+    // Older lexical min/max ingestion can leave pre-existing negative-year bounds reversed on
+    // disk (`first_query_at > last_query_at` temporally): normalize before transferring.
+    let (first_ts, last_ts) = if crate::blobs::cmp_ts(&first_ts, &last_ts).is_le() {
+        (first_ts, last_ts)
+    } else {
+        (last_ts, first_ts)
+    };
     let window_counts: String = tx
         .prepare_cached(
             "SELECT transition_counts_json FROM activation_windows WHERE edge_id = ?1 AND attempt_id = ?2",
@@ -640,8 +655,8 @@ fn consume_pending_query_bounds_in(
                  transition_only_count = ?6,
                  transition_only_not_kept = ?7
              WHERE edge_id = ?1 AND attempt_id = ?2",
-            crate::blobs::ts_min_sql("first_query_at", "?3"),
-            crate::blobs::ts_max_sql("last_query_at", "?4"),
+            crate::blobs::ts_bounds_min_sql("first_query_at", "last_query_at", "?3"),
+            crate::blobs::ts_bounds_max_sql("first_query_at", "last_query_at", "?4"),
         )
     });
     tx.prepare_cached(&CONSUME_BOUNDS_SQL)?.execute(params![
@@ -2299,8 +2314,8 @@ fn mark_unavailable(
                  retry_after = NULL,
                  checked_at = ?5
              WHERE edge_id = ?1 AND attempt_id = ?2",
-            crate::blobs::ts_min_sql("first_query_at", "?6"),
-            crate::blobs::ts_max_sql("last_query_at", "?7"),
+            crate::blobs::ts_bounds_min_sql("first_query_at", "last_query_at", "?6"),
+            crate::blobs::ts_bounds_max_sql("first_query_at", "last_query_at", "?7"),
         )
     });
     tx.prepare_cached(&COMMIT_UNAVAILABLE_SQL)?.execute(params![
@@ -2439,8 +2454,8 @@ fn write_progress(
                  mixed_state_revisions_json = ?12,
                  checked_at = ?13
              WHERE edge_id = ?1 AND attempt_id = ?2",
-            crate::blobs::ts_min_sql("first_query_at", "?15"),
-            crate::blobs::ts_max_sql("last_query_at", "?16"),
+            crate::blobs::ts_bounds_min_sql("first_query_at", "last_query_at", "?15"),
+            crate::blobs::ts_bounds_max_sql("first_query_at", "last_query_at", "?16"),
         )
     });
     tx.prepare_cached(&WRITE_PROGRESS_SQL)?.execute(params![
@@ -3151,16 +3166,17 @@ fn window_hour_bounds(w: &WindowRow) -> (Option<Timestamp>, Option<Timestamp>) {
         .last_query_at
         .as_deref()
         .and_then(|s| s.parse::<Timestamp>().ok());
-    let lo =
-        if !w.start_seen {
-            None
-        } else {
-            // Include `closed` alongside `started` and `first_q` so a backward NTP/clock step between
-            // start and close (`closed_at < started_at`) never skips the closing hour's partition.
-            [started, closed, first_q].into_iter().flatten().min().map(|t| {
-                super::partition::hour_start(&picket_api::time::saturating_sub(t, PARTITION_SCAN_SLACK))
-            })
-        };
+    let lo = if !w.start_seen {
+        None
+    } else {
+        // Include `closed` and both query bounds alongside `started` so a backward clock step
+        // or a pre-existing reversed negative-year bound pair never skips a retained partition.
+        [started, closed, first_q, last_q]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|t| super::partition::hour_start(&picket_api::time::saturating_sub(t, PARTITION_SCAN_SLACK)))
+    };
 
     if w.status == STATUS_OPEN || w.closed_at.is_none() {
         return (lo, None);

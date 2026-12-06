@@ -640,8 +640,17 @@ pub async fn prune_progress(
     settings: &crate::settings::Settings,
     store: &super::LogStore,
 ) -> anyhow::Result<()> {
+    prune_progress_at(db, settings, store, Timestamp::now()).await
+}
+
+pub(crate) async fn prune_progress_at(
+    db: &crate::db::Db,
+    settings: &crate::settings::Settings,
+    store: &super::LogStore,
+    now: Timestamp,
+) -> anyhow::Result<()> {
     let window = settings.retention.query_logs.as_duration();
-    let cutoff = crate::util::window_start(Timestamp::now(), window);
+    let cutoff = crate::util::window_start(now, window);
     let store = store.clone();
     db.write(move |c| {
         let tx = c.transaction()?;
@@ -653,7 +662,7 @@ pub async fn prune_progress(
             for h in hours {
                 let gone = match super::partition::parse_hour_key(&h) {
                     Some(hour) => {
-                        picket_api::time::saturating_add(hour, jiff::SignedDuration::from_hours(1)) <= cutoff
+                        super::partition::hour_end(&hour) <= cutoff
                             && matches!(store.path_for(&hour).try_exists(), Ok(false))
                     }
                     None => true,
@@ -687,7 +696,9 @@ pub fn start(state: &SharedState) {
         if let Err(e) = outbox::flush(&st).await {
             tracing::warn!(error = %format!("{e:#}"), "cannot move queued metrics");
         }
-        if let Err(e) = prune_progress(&st.db, &st.settings(), st.logs.writer().store()).await {
+        if let Err(e) =
+            prune_progress_at(&st.db, &st.settings(), st.logs.writer().store(), st.clock.now()).await
+        {
             tracing::warn!(error = %format!("{e:#}"), "cannot prune log progress");
         }
         // A turn that left work ready (a partition with more records, or more pending hours than

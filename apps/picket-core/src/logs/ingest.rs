@@ -854,11 +854,13 @@ async fn pin_clamped_hours(state: &AppState, edge: &str, batch: &mut Batch) -> R
         let seq = h.seq;
         if let Some(hour) = pinned
             .get(&(h.boot.clone(), seq_i64(seq)))
-            .and_then(|h| crate::util::parse_ts(h))
+            .and_then(|h| crate::util::parse_stored_ts(h))
             && super::partition::hour_start(&h.ts) > hour
         {
-            let last_micro = jiff::SignedDuration::from_hours(1) - jiff::SignedDuration::from_micros(1);
-            h.ts = picket_api::time::saturating_add(hour, last_micro);
+            h.ts = picket_api::time::saturating_sub(
+                super::partition::hour_end(&hour),
+                jiff::SignedDuration::from_micros(1),
+            );
         }
     }
     Ok(())
