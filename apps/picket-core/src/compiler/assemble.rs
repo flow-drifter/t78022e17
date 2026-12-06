@@ -734,7 +734,7 @@ async fn plan_parts(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
     // A base's age is counted on the build's own clock, the one that stamped its `created_at`
     // (a pinned build time in tests, the time of the build otherwise): measured against another
     // clock, every base of a build stamped with a fixed time turns old on a calendar date.
-    let now = crate::util::parse_ts(&ctx.now).unwrap_or_else(|| state.clock.now());
+    let now = crate::util::parse_ts(&ctx.now).unwrap_or_else(|| cx.clock.now());
     let old_cutoff = crate::util::ts(&(now - jiff::SignedDuration::from_hours(24 * (MAX_BASE_AGE_DAYS))));
     for part in [Part::Hot, Part::Cold] {
         let Some(pp) = plan_part(cx, ctx, part, &prev_rows, &old_cutoff).await? else {
