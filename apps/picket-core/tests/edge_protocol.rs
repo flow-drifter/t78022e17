@@ -2353,6 +2353,35 @@ async fn partial_log_post(
     .await
 }
 
+/// A raw TLS connection to core's edge port as `e`.
+async fn connect_tls(e: &FakeEdge) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", e.port))
+        .await
+        .unwrap();
+    tokio_rustls::TlsConnector::from(std::sync::Arc::new(e.tls_config()))
+        .connect(rustls_pki_types::ServerName::try_from("core").unwrap(), tcp)
+        .await
+        .unwrap()
+}
+
+/// Sends one HTTP/1.1 request on an open connection and reads its response (head and body).
+async fn exchange(
+    s: &mut tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> String {
+    use tokio::io::AsyncWriteExt;
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: core\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    s.write_all(head.as_bytes()).await.unwrap();
+    s.write_all(body).await.unwrap();
+    s.flush().await.unwrap();
+    response_within(s, Duration::from_secs(10)).await
+}
+
 /// Opens a raw HTTP/1.1 `POST path` with `headers` (each line ending in CRLF) and a `body` of
 /// known length, sending only its first `sent` bytes.
 async fn partial_post(
@@ -2363,13 +2392,7 @@ async fn partial_post(
     sent: usize,
 ) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
     use tokio::io::AsyncWriteExt;
-    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", e.port))
-        .await
-        .unwrap();
-    let mut tls = tokio_rustls::TlsConnector::from(std::sync::Arc::new(e.tls_config()))
-        .connect(rustls_pki_types::ServerName::try_from("core").unwrap(), tcp)
-        .await
-        .unwrap();
+    let mut tls = connect_tls(e).await;
     let head = format!(
         "POST {path} HTTP/1.1\r\nHost: core\r\n{headers}Content-Length: {}\r\n\r\n",
         body.len()
@@ -3167,8 +3190,10 @@ fn admissions_racing_publication_and_retirement_leave_no_ended_window() {
     // #132: admissions of whatever registration was pinned last, racing a stream of key changes
     // (each published, then retired, as a commit's hook does it): once a change has been made and
     // an admission has run after it, the edge's window, if any, counts the registration current
-    // then, never one the change ended.
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    // then, never one the change ended. The wait for the racer is bounded, and the racer is
+    // stopped and joined before any failure is reported.
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{TrySendError, sync_channel};
     let key = |n: u64| format!("SHA256:{n:064x}");
     let mut f = Fleet::new();
     f.commit(ADD, [("edge-a", key(0).as_str())]);
@@ -3178,9 +3203,10 @@ fn admissions_racing_publication_and_retirement_leave_no_ended_window() {
     ));
     let hub = f.hub.clone();
     let stop = std::sync::Arc::new(AtomicBool::new(false));
-    let admitted_since = std::sync::Arc::new(AtomicU64::new(0));
+    // One message per admission made, at most one unread; closed when the racer ends.
+    let (progress, admissions) = sync_channel::<()>(1);
     let racer = {
-        let (csr, hub, stop, done) = (csr.clone(), hub.clone(), stop.clone(), admitted_since.clone());
+        let (csr, hub, stop) = (csr.clone(), hub.clone(), stop.clone());
         std::thread::spawn(move || {
             let mut pinned = None;
             while !stop.load(Ordering::Acquire) {
@@ -3198,28 +3224,206 @@ fn admissions_racing_publication_and_retirement_leave_no_ended_window() {
                     if let Some((k, i)) = &pinned {
                         let _ = csr.admit("edge-a", k, *i);
                     }
-                    done.fetch_add(1, Ordering::Release);
+                    match progress.try_send(()) {
+                        Ok(()) | Err(TrySendError::Full(())) => {}
+                        Err(TrySendError::Disconnected(())) => return,
+                    }
                 }
             }
         })
     };
+    let outcome = change_keys_under_admissions(&f, &hub, &csr, &admissions, &key);
+    stop.store(true, Ordering::Release);
+    drop(admissions);
+    let joined = racer.join();
+    if let Err(e) = outcome {
+        panic!("{e}");
+    }
+    joined.expect("the racer ran until it was stopped");
+}
+
+/// Changes `edge-a`'s key 399 times, each followed as a commit's hook does it, waiting (10 s at
+/// most) for two `admissions` after each: the edge's window, if any, must count the registration
+/// current then.
+fn change_keys_under_admissions(
+    f: &Fleet,
+    hub: &picket_core::edges::hub::Hub,
+    csr: &picket_core::edge_api::api::CsrLimiter,
+    admissions: &std::sync::mpsc::Receiver<()>,
+    key: &dyn Fn(u64) -> String,
+) -> Result<(), String> {
+    use std::sync::mpsc::RecvTimeoutError;
     for n in 1..400u64 {
-        // The change, followed as a commit's hook does it, with the racer's limiter.
-        f.db.execute(SET_KEY, ["edge-a", key(n).as_str()]).unwrap();
-        picket_core::edges::follow_registry(&hub, &csr, &f.db).unwrap();
-        let current = hub.incarnations().of("edge-a", &key(n)).unwrap();
-        let seen = admitted_since.load(Ordering::Acquire);
-        while admitted_since.load(Ordering::Acquire) < seen + 2 {
-            std::hint::spin_loop();
+        f.db.execute(SET_KEY, ["edge-a", key(n).as_str()])
+            .map_err(|e| e.to_string())?;
+        picket_core::edges::follow_registry(hub, csr, &f.db).map_err(|e| e.to_string())?;
+        let current = hub
+            .incarnations()
+            .of("edge-a", &key(n))
+            .ok_or_else(|| format!("change {n}: no current registration"))?;
+        // Two admissions reported after the change: the second began after it.
+        while admissions.try_recv().is_ok() {}
+        for _ in 0..2 {
+            admissions
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(|e| match e {
+                    RecvTimeoutError::Timeout => format!("change {n}: no admission within 10 s"),
+                    RecvTimeoutError::Disconnected => format!("change {n}: the racer ended"),
+                })?;
         }
         let window = csr.window_of("edge-a");
-        assert!(
-            window.is_none() || window == Some(current),
-            "change {n}: window {window:?}, current {current}"
-        );
+        if window.is_some() && window != Some(current) {
+            return Err(format!("change {n}: window {window:?}, current {current}"));
+        }
     }
-    stop.store(true, Ordering::Release);
-    racer.join().unwrap();
+    Ok(())
+}
+
+/// Makes the registry vouch for no key and core.db's edges unreadable (`true`), or undoes that
+/// and follows core.db as a commit's hook does (`false`).
+async fn registration_unreadable(c: &common::Core, unreadable: bool) {
+    let (hub, csr) = (c.state.edges.hub.clone(), c.state.edges.csr.clone());
+    c.state
+        .db
+        .write(move |db| {
+            if unreadable {
+                db.execute_batch("ALTER TABLE edges RENAME TO edges_away")?;
+                hub.mark_registry_stale();
+            } else {
+                db.execute_batch("ALTER TABLE edges_away RENAME TO edges")?;
+                picket_core::edges::follow_registry(&hub, &csr, db)?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+}
+
+/// The raw response asks to retry because the registration can't be checked now.
+fn asked_to_retry(r: &str) {
+    assert!(r.starts_with("HTTP/1.1 503"), "{r:?}");
+    assert!(r.to_ascii_lowercase().contains("\r\nretry-after: 5\r\n"), "{r:?}");
+    assert!(r.contains("can't be checked now"), "{r:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_csr_whose_registration_cant_be_checked_is_asked_to_retry_and_other_requests_keep_their_answer() {
+    // #132: when the registry doesn't vouch for a key and core.db can't be read, whether the key
+    // is still registered isn't known: a CSR is asked to retry (503, Retry-After), not refused as
+    // if its key had gone. Every other request keeps its answer (refused); a confirmed denial stays
+    // 403 (the CSR tests above).
+    let c = common::start_core(plain()).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
+    let body = csr_body("lan-dot").to_string().into_bytes();
+    // Connections admitted while core.db can be read (an answer refused before its body was read
+    // may close one, so each is used once while it can't).
+    let mut for_csr = connect_tls(&a).await;
+    let r = exchange(&mut for_csr, "POST", "/v1/csr", &body).await;
+    assert!(r.starts_with("HTTP/1.1 200"), "{r:?}");
+    let mut for_other = connect_tls(&a).await;
+    let r = exchange(&mut for_other, "GET", &a.config_path(), b"").await;
+    assert!(r.starts_with("HTTP/1.1 "), "{r:?}");
+    registration_unreadable(&c, true).await;
+    asked_to_retry(&exchange(&mut for_csr, "POST", "/v1/csr", &body).await);
+    let r = exchange(&mut for_other, "GET", &a.config_path(), b"").await;
+    assert!(r.starts_with("HTTP/1.1 403"), "{r:?}");
+    registration_unreadable(&c, false).await;
+    assert_eq!(post_csr(&a).await.unwrap().status(), 200);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_csr_whose_registration_cant_be_checked_after_its_body_or_signing_is_asked_to_retry() {
+    // #132: the same once the body is in, and at release: nothing counted, nothing released, and
+    // the CSR gets its certificate once the registration can be checked again.
+    use picket_core::edge_api::api::CsrPoint::AfterSigning;
+    let c = common::start_core(plain()).await;
+    let csr = &c.state.edges.csr;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
+    let body = csr_body("lan-dot").to_string().into_bytes();
+    let (head, rest) = body.split_at(body.len() / 2);
+    let read = csr.notify_body_read();
+    let post = partial_post(&a, "/v1/csr", "Content-Type: application/json\r\n", &body, head.len()).await;
+    body_read(&read).await;
+    registration_unreadable(&c, true).await;
+    asked_to_retry(&finish_post(post, rest).await);
+    assert_eq!(csr.held().0, 0, "nothing counted");
+    registration_unreadable(&c, false).await;
+
+    let r = csr_across(&c, &a, AfterSigning, registration_unreadable(&c, true)).await;
+    assert_eq!(r.status(), 503);
+    assert_eq!(r.headers()["retry-after"], "5");
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "unavailable");
+    registration_unreadable(&c, false).await;
+    assert_eq!(post_csr(&a).await.unwrap().status(), 200);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_certificates_release_is_decided_on_the_writer_in_commit_order() {
+    // #132: the last check before a certificate is released runs as one task on core.db's writer,
+    // where each configuration commit runs with the registry refresh its hook makes. A release
+    // asked while the writer works on a change waits for it and is decided on what the change
+    // left: refused after the edge was deleted and added again with the same id and key (two
+    // commits, each published as its hook does it), released when the registration is as it was.
+    use picket_core::edge_api::api::CsrPoint::AfterSigning;
+    let c = common::start_core(plain()).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
+    for re_create in [true, false] {
+        let held = c.state.edges.csr.pause_at(AfterSigning);
+        let mut csr = tokio::spawn(
+            a.http
+                .post(a.url("/v1/csr"))
+                .json(&csr_body("lan-dot"))
+                .send(),
+        );
+        tokio::time::timeout(Duration::from_secs(10), held.reached.notified())
+            .await
+            .expect("the CSR is signed");
+        let (busy_tx, busy_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let (db, hub, limiter, id) = (
+            c.state.db.clone(),
+            c.state.edges.hub.clone(),
+            c.state.edges.csr.clone(),
+            a.id.clone(),
+        );
+        let writer = tokio::spawn(async move {
+            db.write(move |conn| {
+                busy_tx.send(()).map_err(anyhow::Error::from)?;
+                go_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .map_err(anyhow::Error::from)?;
+                if re_create {
+                    conn.execute_batch("CREATE TEMP TABLE kept AS SELECT * FROM edges WHERE 0")?;
+                    conn.execute("INSERT INTO temp.kept SELECT * FROM edges WHERE id = ?1", [&id])?;
+                    conn.execute("DELETE FROM edges WHERE id = ?1", [&id])?;
+                    picket_core::edges::follow_registry(&hub, &limiter, conn)?;
+                    conn.execute_batch("INSERT INTO edges SELECT * FROM temp.kept; DROP TABLE temp.kept;")?;
+                    picket_core::edges::follow_registry(&hub, &limiter, conn)?;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+        });
+        tokio::task::spawn_blocking(move || busy_rx.recv_timeout(Duration::from_secs(10)))
+            .await
+            .unwrap()
+            .expect("the change holds the writer");
+        held.resume.notify_one();
+        let waited = tokio::time::timeout(Duration::from_millis(300), &mut csr).await;
+        go_tx.send(()).unwrap();
+        writer.await.unwrap().unwrap();
+        assert!(waited.is_err(), "the release waits for the change on the writer");
+        let r = csr.await.unwrap().unwrap();
+        if re_create {
+            ended(r).await;
+        } else {
+            assert_eq!(r.status(), 200);
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

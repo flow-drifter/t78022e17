@@ -371,30 +371,57 @@ function DeviceTrust({ web, listeners }: { web: WebTls; listeners: ListenerRow[]
 type Held = { state: "fetching" } | { state: "held"; pem: string; computed: string | null } | { state: "failed"; why: string };
 
 /**
- * A root that replaced the one this page opened with: its certificate is fetched at once, over
- * the connection the page still has, and kept in memory to save or copy, because with `web.tls`
- * managed core's web certificate already comes from this root and a new connection (a download
- * link, another part of the UI) may fail. Leaving asks first until the root is kept: copied (the
- * clipboard took it), or saved and the save confirmed here (a download can be cancelled, and the
- * page can't see it), each for the certificate held then. Only a certificate whose fingerprint is
- * the one core reported counts: one that differs (the root may have changed again) or can't be
- * checked here leaves the question in place, and a mismatch offers a new fetch, after which what
- * was saved or copied before counts for nothing. What Save and Copy give is the certificate
- * checked, byte for byte; an answer with more than one certificate is not taken. Copy's result is
- * shown for the certificate it copied only, until the next Copy or fetch, and is dropped when one
- * of those began before it finished.
+ * The certificate held, checked against the root core reported: `root` (its fingerprint is that
+ * root's), `mismatch` (another), `unchecked` (this browser can't compute fingerprints here), or
+ * not held yet.
  */
-function NewRoot({ ca, web, from, mine, ref }: { ca: LancaView; web: WebTls; /** The root it replaced, when known. */ from: string | null; /** This page's own change made it. */ mine: boolean; ref?: React.Ref<HTMLDivElement> }) {
+type Check = "fetching" | "failed" | "root" | "mismatch" | "unchecked";
+
+function checkOf(held: Held, fingerprint: string): Check {
+  if (held.state !== "held") return held.state;
+  if (held.computed === null) return "unchecked";
+  return held.computed === fingerprint ? "root" : "mismatch";
+}
+
+/** What the page says of the certificate held, by its check. */
+const FINGERPRINT_NOTE: Record<Check, string> = {
+  fetching: "",
+  failed: "",
+  root: "Its fingerprint is the one core reported.",
+  mismatch: "",
+  unchecked: "This browser can't compute its fingerprint here; compare it with the fingerprint above when you install it.",
+};
+
+/** What leaving asks first, by the check of the certificate held. */
+const LEAVE_QUESTION: Record<Check, string> = {
+  fetching: "It isn't held on this page yet: stay, and see the ways back in listed with the new root.",
+  failed: "It isn't held on this page yet: stay, and see the ways back in listed with the new root.",
+  root: "Copy it on this page, or save it and confirm the save there, first.",
+  mismatch: "The certificate this page fetched isn't that root: stay, and fetch it again on this page.",
+  unchecked: "This page can't check the certificate it holds against that root: compare its fingerprint when you install it.",
+};
+
+/** Whether this browser has the root yet, said under the certificate held. */
+function keptNote(kept: boolean, check: Check): string {
+  if (kept) return "You have the root: install it in this browser (or the system's) trusted authorities, then reload this page.";
+  if (check === "root") return "Leaving this page asks first until the root is copied, or saved and the save confirmed.";
+  return "Leaving this page keeps asking: the certificate held isn't known to be the root core reported.";
+}
+
+/** What a Copy did, once it has finished. */
+function copyNote(copied: { ok: boolean } | null): string {
+  if (!copied) return "";
+  if (copied.ok) return "Copied.";
+  return "The browser did not allow copying: save the file instead.";
+}
+
+/**
+ * The new root's certificate, fetched at once over the connection the page still has
+ * (`rootCertificate`, `derFingerprint`); `refetch` fetches it again, each fetch an `attempt`.
+ */
+function useFetchedRoot(): { held: Held; attempt: number; refetch: () => void } {
   const [held, setHeld] = React.useState<Held>({ state: "fetching" });
   const [attempt, setAttempt] = React.useState(0);
-  const [kept, setKept] = React.useState(false);
-  /** Copy's result, for the certificate held when it was asked (`of`). */
-  const [copy, setCopy] = React.useState<{ of: Held; ok: boolean } | null>(null);
-  /** Counts Copy's and fetch's starts: a Copy that finishes after a later one began is not taken. */
-  const actions = React.useRef(0);
-  /** The certificate a Save was asked for: kept once the save is confirmed, while it is still held. */
-  const [saved, setSaved] = React.useState<Held | null>(null);
-  const affected = browserEffect(web).affected;
   React.useEffect(() => {
     const state = { live: true };
     void (async () => {
@@ -413,23 +440,34 @@ function NewRoot({ ca, web, from, mine, ref }: { ca: LancaView; web: WebTls; /**
       state.live = false;
     };
   }, [attempt]);
-  const needed = affected && !kept;
-  const blocker = useBlocker({ shouldBlockFn: () => needed, enableBeforeUnload: () => needed, withResolver: true });
-  const recovery = recoverySteps(web, ca.download);
-  const mismatch = held.state === "held" && held.computed !== null && held.computed !== ca.fingerprint;
-  /** The certificate held is the root core reported: saving or copying it is keeping the root. */
-  const isRoot = (h: Held) => h.state === "held" && h.computed === ca.fingerprint;
-  const verified = isRoot(held);
-  const copied = copy?.of === held ? copy : null;
-  /** A verified certificate whose save waits to be confirmed (only this browser needs it kept). */
-  const confirmSave = affected && !kept && verified && saved === held;
   const refetch = () => {
-    actions.current += 1;
-    setCopy(null);
-    setSaved(null);
     setHeld({ state: "fetching" });
     setAttempt((n) => n + 1);
   };
+  return { held, attempt, refetch };
+}
+
+/**
+ * A root that replaced the one this page opened with: its certificate is fetched at once, over
+ * the connection the page still has, and kept in memory to save or copy, because with `web.tls`
+ * managed core's web certificate already comes from this root and a new connection (a download
+ * link, another part of the UI) may fail. Leaving asks first until the root is kept: copied (the
+ * clipboard took it), or saved and the save confirmed here (a download can be cancelled, and the
+ * page can't see it), each for the certificate held then. Only a certificate whose fingerprint is
+ * the one core reported counts: one that differs (the root may have changed again) or can't be
+ * checked here leaves the question in place, and a mismatch offers a new fetch, after which what
+ * was saved or copied before counts for nothing ([`HeldRoot`] starts afresh with each fetch). What
+ * Save and Copy give is the certificate checked, byte for byte; an answer with more than one
+ * certificate is not taken.
+ */
+function NewRoot({ ca, web, from, mine, ref }: { ca: LancaView; web: WebTls; /** The root it replaced, when known. */ from: string | null; /** This page's own change made it. */ mine: boolean; ref?: React.Ref<HTMLDivElement> }) {
+  const root = useFetchedRoot();
+  const [kept, setKept] = React.useState(false);
+  const affected = browserEffect(web).affected;
+  const needed = affected && !kept;
+  const blocker = useBlocker({ shouldBlockFn: () => needed, enableBeforeUnload: () => needed, withResolver: true });
+  const recovery = recoverySteps(web, ca.download);
+  const check = checkOf(root.held, ca.fingerprint);
   return (
     <>
       <Notice tone="attention" icon={RotateCwIcon} live="polite" testId={mine ? "lanca-rotated" : "lanca-replaced"} title={<>New root for {escapeControl(ca.zones.join(", "))}</>} ref={ref}>
@@ -447,102 +485,11 @@ function NewRoot({ ca, web, from, mine, ref }: { ca: LancaView; web: WebTls; /**
           <li>on each device that uses the DoT or DoH listeners: each fails as soon as its edge re-issues its listener certificates, an online edge within moments, an offline one when it reconnects.</li>
         </ul>
         <div className="space-y-1.5 rounded-md border bg-background/60 p-3" data-testid="lanca-new-root">
-          {held.state === "fetching" && <p role="status">Fetching the new root from core…</p>}
-          {held.state === "held" && (
-            <>
-              <p>
-                This page holds the new root&apos;s certificate.{" "}
-                {held.computed === null
-                  ? "This browser can't compute its fingerprint here; compare it with the fingerprint above when you install it."
-                  : mismatch
-                    ? null
-                    : "Its fingerprint is the one core reported."}
-              </p>
-              {mismatch && (
-                <>
-                  <p role="alert" className="font-medium text-critical-foreground">
-                    The certificate fetched has fingerprint <Mono>{escapeControl(held.computed ?? "")}</Mono>, not the one above: the root may have changed again. Check the current root below before installing it.
-                  </p>
-                  <Button type="button" size="sm" variant="outline" onClick={refetch}>
-                    Fetch it again
-                  </Button>
-                </>
-              )}
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  type="button"
-                  size="sm"
-                  onClick={() => {
-                    saveBlob(new Blob([held.pem], { type: "application/x-pem-file" }), "picket-lan-ca.pem");
-                    setSaved(held);
-                  }}
-                >
-                  <DownloadIcon /> Save the new root (PEM)
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={() => {
-                    const of = held;
-                    const action = ++actions.current;
-                    setCopy(null);
-                    void copyText(of.pem).then((ok) => {
-                      if (actions.current !== action) return;
-                      setCopy({ of, ok });
-                      if (ok && isRoot(of)) setKept(true);
-                    });
-                  }}
-                >
-                  Copy the new root (PEM)
-                </Button>
-                <span role="status" className="text-small">
-                  {copied ? (copied.ok ? "Copied." : "The browser did not allow copying: save the file instead.") : ""}
-                </span>
-              </div>
-              {confirmSave && (
-                <div className="flex flex-wrap items-center gap-2" data-testid="lanca-confirm-save">
-                  <span className="text-small">The browser may have asked where to save picket-lan-ca.pem, and the download can be cancelled. Once the file is saved, say so:</span>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    onClick={() => {
-                      if (saved === held && isRoot(held)) setKept(true);
-                    }}
-                  >
-                    I saved the file
-                  </Button>
-                </div>
-              )}
-              {affected && (
-                <p className="text-small">
-                  {kept
-                    ? "You have the root: install it in this browser (or the system's) trusted authorities, then reload this page."
-                    : verified
-                      ? "Leaving this page asks first until the root is copied, or saved and the save confirmed."
-                      : "Leaving this page keeps asking: the certificate held isn't known to be the root core reported."}
-                </p>
-              )}
-            </>
+          {root.held.state === "fetching" && <p role="status">Fetching the new root from core…</p>}
+          {root.held.state === "held" && (
+            <HeldRoot key={root.attempt} held={root.held} check={check} affected={affected} kept={kept} onKept={() => setKept(true)} onRefetch={root.refetch} />
           )}
-          {held.state === "failed" && (
-            <>
-              <p role="alert" className="font-medium">
-                The new root could not be fetched (<SafeText>{held.why}</SafeText>).
-              </p>
-              <div className="flex flex-wrap items-center gap-2">
-                <Button type="button" size="sm" variant="outline" onClick={refetch}>
-                  Fetch it again
-                </Button>
-                <Button asChild size="sm" variant="outline">
-                  <a href={ROOT_PEM} download>
-                    <DownloadIcon /> Try the download
-                  </a>
-                </Button>
-              </div>
-            </>
-          )}
+          {root.held.state === "failed" && <FailedRoot why={root.held.why} onRefetch={root.refetch} />}
         </div>
         {recovery.length > 0 && (
           <>
@@ -552,30 +499,137 @@ function NewRoot({ ca, web, from, mine, ref }: { ca: LancaView; web: WebTls; /**
         )}
         <p className="text-small">Core no longer trusts the old root. Edge certificates below shows each listener as its edge re-issues from the new one.</p>
       </Notice>
-      <AlertDialog open={blocker.status === "blocked"} onOpenChange={(o) => !o && blocker.reset?.()}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Leave without the new root?</AlertDialogTitle>
-            <AlertDialogDescription>
-              Core&apos;s web certificate comes from the new root now, so this browser may not open Picket again until it trusts that root.{" "}
-              {verified
-                ? "Copy it on this page, or save it and confirm the save there, first."
-                : mismatch
-                  ? "The certificate this page fetched isn't that root: stay, and fetch it again on this page."
-                  : held.state === "held"
-                    ? "This page can't check the certificate it holds against that root: compare its fingerprint when you install it."
-                    : "It isn't held on this page yet: stay, and see the ways back in listed with the new root."}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Stay on this page</AlertDialogCancel>
-            <AlertDialogAction destructive onClick={() => blocker.proceed?.()}>
-              Leave anyway
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <LeaveDialog open={blocker.status === "blocked"} onStay={() => blocker.reset?.()} onLeave={() => blocker.proceed?.()} question={LEAVE_QUESTION[check]} />
     </>
+  );
+}
+
+/**
+ * One fetch's certificate, to save or copy (mounted afresh with each fetch, so what was saved or
+ * copied counts for this certificate only). A Copy's result is shown until the next Copy, and one
+ * that finishes after a later Copy began, or after this certificate was let go, is dropped.
+ * Copying a certificate checked to be the root keeps it; saving it does once the save is
+ * confirmed, where this browser needs it (`affected`).
+ */
+function HeldRoot({
+  held,
+  check,
+  affected,
+  kept,
+  onKept,
+  onRefetch,
+}: {
+  held: Extract<Held, { state: "held" }>;
+  check: Check;
+  affected: boolean;
+  kept: boolean;
+  onKept: () => void;
+  onRefetch: () => void;
+}) {
+  const [copied, setCopied] = React.useState<{ ok: boolean } | null>(null);
+  const [saved, setSaved] = React.useState(false);
+  /** The latest Copy, and whether this certificate is still the one held. */
+  const copies = React.useRef(0);
+  const live = React.useRef(true);
+  React.useEffect(() => {
+    live.current = true;
+    return () => {
+      live.current = false;
+    };
+  }, []);
+  const isRoot = check === "root";
+  const save = () => {
+    saveBlob(new Blob([held.pem], { type: "application/x-pem-file" }), "picket-lan-ca.pem");
+    setSaved(true);
+  };
+  const copy = () => {
+    const mine = ++copies.current;
+    setCopied(null);
+    void copyText(held.pem).then((ok) => {
+      if (!live.current || copies.current !== mine) return;
+      setCopied({ ok });
+      if (ok && isRoot) onKept();
+    });
+  };
+  return (
+    <>
+      <p>
+        This page holds the new root&apos;s certificate. {FINGERPRINT_NOTE[check]}
+      </p>
+      {check === "mismatch" && (
+        <>
+          <p role="alert" className="font-medium text-critical-foreground">
+            The certificate fetched has fingerprint <Mono>{escapeControl(held.computed ?? "")}</Mono>, not the one above: the root may have changed again. Check the current root below before installing it.
+          </p>
+          <Button type="button" size="sm" variant="outline" onClick={onRefetch}>
+            Fetch it again
+          </Button>
+        </>
+      )}
+      <div className="flex flex-wrap items-center gap-2">
+        <Button type="button" size="sm" onClick={save}>
+          <DownloadIcon /> Save the new root (PEM)
+        </Button>
+        <Button type="button" size="sm" variant="outline" onClick={copy}>
+          Copy the new root (PEM)
+        </Button>
+        <span role="status" className="text-small">
+          {copyNote(copied)}
+        </span>
+      </div>
+      {affected && !kept && isRoot && saved && (
+        <div className="flex flex-wrap items-center gap-2" data-testid="lanca-confirm-save">
+          <span className="text-small">The browser may have asked where to save picket-lan-ca.pem, and the download can be cancelled. Once the file is saved, say so:</span>
+          <Button type="button" size="sm" variant="outline" onClick={onKept}>
+            I saved the file
+          </Button>
+        </div>
+      )}
+      {affected && <p className="text-small">{keptNote(kept, check)}</p>}
+    </>
+  );
+}
+
+/** A fetch of the new root that failed, why, and the ways to try again. */
+function FailedRoot({ why, onRefetch }: { why: string; onRefetch: () => void }) {
+  return (
+    <>
+      <p role="alert" className="font-medium">
+        The new root could not be fetched (<SafeText>{why}</SafeText>).
+      </p>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button type="button" size="sm" variant="outline" onClick={onRefetch}>
+          Fetch it again
+        </Button>
+        <Button asChild size="sm" variant="outline">
+          <a href={ROOT_PEM} download>
+            <DownloadIcon /> Try the download
+          </a>
+        </Button>
+      </div>
+    </>
+  );
+}
+
+/** What leaving the page asks while this browser doesn't have the new root (`open`): stay, or leave anyway. */
+function LeaveDialog({ open, onStay, onLeave, question }: { open: boolean; onStay: () => void; onLeave: () => void; question: string }) {
+  return (
+    <AlertDialog open={open} onOpenChange={(o) => !o && onStay()}>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>Leave without the new root?</AlertDialogTitle>
+          <AlertDialogDescription>
+            Core&apos;s web certificate comes from the new root now, so this browser may not open Picket again until it trusts that root. {question}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>Stay on this page</AlertDialogCancel>
+          <AlertDialogAction destructive onClick={onLeave}>
+            Leave anyway
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
   );
 }
 

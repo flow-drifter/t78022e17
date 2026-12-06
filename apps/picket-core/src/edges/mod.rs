@@ -645,17 +645,10 @@ pub async fn by_key(db: &Db, key: &str) -> CoreResult<Option<(String, String)>> 
     .await
 }
 
-/// True when core.db has `edge` registered with `key` as committed now. Read from the database,
-/// never from the hub's registry: a commit refreshes that only after it has committed, so for a
-/// moment it may still vouch for a key the commit replaced. The edge API's last check before it
-/// hands out what a key change must stop (a signed certificate; api.md §1 Key change).
-pub async fn holds_key(db: &Db, edge: &str, key: &str) -> CoreResult<bool> {
-    let (edge, key) = (edge.to_string(), key.to_string());
-    db.read(move |c| holds_key_on(c, &edge, &key)).await
-}
-
-/// [`holds_key`] on a connection the caller has.
-fn holds_key_on(c: &rusqlite::Connection, edge: &str, key: &str) -> CoreResult<bool> {
+/// True when core.db, read on `c`, has `edge` registered with `key`. The edge API reads it on
+/// the writer for a CSR's last check, where it is ordered with every configuration commit and
+/// the registry refresh that commit's hook makes (`edge_api::api::csr`).
+pub fn holds_key(c: &rusqlite::Connection, edge: &str, key: &str) -> CoreResult<bool> {
     let key = normalize_key(key)?;
     Ok(c.query_row(
         "SELECT 1 FROM edges WHERE id = ?1 AND key_sha256 = ?2",

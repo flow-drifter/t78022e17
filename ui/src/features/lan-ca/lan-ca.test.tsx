@@ -204,6 +204,13 @@ describe("the new root, fetched and held when the change is made", () => {
     expect(Buffer.from(held.der)).toEqual(long);
     expect(rootCertificate(held.pem)).toEqual(held);
     expect(await pemFingerprint(held.pem)).toBe(`SHA256:${createHash("sha256").update(long).digest("hex")}`);
+    // Every byte value, high ones included: the same bytes, no character conversion in between.
+    const all = Buffer.from(Array.from({ length: 256 }, (_, i) => i));
+    const every = rootCertificate(`-----BEGIN CERTIFICATE-----\n${all.toString("base64")}\n-----END CERTIFICATE-----`);
+    if ("why" in every) throw new Error(every.why);
+    expect(Buffer.from(every.der)).toEqual(all);
+    expect(Buffer.from(every.pem.replace(/-----[A-Z ]+-----|\s+/g, ""), "base64")).toEqual(all);
+    expect(await pemFingerprint(every.pem)).toBe(`SHA256:${createHash("sha256").update(all).digest("hex")}`);
   });
 
   it("fetches the root at once, checks it against the fingerprint core reported, and offers it to save or copy; the result takes the focus", async () => {

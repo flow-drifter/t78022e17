@@ -134,6 +134,66 @@ fn unsettled() -> Response {
     r
 }
 
+/// `503` with `Retry-After`: whether the edge's key is still registered can't be told now (the
+/// registry doesn't vouch for it and core.db can't be read). Not a refusal: the edge retries.
+pub(super) fn registration_unknown() -> Response {
+    let mut r = error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        "the edge's registration can't be checked now; retry later",
+    );
+    r.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+    r
+}
+
+/// What the last check before release found ([`release_refused`]).
+enum Release {
+    Granted,
+    Ended,
+    Unknown,
+}
+
+/// The refusal of a signed certificate, if any: its CSR's registration (`incarnation`) must still
+/// be `peer`'s edge's. Decided in one short task on core.db's writer, the linearization point:
+/// every configuration commit runs on the writer as one task with the registry refresh its hook
+/// makes (the incarnations published), so the task reads core.db's row and the published
+/// registrations as of one point in commit order, every commit before it published, none after
+/// it begun. A deletion, a key change, or a re-creation with the same id and key committed before
+/// it ends the registration (`403`); one committed after it orders after the release. While the
+/// registry is doubted or stale (a refresh failed), or core.db can't be read, it can't be told:
+/// `503` with `Retry-After`. Only this read runs on the writer; signing, the body and the network
+/// stay off it.
+async fn release_refused(state: &SharedState, peer: &EdgePeer, incarnation: u64) -> Option<Response> {
+    let (st, edge, key) = (state.clone(), peer.edge_id.clone(), peer.fingerprint.clone());
+    let decided = state
+        .db
+        .write(move |c| {
+            let held = crate::edges::holds_key(c, &edge, &key)?;
+            let hub = &st.edges.hub;
+            let now = hub.incarnations();
+            Ok::<_, crate::error::CoreError>(if !held {
+                Release::Ended
+            } else if now.doubted() || hub.registry_stale() {
+                Release::Unknown
+            } else if now.of(&edge, &key) == Some(incarnation) {
+                Release::Granted
+            } else {
+                Release::Ended
+            })
+        })
+        .await;
+    match decided {
+        Ok(Release::Granted) => None,
+        Ok(Release::Ended) => Some(key_gone()),
+        Ok(Release::Unknown) => Some(registration_unknown()),
+        Err(e) => {
+            tracing::warn!(edge = %peer.edge_id, error = %e, "listener certificate dropped: its registration can't be read");
+            Some(registration_unknown())
+        }
+    }
+}
+
 /// The refusal of a CSR whose registration (`incarnation`) is no longer `peer`'s edge's: `403`
 /// when it ended, `503` while the incarnations are doubted; `None` while it is.
 fn registration_ended(state: &SharedState, peer: &EdgePeer, incarnation: u64) -> Option<Response> {
@@ -468,9 +528,10 @@ pub fn listener_sans(l: &crate::config::model::ListenerDef) -> Option<(Vec<Strin
 /// while core's wall clock isn't synchronised (`503`). The CSR is bound to the registration its
 /// request was pinned to ([`super::PinnedRegistration`], its incarnation): one deleted, replaced
 /// or re-created while the request was pending gets no certificate (`403`; api.md §1 Key change),
-/// checked once the body is in, at admission, and before release, where core.db as committed
-/// ([`crate::edges::holds_key`]) is read first. Each registration has its own CSR allowance
-/// ([`CsrLimiter`]).
+/// checked once the body is in, at admission, and before release, decided on core.db's writer
+/// ([`release_refused`]). Whether a key is still registered can't always be told (the registry
+/// doesn't vouch for it and core.db can't be read, or a refresh failed): then `503` with
+/// `Retry-After`, never `403`. Each registration has its own CSR allowance ([`CsrLimiter`]).
 pub async fn csr(
     State(state): State<SharedState>,
     Extension(peer): Extension<EdgePeer>,
@@ -508,8 +569,10 @@ pub async fn csr(
     // replaced or deleted meanwhile is refused here, before anything is signed or counted. The
     // registry may lag a commit for a moment; the admission and the release below check the
     // registration again, so that moment neither releases nor costs a replacement anything.
-    if !super::pinned(&state, &peer).await {
-        return key_gone();
+    match super::pinned(&state, &peer).await {
+        super::Pin::Held => {}
+        super::Pin::Gone => return key_gone(),
+        super::Pin::Unknown => return registration_unknown(),
     }
     if let Some(r) = registration_ended(&state, &peer, incarnation) {
         return r;
@@ -593,28 +656,12 @@ pub async fn csr(
     match signed {
         Ok(None) => clock_refusal(),
         Ok(Some(Ok(cert))) => {
-            // The registration the CSR began under must still be the edge's when the certificate
-            // is released (api.md §1 Key change). First core.db as committed (a reader sees every
-            // commit made before it starts; the registry follows a commit only a moment after it),
-            // then, read after it, the incarnation: a commit's refresh gives the incarnations in
-            // commit order, so if the CSR's is still the edge's, no commit before the database
-            // read ended it but the last, which the database read shows. A deletion and a
-            // re-creation with the same id and key, or a key changed away and back, end it.
-            // Signing and these reads stay off the writer.
+            // The registration the CSR is bound to must still be the edge's when the certificate
+            // is released (api.md §1 Key change), decided at one point in commit order
+            // ([`release_refused`]).
             state.edges.csr.paused_at(CsrPoint::AfterSigning).await;
-            match crate::edges::holds_key(&state.db, &peer.edge_id, &peer.fingerprint).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    tracing::info!(edge = %peer.edge_id, listener = %req.listener, "listener certificate dropped: the key is no longer registered");
-                    return key_gone();
-                }
-                Err(e) => {
-                    tracing::warn!(edge = %peer.edge_id, error = %e, "listener certificate dropped: its registration can't be read");
-                    return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "retry later");
-                }
-            }
-            if let Some(r) = registration_ended(&state, &peer, incarnation) {
-                tracing::info!(edge = %peer.edge_id, listener = %req.listener, "listener certificate dropped: its registration ended");
+            if let Some(r) = release_refused(&state, &peer, incarnation).await {
+                tracing::info!(edge = %peer.edge_id, listener = %req.listener, "listener certificate dropped: its registration ended or can't be checked");
                 return r;
             }
             // What the listener serves shows once the edge reports it (`cert_roots`,

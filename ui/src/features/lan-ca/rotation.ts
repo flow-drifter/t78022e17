@@ -156,10 +156,24 @@ export function rootCertificate(text: string): RootCertificate | { why: string }
   } catch {
     return { why: UNREADABLE };
   }
-  if (bin.length === 0) return { why: UNREADABLE };
-  const der = Uint8Array.from(bin, (ch) => ch.charCodeAt(0));
+  const der = binaryBytes(bin);
+  if (!der?.length) return { why: UNREADABLE };
   const lines = btoa(bin).match(/.{1,64}/g) ?? [];
   return { der, pem: `-----BEGIN CERTIFICATE-----\n${lines.join("\n")}\n-----END CERTIFICATE-----\n` };
+}
+
+/**
+ * The bytes of a binary string, as `atob` gives one: one character per byte, each below U+0100.
+ * Null for any other string, rather than bytes that would differ from what it holds.
+ */
+function binaryBytes(bin: string): Uint8Array | null {
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    const b = bin.codePointAt(i);
+    if (b === undefined || b > 0xff) return null;
+    bytes[i] = b;
+  }
+  return bytes;
 }
 
 /**
