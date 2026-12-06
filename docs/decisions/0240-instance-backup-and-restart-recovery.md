@@ -1,7 +1,8 @@
 # 0240: Instance backup and restart-based recovery
 
-Issue: #81 (split from #13, part (a)). Related: #82 (portable configuration export and import),
-#18 (the restore-generation check this replaces), #5 (recovery workflows), #17 (test coverage).
+Issue: #81 (split from #13, part (a)). Related: #18 (the restore-generation check this replaces),
+#5 (recovery workflows), #17 (test coverage), #82 (portable configuration export and import,
+closed as not planned).
 
 ## Context
 
@@ -25,7 +26,7 @@ the rebuilt feeds, with holds keeping edges on their old policy meanwhile.
 ## Decision
 
 Back up the instance physically, and recover it by restarting the process rather than replacing
-its state while the process runs. Portable configuration is #82's.
+its state while the process runs. No configuration-only export replaces the JSON document.
 
 ### What a backup holds
 
@@ -150,8 +151,8 @@ its operation while it lasts).
 Compression doesn't reduce any of this.
 
 **Compatibility.** A release restores only backups of its own `core.db` schema version, as `run`
-opens only that version. There is no conversion: core never migrates a database. Moving between
-schema versions is #82's portable configuration.
+opens only that version. There is no conversion: core never migrates a database, and nothing
+moves a configuration between schema versions.
 
 ### What stays local
 
@@ -230,8 +231,8 @@ everything.
 - `restore_holds`, `restore_pending` and `restore_applied` (`core.db` schema version 28);
 - the `restore` UI event.
 
-Until #82 lands, there is no way to import a configuration. Picket is pre-release, so that gap is
-accepted.
+This removes configuration import, and nothing replaces it (#82 was closed as not planned).
+Picket is pre-release, so that gap is accepted.
 
 ## Options considered
 
