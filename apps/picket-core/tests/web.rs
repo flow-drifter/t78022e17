@@ -845,9 +845,15 @@ async fn start_held_ws_upgrade(
          Cookie: {cookie}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
          Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
     );
-    client_end.write_all(req.as_bytes()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), client_end.write_all(req.as_bytes()))
+        .await
+        .expect("timed out writing WebSocket upgrade request")
+        .unwrap();
     let mut status = [0u8; 12];
-    client_end.read_exact(&mut status).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), client_end.read_exact(&mut status))
+        .await
+        .expect("timed out reading WebSocket 101 status line")
+        .unwrap();
     assert_eq!(&status, b"HTTP/1.1 101", "the upgrade accepted the request");
     (client_end, conn)
 }
@@ -859,12 +865,20 @@ async fn drain_101_headers(
     conn: tokio::task::JoinHandle<hyper::Result<()>>,
 ) -> tokio::io::DuplexStream {
     use tokio::io::AsyncReadExt;
-    let mut tail = [0u8; 4];
-    while &tail != b"\r\n\r\n" {
-        tail.rotate_left(1);
-        tail[3] = client_end.read_u8().await.unwrap();
-    }
-    conn.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut tail = [0u8; 4];
+        while &tail != b"\r\n\r\n" {
+            tail.rotate_left(1);
+            tail[3] = client_end.read_u8().await.unwrap();
+        }
+    })
+    .await
+    .expect("timed out draining WebSocket 101 response headers");
+    tokio::time::timeout(Duration::from_secs(5), conn)
+        .await
+        .expect("timed out waiting for HTTP/1.1 upgrade handoff")
+        .unwrap()
+        .unwrap();
     client_end
 }
 
@@ -1023,7 +1037,10 @@ async fn revoked_or_expired_websocket_stops_before_buffered_events() {
     let mut client_end = drain_101_headers(client_end, conn).await;
     raise_and_flush_alert(&c, "feed_held:before-revoke").await;
     let mut first = [0u8; 1];
-    client_end.read_exact(&mut first).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), client_end.read_exact(&mut first))
+        .await
+        .expect("timed out reading first byte of pre-revocation frame")
+        .unwrap();
     let forbidden = [
         raise_and_flush_alert(&c, "feed_held:after-1").await,
         raise_and_flush_alert(&c, "feed_held:after-2").await,
@@ -1074,31 +1091,46 @@ async fn revoked_or_expired_websocket_stops_before_buffered_events() {
     let mut ping_frame = Vec::with_capacity(70);
     ping_frame.extend_from_slice(&[0x89, 0x80 | 64, 0, 0, 0, 0]);
     ping_frame.extend_from_slice(&[b'p'; 64]);
-    client_end.write_all(&ping_frame).await.unwrap();
-    let pong_hdr = loop {
-        let mut hdr = [0u8; 2];
-        client_end.read_exact(&mut hdr).await.unwrap();
-        if hdr[0] == 0x8a {
-            break hdr;
+    tokio::time::timeout(Duration::from_secs(5), client_end.write_all(&ping_frame))
+        .await
+        .expect("timed out writing client ping frame")
+        .unwrap();
+    let pong_hdr = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let mut hdr = [0u8; 2];
+            client_end.read_exact(&mut hdr).await.unwrap();
+            if hdr[0] == 0x8a {
+                break hdr;
+            }
+            let len = match hdr[1] & 0x7f {
+                126 => {
+                    let mut ext = [0u8; 2];
+                    client_end.read_exact(&mut ext).await.unwrap();
+                    u16::from_be_bytes(ext) as usize
+                }
+                127 => {
+                    let mut ext = [0u8; 8];
+                    client_end.read_exact(&mut ext).await.unwrap();
+                    usize::try_from(u64::from_be_bytes(ext)).unwrap()
+                }
+                n => usize::from(n),
+            };
+            let mut discard = vec![0u8; len];
+            client_end.read_exact(&mut discard).await.unwrap();
         }
-        let len = match hdr[1] & 0x7f {
-            126 => {
-                let mut ext = [0u8; 2];
-                client_end.read_exact(&mut ext).await.unwrap();
-                u16::from_be_bytes(ext) as usize
-            }
-            127 => {
-                let mut ext = [0u8; 8];
-                client_end.read_exact(&mut ext).await.unwrap();
-                usize::try_from(u64::from_be_bytes(ext)).unwrap()
-            }
-            n => usize::from(n),
-        };
-        let mut discard = vec![0u8; len];
-        client_end.read_exact(&mut discard).await.unwrap();
-    };
+    })
+    .await
+    .expect("timed out waiting for automatic pong header");
+    let mut wait_rx = c.state.events.subscribe_readiness_wait();
+    let start_seq = wait_rx.borrow().0;
     raise_and_flush_alert(&c, "feed_held:while-backpressured").await;
-    tokio::task::yield_now().await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_rx.wait_for(|(seq, kind)| *seq > start_seq && kind == "alert"),
+    )
+    .await
+    .expect("alert should enter pre-enqueue readiness wait while pong blocks the pipe")
+    .unwrap();
     revoke_session(&c, &s2).await;
     let mut ws = tokio_tungstenite::WebSocketStream::from_partially_read(
         client_end,
@@ -1183,7 +1215,10 @@ async fn revoked_or_expired_websocket_stops_before_buffered_events() {
     let mut client_end = drain_101_headers(client_end, conn).await;
     raise_and_flush_alert(&c, "feed_held:before-lag-revoke").await;
     let mut first = [0u8; 1];
-    client_end.read_exact(&mut first).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), client_end.read_exact(&mut first))
+        .await
+        .expect("timed out reading first byte of pre-lag frame")
+        .unwrap();
     for _ in 0..picket_core::state::UiEvents::CAPACITY + 5 {
         c.state
             .events

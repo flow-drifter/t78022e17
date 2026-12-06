@@ -157,6 +157,49 @@ struct AuthCtx<'a, F> {
     shutdown: &'a tokio_util::sync::CancellationToken,
     limits: F,
     send_deadline: std::time::Duration,
+    #[cfg(feature = "testkit")]
+    events: Option<&'a crate::state::UiEvents>,
+}
+
+impl<'a, F> AuthCtx<'a, F> {
+    fn new(
+        sessions: &'a session::Sessions,
+        clock: &'a crate::clock::Clock,
+        shutdown: &'a tokio_util::sync::CancellationToken,
+        limits: F,
+        send_deadline: std::time::Duration,
+    ) -> Self {
+        Self {
+            sessions,
+            clock,
+            shutdown,
+            limits,
+            send_deadline,
+            #[cfg(feature = "testkit")]
+            events: None,
+        }
+    }
+
+    #[cfg(feature = "testkit")]
+    fn with_events(mut self, events: &'a crate::state::UiEvents) -> Self {
+        self.events = Some(events);
+        self
+    }
+
+    fn note_readiness_wait(&self, kind: Option<&str>) {
+        #[cfg(feature = "testkit")]
+        if let (Some(events), Some(kind)) = (self.events, kind) {
+            events.note_readiness_wait(kind);
+        }
+        #[cfg(not(feature = "testkit"))]
+        let _ = kind;
+    }
+}
+
+/// An outbound WebSocket frame paired with its UI event kind (for test readiness observation).
+struct Outbound<'a> {
+    msg: Message,
+    kind: Option<&'a str>,
 }
 
 /// Tracks the periodic [`PING`] timer across readiness waits so a ping that comes due while
@@ -224,22 +267,35 @@ async fn wait_ready_to_enqueue<S, F>(
     ended: &mut tokio::sync::watch::Receiver<u64>,
     ping: &mut PingSchedule,
     mut deadline: Pin<&mut tokio::time::Sleep>,
+    wait_kind: Option<&str>,
 ) -> ReadyOutcome
 where
     S: Sink<Message> + Unpin,
     F: Fn() -> session::Limits + Sync,
 {
     let mut flushed = false;
+    let mut notified_wait = false;
     loop {
         if !key_current(ctx.sessions, key, &ctx.limits) {
             return ReadyOutcome::SessionEnded;
         }
         let ready = futures_util::future::poll_fn(|cx| {
-            if !flushed {
-                futures_util::ready!(Pin::new(&mut *socket).poll_flush(cx))?;
-                flushed = true;
+            let poll = if !flushed {
+                match Pin::new(&mut *socket).poll_flush(cx) {
+                    std::task::Poll::Ready(Ok(())) => {
+                        flushed = true;
+                        Pin::new(&mut *socket).poll_ready(cx)
+                    }
+                    other => other,
+                }
+            } else {
+                Pin::new(&mut *socket).poll_ready(cx)
+            };
+            if poll.is_pending() && !notified_wait {
+                notified_wait = true;
+                ctx.note_readiness_wait(wait_kind);
             }
-            Pin::new(&mut *socket).poll_ready(cx)
+            poll
         });
         tokio::select! {
             biased;
@@ -266,17 +322,17 @@ where
     }
 }
 
-/// Sends `msg` to `socket` only if `key` is still current at the instant the frame is enqueued.
-/// Readiness waiting and post-enqueue flushing share one absolute `ctx.send_deadline` outside the
-/// session store lock; enqueueing (`start_send`) and reading the current limits/clock happen
-/// synchronously and non-blockingly under [`session::Sessions::if_current`].
+/// Sends `frame.msg` to `socket` only if `key` is still current at the instant the frame is
+/// enqueued. Readiness waiting and post-enqueue flushing share one absolute `ctx.send_deadline`
+/// outside the session store lock; enqueueing (`start_send`) and reading the current clock/limits
+/// happen synchronously and non-blockingly under [`session::Sessions::if_current`].
 async fn send_authorized_to<S, F>(
     ctx: &AuthCtx<'_, F>,
     socket: &mut S,
     key: &session::Key,
     ended: &mut tokio::sync::watch::Receiver<u64>,
     ping: &mut PingSchedule,
-    msg: Message,
+    frame: Outbound<'_>,
 ) -> SendOutcome
 where
     S: Sink<Message> + Unpin,
@@ -284,7 +340,7 @@ where
 {
     let deadline = tokio::time::sleep_until(tokio::time::Instant::now() + ctx.send_deadline);
     tokio::pin!(deadline);
-    match wait_ready_to_enqueue(ctx, socket, key, ended, ping, deadline.as_mut()).await {
+    match wait_ready_to_enqueue(ctx, socket, key, ended, ping, deadline.as_mut(), frame.kind).await {
         ReadyOutcome::Ready => {}
         ReadyOutcome::SessionEnded => return SendOutcome::SessionEnded,
         ReadyOutcome::Aborted => return SendOutcome::Aborted,
@@ -292,7 +348,7 @@ where
     }
     let Some(enqueued) = ctx
         .sessions
-        .if_current(key, &ctx.limits, || Pin::new(&mut *socket).start_send(msg))
+        .if_current(key, &ctx.limits, || Pin::new(&mut *socket).start_send(frame.msg))
     else {
         return SendOutcome::SessionEnded;
     };
@@ -351,13 +407,15 @@ async fn pump(
     key: session::Key,
     rx: tokio::sync::broadcast::Receiver<crate::state::UiEvent>,
 ) {
-    let ctx = AuthCtx {
-        sessions: &state.auth.sessions,
-        clock: &state.clock,
-        shutdown: &state.shutdown,
-        limits: || session::Limits::of(&state.settings()),
-        send_deadline: SEND_DEADLINE,
-    };
+    let ctx = AuthCtx::new(
+        &state.auth.sessions,
+        &state.clock,
+        &state.shutdown,
+        || session::Limits::of(&state.settings()),
+        SEND_DEADLINE,
+    );
+    #[cfg(feature = "testkit")]
+    let ctx = ctx.with_events(&state.events);
     pump_stream(&ctx, socket, key, rx).await;
 }
 
@@ -397,7 +455,10 @@ async fn pump_stream<S, E, F>(
                         &key,
                         &mut ended,
                         &mut ping,
-                        Message::Ping(Vec::new().into()),
+                        Outbound {
+                            msg: Message::Ping(Vec::new().into()),
+                            kind: None,
+                        },
                     )
                     .await
                     {
@@ -427,7 +488,10 @@ async fn pump_stream<S, E, F>(
                                     &key,
                                     &mut ended,
                                     &mut ping,
-                                    Message::Text(text.into()),
+                                    Outbound {
+                                        msg: Message::Text(text.into()),
+                                        kind: Some(&ev.kind),
+                                    },
                                 )
                                 .await
                                 {
@@ -446,7 +510,10 @@ async fn pump_stream<S, E, F>(
                                     &key,
                                     &mut ended,
                                     &mut ping,
-                                    Message::Text(msg.into()),
+                                    Outbound {
+                                        msg: Message::Text(msg.into()),
+                                        kind: Some("lagged"),
+                                    },
                                 )
                                 .await
                                 {
@@ -1620,7 +1687,6 @@ mod tests {
         pre_wait_polls: std::sync::Arc<AtomicUsize>,
         entered_pre_wait: std::sync::Arc<tokio::sync::Notify>,
         entered_post_wait: std::sync::Arc<tokio::sync::Notify>,
-        flushed_notify: std::sync::Arc<tokio::sync::Notify>,
         waker: std::sync::Arc<std::sync::Mutex<Option<std::task::Waker>>>,
         on_ready: Option<Box<dyn FnMut() + Send>>,
     }
@@ -1634,7 +1700,6 @@ mod tests {
             let pre_wait_polls = std::sync::Arc::new(AtomicUsize::new(0));
             let entered_pre_wait = std::sync::Arc::new(tokio::sync::Notify::new());
             let entered_post_wait = std::sync::Arc::new(tokio::sync::Notify::new());
-            let flushed_notify = std::sync::Arc::new(tokio::sync::Notify::new());
             let waker = std::sync::Arc::new(std::sync::Mutex::new(None));
             let sink = Self {
                 pre_flush_open: pre_flush_open.clone(),
@@ -1644,7 +1709,6 @@ mod tests {
                 pre_wait_polls: pre_wait_polls.clone(),
                 entered_pre_wait: entered_pre_wait.clone(),
                 entered_post_wait: entered_post_wait.clone(),
-                flushed_notify: flushed_notify.clone(),
                 waker: waker.clone(),
                 on_ready: None,
             };
@@ -1656,7 +1720,6 @@ mod tests {
                 pre_wait_polls,
                 entered_pre_wait,
                 entered_post_wait,
-                flushed_notify,
                 waker,
             };
             (sink, ctl)
@@ -1671,7 +1734,6 @@ mod tests {
         pre_wait_polls: std::sync::Arc<AtomicUsize>,
         entered_pre_wait: std::sync::Arc<tokio::sync::Notify>,
         entered_post_wait: std::sync::Arc<tokio::sync::Notify>,
-        flushed_notify: std::sync::Arc<tokio::sync::Notify>,
         waker: std::sync::Arc<std::sync::Mutex<Option<std::task::Waker>>>,
     }
 
@@ -1690,10 +1752,22 @@ mod tests {
             }
         }
 
-        async fn wait_flushed(&self, count: usize) {
-            while self.flushed_len.load(Ordering::Acquire) < count {
-                self.flushed_notify.notified().await;
-            }
+        async fn wait_pre(&self, phase: &str) {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                self.entered_pre_wait.notified(),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for pre-enqueue readiness wait: {phase}"));
+        }
+
+        async fn wait_post(&self, phase: &str) {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                self.entered_post_wait.notified(),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for post-enqueue flush wait: {phase}"));
         }
     }
 
@@ -1743,7 +1817,6 @@ mod tests {
             } else {
                 if self.post_flush_open.load(Ordering::Acquire) {
                     self.flushed_len.store(enqueued_len, Ordering::Release);
-                    self.flushed_notify.notify_one();
                     return std::task::Poll::Ready(Ok(()));
                 }
                 *self.waker.lock().unwrap() = Some(cx.waker().clone());
@@ -1790,30 +1863,31 @@ mod tests {
         let task = tokio::spawn(async move {
             let mut ended = s_clone.ended();
             let mut ping = PingSchedule::new(&c_clone);
-            let ctx = AuthCtx {
-                sessions: &s_clone,
-                clock: &c_clone,
-                shutdown: &sh_clone,
-                limits: || limits,
-                send_deadline: SEND_DEADLINE,
-            };
+            let ctx = AuthCtx::new(&s_clone, &c_clone, &sh_clone, || limits, SEND_DEADLINE);
             send_authorized_to(
                 &ctx,
                 &mut sink,
                 &key,
                 &mut ended,
                 &mut ping,
-                Message::Text("alert-1".into()),
+                Outbound {
+                    msg: Message::Text("alert-1".into()),
+                    kind: Some("alert"),
+                },
             )
             .await
         });
-        ctl.entered_pre_wait.notified().await;
+        ctl.wait_pre("revocation during readiness wait").await;
         assert!(matches!(
             sessions.check_key(&auth.key, limits, false),
             session::Check::Valid(_)
         ));
         sessions.end(&auth.key);
-        assert_eq!(task.await.unwrap(), SendOutcome::SessionEnded);
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("send task should exit after revocation during readiness wait")
+            .unwrap();
+        assert_eq!(outcome, SendOutcome::SessionEnded);
         assert!(ctl.enqueued.lock().unwrap().is_empty());
 
         // 2. Idle expiry while blocked waiting on readiness: ping tick catches expiry without
@@ -1829,26 +1903,27 @@ mod tests {
         let task = tokio::spawn(async move {
             let mut ended = s_clone.ended();
             let mut ping = PingSchedule::new(&c_clone);
-            let ctx = AuthCtx {
-                sessions: &s_clone,
-                clock: &c_clone,
-                shutdown: &sh_clone,
-                limits: || limits,
-                send_deadline: SEND_DEADLINE,
-            };
+            let ctx = AuthCtx::new(&s_clone, &c_clone, &sh_clone, || limits, SEND_DEADLINE);
             send_authorized_to(
                 &ctx,
                 &mut sink,
                 &key,
                 &mut ended,
                 &mut ping,
-                Message::Text("alert-2".into()),
+                Outbound {
+                    msg: Message::Text("alert-2".into()),
+                    kind: Some("alert"),
+                },
             )
             .await
         });
-        ctl.entered_pre_wait.notified().await;
+        ctl.wait_pre("idle expiry during readiness wait").await;
         time.advance(std::time::Duration::from_secs(301));
-        assert_eq!(task.await.unwrap(), SendOutcome::SessionEnded);
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("send task should exit after idle expiry during readiness wait")
+            .unwrap();
+        assert_eq!(outcome, SendOutcome::SessionEnded);
         assert!(ctl.enqueued.lock().unwrap().is_empty());
 
         // 3. Revocation occurring right as `poll_ready` completes (before `ended.changed()` is
@@ -1862,13 +1937,7 @@ mod tests {
         sink.on_ready = Some(Box::new(move || revoke_sessions.end(&revoke_key)));
         let mut ended = sessions.ended();
         let mut ping = PingSchedule::new(&clock);
-        let ctx = AuthCtx {
-            sessions: &sessions,
-            clock: &clock,
-            shutdown: &shutdown,
-            limits: || limits,
-            send_deadline: SEND_DEADLINE,
-        };
+        let ctx = AuthCtx::new(&sessions, &clock, &shutdown, || limits, SEND_DEADLINE);
         assert_eq!(
             send_authorized_to(
                 &ctx,
@@ -1876,7 +1945,10 @@ mod tests {
                 &auth.key,
                 &mut ended,
                 &mut ping,
-                Message::Text("alert-3".into()),
+                Outbound {
+                    msg: Message::Text("alert-3".into()),
+                    kind: Some("alert"),
+                },
             )
             .await,
             SendOutcome::SessionEnded
@@ -1899,13 +1971,7 @@ mod tests {
         sink.on_ready = Some(Box::new(move || idle_shorten.store(300, Ordering::Release)));
         let mut ended = sessions.ended();
         let mut ping = PingSchedule::new(&clock);
-        let ctx = AuthCtx {
-            sessions: &sessions,
-            clock: &clock,
-            shutdown: &shutdown,
-            limits: cur_limits,
-            send_deadline: SEND_DEADLINE,
-        };
+        let ctx = AuthCtx::new(&sessions, &clock, &shutdown, cur_limits, SEND_DEADLINE);
         assert_eq!(
             send_authorized_to(
                 &ctx,
@@ -1913,7 +1979,10 @@ mod tests {
                 &auth.key,
                 &mut ended,
                 &mut ping,
-                Message::Text("alert-shortened-limits".into()),
+                Outbound {
+                    msg: Message::Text("alert-shortened-limits".into()),
+                    kind: Some("alert"),
+                },
             )
             .await,
             SendOutcome::SessionEnded
@@ -1930,13 +1999,7 @@ mod tests {
         }));
         let mut ended = sessions.ended();
         let mut ping = PingSchedule::new(&clock);
-        let ctx = AuthCtx {
-            sessions: &sessions,
-            clock: &clock,
-            shutdown: &shutdown,
-            limits: || limits,
-            send_deadline: SEND_DEADLINE,
-        };
+        let ctx = AuthCtx::new(&sessions, &clock, &shutdown, || limits, SEND_DEADLINE);
         assert_eq!(
             send_authorized_to(
                 &ctx,
@@ -1944,7 +2007,10 @@ mod tests {
                 &auth.key,
                 &mut ended,
                 &mut ping,
-                Message::Text("alert-clock-expired".into()),
+                Outbound {
+                    msg: Message::Text("alert-clock-expired".into()),
+                    kind: Some("alert"),
+                },
             )
             .await,
             SendOutcome::SessionEnded
@@ -1962,30 +2028,31 @@ mod tests {
         let task = tokio::spawn(async move {
             let mut ended = s_clone.ended();
             let mut ping = PingSchedule::new(&c_clone);
-            let ctx = AuthCtx {
-                sessions: &s_clone,
-                clock: &c_clone,
-                shutdown: &sh_clone,
-                limits: || limits,
-                send_deadline: SEND_DEADLINE,
-            };
+            let ctx = AuthCtx::new(&s_clone, &c_clone, &sh_clone, || limits, SEND_DEADLINE);
             send_authorized_to(
                 &ctx,
                 &mut sink,
                 &key,
                 &mut ended,
                 &mut ping,
-                Message::Text("alert-4".into()),
+                Outbound {
+                    msg: Message::Text("alert-4".into()),
+                    kind: Some("alert"),
+                },
             )
             .await
         });
-        ctl.entered_pre_wait.notified().await;
+        ctl.wait_pre("valid frame pre-enqueue readiness wait").await;
         ctl.open_pre();
-        ctl.entered_post_wait.notified().await;
+        ctl.wait_post("valid frame post-enqueue flush wait").await;
         // Revoking while post-enqueue flush is blocked proves the store lock was released.
         sessions.end(&auth.key);
         ctl.open_post();
-        assert_eq!(task.await.unwrap(), SendOutcome::Sent);
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("send task should complete once post-enqueue flush opens")
+            .unwrap();
+        assert_eq!(outcome, SendOutcome::Sent);
         assert_eq!(ctl.enqueued.lock().unwrap().len(), 1);
     }
 
@@ -2017,13 +2084,7 @@ mod tests {
                 events.send("alert", serde_json::Value::Null);
             }
             let (sink, ctl) = GateSink::new(true, false);
-            let ctx = AuthCtx {
-                sessions: &sessions,
-                clock: &clock,
-                shutdown: &shutdown,
-                limits: || limits,
-                send_deadline: SEND_DEADLINE,
-            };
+            let ctx = AuthCtx::new(&sessions, &clock, &shutdown, || limits, SEND_DEADLINE);
             let pump = pump_stream(&ctx, sink, auth.key, rx);
             tokio::pin!(pump);
             assert!(futures_util::poll!(pump.as_mut()).is_pending());
@@ -2069,22 +2130,27 @@ mod tests {
         let c_clone = clock.clone();
         let sh_clone = shutdown.clone();
         let key = auth.key;
+        let start = tokio::time::Instant::now();
         let task = tokio::spawn(async move {
-            let ctx = AuthCtx {
-                sessions: &s_clone,
-                clock: &c_clone,
-                shutdown: &sh_clone,
-                limits: || limits,
-                send_deadline: SEND_DEADLINE,
-            };
+            let ctx = AuthCtx::new(&s_clone, &c_clone, &sh_clone, || limits, SEND_DEADLINE);
             pump_stream(&ctx, sink, key, rx).await;
         });
 
         // Spend 6 s in pre-enqueue readiness wait, then allow enqueue into a blocked flush.
-        ctl.entered_pre_wait.notified().await;
+        ctl.wait_pre("shared deadline pre-enqueue readiness wait").await;
+        assert_eq!(
+            tokio::time::Instant::now(),
+            start,
+            "pre-wait notification should arrive without advancing paused time"
+        );
         tokio::time::advance(std::time::Duration::from_secs(6)).await;
         ctl.open_pre();
-        ctl.entered_post_wait.notified().await;
+        ctl.wait_post("shared deadline post-enqueue flush wait").await;
+        assert_eq!(
+            tokio::time::Instant::now(),
+            start + std::time::Duration::from_secs(6),
+            "post-wait notification should arrive without advancing paused time"
+        );
 
         // At 9 s total (< 10 s), the send is still within the shared deadline.
         tokio::time::advance(std::time::Duration::from_secs(3)).await;
@@ -2104,8 +2170,20 @@ mod tests {
     /// A ping that comes due while waiting on readiness for a broadcast frame must not spin on
     /// the elapsed timer, must remain due after that frame finishes, and must be sent next ahead
     /// of further queued broadcasts.
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(start_paused = true)]
     async fn ping_due_during_readiness_stays_due_without_spinning_and_sends_next() {
+        use std::future::Future;
+
+        struct CountingWaker(AtomicUsize);
+        impl std::task::Wake for CountingWaker {
+            fn wake(self: std::sync::Arc<Self>) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+            fn wake_by_ref(self: &std::sync::Arc<Self>) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
         let time = crate::clock::ManualTime::new();
         let clock = std::sync::Arc::new(crate::clock::Clock::with_time(Some(time.clone())));
         let sessions = session::Sessions::new(clock.clone());
@@ -2114,56 +2192,114 @@ mod tests {
             idle: std::time::Duration::from_secs(300),
             lifetime: std::time::Duration::from_secs(3600),
         };
+        let admin = super::super::auth::Identity::local_admin();
+
+        // 1. Drive `wait_ready_to_enqueue` directly with a counting waker to observe the ping
+        //    timer branch, verify `ping.due` and `ping.next > clock.instant()`, and prove the
+        //    future re-parks cleanly without self-waking/spinning while the gate stays closed.
         let (_, auth) = sessions
-            .create(
-                super::super::auth::Identity::local_admin(),
-                sessions.generation(),
-                limits,
-            )
+            .create(admin.clone(), sessions.generation(), limits)
             .unwrap();
+        let (mut sink, ctl) = GateSink::new(false, true);
+        let mut ended = sessions.ended();
+        let mut ping = PingSchedule::new(&clock);
+        let ctx = AuthCtx::new(&sessions, &clock, &shutdown, || limits, SEND_DEADLINE);
+        let deadline = tokio::time::sleep_until(tokio::time::Instant::now() + SEND_DEADLINE);
+        tokio::pin!(deadline);
+        let counter = std::sync::Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker = std::task::Waker::from(counter.clone());
+        let mut task_cx = std::task::Context::from_waker(&waker);
+        {
+            let wait = wait_ready_to_enqueue(
+                &ctx,
+                &mut sink,
+                &auth.key,
+                &mut ended,
+                &mut ping,
+                deadline.as_mut(),
+                Some("alert"),
+            );
+            tokio::pin!(wait);
+            assert!(wait.as_mut().poll(&mut task_cx).is_pending());
+            assert_eq!(ctl.pre_wait_polls.load(Ordering::Acquire), 1);
+            assert_eq!(counter.0.load(Ordering::Acquire), 0);
+
+            // Advance past `PING`: the manual clock wakes the waiter.
+            time.advance(PING + std::time::Duration::from_secs(5));
+            assert!(
+                counter.0.swap(0, Ordering::AcqRel) >= 1,
+                "advancing past PING must wake the readiness wait"
+            );
+
+            // Polling runs the timer arm, marks `ping.due`, advances `ping.next`, re-polls
+            // `poll_flush` once, and re-parks without self-waking.
+            assert!(wait.as_mut().poll(&mut task_cx).is_pending());
+            assert_eq!(ctl.pre_wait_polls.load(Ordering::Acquire), 2);
+            assert_eq!(
+                counter.0.load(Ordering::Acquire),
+                0,
+                "readiness wait must not self-wake or spin after handling an elapsed ping"
+            );
+
+            // A follow-up poll while the gate remains closed still parks without spinning.
+            assert!(wait.as_mut().poll(&mut task_cx).is_pending());
+            assert_eq!(ctl.pre_wait_polls.load(Ordering::Acquire), 3);
+            assert_eq!(counter.0.load(Ordering::Acquire), 0);
+
+            ctl.open_pre();
+            assert_eq!(counter.0.swap(0, Ordering::AcqRel), 1);
+            assert_eq!(
+                wait.as_mut().poll(&mut task_cx),
+                std::task::Poll::Ready(ReadyOutcome::Ready)
+            );
+        }
+        assert!(ping.due, "ping must remain due after readiness completes");
+        assert_eq!(
+            ping.next,
+            clock.instant() + PING,
+            "ping.next must advance past clock.instant() so the timer cannot re-fire immediately"
+        );
+
+        // 2. Drive `pump_stream` explicitly: once readiness opens after the ping came due during
+        //    `seq: 1`, `pump_stream` emits `[seq: 1, Ping, seq: 2]` in exact order.
+        let (_, auth) = sessions.create(admin, sessions.generation(), limits).unwrap();
         let events = crate::state::UiEvents::new();
         let rx = events.subscribe();
         events.send("alert", serde_json::json!({"seq": 1}));
         events.send("alert", serde_json::json!({"seq": 2}));
-
         let (sink, ctl) = GateSink::new(false, true);
-        let s_clone = sessions.clone();
-        let c_clone = clock.clone();
-        let sh_clone = shutdown.clone();
-        let key = auth.key;
-        let task = tokio::spawn(async move {
-            let ctx = AuthCtx {
-                sessions: &s_clone,
-                clock: &c_clone,
-                shutdown: &sh_clone,
-                limits: || limits,
-                send_deadline: SEND_DEADLINE,
-            };
-            pump_stream(&ctx, sink, key, rx).await;
-        });
+        let ctx = AuthCtx::new(&sessions, &clock, &shutdown, || limits, SEND_DEADLINE);
+        let pump = pump_stream(&ctx, sink, auth.key, rx);
+        tokio::pin!(pump);
 
-        // `seq: 1` blocks on pre-enqueue readiness; advance past `PING` while still blocked.
-        ctl.entered_pre_wait.notified().await;
+        counter.0.store(0, Ordering::Release);
+        assert!(pump.as_mut().poll(&mut task_cx).is_pending());
+        assert_eq!(ctl.pre_wait_polls.load(Ordering::Acquire), 1);
+        assert!(ctl.enqueued.lock().unwrap().is_empty());
+        assert_eq!(counter.0.load(Ordering::Acquire), 0);
+
         time.advance(PING + std::time::Duration::from_secs(5));
-        // Give the runtime a moment to verify the elapsed timer does not spin `poll_flush`.
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        let polls = ctl.pre_wait_polls.load(Ordering::Acquire);
         assert!(
-            polls <= 4,
-            "elapsed ping timer should not spin readiness wait (saw {polls} polls)"
+            counter.0.swap(0, Ordering::AcqRel) >= 1,
+            "advancing past PING must wake pump_stream during readiness wait"
+        );
+        assert!(pump.as_mut().poll(&mut task_cx).is_pending());
+        assert_eq!(ctl.pre_wait_polls.load(Ordering::Acquire), 2);
+        assert!(ctl.enqueued.lock().unwrap().is_empty());
+        assert_eq!(
+            counter.0.load(Ordering::Acquire),
+            0,
+            "pump_stream must stay parked without spinning after marking ping due"
         );
 
-        // Once readiness clears, `seq: 1` finishes, the due `Ping` is sent immediately next,
-        // and then `seq: 2` follows.
         ctl.open_pre();
-        tokio::time::timeout(std::time::Duration::from_secs(5), ctl.wait_flushed(3))
-            .await
-            .expect("first event, due ping, and second event should all flush");
+        assert_eq!(counter.0.swap(0, Ordering::AcqRel), 1);
+        assert!(pump.as_mut().poll(&mut task_cx).is_pending());
+        assert_eq!(ctl.flushed_len.load(Ordering::Acquire), 3);
+        assert_eq!(counter.0.load(Ordering::Acquire), 0);
+
         shutdown.cancel();
-        tokio::time::timeout(std::time::Duration::from_secs(5), task)
-            .await
-            .expect("pump should exit promptly on shutdown")
-            .unwrap();
+        assert!(pump.as_mut().poll(&mut task_cx).is_ready());
 
         let sent = ctl.enqueued.lock().unwrap();
         assert_eq!(sent.len(), 3, "sent frames: {sent:?}");
@@ -2285,13 +2421,7 @@ mod tests {
             sent: sent.clone(),
             on_flush: None,
         };
-        let ctx = AuthCtx {
-            sessions: &sessions,
-            clock: &clock,
-            shutdown: &shutdown,
-            limits: || limits,
-            send_deadline: SEND_DEADLINE,
-        };
+        let ctx = AuthCtx::new(&sessions, &clock, &shutdown, || limits, SEND_DEADLINE);
         pump_stream(&ctx, socket, auth.key, rx).await;
         assert_eq!(
             *trace.lock().unwrap(),
@@ -2329,13 +2459,7 @@ mod tests {
                 }
             })),
         };
-        let ctx = AuthCtx {
-            sessions: &sessions,
-            clock: &clock,
-            shutdown: &shutdown,
-            limits: || limits,
-            send_deadline: SEND_DEADLINE,
-        };
+        let ctx = AuthCtx::new(&sessions, &clock, &shutdown, || limits, SEND_DEADLINE);
         pump_stream(&ctx, socket, auth.key, rx).await;
         {
             let sent = sent.lock().unwrap();
@@ -2375,13 +2499,7 @@ mod tests {
                 }
             })),
         };
-        let ctx = AuthCtx {
-            sessions: &sessions,
-            clock: &clock,
-            shutdown: &shutdown,
-            limits: || limits,
-            send_deadline: SEND_DEADLINE,
-        };
+        let ctx = AuthCtx::new(&sessions, &clock, &shutdown, || limits, SEND_DEADLINE);
         pump_stream(&ctx, socket, auth.key, rx).await;
         let sent = sent.lock().unwrap();
         assert_eq!(sent.len(), 2, "expected shutdown after 2 texts: {sent:?}");

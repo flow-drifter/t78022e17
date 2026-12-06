@@ -234,18 +234,30 @@ impl Sessions {
     /// The session `token` names, if it is current under `limits`; `touch` counts this as a use
     /// (requests do; the WebSocket's re-checks don't). An ended or expired session is removed.
     pub fn check(&self, token: &str, limits: Limits, touch: bool) -> Check {
+        self.check_with(token, || limits, touch)
+    }
+
+    /// [`Self::check`], evaluating `limits` inside the store lock after sampling the clock so a
+    /// concurrent settings extension cannot pair a stale limit with a later clock reading.
+    pub fn check_with(&self, token: &str, limits: impl FnOnce() -> Limits, touch: bool) -> Check {
         match key_of(token) {
-            Some(key) => self.check_key(&key, limits, touch),
+            Some(key) => self.check_key_with(&key, limits, touch),
             None => Check::Ended,
         }
     }
 
     /// [`Self::check`] by key.
     pub fn check_key(&self, key: &Key, limits: Limits, touch: bool) -> Check {
+        self.check_key_with(key, || limits, touch)
+    }
+
+    /// [`Self::check_key`], sampling the clock before reading `limits` under the store lock.
+    pub fn check_key_with(&self, key: &Key, limits: impl FnOnce() -> Limits, touch: bool) -> Check {
         let Ok(mut s) = self.store.lock() else {
             return Check::Ended;
         };
         let now = self.clock.instant();
+        let limits = limits();
         let Some(e) = s.map.get_mut(key) else {
             return Check::Ended;
         };
@@ -265,9 +277,11 @@ impl Sessions {
 
     /// Runs `f` while holding the session store lock if `key` is still current under the limits
     /// returned by `limits` (without counting as a use), ordering `f` atomically with sign-out,
-    /// password changes, eviction and expiry. Both `limits` and `f` run under the store lock and
-    /// must be synchronous, non-blocking, and free of locks that could invert with the session
-    /// store (never await or wait on backpressure inside either).
+    /// password changes, eviction and expiry. The clock is sampled before reading `limits` so a
+    /// concurrent settings extension cannot pair an older limit with a later age. Both `limits`
+    /// and `f` run under the store lock and must be synchronous, non-blocking, and free of locks
+    /// that could invert with the session store (never await or wait on backpressure inside
+    /// either).
     pub fn if_current<T>(
         &self,
         key: &Key,
@@ -277,8 +291,8 @@ impl Sessions {
         let Ok(mut s) = self.store.lock() else {
             return None;
         };
-        let limits = limits();
         let now = self.clock.instant();
+        let limits = limits();
         let e = s.map.get(key)?;
         if !live(e, now, limits) {
             s.map.remove(key);
@@ -408,9 +422,12 @@ pub fn authenticate(state: &SharedState, headers: &HeaderMap, tls: bool, touch: 
     if presented.is_empty() {
         return Auth::Missing;
     }
-    let limits = Limits::of(&state.settings());
     for t in &presented {
-        if let Check::Valid(a) = state.auth.sessions.check(t, limits, touch) {
+        if let Check::Valid(a) = state
+            .auth
+            .sessions
+            .check_with(t, || Limits::of(&state.settings()), touch)
+        {
             return Auth::Ok(a);
         }
     }
@@ -799,14 +816,82 @@ mod tests {
         );
         assert_eq!(s.count(), 0);
 
-        // Concurrent `end` is ordered with `if_current` under the store lock.
+        // Clock is sampled before `limits()` in both `if_current` and `check_with`: if time
+        // crosses the old idle limit while `limits()` runs (modeling a concurrent settings save),
+        // the session is judged against the earlier clock sample rather than falsely removed.
+        let manual = crate::clock::ManualTime::new();
+        let manual_clock = Arc::new(Clock::with_time(Some(manual.clone())));
+        let ms = Sessions::new(manual_clock);
+        let five_min = Limits {
+            idle: Duration::from_secs(300),
+            lifetime: LIMITS.lifetime,
+        };
+        let ten_min = Limits {
+            idle: Duration::from_secs(600),
+            lifetime: LIMITS.lifetime,
+        };
+        let (tok_ext, auth_ext) = ms.create(admin(), ms.generation(), five_min).unwrap();
+        manual.advance(Duration::from_secs(299));
+        assert_eq!(
+            ms.if_current(
+                &auth_ext.key,
+                || {
+                    manual.advance(Duration::from_secs(2));
+                    five_min
+                },
+                || "still-live"
+            ),
+            Some("still-live"),
+            "clock must be sampled before limits() in if_current"
+        );
+        // At 301 s (> 5 m, < 10 m): an extended limit keeps the session live, while the stricter
+        // 5 m limit expires and removes it.
+        assert_eq!(
+            ms.if_current(&auth_ext.key, || ten_min, || "extended"),
+            Some("extended")
+        );
+        assert!(matches!(
+            ms.check_with(&tok_ext, || ten_min, false),
+            Check::Valid(_)
+        ));
+        assert_eq!(ms.check_with(&tok_ext, || five_min, false), Check::Ended);
+
+        // Same ordering guarantee for `check_with` (used by `authenticate`).
+        let (tok_chk, _) = ms.create(admin(), ms.generation(), five_min).unwrap();
+        manual.advance(Duration::from_secs(299));
+        assert!(
+            matches!(
+                ms.check_with(
+                    &tok_chk,
+                    || {
+                        manual.advance(Duration::from_secs(2));
+                        five_min
+                    },
+                    false
+                ),
+                Check::Valid(_)
+            ),
+            "clock must be sampled before limits() in check_with"
+        );
+        assert!(matches!(
+            ms.check_with(&tok_chk, || ten_min, false),
+            Check::Valid(_)
+        ));
+        assert_eq!(ms.check_with(&tok_chk, || five_min, false), Check::Ended);
+
+        // Concurrent `end` is ordered with `if_current` under the store lock: while the callback
+        // runs, another thread directly observes `TryLockError::WouldBlock` on `store.try_lock()`,
+        // and once the callback returns it acquires the lock to complete `end`.
         let (_, auth2) = s.create(admin(), s.generation(), LIMITS).unwrap();
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (contended_tx, contended_rx) = std::sync::mpsc::channel();
         let (ended_tx, ended_rx) = std::sync::mpsc::channel();
         let s2 = s.clone();
         let key2 = auth2.key;
         let ender = std::thread::spawn(move || {
             entered_rx.recv().unwrap();
+            let would_block = matches!(s2.store.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+            contended_tx.send(would_block).unwrap();
             s2.end(&key2);
             ended_tx.send(()).unwrap();
         });
@@ -816,9 +901,10 @@ mod tests {
                 || LIMITS,
                 || {
                     entered_tx.send(()).unwrap();
-                    assert!(
-                        ended_rx.recv_timeout(Duration::from_millis(100)).is_err(),
-                        "invalidation cannot finish while if_current holds the store lock"
+                    assert_eq!(
+                        contended_rx.recv_timeout(Duration::from_secs(5)),
+                        Ok(true),
+                        "session store lock must be held while if_current runs its callback"
                     );
                     "enqueued"
                 }
