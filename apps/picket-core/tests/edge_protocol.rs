@@ -2511,6 +2511,13 @@ async fn a_stale_registry_asks_the_database() {
     }
     let new = FakeEdge::new(&c, "edge-a");
     replace_key(&c, &a.id, &new.fingerprint).await;
+    // The watch has handled the change, so nothing refreshes the registry below.
+    let committed = *c.state.config.subscribe().borrow();
+    let mut seen = c.state.edges.config_seen.subscribe();
+    tokio::time::timeout(Duration::from_secs(10), seen.wait_for(|g| *g >= committed))
+        .await
+        .expect("the edge watch handles the key change")
+        .unwrap();
     // The registry as a failed refresh leaves it: the old key still pinned, marked stale.
     hub.note_registered(
         &picket_core::edges::hub::Registered {

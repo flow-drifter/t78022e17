@@ -137,19 +137,23 @@ async fn run(state: SharedState, peer: EdgePeer, socket: WebSocket) -> anyhow::R
     };
     let hub = &state.edges.hub;
     let stale = hub.registry_stale();
+    let mut confirmed = false;
     if stale || hub.registered(&reg.fingerprint).is_none() {
         // A key may be missing from the registry (never noted), or the registry stale (a
         // commit's refresh failed and its retry hasn't run): ask the database.
         let generation = hub.registry_generation();
         match crate::edges::by_key(&state.db, &reg.fingerprint).await {
-            Ok(Some((id, name))) if id == reg.id => hub.note_registered(
-                &Registered {
-                    id,
-                    name,
-                    fingerprint: reg.fingerprint.clone(),
-                },
-                &generation,
-            ),
+            Ok(Some((id, name))) if id == reg.id => {
+                confirmed = true;
+                hub.note_registered(
+                    &Registered {
+                        id,
+                        name,
+                        fingerprint: reg.fingerprint.clone(),
+                    },
+                    &generation,
+                );
+            }
             // A stale registry can't vouch for a key the database doesn't confirm: refused
             // before it takes a token (README §2, Bounded).
             _ if stale => {
@@ -164,7 +168,7 @@ async fn run(state: SharedState, peer: EdgePeer, socket: WebSocket) -> anyhow::R
     // its hello gets no session (and so can't replace the edge's real one). README §2, Bounded:
     // each hello starts a session (a boot, a transaction); the edge's registered key gets a
     // capped rate of them (taken only once the key is checked), and retries with its backoff.
-    let mut handle = match hub.register(&reg.id, &reg.fingerprint, peer.addr, &boot) {
+    let mut handle = match hub.register(&reg.id, &reg.fingerprint, confirmed, peer.addr, &boot) {
         Ok(h) => h,
         Err(Refused::NotRegistered) => {
             close(&mut sink, 1008, "this key is no longer registered").await;
