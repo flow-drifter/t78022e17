@@ -10,11 +10,55 @@
 //! `unsafe_code = "forbid"`.
 
 use std::io;
+#[cfg(unix)]
+use std::os::fd::BorrowedFd;
+
+/// Kernel filesystem identity returned by Linux `BTRFS_IOC_FS_INFO` on an open Btrfs file
+/// descriptor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BtrfsFsInfo {
+    /// Canonical lowercase UUID string (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`) matching Linux
+    /// `/sys/fs/btrfs/<fsid>`.
+    pub fsid: String,
+    /// Number of backing devices reported by the kernel for this mounted Btrfs filesystem.
+    pub num_devices: u64,
+}
+
+fn format_uuid_lower(raw: &[u8; 16]) -> String {
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        raw[0],
+        raw[1],
+        raw[2],
+        raw[3],
+        raw[4],
+        raw[5],
+        raw[6],
+        raw[7],
+        raw[8],
+        raw[9],
+        raw[10],
+        raw[11],
+        raw[12],
+        raw[13],
+        raw[14],
+        raw[15],
+    )
+}
 
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 mod imp {
-    use std::ffi::{c_int, c_long};
+    use super::{BtrfsFsInfo, format_uuid_lower};
+    #[cfg(not(target_env = "musl"))]
+    use std::ffi::c_ulong;
+    use std::ffi::{c_int, c_long, c_void};
     use std::io;
+    use std::os::fd::{AsRawFd, BorrowedFd};
+
+    #[cfg(target_env = "musl")]
+    type IoctlRequest = c_int;
+    #[cfg(not(target_env = "musl"))]
+    type IoctlRequest = c_ulong;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -23,13 +67,20 @@ mod imp {
         tv_nsec: c_long,
     }
 
-    // POSIX `clock_getcpuclockid` and `clock_gettime` live directly in `libc.so.6` on glibc >= 2.17
-    // (both x86_64-unknown-linux-gnu and aarch64-unknown-linux-gnu) and musl.
+    #[repr(C, align(8))]
+    struct BtrfsFsInfoBuf([u8; 1024]);
+
+    // POSIX `clock_getcpuclockid`, `clock_gettime`, and Linux `ioctl` live directly in `libc.so.6`
+    // on glibc >= 2.17 (both x86_64-unknown-linux-gnu and aarch64-unknown-linux-gnu) and musl.
     const CLOCK_THREAD_CPUTIME_ID: c_int = 3;
+    // `_IOR(0x94, 31, struct btrfs_ioctl_fs_info_args)` (1024-byte struct; identical on x86_64 and
+    // aarch64 Linux).
+    const BTRFS_IOC_FS_INFO_RAW: u32 = 0x8400_941F;
 
     unsafe extern "C" {
         fn clock_getcpuclockid(pid: c_int, clock_id: *mut c_int) -> c_int;
         fn clock_gettime(clock_id: c_int, tp: *mut Timespec) -> c_int;
+        fn ioctl(fd: c_int, request: IoctlRequest, ...) -> c_int;
     }
 
     fn read_clock_ns(clock_id: c_int) -> io::Result<u64> {
@@ -75,11 +126,44 @@ mod imp {
     pub(super) fn read_thread_cpu_ns() -> io::Result<u64> {
         read_clock_ns(CLOCK_THREAD_CPUTIME_ID)
     }
+
+    pub(super) fn read_btrfs_fs_info(fd: BorrowedFd<'_>) -> io::Result<BtrfsFsInfo> {
+        let mut buf = BtrfsFsInfoBuf([0u8; 1024]);
+        let req = BTRFS_IOC_FS_INFO_RAW as IoctlRequest;
+        // SAFETY: `fd` is a valid borrowed file descriptor, `BTRFS_IOC_FS_INFO` writes a
+        // 1024-byte `struct btrfs_ioctl_fs_info_args` into `buf.0` (8-byte aligned), and the
+        // return code is checked before inspecting any output fields.
+        let rc = unsafe { ioctl(fd.as_raw_fd(), req, buf.0.as_mut_ptr().cast::<c_void>()) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let num_devices = u64::from_le_bytes(
+            buf.0[8..16]
+                .try_into()
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "short btrfs fs_info"))?,
+        );
+        let raw_fsid: [u8; 16] = buf.0[16..32]
+            .try_into()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "short btrfs fsid"))?;
+        if num_devices == 0 || raw_fsid == [0u8; 16] {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid BTRFS_IOC_FS_INFO kernel response",
+            ));
+        }
+        Ok(BtrfsFsInfo {
+            fsid: format_uuid_lower(&raw_fsid),
+            num_devices,
+        })
+    }
 }
 
 #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
 mod imp {
+    use super::BtrfsFsInfo;
     use std::io;
+    #[cfg(unix)]
+    use std::os::fd::BorrowedFd;
 
     pub(super) fn read_cpu_ns(_raw_pid: i32) -> io::Result<u64> {
         Err(io::Error::new(
@@ -94,6 +178,14 @@ mod imp {
             "thread CPU clock helper requires 64-bit Linux",
         ))
     }
+
+    #[cfg(unix)]
+    pub(super) fn read_btrfs_fs_info(_fd: BorrowedFd<'_>) -> io::Result<BtrfsFsInfo> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "BTRFS_IOC_FS_INFO helper requires 64-bit Linux",
+        ))
+    }
 }
 
 /// Returns total CPU time in nanoseconds consumed by the calling process across all live and
@@ -105,6 +197,14 @@ pub fn self_cpu_ns() -> io::Result<u64> {
 /// Returns CPU time in nanoseconds consumed by the calling thread (`CLOCK_THREAD_CPUTIME_ID`).
 pub fn thread_cpu_ns() -> io::Result<u64> {
     imp::read_thread_cpu_ns()
+}
+
+/// Queries live kernel Btrfs filesystem identity (`fsid` UUID + `num_devices`) directly on an open
+/// file descriptor via `BTRFS_IOC_FS_INFO`. Fails closed on non-Btrfs descriptors (typically
+/// `ENOTTY`).
+#[cfg(unix)]
+pub fn btrfs_fs_info_from_fd(fd: BorrowedFd<'_>) -> io::Result<BtrfsFsInfo> {
+    imp::read_btrfs_fs_info(fd)
 }
 
 /// Returns total CPU time in nanoseconds consumed by process `pid` across all live and retired
@@ -145,10 +245,13 @@ pub fn cpu_delta_ms(start_ns: u64, end_ns: u64) -> io::Result<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{cpu_delta_ms, process_cpu_ns, self_cpu_ns, thread_cpu_ns};
+    use super::{
+        btrfs_fs_info_from_fd, cpu_delta_ms, format_uuid_lower, process_cpu_ns, self_cpu_ns, thread_cpu_ns,
+    };
     use std::collections::BTreeSet;
     use std::hint::black_box;
     use std::io::{self, BufRead, BufReader, Write};
+    use std::os::fd::AsFd;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::PathBuf;
     use std::process::{Child, Command, ExitStatus, Stdio};
@@ -689,6 +792,23 @@ mod tests {
         assert!(
             delta_ms >= 30.0,
             "self_cpu_ns missed retired worker CPU: delta_ms={delta_ms:.3}"
+        );
+    }
+
+    #[test]
+    fn btrfs_fs_info_formats_uuid_and_rejects_non_btrfs_fd() {
+        let sample: [u8; 16] = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10,
+        ];
+        assert_eq!(format_uuid_lower(&sample), "01234567-89ab-cdef-fedc-ba9876543210");
+
+        // `/proc` is guaranteed procfs (non-Btrfs), so `BTRFS_IOC_FS_INFO` must fail closed.
+        let proc_dir = std::fs::File::open("/proc").expect("open /proc directory");
+        let err = btrfs_fs_info_from_fd(proc_dir.as_fd())
+            .expect_err("BTRFS_IOC_FS_INFO must fail on non-Btrfs /proc fd");
+        assert!(
+            err.raw_os_error().is_some(),
+            "expected OS ioctl error on /proc fd, got {err:?}"
         );
     }
 }

@@ -2395,6 +2395,7 @@ dependencies = [
  "picket-bundle",
  "picket-rules",
  "picket-wire",
+ "plan153-proc-cpu",
  "regex-automata",
  "rustix",
  "serde",

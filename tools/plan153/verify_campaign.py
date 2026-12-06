@@ -279,9 +279,6 @@ PHYSICAL_DISK_ALLOWED_CONTROLLERS = {
             "scsi:ata:pci",
             "scsi:ata:platform",
             "scsi:ata:acpi",
-            "scsi:hba:pci",
-            "scsi:hba:platform",
-            "scsi:hba:acpi",
             "scsi:usb:pci",
             "scsi:usb:platform",
             "scsi:usb:acpi",
@@ -313,6 +310,159 @@ PUBLIC_STORAGE_KEYS = frozenset(
         "storage_block_lineage",
         "storage_size_gib",
     }
+)
+PUBLIC_MACHINE_COMMON_KEYS = frozenset(
+    {
+        "date_utc",
+        "product_sha",
+        "uname",
+        "edge_prod_sha256",
+        "edge_prod_features",
+    }
+)
+PUBLIC_MACHINE_OPTIONAL_KEYS = frozenset(
+    {
+        "rustc",
+        "nproc",
+        "cgroup_cpu_max",
+        "cgroup_memory_max",
+        "cpu0_governor",
+        "cpu0_freq_khz",
+    }
+)
+ALLOWED_MACHINE_KV_KEYS = PUBLIC_MACHINE_COMMON_KEYS | PUBLIC_MACHINE_OPTIONAL_KEYS
+ALLOWED_CPU_COLON_LINE_RE = re.compile(
+    r"^(Architecture|Vendor ID|Model name|CPU\(s\)|model name|Model)[ \t]*:[ \t]*[^\r\n=]*[^ \t\r\n=][^\r\n=]*$"
+)
+ALLOWED_FREE_HEADER_RE = re.compile(
+    r"^[ \t]*total[ \t]+used[ \t]+free[ \t]+shared[ \t]+(buff/cache[ \t]+available|buffers[ \t]+cached)[ \t]*$"
+)
+ALLOWED_FREE_MEM_RE = re.compile(r"^(Mem|Swap):[ \t]+[0-9]+([ \t]+[0-9]+)*[ \t]*$")
+PCI_BRIDGE_OR_STUB_DRIVERS = frozenset(
+    {
+        "pcieport",
+        "pci-bridge",
+        "pci_bridge",
+        "pci-stub",
+        "vfio-pci",
+        "uio_pci_generic",
+        "igb_uio",
+        "pciback",
+        "xen-pciback",
+        "shpchp",
+        "acpiphp",
+        "portdrv",
+        "simple-pm-bus",
+        "simple-bus",
+    }
+)
+HARDWARE_RAID_OR_SAN_DRIVERS = frozenset(
+    {
+        "megaraid_sas",
+        "megaraid_mbox",
+        "megaraid",
+        "megasas",
+        "aacraid",
+        "hpsa",
+        "smartpqi",
+        "cciss",
+        "3w-9xxx",
+        "3w-sas",
+        "3w-xxxx",
+        "arcmsr",
+        "ips",
+        "mvumi",
+        "pmcraid",
+        "mpt3sas",
+        "mpt2sas",
+        "mptsas",
+        "mptspi",
+        "qla2xxx",
+        "lpfc",
+        "bfa",
+        "fcoe",
+        "bnx2fc",
+        "qedf",
+        "fnic",
+    }
+)
+NVME_ENDPOINT_DRIVERS = frozenset({"nvme"})
+USB_STORAGE_DRIVERS = frozenset({"usb-storage", "uas"})
+USB_HOST_CONTROLLER_DRIVERS = frozenset(
+    {
+        "xhci_hcd",
+        "xhci-hcd",
+        "xhci_pci",
+        "xhci-pci",
+        "xhci-plat-hcd",
+        "ehci-pci",
+        "ehci_hcd",
+        "ehci-platform",
+        "ehci-orion",
+        "ehci-exynos",
+        "ehci-msm",
+        "ohci-pci",
+        "ohci_hcd",
+        "ohci-platform",
+        "uhci_hcd",
+        "dwc3",
+        "dwc2",
+        "musb-hdrc",
+        "cdns3",
+        "cdnsp-pci",
+        "chipidea",
+        "fotg210-hcd",
+        "isp1760",
+        "oxu210hp-hcd",
+        "sl811-hcd",
+    }
+)
+IDE_CONTROLLER_DRIVERS = frozenset(
+    {
+        "piix",
+        "ide-pci-generic",
+        "ide_generic",
+        "amd74xx",
+        "via82cxxx",
+        "atiixp",
+        "sis5513",
+        "pdc202xx_new",
+        "pdc202xx_old",
+        "cmd64x",
+    }
+)
+MMC_HOST_DRIVER_PREFIXES = (
+    "sdhci",
+    "dw_mmc",
+    "dwmmc",
+    "mmci",
+    "bcm2835",
+    "brcmstb",
+    "meson-gx-mmc",
+    "mtk-sd",
+    "sunxi-mmc",
+    "mxs-mmc",
+    "omap_hsmmc",
+    "rtsx_pci_sdmmc",
+    "rtsx_usb_sdmmc",
+    "tifm_sd",
+    "via-sdmmc",
+    "cb710-mmc",
+    "toshsd",
+    "vub300",
+    "ushc",
+    "renesas_sdhi",
+    "uniphier-sd",
+    "owl-mmc",
+    "litex_mmc",
+    "atmel-mci",
+    "cavium-mmc",
+    "alcor_sdmmc",
+    "cqhci",
+    "rockchip-dw-mmc",
+    "pxamci",
+    "esdhc",
+    "arasan",
 )
 VIRTUAL_CONTROLLER_SUBSYSTEMS = frozenset(
     {
@@ -510,19 +660,23 @@ def _collect_controller_ancestry(real_device_dir, block_dev, context):
         proc_name = None
         if re.fullmatch(r"host[0-9]+", cur.name):
             pn_path = cur / "scsi_host" / cur.name / "proc_name"
-            if pn_path.exists():
-                try:
-                    proc_name = pn_path.read_text().strip()
-                except OSError as exc:
-                    raise ValidationError(
-                        f"{context}: cannot read SCSI host proc_name ({_sanitize_os_error(exc)})"
-                    ) from exc
+            pn_txt = _read_text_safe(
+                pn_path, "SCSI host proc_name", context, missing_ok=True
+            )
+            if pn_txt is not None:
+                proc_name = pn_txt.strip()
         ancestors.append((cur, cur.name, sub, drv, proc_name))
 
         # Follow explicit controller `device` symlink first if it points outside the current subtree
         # (e.g. NVMe controller `device` -> PCIe function), otherwise step to parent directory.
         dev_link = cur / "device"
-        if dev_link.is_symlink() and dev_link.exists():
+        try:
+            follow_link = dev_link.is_symlink() and dev_link.exists()
+        except OSError as exc:
+            raise ValidationError(
+                f"{context}: cannot inspect controller device link ({_sanitize_os_error(exc)})"
+            ) from exc
+        if follow_link:
             try:
                 linked = Path(os.path.realpath(dev_link))
             except OSError as exc:
@@ -536,12 +690,90 @@ def _collect_controller_ancestry(real_device_dir, block_dev, context):
     return ancestors
 
 
-def _verify_physical_block_sysfs_backing(dev_sys, block_dev, context):
-    """Require positive kernel sysfs bus + hardware controller ancestry evidence for `block_dev`.
+def _list_dir_names_safe(path, label, context, *, missing_ok=False):
+    """List directory entry names safely without leaking private host paths or tracebacks."""
+    try:
+        entries = list(path.iterdir())
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        if missing_ok:
+            return []
+        raise ValidationError(
+            f"{context}: {label} is missing or not a directory"
+        ) from exc
+    except OSError as exc:
+        raise ValidationError(
+            f"{context}: cannot list {label} ({_sanitize_os_error(exc)})"
+        ) from exc
+    return sorted(p.name for p in entries)
 
-    Rejects virtual, memory-backed, loopback, paravirtual, and network transports (including
-    `nullb*`, `virtio_scsi`, `scsi_debug`, `hv_storvsc`, `vmw_pvscsi`, `tcm_loop`, `iscsi`,
-    `vhci_hcd`, `dummy_hcd`, and NVMe-oF `loop`/`tcp`/`rdma`/`fc`), and returns sanitized
+
+def _read_text_safe(path, label, context, *, missing_ok=False):
+    """Read a small sysfs text file safely without leaking private host paths or tracebacks."""
+    try:
+        return path.read_text()
+    except FileNotFoundError as exc:
+        if missing_ok:
+            return None
+        raise ValidationError(f"{context}: {label} is missing") from exc
+    except OSError as exc:
+        raise ValidationError(
+            f"{context}: cannot read {label} ({_sanitize_os_error(exc)})"
+        ) from exc
+
+
+def _is_positive_ata_driver(drv):
+    if not drv or drv in VIRTUAL_STORAGE_DRIVERS or drv in PCI_BRIDGE_OR_STUB_DRIVERS:
+        return False
+    return drv in ATA_CONTROLLER_DRIVERS or drv.startswith(("ahci_", "sata_", "pata_"))
+
+
+def _is_positive_usb_host_driver(drv):
+    if not drv or drv in VIRTUAL_STORAGE_DRIVERS or drv in PCI_BRIDGE_OR_STUB_DRIVERS:
+        return False
+    return drv in USB_HOST_CONTROLLER_DRIVERS or drv.startswith(("xhci", "ehci", "ohci", "uhci"))
+
+
+def _is_positive_mmc_host_driver(drv):
+    if not drv or drv in VIRTUAL_STORAGE_DRIVERS or drv in PCI_BRIDGE_OR_STUB_DRIVERS:
+        return False
+    return drv.startswith(MMC_HOST_DRIVER_PREFIXES)
+
+
+def _find_nearest_host_endpoint(ancestors, allowed_subsystems, context, label):
+    """Return the nearest hardware controller endpoint ancestor, never skipping past an unbound
+    endpoint to an upstream bridge (such as `pcieport`)."""
+    endpoint = next((a for a in ancestors if a[2] in allowed_subsystems), None)
+    if endpoint is None:
+        raise ValidationError(
+            f"{context}: {label} lacks verified local hardware controller endpoint ancestry"
+        )
+    anc_path, _anc_name, anc_sub, anc_drv, _anc_proc = endpoint
+    if anc_drv is None:
+        raise ValidationError(
+            f"{context}: {label} hardware controller endpoint is unbound (no driver); "
+            "upstream bridges cannot certify single physical disk backing"
+        )
+    if anc_drv in PCI_BRIDGE_OR_STUB_DRIVERS:
+        raise ValidationError(
+            f"{context}: {label} controller endpoint bound to bridge or stub driver "
+            "cannot certify a physical storage controller"
+        )
+    if anc_sub == "pci":
+        pci_class = _read_text_safe(
+            anc_path / "class", "PCI controller class", context, missing_ok=True
+        )
+        if pci_class is not None and pci_class.strip().lower().startswith("0x06"):
+            raise ValidationError(
+                f"{context}: {label} PCI bridge device class cannot certify a storage controller endpoint"
+            )
+    return endpoint
+
+
+def _verify_physical_block_sysfs_backing(dev_sys, block_dev, context):
+    """Require positive kernel sysfs bus + single-physical endpoint controller evidence.
+
+    Rejects virtual, memory-backed, loopback, paravirtual, network, hardware RAID, SAN, generic
+    indeterminate SCSI HBA, and unbound/bridge-only controller topologies, and returns sanitized
     `(block_bus, block_controller)` tokens containing zero host identifiers.
     """
     disk_cls = _physical_disk_class(block_dev)
@@ -623,69 +855,109 @@ def _verify_physical_block_sysfs_backing(dev_sys, block_dev, context):
             )
 
     if disk_cls == "nvme":
-        transport_path = real_device_dir / "transport"
-        if bus == "nvme" or transport_path.exists():
-            try:
-                transport = transport_path.read_text().strip().lower()
-            except OSError as exc:
-                raise ValidationError(
-                    f"{context}: /sys/block/{block_dev}/device/transport unreadable "
-                    f"({_sanitize_os_error(exc)}); cannot prove local PCIe NVMe backing"
-                ) from exc
-            if transport != "pcie":
-                raise ValidationError(
-                    f"{context}: NVMe controller transport is not local PCIe; "
-                    "cannot prove single physical NVMe backing disk"
-                )
-        pci_ctrl = next(
-            (a for a in ancestors if a[2] == "pci" and a[3] is not None),
-            None,
+        transport_txt = _read_text_safe(
+            real_device_dir / "transport",
+            f"/sys/block/{block_dev}/device/transport",
+            context,
+            missing_ok=(bus == "pci"),
         )
-        if pci_ctrl is None:
+        if transport_txt is not None and transport_txt.strip().lower() != "pcie":
             raise ValidationError(
-                f"{context}: NVMe disk lacks verified PCI hardware controller ancestry"
+                f"{context}: NVMe controller transport is not local PCIe; "
+                "cannot prove single physical NVMe backing disk"
+            )
+        pci_ctrl = _find_nearest_host_endpoint(ancestors, frozenset({"pci"}), context, "NVMe disk")
+        if pci_ctrl[3] not in NVME_ENDPOINT_DRIVERS:
+            raise ValidationError(
+                f"{context}: NVMe PCI endpoint controller lacks positive local nvme driver evidence"
             )
         controller_evidence = "nvme:pcie:pci"
     elif disk_cls == "mmcblk":
-        mmc_ctrl = next(
-            (a for a in ancestors if a[2] in MMC_HOST_SUBSYSTEMS and a[3] is not None),
-            None,
+        card_type = _read_text_safe(
+            real_device_dir / "type",
+            f"/sys/block/{block_dev}/device/type",
+            context,
+            missing_ok=True,
         )
-        if mmc_ctrl is None:
+        if card_type is not None and card_type.strip().upper() not in ("MMC", "SD"):
             raise ValidationError(
-                f"{context}: MMC/eMMC disk lacks verified hardware host controller ancestry"
+                f"{context}: MMC device type is not a physical MMC/SD block card"
+            )
+        mmc_ctrl = _find_nearest_host_endpoint(
+            ancestors, MMC_HOST_SUBSYSTEMS, context, "MMC/eMMC disk"
+        )
+        if not _is_positive_mmc_host_driver(mmc_ctrl[3]):
+            raise ValidationError(
+                f"{context}: MMC/eMMC host controller lacks positive physical MMC host driver evidence"
             )
         controller_evidence = f"mmc:{mmc_ctrl[2]}"
     elif disk_cls == "sd":
-        hw_ctrl = next(
-            (a for a in ancestors if a[2] in HARDWARE_HOST_SUBSYSTEMS and a[3] is not None),
-            None,
+        sd_drv = _read_symlink_or_dir_basename(
+            real_device_dir / "driver", f"/sys/block/{block_dev}/device/driver", context
         )
-        if hw_ctrl is None:
+        if sd_drv is not None and sd_drv != "sd":
             raise ValidationError(
-                f"{context}: SCSI disk lacks verified local hardware controller ancestry"
+                f"{context}: SCSI device is not bound to direct-access sd disk driver"
             )
-        has_usb = any(a[2] == "usb" for a in ancestors)
-        has_ata = any(
+        scsi_type = _read_text_safe(
+            real_device_dir / "type",
+            f"/sys/block/{block_dev}/device/type",
+            context,
+            missing_ok=True,
+        )
+        if scsi_type is not None and scsi_type.strip() != "0":
+            raise ValidationError(
+                f"{context}: SCSI device type is not a direct-access disk (TYPE_DISK)"
+            )
+        try:
+            has_raid_level = (real_device_dir / "raid_level").exists()
+        except OSError as exc:
+            raise ValidationError(
+                f"{context}: cannot inspect SCSI device RAID attributes ({_sanitize_os_error(exc)})"
+            ) from exc
+        if has_raid_level:
+            raise ValidationError(
+                f"{context}: SCSI hardware RAID logical volume cannot prove single physical disk backing"
+            )
+        for _anc_path, _anc_name, _anc_sub, anc_drv, anc_proc in ancestors:
+            if (anc_drv is not None and anc_drv in HARDWARE_RAID_OR_SAN_DRIVERS) or (
+                anc_proc is not None and anc_proc in HARDWARE_RAID_OR_SAN_DRIVERS
+            ):
+                raise ValidationError(
+                    f"{context}: hardware RAID, SAN, or indeterminate SCSI HBA topology cannot prove "
+                    "single physical disk backing"
+                )
+
+        hw_ctrl = _find_nearest_host_endpoint(
+            ancestors, HARDWARE_HOST_SUBSYSTEMS, context, "SCSI disk"
+        )
+        ctrl_sub = hw_ctrl[2]
+        ctrl_drv = hw_ctrl[3]
+
+        has_usb_storage_iface = any(
+            a[2] == "usb" and a[3] in USB_STORAGE_DRIVERS for a in ancestors
+        )
+        has_ata_port = any(
             re.fullmatch(r"ata[0-9]+", a[1]) is not None
-            or (a[3] in ATA_CONTROLLER_DRIVERS)
-            or (a[4] in ("ahci", "libata"))
+            or (a[4] is not None and _is_positive_ata_driver(a[4]))
             for a in ancestors
         )
-        if has_usb:
-            controller_evidence = f"scsi:usb:{hw_ctrl[2]}"
-        elif has_ata:
-            controller_evidence = f"scsi:ata:{hw_ctrl[2]}"
+        if has_usb_storage_iface and _is_positive_usb_host_driver(ctrl_drv):
+            controller_evidence = f"scsi:usb:{ctrl_sub}"
+        elif has_ata_port and _is_positive_ata_driver(ctrl_drv):
+            controller_evidence = f"scsi:ata:{ctrl_sub}"
         else:
-            controller_evidence = f"scsi:hba:{hw_ctrl[2]}"
-    elif disk_cls == "hd":
-        hw_ctrl = next(
-            (a for a in ancestors if a[2] in HARDWARE_HOST_SUBSYSTEMS and a[3] is not None),
-            None,
-        )
-        if hw_ctrl is None:
             raise ValidationError(
-                f"{context}: IDE/ATA disk lacks verified local hardware controller ancestry"
+                f"{context}: indeterminate SCSI controller topology cannot prove single physical "
+                "disk backing (require positive direct local ATA/libata or USB mass-storage endpoint)"
+            )
+    elif disk_cls == "hd":
+        hw_ctrl = _find_nearest_host_endpoint(
+            ancestors, HARDWARE_HOST_SUBSYSTEMS, context, "IDE/ATA disk"
+        )
+        if not (_is_positive_ata_driver(hw_ctrl[3]) or hw_ctrl[3] in IDE_CONTROLLER_DRIVERS):
+            raise ValidationError(
+                f"{context}: IDE/ATA endpoint controller lacks positive physical ATA/IDE driver evidence"
             )
         controller_evidence = f"{bus}:{hw_ctrl[2]}"
     else:
@@ -727,26 +999,47 @@ def _check_physical_block_controller(block_dev, block_bus, block_controller, con
     return ctrl
 
 
-def _unescape_mountinfo_field(raw):
-    def _repl(m):
-        return chr(int(m.group(1), 8))
-
-    return re.sub(r"\\([0-7]{3})", _repl, raw)
+def _unescape_mountinfo_bytes(raw_bytes):
+    out = bytearray()
+    i = 0
+    n = len(raw_bytes)
+    while i < n:
+        if (
+            raw_bytes[i] == 0x5C
+            and i + 3 < n
+            and all(0x30 <= b <= 0x37 for b in raw_bytes[i + 1 : i + 4])
+        ):
+            val = (
+                ((raw_bytes[i + 1] - 0x30) << 6)
+                | ((raw_bytes[i + 2] - 0x30) << 3)
+                | (raw_bytes[i + 3] - 0x30)
+            )
+            out.append(val)
+            i += 4
+        else:
+            out.append(raw_bytes[i])
+            i += 1
+    return bytes(out)
 
 
 def _parse_maj_min_str(text, label, context):
     if not isinstance(text, str) or ":" not in text:
         raise ValidationError(f"{context}: invalid {label} major:minor")
     maj_s, min_s = text.strip().split(":", 1)
-    if not (maj_s.isdigit() and min_s.isdigit()):
+    if not (maj_s.isascii() and maj_s.isdigit() and min_s.isascii() and min_s.isdigit()):
         raise ValidationError(f"{context}: invalid {label} major:minor")
     return int(maj_s), int(min_s)
 
 
 def _find_visible_mount(canonical_target, mountinfo_path, context):
-    """Walk mountinfo from `/` downward to find the currently visible mount for `canonical_target`."""
+    """Walk mountinfo downward to find the currently visible mount for `canonical_target`.
+
+    Tolerates unrelated non-UTF-8 mount paths and valid visible mounts whose parent lies outside a
+    chroot (including mountinfo tables with no `/` record), while preserving overmount stacking and
+    hidden-submount safeguards.
+    """
     try:
-        text = Path(mountinfo_path).read_text()
+        raw = Path(mountinfo_path).read_bytes()
     except OSError as exc:
         raise ValidationError(
             f"{context}: cannot read mountinfo ({_sanitize_os_error(exc)})"
@@ -754,26 +1047,36 @@ def _find_visible_mount(canonical_target, mountinfo_path, context):
 
     entries = []
     by_id = {}
-    for lineno, line in enumerate(text.splitlines(), 1):
+    for lineno, raw_line in enumerate(raw.split(b"\n"), 1):
+        line = raw_line.rstrip(b"\r")
         if not line.strip():
             continue
-        fields = line.split(" ")
+        fields = line.split(b" ")
         try:
-            sep = fields.index("-")
+            sep = fields.index(b"-")
         except ValueError as exc:
             raise ValidationError(f"{context}: malformed mountinfo line {lineno}") from exc
         if sep < 6 or len(fields) < sep + 4:
             raise ValidationError(f"{context}: malformed mountinfo line {lineno}")
-        if not (fields[0].isdigit() and fields[1].isdigit()):
+        if not (
+            fields[0].isascii()
+            and fields[0].isdigit()
+            and fields[1].isascii()
+            and fields[1].isdigit()
+        ):
             raise ValidationError(f"{context}: malformed mountinfo line {lineno}")
         mount_id = int(fields[0])
         parent_id = int(fields[1])
-        maj, minor = _parse_maj_min_str(fields[2], "mountinfo dev", context)
-        mp = Path(_unescape_mountinfo_field(fields[4]))
-        vfs_opts = fields[5]
-        fstype = fields[sep + 1]
-        mount_source = _unescape_mountinfo_field(fields[sep + 2])
-        super_opts = fields[sep + 3]
+        try:
+            dev_str = fields[2].decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise ValidationError(f"{context}: malformed mountinfo line {lineno}") from exc
+        maj, minor = _parse_maj_min_str(dev_str, "mountinfo dev", context)
+        mp = Path(os.fsdecode(_unescape_mountinfo_bytes(fields[4])))
+        vfs_opts = fields[5].decode("utf-8", errors="surrogateescape")
+        fstype = fields[sep + 1].decode("utf-8", errors="surrogateescape")
+        mount_source = os.fsdecode(_unescape_mountinfo_bytes(fields[sep + 2]))
+        super_opts = fields[sep + 3].decode("utf-8", errors="surrogateescape")
         if mount_id in by_id:
             raise ValidationError(f"{context}: duplicate mount_id in mountinfo")
         by_id[mount_id] = len(entries)
@@ -792,21 +1095,38 @@ def _find_visible_mount(canonical_target, mountinfo_path, context):
         )
 
     children = {}
-    root_candidates = []
+    external_roots = []
+    external_root_set = set()
+    seen_mp = set()
+    external_overmounts = set()
     for idx, entry in enumerate(entries):
         pid = entry["parent_id"]
+        mp_key = entry["mount_point"]
+        already_seen_mp = mp_key in seen_mp
+        seen_mp.add(mp_key)
         if pid != entry["mount_id"] and pid in by_id:
             children.setdefault(pid, []).append(idx)
-        elif entry["mount_point"] == Path("/"):
-            root_candidates.append(idx)
-
-    if not root_candidates:
-        raise ValidationError(f"{context}: no root '/' mount entry in mountinfo")
+        else:
+            external_roots.append(idx)
+            external_root_set.add(idx)
+            if already_seen_mp:
+                external_overmounts.add(idx)
 
     def _is_prefix(parent_mp, child_path):
         p_parts = parent_mp.parts
         c_parts = child_path.parts
         return len(c_parts) >= len(p_parts) and c_parts[: len(p_parts)] == p_parts
+
+    target_p = Path(canonical_target)
+    matching_roots = [
+        r for r in external_roots if _is_prefix(entries[r]["mount_point"], target_p)
+    ]
+    if not matching_roots:
+        raise ValidationError(f"{context}: no visible mount matches target directory in mountinfo")
+    start_min_depth = min(len(entries[r]["mount_point"].parts) for r in matching_roots)
+    start_root = [
+        r for r in matching_roots if len(entries[r]["mount_point"].parts) == start_min_depth
+    ][-1]
 
     def _climb_overmounts(start_idx):
         node = start_idx
@@ -825,8 +1145,8 @@ def _find_visible_mount(canonical_target, mountinfo_path, context):
             seen.add(entries[nxt]["mount_id"])
             node = nxt
 
-    target_p = Path(canonical_target)
-    cur = _climb_overmounts(root_candidates[-1])
+    cur = _climb_overmounts(start_root)
+    cur_is_unshadowed_external = cur == start_root and cur not in external_overmounts
     visited = {entries[cur]["mount_id"]}
     while True:
         cur_mp = entries[cur]["mount_point"]
@@ -837,6 +1157,12 @@ def _find_visible_mount(canonical_target, mountinfo_path, context):
             and _is_prefix(cur_mp, entries[k]["mount_point"])
             and _is_prefix(entries[k]["mount_point"], target_p)
         ]
+        if cur_is_unshadowed_external:
+            for r in external_roots:
+                rmp = entries[r]["mount_point"]
+                if rmp != cur_mp and _is_prefix(cur_mp, rmp) and _is_prefix(rmp, target_p):
+                    matching_kids.append(r)
+            matching_kids = sorted(set(matching_kids))
         if not matching_kids:
             return entries[cur]
         min_depth = min(len(entries[k]["mount_point"].parts) for k in matching_kids)
@@ -847,6 +1173,9 @@ def _find_visible_mount(canonical_target, mountinfo_path, context):
         if entries[nxt]["mount_id"] in visited:
             raise ValidationError(f"{context}: cycle while walking mountinfo tree")
         visited.add(entries[nxt]["mount_id"])
+        cur_is_unshadowed_external = (
+            nxt == chosen and chosen in external_root_set and chosen not in external_overmounts
+        )
         cur = nxt
 
 
@@ -1050,22 +1379,26 @@ def _enumerate_btrfs_members(
         for d in devs:
             _check_block_dev_name(d, f"{context}:btrfs_member")
             dev_attr = devices_dir / d / "dev"
-            if dev_attr.is_file():
-                try:
-                    mm = _parse_maj_min_str(dev_attr.read_text(), "btrfs member dev", context)
-                except OSError as exc:
-                    raise ValidationError(
-                        f"{context}: unreadable btrfs member dev attribute "
-                        f"({_sanitize_os_error(exc)})"
-                    ) from exc
+            dev_attr_txt = _read_text_safe(
+                dev_attr, "btrfs member dev attribute", context, missing_ok=True
+            )
+            if dev_attr_txt is not None:
+                mm = _parse_maj_min_str(dev_attr_txt, "btrfs member dev", context)
                 member_majmins[d] = mm
                 if sys_dev_block_dir is not None:
                     sdb_entry = Path(sys_dev_block_dir) / f"{mm[0]}:{mm[1]}"
-                    if sdb_entry.exists():
-                        if Path(os.path.realpath(sdb_entry)).name != d:
-                            raise ValidationError(
-                                f"{context}: btrfs member sysfs dev disagrees with /sys/dev/block"
-                            )
+                    try:
+                        sdb_exists = sdb_entry.exists()
+                        sdb_name = Path(os.path.realpath(sdb_entry)).name if sdb_exists else None
+                    except OSError as exc:
+                        raise ValidationError(
+                            f"{context}: cannot inspect /sys/dev/block for btrfs member "
+                            f"({_sanitize_os_error(exc)})"
+                        ) from exc
+                    if sdb_exists and sdb_name != d:
+                        raise ValidationError(
+                            f"{context}: btrfs member sysfs dev disagrees with /sys/dev/block"
+                        )
 
         devinfo_dir = fsid_dir / "devinfo"
         try:
@@ -1080,10 +1413,18 @@ def _enumerate_btrfs_members(
                 f"{_sanitize_os_error(exc)}"
             ) from exc
 
-        devinfo_entries = sorted(
-            (p for p in raw_devinfo if p.is_dir() and p.name.isdigit()),
-            key=lambda p: int(p.name),
-        )
+        devinfo_entries = []
+        for p in raw_devinfo:
+            if not p.name.isdigit():
+                continue
+            try:
+                if p.is_dir():
+                    devinfo_entries.append(p)
+            except OSError as exc:
+                raise ValidationError(
+                    f"{context}: cannot inspect btrfs devinfo entry ({_sanitize_os_error(exc)})"
+                ) from exc
+        devinfo_entries.sort(key=lambda p: int(p.name))
         if not devinfo_entries:
             raise ValidationError(
                 f"{context}: unprovable btrfs health: /sys/fs/btrfs/<fsid>/devinfo lists no devices"
@@ -1164,7 +1505,13 @@ def _enumerate_btrfs_members(
 
     matched = []
     for entry in candidates:
-        if not entry.is_dir():
+        try:
+            is_dir = entry.is_dir()
+        except OSError as exc:
+            raise ValidationError(
+                f"{context}: cannot inspect btrfs sysfs entry ({_sanitize_os_error(exc)})"
+            ) from exc
+        if not is_dir:
             continue
         devices_dir = entry / "devices"
         try:
@@ -1202,20 +1549,25 @@ def _resolve_single_device_lineage(dev_name, block_dev, sys_block, ft, ctx):
     dev_sys = sys_block / block_dev
     if dev_name == block_dev:
         return "whole_disk", f"whole_disk:{block_dev}->{block_dev}"
-    if _is_partition_of(dev_name, block_dev) and (dev_sys / dev_name).is_dir():
+    try:
+        is_part_dir = _is_partition_of(dev_name, block_dev) and (dev_sys / dev_name).is_dir()
+    except OSError as exc:
+        raise ValidationError(
+            f"{ctx}: cannot inspect sysfs partition directory ({_sanitize_os_error(exc)})"
+        ) from exc
+    if is_part_dir:
         return "partition", f"partition:{dev_name}->{block_dev}"
 
     chains = []
 
     def _walk(cur_dev, path_so_far):
         cur_slaves_dir = sys_block / cur_dev / "slaves"
-        entries = (
-            sorted(p.name for p in cur_slaves_dir.iterdir())
-            if cur_slaves_dir.is_dir()
-            else []
+        entries = _list_dir_names_safe(
+            cur_slaves_dir, f"/sys/block/{cur_dev}/slaves", ctx, missing_ok=True
         )
         if entries:
             for slave in entries:
+                _check_block_dev_name(slave, f"{ctx}:slave")
                 if slave in path_so_far:
                     raise ValidationError(
                         f"{ctx}: cycle detected in block device slaves"
@@ -1223,7 +1575,7 @@ def _resolve_single_device_lineage(dev_name, block_dev, sys_block, ft, ctx):
                 _walk(slave, path_so_far + [slave])
             return
 
-        parent = _find_partition_parent(cur_dev, sys_block)
+        parent = _find_partition_parent(cur_dev, sys_block, ctx)
         if parent is not None:
             if parent in path_so_far:
                 raise ValidationError(
@@ -1243,10 +1595,11 @@ def _resolve_single_device_lineage(dev_name, block_dev, sys_block, ft, ctx):
             f"(expected single backing disk {block_dev!r})"
         )
 
-    has_slaves = (sys_block / dev_name / "slaves").is_dir() and any(
-        (sys_block / dev_name / "slaves").iterdir()
+    dev_slaves = _list_dir_names_safe(
+        sys_block / dev_name / "slaves", f"/sys/block/{dev_name}/slaves", ctx, missing_ok=True
     )
-    parent0 = _find_partition_parent(dev_name, sys_block)
+    has_slaves = bool(dev_slaves)
+    parent0 = _find_partition_parent(dev_name, sys_block, ctx)
     if not has_slaves and parent0 is None:
         raise ValidationError(
             f"{ctx}: workload device ({ft}) is not /dev/{block_dev}, "
@@ -1264,25 +1617,39 @@ def _strip_mount_subvol(mount_source):
     return mount_source.split("[", 1)[0].strip()
 
 
-def _find_partition_parent(dev_name, sys_block):
+def _find_partition_parent(dev_name, sys_block, context="storage"):
     """Return the sysfs parent block device name if `dev_name` is a partition under `sys_block`."""
-    if not sys_block.is_dir():
+    parent_names = _list_dir_names_safe(sys_block, "/sys/block", context, missing_ok=True)
+    if not parent_names:
         return None
     matches = []
-    for parent_dir in sorted(sys_block.iterdir(), key=lambda p: p.name):
-        if not parent_dir.is_dir():
-            continue
-        parent = parent_dir.name
+    for parent in parent_names:
+        parent_dir = sys_block / parent
+        try:
+            if not parent_dir.is_dir():
+                continue
+        except OSError as exc:
+            raise ValidationError(
+                f"{context}: cannot inspect /sys/block entry ({_sanitize_os_error(exc)})"
+            ) from exc
         if not _is_partition_of(dev_name, parent):
             continue
         part_dir = parent_dir / dev_name
-        if not part_dir.is_dir():
-            continue
+        try:
+            if not part_dir.is_dir():
+                continue
+        except OSError as exc:
+            raise ValidationError(
+                f"{context}: cannot inspect sysfs partition directory ({_sanitize_os_error(exc)})"
+            ) from exc
         part_file = part_dir / "partition"
-        if part_file.exists():
+        part_txt = _read_text_safe(
+            part_file, "sysfs partition index", context, missing_ok=True
+        )
+        if part_txt is not None:
             try:
-                part_num = int(part_file.read_text().strip())
-            except (OSError, ValueError):
+                part_num = int(part_txt.strip())
+            except ValueError:
                 continue
             if part_num < 1:
                 continue
@@ -1454,12 +1821,20 @@ def resolve_storage_lineage(
         raise ValidationError(
             f"{ctx}: invalid /sys/block/{block_dev}/stat format"
         )
-    if (dev_sys / "partition").exists():
+    try:
+        is_part = (dev_sys / "partition").exists()
+    except OSError as exc:
+        raise ValidationError(
+            f"{ctx}: cannot inspect /sys/block/{block_dev}/partition ({_sanitize_os_error(exc)})"
+        ) from exc
+    if is_part:
         raise ValidationError(
             f"{ctx}: /sys/block/{block_dev} is a partition, not a physical whole disk"
         )
-    block_slaves_dir = dev_sys / "slaves"
-    if block_slaves_dir.is_dir() and any(block_slaves_dir.iterdir()):
+    block_slaves = _list_dir_names_safe(
+        dev_sys / "slaves", f"/sys/block/{block_dev}/slaves", ctx, missing_ok=True
+    )
+    if block_slaves:
         raise ValidationError(
             f"{ctx}: /dev/{block_dev} has underlying slaves; "
             "expected a single physical whole disk, not a stacked/multi-disk device"
@@ -1509,13 +1884,29 @@ def resolve_storage_lineage(
             "/sys/block"
         ):
             sys_dev_entry = Path(sys_dev_block_dir) / f"{alias_rdev[0]}:{alias_rdev[1]}"
-            if not sys_dev_entry.exists():
+            try:
+                sde_exists = sys_dev_entry.exists()
+            except OSError as exc:
+                raise ValidationError(
+                    f"{ctx}: cannot inspect /sys/dev/block for mount source ({_sanitize_os_error(exc)})"
+                ) from exc
+            if not sde_exists:
                 raise ValidationError(
                     f"{ctx}: block device ({source_kind}) has no /sys/dev/block entry"
                 )
-            alias_dev = os.path.basename(os.path.realpath(sys_dev_entry))
+            try:
+                alias_dev = os.path.basename(os.path.realpath(sys_dev_entry))
+            except OSError as exc:
+                raise ValidationError(
+                    f"{ctx}: cannot resolve /sys/dev/block entry ({_sanitize_os_error(exc)})"
+                ) from exc
         else:
-            resolved_path = Path(os.path.realpath(candidate))
+            try:
+                resolved_path = Path(os.path.realpath(candidate))
+            except OSError as exc:
+                raise ValidationError(
+                    f"{ctx}: cannot resolve mount source ({source_kind}): {_sanitize_os_error(exc)}"
+                ) from exc
             try:
                 alias_dev = resolved_path.relative_to(host_dev_root).as_posix()
             except ValueError as exc:
@@ -1546,8 +1937,19 @@ def resolve_storage_lineage(
                 f"{ctx}: cannot open target directory ({_sanitize_os_error(exc)})"
             ) from exc
         try:
-            target_st = os.fstat(target_fd)
-            canonical_target = os.path.realpath(target_path)
+            try:
+                target_st = os.fstat(target_fd)
+            except OSError as exc:
+                raise ValidationError(
+                    f"{ctx}: cannot fstat target directory ({_sanitize_os_error(exc)})"
+                ) from exc
+            try:
+                fd_resolved = os.readlink(f"/proc/self/fd/{target_fd}")
+                if not fd_resolved.startswith("/") or fd_resolved.endswith(" (deleted)"):
+                    raise ValidationError(f"{ctx}: opened target directory is unmounted or deleted")
+                canonical_target = fd_resolved
+            except OSError:
+                canonical_target = os.path.realpath(target_path)
             if target_st_dev is not None:
                 if isinstance(target_st_dev, tuple) and len(target_st_dev) == 2:
                     stat_maj, stat_min = int(target_st_dev[0]), int(target_st_dev[1])
@@ -1587,15 +1989,18 @@ def resolve_storage_lineage(
                     raise ValidationError(
                         f"{ctx}: mounted kernel block device missing from /sys/dev/block"
                     )
-                real_sdb = Path(os.path.realpath(sdb_entry))
+                try:
+                    real_sdb = Path(os.path.realpath(sdb_entry))
+                except OSError as exc:
+                    raise ValidationError(
+                        f"{ctx}: cannot resolve /sys/dev/block entry ({_sanitize_os_error(exc)})"
+                    ) from exc
                 dev_attr = real_sdb / "dev"
-                if dev_attr.is_file():
-                    try:
-                        attr_mm = _parse_maj_min_str(dev_attr.read_text(), "sysfs dev", ctx)
-                    except OSError as exc:
-                        raise ValidationError(
-                            f"{ctx}: unreadable /sys/dev/block dev attribute ({_sanitize_os_error(exc)})"
-                        ) from exc
+                dev_attr_txt = _read_text_safe(
+                    dev_attr, "/sys/dev/block dev attribute", ctx, missing_ok=True
+                )
+                if dev_attr_txt is not None:
+                    attr_mm = _parse_maj_min_str(dev_attr_txt, "sysfs dev", ctx)
                     if attr_mm != (stat_maj, stat_min):
                         raise ValidationError(
                             f"{ctx}: /sys/dev/block dev attribute disagrees with mounted st_dev"
@@ -1608,27 +2013,42 @@ def resolve_storage_lineage(
                         f"{ctx}: mount source alias disagrees with live mounted kernel block device"
                     )
                 # Bind measured sysfs disk/partition `dev` attributes when present.
-                if kernel_dev == block_dev and (dev_sys / "dev").is_file():
-                    if _parse_maj_min_str((dev_sys / "dev").read_text(), "block_dev", ctx) != (
+                if kernel_dev == block_dev:
+                    bd_txt = _read_text_safe(
+                        dev_sys / "dev", f"/sys/block/{block_dev}/dev", ctx, missing_ok=True
+                    )
+                    if bd_txt is not None and _parse_maj_min_str(bd_txt, "block_dev", ctx) != (
                         stat_maj,
                         stat_min,
                     ):
                         raise ValidationError(
                             f"{ctx}: /sys/block/{block_dev}/dev disagrees with live mounted st_dev"
                         )
-                elif _is_partition_of(kernel_dev, block_dev) and (
-                    dev_sys / kernel_dev / "dev"
-                ).is_file():
-                    if _parse_maj_min_str(
-                        (dev_sys / kernel_dev / "dev").read_text(), "partition dev", ctx
-                    ) != (stat_maj, stat_min):
+                elif _is_partition_of(kernel_dev, block_dev):
+                    pt_txt = _read_text_safe(
+                        dev_sys / kernel_dev / "dev",
+                        f"/sys/block/{block_dev}/{kernel_dev}/dev",
+                        ctx,
+                        missing_ok=True,
+                    )
+                    if pt_txt is not None and _parse_maj_min_str(pt_txt, "partition dev", ctx) != (
+                        stat_maj,
+                        stat_min,
+                    ):
                         raise ValidationError(
                             f"{ctx}: sysfs partition dev disagrees with live mounted st_dev"
                         )
-                elif (sys_block / kernel_dev / "dev").is_file():
-                    if _parse_maj_min_str(
-                        (sys_block / kernel_dev / "dev").read_text(), "stacked dev", ctx
-                    ) != (stat_maj, stat_min):
+                else:
+                    st_txt = _read_text_safe(
+                        sys_block / kernel_dev / "dev",
+                        f"/sys/block/{kernel_dev}/dev",
+                        ctx,
+                        missing_ok=True,
+                    )
+                    if st_txt is not None and _parse_maj_min_str(st_txt, "stacked dev", ctx) != (
+                        stat_maj,
+                        stat_min,
+                    ):
                         raise ValidationError(
                             f"{ctx}: sysfs stacked device dev disagrees with live mounted st_dev"
                         )
@@ -1702,7 +2122,11 @@ def resolve_storage_lineage(
         mount_kind, lineage = _resolve_single_device_lineage(mount_dev, block_dev, sys_block, ft, ctx)
         if live_host_mode and live_bound_majmin is not None:
             dev_block_node = Path("/dev/block") / f"{live_bound_majmin[0]}:{live_bound_majmin[1]}"
-            superblock_path = dev_block_node if dev_block_node.exists() else (Path("/dev") / mount_dev)
+            try:
+                has_dev_block_node = dev_block_node.exists()
+            except OSError:
+                has_dev_block_node = False
+            superblock_path = dev_block_node if has_dev_block_node else (Path("/dev") / mount_dev)
         else:
             superblock_path = Path("/dev") / mount_dev if live_host_mode else (Path(dev_root) / mount_dev)
         fs_evidence = _verify_ext_superblock(
@@ -3811,6 +4235,8 @@ def validate_machine_txt(
 
     kv = {}
     for line in text.splitlines():
+        if not line.strip():
+            continue
         if "=" in line:
             k, v = line.split("=", 1)
             k_stripped = k.strip()
@@ -3826,7 +4252,17 @@ def validate_machine_txt(
                         )
                     if k not in PUBLIC_STORAGE_KEYS:
                         raise ValidationError(f"{ctx}: disallowed storage metadata field")
+            elif schema == "current":
+                if k != k_stripped or k not in ALLOWED_MACHINE_KV_KEYS:
+                    raise ValidationError(f"{ctx}: disallowed metadata field in machine.txt")
             kv.setdefault(k, []).append(v)
+        elif schema == "current":
+            if not (
+                ALLOWED_CPU_COLON_LINE_RE.match(line)
+                or ALLOWED_FREE_HEADER_RE.match(line)
+                or ALLOWED_FREE_MEM_RE.match(line)
+            ):
+                raise ValidationError(f"{ctx}: disallowed metadata line in machine.txt")
 
     required_keys = ["date_utc", "product_sha", "uname", "edge_prod_sha256", "edge_prod_features"]
     if runner == "unifi-arm64":
@@ -4256,6 +4692,9 @@ def main(argv=None):
             print(f"storage_block_lineage={info['lineage']}")
     except ValidationError as exc:
         print(f"ERROR: campaign validation failed: {exc}", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"ERROR: campaign validation failed: {_sanitize_os_error(exc)}", file=sys.stderr)
         return 1
     return 0
 

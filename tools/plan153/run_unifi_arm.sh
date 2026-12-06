@@ -191,8 +191,8 @@ fi
   echo "storage_size_gib=$storage_size_gib"
   echo "cpu0_governor=$sanitized_gov"
   echo "cpu0_freq_khz=$sanitized_freq"
-  lscpu 2>/dev/null || true
-  free -m || true
+  lscpu 2>/dev/null | awk '{ sub(/^[[:space:]]+/, "") } /^(Architecture|Vendor ID|Model name|CPU\(s\)):[[:space:]]*[^[:space:]]/ && index($0, "=") == 0 { print }' || true
+  free -m 2>/dev/null | awk '/^[[:space:]]*total[[:space:]]+used[[:space:]]+free[[:space:]]+shared[[:space:]]+(buff\/cache[[:space:]]+available|buffers[[:space:]]+cached)[[:space:]]*$/ || /^(Mem|Swap):[[:space:]]+[0-9]+([[:space:]]+[0-9]+)*[[:space:]]*$/ { print }' || true
 } > "$stage/machine.txt"
 
 # Runs one libtest test by exact name and semantically validates that libtest actually ran and

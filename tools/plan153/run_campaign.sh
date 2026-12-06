@@ -146,14 +146,14 @@ echo "=== Machine metadata (nodename-free) ==="
   echo "rustc=$(rustc --version)"
   echo "edge_prod_sha256=$EDGE_PROD_SHA256"
   echo "edge_prod_features=$(cat "$scratch/prod_features.txt")"
-  grep -m1 -E 'model name|Model' /proc/cpuinfo || true
+  grep -m1 -E '^(model name|Model)[[:space:]]*:' /proc/cpuinfo | awk '/:[[:space:]]*[^[:space:]]/ && index($0, "=") == 0 { print }' || true
   # aarch64's /proc/cpuinfo names no model; lscpu reads it from the vendor and part ids.
-  lscpu 2>/dev/null | grep -E '^(Model name|Vendor ID|Architecture):' || true
+  lscpu 2>/dev/null | awk '{ sub(/^[[:space:]]+/, "") } /^(Architecture|Vendor ID|Model name|CPU\(s\)):[[:space:]]*[^[:space:]]/ && index($0, "=") == 0 { print }' || true
   echo "nproc=$(nproc)"
   echo "cgroup_cpu_max=$(cat /sys/fs/cgroup/cpu.max 2>/dev/null || echo none)"
   echo "cgroup_memory_max=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo none)"
-  free -m || true
-} | tee "$stage/machine.txt"
+  free -m 2>/dev/null | awk '/^[[:space:]]*total[[:space:]]+used[[:space:]]+free[[:space:]]+shared[[:space:]]+(buff\/cache[[:space:]]+available|buffers[[:space:]]+cached)[[:space:]]*$/ || /^(Mem|Swap):[[:space:]]+[0-9]+([[:space:]]+[0-9]+)*[[:space:]]*$/ { print }' || true
+} > "$stage/machine.txt"
 
 export PLAN153_FEEDS="$work_dir/feeds"
 export PLAN153_PSL="$repo/apps/picket-core/data/public_suffix_list.dat"
