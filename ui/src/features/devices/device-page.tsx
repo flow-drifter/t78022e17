@@ -136,6 +136,13 @@ function Why({
         )}
       </p>
     );
+  if (!noAddress && prediction?.unknownCause === "mac") {
+    return (
+      <p className="text-body text-muted-foreground">
+        The profile for this address depends on the device's MAC address, which was not recorded.
+      </p>
+    );
+  }
   // Use the shared future-query prediction (`evaluateAt`) rather than a per-view heuristic:
   // when core returned `configured: none` without a seen IP, do not promise future refusal if the
   // device's entry, any matching source range, or the default could still supply a profile.

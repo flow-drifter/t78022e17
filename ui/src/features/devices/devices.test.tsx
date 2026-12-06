@@ -1443,8 +1443,9 @@ describe("clients and the default profile", () => {
     // 8) Addressless range-only /devices/lan with no client profile and a default admitting an unconfigured MAC
     //    does not falsely promise refusal.
     const rangeOnlyLan = { name: "lan", position: 0, macs: [], source_ips: ["10.0.0.0/24"], profile: null, tags: [] };
+    const seenLan: Rec[] = [];
     core([
-      { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+      { method: "GET", path: "/devices", body: () => ({ items: seenLan, next_cursor: null, total: seenLan.length, complete: true }) },
       { method: "GET", path: "/clients", pure: true, body: { items: [rangeOnlyLan], next_cursor: null } },
       { method: "GET", path: "/profiles", body: { items: [DEFAULT, P1, unconfVip], next_cursor: null } },
       {
@@ -1483,6 +1484,16 @@ describe("clients and the default profile", () => {
     );
     expect(prot8).not.toHaveTextContent("Its queries are refused.");
     v8.unmount();
+
+    seenLan.push({
+      key: "lan", name: "lan", client: "lan", mac: null, macs: [], addresses: ["10.0.0.10"],
+      edge: EDGE, last_seen: "2026-11-25T01:18:20Z", queries: 1, blocked: 0,
+      configured: { profile: null, reason: "none", client: null },
+    });
+    const seenView = renderApp("/devices/lan");
+    const explanation = await screen.findByText(/profile for this address depends on the device's MAC address/i, {}, T);
+    expect(explanation.closest("section")).not.toHaveTextContent("Its queries are refused.");
+    seenView.unmount();
 
     // 9) Removing both /0 ranges from a client referenced by the default (alongside an unread network) and assigning
     //    a profile preserves the before-edit universally admitted default in "Before this change".
