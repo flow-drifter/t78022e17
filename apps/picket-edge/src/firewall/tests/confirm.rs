@@ -427,7 +427,8 @@ async fn an_older_ack_doesnt_vouch_for_an_extension_the_full_queue_refused() {
     for _ in 0..70_000 {
         let mut q = Outbox::new(&c);
         let mut sh = c.shadow();
-        q.ensure(&mut sh, k, 700);
+        let now = c.now_s();
+        q.ensure(&mut sh, k, now + 700, now);
     }
     assert_eq!(c.shadow().get(&k).unwrap().ext, shadow::REFUSED);
     // 3. The older op's ack confirms the key, as any ack does, but not what the map says.
@@ -1051,74 +1052,130 @@ async fn a_move_before_the_seed_keeps_any_identitys_allow_out_of_it() {
     quiet(&c).await;
 }
 
-/// An address whose owner the table already shows changed when the seed merges, its move's event
-/// still to come, doesn't get another device's stored allow taken in as its DNS grant (#134):
-/// a kernel entry a stored allow of a device other than the address's own (the table's, or the
-/// one it was last seen with) covers isn't taken in, whatever that device's identity (a MAC, an
-/// address, a client's name), on IPv4 and IPv6. The new owner's own allow and an entry no
-/// stored allow covers are.
+/// The seed takes a kernel entry a stored IP allow covers in only where one read of the table
+/// names, for the key's address, the device all those allows are of (#134): the entry is then
+/// attributed to that device by the same read. Not where the table names another device (the
+/// address moved, its event still to come), nor where it names none (the address absent, or
+/// out of the table and last seen with another device): a DNS grant nobody owns would serve
+/// whoever holds the address next. Whatever the stored allows' devices' identity (a MAC, an
+/// address, a client's name), on IPv4 and IPv6; a key two devices' allows cover is left out; a
+/// destination one address's key shares with a key of another stays theirs. An entry no stored
+/// allow covers is taken in as before; a move after the read doesn't change what the read
+/// decided; the late events of the moves don't put back what was left out.
 #[tokio::test]
-async fn the_seed_takes_in_no_other_devices_stored_allow_as_the_owners() {
+async fn the_seed_takes_in_a_stored_allows_entry_only_for_its_own_device() {
     let f = fake(Duration::ZERO);
-    let (x4, x6): (IpAddr, IpAddr) = ("192.168.1.10".parse().unwrap(), "fd00::10".parse().unwrap());
-    let key = |src: IpAddr, dst: &str| {
-        let dst: IpAddr = dst.parse().unwrap();
+    let ip = |s: &str| -> IpAddr { s.parse().unwrap() };
+    let key = |src: &str, dst: &str| {
+        let dst = ip(dst);
         FwKey {
             set: SetId::pair(dst.is_ipv4()),
-            src: Some(src),
+            src: Some(ip(src)),
             dst,
         }
     };
-    let (by_mac, by_addr, by_name) = (key(x4, "4.4.5.1"), key(x4, "4.4.5.2"), key(x6, "2001:db8::3"));
-    let (owned, plain) = (key(x4, "4.4.5.4"), key(x4, "4.4.5.5"));
-    // An address out of the table, last seen with m.
-    let x8: IpAddr = "192.168.1.18".parse().unwrap();
-    let gone = key(x8, "4.4.5.8");
-    f.st().dump.insert(
-        sets::PICKET4.into(),
-        [by_mac, by_addr, owned, plain, gone]
-            .iter()
-            .map(|k| k.entry(600))
-            .collect(),
-    );
-    f.st().dump.insert(sets::PICKET6.into(), vec![by_name.entry(600)]);
     let (b, m) = ([0x02, 0, 0, 0, 0, 0x0b], [0x02, 0, 0, 0, 0, 0x0d]);
-    let c = client(&f.path);
-    let stored = |id: &str, device: &str, k: FwKey| {
-        let mut a = crate::allows::tests::allow(id, picket_api::logs::AllowKind::Ip, 600);
-        a.device = device.into();
-        a.source_addr = k.src.unwrap().to_string();
-        a.target = k.dst.to_string();
-        a.addresses = vec![k.src.unwrap().to_string()];
-        a
+    let (b_text, m_text) = (
+        crate::neighbours::format_mac(&b),
+        crate::neighbours::format_mac(&m),
+    );
+    // (key, the stored allows' devices covering it, taken in?)
+    let rows: Vec<(FwKey, Vec<&str>, bool)> = vec![
+        // The table names m: another device's allow, whatever its identity, is left out.
+        (key("192.168.1.10", "4.4.5.1"), vec![&b_text], false),
+        (key("192.168.1.10", "4.4.5.2"), vec!["192.168.1.10"], false),
+        (key("fd00::10", "2001:db8::3"), vec!["lab"], false),
+        (key("192.168.1.10", "4.4.5.6"), vec![&m_text, &b_text], false),
+        // m's own, an entry no allow covers, and one sharing a destination with b's above.
+        (key("192.168.1.10", "4.4.5.4"), vec![&m_text], true),
+        (key("192.168.1.10", "4.4.5.5"), vec![], true),
+        (key("192.168.1.11", "4.4.5.1"), vec![], true),
+        // No device in the table: no stored allow's entry is taken in.
+        (key("192.168.1.19", "4.4.5.7"), vec!["192.168.1.19"], false),
+        (key("fd00::19", "2001:db8::8"), vec!["lab"], false),
+        (key("192.168.1.20", "4.4.5.9"), vec![&b_text], false),
+        (key("192.168.1.21", "4.4.5.10"), vec![], true),
+        // Out of the table, last seen with m.
+        (key("192.168.1.18", "4.4.5.8"), vec![&b_text], false),
+        // The table names m when read; the address moves to b just after.
+        (key("192.168.1.13", "4.4.5.13"), vec![&m_text], true),
+    ];
+    let dump = |v4: bool| -> Vec<_> {
+        rows.iter()
+            .filter(|(k, _, _)| k.dst.is_ipv4() == v4)
+            .map(|(k, _, _)| k.entry(600))
+            .collect()
     };
-    for a in [
-        stored("a-1", &crate::neighbours::format_mac(&b), by_mac),
-        stored("a-2", "192.168.1.10", by_addr),
-        stored("a-3", "lab", by_name),
-        stored("a-4", &crate::neighbours::format_mac(&m), owned),
-        stored("a-5", &crate::neighbours::format_mac(&b), gone),
-    ] {
-        c.allows.upsert(a).unwrap();
+    f.st().dump.insert(sets::PICKET4.into(), dump(true));
+    f.st().dump.insert(sets::PICKET6.into(), dump(false));
+    let c = client(&f.path);
+    for (i, (k, devices, _)) in rows.iter().enumerate() {
+        for (j, device) in devices.iter().enumerate() {
+            let mut a =
+                crate::allows::tests::allow(&format!("a-{i}-{j}"), picket_api::logs::AllowKind::Ip, 600);
+            a.device = (*device).into();
+            a.source_addr = k.src.unwrap().to_string();
+            a.target = k.dst.to_string();
+            a.addresses = vec![k.src.unwrap().to_string()];
+            c.allows.upsert(a).unwrap();
+        }
     }
-    // x8 was seen with m, and has left the table; the table shows the other two addresses m's.
-    // The watch's events for them come after the seed.
+    let (x8, x13) = (ip("192.168.1.18"), ip("192.168.1.13"));
     c.neighbours.replace(&[(x8, m)]);
     assert_eq!(c.owner_mac(&x8), Some(m));
-    c.neighbours.replace(&[(x4, m), (x6, m)]);
+    let table = [
+        (ip("192.168.1.10"), m),
+        (ip("fd00::10"), m),
+        (ip("192.168.1.11"), m),
+        (x13, m),
+    ];
+    c.neighbours.replace(&table);
+    let moved = rows.last().unwrap().0;
+    let n = Arc::clone(&c.neighbours);
+    *c.seed_read_hook.lock().unwrap() = Some(Box::new(move |k: &FwKey| {
+        if *k == moved {
+            let mut t = table.to_vec();
+            t[3] = (x13, b);
+            n.replace(&t);
+        }
+    }));
     c.prepare(&cfg(1000)).await.unwrap();
     c.config_active(&cfg(1000));
     assert!(until(T, || c.seeded.load(Relaxed)).await);
+    let check = |stage: &str| {
+        for (k, _, taken) in &rows {
+            assert_eq!(
+                c.live_exp(k).is_some(),
+                *taken,
+                "{stage}: {k:?} {:?}",
+                c.shadow().get(k)
+            );
+        }
+    };
+    check("seeded");
+    // Attributed by the same read: the moved address's entry is m's.
+    assert_eq!(c.shadow().get(&moved).unwrap().dns_owner, Some(owner_of_mac(&m)));
     reconciled(&c).await;
-    for k in [by_mac, by_addr, by_name, gone] {
-        assert!(
-            c.live_exp(&k).is_none(),
-            "taken in: {k:?} {:?}",
-            c.shadow().get(&k)
-        );
+    // The moves' events, late: what was left out stays out, but for m's own DNS grant for the
+    // destination it shares with b's key (taken in on m's other address), which m's addresses
+    // all get.
+    for (x, mac) in [(ip("192.168.1.10"), m), (ip("fd00::10"), m)] {
+        c.neighbour_event(NeighbourEvent::Gained { mac, ip: x });
     }
-    for k in [owned, plain] {
-        assert!(c.live_exp(&k).is_some(), "{k:?}");
+    let shared = rows[0].0;
+    for (k, _, taken) in &rows {
+        if *taken {
+            continue;
+        }
+        let e = c.shadow().get(k).copied();
+        if *k == shared {
+            assert!(
+                e.is_some_and(|e| e.allow_owner.is_none() && e.dns_owner == Some(owner_of_mac(&m))),
+                "late: {k:?} {e:?}"
+            );
+        } else {
+            assert!(c.live_exp(k).is_none(), "late: {k:?} {e:?}");
+        }
     }
     quiet(&c).await;
 }

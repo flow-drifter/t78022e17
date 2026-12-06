@@ -132,6 +132,9 @@ use shadow::{FwKey, SetId, Shadow, owner_of, owner_of_mac};
 
 /// Most ops coalesced into one `ensure` or `delete` (edge-firewall.md §3 "Batching").
 pub const BATCH: usize = 64;
+/// Seconds between replays asked for again while the last one left keys out for want of room
+/// ([`FwClient::retry_short_replay`]).
+const REPLAY_RETRY_S: u64 = 30;
 /// Ops queued for the fast connection (README §2 Bounded).
 pub const QUEUE: usize = 16_384;
 /// A client's share of a set: a quarter of `maxelem` (edge-firewall.md §2 "Share per client").
@@ -319,9 +322,10 @@ struct Op {
     /// How often the key's set had been recreated when the op was queued
     /// ([`FwClient::repairs`]).
     epoch: u32,
-    /// When an `ensure` was queued ([`FwClient::now_s`]; 0: not known): its timeout counts from
-    /// then, and is rebased to when it is sent ([`FwClient::run_fast`]).
-    queued: u64,
+    /// An `ensure`'s expiry ([`FwClient::now_s`] seconds; 0: none): the absolute deadline its
+    /// timeout was worked out from, whenever that was. It is sent with the whole seconds left to
+    /// it then ([`FwClient::run_fast`]), not with a timeout counted from before it waited.
+    until: u64,
 }
 
 /// What an answer's `ensure` records once acked.
@@ -734,7 +738,6 @@ impl<'a> Outbox<'a> {
             Ok(place) => {
                 op.tag = sh.tag(&op.key);
                 op.epoch = self.c.repairs(op.key.set);
-                op.queued = self.c.now_s();
                 place.send(op);
             }
             Err(_) => {
@@ -744,9 +747,17 @@ impl<'a> Outbox<'a> {
         }
     }
 
-    fn ensure(&mut self, sh: &mut Shadow, key: FwKey, secs: u64) {
-        let t = timeout_s(secs);
-        self.push(sh, FwClient::op(OpKind::Ensure, key, t, None));
+    /// Queues an `ensure` for `key` until `exp`, its timeout worked out on `now` (both
+    /// [`FwClient::now_s`] seconds): the op keeps `exp` as its deadline ([`Op::until`]).
+    fn ensure(&mut self, sh: &mut Shadow, key: FwKey, exp: u64, now: u64) {
+        let mut op = FwClient::op(
+            OpKind::Ensure,
+            key,
+            timeout_s(exp.saturating_sub(now).max(1)),
+            None,
+        );
+        op.until = exp;
+        self.push(sh, op);
     }
 
     fn delete(&mut self, key: FwKey) {
@@ -807,13 +818,17 @@ impl Granted {
     }
 }
 
+/// What a test runs after the seed reads the table for a dumped key.
+#[cfg(test)]
+type SeedReadHook = Box<dyn FnMut(&FwKey) + Send>;
+
 /// The firewall client.
 pub struct FwClient {
     pub tuning: FwTuning,
     base: Instant,
-    /// Seconds added to [`Self::now_s`] (tests: a fake clock).
+    /// Milliseconds added to the monotonic clock ([`Self::mono_ms`]; tests: a fake clock).
     #[cfg(test)]
-    skew_s: AtomicU64,
+    skew_ms: AtomicU64,
     shadow: Mutex<Shadow>,
     /// Keys an answer's `ensure` is out for: later answers wait on the same ack. Locked after
     /// the shadow map when both are held.
@@ -840,6 +855,10 @@ pub struct FwClient {
     seed_done: Notify,
     /// A replay of the stored allows is due ([`Self::request_replay`]), and its wake-up.
     replay_due: AtomicBool,
+    /// The last replay left keys out for want of room, and when it is asked for again
+    /// ([`Self::retry_short_replay`]).
+    replay_short: AtomicBool,
+    replay_retry_at: AtomicU64,
     replay_ready: Notify,
     /// Replays of the stored allows done ([`Self::replay_allows`]): a test's checkpoint.
     #[cfg(feature = "testkit")]
@@ -886,6 +905,9 @@ pub struct FwClient {
     /// Run once before a replay takes the shadow map (tests).
     #[cfg(test)]
     before_replay_lock: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Run after the seed reads the table for each dumped key (tests).
+    #[cfg(test)]
+    seed_read_hook: Mutex<Option<SeedReadHook>>,
     neighbours: Arc<Neighbours>,
     interfaces: Arc<Interfaces>,
     conditions: Arc<Conditions>,
@@ -964,7 +986,7 @@ impl FwClient {
             tuning,
             base: Instant::now(),
             #[cfg(test)]
-            skew_s: AtomicU64::new(0),
+            skew_ms: AtomicU64::new(0),
             shadow: Mutex::new(Shadow::default()),
             inflight: Mutex::new(Flights::default()),
             view: ArcSwap::from_pointee(View::default()),
@@ -983,6 +1005,8 @@ impl FwClient {
             dropped: AtomicBool::new(false),
             seed_done: Notify::new(),
             replay_due: AtomicBool::new(false),
+            replay_short: AtomicBool::new(false),
+            replay_retry_at: AtomicU64::new(0),
             replay_ready: Notify::new(),
             #[cfg(feature = "testkit")]
             replays_done: AtomicU64::new(0),
@@ -1006,6 +1030,8 @@ impl FwClient {
             between_order_and_read: Mutex::new(None),
             #[cfg(test)]
             before_replay_lock: Mutex::new(None),
+            #[cfg(test)]
+            seed_read_hook: Mutex::new(None),
             neighbours,
             interfaces,
             conditions,
@@ -1021,10 +1047,16 @@ impl FwClient {
     /// Seconds since start on the monotonic clock, from 1 (a seeded entry's `changed` of 0 is
     /// before any reconcile).
     pub fn now_s(&self) -> u64 {
-        let now = self.base.elapsed().as_secs() + 1;
+        self.mono_ms() / 1000 + 1
+    }
+
+    /// Milliseconds since start on the monotonic clock [`Self::now_s`] counts in whole seconds
+    /// (`now_s` is `mono_ms / 1000 + 1`).
+    fn mono_ms(&self) -> u64 {
+        let ms = picket_api::duration::as_millis_u64(self.base.elapsed());
         #[cfg(test)]
-        let now = now + self.skew_s.load(Relaxed);
-        now
+        let ms = ms + self.skew_ms.load(Relaxed);
+        ms
     }
 
     fn ms(&self) -> u64 {
@@ -1284,7 +1316,7 @@ impl FwClient {
             reply,
             tag: 0,
             epoch: 0,
-            queued: 0,
+            until: 0,
         }
     }
 
@@ -1398,8 +1430,8 @@ impl FwClient {
                         {
                             sh.set_dns(&op.key, 0, None, now);
                         }
-                        if let Some(secs) = sh.live(&op.key, now).map(|e| e.exp() - now) {
-                            follow.ensure(&mut sh, op.key, secs);
+                        if let Some(exp) = sh.live(&op.key, now).map(|e| e.exp()) {
+                            follow.ensure(&mut sh, op.key, exp, now);
                         } else {
                             sh.remove(&op.key);
                             follow.delete(op.key);
@@ -1441,6 +1473,7 @@ impl FwClient {
                         f.want = want;
                         f.dns_owner = dns_owner;
                         let mut fix = Self::op(OpKind::Ensure, op.key, timeout_s(secs), None);
+                        fix.until = exp;
                         fix.record = Some(Record {
                             dns_exp: want,
                             dns_owner,
@@ -1455,7 +1488,7 @@ impl FwClient {
                         || r.dns_owner != dns_owner
                         || flight.as_ref().is_some_and(|f| f.correct)
                     {
-                        follow.ensure(&mut sh, op.key, secs);
+                        follow.ensure(&mut sh, op.key, exp, now);
                         if !follow.failed.is_empty() {
                             confirmed = false;
                             result = OpResult::Unreachable;
@@ -1466,8 +1499,8 @@ impl FwClient {
             drop(held);
             if confirmed && repaired {
                 confirmed = false;
-                if let Some(secs) = sh.live(&op.key, now).map(|e| e.exp() - now) {
-                    follow.ensure(&mut sh, op.key, secs);
+                if let Some(exp) = sh.live(&op.key, now).map(|e| e.exp()) {
+                    follow.ensure(&mut sh, op.key, exp, now);
                 }
             }
             if confirmed {
@@ -1550,7 +1583,7 @@ impl FwClient {
                     if kind_ == OpKind::Ensure {
                         op.tag = sh.tag(&key);
                         op.epoch = self.repairs(key.set);
-                        op.queued = now;
+                        op.until = sh.live(&key, now).map_or(0, |e| e.exp());
                     }
                     permit.send(op);
                     rxs.push(rx);
@@ -1693,7 +1726,7 @@ impl FwClient {
         }
         sh.upsert_dns(k, r.desired, e.owner, r.dns_owner, a.now);
         if r.desired > e.exp() {
-            q.ensure(sh, k, r.desired - a.now);
+            q.ensure(sh, k, r.desired, a.now);
         }
         true
     }
@@ -1824,6 +1857,7 @@ impl FwClient {
                     sh.reserve(rec_owner, k.set);
                 }
                 let mut op = Self::op(OpKind::Ensure, k, t, None);
+                op.until = exp;
                 op.record = Some(Record {
                     dns_exp: desired,
                     dns_owner,
@@ -2198,6 +2232,11 @@ impl FwClient {
             if !sh.room(owner, keys[0].set, new) {
                 return Err("the firewall set is full".into());
             }
+            // Bounded: a change's undo knows each of these staged writes until it is done with
+            // them ([`Shadow::stage_room`]).
+            if !sh.stage_room(keys.len()) {
+                return Err("too many grants in progress".into());
+            }
             // A grant can precede the maintenance subscriber's first poll. Remember its
             // known MAC so startup catch-up can recognise a later move, even if the first
             // Gained event was missed. Never overwrite ownership already learned by a watch,
@@ -2231,7 +2270,9 @@ impl FwClient {
                     let mark = sh.stage_allow(*k, allow_exp, owner, now);
                     sh.unconfirm(k);
                     let (tx, rx) = oneshot::channel();
-                    out.push(&mut sh, Self::op(OpKind::Ensure, *k, t, Some(tx)));
+                    let mut op = Self::op(OpKind::Ensure, *k, t, Some(tx));
+                    op.until = cur.max(allow_exp);
+                    out.push(&mut sh, op);
                     rxs.push(rx);
                     Staged { old, old_mark, mark }
                 })
@@ -2431,12 +2472,19 @@ impl FwClient {
                         (None, _) => continue,
                     }
                     sh.unconfirm(&k);
-                    out.ensure(&mut sh, k, exp - now);
+                    out.ensure(&mut sh, k, exp, now);
                 }
                 // Back to an earlier staged write of the change: its own undo or finish knows it
                 // by its mark.
                 if let Some(m) = remark.filter(|_| allow_owner.is_some()) {
                     sh.remark(&k, m);
+                }
+            }
+            // Every staged write of these grants is done with, an earlier one on a key a later
+            // one staged on top of included.
+            for g in granted {
+                for (k, st) in g.keys.iter().zip(&g.staged) {
+                    sh.end_stage(k, st.mark);
                 }
             }
         }
@@ -2831,7 +2879,7 @@ impl FwClient {
                     out.delete(*k);
                 }
             } else if send {
-                out.ensure(sh, *k, new - now);
+                out.ensure(sh, *k, new, now);
             }
         }
     }
@@ -2940,7 +2988,7 @@ impl FwClient {
                     out.delete(*k);
                 }
             } else if send {
-                out.ensure(sh, *k, new - now);
+                out.ensure(sh, *k, new, now);
             }
         }
     }
@@ -2997,6 +3045,7 @@ impl FwClient {
             let file = self.allows.snapshot();
             // Each key's committed claims: (end, owner) of each allow that covers it.
             let mut want: HashMap<FwKey, Vec<(u64, u64)>> = HashMap::new();
+            let mut short = false;
             for a in &file.allows {
                 if a.kind != picket_api::logs::AllowKind::Ip {
                     continue;
@@ -3043,17 +3092,55 @@ impl FwClient {
                     .map_or(0, |e| e.allow_exp);
                 let allow_exp = allow_exp.max(own);
                 let cur = live.map(|e| e.exp()).unwrap_or(0);
+                // Within the device's share and the set's room, slots reserved for answers in
+                // flight included: a key the map holds live takes no new slot, a lapsed one keeps
+                // its slot (its charge moves to the device); a new one needs one. One that
+                // doesn't fit waits for a later replay ([`Self::retry_short_replay`]).
+                let fits = match sh.get(&k) {
+                    Some(e) if e.exp() > now => true,
+                    Some(e) => e.owner == owner || sh.share_room(owner, k.set, 1),
+                    None => sh.room(owner, k.set, 1),
+                };
+                if !fits {
+                    short = true;
+                    continue;
+                }
                 sh.upsert(k, 0, Some(allow_exp), owner, now);
                 if cur < allow_exp {
                     sh.unconfirm(&k);
-                    out.ensure(&mut sh, k, allow_exp.saturating_sub(now));
+                    out.ensure(&mut sh, k, allow_exp, now);
                 }
+            }
+            if short && !self.replay_short.swap(true, Relaxed) {
+                self.replay_retry_at.store(now + REPLAY_RETRY_S, Relaxed);
+            }
+            if !short {
+                self.replay_short.store(false, Relaxed);
             }
         }
         out.finish();
         #[cfg(feature = "testkit")]
         self.replays_done
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Asks for the stored allows' replay again ([`Self::request_replay`]) once one left keys out
+    /// for want of room ([`Self::replay_allows`]), at most every [`REPLAY_RETRY_S`] seconds, so
+    /// they get their entries once room is made (the maintenance loop's tick).
+    fn retry_short_replay(&self) {
+        let now = self.now_s();
+        if self.replay_short.load(Relaxed) && now >= self.replay_retry_at.load(Relaxed) {
+            self.replay_retry_at.store(now + REPLAY_RETRY_S, Relaxed);
+            self.request_replay();
+        }
+    }
+
+    /// Runs what a test put after the seed reads the table for a dumped key.
+    #[cfg(test)]
+    fn after_seed_read(&self, k: &FwKey) {
+        if let Some(f) = self.seed_read_hook.lock().unwrap().as_mut() {
+            f(k);
+        }
     }
 
     /// Runs what a test put before [`Self::replay_allows`] takes the shadow map.
@@ -3122,7 +3209,7 @@ impl FwClient {
             }
             if force || exp != e.exp() {
                 sh.unconfirm(&k);
-                out.ensure(sh, k, exp - now);
+                out.ensure(sh, k, exp, now);
             }
         }
     }
@@ -3245,7 +3332,7 @@ impl FwClient {
                 }
                 sh.upsert_dns(k, exp, owner, Some(owner), now);
                 sh.unconfirm(&k);
-                out.ensure(&mut sh, k, exp - now);
+                out.ensure(&mut sh, k, exp, now);
             }
             moved_allows
         };
@@ -3586,15 +3673,17 @@ impl FwClient {
                 let exp = now + u64::from(t).min(cap);
                 let owner_text = k.src.map(|s| s.to_string()).unwrap_or_default();
                 let mac = k.src.and_then(|s| self.neighbours.mac_of(&s));
-                // A stored allow of another device than the address's own (the table's, or the
-                // one it was last seen with: [`Self::owner_mac`]; not under a dispute) covers the
-                // key: the entry can be that allow's, left from before the address moved (its
-                // move not handled yet), and isn't a DNS grant to take in. The reconcile deletes
-                // it; the replay gives the address's own device its allows as committed.
-                if let Some(m) = k.src.and_then(|s| self.owner_mac(&s)).filter(|m| !is_disputed(m))
-                    && stored
-                        .get(&k)
-                        .is_some_and(|os| os.iter().any(|&o| o != owner_of_mac(&m)))
+                #[cfg(test)]
+                self.after_seed_read(&k);
+                // One read of the table decides both whether the entry is taken in and whose it
+                // is. Where a stored IP allow covers the key, the entry can be that allow's, left
+                // from before the address moved (its move not handled yet), and isn't a DNS grant
+                // to take in unless the address is, in this read, the device's whose allows all
+                // of those are: not another device's, nor no device's (a grant nobody owns serves
+                // whoever holds the address next). The reconcile deletes it; the replay gives the
+                // address's own device its allows as committed.
+                if let Some(owners) = stored.get(&k)
+                    && !mac.is_some_and(|m| owners.iter().all(|&o| o == owner_of_mac(&m)))
                 {
                     continue;
                 }
@@ -3988,23 +4077,23 @@ impl FwClient {
                         None => break,
                     }
                 }
-                // An `ensure` that waited in the queue (behind a batch whose acks were slow, say)
-                // carries the expiry it was queued for, not that long past it: its timeout is
-                // rebased to now. One whose expiry has passed meanwhile isn't sent (it would put
-                // back, for a moment at least, an entry that has ended), and fails.
+                // An `ensure` goes out with the whole seconds left now to the deadline it was
+                // worked out for ([`Op::until`]), never more than it was queued with: however long
+                // it waited (behind a batch whose acks were slow, for the queue, before it was
+                // queued, while the ops before it were completed), the kernel's entry ends by
+                // then. One with less than a second left isn't sent (it would put back, for a
+                // moment at least, an entry that has ended): it fails.
                 if k == OpKind::Ensure {
-                    let now = self.now_s();
+                    let now = self.mono_ms();
                     let mut sent = Vec::with_capacity(batch.len());
                     for mut op in batch {
-                        if op.queued > 0 {
-                            let waited = now.saturating_sub(op.queued);
-                            match u64::from(op.timeout_s).checked_sub(waited).filter(|&t| t >= 1) {
-                                Some(t) => op.timeout_s = u32::try_from(t).unwrap_or(op.timeout_s),
-                                None => {
-                                    self.complete(op, &OpResult::Failed("expired before it was sent".into()));
-                                    continue;
-                                }
+                        if op.until > 0 {
+                            let left = (op.until - 1).saturating_mul(1000).saturating_sub(now) / 1000;
+                            if left < 1 {
+                                self.complete(op, &OpResult::Failed("expired before it was sent".into()));
+                                continue;
                             }
+                            op.timeout_s = op.timeout_s.min(u32::try_from(left).unwrap_or(u32::MAX));
                         }
                         sent.push(op);
                     }
@@ -4110,6 +4199,7 @@ impl FwClient {
             if self.needed() && !self.state.load().connected {
                 self.note_reachable(false);
             }
+            self.retry_short_replay();
             if last_prune.elapsed() >= Duration::from_secs(30) {
                 last_prune = Instant::now();
                 self.prune();
@@ -7942,7 +8032,7 @@ mod tests {
                         .await
                     );
                     assert!(ops_on(f, &key(xs[64], dst)).is_empty(), "the 65th waits");
-                    c.skew_s.fetch_add(30, Relaxed);
+                    c.skew_ms.fetch_add(30_000, Relaxed);
                     pause.notify_one();
                 });
                 r
@@ -8061,6 +8151,210 @@ mod tests {
             c.shadow().get(&k).is_none(),
             "no room: b's allow stays committed only"
         );
+    }
+
+    /// An `ensure` goes out with the whole seconds left to its deadline when it is actually sent
+    /// (#134), however long it waited behind a slow batch: half a second left, it isn't sent
+    /// and its grant fails; a second and a half left, it goes out with one second; a bulk resend
+    /// (a reconcile's) waiting 30 s goes out with what is left of its key's expiry.
+    #[tokio::test]
+    async fn an_ensure_is_sent_with_the_whole_seconds_left_to_its_deadline() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let (dev, other) = ("02:00:00:00:00:0a", "02:00:00:00:00:0b");
+        let key = |i: u8| pkey(&format!("192.168.1.10{i}"), &format!("100.100.100.18{i}"));
+        let ensures = |k: &FwKey| -> Vec<u32> {
+            ops_on(&f, k)
+                .into_iter()
+                .filter(|(e, _)| *e)
+                .map(|(_, t)| t)
+                .collect()
+        };
+        for (i, ms_before, sent) in [(1u8, 500u64, None), (2, 1500, Some(1u32))] {
+            let (first, k) = (key(i), key(i + 4));
+            let pause = Arc::new(Notify::new());
+            f.st().pause_ensure = Some(Arc::clone(&pause));
+            let (xs, ks) = ([first.src.unwrap()], [k.src.unwrap()]);
+            // A first grant's ack is held; the second grant's `ensure` waits behind it until the
+            // clock is `ms_before` its deadline.
+            let (r1, r2) = tokio::join!(c.grant_allow(other, &xs, first.dst, 600), async {
+                assert!(until(Duration::from_secs(5), || !ops_on(&f, &first).is_empty()).await);
+                let (r, ()) = tokio::join!(c.grant_allow(dev, &ks, k.dst, 59), async {
+                    assert!(until(Duration::from_secs(5), || c.shadow().allow_mark(&k).is_some()).await);
+                    let exp = c.shadow().get(&k).unwrap().exp();
+                    let target = (exp - 1) * 1000 - ms_before;
+                    c.skew_ms.fetch_add(target - c.mono_ms(), Relaxed);
+                    pause.notify_one();
+                });
+                r
+            });
+            r1.unwrap();
+            match sent {
+                None => {
+                    assert!(r2.is_err(), "less than a second left: refused");
+                    assert!(ensures(&k).is_empty(), "never sent: {:?}", ops_on(&f, &k));
+                }
+                Some(t) => {
+                    r2.unwrap();
+                    assert_eq!(ensures(&k), [t]);
+                }
+            }
+        }
+        // A bulk resend for a key the map holds 120 s more, queued behind a slow batch while
+        // 30 s pass.
+        let (first, k) = (key(3), key(7));
+        c.grant_allow(dev, &[k.src.unwrap()], k.dst, 120).await.unwrap();
+        let exp = c.shadow().get(&k).unwrap().exp();
+        let before = ensures(&k).len();
+        let pause = Arc::new(Notify::new());
+        f.st().pause_ensure = Some(Arc::clone(&pause));
+        let xs = [first.src.unwrap()];
+        let (r, ()) = tokio::join!(c.grant_allow(other, &xs, first.dst, 600), async {
+            assert!(until(Duration::from_secs(5), || !ops_on(&f, &first).is_empty()).await);
+            let (failed, ()) = tokio::join!(c.send_bulk(vec![(OpKind::Ensure, k)]), async {
+                c.skew_ms.fetch_add(30_000, Relaxed);
+                pause.notify_one();
+            });
+            assert_eq!(failed, 0);
+        });
+        r.unwrap();
+        let resent = ensures(&k)[before..].to_vec();
+        let left = ((exp - 1) * 1000).saturating_sub(c.mono_ms()) / 1000;
+        assert!(
+            resent.len() == 1 && (88..=90).contains(&resent[0]) && u64::from(resent[0]) <= left + 1,
+            "{resent:?}, {left} s left"
+        );
+    }
+
+    /// A change done with its grants, undone or finished, leaves none of their staged writes in
+    /// progress (#134): an earlier grant's on a key a later grant staged on top of included, and a
+    /// grant refused inside the change. At the bound of writes in progress, a grant is refused
+    /// rather than any in progress dropped; once some finish, grants go ahead again.
+    #[tokio::test]
+    async fn a_changes_staged_writes_are_all_retired_and_bounded() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let a = "02:00:00:00:00:0a";
+        let key = |i: u8| pkey(&format!("192.168.1.11{i}"), "100.100.100.190");
+        let grant = |k: FwKey, secs: u64| {
+            let c = &c;
+            async move { c.grant_staged(a, &[k.src.unwrap()], k.dst, secs).await }
+        };
+        let in_progress = || c.shadow().stages_in_progress();
+        // Stacked, then undone; stacked, then finished.
+        for finish in [false, true] {
+            let k = key(u8::from(finish));
+            let g1 = grant(k, 600).await.unwrap();
+            let g2 = grant(k, 900).await.unwrap();
+            assert_eq!(in_progress(), 2);
+            if finish {
+                c.finish_grants(&[g1, g2]);
+            } else {
+                c.undo_grants(&[g1, g2]);
+            }
+            assert_eq!(in_progress(), 0, "finish: {finish}");
+        }
+        // A grant refused inside the change, on top of an earlier one, then the change's undo.
+        let k = key(2);
+        let g1 = grant(k, 600).await.unwrap();
+        f.st().fail_src.push(k.src.unwrap());
+        assert!(grant(k, 900).await.is_err());
+        f.st().fail_src.clear();
+        assert_eq!(in_progress(), 1);
+        c.undo_grants(&[g1]);
+        assert_eq!(in_progress(), 0);
+        // The bound: all but one place taken by writes in progress (another change's).
+        let k = key(3);
+        let g = grant(k, 600).await.unwrap();
+        let held = g.staged[0].mark;
+        let filler = |i: u32| FwKey {
+            set: SetId::P4,
+            src: Some(IpAddr::from((0x0c00_0000 | i).to_be_bytes())),
+            dst: "100.100.100.191".parse().unwrap(),
+        };
+        let marks: Vec<(FwKey, u64)> = {
+            let now = c.now_s();
+            let mut sh = c.shadow();
+            (0..(shadow::MAX_ACTIVE_STAGES - 2) as u32)
+                .map(|i| {
+                    (
+                        filler(i),
+                        sh.stage_allow(filler(i), now + 600, owner_of("filler"), now),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(in_progress(), shadow::MAX_ACTIVE_STAGES - 1);
+        let two = [key(4).src.unwrap(), key(5).src.unwrap()];
+        assert_eq!(
+            c.grant_staged(a, &two, key(4).dst, 600).await.unwrap_err(),
+            "too many grants in progress"
+        );
+        assert!(c.shadow().stage_active(held), "the one in progress stays");
+        assert_eq!(in_progress(), shadow::MAX_ACTIVE_STAGES - 1);
+        {
+            let mut sh = c.shadow();
+            for (k, m) in &marks[..10] {
+                sh.end_stage(k, *m);
+            }
+        }
+        let g2 = c.grant_staged(a, &two, key(4).dst, 600).await.unwrap();
+        c.undo_grants(&[g, g2]);
+        assert!(!c.shadow().stage_active(held));
+    }
+
+    /// The stored allows' replay keeps within each device's share and the set's room, slots
+    /// reserved for answers in flight included (#134): a key it would add past them stays out,
+    /// and a later replay, asked for again on its own, gives it its entry once there is room.
+    #[tokio::test]
+    async fn replay_keeps_within_the_share_and_comes_back_once_there_is_room() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let b = "02:00:00:00:00:0b";
+        let owner_b = owner_of(b);
+        let k = pkey("192.168.1.120", "100.100.100.200");
+        commit(&c, "a-1", b, &[k.src.unwrap()], k.dst, 600);
+        let filler = |i: u32| FwKey {
+            set: SetId::P4,
+            src: Some(IpAddr::from((0x0d00_0000 | i).to_be_bytes())),
+            dst: "100.100.100.201".parse().unwrap(),
+        };
+        // b's share full but for one place, which an answer in flight has reserved.
+        {
+            let now = c.now_s();
+            let mut sh = c.shadow();
+            let mut i = 0;
+            while sh.share_of(owner_b, SetId::P4) < SHARE - 1 {
+                sh.upsert_dns(filler(i), now + 3000, owner_b, None, now);
+                i += 1;
+            }
+            sh.reserve(owner_b, SetId::P4);
+        }
+        c.replay_allows();
+        assert!(c.shadow().get(&k).is_none(), "no room");
+        assert_eq!(c.shadow().share_of(owner_b, SetId::P4), SHARE - 1);
+        assert!(c.replay_short.load(Relaxed));
+        // Not asked for again before its time; then asked for, and still no room.
+        c.replay_due.store(false, Relaxed);
+        c.retry_short_replay();
+        assert!(!c.replay_due.load(Relaxed));
+        c.skew_ms.fetch_add(REPLAY_RETRY_S * 1000, Relaxed);
+        c.retry_short_replay();
+        assert!(c.replay_due.swap(false, Relaxed), "asked for again");
+        c.replay_allows();
+        assert!(c.shadow().get(&k).is_none());
+        // The answer's reservation ends: the next replay takes the place.
+        c.shadow().release(owner_b, SetId::P4);
+        c.skew_ms.fetch_add(REPLAY_RETRY_S * 1000, Relaxed);
+        c.retry_short_replay();
+        assert!(c.replay_due.swap(false, Relaxed));
+        c.replay_allows();
+        assert!(c.holds_allow(b, &k));
+        assert_eq!(c.shadow().share_of(owner_b, SetId::P4), SHARE);
+        assert!(!c.replay_short.load(Relaxed));
     }
 
     /// The stored allows' replay leaves a key with the device whose allow the map holds there

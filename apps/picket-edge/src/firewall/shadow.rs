@@ -172,12 +172,13 @@ pub struct Shadow {
     /// The last mark given out.
     last_mark: u64,
     /// The marks of staged writes whose change hasn't finished with them yet
-    /// ([`Shadow::end_stage`]), at most [`MAX_ACTIVE_STAGES`]: past it the oldest counts as
-    /// finished (an undo then goes by what was committed).
-    active_stages: std::collections::BTreeSet<u64>,
+    /// ([`Shadow::end_stage`]), at most [`MAX_ACTIVE_STAGES`]: a grant that would stage past it
+    /// is refused ([`Shadow::stage_room`]), and none in progress is dropped.
+    active_stages: std::collections::HashSet<u64>,
 }
 
-/// Most staged writes in progress at once ([`Shadow::stage_allow`], README §2 Bounded).
+/// Most staged writes in progress at once ([`Shadow::stage_allow`], README §2 Bounded): more than
+/// any one change's grants stage.
 pub const MAX_ACTIVE_STAGES: usize = 65_536;
 
 /// Most keys of one set whose removal before the seed is kept ([`Shadow::note_unseeded_revocation`],
@@ -455,11 +456,23 @@ impl Shadow {
         self.upsert(k, 0, Some(allow_exp), owner, now);
         self.last_mark += 1;
         self.allow_marks.insert(k, self.last_mark);
-        if self.active_stages.len() >= MAX_ACTIVE_STAGES {
-            self.active_stages.pop_first();
+        // Within the bound a grant checked for ([`Self::stage_room`]); past it (never, then), the
+        // write isn't known as in progress, and an undo goes by what was committed.
+        if self.active_stages.len() < MAX_ACTIVE_STAGES {
+            self.active_stages.insert(self.last_mark);
         }
-        self.active_stages.insert(self.last_mark);
         self.last_mark
+    }
+
+    /// Whether `n` more staged writes fit within [`MAX_ACTIVE_STAGES`].
+    pub fn stage_room(&self, n: usize) -> bool {
+        self.active_stages.len().saturating_add(n) <= MAX_ACTIVE_STAGES
+    }
+
+    /// How many staged writes are in progress (tests: none left behind).
+    #[cfg(test)]
+    pub fn stages_in_progress(&self) -> usize {
+        self.active_stages.len()
     }
 
     /// Whether the staged write `mark` is still in progress: its change hasn't finished with it.
