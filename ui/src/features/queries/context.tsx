@@ -108,6 +108,28 @@ function DescribeSingleThrough({ through }: { through: SingleThrough }) {
   return <>no profile</>;
 }
 
+function DescribeMacOverride({ override }: { override: { profile: string; entry: string; macClient: string } }) {
+  if (override.entry && override.entry === override.macClient) {
+    return (
+      <>
+        listed on another client entry such as <SafeText mono>{override.entry}</SafeText> (profile <SafeText mono>{override.profile}</SafeText>)
+      </>
+    );
+  }
+  if (override.entry) {
+    return (
+      <>
+        listed on another client entry such as <SafeText mono>{override.macClient}</SafeText>, giving profile <SafeText mono>{override.profile}</SafeText> through <SafeText mono>{override.entry}</SafeText>
+      </>
+    );
+  }
+  return (
+    <>
+      listed on another client entry such as <SafeText mono>{override.macClient}</SafeText> and admitted by profile <SafeText mono>{override.profile}</SafeText>
+    </>
+  );
+}
+
 /** Which profile the client list as it is now gives the record's source, beside the profile the edge applied then. */
 export function WhyProfile({ r }: { r: LogDetail }) {
   const clients = useEntities("clients");
@@ -122,6 +144,14 @@ export function WhyProfile({ r }: { r: LogDetail }) {
   // From the record's own source address and the name the edge logged, in the edge's order.
   const now = ready ? chooseProfile({ device: r.device, address: r.source_addr }, clients.data, profiles.data, settings.data.settings.default_profile ?? null, networks.data) : null;
   const same = now?.profileId === r.profile;
+  const activeMacOverride =
+    now?.possibleMacOverrides?.find((o) => o.profile === r.profile) ?? now?.possibleMacOverride;
+  const feasiblePathMatchesApplied =
+    same ||
+    now?.possibleRangeFallback?.profile === r.profile ||
+    Boolean(now?.possibleRangeFallback?.dependsOnMac) ||
+    (now?.possibleMacOverrides?.some((o) => o.profile === r.profile) ?? false) ||
+    now?.possibleMacOverride?.profile === r.profile;
   const encrypted = r.proto === "doh" || r.proto === "dot";
   return (
     <Panel title="Why this profile" description="The edge chose the profile when it answered, from the device and the client list it had then. It does not report which entry it used; this compares with the client list as it is now, in the order the edge uses: the entry that lists the device's MAC, then the entries whose source ranges hold the address (the most specific first), then the default profile.">
@@ -236,25 +266,31 @@ export function WhyProfile({ r }: { r: LogDetail }) {
                 ) : (
                   ", the default profile: no client entry names this source"
                 )}
-                {now.possibleMacOverride && (
+                {now.possibleRangeFallback && (
                   <>
-                    {" "}— unless the device&apos;s MAC (not held by the record) is now{" "}
-                    {now.possibleMacOverride.entry && now.possibleMacOverride.entry === now.possibleMacOverride.macClient ? (
+                    {" "}— or, if the record was historically named by a source range without that MAC,{" "}
+                    {now.possibleRangeFallback.dependsOnMac ? (
                       <>
-                        listed on another client entry such as <SafeText mono>{now.possibleMacOverride.entry}</SafeText> (profile <SafeText mono>{now.possibleMacOverride.profile}</SafeText>)
+                        it depends on the device&apos;s MAC (profile <SafeText mono>{now.possibleRangeFallback.dependsOnMac.profile}</SafeText> admits an unconfigured MAC)
                       </>
-                    ) : now.possibleMacOverride.entry ? (
+                    ) : now.possibleRangeFallback.profile ? (
                       <>
-                        listed on another client entry such as <SafeText mono>{now.possibleMacOverride.macClient}</SafeText>, giving profile <SafeText mono>{now.possibleMacOverride.profile}</SafeText> through <SafeText mono>{now.possibleMacOverride.entry}</SafeText>
+                        profile <SafeText mono>{now.possibleRangeFallback.profile}</SafeText> through <DescribeSingleThrough through={now.possibleRangeFallback.through} />
                       </>
                     ) : (
-                      <>
-                        listed on another client entry such as <SafeText mono>{now.possibleMacOverride.macClient}</SafeText> and admitted by profile <SafeText mono>{now.possibleMacOverride.profile}</SafeText>
-                      </>
+                      "it now gets no profile (refused)"
                     )}
                   </>
                 )}
-                {!now.possibleMacOverride && now.alternateMacAttribution && (
+                {activeMacOverride && (
+                  <>
+                    {now.possibleRangeFallback
+                      ? " — or, if the device's MAC (not held by the record) is now "
+                      : " — unless the device's MAC (not held by the record) is now "}
+                    <DescribeMacOverride override={activeMacOverride} />
+                  </>
+                )}
+                {!activeMacOverride && now.alternateMacAttribution && (
                   <>
                     {" "}(or through{" "}
                     {now.alternateMacAttribution.entry && now.alternateMacAttribution.entry === now.alternateMacAttribution.macClient ? (
@@ -273,45 +309,36 @@ export function WhyProfile({ r }: { r: LogDetail }) {
                     )
                   </>
                 )}
-                {!now.possibleMacOverride && now.possibleRangeFallback && (
+              </span>
+            ) : activeMacOverride ? (
+              <span>
+                {now?.possibleRangeFallback ? (
                   <>
-                    {" "}— or, if the record was historically named by a source range without that MAC,{" "}
+                    No profile by MAC entry
                     {now.possibleRangeFallback.dependsOnMac ? (
                       <>
-                        it depends on the device&apos;s MAC (profile <SafeText mono>{now.possibleRangeFallback.dependsOnMac.profile}</SafeText> admits an unconfigured MAC)
+                        {" "}— or, if the record was historically named by a source range without that MAC, it depends on the device&apos;s MAC (profile <SafeText mono>{now.possibleRangeFallback.dependsOnMac.profile}</SafeText> admits an unconfigured MAC)
                       </>
                     ) : now.possibleRangeFallback.profile ? (
                       <>
-                        profile <SafeText mono>{now.possibleRangeFallback.profile}</SafeText> through <DescribeSingleThrough through={now.possibleRangeFallback.through} />
+                        {" "}— or, if the record was historically named by a source range without that MAC, profile <SafeText mono>{now.possibleRangeFallback.profile}</SafeText> through <DescribeSingleThrough through={now.possibleRangeFallback.through} />
                       </>
                     ) : (
-                      "it now gets no profile (refused)"
+                      ""
                     )}
-                  </>
-                )}
-              </span>
-            ) : now?.possibleMacOverride ? (
-              <span>
-                No profile by source range (
-                {now.defaultPassedOver === "not_admitted"
-                  ? "the default profile does not admit this address without a matching MAC"
-                  : now.defaultPassedOver === "profile_missing"
-                    ? "the default profile does not exist"
-                    : now.passedOver.length > 0
-                      ? "no client entry that names it gives it a profile, and no default profile is set"
-                      : "no client entry names it, and no default profile is set"}
-                ), unless the device&apos;s MAC (not held by the record) is now{" "}
-                {now.possibleMacOverride.entry && now.possibleMacOverride.entry === now.possibleMacOverride.macClient ? (
-                  <>
-                    listed on another client entry such as <SafeText mono>{now.possibleMacOverride.entry}</SafeText> (profile <SafeText mono>{now.possibleMacOverride.profile}</SafeText>).
-                  </>
-                ) : now.possibleMacOverride.entry ? (
-                  <>
-                    listed on another client entry such as <SafeText mono>{now.possibleMacOverride.macClient}</SafeText>, giving profile <SafeText mono>{now.possibleMacOverride.profile}</SafeText> through <SafeText mono>{now.possibleMacOverride.entry}</SafeText>.
+                    , unless the device&apos;s MAC (not held by the record) is now <DescribeMacOverride override={activeMacOverride} />.
                   </>
                 ) : (
                   <>
-                    listed on another client entry such as <SafeText mono>{now.possibleMacOverride.macClient}</SafeText> and admitted by profile <SafeText mono>{now.possibleMacOverride.profile}</SafeText>.
+                    No profile by source range (
+                    {now?.defaultPassedOver === "not_admitted"
+                      ? "the default profile does not admit this address without a matching MAC"
+                      : now?.defaultPassedOver === "profile_missing"
+                        ? "the default profile does not exist"
+                        : now && now.passedOver.length > 0
+                          ? "no client entry that names it gives it a profile, and no default profile is set"
+                          : "no client entry names it, and no default profile is set"}
+                    ), unless the device&apos;s MAC (not held by the record) is now <DescribeMacOverride override={activeMacOverride} />.
                   </>
                 )}
               </span>
@@ -352,7 +379,7 @@ export function WhyProfile({ r }: { r: LogDetail }) {
           ))}
         </ul>
       )}
-      {ready && !same && !now?.dependsOnMac && !now?.possibleMacOverride && now?.possibleRangeFallback?.profile !== r.profile && !now?.possibleRangeFallback?.dependsOnMac && (
+      {ready && !feasiblePathMatchesApplied && !now?.dependsOnMac && (
         <Explain className="mt-3">
           This differs from the profile applied then. That does not have to be a change: the client list, a profile&apos;s admitted sources or the default profile may have been edited since, and the record does not hold the device&apos;s MAC, so an
           entry that lists MACs is found by the name the edge logged{encrypted ? "; and a device that asks over DoH or DoT can reach a profile's own address, whatever the client list says" : ""}. The device&apos;s page under{" "}

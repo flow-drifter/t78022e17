@@ -64,11 +64,15 @@ export interface ProfileChoice {
     altEntry?: string;
   };
   /**
-   * Set when the named client still owns the winning source range at this address, yet a hidden MAC
-   * from this historical query could now be listed on another client entry whose MAC match (or
-   * MAC-based admission) would yield a different profile today.
+   * Set when a hidden MAC from this historical query could now be listed on another client entry
+   * whose MAC match (or MAC-based admission) would yield a different profile today.
    */
   possibleMacOverride?: { profile: string; entry: string; macClient: string };
+  /**
+   * Distinct-profile configured MAC alternatives (preserving MAC owner `macClient` vs profile
+   * supplier `entry`) across all eligible configured MAC clients other than the matched entry.
+   */
+  possibleMacOverrides?: { profile: string; entry: string; macClient: string }[];
   /**
    * Set when a configured MAC path yields the same effective profile as `profileId` through a
    * different supplier than `through` (e.g. a configured MAC owner vs the default profile).
@@ -203,9 +207,11 @@ export function chooseProfile(
     choicePassedOver: readonly PassedOver[],
   ): {
     conflict: { profile: string; entry: string; macClient: string; ownerIdx: number; stopPos: number } | null;
+    possibleMacOverrides: { profile: string; entry: string; macClient: string }[];
     alternateMacAttribution: { entry: string; macClient: string } | undefined;
     annotatedPassedOver: PassedOver[];
     unconditionalPassedOver: PassedOver[];
+    annotatePassedOver: (list: readonly PassedOver[]) => PassedOver[];
   } => {
     const ipAdmittedCache = new Map<string, boolean>();
     const profileAdmitsIp = (profileId: string): boolean => {
@@ -285,9 +291,19 @@ export function chooseProfile(
     };
 
     let conflict: { profile: string; entry: string; macClient: string; ownerIdx: number; stopPos: number } | null = null;
+    const overridesByProfile = new Map<string, { profile: string; entry: string; macClient: string }>();
     let alternateMacAttribution: { entry: string; macClient: string } | undefined;
     let minStopPos = Number.POSITIVE_INFINITY;
     const admittedRangeEntries = new Set<string>();
+
+    const recordOverride = (profile: string, entry: string, macClient: string, ownerIdx: number, stopPos: number) => {
+      if (!conflict) {
+        conflict = { profile, entry, macClient, ownerIdx, stopPos };
+      }
+      if (!overridesByProfile.has(profile)) {
+        overridesByProfile.set(profile, { profile, entry, macClient });
+      }
+    };
 
     for (const [configuredMac, ownerIdx] of compiled.macOwner) {
       if (skipOwnerIdx !== undefined && ownerIdx === skipOwnerIdx) continue;
@@ -299,12 +315,11 @@ export function chooseProfile(
           if (admitted) {
             minStopPos = -1;
             const ownerName = owner.name ?? "";
-            if (!conflict && owner.profile !== choiceProfileId) {
-              conflict = { profile: owner.profile, entry: ownerName, macClient: ownerName, ownerIdx, stopPos: -1 };
-            } else if (!alternateMacAttribution && owner.profile === choiceProfileId && isDifferentSameProfileSupplier("mac", ownerName)) {
+            if (owner.profile !== choiceProfileId) {
+              recordOverride(owner.profile, ownerName, ownerName, ownerIdx, -1);
+            } else if (!alternateMacAttribution && isDifferentSameProfileSupplier("mac", ownerName)) {
               alternateMacAttribution = { entry: ownerName, macClient: ownerName };
             }
-            if (conflict && choicePassedOver.length === 0) break;
             continue;
           }
           if (parsedIp === null && (rule.v4Pieces.length > 0 || rule.v6Pieces.length > 0)) continue;
@@ -315,16 +330,14 @@ export function chooseProfile(
         if (ft.pos < minStopPos) minStopPos = ft.pos;
         if (ft.entry) admittedRangeEntries.add(ft.entry);
         const ownerName = owner?.name ?? "";
-        if (!conflict && ft.profile !== choiceProfileId) {
-          conflict = { profile: ft.profile, entry: ft.entry, macClient: ownerName, ownerIdx, stopPos: ft.pos };
+        if (ft.profile !== choiceProfileId) {
+          recordOverride(ft.profile, ft.entry, ownerName, ownerIdx, ft.pos);
         } else if (
           !alternateMacAttribution &&
-          ft.profile === choiceProfileId &&
           isDifferentSameProfileSupplier(ft.entry ? "range" : "default", ft.entry)
         ) {
           alternateMacAttribution = { entry: ft.entry, macClient: ownerName };
         }
-        if (conflict && choicePassedOver.length === 0) break;
         continue;
       }
       if (parsedIp === null && defaultProfile) {
@@ -333,15 +346,16 @@ export function chooseProfile(
           continue;
         }
       }
-      if (!conflict && ipFallbackProfile !== choiceProfileId) {
-        conflict = {
-          profile: ipFallbackProfile ?? choiceProfileId ?? "",
-          entry: ipFallbackEntry,
-          macClient: owner?.name ?? "",
-          ownerIdx,
-          stopPos: ipWinnerPos,
-        };
-        if (choicePassedOver.length === 0) break;
+      if (ipFallbackProfile !== null) {
+        const ownerName = owner?.name ?? "";
+        if (ipFallbackProfile !== choiceProfileId) {
+          recordOverride(ipFallbackProfile, ipFallbackEntry, ownerName, ownerIdx, ipWinnerPos);
+        } else if (
+          !alternateMacAttribution &&
+          isDifferentSameProfileSupplier(ipFallbackEntry ? "range" : "default", ipFallbackEntry)
+        ) {
+          alternateMacAttribution = { entry: ipFallbackEntry, macClient: ownerName };
+        }
       }
     }
 
@@ -366,28 +380,38 @@ export function chooseProfile(
       return false;
     };
 
-    let rangeCursor = 0;
-    const annotatedPassedOver: PassedOver[] = choicePassedOver.map((p) => {
-      let pos: number | undefined;
-      for (let k = rangeCursor; k < byRangeAll.length; k++) {
-        const match = byRangeAll[k];
-        const c = match ? compiled.clients[match.index] : undefined;
-        if (c && (c.name ?? "") === p.entry) {
-          pos = k;
-          rangeCursor = k + 1;
-          break;
+    const annotatePassedOver = (list: readonly PassedOver[]): PassedOver[] => {
+      let rangeCursor = 0;
+      return list.map((p) => {
+        let pos: number | undefined;
+        for (let k = rangeCursor; k < byRangeAll.length; k++) {
+          const match = byRangeAll[k];
+          const c = match ? compiled.clients[match.index] : undefined;
+          if (c && (c.name ?? "") === p.entry) {
+            pos = k;
+            rangeCursor = k + 1;
+            break;
+          }
         }
-      }
-      if (p.why === "not_admitted" && p.profile && (admittedRangeEntries.has(p.entry) || profileAdmitsEligibleConfiguredMac(p.profile))) {
-        return { ...p, conditionalOnMac: true, conditionalReason: "mac_admits" };
-      }
-      if (pos !== undefined && pos > minStopPos) {
-        return { ...p, conditionalOnMac: true, conditionalReason: "bypassed_by_mac" };
-      }
-      return p;
-    });
+        if (p.why === "not_admitted" && p.profile && (admittedRangeEntries.has(p.entry) || profileAdmitsEligibleConfiguredMac(p.profile))) {
+          return { ...p, conditionalOnMac: true, conditionalReason: "mac_admits" };
+        }
+        if (pos !== undefined && pos > minStopPos) {
+          return { ...p, conditionalOnMac: true, conditionalReason: "bypassed_by_mac" };
+        }
+        return p;
+      });
+    };
+    const annotatedPassedOver = annotatePassedOver(choicePassedOver);
     const unconditionalPassedOver = annotatedPassedOver.filter((p) => !p.conditionalOnMac);
-    return { conflict, alternateMacAttribution, annotatedPassedOver, unconditionalPassedOver };
+    return {
+      conflict,
+      possibleMacOverrides: [...overridesByProfile.values()],
+      alternateMacAttribution,
+      annotatedPassedOver,
+      unconditionalPassedOver,
+      annotatePassedOver,
+    };
   };
 
   const buildMacConflictPassedOver = (ownerIdx: number, stopPos: number): PassedOver[] => {
@@ -419,14 +443,19 @@ export function chooseProfile(
       return choice;
     }
     const skipOwnerIdx = historicalClientName ? undefined : namedIdx >= 0 ? namedIdx : undefined;
-    const { conflict, alternateMacAttribution, annotatedPassedOver, unconditionalPassedOver } = analyzeHiddenConfiguredMacs(
-      choice.profileId,
-      choice.through,
-      skipOwnerIdx,
-      choice.passedOver,
-    );
+    const { conflict, possibleMacOverrides, alternateMacAttribution, annotatedPassedOver, unconditionalPassedOver } =
+      analyzeHiddenConfiguredMacs(
+        choice.profileId,
+        choice.through,
+        skipOwnerIdx,
+        choice.passedOver,
+      );
     if (choice.dependsOnMac) {
-      return { ...choice, passedOver: annotatedPassedOver };
+      return {
+        ...choice,
+        passedOver: annotatedPassedOver,
+        ...(possibleMacOverrides.length > 0 ? { possibleMacOverrides } : {}),
+      };
     }
     if (historicalClientName) {
       // Historically logged under a removed or moved range-named client: any configured MAC whose
@@ -440,6 +469,7 @@ export function chooseProfile(
           through: { kind: "none" },
           passedOver: unconditionalPassedOver,
           ...(hasPathDiff ? { pathPassedOver: { mac: macPathPassed, range: annotatedPassedOver } } : {}),
+          ...(possibleMacOverrides.length > 0 ? { possibleMacOverrides } : {}),
           dependsOnMac: {
             profile: conflict.profile,
             entry: conflict.entry,
@@ -461,6 +491,7 @@ export function chooseProfile(
         ...choice,
         passedOver: annotatedPassedOver,
         possibleMacOverride: { profile: conflict.profile, entry: conflict.entry, macClient: conflict.macClient },
+        possibleMacOverrides,
       };
     }
     return {
@@ -527,15 +558,57 @@ export function chooseProfile(
   };
 
   const attachHistoricalRangeFallback = (choice: ProfileChoice): ProfileChoice => {
-    if (loggedMac !== null || !macEntry || choice.dependsOnMac || choice.through.kind === "mac_or_shadowed_range_entry") {
+    // Concrete explicit-MAC records (`loggedMac !== null`) definitely carried that MAC: fast path.
+    if (loggedMac !== null || !macEntry || choice.through.kind === "mac_or_shadowed_range_entry") {
       return choice;
     }
     const fallback = evalMacLessRangePath(macEntry.name ?? "");
-    const differs =
-      fallback.dependsOnMac !== undefined ||
-      fallback.profile !== choice.profileId ||
-      !sameSingleThrough(choice.through, fallback.through);
-    return differs ? { ...choice, possibleRangeFallback: fallback } : choice;
+    const hasOtherConfiguredMacOwners = compiled.macOwner.size > ownedNamedMacs.length;
+    let annotatedChoicePassed = choice.passedOver;
+    let annotatedFallback = fallback;
+    let macConflict: { profile: string; entry: string; macClient: string } | null = null;
+    let macOverrides: { profile: string; entry: string; macClient: string }[] = [];
+    let altMacAttr: { entry: string; macClient: string } | undefined;
+
+    if (hasOtherConfiguredMacOwners) {
+      const hidden = analyzeHiddenConfiguredMacs(choice.profileId, choice.through, namedIdx, choice.passedOver);
+      annotatedChoicePassed = hidden.annotatedPassedOver;
+      if (fallback.passedOver.length > 0) {
+        annotatedFallback = { ...fallback, passedOver: hidden.annotatePassedOver(fallback.passedOver) };
+      }
+      if (hidden.conflict) {
+        macConflict = {
+          profile: hidden.conflict.profile,
+          entry: hidden.conflict.entry,
+          macClient: hidden.conflict.macClient,
+        };
+        macOverrides = hidden.possibleMacOverrides;
+      } else {
+        altMacAttr = hidden.alternateMacAttribution;
+      }
+    }
+
+    const rangeDiffers = choice.dependsOnMac
+      ? annotatedFallback.profile !== null || annotatedFallback.dependsOnMac !== undefined
+      : annotatedFallback.dependsOnMac !== undefined ||
+        annotatedFallback.profile !== choice.profileId ||
+        !sameSingleThrough(choice.through, annotatedFallback.through);
+
+    if (
+      !rangeDiffers &&
+      !macConflict &&
+      !altMacAttr &&
+      annotatedChoicePassed === choice.passedOver
+    ) {
+      return choice;
+    }
+    return {
+      ...choice,
+      passedOver: annotatedChoicePassed,
+      ...(rangeDiffers ? { possibleRangeFallback: annotatedFallback } : {}),
+      ...(macConflict ? { possibleMacOverride: macConflict, possibleMacOverrides: macOverrides } : {}),
+      ...(!macConflict && altMacAttr ? { alternateMacAttribution: altMacAttr } : {}),
+    };
   };
 
   if (macOrShadowedRange) {
@@ -664,7 +737,14 @@ export function chooseProfile(
         passedOver,
       });
     }
-    if (t) return { profileId: null, through: { kind: "none" }, passedOver, dependsOnMac: { profile: t.dependsOnMac, entry: macEntry.name ?? "", reason: t.reason } };
+    if (t) {
+      return attachHistoricalRangeFallback({
+        profileId: null,
+        through: { kind: "none" },
+        passedOver,
+        dependsOnMac: { profile: t.dependsOnMac, entry: macEntry.name ?? "", reason: t.reason },
+      });
+    }
   }
 
   const byRange = macIdx !== undefined ? byRangeAll.filter((x) => x.index !== macIdx) : byRangeAll;
@@ -685,12 +765,14 @@ export function chooseProfile(
       );
     }
     if (t) {
-      return finish({
-        profileId: null,
-        through: { kind: "none" },
-        passedOver,
-        dependsOnMac: { profile: t.dependsOnMac, entry: dependsEntryName || (entry.name ?? ""), reason: t.reason },
-      });
+      return attachHistoricalRangeFallback(
+        finish({
+          profileId: null,
+          through: { kind: "none" },
+          passedOver,
+          dependsOnMac: { profile: t.dependsOnMac, entry: dependsEntryName || (entry.name ?? ""), reason: t.reason },
+        }),
+      );
     }
   }
 
@@ -704,12 +786,14 @@ export function chooseProfile(
     });
     if (a.status === "admitted") return attachHistoricalRangeFallback(finish({ profileId: defaultProfile, through: { kind: "default" }, passedOver }));
     if (a.status === "depends_on_mac") {
-      return finish({
-        profileId: null,
-        through: { kind: "none" },
-        passedOver,
-        dependsOnMac: { profile: defaultProfile, entry: dependsEntryName, reason: a.reason },
-      });
+      return attachHistoricalRangeFallback(
+        finish({
+          profileId: null,
+          through: { kind: "none" },
+          passedOver,
+          dependsOnMac: { profile: defaultProfile, entry: dependsEntryName, reason: a.reason },
+        }),
+      );
     }
     return attachHistoricalRangeFallback(finish({ profileId: null, through: { kind: "none" }, passedOver, defaultPassedOver: "not_admitted" }));
   }

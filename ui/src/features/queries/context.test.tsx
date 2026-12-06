@@ -11,6 +11,8 @@ import fixtures from "@/test/fixtures/core.json";
 import type { ClientDef, ConfigChange, LookupProviderDef, NetworkDef, ProfileDef, SourceRef } from "@/api/types";
 import { entryKind } from "@/features/networks/model";
 import { chooseProfile } from "./chooser";
+import { CompiledAdmissions, compileClients, evaluateAt } from "@/features/devices/selection";
+import { parseIp } from "@/lib/net";
 import { bundlesOfProfile, profileChangesSince, versionAgainstHead } from "./context";
 
 const T = { timeout: 8000 };
@@ -514,6 +516,90 @@ describe("the profile the client list gives a source, in the edge's order (unit)
       },
       dependsOnMac: { profile: "allow-a", entry: "lan", macClient: "mac-owner", reason: "hidden_mac" },
     });
+
+    // 4) Historical name `room` now belongs to a MAC entry `[macA] -> Q`, while another client owns hidden MAC `macB`:
+    //    evaluate feasible configured MAC paths alongside MAC-less range fallback, preserve owner vs supplier,
+    //    keep same-profile alternate suppliers, qualify conditional denials, and retain explicit-MAC fast path.
+    const macB = "02:00:01:00:00:01";
+    const macC = "02:00:01:00:00:02";
+    const nets2: NetworkDef[] = [
+      ...nets,
+      { id: "bank-b", name: "BankB", entries: [macB], system: false },
+    ];
+    const profs2: ProfileDef[] = [
+      ...profs,
+      { id: "R" },
+      { id: "allow-b", admitted_sources: [{ network: "bank-b" }] },
+    ];
+    const macAWithOtherB = [
+      client("room", [macA], [], "Q"),
+      client("other-r", [macC], [], "R"),
+      client("other-p", [macB], [], "P"),
+      client("local", [], ["10.1.2.0/24"], "guest"),
+    ];
+    const resMacOther = chooseProfile({ device: "room", address: "10.1.2.3" }, macAWithOtherB, profs2, null, nets2);
+    expect(resMacOther).toMatchObject({
+      profileId: "Q",
+      through: { kind: "mac_entry", entry: "room" },
+      possibleRangeFallback: { profile: "guest", through: { kind: "range_entry", entry: "local", range: "10.1.2.0/24" } },
+      possibleMacOverride: { profile: "R", entry: "other-r", macClient: "other-r" },
+      possibleMacOverrides: [
+        { profile: "R", entry: "other-r", macClient: "other-r" },
+        { profile: "P", entry: "other-p", macClient: "other-p" },
+      ],
+    });
+    // Edge-selector equivalence across concrete (macA, ip), (null, ip), (macB, ip), (macC, ip):
+    const compOther = compileClients(macAWithOtherB);
+    const admOther = new CompiledAdmissions(compOther, { profiles: profs2, networks: nets2 });
+    const ip3 = parseIp("10.1.2.3");
+    expect(evaluateAt(compOther, admOther, macA, ip3, null).profileId).toBe("Q");
+    expect(evaluateAt(compOther, admOther, null, ip3, null).profileId).toBe("guest");
+    expect(evaluateAt(compOther, admOther, macB, ip3, null).profileId).toBe("P");
+    expect(evaluateAt(compOther, admOther, macC, ip3, null).profileId).toBe("R");
+
+    // Concrete explicit-MAC fast path: explicit `macA` never gains range fallback or hidden-MAC overrides.
+    const resExplicit = chooseProfile({ device: macA, address: "10.1.2.3" }, macAWithOtherB, profs2, null, nets2);
+    expect(resExplicit).toMatchObject({ profileId: "Q", through: { kind: "mac_entry", entry: "room" }, passedOver: [] });
+    expect(resExplicit.possibleRangeFallback).toBeUndefined();
+    expect(resExplicit.possibleMacOverride).toBeUndefined();
+    expect(resExplicit.possibleMacOverrides).toBeUndefined();
+    expect(resExplicit.alternateMacAttribution).toBeUndefined();
+
+    // Owner vs supplier + conditional denial on fallback path when `other` (`[macB] -> null`) falls through to `lan` (`allow-b`):
+    const ownerVsSupplier = [
+      client("room", [macA], [], "Q"),
+      client("other", [macB], [], null),
+      client("lan", [], ["10.1.2.0/24"], "allow-b"),
+      client("broad", [], ["10.0.0.0/8"], "reject"),
+    ];
+    const resOwnerSupplier = chooseProfile({ device: "room", address: "10.1.2.3" }, ownerVsSupplier, profs2, "office", nets2);
+    expect(resOwnerSupplier).toMatchObject({
+      profileId: "Q",
+      through: { kind: "mac_entry", entry: "room" },
+      possibleMacOverride: { profile: "allow-b", entry: "lan", macClient: "other" },
+      possibleMacOverrides: [{ profile: "allow-b", entry: "lan", macClient: "other" }],
+      possibleRangeFallback: {
+        profile: "office",
+        through: { kind: "default" },
+        passedOver: [
+          { entry: "lan", why: "not_admitted", profile: "allow-b", conditionalOnMac: true, conditionalReason: "mac_admits" },
+          { entry: "broad", why: "not_admitted", profile: "reject", conditionalOnMac: true, conditionalReason: "bypassed_by_mac" },
+        ],
+      },
+    });
+
+    // Same-profile alternate supplier when `other` (`[macB] -> Q`) gives the same profile as `room` (`[macA] -> Q`):
+    const sameProfMac = [
+      client("room", [macA], [], "Q"),
+      client("other", [macB], [], "Q"),
+    ];
+    const resSameMac = chooseProfile({ device: "room", address: "10.1.2.3" }, sameProfMac, profs2, "Q", nets2);
+    expect(resSameMac).toMatchObject({
+      profileId: "Q",
+      through: { kind: "mac_entry", entry: "room" },
+      alternateMacAttribution: { entry: "other", macClient: "other" },
+    });
+    expect(resSameMac.possibleMacOverride).toBeUndefined();
   });
 
   it("handles 4096-entry chooser lookups in bounded time without repeated range scans", () => {
@@ -984,6 +1070,117 @@ describe("the record's page", () => {
     expect(passedBypass).toHaveTextContent("broad names this source and sets the profile reject, which does not admit this address (only reached if no earlier entry matches by MAC).");
     expect(passedBypass.textContent).not.toContain("which does not admit it.");
     vBypassCurrent.unmount();
+
+    // 4) Normal query-page rendering for early uncertain unconfigured-MAC return (bafc6c22):
+    //    skipped narrower denial is qualified when a configured MAC owner could take precedence, plain otherwise.
+    const unconfMacOnly = { ...stock, id: "mac-only", name: "MacOnly", admitted_sources: [{ network: "unconf-bank" }] };
+    const netsBafc = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      { id: "unconf-bank", name: "UnconfBank", entries: ["02:00:00:00:00:91"], system: false },
+    ];
+    for (const withOwner of [true, false]) {
+      mockApi([
+        { method: "GET", path: "/profiles", body: page([stock, rejectProf, unconfMacOnly]) },
+        { method: "GET", path: "/networks", body: page(netsBafc) },
+        {
+          method: "GET",
+          path: "/clients",
+          body: page([
+            { name: record.device, position: 0, macs: [], source_ips: [`${record.source_addr}/32`], tags: [], profile: "reject" },
+            { name: "broad", position: 1, macs: [], source_ips: [cidr24], tags: [], profile: "mac-only" },
+            ...(withOwner ? [{ name: "mac-owner", position: 2, macs: ["02:00:00:00:00:92"], source_ips: [], tags: [], profile: "default" }] : []),
+          ]),
+        },
+      ]);
+      const vBafc = renderApp(`/queries/${recordId(2)}`);
+      const whyBafc = await panel("Why this profile");
+      const passedBafc = await within(whyBafc).findByRole("list", { name: "Client entries passed over" }, T);
+      if (withOwner) {
+        expect(passedBafc).toHaveTextContent(
+          `${record.device} names this source and sets the profile reject, which does not admit this address (only reached if no earlier entry matches by MAC).`,
+        );
+        expect(passedBafc.textContent).not.toContain("which does not admit it.");
+      } else {
+        expect(passedBafc).toHaveTextContent(`${record.device} names this source and sets the profile reject, which does not admit it.`);
+      }
+      vBafc.unmount();
+    }
+
+    // 5) Historical client name now belonging to MAC A (`other-prof`) with hidden configured MAC B on another client:
+    //    5a) Direct owner supplying `record.profile`: surfaces both range fallback and `other-match` and suppresses changed-profile notice.
+    const altMacB = "02:aa:bb:cc:dd:33";
+    const altMacC = "02:aa:bb:cc:dd:44";
+    const thirdProf = { ...stock, id: "third-prof", name: "Third", admitted_sources: [{ network: "everyone" }] };
+    const appliedByMacB = { ...stock, id: record.profile, name: "Applied", admitted_sources: [{ network: "bank-b" }] };
+    const netsMacB = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      { id: "bank-b", name: "BankB", entries: [altMacB], system: false },
+    ];
+    mockApi([
+      { method: "GET", path: "/profiles", body: page([stock, { ...stock, id: record.profile, name: "Applied" }, otherProf, thirdProf]) },
+      { method: "GET", path: "/networks", body: page(netsMacB) },
+      {
+        method: "GET",
+        path: "/clients",
+        body: page([
+          { name: record.device, position: 0, macs: [ownerMac], source_ips: [], tags: [], profile: "other-prof" },
+          { name: "other-diff", position: 1, macs: [altMacC], source_ips: [], tags: [], profile: "third-prof" },
+          { name: "other-match", position: 2, macs: [altMacB], source_ips: [], tags: [], profile: record.profile },
+          { name: "local", position: 3, macs: [], source_ips: [cidr24], tags: [], profile: "default" },
+        ]),
+      },
+    ]);
+    const vMacBDirect = renderApp(`/queries/${recordId(2)}`);
+    const whyMacBDirect = await panel("Why this profile");
+    const nowMacBDirect = (await within(whyMacBDirect).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    expect(nowMacBDirect).toHaveTextContent(`other-prof, through the client entry ${record.device} (it lists the device's MAC)`);
+    expect(nowMacBDirect).toHaveTextContent(`profile default through client entry local (its source range ${cidr24} holds the address)`);
+    expect(nowMacBDirect).toHaveTextContent(`listed on another client entry such as other-match (profile ${record.profile})`);
+    expect(whyMacBDirect).not.toHaveTextContent("This differs from the profile applied then.");
+    vMacBDirect.unmount();
+
+    //    5b) Owner (`mac-owner`, names-only) vs supplier (`range-supplier`, admitting MAC B with `record.profile`):
+    //        preserves both owner and supplier identities and suppresses changed-profile notice.
+    mockApi([
+      { method: "GET", path: "/profiles", body: page([stock, appliedByMacB, otherProf]) },
+      { method: "GET", path: "/networks", body: page(netsMacB) },
+      {
+        method: "GET",
+        path: "/clients",
+        body: page([
+          { name: record.device, position: 0, macs: [ownerMac], source_ips: [], tags: [], profile: "other-prof" },
+          { name: "mac-owner", position: 1, macs: [altMacB], source_ips: [], tags: [], profile: null },
+          { name: "range-supplier", position: 2, macs: [], source_ips: [cidr24], tags: [], profile: record.profile },
+        ]),
+      },
+    ]);
+    const vMacBOwnerSup = renderApp(`/queries/${recordId(2)}`);
+    const whyMacBOwnerSup = await panel("Why this profile");
+    const nowMacBOwnerSup = (await within(whyMacBOwnerSup).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    expect(nowMacBOwnerSup).toHaveTextContent(`listed on another client entry such as mac-owner, giving profile ${record.profile} through range-supplier`);
+    expect(whyMacBOwnerSup).not.toHaveTextContent("This differs from the profile applied then.");
+    vMacBOwnerSup.unmount();
+
+    //    5c) When NO feasible path (MAC A, MAC-less range fallback, nor hidden MAC B) matches `record.profile`:
+    //        still surfaces the difference explanation.
+    mockApi([
+      { method: "GET", path: "/profiles", body: page([stock, { ...stock, id: record.profile, name: "Applied" }, otherProf, thirdProf]) },
+      { method: "GET", path: "/networks", body: page(netsMacB) },
+      {
+        method: "GET",
+        path: "/clients",
+        body: page([
+          { name: record.device, position: 0, macs: [ownerMac], source_ips: [], tags: [], profile: "other-prof" },
+          { name: "other-diff", position: 1, macs: [altMacB], source_ips: [], tags: [], profile: "third-prof" },
+          { name: "local", position: 2, macs: [], source_ips: [cidr24], tags: [], profile: "default" },
+        ]),
+      },
+    ]);
+    const vMacBNoneMatch = renderApp(`/queries/${recordId(2)}`);
+    const whyMacBNoneMatch = await panel("Why this profile");
+    await within(whyMacBNoneMatch).findByText("By the client list now", { selector: "dt" }, T);
+    expect(whyMacBNoneMatch).toHaveTextContent("This differs from the profile applied then.");
+    vMacBNoneMatch.unmount();
   });
 
   it("names an entry that names the source and gives it no profile, instead of saying no entry names it", async () => {

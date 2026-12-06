@@ -340,6 +340,22 @@ export interface PossibleRangeFallthrough {
   hasUnknown: boolean;
 }
 
+export interface DraftReachability {
+  /** Whether this entry can directly name at least one future device (owns a MAC, or an uncovered native IP in its owned ranges). */
+  canName: boolean;
+  /**
+   * Whether `entry.profile` can take effect for at least one future query through this entry
+   * (either directly or by fallthrough from narrower/MAC entries). `"none"` when `entry.profile` is unset.
+   */
+  profile: "none" | "reachable" | "unreachable" | "unknown";
+  /** Cause of `"unknown"` profile reachability (unread profiles or networks). */
+  profileUnknownCause?: UnknownCause;
+  /** True when `entry` owns at least one range and strictly more specific ranges cover every native IP in its owned ranges. */
+  allOwnedRangesCoveredForNaming: boolean;
+  /** True when `entry` cannot name any device directly, yet its profile can still take effect by fallthrough. */
+  profileOnlyByFallthrough: boolean;
+}
+
 export interface ClientDraftImpact {
   draftIndex: number;
   /** Seen devices the draft names on one or more addresses (wins naming by MAC or most specific range). */
@@ -362,6 +378,10 @@ export interface ClientDraftImpact {
   permanentlyShadowed: boolean;
   /** Number of MACs and canonical prefixes owned by `saved` prior to this edit (0 when previously permanently shadowed). */
   savedOwnedMatchers: number;
+  /** Actual naming vs profile reachability of `draft` across its owned MACs and source ranges (accounting for split coverage and fallthrough). */
+  reachability: DraftReachability;
+  /** Actual naming vs profile reachability of `saved` prior to this edit. */
+  savedReachability: DraftReachability;
   /** Known admission status of `draft.profile` itself (e.g. `denies_all` for empty `admitted_sources: []`, or `unknown` when unread). */
   draftProfileStatus: ProfileStatus;
   /** Known admission status of `saved?.profile` against the pre-edit configuration. */
@@ -922,6 +942,342 @@ function findPossibleRangeFallthrough(
     if (st === "unknown") hasUnknown = true;
   }
   return { clients, hasUnknown };
+}
+
+/**
+ * Computes actual naming reachability and profile reachability for `entryIndex` across its owned
+ * MACs and IPv4/IPv6 source ranges, accounting for split coverage by several more-specific ranges,
+ * same-prefix ties, mapped IPv6 exclusion, profile admission, and fallthrough from narrower entries.
+ */
+function computeDraftReachability(
+  compiled: CompiledClients,
+  admissions: CompiledAdmissions,
+  entryIndex: number,
+  entry: ClientDef | undefined,
+): DraftReachability {
+  if (entryIndex < 0 || !entry) {
+    return {
+      canName: false,
+      profile: entry?.profile ? "unreachable" : "none",
+      allOwnedRangesCoveredForNaming: false,
+      profileOnlyByFallthrough: false,
+    };
+  }
+  const ownedMacs: string[] = [];
+  for (const [m, owner] of compiled.macOwner) {
+    if (owner === entryIndex) ownedMacs.push(m);
+  }
+  const forest = getPrefixForest(compiled);
+  const ownV4 = forest.v4NodesByClient.get(entryIndex) ?? [];
+  const ownV6 = forest.v6NodesByClient.get(entryIndex) ?? [];
+  const hasAnyOwnedRange = ownV4.length > 0 || ownV6.length > 0;
+
+  if (ownedMacs.length === 0 && !hasAnyOwnedRange) {
+    return {
+      canName: false,
+      profile: entry.profile ? "unreachable" : "none",
+      allOwnedRangesCoveredForNaming: false,
+      profileOnlyByFallthrough: false,
+    };
+  }
+
+  const hasUncoveredInFamily = <T,>(
+    nodes: readonly ForestNodeLike<T>[],
+    ownNodeIds: readonly number[],
+    ops: FamilyIntervalOps<T>,
+  ): boolean => {
+    for (const ownId of ownNodeIds) {
+      const u = nodes[ownId];
+      if (!u) continue;
+      const uNative = ops.nativeOf(u.interval);
+      if (uNative.length === 0) continue;
+      if (u.children.length === 0) return true;
+      const childIntervals: T[] = [];
+      for (const childId of u.children) {
+        const child = nodes[childId];
+        if (child) ops.appendDisjoint(childIntervals, ops.nativeOf(child.interval));
+      }
+      if (childIntervals.length === 0 || ops.split(uNative, childIntervals).remaining.length > 0) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const canNameByRange =
+    hasUncoveredInFamily(forest.v4Nodes, ownV4, V4_OPS) || hasUncoveredInFamily(forest.v6Nodes, ownV6, V6_OPS);
+  const canName = ownedMacs.length > 0 || canNameByRange;
+  const allOwnedRangesCoveredForNaming = hasAnyOwnedRange && !canNameByRange;
+
+  if (!entry.profile) {
+    return {
+      canName,
+      profile: "none",
+      allOwnedRangesCoveredForNaming,
+      profileOnlyByFallthrough: false,
+    };
+  }
+  if (!admissions.hasProfiles()) {
+    return {
+      canName,
+      profile: "unknown",
+      profileUnknownCause: "profiles",
+      allOwnedRangesCoveredForNaming,
+      profileOnlyByFallthrough: false,
+    };
+  }
+  const draftRule = admissions.getRuleInfo(entry.profile);
+  if (draftRule === null || draftRule.kind === "none") {
+    return {
+      canName,
+      profile: "unreachable",
+      allOwnedRangesCoveredForNaming,
+      profileOnlyByFallthrough: false,
+    };
+  }
+
+  let sawUnknownNetwork = false;
+  // 1) Owned MAC path: tried first before any range entry.
+  if (ownedMacs.length > 0) {
+    if (
+      draftRule.kind === "all" ||
+      draftRule.v4Pieces.length > 0 ||
+      draftRule.v6Pieces.length > 0 ||
+      (draftRule.macPieces.length > 0 && ownedMacs.some((m) => ruleHasMac(draftRule, m)))
+    ) {
+      return {
+        canName,
+        profile: "reachable",
+        allOwnedRangesCoveredForNaming,
+        profileOnlyByFallthrough: false,
+      };
+    }
+    if (draftRule.hasUnknownNetworks) sawUnknownNetwork = true;
+  }
+
+  // 2) Owned range path: check whether any native IP in an owned range escapes more-specific
+  //    descendants' admissions and can be admitted by `draftRule` (by IP or by MAC).
+  const checkFamilyProfileReach = <T,>(
+    nodes: readonly ForestNodeLike<T>[],
+    ownNodeIds: readonly number[],
+    ops: FamilyIntervalOps<T>,
+  ): "reachable" | "unknown" | "unreachable" => {
+    if (ownNodeIds.length === 0) return "unreachable";
+    const certainConsumed = new Map<number, T[]>();
+    const upperConsumed = new Map<number, T[]>();
+
+    const ensureSubtreeConsumed = (rootId: number) => {
+      if (certainConsumed.has(rootId)) return;
+      const stack: { id: number; expanded: boolean }[] = [{ id: rootId, expanded: false }];
+      while (stack.length > 0) {
+        const top = stack.pop();
+        if (!top) break;
+        if (certainConsumed.has(top.id)) continue;
+        const v = nodes[top.id];
+        if (!v) {
+          certainConsumed.set(top.id, []);
+          upperConsumed.set(top.id, []);
+          continue;
+        }
+        if (!top.expanded) {
+          stack.push({ id: top.id, expanded: true });
+          for (let i = v.children.length - 1; i >= 0; i--) {
+            const cid = v.children[i];
+            if (cid !== undefined && !certainConsumed.has(cid)) {
+              stack.push({ id: cid, expanded: false });
+            }
+          }
+          continue;
+        }
+        const vNative = ops.nativeOf(v.interval);
+        if (vNative.length === 0) {
+          certainConsumed.set(top.id, []);
+          upperConsumed.set(top.id, []);
+          continue;
+        }
+        const descCertain: T[] = [];
+        const descUpper: T[] = [];
+        for (const cid of v.children) {
+          const cc = certainConsumed.get(cid);
+          if (cc && cc.length > 0) ops.appendDisjoint(descCertain, cc);
+          const uc = upperConsumed.get(cid);
+          if (uc && uc.length > 0) ops.appendDisjoint(descUpper, uc);
+        }
+        if (v.range.index === entryIndex) {
+          certainConsumed.set(top.id, descCertain);
+          upperConsumed.set(top.id, descUpper);
+          continue;
+        }
+        const other = compiled.clients[v.range.index];
+        if (!other?.profile) {
+          certainConsumed.set(top.id, descCertain);
+          upperConsumed.set(top.id, descUpper);
+          continue;
+        }
+        const rule = admissions.getRuleInfo(other.profile);
+        if (rule === null || rule.kind === "none") {
+          certainConsumed.set(top.id, descCertain);
+          upperConsumed.set(top.id, descUpper);
+          continue;
+        }
+        if (rule.kind === "all") {
+          certainConsumed.set(top.id, vNative);
+          upperConsumed.set(top.id, vNative);
+          continue;
+        }
+        const availCertain = descCertain.length > 0 ? ops.split(vNative, descCertain).remaining : vNative;
+        const sp = availCertain.length > 0 ? ops.splitRule(availCertain, rule) : { intersected: false, admitted: [] as T[], remaining: [] as T[] };
+        const nextCertain = sp.intersected ? (sp.remaining.length === 0 ? vNative : ops.union(descCertain, sp.admitted)) : descCertain;
+        const nextUpper = rule.hasUnknownNetworks
+          ? vNative
+          : sp.intersected
+            ? sp.remaining.length === 0
+              ? vNative
+              : ops.union(descUpper, sp.admitted)
+            : descUpper;
+        certainConsumed.set(top.id, nextCertain);
+        upperConsumed.set(top.id, nextUpper);
+      }
+    };
+
+    const collectMacDescNodes = (rootId: number): { native: T[]; rule: CompiledProfileAdmission }[] => {
+      const out: { native: T[]; rule: CompiledProfileAdmission }[] = [];
+      const root = nodes[rootId];
+      if (!root || root.children.length === 0) return out;
+      const stack = [...root.children];
+      while (stack.length > 0) {
+        const nid = stack.pop();
+        if (nid === undefined) continue;
+        const v = nodes[nid];
+        if (!v) continue;
+        for (const cid of v.children) stack.push(cid);
+        if (v.range.index === entryIndex) continue;
+        const other = compiled.clients[v.range.index];
+        if (!other?.profile) continue;
+        const rule = admissions.getRuleInfo(other.profile);
+        if (rule && rule.kind === "rules" && rule.macPieces.length > 0) {
+          const native = ops.nativeOf(v.interval);
+          if (native.length > 0) out.push({ native, rule });
+        }
+      }
+      return out;
+    };
+
+    let familyUnknown = false;
+    for (const ownId of ownNodeIds) {
+      const u = nodes[ownId];
+      if (!u) continue;
+      const uNative = ops.nativeOf(u.interval);
+      if (uNative.length === 0) continue;
+
+      let possibleAvail: T[];
+      let certainAvail: T[];
+      if (u.children.length === 0) {
+        possibleAvail = uNative;
+        certainAvail = uNative;
+      } else {
+        const descCertain: T[] = [];
+        const descUpper: T[] = [];
+        for (const cid of u.children) {
+          ensureSubtreeConsumed(cid);
+          const cc = certainConsumed.get(cid);
+          if (cc && cc.length > 0) ops.appendDisjoint(descCertain, cc);
+          const uc = upperConsumed.get(cid);
+          if (uc && uc.length > 0) ops.appendDisjoint(descUpper, uc);
+        }
+        possibleAvail = descCertain.length > 0 ? ops.split(uNative, descCertain).remaining : uNative;
+        if (possibleAvail.length === 0) continue;
+        certainAvail = descUpper.length > 0 ? ops.split(uNative, descUpper).remaining : uNative;
+      }
+
+      if (draftRule.kind === "all") {
+        if (certainAvail.length > 0) return "reachable";
+        familyUnknown = true;
+        continue;
+      }
+
+      // Check IP admission on reachable portion of `u`.
+      if (certainAvail.length > 0 && ops.splitRule(certainAvail, draftRule).intersected) {
+        return "reachable";
+      }
+      if (ops.splitRule(possibleAvail, draftRule).intersected) {
+        familyUnknown = true;
+      }
+
+      // Check MAC admission on reachable portion of `u` when IP alone did not admit.
+      if (draftRule.macPieces.length > 0) {
+        const macDescs = collectMacDescNodes(ownId);
+        for (const piece of draftRule.macPieces) {
+          for (const m of piece) {
+            const ownerIdx = compiled.macOwner.get(m);
+            if (ownerIdx === entryIndex) continue;
+            const ownerProfile = ownerIdx !== undefined ? compiled.clients[ownerIdx]?.profile : undefined;
+            const ownerRule = ownerProfile ? admissions.getRuleInfo(ownerProfile) : null;
+            if (ownerRule && (ownerRule.kind === "all" || ruleHasMac(ownerRule, m))) continue;
+
+            let remPoss = ownerRule && ownerRule.kind === "rules" ? ops.splitRule(possibleAvail, ownerRule).remaining : possibleAvail;
+            if (remPoss.length === 0) continue;
+            let remCert = ownerRule?.hasUnknownNetworks
+              ? []
+              : ownerRule && ownerRule.kind === "rules"
+                ? ops.splitRule(certainAvail, ownerRule).remaining
+                : certainAvail;
+
+            for (const d of macDescs) {
+              if (!ruleHasMac(d.rule, m)) continue;
+              remPoss = ops.split(remPoss, d.native).remaining;
+              if (remPoss.length === 0) {
+                remCert = [];
+                break;
+              }
+              if (remCert.length > 0) remCert = ops.split(remCert, d.native).remaining;
+            }
+            if (remCert.length > 0) return "reachable";
+            if (remPoss.length > 0) familyUnknown = true;
+          }
+        }
+      }
+
+      if (draftRule.hasUnknownNetworks) {
+        familyUnknown = true;
+      }
+    }
+    return familyUnknown ? "unknown" : "unreachable";
+  };
+
+  const v4Reach = checkFamilyProfileReach(forest.v4Nodes, ownV4, V4_OPS);
+  if (v4Reach === "reachable") {
+    return {
+      canName,
+      profile: "reachable",
+      allOwnedRangesCoveredForNaming,
+      profileOnlyByFallthrough: !canName,
+    };
+  }
+  const v6Reach = checkFamilyProfileReach(forest.v6Nodes, ownV6, V6_OPS);
+  if (v6Reach === "reachable") {
+    return {
+      canName,
+      profile: "reachable",
+      allOwnedRangesCoveredForNaming,
+      profileOnlyByFallthrough: !canName,
+    };
+  }
+  if (sawUnknownNetwork || v4Reach === "unknown" || v6Reach === "unknown") {
+    return {
+      canName,
+      profile: "unknown",
+      profileUnknownCause: "networks",
+      allOwnedRangesCoveredForNaming,
+      profileOnlyByFallthrough: false,
+    };
+  }
+  return {
+    canName,
+    profile: "unreachable",
+    allOwnedRangesCoveredForNaming,
+    profileOnlyByFallthrough: false,
+  };
 }
 
 function mayChangeAfterUnknown(
@@ -1809,6 +2165,8 @@ export function evaluateClientDraft(
   const savedProfileStatus = summarizeProfileStatus(saved?.profile ?? null, beforeAdmissions);
   const defaultProfileStatus = summarizeProfileStatus(defaultProfile, afterAdmissions, "settings");
   const savedDefaultProfileStatus = summarizeProfileStatus(defaultProfile, beforeAdmissions, "settings");
+  const reachability = computeDraftReachability(afterCompiled, afterAdmissions, draftIndex, draft);
+  const savedReachability = computeDraftReachability(beforeCompiled, beforeAdmissions, savedIndex, saved);
   const possibleRangeFallthrough = findPossibleRangeFallthrough(afterCompiled, afterAdmissions, draftIndex, draft);
   const savedPossibleRangeFallthrough = findPossibleRangeFallthrough(beforeCompiled, beforeAdmissions, savedIndex, saved);
 
@@ -1832,6 +2190,8 @@ export function evaluateClientDraft(
       ownedMatchers,
       permanentlyShadowed,
       savedOwnedMatchers,
+      reachability,
+      savedReachability,
       draftProfileStatus,
       savedProfileStatus,
       defaultProfileStatus,
@@ -2031,6 +2391,8 @@ export function evaluateClientDraft(
     ownedMatchers,
     permanentlyShadowed,
     savedOwnedMatchers,
+    reachability,
+    savedReachability,
     draftProfileStatus,
     savedProfileStatus,
     defaultProfileStatus,

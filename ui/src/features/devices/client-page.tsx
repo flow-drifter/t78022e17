@@ -395,7 +395,18 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
       if (impact.savedProfileStatus.kind === "denies_all") return ` Before this change: ${saved.profile} (admits no sources; fell through).`;
       if (impact.savedProfileStatus.kind === "missing") return ` Before this change: ${saved.profile} (does not exist; fell through).`;
       if (impact.savedProfileStatus.kind === "unknown") return ` Before this change: ${saved.profile} (admission not known yet).`;
+      if (impact.savedReachability.profile === "unreachable") {
+        return !impact.savedReachability.canName
+          ? " Before this change: covered by more specific source ranges."
+          : ` Before this change: ${saved.profile} (did not admit any reachable address or MAC; fell through).`;
+      }
+      if (impact.savedReachability.profile === "unknown") {
+        return ` Before this change: ${saved.profile} (reachability not known yet).`;
+      }
       return ` Before this change: ${saved.profile}.`;
+    }
+    if (impact.savedOwnedMatchers > 0 && !impact.savedReachability.canName) {
+      return " Before this change: covered by more specific source ranges.";
     }
     const prevDefault = describeDefaultFallback(impact.savedDefaultProfileStatus, def);
     if (impact.savedPossibleRangeFallthrough.clients.length > 0) {
@@ -412,6 +423,7 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
   });
 
   const hasPossibleMacNaming = impact.unknown.some((x) => x.addresses.some((a) => a.namingUncertainByMac === true));
+  const coveredForNaming = !impact.permanentlyShadowed && impact.validMatchers > 0 && !impact.reachability.canName;
 
   const namingLine =
     draft.macs.length === 0 && draft.source_ips.length === 0
@@ -420,23 +432,29 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
         ? "None of its MAC addresses or source ranges is complete and valid yet, so it names no device."
         : impact.permanentlyShadowed
           ? "Every MAC address and source range on this entry is already owned earlier in the list, so it cannot name devices directly unless the list order or earlier entries change."
-          : impact.named.length > 0
-            ? `It names ${atLeast}${impact.named.length} seen ${impact.named.length === 1 ? "device" : "devices"}: ${formatList(namedDisplayLabels, 6)}.`
-            : hasPossibleMacNaming
-              ? partial
-                ? impact.profileOnly.length > 0
-                  ? `Whether it names any of the first ${loadedCount} seen devices loaded depends on unknown MAC addresses (more exist in the retained query log).`
-                  : `Whether it names any of the first ${loadedCount} seen devices loaded depends on unknown MAC addresses (more exist in the retained query log). It still applies to any other matching device.`
-                : impact.profileOnly.length > 0
-                  ? "Whether it names any seen device depends on unknown MAC addresses."
-                  : "Whether it names any seen device depends on unknown MAC addresses. It still applies to any other matching device."
-              : partial
-                ? impact.profileOnly.length > 0
-                  ? `It names none of the first ${loadedCount} seen devices loaded (more exist in the retained query log).`
-                  : `It names none of the first ${loadedCount} seen devices loaded (more exist in the retained query log). It still applies to any other matching device.`
-                : impact.profileOnly.length > 0
-                  ? "It names no device seen in the retained query log."
-                  : "It names no device seen in the retained query log. It still applies to a device that matches later.";
+          : coveredForNaming
+            ? impact.reachability.profile === "reachable"
+              ? "More specific source ranges already cover every address on this entry, so it cannot name devices directly; it can still supply its profile by fallthrough."
+              : impact.reachability.profile === "unknown"
+                ? "More specific source ranges already cover every address on this entry, so it cannot name devices directly; whether it can supply its profile by fallthrough is not known yet."
+                : "More specific source ranges already cover every address on this entry, so it cannot name devices directly unless those entries change."
+            : impact.named.length > 0
+              ? `It names ${atLeast}${impact.named.length} seen ${impact.named.length === 1 ? "device" : "devices"}: ${formatList(namedDisplayLabels, 6)}.`
+              : hasPossibleMacNaming
+                ? partial
+                  ? impact.profileOnly.length > 0
+                    ? `Whether it names any of the first ${loadedCount} seen devices loaded depends on unknown MAC addresses (more exist in the retained query log).`
+                    : `Whether it names any of the first ${loadedCount} seen devices loaded depends on unknown MAC addresses (more exist in the retained query log). It still applies to any other matching device.`
+                  : impact.profileOnly.length > 0
+                    ? "Whether it names any seen device depends on unknown MAC addresses."
+                    : "Whether it names any seen device depends on unknown MAC addresses. It still applies to any other matching device."
+                : partial
+                  ? impact.profileOnly.length > 0
+                    ? `It names none of the first ${loadedCount} seen devices loaded (more exist in the retained query log).`
+                    : `It names none of the first ${loadedCount} seen devices loaded (more exist in the retained query log). It still applies to any other matching device.`
+                  : impact.profileOnly.length > 0
+                    ? "It names no device seen in the retained query log."
+                    : "It names no device seen in the retained query log. It still applies to a device that matches later.";
 
   let knownProfileOnlyDevices = 0;
   const knownProfileOnlyLabels: string[] = [];
@@ -643,6 +661,30 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
         if (impact.draftProfileStatus.kind === "missing") {
           return `Profile ${draft.profile} does not exist, so queries fall through instead of using it.${beforeLabel}`;
         }
+        if (impact.reachability.profile === "unreachable") {
+          if (coveredForNaming) {
+            if (referencedByProfiles.length > 0) {
+              const refNames = formatList(
+                referencedByProfiles.map((p) => p.name || p.id || ""),
+                4,
+              );
+              const refVerb = referencedByProfiles.length === 1 ? "references" : "reference";
+              return `More specific entries already handle every address it covers, so profile ${draft.profile} cannot take effect through this entry; its source ranges still affect profile admission because ${refNames} ${refVerb} this client in admitted sources.${beforeLabel}`;
+            }
+            return `More specific entries already handle every address it covers, so profile ${draft.profile} cannot take effect through this entry unless those entries change.${beforeLabel}`;
+          }
+          return `Profile ${draft.profile} does not admit any reachable address or MAC on this entry, so queries fall through instead of using it.${beforeLabel}`;
+        }
+        if (impact.reachability.profile === "unknown") {
+          return coveredForNaming
+            ? `Whether profile ${draft.profile} can take effect by fallthrough is not known yet (${unknownCauseText(impact.reachability.profileUnknownCause ?? "networks")}).${beforeLabel}`
+            : `Whether profile ${draft.profile} applies is not known yet (${unknownCauseText(impact.reachability.profileUnknownCause ?? "networks")}).${beforeLabel}`;
+        }
+        if (coveredForNaming) {
+          return impact.draftProfileStatus.kind === "conditional"
+            ? `Queries that fall through narrower entries get the profile ${draft.profile} when its admitted sources allow them; otherwise they fall through further.${beforeLabel}`
+            : `Queries that fall through narrower entries get the profile ${draft.profile}.${beforeLabel}`;
+        }
         if (impact.draftProfileStatus.kind === "conditional") {
           return `Devices this entry reaches get the profile ${draft.profile} when its admitted sources allow them; otherwise queries fall through.${beforeLabel}`;
         }
@@ -672,6 +714,17 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
       return `Effective protection for named devices: ${summarizeLabeledOutcomes(namedSlots)}.${beforeLabel}`;
     }
     if (namedSlots.length === 0) {
+      if (coveredForNaming) {
+        if (referencedByProfiles.length > 0) {
+          const refNames = formatList(
+            referencedByProfiles.map((p) => p.name || p.id || ""),
+            4,
+          );
+          const refVerb = referencedByProfiles.length === 1 ? "references" : "reference";
+          return `It assigns no profile and cannot name devices directly, but its source ranges still affect profile admission because ${refNames} ${refVerb} this client in admitted sources.${beforeLabel}`;
+        }
+        return `It assigns no profile and cannot name devices directly while more specific source ranges cover all of its addresses.${beforeLabel}`;
+      }
       const rangeFallthrough = impact.possibleRangeFallthrough;
       if (rangeFallthrough.clients.length > 0) {
         const fallthroughNames = formatList(rangeFallthrough.clients, 4);

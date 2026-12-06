@@ -1704,4 +1704,160 @@ describe("client draft impact preview (edge selection rules)", () => {
     expect(flattenedCalls.size).toBe(0);
     expect([...pieceSets].reduce((sum, s) => sum + s.size, 0)).toBe(128 + 129);
   });
+
+  it("computes actual draft naming vs profile reachability across split coverage, gaps, fallthrough, ties, alternate families, and admission", () => {
+    const macA = "02:00:00:00:00:aa";
+    const macU = "02:00:00:00:00:bb";
+    const nets: NetworkDef[] = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      { id: "only-v4-8", name: "OnlyV4_8", entries: ["10.0.0.0/8"], system: false },
+      { id: "only-10-0-10", name: "Only10_0_10", entries: ["10.0.0.0/10"], system: false },
+      { id: "only-mac-a", name: "OnlyMacA", entries: [macA], system: false },
+      { id: "only-mac-u", name: "OnlyMacU", entries: [macU], system: false },
+    ];
+    const profs: ProfileDef[] = [
+      { id: "default" },
+      { id: "p1" },
+      { id: "deny", admitted_sources: [] },
+      { id: "v4-8-only", admitted_sources: [{ network: "only-v4-8" }] },
+      { id: "quarter", admitted_sources: [{ network: "only-10-0-10" }] },
+      { id: "mac-a", admitted_sources: [{ network: "only-mac-a" }] },
+      { id: "mac-u", admitted_sources: [{ network: "only-mac-u" }] },
+      { id: "unread-net", admitted_sources: [{ network: "missing-net" }] },
+    ];
+    const ctx = { profiles: profs, networks: nets };
+
+    // 1) /8 -> p1 completely covered by two /9 clients admitting everyone: neither naming nor profile is reachable.
+    const twoNines = [
+      client("left", { source_ips: ["10.0.0.0/9"], profile: "default", position: 0 }),
+      client("right", { source_ips: ["10.128.0.0/9"], profile: "default", position: 1 }),
+    ];
+    const draft8 = client("broad", { source_ips: ["10.0.0.0/8"], profile: "p1" });
+    const resTwoNines = evaluateClientDraft(draft8, undefined, twoNines, [], "default", ctx);
+    expect(resTwoNines.permanentlyShadowed).toBe(false);
+    expect(resTwoNines.reachability).toEqual({
+      canName: false,
+      profile: "unreachable",
+      allOwnedRangesCoveredForNaming: true,
+      profileOnlyByFallthrough: false,
+    });
+    // Edge-selector equivalence: sample IPs across both halves never name or get `p1` from `broad`.
+    const cTwo = compileClients([...twoNines, draft8]);
+    const aTwo = new CompiledAdmissions(cTwo, ctx);
+    for (const ip of ["10.0.0.1", "10.127.255.254", "10.128.0.1", "10.255.255.254"]) {
+      const out = evaluateAt(cTwo, aTwo, null, parseIp(ip), "default");
+      expect(out.naming?.entry.name).not.toBe("broad");
+      expect(out.profileClient?.entry.name).not.toBe("broad");
+    }
+
+    // 2) Split coverage by several more-specific entries (/9 + two /10s): also unreachable for both naming and profile.
+    const splitThree = [
+      client("left", { source_ips: ["10.0.0.0/9"], profile: "default", position: 0 }),
+      client("q2", { source_ips: ["10.128.0.0/10"], profile: "default", position: 1 }),
+      client("q3", { source_ips: ["10.192.0.0/10"], profile: "default", position: 2 }),
+    ];
+    expect(evaluateClientDraft(draft8, undefined, splitThree, [], "default", ctx).reachability).toMatchObject({
+      canName: false,
+      profile: "unreachable",
+      allOwnedRangesCoveredForNaming: true,
+      profileOnlyByFallthrough: false,
+    });
+
+    // 3) Genuinely reachable gap (/9 + /10 leaving 10.192.0.0/10 uncovered): both naming and profile are reachable.
+    const withGap = splitThree.slice(0, 2);
+    expect(evaluateClientDraft(draft8, undefined, withGap, [], "default", ctx).reachability).toMatchObject({
+      canName: true,
+      profile: "reachable",
+      allOwnedRangesCoveredForNaming: false,
+      profileOnlyByFallthrough: false,
+    });
+    const cGap = compileClients([...withGap, draft8]);
+    const aGap = new CompiledAdmissions(cGap, ctx);
+    expect(evaluateAt(cGap, aGap, null, parseIp("10.192.0.1"), "default")).toMatchObject({
+      naming: { entry: { name: "broad" } },
+      profileId: "p1",
+      profileClient: { entry: { name: "broad" } },
+    });
+
+    // 4) Narrower fallthrough control (left /9 is names-only or denies all, right /9 admits everyone):
+    //    cannot name devices directly, yet `p1` IS reachable by fallthrough.
+    for (const leftProfile of [null, "deny", "quarter", "mac-a"] as const) {
+      const fallthroughClients = [
+        client("left", { source_ips: ["10.0.0.0/9"], profile: leftProfile, position: 0 }),
+        client("right", { source_ips: ["10.128.0.0/9"], profile: "default", position: 1 }),
+      ];
+      const resFt = evaluateClientDraft(draft8, undefined, fallthroughClients, [], "default", ctx);
+      expect(resFt.reachability).toEqual({
+        canName: false,
+        profile: "reachable",
+        allOwnedRangesCoveredForNaming: true,
+        profileOnlyByFallthrough: true,
+      });
+      const cFt = compileClients([...fallthroughClients, draft8]);
+      const aFt = new CompiledAdmissions(cFt, ctx);
+      const witnessIp = leftProfile === "quarter" ? "10.64.0.1" : "10.0.0.1";
+      expect(evaluateAt(cFt, aFt, null, parseIp(witnessIp), "default")).toMatchObject({
+        naming: { entry: { name: "left" } },
+        profileId: "p1",
+        profileClient: { entry: { name: "broad" } },
+      });
+    }
+
+    // 5) Same-prefix tie: earlier names-only /8 owns the canonical prefix permanently.
+    const sameTie = [client("first-8", { source_ips: ["10.0.0.0/8"], profile: null, position: 0 })];
+    const resTie = evaluateClientDraft(draft8, undefined, sameTie, [], "default", ctx);
+    expect(resTie.permanentlyShadowed).toBe(true);
+    expect(resTie.reachability).toMatchObject({ canName: false, profile: "unreachable" });
+
+    // 6) Alternate family: IPv4 /8 covered by two /9s + uncovered IPv6 /32.
+    const dualDraft = client("dual-broad", { source_ips: ["10.0.0.0/8", "2001:db8::/32"], profile: "p1" });
+    expect(evaluateClientDraft(dualDraft, undefined, twoNines, [], "default", ctx).reachability).toMatchObject({
+      canName: true,
+      profile: "reachable",
+      allOwnedRangesCoveredForNaming: false,
+      profileOnlyByFallthrough: false,
+    });
+    // When the draft profile admits ONLY IPv4 10.0.0.0/8 (covered by two /9s), IPv6 /32 can be named
+    // while the profile itself is unreachable!
+    const dualV4OnlyDraft = { ...dualDraft, profile: "v4-8-only" };
+    expect(evaluateClientDraft(dualV4OnlyDraft, undefined, twoNines, [], "default", ctx).reachability).toMatchObject({
+      canName: true,
+      profile: "unreachable",
+      allOwnedRangesCoveredForNaming: false,
+      profileOnlyByFallthrough: false,
+    });
+
+    // 7) MAC-restricted draft profile on a range: unreachable when the only admitted MAC is owned by an
+    //    entry admitting everyone; reachable when an unconfigured MAC can reach the range.
+    const ownerA = client("owner-a", { macs: [macA], profile: "default", position: 0 });
+    expect(
+      evaluateClientDraft(client("range-mac-a", { source_ips: ["10.0.0.0/8"], profile: "mac-a" }), undefined, [ownerA], [], null, ctx).reachability,
+    ).toMatchObject({ canName: true, profile: "unreachable" });
+    expect(
+      evaluateClientDraft(client("range-mac-u", { source_ips: ["10.0.0.0/8"], profile: "mac-u" }), undefined, [ownerA], [], null, ctx).reachability,
+    ).toMatchObject({ canName: true, profile: "reachable" });
+    // Unreachable when the narrower /9 child already admits that same MAC `macU` while the other /9 admits everyone.
+    expect(
+      evaluateClientDraft(
+        client("range-mac-u-blocked", { source_ips: ["10.0.0.0/8"], profile: "mac-u" }),
+        undefined,
+        [
+          client("left", { source_ips: ["10.0.0.0/9"], profile: "mac-u", position: 0 }),
+          client("right", { source_ips: ["10.128.0.0/9"], profile: "default", position: 1 }),
+        ],
+        [],
+        null,
+        ctx,
+      ).reachability,
+    ).toMatchObject({ canName: false, profile: "unreachable" });
+
+    // 8) Unread networks on a covering narrower /9 keep profile reachability explicitly unknown rather than unreachable.
+    const unreadNine = [
+      client("left", { source_ips: ["10.0.0.0/9"], profile: "unread-net", position: 0 }),
+      client("right", { source_ips: ["10.128.0.0/9"], profile: "default", position: 1 }),
+    ];
+    expect(
+      evaluateClientDraft(draft8, undefined, unreadNine, [], "default", { profiles: profs, networks: undefined }).reachability,
+    ).toMatchObject({ canName: false, profile: "unknown", profileUnknownCause: "networks" });
+  });
 });

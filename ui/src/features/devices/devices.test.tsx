@@ -1905,6 +1905,111 @@ describe("clients and the default profile", () => {
     v10b.unmount();
   });
 
+  it("uses actual range reachability on the client form for split coverage, narrower fallthrough, and reachable gaps", async () => {
+    const user = userEvent.setup();
+
+    // 1) New /8 -> p1 draft completely covered by two /9 clients admitting everyone must not promise p1 or future naming.
+    core([
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+      {
+        method: "GET",
+        path: "/clients",
+        pure: true,
+        body: {
+          items: [
+            { name: "left", position: 0, macs: [], source_ips: ["10.0.0.0/9"], profile: "default", tags: [] },
+            { name: "right", position: 1, macs: [], source_ips: ["10.128.0.0/9"], profile: "default", tags: [] },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, P1], next_cursor: null } },
+    ]);
+    const v1 = renderApp("/new/client");
+    const f1 = await screen.findByRole("form", { name: "New client" }, T);
+    await user.type(within(f1).getByLabelText(/Name/), "broad8");
+    await user.type(within(f1).getByLabelText("Source ranges"), "10.0.0.0/8{Enter}");
+    await user.click(within(f1).getByLabelText("Profile"));
+    await user.click(await screen.findByRole("option", { name: "Kids (p1)" }));
+    const impact1 = () => f1.querySelector("[data-slot=impact]") as HTMLElement;
+    await waitFor(
+      () =>
+        expect(impact1()).toHaveTextContent(
+          "More specific source ranges already cover every address on this entry, so it cannot name devices directly unless those entries change.",
+        ),
+      T,
+    );
+    expect(impact1()).toHaveTextContent(
+      "More specific entries already handle every address it covers, so profile p1 cannot take effect through this entry unless those entries change.",
+    );
+    expect(impact1()).not.toHaveTextContent("It still applies to a device that matches later");
+    expect(impact1()).not.toHaveTextContent("Their queries get the profile p1.");
+    v1.unmount();
+
+    // 2) Narrower fallthrough control (left /9 names-only, right /9 default): cannot name directly, CAN supply p1 by fallthrough.
+    core([
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+      {
+        method: "GET",
+        path: "/clients",
+        pure: true,
+        body: {
+          items: [
+            { name: "left", position: 0, macs: [], source_ips: ["10.0.0.0/9"], profile: null, tags: [] },
+            { name: "right", position: 1, macs: [], source_ips: ["10.128.0.0/9"], profile: "default", tags: [] },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, P1], next_cursor: null } },
+    ]);
+    const v2 = renderApp("/new/client");
+    const f2 = await screen.findByRole("form", { name: "New client" }, T);
+    await user.type(within(f2).getByLabelText(/Name/), "broad8-ft");
+    await user.type(within(f2).getByLabelText("Source ranges"), "10.0.0.0/8{Enter}");
+    await user.click(within(f2).getByLabelText("Profile"));
+    await user.click(await screen.findByRole("option", { name: "Kids (p1)" }));
+    const impact2 = () => f2.querySelector("[data-slot=impact]") as HTMLElement;
+    await waitFor(
+      () =>
+        expect(impact2()).toHaveTextContent(
+          "More specific source ranges already cover every address on this entry, so it cannot name devices directly; it can still supply its profile by fallthrough.",
+        ),
+      T,
+    );
+    expect(impact2()).toHaveTextContent("Queries that fall through narrower entries get the profile p1.");
+    expect(impact2()).not.toHaveTextContent("cannot take effect");
+    v2.unmount();
+
+    // 3) Genuinely reachable gap control (/9 + /10 leaving 10.192.0.0/10 uncovered): both naming and p1 remain reachable.
+    core([
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+      {
+        method: "GET",
+        path: "/clients",
+        pure: true,
+        body: {
+          items: [
+            { name: "left", position: 0, macs: [], source_ips: ["10.0.0.0/9"], profile: "default", tags: [] },
+            { name: "quarter", position: 1, macs: [], source_ips: ["10.128.0.0/10"], profile: "default", tags: [] },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, P1], next_cursor: null } },
+    ]);
+    const v3 = renderApp("/new/client");
+    const f3 = await screen.findByRole("form", { name: "New client" }, T);
+    await user.type(within(f3).getByLabelText(/Name/), "broad8-gap");
+    await user.type(within(f3).getByLabelText("Source ranges"), "10.0.0.0/8{Enter}");
+    await user.click(within(f3).getByLabelText("Profile"));
+    await user.click(await screen.findByRole("option", { name: "Kids (p1)" }));
+    const impact3 = () => f3.querySelector("[data-slot=impact]") as HTMLElement;
+    await waitFor(() => expect(impact3()).toHaveTextContent("It still applies to a device that matches later."), T);
+    expect(impact3()).toHaveTextContent("Their queries get the profile p1.");
+    v3.unmount();
+  });
+
   it("reorders the list, which decides which entry wins", async () => {
     const user = userEvent.setup();
     const { calls } = core();
