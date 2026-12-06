@@ -249,8 +249,8 @@ async fn source_gen(c: &Core, feed: &str) -> Option<i64> {
 
 async fn retention_pass(c: &Core) {
     use picket_core::retention::RetentionHook;
-    let hook = picket_core::feeds::retention::FeedRetention;
-    while hook.step(&c.state).await.unwrap() == Step::More {}
+    let hook = picket_core::feeds::retention::FeedRetention::of(&c.state);
+    while hook.step(&picket_core::retention::RetentionCx::of(&c.state)).await.unwrap() == Step::More {}
 }
 
 /// F1, F12: a held run confirmed after a re-ingest is applied under a new, newer id (the
@@ -2864,12 +2864,12 @@ async fn a_run_publishes_during_a_fold() {
     let before = testkit::view(&c.state, "fd").unwrap();
     assert_eq!(before.segs.len(), 2);
     // One step of the fold: it has read part of the store and published nothing.
-    assert!(maintain::step_with(&c.state, 50).await.unwrap());
+    assert!(maintain::step_with(&picket_core::feeds::maintain::MaintainCx::of(&c.state), 50).await.unwrap());
     assert_eq!(testkit::view(&c.state, "fd").unwrap().segs.len(), 2);
     save_and_run(&c, "fd", 3, format!("{second}late.example\n")).await;
     let during = testkit::view(&c.state, "fd").unwrap();
     assert_eq!(during.segs.len(), 3);
-    while maintain::step_with(&c.state, 50).await.unwrap() {}
+    while maintain::step_with(&picket_core::feeds::maintain::MaintainCx::of(&c.state), 50).await.unwrap() {}
     let after = testkit::view(&c.state, "fd").unwrap();
     assert_eq!(after.segs.len(), 2, "the fold's base, then the run's delta");
     assert!(

@@ -162,16 +162,73 @@ pub fn floor_of(v: &FeedView, recorded: &Recorded, pinned: Option<u64>, cut: i64
     floor
 }
 
+/// The stores' own handles (#18): the feed stores' and key sets' registries, and the merge, fold
+/// or scrub in progress.
+#[derive(Clone)]
+pub struct Stores {
+    entries: crate::entries::Entries,
+    keys: crate::compiler::keyset::Keys,
+    pub(super) slot: Arc<Maintain>,
+}
+
+impl Stores {
+    /// The stores of `entries` and `keys`, whose maintenance in progress is `slot`.
+    pub fn new(
+        entries: crate::entries::Entries,
+        keys: crate::compiler::keyset::Keys,
+        slot: Arc<Maintain>,
+    ) -> Self {
+        Self { entries, keys, slot }
+    }
+
+    /// Core's own.
+    pub fn of(state: &AppState) -> Self {
+        Self::new(
+            state.entries.clone(),
+            state.keys.clone(),
+            Arc::clone(&state.feeds.maintain),
+        )
+    }
+
+    /// What one step over these stores uses: `core.db` (`db`), and the retention step's clock and
+    /// settings.
+    pub fn cx(&self, db: &crate::db::Db, r: &crate::retention::RetentionCx) -> MaintainCx {
+        MaintainCx {
+            db: db.clone(),
+            clock: Arc::clone(&r.clock),
+            settings: Arc::clone(&r.settings),
+            stores: self.clone(),
+        }
+    }
+}
+
+/// What one step of the stores' maintenance reads and writes (#18): `core.db`, the clock, the
+/// settings as the step begins, and the [`Stores`].
+#[derive(Clone)]
+pub struct MaintainCx {
+    db: crate::db::Db,
+    clock: Arc<crate::clock::Clock>,
+    settings: Arc<crate::settings::Settings>,
+    stores: Stores,
+}
+
+impl MaintainCx {
+    /// Core's own, with its current settings.
+    pub fn of(state: &AppState) -> Self {
+        Stores::of(state).cx(&state.db, &crate::retention::RetentionCx::of(state))
+    }
+}
+
 /// The next store with a merge or a fold due, started. Deleted feeds' stores nothing names any
 /// more are removed on the way.
-async fn next(state: &AppState) -> Result<Option<Box<Work>>> {
-    let reg = state.entries.registry().clone();
-    let window = state.settings().retention.feed_entries.as_duration();
-    let cut = crate::util::window_start(state.clock.now(), window).as_microsecond();
+async fn next(cx: &MaintainCx) -> Result<Option<Box<Work>>> {
+    let reg = cx.stores.entries.registry().clone();
+    let window = cx.settings.retention.feed_entries.as_duration();
+    let cut = crate::util::window_start(cx.clock.now(), window).as_microsecond();
     let reg2 = reg.clone();
     // On the writer: the recorded runs are read, and a store removed, in order with the
     // commits that record runs and the publications that install views.
-    let pick = state
+    let pick = cx
         .db
         .write(move |c| {
             let reg = reg2;
@@ -259,8 +316,8 @@ fn file_name(seg: &Segment) -> String {
 
 /// The finished file takes the place of the segments it was made of, when they are still the
 /// store's (module docs).
-async fn publish(state: &AppState, work: Box<Work>, meta: SegMeta) -> Result<()> {
-    let reg = state.entries.registry().clone();
+async fn publish(cx: &MaintainCx, work: Box<Work>, meta: SegMeta) -> Result<()> {
+    let reg = cx.stores.entries.registry().clone();
     let Work {
         dir,
         feed,
@@ -283,7 +340,7 @@ async fn publish(state: &AppState, work: Box<Work>, meta: SegMeta) -> Result<()>
         drop(tmp);
         None
     } else {
-        let seq = state.db.write(|c| control::alloc_seq(c)).await?;
+        let seq = cx.db.write(|c| control::alloc_seq(c)).await?;
         let reg = reg.clone();
         let meta = meta.clone();
         let placed = tokio::task::spawn_blocking(move || -> Result<_> {
@@ -307,7 +364,7 @@ async fn publish(state: &AppState, work: Box<Work>, meta: SegMeta) -> Result<()>
     let names: Vec<String> = old.iter().map(|s| file_name(s)).collect();
     let feed2 = feed.clone();
     let records = meta.records;
-    let done = state
+    let done = cx
         .db
         .write(move |c| {
             // A file of the store failed a check meanwhile: its rebuild reads the files the
@@ -378,8 +435,9 @@ async fn publish(state: &AppState, work: Box<Work>, meta: SegMeta) -> Result<()>
 
 /// One of the files `segs` of store `dir` is lost or failed a check: the store is marked
 /// damaged, which starts its rebuild, when those are still its files.
-fn damaged(state: &AppState, dir: u64, feed: &str, segs: &[Arc<Segment>], e: &crate::store::StoreError) {
-    if state
+fn damaged(cx: &MaintainCx, dir: u64, feed: &str, segs: &[Arc<Segment>], e: &crate::store::StoreError) {
+    if cx
+        .stores
         .entries
         .registry()
         .found_damage_in(dir, segs, &e.to_string())
@@ -389,20 +447,16 @@ fn damaged(state: &AppState, dir: u64, feed: &str, segs: &[Arc<Segment>], e: &cr
 }
 
 /// One bounded step of the scrub; `Ok(true)` while a segment is being read or another is due.
-async fn scrub_step(state: &AppState) -> Result<bool> {
-    let slot = &state.feeds.maintain.scrub;
-    let reg = state.entries.registry().clone();
-    let now = state.clock.now().as_second();
+async fn scrub_step(cx: &MaintainCx) -> Result<bool> {
+    let slot = &cx.stores.slot.scrub;
+    let reg = cx.stores.entries.registry().clone();
+    let now = cx.clock.now().as_second();
     let taken = slot.lock().ok().and_then(|mut s| s.take());
     let work = match taken {
         Some(w) => w,
         None => {
             let before = now.saturating_sub(crate::util::sat_i64(SCRUB_EVERY.as_secs()));
-            let Some((dir, row)) = state
-                .db
-                .write(move |c| control::scrub_next(c, now, before))
-                .await?
-            else {
+            let Some((dir, row)) = cx.db.write(move |c| control::scrub_next(c, now, before)).await? else {
                 return Ok(false);
             };
             // The file as the store's view holds it; a store that changed since the row was
@@ -438,12 +492,11 @@ async fn scrub_step(state: &AppState) -> Result<bool> {
         }
         Ok(true) => {
             let Scrubbing { dir, file, .. } = *work;
-            state
-                .db
+            cx.db
                 .write(move |c| control::scrubbed(c, dir, &file, now))
                 .await?;
         }
-        Err(e) if e.is_damage() => damaged(state, work.dir, &work.feed, std::slice::from_ref(&work.seg), &e),
+        Err(e) if e.is_damage() => damaged(cx, work.dir, &work.feed, std::slice::from_ref(&work.seg), &e),
         Err(e) => {
             // A failure of the moment says nothing about the file: it is read again later,
             // and the segments that wait behind it are not held up.
@@ -452,8 +505,7 @@ async fn scrub_step(state: &AppState) -> Result<bool> {
             let again = now.saturating_sub(crate::util::sat_i64(
                 SCRUB_EVERY.saturating_sub(SCRUB_RETRY).as_secs(),
             ));
-            state
-                .db
+            cx.db
                 .write(move |c| control::scrubbed(c, dir, &file, again.max(1)))
                 .await?;
         }
@@ -463,11 +515,11 @@ async fn scrub_step(state: &AppState) -> Result<bool> {
 
 /// One bounded step of the key sets' scrub (module docs); `Ok(true)` while a file is being read
 /// or another is due.
-async fn scrub_key_step(state: &AppState) -> Result<bool> {
+async fn scrub_key_step(cx: &MaintainCx) -> Result<bool> {
     use crate::store::keys;
-    let slot = &state.feeds.maintain.key_scrub;
-    let reg = state.keys.registry().clone();
-    let now = state.clock.now().as_second();
+    let slot = &cx.stores.slot.key_scrub;
+    let reg = cx.stores.keys.registry().clone();
+    let now = cx.clock.now().as_second();
     let taken = slot.lock().ok().and_then(|mut s| s.take());
     let work = match taken {
         Some(w) => w,
@@ -476,7 +528,7 @@ async fn scrub_key_step(state: &AppState) -> Result<bool> {
             // A set marked damaged waits for its full build; its row says so once the mark is
             // written, and the scrub does not stop at it meanwhile.
             let skip: Vec<String> = reg.damaged().into_iter().map(|(b, _)| b).collect();
-            let Some((bundle, _, row)) = state.db.read(move |c| keys::scrub_next(c, before, &skip)).await?
+            let Some((bundle, _, row)) = cx.db.read(move |c| keys::scrub_next(c, before, &skip)).await?
             else {
                 return Ok(false);
             };
@@ -532,8 +584,7 @@ async fn scrub_key_step(state: &AppState) -> Result<bool> {
         }
     };
     let KeyScrubbing { bundle, file, .. } = *work;
-    state
-        .db
+    cx.db
         .write(move |c| keys::scrubbed(c, &bundle, &file, at))
         .await?;
     Ok(true)
@@ -542,27 +593,27 @@ async fn scrub_key_step(state: &AppState) -> Result<bool> {
 /// One bounded step of the stores' maintenance, as the hourly pass does it: a merge or a fold
 /// first, the scrub when none is due (the feed stores' segments, then the key sets' files).
 /// `Ok(true)` while there is more to do.
-pub async fn step(state: &AppState) -> Result<bool> {
+pub async fn step(cx: &MaintainCx) -> Result<bool> {
     crate::scheduler::report_phase("Merge or fold store segments");
-    if step_with(state, ENTRIES_PER_STEP).await? {
+    if step_with(cx, ENTRIES_PER_STEP).await? {
         return Ok(true);
     }
     crate::scheduler::report_phase("Scrub feed store segments");
-    if scrub_step(state).await? {
+    if scrub_step(cx).await? {
         return Ok(true);
     }
     crate::scheduler::report_phase("Scrub key-set files");
-    scrub_key_step(state).await
+    scrub_key_step(cx).await
 }
 
 /// One step of a merge or a fold, of at most `entries` entries (tests stop one between two
 /// steps); `Ok(true)` while there is more to do.
 #[doc(hidden)]
-pub async fn step_with(state: &AppState, entries: usize) -> Result<bool> {
-    let slot = &state.feeds.maintain;
+pub async fn step_with(cx: &MaintainCx, entries: usize) -> Result<bool> {
+    let slot = &cx.stores.slot;
     let work = match slot.take() {
         Some(w) => w,
-        None => match next(state).await? {
+        None => match next(cx).await? {
             Some(w) => w,
             None => return Ok(false),
         },
@@ -580,9 +631,9 @@ pub async fn step_with(state: &AppState, entries: usize) -> Result<bool> {
     .context("a step of a feed store's merge or fold stopped")?;
     match r {
         Ok(None) => slot.put(work),
-        Ok(Some(meta)) => publish(state, work, meta).await?,
+        Ok(Some(meta)) => publish(cx, work, meta).await?,
         // A damaged file: the store waits for its rebuild and is passed over from here on.
-        Err(e) if e.is_damage() => damaged(state, work.dir, &work.feed, &work.old, &e),
+        Err(e) if e.is_damage() => damaged(cx, work.dir, &work.feed, &work.old, &e),
         Err(e) => return Err(anyhow::Error::new(e).context(format!("the store of feed {}", work.feed))),
     }
     Ok(true)
@@ -592,14 +643,23 @@ pub async fn step_with(state: &AppState, entries: usize) -> Result<bool> {
 /// keeps: the merge does not wait for the hourly pass.
 pub fn after_publish(state: &SharedState, view: &FeedView) {
     if view.segs.len() > maintain::MAX_DELTAS + 1 {
-        let job = Box::new(MaintainJob { state: state.clone() });
+        let job = Box::new(MaintainJob {
+            db: state.db.clone(),
+            clock: Arc::clone(&state.clock),
+            config: state.config.clone(),
+            stores: Stores::of(state),
+        });
         let _ = state.scheduler.heavy.submit(Priority::P3, job);
     }
 }
 
 /// The stores' merges and folds as a job of its own: steps until none is due.
 struct MaintainJob {
-    state: SharedState,
+    db: crate::db::Db,
+    clock: Arc<crate::clock::Clock>,
+    /// The settings are read again at each step.
+    config: crate::config::ConfigStore,
+    stores: Stores,
 }
 
 impl HeavyJob for MaintainJob {
@@ -616,7 +676,13 @@ impl HeavyJob for MaintainJob {
 
     fn step(&mut self) -> BoxFuture<'_, Result<Step>> {
         Box::pin(async move {
-            Ok(if step_with(&self.state, ENTRIES_PER_STEP).await? {
+            let cx = MaintainCx {
+                db: self.db.clone(),
+                clock: Arc::clone(&self.clock),
+                settings: self.config.settings(),
+                stores: self.stores.clone(),
+            };
+            Ok(if step_with(&cx, ENTRIES_PER_STEP).await? {
                 Step::More
             } else {
                 Step::Done

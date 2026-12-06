@@ -288,9 +288,9 @@ async fn newest_run(c: &Core) -> (i64, String, String) {
 }
 
 async fn retention_pass(c: &Core) -> anyhow::Result<()> {
-    let hook = picket_core::feeds::retention::FeedRetention;
+    let hook = picket_core::feeds::retention::FeedRetention::of(&c.state);
     let mut steps = 0;
-    while hook.step(&c.state).await? == Step::More {
+    while hook.step(&picket_core::retention::RetentionCx::of(&c.state)).await? == Step::More {
         steps += 1;
         assert!(steps < 10_000, "the feeds' retention does not come to an end");
     }
@@ -302,7 +302,7 @@ async fn retention_pass(c: &Core) -> anyhow::Result<()> {
 async fn maintained(c: &Core) -> bool {
     let mut steps = 0;
     loop {
-        match picket_core::feeds::maintain::step_with(&c.state, 100).await {
+        match picket_core::feeds::maintain::step_with(&picket_core::feeds::maintain::MaintainCx::of(&c.state), 100).await {
             Ok(true) => {}
             Ok(false) => return true,
             Err(_) => return false,
@@ -1144,7 +1144,7 @@ async fn the_key_scrub_retries_a_failed_read_and_marks_a_damaged_block() {
     s.mem.count_only(&[Op::Read]);
     s.mem.fail_at(0, Fault::Error);
     let at = now();
-    assert!(picket_core::feeds::maintain::step(&s.c.state).await.unwrap());
+    assert!(picket_core::feeds::maintain::step(&picket_core::feeds::maintain::MaintainCx::of(&s.c.state)).await.unwrap());
     s.mem.heal();
     assert!(reg.damaged().is_empty(), "a failed read is no damage");
     let again = checked(bundle.clone(), first.file.clone()).await.unwrap();
@@ -1158,7 +1158,7 @@ async fn the_key_scrub_retries_a_failed_read_and_marks_a_damaged_block() {
     let mut steps = 0;
     while !reg.is_damaged(COLD) {
         assert!(
-            picket_core::feeds::maintain::step(&s.c.state).await.unwrap(),
+            picket_core::feeds::maintain::step(&picket_core::feeds::maintain::MaintainCx::of(&s.c.state)).await.unwrap(),
             "the scrub ended before it found the damage"
         );
         steps += 1;

@@ -503,7 +503,7 @@ pub struct Feeds {
     /// The SQS long-poll tasks ([`sqs`]).
     pub(crate) sqs: sqs::Tasks,
     /// The merge or fold of a feed's store in progress ([`maintain`]).
-    pub(crate) maintain: maintain::Maintain,
+    pub(crate) maintain: Arc<maintain::Maintain>,
     /// Held by [`Feeds::reload`] from its read of the definitions to its last step: reloads run
     /// one at a time, in the order they read the configuration.
     reloading: Arc<tokio::sync::Mutex<()>>,
@@ -564,7 +564,7 @@ impl Feeds {
             uploads: Arc::new(tokio::sync::Semaphore::new(manual::MAX_UPLOADS)),
             spooled: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             sqs: sqs::Tasks::default(),
-            maintain: maintain::Maintain::default(),
+            maintain: Arc::default(),
             reloading: Arc::default(),
         }
     }

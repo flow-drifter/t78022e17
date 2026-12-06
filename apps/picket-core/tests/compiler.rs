@@ -518,8 +518,8 @@ async fn blobs_of_a_build_in_progress_are_kept_and_its_leftovers_collected() {
     let retention = |c: &Core| {
         let st = c.state.clone();
         async move {
-            let hook = picket_core::compiler::retention::BundleRetention;
-            while hook.step(&st).await.unwrap() == picket_core::scheduler::Step::More {}
+            let hook = picket_core::compiler::retention::BundleRetention::of(&st);
+            while hook.step(&picket_core::retention::RetentionCx::of(&st)).await.unwrap() == picket_core::scheduler::Step::More {}
         }
     };
     // A build stopped right before its commit while retention runs.
@@ -732,8 +732,8 @@ async fn the_last_builds_runs_pin_closed_entries() {
         .await
         .unwrap();
     common::feeds::age_entries(&c, "wf", "2000-01-01T00:00:00.000000Z").await;
-    let hook = picket_core::feeds::retention::FeedRetention;
-    while hook.step(&c.state).await.unwrap() == picket_core::scheduler::Step::More {}
+    let hook = picket_core::feeds::retention::FeedRetention::of(&c.state);
+    while hook.step(&picket_core::retention::RetentionCx::of(&c.state)).await.unwrap() == picket_core::scheduler::Step::More {}
     let closed = common::feeds::stored(&c, "wf")
         .iter()
         .filter(|r| r.key == "example.b" && !r.is_open())
@@ -1161,7 +1161,7 @@ async fn a_fold_between_the_steps_of_a_build_changes_nothing() {
             job.phase_name()
         );
         if fold {
-            while maintain::step_with(&c.state, 500).await.unwrap() {}
+            while maintain::step_with(&picket_core::feeds::maintain::MaintainCx::of(&c.state), 500).await.unwrap() {}
             let after = testkit::view(&c.state, "ff").unwrap();
             assert_eq!(after.segs.len(), 1, "the fold's base");
             assert!(!std::sync::Arc::ptr_eq(&after.segs[0], &before.segs[0]));
@@ -2152,7 +2152,7 @@ async fn fold_while_ordered_entries_held_preserves_snapshot() {
         }
         save(&c, "fold-feed", &text).await;
     }
-    while picket_core::feeds::maintain::step(&c.state).await.unwrap() {}
+    while picket_core::feeds::maintain::step(&picket_core::feeds::maintain::MaintainCx::of(&c.state)).await.unwrap() {}
 
     // The held reader still sees the exact pinned snapshot per key cleanly.
     let actual = capture_ids(&mut reader, &before);

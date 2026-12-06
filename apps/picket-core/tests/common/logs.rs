@@ -249,7 +249,7 @@ pub async fn run_retention(c: &crate::common::Core) {
     let before = c.state.scheduler.heavy.stats().completed;
     c.state.scheduler.heavy.submit(
         picket_core::scheduler::Priority::P3,
-        Box::new(picket_core::retention::RetentionJob::new(c.state.clone(), false)),
+        Box::new(picket_core::retention::RetentionJob::of(&c.state, false)),
     );
     for _ in 0..1000 {
         let st = c.state.scheduler.heavy.stats();

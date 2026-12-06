@@ -206,8 +206,8 @@ async fn strict_hostname_edit_preserves_import_only_rules_until_the_first_source
         Ok::<_, anyhow::Error>(())
     }).await.unwrap();
     use picket_core::retention::RetentionHook;
-    let retention = picket_core::feeds::retention::FeedRetention;
-    while retention.step(&c.state).await.unwrap() == picket_core::scheduler::Step::More {}
+    let retention = picket_core::feeds::retention::FeedRetention::of(&c.state);
+    while retention.step(&picket_core::retention::RetentionCx::of(&c.state)).await.unwrap() == picket_core::scheduler::Step::More {}
     let retained = get_json(&c, &format!("/feeds/seeded/runs/{replacement_id}")).await;
     assert_eq!(retained["run"]["blob"], replacement_blob);
     let c = restarted_with(c, &srv).await;
@@ -2179,8 +2179,8 @@ async fn retention_keeps_what_bundle_versions_need() {
         })
         .await
         .unwrap();
-    let hook = picket_core::feeds::retention::FeedRetention;
-    while hook.step(&c.state).await.unwrap() == picket_core::scheduler::Step::More {}
+    let hook = picket_core::feeds::retention::FeedRetention::of(&c.state);
+    while hook.step(&picket_core::retention::RetentionCx::of(&c.state)).await.unwrap() == picket_core::scheduler::Step::More {}
     let closed = common::feeds::closed_entries(&c, "r");
     assert_eq!(closed, 1, "a.example is needed to replay run 1");
     assert_eq!(runs(&c, "r").await, 2, "run 1 is recorded by a bundle version");
@@ -2193,7 +2193,7 @@ async fn retention_keeps_what_bundle_versions_need() {
         })
         .await
         .unwrap();
-    while hook.step(&c.state).await.unwrap() == picket_core::scheduler::Step::More {}
+    while hook.step(&picket_core::retention::RetentionCx::of(&c.state)).await.unwrap() == picket_core::scheduler::Step::More {}
     assert_eq!(common::feeds::closed_entries(&c, "r"), 0);
     assert_eq!(
         runs(&c, "r").await,
@@ -2264,8 +2264,8 @@ async fn a_feed_keeps_its_head_download_and_the_newest_earlier_ones() {
         out
     };
     let pass = || async {
-        let hook = picket_core::feeds::retention::FeedRetention;
-        while hook.step(&c.state).await.unwrap() == picket_core::scheduler::Step::More {}
+        let hook = picket_core::feeds::retention::FeedRetention::of(&c.state);
+        while hook.step(&picket_core::retention::RetentionCx::of(&c.state)).await.unwrap() == picket_core::scheduler::Step::More {}
     };
     assert_eq!(kept().await, [true; 5]);
     // A feed file is stored gzip, under its text's hash.

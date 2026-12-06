@@ -1396,7 +1396,19 @@ async fn compaction(
 
 /// Retention of verdict-set versions and their blobs (module docs; as `compiler::retention` for
 /// bundle versions).
-pub struct SetRetention;
+pub struct SetRetention(crate::retention::Versions);
+
+impl SetRetention {
+    /// Over the verdict-set versions and blobs `v` names.
+    pub fn new(v: crate::retention::Versions) -> Self {
+        Self(v)
+    }
+
+    /// With core's own.
+    pub fn of(state: &AppState) -> Self {
+        Self::new(crate::retention::Versions::of(state))
+    }
+}
 
 impl crate::retention::RetentionHook for SetRetention {
     fn name(&self) -> &str {
@@ -1405,11 +1417,11 @@ impl crate::retention::RetentionHook for SetRetention {
 
     fn step<'a>(
         &'a self,
-        state: &'a AppState,
+        cx: &'a crate::retention::RetentionCx,
     ) -> crate::scheduler::BoxFuture<'a, Result<crate::scheduler::Step>> {
         Box::pin(async move {
-            let window = state.settings().retention.bundle_versions.as_duration();
-            let log_window = state.settings().retention.query_logs.as_duration();
+            let window = cx.settings.retention.bundle_versions.as_duration();
+            let log_window = cx.settings.retention.query_logs.as_duration();
             let now = Timestamp::now();
             let cutoff = crate::util::ts(&crate::util::window_start(now, window));
             let log_cutoff = crate::util::ts(&crate::util::window_start(now, log_window));
@@ -1417,8 +1429,8 @@ impl crate::retention::RetentionHook for SetRetention {
             let now_s = crate::util::ts(&now);
             // Heads in manifests core serves now, and those online edges report keeping.
             let mut used: Vec<(String, String)> = Vec::new();
-            for e in state.edges.hub.edge_ids() {
-                if let Some(p) = state.edges.publisher.current(&e) {
+            for e in self.0.edges.hub.edge_ids() {
+                if let Some(p) = self.0.edges.publisher.current(&e) {
                     used.extend(
                         p.manifest
                             .verdict_sets
@@ -1426,7 +1438,7 @@ impl crate::retention::RetentionHook for SetRetention {
                             .map(|(p, h)| (p.clone(), h.clone())),
                     );
                 }
-                let live = state.edges.hub.live(&e);
+                let live = self.0.edges.hub.live(&e);
                 for (p, hs) in live
                     .have
                     .verdict_sets
@@ -1436,9 +1448,9 @@ impl crate::retention::RetentionHook for SetRetention {
                     used.extend(hs.iter().map(|h| (p.clone(), h.clone())));
                 }
             }
-            let data_dir = state.data_dir.clone();
-            let more = state
-                .db
+            let data_dir = self.0.data_dir.clone();
+            let more = self
+                .0.db
                 .write(move |c| {
                     let tx = c.transaction()?;
                     tx.execute(
