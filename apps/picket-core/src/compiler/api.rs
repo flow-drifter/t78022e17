@@ -309,7 +309,8 @@ async fn bundle_status(
                 |r| r.get(0),
             )?;
             let status = super::status_from_row(def, inc, row.as_ref(), building.contains(&b), open_alerts);
-            let (shards, ips) = if stale_row {
+            let has_live_shards = !stale_row && row.as_ref().is_some_and(|r| r.head_id.is_some());
+            let (shards, ips) = if !has_live_shards {
                 (Vec::new(), Vec::new())
             } else {
                 let mut st = c.prepare(
@@ -716,7 +717,6 @@ async fn build_now(
         super::Request {
             reasons: ["build now (UI)".into()].into(),
             force: true,
-            request_seqs: BTreeMap::from([(incarnation, std::collections::BTreeSet::from([seq]))]),
             ..super::Request::default()
         },
         Priority::P0,

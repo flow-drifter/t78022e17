@@ -1733,10 +1733,25 @@
         "type": "object"
       },
       "BuildRequestOutcome": {
-        "description": "The terminal outcome of one completed build attempt that served one or more coalesced\nexplicit `Build now` requests (`seqs`) of one bundle incarnation (`bundle_builds.state_json`).",
+        "description": "The terminal outcome of one completed build attempt that served a contiguous range of\ncoalesced explicit `Build now` requests (`from_seq..=to_seq`) of one bundle incarnation\n(`bundle_builds.state_json`).",
         "properties": {
           "attempt": {
             "description": "Durable monotonic attempt number of the build that served these requests.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "duration_ms": {
+            "description": "Exact elapsed duration in milliseconds of the attempt that served these requests.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "from_seq": {
+            "description": "First accepted `Build now` sequence number served by this attempt (inclusive).",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -1749,19 +1764,17 @@
             "description": "`ok` or `failed`: the outcome of the attempt that served these requests.",
             "type": "string"
           },
-          "seqs": {
-            "description": "Accepted `Build now` sequence numbers coalesced into and served by this attempt.",
-            "items": {
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "type": "array"
+          "to_seq": {
+            "description": "Last accepted `Build now` sequence number served by this attempt (inclusive).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
           "incarnation",
-          "seqs",
+          "from_seq",
+          "to_seq",
           "attempt",
           "outcome"
         ],

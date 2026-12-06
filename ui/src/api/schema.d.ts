@@ -3237,8 +3237,9 @@ export interface components {
             request_id?: string | null;
         };
         /**
-         * @description The terminal outcome of one completed build attempt that served one or more coalesced
-         *     explicit `Build now` requests (`seqs`) of one bundle incarnation (`bundle_builds.state_json`).
+         * @description The terminal outcome of one completed build attempt that served a contiguous range of
+         *     coalesced explicit `Build now` requests (`from_seq..=to_seq`) of one bundle incarnation
+         *     (`bundle_builds.state_json`).
          */
         BuildRequestOutcome: {
             /**
@@ -3246,12 +3247,25 @@ export interface components {
              * @description Durable monotonic attempt number of the build that served these requests.
              */
             attempt: number;
+            /**
+             * Format: uint64
+             * @description Exact elapsed duration in milliseconds of the attempt that served these requests.
+             */
+            duration_ms?: number | null;
+            /**
+             * Format: uint64
+             * @description First accepted `Build now` sequence number served by this attempt (inclusive).
+             */
+            from_seq: number;
             /** @description Bundle incarnation as a decimal string (preserves full 64-bit precision in JSON). */
             incarnation: string;
             /** @description `ok` or `failed`: the outcome of the attempt that served these requests. */
             outcome: string;
-            /** @description Accepted `Build now` sequence numbers coalesced into and served by this attempt. */
-            seqs: number[];
+            /**
+             * Format: uint64
+             * @description Last accepted `Build now` sequence number served by this attempt (inclusive).
+             */
+            to_seq: number;
         };
         BundleDef: {
             /** @default [] */

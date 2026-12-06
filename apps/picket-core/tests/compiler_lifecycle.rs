@@ -69,12 +69,13 @@ async fn column(c: &Core, col: &str) -> Option<String> {
 }
 
 async fn alert_state(c: &Core, key: &str) -> Option<String> {
-    c.state
-        .alerts
-        .get_by_key(key)
-        .await
-        .unwrap()
-        .map(|a| serde_json::to_value(a.state).unwrap().as_str().unwrap().to_string())
+    c.state.alerts.get_by_key(key).await.unwrap().map(|a| {
+        serde_json::to_value(a.state)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string()
+    })
 }
 
 /// A build reports the head it committed; the status API and the build row agree with it. A
@@ -163,7 +164,10 @@ async fn a_failed_build_is_retried_after_the_retry_delay() {
         Some(picket_core::util::ts(&time.now())),
         "recorded at the core's clock"
     );
-    assert_eq!(alert_state(&c, "bundle_build_failed:b").await.as_deref(), Some("open"));
+    assert_eq!(
+        alert_state(&c, "bundle_build_failed:b").await.as_deref(),
+        Some("open")
+    );
     assert_eq!(
         c.state.compiler.pending().retrying,
         vec![("b".to_string(), failed_at + RETRY_AFTER)],
@@ -212,9 +216,15 @@ async fn requests_during_a_build_merge_into_one_more_build() {
     let (at_commit_tx, at_commit) = tokio::sync::oneshot::channel::<()>();
     let (release, released) = tokio::sync::oneshot::channel::<()>();
     c.state.compiler.pause_next_commit(Box::pin(async move {
-        #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel where peer may already have exited")]
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test synchronization channel where peer may already have exited"
+        )]
         let _ = at_commit_tx.send(());
-        #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel where peer may already have exited")]
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test synchronization channel where peer may already have exited"
+        )]
         let _ = released.await;
     }));
     let mut events = c.state.compiler.events();
@@ -230,8 +240,15 @@ async fn requests_during_a_build_merge_into_one_more_build() {
     request(&c, "third", true);
     let p = c.state.compiler.pending();
     assert_eq!(p.running, vec!["b".to_string()], "{p:?}");
-    assert_eq!(p.requested, vec!["b".to_string()], "merged into one request: {p:?}");
-    assert!(p.queued.is_empty(), "nothing queued beside the running build: {p:?}");
+    assert_eq!(
+        p.requested,
+        vec!["b".to_string()],
+        "merged into one request: {p:?}"
+    );
+    assert!(
+        p.queued.is_empty(),
+        "nothing queued beside the running build: {p:?}"
+    );
 
     release.send(()).unwrap();
     let ha = match next_build(&c, &mut events, "b").await {
@@ -266,13 +283,24 @@ async fn requests_during_a_build_merge_into_one_more_build() {
 
 /// Holds the next build at its commit: resolves once it is there, and lets it go when the
 /// returned sender is used (or dropped).
-fn hold_next_commit(c: &Core) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+fn hold_next_commit(
+    c: &Core,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
     let (at_commit_tx, at_commit) = tokio::sync::oneshot::channel::<()>();
     let (release, released) = tokio::sync::oneshot::channel::<()>();
     c.state.compiler.pause_next_commit(Box::pin(async move {
-        #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel where peer may already have exited")]
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test synchronization channel where peer may already have exited"
+        )]
         let _ = at_commit_tx.send(());
-        #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel where peer may already have exited")]
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test synchronization channel where peer may already have exited"
+        )]
         let _ = released.await;
     }));
     (at_commit, release)
@@ -525,7 +553,11 @@ async fn bundle_status_distinguishes_identical_refailures_and_overlapping_defini
         .as_str()
         .expect("built definition hash")
         .to_string();
-    assert_eq!(st0["attempt_definition_hash"].as_str(), Some(def1.as_str()), "{st0}");
+    assert_eq!(
+        st0["attempt_definition_hash"].as_str(),
+        Some(def1.as_str()),
+        "{st0}"
+    );
 
     // First failure at frozen clock `time.now()`.
     let mut events = c.state.compiler.events();
@@ -540,11 +572,19 @@ async fn bundle_status_distinguishes_identical_refailures_and_overlapping_defini
     let expected_failed_at = picket_core::util::ts(&time.now());
     assert_eq!(st1["status"], "failed", "{st1}");
     assert_eq!(st1["error"], "same error", "{st1}");
-    assert_eq!(st1["failed_at"].as_str(), Some(expected_failed_at.as_str()), "{st1}");
+    assert_eq!(
+        st1["failed_at"].as_str(),
+        Some(expected_failed_at.as_str()),
+        "{st1}"
+    );
     assert_eq!(st1["head"].as_str(), Some(h1_head.as_str()), "{st1}");
     let a1 = st1["attempt"].as_u64().expect("attempt count");
     assert_eq!(a1, a0 + 1, "{st1}");
-    assert_eq!(st1["attempt_definition_hash"].as_str(), Some(def1.as_str()), "{st1}");
+    assert_eq!(
+        st1["attempt_definition_hash"].as_str(),
+        Some(def1.as_str()),
+        "{st1}"
+    );
 
     // Second failure with the exact same error and the exact same frozen timestamp:
     // durable `attempt` strictly increases even though `error` and `failed_at` are unchanged.
@@ -558,10 +598,18 @@ async fn bundle_status_distinguishes_identical_refailures_and_overlapping_defini
     let (_, st2) = get(&c, "/bundles/b/status").await;
     assert_eq!(st2["status"], "failed", "{st2}");
     assert_eq!(st2["error"], "same error", "{st2}");
-    assert_eq!(st2["failed_at"].as_str(), Some(expected_failed_at.as_str()), "{st2}");
+    assert_eq!(
+        st2["failed_at"].as_str(),
+        Some(expected_failed_at.as_str()),
+        "{st2}"
+    );
     let a2 = st2["attempt"].as_u64().expect("attempt count");
     assert_eq!(a2, a1 + 1, "{st2}");
-    assert_eq!(st2["attempt_definition_hash"].as_str(), Some(def1.as_str()), "{st2}");
+    assert_eq!(
+        st2["attempt_definition_hash"].as_str(),
+        Some(def1.as_str()),
+        "{st2}"
+    );
 
     // Explicit `Build now` while an older build is held at commit:
     // - two `Build now` requests arriving while the older run is held coalesce into ONE follow-up
@@ -572,18 +620,12 @@ async fn bundle_status_distinguishes_identical_refailures_and_overlapping_defini
     let (at_commit, release) = hold_next_commit(&c);
     request(&c, "older-run", true);
     reached(at_commit).await;
-    let req1_resp = ui(&c, Method::POST, "/bundles/b/build")
-        .send()
-        .await
-        .unwrap();
+    let req1_resp = ui(&c, Method::POST, "/bundles/b/build").send().await.unwrap();
     assert_eq!(req1_resp.status(), reqwest::StatusCode::ACCEPTED);
     let q1: serde_json::Value = req1_resp.json().await.unwrap();
     let req1_id = q1["request_id"].as_str().expect("request_id 1").to_string();
 
-    let req2_resp = ui(&c, Method::POST, "/bundles/b/build")
-        .send()
-        .await
-        .unwrap();
+    let req2_resp = ui(&c, Method::POST, "/bundles/b/build").send().await.unwrap();
     assert_eq!(req2_resp.status(), reqwest::StatusCode::ACCEPTED);
     let q2: serde_json::Value = req2_resp.json().await.unwrap();
     let req2_id = q2["request_id"].as_str().expect("request_id 2").to_string();
@@ -605,19 +647,31 @@ async fn bundle_status_distinguishes_identical_refailures_and_overlapping_defini
     idle(&c).await;
     let (_, st_req_fail) = get(&c, "/bundles/b/status").await;
     assert_eq!(st_req_fail["status"], "failed", "{st_req_fail}");
-    assert_eq!(st_req_fail["incarnation"].as_str(), Some(inc1.as_str()), "{st_req_fail}");
-    let a_req_fail = st_req_fail["attempt"].as_u64().expect("attempt");
-    assert_eq!(a_req_fail, a2 + 2, "older-run commit + coalesced build-now failure: {st_req_fail}");
     assert_eq!(
-        st_req_fail["request_outcomes"],
-        json!([{
-            "incarnation": inc1,
-            "seqs": [1, 2],
-            "attempt": a_req_fail,
-            "outcome": "failed"
-        }]),
+        st_req_fail["incarnation"].as_str(),
+        Some(inc1.as_str()),
         "{st_req_fail}"
     );
+    let a_req_fail = st_req_fail["attempt"].as_u64().expect("attempt");
+    assert_eq!(
+        a_req_fail,
+        a2 + 2,
+        "older-run commit + coalesced build-now failure: {st_req_fail}"
+    );
+    let assert_outcome =
+        |v: &serde_json::Value, inc: &str, from_seq: u64, to_seq: u64, attempt: u64, outcome: &str| {
+            assert_eq!(v["incarnation"].as_str(), Some(inc), "{v}");
+            assert_eq!(v["from_seq"].as_u64(), Some(from_seq), "{v}");
+            assert_eq!(v["to_seq"].as_u64(), Some(to_seq), "{v}");
+            assert_eq!(v["attempt"].as_u64(), Some(attempt), "{v}");
+            assert_eq!(v["outcome"].as_str(), Some(outcome), "{v}");
+            assert!(v["duration_ms"].as_u64().is_some(), "duration_ms present: {v}");
+        };
+    let outcomes = st_req_fail["request_outcomes"]
+        .as_array()
+        .expect("outcomes array");
+    assert_eq!(outcomes.len(), 1, "{st_req_fail}");
+    assert_outcome(&outcomes[0], &inc1, 1, 2, a_req_fail, "failed");
 
     // Automatic retry succeeds after RETRY_AFTER: bundle recovers to `ok`, while
     // `request_outcomes` retains the earlier coalesced failure unchanged.
@@ -631,23 +685,13 @@ async fn bundle_status_distinguishes_identical_refailures_and_overlapping_defini
     assert_eq!(st_retried["status"], "ok", "{st_retried}");
     let a_retried = st_retried["attempt"].as_u64().expect("attempt");
     assert_eq!(a_retried, a_req_fail + 1, "{st_retried}");
-    assert_eq!(
-        st_retried["request_outcomes"],
-        json!([{
-            "incarnation": inc1,
-            "seqs": [1, 2],
-            "attempt": a_req_fail,
-            "outcome": "failed"
-        }]),
-        "{st_retried}"
-    );
+    let outcomes = st_retried["request_outcomes"].as_array().expect("outcomes array");
+    assert_eq!(outcomes.len(), 1, "{st_retried}");
+    assert_outcome(&outcomes[0], &inc1, 1, 2, a_req_fail, "failed");
 
     // A separate third `Build now` request runs in its own attempt and succeeds: both the earlier
-    // `[1, 2]` failure and the separate `[3]` success stay distinct in `request_outcomes`.
-    let req3_resp = ui(&c, Method::POST, "/bundles/b/build")
-        .send()
-        .await
-        .unwrap();
+    // `[1..=2]` failure and the separate `[3..=3]` success stay distinct in `request_outcomes`.
+    let req3_resp = ui(&c, Method::POST, "/bundles/b/build").send().await.unwrap();
     assert_eq!(req3_resp.status(), reqwest::StatusCode::ACCEPTED);
     let q3: serde_json::Value = req3_resp.json().await.unwrap();
     assert_eq!(q3["request_id"].as_str(), Some(format!("{inc1}:3").as_str()));
@@ -659,23 +703,48 @@ async fn bundle_status_distinguishes_identical_refailures_and_overlapping_defini
     let (_, st_req3) = get(&c, "/bundles/b/status").await;
     let a_req3 = st_req3["attempt"].as_u64().expect("attempt");
     assert_eq!(a_req3, a_retried + 1, "{st_req3}");
-    let expected_outcomes = json!([
-        {
-            "incarnation": inc1,
-            "seqs": [1, 2],
-            "attempt": a_req_fail,
-            "outcome": "failed"
-        },
-        {
-            "incarnation": inc1,
-            "seqs": [3],
-            "attempt": a_req3,
-            "outcome": "ok"
-        }
-    ]);
-    assert_eq!(st_req3["request_outcomes"], expected_outcomes, "{st_req3}");
+    let outcomes = st_req3["request_outcomes"].as_array().expect("outcomes array");
+    assert_eq!(outcomes.len(), 2, "{st_req3}");
+    assert_outcome(&outcomes[0], &inc1, 1, 2, a_req_fail, "failed");
+    assert_outcome(&outcomes[1], &inc1, 3, 3, a_req3, "ok");
 
-    // Restart core: durable `attempt` and both `request_outcomes` entries survive restart.
+    // Transient failure-persistence error: if `fail_attempt` cannot write to SQLite, `served_request_id`
+    // stays unadvanced so the automatic `RETRY_AFTER` retry picks up and completes the pending
+    // `Build now` request (`seq 4`) without requiring a core restart.
+    c.state.compiler.fail_next_build("b", "transient fail");
+    c.state.compiler.fail_next_failure_persist("b", "disk busy");
+    let req4_resp = ui(&c, Method::POST, "/bundles/b/build").send().await.unwrap();
+    assert_eq!(req4_resp.status(), reqwest::StatusCode::ACCEPTED);
+    let q4: serde_json::Value = req4_resp.json().await.unwrap();
+    assert_eq!(q4["request_id"].as_str(), Some(format!("{inc1}:4").as_str()));
+    assert!(matches!(
+        next_build(&c, &mut events, "b").await,
+        BuildEvent::Failed { .. }
+    ));
+    idle(&c).await;
+    let (_, st_req4_unpersisted) = get(&c, "/bundles/b/status").await;
+    assert_eq!(
+        st_req4_unpersisted["request_outcomes"].as_array().map(Vec::len),
+        Some(2),
+        "failed persistence must not record or drop seq 4: {st_req4_unpersisted}"
+    );
+    time.advance(RETRY_AFTER);
+    assert!(matches!(
+        next_build(&c, &mut events, "b").await,
+        BuildEvent::Built { .. }
+    ));
+    idle(&c).await;
+    let (_, st_req4_done) = get(&c, "/bundles/b/status").await;
+    let a_req4 = st_req4_done["attempt"].as_u64().expect("attempt");
+    assert_eq!(a_req4, a_req3 + 1, "{st_req4_done}");
+    let expected_outcomes = st_req4_done["request_outcomes"].clone();
+    let outcomes = expected_outcomes.as_array().expect("outcomes array");
+    assert_eq!(outcomes.len(), 3, "{st_req4_done}");
+    assert_outcome(&outcomes[0], &inc1, 1, 2, a_req_fail, "failed");
+    assert_outcome(&outcomes[1], &inc1, 3, 3, a_req3, "ok");
+    assert_outcome(&outcomes[2], &inc1, 4, 4, a_req4, "ok");
+
+    // Restart core: durable `attempt` and all three `request_outcomes` entries survive restart.
     c.stop.cancel();
     let dir = tempfile::tempdir().unwrap();
     common::snapshot_dir(c.dir.path(), dir.path());
@@ -693,8 +762,11 @@ async fn bundle_status_distinguishes_identical_refailures_and_overlapping_defini
     .await;
     idle(&c).await;
     let (_, st_restarted) = get(&c, "/bundles/b/status").await;
-    assert_eq!(st_restarted["attempt"].as_u64(), Some(a_req3), "{st_restarted}");
-    assert_eq!(st_restarted["request_outcomes"], expected_outcomes, "{st_restarted}");
+    assert_eq!(st_restarted["attempt"].as_u64(), Some(a_req4), "{st_restarted}");
+    assert_eq!(
+        st_restarted["request_outcomes"], expected_outcomes,
+        "{st_restarted}"
+    );
 
     // Overlapping definition change while a build of `def1` is held at commit:
     // PUT returns `effects.build_definitions["b"] = def2` bound to this write.
@@ -730,9 +802,17 @@ async fn bundle_status_distinguishes_identical_refailures_and_overlapping_defini
     reached(at_commit_2).await;
     let (_, st_between) = get(&c, "/bundles/b/status").await;
     assert_eq!(st_between["building"], true, "{st_between}");
-    assert_eq!(st_between["built_definition_hash"].as_str(), Some(def1.as_str()), "{st_between}");
-    assert_eq!(st_between["attempt_definition_hash"].as_str(), Some(def1.as_str()), "{st_between}");
-    assert_eq!(st_between["attempt"].as_u64(), Some(a_req3 + 1), "{st_between}");
+    assert_eq!(
+        st_between["built_definition_hash"].as_str(),
+        Some(def1.as_str()),
+        "{st_between}"
+    );
+    assert_eq!(
+        st_between["attempt_definition_hash"].as_str(),
+        Some(def1.as_str()),
+        "{st_between}"
+    );
+    assert_eq!(st_between["attempt"].as_u64(), Some(a_req4 + 1), "{st_between}");
 
     release_2.send(()).unwrap();
     assert!(matches!(
@@ -744,14 +824,28 @@ async fn bundle_status_distinguishes_identical_refailures_and_overlapping_defini
     assert_eq!(st_done["status"], "ok", "{st_done}");
     assert_eq!(st_done["building"], false, "{st_done}");
     assert_eq!(st_done["failed_at"], serde_json::Value::Null, "{st_done}");
-    assert_eq!(st_done["built_definition_hash"].as_str(), Some(def2.as_str()), "{st_done}");
-    assert_eq!(st_done["attempt_definition_hash"].as_str(), Some(def2.as_str()), "{st_done}");
-    assert_eq!(st_done["attempt"].as_u64(), Some(a_req3 + 2), "{st_done}");
+    assert_eq!(
+        st_done["built_definition_hash"].as_str(),
+        Some(def2.as_str()),
+        "{st_done}"
+    );
+    assert_eq!(
+        st_done["attempt_definition_hash"].as_str(),
+        Some(def2.as_str()),
+        "{st_done}"
+    );
+    assert_eq!(st_done["attempt"].as_u64(), Some(a_req4 + 2), "{st_done}");
+    assert!(
+        !st_done["shards"].as_array().expect("inc1 shards").is_empty(),
+        "inc1 has committed shards before delete+recreate: {st_done}"
+    );
 
     // Delete+recreate while old incarnation (`inc1`) is held at commit, and accept a `Build now`
     // request on the replacement incarnation (`inc2`) BEFORE `inc1` retires:
-    // retiring `inc1` must preserve `inc2`'s `bundle_builds` row and `pending_requests` across a
-    // core restart, and `inc2`'s recovered build must fulfill `inc2:1`.
+    // - `accept_build_request` atomically clears stale shard bookkeeping so `GET /bundles/b/status`
+    //   never exposes `inc1`'s shards under never-built `inc2`;
+    // - retiring `inc1` preserves `inc2`'s `bundle_builds` row and unserved watermark across a
+    //   core restart, and `inc2`'s recovered build fulfills `inc2:1`.
     let (at_old_commit, release_old) = hold_next_commit(&c);
     request(&c, "old-inc-held", true);
     reached(at_old_commit).await;
@@ -774,10 +868,7 @@ async fn bundle_status_distinguishes_identical_refailures_and_overlapping_defini
             c.state.compiler.config_seen() >= generation
         })
         .await;
-    let new_req_resp = ui(&c, Method::POST, "/bundles/b/build")
-        .send()
-        .await
-        .unwrap();
+    let new_req_resp = ui(&c, Method::POST, "/bundles/b/build").send().await.unwrap();
     assert_eq!(new_req_resp.status(), reqwest::StatusCode::ACCEPTED);
     let new_queued: serde_json::Value = new_req_resp.json().await.unwrap();
     let new_req_id = new_queued["request_id"]
@@ -787,6 +878,47 @@ async fn bundle_status_distinguishes_identical_refailures_and_overlapping_defini
     let inc2 = new_req_id.split(':').next().expect("inc2").to_string();
     assert_ne!(inc2, inc1, "recreated bundle gets a new incarnation prefix");
     assert_eq!(new_req_id, format!("{inc2}:1"));
+
+    // Before `inc1` retires, `inc2` has never built: neither SQLite nor status API may expose `inc1`'s shards.
+    let (_, st_before_retire) = get(&c, "/bundles/b/status").await;
+    assert_eq!(
+        st_before_retire["incarnation"].as_str(),
+        Some(inc2.as_str()),
+        "{st_before_retire}"
+    );
+    assert_eq!(st_before_retire["status"], "never", "{st_before_retire}");
+    assert_eq!(
+        st_before_retire["head"],
+        serde_json::Value::Null,
+        "{st_before_retire}"
+    );
+    assert_eq!(
+        st_before_retire["shards"],
+        json!([]),
+        "never-built replacement hides old shards: {st_before_retire}"
+    );
+    assert_eq!(
+        st_before_retire["ip_shards"],
+        json!([]),
+        "never-built replacement hides old ip_shards: {st_before_retire}"
+    );
+    let stale_shard_count: i64 = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT (SELECT count(*) FROM bundle_shards WHERE bundle_id = 'b')
+                      + (SELECT count(*) FROM bundle_ip_shards WHERE bundle_id = 'b')",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        stale_shard_count, 0,
+        "accept_build_request atomically cleared stale shard rows"
+    );
 
     // Hold the replacement build at commit right after `inc1` retires so we can restart core
     // before `inc2` commits and prove `inc1`'s retirement preserved `inc2`'s pending request.
@@ -818,18 +950,19 @@ async fn bundle_status_distinguishes_identical_refailures_and_overlapping_defini
     idle(&c).await;
     let (_, st_new_inc) = get(&c, "/bundles/b/status").await;
     assert_eq!(st_new_inc["status"], "ok", "{st_new_inc}");
-    assert_eq!(st_new_inc["incarnation"].as_str(), Some(inc2.as_str()), "{st_new_inc}");
-    assert_eq!(st_new_inc["attempt"].as_u64(), Some(1), "new incarnation starts fresh: {st_new_inc}");
     assert_eq!(
-        st_new_inc["request_outcomes"],
-        json!([{
-            "incarnation": inc2,
-            "seqs": [1],
-            "attempt": 1,
-            "outcome": "ok"
-        }]),
-        "replacement incarnation's Build now request survived old retirement and restart: {st_new_inc}"
+        st_new_inc["incarnation"].as_str(),
+        Some(inc2.as_str()),
+        "{st_new_inc}"
     );
+    assert_eq!(
+        st_new_inc["attempt"].as_u64(),
+        Some(1),
+        "new incarnation starts fresh: {st_new_inc}"
+    );
+    let new_outcomes = st_new_inc["request_outcomes"].as_array().expect("inc2 outcomes");
+    assert_eq!(new_outcomes.len(), 1, "{st_new_inc}");
+    assert_outcome(&new_outcomes[0], &inc2, 1, 1, 1, "ok");
 
     // Tiering dry-run hold: a failed effective-tier attempt records BOTH the held effective hash
     // (`attempt_definition_hash`) and the saved originating hash (`attempt_saved_definition_hash`)
@@ -865,7 +998,10 @@ async fn bundle_status_distinguishes_identical_refailures_and_overlapping_defini
         .as_str()
         .expect("held effective hash")
         .to_string();
-    assert_ne!(eff_tier_hash, saved_tier_hash, "dry-run hold compiles hot split first");
+    assert_ne!(
+        eff_tier_hash, saved_tier_hash,
+        "dry-run hold compiles hot split first"
+    );
     assert_eq!(
         st_tier_fail["attempt_saved_definition_hash"].as_str(),
         Some(saved_tier_hash.as_str()),

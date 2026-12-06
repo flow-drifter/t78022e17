@@ -250,7 +250,7 @@ describe("Build now follows a build whose events come before its request's answe
       failed_at: null,
       incarnation: inc,
       attempt: 1,
-      request_outcomes: [{ incarnation: inc, seqs: [1], attempt: 1, outcome: "ok" }],
+      request_outcomes: [{ incarnation: inc, from_seq: 1, to_seq: 1, attempt: 1, outcome: "ok", duration_ms: 600 }],
     };
     const { calls } = mockApi([
       {
@@ -286,10 +286,10 @@ describe("Build now follows a build whose events come before its request's answe
     st.failed_at = "2026-11-24T09:00:00.000000Z";
     st.attempt = 3;
     st.request_outcomes = [
-      { incarnation: inc, seqs: [1], attempt: 1, outcome: "ok" },
-      { incarnation: inc, seqs: [2], attempt: 3, outcome: "failed" },
+      { incarnation: inc, from_seq: 1, to_seq: 1, attempt: 1, outcome: "ok", duration_ms: 600 },
+      { incarnation: inc, from_seq: 2, to_seq: 2, attempt: 3, outcome: "failed", duration_ms: 1500 },
     ];
-    act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 1500, outcome: "ok" })));
+    act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 900, outcome: "ok" })));
     expect(await within(progress).findByText(/Failed after 2 s/, undefined, T)).toBeInTheDocument();
     expect(within(progress).queryByText(/Finished/)).toBeNull();
 
@@ -311,10 +311,10 @@ describe("Build now follows a build whose events come before its request's answe
     await waitFor(() => expect(within(chain).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
   }, 20000);
 
-  it("distinguishes coalesced vs separate attempts with opposite outcomes across two tabs", () => {
+  it("distinguishes coalesced vs separate attempts with opposite outcomes across two tabs and never borrows WebSocket end duration", () => {
     const inc = "9007199254740993";
     // Attempt 2 failed for Tab 1 (seq 1); separate Attempt 3 succeeded for Tab 2 (seq 2);
-    // Attempt 4 coalesced seqs [3, 4] and succeeded.
+    // Attempt 4 coalesced seqs [3..=4] and succeeded without duration_ms.
     const status = {
       bundle: "block-common",
       purpose: "block",
@@ -325,9 +325,9 @@ describe("Build now follows a build whose events come before its request's answe
       incarnation: inc,
       attempt: 4,
       request_outcomes: [
-        { incarnation: inc, seqs: [1], attempt: 2, outcome: "failed" },
-        { incarnation: inc, seqs: [2], attempt: 3, outcome: "ok" },
-        { incarnation: inc, seqs: [3, 4], attempt: 4, outcome: "ok" },
+        { incarnation: inc, from_seq: 1, to_seq: 1, attempt: 2, outcome: "failed", duration_ms: 1800 },
+        { incarnation: inc, from_seq: 2, to_seq: 2, attempt: 3, outcome: "ok", duration_ms: 3400 },
+        { incarnation: inc, from_seq: 3, to_seq: 4, attempt: 4, outcome: "ok" },
       ],
       feed_runs: {},
       edges: {},
@@ -337,33 +337,159 @@ describe("Build now follows a build whose events come before its request's answe
       open_alerts: 0,
     } as never;
 
-    expect(buildRequestResult(`${inc}:1`, status)).toEqual({ kind: "failed", attempt: 2 });
-    expect(buildRequestResult(`${inc}:2`, status)).toEqual({ kind: "ok", attempt: 3 });
-    expect(buildRequestResult(`${inc}:3`, status)).toEqual({ kind: "ok", attempt: 4 });
-    expect(buildRequestResult(`${inc}:4`, status)).toEqual({ kind: "ok", attempt: 4 });
+    expect(buildRequestResult(`${inc}:1`, status)).toEqual({ kind: "failed", attempt: 2, durationMs: 1800 });
+    expect(buildRequestResult(`${inc}:2`, status)).toEqual({ kind: "ok", attempt: 3, durationMs: 3400 });
+    expect(buildRequestResult(`${inc}:3`, status)).toEqual({ kind: "ok", attempt: 4, durationMs: null });
+    expect(buildRequestResult(`${inc}:4`, status)).toEqual({ kind: "ok", attempt: 4, durationMs: null });
 
-    // Tab 1 reading status only after Attempt 4 ended still sees its own failed outcome (and does
-    // not attach Attempt 4's duration to Attempt 2's failure).
-    const laterEnd = { job: "bundle_build:block-common", kind: "bundle_build", target: "block-common", phase: "end", outcome: "ok", ms: 400, seen: 0 } as never;
-    expect(buildProgress({ at: 1000, answered: 1, requestId: `${inc}:1`, settled: null }, laterEnd, status)).toEqual({
+    // A delayed unrelated WebSocket `job end { ms: 900 }` must NEVER attach its duration to any
+    // request-id-tracked outcome: exact `duration_ms` from core is used when present, else `null`.
+    const delayedEnd = { job: "bundle_build:block-common", kind: "bundle_build", target: "block-common", phase: "end", outcome: "ok", ms: 900, seen: 0 } as never;
+    expect(buildProgress({ at: 1000, answered: 1, requestId: `${inc}:1`, settled: null }, delayedEnd, status)).toEqual({
       state: "failed",
-      ms: null,
+      ms: 1800,
     });
-    // Tab 2 sees its separate "ok" outcome.
-    expect(buildProgress({ at: 1100, answered: 1, requestId: `${inc}:2`, settled: null }, laterEnd, status)).toEqual({
+    expect(buildProgress({ at: 1100, answered: 1, requestId: `${inc}:2`, settled: null }, delayedEnd, status)).toEqual({
+      state: "done",
+      ms: 3400,
+    });
+    expect(buildProgress({ at: 1200, answered: 1, requestId: `${inc}:3`, settled: null }, delayedEnd, status)).toEqual({
       state: "done",
       ms: null,
     });
-    // Both coalesced tabs (3 and 4) see "done".
-    expect(buildProgress({ at: 1200, answered: 1, requestId: `${inc}:3`, settled: null }, undefined, status)).toEqual({
-      state: "done",
-      ms: null,
-    });
-    expect(buildProgress({ at: 1200, answered: 1, requestId: `${inc}:4`, settled: null }, undefined, status)).toEqual({
+    expect(buildProgress({ at: 1200, answered: 1, requestId: `${inc}:4`, settled: null }, delayedEnd, status)).toEqual({
       state: "done",
       ms: null,
     });
   });
+
+  it("never lets a stale cached incarnation or stale cached 404 supersede a newly accepted Build now request", async () => {
+    const user = userEvent.setup();
+    const { fixtures } = mockApi();
+    const inc1 = "9007199254740993";
+    const inc2 = "9007199254740994";
+    const st: Record<string, unknown> = {
+      ...(fixtures["/bundles/block-common/status"] as object),
+      building: false,
+      status: "ok",
+      error: null,
+      failed_at: null,
+      incarnation: inc1,
+      attempt: 1,
+      request_outcomes: [],
+    };
+    const { fetchMock } = mockApi([
+      {
+        method: "POST",
+        path: "/bundles/block-common/build",
+        status: 202,
+        body: () => ({ queued: true, request_id: `${inc2}:1` }),
+      },
+      { method: "GET", path: "/bundles/block-common/status", body: () => ({ ...st }) },
+    ]);
+    let holdPostAccept = false;
+    let postAcceptStarted = false;
+    let releasePostAccept!: () => void;
+    let postAcceptGate = new Promise<void>((r) => (releasePostAccept = r));
+    vi.stubGlobal("fetch", async (req: Request) => {
+      if (holdPostAccept && req.method === "GET" && new URL(req.url).pathname.endsWith("/bundles/block-common/status")) {
+        postAcceptStarted = true;
+        await postAcceptGate;
+      }
+      return fetchMock(req);
+    });
+    try {
+      // Case A: page holds stale cached inc1 status; bundle is recreated as inc2 externally before Build now.
+      const first = renderApp("/bundles/block-common");
+      const buildNow = await screen.findByRole("button", { name: /Build now/ }, T);
+      await screen.findByRole("list", { name: "Delivery to edges" }, T);
+      openSocket();
+
+      holdPostAccept = true;
+      await user.click(buildNow);
+      await waitFor(() => expect(postAcceptStarted).toBe(true), T);
+      const progress = await screen.findByLabelText("Build progress", undefined, T);
+      // Stale cached inc1 data MUST NOT supersede the newly accepted inc2:1 request.
+      expect(within(progress).queryByText("Replaced by a newer build before it finished")).toBeNull();
+      expect(within(progress).getByText("Waiting for its turn")).toBeInTheDocument();
+
+      // Post-acceptance status arrives with inc2's completed outcome (plus a delayed unrelated WS end with ms: 900).
+      st.incarnation = inc2;
+      st.attempt = 1;
+      st.request_outcomes = [{ incarnation: inc2, from_seq: 1, to_seq: 1, attempt: 1, outcome: "ok", duration_ms: 3400 }];
+      act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 900, outcome: "ok" })));
+      holdPostAccept = false;
+      await act(async () => releasePostAccept());
+      expect(await within(progress).findByText("Finished in 3 s", undefined, T)).toBeInTheDocument();
+      expect(within(progress).queryByText("Replaced by a newer build before it finished")).toBeNull();
+      first.unmount();
+    } finally {
+      vi.stubGlobal("fetch", fetchMock);
+    }
+
+    // Case B: page holds a stale cached 404 status error from a prior deletion; bundle is recreated
+    // as inc2 and Build now is accepted before a post-acceptance status read completes.
+    let status404 = true;
+    const stRecreated: Record<string, unknown> = {
+      ...(fixtures["/bundles/block-common/status"] as object),
+      building: false,
+      status: "ok",
+      error: null,
+      failed_at: null,
+      incarnation: inc2,
+      attempt: 1,
+      request_outcomes: [{ incarnation: inc2, from_seq: 1, to_seq: 1, attempt: 1, outcome: "ok" }],
+    };
+    const { fetchMock: fetchMock2 } = mockApi([
+      {
+        method: "POST",
+        path: "/bundles/block-common/build",
+        status: 202,
+        body: () => {
+          status404 = false;
+          return { queued: true, request_id: `${inc2}:1` };
+        },
+      },
+      {
+        method: "GET",
+        path: "/bundles/block-common/status",
+        body: () => (status404 ? reply(404, { error: { code: "not_found", message: "no such bundle" } }) : { ...stRecreated }),
+      },
+    ]);
+    holdPostAccept = false;
+    postAcceptStarted = false;
+    postAcceptGate = new Promise<void>((r) => (releasePostAccept = r));
+    vi.stubGlobal("fetch", async (req: Request) => {
+      if (holdPostAccept && req.method === "GET" && new URL(req.url).pathname.endsWith("/bundles/block-common/status")) {
+        postAcceptStarted = true;
+        await postAcceptGate;
+      }
+      return fetchMock2(req);
+    });
+    try {
+      renderApp("/bundles/block-common");
+      const buildNow2 = await screen.findByRole("button", { name: /Build now/ }, T);
+      await screen.findByText(/no such bundle/i, undefined, T);
+      openSocket();
+
+      holdPostAccept = true;
+      await user.click(buildNow2);
+      await waitFor(() => expect(postAcceptStarted).toBe(true), T);
+      const progress2 = await screen.findByLabelText("Build progress", undefined, T);
+      // Stale cached 404 MUST NOT supersede newly accepted inc2:1.
+      expect(within(progress2).queryByText("Replaced by a newer build before it finished")).toBeNull();
+      expect(within(progress2).getByText("Waiting for its turn")).toBeInTheDocument();
+
+      // Release post-acceptance status (omitting duration_ms, even with a delayed WS end carrying ms: 900).
+      act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 900, outcome: "ok" })));
+      holdPostAccept = false;
+      await act(async () => releasePostAccept());
+      expect(await within(progress2).findByText("Finished", undefined, T)).toBeInTheDocument();
+      expect(within(progress2).queryByText(/Finished in/)).toBeNull();
+    } finally {
+      vi.stubGlobal("fetch", fetchMock2);
+    }
+  }, 20000);
 
   it("gives an obsolete Build now ask a terminal superseded result when the bundle incarnation changes or is deleted", async () => {
     const user = userEvent.setup();

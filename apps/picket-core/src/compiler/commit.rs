@@ -29,9 +29,10 @@ use crate::store::publish::Decision;
 
 /// How the commit's transaction ended.
 enum Ended {
-    /// The version is in: the alerts it changed, the head it published (if new), and the keys
-    /// it changed (when few enough to list).
-    Committed(Changes, Option<String>, Option<Vec<String>>),
+    /// The version is in: the alerts it changed, the head it published (if new), the keys it
+    /// changed (when few enough to list), and whether newer `Build now` requests arrived during
+    /// this build.
+    Committed(Changes, Option<String>, Option<Vec<String>>, bool),
     /// The bundle is no longer defined, or was created again since the build's setup.
     Deleted,
 }
@@ -175,7 +176,8 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
     let hot_max = ctx.spec.hot_max_mib;
     // A build that just applied new cutoffs never asks for another re-rank (no loop).
     let reranked = ctx.request.rerank;
-    let request_seqs = ctx.request.request_seqs.clone();
+    let target_request_seq = ctx.target_request_seq;
+    let duration_ms = picket_api::duration::as_millis_u64(started.elapsed());
     let touched_browser = ctx.touched.browser;
     let touched_ip = ctx.touched.ip;
     let changed_keys =
@@ -351,11 +353,12 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
             next_state.attempt_definition_hash = Some(def_hash.clone());
             next_state.attempt_saved_definition_hash = Some(saved_def_hash.clone());
             next_state.next_request_id = cur_state.next_request_id;
-            next_state.pending_requests = cur_state.pending_requests;
+            next_state.served_request_id = cur_state.served_request_id;
             next_state.request_outcomes = cur_state.request_outcomes;
-            if let Some(seqs) = request_seqs.get(&incarnation) {
-                store::apply_request_outcome(&mut next_state, incarnation, seqs, "ok");
+            if let Some(target_seq) = target_request_seq {
+                store::apply_request_outcome(&mut next_state, incarnation, target_seq, "ok", Some(duration_ms));
             }
+            let has_more_pending = next_state.next_request_id > next_state.served_request_id;
             let state_s = serde_json::to_string(&next_state).unwrap_or_else(|_| "{}".into());
             tx.execute(
                 "INSERT INTO bundle_builds(bundle_id, feed_runs_json, definition_hash, head_id, built_at, status, error,
@@ -429,9 +432,9 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                 (v.len() <= crate::lists::MAX_CHANGED_KEYS && mode != Mode::Fresh).then_some(v)
             };
             let work = store::clear_work(tx, &b)?;
-            Ok(Decision::Publish(Outcome(Ended::Committed(ch, published, changed), work)))
+            Ok(Decision::Publish(Outcome(Ended::Committed(ch, published, changed, has_more_pending), work)))
             })?;
-            if let Outcome(Ended::Committed(ch, _, _), _) = &p.value {
+            if let Outcome(Ended::Committed(ch, _, _, _), _) = &p.value {
                 alerts.committed(ch);
             }
             Ok::<_, anyhow::Error>(p.value)
@@ -440,8 +443,10 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
     cx.keys.end_build(bundle);
     let Outcome(committed, work) = committed;
     cx.retention.note_build_work(cx.clock.instant(), work);
-    let (ch, published, changed) = match committed {
-        Ended::Committed(ch, published, changed) => (ch, published, changed),
+    let (ch, published, changed, has_more_pending) = match committed {
+        Ended::Committed(ch, published, changed, has_more_pending) => {
+            (ch, published, changed, has_more_pending)
+        }
         Ended::Deleted => {
             tracing::info!(bundle = %bundle, "bundle deleted (or created again) while it built; nothing committed");
             return super::retire_incarnation(cx, bundle, Some(incarnation)).await;
@@ -522,6 +527,18 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
             bundle,
             super::build::Request {
                 reasons: ["definition changed during the build".to_string()].into(),
+                ..super::build::Request::default()
+            },
+            crate::scheduler::Priority::P0,
+        );
+    }
+    if has_more_pending {
+        cx.compiler.request(
+            cx,
+            bundle,
+            super::build::Request {
+                reasons: ["build now (UI)".to_string()].into(),
+                force: true,
                 ..super::build::Request::default()
             },
             crate::scheduler::Priority::P0,

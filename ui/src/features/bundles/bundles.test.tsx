@@ -522,6 +522,41 @@ describe("adding feeds to a bundle", () => {
         report: undefined,
       }),
     ).toEqual({ waiting: false, failed: true });
+
+    // A failed explicit Build now whose later automatic retry succeeded on a held effective tier
+    // (`eff-hot`) still falls through to the active follow and waits for `saved-cold-split`.
+    expect(
+      followBuildState({
+        id: "b-ads",
+        bundle: sameFeeds,
+        d: {
+          ...okPrev,
+          incarnation: "42",
+          attempt: 3,
+          head: "h-eff-hot",
+          built_at: "2026-11-23T10:05:00Z",
+          built_definition_hash: "eff-hot",
+          attempt_definition_hash: "eff-hot",
+          attempt_saved_definition_hash: "saved-cold-split",
+          request_outcomes: [{ incarnation: "42", from_seq: 1, to_seq: 1, attempt: 2, outcome: "failed", duration_ms: 400 }],
+        },
+        follow: {
+          id: 7,
+          what: "Bundle saved",
+          since: 7000,
+          effects: { builds: ["b-ads"], build_definitions: { "b-ads": "saved-cold-split" }, edges: [], none: false },
+        },
+        baseline: { ...okBaseline, attempt: 1, builtDefinitionHash: "eff-hot", attemptDefinitionHash: "eff-hot" },
+        fromPreSave: true,
+        sawBuilding: false,
+        buildingSeenAt: 0,
+        report: undefined,
+        build: {
+          ask: { at: 7500, answered: 1, requestId: "42:1", settled: { state: "failed", ms: 400 } },
+          progress: { state: "failed", ms: 400 },
+        },
+      }),
+    ).toEqual({ waiting: true });
   });
 
   it("refetches status on scheduler end/ok and reports compiler failure in BundleDelivery", async () => {
@@ -995,6 +1030,106 @@ describe("adding feeds to a bundle", () => {
     expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting");
 
     // 3. Once the dry run releases the proposed split and core builds saved-cold-split, Built settles as done.
+    statusBody = {
+      ...statusBody,
+      attempt: 3,
+      head: "h-cold-split",
+      built_at: "2026-11-23T10:10:00Z",
+      built_definition_hash: "saved-cold-split",
+      attempt_definition_hash: "saved-cold-split",
+      attempt_saved_definition_hash: "saved-cold-split",
+    };
+    act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 250, outcome: "ok" })));
+    await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
+  });
+
+  it("does not let an explicit Build now succeeding on a held effective tier settle a followed saved proposal", async () => {
+    const user = userEvent.setup();
+    const base = mockApi().fixtures;
+    const baseStatus = base["/bundles/block-common/status"] as Rec;
+    const inc = "9007199254740993";
+    let bundleDoc: Rec = { purpose: "block", feeds: [{ feed: "manual-block" }], hot_max_mib: null, id: "b-ads", max_shard_keys: 1_000_000, name: "Ads" };
+    let statusBody: Rec = {
+      ...baseStatus,
+      bundle: "b-ads",
+      building: false,
+      status: "ok",
+      error: null,
+      failed_at: null,
+      incarnation: inc,
+      attempt: 1,
+      built_definition_hash: "eff-hot",
+      attempt_definition_hash: "eff-hot",
+      attempt_saved_definition_hash: "eff-hot",
+      request_outcomes: [],
+      head: "h-initial",
+      built_at: "2026-11-23T09:00:00Z",
+      feed_runs: { "manual-block": 7 },
+      edges: {},
+    };
+    const { calls } = core([
+      { method: "GET", path: "/bundles/b-ads", pure: true, body: () => bundleDoc },
+      {
+        method: "PUT",
+        path: "/bundles/b-ads",
+        body: (c: Call) => {
+          bundleDoc = c.body as Rec;
+          return {
+            id: "b-ads",
+            entity: bundleDoc,
+            warnings: [],
+            effects: { builds: ["b-ads"], build_definitions: { "b-ads": "saved-cold-split" }, edges: [], none: false },
+          };
+        },
+      },
+      {
+        method: "POST",
+        path: "/bundles/b-ads/build",
+        status: 202,
+        body: () => {
+          statusBody = { ...statusBody, building: true };
+          return { queued: true, request_id: `${inc}:1` };
+        },
+      },
+      { method: "GET", path: "/bundles/b-ads/status", body: () => ({ ...statusBody }) },
+    ]);
+    renderApp("/bundles/b-ads");
+    const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
+    await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
+    openSocket();
+
+    // Save a tiering change whose proposed split is held by dry run (`saved-cold-split`).
+    await user.click(screen.getByRole("tab", { name: "Settings" }));
+    const nameInput = await screen.findByLabelText("Name", undefined, T);
+    await user.clear(nameInput);
+    await user.type(nameInput, "Ads held");
+    await user.click(screen.getByRole("button", { name: "Save bundle" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    await user.click(screen.getByRole("tab", { name: "Overview" }));
+    await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting"), T);
+
+    // Click explicit `Build now` while the tiering dry-run hold is still active; core builds the
+    // held effective tier (`eff-hot`) and succeeds.
+    await user.click(await screen.findByRole("button", { name: /Build now/ }, T));
+    const progress = await screen.findByLabelText("Build progress", undefined, T);
+    statusBody = {
+      ...statusBody,
+      building: false,
+      status: "ok",
+      attempt: 2,
+      head: "h-eff-hot-2",
+      built_at: "2026-11-23T10:05:00Z",
+      built_definition_hash: "eff-hot",
+      attempt_definition_hash: "eff-hot",
+      attempt_saved_definition_hash: "saved-cold-split",
+      request_outcomes: [{ incarnation: inc, from_seq: 1, to_seq: 1, attempt: 2, outcome: "ok", duration_ms: 1500 }],
+    };
+    act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 1500, outcome: "ok" })));
+    // Build now itself finished, yet Delivery to edges MUST remain waiting because saved-cold-split has not built yet.
+    expect(await within(progress).findByText("Finished in 2 s", undefined, T)).toBeInTheDocument();
+    expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting");
+
+    // Once the dry run releases the proposed split and core commits `saved-cold-split`, Built settles as done.
     statusBody = {
       ...statusBody,
       attempt: 3,

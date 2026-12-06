@@ -107,7 +107,10 @@ export function followBuildState(opts: {
   const { id, bundle, d, follow, baseline, fromPreSave, sawBuilding, buildingSeenAt, report, build } = opts;
   const unbuilt = feedsUnbuilt(bundle, d);
 
-  // A Build now request newer than (or without) a followed save governs the built stage until it finishes.
+  // A Build now request newer than (or without) a followed save governs the built stage while it
+  // is in flight or failed; once it succeeds (or a later retry replaces its failure with `ok`),
+  // fall through to any active `follow` so an explicit Build now of a held effective tier
+  // cannot settle a saved proposal's delivery before its target definition hash commits.
   if (build?.ask && build.progress && (!follow || build.ask.at > follow.since)) {
     switch (build.progress.state) {
       case "running":
@@ -115,11 +118,17 @@ export function followBuildState(opts: {
       case "queued":
         return { waiting: true };
       case "failed":
-        return d.status === "ok" && build.ask.requestId && buildRequestResult(build.ask.requestId, d)?.kind === "failed"
-          ? undefined
-          : { waiting: false, failed: true };
+        if (
+          d.status === "ok" &&
+          build.ask.requestId &&
+          buildRequestResult(build.ask.requestId, d, build.ask.answered)?.kind === "failed"
+        ) {
+          break;
+        }
+        return { waiting: false, failed: true };
       case "done":
-        return d.status === "failed" ? { waiting: false, failed: true } : undefined;
+        if (d.status === "failed") return { waiting: false, failed: true };
+        break;
       case "superseded":
         break;
     }

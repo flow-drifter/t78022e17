@@ -32,7 +32,7 @@
 //! afterwards. Work tables are scratch: a restart empties them and re-derives the build
 //! (README §2 Restarts).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
@@ -169,8 +169,6 @@ pub struct Request {
     /// bundle's build found them the largest overlays on an edge past its `overlay_budget_mib`
     /// (bundles.md §5).
     pub compact: BTreeSet<String>,
-    /// Accepted UI `Build now` request sequence numbers grouped by bundle incarnation.
-    pub request_seqs: BTreeMap<i64, BTreeSet<u64>>,
 }
 
 impl Request {
@@ -179,9 +177,6 @@ impl Request {
         self.rerank |= o.rerank;
         self.force |= o.force;
         self.compact.extend(o.compact);
-        for (inc, seqs) in o.request_seqs {
-            self.request_seqs.entry(inc).or_default().extend(seqs);
-        }
     }
 }
 
@@ -216,6 +211,9 @@ pub struct Ctx {
     pub state: BuildState,
     pub touched: Touched,
     pub request: Request,
+    /// Highest accepted `Build now` sequence watermark snapshotted from SQLite at setup when
+    /// unserved explicit requests existed for this incarnation.
+    pub target_request_seq: Option<u64>,
     /// The hot and cold directories keys are placed with during the key pass, and the counters
     /// new shard numbers start from (#153 step 0).
     pub hot_dir: ShardDir,
@@ -325,8 +323,9 @@ pub struct BuildJob {
     attempt_def_hash: Option<String>,
     /// The saved originating definition hash (`Spec::of`) that triggered this build attempt.
     attempt_saved_def_hash: Option<String>,
-    /// Explicit UI `Build now` request sequences carried by this attempt, per incarnation.
-    attempt_requests: BTreeMap<i64, BTreeSet<u64>>,
+    /// Highest accepted `Build now` sequence watermark snapshotted from SQLite at setup when
+    /// unserved explicit requests existed for this incarnation.
+    attempt_target_seq: Option<u64>,
     started: std::time::Instant,
     /// Holds the bundle's "building" mark; dropping it (end, failure, panic) clears it.
     guard: Option<super::RunGuard>,
@@ -342,7 +341,7 @@ impl BuildJob {
             attempt_incarnation: None,
             attempt_def_hash: None,
             attempt_saved_def_hash: None,
-            attempt_requests: BTreeMap::new(),
+            attempt_target_seq: None,
             started: std::time::Instant::now(),
             guard: None,
         }
@@ -520,19 +519,35 @@ impl BuildJob {
             return Ok(None);
         };
         self.guard = Some(guard);
-        let request = self.cx.compiler.take_request(&self.bundle);
-        self.attempt_requests = request.request_seqs.clone();
+        let mut request = self.cx.compiler.take_request(&self.bundle);
         let b_inc = self.bundle.clone();
-        let live_inc = self
+        let (live_inc, cur_state) = self
             .cx
             .db
-            .read(move |c| Ok::<_, anyhow::Error>(store::incarnation(c, &b_inc)?))
+            .read(move |c| {
+                let inc = store::incarnation(c, &b_inc)?;
+                let st = if inc.is_some() {
+                    store::build_state(c, &b_inc)?
+                } else {
+                    None
+                };
+                Ok::<_, anyhow::Error>((inc, st))
+            })
             .await?;
         let Some(incarnation) = live_inc else {
             super::retire_incarnation(&self.cx, &self.bundle, None).await?;
             return Ok(None);
         };
         self.attempt_incarnation = Some(incarnation);
+        // Snapshot the durable Build now watermark for this incarnation so coalesced requests
+        // stay O(1) and survive transient failure-persistence errors on automatic retries.
+        self.attempt_target_seq = cur_state
+            .filter(|st| !st.incarnation.is_some_and(|old| old != incarnation))
+            .filter(|st| st.next_request_id > st.served_request_id)
+            .map(|st| st.next_request_id);
+        if self.attempt_target_seq.is_some() {
+            request.force = true;
+        }
         if let Some(error) = self.cx.compiler.take_injected_failure(&self.bundle) {
             let (eff, saved) = super::commit::current_hashes(&self.cx, &self.bundle).await;
             self.attempt_def_hash = eff;
@@ -623,7 +638,6 @@ impl BuildJob {
         // again), nor a re-rank, which waits for a build after this one (the commit asks for
         // one when the hot part is past `hot_max_mib`, and the daily one comes anyway).
         let damaged = self.cx.keys.damage(&self.bundle);
-        let mut request = request;
         if let Some(why) = &damaged {
             tracing::warn!(bundle = %self.bundle, why = %why, "the bundle's key set is damaged; this build is a full one");
             if request.rerank {
@@ -664,7 +678,8 @@ impl BuildJob {
             let b = self.bundle.clone();
             let def_hash = spec.def_hash.clone();
             let saved_hash = saved_def_hash.clone();
-            let reqs = std::mem::take(&mut self.attempt_requests);
+            let target_seq = self.attempt_target_seq.take();
+            let duration_ms = Some(picket_api::duration::as_millis_u64(self.started.elapsed()));
             let lock = Arc::clone(&self.cx.lock);
             if let Err(e) = self
                 .cx
@@ -672,7 +687,15 @@ impl BuildJob {
                 .write(move |c| {
                     let _held = &lock;
                     let tx = c.transaction()?;
-                    store::record_up_to_date(&tx, &b, incarnation, &def_hash, &saved_hash, &reqs)?;
+                    store::record_up_to_date(
+                        &tx,
+                        &b,
+                        incarnation,
+                        &def_hash,
+                        &saved_hash,
+                        target_seq,
+                        duration_ms,
+                    )?;
                     tx.commit()?;
                     Ok::<_, anyhow::Error>(())
                 })
@@ -772,6 +795,7 @@ impl BuildJob {
             state,
             touched,
             request,
+            target_request_seq: self.attempt_target_seq,
             hot_dir,
             cold_dir,
             next_shard,
@@ -2022,7 +2046,7 @@ impl HeavyJob for BuildJob {
                     let retiring = self.attempt_incarnation.take();
                     self.attempt_def_hash = None;
                     self.attempt_saved_def_hash = None;
-                    self.attempt_requests.clear();
+                    self.attempt_target_seq = None;
                     self.phase = Phase::Done;
                     super::retire_incarnation(&self.cx, &self.bundle, retiring).await?;
                     self.guard = None;
@@ -2030,6 +2054,7 @@ impl HeavyJob for BuildJob {
                 }
                 Err(e) => {
                     let msg = format!("{e:#}");
+                    let duration_ms = Some(picket_api::duration::as_millis_u64(self.started.elapsed()));
                     tracing::warn!(bundle = %self.bundle, error = %msg, "bundle build failed; the previous version stays");
                     super::fail_attempt(
                         &self.cx,
@@ -2038,7 +2063,8 @@ impl HeavyJob for BuildJob {
                         self.attempt_incarnation.take(),
                         self.attempt_def_hash.take(),
                         self.attempt_saved_def_hash.take(),
-                        std::mem::take(&mut self.attempt_requests),
+                        self.attempt_target_seq.take(),
+                        duration_ms,
                     )
                     .await;
                     self.ctx = None;

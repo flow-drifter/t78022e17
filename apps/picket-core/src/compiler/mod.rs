@@ -249,6 +249,10 @@ pub struct Compiler {
     dry_run_register_pause: Mutex<Option<futures_util::future::BoxFuture<'static, ()>>>,
     /// Per bundle, an error its next build fails with right after it starts (tests).
     inject_failure: Mutex<HashMap<String, String>>,
+    /// Per bundle, an error its next `fail_attempt` DB write fails with (tests: transient
+    /// failure-persistence error).
+    #[cfg(feature = "testkit")]
+    inject_failure_persist: Mutex<HashMap<String, String>>,
     signals: Signals,
 }
 
@@ -264,6 +268,24 @@ impl Compiler {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(bundle.to_string(), error.to_string());
+    }
+
+    /// Makes the next `fail_attempt` DB persistence for `bundle` return a transient error (tests).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub fn fail_next_failure_persist(&self, bundle: &str, error: &str) {
+        self.inject_failure_persist
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(bundle.to_string(), error.to_string());
+    }
+
+    #[cfg(feature = "testkit")]
+    pub(crate) fn take_injected_failure_persist(&self, bundle: &str) -> Option<String> {
+        self.inject_failure_persist
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(bundle)
     }
 
     /// Sets the `Phase::Keys` ancestor-cache entry cap (tests of cache eviction parity).
@@ -572,17 +594,11 @@ impl Compiler {
         self.touch();
     }
 
-    /// Drops any retry timer for a retired bundle and prunes stale explicit requests for
-    /// `retiring_inc` without discarding queued requests for a newly recreated bundle with the
-    /// same id.
-    fn clear_retired(&self, bundle: &str, retiring_inc: Option<i64>) {
+    /// Drops any retry timer for a retired bundle without discarding queued requests for a
+    /// newly recreated bundle with the same id.
+    fn clear_retired(&self, bundle: &str) {
         if let Ok(mut g) = self.inner.lock() {
             g.retry_at.remove(bundle);
-            if let Some(old_inc) = retiring_inc
-                && let Some(req) = g.requests.get_mut(bundle)
-            {
-                req.request_seqs.remove(&old_inc);
-            }
         }
     }
 
@@ -649,9 +665,13 @@ impl Drop for RunGuard {
 /// Records a failed build: the previous version stays, `bundle_build_failed` is raised, the work
 /// rows go, and a retry is scheduled (bundles.md §2; core.md §9).
 pub async fn fail(cx: &BuildCx, bundle: &str, error: &str) {
-    fail_attempt(cx, bundle, error, None, None, None, BTreeMap::new()).await;
+    fail_attempt(cx, bundle, error, None, None, None, None, None).await;
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "records a failed build attempt together with its durable metadata and request watermark"
+)]
 pub(crate) async fn fail_attempt(
     cx: &BuildCx,
     bundle: &str,
@@ -659,23 +679,30 @@ pub(crate) async fn fail_attempt(
     expected_incarnation: Option<i64>,
     definition_hash: Option<String>,
     saved_definition_hash: Option<String>,
-    request_seqs: BTreeMap<i64, BTreeSet<u64>>,
+    target_request_seq: Option<u64>,
+    duration_ms: Option<u64>,
 ) {
     let b = bundle.to_string();
     let msg = crate::util::sanitize_for_message(error, 1000);
     let alerts = cx.alerts.clone();
     let clock = Arc::clone(&cx.clock);
     let def_hash_for_db = definition_hash.clone();
+    #[cfg(feature = "testkit")]
+    let inject_persist_err = cx.compiler.take_injected_failure_persist(bundle);
     // The write may run after this future is gone (a stop): it holds the directory's lock.
     let lock = Arc::clone(&cx.lock);
     let r = cx
         .db
         .write(move |c| {
             let _held = &lock;
+            #[cfg(feature = "testkit")]
+            if let Some(err) = inject_persist_err {
+                anyhow::bail!(err);
+            }
             // Stamped inside the write, as the failure is recorded, not when it was queued.
             let now = clock.now_ts();
             let tx = c.transaction()?;
-            let recorded = store::record_failure_attempt(
+            let Some(has_more_pending) = store::record_failure_attempt(
                 &tx,
                 &b,
                 &msg,
@@ -683,13 +710,14 @@ pub(crate) async fn fail_attempt(
                 expected_incarnation,
                 def_hash_for_db,
                 saved_definition_hash,
-                &request_seqs,
-            )?;
-            if !recorded {
+                target_request_seq,
+                duration_ms,
+            )?
+            else {
                 store::clear_work(&tx, &b)?;
                 tx.commit()?;
                 return Ok::<_, anyhow::Error>(None);
-            }
+            };
             store::clear_work(&tx, &b)?;
             let mut ch = Changes::default();
             let spec = RaiseSpec::new(
@@ -703,10 +731,11 @@ pub(crate) async fn fail_attempt(
             alerts.raise_in(&tx, &spec, &mut ch)?;
             tx.commit()?;
             alerts.committed(&ch);
-            Ok(Some(ch))
+            Ok(Some((ch, has_more_pending)))
         })
         .await;
     cx.keys.end_build(bundle);
+    let mut has_more_pending = false;
     match r {
         Ok(None) => {
             // Stale in-flight failure for an already deleted/recreated incarnation: retire only
@@ -716,12 +745,27 @@ pub(crate) async fn fail_attempt(
             }
             return;
         }
-        Ok(Some(ch)) => cx.alerts.announce(ch),
+        Ok(Some((ch, more))) => {
+            has_more_pending = more;
+            cx.alerts.announce(ch);
+        }
         Err(e) => tracing::warn!(bundle = %bundle, error = %format!("{e:#}"), "cannot record a failed build"),
     }
-    // A definition saved while this build ran, other than the one that failed (#168): build the
-    // newer definition right away instead of waiting for RETRY_AFTER.
-    if let Some(ref attempted) = definition_hash
+    // A definition saved while this build ran, other than the one that failed (#168), or a newer
+    // explicit Build now accepted while this build ran: build right away instead of waiting for
+    // RETRY_AFTER.
+    if has_more_pending {
+        cx.compiler.request(
+            cx,
+            bundle,
+            Request {
+                reasons: ["build now (UI)".to_string()].into(),
+                force: true,
+                ..Request::default()
+            },
+            Priority::P0,
+        );
+    } else if let Some(ref attempted) = definition_hash
         && let Some(current) = commit::current_hash(cx, bundle).await
         && &current != attempted
     {
@@ -813,7 +857,7 @@ pub(crate) async fn retire_incarnation(
     match outcome {
         RetireOutcome::Skipped => {
             if retiring_inc.is_some() {
-                cx.compiler.clear_retired(bundle, retiring_inc);
+                cx.compiler.clear_retired(bundle);
                 cx.compiler.announce(BuildEvent::Retired {
                     bundle: bundle.to_string(),
                 });
@@ -822,7 +866,7 @@ pub(crate) async fn retire_incarnation(
         }
         RetireOutcome::Retired(ch) => {
             cx.keys.end_build(bundle);
-            cx.compiler.clear_retired(bundle, retiring_inc);
+            cx.compiler.clear_retired(bundle);
             cx.alerts.announce(ch);
         }
     }
@@ -875,7 +919,7 @@ async fn derive_pending_inner(cx: &BuildCx, reason: &str, recover_requests: bool
         .read(move |c| {
             let rows = store::build_rows(c)?;
             let incs = store::incarnations(c)?;
-            let mut due: Vec<(String, BTreeMap<i64, BTreeSet<u64>>)> = Vec::new();
+            let mut due: Vec<(String, bool)> = Vec::new();
             for s in &specs2 {
                 // The split a build would apply now: a proposed one waits for its dry run.
                 let (s, _) = tier::effective_in(c, s, now)?;
@@ -895,16 +939,10 @@ async fn derive_pending_inner(cx: &BuildCx, reason: &str, recover_requests: bool
                                 .any(|(f, run)| r.feed_runs.get(f).copied().unwrap_or(0) < *run)
                     }
                 };
-                let mut pending_reqs: BTreeMap<i64, BTreeSet<u64>> = BTreeMap::new();
-                if recover_requests
-                    && let Some(r) = row
-                    && let Some(inc) = live_inc
-                    && !r.state.pending_requests.is_empty()
-                {
-                    pending_reqs.insert(inc, r.state.pending_requests.clone());
-                }
-                if behind || !pending_reqs.is_empty() {
-                    due.push((s.id.clone(), pending_reqs));
+                let has_pending_req = recover_requests
+                    && row.is_some_and(|r| r.state.next_request_id > r.state.served_request_id);
+                if behind || has_pending_req {
+                    due.push((s.id.clone(), has_pending_req));
                 }
             }
             let ids: HashSet<&str> = specs2.iter().map(|s| s.id.as_str()).collect();
@@ -920,15 +958,13 @@ async fn derive_pending_inner(cx: &BuildCx, reason: &str, recover_requests: bool
         retire(cx, b).await?;
     }
     let count = due.len();
-    for (b, pending_reqs) in due {
-        let force = !pending_reqs.is_empty();
+    for (b, force) in due {
         cx.compiler.request(
             cx,
             &b,
             Request {
                 reasons: [reason.to_string()].into(),
                 force,
-                request_seqs: pending_reqs,
                 ..Request::default()
             },
             Priority::P0,

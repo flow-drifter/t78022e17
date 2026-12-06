@@ -3,7 +3,7 @@
 //! emptying of a build's work tables. The compiled keys and address runs, and a build's work on
 //! them, are the key set's ([`super::keyset`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use picket_bundle::Head;
 use picket_bundle::head::PartKind;
@@ -39,18 +39,24 @@ pub fn part_kind(p: Part) -> PartKind {
 /// bundle incarnation in `bundle_builds.state_json`.
 pub const MAX_REQUEST_OUTCOMES: usize = 64;
 
-/// The terminal outcome of one completed build attempt that served one or more coalesced
-/// explicit `Build now` requests (`seqs`) of one bundle incarnation (`bundle_builds.state_json`).
+/// The terminal outcome of one completed build attempt that served a contiguous range of
+/// coalesced explicit `Build now` requests (`from_seq..=to_seq`) of one bundle incarnation
+/// (`bundle_builds.state_json`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct BuildRequestOutcome {
     /// Bundle incarnation as a decimal string (preserves full 64-bit precision in JSON).
     pub incarnation: String,
-    /// Accepted `Build now` sequence numbers coalesced into and served by this attempt.
-    pub seqs: Vec<u64>,
+    /// First accepted `Build now` sequence number served by this attempt (inclusive).
+    pub from_seq: u64,
+    /// Last accepted `Build now` sequence number served by this attempt (inclusive).
+    pub to_seq: u64,
     /// Durable monotonic attempt number of the build that served these requests.
     pub attempt: u64,
     /// `ok` or `failed`: the outcome of the attempt that served these requests.
     pub outcome: String,
+    /// Exact elapsed duration in milliseconds of the attempt that served these requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 /// Formats a restart-safe build request identity from the bundle incarnation and sequence.
@@ -88,9 +94,10 @@ pub struct BuildState {
     pub attempt_saved_definition_hash: Option<String>,
     /// Highest `Build now` request sequence accepted for this bundle incarnation.
     pub next_request_id: u64,
-    /// Accepted `Build now` request sequences for this incarnation not yet served by a completed
-    /// attempt (recovered on startup).
-    pub pending_requests: BTreeSet<u64>,
+    /// Highest `Build now` request sequence durably served by a completed attempt for this
+    /// incarnation. Any sequence in `(served_request_id + 1)..=next_request_id` is still pending
+    /// (O(1) durable watermark recovered on startup and on automatic retries).
+    pub served_request_id: u64,
     /// Bounded recent terminal outcomes of explicit `Build now` attempts for this incarnation.
     pub request_outcomes: Vec<BuildRequestOutcome>,
 }
@@ -109,23 +116,30 @@ pub fn reset_if_stale_incarnation(st: &mut BuildState, live_inc: i64) -> bool {
     false
 }
 
-/// Records the terminal outcome of one completed attempt (`st.attempt`) for the explicit
-/// `Build now` sequences (`seqs`) it served, preserving outcomes of earlier separate attempts.
-pub fn apply_request_outcome(st: &mut BuildState, inc: i64, seqs: &BTreeSet<u64>, outcome: &str) {
-    if seqs.is_empty() {
+/// Records the terminal outcome of one completed attempt (`st.attempt`) for the contiguous
+/// unserved range `(st.served_request_id + 1)..=target_seq` that it covered, advancing
+/// `st.served_request_id` in O(1) space while preserving outcomes of earlier separate attempts.
+pub fn apply_request_outcome(
+    st: &mut BuildState,
+    inc: i64,
+    target_seq: u64,
+    outcome: &str,
+    duration_ms: Option<u64>,
+) {
+    if target_seq <= st.served_request_id {
         return;
     }
-    for s in seqs {
-        st.pending_requests.remove(s);
-    }
-    if let Some(&max_seq) = seqs.iter().next_back() {
-        st.next_request_id = st.next_request_id.max(max_seq);
-    }
+    let from_seq = st.served_request_id.saturating_add(1);
+    let to_seq = target_seq;
+    st.served_request_id = to_seq;
+    st.next_request_id = st.next_request_id.max(to_seq);
     st.request_outcomes.push(BuildRequestOutcome {
         incarnation: inc.to_string(),
-        seqs: seqs.iter().copied().collect(),
+        from_seq,
+        to_seq,
         attempt: st.attempt,
         outcome: outcome.to_string(),
+        duration_ms,
     });
     if st.request_outcomes.len() > MAX_REQUEST_OUTCOMES {
         let excess = st.request_outcomes.len() - MAX_REQUEST_OUTCOMES;
@@ -235,16 +249,25 @@ pub fn build_rows(c: &Connection) -> rusqlite::Result<BTreeMap<String, BuildRow>
 
 /// Durably allocates the next restart-safe `Build now` request identity `(incarnation, seq)`
 /// for a live bundle, returning `None` if the bundle does not exist.
+///
+/// When taking over a stale or absent `bundle_builds` row for a new never-built incarnation,
+/// also clears any unretired shard bookkeeping (`bundle_shards`, `bundle_ip_shards`) in the
+/// same transaction so stale shards from an older incarnation never surface under the new one.
 pub fn accept_build_request(tx: &Transaction<'_>, bundle: &str) -> rusqlite::Result<Option<(i64, u64)>> {
     let Some(inc) = incarnation(tx, bundle)? else {
         return Ok(None);
     };
-    let mut st = build_state(tx, bundle)?.unwrap_or_default();
+    let existing = build_state(tx, bundle)?;
+    let is_new_row = existing.is_none();
+    let mut st = existing.unwrap_or_default();
     let reset = reset_if_stale_incarnation(&mut st, inc);
     st.next_request_id = st.next_request_id.saturating_add(1);
     let seq = st.next_request_id;
-    st.pending_requests.insert(seq);
     let state_s = serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
+    if reset || is_new_row {
+        tx.execute("DELETE FROM bundle_shards WHERE bundle_id = ?1", [bundle])?;
+        tx.execute("DELETE FROM bundle_ip_shards WHERE bundle_id = ?1", [bundle])?;
+    }
     if reset {
         tx.execute(
             "INSERT INTO bundle_builds(bundle_id, feed_runs_json, definition_hash, head_id, built_at, status, error, failed_at, stats_json, state_json)
@@ -266,16 +289,17 @@ pub fn accept_build_request(tx: &Transaction<'_>, bundle: &str) -> rusqlite::Res
 /// Records a failed build: the previous version stays (bundles.md §2; core.md §9
 /// `bundle_build_failed`).
 pub fn record_failure(tx: &Transaction<'_>, bundle: &str, error: &str, now: &str) -> rusqlite::Result<()> {
-    let empty = BTreeMap::new();
-    let _ = record_failure_attempt(tx, bundle, error, now, None, None, None, &empty)?;
+    let _ = record_failure_attempt(tx, bundle, error, now, None, None, None, None, None)?;
     Ok(())
 }
 
 /// Records a failed build attempt together with its durable attempt count, effective and saved
 /// definition hashes, and explicit `Build now` request outcomes.
 ///
-/// Returns `Ok(false)` without mutating `bundle_builds` when `expected_incarnation` does not
+/// Returns `Ok(None)` without mutating `bundle_builds` when `expected_incarnation` does not
 /// match the bundle's live incarnation (a stale in-flight failure after delete or recreate).
+/// Otherwise returns `Ok(Some(has_more_pending))` where `has_more_pending` is true if newer
+/// explicit `Build now` requests arrived during this attempt.
 #[expect(
     clippy::too_many_arguments,
     reason = "single transaction write combining attempt metadata and request outcomes"
@@ -288,25 +312,31 @@ pub fn record_failure_attempt(
     expected_incarnation: Option<i64>,
     definition_hash: Option<String>,
     saved_definition_hash: Option<String>,
-    request_seqs: &BTreeMap<i64, BTreeSet<u64>>,
-) -> rusqlite::Result<bool> {
+    target_request_seq: Option<u64>,
+    duration_ms: Option<u64>,
+) -> rusqlite::Result<Option<bool>> {
     let current_inc = incarnation(tx, bundle)?;
     if let Some(expected) = expected_incarnation
         && current_inc != Some(expected)
     {
-        return Ok(false);
+        return Ok(None);
     }
-    let mut st = build_state(tx, bundle)?.unwrap_or_default();
+    let existing = build_state(tx, bundle)?;
+    let is_new_row = existing.is_none();
+    let mut st = existing.unwrap_or_default();
     let reset = current_inc.is_some_and(|inc| reset_if_stale_incarnation(&mut st, inc));
     st.attempt = st.attempt.saturating_add(1);
     st.attempt_definition_hash = definition_hash;
     st.attempt_saved_definition_hash = saved_definition_hash;
-    if let Some(inc) = current_inc
-        && let Some(seqs) = request_seqs.get(&inc)
-    {
-        apply_request_outcome(&mut st, inc, seqs, "failed");
+    if let (Some(inc), Some(target_seq)) = (current_inc, target_request_seq) {
+        apply_request_outcome(&mut st, inc, target_seq, "failed", duration_ms);
     }
+    let has_more_pending = current_inc.is_some() && st.next_request_id > st.served_request_id;
     let state_s = serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
+    if reset || is_new_row {
+        tx.execute("DELETE FROM bundle_shards WHERE bundle_id = ?1", [bundle])?;
+        tx.execute("DELETE FROM bundle_ip_shards WHERE bundle_id = ?1", [bundle])?;
+    }
     if reset {
         tx.execute(
             "INSERT INTO bundle_builds(bundle_id, feed_runs_json, definition_hash, head_id, built_at, status, error, failed_at, stats_json, state_json)
@@ -322,7 +352,7 @@ pub fn record_failure_attempt(
             params![bundle, error, now, state_s],
         )?;
     }
-    Ok(true)
+    Ok(Some(has_more_pending))
 }
 
 /// Records an up-to-date check attempt durably in `state_json` for the live incarnation.
@@ -332,7 +362,8 @@ pub fn record_up_to_date(
     expected_incarnation: i64,
     definition_hash: &str,
     saved_definition_hash: &str,
-    request_seqs: &BTreeMap<i64, BTreeSet<u64>>,
+    target_request_seq: Option<u64>,
+    duration_ms: Option<u64>,
 ) -> rusqlite::Result<()> {
     if incarnation(tx, bundle)? != Some(expected_incarnation) {
         return Ok(());
@@ -342,8 +373,8 @@ pub fn record_up_to_date(
     st.attempt = st.attempt.saturating_add(1);
     st.attempt_definition_hash = Some(definition_hash.to_string());
     st.attempt_saved_definition_hash = Some(saved_definition_hash.to_string());
-    if let Some(seqs) = request_seqs.get(&expected_incarnation) {
-        apply_request_outcome(&mut st, expected_incarnation, seqs, "ok");
+    if let Some(target_seq) = target_request_seq {
+        apply_request_outcome(&mut st, expected_incarnation, target_seq, "ok", duration_ms);
     }
     let state_s = serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
     tx.execute(
@@ -658,18 +689,40 @@ mod tests {
                  failed_at TEXT,
                  stats_json TEXT,
                  state_json TEXT
+             );
+             CREATE TABLE bundle_shards (
+                 bundle_id TEXT NOT NULL,
+                 part TEXT NOT NULL,
+                 shard INTEGER NOT NULL,
+                 keys INTEGER NOT NULL DEFAULT 0,
+                 mem_bytes INTEGER NOT NULL DEFAULT 0,
+                 disk_bytes INTEGER NOT NULL DEFAULT 0,
+                 overlay_entries INTEGER NOT NULL DEFAULT 0,
+                 overlay_key_bytes INTEGER NOT NULL DEFAULT 0,
+                 deltas INTEGER NOT NULL DEFAULT 0,
+                 created_at TEXT
+             );
+             CREATE TABLE bundle_ip_shards (
+                 bundle_id TEXT NOT NULL,
+                 ip_shard TEXT NOT NULL,
+                 runs INTEGER NOT NULL DEFAULT 0,
+                 mem_bytes INTEGER NOT NULL DEFAULT 0,
+                 overlay_entries INTEGER NOT NULL DEFAULT 0,
+                 deltas INTEGER NOT NULL DEFAULT 0,
+                 created_at TEXT
              );",
         )
         .unwrap();
         conn.execute("INSERT INTO bundles(id, incarnation) VALUES ('b', 100)", [])
             .unwrap();
 
-        // Coalesced requests [1, 2] fail in attempt 1; separate request [3] succeeds in attempt 2.
+        // Coalesced requests [1..=2] fail in attempt 1 while seq 3 arrives mid-flight (`has_more_pending = true`);
+        // separate request [3..=3] then succeeds in attempt 2.
         let tx = conn.transaction().unwrap();
         assert_eq!(accept_build_request(&tx, "b").unwrap(), Some((100, 1)));
         assert_eq!(accept_build_request(&tx, "b").unwrap(), Some((100, 2)));
-        let reqs_12 = BTreeMap::from([(100, BTreeSet::from([1, 2]))]);
-        assert!(
+        assert_eq!(accept_build_request(&tx, "b").unwrap(), Some((100, 3)));
+        assert_eq!(
             record_failure_attempt(
                 &tx,
                 "b",
@@ -678,31 +731,75 @@ mod tests {
                 Some(100),
                 Some("eff1".into()),
                 Some("saved1".into()),
-                &reqs_12,
+                Some(2),
+                Some(1234),
             )
-            .unwrap()
+            .unwrap(),
+            Some(true),
+            "seq 3 arrived after attempt 1's watermark"
         );
-        assert_eq!(accept_build_request(&tx, "b").unwrap(), Some((100, 3)));
-        let reqs_3 = BTreeMap::from([(100, BTreeSet::from([3]))]);
-        record_up_to_date(&tx, "b", 100, "eff1", "saved1", &reqs_3).unwrap();
+        record_up_to_date(&tx, "b", 100, "eff1", "saved1", Some(3), Some(567)).unwrap();
+        // Seed old incarnation shard bookkeeping to verify atomic takeover cleanup.
+        tx.execute(
+            "INSERT INTO bundle_shards(bundle_id, part, shard, keys) VALUES ('b', 'hot', 0, 42)",
+            [],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO bundle_ip_shards(bundle_id, ip_shard, runs) VALUES ('b', 'v4/10', 7)",
+            [],
+        )
+        .unwrap();
         tx.commit().unwrap();
 
         let st = build_state(&conn, "b").unwrap().unwrap();
-        assert!(st.pending_requests.is_empty());
+        assert_eq!(st.next_request_id, 3);
+        assert_eq!(st.served_request_id, 3);
         assert_eq!(st.request_outcomes.len(), 2);
-        assert_eq!(st.request_outcomes[0].seqs, vec![1, 2]);
-        assert_eq!(st.request_outcomes[0].outcome, "failed");
-        assert_eq!(st.request_outcomes[1].seqs, vec![3]);
-        assert_eq!(st.request_outcomes[1].outcome, "ok");
+        assert_eq!(
+            st.request_outcomes[0],
+            BuildRequestOutcome {
+                incarnation: "100".into(),
+                from_seq: 1,
+                to_seq: 2,
+                attempt: 1,
+                outcome: "failed".into(),
+                duration_ms: Some(1234),
+            }
+        );
+        assert_eq!(
+            st.request_outcomes[1],
+            BuildRequestOutcome {
+                incarnation: "100".into(),
+                from_seq: 3,
+                to_seq: 3,
+                attempt: 2,
+                outcome: "ok".into(),
+                duration_ms: Some(567),
+            }
+        );
 
-        // Replace bundle with new incarnation 200 and accept a new Build now request.
+        // Replace bundle with new incarnation 200.
         conn.execute("UPDATE bundles SET incarnation = 200 WHERE id = 'b'", [])
             .unwrap();
+
+        // A rolled-back `accept_build_request` leaves prior shards and row intact (atomicity).
+        {
+            let tx = conn.transaction().unwrap();
+            assert_eq!(accept_build_request(&tx, "b").unwrap(), Some((200, 1)));
+            assert!(shard_rows(&tx, "b").unwrap().is_empty());
+            assert!(ip_shard_rows(&tx, "b").unwrap().is_empty());
+            tx.rollback().unwrap();
+        }
+        assert_eq!(shard_rows(&conn, "b").unwrap().len(), 1);
+        assert_eq!(ip_shard_rows(&conn, "b").unwrap().len(), 1);
+
+        // Committing `accept_build_request` on incarnation 200 resets state and clears old shards atomically.
         let tx = conn.transaction().unwrap();
         assert_eq!(accept_build_request(&tx, "b").unwrap(), Some((200, 1)));
         // A stale in-flight failure from incarnation 100 must be rejected without mutating 200.
-        assert!(
-            !record_failure_attempt(
+        assert_eq!(
+            record_failure_attempt(
                 &tx,
                 "b",
                 "stale fail",
@@ -710,9 +807,11 @@ mod tests {
                 Some(100),
                 Some("eff1".into()),
                 Some("saved1".into()),
-                &reqs_12,
+                Some(2),
+                Some(999),
             )
-            .unwrap()
+            .unwrap(),
+            None
         );
         tx.commit().unwrap();
 
@@ -720,7 +819,10 @@ mod tests {
         assert_eq!(row.status, "never");
         assert_eq!(row.error, None);
         assert_eq!(row.state.incarnation, Some(200));
-        assert_eq!(row.state.pending_requests, BTreeSet::from([1]));
+        assert_eq!(row.state.next_request_id, 1);
+        assert_eq!(row.state.served_request_id, 0);
         assert!(row.state.request_outcomes.is_empty());
+        assert!(shard_rows(&conn, "b").unwrap().is_empty());
+        assert!(ip_shard_rows(&conn, "b").unwrap().is_empty());
     }
 }

@@ -15,16 +15,21 @@ export function nextOrder(): number {
 const sent = new WeakMap<object, number>();
 
 /**
- * A status query's function that remembers when each read was sent, with the answer it gave. The
- * query must set `structuralSharing: false`, so its data is that answer itself (never an equal
- * earlier one) and `readOrder(data)` says when the data shown was read.
+ * A status query's function that remembers when each read was sent, with the answer (or error) it
+ * gave. The query must set `structuralSharing: false`, so its data is that answer itself (never an
+ * equal earlier one) and `readOrder(data)` / `readOrder(error)` says when the response was read.
  */
 export function ordered<T extends object>(fn: (signal: AbortSignal) => Promise<T>): (ctx: { signal: AbortSignal }) => Promise<T> {
   return async ({ signal }) => {
     const at = nextOrder();
-    const v = await fn(signal);
-    sent.set(v, at);
-    return v;
+    try {
+      const v = await fn(signal);
+      sent.set(v, at);
+      return v;
+    } catch (e) {
+      if (e && typeof e === "object") sent.set(e, at);
+      throw e;
+    }
   };
 }
 
