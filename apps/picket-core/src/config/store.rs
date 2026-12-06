@@ -66,6 +66,22 @@ fn intent_json(s: Option<String>) -> Option<Value> {
     }
 }
 
+/// What a route field (`proxy`, `dns_group`, #66) is in a stored intent. No preset sets one, so
+/// the intent's value is the effective one, which a definition kept when its preset no longer
+/// builds runs with too. An intent that can't be read fails closed: a route to no proxy (or
+/// group), never a direct connection.
+pub(crate) fn intent_route(stored: Option<&Value>, key: &str) -> Option<String> {
+    match stored {
+        None => None,
+        Some(Value::Object(o)) => o.get(key).and_then(Value::as_str).map(str::to_owned),
+        Some(_) => Some(UNREADABLE_ROUTE.to_owned()),
+    }
+}
+
+/// The route of a definition whose stored intent can't be read: no proxy or group has this id
+/// (ids are slugs), so its consumers fail rather than connect directly.
+pub const UNREADABLE_ROUTE: &str = "(unreadable intent)";
+
 fn to_json<T: Serialize>(v: &T) -> Result<String> {
     Ok(serde_json::to_string(v)?)
 }
@@ -405,9 +421,11 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
         let mut st =
             conn.prepare("SELECT id, name, strategy, optimistic, members_json, preset_json, exclude_json, intent_json, owned_json FROM upstream_groups")?;
         let rows = st.query_map([], |r| {
+            let stored = intent_json(r.get(7)?);
             Ok(UpstreamGroupDef {
-                // Resolved from its stored intent (`refreshed_group`).
-                proxy: None,
+                // Its stored intent's route, also when its preset no longer builds
+                // (`refreshed_group` keeps this definition then).
+                proxy: intent_route(stored.as_ref(), "proxy"),
                 id: r.get(0)?,
                 name: r.get(1)?,
                 strategy: parse_enum(&r.get::<_, String>(2)?),
@@ -418,7 +436,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                     .and_then(|v| serde_json::from_value(v).ok())
                     .unwrap_or_default(),
                 members: vec![],
-                stored: intent_json(r.get(7)?),
+                stored,
                 owned_last: opt_json(r.get(8)?)
                     .and_then(|v| serde_json::from_value(v).ok())
                     .unwrap_or_default(),
@@ -584,10 +602,20 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
             settings.limits = json("provider limits", r.get(11)?);
             settings.breaker = json("provider breaker", r.get(12)?);
             settings.after_answer_max_attempts = u32::try_from(r.get::<_, i64>(13)?).unwrap_or(5);
+            // SQL NULL: a row written without an intent (adopted). Text that doesn't read is
+            // kept as it is (a string, which never resolves), so the provider keeps its
+            // definition and nothing overwrites the intent with adopted overrides.
+            let stored: Option<Value> = r.get::<_, Option<String>>(18)?.map(|s| {
+                serde_json::from_str(&s).unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "a lookup provider's stored intent doesn't read; keeping its last definition");
+                    Value::String(s)
+                })
+            });
             Ok(LookupProviderDef {
-                // Its routes live in its stored intent (`live::refreshed` resolves them).
-                proxy: None,
-                dns_group: None,
+                // Its routes are its stored intent's (no preset sets one), also when its preset
+                // no longer builds and the provider keeps this definition (`live::refreshed`).
+                proxy: intent_route(stored.as_ref(), "proxy"),
+                dns_group: intent_route(stored.as_ref(), "dns_group"),
                 trust_store: r.get(19)?,
                 id: r.get(0)?,
                 name: r.get(1)?,
@@ -602,15 +630,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 last_self_test: r
                     .get::<_, Option<String>>(17)?
                     .and_then(|s| serde_json::from_str(&s).ok()),
-                // SQL NULL: a row written without an intent (adopted). Text that doesn't read is
-                // kept as it is (a string, which never resolves), so the provider keeps its
-                // definition and nothing overwrites the intent with adopted overrides.
-                stored: r.get::<_, Option<String>>(18)?.map(|s| {
-                    serde_json::from_str(&s).unwrap_or_else(|e| {
-                        tracing::warn!(error = %e, "a lookup provider's stored intent doesn't read; keeping its last definition");
-                        Value::String(s)
-                    })
-                }),
+                stored,
             })
         })?;
         for p in rows {
@@ -1332,4 +1352,22 @@ pub fn with_tx<T>(conn: &mut Connection, f: impl FnOnce(&Transaction<'_>) -> Cor
     let v = f(&tx)?;
     tx.commit()?;
     Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #66: a route field is its stored intent's value, also when the preset no longer builds;
+    /// an intent that can't be read routes to no proxy or group rather than connecting directly.
+    #[test]
+    fn a_route_is_the_intents_and_fails_closed_when_it_cant_be_read() {
+        let intent = serde_json::json!({"proxy": "relay", "dns_group": null});
+        assert_eq!(intent_route(Some(&intent), "proxy").as_deref(), Some("relay"));
+        assert_eq!(intent_route(Some(&intent), "dns_group"), None, "an explicit direct route");
+        assert_eq!(intent_route(None, "proxy"), None, "no intent: direct");
+        let unreadable = intent_json(Some("{broken".into()));
+        assert_eq!(intent_route(unreadable.as_ref(), "proxy").as_deref(), Some(UNREADABLE_ROUTE));
+        assert_eq!(intent_route(unreadable.as_ref(), "dns_group").as_deref(), Some(UNREADABLE_ROUTE));
+    }
 }

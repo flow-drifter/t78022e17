@@ -845,15 +845,12 @@ pub mod resolver {
         pub dial: Option<Arc<dyn Dial>>,
     }
 
+    /// Routes compare as what they are: the proxy and its definition's identity. Whether a
+    /// dialer is attached (a group read from core.db or as core's clients run it) doesn't make
+    /// them different routes.
     impl PartialEq for GroupRoute {
         fn eq(&self, other: &Self) -> bool {
-            self.proxy == other.proxy
-                && self.identity == other.identity
-                && match (&self.dial, &other.dial) {
-                    (None, None) => true,
-                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                    _ => false,
-                }
+            self.proxy == other.proxy && self.identity == other.identity
         }
     }
 

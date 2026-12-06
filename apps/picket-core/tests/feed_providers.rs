@@ -822,6 +822,64 @@ async fn github_add_by_url_binds_discovery_and_save_to_the_same_direct_resolver(
     );
 }
 
+/// #66: with core's resolver routed through a proxy, adding a GitHub file by URL to a direct
+/// repository provider compares the resolver discovery used with the one core.db holds by its
+/// group, members and route: the route core attaches a dialer to and the same route read from
+/// core.db are one, so the save goes through; an edit of the route in between is still a 409.
+#[tokio::test(flavor = "multi_thread")]
+async fn github_add_by_url_through_a_routed_core_resolver() {
+    use picket_core::feeds::sqs::PausePoint;
+
+    let (srv, repo) = github::fake().await;
+    repo.lock().unwrap().set(1, &[("x.txt", "example.com"), ("y.txt", "example.org")]);
+    let c = core_with(Some(&srv), None).await;
+    for (path, body) in [
+        ("/proxies", json!({"id": "relay", "name": "Relay", "protocol": "socks5", "address": "127.0.0.1:1"})),
+        ("/proxies", json!({"id": "other", "name": "Other", "protocol": "socks5", "address": "127.0.0.1:2"})),
+        ("/upstreams", json!({"id": "tmp-dot", "name": "tmp", "protocol": "dot", "ip": "127.0.0.1", "port": 853,
+            "tls_host": "resolver.example", "operator": "test"})),
+        ("/upstream-groups", json!({"id": "tmp", "name": "tmp", "upstreams": ["tmp-dot"], "proxy": "relay"})),
+        ("/feed-providers", json!({"id": "repo", "name": "Repo", "enabled": false, "module": "github",
+            "config": {"owner": "o", "repo": "r"}})),
+    ] {
+        let (status, result) = post(&c, path, body).await;
+        assert_eq!(status, StatusCode::CREATED, "{path}: {result}");
+    }
+    let (status, result) = put(&c, "/settings", json!({"resolver": {"group": "tmp"}})).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let add = |file: &'static str| {
+        post(
+            &c,
+            "/feed-providers-add-url",
+            json!({"url": format!("https://raw.githubusercontent.com/o/r/main/{file}")}),
+        )
+    };
+    let (status, result) = add("x.txt").await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["provider"], "repo");
+
+    // The group's route edited after discovery started: a real change, so a 409.
+    let (snapshot, resume) = c
+        .state
+        .feeds
+        .sqs_pause_once(PausePoint::BeforeGithubDiscoveryRoute);
+    let edit = async {
+        tokio::time::timeout(std::time::Duration::from_secs(15), snapshot)
+            .await
+            .unwrap()
+            .unwrap();
+        let (status, result) = put(&c, "/upstream-groups/tmp", json!({"id": "tmp", "name": "tmp",
+            "upstreams": ["tmp-dot"], "proxy": "other"}))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        resume.send(()).unwrap();
+    };
+    let ((status, result), ()) = tokio::join!(add("y.txt"), edit);
+    assert_eq!(status, StatusCode::CONFLICT, "{result}");
+    let (status, result) = add("y.txt").await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn github_add_by_url_preserves_the_repository_proxy_for_a_new_branch() {
     let (srv, _) = github::fake().await;

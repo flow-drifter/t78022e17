@@ -369,3 +369,51 @@ async fn a_release_update_changes_inherited_values_only() {
     assert!(v["preset_problem"].is_string(), "{v}");
     assert_eq!(v["effective"]["config"]["rules"].as_array().unwrap().len(), 4, "the definition core runs: {v}");
 }
+
+/// #66: a group's route is an override no preset sets. A release that can't build the group's
+/// preset keeps the group running with its last members and its route, never direct; an intent
+/// that can't be read routes it to no proxy, so its queries fail rather than go direct.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_groups_route_survives_a_preset_the_release_cant_build() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    ok(&c, Method::POST, "/proxies", json!({"id": "relay", "name": "Relay", "protocol": "socks5",
+        "address": "192.0.2.10:1080"}))
+    .await;
+    ok(&c, Method::POST, "/upstream-groups", json!({"id": "q9", "name": "Quad9", "strategy": "failover",
+        "preset": {"id": "quad9", "params": {"transport": "dot"}}, "exclude": ["v6a", "v6b"], "proxy": "relay"}))
+    .await;
+    let (_, v) = get(&c, "/upstream-groups/q9/resolved").await;
+    assert_eq!(v["effective"]["proxy"], "relay", "{v}");
+    assert_eq!(v["provenance"]["proxy"]["source"], "override", "{v}");
+    c.state
+        .db
+        .write(|db| {
+            db.execute("UPDATE upstream_groups SET preset_json = '{\"id\": \"gone\"}' WHERE id = 'q9'", [])?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let c = restarted(c).await;
+    let (_, v) = get(&c, "/upstream-groups/q9/resolved").await;
+    assert!(v["preset_problem"].is_string(), "{v}");
+    assert_eq!(v["effective"]["proxy"], "relay", "the last route, never direct: {v}");
+    let group = c.state.config.refs().resolver_groups.get("q9").cloned().expect("core runs the group");
+    assert_eq!(group.members.len(), 2, "its last members");
+    assert_eq!(group.route.map(|r| r.proxy).as_deref(), Some("relay"), "as core runs it");
+    // An intent that can't be read: a route to no proxy.
+    c.state
+        .db
+        .write(|db| {
+            db.execute("UPDATE upstream_groups SET intent_json = '{broken' WHERE id = 'q9'", [])?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let c = restarted(c).await;
+    let route = c.state.config.refs().resolver_groups.get("q9").and_then(|g| g.route.clone());
+    assert_eq!(
+        route.map(|r| r.proxy).as_deref(),
+        Some(picket_core::config::store::UNREADABLE_ROUTE),
+        "never direct"
+    );
+}
