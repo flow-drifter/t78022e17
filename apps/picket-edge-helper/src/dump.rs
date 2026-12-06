@@ -473,7 +473,8 @@ fn take<B: Backend + ?Sized>(b: &B, set: &'static str) -> Result<(Rows, ExpiryIn
                 error = reason,
                 "dump: failed to delete members with a wider prefix than Picket adds"
             );
-            let code = if cleanup.no_set {
+            // A deletion can race with set replacement. Only a fresh header can confirm absence.
+            let code = if cleanup.no_set && matches!(b.ipset_header(set), Ok(None)) {
                 error_code::NO_SET
             } else {
                 error_code::INTERNAL
@@ -1863,19 +1864,21 @@ mod tests {
         assert!(p1.next_cursor.is_some());
         assert_eq!(b.members("picket4").len(), 3);
 
-        // 4. Non-transport kernel error during cleanup is NOT retried and fails closed.
-        let b = setup(3);
-        add_foreign(&b, 2);
-        {
-            let mut st = b.st();
-            st.del_ctl_faults.push_back((1, IpsetError::Kernel(1)));
-            st.ctl_log = Some(Vec::new());
+        // Both a permission error and ENOENT with a still-present set must reach the caller.
+        for errno in [1, 2] {
+            let b = setup(3);
+            add_foreign(&b, 2);
+            {
+                let mut st = b.st();
+                st.del_ctl_faults.push_back((1, IpsetError::Kernel(errno)));
+                st.ctl_log = Some(Vec::new());
+            }
+            let store = Mutex::new(DumpStore::default());
+            let err = page(&store, &b, &req(None, 2)).unwrap_err();
+            assert_eq!(err.code, error_code::INTERNAL);
+            assert_eq!(b.st().ctl_log.as_ref().unwrap().len(), 1);
+            assert!(store.lock().unwrap().snaps.is_empty());
         }
-        let store = Mutex::new(DumpStore::default());
-        let err = page(&store, &b, &req(None, 2)).unwrap_err();
-        assert_eq!(err.code, error_code::INTERNAL);
-        assert_eq!(b.st().ctl_log.as_ref().unwrap().len(), 1);
-        assert!(store.lock().unwrap().snaps.is_empty());
 
         // 5. Foreign count exceeding MAX_FOREIGN deletes a bounded MAX_FOREIGN batch, fails closed
         //    with no saved cursor, and the next dump deletes the rest and succeeds.
