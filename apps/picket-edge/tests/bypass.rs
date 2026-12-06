@@ -2254,6 +2254,60 @@ async fn allows_sharing_keys_keep_the_latest_end_among_them() {
     e.r.shutdown().await;
 }
 
+/// A re-check's expansion of a key two allows of a device share (#134): absent from the
+/// firewall, the key both list takes the latest end among them, whichever comes first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recheck_gives_a_shared_absent_key_the_latest_end() {
+    use picket_edge::neighbours::{Change, format_mac};
+    let h = helperkit::start();
+    let e = env(
+        json!({"self_service": true, "max_duration": "1h", "ips": true, "max_active": 50, "rate_per_hour": 100}),
+        enforce_lo(),
+        Some(h.path.clone()),
+    )
+    .await;
+    let edge = Arc::clone(&e.r.edge);
+    assert!(wait_until(T, || edge.fw.state.load().connected).await);
+    let a = [0x02, 0, 0, 0, 0, 0x0a];
+    edge.neighbours.apply(&[Change::Upsert {
+        ip: loopback(),
+        mac: a,
+    }]);
+    let dev = format_mac(&a);
+    let timeout_of = |target: &str| {
+        h.members("picket4")
+            .into_iter()
+            .find(|(s, d, _)| *s == loopback() && *d == Some(target.parse().unwrap()))
+            .and_then(|(_, _, t)| t)
+    };
+    // Each target's pair, its key absent: the long one first, or the short one first.
+    for (n, long_first) in [(31, true), (32, false)] {
+        let target = format!("203.0.113.{n}");
+        let pair = [
+            stored_ip_allow(&format!("a-00000000{n:02x}01"), &target, 1800),
+            stored_ip_allow(&format!("a-00000000{n:02x}02"), &target, 600),
+        ];
+        let order = if long_first { [0, 1] } else { [1, 0] };
+        for i in order {
+            let mut x = pair[i].clone();
+            x.device = dev.clone();
+            edge.allows.upsert(x).unwrap();
+        }
+        assert!(timeout_of(&target).is_none());
+    }
+    edge.bypass.recheck_device(&edge, &dev).await;
+    for target in ["203.0.113.31", "203.0.113.32"] {
+        assert!(
+            wait_until(T, || timeout_of(target)
+                .is_some_and(|t| t <= 1800 && t + 60 >= 1800))
+            .await,
+            "{target}: {:?}",
+            timeout_of(target)
+        );
+    }
+    e.r.shutdown().await;
+}
+
 /// Each grant's lifetime is reckoned when it is made (#134): a later grant of a batch, made
 /// after an earlier one's ack waited while the clock moved on (a fake clock here), gets what is
 /// left of its allow then, not what was left when the request came. One whose end came

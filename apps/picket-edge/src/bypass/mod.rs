@@ -1718,7 +1718,9 @@ impl Bypass {
             return;
         }
         drop_moved_after_write(edge, changes.iter_mut().map(|(a, _)| a));
-        // Revoked and shortened allows' entries take the end of what stands after the write.
+        // Revoked and shortened allows' entries, and the keys expansions granted, take the end
+        // of what stands after the write: one allow's expansion of a key another allow of the
+        // device shares gives it that allow's end only if it is the latest, whichever came first.
         let touched: DeviceKeys = revoke
             .iter()
             .chain(
@@ -1729,6 +1731,7 @@ impl Bypass {
             )
             .filter(|a| a.kind == AllowKind::Ip)
             .flat_map(|a| allow_keys(a).into_iter().map(|k| (a.device.clone(), k)))
+            .chain(granted.iter().cloned())
             .collect();
         settle_each(edge, &touched, &edge.allows.list(), self.now());
     }

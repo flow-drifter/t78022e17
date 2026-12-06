@@ -837,6 +837,9 @@ pub struct FwClient {
     /// Run once between an observation's order and its table read (tests).
     #[cfg(test)]
     between_order_and_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Run once before a replay takes the shadow map (tests).
+    #[cfg(test)]
+    before_replay_lock: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     neighbours: Arc<Neighbours>,
     interfaces: Arc<Interfaces>,
     conditions: Arc<Conditions>,
@@ -947,6 +950,8 @@ impl FwClient {
             sightings: AtomicU64::new(0),
             #[cfg(test)]
             between_order_and_read: Mutex::new(None),
+            #[cfg(test)]
+            before_replay_lock: Mutex::new(None),
             neighbours,
             interfaces,
             conditions,
@@ -2094,7 +2099,8 @@ impl FwClient {
         // §2), as an answer's would.
         let mut out = Outbox::new(self);
         let mut rxs = Vec::with_capacity(keys.len());
-        let prev: Vec<Option<shadow::Entry>> = {
+        // Each key's entry before, and the allow expiry staged on it.
+        let staged: Vec<(Option<shadow::Entry>, u64)> = {
             let mut sh = self.shadow();
             if keys
                 .iter()
@@ -2141,7 +2147,7 @@ impl FwClient {
                     let (tx, rx) = oneshot::channel();
                     out.push(&mut sh, Self::op(OpKind::Ensure, *k, t, Some(tx)));
                     rxs.push(rx);
-                    old
+                    (old, allow_exp)
                 })
                 .collect()
         };
@@ -2155,7 +2161,7 @@ impl FwClient {
             None => Some("no ack from the helper in time".to_owned()),
         });
         if let Some(reason) = failed {
-            self.undo_allow(&keys, &prev, owner, allow_exp);
+            self.undo_allow(&keys, &staged, owner);
             return Err(reason);
         }
         Ok(keys)
@@ -2429,24 +2435,26 @@ impl FwClient {
             .is_none_or(|mac| is_disputed(&mac) || owner_of_mac(&mac) == owner)
     }
 
-    /// Puts back the allow expiry `keys` had before a failed [`Self::grant_allow`] (`prev`: their
-    /// live entries then), for every key it touched, acked or not: the shadow map takes the
+    /// Puts back the allow expiry `keys` had before a failed [`Self::grant_allow`] (`staged`: each
+    /// key's live entry then, and the allow expiry the grant staged on it), for every key it
+    /// touched whose allow is still what it staged, acked or not: the shadow map takes the
     /// previous `allow_exp` (DNS grants keep theirs, one an answer added meanwhile included) and
     /// the kernel gets the expiry that results, sent after the grant's own `ensure`, so a
     /// success, a refusal and a late ack all end there. A key whose expiry has passed is deleted.
     /// The key stays unconfirmed until the restoring `ensure` is acked.
-    fn undo_allow(&self, keys: &[FwKey], prev: &[Option<shadow::Entry>], owner: u64, attempted_exp: u64) {
+    fn undo_allow(&self, keys: &[FwKey], staged: &[(Option<shadow::Entry>, u64)], owner: u64) {
         let mut out = Outbox::new(self);
         {
             let now = self.now_s();
             let mut sh = self.shadow();
-            for (k, old) in keys.iter().zip(prev) {
+            for (k, &(old, staged_exp)) in keys.iter().zip(staged) {
                 // Removed since (a revoke, an address move): its own `delete` went after ours.
                 let Some(cur) = sh.get(k).copied() else {
                     continue;
                 };
-                // A revoke or a newer grant takes precedence over this failed request.
-                if cur.allow_owner != Some(owner) || cur.allow_exp != attempted_exp {
+                // Only what this request staged on the key (the device's own longer allow, where
+                // it had one) is undone: a revoke or any newer state since takes precedence.
+                if cur.allow_owner != Some(owner) || cur.allow_exp != staged_exp {
                     continue;
                 }
                 // A dispute is no proof of a move ([`DISPUTED`]): the saved expiry is restored
@@ -2618,16 +2626,21 @@ impl FwClient {
     /// Re-sends active IP allows from `allows.json` once the clock is synchronised: an ensure for
     /// each key the kernel lacks or holds for less (edge-firewall.md §3 "Seeding").
     pub fn replay_allows(&self) {
-        let now_wall = Timestamp::now();
-        let now = self.now_s();
-        let allows = self.allows.list();
         let mut out = Outbox::new(self);
+        self.before_replay_lock();
         {
             let mut sh = self.shadow();
+            // The store as committed when the shadow map is taken: a change writes the store
+            // before its firewall steps, which take this lock, so whatever the map already holds
+            // of a change, the store read here holds it too, and a change still to come follows
+            // this replay. An older read could put back an allow revoked or shortened meanwhile.
+            let now_wall = Timestamp::now();
+            let now = self.now_s();
+            let file = self.allows.snapshot();
             // Each key takes the latest end among the allows that cover it, whatever their
             // order: two allows of a device for one IP share its keys.
             let mut want: HashMap<FwKey, (u64, u64)> = HashMap::new();
-            for a in allows {
+            for a in &file.allows {
                 if a.kind != picket_api::logs::AllowKind::Ip {
                     continue;
                 }
@@ -2641,7 +2654,7 @@ impl FwClient {
                 };
                 let allow_exp = now + left;
                 let owner = owner_of(&a.device);
-                for k in crate::bypass::allow_keys(&a) {
+                for k in crate::bypass::allow_keys(a) {
                     if k.src.is_some_and(|ip| !self.holds(owner, &ip)) {
                         continue;
                     }
@@ -2652,7 +2665,14 @@ impl FwClient {
                 }
             }
             for (k, (allow_exp, owner)) in want {
-                let cur = sh.live(&k, now).map(|e| e.exp()).unwrap_or(0);
+                let live = sh.live(&k, now).copied();
+                // Never below the device's own allow the map holds: a grant in flight (staged
+                // before its write) or a change's firewall step still to come settles it.
+                let own = live
+                    .filter(|e| e.allow_owner == Some(owner))
+                    .map_or(0, |e| e.allow_exp);
+                let allow_exp = allow_exp.max(own);
+                let cur = live.map(|e| e.exp()).unwrap_or(0);
                 sh.upsert(k, 0, Some(allow_exp), owner, now);
                 if cur < allow_exp {
                     sh.unconfirm(&k);
@@ -2662,6 +2682,18 @@ impl FwClient {
         }
         out.finish();
     }
+
+    /// Runs what a test put before [`Self::replay_allows`] takes the shadow map.
+    #[cfg(test)]
+    fn before_replay_lock(&self) {
+        let hook = self.before_replay_lock.lock().unwrap().take();
+        if let Some(f) = hook {
+            f();
+        }
+    }
+
+    #[cfg(not(test))]
+    fn before_replay_lock(&self) {}
 
     // ------------------------------------------------------------------------------------------
     // Neighbour changes (edge-firewall.md §1)
@@ -6846,6 +6878,101 @@ mod tests {
             kept,
             "eviction changed a decision"
         );
+    }
+
+    /// A failed grant undoes what it staged on each key, and only that (#134): a key whose
+    /// device's own allow was longer than the grant asked keeps it (that is what it staged), and
+    /// a newer state on a key since the grant staged it stays, even one equal to the grant's ask.
+    #[tokio::test]
+    async fn a_failed_grant_undoes_only_what_it_staged() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let dev = "192.168.1.10";
+        let keys = [
+            pkey("192.168.1.10", "100.100.100.100"),
+            pkey("192.168.1.11", "100.100.100.100"),
+            pkey("192.168.1.12", "100.100.100.100"),
+        ];
+        let [k1, k2, k3] = keys;
+        let srcs = keys.map(|k| k.src.unwrap());
+        let allow_exp = |k: &FwKey| c.shadow().get(k).map(|e| e.allow_exp);
+        // The device's longer allow on k1 and k2.
+        c.grant_allow(dev, &srcs[..2], k1.dst, 1800).await.unwrap();
+        let long = allow_exp(&k1).unwrap();
+        // k3's entry is refused; while the helper holds the grant's ack, k2 takes a newer state
+        // equal to what the grant asked (staged on k3).
+        f.st().fail_src.push(srcs[2]);
+        let pause = Arc::new(Notify::new());
+        f.st().pause_ensure = Some(Arc::clone(&pause));
+        let mut ask = 0;
+        let (r, ()) = tokio::join!(c.grant_allow(dev, &srcs, k1.dst, 600), async {
+            assert!(until(Duration::from_secs(5), || !ops_on(&f, &k3).is_empty()).await);
+            ask = allow_exp(&k3).unwrap();
+            assert!(ask < long);
+            assert_eq!(allow_exp(&k1), Some(long), "the device's own longer allow staged");
+            let now = c.now_s();
+            let mut sh = c.shadow();
+            let e = *sh.get(&k2).unwrap();
+            sh.set_exps(&k2, e.dns_exp, e.dns_owner, ask, e.allow_owner, now);
+            drop(sh);
+            pause.notify_one();
+        });
+        assert!(r.is_err());
+        assert_eq!(allow_exp(&k1), Some(long), "k1's own allow");
+        assert_eq!(allow_exp(&k2), Some(ask), "the newer state on k2");
+        assert!(c.live_exp(&k3).is_none());
+    }
+
+    /// A replay gives each key the allows as committed when it takes the shadow map (#134): a
+    /// change written and applied just before it (an allow revoked, another shortened) isn't
+    /// undone by it, and an allow the map holds longer than the store (a grant in flight, its
+    /// write still to come) isn't lowered.
+    #[tokio::test]
+    async fn replay_follows_the_changes_committed_before_it() {
+        use picket_api::logs::{AllowAction, AllowKind};
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let dev = "192.168.1.10";
+        let stored = |id: &str, target: &str, secs: i64| {
+            let mut a = crate::allows::tests::allow(id, AllowKind::Ip, secs);
+            a.device = dev.into();
+            a.source_addr = dev.into();
+            a.target = target.into();
+            a.addresses = vec![dev.into()];
+            a
+        };
+        let (ka, kb) = (pkey(dev, "100.100.100.100"), pkey(dev, "100.100.100.101"));
+        c.allows.upsert(stored("a-1", "100.100.100.100", 600)).unwrap();
+        c.allows.upsert(stored("a-2", "100.100.100.101", 600)).unwrap();
+        c.replay_allows();
+        let left = |k: &FwKey| c.shadow().get(k).map(|e| e.allow_exp.saturating_sub(c.now_s()));
+        assert!(left(&ka).is_some_and(|s| s >= 590), "{:?}", left(&ka));
+        assert!(left(&kb).is_some_and(|s| s >= 590), "{:?}", left(&kb));
+        // Just before the replay takes the map: a-1 revoked, a-2 shortened, each written, then
+        // applied to the firewall.
+        let (c2, shorter) = (Arc::clone(&c), stored("a-2", "100.100.100.101", 60));
+        *c.before_replay_lock.lock().unwrap() = Some(Box::new(move || {
+            c2.allows
+                .end(&["a-1".into()], AllowAction::Revoked, "test")
+                .unwrap();
+            c2.revoke_allow(dev, &[ka]);
+            c2.allows.upsert(shorter).unwrap();
+            c2.retime_allow(dev, &[kb], 60);
+        }));
+        c.replay_allows();
+        assert!(c.before_replay_lock.lock().unwrap().is_none());
+        assert!(left(&ka).is_none_or(|s| s == 0), "a-1 put back: {:?}", left(&ka));
+        assert!(
+            left(&kb).is_some_and(|s| s <= 60),
+            "a-2 lengthened: {:?}",
+            left(&kb)
+        );
+        // A grant in flight holds kb longer than the store says: the replay leaves it.
+        c.retime_allow(dev, &[kb], 1800);
+        c.replay_allows();
+        assert!(left(&kb).is_some_and(|s| s >= 1790), "{:?}", left(&kb));
     }
 
     /// A dual-stack device asking over IPv4 whether an IPv6 address is blocked is answered from
