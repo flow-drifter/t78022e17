@@ -90,7 +90,8 @@ the controls to 414–460 µs with an update in it.
   against the control's 52,044, 1.7 MiB lower), so its 2 MiB
   rise within the window is the cleaner figure for a base replacement.
 
-**`BATCH_RESERVE` against RSS** — the rule's second half — gives a mixed picture, and #88 has it.
+**`BATCH_RESERVE` against RSS** — the rule's second half — gave a mixed picture here; #88 settled
+it (below).
 In the live window, `base_layered_tight` overshoots the reserve in all five repeats (503,316 B
 reserve; 773,841–1,089,233 B of RSS over the plan's peak) and every delta variant stays inside it.
 In the in-process check (`heap_verify`, no query traffic) it is the other way round for HaGeZi:
@@ -104,14 +105,13 @@ In the in-process check (`heap_verify`, no query traffic) it is the other way ro
 | `adguard_delta_tight` | 4,026,531 | −888,840 | yes | −745,879 | yes |
 | `adguard_base_tight` | 503,316 | 641,131 | no | 143,338 | yes |
 
-The live heap stays inside the reserve in every case, so the memory the plan accounts for is
-right. One caveat: `heap_verify` plans each case with the standalone planner and default inputs
+On both runners the live heap stayed inside the reserve in every case. One caveat: `heap_verify` plans each case with the standalone planner and default inputs
 (nothing outside the bundles, no verdict sets), not the inputs the runtime used, and checks only
 that the batch counts agree, so its plan peak could differ from the runtime's; and its sampler
 can miss the last publication's observation, so its own peak could read low. What overshoots is RSS — allocator retention — on a delta in one case and a base in
 another, and in the live window that RSS also carries the cache growth above. arm64 agrees in
 kind (4 of 25 live rows short: three base replacements and one tight delta). The reserve was never
-meant to model allocator retention; whether it should is #88's question, and the figure it would
+meant to model allocator retention; whether it should was #88's question, and the figure it would
 have to cover is not calibrated by these runs.
 
 **#88's follow-up.** The same check, run 13 times (12 completed) on an 8-core desktop (AMD Ryzen 7
@@ -120,11 +120,15 @@ edge unit sets, the thread cache off, and once pinned to four cores), read the l
 the runners did: 0.47–1.08 MB over the plan's peak for the HaGeZi deltas at every budget, against
 0.47–0.52 MB. On the tight budget that is over the 503,316 B reserve. Why isn't settled: the plan's
 inputs matched the runners' to the byte, no activation code changed since `aa1b531`, and pinning to
-four cores didn't move it. The runners' sampler missing the peak (the caveat above) fits but wasn't
-shown. Per joining batch, where the planner applies the reserve, the excess stayed inside it but
-once (670,474 B, `hagezi_base_layered_tight`). RSS rose up to 1.43 MB over the plan's peak with
-glibc's defaults and 1.76 MB with the lower thresholds; the edge unit's four arenas kept it within
-0.21 MB in their one full run. #88 closes on what the budget counts (`docs/edge-activation.md`,
+four cores didn't move it. The runners' 500 µs polling sampler missing brief mid-activation spikes
+fits but wasn't shown. Per joining batch, where the planner applies the reserve, the excess stayed
+inside it but once (670,474 B, `hagezi_base_layered_tight`; per-batch peaks can race a batch
+boundary, below). RSS rose up to 1.43 MB over the plan's peak with glibc's defaults. Lower trim and
+mmap thresholds raised it in every HaGeZi case (up to 1.76 MB); two arenas lowered it for base
+replacements and raised it for HaGeZi deltas; the thread cache off moved it both ways. The unit's
+four arenas kept it within 0.21 MB in their one full run, which isn't a bound: the harness runs its
+six cases in one process, so memory freed by earlier builds and cases carries over. These local runs
+aren't archived under `results/`. #88 closes on what the budget counts (`docs/edge-activation.md`,
 "What the budget counts"): accounted memory, with the transient heap and allocator retention left to
 the room between the budget and the device's limit.
 
@@ -401,13 +405,15 @@ tick clock and residency checks. The remaining findings from the hosted campaign
 - Scheduler CPU misses a thread that exits mid-window, and silently skips one whose `sched` file
   it can't read (item 1, *CPU to the millisecond*): a sweep should fail when its thread set
   changes or a read fails.
-- `heap_verify`'s batch-count check failed once in #88's 13 local runs: `adguard_base_tight`
-  published five times against four planned batches (four arenas, the first of two runs). The
-  runtime plans again when readers hold replaced parts past the deadline, which would make the
-  count depend on timing (not shown); the check should compare against the runtime's executed plan.
+- `heap_verify`'s publication count failed once in #88's 13 local runs: `adguard_base_tight`'s
+  observer recorded five publications against four planned batches, while the executor ran the four
+  it approved with no divergence. The observer records every publication while it captures, so one
+  from outside the activation counts too — likely a background version refresh such as the storage
+  follower's. It should count only the activation's publications.
 - `heap_verify` plans with default inputs (item 1, `BATCH_RESERVE`). Its per-batch peaks can also
-  land in the next batch when a sample races a batch boundary; only whole-run peaks are quoted
-  here.
+  land in the next batch when a sample races a batch boundary; the hosted table quotes only
+  whole-run peaks, and #88's per-joining-batch figure is subject to this race. Its 500 µs polling
+  can miss brief spikes: a high-water mark kept in the allocator wrapper would catch them.
 - `heap_verify` can stop capturing before the publisher's last callback runs, and its sampler can
   return its peak before that callback's observation lands. A callback that never lands fails the
   run's count check, but one that lands late can pass the check and still be missing from the

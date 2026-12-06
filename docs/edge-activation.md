@@ -44,27 +44,24 @@ or a newer target may run from the remaining parts. Core clears the warning on t
 
 ## What the budget counts
 
-`bundle_budget_mib` bounds the bundle memory the planner accounts for, worked out from the bundles'
-heads. It doesn't cap the process's RSS. A step that joins a batch also leaves `BATCH_RESERVE`, 2%
-of the budget, beside its planned peak for what it allocates that the plan doesn't count. Set the
-budget below the device's memory limit with room for the following:
+`bundle_budget_mib` bounds the memory the planner accounts for: the bundles and the verdict sets'
+separator directories, worked out from their heads. It doesn't cap the process's RSS. A step that
+joins a batch leaves `BATCH_RESERVE`, 2% of the budget, beside the batch's planned peak; a batch's
+first step leaves none. Set the budget below the device's memory limit with room for the following:
 
-- **An activation's transient heap.** Measured in process (#88), a batch that steps joined ran up to
-  0.67 MB of live heap over its planned peak, and a whole activation up to 1.1 MB, whatever the
-  budget. The reserve covers even the larger figure from a budget of about 56 MiB; the default, 384
-  MiB, reserves 7.7 MiB. On a smaller budget an activation can run briefly over its accounted figure
-  by up to about 0.8 MB.
-- **Allocator retention.** glibc keeps some freed memory, so RSS rose up to 1.4 MB above the plan's
-  peak with glibc's defaults in the same runs. The edge unit caps glibc at four arenas
-  (`MALLOC_ARENA_MAX=4`); with that cap, the one full run kept RSS within 0.21 MB of the plan's peak
-  in every case. Lower trim and mmap thresholds raised the overshoot in every HaGeZi case, and two
-  arenas lowered it for base replacements but raised it for HaGeZi deltas, so the unit sets neither.
-  Trimming the heap between steps (`malloc_trim`) would need `unsafe`, which the workspace forbids.
-- **The rest of the process.** The DNS answer cache, the lookup tiers and the runtime are outside
-  the budget.
+- **An activation's transient heap.** In #88's in-process runs (single-bundle updates, no DNS
+  traffic), live heap ran up to about 1 MiB over the plan's peak, at every budget tried from 24 to
+  384 MiB. A batch's first step has no reserve, so an activation that plans close to the budget can
+  run briefly that far over it, whatever the budget.
+- **Allocator retention.** glibc keeps freed heap in its arenas, so RSS sits above the accounted
+  memory: up to 1.4 MiB over the plan's peak in #88's idle runs, and an update window's RSS rose up
+  to 2.2 MiB in the campaign's runs under query load. A long run may hold more. The edge unit caps
+  glibc at four arenas (`MALLOC_ARENA_MAX=4`); decision record 0230 records the allocator choices.
+- **The rest of the process.** The DNS answer cache (8 MiB by default, up to 1 GiB), the lookup RAM
+  tiers, the overlays (`overlay_budget_mib`) and the runtime are outside the budget.
 
-On UniFi the unit's `MemoryMax` is 768 MiB against the default 384 MiB budget. If the kernel kills
-the edge anyway, the next section applies.
+The edge unit's `MemoryMax` is 768 MiB (with `MemoryHigh` at 640 MiB on UniFi), against the default
+384 MiB budget. If the kernel kills the edge anyway, the next section applies.
 
 ## When the edge is killed mid-attempt
 
