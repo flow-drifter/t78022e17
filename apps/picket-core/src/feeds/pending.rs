@@ -106,15 +106,84 @@ pub struct PendingUpdate {
     pub last_judged: Option<Resolution>,
 }
 
-fn waiting(r: &RunRow) -> bool {
-    match r.status {
+fn waiting(status: Option<RunStatus>, gate: Option<&str>, resolution: Option<&Resolution>) -> bool {
+    match status {
         Some(RunStatus::Held) => true,
         Some(RunStatus::Rejected) => {
-            r.gate.as_deref().is_some_and(|g| store::gate_kind(g) == "gate")
-                && r.resolution.as_ref().is_none_or(|x| x.how == "rejected")
+            gate.is_some_and(|g| store::gate_kind(g) == "gate")
+                && resolution.is_none_or(|x| x.how == "rejected")
         }
         _ => false,
     }
+}
+
+struct WaitingDownload {
+    id: i64,
+    held: bool,
+    gate: Option<String>,
+    reason: Option<String>,
+    downloaded_at: Option<String>,
+    blob: Option<String>,
+    added: TypeCounts,
+    removed: TypeCounts,
+    resolution: Option<Resolution>,
+    held_since: Option<String>,
+}
+
+fn waiting_download(c: &Connection, feed: &str) -> rusqlite::Result<Option<WaitingDownload>> {
+    c.query_row(
+        &format!(
+            "SELECT id, status, gate, error, downloaded_at, blob, added_json, removed_json, resolution_json,
+                         (SELECT held_since FROM feed_state WHERE feed_id = ?1)
+                  FROM feed_runs WHERE feed_id = ?1 AND {} ORDER BY id DESC LIMIT 1",
+            store::DOWNLOAD_KINDS_SQL
+        ),
+        [feed],
+        |r| {
+            let status = r.get::<_, Option<String>>(1)?.map(|s| RunStatus::parse(&s));
+            if !matches!(status, Some(RunStatus::Held | RunStatus::Rejected)) {
+                return Ok(None);
+            }
+            let gate: Option<String> = r.get(2)?;
+            let resolution: Option<Resolution> = store::json_or_default(r.get(8)?);
+            if !waiting(status, gate.as_deref(), resolution.as_ref()) {
+                return Ok(None);
+            }
+            Ok(Some(WaitingDownload {
+                id: r.get(0)?,
+                held: status == Some(RunStatus::Held),
+                gate,
+                reason: r.get(3)?,
+                downloaded_at: r.get(4)?,
+                blob: r.get(5)?,
+                added: store::json_or_default(r.get(6)?),
+                removed: store::json_or_default(r.get(7)?),
+                resolution,
+                held_since: r.get(9)?,
+            }))
+        },
+    )
+    .optional()
+    .map(Option::flatten)
+}
+
+fn in_use(c: &Connection, feed: &str) -> rusqlite::Result<Option<InUse>> {
+    c.query_row(
+        &format!(
+            "SELECT id, coalesce(confirmed_at, downloaded_at), total_json FROM feed_runs
+                  WHERE feed_id = ?1 AND status = 'accepted' AND {} ORDER BY id DESC LIMIT 1",
+            store::SOURCE_KINDS_SQL
+        ),
+        [feed],
+        |r| {
+            Ok(InUse {
+                run: r.get(0)?,
+                at: r.get(1)?,
+                total: store::json_or_default(r.get(2)?),
+            })
+        },
+    )
+    .optional()
 }
 
 /// The feed's waiting update, read on `c` (a transaction too, so the `feed_held` alert can carry
@@ -125,12 +194,11 @@ pub fn read(
     update_gates: &UpdateGates,
     provider_feed: bool,
 ) -> rusqlite::Result<Option<PendingUpdate>> {
-    let Some(run) = store::newest_download(c, feed)?.filter(waiting) else {
+    let Some(run) = waiting_download(c, feed)? else {
         return Ok(None);
     };
-    let st = store::load_state(c, feed)?;
-    let in_use = store::latest_applied_source(c, feed)?;
-    let held = run.status == Some(RunStatus::Held);
+    let in_use = in_use(c, feed)?;
+    let held = run.held;
     let prev = in_use.as_ref().map(|r| r.total).unwrap_or_default();
     let changes = picket_rules::RuleType::ALL
         .iter()
@@ -145,10 +213,14 @@ pub fn read(
             })
         })
         .collect();
-    let since = held.then_some(st.held_since).flatten().or_else(|| {
-        held.then(|| run.downloaded_at.as_deref().and_then(crate::util::parse_ts))
-            .flatten()
-    });
+    let since = if held {
+        run.held_since
+            .as_deref()
+            .and_then(crate::util::parse_ts)
+            .or_else(|| run.downloaded_at.as_deref().and_then(crate::util::parse_ts))
+    } else {
+        None
+    };
     let earliest = since.map(|s| {
         picket_api::time::saturating_add(
             s,
@@ -187,22 +259,18 @@ pub fn read(
     Ok(Some(PendingUpdate {
         run: run.id,
         status: if held { "held" } else { "rejected" }.into(),
-        gate: run.gate.clone(),
-        reason: run.error.clone(),
+        gate: run.gate,
+        reason: run.reason,
         changes,
         since: since.map(|t| crate::util::ts(&t)),
-        downloaded_at: run.downloaded_at.clone(),
-        blob: run.blob.clone(),
-        in_use: in_use.map(|r| InUse {
-            run: r.id,
-            at: r.confirmed_at.or(r.downloaded_at),
-            total: r.total,
-        }),
+        downloaded_at: run.downloaded_at,
+        blob: run.blob,
+        in_use,
         next,
         actions,
         accept: None,
         regate_queued: false,
-        last_judged: run.resolution.clone(),
+        last_judged: run.resolution,
     }))
 }
 
@@ -426,7 +494,7 @@ pub async fn discard(s: &SharedState, feed: &str, run: i64) -> ApiResult<RunRow>
                 // A retried discard: the row as it is.
                 return Ok(Ok((row, None)));
             }
-            if !waiting(&row) {
+            if !waiting(row.status, row.gate.as_deref(), row.resolution.as_ref()) {
                 return Ok(Err(if row.gate.as_deref() == Some("superseded") {
                     superseded(run, row.resolution.as_ref().map(|r| r.run))
                 } else {

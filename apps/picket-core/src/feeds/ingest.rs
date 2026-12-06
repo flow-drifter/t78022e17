@@ -801,7 +801,8 @@ impl IngestJob {
                             Ok(_) => Some("the feed's MISP list type changed after the import was received"),
                             Err(
                                 rusqlite::Error::FromSqlConversionFailure(..)
-                                | rusqlite::Error::InvalidColumnType(..),
+                                | rusqlite::Error::InvalidColumnType(..)
+                                | rusqlite::Error::Utf8Error(..),
                             ) => Some("the applied MISP list type cannot be read"),
                             Err(e) => return Err(e.into()),
                         }

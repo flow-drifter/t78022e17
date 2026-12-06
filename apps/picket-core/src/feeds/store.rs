@@ -750,6 +750,8 @@ pub struct RunRow {
 /// expiry sweeps, and rebuilds).
 pub(super) const SOURCE_KINDS_SQL: &str = "coalesce(kind, 'download') IN ('download', 'save', 'reingest')";
 
+pub(super) const DOWNLOAD_KINDS_SQL: &str = "coalesce(kind, 'download') IN ('download', 'save')";
+
 impl RunRow {
     pub(super) fn replay_from(&self) -> Option<u64> {
         self.params.as_ref()?.replay_from
@@ -832,7 +834,7 @@ pub const RUN_COLUMNS: &str =
     "id, feed_id, version, updated_at, downloaded_at, confirmed_at, blob, status, added_json, removed_json,
      total_json, policy_dropped_json, error, kind, params_json, parse_json, gate, source_run, resolution_json";
 
-fn json_or_default<T: serde::de::DeserializeOwned + Default>(s: Option<String>) -> T {
+pub(super) fn json_or_default<T: serde::de::DeserializeOwned + Default>(s: Option<String>) -> T {
     s.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
@@ -890,7 +892,7 @@ pub fn run_by_id(c: &Connection, id: i64) -> rusqlite::Result<Option<RunRow>> {
 /// The newest downloaded run (never a sweep or a re-ingest): the run a held or rejected state
 /// belongs to (feeds.md §3 step 2, §5; a download supersedes a waiting held run).
 pub fn newest_download(c: &Connection, feed: &str) -> rusqlite::Result<Option<RunRow>> {
-    one_run(c, "coalesce(kind, 'download') IN ('download', 'save')", feed)
+    one_run(c, DOWNLOAD_KINDS_SQL, feed)
 }
 
 /// The newest run (a download or a re-ingest, never a sweep) that read what a check observed:

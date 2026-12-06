@@ -1055,16 +1055,35 @@ async fn queued_misp_merge_uses_list_type_even_with_an_unreadable_download_versi
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_queued_plain_import_is_refused_before_decoding_an_unrelated_misp_summary() {
-    let srv = TestServer::start(&[HOST], |_s: &Seen| Reply::ok("live.example\n")).await;
-    let c = core_with(Some(&srv)).await;
-    agg_feed(&c).await;
-    let gate = block_heavy_lane(&c).await;
-    let (status, body) = import(
-        &c,
-        "/feeds/agg/import?mode=merge",
-        b"stale-format.example\n".to_vec(),
-    )
+    queued_import_with_unreadable_evidence(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_misp_import_rejects_unreadable_type_evidence_and_releases_the_slot() {
+    queued_import_with_unreadable_evidence(true).await;
+}
+
+async fn queued_import_with_unreadable_evidence(misp: bool) {
+    let srv = TestServer::start(&[HOST], move |_s: &Seen| {
+        if misp {
+            Reply::ok(r#"{"type":"string","list":["live.example"]}"#)
+        } else {
+            Reply::ok("live.example\n")
+        }
+    })
     .await;
+    let c = core_with(Some(&srv)).await;
+    let content = if misp {
+        create_feed(&c, json!({"id":"agg","name":"Agg","provider":"http","provider_config":{"url":format!("https://{HOST}/agg.json")},
+            "format":"misp-warninglist","modes":{"dns":{"mode":"aggregate"}}})).await;
+        runs_done(&c, "agg", 1).await;
+        br#"{"type":"string","list":["stale-format.example"]}"#.to_vec()
+    } else {
+        agg_feed(&c).await;
+        b"stale-format.example\n".to_vec()
+    };
+    let gate = block_heavy_lane(&c).await;
+    let (status, body) = import(&c, "/feeds/agg/import?mode=merge", content).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     wait_until("the accepted import's run was refused", || async {
         !c.state.feeds.is_busy("agg")
@@ -1072,15 +1091,19 @@ async fn a_queued_plain_import_is_refused_before_decoding_an_unrelated_misp_summ
     .await;
     c.state
         .db
-        .write(|db| {
-            db.execute(
-                "UPDATE feed_runs SET parse_json = '[]' WHERE feed_id = 'agg' AND status = 'accepted'",
-                [],
-            )?;
-            db.execute(
-                "UPDATE feeds SET format = 'misp-warninglist' WHERE id = 'agg'",
-                [],
-            )?;
+        .write(move |db| {
+            if misp {
+                db.execute(
+                    "UPDATE feed_runs SET parse_json = CAST(x'80' AS TEXT) WHERE feed_id = 'agg' AND status = 'accepted'",
+                    [],
+                )?;
+            } else {
+                db.execute(
+                    "UPDATE feed_runs SET parse_json = '[]', version = CAST(x'81' AS TEXT) WHERE feed_id = 'agg' AND status = 'accepted'",
+                    [],
+                )?;
+                db.execute("UPDATE feeds SET format = 'misp-warninglist' WHERE id = 'agg'", [])?;
+            }
             Ok::<_, anyhow::Error>(())
         })
         .await
