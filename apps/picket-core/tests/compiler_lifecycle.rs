@@ -965,6 +965,11 @@ async fn waiters_wait_when_reenabling_manual_feed_before_ingest_admission() {
         "settled() must stay pending during the manual re-enable pre-submission gap"
     );
 
+    // Pause dirty-set auto-debounce so `b-dis` stays in `Dirty::pending` while `idle_fut`
+    // resolves instead of auto-dispatching to the commit barrier behind `idle_fut`'s back;
+    // `settled_fut` explicitly flushes the dirty bundle right afterward.
+    c.state.feeds.dirty().set_debounce_paused(true);
+
     // Hold the rebuild triggered by the ingested file at commit and continuously sample
     // `is_settled` across releasing `manual::run`: it must never read true before commit.
     let (at_commit, release_commit) = hold_next_commit(&c);
@@ -1020,6 +1025,7 @@ async fn waiters_wait_when_reenabling_manual_feed_before_ingest_admission() {
         "is_settled must never read true across manual::run -> ingest -> dirty -> build hand-off"
     );
 
+    c.state.feeds.dirty().set_debounce_paused(false);
     release_commit.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(30), settled_fut)
         .await
@@ -1181,31 +1187,9 @@ async fn failed_purge_bundle_lookup_preserves_retry_state_and_feed_busy() {
         assert_eq!(decide(&bundle, &pages, &Q::name("a.example")), "block");
     }
 
-    // Hold the heavy lane behind a P0 barrier while scheduling a purge for `f` and reloading
-    // feeds so `Feeds` marks `f` busy/purging and queues `PurgeJob` behind the barrier.
-    let (h_in_tx, h_in) = tokio::sync::oneshot::channel::<()>();
-    let (h_out, h_wait) = tokio::sync::oneshot::channel::<()>();
-    c.state
-        .scheduler
-        .heavy
-        .submit_fn("test", "hold-before-purge", Priority::P0, move || async move {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "test synchronization channel where peer may already have exited"
-            )]
-            let _ = h_in_tx.send(());
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "test synchronization channel where peer may already have exited"
-            )]
-            let _ = h_wait.await;
-            Ok(())
-        });
-    tokio::time::timeout(Duration::from_secs(30), h_in)
-        .await
-        .expect("heavy barrier running")
-        .unwrap();
-
+    // Schedule a purge for `f` while the core is completely idle, break `store::bundles_of`
+    // inside `PurgeJob::finish` by hiding `bundle_feeds`, and queue the purge directly without
+    // triggering a config notification or holding a competing P0 barrier on the heavy lane.
     let run: i64 = c
         .state
         .db
@@ -1217,48 +1201,15 @@ async fn failed_purge_bundle_lookup_preserves_retry_state_and_feed_busy() {
                 r.get(0)
             })?;
             tx.commit()?;
+            db.execute_batch("ALTER TABLE bundle_feeds RENAME TO bundle_feeds_hidden")?;
             Ok::<_, anyhow::Error>(run)
         })
         .await
         .unwrap();
 
-    // Trigger a config reload via an unrelated disabled manual feed (does not touch bundle `b`)
-    // so `Feeds::reload` discovers the `feed_purges` row, marks `f` busy, and queues `PurgeJob`.
-    manual_feed(&c, "unrelated", json!({"enabled": false})).await;
-    let generation = *c.state.config.subscribe().borrow();
-    tokio::time::timeout(
-        Duration::from_secs(30),
-        common::wait::Signals::of(&c.state).until("purge queued behind heavy barrier", || async {
-            c.state.compiler.config_seen() >= generation
-                && c.state.feeds.config_seen().get() >= generation
-                && c.state.edges.config_seen.get() >= generation
-                && c.state.compiler.idle()
-                && c.state.edges.publisher.idle()
-                && c.state
-                    .scheduler
-                    .heavy
-                    .queue_view(Some("feed_purge"))
-                    .waiting
-                    .iter()
-                    .any(|j| j.target == "f")
-        }),
-    )
-    .await
-    .expect("PurgeJob queued behind barrier");
-    assert!(c.state.feeds.is_busy("f"), "feed id held busy by pending purge");
-
-    // Break `store::bundles_of(&tx, &feed)` inside `PurgeJob::finish` by hiding `bundle_feeds`,
-    // then release the barrier so the purge runs and fails on the dependent-bundle lookup.
     let failed_before = c.state.scheduler.heavy.stats().failed;
-    c.state
-        .db
-        .write(|db| {
-            db.execute_batch("ALTER TABLE bundle_feeds RENAME TO bundle_feeds_hidden")?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .await
-        .unwrap();
-    h_out.send(()).unwrap();
+    c.state.feeds.queue_pending_purge(&c.state, "f", run);
+    assert!(c.state.feeds.is_busy("f"), "feed id held busy by pending purge");
 
     tokio::time::timeout(
         Duration::from_secs(30),
@@ -1372,4 +1323,435 @@ async fn failed_purge_bundle_lookup_preserves_retry_state_and_feed_busy() {
     let (bundle, pages, _) = load(&c, &h3);
     assert_eq!(decide(&bundle, &pages, &Q::name("reused.example")), "block");
     assert_eq!(decide(&bundle, &pages, &Q::name("a.example")), "none");
+}
+
+/// #144 item 17: a config edit that records `pending_reingest` while a provider check holds the
+/// feed must keep `is_idle`, `is_settled`, `idle()`, and `settled()` waiting while the check
+/// runs, across hand-off into the re-ingest and bundle rebuild, and release cleanly on no-work
+/// and shutdown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiters_wait_for_pending_reingest_while_provider_check_holds_feed() {
+    use picket_core::modules::download::testkit::{Reply, ReplyBody, Seen, TestServer};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::Duration;
+    use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
+
+    const HOST: &str = "lists.example";
+
+    type CheckGate = Arc<Mutex<Option<(Arc<Notify>, CancellationToken)>>>;
+    let gate: CheckGate = Arc::default();
+    let gate_srv = Arc::clone(&gate);
+    let srv = TestServer::start(&[HOST], move |_seen: &Seen| {
+        if let Some((hit, release)) = gate_srv.lock().unwrap().take() {
+            hit.notify_one();
+            return Reply {
+                status: 200,
+                headers: vec![("content-type".into(), "text/plain".into())],
+                body: ReplyBody::Gated {
+                    chunk: bytes::Bytes::from_static(b"a.example\n"),
+                    release,
+                },
+            };
+        }
+        Reply::ok("a.example\n")
+    })
+    .await;
+
+    let c = common::start_core_with(
+        Some(json!({"web": {"tls": "off"}})),
+        picket_core::run::StartOptions {
+            release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+            feed_http: srv.http_options(),
+            ..Default::default()
+        },
+    )
+    .await;
+    common::wait::park_analysis(&c).await;
+    settled(&c).await;
+
+    let feed_def = |domains_as: &str| {
+        json!({
+            "id": "f-prov",
+            "name": "Provider Feed",
+            "provider": "http",
+            "provider_config": {"url": format!("https://{HOST}/list.txt")},
+            "format": "plain",
+            "format_options": {"domains_as": domains_as},
+            "update_gates": {"max_change_ratio": 0.5, "min_change_allowance": 5, "confirm_after": "1h"}
+        })
+    };
+    common::feeds::create_feed(&c, feed_def("exact")).await;
+    put_entity(
+        &c,
+        "bundles",
+        "b-prov",
+        json!({"id": "b-prov", "name": "b-prov", "feeds": [{"feed": "f-prov"}]}),
+    )
+    .await;
+    common::feeds::wait_until("initial provider run stored", || async {
+        runs(&c, "f-prov").await >= 1
+            && !c.state.feeds.is_busy("f-prov")
+            && !c.state.feeds.is_checking("f-prov")
+    })
+    .await;
+    settled(&c).await;
+    {
+        let h = build_row(&c, "b-prov").await.unwrap().1.expect("initial head");
+        let (bundle, pages, _) = load(&c, &h);
+        assert_eq!(decide(&bundle, &pages, &Q::name("a.example")), "block");
+        assert_eq!(decide(&bundle, &pages, &Q::name("sub.a.example")), "none");
+    }
+
+    let start_gated_check = || {
+        let c = &c;
+        let gate = Arc::clone(&gate);
+        async move {
+            let hit = Arc::new(Notify::new());
+            let release = CancellationToken::new();
+            *gate.lock().unwrap() = Some((Arc::clone(&hit), release.clone()));
+            let body = common::feeds::check_provider(c, "f-prov").await;
+            assert_eq!(body["result"], "started", "{body}");
+            tokio::time::timeout(Duration::from_secs(30), hit.notified())
+                .await
+                .expect("provider check reached gated HTTP response");
+            assert!(c.state.feeds.is_busy("f-prov"), "provider check holds feed busy");
+            assert!(
+                c.state.scheduler.heavy.idle(),
+                "provider check is not on heavy lane"
+            );
+            release
+        }
+    };
+
+    // 1. Admitted re-ingest path: edit `domains_as` while provider check holds `f-prov`.
+    let release_check = start_gated_check().await;
+    common::feeds::update_feed(&c, "f-prov", feed_def("subdomains")).await;
+    let generation = *c.state.config.subscribe().borrow();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        common::wait::Signals::of(&c.state).until("subscribers saw reingest edit", || async {
+            c.state.compiler.config_seen() >= generation
+                && c.state.feeds.config_seen().get() >= generation
+                && c.state.edges.config_seen.get() >= generation
+                && c.state.compiler.idle()
+                && c.state.scheduler.heavy.idle()
+                && c.state.feeds.dirty().idle()
+                && c.state.edges.publisher.idle()
+        }),
+    )
+    .await
+    .expect("subscribers acknowledged config edit while provider check holds feed");
+
+    // Exact obligation gap: config_seen caught up and every queue is idle, yet `pending_reingest`
+    // waits on the held feed. Both `idle` and `settled` must stay pending.
+    assert!(c.state.feeds.is_busy("f-prov"));
+    assert!(!c.state.feeds.submissions_idle());
+    assert!(!common::wait::is_idle(&c.state));
+    assert!(!common::wait::is_settled(&c.state));
+
+    let mut idle_fut = std::pin::pin!(idle(&c));
+    let mut settled_fut = std::pin::pin!(settled(&c));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut idle_fut)
+            .await
+            .is_err(),
+        "idle() must wait while pending_reingest waits for provider check to release feed"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut settled_fut)
+            .await
+            .is_err(),
+        "settled() must wait while pending_reingest waits for provider check to release feed"
+    );
+
+    // Pause dirty debounce so `b-prov` waits for `settled_fut` to flush rather than racing into
+    // the commit barrier while `idle_fut` is completing.
+    c.state.feeds.dirty().set_debounce_paused(true);
+    let (at_commit, release_commit) = hold_next_commit(&c);
+    let stop_sampling = Arc::new(AtomicBool::new(false));
+    let saw_false_settled = Arc::new(AtomicBool::new(false));
+    let sampler = {
+        let st = c.state.clone();
+        let stop = Arc::clone(&stop_sampling);
+        let bad = Arc::clone(&saw_false_settled);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                if common::wait::is_settled(&st) {
+                    bad.store(true, Ordering::Release);
+                    break;
+                }
+            }
+        })
+    };
+
+    release_check.cancel();
+    tokio::time::timeout(Duration::from_secs(30), &mut idle_fut)
+        .await
+        .expect("idle() completes after provider check releases and re-ingest finishes");
+    let reingest_runs: i64 = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT count(*) FROM feed_runs WHERE feed_id = 'f-prov' AND kind = 'reingest' AND status = 'accepted'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(reingest_runs, 1, "idle() waited until pending_reingest completed");
+    assert!(!c.state.feeds.dirty().idle());
+    assert!(!common::wait::is_settled(&c.state));
+
+    let (commit_reached, settled_early) = tokio::select! {
+        res = tokio::time::timeout(Duration::from_secs(30), at_commit) => {
+            res.expect("reingest-triggered bundle rebuild reaches commit").unwrap();
+            (true, false)
+        }
+        () = &mut settled_fut => (false, true),
+    };
+    stop_sampling.store(true, Ordering::Release);
+    sampler.join().unwrap();
+    assert!(
+        !settled_early && commit_reached,
+        "settled() must wait across pending_reingest -> rebuild commit"
+    );
+    assert!(
+        !saw_false_settled.load(Ordering::Acquire),
+        "is_settled must never read true across provider check -> release -> reingest -> build"
+    );
+
+    c.state.feeds.dirty().set_debounce_paused(false);
+    release_commit.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), settled_fut)
+        .await
+        .expect("settled() completes after rebuild commits and publishes");
+    {
+        let h = build_row(&c, "b-prov").await.unwrap().1.expect("rebuilt head");
+        let (bundle, pages, _) = load(&c, &h);
+        assert_eq!(decide(&bundle, &pages, &Q::name("sub.a.example")), "block");
+    }
+    assert!(c.state.feeds.submissions_idle());
+    common::feeds::wait_until("provider check task finished", || async {
+        !c.state.feeds.is_checking("f-prov")
+    })
+    .await;
+
+    // 2. No-work path: edit `domains_as` to `"exact"` (recording `pending_reingest`) and revert to
+    // `"subdomains"` while the provider check still holds the feed, so release finds no reingest
+    // needed and drops the obligation cleanly.
+    let release_noop = start_gated_check().await;
+    common::feeds::update_feed(&c, "f-prov", feed_def("exact")).await;
+    common::feeds::update_feed(&c, "f-prov", feed_def("subdomains")).await;
+    let gen_noop = *c.state.config.subscribe().borrow();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        common::wait::Signals::of(&c.state).until("subscribers saw reverted edit", || async {
+            c.state.compiler.config_seen() >= gen_noop
+                && c.state.feeds.config_seen().get() >= gen_noop
+                && c.state.edges.config_seen.get() >= gen_noop
+                && c.state.compiler.idle()
+                && c.state.scheduler.heavy.idle()
+        }),
+    )
+    .await
+    .expect("subscribers saw reverted edit while held");
+    assert!(!c.state.feeds.submissions_idle());
+    let mut noop_idle = std::pin::pin!(idle(&c));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut noop_idle)
+            .await
+            .is_err(),
+        "idle() waits while no-work pending_reingest awaits check release"
+    );
+    release_noop.cancel();
+    tokio::time::timeout(Duration::from_secs(30), noop_idle)
+        .await
+        .expect("idle() resolves after no-work pending_reingest finishes");
+    tokio::time::timeout(Duration::from_secs(30), settled(&c))
+        .await
+        .expect("settled() resolves after no-work pending_reingest finishes");
+    assert!(c.state.feeds.submissions_idle());
+    common::feeds::wait_until("no-work provider check finished", || async {
+        !c.state.feeds.is_checking("f-prov")
+    })
+    .await;
+
+    // 3. Shutdown path: record `pending_reingest` while provider check holds `f-prov`, then cancel
+    // shutdown and close the heavy lane without releasing the HTTP gate; `check::run` cancels via
+    // `state.shutdown`, `Held` releases `f-prov`, and the pending obligation drains cleanly.
+    let held_until_shutdown = start_gated_check().await;
+    common::feeds::update_feed(&c, "f-prov", feed_def("exact")).await;
+    let gen_stop = *c.state.config.subscribe().borrow();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        common::wait::Signals::of(&c.state).until("subscribers saw pre-shutdown edit", || async {
+            c.state.feeds.config_seen().get() >= gen_stop
+        }),
+    )
+    .await
+    .expect("feeds subscriber recorded pending_reingest before shutdown");
+    assert!(!c.state.feeds.submissions_idle());
+
+    c.state.shutdown.cancel();
+    c.state.scheduler.heavy.close();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        common::wait::Signals::of(&c.state).until("pending_reingest drains on shutdown", || async {
+            c.state.feeds.submissions_idle() && c.state.scheduler.heavy.idle()
+        }),
+    )
+    .await
+    .expect("pending_reingest obligation cleared cleanly on shutdown");
+    held_until_shutdown.cancel();
+}
+
+/// #144 item 17: the compiler's `on_damage` callback spawns a task to call `damaged_key_set`.
+/// `Compiler::idle`, `is_idle`, `is_settled`, `idle()`, and `settled()` must stay non-idle from
+/// spawn until the rebuild request is admitted and completes, and clear cleanly on shutdown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiters_wait_for_compiler_key_damage_callback_until_rebuild_admission() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    common::wait::park_analysis(&c).await;
+    let _h1 = with_bundle(&c).await;
+    settled(&c).await;
+
+    let (at_damage_tx, at_damage) = tokio::sync::oneshot::channel::<()>();
+    let (release_damage, damage_released) = tokio::sync::oneshot::channel::<()>();
+    c.state.compiler.pause_next_damage_callback(Box::pin(async move {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test synchronization channel where peer may already have exited"
+        )]
+        let _ = at_damage_tx.send(());
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test synchronization channel where peer may already have exited"
+        )]
+        let _ = damage_released.await;
+    }));
+
+    assert!(c.state.keys.registry().mark_damaged("b", "test damage"));
+    tokio::time::timeout(Duration::from_secs(30), at_damage)
+        .await
+        .expect("on_damage callback paused before rebuild request")
+        .unwrap();
+
+    // Heavy lane and compiler request maps are still empty, yet the spawned callback is in flight.
+    let pending = c.state.compiler.pending();
+    assert!(pending.running.is_empty() && pending.queued.is_empty() && pending.requested.is_empty());
+    assert!(c.state.scheduler.heavy.idle());
+    assert!(!c.state.compiler.idle());
+    assert!(!common::wait::is_idle(&c.state));
+    assert!(!common::wait::is_settled(&c.state));
+
+    let mut idle_fut = std::pin::pin!(idle(&c));
+    let mut settled_fut = std::pin::pin!(settled(&c));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut idle_fut)
+            .await
+            .is_err(),
+        "idle() must stay pending while on_damage callback awaits rebuild admission"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut settled_fut)
+            .await
+            .is_err(),
+        "settled() must stay pending while on_damage callback awaits rebuild admission"
+    );
+
+    let (at_commit, release_commit) = hold_next_commit(&c);
+    let stop_sampling = Arc::new(AtomicBool::new(false));
+    let saw_false_idle = Arc::new(AtomicBool::new(false));
+    let sampler = {
+        let st = c.state.clone();
+        let stop = Arc::clone(&stop_sampling);
+        let bad = Arc::clone(&saw_false_idle);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                if common::wait::is_idle(&st) || common::wait::is_settled(&st) {
+                    bad.store(true, Ordering::Release);
+                    break;
+                }
+            }
+        })
+    };
+
+    release_damage.send(()).unwrap();
+    let (commit_reached, returned_early) = tokio::select! {
+        res = tokio::time::timeout(Duration::from_secs(30), at_commit) => {
+            res.expect("damage-triggered full rebuild reaches commit").unwrap();
+            (true, false)
+        }
+        () = &mut idle_fut => (false, true),
+        () = &mut settled_fut => (false, true),
+    };
+    stop_sampling.store(true, Ordering::Release);
+    sampler.join().unwrap();
+    assert!(
+        !returned_early && commit_reached,
+        "neither idle() nor settled() may return before the damage-triggered rebuild commits"
+    );
+    assert!(
+        !saw_false_idle.load(Ordering::Acquire),
+        "is_idle/is_settled must never read true across on_damage -> request -> build commit"
+    );
+
+    release_commit.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), idle_fut)
+        .await
+        .expect("idle() completes after damage rebuild commits");
+    tokio::time::timeout(Duration::from_secs(30), settled_fut)
+        .await
+        .expect("settled() completes after damage rebuild commits and publishes");
+    assert!(
+        !c.state.keys.registry().is_damaged("b"),
+        "full rebuild cleared damage"
+    );
+    assert!(c.state.compiler.idle());
+
+    // Shutdown path: if the heavy lane closes while an `on_damage` callback is in flight,
+    // releasing it must neither leak `pending_damage` nor wedge `Compiler::idle` with an
+    // undrainable request.
+    let (at_stop_tx, at_stop) = tokio::sync::oneshot::channel::<()>();
+    let (release_stop, stop_released) = tokio::sync::oneshot::channel::<()>();
+    c.state.compiler.pause_next_damage_callback(Box::pin(async move {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test synchronization channel where peer may already have exited"
+        )]
+        let _ = at_stop_tx.send(());
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test synchronization channel where peer may already have exited"
+        )]
+        let _ = stop_released.await;
+    }));
+    assert!(c.state.keys.registry().mark_damaged("b", "shutdown test damage"));
+    tokio::time::timeout(Duration::from_secs(30), at_stop)
+        .await
+        .expect("shutdown on_damage callback paused")
+        .unwrap();
+    assert!(!c.state.compiler.idle());
+
+    c.state.shutdown.cancel();
+    c.state.scheduler.heavy.close();
+    release_stop.send(()).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        common::wait::Signals::of(&c.state).until("compiler damage callback drains on shutdown", || async {
+            c.state.compiler.idle() && c.state.scheduler.heavy.idle()
+        }),
+    )
+    .await
+    .expect("Compiler::idle clears cleanly when on_damage finishes during shutdown");
 }

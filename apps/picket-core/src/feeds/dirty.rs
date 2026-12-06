@@ -56,6 +56,10 @@ pub struct Dirty {
     debounce: Debouncer<String>,
     /// Bumped whenever `pending` or `dispatching` changes ([`Dirty::activity`]).
     activity: Arc<tokio::sync::watch::Sender<u64>>,
+    /// When true, `mark` records bundles in `pending` without arming the debounce timer (tests
+    /// controlling when `flush()` hands dirty bundles to the compiler).
+    #[cfg(feature = "testkit")]
+    debounce_paused: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Default for Dirty {
@@ -93,6 +97,8 @@ impl Dirty {
             sink,
             debounce,
             activity,
+            #[cfg(feature = "testkit")]
+            debounce_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -125,12 +131,40 @@ impl Dirty {
                 }
             }
         }
-        for b in bundles {
-            if !self.debounce.trigger(b.clone()) {
-                tracing::warn!(bundle = %b, "too many dirty bundles at once");
+        #[cfg(feature = "testkit")]
+        let skip_debounce = self.debounce_paused.load(std::sync::atomic::Ordering::Acquire);
+        #[cfg(not(feature = "testkit"))]
+        let skip_debounce = false;
+        if !skip_debounce {
+            for b in bundles {
+                if !self.debounce.trigger(b.clone()) {
+                    tracing::warn!(bundle = %b, "too many dirty bundles at once");
+                }
             }
         }
         self.activity.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// Pauses or resumes the debounce timer on [`Dirty::mark`] so tests can keep marked bundles
+    /// in `pending` until explicitly handed off by [`Dirty::flush`]. Resuming re-arms the
+    /// debouncer for any bundles still pending.
+    #[doc(hidden)]
+    #[cfg(feature = "testkit")]
+    pub fn set_debounce_paused(&self, paused: bool) {
+        self.debounce_paused
+            .store(paused, std::sync::atomic::Ordering::Release);
+        if !paused {
+            let bundles: Vec<String> = self
+                .state
+                .lock()
+                .map(|s| s.pending.keys().cloned().collect())
+                .unwrap_or_default();
+            for b in bundles {
+                if !self.debounce.trigger(b.clone()) {
+                    tracing::warn!(bundle = %b, "too many dirty bundles at once");
+                }
+            }
+        }
     }
 
     /// The bundles waiting for a build, with the feeds that changed.

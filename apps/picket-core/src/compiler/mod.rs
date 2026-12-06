@@ -247,9 +247,27 @@ pub struct Compiler {
     /// Awaited by the next [`tier::submit_dry_runs`] right before it registers a due proposal
     /// (tests: a pause set while it is suspended there).
     dry_run_register_pause: Mutex<Option<futures_util::future::BoxFuture<'static, ()>>>,
+    /// Awaited by the next spawned key-damage callback before calling [`damaged_key_set`] (tests).
+    #[cfg(feature = "testkit")]
+    damage_callback_pause: Mutex<Option<futures_util::future::BoxFuture<'static, ()>>>,
+    /// Spawned key-damage callbacks that have not yet admitted their rebuild request (or exited
+    /// on shutdown/drop). Checked by [`Compiler::idle`] so waiters cannot return in the gap
+    /// between `on_damage` spawning and [`damaged_key_set`] requesting the rebuild.
+    pending_damage: std::sync::atomic::AtomicUsize,
     /// Per bundle, an error its next build fails with right after it starts (tests).
     inject_failure: Mutex<HashMap<String, String>>,
     signals: Signals,
+}
+
+struct DamageGuard(Arc<Compiler>);
+
+impl Drop for DamageGuard {
+    fn drop(&mut self) {
+        self.0
+            .pending_damage
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.touch();
+    }
 }
 
 impl Compiler {
@@ -394,6 +412,32 @@ impl Compiler {
             .take()
     }
 
+    /// Awaits `pause` in the next spawned key-damage callback right before [`damaged_key_set`]
+    /// requests the full rebuild (tests).
+    #[doc(hidden)]
+    #[cfg(feature = "testkit")]
+    pub fn pause_next_damage_callback(&self, pause: futures_util::future::BoxFuture<'static, ()>) {
+        *self
+            .damage_callback_pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pause);
+    }
+
+    #[cfg(feature = "testkit")]
+    fn take_damage_callback_pause(&self) -> Option<futures_util::future::BoxFuture<'static, ()>> {
+        self.damage_callback_pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    fn begin_damage(self: &Arc<Self>) -> DamageGuard {
+        self.pending_damage
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.touch();
+        DamageGuard(Arc::clone(self))
+    }
+
     /// Stops (or resumes) tiering dry runs (tests, which may then step a `DryRunJob` themselves):
     /// from now on none is registered, submitted or released (no build is asked for), whatever
     /// call is in flight: each checks the pause right before each of those side effects (a
@@ -516,6 +560,10 @@ impl Compiler {
                 && let Ok(mut g) = self.inner.lock()
             {
                 g.queued.remove(bundle);
+                if cx.heavy.is_closed() {
+                    g.requests.remove(bundle);
+                    g.priorities.remove(bundle);
+                }
             }
         }
         self.touch();
@@ -582,12 +630,15 @@ impl Compiler {
             .unwrap_or(false)
     }
 
-    /// True while any build runs or waits (tests).
+    /// True when no build runs or waits and no key-damage callback awaits rebuild admission
+    /// (tests).
     pub fn idle(&self) -> bool {
-        self.inner
-            .lock()
-            .map(|g| g.running.is_empty() && g.queued.is_empty() && g.requests.is_empty())
-            .unwrap_or(true)
+        self.pending_damage.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && self
+                .inner
+                .lock()
+                .map(|g| g.running.is_empty() && g.queued.is_empty() && g.requests.is_empty())
+                .unwrap_or(true)
     }
 }
 
@@ -855,8 +906,17 @@ pub async fn start(core: &SharedState) -> anyhow::Result<()> {
     let weak = Arc::downgrade(core);
     let rt = tokio::runtime::Handle::current();
     cx.keys.registry().on_damage(move |bundle, why| {
+        let Some(compiler) = weak.upgrade().map(|st| Arc::clone(&st.compiler)) else {
+            return;
+        };
+        let guard = compiler.begin_damage();
         let (weak, b, w) = (weak.clone(), bundle.to_string(), why.to_string());
         rt.spawn(async move {
+            let _guard = guard;
+            #[cfg(feature = "testkit")]
+            if let Some(pause) = compiler.take_damage_callback_pause() {
+                pause.await;
+            }
             if let Some(st) = weak.upgrade() {
                 damaged_key_set(&BuildCx::of(&st), &b, &w);
             }
