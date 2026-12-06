@@ -1864,10 +1864,11 @@ async fn a_change_from_an_address_that_moved_meanwhile_is_refused() {
 }
 
 /// A re-check reads the clock once it has its turn (README §2 Clocks; #134): the activation's
-/// re-check, queued behind another change while the clock was synchronised, finds it
-/// unsynchronised when its turn comes and is skipped; it runs once the clock syncs.
+/// re-check, which comes to wait behind another change while the clock is synchronised, finds
+/// it unsynchronised when its turn comes and is skipped; it runs once the clock syncs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_queued_recheck_reads_the_clock_when_its_turn_comes() {
+    use std::sync::atomic::Ordering::SeqCst;
     let e = env(
         json!({"self_service": true, "max_duration": "1h"}),
         json!({"interfaces": []}),
@@ -1876,15 +1877,17 @@ async fn a_queued_recheck_reads_the_clock_when_its_turn_comes() {
     .await;
     let edge = Arc::clone(&e.r.edge);
     one_dns_allow(&e).await;
+    let (waiting, ended) = (
+        edge.bypass.rechecks_waiting.load(SeqCst),
+        edge.bypass.rechecks_ended.load(SeqCst),
+    );
     let turn = edge.bypass.hold_turn().await;
     activate_bypass(&e, json!({"self_service": false})).await;
-    // Time for the activation to reach its re-check and queue. How long only decides how surely
-    // a re-check that read the clock before its turn would be caught, never whether this passes.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The activation's re-check has come to wait for its turn, with the clock synchronised.
+    assert!(wait_until(T, || edge.bypass.rechecks_waiting.load(SeqCst) > waiting).await);
     edge.clock.set(false);
     drop(turn);
-    // The lock is fair: once this has the turn, a re-check queued before it has had its own.
-    drop(edge.bypass.hold_turn().await);
+    assert!(wait_until(T, || edge.bypass.rechecks_ended.load(SeqCst) > ended).await);
     assert_eq!(
         edge.allows.list().len(),
         1,

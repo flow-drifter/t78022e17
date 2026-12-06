@@ -117,6 +117,15 @@ pub struct Bypass {
     #[cfg(feature = "testkit")]
     #[doc(hidden)]
     pub events_handled: std::sync::atomic::AtomicU64,
+    /// Re-checks that have come to wait for their turn (each counted just before it does, and
+    /// before it reads the clock or the config), and re-checks that have ended, run or skipped:
+    /// a test's checkpoints.
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub rechecks_waiting: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub rechecks_ended: std::sync::atomic::AtomicU64,
 }
 
 /// What a re-check covers (edge.md §12).
@@ -477,6 +486,10 @@ impl Bypass {
             skipped: AtomicBool::new(false),
             #[cfg(feature = "testkit")]
             events_handled: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "testkit")]
+            rechecks_waiting: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "testkit")]
+            rechecks_ended: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -1335,6 +1348,13 @@ impl Bypass {
     }
 
     async fn recheck(&self, edge: &Edge, scope: Scope<'_>) {
+        self.recheck_in_turn(edge, scope).await;
+        #[cfg(feature = "testkit")]
+        self.rechecks_ended.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// [`Self::recheck`]: waits for its turn, then reads the clock and the config.
+    async fn recheck_in_turn(&self, edge: &Edge, scope: Scope<'_>) {
         let only = match scope {
             Scope::Device(d) => Some(d),
             Scope::All | Scope::CatchUp => None,
@@ -1342,6 +1362,8 @@ impl Bypass {
         let expand = scope != Scope::All;
         // The clock and the config as they stand once the re-check has its turn (#134): it can
         // wait behind a change that waits for the helper.
+        #[cfg(feature = "testkit")]
+        self.rechecks_waiting.fetch_add(1, Ordering::SeqCst);
         let _g = self.ops.lock().await;
         // README §2 Clocks: expiries are wall-clock times. Remembered, so the task that follows
         // the clock runs a full re-check once it syncs.
