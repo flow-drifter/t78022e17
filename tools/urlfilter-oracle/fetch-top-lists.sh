@@ -474,6 +474,11 @@ clear_recovery_staging_vars() {
 	recovery_staging_snaps_id=""
 }
 
+discard_recovery_staging() {
+	remove_staging_via_fd9 "${recovery_staging_name:-}" "${recovery_staging_id:-}" "${recovery_staging_snaps_id:-}"
+	clear_recovery_staging_vars
+}
+
 # Copies regular manifest and list files from `src-dir` into an invocation-owned private directory
 # inside `./snapshots` (pinned root FD 7 + exclusively locked FD 9), verifies that immutable copy
 # against `expected-id`, optionally copies its exact verified manifest to `out-manifest`, and
@@ -488,7 +493,7 @@ promote_verified_backup_locked() { # src-dir dest-dir expected-id [out-manifest]
 	trap cleanup_work EXIT
 	if ! check_regular_file "$pvb_src/$MANIFEST_NAME" "manifest" 2>/dev/null ||
 		! cat < "$pvb_src/$MANIFEST_NAME" > "$recovery_staging/$MANIFEST_NAME" 2>/dev/null; then
-		rm -rf -- "$recovery_staging"; clear_recovery_staging_vars
+		discard_recovery_staging
 		return 1
 	fi
 	while IFS= read -r pvb_entry || [ -n "$pvb_entry" ]; do
@@ -496,25 +501,25 @@ promote_verified_backup_locked() { # src-dir dest-dir expected-id [out-manifest]
 		pvb_name="${pvb_entry%% *}"
 		if ! check_regular_file "$pvb_src/$pvb_name" "$pvb_name" 2>/dev/null ||
 			! cat < "$pvb_src/$pvb_name" > "$recovery_staging/$pvb_name" 2>/dev/null; then
-			rm -rf -- "$recovery_staging"; clear_recovery_staging_vars
+			discard_recovery_staging
 			return 1
 		fi
 	done <<-EOF
 		$LISTS
 	EOF
 	if ! ( verify_dir "$recovery_staging" "$pvb_want_id" ) >/dev/null 2>&1; then
-		rm -rf -- "$recovery_staging"; clear_recovery_staging_vars
+		discard_recovery_staging
 		return 1
 	fi
 	if [ -n "$pvb_out_manifest" ] && ! cat < "$recovery_staging/$MANIFEST_NAME" > "$pvb_out_manifest" 2>/dev/null; then
-		rm -rf -- "$recovery_staging"; clear_recovery_staging_vars
+		discard_recovery_staging
 		return 1
 	fi
 	if check_root_snapshots_coherent "$pvb_display" && mv -- "$recovery_staging" "$pvb_dest"; then
 		clear_recovery_staging_vars
 		return 0
 	fi
-	rm -rf -- "$recovery_staging"; clear_recovery_staging_vars
+	discard_recovery_staging
 	return 1
 }
 
@@ -1020,11 +1025,7 @@ cleanup_work() {
 	elif [ -n "${staging:-}" ]; then
 		remove_owned_dir "$staging" "$staging_dir_id"
 	fi
-	if [ -n "${recovery_staging_name:-}" ] && [ -n "${recovery_staging_snaps_id:-}" ]; then
-		remove_staging_via_fd9 "$recovery_staging_name" "$recovery_staging_id" "$recovery_staging_snaps_id"
-	elif [ -n "${recovery_staging:-}" ]; then
-		remove_owned_dir "$recovery_staging" "$recovery_staging_id"
-	fi
+	discard_recovery_staging
 	if [ -n "${captured_manifest:-}" ]; then
 		remove_owned_file "$captured_manifest" "$captured_manifest_id"
 	fi
