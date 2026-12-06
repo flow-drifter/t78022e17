@@ -587,23 +587,15 @@ impl Hub {
                         .collect::<rusqlite::Result<_>>()
                 })
                 .ok();
-            if let Ok(mut s) = self.sessions.lock() {
-                s.retain(|edge, slot| {
-                    let keep = match (by_id.get(edge), &present) {
-                        (Some(fp), _) => *fp == slot.fingerprint,
-                        (None, None) => true,
-                        (None, Some(p)) => match p.get(edge) {
-                            None => false,
-                            Some(Some(key)) => *key == slot.fingerprint,
-                            Some(None) => true,
-                        },
-                    };
-                    if !keep {
-                        slot.close.cancel();
-                    }
-                    keep
-                });
-            }
+            self.retain_sessions(|edge, fingerprint| match (by_id.get(edge), &present) {
+                (Some(fp), _) => fp == fingerprint,
+                (None, None) => true,
+                (None, Some(p)) => match p.get(edge) {
+                    None => false,
+                    Some(Some(key)) => key == fingerprint,
+                    Some(None) => true,
+                },
+            });
             if let (Some(p), Ok(mut l)) = (&present, self.live.lock()) {
                 l.retain(|edge, _| p.contains_key(edge));
             }
@@ -650,15 +642,7 @@ impl Hub {
             self.incarnations
                 .store(Arc::new(was.followed(&known, unparseable, false)));
         }
-        if let Ok(mut s) = self.sessions.lock() {
-            s.retain(|edge, slot| {
-                let keep = by_id.get(edge).is_some_and(|fp| *fp == slot.fingerprint);
-                if !keep {
-                    slot.close.cancel();
-                }
-                keep
-            });
-        }
+        self.retain_sessions(|edge, fingerprint| by_id.get(edge).is_some_and(|fp| fp == fingerprint));
         if let Ok(mut l) = self.live.lock() {
             l.retain(|edge, _| by_id.contains_key(edge));
         }
@@ -669,6 +653,18 @@ impl Hub {
             m.retain(|edge, _| by_id.contains_key(edge));
         }
         Ok(())
+    }
+
+    fn retain_sessions(&self, keep: impl Fn(&str, &str) -> bool) {
+        if let Ok(mut sessions) = self.sessions.lock() {
+            sessions.retain(|edge, slot| {
+                let retained = keep(edge, &slot.fingerprint);
+                if !retained {
+                    slot.close.cancel();
+                }
+                retained
+            });
+        }
     }
 
     /// Where the registry stands: read it before the database read that
