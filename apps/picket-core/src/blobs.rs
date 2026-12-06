@@ -634,36 +634,75 @@ fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
         .open(path)
 }
 
-/// Moves the finished file `tmp` (under `staging/`, synced) into the store at `dst`.
-fn place(tmp: &Path, dst: &Path) -> Result<()> {
+/// Moves the finished file `tmp` (under `staging/`, synced) into the store at `dst`, one of
+/// blob `b3`'s paths, and makes it durable ([`make_durable`]).
+fn place(data_dir: &Path, b3: &str, tmp: &Path, dst: &Path) -> Result<()> {
     let dir = dst.parent().context("blob dir")?;
-    let dir_existed = dir.try_exists()?;
-    let blobs_dir = dir.parent();
-    let blobs_existed = match blobs_dir {
-        Some(p) => p.try_exists()?,
-        None => true,
-    };
     crate::util::ensure_dir(dir)?;
     if let Err(e) = std::fs::rename(tmp, dst) {
         #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
         let _ = std::fs::remove_file(tmp);
         return Err(e).with_context(|| format!("move a blob into {}", dir.display()));
     }
-    crate::util::fsync_dir(dir)?;
-    if !dir_existed && let Some(p) = blobs_dir {
-        crate::util::fsync_dir(p)?;
-        if !blobs_existed && let Some(root) = p.parent() {
-            crate::util::fsync_dir(root)?;
-        }
+    make_durable(data_dir, b3)
+}
+
+/// Makes blob `b3`'s entry durable through the data root: its prefix directory (the file's
+/// entry), `blobs/` (the prefix's entry) and the data directory (`blobs/`'s entry) are fsynced.
+/// Every path that hands back a blob file a row may then name calls it, the one that renamed the
+/// file in and one that found it there alike: a file another writer renamed in and has not
+/// synced yet, or one whose sync failed after the rename, is made durable by whoever reuses it.
+fn make_durable(data_dir: &Path, b3: &str) -> Result<()> {
+    let file = path(data_dir, b3)?;
+    let root = data_dir.join(BLOBS_DIR);
+    for dir in [file.parent().context("blob dir")?, root.as_path(), data_dir] {
+        sync_dir(dir)?;
     }
     Ok(())
+}
+
+fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(test)]
+    fsync_hook::observe(dir)?;
+    crate::util::fsync_dir(dir)
+}
+
+/// Records, per thread, the directories [`sync_dir`] fsyncs, and fails the next one asked to.
+#[cfg(test)]
+pub(crate) mod fsync_hook {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static SYNCED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+        static FAIL: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn observe(dir: &Path) -> anyhow::Result<()> {
+        if FAIL.with(|f| f.borrow().as_deref() == Some(dir)) {
+            FAIL.with(|f| f.borrow_mut().take());
+            anyhow::bail!("injected fsync failure for {}", dir.display());
+        }
+        SYNCED.with(|s| s.borrow_mut().push(dir.to_path_buf()));
+        Ok(())
+    }
+
+    /// The directories synced since the last call.
+    pub(crate) fn take() -> Vec<PathBuf> {
+        SYNCED.with(|s| std::mem::take(&mut *s.borrow_mut()))
+    }
+
+    /// The next fsync of `dir` on this thread fails.
+    pub(crate) fn fail_next(dir: &Path) {
+        FAIL.with(|f| *f.borrow_mut() = Some(dir.to_path_buf()));
+    }
 }
 
 /// Moves the gzip form `gz` of feed file `b3` (under `staging/`, synced) into the store. Called
 /// in the writer's turn, in the transaction that registers the blob, so no collection comes
 /// between the file and its row.
 pub fn place_text(data_dir: &Path, b3: &str, gz: &Path) -> Result<()> {
-    place(gz, &gz_path(data_dir, b3)?)
+    place(data_dir, b3, gz, &gz_path(data_dir, b3)?)
 }
 
 fn write_staged_bytes(data_dir: &Path, b3: &str, gzip: bool, bytes: &[u8], dst: &Path) -> Result<()> {
@@ -680,7 +719,7 @@ fn write_staged_bytes(data_dir: &Path, b3: &str, gzip: bool, bytes: &[u8], dst: 
     } else {
         crate::util::write_private_new(&tmp, bytes)?;
     }
-    place(&tmp, dst)
+    place(data_dir, b3, &tmp, dst)
 }
 
 /// Stores `bytes` (if new or repairing any corrupted representation), registers it and adds one
@@ -702,11 +741,8 @@ pub fn put(tx: &Transaction<'_>, data_dir: &Path, kind: &str, bytes: &[u8]) -> R
     if write_plain {
         write_staged_bytes(data_dir, &b3, false, bytes, &path(data_dir, &b3)?)?;
     }
-    if !write_gz
-        && !write_plain
-        && let Some(dir) = path(data_dir, &b3)?.parent()
-    {
-        crate::util::fsync_dir(dir)?;
+    if !write_gz && !write_plain {
+        make_durable(data_dir, &b3)?;
     }
     tx.execute(
         "INSERT INTO blobs(blake3, kind, size, created_at, refcount) VALUES (?1, ?2, ?3, ?4, 1)
@@ -734,7 +770,10 @@ pub fn write_file(data_dir: &Path, bytes: &[u8]) -> Result<String> {
         Ok(hash.finalize().to_hex().as_str() == b3)
     };
     match matches() {
-        Ok(true) => return Ok(b3),
+        Ok(true) => {
+            make_durable(data_dir, &b3)?;
+            return Ok(b3);
+        }
         Ok(false) => {}
         Err(e)
             if matches!(
@@ -743,18 +782,11 @@ pub fn write_file(data_dir: &Path, bytes: &[u8]) -> Result<String> {
             ) => {}
         Err(e) => return Err(e.into()),
     }
-    let dir = p.parent().context("blob dir")?;
-    crate::util::ensure_dir(dir)?;
     let staging = data_dir.join("staging");
     crate::util::ensure_dir(&staging)?;
     let tmp = staging.join(format!("blob-{}-{}.tmp", &b3[..16], crate::util::random_hex(8)));
     crate::util::write_private_new(&tmp, bytes)?;
-    if let Err(e) = std::fs::rename(&tmp, &p) {
-        #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("move a blob into {}", dir.display()));
-    }
-    crate::util::fsync_dir(dir)?;
+    place(data_dir, &b3, &tmp, &p)?;
     Ok(b3)
 }
 
@@ -772,10 +804,9 @@ pub fn copy_in(data_dir: &Path, src: &Path, expected: &str, max: u64) -> Result<
     use std::io::{Read, Write};
     let dst = path(data_dir, expected)?;
     if let Ok(m) = std::fs::metadata(&dst) {
+        make_durable(data_dir, expected)?;
         return Ok(m.len());
     }
-    let dir = dst.parent().context("blob dir")?;
-    crate::util::ensure_dir(dir)?;
     let staging = data_dir.join("staging");
     crate::util::ensure_dir(&staging)?;
     let tmp = staging.join(format!(
@@ -809,8 +840,8 @@ pub fn copy_in(data_dir: &Path, src: &Path, expected: &str, max: u64) -> Result<
         if hasher.finalize().to_hex().as_str() != expected {
             bail!("{} changed while it was copied", src.display());
         }
-        std::fs::rename(&tmp, &dst).with_context(|| format!("move a blob into {}", dir.display()))?;
-        crate::util::fsync_dir(dir)?;
+        drop(out);
+        place(data_dir, expected, &tmp, &dst)?;
         Ok(total)
     })();
     if result.is_err() {
@@ -891,9 +922,7 @@ pub fn copy_in_text(data_dir: &Path, src: &Path, expected: &str, max: u64) -> Re
             bail!("{} changed while it was copied", src.display());
         }
         if !plan.needs_write() {
-            if let Some(dir) = path(data_dir, expected)?.parent() {
-                crate::util::fsync_dir(dir)?;
-            }
+            make_durable(data_dir, expected)?;
             return Ok(total);
         }
         if let Some((e, tmp, dst)) = gz_out {
@@ -903,13 +932,13 @@ pub fn copy_in_text(data_dir: &Path, src: &Path, expected: &str, max: u64) -> Re
                 .map_err(std::io::IntoInnerError::into_error)?;
             f.sync_all()?;
             drop(f);
-            place(tmp, &dst)?;
+            place(data_dir, expected, tmp, &dst)?;
         }
         if let Some((w, tmp, dst)) = plain_out {
             let f = w.into_inner().map_err(std::io::IntoInnerError::into_error)?;
             f.sync_all()?;
             drop(f);
-            place(tmp, &dst)?;
+            place(data_dir, expected, tmp, &dst)?;
         }
         Ok(total)
     })();
@@ -1351,18 +1380,19 @@ pub(crate) fn adopt_prepared_staged(
     }
     match (plan.needs_gz(), plan.needs_plain()) {
         (true, true) => file
-            .publish_both(|id, p| place_text(data_dir, id, p), |p| place(p, &plain))
+            .publish_both(
+                |id, p| place_text(data_dir, id, p),
+                |p| place(data_dir, &b3, p, &plain),
+            )
             .map_err(AdoptError::Other),
         (true, false) => file
             .publish(|id, p| place_text(data_dir, id, p))
             .map_err(AdoptError::Other),
         (false, true) => file
-            .publish_plain(|p| place(p, &plain))
+            .publish_plain(|p| place(data_dir, &b3, p, &plain))
             .map_err(AdoptError::Other),
         (false, false) => {
-            if let Some(dir) = gz.parent() {
-                crate::util::fsync_dir(dir).map_err(AdoptError::Other)?;
-            }
+            make_durable(data_dir, &b3).map_err(AdoptError::Other)?;
             file.discard();
             Ok(())
         }
@@ -2024,5 +2054,155 @@ mod staging_tests {
             .unwrap();
         assert_eq!(out, text);
         assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn adopt_prepared_staged_persistent_eio_on_blobs_dir_syncs_complete_chain_on_reuse_before_registration() {
+        let d = tempfile::tempdir().unwrap();
+        let staging = d.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let opts = crate::db::DbOptions::core(d.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let mut conn = crate::db::open_connection(&opts, 1024).unwrap();
+
+        let stage = |bytes: &[u8]| {
+            let mut w = stage_sync_in(&staging, "f", 1 << 20).unwrap();
+            w.write(bytes).unwrap();
+            w.finish().unwrap()
+        };
+
+        let text = b"||durable-chain.example^\n";
+        let b3 = picket_api::ids::object_id(text);
+        let gz = super::gz_path(d.path(), &b3).unwrap();
+        let blobs_root = d.path().join(super::BLOBS_DIR);
+        let chain = vec![
+            gz.parent().unwrap().to_path_buf(),
+            blobs_root.clone(),
+            d.path().to_path_buf(),
+        ];
+
+        // Attempt 1: fsync(blobs/) fails with EIO AFTER rename. Transaction rolls back with zero
+        // registration even though renamed bytes are now present on disk.
+        let mut file1 = stage(text);
+        let plan1 = super::prepare_staged_text(d.path(), &mut file1).unwrap();
+        assert!(plan1.needs_gz());
+        super::fsync_hook::take();
+        super::fsync_hook::fail_next(&blobs_root);
+        {
+            let tx = conn.transaction().unwrap();
+            let err = super::adopt_prepared_staged(d.path(), &mut file1, plan1).unwrap_err();
+            assert!(matches!(err, super::AdoptError::Other(_)));
+            drop(tx);
+        }
+        drop(file1);
+        assert!(
+            gz.try_exists().unwrap(),
+            "bytes were renamed before fsync(blobs/) failed"
+        );
+        assert!(
+            super::info(&conn, &b3).unwrap().is_none(),
+            "must not register after fsync EIO"
+        );
+
+        // Attempt 2 (persistent EIO on blobs/): off-writer prepare sees Valid bytes (!needs_write),
+        // reuse path must still sync the full chain through data_dir and fail on blobs/ without
+        // registering.
+        let mut file2 = stage(text);
+        let plan2 = super::prepare_staged_text(d.path(), &mut file2).unwrap();
+        assert!(!plan2.needs_write(), "reuse path after prior rename");
+        super::fsync_hook::take();
+        super::fsync_hook::fail_next(&blobs_root);
+        {
+            let tx = conn.transaction().unwrap();
+            let err = super::adopt_prepared_staged(d.path(), &mut file2, plan2).unwrap_err();
+            assert!(matches!(err, super::AdoptError::Other(_)));
+            drop(tx);
+        }
+        assert!(
+            file2.is_staged(),
+            "failed reuse sync must not discard staging prematurely"
+        );
+        drop(file2);
+        assert!(
+            super::info(&conn, &b3).unwrap().is_none(),
+            "persistent EIO on blobs/ must keep blob unregistered"
+        );
+
+        // Attempt 3 (EIO cleared): reuse path syncs the complete directory chain through data_dir
+        // before committing exactly one registration (refcount = 1).
+        let mut file3 = stage(text);
+        let plan3 = super::prepare_staged_text(d.path(), &mut file3).unwrap();
+        assert!(!plan3.needs_write());
+        super::fsync_hook::take();
+        {
+            let tx = conn.transaction().unwrap();
+            super::adopt_prepared_staged(d.path(), &mut file3, plan3).unwrap();
+            assert_eq!(super::fsync_hook::take(), chain);
+            super::register(&tx, &b3, super::kind::DOWNLOAD, file3.size()).unwrap();
+            tx.commit().unwrap();
+        }
+        let refcount: i64 = conn
+            .query_row("SELECT refcount FROM blobs WHERE blake3 = ?1", [&b3], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            refcount, 1,
+            "zero duplicate registrations across failed sync retries"
+        );
+        assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
+
+        // Verify every other blob writer's placement + reuse syncs the full chain through data_dir.
+        let src = d.path().join("src.txt");
+        let other = b"||other-chain.example^\n";
+        std::fs::write(&src, other).unwrap();
+        let ob3 = picket_api::ids::object_id(other);
+        let ochain = vec![
+            super::path(d.path(), &ob3)
+                .unwrap()
+                .parent()
+                .unwrap()
+                .to_path_buf(),
+            blobs_root.clone(),
+            d.path().to_path_buf(),
+        ];
+
+        // write_file placement + reuse after each link fails
+        for failing in &ochain {
+            std::fs::remove_file(super::path(d.path(), &ob3).unwrap()).ok();
+            super::fsync_hook::take();
+            super::fsync_hook::fail_next(failing);
+            assert!(super::write_file(d.path(), other).is_err());
+            super::fsync_hook::take();
+            assert_eq!(super::write_file(d.path(), other).unwrap(), ob3);
+            assert_eq!(super::fsync_hook::take(), ochain);
+        }
+
+        // copy_in reuse syncs full chain
+        super::fsync_hook::take();
+        assert_eq!(
+            super::copy_in(d.path(), &src, &ob3, 1024).unwrap(),
+            other.len() as u64
+        );
+        assert_eq!(super::fsync_hook::take(), ochain);
+
+        // copy_in_text reuse syncs full chain
+        super::fsync_hook::take();
+        assert_eq!(
+            super::copy_in_text(d.path(), &src, &ob3, 1024).unwrap(),
+            other.len() as u64
+        );
+        assert_eq!(super::fsync_hook::take(), ochain);
+
+        // put reuse syncs full chain
+        super::fsync_hook::take();
+        {
+            let tx = conn.transaction().unwrap();
+            assert_eq!(
+                super::put(&tx, d.path(), super::kind::DOWNLOAD, other).unwrap(),
+                ob3
+            );
+            assert_eq!(super::fsync_hook::take(), ochain);
+        }
     }
 }
