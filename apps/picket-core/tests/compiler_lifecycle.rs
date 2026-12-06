@@ -2458,3 +2458,159 @@ async fn shutdown_discards_queued_ingest_and_damage_rebuild_without_stranding_wa
         "requested empty after shutdown: {pending:?}"
     );
 }
+
+/// #144 item 17: a compiler build request refused by a full heavy lane stays in `requests`
+/// without a `BuildJob` in the queue, awaiting the periodic sweep. Shutting down before the sweep
+/// runs (whether `heavy.close()` runs first or `shutdown.cancel()` preempts the sweep first) must
+/// deterministically clear that unqueued request so `Compiler::idle` does not remain wedged, and
+/// late requests after shutdown must not re-strand it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_discards_full_queue_compiler_requests_without_dropping_live_work() {
+    use picket_core::scheduler::HeavyLane;
+    use std::time::Duration;
+
+    // Ordering A: `heavy.close()` runs before `shutdown.cancel()` while a P0 barrier holds the
+    // lane and a refused request sits unqueued waiting for sweep (manual clock never advances).
+    let t1 = ManualTime::new();
+    let c1 = common::start_core_at(Some(json!({"web": {"tls": "off"}})), &t1).await;
+    common::wait::park_analysis(&c1).await;
+    let _h1 = with_bundle(&c1).await;
+    settled(&c1).await;
+
+    let (at_b1_tx, at_b1) = tokio::sync::oneshot::channel::<()>();
+    let (release_b1, b1_released) = tokio::sync::oneshot::channel::<()>();
+    c1.state.scheduler.heavy.submit_fn(
+        "test_barrier",
+        "full-queue-close-first",
+        Priority::P0,
+        move || async move {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "test synchronization channel where peer may already have exited"
+            )]
+            let _ = at_b1_tx.send(());
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "test synchronization channel where peer may already have exited"
+            )]
+            let _ = b1_released.await;
+            Ok(())
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(30), at_b1)
+        .await
+        .expect("barrier 1 started")
+        .unwrap();
+
+    for i in 0..HeavyLane::CAP {
+        c1.state
+            .scheduler
+            .heavy
+            .submit_fn("test_fill", &format!("a-{i}"), Priority::P3, || async { Ok(()) });
+    }
+    let dropped_before = c1.state.scheduler.heavy.stats().dropped;
+    request(&c1, "refused-full-queue-a", true);
+    assert!(
+        c1.state.scheduler.heavy.stats().dropped > dropped_before,
+        "full heavy lane refused bundle build submission"
+    );
+    let p1 = c1.state.compiler.pending();
+    assert!(p1.running.is_empty() && p1.queued.is_empty(), "{p1:?}");
+    assert_eq!(p1.requested, vec!["b".to_string()], "{p1:?}");
+    assert!(!c1.state.compiler.idle());
+
+    // Closing the lane synchronously clears unqueued requests even before `shutdown.cancel()`.
+    c1.state.scheduler.heavy.close();
+    assert!(
+        c1.state.compiler.idle(),
+        "heavy.close() must clear unqueued full-queue compiler requests deterministically"
+    );
+    assert!(c1.state.compiler.pending().requested.is_empty());
+    release_b1.send(()).unwrap();
+    c1.state.shutdown.cancel();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        common::wait::Signals::of(&c1.state).until("ordering A fully idle", || async {
+            c1.state.compiler.idle() && c1.state.scheduler.heavy.idle()
+        }),
+    )
+    .await
+    .expect("ordering A drains cleanly");
+
+    // Ordering B: `shutdown.cancel()` preempts the sweep while a P0 barrier still holds the full
+    // heavy lane (before `heavy.close()` runs), then barrier releases and closes the lane.
+    let t2 = ManualTime::new();
+    let c2 = common::start_core_at(Some(json!({"web": {"tls": "off"}})), &t2).await;
+    common::wait::park_analysis(&c2).await;
+    let _h2 = with_bundle(&c2).await;
+    settled(&c2).await;
+
+    let (at_b2_tx, at_b2) = tokio::sync::oneshot::channel::<()>();
+    let (release_b2, b2_released) = tokio::sync::oneshot::channel::<()>();
+    c2.state.scheduler.heavy.submit_fn(
+        "test_barrier",
+        "full-queue-cancel-first",
+        Priority::P0,
+        move || async move {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "test synchronization channel where peer may already have exited"
+            )]
+            let _ = at_b2_tx.send(());
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "test synchronization channel where peer may already have exited"
+            )]
+            let _ = b2_released.await;
+            Ok(())
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(30), at_b2)
+        .await
+        .expect("barrier 2 started")
+        .unwrap();
+
+    for i in 0..HeavyLane::CAP {
+        c2.state
+            .scheduler
+            .heavy
+            .submit_fn("test_fill", &format!("b-{i}"), Priority::P3, || async { Ok(()) });
+    }
+    let dropped_before2 = c2.state.scheduler.heavy.stats().dropped;
+    request(&c2, "refused-full-queue-b", true);
+    assert!(
+        c2.state.scheduler.heavy.stats().dropped > dropped_before2,
+        "full heavy lane refused bundle build submission"
+    );
+    assert!(!c2.state.compiler.idle());
+    assert_eq!(c2.state.compiler.pending().requested, vec!["b".to_string()]);
+
+    // Cancel shutdown first (preempting `spawn_sweep`), then release barrier so worker closes lane.
+    c2.state.shutdown.cancel();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        common::wait::Signals::of(&c2.state).until("sweep shutdown clears unqueued request", || async {
+            c2.state.compiler.idle() && c2.state.compiler.pending().requested.is_empty()
+        }),
+    )
+    .await
+    .expect("shutdown preempting sweep clears unqueued full-queue compiler request");
+    // A late request arriving after shutdown must not re-strand `Compiler::idle`.
+    request(&c2, "late-after-shutdown", true);
+    assert!(c2.state.compiler.idle());
+    assert!(c2.state.compiler.pending().requested.is_empty());
+
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "shutdown cancellation may already have dropped the running barrier receiver"
+    )]
+    let _ = release_b2.send(());
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        common::wait::Signals::of(&c2.state).until("ordering B fully idle", || async {
+            c2.state.compiler.idle() && c2.state.scheduler.heavy.idle()
+        }),
+    )
+    .await
+    .expect("ordering B drains cleanly");
+}

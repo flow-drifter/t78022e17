@@ -292,6 +292,16 @@ async fn open_after_recovery(
         tracing::error!(bundle = %d.bundle, why = %d.why, "a bundle's key set is damaged; the bundle builds in full");
     }
     let entries = crate::entries::Entries::new(stores);
+    let scheduler = Scheduler::new();
+    let compiler = Arc::new(crate::compiler::Compiler::default());
+    {
+        let weak = Arc::downgrade(&compiler);
+        scheduler.heavy.on_close(move || {
+            if let Some(c) = weak.upgrade() {
+                c.discard_unqueued_on_shutdown();
+            }
+        });
+    }
     Ok(Headless {
         state: Arc::new(AppState {
             data_dir: data_dir.to_path_buf(),
@@ -304,7 +314,7 @@ async fn open_after_recovery(
             ),
             auth: crate::web::auth::AuthState::new(db.clone(), Some(alerts.clone()), clock.clone()),
             alerts,
-            scheduler: Scheduler::new(),
+            scheduler,
             retention: crate::retention::Retention::default(),
             events,
             identity: Arc::new(identity),
@@ -330,7 +340,7 @@ async fn open_after_recovery(
             )),
             entries,
             keys: crate::compiler::keyset::Keys::new(key_sets, &data_dir.join("staging")),
-            compiler: Arc::default(),
+            compiler,
             lists: crate::lists::Lists::default(),
             lookups: Arc::new(crate::lookups::Lookups::with_registry(
                 opts.modules.lookups.clone(),

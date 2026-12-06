@@ -226,12 +226,16 @@ pub(crate) struct Timings {
     pub run_ms: Option<u64>,
 }
 
+type CloseHook = Box<dyn FnOnce() + Send>;
+
 struct HeavyInner {
     timings: Mutex<HashMap<String, Timings>>,
     full: Mutex<HashMap<String, u64>>,
     queue: Mutex<Vec<Entry>>,
     /// Set once, under the queue lock, when the lane shuts down ([`HeavyLane::close`]).
     closed: AtomicBool,
+    /// One-shot callbacks invoked once when [`HeavyLane::close`] shuts the lane.
+    on_close: Mutex<Vec<CloseHook>>,
     notify: Notify,
     cap: usize,
     aging_step: Duration,
@@ -280,6 +284,7 @@ impl HeavyLane {
             inner: Arc::new(HeavyInner {
                 queue: Mutex::new(Vec::new()),
                 closed: AtomicBool::new(false),
+                on_close: Mutex::new(Vec::new()),
                 notify: Notify::new(),
                 cap,
                 aging_step,
@@ -393,28 +398,48 @@ impl HeavyLane {
         self.inner.closed.load(Ordering::Acquire)
     }
 
+    /// Registers a one-shot callback invoked when [`HeavyLane::close`] closes the lane (or
+    /// immediately if the lane is already closed).
+    pub fn on_close(&self, f: impl FnOnce() + Send + 'static) {
+        let run_now = {
+            let _q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
+            if self.inner.closed.load(Ordering::Acquire) {
+                Some(f)
+            } else {
+                self.inner
+                    .on_close
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(Box::new(f));
+                None
+            }
+        };
+        if let Some(f) = run_now {
+            f();
+        }
+    }
+
     /// Shuts the lane: refuses every later submission (reserved ones too) and drops the jobs
     /// still queued, so what they hold (the core's state) is released. The entries leave the
     /// queue under its lock and are dropped after it is released: a job's drop may submit work
     /// (a failed purge's retry), which then finds the lane closed instead of the lock held.
     /// The worker calls it when it stops; calling it again does nothing more.
     pub fn close(&self) {
-        let pending = match self.inner.queue.lock() {
-            Ok(mut q) => {
-                self.inner.closed.store(true, Ordering::Release);
-                std::mem::take(&mut *q)
-            }
-            Err(poisoned) => {
-                let mut q = poisoned.into_inner();
-                self.inner.closed.store(true, Ordering::Release);
-                std::mem::take(&mut *q)
-            }
+        let (pending, hooks) = {
+            let mut q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
+            self.inner.closed.store(true, Ordering::Release);
+            let pending = std::mem::take(&mut *q);
+            let hooks = std::mem::take(&mut *self.inner.on_close.lock().unwrap_or_else(|p| p.into_inner()));
+            (pending, hooks)
         };
         self.bump(|s| s.queued = 0);
         if !pending.is_empty() {
             tracing::debug!(jobs = pending.len(), "heavy lane closed; queued jobs dropped");
         }
         drop(pending);
+        for hook in hooks {
+            hook();
+        }
     }
 
     pub fn depth(&self) -> usize {

@@ -98,6 +98,9 @@ struct Inner {
     requests: HashMap<String, Request>,
     priorities: HashMap<String, Priority>,
     retry_at: HashMap<String, tokio::time::Instant>,
+    /// Set once the heavy lane closes or the sweep task exits on shutdown: no later sweep will
+    /// resubmit full-queue refusals, so unqueued requests are cleared deterministically.
+    closed: bool,
 }
 
 /// How a build ended, as [`Compiler::events`] reports it. Sent once its result is in core.db and
@@ -535,21 +538,29 @@ impl Compiler {
     pub fn request(&self, cx: &BuildCx, bundle: &str, req: Request, priority: Priority) {
         let submit = {
             let Ok(mut g) = self.inner.lock() else { return };
-            g.requests.entry(bundle.to_string()).or_default().merge(req);
-            let p = {
-                let p = g.priorities.entry(bundle.to_string()).or_insert(priority);
-                *p = (*p).min(priority);
-                *p
-            };
-            if g.queued.contains(bundle) {
-                // A queued build takes the request; resubmitting raises its priority if needed.
-                Some(p)
-            } else if g.running.contains(bundle) {
-                // The running build resubmits at its end.
+            if g.closed || cx.heavy.is_closed() {
+                if !g.running.contains(bundle) && !g.queued.contains(bundle) {
+                    g.requests.remove(bundle);
+                    g.priorities.remove(bundle);
+                }
                 None
             } else {
-                g.queued.insert(bundle.to_string());
-                Some(p)
+                g.requests.entry(bundle.to_string()).or_default().merge(req);
+                let p = {
+                    let p = g.priorities.entry(bundle.to_string()).or_insert(priority);
+                    *p = (*p).min(priority);
+                    *p
+                };
+                if g.queued.contains(bundle) {
+                    // A queued build takes the request; resubmitting raises its priority if needed.
+                    Some(p)
+                } else if g.running.contains(bundle) {
+                    // The running build resubmits at its end.
+                    None
+                } else {
+                    g.queued.insert(bundle.to_string());
+                    Some(p)
+                }
             }
         };
         if let Some(p) = submit {
@@ -560,7 +571,7 @@ impl Compiler {
                 && let Ok(mut g) = self.inner.lock()
             {
                 g.queued.remove(bundle);
-                if cx.heavy.is_closed() {
+                if g.closed || cx.heavy.is_closed() {
                     g.requests.remove(bundle);
                     g.priorities.remove(bundle);
                 }
@@ -606,6 +617,11 @@ impl Compiler {
     fn end(&self, bundle: &str) -> Option<Priority> {
         let mut g = self.inner.lock().ok()?;
         g.running.remove(bundle);
+        if g.closed {
+            g.requests.remove(bundle);
+            g.priorities.remove(bundle);
+            return None;
+        }
         if g.requests.contains_key(bundle) && !g.queued.contains(bundle) {
             g.queued.insert(bundle.to_string());
             return Some(g.priorities.get(bundle).copied().unwrap_or(Priority::P0));
@@ -638,6 +654,26 @@ impl Compiler {
             g.queued.remove(bundle);
             g.requests.remove(bundle);
             g.priorities.remove(bundle);
+        }
+        self.touch();
+    }
+
+    /// Marks the compiler closed for shutdown and clears every request waiting only for the sweep
+    /// (neither running nor queued), so requests refused earlier by a full heavy lane do not
+    /// strand [`Compiler::idle`] when shutdown preempts the sweep.
+    pub(crate) fn discard_unqueued_on_shutdown(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.closed = true;
+            let unqueued: Vec<String> = g
+                .requests
+                .keys()
+                .filter(|b| !g.running.contains(*b) && !g.queued.contains(*b))
+                .cloned()
+                .collect();
+            for b in unqueued {
+                g.requests.remove(&b);
+                g.priorities.remove(&b);
+            }
         }
         self.touch();
     }
@@ -675,7 +711,7 @@ impl Drop for RunGuard {
                 && let Ok(mut g) = cx.compiler.inner.lock()
             {
                 g.queued.remove(&self.bundle);
-                if cx.heavy.is_closed() {
+                if g.closed || cx.heavy.is_closed() {
                     g.requests.remove(&self.bundle);
                     g.priorities.remove(&self.bundle);
                 }
@@ -1006,7 +1042,11 @@ fn spawn_sweep(cx: BuildCx, shutdown: tokio_util::sync::CancellationToken) {
     tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = shutdown.cancelled() => return,
+                biased;
+                _ = shutdown.cancelled() => {
+                    cx.compiler.discard_unqueued_on_shutdown();
+                    return;
+                }
                 _ = cx.clock.sleep_until(next) => {}
             }
             let now = cx.clock.instant();
