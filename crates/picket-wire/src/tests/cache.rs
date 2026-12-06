@@ -859,6 +859,28 @@ fn freshness_of_a_negative_needs_an_soa_above_the_terminal_name() {
 }
 
 #[test]
+fn cname_rewrite_cycle_has_no_freshness_for_any() {
+    let target = QName::from_text("b.example").unwrap();
+    let mut m = Msg::response(ID, "b.example", rtype::ANY, 0);
+    m.rr(1, &ptr(12), rtype::CNAME, 60, &n("a.example"));
+    let target_value = value(&m, "b.example", rtype::ANY);
+    let q = client("a.example", rtype::ANY, Some(false));
+    let to = q.reply_to(Transport::Udp, crate::EDGE_UDP_PAYLOAD);
+    let mut buf = [0u8; 1232];
+    let r = write_cname_rewrite(
+        &mut buf,
+        &to,
+        60,
+        target.as_name(),
+        &target_value,
+        &params(0, WIDE),
+    )
+    .unwrap();
+    assert_eq!(decode(&buf[..r.len]).answers.len(), 2);
+    assert_eq!(crate::reply::freshness(&buf[..r.len]), None);
+}
+
+#[test]
 fn cname_rewrite_with_target_answer() {
     // The target's cached answer (DO=1 upstream answer, signed).
     let mut m = Msg::response(ID, "target.example.net", rtype::A, 0);

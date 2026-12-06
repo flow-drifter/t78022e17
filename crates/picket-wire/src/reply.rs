@@ -490,15 +490,17 @@ fn terminal_name(msg: &[u8], qname_at: usize, answers: &[(usize, u16, usize)]) -
             cnames.push((read_encoded_name(msg, *owner)?, read_encoded_name(msg, *data)?));
         }
     }
-    let mut terminal = read_encoded_name(msg, qname_at)?;
-    // Each hop takes one CNAME, so the walk ends even on a loop the scrub would have refused.
-    for _ in 0..cnames.len() {
-        match cnames.iter().find(|(owner, _)| *owner == terminal) {
-            Some((_, target)) => terminal = target.clone(),
-            None => break,
+    let question = read_encoded_name(msg, qname_at)?;
+    let mut name = &question;
+    // An acyclic chain reaches a terminal name within this many hops. A local rewrite can
+    // close a cycle even when the target's upstream answer was acyclic.
+    for _ in 0..=cnames.len() {
+        match cnames.iter().find(|(owner, _)| owner == name) {
+            Some((_, target)) => name = target,
+            None => return Some(name.clone()),
         }
     }
-    Some(terminal)
+    None
 }
 
 /// Addresses for an answer to an A or AAAA question: each written as the record of its family.
