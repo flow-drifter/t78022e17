@@ -627,19 +627,40 @@ pub fn sweep_unregistered_sync(c: &rusqlite::Connection, data_dir: &Path) -> Res
 /// Removes the store's files that no `blobs` row names (module docs: at start); how many. Only
 /// at start, before anything writes blobs: a writer puts a blob's file in place before the commit
 /// that registers it, and reuses a file already there.
-pub async fn sweep_unregistered(db: &crate::db::Db, data_dir: &Path) -> Result<usize> {
-    sweep_in_batches(db, data_dir, SWEEP_BATCH).await
+///
+/// `lock` is the data directory's lock. Each blocking step (a batch read, a batch removed) holds
+/// a reference to it, so a start cancelled while one runs (its future dropped, the step detached)
+/// keeps the directory locked until the step ends: a later start can't begin, write and commit a
+/// blob while a removal decided before it is still under way.
+pub async fn sweep_unregistered(
+    db: &crate::db::Db,
+    data_dir: &Path,
+    lock: std::sync::Arc<crate::instance::DataDirLock>,
+) -> Result<usize> {
+    sweep_in_batches(db, data_dir, SWEEP_BATCH, lock, remove_unnamed).await
 }
 
 /// [`sweep_unregistered`], holding at most `batch` files at once: each batch is read from the
-/// directories, checked against the rows and its unnamed files removed before the next.
-async fn sweep_in_batches(db: &crate::db::Db, data_dir: &Path, batch: usize) -> Result<usize> {
+/// directories, checked against the rows and its unnamed files removed (by `remove`) before the
+/// next.
+async fn sweep_in_batches<R>(
+    db: &crate::db::Db,
+    data_dir: &Path,
+    batch: usize,
+    lock: std::sync::Arc<crate::instance::DataDirLock>,
+    remove: R,
+) -> Result<usize>
+where
+    R: Fn(Vec<PathBuf>) -> usize + Clone + Send + 'static,
+{
     let root = data_dir.join(BLOBS_DIR);
     let mut files = tokio::task::spawn_blocking(move || BlobFiles::new(&root)).await?;
     let mut removed = 0;
     loop {
+        let held = lock.clone();
         let (walk, next) = tokio::task::spawn_blocking(move || {
             let next = files.next_batch(batch);
+            drop(held);
             (files, next)
         })
         .await?;
@@ -648,7 +669,14 @@ async fn sweep_in_batches(db: &crate::db::Db, data_dir: &Path, batch: usize) -> 
             return Ok(removed);
         }
         let unnamed = db.read(move |c| unnamed_files(c, next)).await?;
-        removed += tokio::task::spawn_blocking(move || remove_unnamed(unnamed)).await?;
+        let (held, remove) = (lock.clone(), remove.clone());
+        removed += tokio::task::spawn_blocking(move || {
+            let n = remove(unnamed);
+            // Only once every file of the batch is gone.
+            drop(held);
+            n
+        })
+        .await?;
     }
 }
 
@@ -938,14 +966,85 @@ mod tests {
             unnamed.push(write_file(d.path(), format!("unnamed {i}").as_bytes()).unwrap());
         }
         let db = crate::db::Db::open(opts).unwrap();
-        assert_eq!(sweep_in_batches(&db, d.path(), 4).await.unwrap(), 11);
+        let lock = std::sync::Arc::new(crate::instance::lock_data_dir(d.path()).unwrap());
+        assert_eq!(
+            sweep_in_batches(&db, d.path(), 4, lock.clone(), remove_unnamed)
+                .await
+                .unwrap(),
+            11
+        );
         for b in &named {
             assert!(path(d.path(), b).unwrap().exists());
         }
         for b in &unnamed {
             assert!(!path(d.path(), b).unwrap().exists());
         }
-        assert_eq!(sweep_in_batches(&db, d.path(), 4).await.unwrap(), 0);
+        assert_eq!(
+            sweep_in_batches(&db, d.path(), 4, lock, remove_unnamed)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    /// A start cancelled while the sweep removes a batch keeps the data directory locked until
+    /// that batch is gone: a later start can't take the directory (and commit the same blob)
+    /// while a removal decided before it is still under way.
+    #[tokio::test]
+    async fn a_cancelled_sweep_keeps_the_lock_until_its_removal_ends() {
+        use std::sync::{Arc, Mutex, mpsc};
+        let d = tempfile::tempdir().unwrap();
+        let opts = crate::db::DbOptions::core(d.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let unnamed: Vec<String> = (0..3u32)
+            .map(|i| write_file(d.path(), format!("unnamed {i}").as_bytes()).unwrap())
+            .collect();
+        let db = crate::db::Db::open(opts).unwrap();
+        let lock = Arc::new(crate::instance::lock_data_dir(d.path()).unwrap());
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let remove = move |files: Vec<PathBuf>| {
+            started_tx.send(()).unwrap();
+            release_rx.lock().unwrap().recv().unwrap();
+            remove_unnamed(files)
+        };
+        let dir = d.path().to_path_buf();
+        let start = tokio::spawn(async move { sweep_in_batches(&db, &dir, 1024, lock, remove).await });
+        tokio::task::spawn_blocking(move || started_rx.recv().unwrap())
+            .await
+            .unwrap();
+        start.abort();
+        assert!(start.await.unwrap_err().is_cancelled());
+        let busy = crate::instance::lock_data_dir(d.path()).unwrap_err();
+        assert_eq!(
+            busy.code,
+            crate::error::EXIT_IN_USE,
+            "the detached removal holds it"
+        );
+        for b in &unnamed {
+            assert!(
+                path(d.path(), b).unwrap().try_exists().unwrap(),
+                "not removed yet"
+            );
+        }
+
+        release_tx.send(()).unwrap();
+        let mut free = None;
+        for _ in 0..500 {
+            if let Ok(l) = crate::instance::lock_data_dir(d.path()) {
+                free = Some(l);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(free.is_some(), "the lock goes once the removal has ended");
+        for b in &unnamed {
+            assert!(
+                !path(d.path(), b).unwrap().try_exists().unwrap(),
+                "removed before the lock went"
+            );
+        }
     }
 
     #[test]

@@ -474,7 +474,7 @@ async fn start_opened(
     crate::config::trust::spawn_expiry_watch(state.clone());
     crate::metrics::spawn_core_sampler(state.clone());
     // Blob files a stopped run wrote and never registered, before anything writes blobs.
-    match crate::blobs::sweep_unregistered(&state.db, &state.data_dir).await {
+    match crate::blobs::sweep_unregistered(&state.db, &state.data_dir, state.dir_lock.clone()).await {
         Ok(0) => {}
         Ok(n) => tracing::info!(files = n, "removed blob files no row names"),
         Err(e) => tracing::warn!(error = %format!("{e:#}"), "cannot sweep blob files no row names"),
