@@ -1624,6 +1624,25 @@ mod tests {
             ),
             Err(RichError::Limits)
         ));
+
+        // Escape-free deeply nested unknown container pushes 1 byte per nesting level past depth 1
+        // onto `serde_json::Deserializer`'s `scratch` stack inside `ignore_value`; both cold and
+        // warm loaders must charge that nesting depth and reject over-budget inputs with `Limits`.
+        let depth = 65_536usize;
+        let nested_open = "[".repeat(depth);
+        let nested_close = "]".repeat(depth);
+        let nested_unknown = format!(
+            r#"{{"format":1,"entities":{ent},"rules":[{{"flags":1,"denyallow_entities":[{{"prefix":"alpha"}}]}}],"sets":[[0]],"deep":{nested_open}{nested_close}}}"#
+        );
+        assert!(cache.has_raw_section_hit(nested_unknown.as_bytes()));
+        assert!(matches!(
+            RichSegment::from_bytes_within(nested_unknown.as_bytes(), peak_plain + 4096),
+            Err(RichError::Limits)
+        ));
+        assert!(matches!(
+            RichSegment::from_bytes_within_cached(nested_unknown.as_bytes(), peak_plain + 4096, Some(&cache),),
+            Err(RichError::Limits)
+        ));
         drop(held);
     }
 
