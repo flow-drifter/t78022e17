@@ -554,10 +554,17 @@ pub fn closure(
         let mut changed = false;
         // A tainted profile stages its changing ladder bundles and the units of the providers it
         // attaches before_answer.
+        // A profile tainted only through `b`'s closure doesn't stage `b` back: `b` is staged
+        // already, and the link back would taint the profile that staged it.
         let tainted: Vec<String> = t.profiles.keys().cloned().collect();
         for name in &tainted {
+            let only_through = |b: &String| {
+                t.profiles[name]
+                    .iter()
+                    .all(|x| matches!(x, Taint::Closure(c) if c == b))
+            };
             for p in profile_list(name) {
-                for b in ladder(p).filter(|b| changing.contains(b.as_str())) {
+                for b in ladder(p).filter(|b| changing.contains(b.as_str()) && !only_through(b)) {
                     changed |= push(
                         t.bundles.entry(b.clone()).or_default(),
                         StageReason::Profile(name.clone()),
@@ -840,6 +847,44 @@ mod tests {
             Some(&vec![StageReason::Profile("home".into())])
         );
         assert_eq!(t.profiles["kids"], vec![Taint::PatternBudget("other".into())]);
+    }
+
+    /// Rule 7: a bundle staged only through a tainted profile (`home`, by the answer rule) taints
+    /// the other profiles with it in a ladder role through the closure. They don't stage it back,
+    /// so `home` isn't tainted through it in turn.
+    #[test]
+    fn a_bundle_the_closure_staged_taints_its_other_profiles() {
+        let a = cfg(&[
+            ("home", profile(&[], &["safe", "feed"])),
+            ("work", profile(&[], &["feed"])),
+        ]);
+        let facts = BTreeMap::from([
+            (
+                "safe".to_owned(),
+                BundleFacts {
+                    has_answers: true,
+                    ..BundleFacts::default()
+                },
+            ),
+            (
+                "feed".to_owned(),
+                BundleFacts {
+                    changing: true,
+                    allow_change: true,
+                    ..BundleFacts::default()
+                },
+            ),
+        ]);
+        let t = closure(Some(&a), &a, &facts, &BTreeSet::new());
+        assert_eq!(
+            t.bundles.get("feed"),
+            Some(&vec![StageReason::Profile("home".into())])
+        );
+        assert_eq!(t.profiles["work"], vec![Taint::Closure("feed".into())], "{t:?}");
+        assert!(
+            !t.profiles["home"].contains(&Taint::Closure("feed".into())),
+            "{t:?}"
+        );
     }
 
     /// Single-list: changing include bundles in both of an attachment's include lists stage.
