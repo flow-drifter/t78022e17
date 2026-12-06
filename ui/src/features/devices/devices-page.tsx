@@ -367,6 +367,9 @@ function DefaultProfile() {
         return save.mutateAsync({ patch: { default_profile: next } });
       })
       .then((ok) => ok !== undefined && setChoice(undefined));
+  const futureDefault = next === null
+    ? "Future queries that reach the default will be refused."
+    : "Future queries that reach the default will use the selected profile only if it admits their source.";
   const summaryLine = (() => {
     if (!defaultImpact) return false;
     if (defaultImpact.changed.length === 0 && defaultImpact.unknown.length > 0) {
@@ -375,12 +378,12 @@ function DefaultProfile() {
     }
     const atLeast = partial || defaultImpact.unknown.length > 0 ? "at least " : "";
     if (partialAddressChanges.length === 0) {
-      return `This changes the profile of ${atLeast}${defaultImpact.changed.length} seen ${defaultImpact.changed.length === 1 ? "device" : "devices"} that no client entry gives one${next === null ? ": their queries will be refused" : ""}, and of any such device that connects later.`;
+      return `This changes the profile of ${atLeast}${defaultImpact.changed.length} seen ${defaultImpact.changed.length === 1 ? "device" : "devices"} that no client entry gives one${next === null ? ": their queries will be refused" : ""}.`;
     }
     if (fullChanges.length === 0) {
-      return `This changes the profile on some observed addresses of ${atLeast}${partialAddressChanges.length} seen ${partialAddressChanges.length === 1 ? "device" : "devices"}, and of any device no client entry gives a profile that connects later.`;
+      return `This changes the profile on some observed addresses of ${atLeast}${partialAddressChanges.length} seen ${partialAddressChanges.length === 1 ? "device" : "devices"}.`;
     }
-    return `This changes the profile of ${atLeast}${defaultImpact.changed.length} seen ${defaultImpact.changed.length === 1 ? "device" : "devices"} (${fullChanges.length} on all observed addresses${next === null ? ": those queries will be refused" : ""}; ${partialAddressChanges.length} on some observed addresses only), and of any device no client entry gives a profile that connects later.`;
+    return `This changes the profile of ${atLeast}${defaultImpact.changed.length} seen ${defaultImpact.changed.length === 1 ? "device" : "devices"} (${fullChanges.length} on all observed addresses${next === null ? ": those queries will be refused" : ""}; ${partialAddressChanges.length} on some observed addresses only).`;
   })();
   return (
     <Panel title="Default profile" description="For devices that no listener endpoint and no client entry gives a profile. With none, their queries are refused.">
@@ -408,9 +411,10 @@ function DefaultProfile() {
             {changed && (
               <>
                 <ImpactNote
-                  unknown={defaultImpact === null ? "This changes the profile of every device no client entry gives one. How many is not known yet." : null}
+                  unknown={defaultImpact === null ? `The number of affected devices is not known yet. ${futureDefault}` : null}
                   lines={[
                     summaryLine,
+                    futureDefault,
                     perAddressDetails.length > 0 && formatPerAddressDefaultEffect(perAddressDetails),
                     defaultImpact &&
                       defaultImpact.changed.length > 0 &&

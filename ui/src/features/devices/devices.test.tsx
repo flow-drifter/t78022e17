@@ -1363,9 +1363,12 @@ describe("clients and the default profile", () => {
     await waitFor(
       () =>
         expect(document.querySelector("[data-slot=impact]")).toHaveTextContent(
-          "This changes the profile of 1 seen device that no client entry gives one, and of any such device that connects later.",
+          "This changes the profile of 1 seen device that no client entry gives one.",
         ),
       T,
+    );
+    expect(document.querySelector("[data-slot=impact]")).toHaveTextContent(
+      "Future queries that reach the default will use the selected profile only if it admits their source.",
     );
     expect(document.querySelector("[data-slot=impact]")).not.toHaveTextContent("on some observed addresses");
     expect(document.querySelector("[data-slot=impact]")).toHaveTextContent(
