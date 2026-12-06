@@ -513,6 +513,43 @@ fn journal_diff(
     journal(tx, actor, kind, id, &diff)
 }
 
+/// Checks model-wide errors and any additional validation required by this kind of change.
+fn validate_change<H: Handler>(
+    tx: &Transaction<'_>,
+    before: &Model,
+    after: &Model,
+    id: &str,
+    saves: bool,
+) -> CoreResult<()> {
+    let mut errors = validate::change_errors(before, after);
+    if H::EDGE_MODULES {
+        errors.extend(validate::new_errors(
+            &edge_module_issues(tx, before)?,
+            &edge_module_issues(tx, after)?,
+        ));
+    }
+    if saves {
+        // A save of a provider that still holds a credential in clear is refused even when an
+        // older release stored it (README §2 Secrets): it can't keep it or swap it for another.
+        for i in validate::credential_issues(after, H::KIND, id) {
+            if !errors.contains(&i) {
+                errors.push(i);
+            }
+        }
+        if H::PRESETS {
+            for i in validate::preset_issues(after, H::KIND, id) {
+                if !errors.iter().any(|e| e.code == i.code && e.id == i.id) {
+                    errors.push(i);
+                }
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return Err(CoreError::Validation(errors));
+    }
+    Ok(())
+}
+
 fn apply_kind<H: Handler>(
     tx: &Transaction<'_>,
     op: Op,
@@ -553,33 +590,7 @@ fn apply_kind<H: Handler>(
         H::after_save(&mut after, &id, opts, &mut cascade)?;
     }
 
-    // Validation: the change may introduce no error into the whole model.
-    let mut errors = validate::change_errors(&before, &after);
-    if H::EDGE_MODULES {
-        errors.extend(validate::new_errors(
-            &edge_module_issues(tx, &before)?,
-            &edge_module_issues(tx, &after)?,
-        ));
-    }
-    if saves {
-        // A save of a provider that still holds a credential in clear is refused even when an
-        // older release stored it (README §2 Secrets): it can't keep it or swap it for another.
-        for i in validate::credential_issues(&after, kind, &id) {
-            if !errors.contains(&i) {
-                errors.push(i);
-            }
-        }
-        if H::PRESETS {
-            for i in validate::preset_issues(&after, kind, &id) {
-                if !errors.iter().any(|e| e.code == i.code && e.id == i.id) {
-                    errors.push(i);
-                }
-            }
-        }
-    }
-    if !errors.is_empty() {
-        return Err(CoreError::Validation(errors));
-    }
+    validate_change::<H>(tx, &before, &after, &id, saves)?;
 
     // Storage, and what it sets off.
     let mut set_off = Vec::new();
