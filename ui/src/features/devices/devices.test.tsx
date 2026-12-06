@@ -2659,6 +2659,28 @@ describe("device identity naming vs protection supplier and default-fallback rea
     vRefuseClosed.unmount();
   });
 
+  it("keeps the refused MAC visible in a seen row with four outcomes", async () => {
+    const macs = ["02:aa:bb:cc:dd:41", "02:aa:bb:cc:dd:42", "02:aa:bb:cc:dd:43", "02:aa:bb:cc:dd:44"];
+    const seen = {
+      key: "radio", mac: macs[0], macs, addresses: ["192.0.2.5"], name: "radio", client: "radio",
+      ptr: null, dhcp_name: null, edge: EDGE, last_seen: "2026-11-25T01:18:20Z", queries: 4, blocked: 0,
+      configured: { profile: "p1", reason: "client_mac", client: "radio" },
+    };
+    const client = { name: "radio", position: 0, macs, source_ips: [], profile: "p1", tags: [] };
+    core([
+      { method: "GET", path: "/settings", body: { ...fx["/settings"], settings: { ...(fx["/settings"]!.settings as Rec), default_profile: null } } },
+      { method: "GET", path: "/devices", body: { items: [seen], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [client], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [{ ...P1, admitted_sources: [{ network: "radios" }] }], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: [{ id: "radios", name: "Radios", entries: macs.slice(0, 3), system: false }], next_cursor: null } },
+    ]);
+    renderApp("/devices");
+    const table = await screen.findByRole("table", { name: "Seen devices" }, T);
+    const device = row(table, "radio");
+    await waitFor(() => expect(device).toHaveTextContent("Depends on MAC"), T);
+    expect(device).toHaveTextContent(`${macs[0]}: p1 (radio); ${macs[1]}: p1 (radio); ${macs[3]}: refused; and 1 more`);
+  });
+
   it("evaluates every known MAC of multi-MAC device `radio` across client form, device page, seen-device list, and default change (IPv4/IPv6, loaded/unread)", async () => {
     const user = userEvent.setup();
     const mac1 = "02:aa:bb:cc:dd:41";

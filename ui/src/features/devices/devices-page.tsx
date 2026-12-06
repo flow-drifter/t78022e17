@@ -31,6 +31,7 @@ import {
   retainedLoggedClient,
   type DefaultDeviceChange,
   type Protection,
+  type ProtectionSlotOutcome,
   type SelectionOutcome,
 } from "./protection";
 
@@ -130,6 +131,20 @@ function describeCompactSlotOutcome(o: SelectionOutcome): string {
   return "refused";
 }
 
+/** Keep an example of admission, refusal and uncertainty when only three slots fit in a row. */
+function visibleSlotOutcomes(outcomes: ProtectionSlotOutcome[]): ProtectionSlotOutcome[] {
+  if (outcomes.length <= 3) return outcomes;
+  const first = new Map<string, number>();
+  for (const [index, { outcome }] of outcomes.entries()) {
+    const kind = outcome.profileId === null ? outcome.source : "admitted";
+    if (!first.has(kind)) first.set(kind, index);
+    if (first.size === 3) break;
+  }
+  const selected = new Set(first.values());
+  for (let index = 0; selected.size < 3; index++) selected.add(index);
+  return outcomes.filter((_, index) => selected.has(index));
+}
+
 /** The profile a device gets and how, by the configuration as it is now (features/devices/protection.ts). */
 export function ProfileCell({ p, known, defaultProfile }: { p: Protection; known: boolean; defaultProfile?: string | null }) {
   if (!known) return <span className="text-small text-muted-foreground">Not known yet</span>;
@@ -140,7 +155,7 @@ export function ProfileCell({ p, known, defaultProfile }: { p: Protection; known
         : p.varies.by === "address"
           ? "Depends on source address"
           : "Depends on MAC and address";
-    const shown = p.varies.outcomes.slice(0, 3);
+    const shown = visibleSlotOutcomes(p.varies.outcomes);
     const hidden = p.varies.outcomes.length - shown.length;
     const summary = shown
       .map((s) => (s.label ? `${s.label}: ${describeCompactSlotOutcome(s.outcome)}` : describeCompactSlotOutcome(s.outcome)))
