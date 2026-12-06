@@ -1308,6 +1308,10 @@ impl FwClient {
                 a.failed.push((ip, FwRefusal::AddressChanged));
                 return false;
             }
+            // The table has the address as this answer's device's: refresh its last-seen
+            // owner, so a move the watch missed doesn't leave the device it left as the owner
+            // the ack is checked against should the address age out before it.
+            self.refresh_sighting(src, current);
             // The neighbour table can learn a MAC before maintenance handles its
             // `Gained`: an unowned (seeded) entry is adopted on first discovery here
             // too, as [`Self::neighbour_event`] would, but never after a known move.
@@ -1834,6 +1838,18 @@ impl FwClient {
         let mut g = self.last_seen.lock().unwrap_or_else(|p| p.into_inner());
         if self.neighbours.mac_of(&ip) == Some(mac) {
             Self::record_sighting(&mut g, ip, mac);
+        }
+    }
+
+    /// [`Self::saw_current`] on the query path, which must not allocate: an address already
+    /// recorded is updated in place, and one never recorded is left so (it has no older owner
+    /// to correct, and the next lookup off the query path records it).
+    fn refresh_sighting(&self, ip: IpAddr, mac: Mac) {
+        let mut g = self.last_seen.lock().unwrap_or_else(|p| p.into_inner());
+        if self.neighbours.mac_of(&ip) == Some(mac)
+            && let Some(seen) = g.get_mut(&ip)
+        {
+            *seen = mac;
         }
     }
 
@@ -4647,6 +4663,34 @@ mod tests {
             Some(&a),
             "the move is still a move"
         );
+    }
+
+    /// A DNS answer's entry whose address ages out after the answer is sent and before the
+    /// helper acks it stays its device's: the answer, checked against the table when it was
+    /// sent, refreshes the address's last-seen owner, so a move the watch missed doesn't leave
+    /// the device the address left as the owner the ack is checked against.
+    #[tokio::test]
+    async fn a_dns_answer_whose_address_ages_out_before_its_ack_stays_its_devices() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let (a, b) = ([0x02, 0, 0, 0, 0, 1], [0x02, 0, 0, 0, 0, 2]);
+        let k = pkey("192.168.1.50", "100.100.100.100");
+        let ip = k.src.unwrap();
+        c.neighbours.replace(&[(ip, a)]);
+        c.neighbour_event(NeighbourEvent::Gained { mac: a, ip });
+        // ip moves to b; the watch's event for it never arrives.
+        c.neighbours.replace(&[(ip, b)]);
+        let pause = Arc::new(Notify::new());
+        f.st().pause_ensure = Some(Arc::clone(&pause));
+        let (_, ()) = tokio::join!(ensure_mac(&c, ip, b, k.dst, 600), async {
+            assert!(until(Duration::from_secs(5), || !ops_on(&f, &k).is_empty()).await);
+            // It ages out while the helper holds the answer's ack.
+            c.neighbours.replace(&[]);
+            pause.notify_one();
+        });
+        assert!(until(Duration::from_secs(5), || !c.inflight().contains_key(&k)).await);
+        assert!(c.live_exp(&k).is_some(), "b's answer is b's");
     }
 
     /// A replay that finds the address in the table as its allow's device's records it as seen
