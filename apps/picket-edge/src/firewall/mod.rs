@@ -2449,10 +2449,15 @@ impl FwClient {
             // event's owner still drives the cleanup, but isn't recorded as seen: its order is
             // unknown, and a later sighting may have recorded another owner since.
             // With the address out of the table, the owner it left with goes ahead of the
-            // event's, and nobody holds it to backfill grants to.
+            // event's, and nobody holds it to backfill grants to. With neither (its departure
+            // past the bound), the records as they stand ([`Self::last_owner`], disputed when
+            // they disagree) go ahead of the event, whose order is unknown, and the event isn't
+            // written over the watch's record; only with no record at all is it taken.
             let (now_mac, _) = self.observe(&mut self.inflight(), ip, true);
             let live = now_mac.is_some();
-            let mac = now_mac.or_else(|| self.neighbours.departed(&ip)).unwrap_or(mac);
+            let known = now_mac.or_else(|| self.neighbours.departed(&ip));
+            let recorded = known.is_none().then(|| self.last_owner(&ip)).flatten();
+            let mac = known.or(recorded).unwrap_or(mac);
             let owner_text = crate::neighbours::format_mac(&mac);
             let owner = owner_of(&owner_text);
             let adopt = {
@@ -2460,7 +2465,7 @@ impl FwClient {
                 if g.len() > crate::neighbours::MAX_ADDRESSES && !g.contains_key(&ip) {
                     g.clear();
                 }
-                g.insert(ip, mac).is_none_or(|old| old == mac)
+                recorded.is_none() && g.insert(ip, mac).is_none_or(|old| old == mac)
             };
             let moved_allows: Vec<crate::allows::StoredAllow> =
                 listing.into_iter().filter(|a| a.device != owner_text).collect();
@@ -5710,7 +5715,8 @@ mod tests {
     }
 
     /// Past the bound of departures, an address whose last sighting names one device and whose
-    /// watch record names another is disputed: neither device is granted it.
+    /// watch record names another is disputed: neither device is granted it, and a delayed
+    /// event for either doesn't settle it.
     #[tokio::test]
     async fn an_address_with_disagreeing_records_is_nobodys() {
         let f = fake(Duration::ZERO);
@@ -5738,6 +5744,9 @@ mod tests {
         }
         assert_eq!(c.neighbours.departed(&x), None);
         assert_eq!(c.last_seen.lock().unwrap().get(&x).map(|e| e.0), Some(a));
+        assert_eq!(c.addr_owner.lock().unwrap().get(&x), Some(&b));
+        // An earlier Gained of a's, handled only now, doesn't settle it: its order is unknown.
+        c.neighbour_event(NeighbourEvent::Gained { mac: a, ip: x });
         assert_eq!(c.addr_owner.lock().unwrap().get(&x), Some(&b));
         for (who, mac) in [("a", a), ("b", b)] {
             let text = crate::neighbours::format_mac(&mac);
