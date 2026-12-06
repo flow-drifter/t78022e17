@@ -2151,9 +2151,13 @@ impl FwClient {
         }
     }
 
-    /// [`Self::holds`] for the device with key text `device`.
-    pub(crate) fn device_holds(&self, device: &str, ip: &IpAddr) -> bool {
-        self.holds(owner_of(device), ip)
+    /// Whether the device with key text `device` keeps what it already has on `ip`: no other
+    /// device owns the address. Unlike [`Self::holds`] (which a new grant needs), a
+    /// [`DISPUTED`] address counts as kept: a dispute is no proof of a move.
+    pub(crate) fn device_keeps(&self, device: &str, ip: &IpAddr) -> bool {
+        let owner = owner_of(device);
+        self.owner_mac(ip)
+            .is_none_or(|mac| is_disputed(&mac) || owner_of_mac(&mac) == owner)
     }
 
     /// Puts back the allow expiry `keys` had before a failed [`Self::grant_allow`] (`prev`: their
@@ -2176,9 +2180,12 @@ impl FwClient {
                 if cur.allow_owner != Some(owner) || cur.allow_exp != attempted_exp {
                     continue;
                 }
+                // A dispute is no proof of a move ([`DISPUTED`]): the saved expiry is restored
+                // as for an address with no known owner.
                 let current_owner = k
                     .src
                     .and_then(|ip| self.owner_mac(&ip))
+                    .filter(|mac| !is_disputed(mac))
                     .map(|mac| owner_of_mac(&mac));
                 // A replacement can fail after maintenance has revoked the old device's
                 // access. Its saved expiry is usable only by the address's current owner.
@@ -5824,6 +5831,49 @@ mod tests {
         assert!(c.holds_allow(&a_text, &k), "a's allow on the key stays");
     }
 
+    /// An extension whose ack doesn't come in time, undone after the address became disputed
+    /// meanwhile, puts the device's earlier allow back: a dispute is no proof of a move.
+    #[tokio::test]
+    async fn an_extension_undone_under_a_dispute_keeps_the_earlier_allow() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let (b, m) = ([0x02, 0, 0, 0, 0, 2], [0x02, 0, 0, 0, 0, 3]);
+        let x: IpAddr = "192.168.1.50".parse().unwrap();
+        let dst: IpAddr = "100.100.100.100".parse().unwrap();
+        c.neighbours.replace(&[(x, m)]);
+        let m_text = crate::neighbours::format_mac(&m);
+        let keys = c.grant_allow(&m_text, &[x], dst, 600).await.unwrap();
+        let before = c.live_exp(&keys[0]).unwrap();
+        let sent = ops_on(&f, &keys[0]).len();
+        let pause = Arc::new(Notify::new());
+        f.st().pause_ensure = Some(Arc::clone(&pause));
+        let addrs = [x];
+        let (r, ()) = tokio::join!(c.grant_allow(&m_text, &addrs, dst, 3600), async {
+            assert!(until(Duration::from_secs(5), || ops_on(&f, &keys[0]).len() > sent).await);
+            // While the helper holds the extension: x moves to b (the watch's events lost), a
+            // lookup sees b, x leaves, and its departure is pushed out.
+            c.neighbours.replace(&[(x, b)]);
+            assert_eq!(c.owner_mac(&x), Some(b));
+            c.neighbours.replace(&[]);
+            for i in 0..=crate::neighbours::MAX_ADDRESSES as u32 {
+                let ip = IpAddr::from((0x0a00_0000 | i).to_be_bytes());
+                c.neighbours.apply(&[
+                    crate::neighbours::Change::Upsert {
+                        ip,
+                        mac: [0x02, 0, 0, 0, 0, 9],
+                    },
+                    crate::neighbours::Change::Remove { ip },
+                ]);
+            }
+            assert!(c.owner_mac(&x).is_some_and(|o| is_disputed(&o)));
+        });
+        assert!(r.is_err(), "the extension's ack didn't come in time");
+        pause.notify_one();
+        assert!(c.holds_allow(&m_text, &keys[0]), "m's earlier allow is back");
+        assert_eq!(c.live_exp(&keys[0]), Some(before));
+    }
+
     /// A refresh refused under a dispute leaves the device's earlier grant on the key: only
     /// new access is refused, and the kernel keeps the entry the map holds.
     #[tokio::test]
@@ -5898,6 +5948,10 @@ mod tests {
             ]);
         }
         assert!(c.owner_mac(&x).is_some_and(|m| is_disputed(&m)));
+        assert!(
+            c.device_keeps(&a_text, &x),
+            "a request's undo keeps a's allow there"
+        );
         assert!(c.revoke_moved(&a_text, &keys).is_empty());
         assert!(c.holds_allow(&a_text, &keys[0]), "a's entry stays");
         assert!(c.grant_allow(&a_text, &[x], dst, 900).await.is_err());

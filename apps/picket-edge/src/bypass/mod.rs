@@ -1682,9 +1682,9 @@ fn drop_moved_after_write<'a>(edge: &Edge, allows: impl IntoIterator<Item = &'a 
 /// (removed unless a DNS grant keeps them), an extended one's go back to its previous expiry
 /// (and keys it newly covered lose the allow). A key on an address that moved to another device
 /// (`device` is the request's) loses the allow too, rather than getting the previous expiry back
-/// under its new owner (edge-firewall.md §1).
+/// under its new owner (edge-firewall.md §1); one whose ownership is only disputed gets it back.
 fn undo_grants(edge: &Edge, device: &str, granted: &[(Vec<FwKey>, Option<StoredAllow>)]) {
-    let still_held = |k: &FwKey| k.src.is_none_or(|ip| edge.fw.device_holds(device, &ip));
+    let still_held = |k: &FwKey| k.src.is_none_or(|ip| edge.fw.device_keeps(device, &ip));
     for (keys, prev) in granted {
         match prev {
             None => edge.fw.revoke_allow(device, keys),
