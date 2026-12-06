@@ -1397,9 +1397,7 @@ impl FwClient {
                     } else {
                         f.want = f.want.max(desired);
                     }
-                    if seen.is_some() {
-                        f.seen = seen;
-                    }
+                    f.seen = seen.or(f.seen);
                     a.waits.push(Wait {
                         key: k,
                         ip,
