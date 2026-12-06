@@ -485,7 +485,7 @@ function NewRoot({ ca, web, from, mine, ref }: { ca: LancaView; web: WebTls; /**
           <li>on each device that uses the DoT or DoH listeners: each fails as soon as its edge re-issues its listener certificates, an online edge within moments, an offline one when it reconnects.</li>
         </ul>
         <div className="space-y-1.5 rounded-md border bg-background/60 p-3" data-testid="lanca-new-root">
-          {root.held.state === "fetching" && <p role="status">Fetching the new root from core…</p>}
+          {root.held.state === "fetching" && <output className="block">Fetching the new root from core…</output>}
           {root.held.state === "held" && (
             <HeldRoot key={root.attempt} held={root.held} check={check} affected={affected} kept={kept} onKept={() => setKept(true)} onRefetch={root.refetch} />
           )}
@@ -518,14 +518,14 @@ function HeldRoot({
   kept,
   onKept,
   onRefetch,
-}: {
+}: Readonly<{
   held: Extract<Held, { state: "held" }>;
   check: Check;
   affected: boolean;
   kept: boolean;
   onKept: () => void;
   onRefetch: () => void;
-}) {
+}>) {
   const [copied, setCopied] = React.useState<{ ok: boolean } | null>(null);
   const [saved, setSaved] = React.useState(false);
   /** The latest Copy, and whether this certificate is still the one held. */
@@ -591,7 +591,7 @@ function HeldRoot({
 }
 
 /** A fetch of the new root that failed, why, and the ways to try again. */
-function FailedRoot({ why, onRefetch }: { why: string; onRefetch: () => void }) {
+function FailedRoot({ why, onRefetch }: Readonly<{ why: string; onRefetch: () => void }>) {
   return (
     <>
       <p role="alert" className="font-medium">
@@ -612,7 +612,7 @@ function FailedRoot({ why, onRefetch }: { why: string; onRefetch: () => void }) 
 }
 
 /** What leaving the page asks while this browser doesn't have the new root (`open`): stay, or leave anyway. */
-function LeaveDialog({ open, onStay, onLeave, question }: { open: boolean; onStay: () => void; onLeave: () => void; question: string }) {
+function LeaveDialog({ open, onStay, onLeave, question }: Readonly<{ open: boolean; onStay: () => void; onLeave: () => void; question: string }>) {
   return (
     <AlertDialog open={open} onOpenChange={(o) => !o && onStay()}>
       <AlertDialogContent>
