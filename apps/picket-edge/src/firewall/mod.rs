@@ -3904,6 +3904,7 @@ fn is_definite_ensure_refusal(reason: &str) -> bool {
             | error_code::INVALID
             | error_code::UNKNOWN_TYPE
             | error_code::FORBIDDEN
+            | "permission"
             | "set_full"
             | "invalid_set"
             | "invalid_family"
@@ -9001,9 +9002,21 @@ mod tests {
             "definite pre-dispatch BUSY on Ensure must not discard unseeded adoption"
         );
 
+        // An explicit kernel denial for this entry also leaves pre-existing entries adoptable.
         {
             let mut st = f.st();
             st.fail_fast = None;
+            st.fail_dst
+                .push(("4.4.9.23".parse().unwrap(), "permission".into()));
+        }
+        let denied = ensure(&c, &fw, "4.4.9.23", 240).await;
+        assert!(denied.servfail());
+        assert_eq!(denied.helper.as_deref(), Some("permission"));
+        assert!(until(Duration::from_secs(5), || c.pending_fast_count(SetId::P4) == 0).await);
+        assert_eq!(c.set_seed_state(SetId::P4), SEED_UNSEEDED);
+        {
+            let mut st = f.st();
+            st.fail_dst.clear();
             st.fail_dump.remove(sets::PICKET4);
         }
         assert!(until(Duration::from_secs(5), || c.seeded.load(Relaxed)).await);
