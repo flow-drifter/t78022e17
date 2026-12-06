@@ -79,7 +79,7 @@ use super::gates::{self, Changes, Verdict};
 use super::store::{self, RunRow};
 use super::types::{IngestParams, ParseSummary, PolicyCounts, RunKind, RunStatus, TypeCounts, option_name};
 use crate::alerts::{Changes as AlertChanges, RaiseSpec, Severity};
-use crate::config::model::{FeedDef, Mode};
+use crate::config::model::{FeedDef, FeedFormat, FormatOptions, Mode};
 use crate::modules::download::LastRun;
 use crate::scheduler::{BoxFuture, HeavyJob, Step};
 use crate::state::SharedState;
@@ -733,6 +733,40 @@ pub struct IngestJob {
     guard: super::JobGuard,
 }
 
+fn unreadable_value(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::FromSqlConversionFailure(..)
+            | rusqlite::Error::InvalidColumnType(..)
+            | rusqlite::Error::Utf8Error(..)
+    )
+}
+
+fn import_binding_refusal(
+    db: &rusqlite::Connection,
+    row: &store::PendingImport,
+    format: FeedFormat,
+    options: &FormatOptions,
+) -> rusqlite::Result<Option<&'static str>> {
+    let binding = &row.binding;
+    if !FormatOptions::reads_alike(binding.format, &binding.format_options, format, options) {
+        return Ok(Some(
+            "the feed's format or format_options changed after the import was received",
+        ));
+    }
+    if format != FeedFormat::MispWarninglist || !store::source_current(db, &row.feed, row.source_gen)? {
+        return Ok(None);
+    }
+    match store::applied_misp_type(db, &row.feed) {
+        Ok(ty) if ty == binding.misp_type => Ok(None),
+        Ok(_) => Ok(Some(
+            "the feed's MISP list type changed after the import was received",
+        )),
+        Err(e) if unreadable_value(&e) => Ok(Some("the applied MISP list type cannot be read")),
+        Err(e) => Err(e),
+    }
+}
+
 impl IngestJob {
     /// A job for `feed`; `guard` keeps the feed busy and forgets an unfinished run when dropped.
     pub fn new(state: SharedState, feed: &str, work: Work, guard: super::JobGuard) -> Self {
@@ -785,30 +819,7 @@ impl IngestJob {
                     else {
                         return Ok::<_, anyhow::Error>(None);
                     };
-                    let b = &row.binding;
-                    let refusal = if !crate::config::model::FormatOptions::reads_alike(
-                        b.format,
-                        &b.format_options,
-                        format,
-                        &options,
-                    ) {
-                        Some("the feed's format or format_options changed after the import was received")
-                    } else if format == crate::config::model::FeedFormat::MispWarninglist
-                        && store::source_current(&tx, &f2, sgen)?
-                    {
-                        match store::applied_misp_type(&tx, &f2) {
-                            Ok(ty) if ty == b.misp_type => None,
-                            Ok(_) => Some("the feed's MISP list type changed after the import was received"),
-                            Err(
-                                rusqlite::Error::FromSqlConversionFailure(..)
-                                | rusqlite::Error::InvalidColumnType(..)
-                                | rusqlite::Error::Utf8Error(..),
-                            ) => Some("the applied MISP list type cannot be read"),
-                            Err(e) => return Err(e.into()),
-                        }
-                    } else {
-                        None
-                    };
+                    let refusal = import_binding_refusal(&tx, &row, format, &options)?;
                     Ok(Some((row, refusal)))
                 })
                 .await?;
@@ -1814,7 +1825,13 @@ impl IngestJob {
                             store::set_held_since(tx, &feed, None)?;
                         }
                         // What waits, as `FeedStatus.pending_update` says it (#126).
-                        let pending = super::pending::read(tx, &feed, &update_gates, is_download_feed)?;
+                        let mut details = json!({"run": reported_id, "status": status.as_str(), "gate": gate, "reason": error});
+                        match super::pending::read(tx, &feed, &update_gates, is_download_feed) {
+                            Ok(pending) => details["pending_update"] = json!(pending),
+                            // A damaged download cannot undo an unrelated import's terminal rejection.
+                            Err(e) if work_is_import && gate == Some("import_stale") && unreadable_value(&e) => {}
+                            Err(e) => return Err(e.into()),
+                        }
                         let spec = RaiseSpec::new(
                             "feed_held",
                             Severity::Warning,
@@ -1823,7 +1840,7 @@ impl IngestJob {
                                 "Feed {feed_name}: a run was {} by an update gate",
                                 if status == RunStatus::Held { "held" } else { "rejected" }
                             ),
-                            json!({"run": reported_id, "status": status.as_str(), "gate": gate, "reason": error, "pending_update": pending}),
+                            details,
                         )
                         .feed(feed.clone());
                         alerts.raise_in(tx, &spec, &mut ch)?;

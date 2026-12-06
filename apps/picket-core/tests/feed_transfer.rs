@@ -1089,7 +1089,38 @@ async fn a_stale_import_ignores_the_hold_clock_for_a_rejected_download() {
     .await;
 }
 
-async fn queued_import_with_unreadable_evidence(misp: bool, edit: &'static str) {
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_import_rejection_keeps_readable_held_details_and_omits_unreadable_ones() {
+    for (clock, expected_details) in [
+        ("'2020-01-01T00:00:00.000000Z'", Some("held")),
+        ("CAST(x'80' AS TEXT)", None),
+    ] {
+        let edit = format!(
+            "UPDATE feed_runs SET status = 'held', gate = 'change_ratio' WHERE feed_id = 'agg';
+             UPDATE feed_state SET held_since = {clock} WHERE feed_id = 'agg';
+             UPDATE feeds SET intent_json = json_set(intent_json, '$.format_options.domains_as', 'subdomains') WHERE id = 'agg'"
+        );
+        let c = queued_import_with_unreadable_evidence(false, &edit).await;
+        let details: String = c
+            .state
+            .db
+            .read(|db| {
+                Ok::<_, anyhow::Error>(db.query_row(
+                    "SELECT details_json FROM alerts WHERE dedupe_key = 'feed_held:agg'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        let details: Value = serde_json::from_str(&details).unwrap();
+        let pending = details.get("pending_update");
+        assert_eq!(pending.is_some(), expected_details.is_some());
+        assert_eq!(pending.and_then(|p| p["status"].as_str()), expected_details);
+    }
+}
+
+async fn queued_import_with_unreadable_evidence(misp: bool, edit: &str) -> Core {
     let srv = TestServer::start(&[HOST], move |_s: &Seen| {
         if misp {
             Reply::ok(r#"{"type":"string","list":["live.example"]}"#)
@@ -1115,10 +1146,11 @@ async fn queued_import_with_unreadable_evidence(misp: bool, edit: &'static str) 
         !c.state.feeds.is_busy("agg")
     })
     .await;
+    let edit = edit.to_owned();
     c.state
         .db
         .write(move |db| {
-            db.execute_batch(edit)?;
+            db.execute_batch(&edit)?;
             Ok::<_, anyhow::Error>(())
         })
         .await
@@ -1144,6 +1176,7 @@ async fn queued_import_with_unreadable_evidence(misp: bool, edit: &'static str) 
                  AND json_extract(details_json, '$.gate') = 'import_stale'";
     assert_eq!(count(&c, alert, "agg").await, 1);
     assert_eq!(pending_imports(&c).await, 0);
+    c
 }
 
 /// The early import check does not authorize registration after a concurrent format edit.
