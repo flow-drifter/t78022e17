@@ -154,7 +154,7 @@ enum TextKind {
 /// The text of a feed file being read ([`open_text`]).
 ///
 /// Hashes decoded bytes as they are read and verifies their BLAKE3 digest against the expected
-/// object id at EOF.
+/// object id at EOF. Once verified, the reader stays at EOF.
 pub struct Text {
     kind: TextKind,
     expected: String,
@@ -180,7 +180,7 @@ impl Text {
 
 impl std::io::Read for Text {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if buf.is_empty() {
+        if buf.is_empty() || self.verified {
             return Ok(0);
         }
         let n = match &mut self.kind {
@@ -191,20 +191,17 @@ impl std::io::Read for Text {
             self.hasher.update(&buf[..n]);
             return Ok(n);
         }
-        if !self.verified {
-            let hash = self.hasher.finalize();
-            let actual = hash.to_hex();
-            if actual.as_str() != self.expected {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    DigestMismatch {
-                        expected: self.expected.clone(),
-                        actual: actual.to_string(),
-                    },
-                ));
-            }
-            self.verified = true;
+        let actual = self.hasher.finalize().to_hex();
+        if actual.as_str() != self.expected {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                DigestMismatch {
+                    expected: self.expected.clone(),
+                    actual: actual.to_string(),
+                },
+            ));
         }
+        self.verified = true;
         Ok(0)
     }
 }
@@ -759,6 +756,14 @@ mod tests {
         ok_reader.read_to_string(&mut buf).unwrap();
         assert_eq!(buf, "good.example\n");
         assert!(ok_reader.is_verified());
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(path(d.path(), &plain_id).unwrap())
+            .unwrap()
+            .write_all(b"\n")
+            .unwrap();
+        assert_eq!(ok_reader.read(&mut [0u8; 1]).unwrap(), 0);
 
         std::fs::write(path(d.path(), &plain_id).unwrap(), b"evil.example\n").unwrap();
         let mut bad_plain = open_text(d.path(), &plain_id).unwrap();

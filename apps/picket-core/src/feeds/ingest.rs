@@ -435,12 +435,18 @@ impl Progress {
 
 impl std::io::Read for Progress {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.cancelled || self.tx.is_closed() {
-            self.cancelled = true;
-            self.audit.borrow_mut().cancelled = true;
-            return Err(std::io::Error::other("the ingest stopped"));
-        }
-        match std::io::Read::read(&mut self.inner, buf) {
+        let result = loop {
+            if self.cancelled || self.tx.is_closed() {
+                self.cancelled = true;
+                self.audit.borrow_mut().cancelled = true;
+                return Err(std::io::Error::other("the ingest stopped"));
+            }
+            match std::io::Read::read(&mut self.inner, buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => break result,
+            }
+        };
+        match result {
             Ok(n) => {
                 self.unreported += n as u64;
                 if self.unreported >= PROGRESS_BYTES || (n == 0 && self.unreported > 0) {
