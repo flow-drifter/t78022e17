@@ -1,5 +1,5 @@
 import * as React from "react";
-import { useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { hashKey, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { ExternalLinkIcon, SearchIcon, XIcon } from "lucide-react";
 import { ErrorState, LoadingState, PagedListError } from "@/components/patterns/states";
@@ -43,28 +43,25 @@ function windowFilter(from: Date | undefined, since: Date): ((row: { ts: string 
 }
 
 /**
- * The earliest `from` instant actually sent to core for each followed query list in a QueryClient.
- * Stored by actual request start (not response completion `dataUpdatedAt`) so slow responses or
- * short pause/resume cycles never shift `since` past rows already loaded in the cache.
+ * The earliest `from` instant actually sent to core for each active followed query entry, keyed on
+ * the TanStack `Query` instance so cache eviction or clear automatically releases old entries and
+ * slow responses / short pause-resume cycles keep the true request start rather than `dataUpdatedAt`.
  */
-const sentWindowStarts = new WeakMap<QueryClient, Map<string, number>>();
+const sentWindowStarts = new WeakMap<object, number>();
 
-function recordSentFrom(qc: QueryClient, listKey: string, queryKey: readonly unknown[], sentFromMs: number) {
+function recordSentFrom(qc: QueryClient, queryKey: readonly unknown[], sentFromMs: number) {
   if (Number.isNaN(sentFromMs)) return;
-  let byKey = sentWindowStarts.get(qc);
-  if (!byKey) {
-    byKey = new Map<string, number>();
-    sentWindowStarts.set(qc, byKey);
-  }
-  const prev = byKey.get(listKey);
-  const hasCached = qc.getQueryData(queryKey) !== undefined;
-  if (prev === undefined || !hasCached || sentFromMs < prev) {
-    byKey.set(listKey, sentFromMs);
+  const query = qc.getQueryCache().get(hashKey(queryKey));
+  if (!query) return;
+  const prev = sentWindowStarts.get(query);
+  if (prev === undefined || query.state.data === undefined || sentFromMs < prev) {
+    sentWindowStarts.set(query, sentFromMs);
   }
 }
 
-function readSentFrom(qc: QueryClient, listKey: string, fallback: Date): Date {
-  const saved = sentWindowStarts.get(qc)?.get(listKey);
+function readSentFrom(qc: QueryClient, queryKey: readonly unknown[], fallback: Date): Date {
+  const query = qc.getQueryCache().get(hashKey(queryKey));
+  const saved = query ? sentWindowStarts.get(query) : undefined;
   return saved !== undefined ? new Date(saved) : fallback;
 }
 
@@ -113,22 +110,21 @@ export function QueryLogPage() {
   // rows that left it are pruned/revalidated in cached pages on head refreshes and hidden in view
   // against the whole-second request boundary actually sent to core.
   const queryKey = ["logs", filters, inv.key] as const;
-  const listKey = JSON.stringify([filters, inv.key]);
   const windowFrom = requestBoundary(inv.interval.from);
-  const sinceFrom = readSentFrom(qc, listKey, windowFrom);
+  const sinceFrom = readSentFrom(qc, queryKey, windowFrom);
   const q = usePagedList({
     queryKey,
     snapshot: () => inv.bounds(),
     fetchPage: (cursor, signal, bounds) => {
       const active = bounds ?? inv.bounds();
-      if (inv.following) recordSentFrom(qc, listKey, queryKey, Date.parse(active.from));
+      if (inv.following) recordSentFrom(qc, queryKey, Date.parse(active.from));
       return unwrap(client.GET("/api/ui/v1/logs", { params: { query: { ...filters, ...active, cursor, limit: 100 } }, signal }));
     },
     rowKey: (r) => r.id,
     keep: inv.following
       ? (bounds) => {
           const sentFrom = new Date(bounds.from);
-          return windowFilter(sentFrom, readSentFrom(qc, listKey, sentFrom));
+          return windowFilter(sentFrom, readSentFrom(qc, queryKey, sentFrom));
         }
       : undefined,
     interval: inv.refetchInterval || undefined,

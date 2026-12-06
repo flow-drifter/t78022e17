@@ -121,6 +121,11 @@ function startOfDay(d: Date, zone: Zone, dayOffset = 0): Date {
     : new Date(d.getFullYear(), d.getMonth(), d.getDate() + dayOffset);
 }
 
+/** Epoch ms of the next local or UTC midnight strictly after `now` in `zone`. */
+export function nextDayStart(now: number, zone: Zone = "local"): number {
+  return startOfDay(new Date(now), zone, 1).getTime();
+}
+
 export interface Resolved {
   from: Date;
   to: Date;

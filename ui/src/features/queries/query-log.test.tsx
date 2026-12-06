@@ -4,8 +4,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import type { InfiniteData } from "@tanstack/react-query";
-import { mockApi, type Call } from "@/test/mock-api";
+import { focusManager, type InfiniteData } from "@tanstack/react-query";
+import { mockApi, reply, type Call } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { inWindow } from "./query-log";
 import { W5, recordDetail, recordId } from "@/test/core-w5";
@@ -458,8 +458,8 @@ describe("live and paused", () => {
       const todayKeys = () => first.queryClient.getQueryCache().findAll({ queryKey: ["logs"] }).map((q) => String(q.queryKey[2]));
       expect(todayKeys()).toContain("today:local:2026-11-28T23:00:00Z");
 
-      // Cross Berlin midnight: a separate cache key is created and fetched for the new local day.
-      await act(() => vi.advanceTimersByTimeAsync(31_000));
+      // Cross Berlin midnight (11 s, before the 30 s live tick): a separate cache key is created and fetched for the new local day.
+      await act(() => vi.advanceTimersByTimeAsync(11_000));
       await waitFor(() => expect(reads().at(-1)!.query.get("from")).toBe("2026-11-29T23:00:00Z"), T);
       expect(reads().at(-1)!.query.get("to")).toBeNull();
       expect(todayKeys()).toContain("today:local:2026-11-29T23:00:00Z");
@@ -475,7 +475,7 @@ describe("live and paused", () => {
       const yKeys = () => second.queryClient.getQueryCache().findAll({ queryKey: ["logs"] }).map((q) => String(q.queryKey[2]));
       expect(yKeys()).toContain("yesterday:utc:2026-11-28T00:00:00Z");
 
-      await act(() => vi.advanceTimersByTimeAsync(31_000));
+      await act(() => vi.advanceTimersByTimeAsync(11_000));
       await waitFor(() => expect(reads().at(-1)!.query.get("from")).toBe("2026-11-29T00:00:00Z"), T);
       expect(reads().at(-1)!.query.get("to")).toBe("2026-11-30T00:00:00Z");
       expect(yKeys()).toContain("yesterday:utc:2026-11-29T00:00:00Z");
@@ -484,6 +484,66 @@ describe("live and paused", () => {
       window.localStorage.removeItem("picket.tz");
       if (prevTz === undefined) delete process.env.TZ;
       else process.env.TZ = prevTz;
+    }
+  });
+
+  it("keeps calendar key and requested bounds aligned on focus or refetch after midnight before a live tick", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true, now: new Date("2026-11-29T23:59:50Z") });
+    try {
+      const template = (W5["/logs"] as { items: Rec[] }).items[0]!;
+      const dayRow = (day: string): Rec => ({ ...template, id: `day-${day}`, qname: `${day}.example`, ts: `${day}T12:00:00Z` });
+      const { calls } = mockApi([
+        {
+          method: "GET",
+          path: "/logs",
+          body: (c: Call) => {
+            const from = c.query.get("from") ?? "";
+            const day = from.slice(0, 10);
+            return { items: [dayRow(day)], next_cursor: null };
+          },
+        },
+      ]);
+      const first = renderApp("/queries?range=today&tz=utc");
+      await screen.findByText("2026-11-29.example", undefined, T);
+      const reads = () => gets(calls, "/logs");
+      expect(reads().at(-1)!.query.get("from")).toBe("2026-11-29T00:00:00Z");
+
+      // Jump clock past UTC midnight without advancing the 30 s live tick and refocus while stale.
+      vi.setSystemTime(new Date("2026-11-30T00:00:05Z"));
+      act(() => void first.queryClient.invalidateQueries({ queryKey: ["logs"], refetchType: "none" }));
+      act(() => {
+        focusManager.setFocused(false);
+        focusManager.setFocused(true);
+      });
+      focusManager.setFocused(undefined);
+      await screen.findByText("2026-11-30.example", undefined, T);
+      // Nov 29's cache entry was never polluted with Nov 30 rows, and Nov 30 fetched under its own key.
+      const nov29Entry = first.queryClient
+        .getQueryCache()
+        .findAll({ queryKey: ["logs"] })
+        .find((q) => q.queryKey[2] === "today:utc:2026-11-29T00:00:00Z");
+      const nov29Names = (nov29Entry?.state.data as InfiniteData<{ items: { qname: string }[] }> | undefined)?.pages.flatMap((p) => p.items.map((r) => r.qname)) ?? [];
+      expect(nov29Names).toEqual(["2026-11-29.example"]);
+      expect(first.queryClient.getQueryCache().findAll({ queryKey: ["logs"] }).some((q) => q.queryKey[2] === "today:utc:2026-11-30T00:00:00Z")).toBe(true);
+      first.unmount();
+
+      // Explicit refetch on Yesterday after midnight (before live tick) also keeps Nov 28 clean and rolls to Nov 29.
+      vi.setSystemTime(new Date("2026-11-29T23:59:50Z"));
+      const second = renderApp("/queries?range=yesterday&tz=utc");
+      await screen.findByText("2026-11-28.example", undefined, T);
+      vi.setSystemTime(new Date("2026-11-30T00:00:05Z"));
+      act(() => void second.queryClient.invalidateQueries({ queryKey: ["logs"] }));
+      await screen.findByText("2026-11-29.example", undefined, T);
+      const nov28Entry = second.queryClient
+        .getQueryCache()
+        .findAll({ queryKey: ["logs"] })
+        .find((q) => q.queryKey[2] === "yesterday:utc:2026-11-28T00:00:00Z");
+      const nov28Names = (nov28Entry?.state.data as InfiniteData<{ items: { qname: string }[] }> | undefined)?.pages.flatMap((p) => p.items.map((r) => r.qname)) ?? [];
+      expect(nov28Names).toEqual(["2026-11-28.example"]);
+      expect(reads().at(-1)!.query.get("from")).toBe("2026-11-29T00:00:00Z");
+      expect(reads().at(-1)!.query.get("to")).toBe("2026-11-30T00:00:00Z");
+    } finally {
+      vi.useRealTimers();
     }
   });
 
@@ -551,7 +611,33 @@ describe("live and paused", () => {
     }
   });
 
-  it("revalidates pruned boundary pages for late-ingested records and keeps head-merge semantics when one merged page remains", async () => {
+  it("releases request-start bounds when a filtered query is evicted from the cache", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true, now: Date.parse("2026-11-25T01:15:00Z") });
+    try {
+      const template = (W5["/logs"] as { items: Rec[] }).items[0]!;
+      const makeRow = (n: number, qname: string, tsIso: string): Rec => ({ ...template, id: `ev-${n}`, seq: n, qname, ts: tsIso });
+      let responseRows = [makeRow(1, "first-load.example", "2026-11-25T01:05:00Z")];
+      mockApi([{ method: "GET", path: "/logs", body: () => ({ items: responseRows, next_cursor: null }) }]);
+      const { queryClient, router } = renderApp("/queries?range=15m&tz=utc&name=old.example");
+      await screen.findByText("first-load.example", undefined, T);
+
+      // Navigate away, evict old.example's cache entry, advance clock an hour, and return with the same filter.
+      await act(() => router.navigate({ to: "/queries", search: { range: "15m", tz: "utc", name: "other.example" } }));
+      act(() => {
+        queryClient.removeQueries({ queryKey: ["logs"] });
+      });
+      // A row from 01:30Z is older than the new 02:00Z window start; if the evicted 01:00Z request-start
+      // had leaked, inWindow would hide it (01:00 <= 01:30 < 02:00) instead of treating 02:00Z as fresh.
+      vi.setSystemTime(new Date("2026-11-25T02:15:00Z"));
+      responseRows = [makeRow(2, "after-evict.example", "2026-11-25T01:30:00Z")];
+      await act(() => router.navigate({ to: "/queries", search: { range: "15m", tz: "utc", name: "old.example" } }));
+      expect(await screen.findByText("after-evict.example", undefined, T)).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("revalidates pruned boundary pages, revisits empty boundaries, preserves merged rows on poll and Retry, and recovers merged-head checkpoints", async () => {
     const base = Date.parse("2026-11-25T01:15:00Z");
     vi.useFakeTimers({ shouldAdvanceTime: true, now: base });
     try {
@@ -567,11 +653,13 @@ describe("live and paused", () => {
         makeRow(2, "2026-11-25T01:01:00Z"),
         makeRow(1, "2026-11-25T01:00:30Z"),
       ];
+      let failHead = false;
       mockApi([
         {
           method: "GET",
           path: "/logs",
           body: (c: Call) => {
+            if (failHead) return reply(503, { error: { code: "unavailable", message: "core is busy" } });
             const fromMs = c.query.get("from") ? Date.parse(c.query.get("from")!) : 0;
             const inRange = [...allRows]
               .filter((r) => Date.parse(String(r.ts)) >= fromMs)
@@ -628,27 +716,41 @@ describe("live and paused", () => {
       await screen.findByText("r-3c.example", undefined, T);
       expect(cached()).toEqual({ ids: ["r-8", "r-7", "r-6", "r-5", "r-4", "r-3b", "r-3c"], pages: 3, next: null });
 
-      // Step 3: jump clock so window starts at 01:10:00Z (r-4, r-3b, r-3c all age out, leaving one merged page of 5 rows).
+      // Step 3: jump clock so window starts at 01:10:00Z (r-4, r-3b, r-3c all age out; empty boundary
+      // read leaves one merged page of 5 rows with next_cursor: null while retaining cursor "r-5").
       allRows = [makeRow(9, "2026-11-25T01:24:50Z"), ...allRows];
       vi.setSystemTime(new Date("2026-11-25T01:24:30Z"));
       await act(() => vi.advanceTimersByTimeAsync(31_000));
       await screen.findByText("r-9.example", undefined, T);
       await waitFor(() => expect(cached()).toEqual({ ids: ["r-9", "r-8", "r-7", "r-6", "r-5"], pages: 1, next: null }), T);
 
-      // Step 4 (single merged page poll): on the next poll while all 5 rows remain valid, head-merge
-      // semantics are preserved instead of replacing the 5 rows with the 2-row server head [r-10, r-9].
-      allRows = [makeRow(10, "2026-11-25T01:25:10Z"), ...allRows];
+      // Step 4 (failed head refresh + Retry on single merged page): Retry routes through head-merge
+      // refresh and preserves all 5 still-valid merged rows instead of replacing them with [r-10, r-9].
+      failHead = true;
       await act(() => vi.advanceTimersByTimeAsync(31_000));
+      const errBanner = await screen.findByTestId("refetch-error", undefined, T);
+      expect(errBanner).toHaveTextContent("core is busy");
+      failHead = false;
+      allRows = [makeRow(10, "2026-11-25T01:25:10Z"), ...allRows];
+      await user.click(within(errBanner).getByRole("button", { name: /Retry/ }));
       await screen.findByText("r-10.example", undefined, T);
-      await waitFor(() => expect(cached()).toEqual({ ids: ["r-10", "r-9", "r-8", "r-7", "r-6", "r-5"], pages: 1, next: null }), T);
+      await waitFor(() => expect(screen.queryByTestId("refetch-error")).toBeNull(), T);
+      expect(cached()).toEqual({ ids: ["r-10", "r-9", "r-8", "r-7", "r-6", "r-5"], pages: 1, next: null });
 
-      // Step 5 (checkpoint revalidation on merged page 0): late-ingested r-5b (01:13:30) arrives between
-      // r-6 (01:14) and r-5 (01:12); advancing window start to 01:13:00Z prunes r-5 and recovers r-5b.
+      // Step 5 (revisit empty boundary): a late-ingested record r-4b (01:11:30Z) arrives below the
+      // last loaded row r-5 (01:12:00Z) while still in the window; the next refresh revisits "r-5".
+      allRows = [makeRow(100, "2026-11-25T01:25:40Z", "r-10b"), makeRow(41, "2026-11-25T01:11:30Z", "r-4b"), ...allRows];
+      await act(() => vi.advanceTimersByTimeAsync(31_000));
+      await screen.findByText("r-4b.example", undefined, T);
+      await waitFor(() => expect(cached()).toEqual({ ids: ["r-10b", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5", "r-4b"], pages: 2, next: null }), T);
+
+      // Step 6 (checkpoint revalidation on merged page 0): late-ingested r-5b (01:13:30) arrives between
+      // r-6 (01:14) and r-5 (01:12); advancing window start to 01:13:00Z prunes r-5/r-4b and recovers r-5b.
       allRows = [makeRow(11, "2026-11-25T01:28:10Z"), makeRow(51, "2026-11-25T01:13:30Z", "r-5b"), ...allRows];
       vi.setSystemTime(new Date("2026-11-25T01:27:30Z"));
       await act(() => vi.advanceTimersByTimeAsync(31_000));
       await screen.findByText("r-11.example", undefined, T);
-      await waitFor(() => expect(cached()).toEqual({ ids: ["r-11", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5b"], pages: 2, next: null }), T);
+      await waitFor(() => expect(cached()).toEqual({ ids: ["r-11", "r-10b", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5b"], pages: 2, next: null }), T);
       expect(screen.getByText("r-5b.example")).toBeInTheDocument();
       expect(screen.queryByText("r-5.example")).toBeNull();
     } finally {

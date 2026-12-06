@@ -102,19 +102,27 @@ export function useInvestigation({ sources, windowsOnly = false, fallback = DEFA
     [following, range, refresh, setStored, tz, patch],
   );
 
-  // Reads take the interval at the moment they are sent: a followed window resolves at now,
-  // while a held or exact interval keeps its frozen bounds.
+  const calendar = following && presetSeconds(range.preset) === null;
+
+  // Reads take the interval at the moment they are sent: a followed rolling window resolves at
+  // now, while a followed calendar window stays aligned with its keyed calendar day and triggers a
+  // rollover refresh if midnight has already passed before the next live tick.
   const bounds = React.useCallback(() => {
     const open = following && range.preset !== "yesterday";
+    if (calendar) {
+      const current = resolveRange(range, Date.now(), zone);
+      if (toUrlInstant(current.from) !== toUrlInstant(resolved.from)) refresh();
+      return { from: toUrlInstant(resolved.from), to: open ? undefined : toUrlInstant(resolved.to) };
+    }
     const r = following ? resolveRange(range, Date.now(), zone) : resolved;
     return { from: toUrlInstant(r.from), to: open ? undefined : toUrlInstant(r.to) };
-  }, [resolved, range, following, zone]);
+  }, [resolved, range, following, calendar, zone, refresh]);
 
   // A followed calendar window's day boundaries depend on both the effective timezone and the
   // calendar day, so timezone changes and midnight rollovers key and fetch it separately; rolling
   // windows have timezone-independent bounds.
   const key = following
-    ? presetSeconds(range.preset) === null
+    ? calendar
       ? `${range.preset}:${zone}:${toUrlInstant(resolved.from)}`
       : range.preset
     : `${toUrlInstant(resolved.from)}/${toUrlInstant(resolved.to)}`;

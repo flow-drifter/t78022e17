@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import type * as React from "react";
 import { act, renderHook, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { focusManager, QueryClient, QueryClientProvider, type InfiniteData } from "@tanstack/react-query";
+import { focusManager, hashKey, QueryClient, QueryClientProvider, type InfiniteData } from "@tanstack/react-query";
 import { mockApi, type Call } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { W5 } from "@/test/core-w5";
@@ -29,7 +29,7 @@ function refocus() {
 type P = { items: { id: string }[]; next_cursor: string | null };
 const page = (ids: string[], next: string | null): P => ({ items: ids.map((id) => ({ id })), next_cursor: next });
 const data = (...pages: P[]): InfiniteData<P, string | undefined> => ({ pages, pageParams: pages.map((_, i) => (i === 0 ? undefined : `c${i}`)) });
-const rows = (d: InfiniteData<P, string | undefined>) => d.pages.flatMap((p) => p.items.map((r) => r.id));
+const rows = (d: InfiniteData<P>) => d.pages.flatMap((p) => p.items.map((r) => r.id));
 const byId = (r: { id: string }) => r.id;
 
 // ---------------------------------------------------------------------------------------------
@@ -181,6 +181,96 @@ describe("a paged list past its first page still shows new rows, reading only it
     expect(signals[1]!.aborted).toBe(false);
     unmount();
     expect(signals[1]!.aborted).toBe(true);
+    qc.clear();
+  });
+
+  it("drops a pending boundary response if the query was cleared or updated in the same millisecond (usePagedList)", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 15_000 } } });
+    let minId = 1;
+    let releaseBoundary: ((p: P) => void) | undefined;
+    const fetchPage = (cursor: string | undefined): Promise<P> => {
+      if (!cursor) return Promise.resolve(minId === 1 ? page(["4", "3"], "c3") : page(["5", "4"], "c4"));
+      if (cursor === "c3" && minId === 1) return Promise.resolve(page(["2", "1"], "c1"));
+      return new Promise<P>((resolve) => {
+        releaseBoundary = resolve;
+      });
+    };
+    const wrapper = ({ children }: { children: React.ReactNode }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>;
+    const { result, unmount } = renderHook(
+      () => usePagedList({ queryKey: ["bounded"], fetchPage, rowKey: byId, snapshot: () => minId, keep: (m) => (r) => Number(r.id) >= m }),
+      { wrapper },
+    );
+    await waitFor(() => expect(result.current.data?.pages).toHaveLength(1));
+    await act(() => result.current.fetchNextPage());
+    await waitFor(() => expect(result.current.data?.pages).toHaveLength(2));
+
+    // Trigger a boundary revalidation that waits on releaseBoundary, then commit newer data at the
+    // exact same millisecond (same dataUpdatedAt, higher dataUpdateCount).
+    minId = 2;
+    act(() => void qc.invalidateQueries({ queryKey: ["bounded"], refetchType: "none" }));
+    refocus();
+    await waitFor(() => expect(releaseBoundary).toBeDefined());
+    const cachedQuery = qc.getQueryCache().get(hashKey(["bounded"]))!;
+    const prevAt = cachedQuery.state.dataUpdatedAt;
+    const prevCount = cachedQuery.state.dataUpdateCount;
+    act(() => {
+      qc.setQueryData(["bounded"], data(page(["99", "98"], null)), { updatedAt: prevAt });
+    });
+    expect(cachedQuery.state.dataUpdatedAt).toBe(prevAt);
+    expect(cachedQuery.state.dataUpdateCount).toBe(prevCount + 1);
+    await act(async () => {
+      releaseBoundary?.(page(["2"], null));
+    });
+    expect(rows(qc.getQueryData(["bounded"])!)).toEqual(["99", "98"]);
+
+    // Now test eviction/clear: start another pending boundary read, clear the cache, then resolve it.
+    releaseBoundary = undefined;
+    minId = 1;
+    act(() => {
+      qc.setQueryData(["bounded"], data(page(["4", "3"], "c3"), page(["2", "1"], "c1")));
+    });
+    minId = 2;
+    act(() => void qc.invalidateQueries({ queryKey: ["bounded"], refetchType: "none" }));
+    refocus();
+    await waitFor(() => expect(releaseBoundary).toBeDefined());
+    act(() => {
+      qc.clear();
+    });
+    await act(async () => {
+      releaseBoundary?.(page(["2"], null));
+    });
+    expect(qc.getQueryCache().findAll({ queryKey: ["bounded"] })).toHaveLength(0);
+    unmount();
+  });
+
+  it("lets non-bounded lists (such as active allows) replace a collapsed single page so removed rows disappear", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 15_000 } } });
+    let phase = 0;
+    const fetchPage = (cursor: string | undefined): Promise<P> => {
+      if (cursor) return Promise.resolve(page(["3", "2", "1"], "c1"));
+      if (phase === 0) return Promise.resolve(page(["5", "4"], "c4"));
+      // Phase 1: "4" and "3" expired; head reaches into page 2 ("2") and collapses to 1 page with rest ["1"].
+      if (phase === 1) return Promise.resolve(page(["6", "5", "2"], "after-2"));
+      // Phase 2: "1" also expired on core, while "7" arrived; a single-page refetch must replace page 0 cleanly.
+      return Promise.resolve(page(["7", "6", "5"], "after-5"));
+    };
+    const wrapper = ({ children }: { children: React.ReactNode }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>;
+    const { result, unmount } = renderHook(() => usePagedList({ queryKey: ["allows"], fetchPage, rowKey: byId }), { wrapper });
+    await waitFor(() => expect(result.current.data?.pages).toHaveLength(1));
+    await act(() => result.current.fetchNextPage());
+    await waitFor(() => expect(result.current.data?.pages).toHaveLength(2));
+
+    phase = 1;
+    act(() => void qc.invalidateQueries({ queryKey: ["allows"], refetchType: "none" }));
+    refocus();
+    await waitFor(() => expect(rows(result.current.data!)).toEqual(["6", "5", "2", "1"]));
+    expect(result.current.data!.pages).toHaveLength(1);
+
+    phase = 2;
+    act(() => void qc.invalidateQueries({ queryKey: ["allows"], refetchType: "none" }));
+    refocus();
+    await waitFor(() => expect(rows(result.current.data!)).toEqual(["7", "6", "5"]));
+    unmount();
     qc.clear();
   });
 

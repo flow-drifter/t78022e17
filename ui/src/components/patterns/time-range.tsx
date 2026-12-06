@@ -1,4 +1,5 @@
 import * as React from "react";
+import { focusManager } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
 import { CalendarClockIcon, CheckIcon, ChevronDownIcon, LinkIcon, PauseIcon, PinIcon, PlayIcon } from "lucide-react";
 import { toast } from "sonner";
@@ -12,9 +13,11 @@ import {
   describeRange,
   formatInstant,
   fromInputValue,
+  nextDayStart,
   pinRange,
   presetAvailable,
   presetLabel,
+  presetSeconds,
   rangeSearch,
   resolveRange,
   spanText,
@@ -83,6 +86,7 @@ export const LIVE_TICK_MS = 30_000;
 export function useResolvedRange(range: TimeRange, zone: Zone, live: boolean): { resolved: Resolved; at: number; refresh: () => void } {
   const [at, setAt] = React.useState(() => Date.now());
   const moving = range.kind === "relative" && live;
+  const calendar = moving && presetSeconds(range.preset) === null;
   const key = range.kind === "relative" ? range.preset : `${range.from}/${range.to}`;
   const first = React.useRef(true);
   const prevKey = React.useRef(key);
@@ -105,6 +109,24 @@ export function useResolvedRange(range: TimeRange, zone: Zone, live: boolean): {
     refreshed.current = false;
   });
   const resolved = React.useMemo(() => resolveRange(range, at, zone), [range, at, zone]);
+  const resolvedFromKey = toUrlInstant(resolved.from);
+  const rolloverAt = calendar ? nextDayStart(at, zone) : 0;
+  // For a live calendar window (Today/Yesterday), roll over right at midnight and on window focus
+  // after midnight so the resolved day (and query key) advance before the next live tick.
+  React.useEffect(() => {
+    if (!calendar) return;
+    const delay = Math.max(1, rolloverAt - Date.now() + 1);
+    const midnight = window.setTimeout(() => setAt(Date.now()), delay);
+    const unsubscribe = focusManager.subscribe((focused) => {
+      if (!focused) return;
+      const current = resolveRange(range, Date.now(), zone);
+      if (toUrlInstant(current.from) !== resolvedFromKey) setAt(Date.now());
+    });
+    return () => {
+      window.clearTimeout(midnight);
+      unsubscribe();
+    };
+  }, [calendar, rolloverAt, range, zone, resolvedFromKey]);
   const refresh = React.useCallback(() => {
     refreshed.current = true;
     setAt(Date.now());
