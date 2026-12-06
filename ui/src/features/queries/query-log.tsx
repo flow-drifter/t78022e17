@@ -1,4 +1,5 @@
 import * as React from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { ExternalLinkIcon, SearchIcon, XIcon } from "lucide-react";
 import { ErrorState, LoadingState, PagedListError } from "@/components/patterns/states";
@@ -18,13 +19,30 @@ import { useEntities, usePagedList } from "@/api/queries";
 import { client, unwrap } from "@/api/http";
 import type { LogRecord } from "@/api/types";
 import { DECISION, options } from "@/lib/terms";
-import { formatInstant, toInputValue, type Zone } from "@/lib/time-range";
+import { formatInstant, resolveRange, toInputValue, type TimeRange, type Zone } from "@/lib/time-range";
 import { DecisionBadge, RecordFlags } from "./evidence";
 import { reasonWords } from "./reason";
 import { RecordView } from "./record";
 import { addressKey, filterCount, logFilters, sourcesDisagree, type QueriesSearch } from "./search";
 
 const ANY = "__any__";
+
+function windowFilter(from: Date | undefined, since: Date): ((row: { ts: string }) => boolean) | undefined {
+  if (from === undefined) return undefined;
+  const lower = from.getTime();
+  const first = since.getTime();
+  if (Number.isNaN(lower) || Number.isNaN(first)) return undefined;
+  return (r) => {
+    const t = Date.parse(r.ts);
+    return Number.isNaN(t) || t < first || t >= lower;
+  };
+}
+
+function earliestWindowFrom(range: TimeRange, zone: Zone, following: boolean, currentFrom: Date, cachedAt: number | undefined): Date {
+  if (!following || !cachedAt) return currentFrom;
+  const cachedFrom = resolveRange(range, cachedAt, zone).from;
+  return cachedFrom.getTime() < currentFrom.getTime() ? cachedFrom : currentFrom;
+}
 
 /**
  * The rows that have not aged out of a followed window: a row from `since` (the window's start when
@@ -33,14 +51,8 @@ const ANY = "__any__";
  * Without `from` (a held or exact range), or for a row whose time does not parse, rows are kept.
  */
 export function inWindow<R extends { ts: string }>(rows: R[], from: Date | undefined, since: Date): R[] {
-  if (from === undefined) return rows;
-  const lower = from.getTime();
-  const first = since.getTime();
-  if (Number.isNaN(lower) || Number.isNaN(first)) return rows;
-  return rows.filter((r) => {
-    const t = Date.parse(r.ts);
-    return Number.isNaN(t) || t < first || t >= lower;
-  });
+  const keep = windowFilter(from, since);
+  return keep ? rows.filter(keep) : rows;
 }
 
 function Why({ r }: { r: LogRecord }) {
@@ -64,6 +76,7 @@ function RecordTime({ ts, zone }: { ts: string; zone: Zone }) {
 export function QueryLogPage() {
   const search: QueriesSearch = useSearch({ strict: false });
   const navigate = useNavigate();
+  const qc = useQueryClient();
   const inv = useInvestigation({ sources: ["logs"] });
   const filters = React.useMemo(() => logFilters(search), [search]);
   // While the range is followed the list is one query whose head is read again on the live tick
@@ -72,20 +85,30 @@ export function QueryLogPage() {
   // Two different source addresses (the Source filter, and a device keyed by its address): no record has both, and the page says so above core's empty list.
   const disagree = sourcesDisagree(search);
   const byAddress = addressKey(search.device);
+  // A followed window moves on while older pages stay loaded (only the first page is read again):
+  // rows that left it are pruned from cached pages on head refreshes and hidden immediately in view.
+  // `since` is the window's start when this list was first read.
+  const queryKey = ["logs", filters, inv.key] as const;
+  const listKey = JSON.stringify([filters, inv.key]);
+  const [since, setSince] = React.useState(() => ({
+    key: listKey,
+    from: earliestWindowFrom(inv.range, inv.zone, inv.following, inv.interval.from, qc.getQueryState(queryKey)?.dataUpdatedAt),
+  }));
+  const sinceFrom =
+    since.key === listKey
+      ? since.from
+      : earliestWindowFrom(inv.range, inv.zone, inv.following, inv.interval.from, qc.getQueryState(queryKey)?.dataUpdatedAt);
+  if (since.key !== listKey) setSince({ key: listKey, from: sinceFrom });
   const q = usePagedList({
-    queryKey: ["logs", filters, inv.key],
+    queryKey,
     fetchPage: (cursor, signal) => unwrap(client.GET("/api/ui/v1/logs", { params: { query: { ...filters, ...inv.bounds(), cursor, limit: 100 } }, signal })),
     rowKey: (r) => r.id,
+    keep: inv.following ? (_at) => windowFilter(new Date(inv.bounds().from), sinceFrom) : undefined,
     interval: inv.refetchInterval || undefined,
   });
   const apply = (s: QueriesSearch) => void navigate({ to: "/queries", search: s });
   const open = (id: string | undefined) => void navigate({ to: "/queries", search: { ...search, record: id } });
-  // A followed window moves on while older pages stay loaded (only the first page is read again):
-  // rows that left it are not shown. `since` is the window's start when this list was first read.
-  const listKey = JSON.stringify([filters, inv.key]);
-  const [since, setSince] = React.useState({ key: listKey, from: inv.interval.from });
-  if (since.key !== listKey) setSince({ key: listKey, from: inv.interval.from });
-  const records = inWindow(q.data?.pages.flatMap((p) => p.items) ?? [], inv.following ? inv.interval.from : undefined, since.from);
+  const records = inWindow(q.data?.pages.flatMap((p) => p.items) ?? [], inv.following ? inv.interval.from : undefined, sinceFrom);
   const narrowed = filterCount(search);
   // The record last opened: where focus returns when the sheet closes after a page load with it open.
   const lastRecord = React.useRef(search.record);
@@ -208,7 +231,7 @@ export function QueryLogPage() {
           </>
         }
       >
-        {search.record && <RecordView id={search.record} />}
+        {search.record && <RecordView key={search.record} id={search.record} />}
       </DetailSheet>
     </div>
   );
@@ -220,7 +243,7 @@ export function QueryRecordPage() {
   return (
     <div className="space-y-4">
       <PageHeader title="Query record" crumbs={[{ label: "Queries", to: "/queries" }, { label: "Record" }]} description="What happened to this query, and why." />
-      <RecordView id={recordId} />
+      <RecordView key={recordId} id={recordId} />
     </div>
   );
 }

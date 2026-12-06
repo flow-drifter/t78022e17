@@ -227,8 +227,17 @@ export function spanText(seconds: number): string {
   const s = Math.max(0, Math.round(seconds));
   if (s < 60) return `${s} s`;
   if (s < 3600) return s % 60 ? `${Math.floor(s / 60)} min ${s % 60} s` : `${s / 60} min`;
-  if (s < 86_400) return s % 3600 ? `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min` : `${s / 3600} h`;
-  return s % 86_400 ? `${Math.floor(s / 86_400)} d ${Math.round((s % 86_400) / 3600)} h` : `${s / 86_400} d`;
+  if (s < 86_400) {
+    const mins = Math.round(s / 60);
+    if (mins >= 1440) return `${Math.floor(mins / 1440)} d`;
+    const h = Math.floor(mins / 60);
+    const m = mins % 60;
+    return m ? `${h} h ${m} min` : `${h} h`;
+  }
+  const hours = Math.round(s / 3600);
+  const d = Math.floor(hours / 24);
+  const h = hours % 24;
+  return h ? `${d} d ${h} h` : `${d} d`;
 }
 
 export type Coverage =

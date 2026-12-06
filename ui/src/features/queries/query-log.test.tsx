@@ -2,8 +2,9 @@
 // (test/core-w5.ts): the list and its filters, the record view with the decision first, what was
 // true at the time against what today's lists say, and the evidence sections.
 import { describe, expect, it, vi } from "vitest";
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import type { InfiniteData } from "@tanstack/react-query";
 import { mockApi, type Call } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { inWindow } from "./query-log";
@@ -252,6 +253,219 @@ describe("live and paused", () => {
       vi.useRealTimers();
     }
   });
+
+  it("preserves the exact-interval editor draft and focus across live ticks", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true, now: CAPTURED });
+    try {
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      mockApi();
+      const { router } = renderApp("/queries?range=24h&tz=utc");
+      await screen.findByRole("table", { name: "Queries" }, T);
+      await user.click(screen.getByRole("button", { name: "Time range: Last 24 hours" }));
+      const fromInput = await screen.findByLabelText("From", undefined, T);
+      fromInput.focus();
+      fireEvent.change(fromInput, { target: { value: "2026-11-24T12:34:56" } });
+      expect(fromInput).toHaveValue("2026-11-24T12:34:56");
+      expect(fromInput).toHaveFocus();
+      // Advance past the 30-second live tick: the resolved bounds move, but the editor keeps its draft and focus.
+      await act(() => vi.advanceTimersByTimeAsync(31_000));
+      expect(screen.getByLabelText("From")).toBe(fromInput);
+      expect(fromInput).toHaveValue("2026-11-24T12:34:56");
+      expect(fromInput).toHaveFocus();
+      await user.click(screen.getByRole("button", { name: "Apply interval" }));
+      await waitFor(() => expect(router.state.location.search).toMatchObject({ from: "2026-11-24T12:34:56Z" }), T);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("converts a dirty exact-interval draft when switching timezone while the picker stays open", async () => {
+    const prevTz = process.env.TZ;
+    process.env.TZ = "Europe/Berlin";
+    window.localStorage.removeItem("picket.tz");
+    vi.useFakeTimers({ shouldAdvanceTime: true, now: new Date("2026-11-29T10:30:00Z") });
+    try {
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      mockApi();
+      renderApp("/queries?range=today");
+      await screen.findByRole("table", { name: "Queries" }, T);
+      await user.click(screen.getByRole("button", { name: "Time range: Today" }));
+      const fromInput = await screen.findByLabelText("From", undefined, T);
+      const toInput = screen.getByLabelText("To");
+      // Untouched Today in Berlin (UTC+1) is 00:00–11:30; switching to UTC updates to 00:00–10:30.
+      expect(fromInput).toHaveValue("2026-11-29T00:00");
+      expect(toInput).toHaveValue("2026-11-29T11:30");
+      await user.click(screen.getByRole("button", { name: "UTC" }));
+      expect(fromInput).toHaveValue("2026-11-29T00:00");
+      expect(toInput).toHaveValue("2026-11-29T10:30");
+      // Editing From marks the draft dirty; switching back to browser time converts the typed UTC instant (+1 h).
+      fireEvent.change(fromInput, { target: { value: "2026-11-29T08:15:30" } });
+      await user.click(screen.getByRole("button", { name: /Europe\/Berlin/ }));
+      expect(fromInput).toHaveValue("2026-11-29T09:15:30");
+    } finally {
+      vi.useRealTimers();
+      window.localStorage.removeItem("picket.tz");
+      if (prevTz === undefined) delete process.env.TZ;
+      else process.env.TZ = prevTz;
+    }
+  });
+
+  it("refreshes bounds before the first resumed fetch after being paused", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true, now: CAPTURED });
+    try {
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      const { calls } = mockApi();
+      renderApp("/queries?range=15m&tz=utc");
+      await screen.findByRole("table", { name: "Queries" }, T);
+      const reads = () => gets(calls, "/logs");
+
+      await user.click(screen.getByRole("button", { name: "Live" }));
+      const paused = await screen.findByRole("button", { name: "Paused" }, T);
+      await waitFor(() => expect(reads().at(-1)!.query.get("to")).not.toBeNull(), T);
+      const frozenFrom = Date.parse(reads().at(-1)!.query.get("from")!);
+      const beforeResume = reads().length;
+
+      // Wait five minutes while paused: nothing is fetched.
+      await act(() => vi.advanceTimersByTimeAsync(300_000));
+      expect(reads()).toHaveLength(beforeResume);
+
+      // Resuming refreshes bounds before issuing the first resumed request.
+      await user.click(paused);
+      await waitFor(() => expect(reads().length).toBeGreaterThan(beforeResume), T);
+      const firstResumed = reads()[beforeResume]!.query;
+      expect(firstResumed.get("to")).toBeNull();
+      const resumedFrom = Date.parse(firstResumed.get("from")!);
+      expect(resumedFrom - frozenFrom).toBeGreaterThanOrEqual(299_000);
+      expect(Math.abs(Date.now() - 900_000 - resumedFrom)).toBeLessThan(2000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("refetches a followed calendar window when its effective timezone changes", async () => {
+    const prevTz = process.env.TZ;
+    process.env.TZ = "Europe/Berlin";
+    window.localStorage.removeItem("picket.tz");
+    vi.useFakeTimers({ shouldAdvanceTime: true, now: new Date("2026-11-29T10:30:00Z") });
+    try {
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      const { calls } = mockApi();
+      renderApp("/queries?range=today");
+      await screen.findByRole("table", { name: "Queries" }, T);
+      const reads = () => gets(calls, "/logs");
+      // 10:30 UTC is 11:30 in Europe/Berlin (UTC+1), so local Today starts at 23:00Z the previous day.
+      expect(reads().at(-1)!.query.get("from")).toBe("2026-11-28T23:00:00Z");
+      expect(reads().at(-1)!.query.get("to")).toBeNull();
+
+      const beforeSwitch = reads().length;
+      await user.click(screen.getByRole("button", { name: "Time range: Today" }));
+      await user.click(await screen.findByRole("button", { name: "UTC" }, T));
+      await waitFor(() => expect(reads().length).toBeGreaterThan(beforeSwitch), T);
+      expect(reads().at(-1)!.query.get("from")).toBe("2026-11-29T00:00:00Z");
+      expect(reads().at(-1)!.query.get("to")).toBeNull();
+
+      // Yesterday also depends on the effective timezone: switching back to browser time refetches local midnight-to-midnight.
+      await user.click(screen.getByRole("button", { name: "Yesterday" }));
+      await waitFor(() => expect(reads().at(-1)!.query.get("from")).toBe("2026-11-28T00:00:00Z"), T);
+      expect(reads().at(-1)!.query.get("to")).toBe("2026-11-29T00:00:00Z");
+      const beforeLocalYesterday = reads().length;
+      await user.click(screen.getByRole("button", { name: "Time range: Yesterday" }));
+      await user.click(await screen.findByRole("button", { name: /Europe\/Berlin/ }, T));
+      await waitFor(() => expect(reads().length).toBeGreaterThan(beforeLocalYesterday), T);
+      expect(reads().at(-1)!.query.get("from")).toBe("2026-11-27T23:00:00Z");
+      expect(reads().at(-1)!.query.get("to")).toBe("2026-11-28T23:00:00Z");
+
+      // A rolling window's UTC bounds do not depend on timezone, so switching timezone does not refetch it.
+      await user.click(screen.getByRole("button", { name: "Last 24 hours" }));
+      await waitFor(() => expect(reads().at(-1)!.query.get("to")).toBeNull(), T);
+      const beforeRollingTz = reads().length;
+      await user.click(screen.getByRole("button", { name: "Time range: Last 24 hours" }));
+      await user.click(await screen.findByRole("button", { name: "UTC" }, T));
+      await act(() => vi.advanceTimersByTimeAsync(1000));
+      expect(reads()).toHaveLength(beforeRollingTz);
+    } finally {
+      vi.useRealTimers();
+      window.localStorage.removeItem("picket.tz");
+      if (prevTz === undefined) delete process.env.TZ;
+      else process.env.TZ = prevTz;
+    }
+  });
+
+  it("prunes aged-out rows from cached query pages across overlapping head refreshes while keeping pagination inside the window", async () => {
+    const base = Date.parse("2026-11-25T01:15:00Z");
+    vi.useFakeTimers({ shouldAdvanceTime: true, now: base });
+    try {
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      const template = (W5["/logs"] as { items: Rec[] }).items[0]!;
+      const makeRow = (n: number, tsIso: string): Rec => ({ ...template, id: `r-${n}`, seq: n, qname: `q${n}.example`, ts: tsIso });
+      // Every row starts inside [01:00:00Z, 01:15:00Z]: 6 rows across 3 pages of 2.
+      let allRows: Rec[] = [
+        makeRow(6, "2026-11-25T01:14:00Z"),
+        makeRow(5, "2026-11-25T01:12:00Z"),
+        makeRow(4, "2026-11-25T01:08:00Z"),
+        makeRow(3, "2026-11-25T01:04:00Z"),
+        makeRow(2, "2026-11-25T01:01:00Z"),
+        makeRow(1, "2026-11-25T01:00:30Z"),
+      ];
+      mockApi([
+        {
+          method: "GET",
+          path: "/logs",
+          body: (c: Call) => {
+            const fromMs = c.query.get("from") ? Date.parse(c.query.get("from")!) : 0;
+            const inRange = allRows.filter((r) => Date.parse(String(r.ts)) >= fromMs);
+            const cursor = c.query.get("cursor");
+            const start = cursor ? inRange.findIndex((r) => r.id === cursor) + 1 : 0;
+            const slice = inRange.slice(start, start + 2);
+            const hasMore = start + 2 < inRange.length;
+            return { items: slice, next_cursor: hasMore ? String(slice.at(-1)!.id) : null };
+          },
+        },
+      ]);
+      const { queryClient } = renderApp("/queries?range=15m&tz=utc");
+      await screen.findByText("q6.example", undefined, T);
+      // Load page 2 (rows 4 and 3): rows 2 and 1 remain behind next_cursor "r-3" inside the window.
+      await user.click(screen.getByRole("button", { name: "Load older records" }));
+      await screen.findByText("q3.example", undefined, T);
+      expect(screen.getByRole("button", { name: "Load older records" })).toBeInTheDocument();
+
+      const cachedIds = () => {
+        const entry = queryClient.getQueriesData<InfiniteData<{ items: { id: string }[]; next_cursor: string | null }>>({ queryKey: ["logs"] })[0]?.[1];
+        return {
+          ids: entry?.pages.flatMap((p) => p.items.map((r) => r.id)) ?? [],
+          pages: entry?.pages.length ?? 0,
+          next: entry?.pages.at(-1)?.next_cursor ?? null,
+        };
+      };
+
+      // Step 1: advance 30 s (window [01:00:30Z, 01:15:30Z]) with one overlapping new row.
+      // All loaded rows (7..3) remain in the window, so pagination ("r-3") is preserved.
+      allRows = [makeRow(7, "2026-11-25T01:15:20Z"), ...allRows];
+      await act(() => vi.advanceTimersByTimeAsync(31_000));
+      await screen.findByText("q7.example", undefined, T);
+      expect(cachedIds()).toEqual({ ids: ["r-7", "r-6", "r-5", "r-4", "r-3"], pages: 2, next: "r-3" });
+      expect(screen.getByRole("button", { name: "Load older records" })).toBeInTheDocument();
+
+      // Step 2: jump clock so window starts at 01:05:00Z (r-3 at 01:04:00Z ages out; r-4 at 01:08:00Z stays).
+      allRows = [makeRow(8, "2026-11-25T01:19:50Z"), ...allRows];
+      vi.setSystemTime(new Date("2026-11-25T01:19:30Z"));
+      await act(() => vi.advanceTimersByTimeAsync(31_000));
+      await screen.findByText("q8.example", undefined, T);
+      await waitFor(() => expect(cachedIds().ids).toEqual(["r-8", "r-7", "r-6", "r-5", "r-4"]), T);
+      expect(cachedIds().next).toBeNull();
+      expect(screen.queryByRole("button", { name: "Load older records" })).toBeNull();
+
+      // Step 3: jump clock so window starts at 01:10:00Z (r-4 at 01:08:00Z ages out too, dropping page 2).
+      allRows = [makeRow(9, "2026-11-25T01:24:50Z"), ...allRows];
+      vi.setSystemTime(new Date("2026-11-25T01:24:30Z"));
+      await act(() => vi.advanceTimersByTimeAsync(31_000));
+      await screen.findByText("q9.example", undefined, T);
+      await waitFor(() => expect(cachedIds().ids).toEqual(["r-9", "r-8", "r-7", "r-6", "r-5"]), T);
+      expect(cachedIds().pages).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("a record (GET logs/{id})", () => {
@@ -311,6 +525,70 @@ describe("a record (GET logs/{id})", () => {
     expect(await within(today).findByText("With today's lists, the bundle b1 blocks this name.", undefined, T)).toBeInTheDocument();
     expect(within(today).getByRole("link", { name: "f-sec" })).toHaveAttribute("href", "/feeds/f-sec");
     expect(within(today).getByRole("link", { name: "the bundle's delivery" })).toHaveAttribute("href", "/bundles/b1");
+  });
+
+  it("resets With today's lists when navigating directly between cached query records", async () => {
+    const user = userEvent.setup();
+    const recA = detailOf(2);
+    const recB = detailOf(6);
+    recB.reason = recA.reason;
+    let resolveInFlight: ((v: unknown) => void) | undefined;
+    mockApi([
+      { method: "GET", path: `/logs/${recordId(2)}`, body: recA },
+      { method: "GET", path: `/logs/${recordId(6)}`, body: recB },
+      {
+        method: "GET",
+        path: "/bundles/b1/explain",
+        body: (c: Call) => {
+          if (c.query.get("name") === "ads.example" && resolveInFlight === undefined) {
+            return { bundle: "b1", name: "ads.example", outcome: "block", step: null, feed_runs: {}, matches: [{ feed: "f-sec", rule: "||ads.example^", line: 3, role: "decisive" }] };
+          }
+          return new Promise((resolve) => {
+            resolveInFlight = resolve;
+          });
+        },
+      },
+    ]);
+    const { queryClient, router } = renderApp(`/queries/${recordId(2)}`);
+    // Pre-cache record B so navigating to it renders immediately without passing through LoadingState.
+    queryClient.setQueryData(["logs", "item", recordId(6)], recB);
+    let today = (await screen.findByRole("heading", { name: /With today's lists/ }, T)).closest("section") as HTMLElement;
+    await user.click(within(today).getByRole("button", { name: "Check b1 now" }));
+    expect(await within(today).findByText("With today's lists, the bundle b1 blocks this name.", undefined, T)).toBeInTheDocument();
+    expect(within(today).getByText("||ads.example^")).toBeInTheDocument();
+
+    // Navigate directly to cached record B: record A's result must not remain shown.
+    await act(() => router.navigate({ to: "/queries/$recordId", params: { recordId: recordId(6) } }));
+    await screen.findAllByText("malware.example", undefined, T);
+    today = screen.getByRole("heading", { name: /With today's lists/ }).closest("section") as HTMLElement;
+    expect(within(today).queryByText("With today's lists, the bundle b1 blocks this name.")).toBeNull();
+    expect(within(today).queryByText("||ads.example^")).toBeNull();
+    expect(within(today).getByRole("button", { name: "Check b1 now" })).toBeInTheDocument();
+
+    // Also ensure an in-flight check on record B cannot leak onto cached record A after navigation.
+    await user.click(within(today).getByRole("button", { name: "Check b1 now" }));
+    expect(within(today).getByRole("button", { name: "Checking…" })).toBeDisabled();
+    await act(() => router.navigate({ to: "/queries/$recordId", params: { recordId: recordId(2) } }));
+    await screen.findAllByText("ads.example", undefined, T);
+    await act(async () => {
+      resolveInFlight?.({ bundle: "b1", name: "malware.example", outcome: "block", step: null, feed_runs: {}, matches: [{ feed: "f-sec", rule: "||malware.example^", line: 9, role: "decisive" }] });
+    });
+    today = screen.getByRole("heading", { name: /With today's lists/ }).closest("section") as HTMLElement;
+    expect(within(today).queryByText("||malware.example^")).toBeNull();
+    expect(within(today).getByRole("button", { name: "Check b1 now" })).toBeInTheDocument();
+
+    // Same isolation inside the query log's DetailSheet when switching ?record= between cached records.
+    resolveInFlight = undefined;
+    await act(() => router.navigate({ to: "/queries", search: { record: recordId(2) } }));
+    const sheet = await screen.findByRole("dialog", undefined, T);
+    let sheetToday = (await within(sheet).findByRole("heading", { name: /With today's lists/ }, T)).closest("section") as HTMLElement;
+    await user.click(within(sheetToday).getByRole("button", { name: "Check b1 now" }));
+    expect(await within(sheetToday).findByText("||ads.example^", undefined, T)).toBeInTheDocument();
+    await act(() => router.navigate({ to: "/queries", search: { record: recordId(6) } }));
+    await within(sheet).findAllByText("malware.example", undefined, T);
+    sheetToday = within(sheet).getByRole("heading", { name: /With today's lists/ }).closest("section") as HTMLElement;
+    expect(within(sheetToday).queryByText("||ads.example^")).toBeNull();
+    expect(within(sheetToday).getByRole("button", { name: "Check b1 now" })).toBeInTheDocument();
   });
 
   it("for a block of the answer, asks the bundle about what it matched, not about the name asked for", async () => {

@@ -1,7 +1,7 @@
 import * as React from "react";
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import type { Window } from "@/api/types";
-import { DEFAULT_RANGE, contextSearch, legacyWindow, parseRange, rangeSearch, toUrlInstant, type Resolved, type Scope, type TimeRange, type Zone } from "@/lib/time-range";
+import { DEFAULT_RANGE, contextSearch, legacyWindow, parseRange, presetSeconds, rangeSearch, resolveRange, toUrlInstant, type Resolved, type Scope, type TimeRange, type Zone } from "@/lib/time-range";
 import { useRetention, type HistorySource, type Retention } from "./scope";
 import { LIVE_TICK_MS, useResolvedRange, useZone, type TimeRangeBarProps } from "./time-range";
 
@@ -72,34 +72,51 @@ export function useInvestigation({ sources, windowsOnly = false, fallback = DEFA
   }, [sRange, from, to, legacy, fallback, windowsOnly]);
   const [wantsFollow, setWantsFollow] = React.useState(true);
   const following = range.kind === "relative" && (windowsOnly || wantsFollow);
-  const { resolved } = useResolvedRange(range, zone, following);
+  const { resolved, refresh } = useResolvedRange(range, zone, following);
   const retention = useRetention(sources);
   const edge = typeof sEdge === "string" && sEdge ? sEdge : "all";
 
   const patch = React.useCallback((next: Record<string, unknown>) => void navigate({ to: ".", search: ((prev: Record<string, unknown>) => ({ ...prev, ...next })) as never }), [navigate]);
-  const setRange = React.useCallback((r: TimeRange) => patch({ window: undefined, ...rangeSearch(r) }), [patch]);
+  const setRange = React.useCallback(
+    (r: TimeRange) => {
+      refresh();
+      patch({ window: undefined, ...rangeSearch(r) });
+    },
+    [patch, refresh],
+  );
+  const setFollowing = React.useCallback(
+    (next: boolean) => {
+      setWantsFollow(next);
+      refresh();
+    },
+    [refresh],
+  );
   const setEdge = React.useCallback((e: string) => patch({ edge: e === "all" ? undefined : e }), [patch]);
   const setZone = React.useCallback(
     (z: Zone) => {
+      if (following && presetSeconds(range.preset) === null) refresh();
       setStored(z);
       // A zone the link carried is replaced, not left to override the choice just made.
       if (tz !== undefined) patch({ tz: z === "utc" ? "utc" : undefined });
     },
-    [setStored, tz, patch],
+    [following, range, refresh, setStored, tz, patch],
   );
 
-  // Reads take the interval at the moment they are sent: a followed window has moved since render.
-  const latest = React.useRef({ resolved, range, following });
-  React.useEffect(() => {
-    latest.current = { resolved, range, following };
-  });
+  // Reads take the interval at the moment they are sent: a followed window resolves at now,
+  // while a held or exact interval keeps its frozen bounds.
   const bounds = React.useCallback(() => {
-    const { resolved: r, range: g, following: f } = latest.current;
-    const open = f && g.kind === "relative" && g.preset !== "yesterday";
+    const open = following && range.preset !== "yesterday";
+    const r = following ? resolveRange(range, Date.now(), zone) : resolved;
     return { from: toUrlInstant(r.from), to: open ? undefined : toUrlInstant(r.to) };
-  }, []);
+  }, [resolved, range, following, zone]);
 
-  const key = following ? range.preset : `${toUrlInstant(resolved.from)}/${toUrlInstant(resolved.to)}`;
+  // A followed calendar window's day boundaries depend on the effective timezone, so switching
+  // timezone keys and refetches it separately; rolling windows have timezone-independent bounds.
+  const key = following
+    ? presetSeconds(range.preset) === null
+      ? `${range.preset}:${zone}`
+      : range.preset
+    : `${toUrlInstant(resolved.from)}/${toUrlInstant(resolved.to)}`;
   const linkSearch = React.useCallback((scope: Scope = {}) => contextSearch(range, { edge: edge === "all" ? undefined : edge, ...scope }, zone), [range, edge, zone]);
   const selectSpan = React.useCallback((a: Date, b: Date) => setRange({ kind: "absolute", from: toUrlInstant(a), to: toUrlInstant(b) }), [setRange]);
 
@@ -110,7 +127,7 @@ export function useInvestigation({ sources, windowsOnly = false, fallback = DEFA
     onZoneChange: setZone,
     resolved,
     following,
-    onFollowingChange: windowsOnly ? undefined : setWantsFollow,
+    onFollowingChange: windowsOnly ? undefined : setFollowing,
     retention,
     linkSearch: (r) => ({ ...rangeSearch(r), tz: zone === "utc" ? "utc" : undefined }),
     presets: windowsOnly ? WINDOW_PRESETS : undefined,

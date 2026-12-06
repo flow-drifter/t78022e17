@@ -31,14 +31,42 @@ export interface ListPage {
 type ListData<P extends ListPage> = InfiniteData<P, string | undefined>;
 
 /**
- * The loaded pages with the first page read again (`head`), older pages kept as loaded. Pages
- * hold rows in core's order and `rowKey` names a row, so `head` replaces the rows from the top
- * down to the last loaded row it also has (a row there it doesn't have has left the list); the
- * rows after that one stay, with the pages after them. A `head` with nothing after it is the
- * whole list; one sharing no row with the loaded pages can't be joined to them (more new rows
- * than a page), so the list starts again from it.
+ * Drops rows failing `keep` from loaded pages (newest first), removing pages that become empty.
+ * Once any row is pruned, the last retained page's `next_cursor` is cleared as well so pagination
+ * stops at the pruned boundary; when every loaded row passes `keep`, the pages and cursor stay
+ * intact so pagination within the retained window continues.
  */
-export function withHead<P extends ListPage>(data: ListData<P>, head: P, rowKey: (row: P["items"][number]) => string): ListData<P> {
+export function prunePages<P extends ListPage>(data: ListData<P>, keep: (row: NoInfer<P>["items"][number]) => boolean): ListData<P> {
+  const pages: P[] = [];
+  const pageParams: (string | undefined)[] = [];
+  let dropped = false;
+  for (let i = 0; i < data.pages.length; i++) {
+    const page = data.pages[i];
+    if (!page) continue;
+    const items = page.items.filter(keep);
+    if (items.length < page.items.length) dropped = true;
+    if (items.length > 0) {
+      pages.push(items.length === page.items.length ? page : { ...page, items });
+      pageParams.push(data.pageParams[i]);
+    }
+  }
+  if (!dropped) return data;
+  if (pages.length === 0) {
+    const first = data.pages[0];
+    if (!first) return data;
+    return {
+      pages: [{ ...first, items: [], next_cursor: null }],
+      pageParams: [data.pageParams[0]],
+    };
+  }
+  const last = pages.at(-1);
+  if (last && last.next_cursor != null) {
+    pages[pages.length - 1] = { ...last, next_cursor: null };
+  }
+  return { pages, pageParams };
+}
+
+function mergeHead<P extends ListPage>(data: ListData<P>, head: P, rowKey: (row: P["items"][number]) => string): ListData<P> {
   const first = data.pageParams[0];
   const alone = { pages: [head], pageParams: [first] };
   if (head.next_cursor == null) return alone;
@@ -60,6 +88,25 @@ export function withHead<P extends ListPage>(data: ListData<P>, head: P, rowKey:
     }
   }
   return alone;
+}
+
+/**
+ * The loaded pages with the first page read again (`head`), older pages kept as loaded. Pages
+ * hold rows in core's order and `rowKey` names a row, so `head` replaces the rows from the top
+ * down to the last loaded row it also has (a row there it doesn't have has left the list); the
+ * rows after that one stay, with the pages after them. A `head` with nothing after it is the
+ * whole list; one sharing no row with the loaded pages can't be joined to them (more new rows
+ * than a page), so the list starts again from it. When `keep` is given, merged pages are also
+ * pruned with `prunePages` so rows that aged out of a moving window leave the cache.
+ */
+export function withHead<P extends ListPage>(
+  data: ListData<P>,
+  head: P,
+  rowKey: (row: NoInfer<P>["items"][number]) => string,
+  keep?: (row: NoInfer<P>["items"][number]) => boolean,
+): ListData<P> {
+  const merged = mergeHead(data, head, rowKey);
+  return keep ? prunePages(merged, keep) : merged;
 }
 
 /** The shortest time between two reads of a mounted paged list that its events cause (`refreshPagedLists`). */
@@ -118,11 +165,14 @@ export function usePagedList<P extends ListPage>({
   queryKey,
   fetchPage,
   rowKey,
+  keep,
   interval,
 }: {
   queryKey: readonly unknown[];
   fetchPage: (cursor: string | undefined, signal: AbortSignal) => Promise<P>;
-  rowKey: (row: P["items"][number]) => string;
+  rowKey: (row: NoInfer<P>["items"][number]) => string;
+  /** Builds a predicate for rows to keep when a head refresh merges into loaded pages. */
+  keep?: (at: number) => ((row: NoInfer<P>["items"][number]) => boolean) | undefined;
   interval?: number;
 }) {
   const qc = useQueryClient();
@@ -133,9 +183,9 @@ export function usePagedList<P extends ListPage>({
     getNextPageParam: (p) => p.next_cursor ?? undefined,
     ...pagedRefresh(interval),
   });
-  const latest = React.useRef({ fetchPage, rowKey });
+  const latest = React.useRef({ fetchPage, rowKey, keep });
   React.useEffect(() => {
-    latest.current = { fetchPage, rowKey };
+    latest.current = { fetchPage, rowKey, keep };
   });
   const hash = hashKey(queryKey);
   const [failed, setFailed] = React.useState<{ hash: string; at: number; error: Error } | null>(null);
@@ -148,10 +198,11 @@ export function usePagedList<P extends ListPage>({
     const readHead = async (query: Query): Promise<boolean> => {
       reading = true;
       const at = query.state.dataUpdatedAt;
+      const retain = latest.current.keep?.(Date.now());
       try {
         const head = await latest.current.fetchPage(undefined, ctrl.signal);
         if (query.state.dataUpdatedAt !== at || query.state.fetchStatus !== "idle") return false;
-        qc.setQueryData<ListData<P>>(query.queryKey, (d) => d && withHead(d, head, latest.current.rowKey));
+        qc.setQueryData<ListData<P>>(query.queryKey, (d) => d && withHead(d, head, latest.current.rowKey, retain));
       } catch (e) {
         if (!ctrl.signal.aborted) setFailed({ hash, at, error: e instanceof Error ? e : new Error(String(e)) });
       } finally {

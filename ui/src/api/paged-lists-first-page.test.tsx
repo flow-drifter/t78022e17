@@ -8,7 +8,7 @@ import { focusManager, QueryClient, QueryClientProvider, type InfiniteData } fro
 import { mockApi, type Call } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { W5 } from "@/test/core-w5";
-import { usePagedList, withHead } from "@/api/queries";
+import { prunePages, usePagedList, withHead } from "@/api/queries";
 
 const T = { timeout: 8000 };
 type Rec = Record<string, unknown>;
@@ -84,6 +84,33 @@ describe("joining a fresh first page to the loaded pages (withHead)", () => {
     const d = withHead(data(page(["4", "3"], "c1"), page(["2", "1"], null)), page(["9", "8"], "after-8"), byId);
     expect(rows(d)).toEqual(["9", "8"]);
     expect(d.pages[0]!.next_cursor).toBe("after-8");
+    expect(d.pageParams).toEqual([undefined]);
+  });
+
+  it("prunes rows that age out across repeated overlapping refreshes while keeping pagination inside the retained window", () => {
+    const keepFrom = (min: number) => (r: { id: string }) => Number(r.id) >= min;
+    // Start with two loaded pages covering 6..1 and a next_cursor to older rows still in the window.
+    let d = data(page(["6", "5", "4"], "c4"), page(["3", "2", "1"], "c1"));
+    // Lower bound at 1: every loaded row stays in the window, so pagination (c1) is preserved.
+    d = withHead(d, page(["7", "6", "5"], "c5"), byId, keepFrom(1));
+    expect(rows(d)).toEqual(["7", "6", "5", "4", "3", "2", "1"]);
+    expect(d.pages.map((p) => p.next_cursor)).toEqual(["c4", "c1"]);
+    // Repeated overlapping refreshes advance the lower bound: aged-out rows leave the cache and
+    // next_cursor is cleared once pruning drops rows past the window.
+    for (let top = 8; top <= 14; top++) {
+      const min = top - 5;
+      d = withHead(d, page([String(top), String(top - 1), String(top - 2)], `c${top - 2}`), byId, keepFrom(min));
+      expect(rows(d)).toEqual(Array.from({ length: 6 }, (_, i) => String(top - i)));
+      expect(d.pages.at(-1)!.next_cursor).toBeNull();
+    }
+    // Older pages that became completely empty were dropped from the cache.
+    expect(d.pages).toHaveLength(1);
+    expect(d.pageParams).toEqual([undefined]);
+  });
+
+  it("keeps a single empty page with no next cursor when every cached row is pruned", () => {
+    const d = prunePages(data(page(["4", "3"], "c3"), page(["2", "1"], "c1")), () => false);
+    expect(d.pages).toEqual([{ items: [], next_cursor: null }]);
     expect(d.pageParams).toEqual([undefined]);
   });
 });

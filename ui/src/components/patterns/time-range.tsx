@@ -85,18 +85,30 @@ export function useResolvedRange(range: TimeRange, zone: Zone, live: boolean): {
   const moving = range.kind === "relative" && live;
   const key = range.kind === "relative" ? range.preset : `${range.from}/${range.to}`;
   const first = React.useRef(true);
+  const prevKey = React.useRef(key);
+  const refreshed = React.useRef(false);
   React.useEffect(() => {
-    // A newly chosen range is resolved at the moment it was chosen, not at the last tick.
-    const once = first.current ? undefined : window.setTimeout(() => setAt(Date.now()), 0);
+    // A newly chosen or resumed live range is resolved at now unless already refreshed by the
+    // caller's event handler; pausing holds its timestamp without scheduling a second render.
+    const keyChanged = prevKey.current !== key;
+    prevKey.current = key;
+    const skip = first.current || refreshed.current;
     first.current = false;
+    const once = !skip && (moving || keyChanged) ? window.setTimeout(() => setAt(Date.now()), 0) : undefined;
     const id = moving ? window.setInterval(() => setAt(Date.now()), LIVE_TICK_MS) : undefined;
     return () => {
       window.clearTimeout(once);
       window.clearInterval(id);
     };
   }, [moving, key]);
+  React.useEffect(() => {
+    refreshed.current = false;
+  });
   const resolved = React.useMemo(() => resolveRange(range, at, zone), [range, at, zone]);
-  const refresh = React.useCallback(() => setAt(Date.now()), []);
+  const refresh = React.useCallback(() => {
+    refreshed.current = true;
+    setAt(Date.now());
+  }, []);
   return { resolved, at, refresh };
 }
 
@@ -135,6 +147,7 @@ export function TimeRangeBar({ value, onChange, zone, onZoneChange, resolved, fo
   const router = useRouter();
   const now = resolved.to.getTime();
   const clock = useNow();
+  const rangeKey = value.kind === "relative" ? value.preset : `${value.from}/${value.to}`;
   // A preset is offered while any source still holds that much; each source's own gap is said below.
   const retentionS = retention.some((r) => r.seconds === null) ? null : retention.reduce<number | null>((m, r) => (m === null || (r.seconds ?? 0) > m ? r.seconds : m), null);
   const gaps = retention.map((r) => ({ ...r, cov: coverage(resolved, r.seconds, clock) })).filter((r) => r.cov.state !== "full");
@@ -192,7 +205,7 @@ export function TimeRangeBar({ value, onChange, zone, onZoneChange, resolved, fo
             <div className="space-y-3 p-3">
               {absolute ? (
                 <ExactForm
-                  key={`${zone}:${toUrlInstant(resolved.from)}:${toUrlInstant(resolved.to)}`}
+                  key={rangeKey}
                   resolved={resolved}
                   zone={zone}
                   onApply={(r) => {
@@ -287,6 +300,20 @@ const capital = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 function ExactForm({ resolved, zone, onApply }: { resolved: Resolved; zone: Zone; onApply: (r: TimeRange) => void }) {
   const [from, setFrom] = React.useState(() => toInputValue(resolved.from, zone));
   const [to, setTo] = React.useState(() => toInputValue(resolved.to, zone));
+  const [dirty, setDirty] = React.useState(false);
+  const [shownZone, setShownZone] = React.useState(zone);
+  if (shownZone !== zone) {
+    setShownZone(zone);
+    if (!dirty) {
+      setFrom(toInputValue(resolved.from, zone));
+      setTo(toInputValue(resolved.to, zone));
+    } else {
+      const prevFrom = fromInputValue(from, shownZone);
+      const prevTo = fromInputValue(to, shownZone);
+      if (prevFrom) setFrom(toInputValue(prevFrom.date, zone));
+      if (prevTo) setTo(toInputValue(prevTo.date, zone));
+    }
+  }
   const id = React.useId();
   const f = fromInputValue(from, zone);
   const t = fromInputValue(to, zone);
@@ -306,11 +333,29 @@ function ExactForm({ resolved, zone, onApply }: { resolved: Resolved; zone: Zone
       <div className="grid gap-2 sm:grid-cols-2">
         <div className="space-y-1">
           <Label htmlFor={`${id}-from`}>From</Label>
-          <Input id={`${id}-from`} type="datetime-local" step={1} value={from} onChange={(e) => setFrom(e.target.value)} />
+          <Input
+            id={`${id}-from`}
+            type="datetime-local"
+            step={1}
+            value={from}
+            onChange={(e) => {
+              setFrom(e.target.value);
+              setDirty(true);
+            }}
+          />
         </div>
         <div className="space-y-1">
           <Label htmlFor={`${id}-to`}>To</Label>
-          <Input id={`${id}-to`} type="datetime-local" step={1} value={to} onChange={(e) => setTo(e.target.value)} />
+          <Input
+            id={`${id}-to`}
+            type="datetime-local"
+            step={1}
+            value={to}
+            onChange={(e) => {
+              setTo(e.target.value);
+              setDirty(true);
+            }}
+          />
         </div>
       </div>
       {problem && (
