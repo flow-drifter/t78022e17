@@ -701,22 +701,20 @@ async fn forget_unconfigured(cx: &BuildCx) -> Result<()> {
     cx.db
         .write(|c| {
             let tx = c.transaction()?;
-            let mut st = tx.prepare("SELECT id, incarnation FROM bundles WHERE \"purpose\" = 'block'")?;
-            let live_blocks: HashMap<String, i64> = st
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
-                .collect::<rusqlite::Result<HashMap<_, _>>>()?;
-            drop(st);
-            let build_rows = super::store::build_rows(&tx)?;
-            let ids: Vec<String> = {
-                let mut st = tx.prepare("SELECT bundle_id FROM tier_dry_runs")?;
-                st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+            let candidates = {
+                let mut st = tx.prepare(
+                    "SELECT d.bundle_id, b.incarnation FROM tier_dry_runs d
+                     LEFT JOIN bundles b ON b.id = d.bundle_id AND b.purpose = 'block'",
+                )?;
+                st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
             };
-            for id in ids {
-                let keep = live_blocks.get(&id).is_some_and(|&live_inc| {
-                    build_rows
-                        .get(&id)
-                        .is_none_or(|r| super::store::row_matches_incarnation(&r.state, Some(live_inc)))
-                });
+            for (id, live_inc) in candidates {
+                let keep = match live_inc {
+                    Some(inc) => super::store::build_state(&tx, &id)?
+                        .is_none_or(|st| super::store::row_matches_incarnation(&st, Some(inc))),
+                    None => false,
+                };
                 if !keep {
                     tx.execute("DELETE FROM tier_dry_runs WHERE bundle_id = ?1", [&id])?;
                 }
