@@ -1120,13 +1120,16 @@ persist_newer_mtime() { # src-path dst-path
 	pnm_src_mt="$utc_mtime"
 	stat_utc_mtime "$pnm_dst" || return 1
 	pnm_dst_mt="$utc_mtime"
-	if awk 'BEGIN { exit !(("" ARGV[1]) > ("" ARGV[2])) }' "$pnm_src_mt" "$pnm_dst_mt"; then
-		if ! touch -m -r "$pnm_src" -- "$pnm_dst" 2>/dev/null; then
-			err "could not preserve snapshot mtime on $pnm_dst"
-			return 1
-		fi
+	pnm_newer=$(awk 'BEGIN { print (("" ARGV[1]) > ("" ARGV[2])) }' "$pnm_src_mt" "$pnm_dst_mt") || pnm_newer=""
+	case "$pnm_newer" in
+	0) return 0 ;;
+	1) ;;
+	*) err "could not compare snapshot mtimes"; return 1 ;;
+	esac
+	if ! touch -m -r "$pnm_src" -- "$pnm_dst" 2>/dev/null; then
+		err "could not preserve snapshot mtime on $pnm_dst"
+		return 1
 	fi
-	return 0
 }
 
 # Enumerates and classifies intact direct prune-candidate entries under `snaps-dir` once under

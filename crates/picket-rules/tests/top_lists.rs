@@ -9363,6 +9363,16 @@ mod manifest_tests {
             "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = \"-r\" ] && exit 1; done\nexec /usr/bin/touch \"$@\"\n",
         );
 
+        let fail_compare_bin = rig.tmp.path().join("fail-compare-bin");
+        std::fs::create_dir_all(&fail_compare_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), fail_compare_bin.join("curl")).unwrap();
+        std::fs::copy(
+            unreadable_bin.join("sha256sum"),
+            fail_compare_bin.join("sha256sum"),
+        )
+        .unwrap();
+        ShellRig::write_exec(&fail_compare_bin.join("awk"), "#!/bin/sh\nexit 2\n");
+
         let offline_bin = rig.tmp.path().join("persist-offline-bin");
         std::fs::create_dir_all(&offline_bin).unwrap();
         ShellRig::write_exec(&offline_bin.join("curl"), "#!/bin/sh\nexit 1\n");
@@ -9480,26 +9490,22 @@ mod manifest_tests {
             let snaps_err = c_err.join("snapshots");
             let (err_newer, _, _) =
                 seed_ordered_live_a_rank_cache(&rig, shell_bin, &c_err, &ids, &manifests, false);
-            let fail_out = rig.run_with_shell(
-                shell_bin,
-                &c_err,
-                Some(&fail_touch_bin),
-                &[],
-                &["reproduce", manifests[2].to_str().unwrap()],
-            );
-            assert!(
-                !fail_out.status.success(),
-                "[{label}] publish succeeded when persist_newer_mtime failed"
-            );
-            assert!(
-                String::from_utf8_lossy(&fail_out.stderr).contains("could not preserve snapshot mtime"),
-                "[{label}] unexpected stderr on touch -r failure: {}",
-                String::from_utf8_lossy(&fail_out.stderr)
-            );
-            assert!(
-                err_newer.exists(),
-                "[{label}] newer duplicate was removed even though mtime persistence failed"
-            );
+            for (bin, expected) in [
+                (&fail_compare_bin, "could not compare snapshot mtimes"),
+                (&fail_touch_bin, "could not preserve snapshot mtime"),
+            ] {
+                let failure = rig.run_with_shell(
+                    shell_bin,
+                    &c_err,
+                    Some(bin),
+                    &[],
+                    &["reproduce", manifests[2].to_str().unwrap()],
+                );
+                assert!(!failure.status.success(), "[{label}] expected {expected}");
+                let diagnostic = String::from_utf8_lossy(&failure.stderr);
+                assert!(diagnostic.contains(expected), "[{label}] {diagnostic}");
+                assert!(err_newer.exists(), "[{label}] newer duplicate was removed");
+            }
             assert!(
                 rig.run_with_shell(
                     shell_bin,
