@@ -13,19 +13,21 @@ type Paged = { state: { data?: unknown } };
  *   pruning inside page 0 can revalidate from the nearest preceding server cursor.
  * - `revisit`: cursor to revisit on subsequent refreshes after an empty boundary read dropped the
  *   boundary page, so late records arriving below the last retained row remain reachable.
- * - `watchTail`: once boundary revalidation has occurred, if the final loaded page (from boundary
- *   revalidation or user-initiated `fetchNextPage`) ends with `next_cursor: null`, subsequent
- *   refreshes re-read its request cursor so later in-window records remain reachable and can
- *   restore normal pagination.
  */
 interface HeadMeta {
   merged: boolean;
   checkpoints: Map<string, string>;
   revisit?: { cursor: string; afterKey: string };
-  watchTail?: boolean;
 }
 
 const headMeta = new WeakMap<object, HeadMeta>();
+/**
+ * Bounded (`keep`-enabled) TanStack `Query` instances that have entered terminal-tail tracking
+ * after boundary revalidation. Keyed on the `Query` instance rather than `pages[0]` so a
+ * successful reconnect/TanStack refetch that replaces `pages[0]` preserves tail tracking for that
+ * query's lifetime, while cache eviction/clear or key changes release it automatically.
+ */
+const tailTracked = new WeakSet<object>();
 
 /** How many pages a paged list's query has loaded. */
 export const pagesLoaded = (q: Paged) => (q.state.data as Partial<InfiniteData<unknown>> | undefined)?.pages?.length ?? 0;
@@ -156,7 +158,6 @@ function mergeHead<P extends ListPage>(
           merged: rest.length > 0,
           checkpoints: pickCheckpoints(combined, mergedItems, rowKey),
           revisit,
-          watchTail: prevMeta?.watchTail === true,
         },
       };
     }
@@ -175,6 +176,7 @@ function planBoundary<P extends ListPage>(
   headLength: number,
   rowKey: (row: P["items"][number]) => string,
   keep: (row: P["items"][number]) => boolean,
+  watchTail: boolean,
 ): BoundaryPlan<P> {
   for (let j = 0; j < merged.pages.length; j++) {
     const page = merged.pages[j];
@@ -222,17 +224,17 @@ function planBoundary<P extends ListPage>(
         prefixPages: merged.pages,
         prefixParams: merged.pageParams,
         cursor: meta.revisit.cursor,
-        prefixMeta: { merged: meta.merged, checkpoints: new Map(meta.checkpoints), watchTail: true },
+        prefixMeta: { merged: meta.merged, checkpoints: new Map(meta.checkpoints) },
       };
     }
     const tailCursor = merged.pages.length > 1 ? merged.pageParams.at(-1) : undefined;
-    if (meta.watchTail && tailCursor !== undefined) {
+    if (watchTail && tailCursor !== undefined) {
       return {
         kind: "revalidate",
         prefixPages: merged.pages.slice(0, -1),
         prefixParams: merged.pageParams.slice(0, -1),
         cursor: tailCursor,
-        prefixMeta: { merged: meta.merged, checkpoints: new Map(meta.checkpoints), watchTail: true },
+        prefixMeta: { merged: meta.merged, checkpoints: new Map(meta.checkpoints) },
       };
     }
   }
@@ -365,7 +367,7 @@ export function usePagedList<P extends ListPage, S = undefined>({
         query.state.errorUpdateCount !== errorCount ||
         query.state.fetchStatus !== "idle";
       const snap = latest.current.snapshot ? latest.current.snapshot() : (undefined as S);
-      const commit = (result: ListData<P>, meta: HeadMeta | undefined): boolean => {
+      const commit = (result: ListData<P>, meta: HeadMeta | undefined, trackTail = false): boolean => {
         if (superseded()) return false;
         qc.setQueryData<ListData<P>>(query.queryKey, result);
         // Attach metadata only for bounded (`keep`) lists and onto the post-structural-sharing
@@ -375,6 +377,7 @@ export function usePagedList<P extends ListPage, S = undefined>({
           if (meta && latest.current.keep !== undefined) headMeta.set(committed, meta);
           else headMeta.delete(committed);
         }
+        if (trackTail && latest.current.keep !== undefined) tailTracked.add(query);
         setFailed(null);
         return true;
       };
@@ -386,7 +389,7 @@ export function usePagedList<P extends ListPage, S = undefined>({
         const retain = latest.current.keep?.(snap);
         const { data: merged, meta } = mergeHead(current, head, latest.current.rowKey);
         if (!retain) return commit(merged, undefined);
-        const plan = planBoundary(merged, meta, head.items.length, latest.current.rowKey, retain);
+        const plan = planBoundary(merged, meta, head.items.length, latest.current.rowKey, retain, tailTracked.has(query));
         if (plan.kind === "none") return commit(merged, meta);
         if (plan.kind === "prune") {
           const pruned = prunePages(merged, retain);
@@ -413,7 +416,8 @@ export function usePagedList<P extends ListPage, S = undefined>({
           }
           return commit(
             { pages: [...pages, boundary], pageParams: [...plan.prefixParams, plan.cursor] },
-            { ...plan.prefixMeta, revisit: undefined, watchTail: true },
+            { ...plan.prefixMeta, revisit: undefined },
+            true,
           );
         }
         const nextCursor = boundary.next_cursor ?? null;
@@ -421,7 +425,7 @@ export function usePagedList<P extends ListPage, S = undefined>({
         const tailItem = pages.at(-1)?.items.at(-1);
         const revisit =
           nextCursor == null && tailItem !== undefined ? { cursor: plan.cursor, afterKey: latest.current.rowKey(tailItem) } : undefined;
-        return commit({ pages, pageParams: [...plan.prefixParams] }, { ...plan.prefixMeta, revisit, watchTail: true });
+        return commit({ pages, pageParams: [...plan.prefixParams] }, { ...plan.prefixMeta, revisit }, true);
       } catch (e) {
         if (!superseded()) setFailed({ hash, query, updateCount, errorCount, error: e instanceof Error ? e : new Error(String(e)) });
       } finally {
@@ -494,6 +498,8 @@ export function usePagedList<P extends ListPage, S = undefined>({
     };
   }, [qc, hash, interval]);
   const cached = qc.getQueryCache().get(hash);
+  // Read `q.error` unconditionally so TanStack's tracked observer always re-renders on error changes.
+  const queryError = q.error;
   const refreshError =
     !q.isFetchNextPageError &&
     failed &&
@@ -508,7 +514,7 @@ export function usePagedList<P extends ListPage, S = undefined>({
   if (!refreshError && !wrapRefetch) return q;
   return new Proxy(q, {
     get(target, prop) {
-      if (prop === "error" && refreshError) return refreshError;
+      if (prop === "error") return refreshError ?? queryError;
       if (prop === "refetch" && wrapRefetch) {
         return () =>
           retryHeadRef.current

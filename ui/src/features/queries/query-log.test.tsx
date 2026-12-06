@@ -742,6 +742,166 @@ describe("live and paused", () => {
     }
   });
 
+  it("separates Denver and Phoenix March 8 2026 Today and Yesterday keys despite shared 07Z start", async () => {
+    const prevTz = process.env.TZ;
+    window.localStorage.removeItem("picket.tz");
+    // 2026-03-08 is US spring-forward DST day:
+    // - America/Denver:  [2026-03-08T07:00:00Z, 2026-03-09T06:00:00Z) (23 h)
+    // - America/Phoenix: [2026-03-08T07:00:00Z, 2026-03-09T07:00:00Z) (24 h, same 07Z start)
+    vi.useFakeTimers({ shouldAdvanceTime: true, now: new Date("2026-03-09T05:59:50Z") });
+    try {
+      const template = (W5["/logs"] as { items: Rec[] }).items[0]!;
+      const makeRow = (id: string, qname: string, ts: string): Rec => ({ ...template, id, qname, ts });
+      let rowsOnCore: Rec[] = [];
+      const { calls } = mockApi([
+        {
+          method: "GET",
+          path: "/logs",
+          body: (c: Call) => {
+            const fromMs = c.query.get("from") ? Date.parse(c.query.get("from")!) : 0;
+            const toMs = c.query.get("to") ? Date.parse(c.query.get("to")!) : Date.now();
+            const items = [...rowsOnCore]
+              .filter((r) => {
+                const t = Date.parse(String(r.ts));
+                return t >= fromMs && t < toMs;
+              })
+              .sort((a, b) => Date.parse(String(b.ts)) - Date.parse(String(a.ts)));
+            return { items, next_cursor: null };
+          },
+        },
+      ]);
+      const reads = () => gets(calls, "/logs");
+      const cacheNames = (qc: ReturnType<typeof renderApp>["queryClient"], rangeKey: string) => {
+        const entry = qc
+          .getQueryCache()
+          .findAll({ queryKey: ["logs"] })
+          .find((q) => q.queryKey[2] === rangeKey);
+        return (entry?.state.data as InfiniteData<{ items: { qname: string }[] }> | undefined)?.pages.flatMap((p) => p.items.map((r) => r.qname)) ?? [];
+      };
+
+      // Today: Denver March 8 (07Z..06Z) sleeps into Phoenix March 8 (07Z..07Z) at 2026-03-09T06:00:05Z.
+      const runTodayWake = async (trigger: "focus" | "refetch") => {
+        process.env.TZ = "America/Denver";
+        vi.setSystemTime(new Date("2026-03-09T05:59:50Z"));
+        rowsOnCore = [makeRow("den-day", "den-day.example", "2026-03-08T15:00:00Z")];
+        const app = renderApp("/queries?range=today");
+        await screen.findByText("den-day.example", undefined, T);
+        expect(reads().at(-1)!.query.get("from")).toBe("2026-03-08T07:00:00Z");
+        expect(reads().at(-1)!.query.get("to")).toBeNull();
+
+        process.env.TZ = "America/Phoenix";
+        rowsOnCore = [
+          makeRow("phx-0602", "phx-0602.example", "2026-03-09T06:00:02Z"),
+          makeRow("phx-0600", "phx-0600.example", "2026-03-09T06:00:00Z"),
+          makeRow("den-final", "den-final.example", "2026-03-09T05:59:55Z"),
+          ...rowsOnCore,
+        ];
+        vi.setSystemTime(new Date("2026-03-09T06:00:05Z"));
+        const afterWake = reads().length;
+        if (trigger === "focus") {
+          act(() => void app.queryClient.invalidateQueries({ queryKey: ["logs"], refetchType: "none" }));
+          act(() => {
+            focusManager.setFocused(false);
+            focusManager.setFocused(true);
+          });
+          focusManager.setFocused(undefined);
+        } else {
+          act(() => void app.queryClient.invalidateQueries({ queryKey: ["logs"] }));
+        }
+        await screen.findByText("phx-0602.example", undefined, T);
+        await waitFor(() => expect(app.queryClient.isFetching()).toBe(0), T);
+        expect(screen.getByText("phx-0600.example")).toBeInTheDocument();
+
+        const wakeReads = reads().slice(afterWake);
+        // Any refetch sent for Denver's old key must be capped at 06Z (never open-ended); Phoenix's
+        // new key issues its own open-ended read for 07Z..07Z.
+        if (trigger === "refetch") {
+          expect(wakeReads.some((c) => c.query.get("from") === "2026-03-08T07:00:00Z" && c.query.get("to") === "2026-03-09T06:00:00Z")).toBe(true);
+        }
+        expect(wakeReads.filter((c) => c.query.get("from") === "2026-03-08T07:00:00Z" && c.query.get("to") === null)).toHaveLength(1);
+
+        const denverCached = cacheNames(app.queryClient, "today:local:2026-03-08T07:00:00Z/2026-03-09T06:00:00Z");
+        expect(denverCached).toContain("den-day.example");
+        expect(denverCached).not.toContain("phx-0600.example");
+        expect(denverCached).not.toContain("phx-0602.example");
+
+        const phoenixCached = cacheNames(app.queryClient, "today:local:2026-03-08T07:00:00Z/2026-03-09T07:00:00Z");
+        expect(phoenixCached).toEqual(["phx-0602.example", "phx-0600.example", "den-final.example", "den-day.example"]);
+        app.unmount();
+      };
+
+      await runTodayWake("focus");
+      await runTodayWake("refetch");
+
+      // Yesterday on March 9 (12:00Z): both Denver and Phoenix treat March 8 as Yesterday with the
+      // same 07Z start, but Denver ends at 06Z and Phoenix ends at 07Z.
+      const runYesterdayWake = async (trigger: "focus" | "refetch") => {
+        process.env.TZ = "America/Denver";
+        vi.setSystemTime(new Date("2026-03-09T12:00:00Z"));
+        rowsOnCore = [
+          makeRow("phx-0630", "phx-0630.example", "2026-03-09T06:30:00Z"),
+          makeRow("phx-0600", "phx-0600.example", "2026-03-09T06:00:00Z"),
+          makeRow("den-final", "den-final.example", "2026-03-09T05:59:55Z"),
+          makeRow("den-day", "den-day.example", "2026-03-08T15:00:00Z"),
+        ];
+        const app = renderApp("/queries?range=yesterday");
+        await screen.findByText("den-final.example", undefined, T);
+        expect(reads().at(-1)!.query.get("from")).toBe("2026-03-08T07:00:00Z");
+        expect(reads().at(-1)!.query.get("to")).toBe("2026-03-09T06:00:00Z");
+        expect(screen.queryByText("phx-0600.example")).toBeNull();
+        expect(screen.queryByText("phx-0630.example")).toBeNull();
+
+        process.env.TZ = "America/Phoenix";
+        vi.setSystemTime(new Date("2026-03-09T12:00:05Z"));
+        if (trigger === "focus") {
+          act(() => void app.queryClient.invalidateQueries({ queryKey: ["logs"], refetchType: "none" }));
+          act(() => {
+            focusManager.setFocused(false);
+            focusManager.setFocused(true);
+          });
+          focusManager.setFocused(undefined);
+        } else {
+          act(() => void app.queryClient.invalidateQueries({ queryKey: ["logs"] }));
+        }
+        await screen.findByText("phx-0630.example", undefined, T);
+        await waitFor(() => expect(app.queryClient.isFetching()).toBe(0), T);
+        expect(screen.getByText("phx-0600.example")).toBeInTheDocument();
+
+        expect(cacheNames(app.queryClient, "yesterday:local:2026-03-08T07:00:00Z/2026-03-09T06:00:00Z")).toEqual(["den-final.example", "den-day.example"]);
+        expect(cacheNames(app.queryClient, "yesterday:local:2026-03-08T07:00:00Z/2026-03-09T07:00:00Z")).toEqual([
+          "phx-0630.example",
+          "phx-0600.example",
+          "den-final.example",
+          "den-day.example",
+        ]);
+        app.unmount();
+      };
+
+      await runYesterdayWake("focus");
+      await runYesterdayWake("refetch");
+
+      // Yesterday before Denver midnight (2026-03-09T05:59:50Z -> Phoenix 06:00:05Z): both zones
+      // still map Yesterday to March 7 [07Z, 07Z), so the key stays unchanged with no spurious split.
+      process.env.TZ = "America/Denver";
+      vi.setSystemTime(new Date("2026-03-09T05:59:50Z"));
+      rowsOnCore = [makeRow("mar7-row", "mar7-row.example", "2026-03-07T18:00:00Z")];
+      const mar7App = renderApp("/queries?range=yesterday");
+      await screen.findByText("mar7-row.example", undefined, T);
+      process.env.TZ = "America/Phoenix";
+      vi.setSystemTime(new Date("2026-03-09T06:00:05Z"));
+      act(() => void mar7App.queryClient.invalidateQueries({ queryKey: ["logs"] }));
+      await waitFor(() => expect(mar7App.queryClient.isFetching()).toBe(0), T);
+      const mar7Keys = mar7App.queryClient.getQueryCache().findAll({ queryKey: ["logs"] }).map((q) => String(q.queryKey[2]));
+      expect(mar7Keys).toEqual(["yesterday:local:2026-03-07T07:00:00Z/2026-03-08T07:00:00Z"]);
+      mar7App.unmount();
+    } finally {
+      vi.useRealTimers();
+      window.localStorage.removeItem("picket.tz");
+      if (prevTz === undefined) delete process.env.TZ;
+      else process.env.TZ = prevTz;
+    }
+  });
+
   it("prunes against the rounded request boundary and preserves actual request start across slow-response pause/resume", async () => {
     // Fractional clock (.750Z): the request sends whole-second from=01:00:00Z, not 01:00:00.750Z.
     vi.useFakeTimers({ shouldAdvanceTime: true, now: Date.parse("2026-11-25T01:15:00.750Z") });
@@ -1018,6 +1178,83 @@ describe("live and paused", () => {
       await waitFor(() => expect(cached()).toEqual({ ids: ["r-11", "r-10h", "r-10g", "r-10f", "r-10e", "r-10d", "r-10c", "r-10b", "r-10a", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5b"], pages: 2, next: null }), T);
       expect(screen.getByText("r-5b.example")).toBeInTheDocument();
       expect(screen.queryByText("r-5.example")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps terminal-tail boundary tracking across successful changed-head and same-head reconnects", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true, now: Date.parse("2026-11-25T01:15:00Z") });
+    try {
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      const template = (W5["/logs"] as { items: Rec[] }).items[0]!;
+      const makeRow = (n: number, tsIso: string, id = `rc-${n}`): Rec => ({ ...template, id, seq: n, qname: `${id}.example`, ts: tsIso });
+      let allRows: Rec[] = [
+        makeRow(6, "2026-11-25T01:14:00Z"),
+        makeRow(5, "2026-11-25T01:13:00Z"),
+        makeRow(4, "2026-11-25T01:12:00Z"),
+        makeRow(3, "2026-11-25T01:02:00Z"),
+      ];
+      mockApi([
+        {
+          method: "GET",
+          path: "/logs",
+          body: (c: Call) => {
+            const fromMs = c.query.get("from") ? Date.parse(c.query.get("from")!) : 0;
+            const inRange = [...allRows]
+              .filter((r) => Date.parse(String(r.ts)) >= fromMs)
+              .sort((a, b) => Date.parse(String(b.ts)) - Date.parse(String(a.ts)));
+            const cursor = c.query.get("cursor");
+            const start = cursor ? inRange.findIndex((r) => r.id === cursor) + 1 : 0;
+            const slice = inRange.slice(start, start + 2);
+            const hasMore = start + 2 < inRange.length;
+            return { items: slice, next_cursor: hasMore ? String(slice.at(-1)!.id) : null };
+          },
+        },
+      ]);
+      const { queryClient } = renderApp("/queries?range=15m&tz=utc");
+      await screen.findByText("rc-6.example", undefined, T);
+      await user.click(screen.getByRole("button", { name: "Load older records" }));
+      await screen.findByText("rc-3.example", undefined, T);
+
+      const cached = () => {
+        const entry = queryClient.getQueriesData<InfiniteData<{ items: { id: string }[]; next_cursor: string | null }>>({ queryKey: ["logs"] })[0]?.[1];
+        return {
+          ids: entry?.pages.flatMap((p) => p.items.map((r) => r.id)) ?? [],
+          pageParams: entry?.pageParams ?? [],
+          next: entry?.pages.at(-1)?.next_cursor ?? null,
+        };
+      };
+
+      // Age out rc-3 (01:02Z) to enter terminal-tail tracking on the live Query instance.
+      vi.setSystemTime(new Date("2026-11-25T01:20:00Z"));
+      await act(() => vi.advanceTimersByTimeAsync(31_000));
+      await waitFor(() => expect(cached()).toEqual({ ids: ["rc-6", "rc-5", "rc-4"], pageParams: [undefined, "rc-5"], next: null }), T);
+
+      // Successful changed-head reconnect (rc-7 arrives, replacing pages[0] and shifting page 2's
+      // cursor from "rc-5" to "rc-6"): terminal-tail tracking must survive on the Query instance.
+      allRows = [makeRow(7, "2026-11-25T01:20:20Z"), ...allRows];
+      act(() => resync(queryClient));
+      await screen.findByText("rc-7.example", undefined, T);
+      await waitFor(() => expect(cached()).toEqual({ ids: ["rc-7", "rc-6", "rc-5", "rc-4"], pageParams: [undefined, "rc-6"], next: null }), T);
+
+      // Late in-window rc-4b arrives below rc-4: next poll re-reads current last cursor "rc-6" and
+      // restores next_cursor "rc-4", then Load older exhausts "rc-4".
+      allRows = [makeRow(41, "2026-11-25T01:11:30Z", "rc-4b"), ...allRows];
+      await act(() => vi.advanceTimersByTimeAsync(31_000));
+      await waitFor(() => expect(cached()).toEqual({ ids: ["rc-7", "rc-6", "rc-5", "rc-4"], pageParams: [undefined, "rc-6"], next: "rc-4" }), T);
+      await user.click(screen.getByRole("button", { name: "Load older records" }));
+      await screen.findByText("rc-4b.example", undefined, T);
+      expect(cached()).toEqual({ ids: ["rc-7", "rc-6", "rc-5", "rc-4", "rc-4b"], pageParams: [undefined, "rc-6", "rc-4"], next: null });
+
+      // Successful same-head reconnect keeps page 0 equal and preserves terminal-tail tracking so a
+      // subsequent late rc-4c is surfaced via cursor "rc-4".
+      act(() => resync(queryClient));
+      await waitFor(() => expect(queryClient.isFetching()).toBe(0), T);
+      allRows = [makeRow(42, "2026-11-25T01:11:20Z", "rc-4c"), ...allRows];
+      await act(() => vi.advanceTimersByTimeAsync(31_000));
+      await screen.findByText("rc-4c.example", undefined, T);
+      await waitFor(() => expect(cached()).toEqual({ ids: ["rc-7", "rc-6", "rc-5", "rc-4", "rc-4b", "rc-4c"], pageParams: [undefined, "rc-6", "rc-4"], next: null }), T);
     } finally {
       vi.useRealTimers();
     }

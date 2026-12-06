@@ -355,4 +355,160 @@ describe("a paged list past its first page still shows new rows, reading only it
     qc.clear();
   });
 
+  it("preserves terminal-tail tracking across changed-head and same-head reconnects, error/retry, and isolates eviction, keys, and unbounded lists (usePagedList)", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 15_000 } } });
+    type Item = { id: string; score: number };
+    type Page = { items: Item[]; next_cursor: string | null };
+    const item = (id: string, score: number): Item => ({ id, score });
+    const ids = (d: InfiniteData<Page>) => d.pages.flatMap((p) => p.items.map((r) => r.id));
+
+    let store: Item[] = [item("6", 60), item("5", 50), item("4", 40), item("3", 30)];
+    let minScore = 30;
+    let failMsg: string | null = null;
+    const seenCursors: (string | undefined)[] = [];
+    const fetchPage = (cursor: string | undefined): Promise<Page> => {
+      seenCursors.push(cursor);
+      if (failMsg) return Promise.reject(new Error(failMsg));
+      const inWindow = [...store].filter((r) => r.score >= minScore).sort((a, b) => b.score - a.score);
+      const start = cursor ? inWindow.findIndex((r) => r.id === cursor) + 1 : 0;
+      const slice = inWindow.slice(start, start + 2);
+      const hasMore = start + 2 < inWindow.length;
+      return Promise.resolve({ items: slice, next_cursor: hasMore ? slice.at(-1)!.id : null });
+    };
+    const wrapper = ({ children }: { children: React.ReactNode }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>;
+
+    const { result, unmount } = renderHook(
+      () =>
+        usePagedList({
+          queryKey: ["bounded-tail", "a"],
+          fetchPage,
+          rowKey: (r) => r.id,
+          snapshot: () => minScore,
+          keep: (m) => (r) => r.score >= m,
+        }),
+      { wrapper },
+    );
+    await waitFor(() => expect(ids(result.current.data!)).toEqual(["6", "5"]));
+    await act(() => result.current.fetchNextPage());
+    await waitFor(() => expect(ids(result.current.data!)).toEqual(["6", "5", "4", "3"]));
+
+    // Prune "3" (score 30 < 40) to enter terminal-tail tracking on this Query instance.
+    minScore = 40;
+    act(() => void qc.invalidateQueries({ queryKey: ["bounded-tail", "a"], refetchType: "none" }));
+    refocus();
+    await waitFor(() => expect(ids(result.current.data!)).toEqual(["6", "5", "4"]));
+    const beforeChangedReconnectPage0 = result.current.data!.pages[0];
+
+    // 1. Successful changed-head reconnect replaces pages[0] with a new object and changes the last
+    // page's request cursor to "6"; terminal-tail tracking must survive on the Query instance.
+    store = [item("7", 70), ...store];
+    await act(() => qc.invalidateQueries({ queryKey: ["bounded-tail", "a"] }));
+    await waitFor(() => expect(ids(result.current.data!)).toEqual(["7", "6", "5", "4"]));
+    expect(result.current.data!.pages[0]).not.toBe(beforeChangedReconnectPage0);
+    expect(result.current.data!.pageParams).toEqual([undefined, "6"]);
+
+    // Late in-window "4b" arrives below "4": refocus re-reads current last cursor "6" and restores cursor "4".
+    store = [...store, item("4b", 40 - 0.1)];
+    minScore = 39;
+    act(() => void qc.invalidateQueries({ queryKey: ["bounded-tail", "a"], refetchType: "none" }));
+    refocus();
+    await waitFor(() => expect(result.current.data!.pages.at(-1)!.next_cursor).toBe("4"));
+
+    // Normal pagination while next_cursor "4" is active: refocus reads only head (no extra boundary fetch).
+    const beforeNormal = seenCursors.length;
+    act(() => void qc.invalidateQueries({ queryKey: ["bounded-tail", "a"], refetchType: "none" }));
+    refocus();
+    await waitFor(() => expect(seenCursors.length).toBeGreaterThan(beforeNormal));
+    expect(seenCursors.slice(beforeNormal)).toEqual([undefined]);
+
+    // Exhaust restored cursor "4" via user-initiated fetchNextPage -> pageParams ends with "4".
+    await act(() => result.current.fetchNextPage());
+    await waitFor(() => expect(ids(result.current.data!)).toEqual(["7", "6", "5", "4", "4b"]));
+    expect(result.current.data!.pageParams).toEqual([undefined, "6", "4"]);
+
+    // 2. Successful same-head reconnect keeps page 0 equal and preserves terminal-tail tracking.
+    await act(() => qc.invalidateQueries({ queryKey: ["bounded-tail", "a"] }));
+    await waitFor(() => expect(qc.isFetching()).toBe(0));
+    store = [...store, item("4c", 39.5)];
+    act(() => void qc.invalidateQueries({ queryKey: ["bounded-tail", "a"], refetchType: "none" }));
+    refocus();
+    await waitFor(() => expect(ids(result.current.data!)).toEqual(["7", "6", "5", "4", "4b", "4c"]));
+
+    // 3. Reconnect error + Retry preserves bounded depth, clears the error, and retains tail tracking.
+    failMsg = "reconnect down";
+    await act(() => qc.invalidateQueries({ queryKey: ["bounded-tail", "a"] }));
+    await waitFor(() => expect(result.current.error?.message).toBe("reconnect down"));
+    expect(ids(result.current.data!)).toEqual(["7", "6", "5", "4", "4b", "4c"]);
+    failMsg = null;
+    store = [item("8", 80), ...store, item("4d", 39.2)];
+    await act(() => result.current.refetch());
+    await waitFor(() => expect(result.current.error).toBeNull());
+    expect(ids(result.current.data!)).toEqual(["8", "7", "6", "5", "4", "4b", "4c"]);
+    expect(result.current.data!.pages.at(-1)!.next_cursor).toBe("4c");
+    unmount();
+
+    // 4. Key isolation: a sibling bounded query key that never pruned does not inherit tail tracking.
+    store = [item("6", 60), item("5", 50), item("4", 40)];
+    minScore = 30;
+    const sibling = renderHook(
+      () =>
+        usePagedList({
+          queryKey: ["bounded-tail", "b"],
+          fetchPage,
+          rowKey: (r) => r.id,
+          snapshot: () => minScore,
+          keep: (m) => (r) => r.score >= m,
+        }),
+      { wrapper },
+    );
+    await waitFor(() => expect(ids(sibling.result.current.data!)).toEqual(["6", "5"]));
+    await act(() => sibling.result.current.fetchNextPage());
+    await waitFor(() => expect(ids(sibling.result.current.data!)).toEqual(["6", "5", "4"]));
+    const beforeSibling = seenCursors.length;
+    act(() => void qc.invalidateQueries({ queryKey: ["bounded-tail", "b"], refetchType: "none" }));
+    refocus();
+    await waitFor(() => expect(seenCursors.length).toBeGreaterThan(beforeSibling));
+    expect(seenCursors.slice(beforeSibling)).toEqual([undefined]);
+    sibling.unmount();
+
+    // 5. Eviction isolation: removing key "a" drops its Query instance's tail tracking cleanly.
+    act(() => qc.removeQueries({ queryKey: ["bounded-tail", "a"] }));
+    const freshA = renderHook(
+      () =>
+        usePagedList({
+          queryKey: ["bounded-tail", "a"],
+          fetchPage,
+          rowKey: (r) => r.id,
+          snapshot: () => minScore,
+          keep: (m) => (r) => r.score >= m,
+        }),
+      { wrapper },
+    );
+    await waitFor(() => expect(ids(freshA.result.current.data!)).toEqual(["6", "5"]));
+    await act(() => freshA.result.current.fetchNextPage());
+    await waitFor(() => expect(ids(freshA.result.current.data!)).toEqual(["6", "5", "4"]));
+    const beforeFreshA = seenCursors.length;
+    act(() => void qc.invalidateQueries({ queryKey: ["bounded-tail", "a"], refetchType: "none" }));
+    refocus();
+    await waitFor(() => expect(seenCursors.length).toBeGreaterThan(beforeFreshA));
+    expect(seenCursors.slice(beforeFreshA)).toEqual([undefined]);
+    freshA.unmount();
+
+    // 6. Ordinary unbounded list never enters tail tracking and reads only head past page 1.
+    const unbounded = renderHook(
+      () => usePagedList({ queryKey: ["unbounded-list"], fetchPage, rowKey: (r) => r.id }),
+      { wrapper },
+    );
+    await waitFor(() => expect(ids(unbounded.result.current.data!)).toEqual(["6", "5"]));
+    await act(() => unbounded.result.current.fetchNextPage());
+    await waitFor(() => expect(ids(unbounded.result.current.data!)).toEqual(["6", "5", "4"]));
+    const beforeUnbounded = seenCursors.length;
+    act(() => void qc.invalidateQueries({ queryKey: ["unbounded-list"], refetchType: "none" }));
+    refocus();
+    await waitFor(() => expect(seenCursors.length).toBeGreaterThan(beforeUnbounded));
+    expect(seenCursors.slice(beforeUnbounded)).toEqual([undefined]);
+    unbounded.unmount();
+    qc.clear();
+  });
+
 });
