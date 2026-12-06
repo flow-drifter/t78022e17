@@ -14,10 +14,11 @@ use futures_util::{SinkExt, StreamExt};
 use rand::RngExt as _;
 use tokio_tungstenite::tungstenite::Message;
 
-use picket_api::session::{SessionMessage, Welcome};
+use picket_api::session::{InterfaceReport, SessionMessage, Welcome};
 use picket_api::time::Timestamp;
 
 use crate::core_client::{ClientError, CoreClient, WsStream};
+use crate::dns::interfaces::{Interfaces, ReportStamp};
 use crate::edge::{CoreState, Edge, SessionStatus};
 use crate::report::{self, HelperCpu};
 
@@ -167,15 +168,18 @@ async fn session(
     helper_cpu: &mut HelperCpu,
 ) -> anyhow::Result<String> {
     let (mut sink, mut stream) = ws.split();
-    // The interface report goes in `hello`, then in a heartbeat when it changed since and
-    // every `interfaces_resend` (#125). Read before the hello is built, so a change in between
-    // is sent again.
-    let mut interfaces_sent = InterfacesSent {
-        generation: edge.dns.interfaces.generation(),
-        at: tokio::time::Instant::now(),
-        resend: t.interfaces_resend,
-    };
+    // The interface report goes in `hello`, then in a heartbeat whenever its generation or
+    // effective availability changes (including deadline expiry and identical-inventory recovery)
+    // and every `interfaces_resend` (#125). Read `generation` before building `hello` so a change
+    // in between is sent on the next heartbeat.
+    let generation_before = edge.dns.interfaces.generation();
     let hello = report::hello(edge);
+    let mut interfaces_sent = InterfacesSent::from_hello(
+        generation_before,
+        hello.interfaces.as_ref(),
+        tokio::time::Instant::now(),
+        t.interfaces_resend,
+    );
     let hello_conditions = hello.conditions.clone();
     send(&mut sink, &SessionMessage::Hello(Box::new(hello)), t.write).await?;
 
@@ -265,28 +269,58 @@ async fn session(
     }
 }
 
-/// What a session last sent of the interface report: the report's generation and when.
+/// What a session last sent of the interface report: its generation + effective availability
+/// stamp, and when it was last sent.
 struct InterfacesSent {
-    generation: u64,
+    stamp: ReportStamp,
     at: tokio::time::Instant,
     resend: Duration,
 }
 
-/// A heartbeat for this session: with the interface report when it changed since the session
-/// last sent it, and again every `resend` (core keeps the last one it stored; one it lost is
-/// replaced then).
+impl InterfacesSent {
+    fn from_hello(
+        generation_before: u64,
+        hello_report: Option<&InterfaceReport>,
+        at: tokio::time::Instant,
+        resend: Duration,
+    ) -> Self {
+        Self {
+            stamp: ReportStamp {
+                generation: generation_before,
+                available: hello_report.map(|r| r.available),
+            },
+            at,
+            resend,
+        }
+    }
+
+    fn take_if_needed(
+        &mut self,
+        interfaces: &Interfaces,
+        now: tokio::time::Instant,
+    ) -> Option<InterfaceReport> {
+        let (report, stamp) = interfaces.report_stamped();
+        if stamp != self.stamp || now.saturating_duration_since(self.at) >= self.resend {
+            self.stamp = stamp;
+            self.at = now;
+            report
+        } else {
+            None
+        }
+    }
+}
+
+/// A heartbeat for this session: with the interface report when its generation or effective
+/// availability changed since the session last sent it (including monotonic deadline expiry and
+/// identical-inventory recovery), and again every `resend` (core keeps the last one it stored;
+/// one it lost is replaced then).
 async fn heartbeat(
     edge: &Edge,
     helper_cpu: &mut HelperCpu,
     sent: &mut InterfacesSent,
 ) -> picket_api::session::Heartbeat {
     let mut h = report::heartbeat(edge, helper_cpu).await;
-    let generation = edge.dns.interfaces.generation();
-    if generation != sent.generation || sent.at.elapsed() >= sent.resend {
-        h.interfaces = edge.dns.interfaces.report();
-        sent.generation = generation;
-        sent.at = tokio::time::Instant::now();
-    }
+    h.interfaces = sent.take_if_needed(&edge.dns.interfaces, tokio::time::Instant::now());
     h
 }
 
@@ -306,5 +340,119 @@ mod tests {
         assert!(b.next_delay() <= Duration::from_secs(60));
         b.reset();
         assert!(b.next_delay() <= Duration::from_secs(1));
+    }
+
+    #[test]
+    fn interfaces_heartbeat_reports_expiry_and_identical_inventory_recovery_without_generation_change() {
+        use std::net::IpAddr;
+
+        use crate::dns::interfaces::Link;
+
+        let br0 = Link {
+            index: 2,
+            name: "br0".into(),
+            up: true,
+            carrier: true,
+            kind: "bridge".into(),
+            mac: None,
+        };
+        let wan0 = Link {
+            index: 5,
+            name: "wan0".into(),
+            up: true,
+            carrier: true,
+            kind: "ethernet".into(),
+            mac: None,
+        };
+        let lan4: IpAddr = "192.168.1.1".parse().unwrap();
+        let wan4: IpAddr = "192.168.5.1".parse().unwrap();
+        let resend = Duration::from_secs(600);
+        let t0 = tokio::time::Instant::now();
+
+        // Session starting before any interface read sends once the first read lands.
+        let ifs_empty = Interfaces::with_manual_clock();
+        let gen0 = ifs_empty.generation();
+        let hello0 = ifs_empty.report();
+        assert!(hello0.is_none());
+        let mut sent0 = InterfacesSent::from_hello(gen0, hello0.as_ref(), t0, resend);
+        assert!(
+            sent0
+                .take_if_needed(&ifs_empty, t0 + Duration::from_secs(30))
+                .is_none()
+        );
+        ifs_empty.refresh_simple_for_test(vec![br0.clone()], vec![(lan4, 24, 2)]);
+        let first = sent0
+            .take_if_needed(&ifs_empty, t0 + Duration::from_secs(60))
+            .expect("first completed read must be sent on the next heartbeat");
+        assert!(first.available);
+        assert_eq!(first.items.len(), 1);
+
+        // Existing session that sent a healthy report in `hello`.
+        let ifs = Interfaces::with_manual_clock();
+        ifs.refresh_simple_for_test(vec![br0.clone()], vec![(lan4, 24, 2)]);
+        let gen_before = ifs.generation();
+        let hello_report = ifs.report().expect("initial healthy report");
+        assert!(hello_report.available);
+        let mut sent = InterfacesSent::from_hello(gen_before, Some(&hello_report), t0, resend);
+
+        // Steady healthy heartbeat before `interfaces_resend` sends nothing.
+        assert!(sent.take_if_needed(&ifs, t0 + Duration::from_secs(30)).is_none());
+
+        // Monotonic deadline expiry happens WITHOUT advancing `generation`: the very next
+        // heartbeat must promptly report `available = false` well before `interfaces_resend`.
+        ifs.advance_clock(Interfaces::MAX_MAPPING_AGE_FOR_TEST + Duration::from_millis(1));
+        assert_eq!(
+            ifs.generation(),
+            gen_before,
+            "monotonic expiry does not advance inventory generation"
+        );
+        let expired = sent
+            .take_if_needed(&ifs, t0 + Duration::from_secs(60))
+            .expect("deadline expiry must be reported promptly on existing session");
+        assert!(!expired.available);
+        assert_eq!(expired.items, hello_report.items);
+        // Subsequent heartbeat while still expired does not spam.
+        assert!(sent.take_if_needed(&ifs, t0 + Duration::from_secs(90)).is_none());
+
+        // Identical-inventory recovery ALSO does not advance `generation` (stored report already
+        // had `available == true` with the same items), yet the very next heartbeat must promptly
+        // report `available = true`!
+        ifs.refresh_simple_for_test(vec![br0.clone()], vec![(lan4, 24, 2)]);
+        assert_eq!(
+            ifs.generation(),
+            gen_before,
+            "identical-inventory recovery after monotonic expiry leaves generation unchanged"
+        );
+        let recovered = sent
+            .take_if_needed(&ifs, t0 + Duration::from_secs(120))
+            .expect("identical-inventory recovery must be reported promptly on existing session");
+        assert!(recovered.available);
+        assert_eq!(recovered.items, hello_report.items);
+        assert!(sent.take_if_needed(&ifs, t0 + Duration::from_secs(150)).is_none());
+
+        // Explicit `mark_unavailable` advances generation and is reported promptly.
+        ifs.mark_unavailable();
+        assert!(ifs.generation() > gen_before);
+        let failed = sent
+            .take_if_needed(&ifs, t0 + Duration::from_secs(180))
+            .expect("explicit failure must be reported on next heartbeat");
+        assert!(!failed.available);
+        assert!(sent.take_if_needed(&ifs, t0 + Duration::from_secs(210)).is_none());
+
+        // Changed inventory recovery is reported promptly.
+        ifs.refresh_simple_for_test(vec![br0, wan0], vec![(lan4, 24, 2), (wan4, 24, 5)]);
+        let changed = sent
+            .take_if_needed(&ifs, t0 + Duration::from_secs(240))
+            .expect("changed inventory must be reported on next heartbeat");
+        assert!(changed.available);
+        assert_eq!(changed.items.len(), 2);
+
+        // Periodic resend still fires once `resend` elapses with no changes.
+        assert!(sent.take_if_needed(&ifs, t0 + Duration::from_secs(270)).is_none());
+        let periodic = sent
+            .take_if_needed(&ifs, t0 + Duration::from_secs(240) + resend)
+            .expect("periodic resend must still trigger after resend interval");
+        assert!(periodic.available);
+        assert_eq!(periodic.items.len(), 2);
     }
 }

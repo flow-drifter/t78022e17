@@ -897,6 +897,17 @@ impl Bypass {
             counted += 1;
             match existing {
                 Some(x) => {
+                    if x.kind == AllowKind::Ip
+                        && let Ok(ip) = x.target.parse::<IpAddr>().map(|ip| ip.to_canonical())
+                        && !retime_ip_allowed(x.expires_at, end, ip, &edge.dns.interfaces)
+                    {
+                        return Err(Refusal::new(
+                            StatusCode::CONFLICT,
+                            "not_blocked",
+                            "not a unicast address of another host",
+                            Some(i),
+                        ));
+                    }
                     let mut n = x.clone();
                     n.expires_at = end;
                     if let Some((_, t, l)) = governing {
@@ -1395,7 +1406,7 @@ impl Bypass {
                         && let Some(m) = mac
                     {
                         drop_others_addresses(edge, &mut n, &m, &snap);
-                        if let Ok(ip) = n.target.parse::<IpAddr>().map(|i| i.to_canonical()) {
+                        if let Some(ip) = may_expand_ip_allow(&n.target, &edge.dns.interfaces) {
                             // A listed address whose entry the device no longer holds is granted
                             // again: its entry was taken while the address was another device's,
                             // and a write that would have stopped listing it failed.
@@ -1697,6 +1708,27 @@ fn undo_grants(edge: &Edge, device: &str, granted: &[(Vec<FwKey>, Option<StoredA
             }
         }
     }
+}
+
+/// True when an existing IP allow targeting `ip` may be retimed to `new_expires`: shortening
+/// (`new_expires < old_expires`) is always preserved even under local-address uncertainty, whereas
+/// extending or re-granting (`new_expires >= old_expires`) fails closed unless `ip` is still
+/// verified non-local via [`allowable_ip`].
+fn retime_ip_allowed(
+    old_expires: Timestamp,
+    new_expires: Timestamp,
+    ip: IpAddr,
+    interfaces: &Interfaces,
+) -> bool {
+    new_expires < old_expires || allowable_ip(ip, interfaces)
+}
+
+/// Returns the canonical target IP when an existing IP allow may be expanded to additional source
+/// addresses of the device during a re-check, failing closed when local membership is uncertain or
+/// known local.
+fn may_expand_ip_allow(target: &str, interfaces: &Interfaces) -> Option<IpAddr> {
+    let ip = target.parse::<IpAddr>().ok()?.to_canonical();
+    allowable_ip(ip, interfaces).then_some(ip)
 }
 
 /// True for an IP an allow may name (edge.md §12): unicast, and known not to be the edge itself.
@@ -2112,5 +2144,404 @@ mod tests {
         a.expires_at = Timestamp::MAX;
         // The hold saturates at the range end; the allow's end, 5 s earlier, bounds it.
         assert_eq!(retry_after(&a, near_end), 5);
+    }
+
+    #[test]
+    fn uncertain_local_table_blocks_ip_allow_extension_and_expansion_but_preserves_shortening() {
+        use crate::dns::interfaces::Table;
+
+        let own4: IpAddr = "192.168.1.1".parse().unwrap();
+        let ext4: IpAddr = "93.184.216.34".parse().unwrap();
+        let ext6: IpAddr = "2001:db8::42".parse().unwrap();
+        let mapped_ext4: IpAddr = "::ffff:93.184.216.34".parse().unwrap();
+        let now = Timestamp::now();
+        let old_end = now + SignedDuration::from_secs(600);
+        let shorter = now + SignedDuration::from_secs(300);
+        let longer = now + SignedDuration::from_secs(1200);
+
+        let table = || {
+            let mut t = Table::default();
+            t.names.insert(2, Arc::from("br0"));
+            t.addrs.insert(own4, 2);
+            t
+        };
+
+        let ifs = Interfaces::with_manual_clock();
+        // Healthy complete table: verified non-local IP allows extension and source expansion.
+        ifs.set_with_local_uncertainty(table(), false);
+        assert!(retime_ip_allowed(old_end, shorter, ext4, &ifs));
+        assert!(retime_ip_allowed(old_end, old_end, ext4, &ifs));
+        assert!(retime_ip_allowed(old_end, longer, ext4, &ifs));
+        assert_eq!(may_expand_ip_allow("93.184.216.34", &ifs), Some(ext4));
+        assert_eq!(may_expand_ip_allow("::ffff:93.184.216.34", &ifs), Some(ext4));
+        assert_eq!(may_expand_ip_allow("2001:db8::42", &ifs), Some(ext6));
+        // Known local address: shortening preserved, extension and expansion refused.
+        assert!(retime_ip_allowed(old_end, shorter, own4, &ifs));
+        assert!(!retime_ip_allowed(old_end, old_end, own4, &ifs));
+        assert!(!retime_ip_allowed(old_end, longer, own4, &ifs));
+        assert_eq!(may_expand_ip_allow("192.168.1.1", &ifs), None);
+
+        // Local-address overflow (`LocalMembership::Uncertain`): shortening preserved,
+        // duration extensions, equal-expiry re-grants, and source expansions fail closed.
+        ifs.set_with_local_uncertainty(table(), true);
+        for ip in [ext4, ext6, mapped_ext4, own4] {
+            assert!(
+                retime_ip_allowed(old_end, shorter, ip, &ifs),
+                "shortening must stay allowed under uncertainty for {ip}"
+            );
+            assert!(
+                !retime_ip_allowed(old_end, old_end, ip, &ifs),
+                "equal-expiry re-grant must fail closed under uncertainty for {ip}"
+            );
+            assert!(
+                !retime_ip_allowed(old_end, longer, ip, &ifs),
+                "duration extension must fail closed under uncertainty for {ip}"
+            );
+        }
+        assert_eq!(may_expand_ip_allow("93.184.216.34", &ifs), None);
+        assert_eq!(may_expand_ip_allow("::ffff:93.184.216.34", &ifs), None);
+        assert_eq!(may_expand_ip_allow("2001:db8::42", &ifs), None);
+        assert_eq!(may_expand_ip_allow("not-an-ip", &ifs), None);
+    }
+
+    #[tokio::test]
+    async fn existing_ip_allows_under_local_overflow_preserve_shorten_and_revoke_while_blocking_extend_and_expand()
+     {
+        use std::collections::BTreeMap;
+
+        use picket_api::duration::DurationStr;
+        use picket_api::edge_config::{EdgeConfig, Profile, TemporaryAllows};
+
+        use crate::allows::AllowsStore;
+        use crate::clock::Clock;
+        use crate::conditions::Conditions;
+        use crate::convergence::{ConfigActivator, DefaultRequests};
+        use crate::dns::interfaces::Table;
+        use crate::edge::{ActiveState, ConvergenceStatus, SessionStatus};
+        use crate::hooks::Hooks;
+        use crate::local_config::LocalConfig;
+        use crate::logs::shipper::LogControl;
+        use crate::logs::{DropCounters, LogProducer};
+        use crate::metrics::Metrics;
+        use crate::neighbours::Neighbours;
+        use crate::paths::{DataLayout, HostPlatform};
+        use crate::state::StateStore;
+        use crate::storage::Storage;
+        use crate::supervisor::Supervisor;
+        use crate::systemd::Watchdog;
+
+        let dir = tempfile::tempdir().unwrap();
+        let layout = DataLayout::new(dir.path());
+        let state = Arc::new(StateStore::load_or_reset(&layout.state_json()).unwrap());
+        let identity = crate::identity::load_or_create(&layout).unwrap();
+        let (logs, _logs_rx) = LogProducer::new("test-boot".into(), Arc::new(DropCounters::default()));
+        let metrics = Metrics::new();
+        let conditions = Conditions::new(logs.clone());
+        let secrets = crate::secrets::EdgeSecrets::new(
+            crate::identity::load_or_create_secrets_keys(&layout).unwrap(),
+            false,
+            Arc::clone(&conditions),
+        );
+        let clock = Clock::fixed(true);
+        let storage = Storage::new(
+            HostPlatform::Debian,
+            layout.clone(),
+            None,
+            Default::default(),
+            Arc::clone(&conditions),
+            Arc::clone(&clock),
+        );
+        let allows = AllowsStore::load(&layout.allows_json(), logs.clone());
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (supervisor, _fatal_rx) = Supervisor::new(
+            logs.clone(),
+            Arc::clone(&metrics),
+            shutdown_rx,
+            Default::default(),
+        );
+        let dns = crate::dns::Dns::new(
+            Arc::clone(&metrics),
+            Arc::clone(&conditions),
+            logs.clone(),
+            Default::default(),
+            Default::default(),
+        );
+        let neighbours = Neighbours::new();
+        let fw = crate::firewall::FwClient::new(
+            Default::default(),
+            Arc::clone(&neighbours),
+            Arc::clone(&dns.interfaces),
+            Arc::clone(&conditions),
+            logs.clone(),
+            Arc::clone(&clock),
+            Arc::clone(&allows),
+        );
+        let bundles = crate::bundles::BundleManager::new(Arc::clone(&metrics), Default::default());
+        let bypass = Bypass::new();
+        let hooks = Hooks::new(Box::new(ConfigActivator), Box::new(DefaultRequests));
+
+        let make_cfg = |bypass_enabled: bool| {
+            let mut profiles = BTreeMap::new();
+            profiles.insert(
+                "lan".into(),
+                Profile {
+                    temporary_allows: TemporaryAllows {
+                        self_service: bypass_enabled,
+                        max_duration: DurationStr::hours(1),
+                        ips: bypass_enabled,
+                        max_active: 10,
+                        rate_per_hour: 50,
+                    },
+                    ..Default::default()
+                },
+            );
+            EdgeConfig {
+                default_profile: Some("lan".into()),
+                profiles,
+                ..Default::default()
+            }
+        };
+
+        let rt_on = Arc::new(DnsRuntime::build(Arc::new(make_cfg(true))).unwrap());
+        let rt_off = Arc::new(DnsRuntime::build(Arc::new(make_cfg(false))).unwrap());
+
+        let edge = Arc::new(Edge {
+            boot: "test-boot".into(),
+            started: Instant::now(),
+            platform: HostPlatform::Debian,
+            config_path: dir.path().join("edge.json"),
+            firmware: None,
+            local: LocalConfig::default(),
+            layout,
+            runtime_dir: dir.path().to_path_buf(),
+            identity,
+            state,
+            logs,
+            log_control: Arc::new(LogControl::default()),
+            metrics,
+            conditions,
+            clock,
+            storage,
+            allows,
+            neighbours,
+            core: arc_swap::ArcSwapOption::empty(),
+            bundles,
+            fw,
+            bypass: Arc::clone(&bypass),
+            admin: crate::admin::AdminRegistry::new(),
+            hooks,
+            dns,
+            watchdog: Watchdog::new(),
+            supervisor,
+            active: arc_swap::ArcSwap::from_pointee(ActiveState {
+                dns: Some(Arc::clone(&rt_on)),
+                ..Default::default()
+            }),
+            publication_seq: std::sync::atomic::AtomicU64::new(1),
+            session: arc_swap::ArcSwap::from_pointee(SessionStatus::new(
+                crate::edge::CoreState::NotSetUp,
+                None,
+            )),
+            convergence: arc_swap::ArcSwap::from_pointee(ConvergenceStatus::default()),
+            fetch_now: Arc::new(tokio::sync::Notify::new()),
+            heartbeat_now: tokio::sync::Notify::new(),
+            secrets,
+            stopping: Arc::new(AtomicBool::new(false)),
+        });
+
+        let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:01").unwrap();
+        let mac2 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:02").unwrap();
+        let src1: IpAddr = "192.168.1.10".parse().unwrap();
+        let src1_new: IpAddr = "192.168.1.20".parse().unwrap();
+        let src2_moved: IpAddr = "192.168.1.30".parse().unwrap();
+        let own4: IpAddr = "192.168.1.1".parse().unwrap();
+        let target_ip = "93.184.216.34";
+
+        edge.neighbours
+            .replace(&[(src1, mac1), (src1_new, mac1), (src2_moved, mac2)]);
+        let mut tbl = Table::default();
+        tbl.names.insert(2, Arc::from("br0"));
+        tbl.addrs.insert(own4, 2);
+        // Simulate local-address overflow (`LocalMembership::Uncertain`).
+        edge.dns.interfaces.set_with_local_uncertainty(tbl, true);
+
+        let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+        let make_stored = |id: &str, dur_s: i64, addrs: &[&str]| StoredAllow {
+            allow_id: id.into(),
+            kind: AllowKind::Ip,
+            device: "aa:bb:cc:dd:ee:01".into(),
+            device_name: None,
+            source_addr: src1.to_string(),
+            target: target_ip.into(),
+            subdomains: None,
+            block_id: None,
+            profile: None,
+            block_time: None,
+            block_ttl: None,
+            addresses: addrs.iter().map(|s| (*s).to_owned()).collect(),
+            created_at: now,
+            expires_at: now + SignedDuration::from_secs(dur_s),
+            extra: Default::default(),
+        };
+
+        let existing = make_stored("a-000000000001", 600, &["192.168.1.10"]);
+        edge.allows.upsert(existing.clone()).unwrap();
+        let key = DeviceKey::Mac(mac1);
+
+        // 1. Duration extension and equal-expiry re-grant are refused with 409 `not_blocked`.
+        for (label, want_exp) in [
+            ("duration extension", existing.expires_at.as_second() + 600),
+            ("equal-expiry re-grant", existing.expires_at.as_second()),
+        ] {
+            let err = bypass
+                .change(
+                    &edge,
+                    &rt_on,
+                    &key,
+                    src1,
+                    vec![AllowEntry {
+                        allow_id: Some(existing.allow_id.clone()),
+                        block_id: None,
+                        ip: None,
+                        subdomains: None,
+                        expires_at: want_exp,
+                    }],
+                    false,
+                    "extension",
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (err.status, err.code, err.index),
+                (StatusCode::CONFLICT, "not_blocked", Some(0)),
+                "{label} must fail closed under local-address overflow"
+            );
+            assert_eq!(edge.allows.list(), vec![existing.clone()]);
+        }
+
+        // 2. Shortening an existing IP allow stays permitted under local-address overflow.
+        let shorter_exp = existing.expires_at.as_second() - 300;
+        let views = bypass
+            .change(
+                &edge,
+                &rt_on,
+                &key,
+                src1,
+                vec![AllowEntry {
+                    allow_id: Some(existing.allow_id.clone()),
+                    block_id: None,
+                    ip: None,
+                    subdomains: None,
+                    expires_at: shorter_exp,
+                }],
+                false,
+                "extension",
+            )
+            .await
+            .expect("shortening must remain allowed under local-address overflow");
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].expires_at, shorter_exp);
+        assert_eq!(edge.allows.list()[0].expires_at.as_second(), shorter_exp);
+
+        // 3. Revocations via past expiry, PUT omission, and `Bypass::revoke` stay permitted.
+        let views = bypass
+            .change(
+                &edge,
+                &rt_on,
+                &key,
+                src1,
+                vec![AllowEntry {
+                    allow_id: Some(existing.allow_id.clone()),
+                    block_id: None,
+                    ip: None,
+                    subdomains: None,
+                    expires_at: now.as_second() - 10,
+                }],
+                false,
+                "extension",
+            )
+            .await
+            .expect("past-expiry revoke must remain allowed under overflow");
+        assert!(views.is_empty());
+        assert!(edge.allows.list().is_empty());
+
+        edge.allows.upsert(existing.clone()).unwrap();
+        let views = bypass
+            .change(&edge, &rt_on, &key, src1, vec![], true, "extension")
+            .await
+            .expect("PUT omission revoke must remain allowed under overflow");
+        assert!(views.is_empty());
+        assert!(edge.allows.list().is_empty());
+
+        edge.allows.upsert(existing.clone()).unwrap();
+        let ended = bypass
+            .revoke(&edge, std::slice::from_ref(&existing.allow_id), "core")
+            .await
+            .expect("Bypass::revoke must remain allowed under overflow");
+        assert_eq!(ended.len(), 1);
+        assert!(edge.allows.list().is_empty());
+
+        // 4. `Bypass::recheck_device` under local-address overflow still drops moved addresses
+        // and shortens over-long grants, while preventing source expansion to `192.168.1.20`.
+        let overlong = make_stored("a-000000000002", 7200, &["192.168.1.10", "192.168.1.30"]);
+        edge.allows.upsert(overlong.clone()).unwrap();
+        bypass.recheck_device(&edge, "aa:bb:cc:dd:ee:01").await;
+        let after_recheck = edge.allows.list();
+        assert_eq!(after_recheck.len(), 1);
+        assert_eq!(
+            after_recheck[0].addresses,
+            vec!["192.168.1.10".to_owned()],
+            "moved address must be dropped and new device address must NOT be expanded under overflow"
+        );
+        assert!(
+            after_recheck[0].expires_at < overlong.expires_at,
+            "policy shortening must still apply under overflow"
+        );
+
+        // 5. `Bypass::recheck_all` still revokes grants when policy disables bypass under overflow.
+        edge.active.store(Arc::new(ActiveState {
+            dns: Some(Arc::clone(&rt_off)),
+            ..Default::default()
+        }));
+        bypass.recheck_all(&edge).await;
+        assert!(
+            edge.allows.list().is_empty(),
+            "policy revocation must still apply under overflow"
+        );
+
+        // 6. Once local-address uncertainty clears, duration extension passes the `not_blocked`
+        // gate (reaching the firewall grant step rather than failing with 409 `not_blocked`).
+        edge.active.store(Arc::new(ActiveState {
+            dns: Some(Arc::clone(&rt_on)),
+            ..Default::default()
+        }));
+        let mut tbl2 = Table::default();
+        tbl2.names.insert(2, Arc::from("br0"));
+        tbl2.addrs.insert(own4, 2);
+        edge.dns.interfaces.set_with_local_uncertainty(tbl2, false);
+        edge.allows.upsert(existing.clone()).unwrap();
+        let err = bypass
+            .change(
+                &edge,
+                &rt_on,
+                &key,
+                src1,
+                vec![AllowEntry {
+                    allow_id: Some(existing.allow_id.clone()),
+                    block_id: None,
+                    ip: None,
+                    subdomains: None,
+                    expires_at: existing.expires_at.as_second() + 600,
+                }],
+                false,
+                "extension",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.status, err.code),
+            (StatusCode::SERVICE_UNAVAILABLE, "firewall"),
+            "with uncertainty cleared, extension must pass the not_blocked check to the firewall step"
+        );
     }
 }

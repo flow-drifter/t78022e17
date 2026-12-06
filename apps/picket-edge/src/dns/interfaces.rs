@@ -16,32 +16,38 @@
 //! `CONFIG_IPV6=n`), `RTM_GETADDR(AF_INET6)` cleanly accepts either an exact request-echoed
 //! `-EAFNOSUPPORT`/`-EOPNOTSUPP` `nlmsgerr` or Linux's `PF_UNSPEC` `rtnl_dump_all` fallback when
 //! the response matches the complete non-empty IPv4 inventory just collected from
-//! `RTM_GETADDR(AF_INET)` (optionally accompanied by strictly validated `AF_MCTP` `RTM_NEWADDR`
-//! records on `CONFIG_MCTP=y` hosts, never mixed with `AF_INET6`). Admission also expires
-//! independently on the monotonic clock (`MAX_MAPPING_AGE` and any in-flight refresh's
-//! `DUMP_TIMEOUT`), and results that finish past their deadline are discarded without
-//! republishing stale mappings — even if a kernel RTNL syscall blocks past Tokio's timeout.
-//! Local-address enforcement uncertainty (when a healthy dump exceeds [`MAX_ENTRIES`] distinct
-//! local addresses and omits an entry from `table.addrs`) is tracked separately from inventory
-//! report truncation so temporary allows fail closed when local membership is uncertain. A failed
-//! refresh marks the active
-//! restricted-listener mappings and reported inventory unavailable so interface-restricted
-//! listeners fail closed until a later clean refresh succeeds, while preserving the last-known
-//! table for defensive source/self exclusions (`is_local_broadcast`, `is_local`) and baseline
-//! known client-interface classification (`interface_for_client`). Callers combining source
-//! validation with interface matching ([`Interfaces::snapshot`]) evaluate both against one
-//! consistent generation. On point-to-point links with a distinct peer
-//! (`IFA_LOCAL != IFA_ADDRESS`), `IFA_LOCAL` is modeled as a host endpoint (`/32` or `/128`) and
-//! the client network is derived from peer `IFA_ADDRESS/prefix` without inventing a local subnet
-//! or reporting the peer as a local address. The local subnets' broadcast addresses, for the UDP
-//! source policy, are a set built when the table is stored; that lookup never asks for a refresh
-//! (a miss is its usual answer), so a subnet added since the last read is judged within 30 s.
+//! `RTM_GETADDR(AF_INET)` (optionally accompanied by strictly validated kernel-shaped `AF_MCTP`
+//! `RTM_NEWADDR` records with matching 1-byte `IFA_LOCAL` and `IFA_ADDRESS` EIDs on
+//! `CONFIG_MCTP=y` hosts, never mixed with `AF_INET6`). Ordinary IPv4/IPv6 address records without
+//! any endpoint (`IFA_LOCAL` / `IFA_ADDRESS`) or with interface index 0 fail closed rather than
+//! being ignored. Table mappings, freshness deadlines (`MAX_MAPPING_AGE` and any in-flight
+//! refresh's `DUMP_TIMEOUT`), local-address enforcement uncertainty, and inventory report state are
+//! published together in one atomic [`State`] snapshot across refresh start, success, timeout, late
+//! completion, and cancellation so stale admission cannot reopen during swaps, and results that
+//! finish past their deadline are discarded without republishing stale mappings — even if a kernel
+//! RTNL syscall blocks past Tokio's timeout. Local-address enforcement uncertainty (when a healthy
+//! dump exceeds [`MAX_ENTRIES`] distinct local addresses and omits an entry from `table.addrs`) is
+//! tracked separately from inventory report truncation so temporary allows fail closed when local
+//! membership is uncertain. A failed refresh marks the active restricted-listener mappings and
+//! reported inventory unavailable so interface-restricted listeners fail closed until a later clean
+//! refresh succeeds, while preserving the last-known table for defensive source/self exclusions
+//! (`is_local_broadcast`, `is_local`) and baseline known client-interface classification
+//! (`interface_for_client`). Callers combining source validation with interface matching
+//! ([`Interfaces::snapshot`]) evaluate both against one consistent generation. On point-to-point
+//! links with a distinct peer (`IFA_LOCAL != IFA_ADDRESS`), `IFA_LOCAL` is modeled as a host
+//! endpoint (`/32` or `/128`) and the client network is derived from peer `IFA_ADDRESS/prefix`
+//! without inventing a local subnet or reporting the peer as a local address. The local subnets'
+//! broadcast addresses, for the UDP source policy, are a set built when the table is stored; that
+//! lookup never asks for a refresh (a miss is its usual answer), so a subnet added since the last
+//! read is judged within 30 s.
 //!
 //! The same read gives the **inventory** core shows where an interface or address is chosen
 //! (#125; [`picket_api::session::InterfaceReport`]): each link's name, state, kind and hardware
 //! address with its addresses, bounded. It is kept only as the last report and replaced when a
-//! read differs from it; [`Interfaces::generation`] counts the changes, so a session sends it in
-//! `hello` and again only when it changed.
+//! read differs from it; [`Interfaces::report_stamped`] pairs the effective report with its
+//! [`ReportStamp`] (inventory generation plus effective availability) so an existing session
+//! reports both inventory changes and monotonic deadline expiry / identical-inventory recovery
+//! promptly on its next heartbeat.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
@@ -49,14 +55,16 @@ use std::hash::{Hash, Hasher};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{
     AtomicBool, AtomicU64,
-    Ordering::{Acquire, Relaxed, Release},
+    Ordering::{Acquire, Release},
 };
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use arc_swap::{ArcSwap, ArcSwapOption};
+use arc_swap::ArcSwap;
 use bytes::{BufMut, BytesMut};
 use futures_util::{FutureExt, Stream, StreamExt, ready};
 use netlink_packet_route::address::{AddressAttribute, AddressHeader, AddressMessage};
@@ -135,10 +143,13 @@ struct ParsedAddress {
 /// Validates an rtnetlink address message against the requested `expected_family` and extracts
 /// the local endpoint (with its reported prefix length) and on-link client network.
 ///
-/// Rejects replies whose header family, prefix length, or address attributes disagree with
-/// `expected_family` before inserting anything into the table or inventory. For broadcast
-/// interfaces, IPv4 carries identical `IFA_LOCAL` and `IFA_ADDRESS` while IPv6 carries only
-/// `IFA_ADDRESS`: both the local endpoint and client network use that address and
+/// Rejects replies whose header family, interface index, prefix length, or address attributes are
+/// incomplete or disagree with `expected_family` before inserting anything into the table or
+/// inventory. Linux `net/ipv4/devinet.c:inet_fill_ifaddr` and
+/// `net/ipv6/addrconf.c:inet6_fill_ifaddr` never emit ordinary address records with interface
+/// index 0 or with neither `IFA_LOCAL` nor `IFA_ADDRESS`, so endpoint-less records fail closed.
+/// For broadcast interfaces, IPv4 carries identical `IFA_LOCAL` and `IFA_ADDRESS` while IPv6
+/// carries only `IFA_ADDRESS`: both the local endpoint and client network use that address and
 /// `ifa_prefixlen`. For point-to-point links with a distinct peer (`IFA_LOCAL != IFA_ADDRESS`),
 /// `IFA_LOCAL` is this host's endpoint (modeled as a `/32` or `/128` host so no local subnet is
 /// invented), while `IFA_ADDRESS/ifa_prefixlen` gives the peer/client network without reporting
@@ -146,7 +157,7 @@ struct ParsedAddress {
 fn parse_address_for_family(
     msg: &AddressMessage,
     expected_family: AddressFamily,
-) -> anyhow::Result<Option<ParsedAddress>> {
+) -> anyhow::Result<ParsedAddress> {
     let max_prefix = match expected_family {
         AddressFamily::Inet => 32,
         AddressFamily::Inet6 => 128,
@@ -157,6 +168,9 @@ fn parse_address_for_family(
             "address dump expected {expected_family:?}, got {:?}",
             msg.header.family
         );
+    }
+    if msg.header.index == 0 {
+        anyhow::bail!("address message has invalid interface index 0 for {expected_family:?}");
     }
     if msg.header.prefix_len > max_prefix {
         anyhow::bail!(
@@ -172,11 +186,21 @@ fn parse_address_for_family(
                 if !ip_matches_family(*ip, expected_family) {
                     anyhow::bail!("IFA_LOCAL {ip} does not match requested family {expected_family:?}");
                 }
+                if local.is_some_and(|prev| prev != *ip) {
+                    anyhow::bail!(
+                        "conflicting duplicate IFA_LOCAL attributes in {expected_family:?} address message"
+                    );
+                }
                 local = Some(*ip);
             }
             AddressAttribute::Address(ip) => {
                 if !ip_matches_family(*ip, expected_family) {
                     anyhow::bail!("IFA_ADDRESS {ip} does not match requested family {expected_family:?}");
+                }
+                if address.is_some_and(|prev| prev != *ip) {
+                    anyhow::bail!(
+                        "conflicting duplicate IFA_ADDRESS attributes in {expected_family:?} address message"
+                    );
                 }
                 address = Some(*ip);
             }
@@ -192,13 +216,13 @@ fn parse_address_for_family(
         }
     }
     let index = msg.header.index;
-    Ok(match (local, address) {
+    match (local, address) {
         (Some(local), Some(peer)) if local != peer => {
             let local_canon = local.to_canonical();
             let net = ipnet::IpNet::new(peer, msg.header.prefix_len)
                 .ok()
                 .map(|n| n.trunc());
-            Some(ParsedAddress {
+            Ok(ParsedAddress {
                 index,
                 local: local_canon,
                 local_prefix_len: host_prefix_len(local_canon),
@@ -215,15 +239,17 @@ fn parse_address_for_family(
             } else {
                 host_prefix_len(canon)
             };
-            Some(ParsedAddress {
+            Ok(ParsedAddress {
                 index,
                 local: canon,
                 local_prefix_len: prefix,
                 client_net: net,
             })
         }
-        (None, None) => None,
-    })
+        (None, None) => {
+            anyhow::bail!("{expected_family:?} address message has neither IFA_LOCAL nor IFA_ADDRESS");
+        }
+    }
 }
 
 struct Dump {
@@ -370,13 +396,36 @@ fn mac_text(bytes: &[u8]) -> Option<String> {
     Some(b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(":"))
 }
 
+/// Change-detection stamp for [`Interfaces::report_stamped`]: combines the stored inventory
+/// `generation` with the effective `available` flag after monotonic deadline evaluation, so
+/// existing heartbeat sessions report both inventory changes and deadline expiry / identical-
+/// inventory recovery promptly even when `generation` does not advance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReportStamp {
+    pub generation: u64,
+    pub available: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Freshness {
+    /// No successful table refresh yet (initial state before first refresh or `set()`).
+    #[default]
+    NeverLoaded,
+    /// Table mappings are usable until `valid_until_ms`, and while a refresh is in flight also
+    /// bounded by `in_flight_deadline_ms`.
+    Fresh {
+        valid_until_ms: u64,
+        in_flight_deadline_ms: Option<u64>,
+    },
+    /// Mappings were invalidated by refresh failure, timeout, late completion, or expiry observed
+    /// on refresh start or cancellation. Last-known `table` is preserved for defensive exclusions.
+    Unavailable,
+}
+
 #[derive(Debug, Default)]
 struct State {
-    /// True only when the latest refresh succeeded (or `set()` was called).
-    available: bool,
-    /// Monotonic deadline (`clock.elapsed_ms()`) after which restricted-listener mappings expire
-    /// independently of the refresh loop.
-    valid_until_ms: u64,
+    /// Freshness state and monotonic deadlines published together with `table` and `report`.
+    freshness: Freshness,
     /// True when the latest read omitted at least one distinct local address beyond
     /// `MAX_ENTRIES`, tracked separately from inventory report truncation so temporary allows
     /// fail closed while local membership is uncertain.
@@ -385,11 +434,84 @@ struct State {
     /// for defensive source/self exclusions while gated on freshness for current-mapping
     /// enforcement).
     table: Arc<Table>,
+    /// The inventory last read (`None` until the first read, successful or not).
+    report: Option<Arc<InterfaceReport>>,
+    /// Counts changes to `report`.
+    generation: u64,
+}
+
+impl State {
+    fn is_fresh(&self, now_ms: u64) -> bool {
+        match self.freshness {
+            Freshness::Fresh {
+                valid_until_ms,
+                in_flight_deadline_ms,
+            } => now_ms <= valid_until_ms && in_flight_deadline_ms.is_none_or(|d| now_ms <= d),
+            Freshness::NeverLoaded | Freshness::Unavailable => false,
+        }
+    }
+
+    fn effective_report(&self, now_ms: u64) -> Option<InterfaceReport> {
+        let mut report = self.report.as_deref().cloned()?;
+        if report.available && !matches!(self.freshness, Freshness::NeverLoaded) && !self.is_fresh(now_ms) {
+            report.available = false;
+        }
+        Some(report)
+    }
+}
+
+fn next_inventory(
+    cur_report: Option<&Arc<InterfaceReport>>,
+    cur_generation: u64,
+    read: Option<(Vec<Interface>, bool)>,
+) -> Option<(Option<Arc<InterfaceReport>>, u64)> {
+    let next = match (read, cur_report.map(Arc::as_ref)) {
+        (Some((items, truncated)), Some(c))
+            if c.available && c.items == items && c.truncated == truncated =>
+        {
+            return None;
+        }
+        (Some((items, truncated)), _) => InterfaceReport {
+            since: Timestamp::now(),
+            available: true,
+            items,
+            truncated,
+        },
+        (None, Some(c)) if !c.available => return None,
+        (None, Some(c)) => InterfaceReport {
+            available: false,
+            ..c.clone()
+        },
+        (None, None) => InterfaceReport {
+            since: Timestamp::now(),
+            available: false,
+            items: Vec::new(),
+            truncated: false,
+        },
+    };
+    Some((Some(Arc::new(next)), cur_generation.wrapping_add(1)))
+}
+
+fn mark_existing_report_unavailable(
+    cur_report: Option<&Arc<InterfaceReport>>,
+    cur_generation: u64,
+) -> (Option<Arc<InterfaceReport>>, u64) {
+    match cur_report {
+        Some(c) if c.available => (
+            Some(Arc::new(InterfaceReport {
+                available: false,
+                ..(**c).clone()
+            })),
+            cur_generation.wrapping_add(1),
+        ),
+        _ => (cur_report.cloned(), cur_generation),
+    }
 }
 
 pub struct Interfaces {
-    /// Current availability, deadline, local-address truncation flag, and last-known table kept
-    /// in one atomic snapshot so availability and mappings never disagree.
+    /// Single coherent atomic snapshot of freshness/deadlines, local-address truncation flag,
+    /// last-known table, reported inventory, and inventory generation so readers never observe
+    /// torn state across refresh start, success, failure, timeout, or cancellation.
     state: ArcSwap<State>,
     clock: Monotonic,
     /// Elapsed ms since `clock`'s origin of the most recent refresh attempt (successful or
@@ -400,15 +522,7 @@ pub struct Interfaces {
     last_success_ms: AtomicU64,
     /// True while a refresh attempt is actively in flight.
     refreshing: AtomicBool,
-    /// Monotonic deadline (`clock.elapsed_ms()`) for the currently in-flight refresh attempt, or
-    /// [`NEVER_MS`] when idle. If a blocked RTNL syscall outlasts `DUMP_TIMEOUT`, admission
-    /// expires independently once `clock.elapsed_ms() > in_flight_deadline_ms`.
-    in_flight_deadline_ms: AtomicU64,
     refresh_now: Notify,
-    /// The inventory last read (`None` until the first read, successful or not).
-    report: ArcSwapOption<InterfaceReport>,
-    /// Counts the changes of `report`.
-    generation: AtomicU64,
 }
 
 impl Interfaces {
@@ -423,10 +537,7 @@ impl Interfaces {
             last_attempt_ms: AtomicU64::new(NEVER_MS),
             last_success_ms: AtomicU64::new(NEVER_MS),
             refreshing: AtomicBool::new(false),
-            in_flight_deadline_ms: AtomicU64::new(NEVER_MS),
             refresh_now: Notify::new(),
-            report: ArcSwapOption::empty(),
-            generation: AtomicU64::new(0),
         })
     }
 
@@ -445,73 +556,191 @@ impl Interfaces {
         self.refresh_now.notified()
     }
 
-    fn state_is_fresh(&self, state: &State, now_ms: u64) -> bool {
-        if !state.available || now_ms > state.valid_until_ms {
-            return false;
+    #[cfg(test)]
+    pub(crate) const MAX_MAPPING_AGE_FOR_TEST: Duration = MAX_MAPPING_AGE;
+
+    /// Sets a table directly with an explicit local-address uncertainty flag (tests).
+    #[cfg(test)]
+    pub(crate) fn set_with_local_uncertainty(&self, t: Table, local_addrs_truncated: bool) {
+        let now = self.clock.elapsed_ms();
+        let valid_until_ms = now.saturating_add(picket_api::duration::as_millis_u64(MAX_MAPPING_AGE));
+        let table = Arc::new(t.with_broadcasts());
+        self.last_success_ms.store(now, Release);
+        self.last_attempt_ms.store(now, Release);
+        self.state.rcu(|cur| {
+            Arc::new(State {
+                freshness: Freshness::Fresh {
+                    valid_until_ms,
+                    in_flight_deadline_ms: None,
+                },
+                local_addrs_truncated,
+                table: Arc::clone(&table),
+                report: cur.report.clone(),
+                generation: cur.generation,
+            })
+        });
+    }
+
+    /// Applies a synthetic healthy refresh from benign link/address fixtures (tests).
+    #[cfg(test)]
+    pub(crate) fn refresh_simple_for_test(&self, links: Vec<Link>, addrs: Vec<(IpAddr, u8, u32)>) {
+        let mut table = Table::default();
+        for l in &links {
+            table.names.insert(l.index, Arc::from(l.name.as_str()));
         }
-        let in_flight_deadline = self.in_flight_deadline_ms.load(Acquire);
-        in_flight_deadline == NEVER_MS || now_ms <= in_flight_deadline
+        for &(ip, prefix_len, index) in &addrs {
+            let ip = ip.to_canonical();
+            table.addrs.insert(ip, index);
+            if let Ok(net) = ipnet::IpNet::new(ip, prefix_len) {
+                table.nets.push((net.trunc(), index));
+            }
+        }
+        let now = self.clock.elapsed_ms();
+        self.apply_refresh_at(
+            Dump {
+                table,
+                links,
+                addrs,
+                report_truncated: false,
+                local_addrs_truncated: false,
+            },
+            now,
+        );
+    }
+
+    /// The inventory to report (#125) together with its [`ReportStamp`] from one coherent state
+    /// snapshot, so heartbeat sessions detect both inventory changes and monotonic availability
+    /// transitions (expiry and identical-inventory recovery).
+    pub fn report_stamped(&self) -> (Option<InterfaceReport>, ReportStamp) {
+        let st = self.state.load();
+        let report = st.effective_report(self.clock.elapsed_ms());
+        let stamp = ReportStamp {
+            generation: st.generation,
+            available: report.as_ref().map(|r| r.available),
+        };
+        (report, stamp)
     }
 
     /// The inventory to report (#125), if the tables were read (or a read was tried) yet.
     pub fn report(&self) -> Option<InterfaceReport> {
-        let mut report = self.report.load().as_deref().cloned()?;
-        let st = self.state.load();
-        if report.available && st.available && !self.state_is_fresh(&st, self.clock.elapsed_ms()) {
-            report.available = false;
-        }
-        Some(report)
+        self.report_stamped().0
     }
 
     /// Counts the changes of [`Self::report`]: a session sends the report again when this
     /// differs from the value it read before it last sent one.
     pub fn generation(&self) -> u64 {
-        self.generation.load(Relaxed)
+        self.state.load().generation
     }
 
     /// Records the inventory a read gave (`Some`), or that the read failed (`None`: the last
     /// items stay, marked unavailable). Only a change replaces the report and counts.
     pub fn set_inventory(&self, read: Option<(Vec<Interface>, bool)>) {
-        let cur = self.report.load_full();
-        let next = match (read, cur.as_deref()) {
-            (Some((items, truncated)), Some(c))
-                if c.available && c.items == items && c.truncated == truncated =>
-            {
-                return;
-            }
-            (Some((items, truncated)), _) => InterfaceReport {
-                since: Timestamp::now(),
-                available: true,
-                items,
-                truncated,
-            },
-            (None, Some(c)) if !c.available => return,
-            (None, Some(c)) => InterfaceReport {
-                available: false,
-                ..c.clone()
-            },
-            (None, None) => InterfaceReport {
-                since: Timestamp::now(),
-                available: false,
-                items: Vec::new(),
-                truncated: false,
-            },
-        };
-        self.report.store(Some(Arc::new(next)));
-        self.generation.fetch_add(1, Relaxed);
+        self.state.rcu(|cur| {
+            let Some((report, generation)) =
+                next_inventory(cur.report.as_ref(), cur.generation, read.clone())
+            else {
+                return Arc::clone(cur);
+            };
+            Arc::new(State {
+                freshness: cur.freshness,
+                local_addrs_truncated: cur.local_addrs_truncated,
+                table: Arc::clone(&cur.table),
+                report,
+                generation,
+            })
+        });
     }
 
     /// A table set directly (tests).
     pub fn set(&self, t: Table) {
         let now = self.clock.elapsed_ms();
+        let valid_until_ms = now.saturating_add(picket_api::duration::as_millis_u64(MAX_MAPPING_AGE));
+        let table = Arc::new(t.with_broadcasts());
         self.last_success_ms.store(now, Release);
         self.last_attempt_ms.store(now, Release);
-        self.state.store(Arc::new(State {
-            available: true,
-            valid_until_ms: now.saturating_add(picket_api::duration::as_millis_u64(MAX_MAPPING_AGE)),
-            local_addrs_truncated: false,
-            table: Arc::new(t.with_broadcasts()),
-        }));
+        self.state.rcu(|cur| {
+            Arc::new(State {
+                freshness: Freshness::Fresh {
+                    valid_until_ms,
+                    in_flight_deadline_ms: None,
+                },
+                local_addrs_truncated: false,
+                table: Arc::clone(&table),
+                report: cur.report.clone(),
+                generation: cur.generation,
+            })
+        });
+    }
+
+    fn begin_refresh(&self, started_ms: u64, deadline_ms: u64) {
+        self.state.rcu(|cur| match cur.freshness {
+            Freshness::Fresh {
+                valid_until_ms,
+                in_flight_deadline_ms,
+            } if cur.is_fresh(started_ms) => Arc::new(State {
+                freshness: Freshness::Fresh {
+                    valid_until_ms,
+                    in_flight_deadline_ms: Some(
+                        in_flight_deadline_ms.map_or(deadline_ms, |d| d.min(deadline_ms)),
+                    ),
+                },
+                local_addrs_truncated: cur.local_addrs_truncated,
+                table: Arc::clone(&cur.table),
+                report: cur.report.clone(),
+                generation: cur.generation,
+            }),
+            Freshness::Fresh { .. } => {
+                // Already expired before this refresh started: collapse directly into
+                // `Unavailable` so stale admission can never reopen while the refresh runs.
+                let (report, generation) =
+                    mark_existing_report_unavailable(cur.report.as_ref(), cur.generation);
+                Arc::new(State {
+                    freshness: Freshness::Unavailable,
+                    local_addrs_truncated: cur.local_addrs_truncated,
+                    table: Arc::clone(&cur.table),
+                    report,
+                    generation,
+                })
+            }
+            Freshness::NeverLoaded | Freshness::Unavailable => Arc::clone(cur),
+        });
+    }
+
+    fn cancel_refresh(&self, deadline_ms: u64) {
+        let now = self.clock.elapsed_ms();
+        self.state.rcu(|cur| match cur.freshness {
+            Freshness::Fresh {
+                valid_until_ms,
+                in_flight_deadline_ms: Some(d),
+            } if d == deadline_ms => {
+                if !cur.is_fresh(now) {
+                    let (report, generation) =
+                        mark_existing_report_unavailable(cur.report.as_ref(), cur.generation);
+                    Arc::new(State {
+                        freshness: Freshness::Unavailable,
+                        local_addrs_truncated: cur.local_addrs_truncated,
+                        table: Arc::clone(&cur.table),
+                        report,
+                        generation,
+                    })
+                } else {
+                    // Fold `deadline_ms` into `valid_until_ms` when clearing the in-flight marker
+                    // so cancellation never reopens expired state or extends validity past the
+                    // cancelled refresh's deadline.
+                    Arc::new(State {
+                        freshness: Freshness::Fresh {
+                            valid_until_ms: valid_until_ms.min(deadline_ms),
+                            in_flight_deadline_ms: None,
+                        },
+                        local_addrs_truncated: cur.local_addrs_truncated,
+                        table: Arc::clone(&cur.table),
+                        report: cur.report.clone(),
+                        generation: cur.generation,
+                    })
+                }
+            }
+            _ => Arc::clone(cur),
+        });
     }
 
     /// Records a failed refresh: marks restricted-listener mappings and the reported inventory
@@ -524,34 +753,46 @@ impl Interfaces {
         let now = self.clock.elapsed_ms();
         self.last_attempt_ms.store(now, Release);
         self.state.rcu(|cur| {
-            if cur.available {
-                Arc::new(State {
-                    available: false,
-                    valid_until_ms: 0,
-                    local_addrs_truncated: cur.local_addrs_truncated,
-                    table: Arc::clone(&cur.table),
-                })
-            } else {
-                Arc::clone(cur)
+            let updated_inv = next_inventory(cur.report.as_ref(), cur.generation, None);
+            if cur.freshness == Freshness::Unavailable && updated_inv.is_none() {
+                return Arc::clone(cur);
             }
+            let (report, generation) = updated_inv.unwrap_or_else(|| (cur.report.clone(), cur.generation));
+            Arc::new(State {
+                freshness: Freshness::Unavailable,
+                local_addrs_truncated: cur.local_addrs_truncated,
+                table: Arc::clone(&cur.table),
+                report,
+                generation,
+            })
         });
-        self.set_inventory(None);
     }
 
     fn apply_refresh_at(&self, dump: Dump, now_ms: u64) {
         self.last_success_ms.store(now_ms, Release);
         self.last_attempt_ms.store(now_ms, Release);
         let (items, inv_truncated) = inventory(&dump.links, &dump.addrs);
-        self.set_inventory(Some((
-            items,
-            inv_truncated || dump.report_truncated || dump.local_addrs_truncated,
-        )));
-        self.state.store(Arc::new(State {
-            available: true,
-            valid_until_ms: now_ms.saturating_add(picket_api::duration::as_millis_u64(MAX_MAPPING_AGE)),
-            local_addrs_truncated: dump.local_addrs_truncated,
-            table: Arc::new(dump.table.with_broadcasts()),
-        }));
+        let report_truncated = inv_truncated || dump.report_truncated || dump.local_addrs_truncated;
+        let table = Arc::new(dump.table.with_broadcasts());
+        let valid_until_ms = now_ms.saturating_add(picket_api::duration::as_millis_u64(MAX_MAPPING_AGE));
+        self.state.rcu(|cur| {
+            let (report, generation) = next_inventory(
+                cur.report.as_ref(),
+                cur.generation,
+                Some((items.clone(), report_truncated)),
+            )
+            .unwrap_or_else(|| (cur.report.clone(), cur.generation));
+            Arc::new(State {
+                freshness: Freshness::Fresh {
+                    valid_until_ms,
+                    in_flight_deadline_ms: None,
+                },
+                local_addrs_truncated: dump.local_addrs_truncated,
+                table: Arc::clone(&table),
+                report,
+                generation,
+            })
+        });
     }
 
     #[cfg(test)]
@@ -564,7 +805,7 @@ impl Interfaces {
     /// admission checks (such as UDP source validation plus arrival-interface lookup).
     pub fn snapshot(&self) -> Snapshot {
         let state = self.state.load();
-        let fresh = self.state_is_fresh(&state, self.clock.elapsed_ms());
+        let fresh = state.is_fresh(self.clock.elapsed_ms());
         Snapshot { state, fresh }
     }
 
@@ -714,13 +955,16 @@ impl Interfaces {
         Wait: std::future::Future<Output = ()>,
     {
         struct ClearRefreshing<'a> {
-            refreshing: &'a AtomicBool,
-            in_flight_deadline_ms: &'a AtomicU64,
+            interfaces: &'a Interfaces,
+            deadline_ms: u64,
+            completed: bool,
         }
         impl Drop for ClearRefreshing<'_> {
             fn drop(&mut self) {
-                self.in_flight_deadline_ms.store(NEVER_MS, Release);
-                self.refreshing.store(false, Release);
+                if !self.completed {
+                    self.interfaces.cancel_refresh(self.deadline_ms);
+                }
+                self.interfaces.refreshing.store(false, Release);
             }
         }
 
@@ -729,12 +973,13 @@ impl Interfaces {
         loop {
             let started_ms = self.clock.elapsed_ms();
             let deadline_ms = started_ms.saturating_add(timeout_ms);
-            self.in_flight_deadline_ms.store(deadline_ms, Release);
             self.refreshing.store(true, Release);
-            let clear = ClearRefreshing {
-                refreshing: &self.refreshing,
-                in_flight_deadline_ms: &self.in_flight_deadline_ms,
+            let mut clear = ClearRefreshing {
+                interfaces: &self,
+                deadline_ms,
+                completed: false,
             };
+            self.begin_refresh(started_ms, deadline_ms);
             self.last_attempt_ms.store(started_ms, Release);
             let outcome = match fetch().await {
                 Ok(dump) => {
@@ -753,18 +998,18 @@ impl Interfaces {
             };
             match outcome {
                 Ok((dump, finished_ms)) => {
-                    // Clear the in-flight deadline before storing the fresh snapshot so readers
-                    // never pair the new state with the finished attempt's deadline.
-                    self.in_flight_deadline_ms.store(NEVER_MS, Release);
+                    // Atomically publish the new table, cleared in-flight deadline, fresh
+                    // validity window, and updated inventory report in one `State` swap.
                     self.apply_refresh_at(dump, finished_ms);
+                    clear.completed = true;
                     warned = false;
                 }
                 Err(e) => {
-                    // Mark both the restricted-listener mappings and the reported inventory
-                    // unavailable before clearing `in_flight_deadline_ms`: restricted listeners
-                    // fail closed, late results never republish stale mappings, and core must
-                    // not show stale data as current.
+                    // Atomically transition restricted-listener mappings and the reported
+                    // inventory to `Unavailable`, discarding late results so stale mappings
+                    // can never reopen during swaps.
                     self.mark_unavailable();
+                    clear.completed = true;
                     if !warned {
                         tracing::warn!(
                             "interface table unavailable ({}); listeners restricted by `interfaces` drop their queries",
@@ -995,8 +1240,8 @@ const IFA_LOCAL: u16 = 2;
 
 /// Validates a Linux `AF_MCTP` `RTM_NEWADDR` payload (`net/mctp/device.c:mctp_fill_addrinfo`):
 /// `ifaddrmsg` with `ifa_family == AF_MCTP`, `ifa_prefixlen == 0`, non-zero `ifa_index`, strict
-/// NLA framing, and a 1-byte `IFA_LOCAL` EID (since `netlink-packet-route` only accepts 4- or
-/// 16-byte `IFA_LOCAL` payloads).
+/// NLA framing, and matching 1-byte `IFA_LOCAL` and `IFA_ADDRESS` EIDs (since
+/// `netlink-packet-route` only accepts 4- or 16-byte address attributes).
 fn validate_mctp_address_payload(payload: &[u8]) -> Result<(), DecodeError> {
     let header = AddressHeader::parse(payload)?;
     if header.family != AddressFamily::Mctp {
@@ -1019,7 +1264,8 @@ fn validate_mctp_address_payload(payload: &[u8]) -> Result<(), DecodeError> {
     let mut tail = payload
         .get(ADDRESS_HEADER_LEN..)
         .ok_or_else(|| DecodeError::from("truncated AF_MCTP address payload"))?;
-    let mut saw_local_eid = false;
+    let mut local_eid: Option<u8> = None;
+    let mut addr_eid: Option<u8> = None;
     while !tail.is_empty() {
         let nla = NlaBuffer::new_checked(tail)?;
         let len = usize::from(nla.length());
@@ -1034,28 +1280,45 @@ fn validate_mctp_address_payload(payload: &[u8]) -> Result<(), DecodeError> {
         };
         match nla.kind() {
             IFA_LOCAL => {
-                if nla.value().len() != 1 {
+                let [eid] = nla.value() else {
                     return Err(DecodeError::from(format!(
                         "invalid AF_MCTP IFA_LOCAL length {}",
                         nla.value().len()
                     )));
+                };
+                if local_eid.is_some_and(|prev| prev != *eid) {
+                    return Err(DecodeError::from("conflicting duplicate AF_MCTP IFA_LOCAL EIDs"));
                 }
-                saw_local_eid = true;
+                local_eid = Some(*eid);
             }
-            IFA_ADDRESS if nla.value().len() != 1 => {
-                return Err(DecodeError::from(format!(
-                    "invalid AF_MCTP IFA_ADDRESS length {}",
-                    nla.value().len()
-                )));
+            IFA_ADDRESS => {
+                let [eid] = nla.value() else {
+                    return Err(DecodeError::from(format!(
+                        "invalid AF_MCTP IFA_ADDRESS length {}",
+                        nla.value().len()
+                    )));
+                };
+                if addr_eid.is_some_and(|prev| prev != *eid) {
+                    return Err(DecodeError::from(
+                        "conflicting duplicate AF_MCTP IFA_ADDRESS EIDs",
+                    ));
+                }
+                addr_eid = Some(*eid);
             }
             _ => {}
         }
         tail = &tail[step..];
     }
-    if !saw_local_eid {
-        return Err(DecodeError::from("AF_MCTP address missing 1-byte IFA_LOCAL EID"));
+    match (local_eid, addr_eid) {
+        (Some(local), Some(addr)) if local == addr => Ok(()),
+        (Some(local), Some(addr)) => Err(DecodeError::from(format!(
+            "mismatched AF_MCTP IFA_LOCAL ({local}) and IFA_ADDRESS ({addr}) EIDs"
+        ))),
+        (None, _) => Err(DecodeError::from("AF_MCTP address missing 1-byte IFA_LOCAL EID")),
+        (_, None) => Err(DecodeError::from(
+            "AF_MCTP address missing 1-byte IFA_ADDRESS EID",
+        )),
     }
-    Ok(())
 }
 
 /// Wire message type for rtnetlink dumps: delegates every standard route message to
@@ -1270,10 +1533,8 @@ impl AddrCollector<'_> {
         &mut self,
         msg: &AddressMessage,
         expected_family: AddressFamily,
-    ) -> anyhow::Result<Option<ParsedAddress>> {
-        let Some(parsed) = parse_address_for_family(msg, expected_family)? else {
-            return Ok(None);
-        };
+    ) -> anyhow::Result<ParsedAddress> {
+        let parsed = parse_address_for_family(msg, expected_family)?;
         let ParsedAddress {
             index,
             local,
@@ -1301,7 +1562,7 @@ impl AddrCollector<'_> {
                 self.table.nets.push(net_entry);
             }
         }
-        Ok(Some(parsed))
+        Ok(parsed)
     }
 }
 
@@ -1628,9 +1889,7 @@ where
                     // through `PF_UNSPEC` `rtnl_dump_all`, returning the host's IPv4 records.
                     // Validate every record strictly as a real `AF_INET` address matching the
                     // IPv4 inventory just collected without re-inserting it.
-                    let Some(parsed) = parse_address_for_family(&a, AddressFamily::Inet)? else {
-                        anyhow::bail!("{what} IPv4 fallback record has no address");
-                    };
+                    let parsed = parse_address_for_family(&a, AddressFamily::Inet)?;
                     let matcher = v4_fallback.get_or_insert_with(|| V4FallbackMatcher::new(expected_v4));
                     matcher.observe(parsed, what)?;
                     Ok(())
@@ -1639,9 +1898,8 @@ where
                     if v4_fallback.is_some() || saw_mctp_fallback {
                         anyhow::bail!("{what} dump mixed fallback and {:?} records", a.header.family);
                     }
-                    if let Some(parsed) = collector.record(&a, expected_family)?
-                        && let AddressFamilyPass::Ipv4(evidence) = pass
-                    {
+                    let parsed = collector.record(&a, expected_family)?;
+                    if let AddressFamilyPass::Ipv4(evidence) = pass {
                         evidence.record(parsed);
                     }
                     saw_requested_family = true;
@@ -1986,12 +2244,6 @@ mod tests {
             ),
             // Normal IPv6 carries only IFA_ADDRESS.
             addr_msg(2, 64, vec![AddressAttribute::Address(lan6)]),
-            // Non-address metadata only: ignored.
-            {
-                let mut m = addr_msg(2, 24, vec![AddressAttribute::Label("br0".into())]);
-                m.header.family = AddressFamily::Inet;
-                m
-            },
         ];
         let mut collector = AddrCollector {
             table: &mut t,
@@ -2004,6 +2256,13 @@ mod tests {
         for msg in &messages {
             collector.record(msg, msg.header.family).unwrap();
         }
+        // Endpoint-less ordinary address records fail closed rather than being ignored.
+        let mut metadata_only = addr_msg(2, 24, vec![AddressAttribute::Label("br0".into())]);
+        metadata_only.header.family = AddressFamily::Inet;
+        assert!(
+            collector.record(&metadata_only, AddressFamily::Inet).is_err(),
+            "endpoint-less ordinary IPv4 address message must fail closed"
+        );
         assert!(!collector.report_truncated);
         assert!(!collector.local_addrs_truncated);
 
@@ -4018,25 +4277,82 @@ mod tests {
             "must reject AF_INET record inside AF_INET6 dump when AF_INET dump was empty"
         );
 
-        // Valid family + prefix_len with metadata-only label (no IFA_LOCAL/IFA_ADDRESS) is ignored.
-        let metadata_only = dump_on_socket(FakeNetlinkSocket::scripted(
-            clean_links,
-            move |seq| {
+        // Ordinary AF_INET and AF_INET6 records with no endpoints (neither IFA_LOCAL nor
+        // IFA_ADDRESS), interface index 0, or conflicting duplicate endpoint attributes fail
+        // closed rather than being silently ignored (matching Linux `inet_fill_ifaddr` /
+        // `inet6_fill_ifaddr`, which never emit endpoint-less or index-0 address records).
+        let incomplete_ordinary_v4: Vec<(&str, AddressMessage)> = vec![
+            ("AF_INET metadata-only label with no IFA_LOCAL/IFA_ADDRESS", {
                 let mut m = addr_msg(2, 24, vec![AddressAttribute::Label("br0".into())]);
                 m.header.family = AddressFamily::Inet;
-                let mut nl = NetlinkMessage::from(RouteNetlinkMessage::NewAddress(m));
+                m
+            }),
+            (
+                "AF_INET record with interface index 0",
+                addr_msg(
+                    0,
+                    24,
+                    vec![AddressAttribute::Address(lan4), AddressAttribute::Local(lan4)],
+                ),
+            ),
+            (
+                "AF_INET record with conflicting duplicate IFA_LOCAL",
+                addr_msg(
+                    2,
+                    24,
+                    vec![AddressAttribute::Local(lan4), AddressAttribute::Local(unmatched4)],
+                ),
+            ),
+        ];
+        for (label, bad_msg) in incomplete_ordinary_v4 {
+            let res = dump_on_socket(FakeNetlinkSocket::scripted(
+                clean_links,
+                move |seq| {
+                    let mut nl = NetlinkMessage::from(RouteNetlinkMessage::NewAddress(bad_msg));
+                    nl.header.flags = NLM_F_MULTIPART;
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        encode_nlmsg(nl, seq),
+                        encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                    ]))]
+                },
+                one_v6,
+            ))
+            .await;
+            assert!(res.is_err(), "must fail closed on {label}");
+        }
+
+        let other6: IpAddr = "fd00::2".parse().unwrap();
+        let incomplete_ordinary_v6: Vec<(&str, AddressMessage)> = vec![
+            ("AF_INET6 metadata-only record with no IFA_LOCAL/IFA_ADDRESS", {
+                let mut m = addr_msg(2, 64, vec![]);
+                m.header.family = AddressFamily::Inet6;
+                m
+            }),
+            (
+                "AF_INET6 record with interface index 0",
+                addr_msg(0, 64, vec![AddressAttribute::Address(lan6)]),
+            ),
+            (
+                "AF_INET6 record with conflicting duplicate IFA_ADDRESS",
+                addr_msg(
+                    2,
+                    64,
+                    vec![AddressAttribute::Address(lan6), AddressAttribute::Address(other6)],
+                ),
+            ),
+        ];
+        for (label, bad_msg) in incomplete_ordinary_v6 {
+            let res = dump_on_socket(FakeNetlinkSocket::scripted(clean_links, one_v4, move |seq| {
+                let mut nl = NetlinkMessage::from(RouteNetlinkMessage::NewAddress(bad_msg));
                 nl.header.flags = NLM_F_MULTIPART;
                 vec![FakeRecv::Datagram(concat_aligned(&[
                     encode_nlmsg(nl, seq),
                     encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
                 ]))]
-            },
-            one_v6,
-        ))
-        .await
-        .expect("family-valid metadata-only address message is ignored cleanly");
-        assert_eq!(metadata_only.table.addrs.len(), 1);
-        assert_eq!(metadata_only.table.addrs.get(&lan6), Some(&2));
+            }))
+            .await;
+            assert!(res.is_err(), "must fail closed on {label}");
+        }
 
         // 8. Single cumulative MAX_ENTRIES cap shared across IPv4 + IPv6 dumps.
         let make_v4_batch = |count: u32| {
@@ -5589,10 +5905,13 @@ mod tests {
         raw
     }
 
-    /// Standard kernel `mctp_fill_addrinfo` wire frame (`nla_put_u8(skb, IFA_LOCAL, eid)` ->
-    /// 5-byte NLA padded to 8 bytes).
+    /// Kernel-shaped `mctp_fill_addrinfo` wire frame (`net/mctp/device.c`): emits both
+    /// `nla_put_u8(skb, IFA_LOCAL, eid)` and `nla_put_u8(skb, IFA_ADDRESS, eid)` with the same
+    /// 1-byte EID (each a 5-byte NLA padded to 8 bytes).
     fn mctp_addr_frame(index: u32, eid: u8, flags: u16, seq: u32) -> Vec<u8> {
-        mctp_raw_addr_frame(index, 0, &encode_nla(IFA_LOCAL, &[eid]), flags, seq)
+        let mut nlas = encode_nla(IFA_LOCAL, &[eid]);
+        nlas.extend_from_slice(&encode_nla(IFA_ADDRESS, &[eid]));
+        mctp_raw_addr_frame(index, 0, &nlas, flags, seq)
     }
 
     #[tokio::test]
@@ -5649,12 +5968,14 @@ mod tests {
 
         // 1. Realistic IPv4-only Linux host (`ipv6.disable=1` + `CONFIG_MCTP=y`): `AF_INET6`
         // falls through `PF_UNSPEC` `rtnl_dump_all`, emitting the complete `AF_INET` inventory
-        // followed by `AF_MCTP` `mctp_fill_addrinfo` 1-byte `IFA_LOCAL` EIDs and clean `DONE(0)`.
+        // followed by kernel-shaped `AF_MCTP` `mctp_fill_addrinfo` records (matching 1-byte
+        // `IFA_LOCAL` + `IFA_ADDRESS` EIDs) and clean `DONE(0)`.
         for (label, v6_fallback) in [
             (
                 "IPv4 then MCTP (kernel rtnl_dump_all order, multiple EIDs)",
                 Box::new(move |seq| {
                     let mut with_flags = encode_nla(IFA_LOCAL, &[9]);
+                    with_flags.extend_from_slice(&encode_nla(IFA_ADDRESS, &[9]));
                     with_flags.extend_from_slice(&encode_nla(8, &0u32.to_ne_bytes()));
                     vec![FakeRecv::Datagram(concat_aligned(&[
                         encode_nlmsg(
@@ -5685,10 +6006,12 @@ mod tests {
                 }) as ExchangeFn,
             ),
             (
-                "MCTP (unpadded 5-byte NLA) before complete IPv4 fallback",
+                "MCTP (unpadded trailing 5-byte IFA_ADDRESS NLA) before complete IPv4 fallback",
                 Box::new(move |seq| {
+                    let mut unpadded_tail = encode_nla(IFA_LOCAL, &[12]);
+                    unpadded_tail.extend_from_slice(&[5, 0, 1, 0, 12]);
                     vec![FakeRecv::Datagram(concat_aligned(&[
-                        mctp_raw_addr_frame(7, 0, &[5, 0, 2, 0, 12], NLM_F_MULTIPART, seq),
+                        mctp_raw_addr_frame(7, 0, &unpadded_tail, NLM_F_MULTIPART, seq),
                         encode_nlmsg(
                             addr_nlmsg(
                                 2,
@@ -5881,7 +6204,7 @@ mod tests {
                 }),
             ),
             (
-                "malformed AF_MCTP with 4-byte IFA_LOCAL",
+                "malformed AF_MCTP missing IFA_ADDRESS (IFA_LOCAL only)",
                 Box::new(move |seq| {
                     vec![FakeRecv::Datagram(concat_aligned(&[
                         encode_nlmsg(
@@ -5905,13 +6228,166 @@ mod tests {
                             ),
                             seq,
                         ),
-                        mctp_raw_addr_frame(
-                            7,
-                            0,
-                            &encode_nla(IFA_LOCAL, &[192, 168, 1, 1]),
-                            NLM_F_MULTIPART,
+                        mctp_raw_addr_frame(7, 0, &encode_nla(IFA_LOCAL, &[8]), NLM_F_MULTIPART, seq),
+                        encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                    ]))]
+                }),
+            ),
+            (
+                "malformed AF_MCTP missing IFA_LOCAL (IFA_ADDRESS only)",
+                Box::new(move |seq| {
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        encode_nlmsg(
+                            addr_nlmsg(
+                                2,
+                                24,
+                                vec![AddressAttribute::Address(lan4), AddressAttribute::Local(lan4)],
+                                NLM_F_MULTIPART,
+                            ),
                             seq,
                         ),
+                        encode_nlmsg(
+                            addr_nlmsg(
+                                4,
+                                32,
+                                vec![
+                                    AddressAttribute::Address(ppp_peer),
+                                    AddressAttribute::Local(ppp_local),
+                                ],
+                                NLM_F_MULTIPART,
+                            ),
+                            seq,
+                        ),
+                        mctp_raw_addr_frame(7, 0, &encode_nla(IFA_ADDRESS, &[8]), NLM_F_MULTIPART, seq),
+                        encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                    ]))]
+                }),
+            ),
+            (
+                "malformed AF_MCTP with mismatched IFA_LOCAL and IFA_ADDRESS EIDs",
+                Box::new(move |seq| {
+                    let mut nlas = encode_nla(IFA_LOCAL, &[8]);
+                    nlas.extend_from_slice(&encode_nla(IFA_ADDRESS, &[9]));
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        encode_nlmsg(
+                            addr_nlmsg(
+                                2,
+                                24,
+                                vec![AddressAttribute::Address(lan4), AddressAttribute::Local(lan4)],
+                                NLM_F_MULTIPART,
+                            ),
+                            seq,
+                        ),
+                        encode_nlmsg(
+                            addr_nlmsg(
+                                4,
+                                32,
+                                vec![
+                                    AddressAttribute::Address(ppp_peer),
+                                    AddressAttribute::Local(ppp_local),
+                                ],
+                                NLM_F_MULTIPART,
+                            ),
+                            seq,
+                        ),
+                        mctp_raw_addr_frame(7, 0, &nlas, NLM_F_MULTIPART, seq),
+                        encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                    ]))]
+                }),
+            ),
+            (
+                "malformed AF_MCTP with 4-byte IFA_LOCAL",
+                Box::new(move |seq| {
+                    let mut nlas = encode_nla(IFA_LOCAL, &[192, 168, 1, 1]);
+                    nlas.extend_from_slice(&encode_nla(IFA_ADDRESS, &[8]));
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        encode_nlmsg(
+                            addr_nlmsg(
+                                2,
+                                24,
+                                vec![AddressAttribute::Address(lan4), AddressAttribute::Local(lan4)],
+                                NLM_F_MULTIPART,
+                            ),
+                            seq,
+                        ),
+                        encode_nlmsg(
+                            addr_nlmsg(
+                                4,
+                                32,
+                                vec![
+                                    AddressAttribute::Address(ppp_peer),
+                                    AddressAttribute::Local(ppp_local),
+                                ],
+                                NLM_F_MULTIPART,
+                            ),
+                            seq,
+                        ),
+                        mctp_raw_addr_frame(7, 0, &nlas, NLM_F_MULTIPART, seq),
+                        encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                    ]))]
+                }),
+            ),
+            (
+                "malformed AF_MCTP with 4-byte IFA_ADDRESS",
+                Box::new(move |seq| {
+                    let mut nlas = encode_nla(IFA_LOCAL, &[8]);
+                    nlas.extend_from_slice(&encode_nla(IFA_ADDRESS, &[192, 168, 1, 1]));
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        encode_nlmsg(
+                            addr_nlmsg(
+                                2,
+                                24,
+                                vec![AddressAttribute::Address(lan4), AddressAttribute::Local(lan4)],
+                                NLM_F_MULTIPART,
+                            ),
+                            seq,
+                        ),
+                        encode_nlmsg(
+                            addr_nlmsg(
+                                4,
+                                32,
+                                vec![
+                                    AddressAttribute::Address(ppp_peer),
+                                    AddressAttribute::Local(ppp_local),
+                                ],
+                                NLM_F_MULTIPART,
+                            ),
+                            seq,
+                        ),
+                        mctp_raw_addr_frame(7, 0, &nlas, NLM_F_MULTIPART, seq),
+                        encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                    ]))]
+                }),
+            ),
+            (
+                "malformed AF_MCTP with conflicting duplicate IFA_LOCAL EIDs",
+                Box::new(move |seq| {
+                    let mut nlas = encode_nla(IFA_LOCAL, &[8]);
+                    nlas.extend_from_slice(&encode_nla(IFA_LOCAL, &[9]));
+                    nlas.extend_from_slice(&encode_nla(IFA_ADDRESS, &[8]));
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        encode_nlmsg(
+                            addr_nlmsg(
+                                2,
+                                24,
+                                vec![AddressAttribute::Address(lan4), AddressAttribute::Local(lan4)],
+                                NLM_F_MULTIPART,
+                            ),
+                            seq,
+                        ),
+                        encode_nlmsg(
+                            addr_nlmsg(
+                                4,
+                                32,
+                                vec![
+                                    AddressAttribute::Address(ppp_peer),
+                                    AddressAttribute::Local(ppp_local),
+                                ],
+                                NLM_F_MULTIPART,
+                            ),
+                            seq,
+                        ),
+                        mctp_raw_addr_frame(7, 0, &nlas, NLM_F_MULTIPART, seq),
                         encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
                     ]))]
                 }),
@@ -5919,6 +6395,8 @@ mod tests {
             (
                 "malformed AF_MCTP with non-zero prefix_len",
                 Box::new(move |seq| {
+                    let mut nlas = encode_nla(IFA_LOCAL, &[8]);
+                    nlas.extend_from_slice(&encode_nla(IFA_ADDRESS, &[8]));
                     vec![FakeRecv::Datagram(concat_aligned(&[
                         encode_nlmsg(
                             addr_nlmsg(
@@ -5941,7 +6419,7 @@ mod tests {
                             ),
                             seq,
                         ),
-                        mctp_raw_addr_frame(7, 8, &encode_nla(IFA_LOCAL, &[8]), NLM_F_MULTIPART, seq),
+                        mctp_raw_addr_frame(7, 8, &nlas, NLM_F_MULTIPART, seq),
                         encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
                     ]))]
                 }),
@@ -6543,5 +7021,164 @@ mod tests {
         assert_eq!(ifs.local_membership(ext4), LocalMembership::NotLocal);
         assert!(!crate::bypass::allowable_ip(old_own4, &ifs));
         assert!(crate::bypass::allowable_ip(ext4, &ifs));
+    }
+
+    #[tokio::test]
+    async fn coherent_state_swaps_never_reopen_stale_admission_on_start_timeout_or_cancel() {
+        let lan4: IpAddr = "192.168.1.1".parse().unwrap();
+        let wan4: IpAddr = "192.168.5.1".parse().unwrap();
+
+        // 1. Starting a refresh after MAX_MAPPING_AGE expiry collapses into `Unavailable` and
+        // never reopens stale admission while in flight; canceling an in-flight refresh after
+        // `DUMP_TIMEOUT` also stays `Unavailable` even while `valid_until_ms` is still far ahead.
+        let ifs = Interfaces::with_manual_clock();
+        let attempts = Arc::new(AtomicU64::new(0));
+        let round2_started = Arc::new(Notify::new());
+        let round2_release = Arc::new(Notify::new());
+        let round4_started = Arc::new(Notify::new());
+        let periodic = Arc::new(Notify::new());
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let a = Arc::clone(&attempts);
+        let r2_start = Arc::clone(&round2_started);
+        let r2_rel = Arc::clone(&round2_release);
+        let r4_start = Arc::clone(&round4_started);
+        let p = Arc::clone(&periodic);
+        let task = tokio::spawn(Arc::clone(&ifs).run_with(
+            move || {
+                let n = a.fetch_add(1, Relaxed);
+                let r2_start = Arc::clone(&r2_start);
+                let r2_rel = Arc::clone(&r2_rel);
+                let r4_start = Arc::clone(&r4_start);
+                async move {
+                    match n {
+                        0 => Ok(dump_for(vec![link(2, "br0")], vec![(lan4, 24, 2)])),
+                        1 => {
+                            r2_start.notify_one();
+                            r2_rel.notified().await;
+                            Err(anyhow::anyhow!("simulated netlink error"))
+                        }
+                        2 => Ok(dump_for(vec![link(5, "wan0")], vec![(wan4, 24, 5)])),
+                        _ => {
+                            r4_start.notify_one();
+                            std::future::pending().await
+                        }
+                    }
+                }
+            },
+            move || {
+                done_tx.send(()).ok();
+                let p = Arc::clone(&p);
+                async move { p.notified().await }
+            },
+        ));
+
+        // Round 1 succeeds at t = 0 (`valid_until = 35s`).
+        done_rx.recv().await.unwrap();
+        assert!(ifs.available());
+        assert_eq!(ifs.name_of(2).as_deref(), Some("br0"));
+
+        // Expire past MAX_MAPPING_AGE (`t = 35_001ms`), then start Round 2 via lookup miss.
+        ifs.clock.advance(MAX_MAPPING_AGE + Duration::from_millis(1));
+        assert!(!ifs.available());
+        assert_eq!(ifs.name_of(2), None);
+        round2_started.notified().await;
+        assert_eq!(attempts.load(Relaxed), 2);
+        // While Round 2 is in flight, stale admission MUST stay closed (never reopened by start).
+        assert!(!ifs.available());
+        assert!(!ifs.snapshot().available());
+        assert_eq!(ifs.snapshot().name_of(2), None);
+        assert!(!ifs.report().unwrap().available);
+        assert!(ifs.is_local(lan4));
+        assert!(ifs.is_local_broadcast(Ipv4Addr::new(192, 168, 1, 255)));
+
+        // Round 2 fails cleanly; state remains unavailable.
+        round2_release.notify_one();
+        done_rx.recv().await.unwrap();
+        assert!(!ifs.available());
+
+        // Round 3 succeeds at `t = 38_001ms` (`valid_until = 73_001ms`), replacing `br0` with `wan0`.
+        ifs.clock.advance(Duration::from_secs(3));
+        assert_eq!(ifs.name_of(5), None);
+        done_rx.recv().await.unwrap();
+        assert_eq!(attempts.load(Relaxed), 3);
+        let snap = ifs.snapshot();
+        assert!(snap.available());
+        assert_eq!(snap.name_of(5).as_deref(), Some("wan0"));
+        assert_eq!(snap.name_of(2), None);
+        let (rep, stamp) = ifs.report_stamped();
+        assert_eq!(stamp.available, Some(true));
+        assert_eq!(rep.unwrap().items[0].name, "wan0");
+
+        // Advance 3s (`t = 41_001ms`, 32s left on `valid_until`), start Round 4 (`deadline = 46_001ms`).
+        ifs.clock.advance(Duration::from_secs(3));
+        assert_eq!(ifs.name_of(99), None);
+        round4_started.notified().await;
+        assert_eq!(attempts.load(Relaxed), 4);
+        // Advance 1ms past `DUMP_TIMEOUT` (`t = 46_002ms`): expired while `valid_until` is 27s away.
+        ifs.clock.advance(DUMP_TIMEOUT + Duration::from_millis(1));
+        assert!(!ifs.available());
+        assert!(!ifs.report().unwrap().available);
+
+        // Cancel the refresh task mid-flight: `ClearRefreshing::drop` MUST NOT reopen stale
+        // admission even though `valid_until_ms` is still 27s in the future!
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(!ifs.available());
+        assert!(!ifs.snapshot().available());
+        assert_eq!(ifs.name_of(5), None);
+        assert_eq!(ifs.interface_of(wan4), None);
+        assert!(!ifs.report().unwrap().available);
+        assert!(ifs.is_local(wan4));
+        assert!(ifs.is_local_broadcast(Ipv4Addr::new(192, 168, 5, 255)));
+
+        // 2. Canceling an in-flight refresh BEFORE `DUMP_TIMEOUT` caps `valid_until_ms` at the
+        // cancelled refresh's deadline rather than extending validity back to the old window.
+        let ifs2 = Interfaces::with_manual_clock();
+        let r2_started = Arc::new(Notify::new());
+        let p2 = Arc::new(Notify::new());
+        let (done2_tx, mut done2_rx) = tokio::sync::mpsc::unbounded_channel();
+        let attempts2 = Arc::new(AtomicU64::new(0));
+        let a2 = Arc::clone(&attempts2);
+        let r2_s = Arc::clone(&r2_started);
+        let p2_c = Arc::clone(&p2);
+        let task2 = tokio::spawn(Arc::clone(&ifs2).run_with(
+            move || {
+                let n = a2.fetch_add(1, Relaxed);
+                let r2_s = Arc::clone(&r2_s);
+                async move {
+                    if n == 0 {
+                        Ok(dump_for(vec![link(2, "br0")], vec![(lan4, 24, 2)]))
+                    } else {
+                        r2_s.notify_one();
+                        std::future::pending().await
+                    }
+                }
+            },
+            move || {
+                done2_tx.send(()).ok();
+                let p2_c = Arc::clone(&p2_c);
+                async move { p2_c.notified().await }
+            },
+        ));
+        done2_rx.recv().await.unwrap();
+        assert!(ifs2.available());
+
+        // Start Round 2 at t = 3s (`deadline = 8s`, while `valid_until = 35s`), abort at t = 4s.
+        ifs2.clock.advance(Duration::from_secs(3));
+        assert_eq!(ifs2.name_of(99), None);
+        r2_started.notified().await;
+        ifs2.clock.advance(Duration::from_secs(1));
+        assert!(ifs2.available());
+        task2.abort();
+        assert!(task2.await.unwrap_err().is_cancelled());
+
+        // Still fresh through t = 8s, then expires at t = 8_001ms (capped at `deadline`).
+        ifs2.clock.advance(Duration::from_secs(4));
+        assert!(ifs2.available());
+        ifs2.clock.advance(Duration::from_millis(1));
+        assert!(!ifs2.available());
+        assert!(!ifs2.report().unwrap().available);
+        assert_eq!(ifs2.name_of(2), None);
     }
 }
