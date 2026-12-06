@@ -58,7 +58,8 @@ function retireEpoch(track: JobsTrack, epoch: string) {
 }
 
 function notePendingForeign(track: JobsTrack, epoch: string) {
-  track.pendingForeign.delete(epoch);
+  // A read sent after this epoch first appeared can decide it across the whole burst.
+  if (track.pendingForeign.has(epoch)) return;
   track.pendingForeign.set(epoch, nextOrder());
   if (track.pendingForeign.size > MAX_PENDING_FOREIGN) {
     const oldest = track.pendingForeign.keys().next().value;

@@ -9,6 +9,8 @@ import { jobFrame } from "@/test/events";
 import { renderApp } from "@/test/render";
 import { applyEvent, resync, useEventStream, useJobReports } from "@/api/events";
 import { qk, useJobs } from "@/api/queries";
+import { acceptJobsHttpRead, applyJobsEvent } from "@/api/jobs-order";
+import { nextOrder } from "@/api/order";
 import type { JobsView } from "@/api/types";
 import { jobState } from "@/components/common/job-progress";
 import { socket, openSocket, reconnect, sleep } from "@/test/sockets";
@@ -259,6 +261,19 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
     heavy_failed: 0,
     heavy_running: null,
     ...overrides,
+  });
+
+  it("settles one foreign epoch with a read sent after its first frame", () => {
+    const qc = new QueryClient();
+    const current = view("current", 1);
+    qc.setQueryData(qk.jobs, acceptJobsHttpRead(qc, nextOrder(), current));
+    expect(applyJobsEvent(qc, view("buffered", 1))).toBe("reconcile");
+    const sent = nextOrder();
+    for (let seq = 2; seq <= 5; ++seq) applyJobsEvent(qc, view("buffered", seq));
+    qc.setQueryData(qk.jobs, acceptJobsHttpRead(qc, sent, current));
+    expect(applyJobsEvent(qc, view("buffered", 6))).toBe("skipped");
+    expect(qc.getQueryData(qk.jobs)).toEqual(current);
+    qc.clear();
   });
 
   it("rejects multiple delayed equal-counter frames at first open and reconnect with zero extra reads while keeping lifecycle reports, invalidations and newer equal-counter frames live", async () => {
