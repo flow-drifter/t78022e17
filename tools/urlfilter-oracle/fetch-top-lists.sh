@@ -1158,11 +1158,11 @@ capture_recovery_backup_manifest_anchored() { # missing-kind arg-base out-copy d
 
 make_hold_copy() { # src-dir hold-dir
 	mhc_src="$1"; mhc_hold="$2"
-	ln -- "$mhc_src/$MANIFEST_NAME" "$mhc_hold/$MANIFEST_NAME" 2>/dev/null || cp -p -- "$mhc_src/$MANIFEST_NAME" "$mhc_hold/$MANIFEST_NAME"
+	ln -- "$mhc_src/$MANIFEST_NAME" "$mhc_hold/$MANIFEST_NAME" 2>/dev/null || cp -p -- "$mhc_src/$MANIFEST_NAME" "$mhc_hold/$MANIFEST_NAME" || return 1
 	while IFS= read -r mhc_entry || [ -n "$mhc_entry" ]; do
 		[ -n "$mhc_entry" ] || continue
 		mhc_name="${mhc_entry%% *}"
-		ln -- "$mhc_src/$mhc_name" "$mhc_hold/$mhc_name" 2>/dev/null || cp -p -- "$mhc_src/$mhc_name" "$mhc_hold/$mhc_name"
+		ln -- "$mhc_src/$mhc_name" "$mhc_hold/$mhc_name" 2>/dev/null || cp -p -- "$mhc_src/$mhc_name" "$mhc_hold/$mhc_name" || return 1
 	done <<-EOF
 		$LISTS
 	EOF
