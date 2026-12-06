@@ -2559,6 +2559,31 @@ fn static_and_exempt_full_set_refills_immediately_after_each_delete_round() {
 }
 
 #[test]
+fn successful_refills_can_unlock_more_delete_rounds_than_the_transport_retry_limit() {
+    let mut g = unifi("filter-block-all-reject.rules");
+    let mut r = lan();
+    let mut entries: Vec<String> = (1..=4).map(|n| format!("10.{n}.0.0/24")).collect();
+    entries.push("192.0.2.1/32".into());
+    for i in 0..(STATIC_MAX as usize - 5) {
+        entries.push(format!("10.10.{}.{}/32", i >> 8, i & 255));
+    }
+    r.always_reachable = entries;
+    assert!(g.apply(&r).rules_ok);
+
+    r.always_reachable.remove(4);
+    for (i, entry) in r.always_reachable[..4].iter_mut().enumerate() {
+        *entry = format!("10.{}.0.1/32", i + 1);
+    }
+    let resp = g.apply(&r);
+    assert!(resp.rules_ok && resp.pending.is_empty(), "{resp:?}");
+    let installed: std::collections::HashSet<_> =
+        g.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
+    let desired = r.always_reachable.iter().map(|cidr| net(cidr)).collect();
+    assert_eq!(installed.len(), r.always_reachable.len());
+    assert_eq!(installed, desired);
+}
+
+#[test]
 fn full_set_prefers_disjoint_deletes_recomputes_refill_deps_and_single_swaps_when_unavoidable() {
     use picket_edge_helper::fake::CtlLog;
     use picket_edge_helper::ipset::IpsetError;

@@ -860,14 +860,13 @@ impl<B: Backend> Engine<B> {
                 *overlapping_dels = still_overlapping;
             }
         }
-        if disjoint_dels.is_empty() {
+        let Some(reason) = unresolved_transport else {
+            // A successful refill can make more deletions eligible for their first attempt.
             *del_retries = 0;
             return true;
-        }
+        };
         if should_stop_static_retry(*del_retries, resolved, st.transport_failed) {
-            if let Some(reason) = unresolved_transport {
-                st.failed.get_or_insert(reason);
-            }
+            st.failed.get_or_insert(reason);
             return false;
         }
         *del_retries += 1;
