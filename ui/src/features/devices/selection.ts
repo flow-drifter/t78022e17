@@ -433,18 +433,31 @@ export interface CompiledProfileAdmission {
   v4Pieces: readonly (readonly V4Interval[])[];
   /** Shared sorted disjoint native IPv6 interval pieces (`::ffff:0:0/96` excluded). */
   v6Pieces: readonly (readonly V6Interval[])[];
+  /** Shared MAC sets admitted by this profile (never duplicates shared large MAC banks across profiles). */
+  macPieces: readonly ReadonlySet<string>[];
+  /** Sum of piece sizes across `macPieces` (O(1) non-empty check and iteration upper bound). */
+  macUpperBound: number;
   /** Coalesced, sorted, disjoint IPv4 intervals (lazily materialized on demand while sharing unmerged interval objects). */
   readonly v4Intervals: readonly V4Interval[];
   /** Coalesced, sorted, disjoint native IPv6 intervals (lazily materialized on demand while sharing unmerged interval objects). */
   readonly v6Intervals: readonly V6Interval[];
-  macs: ReadonlySet<string>;
+  /** Combined MAC set (lazily materialized on demand and shared across identical MAC-source sets). */
+  readonly macs: ReadonlySet<string>;
   admitsAllV4: boolean;
   admitsAllV6: boolean;
   hasUnknownNetworks: boolean;
-  /** Lazily cached check for at least one MAC in `macs` not owned by any client entry. */
+  /** Lazily cached check for at least one MAC in `macPieces` not owned by any client entry. */
   hasUnconfiguredMac?: boolean;
-  /** Lazily cached set of MACs in `macs` not owned by any client entry. */
+  /** Lazily cached set of MACs in `macPieces` not owned by any client entry. */
   unconfiguredMacs?: Set<string>;
+}
+
+/** Whether any shared MAC piece in `rule.macPieces` contains normalized `mac`. */
+export function ruleHasMac(rule: CompiledProfileAdmission, mac: string): boolean {
+  for (const piece of rule.macPieces) {
+    if (piece.has(mac)) return true;
+  }
+  return false;
 }
 
 interface ParsedSourcePiece {
@@ -459,6 +472,7 @@ const EMPTY_V4_INTERVALS: readonly V4Interval[] = [];
 const EMPTY_V6_INTERVALS: readonly V6Interval[] = [];
 const EMPTY_V4_PIECES: readonly (readonly V4Interval[])[] = [];
 const EMPTY_V6_PIECES: readonly (readonly V6Interval[])[] = [];
+const EMPTY_MAC_PIECES: readonly ReadonlySet<string>[] = [];
 const ALL_V4_INTERVALS: readonly V4Interval[] = [ALL_V4_INTERVAL];
 const ALL_V4_PIECES: readonly (readonly V4Interval[])[] = [ALL_V4_INTERVALS];
 const NATIVE_V6_PIECES: readonly (readonly V6Interval[])[] = [NATIVE_V6_INTERVALS];
@@ -500,6 +514,8 @@ const DENY_ALL_RULE: CompiledProfileAdmission = {
   kind: "none",
   v4Pieces: EMPTY_V4_PIECES,
   v6Pieces: EMPTY_V6_PIECES,
+  macPieces: EMPTY_MAC_PIECES,
+  macUpperBound: 0,
   v4Intervals: EMPTY_V4_INTERVALS,
   v6Intervals: EMPTY_V6_INTERVALS,
   macs: EMPTY_MAC_SET,
@@ -509,7 +525,7 @@ const DENY_ALL_RULE: CompiledProfileAdmission = {
   hasUnconfiguredMac: false,
 };
 
-interface MissingAddressRangeIndex {
+export interface MissingAddressRangeIndex {
   /** Up to 2 distinct profiles whose range clients admit at least one IP in their owned ranges. */
   ipProfiles: string[];
   /** Up to 2 distinct profiles whose range clients admit an unconfigured MAC. */
@@ -530,17 +546,18 @@ export class CompiledAdmissions {
   private readonly cache = new Map<string, CompiledProfileAdmission | null>();
   /** Shares compiled rules across profiles with identical canonical `admitted_sources` reference sets. */
   private readonly ruleBySourceKey = new Map<string, CompiledProfileAdmission>();
-  /** Shares merged small IPv4/IPv6 piece arrays across profiles with identical small-piece ref subsets. */
+  /** Shares merged small IPv4/IPv6/MAC piece arrays across profiles with identical small-piece ref subsets. */
   private readonly smallV4ByRefKey = new Map<string, readonly V4Interval[]>();
   private readonly smallV6ByRefKey = new Map<string, readonly V6Interval[]>();
+  private readonly smallMacsByRefKey = new Map<string, ReadonlySet<string>>();
   /** Lazily caches materialized `v4Intervals`/`v6Intervals` across profiles with identical IP-contributing refs. */
   private readonly v4IntervalsByRefKey = new Map<string, readonly V4Interval[]>();
   private readonly v6IntervalsByRefKey = new Map<string, readonly V6Interval[]>();
-  /** Shares compiled MAC sets across profiles with identical MAC-contributing refs (even when IP sources vary). */
+  /** Lazily caches materialized `macs` across profiles with identical MAC-contributing refs. */
   private readonly macsByRefKey = new Map<string, ReadonlySet<string>>();
-  /** Shares unconfigured-MAC checks across profiles sharing the same `ReadonlySet<string>`. */
-  private readonly hasUnconfByMacSet = new WeakMap<ReadonlySet<string>, boolean>();
-  private readonly unconfByMacSet = new WeakMap<ReadonlySet<string>, Set<string>>();
+  /** Shares unconfigured-MAC checks across profiles sharing individual `ReadonlySet<string>` pieces. */
+  private readonly hasUnconfByMacPiece = new WeakMap<ReadonlySet<string>, boolean>();
+  private readonly unconfByMacPiece = new WeakMap<ReadonlySet<string>, Set<string>>();
   private readonly clientPieceCache = new Map<string, ParsedSourcePiece>();
   private readonly networkPieceCache = new Map<string, ParsedSourcePiece>();
   private missingAddrIndex?: MissingAddressRangeIndex;
@@ -602,7 +619,7 @@ export class CompiledAdmissions {
     }
     const rule = this.getRule(profileId);
     if (rule === null || rule.kind === "none") return { status: "denied" };
-    if (mac !== null && rule.macs.has(mac)) return { status: "admitted" };
+    if (mac !== null && ruleHasMac(rule, mac)) return { status: "admitted" };
     if (ip !== null) {
       if (rule.kind === "all") return { status: "admitted" };
       if (
@@ -650,41 +667,59 @@ export class CompiledAdmissions {
     return native.every((iv) => v6PiecesContainRange(rule.v6Pieces, iv));
   }
 
-  /** Whether `rule.macs` contains at least one MAC not owned by any client entry (cached per shared MAC set). */
+  /** Whether `rule.macPieces` contains at least one MAC not owned by any client entry (cached per shared MAC piece). */
   hasUnconfiguredAdmittedMac(rule: CompiledProfileAdmission): boolean {
     if (rule.hasUnconfiguredMac !== undefined) return rule.hasUnconfiguredMac;
-    const cached = this.hasUnconfByMacSet.get(rule.macs);
-    if (cached !== undefined) {
-      rule.hasUnconfiguredMac = cached;
-      return cached;
-    }
-    for (const admittedMac of rule.macs) {
-      if (!this.compiled.macOwner.has(admittedMac)) {
-        this.hasUnconfByMacSet.set(rule.macs, true);
+    for (const piece of rule.macPieces) {
+      let pieceHas = this.hasUnconfByMacPiece.get(piece);
+      if (pieceHas === undefined) {
+        pieceHas = false;
+        for (const admittedMac of piece) {
+          if (!this.compiled.macOwner.has(admittedMac)) {
+            pieceHas = true;
+            break;
+          }
+        }
+        this.hasUnconfByMacPiece.set(piece, pieceHas);
+      }
+      if (pieceHas) {
         rule.hasUnconfiguredMac = true;
         return true;
       }
     }
-    this.hasUnconfByMacSet.set(rule.macs, false);
     rule.hasUnconfiguredMac = false;
     return false;
   }
 
-  /** Lazily caches the subset of `rule.macs` not owned by any client entry (shared per MAC set). */
+  /** Lazily caches the subset of `rule.macPieces` not owned by any client entry (reusing per-piece caches). */
   getUnconfiguredMacs(rule: CompiledProfileAdmission): ReadonlySet<string> {
     if (rule.unconfiguredMacs) return rule.unconfiguredMacs;
-    const cached = this.unconfByMacSet.get(rule.macs);
-    if (cached) {
-      rule.unconfiguredMacs = cached;
-      rule.hasUnconfiguredMac = cached.size > 0;
-      return cached;
+    if (rule.macPieces.length === 0) {
+      rule.hasUnconfiguredMac = false;
+      return EMPTY_MAC_SET;
+    }
+    const pieceUnconf = (piece: ReadonlySet<string>): Set<string> => {
+      const cached = this.unconfByMacPiece.get(piece);
+      if (cached) return cached;
+      const set = new Set<string>();
+      for (const admittedMac of piece) {
+        if (!this.compiled.macOwner.has(admittedMac)) set.add(admittedMac);
+      }
+      this.unconfByMacPiece.set(piece, set);
+      this.hasUnconfByMacPiece.set(piece, set.size > 0);
+      return set;
+    };
+    if (rule.macPieces.length === 1) {
+      const only = rule.macPieces[0];
+      const out = only ? pieceUnconf(only) : new Set<string>();
+      rule.unconfiguredMacs = out;
+      rule.hasUnconfiguredMac = out.size > 0;
+      return out;
     }
     const out = new Set<string>();
-    for (const admittedMac of rule.macs) {
-      if (!this.compiled.macOwner.has(admittedMac)) out.add(admittedMac);
+    for (const piece of rule.macPieces) {
+      for (const m of pieceUnconf(piece)) out.add(m);
     }
-    this.unconfByMacSet.set(rule.macs, out);
-    this.hasUnconfByMacSet.set(rule.macs, out.size > 0);
     rule.unconfiguredMacs = out;
     rule.hasUnconfiguredMac = out.size > 0;
     return out;
@@ -708,7 +743,7 @@ export class CompiledAdmissions {
     const rule = this.getRule(profileId);
     if (rule === null || rule.kind === "none") return { status: "no" };
     if (rule.kind === "all") return { status: "possible" };
-    if (mac !== null && rule.macs.has(mac)) return { status: "possible" };
+    if (mac !== null && ruleHasMac(rule, mac)) return { status: "possible" };
     if (mac === null && opts.allowUnconfiguredMac && this.hasUnconfiguredAdmittedMac(rule)) {
       return { status: "possible" };
     }
@@ -759,6 +794,11 @@ export class CompiledAdmissions {
       }
     }
     return null;
+  }
+
+  /** Returns the lazily indexed missing-address range fallback metadata for this compilation. */
+  missingAddressRangeIndex(): MissingAddressRangeIndex {
+    return this.getMissingAddressRangeIndex();
   }
 
   private getMissingAddressRangeIndex(): MissingAddressRangeIndex {
@@ -814,11 +854,13 @@ export class CompiledAdmissions {
       if (this.hasUnconfiguredAdmittedMac(rule)) {
         pushDistinct(unconfMacProfiles, pid);
       }
-      if (rule.macs.size > 0) {
-        for (const m of rule.macs) {
-          const list = macProfiles.get(m);
-          if (list) pushDistinct(list, pid);
-          else macProfiles.set(m, [pid]);
+      if (rule.macPieces.length > 0) {
+        for (const piece of rule.macPieces) {
+          for (const m of piece) {
+            const list = macProfiles.get(m);
+            if (list) pushDistinct(list, pid);
+            else macProfiles.set(m, [pid]);
+          }
         }
       }
       if (rule.hasUnknownNetworks) {
@@ -860,7 +902,7 @@ export class CompiledAdmissions {
       return { status: "admitted" };
     }
     if (macs.length > 0) {
-      const hits = macs.filter((m) => rule.macs.has(m)).length;
+      const hits = macs.filter((m) => ruleHasMac(rule, m)).length;
       if (hits > 0) {
         if (opts.macPresenceUncertain) return { status: "depends_on_mac", reason: "mac_or_range" };
         if (hits === macs.length) return { status: "admitted" };
@@ -1125,27 +1167,51 @@ export class CompiledAdmissions {
       }
     }
 
-    let macs: ReadonlySet<string>;
+    let macPieces: readonly ReadonlySet<string>[];
+    let macKey = "";
+    let macUpperBound = 0;
     if (macSources.length === 0) {
-      macs = EMPTY_MAC_SET;
+      macPieces = EMPTY_MAC_PIECES;
     } else if (macSources.length === 1) {
-      macs = macSources[0]?.macs ?? EMPTY_MAC_SET;
+      const only = macSources[0]?.macs ?? EMPTY_MAC_SET;
+      macPieces = only.size > 0 ? [only] : EMPTY_MAC_PIECES;
+      macUpperBound = only.size;
     } else {
-      const macKey = macSources.map((s) => s.key).join("\0");
-      const cachedMacs = this.macsByRefKey.get(macKey);
-      if (cachedMacs) {
-        macs = cachedMacs;
-      } else {
-        const mergedMacs = new Set<string>();
-        for (const s of macSources) {
-          for (const m of s.macs) mergedMacs.add(m);
+      macKey = macSources.map((s) => s.key).join("\0");
+      const largeMacs: ReadonlySet<string>[] = [];
+      const smallMacs: { key: string; macs: ReadonlySet<string> }[] = [];
+      for (const s of macSources) {
+        if (s.macs.size >= SHARED_PIECE_THRESHOLD) {
+          largeMacs.push(s.macs);
+          macUpperBound += s.macs.size;
+        } else {
+          smallMacs.push(s);
         }
-        this.macsByRefKey.set(macKey, mergedMacs);
-        macs = mergedMacs;
       }
+      if (smallMacs.length === 1) {
+        const only = smallMacs[0];
+        if (only) {
+          largeMacs.push(only.macs);
+          macUpperBound += only.macs.size;
+        }
+      } else if (smallMacs.length > 1) {
+        const smallKey = smallMacs.map((s) => s.key).join("\0");
+        let mergedSmall = this.smallMacsByRefKey.get(smallKey);
+        if (!mergedSmall) {
+          const combined = new Set<string>();
+          for (const s of smallMacs) {
+            for (const m of s.macs) combined.add(m);
+          }
+          mergedSmall = combined;
+          this.smallMacsByRefKey.set(smallKey, mergedSmall);
+        }
+        largeMacs.push(mergedSmall);
+        macUpperBound += mergedSmall.size;
+      }
+      macPieces = largeMacs;
     }
 
-    if (!admitsAllV4 && !admitsAllV6 && !hasUnknownNetworks && v4Pieces.length === 0 && v6Pieces.length === 0 && macs.size === 0) {
+    if (!admitsAllV4 && !admitsAllV6 && !hasUnknownNetworks && v4Pieces.length === 0 && v6Pieces.length === 0 && macPieces.length === 0) {
       this.ruleBySourceKey.set(sourceKey, DENY_ALL_RULE);
       this.cache.set(profileId, DENY_ALL_RULE);
       return DENY_ALL_RULE;
@@ -1153,12 +1219,16 @@ export class CompiledAdmissions {
 
     const v4Cache = this.v4IntervalsByRefKey;
     const v6Cache = this.v6IntervalsByRefKey;
+    const macCache = this.macsByRefKey;
     const v4RefKey = admitsAllV4 ? "" : v4Key;
     const v6RefKey = admitsAllV6 ? "" : v6Key;
+    const macRefKey = macKey;
     const compiledRule: CompiledProfileAdmission = {
       kind: admitsAllV4 && admitsAllV6 ? "all" : "rules",
       v4Pieces,
       v6Pieces,
+      macPieces,
+      macUpperBound,
       get v4Intervals(): readonly V4Interval[] {
         if (v4Pieces.length === 0) return EMPTY_V4_INTERVALS;
         if (v4Pieces.length === 1) return v4Pieces[0] ?? EMPTY_V4_INTERVALS;
@@ -1181,7 +1251,20 @@ export class CompiledAdmissions {
         if (v6RefKey) v6Cache.set(v6RefKey, merged);
         return merged;
       },
-      macs,
+      get macs(): ReadonlySet<string> {
+        if (macPieces.length === 0) return EMPTY_MAC_SET;
+        if (macPieces.length === 1) return macPieces[0] ?? EMPTY_MAC_SET;
+        if (macRefKey) {
+          const hit = macCache.get(macRefKey);
+          if (hit) return hit;
+        }
+        const merged = new Set<string>();
+        for (const piece of macPieces) {
+          for (const m of piece) merged.add(m);
+        }
+        if (macRefKey) macCache.set(macRefKey, merged);
+        return merged;
+      },
       admitsAllV4,
       admitsAllV6,
       hasUnknownNetworks,

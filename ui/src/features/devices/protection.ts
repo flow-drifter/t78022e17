@@ -33,6 +33,7 @@ import {
   namingForCompiled,
   rangeMatchesForIp,
   rangesIntersect,
+  ruleHasMac,
   type CompiledClients,
   type CompiledProfileAdmission,
   type SelectionContext,
@@ -460,11 +461,11 @@ function findPossibleRangeFallthrough(
       const macToProfiles = new Map<string, string[]>();
       for (const pid of sortedRangeProfileIds) {
         const rule = admissions.getRuleInfo(pid);
-        if (!rule || rule.kind !== "rules" || rule.macs.size === 0) continue;
-        if (rule.macs.size >= entryOwnedMacSet.size) {
+        if (!rule || rule.kind !== "rules" || rule.macPieces.length === 0) continue;
+        if (rule.macUpperBound >= entryOwnedMacSet.size) {
           let allHit = true;
           for (const m of entryOwnedMacSet) {
-            if (!rule.macs.has(m)) {
+            if (!ruleHasMac(rule, m)) {
               allHit = false;
               break;
             }
@@ -474,16 +475,21 @@ function findPossibleRangeFallthrough(
             continue;
           }
         }
-        if (rule.macs.size <= entryOwnedMacSet.size) {
-          for (const m of rule.macs) {
-            if (!entryOwnedMacSet.has(m)) continue;
-            const list = macToProfiles.get(m);
-            if (list) list.push(pid);
-            else macToProfiles.set(m, [pid]);
+        if (rule.macUpperBound <= entryOwnedMacSet.size) {
+          for (const piece of rule.macPieces) {
+            for (const m of piece) {
+              if (!entryOwnedMacSet.has(m)) continue;
+              const list = macToProfiles.get(m);
+              if (list) {
+                if (list[list.length - 1] !== pid) list.push(pid);
+              } else {
+                macToProfiles.set(m, [pid]);
+              }
+            }
           }
         } else {
           for (const m of entryOwnedMacSet) {
-            if (!rule.macs.has(m)) continue;
+            if (!ruleHasMac(rule, m)) continue;
             const list = macToProfiles.get(m);
             if (list) list.push(pid);
             else macToProfiles.set(m, [pid]);
@@ -1025,11 +1031,11 @@ function mergeHiddenMacAfter(
 }
 
 /**
- * Lazily builds an equivalence-class probe over ALL formerly unconfigured MACs newly claimed by
- * `draftIndex`. Grouping newly claimed MACs by their exact membership vector across every
- * MAC-admitting profile in `before` and `after` (in canonical sorted MAC order) guarantees exact,
- * input-order-independent semantics while staying O(1) per slot for typical configs and zero-cost
- * when no range-named seen device is present.
+ * Lazily builds a per-address bitset-partition probe over ALL formerly unconfigured MACs newly
+ * claimed by `draftIndex`. Instead of enumerating global representative MAC classes per device,
+ * each address only evaluates the admission predicates of entries and default actually on that
+ * address's `before` and `after` chains, partitioning all newly claimed MACs with compact word
+ * bitsets in canonical sorted MAC order and caching identical chain results across devices.
  */
 function buildNewlyOwnedMacProbe(
   beforeCompiled: CompiledClients,
@@ -1049,91 +1055,398 @@ function buildNewlyOwnedMacProbe(
   }
   if (newlyOwnedMacs.size === 0) return null;
 
-  let repMacs: string[] | null = null;
-  const getRepMacs = (): string[] => {
-    if (repMacs !== null) return repMacs;
-    const sortedNewMacs = [...newlyOwnedMacs].sort();
-    if (sortedNewMacs.length <= 1) {
-      repMacs = sortedNewMacs;
-      return repMacs;
-    }
-    const profileIds = new Set<string>();
-    for (const c of beforeCompiled.clients) {
-      if (c.profile) profileIds.add(c.profile);
-    }
-    for (const c of afterCompiled.clients) {
-      if (c.profile) profileIds.add(c.profile);
-    }
-    if (defaultProfile) profileIds.add(defaultProfile);
-    const sortedProfileIds = [...profileIds].sort();
+  type BitMask = "full" | "empty" | Uint32Array;
+  interface ChainBucket {
+    mask: BitMask;
+    outcome: SelectionOutcome;
+  }
 
-    const tagsByMac = new Map<string, string[]>();
-    const markHits = (tag: string, ruleMacs: ReadonlySet<string>) => {
-      if (ruleMacs.size <= newlyOwnedMacs.size) {
-        for (const m of ruleMacs) {
-          if (!newlyOwnedMacs.has(m)) continue;
-          const list = tagsByMac.get(m);
-          if (list) list.push(tag);
-          else tagsByMac.set(m, [tag]);
-        }
-      } else {
-        for (const m of newlyOwnedMacs) {
-          if (!ruleMacs.has(m)) continue;
-          const list = tagsByMac.get(m);
-          if (list) list.push(tag);
-          else tagsByMac.set(m, [tag]);
-        }
-      }
-    };
+  let sortedMacs: string[] | null = null;
+  let macIndex: Map<string, number> | null = null;
+  let words = 0;
+  let lastMask = 0;
 
-    for (let i = 0; i < sortedProfileIds.length; i++) {
-      const pid = sortedProfileIds[i];
-      if (!pid) continue;
-      if (beforeAdmissions.hasProfiles()) {
-        const bRule = beforeAdmissions.getRuleInfo(pid);
-        if (bRule && bRule.kind === "rules" && bRule.macs.size > 0) {
-          markHits(`b${i}`, bRule.macs);
-        }
-      }
-      if (afterAdmissions.hasProfiles()) {
-        const aRule = afterAdmissions.getRuleInfo(pid);
-        if (aRule && aRule.kind === "rules" && aRule.macs.size > 0) {
-          markHits(`a${i}`, aRule.macs);
-        }
-      }
+  const ensureIndex = (): { sorted: string[]; idxMap: Map<string, number> } => {
+    if (sortedMacs !== null && macIndex !== null) return { sorted: sortedMacs, idxMap: macIndex };
+    const sorted = [...newlyOwnedMacs].sort();
+    const idxMap = new Map<string, number>();
+    for (let i = 0; i < sorted.length; i++) {
+      const m = sorted[i];
+      if (m !== undefined) idxMap.set(m, i);
     }
-
-    const seenSig = new Set<string>();
-    const reps: string[] = [];
-    for (const m of sortedNewMacs) {
-      const sig = tagsByMac.get(m)?.join(",") ?? "";
-      if (!seenSig.has(sig)) {
-        seenSig.add(sig);
-        reps.push(m);
-      }
-    }
-    repMacs = reps;
-    return repMacs;
+    words = (sorted.length + 31) >>> 5;
+    const remBits = sorted.length & 31;
+    lastMask = remBits === 0 ? 0xffffffff : ((1 << remBits) - 1) >>> 0;
+    sortedMacs = sorted;
+    macIndex = idxMap;
+    return { sorted, idxMap };
   };
 
-  const slotCache = new Map<string, NewlyOwnedMacProbeResult>();
+  const maskSplit = (rem: BitMask, filter: BitMask): { hit: BitMask; miss: BitMask } => {
+    if (rem === "empty") return { hit: "empty", miss: "empty" };
+    if (filter === "empty") return { hit: "empty", miss: rem };
+    if (filter === "full") return { hit: rem, miss: "empty" };
+    if (rem === "full") {
+      const miss = new Uint32Array(words);
+      let anyMiss = false;
+      for (let w = 0; w < words; w++) {
+        const inv = ~(filter[w] ?? 0) & (w === words - 1 ? lastMask : 0xffffffff);
+        if (inv !== 0) {
+          miss[w] = inv >>> 0;
+          anyMiss = true;
+        }
+      }
+      return { hit: filter, miss: anyMiss ? miss : "empty" };
+    }
+    const hit = new Uint32Array(words);
+    const miss = new Uint32Array(words);
+    let anyHit = false;
+    let anyMiss = false;
+    for (let w = 0; w < words; w++) {
+      const r = rem[w] ?? 0;
+      if (r === 0) continue;
+      const f = filter[w] ?? 0;
+      const h = (r & f) >>> 0;
+      const ms = (r & ~f) >>> 0;
+      if (h !== 0) {
+        hit[w] = h;
+        anyHit = true;
+      }
+      if (ms !== 0) {
+        miss[w] = ms;
+        anyMiss = true;
+      }
+    }
+    return { hit: anyHit ? hit : "empty", miss: anyMiss ? miss : "empty" };
+  };
+
+  const masksIntersect = (a: BitMask, b: BitMask): boolean => {
+    if (a === "empty" || b === "empty") return false;
+    if (a === "full" || b === "full") return true;
+    for (let w = 0; w < words; w++) {
+      if (((a[w] ?? 0) & (b[w] ?? 0)) !== 0) return true;
+    }
+    return false;
+  };
+
+  const firstBit = (a: BitMask): number => {
+    if (a === "full") return 0;
+    if (a === "empty") return Number.POSITIVE_INFINITY;
+    for (let w = 0; w < words; w++) {
+      const v = a[w] ?? 0;
+      if (v !== 0) return (w << 5) + (31 - Math.clz32((v & -v) >>> 0));
+    }
+    return Number.POSITIVE_INFINITY;
+  };
+
+  const beforeBitsCache = new Map<string, BitMask>();
+  const afterBitsCache = new Map<string, BitMask>();
+  const getProfileBits = (admissions: CompiledAdmissions, cache: Map<string, BitMask>, profileId: string): BitMask => {
+    const cached = cache.get(profileId);
+    if (cached !== undefined) return cached;
+    if (!admissions.hasProfiles()) {
+      cache.set(profileId, "empty");
+      return "empty";
+    }
+    const rule = admissions.getRuleInfo(profileId);
+    if (!rule || rule.kind === "none") {
+      cache.set(profileId, "empty");
+      return "empty";
+    }
+    if (rule.kind === "all") {
+      cache.set(profileId, "full");
+      return "full";
+    }
+    if (rule.macPieces.length === 0) {
+      cache.set(profileId, "empty");
+      return "empty";
+    }
+    const { sorted, idxMap } = ensureIndex();
+    const total = sorted.length;
+    const bits = new Uint32Array(words);
+    let count = 0;
+    if (rule.macUpperBound <= total) {
+      for (const piece of rule.macPieces) {
+        for (const m of piece) {
+          const idx = idxMap.get(m);
+          if (idx === undefined) continue;
+          const w = idx >>> 5;
+          const bit = (1 << (idx & 31)) >>> 0;
+          if (((bits[w] ?? 0) & bit) === 0) {
+            bits[w] = ((bits[w] ?? 0) | bit) >>> 0;
+            count++;
+          }
+        }
+      }
+    } else {
+      for (let i = 0; i < total; i++) {
+        const m = sorted[i];
+        if (m !== undefined && ruleHasMac(rule, m)) {
+          const w = i >>> 5;
+          bits[w] = ((bits[w] ?? 0) | (1 << (i & 31))) >>> 0;
+          count++;
+        }
+      }
+    }
+    const mask: BitMask = count === 0 ? "empty" : count === total ? "full" : bits;
+    cache.set(profileId, mask);
+    return mask;
+  };
+
+  const missingAddrMacBitsCache = new WeakMap<CompiledAdmissions, Map<string, BitMask>>();
+  const getMissingAddrMacBits = (admissions: CompiledAdmissions, defId: string | null): BitMask => {
+    let byDef = missingAddrMacBitsCache.get(admissions);
+    if (!byDef) {
+      byDef = new Map();
+      missingAddrMacBitsCache.set(admissions, byDef);
+    }
+    const key = defId ?? "";
+    const cached = byDef.get(key);
+    if (cached !== undefined) return cached;
+    const idx = admissions.missingAddressRangeIndex();
+    if (idx.macProfiles.size === 0) {
+      byDef.set(key, "empty");
+      return "empty";
+    }
+    const { sorted, idxMap } = ensureIndex();
+    const total = sorted.length;
+    const bits = new Uint32Array(words);
+    let count = 0;
+    if (idx.macProfiles.size <= total) {
+      for (const [m, profs] of idx.macProfiles) {
+        const i = idxMap.get(m);
+        if (i === undefined) continue;
+        if (!profs.some((p) => defId === null || p !== defId)) continue;
+        const w = i >>> 5;
+        const bit = (1 << (i & 31)) >>> 0;
+        if (((bits[w] ?? 0) & bit) === 0) {
+          bits[w] = ((bits[w] ?? 0) | bit) >>> 0;
+          count++;
+        }
+      }
+    } else {
+      for (let i = 0; i < total; i++) {
+        const m = sorted[i];
+        const profs = m !== undefined ? idx.macProfiles.get(m) : undefined;
+        if (profs?.some((p) => defId === null || p !== defId)) {
+          const w = i >>> 5;
+          bits[w] = ((bits[w] ?? 0) | (1 << (i & 31))) >>> 0;
+          count++;
+        }
+      }
+    }
+    const mask: BitMask = count === 0 ? "empty" : count === total ? "full" : bits;
+    byDef.set(key, mask);
+    return mask;
+  };
+
+  const afterChainCache = new Map<string, ChainBucket[]>();
+  const beforeChainCache = new Map<string, ChainBucket[]>();
+
+  const evalChain = (
+    compiled: CompiledClients,
+    admissions: CompiledAdmissions,
+    bitsCache: Map<string, BitMask>,
+    chainCache: Map<string, ChainBucket[]>,
+    includeDraft: boolean,
+    ip: ParsedIp | null,
+  ): { key: string; buckets: ChainBucket[] } => {
+    const rangeMatches = ip !== null ? rangeMatchesForIp(compiled, ip) : [];
+    let naming: SelectionOutcome["naming"] = null;
+    if (includeDraft) {
+      naming = { index: draftIndex, entry: draft, matchedBy: "mac" };
+    } else {
+      const first = rangeMatches[0];
+      const firstClient = first ? compiled.clients[first.index] : undefined;
+      if (first && firstClient) {
+        naming = { index: first.index, entry: firstClient, matchedBy: "source_range" };
+      }
+    }
+
+    // Build the exact sequence of relevant steps for this address, stopping at the first
+    // unconditional IP admission so irrelevant profiles are never touched.
+    interface Step {
+      kind: "mac" | "range" | "default";
+      index: number;
+      entry: ClientDef | null;
+      profile: string;
+      ipStatus: "admitted" | "denied" | "unknown";
+      ipCause?: "profiles" | "networks" | "address" | "mac";
+    }
+    const steps: Step[] = [];
+    const keyParts: string[] = [
+      ip === null ? "null" : "ip",
+      naming ? `${naming.index}:${naming.matchedBy}` : "none",
+    ];
+    const addStep = (kind: "mac" | "range" | "default", index: number, entry: ClientDef | null, profile: string): boolean => {
+      const ipRes = admissions.check(profile, null, ip);
+      steps.push({ kind, index, entry, profile, ipStatus: ipRes.status, ipCause: ipRes.cause });
+      keyParts.push(`${kind}:${index}:${profile}:${ipRes.status}:${ipRes.cause ?? ""}`);
+      return ipRes.status === "admitted";
+    };
+
+    let stoppedByIpAdmit = false;
+    if (includeDraft && draft.profile) {
+      stoppedByIpAdmit = addStep("mac", draftIndex, draft, draft.profile);
+    }
+    if (!stoppedByIpAdmit) {
+      for (const { index } of rangeMatches) {
+        if (includeDraft && index === draftIndex) continue;
+        const c = compiled.clients[index];
+        if (!c?.profile) continue;
+        if (addStep("range", index, c, c.profile)) {
+          stoppedByIpAdmit = true;
+          break;
+        }
+      }
+    }
+    if (!stoppedByIpAdmit) {
+      if (defaultProfile === undefined) {
+        keyParts.push("def:undef");
+      } else if (defaultProfile !== null) {
+        addStep("default", -1, null, defaultProfile);
+      } else {
+        keyParts.push("def:null");
+      }
+    }
+
+    const chainKey = keyParts.join("|");
+    const cached = chainCache.get(chainKey);
+    if (cached) return { key: chainKey, buckets: cached };
+
+    ensureIndex();
+    const buckets: ChainBucket[] = [];
+    let rem: BitMask = "full";
+
+    const pushDefaultFallback = (mask: BitMask, defaultOutcome: SelectionOutcome) => {
+      if (mask === "empty") return;
+      if (ip === null && !admissions.isMissingAddressDenied() && defaultOutcome.source !== "unknown") {
+        const defId = defaultOutcome.source === "default" ? defaultOutcome.profileId : null;
+        const idx = admissions.missingAddressRangeIndex();
+        if (idx.ipProfiles.some((p) => defId === null || p !== defId)) {
+          buckets.push({
+            mask,
+            outcome: { naming, profileId: null, source: "unknown", profileClient: null, unknownCause: "address" },
+          });
+          return;
+        }
+        const macBits = getMissingAddrMacBits(admissions, defId);
+        const sp = maskSplit(mask, macBits);
+        if (sp.hit !== "empty") {
+          buckets.push({
+            mask: sp.hit,
+            outcome: { naming, profileId: null, source: "unknown", profileClient: null, unknownCause: "address" },
+          });
+        }
+        if (sp.miss !== "empty") {
+          const unk = idx.unknowns.find((u) => defId === null || u.profile !== defId);
+          if (unk) {
+            buckets.push({
+              mask: sp.miss,
+              outcome: {
+                naming,
+                profileId: null,
+                source: "unknown",
+                profileClient: null,
+                unknownCause: unk.cause,
+                unknownProfile: unk.profile,
+                unknownClientIndex: unk.index,
+              },
+            });
+          } else {
+            buckets.push({ mask: sp.miss, outcome: defaultOutcome });
+          }
+        }
+        return;
+      }
+      buckets.push({ mask, outcome: defaultOutcome });
+    };
+
+    for (const step of steps) {
+      if (rem === "empty") break;
+      const admitOutcome: SelectionOutcome =
+        step.kind === "default"
+          ? { naming, profileId: step.profile, source: "default", profileClient: null }
+          : {
+              naming,
+              profileId: step.profile,
+              source: "client",
+              profileClient: step.entry
+                ? { index: step.index, entry: step.entry, matchedBy: step.kind === "mac" ? "mac" : "source_range" }
+                : null,
+            };
+      if (step.ipStatus === "admitted") {
+        if (step.kind === "default") pushDefaultFallback(rem, admitOutcome);
+        else buckets.push({ mask: rem, outcome: admitOutcome });
+        rem = "empty";
+        break;
+      }
+      const pBits = getProfileBits(admissions, bitsCache, step.profile);
+      const sp = maskSplit(rem, pBits);
+      if (sp.hit !== "empty") {
+        if (step.kind === "default") pushDefaultFallback(sp.hit, admitOutcome);
+        else buckets.push({ mask: sp.hit, outcome: admitOutcome });
+      }
+      rem = sp.miss;
+      if (rem !== "empty" && step.ipStatus === "unknown") {
+        const unkOutcome: SelectionOutcome =
+          step.kind === "default"
+            ? {
+                naming,
+                profileId: null,
+                source: "unknown",
+                profileClient: null,
+                unknownCause: step.ipCause,
+                unknownProfile: step.profile,
+              }
+            : {
+                naming,
+                profileId: null,
+                source: "unknown",
+                profileClient: null,
+                unknownCause: step.ipCause,
+                unknownProfile: step.profile,
+                unknownClientIndex: step.index,
+              };
+        buckets.push({ mask: rem, outcome: unkOutcome });
+        rem = "empty";
+        break;
+      }
+    }
+
+    if (rem !== "empty") {
+      if (defaultProfile === undefined) {
+        buckets.push({
+          mask: rem,
+          outcome: { naming, profileId: null, source: "unknown", profileClient: null, unknownCause: "settings" },
+        });
+      } else {
+        pushDefaultFallback(rem, { naming, profileId: null, source: "none", profileClient: null });
+      }
+    }
+
+    chainCache.set(chainKey, buckets);
+    return { key: chainKey, buckets };
+  };
+
+  const resultCache = new Map<string, NewlyOwnedMacProbeResult>();
 
   return (ip: ParsedIp | null, afterNoMac: SelectionOutcome): NewlyOwnedMacProbeResult => {
-    const cacheKey = `${ip ? `${ip.family}:${ip.value}` : "null"}|${afterNoMac.source}|${afterNoMac.profileId ?? ""}|${afterNoMac.profileClient?.index ?? -1}|${afterNoMac.unknownCause ?? ""}|${afterNoMac.unknownProfile ?? ""}`;
-    const cached = slotCache.get(cacheKey);
+    const afterChain = evalChain(afterCompiled, afterAdmissions, afterBitsCache, afterChainCache, true, ip);
+    const beforeChain = evalChain(beforeCompiled, beforeAdmissions, beforeBitsCache, beforeChainCache, false, ip);
+    const resKey = `${afterChain.key}\x01${beforeChain.key}\x01${afterNoMac.source}|${afterNoMac.profileId ?? ""}|${afterNoMac.profileClient?.index ?? -1}|${afterNoMac.unknownCause ?? ""}|${afterNoMac.unknownProfile ?? ""}`;
+    const cached = resultCache.get(resKey);
     if (cached) return cached;
 
-    const reps = getRepMacs();
     let sameGuaranteedProfile = afterNoMac.source !== "unknown";
     let alwaysProfiledByDraft = afterNoMac.source === "client" && afterNoMac.profileClient?.index === draftIndex;
     let diffProfileAfter: SelectionOutcome | null = null;
-    let anyConcreteChange = false;
+    let bestDiffHasProfile = false;
+    let bestDiffBit = Number.POSITIVE_INFINITY;
 
-    for (const m of reps) {
-      const afterOut = evaluateAt(afterCompiled, afterAdmissions, m, ip, defaultProfile);
-      const beforeOut = evaluateAt(beforeCompiled, beforeAdmissions, m, ip, defaultProfile);
-      if (outcomeChanged(beforeOut, afterOut)) {
-        anyConcreteChange = true;
+    for (const { mask, outcome: afterOut } of afterChain.buckets) {
+      if (!(afterOut.source === "client" && afterOut.profileClient?.index === draftIndex)) {
+        alwaysProfiledByDraft = false;
       }
       if (!sameEffectiveProfile(afterNoMac, afterOut)) {
         sameGuaranteedProfile = false;
@@ -1144,13 +1457,28 @@ function buildNewlyOwnedMacProbe(
           afterOut.unknownCause === afterNoMac.unknownCause &&
           afterOut.unknownProfile === afterNoMac.unknownProfile;
         if (!identicalNonMacUnknown) {
-          if (diffProfileAfter === null || (diffProfileAfter.profileId === null && afterOut.profileId !== null)) {
+          const hasProf = afterOut.profileId !== null;
+          const fb = firstBit(mask);
+          if (
+            diffProfileAfter === null ||
+            (hasProf && !bestDiffHasProfile) ||
+            (hasProf === bestDiffHasProfile && fb < bestDiffBit)
+          ) {
             diffProfileAfter = afterOut;
+            bestDiffHasProfile = hasProf;
+            bestDiffBit = fb;
           }
         }
       }
-      if (!(afterOut.source === "client" && afterOut.profileClient?.index === draftIndex)) {
-        alwaysProfiledByDraft = false;
+    }
+
+    let anyConcreteChange = false;
+    outer: for (const a of afterChain.buckets) {
+      for (const b of beforeChain.buckets) {
+        if (outcomeChanged(b.outcome, a.outcome) && masksIntersect(a.mask, b.mask)) {
+          anyConcreteChange = true;
+          break outer;
+        }
       }
     }
 
@@ -1161,7 +1489,7 @@ function buildNewlyOwnedMacProbe(
       diffProfileAfter,
       anyConcreteChange,
     };
-    slotCache.set(cacheKey, result);
+    resultCache.set(resKey, result);
     return result;
   };
 }

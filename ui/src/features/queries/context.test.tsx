@@ -374,7 +374,8 @@ describe("the profile the client list gives a source, in the edge's order (unit)
     expect(chooseProfile({ device: null, address: "10.0.0.1" }, namesOnlyMac, clientAdmittedDefault, "vip", NETS).dependsOnMac).toBeUndefined();
 
     // Even when the former range still wins by IP, a hidden MAC now listed on a names-only client admitted by
-    // the range's MAC-restricted profile (or a MAC client assigning another profile) attaches `possibleMacOverride`.
+    // the range's MAC-restricted profile (or a MAC client assigning another profile) attaches `possibleMacOverride`
+    // and qualifies the range entry's denial as conditional on the missing MAC.
     const rangePlusNamesOnlyMac = [
       client("lan", [], ["10.0.0.0/8"], "vip"),
       client("other", [unconfiguredMac], [], null),
@@ -382,7 +383,22 @@ describe("the profile the client list gives a source, in the edge's order (unit)
     expect(chooseProfile({ device: "lan", address: "10.0.0.1" }, rangePlusNamesOnlyMac, vipProfiles, "default", vipNets)).toMatchObject({
       profileId: "default",
       through: { kind: "default" },
+      passedOver: [{ entry: "lan", why: "not_admitted", profile: "vip", conditionalOnMac: true }],
       possibleMacOverride: { profile: "vip", entry: "lan", macClient: "other" },
+    });
+    // When the historical name was removed, preserve BOTH identities (`macClient: "other"` and `entry: "lan"`)
+    // on `dependsOnMac` and suppress the conditional denial from unconditional `passedOver`.
+    expect(chooseProfile({ device: "old-lan", address: "10.0.0.1" }, rangePlusNamesOnlyMac, vipProfiles, "default", vipNets)).toMatchObject({
+      profileId: null,
+      passedOver: [],
+      dependsOnMac: { profile: "vip", entry: "lan", macClient: "other", reason: "hidden_mac" },
+    });
+    // Same-profile case (`other` assigns `default`, matching fallback while `lan` sets `vip` admitting `other`'s MAC):
+    // both paths confirm `default` and `lan`'s denial remains marked conditional on MAC.
+    expect(chooseProfile({ device: "old-lan", address: "10.0.0.1" }, ownedElsewhere, vipProfiles, "default", vipNets)).toMatchObject({
+      profileId: "default",
+      through: { kind: "default" },
+      passedOver: [{ entry: "lan", why: "not_admitted", profile: "vip", conditionalOnMac: true }],
     });
   });
 
@@ -692,6 +708,87 @@ describe("the record's page", () => {
       }
       view.unmount();
     }
+  });
+
+  it("preserves both mac-owner and range-supplier identities and qualifies/suppresses conditional denials on removed, current, and same-profile query routes", async () => {
+    const ownerMac = "02:aa:bb:cc:dd:11";
+    const cidr = `${record.source_addr.split(".").slice(0, 3).join(".")}.0/24`;
+    const vipProf = { ...stock, id: "vip", name: "VIP", admitted_sources: [{ network: "owner-mac" }] };
+    const nets = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      { id: "owner-mac", name: "OwnerMAC", entries: [ownerMac], system: false },
+    ];
+
+    // 1) Removed historical name (`record.device` no longer exists): preserve `mac-owner` (MAC identity)
+    //    and `range-supplier` (`vip` supplier) without crediting `range-supplier` with the MAC or printing denial.
+    mockApi([
+      { method: "GET", path: "/profiles", body: page([stock, vipProf]) },
+      { method: "GET", path: "/networks", body: page(nets) },
+      {
+        method: "GET",
+        path: "/clients",
+        body: page([
+          { name: "mac-owner", position: 0, macs: [ownerMac], source_ips: [], tags: [], profile: null },
+          { name: "range-supplier", position: 1, macs: [], source_ips: [cidr], tags: [], profile: "vip" },
+        ]),
+      },
+    ]);
+    const vRemoved = renderApp(`/queries/${recordId(2)}`);
+    const whyRemoved = await panel("Why this profile");
+    const nowRemoved = (await within(whyRemoved).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    expect(nowRemoved).toHaveTextContent(
+      `Depends on the device's MAC, which the record does not hold: ${record.device} no longer matches this address, and a hidden MAC could match another client entry such as mac-owner, giving profile vip through range-supplier.`,
+    );
+    expect(nowRemoved.textContent).not.toContain("match another client entry such as range-supplier");
+    expect(within(whyRemoved).queryByRole("list", { name: "Client entries passed over" })).toBeNull();
+    expect(whyRemoved.textContent).not.toContain("does not admit");
+    vRemoved.unmount();
+
+    // 2) Still-current name (`record.device` IS the range supplier): keep `mac-owner` + `record.device`
+    //    attribution and qualify the conditional denial instead of printing it as certain.
+    mockApi([
+      { method: "GET", path: "/profiles", body: page([stock, vipProf]) },
+      { method: "GET", path: "/networks", body: page(nets) },
+      {
+        method: "GET",
+        path: "/clients",
+        body: page([
+          { name: "mac-owner", position: 0, macs: [ownerMac], source_ips: [], tags: [], profile: null },
+          { name: record.device, position: 1, macs: [], source_ips: [cidr], tags: [], profile: "vip" },
+        ]),
+      },
+    ]);
+    const vCurrent = renderApp(`/queries/${recordId(2)}`);
+    const whyCurrent = await panel("Why this profile");
+    const nowCurrent = (await within(whyCurrent).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    expect(nowCurrent).toHaveTextContent(`listed on another client entry such as mac-owner, giving profile vip through ${record.device}`);
+    const passedCurrent = within(whyCurrent).getByRole("list", { name: "Client entries passed over" });
+    expect(passedCurrent).toHaveTextContent(`${record.device} names this source and sets the profile vip, which does not admit this address without a matching MAC.`);
+    expect(passedCurrent.textContent).not.toContain("which does not admit it.");
+    vCurrent.unmount();
+
+    // 3) Same-profile case (`mac-owner` assigns `default`, matching the fallback profile while `range-supplier`
+    //    sets `vip` admitting `mac-owner`'s MAC): confirm `default` and still qualify the conditional denial.
+    mockApi([
+      { method: "GET", path: "/profiles", body: page([stock, vipProf]) },
+      { method: "GET", path: "/networks", body: page(nets) },
+      {
+        method: "GET",
+        path: "/clients",
+        body: page([
+          { name: "mac-owner", position: 0, macs: [ownerMac], source_ips: [], tags: [], profile: "default" },
+          { name: record.device, position: 1, macs: [], source_ips: [cidr], tags: [], profile: "vip" },
+        ]),
+      },
+    ]);
+    const vSame = renderApp(`/queries/${recordId(2)}`);
+    const whySame = await panel("Why this profile");
+    const nowSame = (await within(whySame).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    expect(nowSame).toHaveTextContent("default, the default profile");
+    const passedSame = within(whySame).getByRole("list", { name: "Client entries passed over" });
+    expect(passedSame).toHaveTextContent(`${record.device} names this source and sets the profile vip, which does not admit this address without a matching MAC.`);
+    expect(passedSame.textContent).not.toContain("which does not admit it.");
+    vSame.unmount();
   });
 
   it("names an entry that names the source and gives it no profile, instead of saying no entry names it", async () => {

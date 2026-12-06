@@ -1406,5 +1406,51 @@ describe("client draft impact preview (edge selection rules)", () => {
     expect(fleetRes.possibleRangeFallthrough.clients).toHaveLength(4094);
     expect(fleetRes.possibleRangeFallthrough.clients).not.toContain("site");
     expect(fleetMs).toBeLessThan(1000);
+
+    // 10) Populated 4096 clients + 4096 draft MACs + 1000 distinct range-named devices stays bounded
+    //     by evaluating only per-address chains with bitsets instead of scanning global rep MACs:
+    const fleetDevices1000: SeenDevice[] = Array.from({ length: 1000 }, (_, i) =>
+      device(`host-${i}`, { mac: null, addresses: [`10.${i >> 8}.${i & 255}.1`], client: `host-${i}` }),
+    );
+    const tFleetDevs = performance.now();
+    const fleetDevRes = evaluateClientDraft(fleetDraft, fleetSaved, fleetClients, fleetDevices1000, null, {
+      profiles: fleetProfs,
+      networks: fleetNets,
+    });
+    const fleetDevMs = performance.now() - tFleetDevs;
+    expect(fleetDevRes.unknown).toHaveLength(1000);
+    expect(fleetDevRes.possibleRangeFallthrough.clients).toHaveLength(4094);
+    expect(fleetDevMs).toBeLessThan(1000);
+
+    // 11) 128 profiles sharing a 4096-MAC bank plus one distinct MAC each share the bank piece without
+    //     materializing 524,416 Set entries across profiles:
+    const commonMacBank = client("mac-bank", { macs: fleetMacs, profile: null, position: 0 });
+    const extraMacNets: NetworkDef[] = Array.from({ length: 128 }, (_, i) => ({
+      id: `extra-mac-${i}`,
+      name: `ExtraMAC ${i}`,
+      entries: [`02:ee:00:00:00:${i.toString(16).padStart(2, "0")}`],
+      system: false,
+    }));
+    const extraMacProfs: ProfileDef[] = extraMacNets.map((n, i) => ({
+      id: `emp-${i}`,
+      admitted_sources: [{ client: "mac-bank" }, { network: n.id }],
+    }));
+    const extraMacAdm = new CompiledAdmissions(compileClients([commonMacBank]), {
+      profiles: extraMacProfs,
+      networks: extraMacNets,
+    });
+    const uniqueMacPieceSets = new Set<ReadonlySet<string>>();
+    for (let i = 0; i < extraMacProfs.length; i++) {
+      const pid = extraMacProfs[i]?.id ?? "";
+      const rule = extraMacAdm.getRuleInfo(pid);
+      expect(rule).not.toBeNull();
+      expect(rule?.macPieces).toHaveLength(2);
+      for (const piece of rule?.macPieces ?? []) uniqueMacPieceSets.add(piece);
+      expect(extraMacAdm.check(pid, fleetMacs[0] ?? null, null).status).toBe("admitted");
+      expect(extraMacAdm.check(pid, `02:ee:00:00:00:${i.toString(16).padStart(2, "0")}`, null).status).toBe("admitted");
+    }
+    expect(uniqueMacPieceSets.size).toBe(129);
+    const totalRetainedMacPieceEntries = [...uniqueMacPieceSets].reduce((n, s) => n + s.size, 0);
+    expect(totalRetainedMacPieceEntries).toBe(4096 + 128);
   });
 });

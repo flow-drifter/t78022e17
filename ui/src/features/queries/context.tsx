@@ -66,7 +66,12 @@ function passedWords(x: PassedOver): React.ReactNode {
   if (x.why === "no_profile") return "sets no profile.";
   return (
     <>
-      sets the profile <SafeText mono>{x.profile ?? ""}</SafeText>, which {x.why === "profile_missing" ? "does not exist." : "does not admit it."}
+      sets the profile <SafeText mono>{x.profile ?? ""}</SafeText>, which{" "}
+      {x.why === "profile_missing"
+        ? "does not exist."
+        : x.conditionalOnMac
+          ? "does not admit this address without a matching MAC."
+          : "does not admit it."}
     </>
   );
 }
@@ -176,7 +181,15 @@ export function WhyProfile({ r }: { r: LogDetail }) {
                 ) : now.dependsOnMac.reason === "hidden_mac" ? (
                   <>
                     Depends on the device&apos;s MAC, which the record does not hold: <SafeText mono>{r.device}</SafeText> no longer matches this address, and a hidden MAC could{" "}
-                    {now.dependsOnMac.entry ? (
+                    {now.dependsOnMac.macClient && now.dependsOnMac.entry && now.dependsOnMac.macClient !== now.dependsOnMac.entry ? (
+                      <>
+                        match another client entry such as <SafeText mono>{now.dependsOnMac.macClient}</SafeText>, giving profile <SafeText mono>{now.dependsOnMac.profile}</SafeText> through <SafeText mono>{now.dependsOnMac.entry}</SafeText>.
+                      </>
+                    ) : now.dependsOnMac.macClient && !now.dependsOnMac.entry ? (
+                      <>
+                        match another client entry such as <SafeText mono>{now.dependsOnMac.macClient}</SafeText> and be admitted by profile <SafeText mono>{now.dependsOnMac.profile}</SafeText>.
+                      </>
+                    ) : now.dependsOnMac.entry ? (
                       <>
                         match another client entry such as <SafeText mono>{now.dependsOnMac.entry}</SafeText> (profile <SafeText mono>{now.dependsOnMac.profile}</SafeText>).
                       </>
@@ -240,7 +253,7 @@ export function WhyProfile({ r }: { r: LogDetail }) {
               <span>
                 No profile by source range (
                 {now.defaultPassedOver === "not_admitted"
-                  ? "the default profile does not admit it"
+                  ? "the default profile does not admit this address without a matching MAC"
                   : now.defaultPassedOver === "profile_missing"
                     ? "the default profile does not exist"
                     : now.passedOver.length > 0
