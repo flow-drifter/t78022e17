@@ -269,13 +269,14 @@ async fn run_inner(state: &SharedState, feed: &str) -> anyhow::Result<bool> {
         return Ok(false);
     }
     let f = feed.to_string();
-    let (file, newest, sgen) = state
+    let (file, newest, sgen, skipped_by_rebuild) = state
         .db
         .read(move |c| {
             Ok::<_, anyhow::Error>((
                 super::store::manual_file(c, &f)?,
                 super::store::newest_with_blob(c, &f)?.and_then(|r| r.blob),
                 super::store::source_gen(c, &f)?,
+                super::store::latest_source_skipped_by_rebuild(c, &f)?,
             ))
         })
         .await?;
@@ -283,8 +284,23 @@ async fn run_inner(state: &SharedState, feed: &str) -> anyhow::Result<bool> {
         return Ok(false);
     };
     if newest.as_deref() == Some(blob.as_str()) {
-        // The newest run already read this file (a save identical to it makes no run).
-        return Ok(false);
+        if !skipped_by_rebuild {
+            // The newest run already read this file (a save identical to it makes no run).
+            return Ok(false);
+        }
+        // A rebuild after the newest run skipped this source (missing or unreadable at rebuild
+        // time). Replay it as soon as verified bytes are back on disk, while staying quiet if the
+        // file is still missing or unreadable.
+        let data_dir = state.data_dir.clone();
+        let b = blob.clone();
+        let (max, _) = caps(state);
+        let readable =
+            tokio::task::spawn_blocking(move || crate::blobs::is_verified_text(&data_dir, &b, max))
+                .await
+                .map_err(|e| anyhow::anyhow!("verifying manual feed blob stopped: {e}"))??;
+        if !readable {
+            return Ok(false);
+        }
     }
     state.feeds.submit(
         state,
@@ -750,10 +766,11 @@ async fn repair_identical_manual_blob(
                         Err(e) => return Ok::<_, anyhow::Error>(Err(e)),
                     };
                     let registered = crate::blobs::registered_size_matches(conn, &b3_r, size)? == Some(true);
-                    Ok(Ok((live, registered)))
+                    let skipped = super::store::latest_source_skipped_by_rebuild(conn, &f)?;
+                    Ok(Ok((live, registered, skipped)))
                 })
                 .await??;
-            let (live, registered) = verified;
+            let (live, registered, skipped) = verified;
             if registered
                 && let Some((live_b3, version, saved_at)) = live
                 && live_b3 == b3
@@ -778,7 +795,7 @@ async fn repair_identical_manual_blob(
                                 saved_at: Some(crate::util::ts(&saved_at)),
                                 changed: false,
                             },
-                            had_pending,
+                            had_pending || skipped,
                         ));
                     }
                     Err(crate::blobs::AdoptError::Changed) => continue,
@@ -827,11 +844,12 @@ async fn repair_identical_manual_blob(
                         rusqlite::params![b3_w, size],
                     )?;
                 }
+                let skipped = super::store::latest_source_skipped_by_rebuild(&tx, &f)?;
                 tx.commit()?;
                 Ok(Ok(RepairStep::Done(
                     version,
                     saved_at,
-                    damaged_bytes || missing_row,
+                    damaged_bytes || missing_row || skipped,
                 )))
             })
             .await??;
@@ -2008,5 +2026,610 @@ mod saved_at_tests {
 
         stop2.cancel();
         drop(state2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn missing_segments_and_missing_blobs_row_restart_sweep_and_skipped_source_replay_restore_actual_rules()
+     {
+        use super::{SaveError, file_info, save};
+        use crate::blobs::{self, fsync_hook};
+        use crate::config::{Actor, EntityKind, store::Op};
+        use crate::feeds::testkit;
+        use crate::instance::{InitOptions, init};
+        use crate::modules::download::ctx::stage_sync_in;
+        use crate::run::{StartOptions, start_with};
+        use crate::state::SharedState;
+        use std::io::Write;
+        use std::path::PathBuf;
+        use std::time::Duration;
+        use tokio_util::sync::CancellationToken;
+
+        async fn wait_until<F, Fut>(label: &str, mut pred: F)
+        where
+            F: FnMut() -> Fut,
+            Fut: std::future::Future<Output = bool>,
+        {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                if pred().await {
+                    return;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for: {label}"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+
+        async fn start_core(data_dir: &std::path::Path) -> (SharedState, CancellationToken) {
+            let stop = CancellationToken::new();
+            let opts = StartOptions {
+                any_port: true,
+                clock_synced: Some(true),
+                disk_watch: false,
+                release_dir: PathBuf::from("/nonexistent/picket-core/edge"),
+                ..Default::default()
+            };
+            let mut tries = 0;
+            let (state, _info) = loop {
+                match start_with(data_dir, stop.clone(), opts.clone()).await {
+                    Err(e) if e.code == crate::error::EXIT_IN_USE && tries < 150 => {
+                        tries += 1;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    r => break r.unwrap(),
+                }
+            };
+            (state, stop)
+        }
+
+        async fn run_count(state: &SharedState, feed: &str) -> i64 {
+            let f = feed.to_string();
+            state
+                .db
+                .read(move |c| {
+                    Ok::<_, anyhow::Error>(c.query_row(
+                        "SELECT count(*) FROM feed_runs WHERE feed_id = ?1",
+                        [f],
+                        |r| r.get(0),
+                    )?)
+                })
+                .await
+                .unwrap()
+        }
+
+        fn open_keys(state: &SharedState, feed: &str) -> Vec<String> {
+            let mut v: Vec<String> = testkit::rows(state, feed)
+                .into_iter()
+                .filter(|r| r.is_open())
+                .map(|r| format!("{}:{}", r.rule_type, r.key))
+                .collect();
+            v.sort();
+            v
+        }
+
+        fn free_port() -> u16 {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|l| l.local_addr())
+                .map(|a| a.port())
+                .unwrap()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let web_port = free_port();
+        let mut edge_port = free_port();
+        while edge_port == web_port {
+            edge_port = free_port();
+        }
+        init(&InitOptions {
+            data_dir: dir.path().to_path_buf(),
+            web_port: Some(web_port),
+            web_addresses: None,
+            edge_port: Some(edge_port),
+            lanca_zones: None,
+        })
+        .unwrap();
+
+        let (state1, stop1) = start_core(dir.path()).await;
+        state1
+            .config
+            .apply(
+                EntityKind::Feed,
+                Op::Create(serde_json::json!({
+                    "id": "m1",
+                    "name": "Two Rules",
+                    "category": "mixed",
+                    "format": "plain",
+                })),
+                Actor::cli(),
+                None,
+            )
+            .await
+            .unwrap();
+        state1.feeds.reload(&state1).await;
+
+        let two_rules = b"alpha.example\nbeta.example\n";
+        let want_keys = vec!["dns:example.alpha".to_string(), "dns:example.beta".to_string()];
+        let saved = save(
+            &state1,
+            "m1",
+            None,
+            axum::body::Body::from(two_rules.to_vec()),
+            None,
+            Actor::cli(),
+        )
+        .await
+        .unwrap();
+        wait_until("initial two-rule manual run finishes", || async {
+            run_count(&state1, "m1").await == 1 && !state1.feeds.is_busy("m1")
+        })
+        .await;
+        assert_eq!(open_keys(&state1, "m1"), want_keys);
+
+        let b3 = file_info(&state1, "m1").await.unwrap().unwrap().blake3;
+        let version = saved.version.clone();
+        let gz = blobs::gz_path(dir.path(), &b3).unwrap();
+        let blobs_dir = dir.path().join(blobs::BLOBS_DIR);
+        let staging = dir.path().join("staging");
+
+        // --- Part 1: Missing segments + missing blobs row + EIO after repairing two-rule source
+        //     + restart + sweep: referenced recovery blob survives sweep AND startup rebuild
+        //     replays it so BOTH actual rules return immediately. ---
+        let view1 = testkit::view(&state1, "m1").unwrap();
+        let dir_m1 = view1.dir;
+        for seg in &view1.segs {
+            std::fs::remove_file(seg.path()).unwrap();
+        }
+        drop(view1);
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(b"tampered.example\n").unwrap();
+        std::fs::write(&gz, enc.finish().unwrap()).unwrap();
+        let failed_before = state1.scheduler.heavy.stats().failed;
+        assert!(state1.entries.registry().mark_damaged(dir_m1, "missing segments"));
+        wait_until(
+            "rebuild fails visibly on corrupt gz and persists damage",
+            || async { state1.scheduler.heavy.stats().failed > failed_before && !state1.feeds.is_busy("m1") },
+        )
+        .await;
+        // Delete blobs row, then fail identical repair after rename with EIO on blobs/.
+        state1
+            .db
+            .write({
+                let b = b3.clone();
+                move |c| {
+                    c.execute("DELETE FROM blobs WHERE blake3 = ?1", [b])?;
+                    Ok::<_, anyhow::Error>(())
+                }
+            })
+            .await
+            .unwrap();
+        {
+            let _fail = fsync_hook::ScopedFail::new(blobs_dir.clone());
+            let err = save(
+                &state1,
+                "m1",
+                Some(version.clone()),
+                axum::body::Body::from(two_rules.to_vec()),
+                None,
+                Actor::cli(),
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, SaveError::Other(_)));
+        }
+        // Also leave 4 truly unreferenced novel orphan files on disk to verify sweep still cleans them.
+        std::fs::create_dir_all(&staging).unwrap();
+        let mut orphans = Vec::new();
+        for idx in 0..4usize {
+            let mut w = stage_sync_in(&staging, "orphan", 1 << 20).unwrap();
+            w.write(format!("orphan-{idx}.example\n").as_bytes()).unwrap();
+            let mut f = w.finish().unwrap();
+            let ogz = blobs::gz_path(dir.path(), f.blake3()).unwrap();
+            let plan = blobs::prepare_staged_text(dir.path(), &mut f).unwrap();
+            let _fail = fsync_hook::ScopedFail::new(blobs_dir.clone());
+            assert!(blobs::adopt_prepared_staged(dir.path(), &mut f, plan).is_err());
+            orphans.push(ogz);
+        }
+
+        // Restart #2: sweep removes unreferenced orphans, keeps referenced m1 blob, and rebuild
+        // restores both actual rules even while the blobs registry row is still missing!
+        stop1.cancel();
+        drop(state1);
+        let (state2, stop2) = start_core(dir.path()).await;
+        for o in &orphans {
+            assert!(!o.exists(), "unreferenced orphan {} must be swept", o.display());
+        }
+        assert!(gz.exists(), "referenced manual source blob must survive sweep");
+        wait_until("restart #2 rebuilds m1 with both rules", || async {
+            state2
+                .entries
+                .registry()
+                .live("m1")
+                .is_some_and(|v| !state2.entries.registry().is_damaged(v.dir))
+                && run_count(&state2, "m1").await >= 2
+                && !state2.feeds.is_busy("m1")
+        })
+        .await;
+        assert_eq!(open_keys(&state2, "m1"), want_keys);
+
+        // Identical save restores the missing blobs row cleanly.
+        let r_reg = save(
+            &state2,
+            "m1",
+            Some(version.clone()),
+            axum::body::Body::from(two_rules.to_vec()),
+            None,
+            Actor::cli(),
+        )
+        .await
+        .unwrap();
+        assert!(!r_reg.changed);
+        assert!(file_info(&state2, "m1").await.unwrap().unwrap().blob_registered);
+
+        // --- Part 2: Even when bytes WERE missing/lost at restart so rebuild published an EMPTY
+        //     rebuilt store (0 rules, healthy), an identical save restoring the bytes MUST replay
+        //     the skipped source so BOTH actual rules return (no false healthy/no-op empty store). ---
+        let view2 = testkit::view(&state2, "m1").unwrap();
+        let dir2 = view2.dir;
+        for seg in &view2.segs {
+            std::fs::remove_file(seg.path()).unwrap();
+        }
+        drop(view2);
+        state2
+            .db
+            .write({
+                let b = b3.clone();
+                move |c| {
+                    c.execute("DELETE FROM blobs WHERE blake3 = ?1", [b])?;
+                    c.execute(
+                        "UPDATE feed_store SET damaged = 'lost segments and blob' WHERE dir = ?1",
+                        [dir2],
+                    )?;
+                    Ok::<_, anyhow::Error>(())
+                }
+            })
+            .await
+            .unwrap();
+        std::fs::remove_file(&gz).unwrap();
+        let runs_before_empty_rebuild = run_count(&state2, "m1").await;
+
+        stop2.cancel();
+        drop(state2);
+        let (state3, stop3) = start_core(dir.path()).await;
+        wait_until("restart #3 empty rebuild completes", || async {
+            state3
+                .entries
+                .registry()
+                .live("m1")
+                .is_some_and(|v| !state3.entries.registry().is_damaged(v.dir))
+                && run_count(&state3, "m1").await > runs_before_empty_rebuild
+                && !state3.feeds.is_busy("m1")
+        })
+        .await;
+        assert!(
+            open_keys(&state3, "m1").is_empty(),
+            "rebuilt store is empty while source blob is absent"
+        );
+
+        // Identical save restores bytes + blobs row AND replays the skipped two-rule source!
+        let runs_after_empty = run_count(&state3, "m1").await;
+        let r_restore = save(
+            &state3,
+            "m1",
+            Some(version.clone()),
+            axum::body::Body::from(two_rules.to_vec()),
+            None,
+            Actor::cli(),
+        )
+        .await
+        .unwrap();
+        assert!(!r_restore.changed);
+        wait_until(
+            "skipped manual source replays and restores both rules",
+            || async { run_count(&state3, "m1").await > runs_after_empty && !state3.feeds.is_busy("m1") },
+        )
+        .await;
+        assert_eq!(open_keys(&state3, "m1"), want_keys);
+        assert!(file_info(&state3, "m1").await.unwrap().unwrap().blob_registered);
+
+        // Subsequent identical save is now a truthful no-op (zero extra runs, rules preserved).
+        let runs_final = run_count(&state3, "m1").await;
+        let r_noop = save(
+            &state3,
+            "m1",
+            Some(version.clone()),
+            axum::body::Body::from(two_rules.to_vec()),
+            None,
+            Actor::cli(),
+        )
+        .await
+        .unwrap();
+        assert!(!r_noop.changed);
+        assert_eq!(r_noop.saved_at, saved.saved_at);
+        assert_eq!(run_count(&state3, "m1").await, runs_final);
+        assert_eq!(open_keys(&state3, "m1"), want_keys);
+
+        stop3.cancel();
+        drop(state3);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn release_coordinates_fresh_damage_interleaving_and_healthy_no_loop_with_real_retention_pruning() {
+        use super::{file_info, save};
+        use crate::blobs;
+        use crate::config::{Actor, EntityKind, store::Op};
+        use crate::feeds::{retention::FeedRetention, testkit};
+        use crate::instance::{InitOptions, init};
+        use crate::retention::{RetentionCx, RetentionHook};
+        use crate::run::{StartOptions, start_with};
+        use crate::state::SharedState;
+        use std::path::PathBuf;
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+        use tokio_util::sync::CancellationToken;
+
+        async fn wait_until<F, Fut>(label: &str, mut pred: F)
+        where
+            F: FnMut() -> Fut,
+            Fut: std::future::Future<Output = bool>,
+        {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                if pred().await {
+                    return;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for: {label}"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        async fn run_count(state: &SharedState, feed: &str) -> i64 {
+            let f = feed.to_string();
+            state
+                .db
+                .read(move |c| {
+                    Ok::<_, anyhow::Error>(c.query_row(
+                        "SELECT count(*) FROM feed_runs WHERE feed_id = ?1",
+                        [f],
+                        |r| r.get(0),
+                    )?)
+                })
+                .await
+                .unwrap()
+        }
+
+        fn free_port() -> u16 {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|l| l.local_addr())
+                .map(|a| a.port())
+                .unwrap()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let web_port = free_port();
+        let mut edge_port = free_port();
+        while edge_port == web_port {
+            edge_port = free_port();
+        }
+        init(&InitOptions {
+            data_dir: dir.path().to_path_buf(),
+            web_port: Some(web_port),
+            web_addresses: None,
+            edge_port: Some(edge_port),
+            lanca_zones: None,
+        })
+        .unwrap();
+        let stop = CancellationToken::new();
+        let (state, _info) = start_with(
+            dir.path(),
+            stop.clone(),
+            StartOptions {
+                any_port: true,
+                clock_synced: Some(true),
+                disk_watch: false,
+                release_dir: PathBuf::from("/nonexistent/picket-core/edge"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        state
+            .config
+            .apply(
+                EntityKind::Feed,
+                Op::Create(serde_json::json!({
+                    "id": "m-race",
+                    "name": "Race Feed",
+                    "category": "mixed",
+                    "format": "plain",
+                })),
+                Actor::cli(),
+                None,
+            )
+            .await
+            .unwrap();
+        state.feeds.reload(&state).await;
+
+        let body = b"one.example\ntwo.example\n";
+        let _ = save(
+            &state,
+            "m-race",
+            None,
+            axum::body::Body::from(body.to_vec()),
+            None,
+            Actor::cli(),
+        )
+        .await
+        .unwrap();
+        wait_until("initial m-race run and heavy lane finish", || async {
+            let st = state.scheduler.heavy.stats();
+            run_count(&state, "m-race").await == 1
+                && !state.feeds.is_busy("m-race")
+                && st.queued == 0
+                && st.running.is_none()
+        })
+        .await;
+        let dir_m = testkit::view(&state, "m-race").unwrap().dir;
+
+        // 1. Healthy no-loop: feed is busy, damage queues pending_rebuild, then store becomes
+        //    healthy via install_repaired before release -> release consumes pending_rebuild
+        //    without launching a redundant rebuild.
+        assert_eq!(state.feeds.acquire_many(&["m-race".into()]), vec!["m-race"]);
+        assert!(
+            state
+                .entries
+                .registry()
+                .mark_damaged(dir_m, "transient before repair")
+        );
+        state.feeds.want_rebuild(&state, "m-race");
+        let current_view = (*state.entries.registry().live("m-race").unwrap()).clone();
+        state.entries.registry().install_repaired(current_view);
+        assert!(!state.entries.registry().live_is_damaged("m-race"));
+        let runs_before_healthy_release = run_count(&state, "m-race").await;
+        let heavy_before = state.scheduler.heavy.stats();
+        assert_eq!(heavy_before.queued, 0);
+        assert!(heavy_before.running.is_none());
+        state.feeds.release(&state, "m-race");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!state.feeds.is_busy("m-race"));
+        assert_eq!(run_count(&state, "m-race").await, runs_before_healthy_release);
+        let heavy_after = state.scheduler.heavy.stats();
+        assert_eq!(heavy_after.queued, 0);
+        assert!(heavy_after.running.is_none());
+        assert_eq!(heavy_after.completed, heavy_before.completed);
+
+        // 2. Concurrent interleaving: race release() against fresh mark_damaged() + want_rebuild()
+        //    on two OS threads behind a Barrier across 16 rounds. Every round MUST immediately
+        //    rebuild without ever leaving a damaged idle feed stalled for RETRY (600s) or
+        //    deadlocking on lock order.
+        for round in 0..16usize {
+            let live_dir = testkit::view(&state, "m-race").unwrap().dir;
+            assert_eq!(
+                state.feeds.acquire_many(&["m-race".into()]),
+                vec!["m-race"],
+                "round {round}: feed must be idle before acquiring"
+            );
+            let runs_before = run_count(&state, "m-race").await;
+            let barrier = Arc::new(Barrier::new(2));
+            let s_rel = state.clone();
+            let b_rel = barrier.clone();
+            let t_rel = std::thread::spawn(move || {
+                b_rel.wait();
+                s_rel.feeds.release(&s_rel, "m-race");
+            });
+            let s_dmg = state.clone();
+            let b_dmg = barrier.clone();
+            let t_dmg = std::thread::spawn(move || {
+                b_dmg.wait();
+                let _ = s_dmg
+                    .entries
+                    .registry()
+                    .mark_damaged(live_dir, "fresh race damage");
+                s_dmg.feeds.want_rebuild(&s_dmg, "m-race");
+            });
+            t_rel.join().unwrap();
+            t_dmg.join().unwrap();
+            wait_until(&format!("round {round} rebuild recovers promptly"), || async {
+                !state.entries.registry().live_is_damaged("m-race")
+                    && run_count(&state, "m-race").await > runs_before
+                    && !state.feeds.is_busy("m-race")
+            })
+            .await;
+        }
+
+        // 3. Real FeedRetention pruning: save a second file so run #1 is older than head, backdate
+        //    run #1 past raw_downloads retention, arm pending obligations for BOTH old_b3 and
+        //    head_b3, then run real FeedRetention::of(&state).step(&RetentionCx::of(&state)) so
+        //    RELEASE_DOWNLOADS releases run #1's blob and prunes only old_b3 while keeping head_b3.
+        let old_info = file_info(&state, "m-race").await.unwrap().unwrap();
+        let old_b3 = old_info.blake3;
+        let runs_before_v2 = run_count(&state, "m-race").await;
+        let _ = save(
+            &state,
+            "m-race",
+            Some(old_info.version),
+            axum::body::Body::from(b"three.example\n".to_vec()),
+            None,
+            Actor::cli(),
+        )
+        .await
+        .unwrap();
+        wait_until("second m-race run finishes", || async {
+            run_count(&state, "m-race").await > runs_before_v2 && !state.feeds.is_busy("m-race")
+        })
+        .await;
+        let head_b3 = file_info(&state, "m-race").await.unwrap().unwrap().blake3;
+        assert_ne!(old_b3, head_b3);
+        state
+            .db
+            .write({
+                let ob = old_b3.clone();
+                move |c| {
+                    c.execute(
+                        "UPDATE feed_runs SET downloaded_at = '2020-01-01T00:00:00Z',
+                                              confirmed_at = '2020-01-01T00:00:00Z',
+                                              updated_at = '2020-01-01T00:00:00Z'
+                         WHERE feed_id = 'm-race' AND blob = ?1",
+                        [&ob],
+                    )?;
+                    Ok::<_, anyhow::Error>(())
+                }
+            })
+            .await
+            .unwrap();
+        let sgen = state
+            .db
+            .read(|c| Ok::<_, anyhow::Error>(crate::feeds::store::source_gen(c, "m-race")?))
+            .await
+            .unwrap();
+        let tracker = state.feeds.repair_tracker();
+        tracker.note_pending_blob_repair("m-race", sgen, &old_b3);
+        tracker.note_pending_blob_repair("m-race", sgen, &head_b3);
+        assert!(tracker.has_pending_blob_repair_for("m-race", &old_b3));
+        assert!(tracker.has_pending_blob_repair_for("m-race", &head_b3));
+
+        let hook = FeedRetention::of(&state);
+        let cx = RetentionCx::of(&state);
+        let _ = hook.step(&cx).await.unwrap();
+        let old_still_in_runs: bool = state
+            .db
+            .read({
+                let ob = old_b3.clone();
+                move |c| {
+                    Ok::<_, anyhow::Error>(c.query_row(
+                        "SELECT exists(SELECT 1 FROM feed_runs WHERE feed_id = 'm-race' AND blob = ?1)",
+                        [ob],
+                        |r| r.get(0),
+                    )?)
+                }
+            })
+            .await
+            .unwrap();
+        assert!(
+            !old_still_in_runs,
+            "real RELEASE_DOWNLOADS must release expired run #1"
+        );
+        assert!(
+            !blobs::has_text(dir.path(), &old_b3),
+            "retention must remove unreferenced expired blob file"
+        );
+        assert!(
+            !tracker.has_pending_blob_repair_for("m-race", &old_b3),
+            "retention must prune released unretained digest"
+        );
+        assert!(
+            tracker.has_pending_blob_repair_for("m-race", &head_b3),
+            "retention must preserve still-retained head digest"
+        );
+        tracker.clear_pending_blob_repair("m-race");
+        assert_eq!(tracker.pending_blob_repair_count(), 0);
+
+        stop.cancel();
+        drop(state);
     }
 }

@@ -617,6 +617,17 @@ pub fn open_verified_text(
     })
 }
 
+/// True when `b3` has a present, readable, BLAKE3-verified text blob on disk within
+/// `max_decoded`. Returns `Ok(false)` when missing, corrupt, digest-mismatched, or oversized;
+/// propagates underlying non-corruption I/O errors.
+pub(crate) fn is_verified_text(data_dir: &Path, b3: &str, max_decoded: u64) -> Result<bool> {
+    match open_verified_text(data_dir, b3, max_decoded) {
+        Ok(_) => Ok(true),
+        Err(OpenTextError::Missing(_) | OpenTextError::Corrupt(_) | OpenTextError::Digest(_)) => Ok(false),
+        Err(OpenTextError::Io(e)) => Err(e.into()),
+    }
+}
+
 /// Removes both forms of blob `b3` (its row is gone).
 pub fn remove(data_dir: &Path, b3: &str) {
     for p in [path(data_dir, b3), gz_path(data_dir, b3)].into_iter().flatten() {
@@ -1103,7 +1114,22 @@ fn list_blob_files(root: &Path) -> Vec<(String, PathBuf)> {
 }
 
 fn unnamed_files(c: &rusqlite::Connection, files: Vec<(String, PathBuf)>) -> Result<Vec<PathBuf>> {
-    let mut statement = c.prepare_cached("SELECT 1 FROM blobs WHERE blake3 = ?1")?;
+    // Preserve any blob still registered in `blobs` OR still referenced by live feed recovery
+    // tables (`manual_files`, `feed_runs`, `feed_imports`): if a `blobs` registry row went missing
+    // before an interrupted repair/restart, keeping its referenced bytes lets startup rebuild
+    // recover the feed's rules instead of sweeping the recovery source away, while truly
+    // unreferenced orphan placements (and expired runs whose `feed_runs.blob` retention nulled)
+    // are still deleted cleanly.
+    let mut statement = c.prepare_cached(
+        "SELECT 1 FROM blobs WHERE blake3 = ?1
+         UNION ALL
+         SELECT 1 FROM manual_files WHERE blob = ?1
+         UNION ALL
+         SELECT 1 FROM feed_runs WHERE blob = ?1
+         UNION ALL
+         SELECT 1 FROM feed_imports WHERE blob = ?1
+         LIMIT 1",
+    )?;
     let mut unnamed = Vec::new();
     for (b3, path) in files {
         if !statement.exists([b3])? {
@@ -2365,13 +2391,51 @@ mod staging_tests {
             orphan_paths.push(gz);
         }
 
-        // Actual startup sweep removes all 64 orphan files while keeping the registered healthy blob.
+        // Also place a referenced recovery blob whose `blobs` row is missing (named only by
+        // `manual_files` / `feed_runs`), simulating EIO after repair rename before restart:
+        // startup sweep must preserve it while still deleting all 64 unreferenced novel orphans.
+        let recovery = b"||keep-referenced-recovery.example^\n";
+        let recovery_b3 = picket_api::ids::object_id(recovery);
+        let recovery_gz = super::gz_path(d.path(), &recovery_b3).unwrap();
+        {
+            let mut f = stage(recovery);
+            let plan = super::prepare_staged_text(d.path(), &mut f).unwrap();
+            let _fail = super::fsync_hook::ScopedFail::new(d.path().join(super::BLOBS_DIR));
+            assert!(super::adopt_prepared_staged(d.path(), &mut f, plan).is_err());
+            assert!(recovery_gz.exists());
+            let b = recovery_b3.clone();
+            let v = picket_api::ids::short_id(&b).to_string();
+            db.write(move |c| {
+                let tx = c.transaction()?;
+                tx.execute(
+                    "INSERT INTO feeds(id, name, category, enabled, provider_id, file, format, format_options_json, modes_json, rule_policy_json, update_gates_json)
+                     VALUES ('m-rec', 'MRec', 'mixed', 1, NULL, NULL, 'plain', '{}', '{}', '{}', '{}')",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO manual_files(feed_id, blob, version, saved_at)
+                     VALUES ('m-rec', ?1, ?2, '2026-11-24T12:00:00Z')",
+                    rusqlite::params![b, v],
+                )?;
+                tx.commit()?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        }
+
+        // Actual startup sweep removes all 64 orphan files while keeping both the registered
+        // healthy blob and the live-referenced recovery blob whose `blobs` row is missing.
         let removed = super::sweep_unregistered(&db, d.path()).await.unwrap();
         assert_eq!(removed, 64);
         for p in &orphan_paths {
             assert!(!p.exists(), "orphan {} must be deleted by sweep", p.display());
         }
         assert!(super::gz_path(d.path(), &healthy_b3).unwrap().exists());
+        assert!(
+            recovery_gz.exists(),
+            "referenced recovery blob must survive startup sweep even with missing blobs row"
+        );
         assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
 
         // Repeat a sync sweep check with one more failed novel placement.
@@ -2393,5 +2457,6 @@ mod staging_tests {
         assert_eq!(sync_removed, 1);
         assert!(!extra_gz.exists());
         assert!(super::gz_path(d.path(), &healthy_b3).unwrap().exists());
+        assert!(recovery_gz.exists());
     }
 }

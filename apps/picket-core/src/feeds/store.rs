@@ -925,6 +925,43 @@ pub fn newest_with_blob(c: &Connection, feed: &str) -> rusqlite::Result<Option<R
     )
 }
 
+/// True when `feed`'s newest source run with a blob was followed by an accepted `rebuild` run
+/// that did not replay that source listing (for example because the blob was missing on disk or
+/// unreadable invalid gzip at rebuild time). Once the source bytes are restored, manual and
+/// provider callers use this so the skipped source replays instead of leaving an empty or stale
+/// rebuilt store permanently treated as up to date.
+pub fn latest_source_skipped_by_rebuild(c: &Connection, feed: &str) -> rusqlite::Result<bool> {
+    let Some(newest) = newest_with_blob(c, feed)? else {
+        return Ok(false);
+    };
+    if newest.status != Some(RunStatus::Accepted) {
+        return Ok(false);
+    }
+    let latest_rebuild: Option<Option<String>> = c
+        .query_row(
+            "SELECT parse_json FROM feed_runs
+             WHERE feed_id = ?1 AND status = 'accepted' AND kind = 'rebuild' AND id > ?2
+             ORDER BY id DESC LIMIT 1",
+            params![feed, newest.id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(parse_json) = latest_rebuild else {
+        return Ok(false);
+    };
+    let Some(parse) = parse_json
+        .as_deref()
+        .and_then(|j| serde_json::from_str::<super::types::ParseSummary>(j).ok())
+    else {
+        return Ok(false);
+    };
+    let Some(rebuild) = parse.rebuild else {
+        return Ok(false);
+    };
+    let newest_had_entries = newest.parse.as_ref().is_some_and(|p| p.kept > 0);
+    Ok(rebuild.downloads == 0 || (parse.kept == 0 && (rebuild.entries_before > 0 || newest_had_entries)))
+}
+
 /// The latest applied source run with a blob (what a re-ingest reads: a download's or a save's
 /// blob, or a re-ingest of either; never an import's, feeds.md §3).
 pub fn latest_applied_blob(c: &Connection, feed: &str) -> rusqlite::Result<Option<RunRow>> {

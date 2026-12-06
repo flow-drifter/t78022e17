@@ -199,6 +199,8 @@ pub(crate) struct FeedBefore {
     pub st: FeedState,
     pub newest_download: Option<RunRow>,
     pub newest_blob: Option<String>,
+    /// True when an accepted `rebuild` after `newest_blob` skipped replaying the newest source.
+    pub skipped_by_rebuild: bool,
     pub mean_unchanged_bytes: Option<f64>,
     pub source: Option<store::StoredSource>,
 }
@@ -207,6 +209,7 @@ pub(crate) fn load_feed_before(c: &rusqlite::Connection, f: &str) -> Result<Feed
     let st = store::load_state(c, f)?;
     let newest_download = store::newest_download(c, f)?;
     let newest_blob = store::newest_with_blob(c, f)?.and_then(|r| r.blob);
+    let skipped_by_rebuild = store::latest_source_skipped_by_rebuild(c, f)?;
     let since = crate::util::ts(&(Timestamp::now() - jiff::SignedDuration::from_hours(24 * 7)));
     let mean_unchanged_bytes: Option<f64> = c.query_row(
         "SELECT avg(bytes) FROM feed_checks WHERE feed_id = ?1 AND ok = 1 AND changed = 0 AND t >= ?2 AND method <> 'bootstrap'",
@@ -218,6 +221,7 @@ pub(crate) fn load_feed_before(c: &rusqlite::Connection, f: &str) -> Result<Feed
         st,
         newest_download,
         newest_blob,
+        skipped_by_rebuild,
         mean_unchanged_bytes,
         source,
     })
@@ -1130,30 +1134,58 @@ async fn finish_feeds(
                 bytes,
                 method,
             }) => {
-                let repair_err = if let Some(file) = file {
-                    repair_retained_blob(&fc, file).await.err()
-                } else {
-                    None
-                };
-                if let Some(e) = repair_err {
-                    on_failure(&fc, CheckError::Failed(e), suppress_down).await?;
-                    false
-                } else {
-                    let times = checked_times(&observed, before.st.last_ok_at, now_done);
-                    let new_last = match (&before.st.last, new_state) {
-                        (Some(l), Some(s)) => Some(LastRun {
-                            state: s,
-                            ..l.clone()
-                        }),
-                        _ => None,
+                if before.skipped_by_rebuild
+                    && let Some(file) = file
+                {
+                    let c = ChangedFile {
+                        updated_at: before.st.last.as_ref().map_or(now_done, |l| l.updated_at),
+                        version: before
+                            .st
+                            .last
+                            .as_ref()
+                            .map(|l| l.version.clone())
+                            .unwrap_or_else(|| picket_api::ids::short_id(file.blake3()).to_string()),
+                        state: new_state
+                            .or_else(|| before.st.last.as_ref().map(|l| l.state.clone()))
+                            .unwrap_or_else(|| json!({})),
+                        change_times: observed,
+                        file,
+                        bytes,
+                        method,
                     };
-                    // The module says the source still serves `last`'s version.
-                    let seen = Seen {
-                        blob: None,
-                        version: before.st.last.as_ref().map(|l| l.version.clone()),
-                        full: crate::modules::download::is_full_download(method),
+                    match on_changed(&fc, c).await {
+                        Ok(submitted) => submitted,
+                        Err(e) => {
+                            on_failure(&fc, CheckError::Failed(e), suppress_down).await?;
+                            false
+                        }
+                    }
+                } else {
+                    let repair_err = if let Some(file) = file {
+                        repair_retained_blob(&fc, file).await.err()
+                    } else {
+                        None
                     };
-                    on_unchanged(&fc, bytes, method, times, new_last, seen).await?
+                    if let Some(e) = repair_err {
+                        on_failure(&fc, CheckError::Failed(e), suppress_down).await?;
+                        false
+                    } else {
+                        let times = checked_times(&observed, before.st.last_ok_at, now_done);
+                        let new_last = match (&before.st.last, new_state) {
+                            (Some(l), Some(s)) => Some(LastRun {
+                                state: s,
+                                ..l.clone()
+                            }),
+                            _ => None,
+                        };
+                        // The module says the source still serves `last`'s version.
+                        let seen = Seen {
+                            blob: None,
+                            version: before.st.last.as_ref().map(|l| l.version.clone()),
+                            full: crate::modules::download::is_full_download(method),
+                        };
+                        on_unchanged(&fc, bytes, method, times, new_last, seen).await?
+                    }
                 }
             }
             Ok(CheckOutcome::Changed {
@@ -1465,7 +1497,8 @@ async fn repair_retained_blob_inner(
         Repaired,
         MetadataOnly,
         Unchanged,
-        Skipped,
+        SkippedStale,
+        SkippedUnretained,
         Retry(StagedFile),
     }
 
@@ -1484,7 +1517,8 @@ async fn repair_retained_blob_inner(
         on_prepared(attempt);
         if !plan.needs_write() {
             enum ReadStatus {
-                Skip,
+                SkipStale,
+                SkipUnretained,
                 MatchedRow,
                 NeedsWrite,
             }
@@ -1492,10 +1526,11 @@ async fn repair_retained_blob_inner(
             let b3_r = b3.clone();
             let status = db
                 .read(move |conn| {
-                    if !store::source_current(conn, &f_r, sgen)?
-                        || !has_live_retained_blob(conn, &f_r, &b3_r)?
-                    {
-                        return Ok::<_, anyhow::Error>(ReadStatus::Skip);
+                    if !store::source_current(conn, &f_r, sgen)? {
+                        return Ok::<_, anyhow::Error>(ReadStatus::SkipStale);
+                    }
+                    if !has_live_retained_blob(conn, &f_r, &b3_r)? {
+                        return Ok(ReadStatus::SkipUnretained);
                     }
                     if crate::blobs::registered_size_matches(conn, &b3_r, size)? == Some(true) {
                         Ok(ReadStatus::MatchedRow)
@@ -1505,7 +1540,12 @@ async fn repair_retained_blob_inner(
                 })
                 .await?;
             match status {
-                ReadStatus::Skip => {
+                ReadStatus::SkipStale => {
+                    file.discard();
+                    return Ok(RepairOutcome::Skipped);
+                }
+                ReadStatus::SkipUnretained => {
+                    repairs.prune_blob_repair(&feed, sgen, &b3);
                     file.discard();
                     return Ok(RepairOutcome::Skipped);
                 }
@@ -1545,11 +1585,13 @@ async fn repair_retained_blob_inner(
         let step = db
             .write(move |conn| {
                 let tx = conn.transaction()?;
-                if !store::source_current(&tx, &feed_w, sgen)?
-                    || !has_live_retained_blob(&tx, &feed_w, &b3_write)?
-                {
+                if !store::source_current(&tx, &feed_w, sgen)? {
                     file.discard();
-                    return Ok::<_, anyhow::Error>(StepOutcome::Skipped);
+                    return Ok::<_, anyhow::Error>(StepOutcome::SkippedStale);
+                }
+                if !has_live_retained_blob(&tx, &feed_w, &b3_write)? {
+                    file.discard();
+                    return Ok(StepOutcome::SkippedUnretained);
                 }
                 let damaged_bytes = plan.needs_write();
                 let matches = crate::blobs::registered_size_matches(&tx, &b3_write, size)?;
@@ -1610,7 +1652,11 @@ async fn repair_retained_blob_inner(
                     RepairOutcome::Skipped
                 });
             }
-            StepOutcome::Skipped => return Ok(RepairOutcome::Skipped),
+            StepOutcome::SkippedStale => return Ok(RepairOutcome::Skipped),
+            StepOutcome::SkippedUnretained => {
+                repairs.prune_blob_repair(&feed, sgen, &b3);
+                return Ok(RepairOutcome::Skipped);
+            }
             StepOutcome::Retry(returned) => {
                 file = returned;
             }
@@ -1658,7 +1704,8 @@ async fn on_changed(fc: &FeedCtx<'_>, c: ChangedFile) -> Result<bool> {
     let state = fc.state;
     let feed = fc.feed().to_string();
     let now = fc.now;
-    let identical = fc.before.newest_blob.as_deref() == Some(c.file.blake3());
+    let identical =
+        fc.before.newest_blob.as_deref() == Some(c.file.blake3()) && !fc.before.skipped_by_rebuild;
     let times = change_times_of(fc.before, &c, now);
     let new_last = LastRun {
         updated_at: c.updated_at,
@@ -1785,7 +1832,8 @@ async fn on_changed(fc: &FeedCtx<'_>, c: ChangedFile) -> Result<bool> {
                     if let Some(l) = trained_w {
                         s2.feeds.install_learner(&f, l);
                     }
-                    s2.feeds.clear_pending_blob_repair(&f);
+                    // Keep any still-retained older run's pending repair obligation in this
+                    // generation; retention prunes digests once `feed_runs.blob` is released.
                     Ok(AdoptStep::Stored(blob, ch))
                 })
                 .await?;
@@ -3401,6 +3449,201 @@ mod repair_tests {
             .unwrap(),
             RepairOutcome::Skipped
         );
+        assert_eq!(repairs.pending_blob_repair_count(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn multiple_retained_digests_in_one_generation_survive_concurrent_failures_new_download_and_prune_on_retention()
+     {
+        use crate::blobs::fsync_hook;
+
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let opts = DbOptions::core(dir.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let db = Db::open(opts).unwrap();
+
+        let text1 = b"retained-one.example\n";
+        let text2 = b"retained-two.example\n";
+        let text3 = b"newer-three.example\n";
+        let (b1, b2, sgen) = {
+            let data_dir = dir.path().to_path_buf();
+            db.write(move |c| {
+                let tx = c.transaction()?;
+                let b1 = blobs::put(&tx, &data_dir, blobs::kind::DOWNLOAD, text1)?;
+                let b2 = blobs::put(&tx, &data_dir, blobs::kind::DOWNLOAD, text2)?;
+                let sgen = seed_provider_feed(&tx, "f1", &b1);
+                tx.execute(
+                    "INSERT INTO feed_runs(id, feed_id, blob, status, kind, downloaded_at)
+                     VALUES (2, 'f1', ?1, 'accepted', 'download', '2026-11-24T12:00:00Z')",
+                    [&b2],
+                )?;
+                tx.execute(
+                    "UPDATE feed_runs SET downloaded_at = '2026-01-01T00:00:00Z' WHERE id = 1",
+                    [],
+                )?;
+                tx.commit()?;
+                Ok::<_, anyhow::Error>((b1, b2, sgen))
+            })
+            .await
+            .unwrap()
+        };
+        let gz1 = blobs::gz_path(dir.path(), &b1).unwrap();
+        let gz2 = blobs::gz_path(dir.path(), &b2).unwrap();
+        let blobs_dir = dir.path().join(blobs::BLOBS_DIR);
+        let feeds = crate::feeds::Feeds::default();
+        feeds.insert_test_feed(test_provider_feed_def("f1"));
+        let repairs = feeds.repair_tracker();
+
+        // Both retained digests b1 and b2 fail sync in the same provider generation.
+        std::fs::write(&gz1, b"corrupt-b1").unwrap();
+        std::fs::write(&gz2, b"corrupt-b2").unwrap();
+        {
+            let _fail = fsync_hook::ScopedFail::new(blobs_dir.clone());
+            assert!(
+                repair_retained_blob_inner(
+                    &db,
+                    dir.path(),
+                    &repairs,
+                    "f1",
+                    Some(sgen),
+                    stage_bytes(&staging, text1),
+                    |_| {},
+                )
+                .await
+                .is_err()
+            );
+            assert!(
+                repair_retained_blob_inner(
+                    &db,
+                    dir.path(),
+                    &repairs,
+                    "f1",
+                    Some(sgen),
+                    stage_bytes(&staging, text2),
+                    |_| {},
+                )
+                .await
+                .is_err()
+            );
+        }
+        assert!(repairs.has_pending_blob_repair_for("f1", &b1));
+        assert!(repairs.has_pending_blob_repair_for("f1", &b2));
+        assert_eq!(repairs.pending_blob_repair_count(), 2);
+
+        // A new download b3 arrives in the same generation while b1 and b2 remain retained:
+        // neither older retained obligation is cleared.
+        {
+            let mut f3 = stage_bytes(&staging, text3);
+            let plan = blobs::prepare_staged_text(dir.path(), &mut f3).unwrap();
+            let dd = dir.path().to_path_buf();
+            db.write(move |c| {
+                let tx = c.transaction()?;
+                let b3 = super::adopt_prepared(&tx, &dd, &mut f3, plan, blobs::kind::DOWNLOAD)
+                    .expect("new download adoption succeeds");
+                tx.execute(
+                    "INSERT INTO feed_runs(id, feed_id, blob, status, kind, downloaded_at)
+                     VALUES (3, 'f1', ?1, 'accepted', 'download', '2026-11-25T12:00:00Z')",
+                    [&b3],
+                )?;
+                tx.commit()?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        }
+        assert!(repairs.has_pending_blob_repair_for("f1", &b1));
+        assert!(repairs.has_pending_blob_repair_for("f1", &b2));
+
+        // Retrying BOTH b1 and b2 after EIO clears must return Repaired for BOTH (never Skipped/Repaired).
+        assert_eq!(
+            repair_retained_blob_inner(
+                &db,
+                dir.path(),
+                &repairs,
+                "f1",
+                Some(sgen),
+                stage_bytes(&staging, text1),
+                |_| {},
+            )
+            .await
+            .unwrap(),
+            RepairOutcome::Repaired
+        );
+        assert!(!repairs.has_pending_blob_repair_for("f1", &b1));
+        assert!(repairs.has_pending_blob_repair_for("f1", &b2));
+
+        assert_eq!(
+            repair_retained_blob_inner(
+                &db,
+                dir.path(),
+                &repairs,
+                "f1",
+                Some(sgen),
+                stage_bytes(&staging, text2),
+                |_| {},
+            )
+            .await
+            .unwrap(),
+            RepairOutcome::Repaired
+        );
+        assert_eq!(repairs.pending_blob_repair_count(), 0);
+
+        // Subsequent retries of both are truthful no-ops.
+        for text in [text1, text2] {
+            assert_eq!(
+                repair_retained_blob_inner(
+                    &db,
+                    dir.path(),
+                    &repairs,
+                    "f1",
+                    Some(sgen),
+                    stage_bytes(&staging, text),
+                    |_| {},
+                )
+                .await
+                .unwrap(),
+                RepairOutcome::Skipped
+            );
+        }
+
+        // Real retention releasing b1 (setting feed_runs.blob = NULL) prunes b1's pending
+        // obligation while preserving still-retained b2's obligation, and per-feed tracking stays
+        // bounded under pathological fault volume.
+        repairs.note_pending_blob_repair("f1", Some(sgen), &b1);
+        repairs.note_pending_blob_repair("f1", Some(sgen), &b2);
+        db.write(|c| {
+            c.execute("UPDATE feed_runs SET blob = NULL WHERE id = 1", [])?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+        // Lazy prune on unretained check removes b1 without disturbing b2.
+        assert_eq!(
+            repair_retained_blob_inner(
+                &db,
+                dir.path(),
+                &repairs,
+                "f1",
+                Some(sgen),
+                stage_bytes(&staging, text1),
+                |_| {},
+            )
+            .await
+            .unwrap(),
+            RepairOutcome::Skipped
+        );
+        assert!(!repairs.has_pending_blob_repair_for("f1", &b1));
+        assert!(repairs.has_pending_blob_repair_for("f1", &b2));
+
+        // Explicit bound: >32 distinct digests for one feed never exceed the per-feed cap.
+        for i in 0..64usize {
+            let synthetic = picket_api::ids::object_id(format!("cap-{i}").as_bytes());
+            repairs.note_pending_blob_repair("f1", Some(sgen), &synthetic);
+        }
+        assert_eq!(repairs.pending_blob_repair_count(), 32);
+        repairs.clear_pending_blob_repair("f1");
         assert_eq!(repairs.pending_blob_repair_count(), 0);
     }
 }

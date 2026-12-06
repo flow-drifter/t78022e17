@@ -387,7 +387,6 @@ fn load_replay_rows(
                 coalesce(confirmed_at, downloaded_at, updated_at)
          FROM feed_runs
          WHERE feed_id = ?1 AND status = 'accepted' AND id >= ?2 AND blob IS NOT NULL
-           AND EXISTS (SELECT 1 FROM blobs b WHERE b.blake3 = feed_runs.blob)
          ORDER BY id"
     ))?;
     st.query_map(params![feed, from_id], |r| {

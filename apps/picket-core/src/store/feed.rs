@@ -346,6 +346,14 @@ impl Registry {
         self.resolve(feed, HEAD)
     }
 
+    /// True when `feed` currently has a live store marked damaged, checked atomically under a
+    /// single registry lock (so callers cannot race between resolving the view and reading its
+    /// damage state).
+    pub fn live_is_damaged(&self, feed: &str) -> bool {
+        self.resolve_with_damage(feed, HEAD)
+            .is_some_and(|(_, damaged, _)| damaged)
+    }
+
     /// Every store that has or had feed id `feed`, oldest first.
     pub fn stores_of(&self, feed: &str) -> Vec<Arc<FeedView>> {
         let inner = lock(&self.inner);

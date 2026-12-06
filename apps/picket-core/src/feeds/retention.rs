@@ -57,21 +57,31 @@ pub struct FeedRetention {
     data_dir: std::path::PathBuf,
     /// The stores it maintains when no merge or fold runs.
     stores: super::maintain::Stores,
+    /// Per-feed repair-obligation tracker pruned when retention releases old runs/blobs.
+    repairs: Option<super::RepairTracker>,
 }
 
 impl FeedRetention {
     /// Over `core.db` (`db`), the files under `data_dir`, and the `stores`.
     pub fn new(db: crate::db::Db, data_dir: std::path::PathBuf, stores: super::maintain::Stores) -> Self {
-        Self { db, data_dir, stores }
+        Self {
+            db,
+            data_dir,
+            stores,
+            repairs: None,
+        }
     }
 
     /// With core's own stores.
     pub fn of(state: &AppState) -> Self {
-        Self::new(
-            state.db.clone(),
-            state.data_dir.clone(),
-            super::maintain::Stores::of(state),
-        )
+        Self {
+            repairs: Some(state.feeds.repair_tracker()),
+            ..Self::new(
+                state.db.clone(),
+                state.data_dir.clone(),
+                super::maintain::Stores::of(state),
+            )
+        }
     }
 }
 
@@ -183,6 +193,7 @@ impl RetentionHook for FeedRetention {
             let blobs_previous = s.retention.raw_downloads_previous;
             let drops_cut = cut(s.retention.safety_findings.as_duration());
             let data_dir = self.data_dir.clone();
+            let repairs = self.repairs.clone();
             let more = self
                 .db
                 .write(move |c| {
@@ -260,7 +271,30 @@ impl RetentionHook for FeedRetention {
                             }
                         }
                     }
+                    let tracked = repairs
+                        .as_ref()
+                        .map(super::RepairTracker::tracked_pairs)
+                        .unwrap_or_default();
+                    let mut unretained = Vec::new();
+                    if !tracked.is_empty() {
+                        let mut still_retained = tx.prepare_cached(
+                            "SELECT 1 FROM feed_runs WHERE feed_id = ?1 AND blob = ?2
+                             UNION ALL
+                             SELECT 1 FROM manual_files WHERE feed_id = ?1 AND blob = ?2
+                             LIMIT 1",
+                        )?;
+                        for (feed, digests) in tracked {
+                            for b3 in digests {
+                                if !still_retained.exists(params![&feed, &b3])? {
+                                    unretained.push((feed.clone(), b3));
+                                }
+                            }
+                        }
+                    }
                     tx.commit()?;
+                    if let Some(repairs) = &repairs {
+                        repairs.prune_unretained(&unretained);
+                    }
                     // The blob files go after their rows (a file without a row is harmless).
                     for b in &blobs {
                         crate::blobs::remove(&data_dir, b);
