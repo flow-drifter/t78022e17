@@ -549,6 +549,45 @@ describe("superseded ordinary resync auto-completion on non-polling lists", () =
 });
 
 describe("capped authoritative reconnect continuations without polling", () => {
+  it.each([1, 2, 7])("keeps the recovery boundary after %i full head pages arrive", async (newPages) => {
+    vi.useFakeTimers();
+    const { qc, wrapper } = makeClient();
+    const base = Array.from({ length: 44 }, (_, i): [string, number] => [String(60 - i), 60 - i]);
+    const src = createScoredSource(makeItems(...base), 2);
+    const key = ["moving-reconnect-head", newPages];
+    const m = renderHook(() => usePagedList(src.opts(key)), { wrapper });
+    try {
+      await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+      for (let page = 1; page < 18; page++) {
+        await act(async () => { await m.result.current.fetchNextPage(); });
+      }
+      const withMissed = [...base];
+      withMissed.splice(26, 0, ["34.5", 34.5]);
+      src.setStore(makeItems(...withMissed));
+      await act(async () => {
+        resync(qc);
+        await vi.advanceTimersByTimeAsync(10);
+      });
+      expect(m.result.current.isResyncing).toBe(true);
+      expect(idsOf(m.result.current.data)).not.toContain("34.5");
+      const newHead = Array.from({ length: 2 * newPages }, (_, i): [string, number] => {
+        const score = 60 + 2 * newPages - i;
+        return [String(score), score];
+      });
+      src.setStore(makeItems(...newHead, ...withMissed));
+      for (let pass = 0; pass < 5 && m.result.current.isResyncing; pass++) {
+        await act(async () => { await vi.advanceTimersByTimeAsync(PAGED_EVENT_GAP_MS + 10); });
+      }
+      expect(m.result.current.isResyncing).toBe(false);
+      expect(idsOf(m.result.current.data)).toContain("34.5");
+      expect(qc.getQueryCache().find({ queryKey: key })?.isStale()).toBe(false);
+    } finally {
+      m.unmount();
+      qc.clear();
+      vi.useRealTimers();
+    }
+  });
+
   it("progresses across delayed multi-pass continuations without polling or prefix rewalks, distinguishes real gap vs completion, and recovers on Retry after failure", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: false });
     try {

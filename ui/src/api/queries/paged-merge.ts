@@ -135,12 +135,13 @@ function carryPending<P extends ListPage>(
   mergedPage: P,
   nextPages: readonly P[],
   rowKey: (row: P["items"][number]) => string,
+  prependedPages = 0,
 ): HeadMeta["pending"] {
   if (!prevPending) return undefined;
   const oldSplit = findPendingSplit(prevPending, oldPages, rowKey);
-  if (oldSplit === -1) return undefined;
-  const shifted = oldSplit - overlapPageIndex;
-  if (shifted >= 0 && matchesPendingAt(prevPending, nextPages, shifted, rowKey)) {
+  if (oldSplit < overlapPageIndex) return undefined;
+  const shifted = prependedPages + oldSplit - overlapPageIndex;
+  if (matchesPendingAt(prevPending, nextPages, shifted, rowKey)) {
     return prevPending.splitIndex === shifted ? prevPending : { ...prevPending, splitIndex: shifted };
   }
   if (overlapPageIndex !== oldSplit) return undefined;
@@ -152,7 +153,7 @@ function carryPending<P extends ListPage>(
     afterKey: rowKey(tail),
     authoritative: prevPending.authoritative,
     resyncGen: prevPending.resyncGen,
-    splitIndex: 0,
+    splitIndex: prependedPages,
   };
 }
 
@@ -636,7 +637,7 @@ function joinBridgeOverlap<P extends ListPage>(args: {
   const nextParams = [...pageParams, cursor, ...tailParams];
   const prevMeta = oldData.pages[0] ? headMeta.get(oldData.pages[0]) : undefined;
   const lastPage = tailPages.at(-1) ?? mergedBridge;
-  const carriedPending = carryPending(prevMeta?.pending, oldData.pages, overlap.pageIndex, mergedBridge, nextPages, rowKey);
+  const carriedPending = carryPending(prevMeta?.pending, oldData.pages, overlap.pageIndex, mergedBridge, nextPages, rowKey, pages.length);
   return {
     data: { pages: nextPages, pageParams: nextParams },
     meta: {
