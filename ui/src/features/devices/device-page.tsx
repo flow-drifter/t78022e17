@@ -301,8 +301,8 @@ function useProtection(key: string) {
 /**
  * The profiles the device's logged queries got, and how the edge chose each (DESIGN §4), beside
  * what the configuration gives a plain request. A difference is stated with its cause where the
- * record says it (a listener endpoint), and as "changed since" otherwise; a record that does not
- * say how is "not recorded", never guessed.
+ * record says it (a listener endpoint). Other comparisons do not establish that configuration
+ * changed, since a device can send from more than one address.
  */
 function Observed({ answer, p }: { answer: ProtectionAnswer; p: Protection }) {
   if (answer.observed.length === 0) return <Explain>No logged query from this device is retained in the last {formatSeconds((Date.parse(answer.range.to) - Date.parse(answer.range.from)) / 1000)}, so there is nothing to compare the configuration with.</Explain>;
@@ -322,7 +322,7 @@ function Observed({ answer, p }: { answer: ProtectionAnswer; p: Protection }) {
                     ? "That differs from the configuration because the device sent these queries to a listener endpoint that names its own profile."
                     : way === "not_recorded"
                       ? "That differs from the configuration; the records do not say how the profile was chosen."
-                      : "That differs from the configuration now: it changed after these queries, or the edge had not applied it yet."}
+                      : "These queries used a different profile from the current preview. Selection can vary by source address or MAC."}
                 </span>
               )}
             </li>

@@ -345,13 +345,16 @@ describe("a device", () => {
 
   it("with no client entry follows the default profile, and offers an entry rather than a silent one", async () => {
     const observed = { profile: "p1", selected: "listener_endpoint", edge: EDGE, listener: "doh-lan", queries: 3, last_seen: "2026-11-23T10:00:00Z" };
-    core([{ method: "GET", path: "/devices/192.0.2.11/protection", body: () => ({ ...(protectionAnswer("/devices/192.0.2.11/protection", () => undefined) as Rec), configured: { profile: "default", reason: "default", client: null }, observed: [observed] }) }]);
+    const fromRange = { ...observed, selected: "client_range", listener: "plain-53", queries: 1 };
+    core([{ method: "GET", path: "/devices/192.0.2.11/protection", body: () => ({ ...(protectionAnswer("/devices/192.0.2.11/protection", () => undefined) as Rec), configured: { profile: "default", reason: "default", client: null }, observed: [observed, fromRange] }) }]);
     renderApp("/devices/192.0.2.11");
     const protection = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
     await waitFor(() => expect(protection).toHaveTextContent("By the current configuration it gets the profile default because it is the default profile: no client entry names this device."), T);
     // Its queries were answered under another profile: the difference is said, with the cause the records give.
     await waitFor(() => expect(protection.querySelector("[data-slot=observed]")).toHaveTextContent(/p1: 3 queries.* How: the listener's endpoint names it\.\s*That differs from the configuration because the device sent these queries to a listener endpoint that names its own profile\./), T);
     expect(within(protection).getByRole("link", { name: /Add a client entry for this device/ })).toHaveAttribute("href", "/new/client?device=192.0.2.11");
+    expect(protection).toHaveTextContent("Selection can vary by source address or MAC.");
+    expect(protection).not.toHaveTextContent("it changed after these queries");
     expect(screen.queryByLabelText(/Profile assigned by/)).toBeNull();
   });
 
