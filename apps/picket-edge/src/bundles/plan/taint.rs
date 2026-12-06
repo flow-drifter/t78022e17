@@ -842,6 +842,42 @@ mod tests {
         assert_eq!(t.profiles["kids"], vec![Taint::PatternBudget("other".into())]);
     }
 
+    /// Rule 7: a bundle staged only through a tainted profile (`home`, by the answer rule) taints
+    /// the other profiles with it in a ladder role through the closure, and they stage it too.
+    #[test]
+    fn a_bundle_the_closure_staged_taints_its_other_profiles() {
+        let a = cfg(&[
+            ("home", profile(&[], &["safe", "feed"])),
+            ("work", profile(&[], &["feed"])),
+        ]);
+        let facts = BTreeMap::from([
+            (
+                "safe".to_owned(),
+                BundleFacts {
+                    has_answers: true,
+                    ..BundleFacts::default()
+                },
+            ),
+            (
+                "feed".to_owned(),
+                BundleFacts {
+                    changing: true,
+                    allow_change: true,
+                    ..BundleFacts::default()
+                },
+            ),
+        ]);
+        let t = closure(Some(&a), &a, &facts, &BTreeSet::new());
+        assert_eq!(
+            t.bundles.get("feed"),
+            Some(&vec![
+                StageReason::Profile("home".into()),
+                StageReason::Profile("work".into())
+            ])
+        );
+        assert_eq!(t.profiles["work"], vec![Taint::Closure("feed".into())], "{t:?}");
+    }
+
     /// Single-list: changing include bundles in both of an attachment's include lists stage.
     #[test]
     fn two_include_lists_stage() {
