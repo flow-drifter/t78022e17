@@ -229,6 +229,9 @@ fn parse_address_for_family(
                 client_net: net,
             })
         }
+        (None, Some(_)) if expected_family == AddressFamily::Inet => {
+            anyhow::bail!("IPv4 address record has no IFA_LOCAL");
+        }
         (Some(ip), _) | (None, Some(ip)) => {
             let net = ipnet::IpNet::new(ip, msg.header.prefix_len)
                 .ok()
@@ -1468,7 +1471,7 @@ struct LinkCollector<'a> {
 }
 
 impl LinkCollector<'_> {
-    fn record(&mut self, l: &LinkMessage) {
+    fn record(&mut self, l: &LinkMessage) -> anyhow::Result<()> {
         let mut name = None;
         let mut mac = None;
         let mut kind = None;
@@ -1485,7 +1488,9 @@ impl LinkCollector<'_> {
                 _ => {}
             }
         }
-        let Some(name) = name else { return };
+        let name = name
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("link record has no interface name"))?;
         let index = l.header.index;
         if self.table.names.contains_key(&index) || self.table.names.len() < MAX_ENTRIES {
             self.table.names.insert(index, name.as_str().into());
@@ -1514,6 +1519,7 @@ impl LinkCollector<'_> {
                 self.truncated = true;
             }
         }
+        Ok(())
     }
 }
 
@@ -1693,10 +1699,7 @@ where
         truncated: false,
     };
     collect_dump(stream, unsolicited, "link", None, |inner| match inner {
-        DumpRouteMessage::Route(RouteNetlinkMessage::NewLink(l)) => {
-            collector.record(&l);
-            Ok(())
-        }
+        DumpRouteMessage::Route(RouteNetlinkMessage::NewLink(l)) => collector.record(&l),
         other => anyhow::bail!("link dump returned unexpected message: {other:?}"),
     })
     .await?;
@@ -2876,6 +2879,20 @@ mod tests {
         assert!(collect_dump_streams(clean_links(), clean_addrs()).await.is_ok());
 
         let bad_cases: Vec<(&str, Vec<_>, Vec<_>)> = vec![
+            (
+                "link without IFLA_IFNAME",
+                vec![
+                    {
+                        let mut link = LinkMessage::default();
+                        link.header.index = 3;
+                        let mut nl = NetlinkMessage::from(RouteNetlinkMessage::NewLink(link));
+                        nl.header.flags = NLM_F_MULTIPART;
+                        nl
+                    },
+                    done_nlmsg(0, NLM_F_MULTIPART),
+                ],
+                clean_addrs(),
+            ),
             (
                 "NLM_F_DUMP_INTR on NewLink",
                 vec![
@@ -4282,6 +4299,10 @@ mod tests {
         // closed rather than being silently ignored (matching Linux `inet_fill_ifaddr` /
         // `inet6_fill_ifaddr`, which never emit endpoint-less or index-0 address records).
         let incomplete_ordinary_v4: Vec<(&str, AddressMessage)> = vec![
+            (
+                "AF_INET peer address without IFA_LOCAL",
+                addr_msg(2, 32, vec![AddressAttribute::Address(unmatched4)]),
+            ),
             ("AF_INET metadata-only label with no IFA_LOCAL/IFA_ADDRESS", {
                 let mut m = addr_msg(2, 24, vec![AddressAttribute::Label("br0".into())]);
                 m.header.family = AddressFamily::Inet;
