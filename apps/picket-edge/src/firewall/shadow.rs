@@ -171,7 +171,14 @@ pub struct Shadow {
     allow_marks: HashMap<FwKey, u64>,
     /// The last mark given out.
     last_mark: u64,
+    /// The marks of staged writes whose change hasn't finished with them yet
+    /// ([`Shadow::end_stage`]), at most [`MAX_ACTIVE_STAGES`]: past it the oldest counts as
+    /// finished (an undo then goes by what was committed).
+    active_stages: std::collections::BTreeSet<u64>,
 }
+
+/// Most staged writes in progress at once ([`Shadow::stage_allow`], README §2 Bounded).
+pub const MAX_ACTIVE_STAGES: usize = 65_536;
 
 /// Most keys of one set whose removal before the seed is kept ([`Shadow::note_unseeded_revocation`],
 /// README §2 Bounded): past it, the set's seed takes in no kernel entry the map doesn't hold
@@ -448,13 +455,23 @@ impl Shadow {
         self.upsert(k, 0, Some(allow_exp), owner, now);
         self.last_mark += 1;
         self.allow_marks.insert(k, self.last_mark);
+        if self.active_stages.len() >= MAX_ACTIVE_STAGES {
+            self.active_stages.pop_first();
+        }
+        self.active_stages.insert(self.last_mark);
         self.last_mark
     }
 
+    /// Whether the staged write `mark` is still in progress: its change hasn't finished with it.
+    pub fn stage_active(&self, mark: u64) -> bool {
+        self.active_stages.contains(&mark)
+    }
+
     /// `k`'s allow is back to the staged write `mark` was (a later write staged on top of it,
-    /// undone): it holds that mark again. Only for a key the map holds.
+    /// undone): it holds that mark again. Only for a key the map holds, and a write still in
+    /// progress ([`Self::stage_active`]).
     pub fn remark(&mut self, k: &FwKey, mark: u64) {
-        if self.map.contains_key(k) {
+        if self.map.contains_key(k) && self.stage_active(mark) {
             self.allow_marks.insert(*k, mark);
         }
     }
@@ -465,8 +482,9 @@ impl Shadow {
     }
 
     /// A change is done with the write it staged on `k` (`mark`), whether or not it is still
-    /// the key's.
+    /// the key's: it is no longer in progress.
     pub fn end_stage(&mut self, k: &FwKey, mark: u64) {
+        self.active_stages.remove(&mark);
         if self.allow_marks.get(k) == Some(&mark) {
             self.allow_marks.remove(k);
         }

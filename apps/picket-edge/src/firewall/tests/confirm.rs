@@ -1030,6 +1030,12 @@ async fn a_move_before_the_seed_keeps_any_identitys_allow_out_of_it() {
     for ip in [x4, x6] {
         c.neighbour_event(NeighbourEvent::Gained { mac: m, ip });
     }
+    // Noted for the seed, whoever's allow it was, but not the new owner's own.
+    {
+        let sh = c.shadow();
+        assert!(sh.unseeded_revoked(&by_addr) && sh.unseeded_revoked(&by_name));
+        assert!(!sh.unseeded_revoked(&owned));
+    }
     f.st().pause_dump = None;
     hold.notify_waiters();
     assert!(until(T, || c.seeded.load(Relaxed)).await);
@@ -1042,6 +1048,78 @@ async fn a_move_before_the_seed_keeps_any_identitys_allow_out_of_it() {
         );
     }
     assert!(c.live_exp(&owned).is_some(), "the new owner's own");
+    quiet(&c).await;
+}
+
+/// An address whose owner the table already shows changed when the seed merges, its move's event
+/// still to come, doesn't get another device's stored allow taken in as its DNS grant (#134):
+/// a kernel entry a stored allow of a device other than the address's own (the table's, or the
+/// one it was last seen with) covers isn't taken in, whatever that device's identity (a MAC, an
+/// address, a client's name), on IPv4 and IPv6. The new owner's own allow and an entry no
+/// stored allow covers are.
+#[tokio::test]
+async fn the_seed_takes_in_no_other_devices_stored_allow_as_the_owners() {
+    let f = fake(Duration::ZERO);
+    let (x4, x6): (IpAddr, IpAddr) = ("192.168.1.10".parse().unwrap(), "fd00::10".parse().unwrap());
+    let key = |src: IpAddr, dst: &str| {
+        let dst: IpAddr = dst.parse().unwrap();
+        FwKey {
+            set: SetId::pair(dst.is_ipv4()),
+            src: Some(src),
+            dst,
+        }
+    };
+    let (by_mac, by_addr, by_name) = (key(x4, "4.4.5.1"), key(x4, "4.4.5.2"), key(x6, "2001:db8::3"));
+    let (owned, plain) = (key(x4, "4.4.5.4"), key(x4, "4.4.5.5"));
+    // An address out of the table, last seen with m.
+    let x8: IpAddr = "192.168.1.18".parse().unwrap();
+    let gone = key(x8, "4.4.5.8");
+    f.st().dump.insert(
+        sets::PICKET4.into(),
+        [by_mac, by_addr, owned, plain, gone]
+            .iter()
+            .map(|k| k.entry(600))
+            .collect(),
+    );
+    f.st().dump.insert(sets::PICKET6.into(), vec![by_name.entry(600)]);
+    let (b, m) = ([0x02, 0, 0, 0, 0, 0x0b], [0x02, 0, 0, 0, 0, 0x0d]);
+    let c = client(&f.path);
+    let stored = |id: &str, device: &str, k: FwKey| {
+        let mut a = crate::allows::tests::allow(id, picket_api::logs::AllowKind::Ip, 600);
+        a.device = device.into();
+        a.source_addr = k.src.unwrap().to_string();
+        a.target = k.dst.to_string();
+        a.addresses = vec![k.src.unwrap().to_string()];
+        a
+    };
+    for a in [
+        stored("a-1", &crate::neighbours::format_mac(&b), by_mac),
+        stored("a-2", "192.168.1.10", by_addr),
+        stored("a-3", "lab", by_name),
+        stored("a-4", &crate::neighbours::format_mac(&m), owned),
+        stored("a-5", &crate::neighbours::format_mac(&b), gone),
+    ] {
+        c.allows.upsert(a).unwrap();
+    }
+    // x8 was seen with m, and has left the table; the table shows the other two addresses m's.
+    // The watch's events for them come after the seed.
+    c.neighbours.replace(&[(x8, m)]);
+    assert_eq!(c.owner_mac(&x8), Some(m));
+    c.neighbours.replace(&[(x4, m), (x6, m)]);
+    c.prepare(&cfg(1000)).await.unwrap();
+    c.config_active(&cfg(1000));
+    assert!(until(T, || c.seeded.load(Relaxed)).await);
+    reconciled(&c).await;
+    for k in [by_mac, by_addr, by_name, gone] {
+        assert!(
+            c.live_exp(&k).is_none(),
+            "taken in: {k:?} {:?}",
+            c.shadow().get(&k)
+        );
+    }
+    for k in [owned, plain] {
+        assert!(c.live_exp(&k).is_some(), "{k:?}");
+    }
     quiet(&c).await;
 }
 

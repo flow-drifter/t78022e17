@@ -319,6 +319,9 @@ struct Op {
     /// How often the key's set had been recreated when the op was queued
     /// ([`FwClient::repairs`]).
     epoch: u32,
+    /// When an `ensure` was queued ([`FwClient::now_s`]; 0: not known): its timeout counts from
+    /// then, and is rebased to when it is sent ([`FwClient::run_fast`]).
+    queued: u64,
 }
 
 /// What an answer's `ensure` records once acked.
@@ -731,6 +734,7 @@ impl<'a> Outbox<'a> {
             Ok(place) => {
                 op.tag = sh.tag(&op.key);
                 op.epoch = self.c.repairs(op.key.set);
+                op.queued = self.c.now_s();
                 place.send(op);
             }
             Err(_) => {
@@ -807,6 +811,9 @@ impl Granted {
 pub struct FwClient {
     pub tuning: FwTuning,
     base: Instant,
+    /// Seconds added to [`Self::now_s`] (tests: a fake clock).
+    #[cfg(test)]
+    skew_s: AtomicU64,
     shadow: Mutex<Shadow>,
     /// Keys an answer's `ensure` is out for: later answers wait on the same ack. Locked after
     /// the shadow map when both are held.
@@ -956,6 +963,8 @@ impl FwClient {
         Arc::new(Self {
             tuning,
             base: Instant::now(),
+            #[cfg(test)]
+            skew_s: AtomicU64::new(0),
             shadow: Mutex::new(Shadow::default()),
             inflight: Mutex::new(Flights::default()),
             view: ArcSwap::from_pointee(View::default()),
@@ -1012,7 +1021,10 @@ impl FwClient {
     /// Seconds since start on the monotonic clock, from 1 (a seeded entry's `changed` of 0 is
     /// before any reconcile).
     pub fn now_s(&self) -> u64 {
-        self.base.elapsed().as_secs() + 1
+        let now = self.base.elapsed().as_secs() + 1;
+        #[cfg(test)]
+        let now = now + self.skew_s.load(Relaxed);
+        now
     }
 
     fn ms(&self) -> u64 {
@@ -1272,6 +1284,7 @@ impl FwClient {
             reply,
             tag: 0,
             epoch: 0,
+            queued: 0,
         }
     }
 
@@ -1537,6 +1550,7 @@ impl FwClient {
                     if kind_ == OpKind::Ensure {
                         op.tag = sh.tag(&key);
                         op.epoch = self.repairs(key.set);
+                        op.queued = now;
                     }
                     permit.send(op);
                     rxs.push(rx);
@@ -2270,8 +2284,11 @@ impl FwClient {
     ///   no device's the table confirms (a move can have taken the address off its allows, and
     ///   history is no claim). A predecessor that is itself a staged write still in progress (an
     ///   earlier grant of the same change, whose own undo is still to come) comes back as it
-    ///   was, its mark with it. Where the allow has been written since by anything else, even
-    ///   to the same device and expiry, what was written stays ([`Shadow::allow_mark`]).
+    ///   was, its mark with it; one whose grant has finished counts as committed
+    ///   ([`Shadow::stage_active`]). A key removed since comes back only if its device's share
+    ///   and the set have room for it again. Where the allow has been written since by anything
+    ///   else, even to the same device and expiry, what was written stays
+    ///   ([`Shadow::allow_mark`]).
     /// - the DNS permission, apart from the allow: a device the address confirmedly left loses
     ///   it, whoever's allow the key holds; the confirmed owner's, an unowned one and one under
     ///   a dispute (no proof of a move) stay.
@@ -2367,13 +2384,14 @@ impl FwClient {
                     let restore = pred
                         .and_then(|e| e.allow_owner.map(|o| (o, e.allow_exp)))
                         .filter(|&(o, _)| confirmed.is_none_or(|c| c == o))
-                        .and_then(|(o, exp)| match pred_mark {
-                            // An earlier staged write of the change: as it was.
+                        .and_then(|(o, exp)| match pred_mark.filter(|&m| sh.stage_active(m)) {
+                            // An earlier staged write still in progress: as it was.
                             Some(m) => {
                                 remark = Some(m);
                                 Some((exp, o))
                             }
-                            // Committed: what the device's allows as committed give it.
+                            // Committed (a stage finished with is too): what the device's
+                            // allows as committed give it.
                             None => claims.get(&(k, o)).map(|&end| (end, o)),
                         })
                         .filter(|&(exp, _)| exp > now);
@@ -2403,11 +2421,14 @@ impl FwClient {
                             sh.set_exps(&k, dns_exp, dns_owner, allow, allow_owner, now);
                         }
                         (Some(_), _) => sh.set_dns(&k, dns_exp, dns_owner, now),
-                        // Removed since (a move's cleanup): the predecessor's allow comes back.
-                        (None, Some(o)) => {
+                        // Removed since (a move's cleanup): the predecessor's allow comes back,
+                        // if its device's share and the set have room for the key again (its
+                        // slot can have been taken meanwhile); otherwise it stays out, its allow
+                        // still committed, for the replay to give back once there is room.
+                        (None, Some(o)) if sh.room(o, k.set, 1) => {
                             sh.upsert(k, 0, Some(allow), o, now);
                         }
-                        (None, None) => continue,
+                        (None, _) => continue,
                     }
                     sh.unconfirm(&k);
                     out.ensure(&mut sh, k, exp - now);
@@ -3528,6 +3549,23 @@ impl FwClient {
         }
         let now = self.now_s();
         let mut sh = self.shadow();
+        // The devices whose stored IP allows cover each dumped key (the store as committed when
+        // the shadow map is taken, as the replay reads it).
+        let dumped: std::collections::HashSet<FwKey> =
+            all.iter().flat_map(|(_, e)| e.iter().map(|(k, _)| *k)).collect();
+        let mut stored: HashMap<FwKey, Vec<u64>> = HashMap::new();
+        for a in &self.allows.snapshot().allows {
+            if a.kind != picket_api::logs::AllowKind::Ip {
+                continue;
+            }
+            let owner = owner_of(&a.device);
+            for k in crate::bypass::allow_keys(a)
+                .into_iter()
+                .filter(|k| dumped.contains(k))
+            {
+                stored.entry(k).or_default().push(owner);
+            }
+        }
         for (_, entries) in all {
             for (k, t) in entries {
                 if t == 0 {
@@ -3548,6 +3586,18 @@ impl FwClient {
                 let exp = now + u64::from(t).min(cap);
                 let owner_text = k.src.map(|s| s.to_string()).unwrap_or_default();
                 let mac = k.src.and_then(|s| self.neighbours.mac_of(&s));
+                // A stored allow of another device than the address's own (the table's, or the
+                // one it was last seen with: [`Self::owner_mac`]; not under a dispute) covers the
+                // key: the entry can be that allow's, left from before the address moved (its
+                // move not handled yet), and isn't a DNS grant to take in. The reconcile deletes
+                // it; the replay gives the address's own device its allows as committed.
+                if let Some(m) = k.src.and_then(|s| self.owner_mac(&s)).filter(|m| !is_disputed(m))
+                    && stored
+                        .get(&k)
+                        .is_some_and(|os| os.iter().any(|&o| o != owner_of_mac(&m)))
+                {
+                    continue;
+                }
                 let owner = match mac {
                     Some(m) => {
                         sh.grant(m, k.set, k.dst, exp);
@@ -3936,6 +3986,31 @@ impl FwClient {
                             break;
                         }
                         None => break,
+                    }
+                }
+                // An `ensure` that waited in the queue (behind a batch whose acks were slow, say)
+                // carries the expiry it was queued for, not that long past it: its timeout is
+                // rebased to now. One whose expiry has passed meanwhile isn't sent (it would put
+                // back, for a moment at least, an entry that has ended), and fails.
+                if k == OpKind::Ensure {
+                    let now = self.now_s();
+                    let mut sent = Vec::with_capacity(batch.len());
+                    for mut op in batch {
+                        if op.queued > 0 {
+                            let waited = now.saturating_sub(op.queued);
+                            match u64::from(op.timeout_s).checked_sub(waited).filter(|&t| t >= 1) {
+                                Some(t) => op.timeout_s = u32::try_from(t).unwrap_or(op.timeout_s),
+                                None => {
+                                    self.complete(op, &OpResult::Failed("expired before it was sent".into()));
+                                    continue;
+                                }
+                            }
+                        }
+                        sent.push(op);
+                    }
+                    batch = sent;
+                    if batch.is_empty() {
+                        continue;
                     }
                 }
                 let entries: Vec<_> = batch.iter().map(|o| o.key.entry(o.timeout_s)).collect();
@@ -7829,6 +7904,163 @@ mod tests {
         c.release_allow(&a_text, &[k]);
         assert_eq!(allow_of(&k), Some(owner_of(&b_text)));
         assert_eq!(dns_of(&k), None);
+    }
+
+    /// An `ensure` that waits in the queue behind a batch whose acks are slow carries the expiry
+    /// it was queued for, rebased to when it is sent (#134): 30 s on (a fake clock), the 65th
+    /// of a grant's pairs goes out with what is left, not its whole lifetime. One whose expiry
+    /// has passed by then isn't sent: the grant fails and is undone, and the DNS permission the
+    /// device holds on one of its keys stays.
+    #[tokio::test]
+    async fn a_queued_ensure_is_sent_with_what_is_left_of_its_expiry() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let m = [0x02, 0, 0, 0, 0, 0x0a];
+        let dev = crate::neighbours::format_mac(&m);
+        let addrs = |base: u32| -> Vec<IpAddr> {
+            (0..65u32)
+                .map(|i| IpAddr::from((base | i).to_be_bytes()))
+                .collect()
+        };
+        let key = |x: IpAddr, dst: IpAddr| FwKey {
+            set: SetId::P4,
+            src: Some(x),
+            dst,
+        };
+        // The first batch (64 pairs) goes out, its ack held; the 65th waits in the queue while
+        // the clock moves on 30 s.
+        let held = |xs: Vec<IpAddr>, dst: IpAddr, secs: u64| {
+            let (c, f, dev) = (&c, &f, &dev);
+            async move {
+                let pause = Arc::new(Notify::new());
+                f.st().pause_ensure = Some(Arc::clone(&pause));
+                let (r, ()) = tokio::join!(c.grant_allow(dev, &xs, dst, secs), async {
+                    assert!(
+                        until(Duration::from_secs(5), || !ops_on(f, &key(xs[63], dst))
+                            .is_empty())
+                        .await
+                    );
+                    assert!(ops_on(f, &key(xs[64], dst)).is_empty(), "the 65th waits");
+                    c.skew_s.fetch_add(30, Relaxed);
+                    pause.notify_one();
+                });
+                r
+            }
+        };
+        let dst: IpAddr = "100.100.100.150".parse().unwrap();
+        let xs = addrs(0x0a01_0000);
+        held(xs.clone(), dst, 59).await.unwrap();
+        let first = ops_on(&f, &key(xs[0], dst));
+        let last = ops_on(&f, &key(xs[64], dst));
+        assert!(first[0].0 && (58..=59).contains(&first[0].1), "{first:?}");
+        assert!(last[0].0 && (28..=29).contains(&last[0].1), "rebased: {last:?}");
+        // 20 s left when queued: the 65th's expiry has passed by the time it could go out.
+        let dst: IpAddr = "100.100.100.151".parse().unwrap();
+        let xs = addrs(0x0a02_0000);
+        c.neighbours.replace(&[(xs[0], m)]);
+        assert_eq!(ensure_mac(&c, xs[0], m, dst, 900).await.refusal, None);
+        let cr: &FwClient = &c;
+        let k0 = key(xs[0], dst);
+        assert!(until(Duration::from_secs(5), move || !cr.inflight().contains_key(&k0)).await);
+        assert!(held(xs.clone(), dst, 20).await.is_err());
+        assert!(ops_on(&f, &key(xs[64], dst)).is_empty(), "never sent");
+        assert!(c.live_exp(&key(xs[64], dst)).is_none());
+        assert!(c.live_exp(&key(xs[1], dst)).is_none(), "undone");
+        let e = c.shadow().get(&k0).copied();
+        assert!(
+            e.is_some_and(|e| e.allow_owner.is_none() && e.dns_owner == Some(owner_of_mac(&m))),
+            "the DNS permission stays: {e:?}"
+        );
+    }
+
+    /// A grant made on its own that finishes while a change's later stage sits on its key counts
+    /// as committed from then on (#134): the change's undo puts the key back to what the
+    /// device's allows as committed give it (shortened since), not to the grant's remembered
+    /// expiry, and the finished grant's mark doesn't come back.
+    #[tokio::test]
+    async fn a_finished_grants_stage_is_not_put_back_as_in_progress() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let a = "02:00:00:00:00:0a";
+        let k = pkey("192.168.1.95", "100.100.100.160");
+        let x = k.src.unwrap();
+        let pause = Arc::new(Notify::new());
+        f.st().pause_ensure = Some(Arc::clone(&pause));
+        let xs = [x];
+        let (r, g) = tokio::join!(c.grant_allow(a, &xs, k.dst, 180), async {
+            assert!(until(Duration::from_secs(5), || !ops_on(&f, &k).is_empty()).await);
+            let first = c.shadow().allow_mark(&k);
+            assert!(first.is_some());
+            let (g, ()) = tokio::join!(c.grant_staged(a, &xs, k.dst, 600), async {
+                assert!(until(Duration::from_secs(5), || c.shadow().allow_mark(&k) != first).await);
+                pause.notify_one();
+            });
+            g.unwrap()
+        });
+        r.unwrap();
+        // The device's allow as committed: shortened to 40 s since.
+        commit(&c, "a-1", a, &[x], k.dst, 40);
+        c.undo_grants(&[g]);
+        let e = c.shadow().get(&k).copied().unwrap();
+        assert_eq!(e.allow_owner, Some(owner_of(a)));
+        let left = e.allow_exp - c.now_s();
+        assert!((39..=40).contains(&left), "{left}");
+        assert_eq!(c.shadow().allow_mark(&k), None);
+    }
+
+    /// A key a move's cleanup removed comes back to its predecessor on an undo only if that
+    /// device's share still has room for it (#134): a slot freed by the removal and taken by
+    /// another of the device's keys since isn't counted twice.
+    #[tokio::test]
+    async fn a_removed_predecessor_comes_back_only_within_its_devices_share() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let (a, b) = ([0x02, 0, 0, 0, 0, 0x0a], [0x02, 0, 0, 0, 0, 0x0b]);
+        let (a_text, b_text) = (
+            crate::neighbours::format_mac(&a),
+            crate::neighbours::format_mac(&b),
+        );
+        let owner_b = owner_of(&b_text);
+        let k = pkey("192.168.1.96", "100.100.100.170");
+        let x = k.src.unwrap();
+        commit(&c, "a-1", &b_text, &[x], k.dst, 3000);
+        c.grant_allow(&b_text, &[x], k.dst, 3000).await.unwrap();
+        // b's share is full.
+        let filler = |i: u32| FwKey {
+            set: SetId::P4,
+            src: Some(IpAddr::from((0x0b00_0000 | i).to_be_bytes())),
+            dst: "100.100.100.171".parse().unwrap(),
+        };
+        {
+            let now = c.now_s();
+            let mut sh = c.shadow();
+            let mut i = 0;
+            while sh.share_of(owner_b, SetId::P4) < SHARE {
+                sh.upsert_dns(filler(i), now + 3000, owner_b, None, now);
+                i += 1;
+            }
+        }
+        let g = c.grant_staged(&a_text, &[x], k.dst, 600).await.unwrap();
+        // x moves to b: the cleanup takes a's allow off, and the key with it, freeing a slot that
+        // another of b's keys then takes.
+        c.neighbours.replace(&[(x, b)]);
+        c.neighbour_event(NeighbourEvent::Gained { mac: b, ip: x });
+        assert!(c.shadow().get(&k).is_none());
+        {
+            let now = c.now_s();
+            let mut sh = c.shadow();
+            sh.upsert_dns(filler(SHARE), now + 3000, owner_b, None, now);
+            assert_eq!(sh.share_of(owner_b, SetId::P4), SHARE);
+        }
+        c.undo_grants(&[g]);
+        assert_eq!(c.shadow().share_of(owner_b, SetId::P4), SHARE);
+        assert!(
+            c.shadow().get(&k).is_none(),
+            "no room: b's allow stays committed only"
+        );
     }
 
     /// The stored allows' replay leaves a key with the device whose allow the map holds there
