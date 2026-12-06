@@ -334,7 +334,8 @@ enum Pin {
     Held,
     /// Not registered for it (replaced, or its edge deleted).
     Gone,
-    /// Can't be told now: the registry doesn't vouch for it and core.db can't be read.
+    /// Can't be told now: the registry doesn't vouch for it and core.db can't be read, or the
+    /// edge's row there can't (its key can't be decoded).
     Unknown,
 }
 
@@ -348,10 +349,17 @@ async fn pinned(state: &SharedState, peer: &EdgePeer) -> Pin {
         Some(Some(r)) if r.id == peer.edge_id => Pin::Held,
         Some(Some(_)) => Pin::Gone,
         // The registry follows each commit, but a key may be missing from it (never noted), or
-        // the registry stale (a commit's refresh failed): ask the database.
-        _ => match crate::edges::by_key(&state.db, &peer.fingerprint).await {
-            Ok(Some((id, _))) if id == peer.edge_id => Pin::Held,
-            Ok(_) => Pin::Gone,
+        // the registry stale (a commit's refresh failed): ask the database, by the edge's row, so
+        // a key of its that can't be decoded is uncertain rather than another key.
+        _ => match crate::edges::row_key_read(&state.db, &peer.edge_id).await {
+            Ok(row) => {
+                let now = state.edges.hub.incarnations();
+                match crate::edges::check_row(&row, &peer.edge_id, &peer.fingerprint, &now) {
+                    crate::edges::RowCheck::Held => Pin::Held,
+                    crate::edges::RowCheck::Gone => Pin::Gone,
+                    crate::edges::RowCheck::Unknown => Pin::Unknown,
+                }
+            }
             Err(e) => {
                 tracing::debug!(edge = %peer.edge_id, error = %e, "cannot check an edge key against core.db");
                 Pin::Unknown

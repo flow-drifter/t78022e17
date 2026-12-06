@@ -646,18 +646,56 @@ pub async fn by_key(db: &Db, key: &str) -> CoreResult<Option<(String, String)>> 
     .await
 }
 
-/// True when core.db, read on `c`, has `edge` registered with `key`. The edge API reads it on
-/// the writer for a CSR's last check, where it is ordered with every configuration commit and
-/// the registry refresh that commit's hook makes (`edge_api::api::csr`).
-pub fn holds_key(c: &rusqlite::Connection, edge: &str, key: &str) -> CoreResult<bool> {
-    let key = normalize_key(key)?;
-    Ok(c.query_row(
-        "SELECT 1 FROM edges WHERE id = ?1 AND key_sha256 = ?2",
-        [edge, key.as_str()],
-        |_| Ok(()),
-    )
-    .optional()?
-    .is_some())
+/// What core.db's row for an edge holds as its key ([`row_key`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RowKey {
+    Key(String),
+    /// The row is there, but its key can't be decoded.
+    Undecodable,
+    /// No row has that id.
+    NoRow,
+}
+
+/// `edge`'s key as core.db, read on `c`, holds it: read by the edge's id and decoded on its own,
+/// so a key that can't be decoded is told apart from a key that differs and from no row.
+pub fn row_key(c: &rusqlite::Connection, edge: &str) -> CoreResult<RowKey> {
+    let mut st = c.prepare_cached("SELECT key_sha256 FROM edges WHERE id = ?1")?;
+    let mut rows = st.query([edge])?;
+    Ok(match rows.next()? {
+        None => RowKey::NoRow,
+        Some(r) => r.get::<_, String>(0).map_or(RowKey::Undecodable, RowKey::Key),
+    })
+}
+
+/// [`row_key`] on a reader.
+pub async fn row_key_read(db: &Db, edge: &str) -> CoreResult<RowKey> {
+    let edge = edge.to_string();
+    db.read(move |c| row_key(c, &edge)).await
+}
+
+/// What core.db's row ([`row_key`]) says of `edge` registered with `key` ([`check_row`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowCheck {
+    /// The row holds that key.
+    Held,
+    /// Definitely not: the row holds another key, or the edge's row is gone.
+    Gone,
+    /// Can't be told: the row's key can't be decoded, or the row is missing while the published
+    /// registrations can't tell this edge's (a row whose id can't be read, or none readable).
+    Unknown,
+}
+
+/// Judges `row` for `edge` registered with `key`, `now` the registrations as published.
+pub fn check_row(row: &RowKey, edge: &str, key: &str, now: &hub::Incarnations) -> RowCheck {
+    match row {
+        RowKey::Key(k) if normalize_key(k).is_ok_and(|k| normalize_key(key).is_ok_and(|key| k == key)) => {
+            RowCheck::Held
+        }
+        RowKey::Key(_) => RowCheck::Gone,
+        RowKey::Undecodable => RowCheck::Unknown,
+        RowKey::NoRow if now.status(edge, key) == hub::Registration::Unknown => RowCheck::Unknown,
+        RowKey::NoRow => RowCheck::Gone,
+    }
 }
 
 /// The edge whose name an unknown key's certificate claims (`edge_key_mismatch`, core.md §4).

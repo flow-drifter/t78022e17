@@ -3887,6 +3887,159 @@ async fn a_certificate_held_back_by_core_at_the_allowance_limit_leaves_the_allow
     assert_eq!(post_b().await.unwrap().status(), 429, "signing stays bounded");
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_csr_failed_at_the_last_allowance_is_given_back_across_a_renewal_and_to_no_other_window() {
+    // #132: the accounting window an admitted CSR is given back to is named by its serial, not by
+    // the registration's number: kept when the same lineage is renewed under a new number (its row
+    // couldn't be read for a while, then could, unchanged), so a CSR failed at the last allowance
+    // gets it back; new when a window begins again, or a new registration (the same id and key
+    // after its deletion was seen, or another key) opens one. The limit on giving back holds
+    // across the renewal.
+    use picket_core::edge_api::api::CsrAdmission::{Admitted, Spent};
+    use picket_core::edge_api::api::{CSR_GIVEN_BACK_PER_WINDOW, CSR_PER_WINDOW, CSR_WINDOW};
+    let per = CSR_PER_WINDOW;
+    let key = |n: u32| format!("SHA256:{n:064x}");
+    let (k1, k2, k3) = (key(1), key(2), key(3));
+    let mut f = Fleet::new();
+    f.commit(ADD, [("edge-a", k1.as_str())]);
+    let i1 = f.incarnation("edge-a", &k1);
+    for _ in 1..per {
+        assert_eq!(f.take("edge-a", &k1, i1), Admitted);
+    }
+    let last = f.csr.admit_ticket("edge-a", &k1, i1).unwrap();
+    assert_eq!(f.csr.remaining("edge-a", i1), 0);
+    assert!(!f.change("UPDATE edges SET key_sha256 = NULL WHERE id = 'edge-a';"));
+    assert!(f.change(&format!("UPDATE edges SET key_sha256 = '{k1}' WHERE id = 'edge-a';")));
+    let i2 = f.incarnation("edge-a", &k1);
+    assert!(i2 > i1);
+    assert_eq!(f.csr.window_of("edge-a"), Some(i2), "the same window under the new number");
+    assert!(f.csr.give_back(last), "given back across the renewal");
+    assert_eq!(f.csr.remaining("edge-a", i2), 1);
+    for _ in 1..CSR_GIVEN_BACK_PER_WINDOW {
+        let t = f.csr.admit_ticket("edge-a", &k1, i2).unwrap();
+        assert!(f.csr.give_back(t));
+    }
+    let t = f.csr.admit_ticket("edge-a", &k1, i2).unwrap();
+    assert!(!f.csr.give_back(t), "the limit counts what was given back before the renewal");
+    assert_eq!(f.take("edge-a", &k1, i2), Spent);
+
+    // A window begun again in place: one that ended after the last pass over the windows.
+    f.commit(ADD, [("edge-b", k2.as_str())]);
+    let ib = f.incarnation("edge-b", &k2);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let early = f.csr.admit_ticket("edge-b", &k2, ib).unwrap();
+    tokio::time::advance(CSR_WINDOW - Duration::from_millis(500)).await;
+    assert_eq!(f.take("edge-a", &k1, i2), Admitted, "a pass over the windows; edge-a's ended");
+    assert_eq!(f.csr.window_of("edge-b"), Some(ib), "edge-b's hasn't");
+    tokio::time::advance(Duration::from_millis(500)).await;
+    assert_eq!(f.take("edge-b", &k2, ib), Admitted);
+    assert!(!f.csr.give_back(early), "a window begun again");
+    assert_eq!(f.csr.remaining("edge-b", ib), per - 1);
+    let before = f.csr.admit_ticket("edge-b", &k2, ib).unwrap();
+    f.commit(DELETE, [("edge-b", k2.as_str())]);
+    f.commit(ADD, [("edge-b", k2.as_str())]);
+    let ib2 = f.incarnation("edge-b", &k2);
+    assert!(ib2 > ib);
+    assert_eq!(f.take("edge-b", &k2, ib2), Admitted);
+    assert!(!f.csr.give_back(before), "the same id and key after its deletion was seen");
+    assert_eq!(f.csr.remaining("edge-b", ib2), per - 1);
+    let before = f.csr.admit_ticket("edge-b", &k2, ib2).unwrap();
+    f.commit(SET_KEY, [("edge-b", k3.as_str())]);
+    let ib3 = f.incarnation("edge-b", &k3);
+    assert_eq!(f.take("edge-b", &k3, ib3), Admitted);
+    assert!(!f.csr.give_back(before), "another key");
+    assert_eq!(f.csr.remaining("edge-b", ib3), per - 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edge_whose_own_key_cant_be_decoded_is_asked_to_retry_while_others_renew() {
+    // #132: when the registry doesn't vouch for a key, the edge's row is read by its id, so a
+    // key of its own that can't be decoded is uncertain (a CSR is asked to retry), not another
+    // key (refused). Every other request keeps its answer, and a healthy edge renews; once the
+    // key can be read again, the edge renews too.
+    use picket_core::edges::hub::Registration::Unknown;
+    let c = common::start_core(plain()).await;
+    let hub = c.state.edges.hub.clone();
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
+    let b = FakeEdge::registered(&c, "edge-b").await;
+    managed_listener(&c, "b-dot", &b.id, "192.168.1.2:853", "b.home.arpa").await;
+    let body = csr_body("lan-dot").to_string().into_bytes();
+    let mut for_csr = connect_tls(&a).await;
+    let r = exchange(&mut for_csr, "POST", "/v1/csr", &body).await;
+    assert!(r.starts_with("HTTP/1.1 200"), "{r:?}");
+    let mut for_other = connect_tls(&a).await;
+    let r = exchange(&mut for_other, "GET", &a.config_path(), b"").await;
+    assert!(r.starts_with("HTTP/1.1 "), "{r:?}");
+    let id = a.id.clone();
+    let undecodable = format!("UPDATE edges SET key_sha256 = CAST(X'FE' AS TEXT) WHERE id = '{id}';");
+    assert!(!as_a_commit(&c, undecodable).await);
+    assert_eq!(hub.incarnations().status(&a.id, &a.fingerprint), Unknown);
+    asked_to_retry(&exchange(&mut for_csr, "POST", "/v1/csr", &body).await);
+    let r = exchange(&mut for_other, "GET", &a.config_path(), b"").await;
+    assert!(r.starts_with("HTTP/1.1 403"), "{r:?}");
+    let r = b
+        .http
+        .post(b.url("/v1/csr"))
+        .json(&csr_body("b-dot"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "a healthy edge renews");
+    let decodable = format!("UPDATE edges SET key_sha256 = '{}' WHERE id = '{id}';", a.fingerprint);
+    assert!(as_a_commit(&c, decodable).await);
+    assert_eq!(post_csr(&a).await.unwrap().status(), 200);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_csr_held_back_at_the_last_allowance_while_its_key_cant_be_decoded_keeps_it() {
+    // #132: the last CSR of an edge's allowance, signed while the edge's own key can't be decoded
+    // at release, is asked to retry and given back. So is one signed while the key goes
+    // undecodable and comes back unchanged: the edge is renewed under a new number, its pin is
+    // from before (unconfirmed), and the unit goes back to the same accounting window under the
+    // new number. Once the registration can be checked, the edge gets its last certificate.
+    use picket_core::edge_api::api::CSR_PER_WINDOW;
+    use picket_core::edge_api::api::CsrPoint::AfterSigning;
+    let per = CSR_PER_WINDOW;
+    let c = common::start_core(plain()).await;
+    let csr = &c.state.edges.csr;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
+    let ia = incarnation(&c, &a.id, &a.fingerprint);
+    for _ in 1..per {
+        assert_eq!(post_csr(&a).await.unwrap().status(), 200);
+    }
+    assert_eq!(csr.remaining(&a.id, ia), 1);
+    let id = a.id.clone();
+    let undecodable = format!("UPDATE edges SET key_sha256 = CAST(X'FE' AS TEXT) WHERE id = '{id}';");
+    let decodable = format!("UPDATE edges SET key_sha256 = '{}' WHERE id = '{id}';", a.fingerprint);
+    let retry = |r: reqwest::Response| {
+        assert_eq!(r.status(), 503);
+        assert_eq!(r.headers()["retry-after"], "5");
+    };
+
+    let held = async {
+        assert!(!as_a_commit(&c, undecodable.clone()).await);
+    };
+    retry(csr_across(&c, &a, AfterSigning, held).await);
+    assert_eq!(csr.remaining(&a.id, ia), 1, "given back");
+    assert!(as_a_commit(&c, decodable.clone()).await);
+    let i2 = incarnation(&c, &a.id, &a.fingerprint);
+    assert!(i2 > ia);
+    assert_eq!(csr.remaining(&a.id, i2), 1, "the same window, renewed");
+
+    let away_and_back = async {
+        assert!(!as_a_commit(&c, undecodable.clone()).await);
+        assert!(as_a_commit(&c, decodable.clone()).await);
+    };
+    retry(csr_across(&c, &a, AfterSigning, away_and_back).await);
+    let i3 = incarnation(&c, &a.id, &a.fingerprint);
+    assert!(i3 > i2);
+    assert_eq!(csr.remaining(&a.id, i3), 1, "given back to the same window under its new number");
+    assert_eq!(post_csr(&a).await.unwrap().status(), 200, "the last allowance");
+    assert_eq!(post_csr(&a).await.unwrap().status(), 429);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn hellos_from_a_replaced_key_spend_none_of_the_edges_tokens() {
     // README §2 Bounded, api.md §1 (CC6): an edge's hello tokens are taken only by hellos from

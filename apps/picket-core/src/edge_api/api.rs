@@ -177,17 +177,18 @@ async fn release_check(state: &SharedState, peer: &EdgePeer, incarnation: u64) -
     let queued = state
         .db
         .enqueue_write(move |c| {
+            use crate::edges::RowCheck;
             use crate::edges::hub::Registration;
-            let held = crate::edges::holds_key(c, &edge, &key)?;
+            let row = crate::edges::row_key(c, &edge)?;
             let now = st.edges.hub.incarnations();
-            Ok::<_, crate::error::CoreError>(if !held {
-                Release::Ended
-            } else {
-                match now.pinned(&edge, &key, incarnation) {
+            Ok::<_, crate::error::CoreError>(match crate::edges::check_row(&row, &edge, &key, &now) {
+                RowCheck::Gone => Release::Ended,
+                RowCheck::Unknown => Release::Unknown,
+                RowCheck::Held => match now.pinned(&edge, &key, incarnation) {
                     Registration::Current(_) => Release::Granted,
                     Registration::Unknown => Release::Unknown,
                     Registration::Gone => Release::Ended,
-                }
+                },
             })
         })
         .await;
@@ -342,25 +343,38 @@ pub enum CsrPoint {
 #[derive(Default)]
 struct CsrWindows {
     by_edge: HashMap<String, CsrWindow>,
+    /// The next window's serial: each window opened, or begun again after it ended, gets its own.
+    serials: u64,
     /// When ended windows were last dropped.
     dropped_at: Option<tokio::time::Instant>,
     /// Passes made to drop them (tests).
     passes: u64,
 }
 
-/// One edge's CSR window: the incarnation it counts, when it began, the CSRs taken in it, and how
-/// many were given back ([`CsrLimiter::give_back`]).
+/// One edge's CSR window: the incarnation it counts, its serial (which accounting window it is:
+/// kept when the same lineage is renewed under a new number, new when a window is opened or
+/// begins again), when it began, the CSRs taken in it, and how many were given back
+/// ([`CsrLimiter::give_back`]).
 struct CsrWindow {
     incarnation: u64,
+    serial: u64,
     start: tokio::time::Instant,
     taken: u32,
     given_back: u32,
 }
 
+/// The next serial, counted on.
+fn next_serial(serials: &mut u64) -> u64 {
+    let s = *serials;
+    *serials += 1;
+    s
+}
+
 impl CsrWindow {
-    fn new(incarnation: u64, start: tokio::time::Instant) -> Self {
+    fn new(incarnation: u64, start: tokio::time::Instant, serial: u64) -> Self {
         Self {
             incarnation,
+            serial,
             start,
             taken: 1,
             given_back: 0,
@@ -368,10 +382,10 @@ impl CsrWindow {
     }
 
     /// Takes one CSR, if any is left; a window that has ended is followed by the next, for the
-    /// same incarnation. Its start then names the window the CSR was taken from.
-    fn take(&mut self, now: tokio::time::Instant) -> bool {
+    /// same incarnation, with a serial of its own.
+    fn take(&mut self, now: tokio::time::Instant, serials: &mut u64) -> bool {
         if now.duration_since(self.start) >= CSR_WINDOW {
-            *self = Self::new(self.incarnation, now);
+            *self = Self::new(self.incarnation, now, next_serial(serials));
             return true;
         }
         if self.taken >= CSR_PER_WINDOW {
@@ -382,13 +396,12 @@ impl CsrWindow {
     }
 }
 
-/// One admitted CSR: the registration window it was taken from ([`CsrLimiter::admit_ticket`]),
-/// to give back to that window only ([`CsrLimiter::give_back`]).
+/// One admitted CSR: the accounting window it was taken from ([`CsrLimiter::admit_ticket`]), by
+/// that window's serial, to give back to that window only ([`CsrLimiter::give_back`]).
 #[derive(Debug)]
 pub struct CsrTicket {
     edge: String,
-    incarnation: u64,
-    start: tokio::time::Instant,
+    serial: u64,
 }
 
 impl CsrLimiter {
@@ -432,42 +445,42 @@ impl CsrLimiter {
             w.dropped_at = Some(t);
             w.passes += 1;
         }
-        let start = match w.by_edge.get_mut(edge) {
+        let CsrWindows { by_edge, serials, .. } = w;
+        let serial = match by_edge.get_mut(edge) {
             Some(e) if e.incarnation == incarnation || now.renews(edge, e.incarnation) => {
-                // An earlier number of this lineage: its count and its window's end carry over.
+                // An earlier number of this lineage: its count, its window's end and its serial
+                // carry over.
                 e.incarnation = incarnation;
-                if !e.take(t) {
+                if !e.take(t, serials) {
                     return Err(CsrAdmission::Spent);
                 }
-                e.start
+                e.serial
             }
             // Opened for a newer registration: this CSR's is over.
             Some(e) if e.incarnation > incarnation => return Err(CsrAdmission::Ended),
             _ => {
-                w.by_edge.insert(edge.to_string(), CsrWindow::new(incarnation, t));
-                t
+                let serial = next_serial(serials);
+                by_edge.insert(edge.to_string(), CsrWindow::new(incarnation, t, serial));
+                serial
             }
         };
         Ok(CsrTicket {
             edge: edge.to_string(),
-            incarnation,
-            start,
+            serial,
         })
     }
 
     /// Gives an admitted CSR back to the window it was taken from, when core answered it `503`
-    /// without a certificate: only while that window (the same registration, the same start) is
-    /// still the edge's, and at most [`CSR_GIVEN_BACK_PER_WINDOW`] times in it. True when given.
+    /// without a certificate: only while that accounting window (its serial: the same lineage of
+    /// the registration, the same window, also when renewed under a new number since) is still
+    /// the edge's, and at most [`CSR_GIVEN_BACK_PER_WINDOW`] times in it. True when given.
     pub fn give_back(&self, ticket: CsrTicket) -> bool {
         let Ok(mut g) = self.windows.lock() else {
             return false;
         };
         match g.by_edge.get_mut(&ticket.edge) {
             Some(w)
-                if w.incarnation == ticket.incarnation
-                    && w.start == ticket.start
-                    && w.taken > 0
-                    && w.given_back < CSR_GIVEN_BACK_PER_WINDOW =>
+                if w.serial == ticket.serial && w.taken > 0 && w.given_back < CSR_GIVEN_BACK_PER_WINDOW =>
             {
                 w.taken -= 1;
                 w.given_back += 1;
