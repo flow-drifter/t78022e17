@@ -1507,6 +1507,23 @@ mod tests {
             "ignored top-level escaped string must not charge decoder scratch"
         );
 
+        // Escaped unknown top-level key (`"x\u0061"`) with a large escaped value must only charge
+        // scratch for the short key itself, not the skipped value, and cold-load cleanly within a
+        // small tight budget.
+        let escaped_unknown_key_json = format!(
+            r#"{{"format":1,"entities":{ent},"rules":[{{"flags":1,"denyallow_entities":[{{"prefix":"alpha"}}]}}],"sets":[[0]],"x\u0061":"{escaped}"}}"#
+        );
+        let (ram_esc_unk, peak_esc_unk) =
+            RichSegment::measure_cost(escaped_unknown_key_json.as_bytes()).unwrap();
+        assert_eq!(ram_esc_unk, ram_ignored);
+        assert!(
+            peak_esc_unk < peak_plain + 256,
+            "escaped unknown key value must not charge decoder scratch: peak_esc_unk={peak_esc_unk}, peak_plain={peak_plain}"
+        );
+        let cold_esc_unk = RichSegment::from_bytes_within(escaped_unknown_key_json.as_bytes(), peak_esc_unk)
+            .expect("cold load with escaped unknown key and large escaped value must succeed");
+        assert_eq!(cold_esc_unk.memory_usage(), ram_ignored);
+
         // Warm cached load at the exact uncached `peak` budget must succeed.
         let warm = RichSegment::from_bytes_within_cached(seg2_json.as_bytes(), peak_ignored, Some(&cache))
             .expect("warm load at exact uncached peak budget must succeed");
@@ -1519,6 +1536,9 @@ mod tests {
         let rec_escaped = format!(
             r#"{{"format":1,"entities":{ent},"rules":[{{"flags":1,"denyallow_entities":[{{"prefix":"alpha"}}],"dnsrewrite":{{"rcode":0,"rrtype":16,"value":{{"text":"{plain_prefix}\""}}}}}}],"sets":[[0]]}}"#
         );
+        let rec_escaped_key = format!(
+            r#"{{"format":1,"entities":{ent},"r\u0075les":[{{"flags":1,"denyallow_entities":[{{"prefix":"alpha"}}],"dnsrewrite":{{"rcode":0,"rrtype":16,"value":{{"text":"{plain_prefix}\""}}}}}}],"sets":[[0]]}}"#
+        );
         let rec_plain = format!(
             r#"{{"format":1,"entities":{ent},"rules":[{{"flags":1,"denyallow_entities":[{{"prefix":"alpha"}}],"dnsrewrite":{{"rcode":0,"rrtype":16,"value":{{"text":"{plain_prefix}a"}}}}}}],"sets":[[0]]}}"#
         );
@@ -1527,10 +1547,16 @@ mod tests {
             "rec_escaped must hit the warm raw-section cache"
         );
         let (rec_ram, rec_peak_esc) = RichSegment::measure_cost(rec_escaped.as_bytes()).unwrap();
+        let (rec_key_ram, rec_key_peak_esc) = RichSegment::measure_cost(rec_escaped_key.as_bytes()).unwrap();
         let (_rec_ram_p, rec_peak_plain) = RichSegment::measure_cost(rec_plain.as_bytes()).unwrap();
+        assert_eq!(rec_key_ram, rec_ram);
         assert!(
             rec_peak_esc >= rec_peak_plain + 3 * 8192,
             "recognized escaped field peak {rec_peak_esc} must cover 2x Vec growth + realloc overlap over plain peak {rec_peak_plain}"
+        );
+        assert!(
+            rec_key_peak_esc >= rec_peak_plain + 3 * 8192,
+            "escaped recognized key (\"r\\u0075les\") must still charge value scratch: {rec_key_peak_esc} vs {rec_peak_plain}"
         );
         let warm_rec =
             RichSegment::from_bytes_within_cached(rec_escaped.as_bytes(), rec_peak_esc, Some(&cache))

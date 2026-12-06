@@ -585,11 +585,30 @@ fn skip_json_value(s: &[u8]) -> usize {
     i
 }
 
-/// Scans a top-level `rich.json` object without allocating and returns the maximum raw length of
-/// any backslash-escaped JSON string that `serde_json::Deserializer::from_slice` may unescape into
-/// its internal scratch buffer (top-level keys, `"entities"`, `"rules"`, or any escaped key's
-/// value). Escaped strings inside ignored unknown top-level fields (skipped by `IgnoredAny` via
-/// `SliceRead::ignore_str` with zero scratch allocation) are excluded.
+/// Returns whether a raw JSON string token `key_raw` (including surrounding quotes) decodes to a
+/// top-level `rich.json` field whose value may contain strings deserialized through `serde_json`'s
+/// unescape scratch (`"entities"` or `"rules"`).
+fn key_may_unescape_value(key_raw: &[u8], key_has_escape: bool) -> bool {
+    if !key_has_escape {
+        return key_raw == b"\"entities\"" || key_raw == b"\"rules\"";
+    }
+    // Longest recognized key is `"entities"` (8 ASCII bytes, at most 2 + 8 * 6 = 50 raw JSON bytes
+    // even if every character is `\uXXXX`-escaped).
+    if key_raw.len() > 50 {
+        return false;
+    }
+    matches!(
+        serde_json::from_slice::<FileField>(key_raw),
+        Ok(FileField::Entities | FileField::Rules)
+    )
+}
+
+/// Scans a top-level `rich.json` object without allocating (except decoding short escaped keys up
+/// to 50 bytes) and returns the maximum raw length of any backslash-escaped JSON string that
+/// `serde_json::Deserializer::from_slice` may unescape into its internal scratch buffer (top-level
+/// keys, `"entities"`, and `"rules"`). Escaped strings inside ignored unknown top-level fields —
+/// whether their key is plain or escaped — are skipped by `IgnoredAny` via `SliceRead::ignore_str`
+/// with zero scratch allocation and excluded.
 fn max_escaped_string_in_rich_object(data: &[u8]) -> usize {
     if !data.contains(&b'\\') {
         return 0;
@@ -613,7 +632,7 @@ fn max_escaped_string_in_rich_object(data: &[u8]) -> usize {
         if key_has_escape {
             max_escaped = max_escaped.max(key_len);
         }
-        let recognized = key_has_escape || key_raw == b"\"entities\"" || key_raw == b"\"rules\"";
+        let recognized = key_may_unescape_value(key_raw, key_has_escape);
         rest = skip_json_ws(rest.get(key_len..).unwrap_or(&[]));
         if rest.first().copied() != Some(b':') {
             return max_escaped;
@@ -946,12 +965,22 @@ pub(super) fn load(
     cache: Option<&EntityCache>,
     keep_rules: bool,
 ) -> Result<LoadOutcome, RichError> {
-    match load_once(data, limit, cache, keep_rules) {
+    load_with_fallback(data, limit, cache, keep_rules, load_once)
+}
+
+fn load_with_fallback(
+    data: &[u8],
+    limit: usize,
+    cache: Option<&EntityCache>,
+    keep_rules: bool,
+    attempt: impl Fn(&[u8], usize, Option<&EntityCache>, bool) -> Result<LoadOutcome, RichError>,
+) -> Result<LoadOutcome, RichError> {
+    match attempt(data, limit, cache, keep_rules) {
         Err(RichError::Limits) if cache.is_some() && !keep_rules => {
-            // If a cached/warm path hits a tight allowance (e.g. a cached unused entity or
-            // differing peak timing), drop it and retry cleanly with a fresh uncached budget so
-            // caching can never fail an activation that uncached loading accepts.
-            load_once(data, limit, None, false)
+            // Defensive safeguard: if a cached/warm path ever hits a tight allowance, drop it and
+            // retry cleanly with a fresh uncached budget so caching can never fail an activation
+            // that uncached loading accepts.
+            attempt(data, limit, None, false)
         }
         other => other,
     }
@@ -2923,5 +2952,51 @@ impl<'de> Visitor<'de> for SetItemSeed<'_, '_> {
             push_charged(self.elems, x, self.budget)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn cached_limits_fallback_retries_uncached_once() {
+        let valid = br#"{"format":1,"entities":[{"prefix":"alpha","rules":[{"rule":"com","icann":true}]}],"rules":[{"flags":1,"denyallow_entities":[{"prefix":"alpha"}]}],"sets":[[0]]}"#;
+        let expected = RichSegment::from_bytes(valid).unwrap();
+        let cache = EntityCache::new();
+
+        // 1. Cached attempt returning `RichError::Limits` retries once with `cache = None`.
+        let seen_cache = RefCell::new(Vec::new());
+        let out = load_with_fallback(valid, MAX_RICH_MEMORY, Some(&cache), false, |d, l, c, k| {
+            seen_cache.borrow_mut().push(c.is_some());
+            if c.is_some() {
+                Err(RichError::Limits)
+            } else {
+                load_once(d, l, c, k)
+            }
+        })
+        .expect("uncached retry must succeed");
+        assert_eq!(*seen_cache.borrow(), vec![true, false]);
+        assert_eq!(out.segment.memory_usage(), expected.memory_usage());
+        assert_eq!(out.segment.rule_count(), expected.rule_count());
+
+        // 2. Non-`Limits` errors do not retry.
+        let non_limits_calls = RefCell::new(0usize);
+        let err = load_with_fallback(valid, MAX_RICH_MEMORY, Some(&cache), false, |_, _, _, _| {
+            *non_limits_calls.borrow_mut() += 1;
+            Err(RichError::Format(99))
+        });
+        assert!(matches!(err, Err(RichError::Format(99))));
+        assert_eq!(*non_limits_calls.borrow(), 1);
+
+        // 3. Uncached `Limits` does not retry.
+        let uncached_calls = RefCell::new(0usize);
+        let err = load_with_fallback(valid, MAX_RICH_MEMORY, None, false, |_, _, _, _| {
+            *uncached_calls.borrow_mut() += 1;
+            Err(RichError::Limits)
+        });
+        assert!(matches!(err, Err(RichError::Limits)));
+        assert_eq!(*uncached_calls.borrow(), 1);
     }
 }
