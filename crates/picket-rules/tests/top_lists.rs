@@ -8636,7 +8636,7 @@ mod manifest_tests {
             concat!(
                 "#!/bin/sh\nset -eu\n",
                 "for a in \"$@\"; do\n",
-                "  if [ \"$a\" = \"./snapshots\" ] && [ ! -f \"$SNAPS_DENIED\" ]; then\n",
+                "  if [ \"$a\" = \".\" ] && [ \"$(pwd -P)\" = \"$TARGET_SNAPS_CANON\" ] && [ ! -f \"$SNAPS_DENIED\" ]; then\n",
                 "    : > \"$SNAPS_DENIED\"\n",
                 "    /usr/bin/chmod 0300 \"$TARGET_SNAPS\"\n",
                 "  fi\n",
@@ -8762,6 +8762,7 @@ mod manifest_tests {
             }
             let _out_guard = ModeGuard(vec![snaps_out.clone()]);
             let denied = rig.tmp.path().join(format!("snaps-denied-{label}"));
+            let snaps_out_canon = std::fs::canonicalize(&snaps_out).unwrap();
             let out_fail = rig.run_with_shell(
                 shell_bin,
                 &c_out,
@@ -8769,6 +8770,7 @@ mod manifest_tests {
                 &[
                     ("SNAPS_DENIED", denied.to_str().unwrap()),
                     ("TARGET_SNAPS", snaps_out.to_str().unwrap()),
+                    ("TARGET_SNAPS_CANON", snaps_out_canon.to_str().unwrap()),
                 ],
                 &["reproduce", manifests[3].to_str().unwrap()],
             );
@@ -10155,6 +10157,663 @@ mod manifest_tests {
                     Ok(Some(keep_id.clone()))
                 );
             }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_rust_and_shell_verify_ok(
+        rig: &ShellRig,
+        shell_bin: &str,
+        label: &str,
+        snap: &Path,
+        expected_id: &str,
+    ) {
+        assert_eq!(
+            verify_snapshot_checked(snap),
+            Ok(Some(expected_id.to_string())),
+            "[{label}] Rust verification failed for {}",
+            snap.display()
+        );
+        let sh_ver = rig.run_with_shell(shell_bin, snap, None, &[], &["verify", snap.to_str().unwrap()]);
+        assert!(
+            sh_ver.status.success(),
+            "[{label}] Shell verification failed for {}: {}",
+            snap.display(),
+            String::from_utf8_lossy(&sh_ver.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&sh_ver.stdout).contains(&format!("snapshot {expected_id} verified")),
+            "[{label}] Shell verification output mismatch for {}: {}",
+            snap.display(),
+            String::from_utf8_lossy(&sh_ver.stdout)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn seed_abc_with_unrelated_sibling(
+        rig: &ShellRig,
+        shell_bin: &str,
+        cache: &Path,
+        ids: &[String],
+        manifests: &[PathBuf],
+    ) -> PathBuf {
+        let snaps = cache.join("snapshots");
+        for (idx, m) in manifests[0..3].iter().enumerate() {
+            assert!(
+                rig.run_with_shell(
+                    shell_bin,
+                    cache,
+                    Some(&rig.bin),
+                    &[],
+                    &["reproduce", m.to_str().unwrap()]
+                )
+                .status
+                .success()
+            );
+            set_mtime(&snaps.join(&ids[idx]), 1_700_000_100 + (idx as u64) * 50);
+        }
+        let sibling = snaps.join("unrelated_sibling");
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(sibling.join("keep.txt"), b"do-not-touch\n").unwrap();
+        snaps
+    }
+
+    #[cfg(target_os = "linux")]
+    fn seed_replacement_abcd_snaps(
+        rig: &ShellRig,
+        shell_bin: &str,
+        repl_cache: &Path,
+        ids: &[String],
+        manifests: &[PathBuf],
+    ) -> PathBuf {
+        let repl_snaps = repl_cache.join("snapshots");
+        for (idx, m) in manifests[0..3].iter().enumerate() {
+            assert!(
+                rig.run_with_shell(
+                    shell_bin,
+                    repl_cache,
+                    Some(&rig.bin),
+                    &[],
+                    &["reproduce", m.to_str().unwrap()]
+                )
+                .status
+                .success()
+            );
+            set_mtime(&repl_snaps.join(&ids[idx]), 1_700_000_100 + (idx as u64) * 50);
+        }
+        let d_seed = rig.tmp.path().join(format!(
+            "seed-d-{}",
+            repl_cache.file_name().unwrap().to_string_lossy()
+        ));
+        assert!(
+            rig.run_with_shell(
+                shell_bin,
+                &d_seed,
+                Some(&rig.bin),
+                &[],
+                &["reproduce", manifests[3].to_str().unwrap()]
+            )
+            .status
+            .success()
+        );
+        std::fs::rename(d_seed.join("snapshots").join(&ids[3]), repl_snaps.join(&ids[3])).unwrap();
+        set_mtime(&repl_snaps.join(&ids[3]), 1_700_000_250);
+        std::fs::remove_dir_all(&d_seed).unwrap();
+        for id in &ids[0..4] {
+            assert_eq!(
+                verify_snapshot_checked(&repl_snaps.join(id)),
+                Ok(Some(id.clone()))
+            );
+        }
+        repl_snaps
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_replacement_abcd_untouched(
+        rig: &ShellRig,
+        shell_bin: &str,
+        label: &str,
+        repl_snaps: &Path,
+        ids: &[String],
+    ) {
+        assert!(
+            matching_entries(repl_snaps, ".pruning.").is_empty(),
+            "[{label}] replacement snapshots/ received unexpected .pruning.* entries"
+        );
+        for id in &ids[0..4] {
+            assert_rust_and_shell_verify_ok(rig, shell_bin, label, &repl_snaps.join(id), id);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_swap_mktemp_stub(bin_dir: &Path) {
+        ShellRig::write_exec(
+            &bin_dir.join("mktemp"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "for a in \"$@\"; do\n",
+                "  case \"$a\" in\n",
+                "    */.pruning.*)\n",
+                "      if [ ! -f \"$SWAP_HIT\" ]; then\n",
+                "        : > \"$SWAP_HIT\"\n",
+                "        /usr/bin/mv -- \"$LIVE_SNAPS\" \"$ORIG_SNAPS_DST\"\n",
+                "        /usr/bin/mv -- \"$REPL_SNAPS_SRC\" \"$LIVE_SNAPS\"\n",
+                "      fi\n",
+                "      ;;\n",
+                "  esac\n",
+                "done\n",
+                "exec /usr/bin/mktemp \"$@\"\n",
+            ),
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn reattach_and_verify_retry_idempotent(
+        rig: &ShellRig,
+        shell_bin: &str,
+        label: &str,
+        orig_snaps: &Path,
+        ids: &[String],
+        manifest_d: &Path,
+    ) {
+        use std::os::unix::fs::symlink;
+
+        let retry_root = rig.tmp.path().join(format!(
+            "retry-{}",
+            orig_snaps.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::create_dir_all(&retry_root).unwrap();
+        let retry_snaps = retry_root.join("snapshots");
+        std::fs::rename(orig_snaps, &retry_snaps).unwrap();
+        symlink(format!("snapshots/{}", ids[3]), retry_root.join("current")).unwrap();
+
+        for pass in ["retry", "idempotent"] {
+            let out = rig.run_with_shell(
+                shell_bin,
+                &retry_root,
+                Some(&rig.bin),
+                &[],
+                &["reproduce", manifest_d.to_str().unwrap()],
+            );
+            assert!(
+                out.status.success(),
+                "[{label}/{pass}] reproduce D on reattached original cache failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                !retry_snaps.join(&ids[0]).exists(),
+                "[{label}/{pass}] expired A reappeared"
+            );
+            assert!(
+                matching_entries(&retry_snaps, ".pruning.").is_empty(),
+                "[{label}/{pass}] .pruning.* container leaked"
+            );
+            for keep_id in &ids[1..4] {
+                assert_rust_and_shell_verify_ok(
+                    rig,
+                    shell_bin,
+                    &format!("{label}/{pass}"),
+                    &retry_snaps.join(keep_id),
+                    keep_id,
+                );
+            }
+            assert_rust_and_shell_verify_ok(
+                rig,
+                shell_bin,
+                &format!("{label}/{pass}"),
+                &retry_root.join("current"),
+                &ids[3],
+            );
+            assert_eq!(
+                std::fs::read_to_string(retry_snaps.join("unrelated_sibling").join("keep.txt")).unwrap(),
+                "do-not-touch\n",
+                "[{label}/{pass}] unrelated sibling dir modified or deleted"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_mid_prune_swap_basic(
+        rig: &ShellRig,
+        shell_bin: &str,
+        label: &str,
+        ids: &[String],
+        manifests: &[PathBuf],
+        swap_bin: &Path,
+    ) {
+        let cache = rig.tmp.path().join(format!("swap-basic-{label}"));
+        let live_snaps = seed_abc_with_unrelated_sibling(rig, shell_bin, &cache, ids, manifests);
+        let orig_dst = cache.join("snapshots.orig");
+        let repl_cache = rig.tmp.path().join(format!("swap-basic-repl-{label}"));
+        let repl_src = seed_replacement_abcd_snaps(rig, shell_bin, &repl_cache, ids, manifests);
+        let repl_a_mtime = std::fs::metadata(repl_src.join(&ids[0]))
+            .unwrap()
+            .modified()
+            .unwrap();
+
+        // Hold an independent exclusive flock on the replacement directory throughout the run.
+        let repl_lock = std::fs::File::open(&repl_src).unwrap();
+        repl_lock.lock().unwrap();
+        let swap_hit = rig.tmp.path().join(format!("swap-basic-hit-{label}"));
+        let out = rig.run_with_shell(
+            shell_bin,
+            &cache,
+            Some(swap_bin),
+            &[
+                ("SWAP_HIT", swap_hit.to_str().unwrap()),
+                ("LIVE_SNAPS", live_snaps.to_str().unwrap()),
+                ("ORIG_SNAPS_DST", orig_dst.to_str().unwrap()),
+                ("REPL_SNAPS_SRC", repl_src.to_str().unwrap()),
+            ],
+            &["reproduce", manifests[3].to_str().unwrap()],
+        );
+        drop(repl_lock);
+
+        assert!(swap_hit.exists(), "[{label}] mid-prune swap hook did not fire");
+        assert!(
+            !out.status.success(),
+            "[{label}] publish falsely succeeded after mid-prune snapshots/ replacement"
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains("snapshots directory detached from original cache root"),
+            "[{label}] unexpected stderr on mid-prune swap: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_replacement_abcd_untouched(rig, shell_bin, label, &live_snaps, ids);
+        assert_eq!(
+            std::fs::metadata(live_snaps.join(&ids[0]))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            repl_a_mtime,
+            "[{label}] replacement snapshot A mtime changed"
+        );
+
+        assert!(
+            !orig_dst.join(&ids[0]).exists(),
+            "[{label}] original snapshots/ did not prune its own expired A"
+        );
+        assert!(matching_entries(&orig_dst, ".pruning.").is_empty());
+        for keep_id in &ids[1..4] {
+            assert_rust_and_shell_verify_ok(rig, shell_bin, label, &orig_dst.join(keep_id), keep_id);
+        }
+        assert_eq!(
+            std::fs::read_to_string(orig_dst.join("unrelated_sibling").join("keep.txt")).unwrap(),
+            "do-not-touch\n"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_mid_prune_swap_partial_rm(
+        rig: &ShellRig,
+        shell_bin: &str,
+        label: &str,
+        ids: &[String],
+        manifests: &[PathBuf],
+        bin_dir: &Path,
+    ) {
+        let cache = rig.tmp.path().join(format!("swap-partial-{label}"));
+        let live_snaps = seed_abc_with_unrelated_sibling(rig, shell_bin, &cache, ids, manifests);
+        let orig_dst = cache.join(format!("snapshots-orig-partial-{label}"));
+        let repl_cache = rig.tmp.path().join(format!("swap-partial-repl-{label}"));
+        let repl_src = seed_replacement_abcd_snaps(rig, shell_bin, &repl_cache, ids, manifests);
+
+        let repl_lock = std::fs::File::open(&repl_src).unwrap();
+        repl_lock.lock().unwrap();
+        let swap_hit = rig.tmp.path().join(format!("swap-partial-hit-{label}"));
+        let rm_hit = rig.tmp.path().join(format!("swap-partial-rm-hit-{label}"));
+        let out = rig.run_with_shell(
+            shell_bin,
+            &cache,
+            Some(bin_dir),
+            &[
+                ("SWAP_HIT", swap_hit.to_str().unwrap()),
+                ("LIVE_SNAPS", live_snaps.to_str().unwrap()),
+                ("ORIG_SNAPS_DST", orig_dst.to_str().unwrap()),
+                ("REPL_SNAPS_SRC", repl_src.to_str().unwrap()),
+                ("TARGET_A", ids[0].as_str()),
+                ("PARTIAL_HIT", rm_hit.to_str().unwrap()),
+            ],
+            &["reproduce", manifests[3].to_str().unwrap()],
+        );
+        drop(repl_lock);
+
+        assert!(swap_hit.exists(), "[{label}] swap hook did not fire");
+        assert!(rm_hit.exists(), "[{label}] partial rm hook did not fire");
+        assert!(!out.status.success());
+        assert_replacement_abcd_untouched(rig, shell_bin, label, &live_snaps, ids);
+        assert!(!orig_dst.join(&ids[0]).exists());
+        let detached = matching_entries(&orig_dst, ".pruning.");
+        assert_eq!(detached.len(), 1);
+        assert!(detached[0].join(".picket-pruning").is_file());
+        assert!(detached[0].join(&ids[0]).is_dir());
+        reattach_and_verify_retry_idempotent(
+            rig,
+            shell_bin,
+            &format!("{label}-partial"),
+            &orig_dst,
+            ids,
+            &manifests[3],
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_mid_prune_swap_post_rename_mv(
+        rig: &ShellRig,
+        shell_bin: &str,
+        label: &str,
+        ids: &[String],
+        manifests: &[PathBuf],
+        bin_dir: &Path,
+    ) {
+        let cache = rig.tmp.path().join(format!("swap-mvfail-{label}"));
+        let live_snaps = seed_abc_with_unrelated_sibling(rig, shell_bin, &cache, ids, manifests);
+        let orig_dst = cache.join(format!("snapshots-orig-mvfail-{label}"));
+        let repl_cache = rig.tmp.path().join(format!("swap-mvfail-repl-{label}"));
+        let repl_src = seed_replacement_abcd_snaps(rig, shell_bin, &repl_cache, ids, manifests);
+
+        let repl_lock = std::fs::File::open(&repl_src).unwrap();
+        repl_lock.lock().unwrap();
+        let swap_hit = rig.tmp.path().join(format!("swap-mvfail-hit-{label}"));
+        let mv_hit = rig.tmp.path().join(format!("swap-mvfail-mv-hit-{label}"));
+        let out = rig.run_with_shell(
+            shell_bin,
+            &cache,
+            Some(bin_dir),
+            &[
+                ("SWAP_HIT", swap_hit.to_str().unwrap()),
+                ("LIVE_SNAPS", live_snaps.to_str().unwrap()),
+                ("ORIG_SNAPS_DST", orig_dst.to_str().unwrap()),
+                ("REPL_SNAPS_SRC", repl_src.to_str().unwrap()),
+                ("TARGET_A", ids[0].as_str()),
+                ("DETACH_FAIL_HIT", mv_hit.to_str().unwrap()),
+                ("MOVE_FIRST", "1"),
+            ],
+            &["reproduce", manifests[3].to_str().unwrap()],
+        );
+        drop(repl_lock);
+
+        assert!(swap_hit.exists(), "[{label}] swap hook did not fire");
+        assert!(
+            mv_hit.exists(),
+            "[{label}] post-rename mv failure hook did not fire"
+        );
+        assert!(!out.status.success());
+        assert_replacement_abcd_untouched(rig, shell_bin, label, &live_snaps, ids);
+        assert!(!orig_dst.join(&ids[0]).exists());
+        let detached = matching_entries(&orig_dst, ".pruning.");
+        assert_eq!(detached.len(), 1);
+        assert!(detached[0].join(".picket-pruning").is_file());
+        assert_eq!(
+            verify_snapshot_checked(&detached[0].join(&ids[0])),
+            Ok(Some(ids[0].clone()))
+        );
+        reattach_and_verify_retry_idempotent(
+            rig,
+            shell_bin,
+            &format!("{label}-mvfail"),
+            &orig_dst,
+            ids,
+            &manifests[3],
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_mid_prune_swap_before_persist_mtime(
+        rig: &ShellRig,
+        shell_bin: &str,
+        label: &str,
+        ids: &[String],
+        manifests: &[PathBuf],
+        touch_swap_bin: &Path,
+    ) {
+        let cache = rig.tmp.path().join(format!("swap-mtime-{label}"));
+        let live_snaps = cache.join("snapshots");
+        for (idx, m) in manifests[0..2].iter().enumerate() {
+            assert!(
+                rig.run_with_shell(
+                    shell_bin,
+                    &cache,
+                    Some(&rig.bin),
+                    &[],
+                    &["reproduce", m.to_str().unwrap()]
+                )
+                .status
+                .success()
+            );
+            set_mtime(&live_snaps.join(&ids[idx]), 1_700_000_100 + (idx as u64) * 50);
+        }
+        // Seed a verified newer `.hold.<id_A>.rank1` so publishing C runs `persist_newer_mtime`
+        // (`touch -m -r ./.hold.<id_A>.rank1 -- ./<id_A>`) before removing the redundant hold.
+        let hold_a = live_snaps.join(format!(".hold.{}.rank1", ids[0]));
+        std::fs::create_dir_all(&hold_a).unwrap();
+        for entry in std::fs::read_dir(live_snaps.join(&ids[0])).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), hold_a.join(entry.file_name())).unwrap();
+        }
+        set_mtime(&hold_a, 1_700_000_350);
+        let expected_orig_a_mtime = std::fs::metadata(&hold_a).unwrap().modified().unwrap();
+
+        let repl_cache = rig.tmp.path().join(format!("swap-mtime-repl-{label}"));
+        let repl_src = seed_replacement_abcd_snaps(rig, shell_bin, &repl_cache, ids, manifests);
+        set_mtime(&repl_src.join(&ids[0]), 1_700_000_050);
+        let expected_repl_a_mtime = std::fs::metadata(repl_src.join(&ids[0]))
+            .unwrap()
+            .modified()
+            .unwrap();
+
+        let orig_dst = cache.join("snapshots.orig");
+        let repl_lock = std::fs::File::open(&repl_src).unwrap();
+        repl_lock.lock().unwrap();
+        let swap_hit = rig.tmp.path().join(format!("swap-mtime-hit-{label}"));
+        let out = rig.run_with_shell(
+            shell_bin,
+            &cache,
+            Some(touch_swap_bin),
+            &[
+                ("SWAP_HIT", swap_hit.to_str().unwrap()),
+                ("LIVE_SNAPS", live_snaps.to_str().unwrap()),
+                ("ORIG_SNAPS_DST", orig_dst.to_str().unwrap()),
+                ("REPL_SNAPS_SRC", repl_src.to_str().unwrap()),
+                ("TARGET_A", ids[0].as_str()),
+            ],
+            &["reproduce", manifests[2].to_str().unwrap()],
+        );
+        drop(repl_lock);
+
+        assert!(swap_hit.exists(), "[{label}] touch swap hook did not fire");
+        assert!(
+            !out.status.success(),
+            "[{label}] publish falsely succeeded after mid-prune replacement before touch"
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains("snapshots directory detached from original cache root"),
+            "[{label}] unexpected stderr on persist_newer_mtime swap: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_replacement_abcd_untouched(rig, shell_bin, label, &live_snaps, ids);
+        assert_eq!(
+            std::fs::metadata(live_snaps.join(&ids[0]))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            expected_repl_a_mtime,
+            "[{label}] persist_newer_mtime mutated replacement snapshot A's mtime"
+        );
+        assert_eq!(
+            std::fs::metadata(orig_dst.join(&ids[0]))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            expected_orig_a_mtime,
+            "[{label}] original snapshot A mtime was not updated from its own hold"
+        );
+        assert!(!orig_dst.join(format!(".hold.{}.rank1", ids[0])).exists());
+        assert!(matching_entries(&orig_dst, ".pruning.").is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_nested_locking_and_original_manifest_parity(
+        rig: &ShellRig,
+        shell_bin: &str,
+        label: &str,
+        ids: &[String],
+        manifests: &[PathBuf],
+    ) {
+        let (outer, b_dir, a_dir) = build_nested_managed_cache(rig, ids, &format!("nested-fd9-{label}"));
+        let outer_snaps = outer.join("snapshots");
+        let inner_snaps = b_dir.join("snapshots");
+        let sibling = inner_snaps.join("unrelated_sibling");
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(sibling.join("keep.txt"), b"nested-keep\n").unwrap();
+
+        assert_eq!(
+            find_snapshots_lock_chain_in(&a_dir, rig.tmp.path()),
+            Ok(vec![
+                std::fs::canonicalize(&outer_snaps).unwrap(),
+                std::fs::canonicalize(&inner_snaps).unwrap(),
+            ])
+        );
+        assert_rust_and_shell_verify_ok(rig, shell_bin, label, &outer.join("current"), &ids[1]);
+        assert_rust_and_shell_verify_ok(rig, shell_bin, label, &a_dir, &ids[1]);
+
+        // Publish D into nested inner cache under FD-9 anchoring + enclosing outer lock.
+        let inner_pub = rig.run_with_shell(
+            shell_bin,
+            &b_dir,
+            Some(&rig.bin),
+            &[],
+            &["reproduce", manifests[3].to_str().unwrap()],
+        );
+        assert!(
+            inner_pub.status.success(),
+            "[{label}] nested inner publish failed: {}",
+            String::from_utf8_lossy(&inner_pub.stderr)
+        );
+        assert!(!a_dir.exists(), "[{label}] oldest inner snapshot was not pruned");
+        assert!(matching_entries(&inner_snaps, ".pruning.").is_empty());
+        assert_eq!(
+            std::fs::read_to_string(sibling.join("keep.txt")).unwrap(),
+            "nested-keep\n"
+        );
+        assert_rust_and_shell_verify_ok(rig, shell_bin, label, &b_dir.join("current"), &ids[3]);
+        assert_rust_and_shell_verify_ok(rig, shell_bin, label, &outer_snaps.join(&ids[2]), &ids[2]);
+
+        // Reproduce from the nested snapshot's original manifest into a fresh cache and verify
+        // byte-for-byte manifest parity across Shell and Rust.
+        let repro_dst = rig.tmp.path().join(format!("nested-repro-dst-{label}"));
+        let nested_manifest = b_dir.join("current").join(MANIFEST_NAME);
+        let repro_out = rig.run_with_shell(
+            shell_bin,
+            &repro_dst,
+            Some(&rig.bin),
+            &[],
+            &["reproduce", nested_manifest.to_str().unwrap()],
+        );
+        assert!(
+            repro_out.status.success(),
+            "[{label}] reproduce from nested manifest failed: {}",
+            String::from_utf8_lossy(&repro_out.stderr)
+        );
+        assert_rust_and_shell_verify_ok(rig, shell_bin, label, &repro_dst.join("current"), &ids[3]);
+        assert_eq!(
+            std::fs::read(repro_dst.join("current").join(MANIFEST_NAME)).unwrap(),
+            std::fs::read(&manifests[3]).unwrap(),
+            "[{label}] reproduced manifest bytes diverged from original manifest"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mid_prune_snapshots_replacement_stays_anchored_to_locked_fd9() {
+        let rig = ShellRig::new("fd9-anchored-prune");
+        let (ids, manifests) = rig.build_snapshot_fixtures(&["s1", "s2", "s3", "s4"]);
+
+        let swap_basic_bin = rig.tmp.path().join("swap-basic-bin");
+        std::fs::create_dir_all(&swap_basic_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), swap_basic_bin.join("curl")).unwrap();
+        write_swap_mktemp_stub(&swap_basic_bin);
+
+        let swap_partial_bin = rig.tmp.path().join("swap-partial-bin");
+        std::fs::create_dir_all(&swap_partial_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), swap_partial_bin.join("curl")).unwrap();
+        write_swap_mktemp_stub(&swap_partial_bin);
+        ShellRig::write_exec(
+            &swap_partial_bin.join("rm"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "for a in \"$@\"; do\n",
+                "  case \"$a\" in\n",
+                "    */\"$TARGET_A\")\n",
+                "      if [ -d \"$a\" ] && [ ! -f \"$PARTIAL_HIT\" ]; then\n",
+                "        : > \"$PARTIAL_HIT\"\n",
+                "        /usr/bin/rm -f -- \"$a/MANIFEST.tsv\" \"$a/adguard-dns.txt\" \"$a/easylist.txt\" \"$a/hagezi-pro.txt\" \"$a/hagezi-tif.txt\"\n",
+                "        exit 1\n",
+                "      fi ;;\n",
+                "  esac\n",
+                "done\n",
+                "exec /usr/bin/rm \"$@\"\n",
+            ),
+        );
+
+        let swap_mvfail_bin = rig.tmp.path().join("swap-mvfail-bin");
+        std::fs::create_dir_all(&swap_mvfail_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), swap_mvfail_bin.join("curl")).unwrap();
+        write_swap_mktemp_stub(&swap_mvfail_bin);
+        ShellRig::write_exec(
+            &swap_mvfail_bin.join("mv"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "for last in \"$@\"; do :; done\n",
+                "case \"$last\" in\n",
+                "  */.pruning.*/\"$TARGET_A\")\n",
+                "    : > \"$DETACH_FAIL_HIT\"\n",
+                "    if [ \"${MOVE_FIRST:-0}\" = 1 ]; then /usr/bin/mv \"$@\"; fi\n",
+                "    exit 1 ;;\n",
+                "esac\n",
+                "exec /usr/bin/mv \"$@\"\n",
+            ),
+        );
+
+        let swap_touch_bin = rig.tmp.path().join("swap-touch-bin");
+        std::fs::create_dir_all(&swap_touch_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), swap_touch_bin.join("curl")).unwrap();
+        ShellRig::write_exec(
+            &swap_touch_bin.join("touch"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "is_ref=0\n",
+                "for a in \"$@\"; do\n",
+                "  case \"$a\" in\n",
+                "    -r) is_ref=1 ;;\n",
+                "    */\"$TARGET_A\")\n",
+                "      if [ \"$is_ref\" -eq 1 ] && [ ! -f \"$SWAP_HIT\" ]; then\n",
+                "        : > \"$SWAP_HIT\"\n",
+                "        /usr/bin/mv -- \"$LIVE_SNAPS\" \"$ORIG_SNAPS_DST\"\n",
+                "        /usr/bin/mv -- \"$REPL_SNAPS_SRC\" \"$LIVE_SNAPS\"\n",
+                "      fi\n",
+                "      ;;\n",
+                "  esac\n",
+                "done\n",
+                "exec /usr/bin/touch \"$@\"\n",
+            ),
+        );
+
+        for (label, shell_bin) in [("dash", "/bin/sh"), ("bash", "bash")] {
+            run_mid_prune_swap_basic(&rig, shell_bin, label, &ids, &manifests, &swap_basic_bin);
+            run_mid_prune_swap_partial_rm(&rig, shell_bin, label, &ids, &manifests, &swap_partial_bin);
+            run_mid_prune_swap_post_rename_mv(&rig, shell_bin, label, &ids, &manifests, &swap_mvfail_bin);
+            run_mid_prune_swap_before_persist_mtime(
+                &rig,
+                shell_bin,
+                label,
+                &ids,
+                &manifests,
+                &swap_touch_bin,
+            );
+            run_nested_locking_and_original_manifest_parity(&rig, shell_bin, label, &ids, &manifests);
         }
     }
 }

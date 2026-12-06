@@ -65,6 +65,7 @@ firehol-level1.netset github:firehol/blocklist-ipsets/master/firehol_level1.nets
 
 err() { printf 'fetch-top-lists: %s\n' "$*" >&2; }
 die() { err "$*"; exit 1; }
+emit_pair() { ep_a="$1"; ep_b="$2"; printf '%s\t%s\n' "$ep_a" "$ep_b"; }
 
 get() {
 	get_url="$1"; get_out="$2"
@@ -666,6 +667,10 @@ pin_root_and_snapshots_fds() { # root-dir display-snaps
 # `./snapshots` inside that root is a real non-symlink directory, its dev:ino still matches
 # the exclusively locked FD 9 (`stage_snaps_id`), and any enclosing lock FDs remain coherent.
 # Never resolves `..` from FD 9.
+err_snapshots_detached() { # display-snaps
+	err "snapshots directory detached from original cache root: $1"
+}
+
 check_root_snapshots_coherent() { # display-snaps
 	crsc_display="$1"
 	crsc_dot_id=$(stat_id . || true)
@@ -683,8 +688,28 @@ check_root_snapshots_coherent() { # display-snaps
 		enclosing_locks_coherent; then
 		return 0
 	fi
-	err "snapshots directory detached from original cache root: $crsc_display"
+	err_snapshots_detached "$crsc_display"
 	return 1
+}
+
+# Changes CWD (`.`) of the current subshell from pinned root FD 7 into the exact `snapshots/`
+# directory inode locked on FD 9, verifying root coherence and post-`cd` dev:ino parity without
+# `/proc/self/fd`. Once entered, every relative `./<name>` path resolves directly against FD 9's
+# inode and can never follow a concurrent rename/replacement of `./snapshots`.
+enter_locked_snapshots_fd9() { # display-snaps
+	els_display="$1"
+	check_root_snapshots_coherent "$els_display" || return 1
+	if [ -L "./$SNAPSHOTS_DIR" ] || ! cd -P -- "./$SNAPSHOTS_DIR" 2>/dev/null; then
+		err_snapshots_detached "$els_display"
+		return 1
+	fi
+	els_dot_id=$(stat_id . || true)
+	els_fd9_id=$(fd_stat_id 9 || true)
+	if [ -z "${stage_snaps_id:-}" ] || [ "$els_dot_id" != "$stage_snaps_id" ] || [ "$els_fd9_id" != "$stage_snaps_id" ]; then
+		err_snapshots_detached "$els_display"
+		return 1
+	fi
+	return 0
 }
 
 # Atomically updates `./current` inside the pinned original cache root (CWD = FD 7), checking
@@ -779,7 +804,6 @@ detach_and_remove_snapshot_dir() { # snaps-dir basename
 }
 
 clear_recovery_staging_vars() {
-	recovery_staging=""
 	recovery_staging_name=""
 	recovery_staging_id=""
 	recovery_staging_snaps_id=""
@@ -790,70 +814,96 @@ discard_recovery_staging() {
 	clear_recovery_staging_vars
 }
 
-# Copies regular manifest and list files from `src-dir` into an invocation-owned private directory
-# inside `./snapshots` (pinned root FD 7 + exclusively locked FD 9), verifies that immutable copy
-# against `expected-id`, optionally copies its exact verified manifest to `out-manifest`, and
-# moves the verified directory to `dest`. Caller holds FD 7 + exclusive FD 9 with CWD at FD 7.
-promote_verified_backup_locked() { # src-dir dest-dir expected-id [out-manifest] [display-snaps] [mtime-ref]
-	pvb_src="$1"; pvb_dest="$2"; pvb_want_id="$3"; pvb_out_manifest="${4:-}"; pvb_display="${5:-$SNAPSHOTS_DIR}"; pvb_mtime_ref="${6:-}"
+# Copies regular manifest and list files from `src-rel` (inside locked FD 9) into a private
+# `.staging.recover.XXXXXX` directory anchored to FD 9, verifies that immutable copy against
+# `expected-id`, optionally copies its exact verified manifest to `out-manifest`, checks root FD 7
+# coherence, and moves the verified directory to `./<expected-id>` anchored to FD 9.
+# Caller holds pinned root FD 7 (CWD `.`) and exclusively locked `./snapshots` FD 9.
+promote_verified_backup_locked() { # src-rel expected-id [out-manifest] [display-snaps] [mtime-ref-rel]
+	pvb_src_rel="$1"; pvb_want_id="$2"; pvb_out_manifest="${3:-}"; pvb_display="${4:-$SNAPSHOTS_DIR}"; pvb_mtime_ref_rel="${5:-}"
 	check_root_snapshots_coherent "$pvb_display" || return 2
-	recovery_staging=$(mktemp -d "./$SNAPSHOTS_DIR/.staging.recover.XXXXXX") || return 1
-	recovery_staging_name=$(basename -- "$recovery_staging")
-	recovery_staging_id=$(stat_id "$recovery_staging" || true)
+	pvb_stage_rc=0
+	pvb_staged=$(
+		clear_staging_vars
+		clear_recovery_staging_vars
+		clear_pruning_dir_vars
+		captured_manifest=""
+		captured_manifest_id=""
+		enter_locked_snapshots_fd9 "$pvb_display" || exit 2
+		pvb_mk=$(mktemp -d "./.staging.recover.XXXXXX") || exit 1
+		pvb_mk_name="${pvb_mk#./}"
+		pvb_src="./$pvb_src_rel"
+		if ! check_regular_file "$pvb_src/$MANIFEST_NAME" "manifest" 2>/dev/null ||
+			! cat < "$pvb_src/$MANIFEST_NAME" > "$pvb_mk/$MANIFEST_NAME" 2>/dev/null; then
+			rm -rf -- "$pvb_mk"
+			exit 1
+		fi
+		while IFS= read -r pvb_entry || [ -n "$pvb_entry" ]; do
+			[ -n "$pvb_entry" ] || continue
+			pvb_name="${pvb_entry%% *}"
+			if ! check_regular_file "$pvb_src/$pvb_name" "$pvb_name" 2>/dev/null ||
+				! cat < "$pvb_src/$pvb_name" > "$pvb_mk/$pvb_name" 2>/dev/null; then
+				rm -rf -- "$pvb_mk"
+				exit 1
+			fi
+		done <<-EOF
+			$LISTS
+		EOF
+		if ! ( verify_dir "$pvb_mk" "$pvb_want_id" ) >/dev/null 2>&1; then
+			rm -rf -- "$pvb_mk"
+			exit 1
+		fi
+		if [ -n "$pvb_out_manifest" ] && ! cat < "$pvb_mk/$MANIFEST_NAME" > "$pvb_out_manifest" 2>/dev/null; then
+			rm -rf -- "$pvb_mk"
+			exit 1
+		fi
+		if [ -n "$pvb_mtime_ref_rel" ] && ! touch -m -r "./$pvb_mtime_ref_rel" -- "$pvb_mk" 2>/dev/null; then
+			rm -rf -- "$pvb_mk"
+			err "could not preserve backup mtime from $pvb_mtime_ref_rel"
+			exit 2
+		fi
+		pvb_mk_id=$(stat_id "$pvb_mk" || true)
+		if [ -z "$pvb_mk_id" ]; then
+			rm -rf -- "$pvb_mk"
+			exit 1
+		fi
+		emit_pair "$pvb_mk_name" "$pvb_mk_id"
+	) || pvb_stage_rc=$?
+	[ "$pvb_stage_rc" -eq 0 ] || return "$pvb_stage_rc"
+	recovery_staging_name="${pvb_staged%%"$tab"*}"
+	recovery_staging_id="${pvb_staged#*"$tab"}"
 	recovery_staging_snaps_id="${stage_snaps_id:-}"
 	trap cleanup_work EXIT
-	if ! check_regular_file "$pvb_src/$MANIFEST_NAME" "manifest" 2>/dev/null ||
-		! cat < "$pvb_src/$MANIFEST_NAME" > "$recovery_staging/$MANIFEST_NAME" 2>/dev/null; then
-		discard_recovery_staging
-		return 1
-	fi
-	while IFS= read -r pvb_entry || [ -n "$pvb_entry" ]; do
-		[ -n "$pvb_entry" ] || continue
-		pvb_name="${pvb_entry%% *}"
-		if ! check_regular_file "$pvb_src/$pvb_name" "$pvb_name" 2>/dev/null ||
-			! cat < "$pvb_src/$pvb_name" > "$recovery_staging/$pvb_name" 2>/dev/null; then
-			discard_recovery_staging
-			return 1
-		fi
-	done <<-EOF
-		$LISTS
-	EOF
-	if ! ( verify_dir "$recovery_staging" "$pvb_want_id" ) >/dev/null 2>&1; then
-		discard_recovery_staging
-		return 1
-	fi
-	if [ -n "$pvb_out_manifest" ] && ! cat < "$recovery_staging/$MANIFEST_NAME" > "$pvb_out_manifest" 2>/dev/null; then
-		discard_recovery_staging
-		return 1
-	fi
 	if ! check_root_snapshots_coherent "$pvb_display"; then
 		discard_recovery_staging
 		return 2
 	fi
-	if [ -n "$pvb_mtime_ref" ] && ! touch -m -r "$pvb_mtime_ref" -- "$recovery_staging" 2>/dev/null; then
-		discard_recovery_staging
-		err "could not preserve backup mtime from $pvb_mtime_ref"
-		return 2
-	fi
-	if mv -- "$recovery_staging" "$pvb_dest"; then
+	pvb_mv_rc=0
+	(
+		enter_locked_snapshots_fd9 "$pvb_display" || exit 2
+		[ "$(stat_id "./$recovery_staging_name" || true)" = "$recovery_staging_id" ] || exit 1
+		mv -- "./$recovery_staging_name" "./$pvb_want_id"
+	) || pvb_mv_rc=$?
+	if [ "$pvb_mv_rc" -eq 0 ]; then
 		clear_recovery_staging_vars
 		return 0
 	fi
 	discard_recovery_staging
-	return 1
+	return "$pvb_mv_rc"
 }
 
-reclaim_interrupted_recovery_staging_locked() {
-	if ! list_safe_dir_entries "./$SNAPSHOTS_DIR" '.staging.recover.*'; then
-		err "could not list ./$SNAPSHOTS_DIR"
+# Reclaims interrupted owned `.staging.recover.*` directories inside CWD `.` (anchored to FD 9).
+reclaim_interrupted_recovery_staging_locked() { # [display-snaps]
+	rirs_display="${1:-$SNAPSHOTS_DIR}"
+	if ! list_safe_dir_entries "." '.staging.recover.*'; then
+		err "could not list $rirs_display"
 		return 1
 	fi
 	while IFS= read -r rirs_name || [ -n "$rirs_name" ]; do
 		[ -n "$rirs_name" ] || continue
-		rirs_cand="./$SNAPSHOTS_DIR/$rirs_name"
-		[ -d "$rirs_cand" ] && [ ! -L "$rirs_cand" ] || continue
-		if is_owned_recovery_staging_dir "./$SNAPSHOTS_DIR" "$rirs_name"; then
-			detach_and_remove_snapshot_dir "./$SNAPSHOTS_DIR" "$rirs_name" || return 1
+		[ -d "./$rirs_name" ] && [ ! -L "./$rirs_name" ] || continue
+		if is_owned_recovery_staging_dir "." "$rirs_name"; then
+			detach_and_remove_snapshot_dir "." "$rirs_name" || return 1
 		fi
 	done <<-EOF
 		$listed_entries
@@ -873,64 +923,79 @@ recover_dangling_current_locked() { # [out-manifest] [required-id] [display-snap
 	case "$link_target" in "$SNAPSHOTS_DIR"/*) rdcl_target_id="${link_target#"$SNAPSHOTS_DIR"/}" ;; *) return 0 ;; esac
 	is_hex_len "$rdcl_target_id" 16 || return 0
 	[ -z "$rdcl_required_id" ] || [ "$rdcl_target_id" = "$rdcl_required_id" ] || return 0
-	rdcl_dest="./$SNAPSHOTS_DIR/$rdcl_target_id"
-	[ ! -e "$rdcl_dest" ] && [ ! -L "$rdcl_dest" ] || return 0
 
-	if ! list_safe_dir_entries "./$SNAPSHOTS_DIR" ".hold.$rdcl_target_id.*"; then
-		err "could not list $rdcl_display"
-		return 1
-	fi
-	rdcl_hold_entries="$listed_entries"
-	while IFS= read -r rdcl_name || [ -n "$rdcl_name" ]; do
-		[ -n "$rdcl_name" ] || continue
-		rdcl_cand="./$SNAPSHOTS_DIR/$rdcl_name"
-		[ -d "$rdcl_cand" ] && [ ! -L "$rdcl_cand" ] || continue
+	rdcl_cand_list=$(
+		enter_locked_snapshots_fd9 "$rdcl_display" || exit 1
+		if [ -e "./$rdcl_target_id" ] || [ -L "./$rdcl_target_id" ]; then
+			exit 0
+		fi
+		if ! list_safe_dir_entries "." ".hold.$rdcl_target_id.*"; then
+			err "could not list $rdcl_display"
+			exit 1
+		fi
+		while IFS= read -r rdcl_h || [ -n "$rdcl_h" ]; do
+			[ -n "$rdcl_h" ] || continue
+			[ -d "./$rdcl_h" ] && [ ! -L "./$rdcl_h" ] || continue
+			printf 'hold\t%s\n' "$rdcl_h"
+		done <<-EOF
+			$listed_entries
+		EOF
+		if ! list_safe_dir_entries "." '.replacing.*'; then
+			err "could not list $rdcl_display"
+			exit 1
+		fi
+		rdcl_rep_exact=""; rdcl_rep_other=""
+		while IFS= read -r rdcl_r || [ -n "$rdcl_r" ]; do
+			[ -n "$rdcl_r" ] || continue
+			[ -d "./$rdcl_r" ] && [ ! -L "./$rdcl_r" ] && [ -d "./$rdcl_r/old" ] && [ ! -L "./$rdcl_r/old" ] || continue
+			case "$rdcl_r" in
+			".replacing.$rdcl_target_id."*) rdcl_rep_exact="${rdcl_rep_exact}${rdcl_r}${nl}" ;;
+			*) rdcl_rep_other="${rdcl_rep_other}${rdcl_r}${nl}" ;;
+			esac
+		done <<-EOF
+			$listed_entries
+		EOF
+		while IFS= read -r rdcl_r || [ -n "$rdcl_r" ]; do
+			[ -n "$rdcl_r" ] || continue
+			printf 'replacing\t%s\n' "$rdcl_r"
+		done <<-EOF
+			${rdcl_rep_exact}${rdcl_rep_other}
+		EOF
+	) || return 1
+
+	while IFS= read -r rdcl_rec || [ -n "$rdcl_rec" ]; do
+		[ -n "$rdcl_rec" ] || continue
+		rdcl_kind="${rdcl_rec%%"$tab"*}"
+		rdcl_name="${rdcl_rec#*"$tab"}"
+		if [ "$rdcl_kind" = "hold" ]; then
+			rdcl_src_rel="$rdcl_name"
+		else
+			rdcl_src_rel="$rdcl_name/old"
+		fi
 		rdcl_pvb_rc=0
-		promote_verified_backup_locked "$rdcl_cand" "$rdcl_dest" "$rdcl_target_id" "$rdcl_out_manifest" "$rdcl_display" "$rdcl_cand" || rdcl_pvb_rc=$?
+		promote_verified_backup_locked "$rdcl_src_rel" "$rdcl_target_id" "$rdcl_out_manifest" "$rdcl_display" "$rdcl_name" || rdcl_pvb_rc=$?
 		check_root_snapshots_coherent "$rdcl_display" || return 1
 		if [ "$rdcl_pvb_rc" -eq 0 ]; then
-			detach_and_remove_snapshot_dir "./$SNAPSHOTS_DIR" "$rdcl_name" || return 1
-			reclaim_interrupted_recovery_staging_locked || return 1
+			(
+				clear_staging_vars
+				clear_recovery_staging_vars
+				clear_pruning_dir_vars
+				captured_manifest=""
+				captured_manifest_id=""
+				enter_locked_snapshots_fd9 "$rdcl_display" || exit 1
+				trap cleanup_work EXIT
+				detach_and_remove_snapshot_dir "." "$rdcl_name" || exit 1
+				reclaim_interrupted_recovery_staging_locked "$rdcl_display" || exit 1
+				trap - EXIT
+			) || return 1
+			check_root_snapshots_coherent "$rdcl_display" || return 1
 			recovered_snapshot_id="$rdcl_target_id"
 			return 0
 		elif [ "$rdcl_pvb_rc" -eq 2 ]; then
 			return 1
 		fi
 	done <<-EOF
-		$rdcl_hold_entries
-	EOF
-	if ! list_safe_dir_entries "./$SNAPSHOTS_DIR" '.replacing.*'; then
-		err "could not list $rdcl_display"
-		return 1
-	fi
-	rdcl_rep_exact=""; rdcl_rep_other=""
-	while IFS= read -r rdcl_name || [ -n "$rdcl_name" ]; do
-		[ -n "$rdcl_name" ] || continue
-		case "$rdcl_name" in
-		".replacing.$rdcl_target_id."*) rdcl_rep_exact="${rdcl_rep_exact}${rdcl_name}${nl}" ;;
-		*) rdcl_rep_other="${rdcl_rep_other}${rdcl_name}${nl}" ;;
-		esac
-	done <<-EOF
-		$listed_entries
-	EOF
-	rdcl_rep_entries="${rdcl_rep_exact}${rdcl_rep_other}"
-	while IFS= read -r rdcl_name || [ -n "$rdcl_name" ]; do
-		[ -n "$rdcl_name" ] || continue
-		rdcl_cand="./$SNAPSHOTS_DIR/$rdcl_name"
-		[ -d "$rdcl_cand" ] && [ ! -L "$rdcl_cand" ] && [ -d "$rdcl_cand/old" ] && [ ! -L "$rdcl_cand/old" ] || continue
-		rdcl_pvb_rc=0
-		promote_verified_backup_locked "$rdcl_cand/old" "$rdcl_dest" "$rdcl_target_id" "$rdcl_out_manifest" "$rdcl_display" "$rdcl_cand" || rdcl_pvb_rc=$?
-		check_root_snapshots_coherent "$rdcl_display" || return 1
-		if [ "$rdcl_pvb_rc" -eq 0 ]; then
-			detach_and_remove_snapshot_dir "./$SNAPSHOTS_DIR" "$rdcl_name" || return 1
-			reclaim_interrupted_recovery_staging_locked || return 1
-			recovered_snapshot_id="$rdcl_target_id"
-			return 0
-		elif [ "$rdcl_pvb_rc" -eq 2 ]; then
-			return 1
-		fi
-	done <<-EOF
-		$rdcl_rep_entries
+		$rdcl_cand_list
 	EOF
 	check_root_snapshots_coherent "$rdcl_display"
 }
@@ -1218,12 +1283,12 @@ persist_newer_mtime() { # src-path dst-path
 # Breaking mtime ties by snapshot ID (with unknown-ID `uncertain` entries sorting first at any
 # tied timestamp) keeps retention rank invariant across survivor layouts and recovery promotions.
 # Sets `psl_classified` (`kind<TAB>id<TAB>name` lines).
-classify_and_order_snapshot_entries() { # snaps-dir
-	cose_snaps="$1"
+classify_and_order_snapshot_entries() { # snaps-dir [display-snaps]
+	cose_snaps="$1"; cose_display="${2:-$1}"
 	psl_classified=""
 	cose_rows=""
 	if ! list_safe_dir_entries "$cose_snaps" '*'; then
-		err "could not list $cose_snaps"
+		err "could not list $cose_display"
 		return 1
 	fi
 	while IFS= read -r cose_name || [ -n "$cose_name" ]; do
@@ -1246,7 +1311,7 @@ classify_and_order_snapshot_entries() { # snaps-dir
 	EOF
 	[ -n "$cose_rows" ] || return 0
 	cose_sorted=$(printf '%s' "$cose_rows" | sort -t "$tab" -k1,1r -k2,2 -k3,3 -k4,4) || {
-		err "could not sort snapshot entries in $cose_snaps"
+		err "could not sort snapshot entries in $cose_display"
 		return 1
 	}
 	while IFS= read -r cose_line || [ -n "$cose_line" ]; do
@@ -1568,31 +1633,20 @@ prune_recovery_entry() { # snaps-dir entry-kind entry-id entry-name
 	esac
 }
 
-# Bounds retained recovery debris (at most one newest valid hold and one newest usable backup per
-# non-verified snapshot id, preferring a fully verified `.replacing.*/old` backup over any newer
-# manifest-only backup; deferring deletion whenever verification/classification is operationally
-# inconclusive; none once that id is live and verified), reclaims interrupted recovery scratch,
-# and applies `keep` retention to distinct snapshot IDs (always retaining `current-id`).
-# Classifies entries once under the exclusive FD 9 lock, orders canonically by `(mtime, id)`,
-# persists a cleaned duplicate's strictly newer mtime onto its verified survivor before removal,
-# and carries known identities and uncertainty consistently across all prune passes.
-# Caller holds pinned root FD 7 (CWD `.`) and exclusively locked `./snapshots` FD 9.
-prune_snapshots_locked() { # current-id display-snaps
+# Executes all snapshot-directory enumeration, classification, mtime inspection/persistence,
+# recovery debris cleanup, `.pruning.*` detachment, and `keep` retention inside one subshell
+# whose CWD (`.`) is kernel-pinned to the exact `snapshots/` inode locked on FD 9.
+prune_snapshots_fd9_anchored() ( # current-id display-snaps
 	psl_current_id="$1"; psl_display="$2"
-	check_root_snapshots_coherent "$psl_display" || return 1
+	clear_staging_vars
+	clear_recovery_staging_vars
+	clear_pruning_dir_vars
+	captured_manifest=""
+	captured_manifest_id=""
+	enter_locked_snapshots_fd9 "$psl_display" || exit 1
+	trap cleanup_work EXIT
 
-	if ! list_safe_dir_entries "." '.current.new.*'; then
-		err "could not list cache root for $psl_display"
-		return 1
-	fi
-	while IFS= read -r psl_tmp || [ -n "$psl_tmp" ]; do
-		[ -n "$psl_tmp" ] || continue
-		remove_tree "./$psl_tmp" || return 1
-	done <<-EOF
-		$listed_entries
-	EOF
-
-	psl_snaps="./$SNAPSHOTS_DIR"
+	psl_snaps="."
 	psl_kept_holds=" "; psl_kept_backups=" "
 	psl_full_backup_ids=" "; psl_full_backup_names="$nl"; psl_full_backup_by_id=""
 	psl_uncertain_names="$nl"; psl_removed_names="$nl"
@@ -1600,28 +1654,28 @@ prune_snapshots_locked() { # current-id display-snaps
 	psl_live_verified_ids=" $psl_current_id "
 	psl_live_checked_ids=" $psl_current_id "
 	psl_seen_ranked_ids=" $psl_current_id "
-	classify_and_order_snapshot_entries "$psl_snaps" || return 1
+	classify_and_order_snapshot_entries "$psl_snaps" "$psl_display" || exit 1
 	while IFS= read -r psl_rec || [ -n "$psl_rec" ]; do
 		[ -n "$psl_rec" ] || continue
-		entry_kind="${psl_rec%%"$tab"*}"; psl_rest="${psl_rec#*"$tab"}"
-		entry_id="${psl_rest%%"$tab"*}"; psl_name="${psl_rest#*"$tab"}"
-		if [ "$entry_kind" = "$KIND_UNCERTAIN" ]; then
+		psl_e_kind="${psl_rec%%"$tab"*}"; psl_rest="${psl_rec#*"$tab"}"
+		psl_e_id="${psl_rest%%"$tab"*}"; psl_name="${psl_rest#*"$tab"}"
+		if [ "$psl_e_kind" = "$KIND_UNCERTAIN" ]; then
 			psl_uncertain_names="${psl_uncertain_names}${psl_name}${nl}"
 			continue
 		fi
-		if [ "$entry_kind" = "live" ]; then
-			psl_seen_ranked_ids="${psl_seen_ranked_ids}${entry_id} "
+		if [ "$psl_e_kind" = "live" ]; then
+			psl_seen_ranked_ids="${psl_seen_ranked_ids}${psl_e_id} "
 			continue
 		fi
-		if [ "$entry_kind" = "hold" ]; then
-			if ! has_word "$psl_seen_ranked_ids" "$entry_id" &&
-				is_live_verified_snapshot_cached "$psl_snaps" "$entry_id" &&
+		if [ "$psl_e_kind" = "hold" ]; then
+			if ! has_word "$psl_seen_ranked_ids" "$psl_e_id" &&
+				is_live_verified_snapshot_cached "$psl_snaps" "$psl_e_id" &&
 				is_real_dir "$psl_snaps/$psl_name"; then
 				psl_vd_rc=0
-				( verify_dir "$psl_snaps/$psl_name" "$entry_id" ) >/dev/null 2>&1 || psl_vd_rc=$?
+				( verify_dir "$psl_snaps/$psl_name" "$psl_e_id" ) >/dev/null 2>&1 || psl_vd_rc=$?
 				if [ "$psl_vd_rc" -eq 0 ] || [ "$psl_vd_rc" -eq 2 ]; then
 					psl_rank_preserved_names="${psl_rank_preserved_names}${psl_name}${nl}"
-					psl_seen_ranked_ids="${psl_seen_ranked_ids}${entry_id} "
+					psl_seen_ranked_ids="${psl_seen_ranked_ids}${psl_e_id} "
 					if [ "$psl_vd_rc" -eq 2 ]; then
 						psl_uncertain_names="${psl_uncertain_names}${psl_name}${nl}"
 					fi
@@ -1629,36 +1683,36 @@ prune_snapshots_locked() { # current-id display-snaps
 			fi
 			continue
 		fi
-		[ "$entry_kind" = "$KIND_REPLACING" ] || continue
+		[ "$psl_e_kind" = "$KIND_REPLACING" ] || continue
 		psl_is_live=0
-		if is_live_verified_snapshot_cached "$psl_snaps" "$entry_id"; then
+		if is_live_verified_snapshot_cached "$psl_snaps" "$psl_e_id"; then
 			psl_is_live=1
 		fi
 		if [ "$psl_is_live" -eq 1 ]; then
-			if has_word "$psl_seen_ranked_ids" "$entry_id"; then
+			if has_word "$psl_seen_ranked_ids" "$psl_e_id"; then
 				continue
 			fi
-		elif has_word "$psl_full_backup_ids" "$entry_id"; then
+		elif has_word "$psl_full_backup_ids" "$psl_e_id"; then
 			continue
 		fi
 		if is_real_dir "$psl_snaps/$psl_name/old"; then
 			psl_vd_rc=0
-			( verify_dir "$psl_snaps/$psl_name/old" "$entry_id" ) >/dev/null 2>&1 || psl_vd_rc=$?
+			( verify_dir "$psl_snaps/$psl_name/old" "$psl_e_id" ) >/dev/null 2>&1 || psl_vd_rc=$?
 			if [ "$psl_vd_rc" -eq 0 ]; then
-				if ! has_word "$psl_seen_ranked_ids" "$entry_id"; then
+				if ! has_word "$psl_seen_ranked_ids" "$psl_e_id"; then
 					psl_rank_preserved_names="${psl_rank_preserved_names}${psl_name}${nl}"
-					psl_seen_ranked_ids="${psl_seen_ranked_ids}${entry_id} "
+					psl_seen_ranked_ids="${psl_seen_ranked_ids}${psl_e_id} "
 				fi
 				if [ "$psl_is_live" -eq 0 ]; then
-					psl_full_backup_ids="${psl_full_backup_ids}${entry_id} "
+					psl_full_backup_ids="${psl_full_backup_ids}${psl_e_id} "
 					psl_full_backup_names="${psl_full_backup_names}${psl_name}${nl}"
-					psl_full_backup_by_id="${psl_full_backup_by_id}${entry_id}${tab}${psl_name}${nl}"
+					psl_full_backup_by_id="${psl_full_backup_by_id}${psl_e_id}${tab}${psl_name}${nl}"
 				fi
 			elif [ "$psl_vd_rc" -eq 2 ]; then
 				psl_uncertain_names="${psl_uncertain_names}${psl_name}${nl}"
-				if ! has_word "$psl_seen_ranked_ids" "$entry_id"; then
+				if ! has_word "$psl_seen_ranked_ids" "$psl_e_id"; then
 					psl_rank_preserved_names="${psl_rank_preserved_names}${psl_name}${nl}"
-					psl_seen_ranked_ids="${psl_seen_ranked_ids}${entry_id} "
+					psl_seen_ranked_ids="${psl_seen_ranked_ids}${psl_e_id} "
 				fi
 			fi
 		fi
@@ -1670,7 +1724,7 @@ prune_snapshots_locked() { # current-id display-snaps
 		[ -n "$psl_rec" ] || continue
 		psl_kind="${psl_rec%%"$tab"*}"; psl_rest="${psl_rec#*"$tab"}"
 		psl_id="${psl_rest%%"$tab"*}"; psl_name="${psl_rest#*"$tab"}"
-		prune_recovery_entry "$psl_snaps" "$psl_kind" "$psl_id" "$psl_name" || return 1
+		prune_recovery_entry "$psl_snaps" "$psl_kind" "$psl_id" "$psl_name" || exit 1
 	done <<-EOF
 		$psl_classified
 	EOF
@@ -1701,11 +1755,36 @@ prune_snapshots_locked() { # current-id display-snaps
 		elif has_line "$psl_uncertain_names" "$psl_name" || [ "$psl_uncertain_slot" -eq 1 ]; then
 			continue
 		else
-			detach_and_remove_snapshot_dir "$psl_snaps" "$psl_name" || return 1
+			detach_and_remove_snapshot_dir "$psl_snaps" "$psl_name" || exit 1
 		fi
 	done <<-EOF
 		$psl_classified
 	EOF
+	trap - EXIT
+)
+
+# Bounds retained recovery debris, reclaims interrupted recovery/pruning scratch, and applies
+# `keep` retention to distinct snapshot IDs (always retaining `current-id`). Cleans root-level
+# `./.current.new.*` temp links on pinned root FD 7 and anchors all `snapshots/` operations to
+# locked FD 9, verifying root-to-snapshots coherence before and after.
+# Caller holds pinned root FD 7 (CWD `.`) and exclusively locked `./snapshots` FD 9.
+prune_snapshots_locked() { # current-id display-snaps
+	psl_top_id="$1"; psl_top_display="$2"
+	check_root_snapshots_coherent "$psl_top_display" || return 1
+
+	if ! list_safe_dir_entries "." '.current.new.*'; then
+		err "could not list cache root for $psl_top_display"
+		return 1
+	fi
+	while IFS= read -r psl_tmp || [ -n "$psl_tmp" ]; do
+		[ -n "$psl_tmp" ] || continue
+		remove_tree "./$psl_tmp" || return 1
+	done <<-EOF
+		$listed_entries
+	EOF
+
+	prune_snapshots_fd9_anchored "$psl_top_id" "$psl_top_display" || return 1
+	check_root_snapshots_coherent "$psl_top_display"
 }
 
 clear_staging_vars() {
@@ -1729,67 +1808,101 @@ publish() { # staging-dir [expected-id] [required-id]
 		die "could not lock $pub_snaps_display"
 	fi
 	check_root_snapshots_coherent "$pub_snaps_display" || exit 1
-	pub_staging_rel="./$SNAPSHOTS_DIR/$pub_staging_name"
-	if [ ! -d "$pub_staging_rel" ] || [ -L "$pub_staging_rel" ]; then
-		die "staged snapshot disappeared before publish: $pub_staging"
-	fi
-	if [ -n "${staging_dir_id:-}" ]; then
-		pub_cur_st_id=$(stat_id "$pub_staging_rel" || true)
-		if [ "$pub_cur_st_id" != "$staging_dir_id" ]; then
-			die "staged snapshot changed before publish: $pub_staging"
+	# Verify staged snapshot inside locked FD 9 BEFORE any recovery or cache mutation.
+	pub_ver_out=$(
+		enter_locked_snapshots_fd9 "$pub_snaps_display" || exit 1
+		if [ ! -d "./$pub_staging_name" ] || [ -L "./$pub_staging_name" ]; then
+			die "staged snapshot disappeared before publish: $pub_staging"
 		fi
-	fi
-
-	# Verify staged snapshot BEFORE any recovery or cache mutation.
-	if ! pub_ver_out=$(verify_dir "$pub_staging_rel" "$pub_want_id" "$pub_staging"); then
-		die "staged snapshot failed verification"
-	fi
+		if [ -n "${staging_dir_id:-}" ]; then
+			pub_cur_st_id=$(stat_id "./$pub_staging_name" || true)
+			if [ "$pub_cur_st_id" != "$staging_dir_id" ]; then
+				die "staged snapshot changed before publish: $pub_staging"
+			fi
+		fi
+		if ! verify_dir "./$pub_staging_name" "$pub_want_id" "$pub_staging"; then
+			die "staged snapshot failed verification"
+		fi
+	) || exit 1
 	pub_id="${pub_ver_out##*snapshot }"
 	pub_id="${pub_id%% verified*}"
 	is_hex_len "$pub_id" 16 || die "could not determine staged snapshot id"
 
 	check_root_snapshots_coherent "$pub_snaps_display" || exit 1
 	recover_dangling_current_locked "" "$pub_required_id" "$pub_snaps_display" || exit 1
-	pub_dest="./$SNAPSHOTS_DIR/$pub_id"
 
-	if [ -d "$pub_dest" ] && [ ! -L "$pub_dest" ] && ( verify_dir "$pub_dest" "$pub_id" ) >/dev/null 2>&1; then
-		touch -- "$pub_dest"
-		rm -rf -- "$pub_staging_rel"
+	pub_install_res=$(
+		enter_locked_snapshots_fd9 "$pub_snaps_display" || exit 1
+		if [ -d "./$pub_id" ] && [ ! -L "./$pub_id" ] && ( verify_dir "./$pub_id" "$pub_id" ) >/dev/null 2>&1; then
+			touch -- "./$pub_id" || exit 1
+			rm -rf -- "./$pub_staging_name" || exit 1
+			printf 'same\n'
+		elif [ -e "./$pub_id" ] || [ -L "./$pub_id" ]; then
+			pub_d_id=$(stat -L -c "$STAT_ID_FMT" -- "./$pub_id" 2>/dev/null || true)
+			printf 'damaged\t%s\n' "$pub_d_id"
+		else
+			mv -- "./$pub_staging_name" "./$pub_id" || exit 1
+			printf 'installed\n'
+		fi
+	) || exit 1
+
+	case "$pub_install_res" in
+	same)
 		clear_staging_vars
 		echo "same bytes as snapshot $pub_id"
-	elif [ -e "$pub_dest" ] || [ -L "$pub_dest" ]; then
+		check_root_snapshots_coherent "$pub_snaps_display" || exit 1
+		;;
+	installed)
+		clear_staging_vars
+		check_root_snapshots_coherent "$pub_snaps_display" || exit 1
+		;;
+	"damaged${tab}"*)
+		pub_dest_id="${pub_install_res#*"$tab"}"
 		pub_cur_target=""
 		if [ -L "./$CURRENT_LINK" ]; then
 			readlink_to "./$CURRENT_LINK" || exit 1
 			pub_cur_target="$link_target"
 		fi
 		pub_cur_id=$(stat -L -c "$STAT_ID_FMT" -- "./$CURRENT_LINK" 2>/dev/null || true)
-		pub_dest_id=$(stat -L -c "$STAT_ID_FMT" -- "$pub_dest" 2>/dev/null || true)
 		if [ "$pub_cur_target" = "$SNAPSHOTS_DIR/$pub_id" ] || { [ -n "$pub_cur_id" ] && [ "$pub_cur_id" = "$pub_dest_id" ]; }; then
-			pub_hold_dir=$(mktemp -d "./$SNAPSHOTS_DIR/.hold.$pub_id.XXXXXX")
-			make_hold_copy "$pub_staging_rel" "$pub_hold_dir"
-			switch_current_coherent "$SNAPSHOTS_DIR/$(basename -- "$pub_hold_dir")" "$pub_snaps_display" || {
-				remove_tree "$pub_hold_dir"; exit 1
+			pub_hold_res=$(
+				enter_locked_snapshots_fd9 "$pub_snaps_display" || exit 1
+				pub_hd=$(mktemp -d "./.hold.$pub_id.XXXXXX") || exit 1
+				if ! make_hold_copy "./$pub_staging_name" "$pub_hd"; then
+					remove_tree "$pub_hd"
+					exit 1
+				fi
+				pub_hd_id=$(stat_id "$pub_hd" || true)
+				emit_pair "${pub_hd#./}" "$pub_hd_id"
+			) || exit 1
+			pub_hold_name="${pub_hold_res%%"$tab"*}"
+			pub_hold_id="${pub_hold_res#*"$tab"}"
+			switch_current_coherent "$SNAPSHOTS_DIR/$pub_hold_name" "$pub_snaps_display" || {
+				remove_staging_via_fd9 "$pub_hold_name" "$pub_hold_id" "$stage_snaps_id"
+				exit 1
 			}
 		fi
-		check_root_snapshots_coherent "$pub_snaps_display" || exit 1
-		pub_replace_dir=$(mktemp -d "./$SNAPSHOTS_DIR/.replacing.$pub_id.XXXXXX")
-		[ -d "$pub_dest" ] && [ ! -L "$pub_dest" ] && chmod u+rwx -- "$pub_dest" 2>/dev/null || true
-		if ! mv -- "$pub_dest" "$pub_replace_dir/old"; then
-			remove_tree "$pub_replace_dir"; die "could not replace damaged snapshot $pub_id"
-		fi
-		if mv -- "$pub_staging_rel" "$pub_dest"; then
-			clear_staging_vars; echo "replaced damaged snapshot $pub_id"
-		elif mv -- "$pub_replace_dir/old" "$pub_dest" 2>/dev/null; then
-			remove_tree "$pub_replace_dir"; die "could not publish snapshot $pub_id (restored previous snapshot)"
-		else
-			die "could not publish snapshot $pub_id and rollback failed; backup retained at $pub_snaps_display/$(basename -- "$pub_replace_dir")/old"
-		fi
-	else
-		check_root_snapshots_coherent "$pub_snaps_display" || exit 1
-		mv -- "$pub_staging_rel" "$pub_dest"
+		(
+			enter_locked_snapshots_fd9 "$pub_snaps_display" || exit 1
+			pub_replace_dir=$(mktemp -d "./.replacing.$pub_id.XXXXXX") || exit 1
+			[ -d "./$pub_id" ] && [ ! -L "./$pub_id" ] && chmod u+rwx -- "./$pub_id" 2>/dev/null || true
+			if ! mv -- "./$pub_id" "$pub_replace_dir/old"; then
+				remove_tree "$pub_replace_dir"; die "could not replace damaged snapshot $pub_id"
+			fi
+			if mv -- "./$pub_staging_name" "./$pub_id"; then
+				exit 0
+			elif mv -- "$pub_replace_dir/old" "./$pub_id" 2>/dev/null; then
+				remove_tree "$pub_replace_dir"; die "could not publish snapshot $pub_id (restored previous snapshot)"
+			else
+				die "could not publish snapshot $pub_id and rollback failed; backup retained at $pub_snaps_display/${pub_replace_dir#./}/old"
+			fi
+		) || exit 1
 		clear_staging_vars
-	fi
+		echo "replaced damaged snapshot $pub_id"
+		check_root_snapshots_coherent "$pub_snaps_display" || exit 1
+		;;
+	*) die "unexpected install state for snapshot $pub_id" ;;
+	esac
 
 	switch_current_coherent "$SNAPSHOTS_DIR/$pub_id" "$pub_snaps_display" || exit 1
 	prune_snapshots_locked "$pub_id" "$pub_snaps_display" || exit 1
@@ -1807,7 +1920,6 @@ stage_snaps_id=
 staging=
 staging_name=
 staging_dir_id=
-recovery_staging=
 recovery_staging_name=
 recovery_staging_id=
 recovery_staging_snaps_id=
@@ -1840,7 +1952,9 @@ remove_owned_file() { # path expected-id
 remove_staging_via_fd9() ( # name expected-id snaps-id
 	rsf_name="$1"; rsf_id="$2"; rsf_snaps_id="$3"
 	[ -n "$rsf_name" ] && [ -n "$rsf_id" ] && [ -n "$rsf_snaps_id" ] || exit 0
-	if ! { [ ! -L "./$SNAPSHOTS_DIR" ] && cd -P -- "./$SNAPSHOTS_DIR" 2>/dev/null &&
+	if [ "$(stat_id . || true)" = "$rsf_snaps_id" ]; then
+		:
+	elif ! { [ ! -L "./$SNAPSHOTS_DIR" ] && cd -P -- "./$SNAPSHOTS_DIR" 2>/dev/null &&
 		[ "$(stat_id . || true)" = "$rsf_snaps_id" ]; }; then
 		[ "$(fd_stat_id 9 || true)" = "$rsf_snaps_id" ] || exit 0
 		cd -P -- "/proc/self/fd/9" 2>/dev/null || exit 0
@@ -1874,9 +1988,20 @@ stage() {
 	mkdir -p "$st_snaps_display" || { release_enclosing_locks; exit 1; }
 	check_not_symlink_dir "$st_snaps_display" || { release_enclosing_locks; exit 1; }
 	pin_root_and_snapshots_fds "$st_dir_abs" "$st_snaps_display" || { release_enclosing_locks; exit 1; }
-	staging=$(mktemp -d "./$SNAPSHOTS_DIR/.staging.XXXXXX") || { exec 9>&-; exec 7>&-; release_enclosing_locks; exit 1; }
-	staging_name=$(basename -- "$staging")
-	staging_dir_id=$(stat_id "$staging" || true)
+	st_res=$(
+		enter_locked_snapshots_fd9 "$st_snaps_display" || exit 1
+		st_mk=$(mktemp -d "./.staging.XXXXXX") || exit 1
+		st_mk_name="${st_mk#./}"
+		st_mk_id=$(stat_id "$st_mk" || true)
+		if [ -z "$st_mk_id" ]; then
+			rm -rf -- "$st_mk"
+			exit 1
+		fi
+		emit_pair "$st_mk_name" "$st_mk_id"
+	) || { exec 9>&-; exec 7>&-; release_enclosing_locks; exit 1; }
+	staging_name="${st_res%%"$tab"*}"
+	staging_dir_id="${st_res#*"$tab"}"
+	staging="./$SNAPSHOTS_DIR/$staging_name"
 	if [ -z "$staging_dir_id" ] || ! check_root_snapshots_coherent "$st_snaps_display"; then
 		remove_staging_via_fd9 "$staging_name" "$staging_dir_id" "$stage_snaps_id"
 		clear_staging_vars
