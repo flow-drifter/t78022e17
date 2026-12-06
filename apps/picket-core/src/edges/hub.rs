@@ -327,17 +327,18 @@ impl Incarnations {
         self.suspended.len()
     }
 
-    /// True when `incarnation` of `edge` is over: given before this snapshot, known not to be the
-    /// edge's now, and not of its current lineage. An incarnation never returns, so this holds
-    /// for good.
+    /// True when `incarnation` of `edge` is over: given before this snapshot, and not of the
+    /// edge's current lineage nor of the one kept suspended for it (a lineage let go past
+    /// [`SUSPENDED_MAX`] is over too, so its count goes). An incarnation never returns, so this
+    /// holds for good.
     pub fn ended(&self, edge: &str, incarnation: u64) -> bool {
         if self.doubted || incarnation >= self.next {
             return false;
         }
-        match self.by_edge.get(edge) {
-            Some(l) => l.n != incarnation && !(l.since <= incarnation && incarnation < l.n),
-            None => !(self.ids_unreadable || self.unknown.contains(edge)),
-        }
+        self.by_edge
+            .get(edge)
+            .or_else(|| self.suspended.get(edge))
+            .is_none_or(|lineage| !(lineage.since..=lineage.n).contains(&incarnation))
     }
 
     /// The incarnations after a refresh that read `known` (each edge's id and key) and found

@@ -4061,6 +4061,7 @@ async fn an_unreadable_name_refuses_ordinary_requests_as_before_and_admits_csr_s
     let mut for_get = connect_tls(&a).await;
     let r = exchange(&mut for_get, "GET", &a.config_path(), b"").await;
     assert!(r.starts_with("HTTP/1.1 ") && !r.starts_with("HTTP/1.1 403"), "{r:?}");
+    let healthy_status = r.lines().next().unwrap().to_owned();
     let mut for_get_csr = connect_tls(&a).await;
     let r = exchange(&mut for_get_csr, "GET", "/v1/csr", b"").await;
     assert!(r.starts_with("HTTP/1.1 405"), "{r:?}");
@@ -4078,6 +4079,10 @@ async fn an_unreadable_name_refuses_ordinary_requests_as_before_and_admits_csr_s
     assert!(r.starts_with("HTTP/1.1 200"), "POST /v1/csr: {r:?}");
     assert!(as_a_commit(&c, format!("UPDATE edges SET name = 'edge-a' WHERE id = '{id}';")).await);
     assert_eq!(post_csr(&a).await.unwrap().status(), 200);
+    let r = exchange(&mut for_get, "GET", &a.config_path(), b"").await;
+    assert_eq!(r.lines().next(), Some(healthy_status.as_str()));
+    let r = exchange(&mut for_get_csr, "GET", "/v1/csr", b"").await;
+    assert!(r.starts_with("HTTP/1.1 405"), "{r:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4170,6 +4175,89 @@ async fn a_csr_whose_row_is_missing_while_its_id_cant_be_read_is_asked_to_retry_
         .unwrap();
     let r = exchange(&mut s, "POST", "/v1/csr", &body).await;
     assert!(r.starts_with("HTTP/1.1 403"), "{r:?}");
+}
+
+/// Deletes `edge`'s row in core.db without the commit's hook (the registry marked stale, not
+/// followed): the registrations haven't followed the deletion yet.
+async fn deleted_not_followed(c: &common::Core, edge: &str) {
+    let (edge, hub) = (edge.to_string(), c.state.edges.hub.clone());
+    c.state
+        .db
+        .write(move |db| {
+            db.execute("DELETE FROM edges WHERE id = ?1", [&edge])?;
+            hub.mark_registry_stale();
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+}
+
+/// Once the CSR held at `held` (its row read) waits, the registry follows core.db as a commit's
+/// hook does, publishing what changed; then the CSR goes on.
+async fn published_while_judged(c: &common::Core, held: std::sync::Arc<picket_core::logs::analysis::Pause>) {
+    tokio::time::timeout(Duration::from_secs(10), held.reached.notified())
+        .await
+        .expect("the row is read");
+    let (hub, csr) = (c.state.edges.hub.clone(), c.state.edges.csr.clone());
+    c.state
+        .db
+        .write(move |db| {
+            picket_core::edges::follow_registry(&hub, &csr, db)?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    held.resume.notify_one();
+}
+
+// #132: a CSR's row is missing on its read by id (the edge deleted in core.db, the registry not
+// following yet), and the deletion is published before the read is judged. The read and the
+// registrations that would judge it are of different moments, so the CSR is asked to retry (503,
+// Retry-After). A retry whose read is judged with nothing published meanwhile is refused (403):
+// the deletion is confirmed.
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deletion_published_while_the_intake_judges_a_missing_row_asks_to_retry_then_refuses() {
+    use picket_core::edge_api::api::CsrPoint::RowRead;
+    let c = common::start_core(plain()).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
+    let body = csr_body("lan-dot").to_string().into_bytes();
+    let mut first = connect_tls(&a).await;
+    let r = exchange(&mut first, "POST", "/v1/csr", &body).await;
+    assert!(r.starts_with("HTTP/1.1 200"), "{r:?}");
+    let mut retry = connect_tls(&a).await;
+    let r = exchange(&mut retry, "GET", &a.config_path(), b"").await;
+    assert!(r.starts_with("HTTP/1.1 ") && !r.starts_with("HTTP/1.1 403"), "{r:?}");
+    deleted_not_followed(&c, &a.id).await;
+    let held = c.state.edges.csr.pause_at(RowRead);
+    let (r, ()) = tokio::join!(exchange(&mut first, "POST", "/v1/csr", &body), published_while_judged(&c, held));
+    asked_to_retry(&r);
+    let r = exchange(&mut retry, "POST", "/v1/csr", &body).await;
+    assert!(r.starts_with("HTTP/1.1 403"), "a stable retry: {r:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deletion_published_while_a_missing_row_is_judged_after_the_body_asks_to_retry_then_refuses() {
+    use picket_core::edge_api::api::CsrPoint::RowRead;
+    let c = common::start_core(plain()).await;
+    let csr = &c.state.edges.csr;
+    let b = FakeEdge::registered(&c, "edge-b").await;
+    managed_listener(&c, "b-dot", &b.id, "192.168.1.2:853", "b.home.arpa").await;
+    let body = csr_body("b-dot").to_string().into_bytes();
+    let (head, rest) = body.split_at(body.len() / 2);
+    let mut retry = connect_tls(&b).await;
+    let r = exchange(&mut retry, "GET", &b.config_path(), b"").await;
+    assert!(r.starts_with("HTTP/1.1 ") && !r.starts_with("HTTP/1.1 403"), "{r:?}");
+    let read = csr.notify_body_read();
+    let post = partial_post(&b, "/v1/csr", "Content-Type: application/json\r\n", &body, head.len()).await;
+    body_read(&read).await;
+    deleted_not_followed(&c, &b.id).await;
+    let held = csr.pause_at(RowRead);
+    let (r, ()) = tokio::join!(finish_post(post, rest), published_while_judged(&c, held));
+    asked_to_retry(&r);
+    let r = exchange(&mut retry, "POST", "/v1/csr", &body).await;
+    assert!(r.starts_with("HTTP/1.1 403"), "a stable retry: {r:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4266,12 +4354,14 @@ async fn the_give_back_limit_spans_a_renewal_of_the_window() {
 }
 
 #[test]
-fn suspended_registrations_stay_bounded_while_an_id_cant_be_read() {
+fn suspended_registrations_and_their_windows_stay_bounded_while_an_id_cant_be_read() {
     // #132: while some row's id can't be read, an edge missing from the rows may be that row, so
-    // its registration is kept suspended to renew it should it come back unchanged. At most
-    // SUSPENDED_MAX are kept, the newest: one let go that comes back starts a lineage of its own
-    // (a pin from before it is refused rather than retried); one kept is renewed.
-    use picket_core::edge_api::api::CsrAdmission::{Ended, Unsettled};
+    // its registration is kept suspended (and its CSR window with it) to renew it should it come
+    // back unchanged. At most SUSPENDED_MAX are kept, the newest, and so at most that many
+    // windows: through churn, a lineage let go loses its window, and should its edge come back it
+    // starts a lineage of its own (a pin from before refused, its ticket given nothing back); a
+    // lineage kept is renewed with its window, and its ticket is still given back.
+    use picket_core::edge_api::api::CsrAdmission::{Admitted, Ended, Unsettled};
     use picket_core::edges::hub::SUSPENDED_MAX;
     let mut f = Fleet::new();
     f.commit(ADD, [("oldest", test_key(1, 0).as_str())]);
@@ -4279,20 +4369,63 @@ fn suspended_registrations_stay_bounded_while_an_id_cant_be_read() {
     let keys: Vec<String> = (0..SUSPENDED_MAX).map(|e| test_key(2, e as u64)).collect();
     f.commit(ADD, ids.iter().map(String::as_str).zip(keys.iter().map(String::as_str)));
     let i_oldest = f.incarnation("oldest", &test_key(1, 0));
-    let i_newest = f.incarnation(&ids[0], &keys[0]);
+    let t_oldest = f.csr.admit_ticket("oldest", &test_key(1, 0), i_oldest).unwrap();
+    // The newest of the first edges: kept through all the churn below.
+    let (kept, kept_key, i_kept) = ids
+        .iter()
+        .zip(&keys)
+        .map(|(e, k)| (e.clone(), k.clone(), f.incarnation(e, k)))
+        .max_by_key(|(_, _, n)| *n)
+        .unwrap();
+    let t_kept = f.csr.admit_ticket(&kept, &kept_key, i_kept).unwrap();
+    for (e, k) in ids.iter().zip(&keys).filter(|(e, _)| **e != kept) {
+        assert_eq!(f.take(e, k, f.incarnation(e, k)), Admitted);
+    }
+    assert_eq!(f.csr.held().0, SUSPENDED_MAX + 1);
+
     assert!(!f.change("INSERT INTO edges VALUES (NULL, 'ghost', NULL);"));
     assert!(!f.change("DELETE FROM edges WHERE id IS NOT NULL;"));
-    let now = f.hub.incarnations();
-    assert_eq!(now.suspended(), SUSPENDED_MAX, "one more than the bound was missing");
+    let bounds = |f: &Fleet| {
+        assert_eq!(f.hub.incarnations().suspended(), SUSPENDED_MAX);
+        assert_eq!(f.csr.held().0, SUSPENDED_MAX, "a window per lineage kept, no more");
+    };
+    bounds(&f);
+    assert_eq!(f.csr.window_of("oldest"), None, "let go: its window with it");
+    assert_eq!(f.csr.window_of(&kept), Some(i_kept));
+
+    // Churn: newer edges come, ask, and go, three times, pushing older lineages out.
+    for round in 0..3u64 {
+        let new_ids: Vec<String> = (0..100).map(|e| format!("churn-{round}-{e}")).collect();
+        let new_keys: Vec<String> = (0..100).map(|e| test_key(3 + round, e)).collect();
+        let rows: Vec<String> = new_ids
+            .iter()
+            .zip(&new_keys)
+            .map(|(e, k)| format!("('{e}', '{e}', '{k}')"))
+            .collect();
+        assert!(!f.change(&format!("INSERT INTO edges VALUES {};", rows.join(", "))));
+        for (e, k) in new_ids.iter().zip(&new_keys) {
+            assert_eq!(f.take(e, k, f.incarnation(e, k)), Admitted);
+        }
+        assert!(!f.change("DELETE FROM edges WHERE id IS NOT NULL;"));
+        bounds(&f);
+        assert_eq!(f.csr.window_of(&kept), Some(i_kept), "round {round}: still kept");
+    }
+
+    // Back, unchanged: the edge let go starts afresh; the edge kept is renewed with its window.
     assert!(!f.change(&format!(
-        "INSERT INTO edges VALUES ('oldest', 'oldest', '{}'), ('{}', '{}', '{}');",
-        test_key(1, 0),
-        ids[0],
-        ids[0],
-        keys[0]
+        "INSERT INTO edges VALUES ('oldest', 'oldest', '{}'), ('{kept}', '{kept}', '{kept_key}');",
+        test_key(1, 0)
     )));
     assert_eq!(f.take("oldest", &test_key(1, 0), i_oldest), Ended, "let go: a lineage of its own");
-    assert_eq!(f.take(&ids[0], &keys[0], i_newest), Unsettled, "kept: renewed, the pin unconfirmed");
+    assert!(!f.csr.give_back(t_oldest), "its window is gone");
+    assert_eq!(f.take(&kept, &kept_key, i_kept), Unsettled, "kept: renewed, the pin unconfirmed");
+    let renewed = f.incarnation(&kept, &kept_key);
+    assert_eq!(f.csr.window_of(&kept), Some(renewed));
+    assert!(f.csr.give_back(t_kept), "kept: its ticket is still given back");
+    assert_eq!(
+        f.csr.remaining(&kept, renewed),
+        picket_core::edge_api::api::CSR_PER_WINDOW
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
