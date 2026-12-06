@@ -20,6 +20,95 @@ type Rec = Record<string, unknown>;
 const detailOf = (seq: number) => structuredClone(recordDetail(seq)) as Rec;
 const gets = (calls: Call[], path: string) => calls.filter((c) => c.method === "GET" && c.path === path);
 
+const LOG_TEMPLATE = (W5["/logs"] as { items: Rec[] }).items[0]!;
+
+function makeLogRow(id: string, ts: string, opts: { qname?: string; seq?: number } = {}): Rec {
+  return { ...LOG_TEMPLATE, id, qname: opts.qname ?? `${id}.example`, ts, ...(opts.seq !== undefined ? { seq: opts.seq } : {}) };
+}
+
+async function withFakeClock<R>(now: Date | number | string, run: () => Promise<R>, tz?: string): Promise<R> {
+  const prevTz = process.env.TZ;
+  if (tz !== undefined) {
+    process.env.TZ = tz;
+    window.localStorage.removeItem("picket.tz");
+  }
+  vi.useFakeTimers({ shouldAdvanceTime: true, now: typeof now === "string" ? Date.parse(now) : now });
+  try {
+    return await run();
+  } finally {
+    vi.useRealTimers();
+    if (tz !== undefined) {
+      window.localStorage.removeItem("picket.tz");
+      if (prevTz === undefined) delete process.env.TZ;
+      else process.env.TZ = prevTz;
+    }
+  }
+}
+
+function mockPagedLogs(
+  getRows: () => Rec[],
+  opts: { pageSize?: () => number; upperBound?: "now" | "none"; fail?: (c: Call) => unknown } = {},
+) {
+  const { calls } = mockApi([
+    {
+      method: "GET",
+      path: "/logs",
+      body: (c: Call) => {
+        const failure = opts.fail?.(c);
+        if (failure) return failure;
+        const fromMs = c.query.get("from") ? Date.parse(c.query.get("from")!) : 0;
+        const rawTo = c.query.get("to");
+        const defaultTo = opts.upperBound === "now" ? Date.now() : Number.POSITIVE_INFINITY;
+        const toMs = rawTo ? Date.parse(rawTo) : defaultTo;
+        const inRange = [...getRows()]
+          .filter((r) => {
+            const t = Date.parse(String(r.ts));
+            return t >= fromMs && t < toMs;
+          })
+          .sort((a, b) => Date.parse(String(b.ts)) - Date.parse(String(a.ts)));
+        const size = opts.pageSize ? opts.pageSize() : inRange.length + 1;
+        const cursor = c.query.get("cursor");
+        const start = cursor ? inRange.findIndex((r) => r.id === cursor) + 1 : 0;
+        const slice = inRange.slice(start, start + size);
+        const hasMore = start + size < inRange.length;
+        return { items: slice, next_cursor: hasMore ? String(slice.at(-1)!.id) : null };
+      },
+    },
+  ]);
+  return { calls, reads: () => gets(calls, "/logs") };
+}
+
+function wakeLogs(qc: ReturnType<typeof renderApp>["queryClient"], trigger: "focus" | "refetch") {
+  if (trigger === "focus") {
+    act(() => void qc.invalidateQueries({ queryKey: ["logs"], refetchType: "none" }));
+    act(() => {
+      focusManager.setFocused(false);
+      focusManager.setFocused(true);
+    });
+    focusManager.setFocused(undefined);
+  } else {
+    act(() => void qc.invalidateQueries({ queryKey: ["logs"] }));
+  }
+}
+
+function cachedLogNames(qc: ReturnType<typeof renderApp>["queryClient"], rangeKey: string): string[] {
+  const entry = qc
+    .getQueryCache()
+    .findAll({ queryKey: ["logs"] })
+    .find((q) => q.queryKey[2] === rangeKey);
+  return (entry?.state.data as InfiniteData<{ items: { qname: string }[] }> | undefined)?.pages.flatMap((p) => p.items.map((r) => r.qname)) ?? [];
+}
+
+function cachedLogPages(qc: ReturnType<typeof renderApp>["queryClient"]) {
+  const entry = qc.getQueriesData<InfiniteData<{ items: { id: string }[]; next_cursor: string | null }>>({ queryKey: ["logs"] })[0]?.[1];
+  return {
+    ids: entry?.pages.flatMap((p) => p.items.map((r) => r.id)) ?? [],
+    pages: entry?.pages.length ?? 0,
+    pageParams: entry?.pageParams ?? [],
+    next: entry?.pages.at(-1)?.next_cursor ?? null,
+  };
+}
+
 async function openRecord(user: ReturnType<typeof userEvent.setup>, name: string, nth = 0) {
   const table = await screen.findByRole("table", { name: "Queries" }, T);
   const links = await within(table).findAllByRole("link", { name }, T);
@@ -281,92 +370,79 @@ describe("live and paused", () => {
     }
   });
 
-  it("converts a dirty exact-interval draft when switching timezone while the picker stays open", async () => {
-    const prevTz = process.env.TZ;
-    process.env.TZ = "Europe/Berlin";
-    window.localStorage.removeItem("picket.tz");
-    vi.useFakeTimers({ shouldAdvanceTime: true, now: new Date("2026-11-29T10:30:00Z") });
-    try {
-      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
-      mockApi();
-      renderApp("/queries?range=today");
-      await screen.findByRole("table", { name: "Queries" }, T);
-      await user.click(screen.getByRole("button", { name: "Time range: Today" }));
-      const fromInput = await screen.findByLabelText("From", undefined, T);
-      const toInput = screen.getByLabelText("To");
-      // Untouched Today in Berlin (UTC+1) is 00:00–11:30; switching to UTC updates to 00:00–10:30.
-      expect(fromInput).toHaveValue("2026-11-29T00:00");
-      expect(toInput).toHaveValue("2026-11-29T11:30");
-      await user.click(screen.getByRole("button", { name: "UTC" }));
-      expect(fromInput).toHaveValue("2026-11-29T00:00");
-      expect(toInput).toHaveValue("2026-11-29T10:30");
-      // Editing From marks the draft dirty; switching back to browser time converts the typed UTC instant (+1 h).
-      fireEvent.change(fromInput, { target: { value: "2026-11-29T08:15:30" } });
-      await user.click(screen.getByRole("button", { name: /Europe\/Berlin/ }));
-      expect(fromInput).toHaveValue("2026-11-29T09:15:30");
-    } finally {
-      vi.useRealTimers();
-      window.localStorage.removeItem("picket.tz");
-      if (prevTz === undefined) delete process.env.TZ;
-      else process.env.TZ = prevTz;
-    }
-  });
+  it("converts a dirty exact-interval draft when switching timezone while the picker stays open", () =>
+    withFakeClock(
+      "2026-11-29T10:30:00Z",
+      async () => {
+        const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+        mockApi();
+        renderApp("/queries?range=today");
+        await screen.findByRole("table", { name: "Queries" }, T);
+        await user.click(screen.getByRole("button", { name: "Time range: Today" }));
+        const fromInput = await screen.findByLabelText("From", undefined, T);
+        const toInput = screen.getByLabelText("To");
+        // Untouched Today in Berlin (UTC+1) is 00:00–11:30; switching to UTC updates to 00:00–10:30.
+        expect(fromInput).toHaveValue("2026-11-29T00:00");
+        expect(toInput).toHaveValue("2026-11-29T11:30");
+        await user.click(screen.getByRole("button", { name: "UTC" }));
+        expect(fromInput).toHaveValue("2026-11-29T00:00");
+        expect(toInput).toHaveValue("2026-11-29T10:30");
+        // Editing From marks the draft dirty; switching back to browser time converts the typed UTC instant (+1 h).
+        fireEvent.change(fromInput, { target: { value: "2026-11-29T08:15:30" } });
+        await user.click(screen.getByRole("button", { name: /Europe\/Berlin/ }));
+        expect(fromInput).toHaveValue("2026-11-29T09:15:30");
+      },
+      "Europe/Berlin",
+    ));
 
-  it("preserves the explicit draft instant across an ambiguous DST hour until that field changes", async () => {
-    const prevTz = process.env.TZ;
-    process.env.TZ = "Europe/Berlin";
-    window.localStorage.removeItem("picket.tz");
+  it("preserves the explicit draft instant across an ambiguous DST hour until that field changes", () =>
     // 2026-10-25 in Europe/Berlin: clocks fall back so 02:30 occurs at both 00:30Z (CEST) and 01:30Z (CET).
-    vi.useFakeTimers({ shouldAdvanceTime: true, now: new Date("2026-10-25T10:00:00Z") });
-    try {
-      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
-      mockApi();
-      const { router } = renderApp("/queries?range=24h&tz=utc");
-      await screen.findByRole("table", { name: "Queries" }, T);
-      await user.click(screen.getByRole("button", { name: "Time range: Last 24 hours" }));
-      const fromInput = await screen.findByLabelText("From", undefined, T);
-      const toInput = screen.getByLabelText("To");
+    withFakeClock(
+      "2026-10-25T10:00:00Z",
+      async () => {
+        const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+        mockApi();
+        const { router } = renderApp("/queries?range=24h&tz=utc");
+        await screen.findByRole("table", { name: "Queries" }, T);
+        await user.click(screen.getByRole("button", { name: "Time range: Last 24 hours" }));
+        const fromInput = await screen.findByLabelText("From", undefined, T);
+        const toInput = screen.getByLabelText("To");
 
-      // Enter the second occurrence (01:30Z) in UTC.
-      fireEvent.change(fromInput, { target: { value: "2026-10-25T01:30:00" } });
-      fireEvent.change(toInput, { target: { value: "2026-10-25T03:00:00" } });
+        // Enter the second occurrence (01:30Z) in UTC.
+        fireEvent.change(fromInput, { target: { value: "2026-10-25T01:30:00" } });
+        fireEvent.change(toInput, { target: { value: "2026-10-25T03:00:00" } });
 
-      // Converting to Berlin shows 02:30 without claiming the first occurrence is used or losing 01:30Z.
-      await user.click(screen.getByRole("button", { name: /Europe\/Berlin/ }));
-      expect(fromInput).toHaveValue("2026-10-25T02:30");
-      expect(toInput).toHaveValue("2026-10-25T04:00");
-      expect(screen.queryByText(/happened twice in this zone/)).toBeNull();
+        // Converting to Berlin shows 02:30 without claiming the first occurrence is used or losing 01:30Z.
+        await user.click(screen.getByRole("button", { name: /Europe\/Berlin/ }));
+        expect(fromInput).toHaveValue("2026-10-25T02:30");
+        expect(toInput).toHaveValue("2026-10-25T04:00");
+        expect(screen.queryByText(/happened twice in this zone/)).toBeNull();
 
-      // Converting back to UTC without editing From preserves 01:30Z (does not shift to 00:30Z).
-      await user.click(screen.getByRole("button", { name: "UTC" }));
-      expect(fromInput).toHaveValue("2026-10-25T01:30");
+        // Converting back to UTC without editing From preserves 01:30Z (does not shift to 00:30Z).
+        await user.click(screen.getByRole("button", { name: "UTC" }));
+        expect(fromInput).toHaveValue("2026-10-25T01:30");
 
-      // Switching back to Berlin and applying submits the preserved second occurrence 01:30:00Z.
-      await user.click(screen.getByRole("button", { name: /Europe\/Berlin/ }));
-      await user.click(screen.getByRole("button", { name: "Apply interval" }));
-      await waitFor(
-        () => expect(router.state.location.search).toMatchObject({ from: "2026-10-25T01:30:00Z", to: "2026-10-25T03:00:00Z" }),
-        T,
-      );
+        // Switching back to Berlin and applying submits the preserved second occurrence 01:30:00Z.
+        await user.click(screen.getByRole("button", { name: /Europe\/Berlin/ }));
+        await user.click(screen.getByRole("button", { name: "Apply interval" }));
+        await waitFor(
+          () => expect(router.state.location.search).toMatchObject({ from: "2026-10-25T01:30:00Z", to: "2026-10-25T03:00:00Z" }),
+          T,
+        );
 
-      // Once the user edits From directly in Berlin, local wall-clock parsing and ambiguity warning take over.
-      await user.click(screen.getByRole("button", { name: /Time range:/ }));
-      const editedFrom = await screen.findByLabelText("From", undefined, T);
-      fireEvent.change(editedFrom, { target: { value: "2026-10-25T02:45:00" } });
-      expect(screen.getByText(/happened twice in this zone/)).toBeInTheDocument();
-      await user.click(screen.getByRole("button", { name: "UTC" }));
-      expect(editedFrom).toHaveValue("2026-10-25T00:45");
-    } finally {
-      vi.useRealTimers();
-      window.localStorage.removeItem("picket.tz");
-      if (prevTz === undefined) delete process.env.TZ;
-      else process.env.TZ = prevTz;
-    }
-  });
+        // Once the user edits From directly in Berlin, local wall-clock parsing and ambiguity warning take over.
+        await user.click(screen.getByRole("button", { name: /Time range:/ }));
+        const editedFrom = await screen.findByLabelText("From", undefined, T);
+        fireEvent.change(editedFrom, { target: { value: "2026-10-25T02:45:00" } });
+        expect(screen.getByText(/happened twice in this zone/)).toBeInTheDocument();
+        await user.click(screen.getByRole("button", { name: "UTC" }));
+        expect(editedFrom).toHaveValue("2026-10-25T00:45");
+      },
+      "Europe/Berlin",
+    ));
 
-  it("refreshes bounds before the first resumed fetch after being paused", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true, now: CAPTURED });
-    try {
+  it("refreshes bounds before the first resumed fetch after being paused", () =>
+    withFakeClock(CAPTURED, async () => {
       const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
       const { calls } = mockApi();
       renderApp("/queries?range=15m&tz=utc");
@@ -391,529 +467,327 @@ describe("live and paused", () => {
       const resumedFrom = Date.parse(firstResumed.get("from")!);
       expect(resumedFrom - frozenFrom).toBeGreaterThanOrEqual(299_000);
       expect(Math.abs(Date.now() - 900_000 - resumedFrom)).toBeLessThan(2000);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+    }));
 
-  it("refetches a followed calendar window when its effective timezone changes", async () => {
-    const prevTz = process.env.TZ;
-    process.env.TZ = "Europe/Berlin";
-    window.localStorage.removeItem("picket.tz");
-    vi.useFakeTimers({ shouldAdvanceTime: true, now: new Date("2026-11-29T10:30:00Z") });
-    try {
-      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
-      const { calls } = mockApi();
-      renderApp("/queries?range=today");
-      await screen.findByRole("table", { name: "Queries" }, T);
-      const reads = () => gets(calls, "/logs");
-      // 10:30 UTC is 11:30 in Europe/Berlin (UTC+1), so local Today starts at 23:00Z the previous day.
-      expect(reads().at(-1)!.query.get("from")).toBe("2026-11-28T23:00:00Z");
-      expect(reads().at(-1)!.query.get("to")).toBeNull();
+  it("refetches a followed calendar window when its effective timezone changes", () =>
+    withFakeClock(
+      "2026-11-29T10:30:00Z",
+      async () => {
+        const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+        const { calls } = mockApi();
+        renderApp("/queries?range=today");
+        await screen.findByRole("table", { name: "Queries" }, T);
+        const reads = () => gets(calls, "/logs");
+        // 10:30 UTC is 11:30 in Europe/Berlin (UTC+1), so local Today starts at 23:00Z the previous day.
+        expect(reads().at(-1)!.query.get("from")).toBe("2026-11-28T23:00:00Z");
+        expect(reads().at(-1)!.query.get("to")).toBeNull();
 
-      const beforeSwitch = reads().length;
-      await user.click(screen.getByRole("button", { name: "Time range: Today" }));
-      await user.click(await screen.findByRole("button", { name: "UTC" }, T));
-      await waitFor(() => expect(reads().length).toBeGreaterThan(beforeSwitch), T);
-      expect(reads().at(-1)!.query.get("from")).toBe("2026-11-29T00:00:00Z");
-      expect(reads().at(-1)!.query.get("to")).toBeNull();
+        const beforeSwitch = reads().length;
+        await user.click(screen.getByRole("button", { name: "Time range: Today" }));
+        await user.click(await screen.findByRole("button", { name: "UTC" }, T));
+        await waitFor(() => expect(reads().length).toBeGreaterThan(beforeSwitch), T);
+        expect(reads().at(-1)!.query.get("from")).toBe("2026-11-29T00:00:00Z");
+        expect(reads().at(-1)!.query.get("to")).toBeNull();
 
-      // Yesterday also depends on the effective timezone: switching back to browser time refetches local midnight-to-midnight.
-      await user.click(screen.getByRole("button", { name: "Yesterday" }));
-      await waitFor(() => expect(reads().at(-1)!.query.get("from")).toBe("2026-11-28T00:00:00Z"), T);
-      expect(reads().at(-1)!.query.get("to")).toBe("2026-11-29T00:00:00Z");
-      const beforeLocalYesterday = reads().length;
-      await user.click(screen.getByRole("button", { name: "Time range: Yesterday" }));
-      await user.click(await screen.findByRole("button", { name: /Europe\/Berlin/ }, T));
-      await waitFor(() => expect(reads().length).toBeGreaterThan(beforeLocalYesterday), T);
-      expect(reads().at(-1)!.query.get("from")).toBe("2026-11-27T23:00:00Z");
-      expect(reads().at(-1)!.query.get("to")).toBe("2026-11-28T23:00:00Z");
+        // Yesterday also depends on the effective timezone: switching back to browser time refetches local midnight-to-midnight.
+        await user.click(screen.getByRole("button", { name: "Yesterday" }));
+        await waitFor(() => expect(reads().at(-1)!.query.get("from")).toBe("2026-11-28T00:00:00Z"), T);
+        expect(reads().at(-1)!.query.get("to")).toBe("2026-11-29T00:00:00Z");
+        const beforeLocalYesterday = reads().length;
+        await user.click(screen.getByRole("button", { name: "Time range: Yesterday" }));
+        await user.click(await screen.findByRole("button", { name: /Europe\/Berlin/ }, T));
+        await waitFor(() => expect(reads().length).toBeGreaterThan(beforeLocalYesterday), T);
+        expect(reads().at(-1)!.query.get("from")).toBe("2026-11-27T23:00:00Z");
+        expect(reads().at(-1)!.query.get("to")).toBe("2026-11-28T23:00:00Z");
 
-      // A rolling window's UTC bounds do not depend on timezone, so switching timezone does not refetch it.
-      await user.click(screen.getByRole("button", { name: "Last 24 hours" }));
-      await waitFor(() => expect(reads().at(-1)!.query.get("to")).toBeNull(), T);
-      const beforeRollingTz = reads().length;
-      await user.click(screen.getByRole("button", { name: "Time range: Last 24 hours" }));
-      await user.click(await screen.findByRole("button", { name: "UTC" }, T));
-      await act(() => vi.advanceTimersByTimeAsync(1000));
-      expect(reads()).toHaveLength(beforeRollingTz);
-    } finally {
-      vi.useRealTimers();
-      window.localStorage.removeItem("picket.tz");
-      if (prevTz === undefined) delete process.env.TZ;
-      else process.env.TZ = prevTz;
-    }
-  });
+        // A rolling window's UTC bounds do not depend on timezone, so switching timezone does not refetch it.
+        await user.click(screen.getByRole("button", { name: "Last 24 hours" }));
+        await waitFor(() => expect(reads().at(-1)!.query.get("to")).toBeNull(), T);
+        const beforeRollingTz = reads().length;
+        await user.click(screen.getByRole("button", { name: "Time range: Last 24 hours" }));
+        await user.click(await screen.findByRole("button", { name: "UTC" }, T));
+        await act(() => vi.advanceTimersByTimeAsync(1000));
+        expect(reads()).toHaveLength(beforeRollingTz);
+      },
+      "Europe/Berlin",
+    ));
 
-  it("keys followed Today and Yesterday windows by calendar day and zone across midnight", async () => {
-    const prevTz = process.env.TZ;
-    process.env.TZ = "Europe/Berlin";
-    window.localStorage.removeItem("picket.tz");
+  it("keys followed Today and Yesterday windows by calendar day and zone across midnight", () =>
     // 22:59:50Z is 23:59:50 in Europe/Berlin (10 s before local midnight on 2026-11-30).
-    vi.useFakeTimers({ shouldAdvanceTime: true, now: new Date("2026-11-29T22:59:50Z") });
-    try {
-      const { calls } = mockApi();
-      const first = renderApp("/queries?range=today");
-      await screen.findByRole("table", { name: "Queries" }, T);
-      const reads = () => gets(calls, "/logs");
-      expect(reads().at(-1)!.query.get("from")).toBe("2026-11-28T23:00:00Z");
-      const todayKeys = () => first.queryClient.getQueryCache().findAll({ queryKey: ["logs"] }).map((q) => String(q.queryKey[2]));
-      expect(todayKeys()).toContain("today:local:2026-11-28T23:00:00Z/2026-11-29T23:00:00Z");
+    withFakeClock(
+      "2026-11-29T22:59:50Z",
+      async () => {
+        const { calls } = mockApi();
+        const first = renderApp("/queries?range=today");
+        await screen.findByRole("table", { name: "Queries" }, T);
+        const reads = () => gets(calls, "/logs");
+        expect(reads().at(-1)!.query.get("from")).toBe("2026-11-28T23:00:00Z");
+        const todayKeys = () => first.queryClient.getQueryCache().findAll({ queryKey: ["logs"] }).map((q) => String(q.queryKey[2]));
+        expect(todayKeys()).toContain("today:local:2026-11-28T23:00:00Z/2026-11-29T23:00:00Z");
 
-      // Cross Berlin midnight (11 s, before the 30 s live tick): a separate cache key is created and fetched for the new local day.
-      await act(() => vi.advanceTimersByTimeAsync(11_000));
-      await waitFor(() => expect(reads().at(-1)!.query.get("from")).toBe("2026-11-29T23:00:00Z"), T);
-      expect(reads().at(-1)!.query.get("to")).toBeNull();
-      expect(todayKeys()).toContain("today:local:2026-11-29T23:00:00Z/2026-11-30T23:00:00Z");
-      first.unmount();
+        // Cross Berlin midnight (11 s, before the 30 s live tick): a separate cache key is created and fetched for the new local day.
+        await act(() => vi.advanceTimersByTimeAsync(11_000));
+        await waitFor(() => expect(reads().at(-1)!.query.get("from")).toBe("2026-11-29T23:00:00Z"), T);
+        expect(reads().at(-1)!.query.get("to")).toBeNull();
+        expect(todayKeys()).toContain("today:local:2026-11-29T23:00:00Z/2026-11-30T23:00:00Z");
+        first.unmount();
 
-      // Yesterday in UTC across UTC midnight (23:59:50Z -> 00:00:21Z) also switches key and bounds.
-      vi.setSystemTime(new Date("2026-11-29T23:59:50Z"));
-      const beforeYesterday = reads().length;
-      const second = renderApp("/queries?range=yesterday&tz=utc");
-      await waitFor(() => expect(reads().length).toBeGreaterThan(beforeYesterday), T);
-      expect(reads().at(-1)!.query.get("from")).toBe("2026-11-28T00:00:00Z");
-      expect(reads().at(-1)!.query.get("to")).toBe("2026-11-29T00:00:00Z");
-      const yKeys = () => second.queryClient.getQueryCache().findAll({ queryKey: ["logs"] }).map((q) => String(q.queryKey[2]));
-      expect(yKeys()).toContain("yesterday:utc:2026-11-28T00:00:00Z/2026-11-29T00:00:00Z");
+        // Yesterday in UTC across UTC midnight (23:59:50Z -> 00:00:21Z) also switches key and bounds.
+        vi.setSystemTime(new Date("2026-11-29T23:59:50Z"));
+        const beforeYesterday = reads().length;
+        const second = renderApp("/queries?range=yesterday&tz=utc");
+        await waitFor(() => expect(reads().length).toBeGreaterThan(beforeYesterday), T);
+        expect(reads().at(-1)!.query.get("from")).toBe("2026-11-28T00:00:00Z");
+        expect(reads().at(-1)!.query.get("to")).toBe("2026-11-29T00:00:00Z");
+        const yKeys = () => second.queryClient.getQueryCache().findAll({ queryKey: ["logs"] }).map((q) => String(q.queryKey[2]));
+        expect(yKeys()).toContain("yesterday:utc:2026-11-28T00:00:00Z/2026-11-29T00:00:00Z");
 
-      await act(() => vi.advanceTimersByTimeAsync(11_000));
-      await waitFor(() => expect(reads().at(-1)!.query.get("from")).toBe("2026-11-29T00:00:00Z"), T);
-      expect(reads().at(-1)!.query.get("to")).toBe("2026-11-30T00:00:00Z");
-      expect(yKeys()).toContain("yesterday:utc:2026-11-29T00:00:00Z/2026-11-30T00:00:00Z");
-    } finally {
-      vi.useRealTimers();
-      window.localStorage.removeItem("picket.tz");
-      if (prevTz === undefined) delete process.env.TZ;
-      else process.env.TZ = prevTz;
-    }
-  });
+        await act(() => vi.advanceTimersByTimeAsync(11_000));
+        await waitFor(() => expect(reads().at(-1)!.query.get("from")).toBe("2026-11-29T00:00:00Z"), T);
+        expect(reads().at(-1)!.query.get("to")).toBe("2026-11-30T00:00:00Z");
+        expect(yKeys()).toContain("yesterday:utc:2026-11-29T00:00:00Z/2026-11-30T00:00:00Z");
+      },
+      "Europe/Berlin",
+    ));
 
-  it("caps previous-day Today requests at midnight and keeps calendar key and bounds aligned on focus or refetch before a live tick", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true, now: new Date("2026-11-29T23:59:50Z") });
-    try {
+  it("caps previous-day Today requests at midnight and keeps calendar key and bounds aligned on focus or refetch before a live tick", () =>
+    withFakeClock("2026-11-29T23:59:50Z", async () => {
       const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
-      const template = (W5["/logs"] as { items: Rec[] }).items[0]!;
-      const makeRow = (id: string, qname: string, ts: string): Rec => ({ ...template, id, qname, ts });
       let rowsOnCore: Rec[] = [
-        makeRow("n29-p0a", "nov29-p0a.example", "2026-11-29T23:59:00Z"),
-        makeRow("n29-p0b", "nov29-p0b.example", "2026-11-29T20:00:00Z"),
-        makeRow("n29-p1", "nov29-p1.example", "2026-11-29T10:00:00Z"),
-        makeRow("n28-row", "nov28-row.example", "2026-11-28T12:00:00Z"),
+        makeLogRow("n29-p0a", "2026-11-29T23:59:00Z", { qname: "nov29-p0a.example" }),
+        makeLogRow("n29-p0b", "2026-11-29T20:00:00Z", { qname: "nov29-p0b.example" }),
+        makeLogRow("n29-p1", "2026-11-29T10:00:00Z", { qname: "nov29-p1.example" }),
+        makeLogRow("n28-row", "2026-11-28T12:00:00Z", { qname: "nov28-row.example" }),
       ];
       let pageSize = 10;
-      const { calls } = mockApi([
-        {
-          method: "GET",
-          path: "/logs",
-          body: (c: Call) => {
-            // Core's half-open [from, to) semantics: to defaults to now when omitted.
-            const fromMs = c.query.get("from") ? Date.parse(c.query.get("from")!) : 0;
-            const toMs = c.query.get("to") ? Date.parse(c.query.get("to")!) : Date.now();
-            const inRange = [...rowsOnCore]
-              .filter((r) => {
-                const t = Date.parse(String(r.ts));
-                return t >= fromMs && t < toMs;
-              })
-              .sort((a, b) => Date.parse(String(b.ts)) - Date.parse(String(a.ts)));
-            const cursor = c.query.get("cursor");
-            const start = cursor ? inRange.findIndex((r) => r.id === cursor) + 1 : 0;
-            const slice = inRange.slice(start, start + pageSize);
-            const hasMore = start + pageSize < inRange.length;
-            return { items: slice, next_cursor: hasMore ? String(slice.at(-1)!.id) : null };
-          },
-        },
-      ]);
-      const reads = () => gets(calls, "/logs");
-      const cacheNames = (qc: ReturnType<typeof renderApp>["queryClient"], rangeKey: string) => {
-        const entry = qc
-          .getQueryCache()
-          .findAll({ queryKey: ["logs"] })
-          .find((q) => q.queryKey[2] === rangeKey);
-        return (entry?.state.data as InfiniteData<{ items: { qname: string }[] }> | undefined)?.pages.flatMap((p) => p.items.map((r) => r.qname)) ?? [];
+      const { reads } = mockPagedLogs(() => rowsOnCore, { pageSize: () => pageSize, upperBound: "now" });
+      const nov29Key = "today:utc:2026-11-29T00:00:00Z/2026-11-30T00:00:00Z";
+      const nov30Key = "today:utc:2026-11-30T00:00:00Z/2026-12-01T00:00:00Z";
+
+      const assertUtcMidnightRollover = async (opts: { size: number; loadSecondPage?: boolean; trigger: "focus" | "refetch" }) => {
+        pageSize = opts.size;
+        vi.setSystemTime(new Date("2026-11-29T23:59:50Z"));
+        const app = renderApp("/queries?range=today&tz=utc");
+        await screen.findByText("nov29-p0a.example", undefined, T);
+        if (opts.loadSecondPage) {
+          await user.click(screen.getByRole("button", { name: "Load older records" }));
+          await screen.findByText("nov29-p1.example", undefined, T);
+        } else {
+          expect(reads().at(-1)!.query.get("from")).toBe("2026-11-29T00:00:00Z");
+          expect(reads().at(-1)!.query.get("to")).toBeNull();
+        }
+        vi.setSystemTime(new Date("2026-11-30T00:00:05Z"));
+        const afterMidnight = reads().length;
+        wakeLogs(app.queryClient, opts.trigger);
+        await screen.findByText("nov30-after.example", undefined, T);
+        await waitFor(() => expect(app.queryClient.isFetching()).toBe(0), T);
+        expect(screen.getByText("nov30-midnight.example")).toBeInTheDocument();
+        expect(screen.queryByText(opts.loadSecondPage ? "nov29-p1.example" : "nov29-p0a.example")).toBeNull();
+        const oldDayReads = reads().slice(afterMidnight).filter((r) => r.query.get("from") === "2026-11-29T00:00:00Z");
+        if (opts.trigger === "refetch") expect(oldDayReads.length).toBeGreaterThan(0);
+        for (const c of oldDayReads) expect(c.query.get("to")).toBe("2026-11-30T00:00:00Z");
+        const nov29Cached = cachedLogNames(app.queryClient, nov29Key);
+        expect(nov29Cached.length).toBeGreaterThan(0);
+        if (opts.loadSecondPage) expect(nov29Cached).toContain("nov29-p1.example");
+        expect(nov29Cached.every((n) => n.startsWith("nov29-"))).toBe(true);
+        expect(cachedLogNames(app.queryClient, nov30Key)).toEqual(["nov30-after.example", "nov30-midnight.example"]);
+        app.unmount();
       };
 
-      // Case 1 (single-page Today, focus after midnight before live tick) with realistic rows on
-      // both sides of midnight including exact 00:00:00Z boundary.
-      const first = renderApp("/queries?range=today&tz=utc");
-      await screen.findByText("nov29-p0a.example", undefined, T);
-      expect(reads().at(-1)!.query.get("from")).toBe("2026-11-29T00:00:00Z");
-      expect(reads().at(-1)!.query.get("to")).toBeNull();
-
+      // Add realistic rows on both sides of midnight (including exact 00:00:00Z boundary) before rollover.
       rowsOnCore = [
-        makeRow("n30-after", "nov30-after.example", "2026-11-30T00:00:02Z"),
-        makeRow("n30-midnight", "nov30-midnight.example", "2026-11-30T00:00:00Z"),
-        makeRow("n29-final", "nov29-final.example", "2026-11-29T23:59:55Z"),
+        makeLogRow("n30-after", "2026-11-30T00:00:02Z", { qname: "nov30-after.example" }),
+        makeLogRow("n30-midnight", "2026-11-30T00:00:00Z", { qname: "nov30-midnight.example" }),
+        makeLogRow("n29-final", "2026-11-29T23:59:55Z", { qname: "nov29-final.example" }),
         ...rowsOnCore,
       ];
-      vi.setSystemTime(new Date("2026-11-30T00:00:05Z"));
-      const afterMidnight1 = reads().length;
-      act(() => void first.queryClient.invalidateQueries({ queryKey: ["logs"], refetchType: "none" }));
-      act(() => {
-        focusManager.setFocused(false);
-        focusManager.setFocused(true);
-      });
-      focusManager.setFocused(undefined);
-      await screen.findByText("nov30-after.example", undefined, T);
-      await waitFor(() => expect(first.queryClient.isFetching()).toBe(0), T);
-      expect(screen.getByText("nov30-midnight.example")).toBeInTheDocument();
-      expect(screen.queryByText("nov29-p0a.example")).toBeNull();
-      // Any post-midnight request for Nov 29's Today key must be capped at 2026-11-30T00:00:00Z (never open-ended).
-      for (const c of reads().slice(afterMidnight1).filter((r) => r.query.get("from") === "2026-11-29T00:00:00Z")) {
-        expect(c.query.get("to")).toBe("2026-11-30T00:00:00Z");
-      }
-      // Nov 29's cache entry holds only Nov 29 rows; neither exact-midnight nor post-midnight Nov 30 rows entered it.
-      const nov29Cached1 = cacheNames(first.queryClient, "today:utc:2026-11-29T00:00:00Z/2026-11-30T00:00:00Z");
-      expect(nov29Cached1.length).toBeGreaterThan(0);
-      expect(nov29Cached1.every((n) => n.startsWith("nov29-"))).toBe(true);
-      expect(cacheNames(first.queryClient, "today:utc:2026-11-30T00:00:00Z/2026-12-01T00:00:00Z")).toEqual(["nov30-after.example", "nov30-midnight.example"]);
-      first.unmount();
+      await assertUtcMidnightRollover({ size: 10, trigger: "focus" });
+      await assertUtcMidnightRollover({ size: 2, loadSecondPage: true, trigger: "focus" });
+      await assertUtcMidnightRollover({ size: 10, trigger: "refetch" });
 
-      // Case 2 (multi-page Today, focus after midnight before live tick): 2 pages loaded on Nov 29.
-      pageSize = 2;
-      vi.setSystemTime(new Date("2026-11-29T23:59:50Z"));
-      const second = renderApp("/queries?range=today&tz=utc");
-      await screen.findByText("nov29-p0a.example", undefined, T);
-      await user.click(screen.getByRole("button", { name: "Load older records" }));
-      await screen.findByText("nov29-p1.example", undefined, T);
-
-      vi.setSystemTime(new Date("2026-11-30T00:00:05Z"));
-      const afterMidnight2 = reads().length;
-      act(() => void second.queryClient.invalidateQueries({ queryKey: ["logs"], refetchType: "none" }));
-      act(() => {
-        focusManager.setFocused(false);
-        focusManager.setFocused(true);
-      });
-      focusManager.setFocused(undefined);
-      await screen.findByText("nov30-after.example", undefined, T);
-      await waitFor(() => expect(second.queryClient.isFetching()).toBe(0), T);
-      expect(screen.getByText("nov30-midnight.example")).toBeInTheDocument();
-      expect(screen.queryByText("nov29-p1.example")).toBeNull();
-      for (const c of reads().slice(afterMidnight2).filter((r) => r.query.get("from") === "2026-11-29T00:00:00Z")) {
-        expect(c.query.get("to")).toBe("2026-11-30T00:00:00Z");
-      }
-      const nov29Cached2 = cacheNames(second.queryClient, "today:utc:2026-11-29T00:00:00Z/2026-11-30T00:00:00Z");
-      expect(nov29Cached2).toContain("nov29-p1.example");
-      expect(nov29Cached2.every((n) => n.startsWith("nov29-"))).toBe(true);
-      expect(cacheNames(second.queryClient, "today:utc:2026-11-30T00:00:00Z/2026-12-01T00:00:00Z")).toEqual(["nov30-after.example", "nov30-midnight.example"]);
-      second.unmount();
-
-      // Case 3 (explicit refetch on Today and Yesterday after midnight before live tick).
       pageSize = 10;
-      vi.setSystemTime(new Date("2026-11-29T23:59:50Z"));
-      const third = renderApp("/queries?range=today&tz=utc");
-      await screen.findByText("nov29-p0a.example", undefined, T);
-      vi.setSystemTime(new Date("2026-11-30T00:00:05Z"));
-      const afterMidnight3 = reads().length;
-      act(() => void third.queryClient.invalidateQueries({ queryKey: ["logs"] }));
-      await screen.findByText("nov30-after.example", undefined, T);
-      await waitFor(() => expect(third.queryClient.isFetching()).toBe(0), T);
-      const oldDayRefetch = reads().slice(afterMidnight3).find((r) => r.query.get("from") === "2026-11-29T00:00:00Z");
-      expect(oldDayRefetch?.query.get("to")).toBe("2026-11-30T00:00:00Z");
-      const nov29Cached3 = cacheNames(third.queryClient, "today:utc:2026-11-29T00:00:00Z/2026-11-30T00:00:00Z");
-      expect(nov29Cached3.length).toBeGreaterThan(0);
-      expect(nov29Cached3.every((n) => n.startsWith("nov29-"))).toBe(true);
-      expect(cacheNames(third.queryClient, "today:utc:2026-11-30T00:00:00Z/2026-12-01T00:00:00Z")).toEqual(["nov30-after.example", "nov30-midnight.example"]);
-      third.unmount();
-
       vi.setSystemTime(new Date("2026-11-29T23:59:50Z"));
       const fourth = renderApp("/queries?range=yesterday&tz=utc");
       await screen.findByText("nov28-row.example", undefined, T);
       vi.setSystemTime(new Date("2026-11-30T00:00:05Z"));
-      act(() => void fourth.queryClient.invalidateQueries({ queryKey: ["logs"] }));
+      wakeLogs(fourth.queryClient, "refetch");
       await screen.findByText("nov29-final.example", undefined, T);
-      expect(cacheNames(fourth.queryClient, "yesterday:utc:2026-11-28T00:00:00Z/2026-11-29T00:00:00Z")).toEqual(["nov28-row.example"]);
+      expect(cachedLogNames(fourth.queryClient, "yesterday:utc:2026-11-28T00:00:00Z/2026-11-29T00:00:00Z")).toEqual(["nov28-row.example"]);
       expect(reads().at(-1)!.query.get("from")).toBe("2026-11-29T00:00:00Z");
       expect(reads().at(-1)!.query.get("to")).toBe("2026-11-30T00:00:00Z");
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+    }));
 
-  it("caps the previous Today key to its captured cutoff when the system timezone changes from New York to Los Angeles while sleeping", async () => {
-    const prevTz = process.env.TZ;
-    process.env.TZ = "America/New_York";
-    window.localStorage.removeItem("picket.tz");
+  it("caps the previous Today key to its captured cutoff when the system timezone changes from New York to Los Angeles while sleeping", () =>
     // 2026-11-30T04:59:50Z is 2026-11-29 23:59:50 EST in New York (10 s before NY midnight).
     // Nov 29 in New York is [2026-11-29T05:00:00Z, 2026-11-30T05:00:00Z).
-    vi.useFakeTimers({ shouldAdvanceTime: true, now: new Date("2026-11-30T04:59:50Z") });
-    try {
-      const template = (W5["/logs"] as { items: Rec[] }).items[0]!;
-      const makeRow = (id: string, qname: string, ts: string): Rec => ({ ...template, id, qname, ts });
-      let rowsOnCore: Rec[] = [
-        makeRow("ny-late", "ny-late.example", "2026-11-30T04:50:00Z"),
-        makeRow("ny-evening", "ny-evening.example", "2026-11-29T20:00:00Z"),
-        makeRow("ny-morning", "ny-morning.example", "2026-11-29T06:00:00Z"),
-      ];
-      const { calls } = mockApi([
-        {
-          method: "GET",
-          path: "/logs",
-          body: (c: Call) => {
-            const fromMs = c.query.get("from") ? Date.parse(c.query.get("from")!) : 0;
-            const toMs = c.query.get("to") ? Date.parse(c.query.get("to")!) : Date.now();
-            const items = [...rowsOnCore]
-              .filter((r) => {
-                const t = Date.parse(String(r.ts));
-                return t >= fromMs && t < toMs;
-              })
-              .sort((a, b) => Date.parse(String(b.ts)) - Date.parse(String(a.ts)));
-            return { items, next_cursor: null };
-          },
-        },
-      ]);
-      const reads = () => gets(calls, "/logs");
-      const cacheNames = (qc: ReturnType<typeof renderApp>["queryClient"], rangeKey: string) => {
-        const entry = qc
-          .getQueryCache()
-          .findAll({ queryKey: ["logs"] })
-          .find((q) => q.queryKey[2] === rangeKey);
-        return (entry?.state.data as InfiniteData<{ items: { qname: string }[] }> | undefined)?.pages.flatMap((p) => p.items.map((r) => r.qname)) ?? [];
-      };
+    withFakeClock(
+      "2026-11-30T04:59:50Z",
+      async () => {
+        let rowsOnCore: Rec[] = [];
+        const { reads } = mockPagedLogs(() => rowsOnCore, { upperBound: "now" });
 
-      const runWake = async (trigger: "focus" | "refetch") => {
-        process.env.TZ = "America/New_York";
-        vi.setSystemTime(new Date("2026-11-30T04:59:50Z"));
-        rowsOnCore = [
-          makeRow("ny-late", "ny-late.example", "2026-11-30T04:50:00Z"),
-          makeRow("ny-evening", "ny-evening.example", "2026-11-29T20:00:00Z"),
-          makeRow("ny-morning", "ny-morning.example", "2026-11-29T06:00:00Z"),
-        ];
-        const app = renderApp("/queries?range=today");
-        await screen.findByText("ny-morning.example", undefined, T);
-        expect(reads().at(-1)!.query.get("from")).toBe("2026-11-29T05:00:00Z");
-        expect(reads().at(-1)!.query.get("to")).toBeNull();
+        for (const trigger of ["focus", "refetch"] as const) {
+          process.env.TZ = "America/New_York";
+          vi.setSystemTime(new Date("2026-11-30T04:59:50Z"));
+          rowsOnCore = [
+            makeLogRow("ny-late", "2026-11-30T04:50:00Z"),
+            makeLogRow("ny-evening", "2026-11-29T20:00:00Z"),
+            makeLogRow("ny-morning", "2026-11-29T06:00:00Z"),
+          ];
+          const app = renderApp("/queries?range=today");
+          await screen.findByText("ny-morning.example", undefined, T);
+          expect(reads().at(-1)!.query.get("from")).toBe("2026-11-29T05:00:00Z");
+          expect(reads().at(-1)!.query.get("to")).toBeNull();
 
-        // While sleeping, the system timezone switches to Los Angeles (PST, UTC-8, where Nov 29
-        // starts at 2026-11-29T08:00:00Z) and the clock passes NY midnight (2026-11-30T05:00:05Z).
-        process.env.TZ = "America/Los_Angeles";
-        rowsOnCore = [
-          makeRow("ny-nextday-after", "ny-nextday-after.example", "2026-11-30T05:00:02Z"),
-          makeRow("ny-nextday-midnight", "ny-nextday-midnight.example", "2026-11-30T05:00:00Z"),
-          makeRow("ny-final", "ny-final.example", "2026-11-30T04:59:55Z"),
-          ...rowsOnCore,
-        ];
-        vi.setSystemTime(new Date("2026-11-30T05:00:05Z"));
-        const afterWake = reads().length;
-        if (trigger === "focus") {
-          act(() => void app.queryClient.invalidateQueries({ queryKey: ["logs"], refetchType: "none" }));
-          act(() => {
-            focusManager.setFocused(false);
-            focusManager.setFocused(true);
-          });
-          focusManager.setFocused(undefined);
-        } else {
-          act(() => void app.queryClient.invalidateQueries({ queryKey: ["logs"] }));
+          // While sleeping, the system timezone switches to Los Angeles (PST, UTC-8, where Nov 29
+          // starts at 2026-11-29T08:00:00Z) and the clock passes NY midnight (2026-11-30T05:00:05Z).
+          process.env.TZ = "America/Los_Angeles";
+          rowsOnCore = [
+            makeLogRow("ny-nextday-after", "2026-11-30T05:00:02Z"),
+            makeLogRow("ny-nextday-midnight", "2026-11-30T05:00:00Z"),
+            makeLogRow("ny-final", "2026-11-30T04:59:55Z"),
+            ...rowsOnCore,
+          ];
+          vi.setSystemTime(new Date("2026-11-30T05:00:05Z"));
+          const afterWake = reads().length;
+          wakeLogs(app.queryClient, trigger);
+          await screen.findByText("ny-nextday-after.example", undefined, T);
+          await waitFor(() => expect(app.queryClient.isFetching()).toBe(0), T);
+          expect(screen.getByText("ny-nextday-midnight.example")).toBeInTheDocument();
+          expect(screen.queryByText("ny-morning.example")).toBeNull();
+
+          // The old Nov 29 New York key must end at its captured 2026-11-30T05:00:00Z cutoff (not
+          // 2026-11-29T08:00:00Z recomputed under Los Angeles, and never open-ended).
+          const oldNyReads = reads().slice(afterWake).filter((r) => r.query.get("from") === "2026-11-29T05:00:00Z");
+          if (trigger === "refetch") expect(oldNyReads.length).toBeGreaterThan(0);
+          for (const c of oldNyReads) expect(c.query.get("to")).toBe("2026-11-30T05:00:00Z");
+
+          const oldNyCached = cachedLogNames(app.queryClient, "today:local:2026-11-29T05:00:00Z/2026-11-30T05:00:00Z");
+          expect(oldNyCached).toContain("ny-morning.example");
+          expect(oldNyCached).toContain("ny-late.example");
+          expect(oldNyCached).not.toContain("ny-nextday-midnight.example");
+          expect(oldNyCached).not.toContain("ny-nextday-after.example");
+          expect(cachedLogNames(app.queryClient, "today:local:2026-11-29T08:00:00Z/2026-11-30T08:00:00Z")).toEqual([
+            "ny-nextday-after.example",
+            "ny-nextday-midnight.example",
+            "ny-final.example",
+            "ny-late.example",
+            "ny-evening.example",
+          ]);
+          app.unmount();
         }
-        await screen.findByText("ny-nextday-after.example", undefined, T);
-        await waitFor(() => expect(app.queryClient.isFetching()).toBe(0), T);
-        expect(screen.getByText("ny-nextday-midnight.example")).toBeInTheDocument();
-        expect(screen.queryByText("ny-morning.example")).toBeNull();
+      },
+      "America/New_York",
+    ));
 
-        // The old Nov 29 New York key must end at its captured 2026-11-30T05:00:00Z cutoff (not
-        // 2026-11-29T08:00:00Z recomputed under Los Angeles, and never open-ended).
-        const oldNyReads = reads().slice(afterWake).filter((r) => r.query.get("from") === "2026-11-29T05:00:00Z");
-        if (trigger === "refetch") expect(oldNyReads.length).toBeGreaterThan(0);
-        for (const c of oldNyReads) expect(c.query.get("to")).toBe("2026-11-30T05:00:00Z");
-
-        const oldNyCached = cacheNames(app.queryClient, "today:local:2026-11-29T05:00:00Z/2026-11-30T05:00:00Z");
-        expect(oldNyCached).toContain("ny-morning.example");
-        expect(oldNyCached).toContain("ny-late.example");
-        expect(oldNyCached).not.toContain("ny-nextday-midnight.example");
-        expect(oldNyCached).not.toContain("ny-nextday-after.example");
-
-        const newLaCached = cacheNames(app.queryClient, "today:local:2026-11-29T08:00:00Z/2026-11-30T08:00:00Z");
-        expect(newLaCached).toEqual([
-          "ny-nextday-after.example",
-          "ny-nextday-midnight.example",
-          "ny-final.example",
-          "ny-late.example",
-          "ny-evening.example",
-        ]);
-        app.unmount();
-      };
-
-      await runWake("focus");
-      await runWake("refetch");
-    } finally {
-      vi.useRealTimers();
-      window.localStorage.removeItem("picket.tz");
-      if (prevTz === undefined) delete process.env.TZ;
-      else process.env.TZ = prevTz;
-    }
-  });
-
-  it("separates Denver and Phoenix March 8 2026 Today and Yesterday keys despite shared 07Z start", async () => {
-    const prevTz = process.env.TZ;
-    window.localStorage.removeItem("picket.tz");
+  it("separates Denver and Phoenix March 8 2026 Today and Yesterday keys despite shared 07Z start", () =>
     // 2026-03-08 is US spring-forward DST day:
     // - America/Denver:  [2026-03-08T07:00:00Z, 2026-03-09T06:00:00Z) (23 h)
     // - America/Phoenix: [2026-03-08T07:00:00Z, 2026-03-09T07:00:00Z) (24 h, same 07Z start)
-    vi.useFakeTimers({ shouldAdvanceTime: true, now: new Date("2026-03-09T05:59:50Z") });
-    try {
-      const template = (W5["/logs"] as { items: Rec[] }).items[0]!;
-      const makeRow = (id: string, qname: string, ts: string): Rec => ({ ...template, id, qname, ts });
-      let rowsOnCore: Rec[] = [];
-      const { calls } = mockApi([
-        {
-          method: "GET",
-          path: "/logs",
-          body: (c: Call) => {
-            const fromMs = c.query.get("from") ? Date.parse(c.query.get("from")!) : 0;
-            const toMs = c.query.get("to") ? Date.parse(c.query.get("to")!) : Date.now();
-            const items = [...rowsOnCore]
-              .filter((r) => {
-                const t = Date.parse(String(r.ts));
-                return t >= fromMs && t < toMs;
-              })
-              .sort((a, b) => Date.parse(String(b.ts)) - Date.parse(String(a.ts)));
-            return { items, next_cursor: null };
-          },
-        },
-      ]);
-      const reads = () => gets(calls, "/logs");
-      const cacheNames = (qc: ReturnType<typeof renderApp>["queryClient"], rangeKey: string) => {
-        const entry = qc
-          .getQueryCache()
-          .findAll({ queryKey: ["logs"] })
-          .find((q) => q.queryKey[2] === rangeKey);
-        return (entry?.state.data as InfiniteData<{ items: { qname: string }[] }> | undefined)?.pages.flatMap((p) => p.items.map((r) => r.qname)) ?? [];
-      };
+    withFakeClock(
+      "2026-03-09T05:59:50Z",
+      async () => {
+        let rowsOnCore: Rec[] = [];
+        const { reads } = mockPagedLogs(() => rowsOnCore, { upperBound: "now" });
+        const mar8Rows = [
+          makeLogRow("phx-0630", "2026-03-09T06:30:00Z"),
+          makeLogRow("phx-0602", "2026-03-09T06:00:02Z"),
+          makeLogRow("phx-0600", "2026-03-09T06:00:00Z"),
+          makeLogRow("den-final", "2026-03-09T05:59:55Z"),
+          makeLogRow("den-day", "2026-03-08T15:00:00Z"),
+        ];
 
-      // Today: Denver March 8 (07Z..06Z) sleeps into Phoenix March 8 (07Z..07Z) at 2026-03-09T06:00:05Z.
-      const runTodayWake = async (trigger: "focus" | "refetch") => {
+        // Today: Denver March 8 (07Z..06Z) sleeps into Phoenix March 8 (07Z..07Z) at 2026-03-09T06:00:05Z.
+        for (const trigger of ["focus", "refetch"] as const) {
+          process.env.TZ = "America/Denver";
+          vi.setSystemTime(new Date("2026-03-09T05:59:50Z"));
+          rowsOnCore = [makeLogRow("den-day", "2026-03-08T15:00:00Z")];
+          const app = renderApp("/queries?range=today");
+          await screen.findByText("den-day.example", undefined, T);
+          expect(reads().at(-1)!.query.get("from")).toBe("2026-03-08T07:00:00Z");
+          expect(reads().at(-1)!.query.get("to")).toBeNull();
+
+          process.env.TZ = "America/Phoenix";
+          rowsOnCore = mar8Rows.slice(1);
+          vi.setSystemTime(new Date("2026-03-09T06:00:05Z"));
+          const afterWake = reads().length;
+          wakeLogs(app.queryClient, trigger);
+          await screen.findByText("phx-0602.example", undefined, T);
+          await waitFor(() => expect(app.queryClient.isFetching()).toBe(0), T);
+          expect(screen.getByText("phx-0600.example")).toBeInTheDocument();
+
+          const wakeReads = reads().slice(afterWake);
+          if (trigger === "refetch") {
+            expect(wakeReads.some((c) => c.query.get("from") === "2026-03-08T07:00:00Z" && c.query.get("to") === "2026-03-09T06:00:00Z")).toBe(true);
+          }
+          expect(wakeReads.filter((c) => c.query.get("from") === "2026-03-08T07:00:00Z" && c.query.get("to") === null)).toHaveLength(1);
+          const denverCached = cachedLogNames(app.queryClient, "today:local:2026-03-08T07:00:00Z/2026-03-09T06:00:00Z");
+          expect(denverCached).toContain("den-day.example");
+          expect(denverCached).not.toContain("phx-0600.example");
+          expect(denverCached).not.toContain("phx-0602.example");
+          expect(cachedLogNames(app.queryClient, "today:local:2026-03-08T07:00:00Z/2026-03-09T07:00:00Z")).toEqual([
+            "phx-0602.example",
+            "phx-0600.example",
+            "den-final.example",
+            "den-day.example",
+          ]);
+          app.unmount();
+        }
+
+        // Yesterday on March 9 (12:00Z): both zones map Yesterday to March 8 starting at 07Z, with 06Z vs 07Z ends.
+        for (const trigger of ["focus", "refetch"] as const) {
+          process.env.TZ = "America/Denver";
+          vi.setSystemTime(new Date("2026-03-09T12:00:00Z"));
+          rowsOnCore = mar8Rows.filter((r) => r.id !== "phx-0602");
+          const app = renderApp("/queries?range=yesterday");
+          await screen.findByText("den-final.example", undefined, T);
+          expect(reads().at(-1)!.query.get("from")).toBe("2026-03-08T07:00:00Z");
+          expect(reads().at(-1)!.query.get("to")).toBe("2026-03-09T06:00:00Z");
+          expect(screen.queryByText("phx-0600.example")).toBeNull();
+          expect(screen.queryByText("phx-0630.example")).toBeNull();
+
+          process.env.TZ = "America/Phoenix";
+          vi.setSystemTime(new Date("2026-03-09T12:00:05Z"));
+          wakeLogs(app.queryClient, trigger);
+          await screen.findByText("phx-0630.example", undefined, T);
+          await waitFor(() => expect(app.queryClient.isFetching()).toBe(0), T);
+          expect(screen.getByText("phx-0600.example")).toBeInTheDocument();
+          expect(cachedLogNames(app.queryClient, "yesterday:local:2026-03-08T07:00:00Z/2026-03-09T06:00:00Z")).toEqual(["den-final.example", "den-day.example"]);
+          expect(cachedLogNames(app.queryClient, "yesterday:local:2026-03-08T07:00:00Z/2026-03-09T07:00:00Z")).toEqual([
+            "phx-0630.example",
+            "phx-0600.example",
+            "den-final.example",
+            "den-day.example",
+          ]);
+          app.unmount();
+        }
+
+        // Yesterday before Denver midnight (2026-03-09T05:59:50Z -> Phoenix 06:00:05Z): both zones
+        // still map Yesterday to March 7 [07Z, 07Z), so the key stays unchanged with no spurious split.
         process.env.TZ = "America/Denver";
         vi.setSystemTime(new Date("2026-03-09T05:59:50Z"));
-        rowsOnCore = [makeRow("den-day", "den-day.example", "2026-03-08T15:00:00Z")];
-        const app = renderApp("/queries?range=today");
-        await screen.findByText("den-day.example", undefined, T);
-        expect(reads().at(-1)!.query.get("from")).toBe("2026-03-08T07:00:00Z");
-        expect(reads().at(-1)!.query.get("to")).toBeNull();
-
+        rowsOnCore = [makeLogRow("mar7-row", "2026-03-07T18:00:00Z")];
+        const mar7App = renderApp("/queries?range=yesterday");
+        await screen.findByText("mar7-row.example", undefined, T);
         process.env.TZ = "America/Phoenix";
-        rowsOnCore = [
-          makeRow("phx-0602", "phx-0602.example", "2026-03-09T06:00:02Z"),
-          makeRow("phx-0600", "phx-0600.example", "2026-03-09T06:00:00Z"),
-          makeRow("den-final", "den-final.example", "2026-03-09T05:59:55Z"),
-          ...rowsOnCore,
-        ];
         vi.setSystemTime(new Date("2026-03-09T06:00:05Z"));
-        const afterWake = reads().length;
-        if (trigger === "focus") {
-          act(() => void app.queryClient.invalidateQueries({ queryKey: ["logs"], refetchType: "none" }));
-          act(() => {
-            focusManager.setFocused(false);
-            focusManager.setFocused(true);
-          });
-          focusManager.setFocused(undefined);
-        } else {
-          act(() => void app.queryClient.invalidateQueries({ queryKey: ["logs"] }));
-        }
-        await screen.findByText("phx-0602.example", undefined, T);
-        await waitFor(() => expect(app.queryClient.isFetching()).toBe(0), T);
-        expect(screen.getByText("phx-0600.example")).toBeInTheDocument();
+        wakeLogs(mar7App.queryClient, "refetch");
+        await waitFor(() => expect(mar7App.queryClient.isFetching()).toBe(0), T);
+        const mar7Keys = mar7App.queryClient.getQueryCache().findAll({ queryKey: ["logs"] }).map((q) => String(q.queryKey[2]));
+        expect(mar7Keys).toEqual(["yesterday:local:2026-03-07T07:00:00Z/2026-03-08T07:00:00Z"]);
+        mar7App.unmount();
+      },
+      "America/Denver",
+    ));
 
-        const wakeReads = reads().slice(afterWake);
-        // Any refetch sent for Denver's old key must be capped at 06Z (never open-ended); Phoenix's
-        // new key issues its own open-ended read for 07Z..07Z.
-        if (trigger === "refetch") {
-          expect(wakeReads.some((c) => c.query.get("from") === "2026-03-08T07:00:00Z" && c.query.get("to") === "2026-03-09T06:00:00Z")).toBe(true);
-        }
-        expect(wakeReads.filter((c) => c.query.get("from") === "2026-03-08T07:00:00Z" && c.query.get("to") === null)).toHaveLength(1);
-
-        const denverCached = cacheNames(app.queryClient, "today:local:2026-03-08T07:00:00Z/2026-03-09T06:00:00Z");
-        expect(denverCached).toContain("den-day.example");
-        expect(denverCached).not.toContain("phx-0600.example");
-        expect(denverCached).not.toContain("phx-0602.example");
-
-        const phoenixCached = cacheNames(app.queryClient, "today:local:2026-03-08T07:00:00Z/2026-03-09T07:00:00Z");
-        expect(phoenixCached).toEqual(["phx-0602.example", "phx-0600.example", "den-final.example", "den-day.example"]);
-        app.unmount();
-      };
-
-      await runTodayWake("focus");
-      await runTodayWake("refetch");
-
-      // Yesterday on March 9 (12:00Z): both Denver and Phoenix treat March 8 as Yesterday with the
-      // same 07Z start, but Denver ends at 06Z and Phoenix ends at 07Z.
-      const runYesterdayWake = async (trigger: "focus" | "refetch") => {
-        process.env.TZ = "America/Denver";
-        vi.setSystemTime(new Date("2026-03-09T12:00:00Z"));
-        rowsOnCore = [
-          makeRow("phx-0630", "phx-0630.example", "2026-03-09T06:30:00Z"),
-          makeRow("phx-0600", "phx-0600.example", "2026-03-09T06:00:00Z"),
-          makeRow("den-final", "den-final.example", "2026-03-09T05:59:55Z"),
-          makeRow("den-day", "den-day.example", "2026-03-08T15:00:00Z"),
-        ];
-        const app = renderApp("/queries?range=yesterday");
-        await screen.findByText("den-final.example", undefined, T);
-        expect(reads().at(-1)!.query.get("from")).toBe("2026-03-08T07:00:00Z");
-        expect(reads().at(-1)!.query.get("to")).toBe("2026-03-09T06:00:00Z");
-        expect(screen.queryByText("phx-0600.example")).toBeNull();
-        expect(screen.queryByText("phx-0630.example")).toBeNull();
-
-        process.env.TZ = "America/Phoenix";
-        vi.setSystemTime(new Date("2026-03-09T12:00:05Z"));
-        if (trigger === "focus") {
-          act(() => void app.queryClient.invalidateQueries({ queryKey: ["logs"], refetchType: "none" }));
-          act(() => {
-            focusManager.setFocused(false);
-            focusManager.setFocused(true);
-          });
-          focusManager.setFocused(undefined);
-        } else {
-          act(() => void app.queryClient.invalidateQueries({ queryKey: ["logs"] }));
-        }
-        await screen.findByText("phx-0630.example", undefined, T);
-        await waitFor(() => expect(app.queryClient.isFetching()).toBe(0), T);
-        expect(screen.getByText("phx-0600.example")).toBeInTheDocument();
-
-        expect(cacheNames(app.queryClient, "yesterday:local:2026-03-08T07:00:00Z/2026-03-09T06:00:00Z")).toEqual(["den-final.example", "den-day.example"]);
-        expect(cacheNames(app.queryClient, "yesterday:local:2026-03-08T07:00:00Z/2026-03-09T07:00:00Z")).toEqual([
-          "phx-0630.example",
-          "phx-0600.example",
-          "den-final.example",
-          "den-day.example",
-        ]);
-        app.unmount();
-      };
-
-      await runYesterdayWake("focus");
-      await runYesterdayWake("refetch");
-
-      // Yesterday before Denver midnight (2026-03-09T05:59:50Z -> Phoenix 06:00:05Z): both zones
-      // still map Yesterday to March 7 [07Z, 07Z), so the key stays unchanged with no spurious split.
-      process.env.TZ = "America/Denver";
-      vi.setSystemTime(new Date("2026-03-09T05:59:50Z"));
-      rowsOnCore = [makeRow("mar7-row", "mar7-row.example", "2026-03-07T18:00:00Z")];
-      const mar7App = renderApp("/queries?range=yesterday");
-      await screen.findByText("mar7-row.example", undefined, T);
-      process.env.TZ = "America/Phoenix";
-      vi.setSystemTime(new Date("2026-03-09T06:00:05Z"));
-      act(() => void mar7App.queryClient.invalidateQueries({ queryKey: ["logs"] }));
-      await waitFor(() => expect(mar7App.queryClient.isFetching()).toBe(0), T);
-      const mar7Keys = mar7App.queryClient.getQueryCache().findAll({ queryKey: ["logs"] }).map((q) => String(q.queryKey[2]));
-      expect(mar7Keys).toEqual(["yesterday:local:2026-03-07T07:00:00Z/2026-03-08T07:00:00Z"]);
-      mar7App.unmount();
-    } finally {
-      vi.useRealTimers();
-      window.localStorage.removeItem("picket.tz");
-      if (prevTz === undefined) delete process.env.TZ;
-      else process.env.TZ = prevTz;
-    }
-  });
-
-  it("prunes against the rounded request boundary and preserves actual request start across slow-response pause/resume", async () => {
+  it("prunes against the rounded request boundary and preserves actual request start across slow-response pause/resume", () =>
     // Fractional clock (.750Z): the request sends whole-second from=01:00:00Z, not 01:00:00.750Z.
-    vi.useFakeTimers({ shouldAdvanceTime: true, now: Date.parse("2026-11-25T01:15:00.750Z") });
-    try {
+    withFakeClock("2026-11-25T01:15:00.750Z", async () => {
       const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
-      const template = (W5["/logs"] as { items: Rec[] }).items[0]!;
-      const makeRow = (n: number, qname: string, tsIso: string): Rec => ({ ...template, id: `rf-${n}`, seq: n, qname, ts: tsIso });
       const initialRows = [
-        makeRow(3, "keep.example", "2026-11-25T01:05:00.000Z"),
-        makeRow(2, "boundary-mid.example", "2026-11-25T01:00:02.000Z"),
-        makeRow(1, "boundary-frac.example", "2026-11-25T01:00:00.500Z"),
+        makeLogRow("rf-3", "2026-11-25T01:05:00.000Z", { qname: "keep.example", seq: 3 }),
+        makeLogRow("rf-2", "2026-11-25T01:00:02.000Z", { qname: "boundary-mid.example", seq: 2 }),
+        makeLogRow("rf-1", "2026-11-25T01:00:00.500Z", { qname: "boundary-frac.example", seq: 1 }),
       ];
       let releaseFirst: ((v: unknown) => void) | undefined;
       let callsSeen = 0;
@@ -962,17 +836,11 @@ describe("live and paused", () => {
       await waitFor(() => expect(rows().queryByText("boundary-mid.example")).toBeNull(), T);
       expect(rows().queryByText("boundary-frac.example")).toBeNull();
       expect(rows().getByText("keep.example")).toBeInTheDocument();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+    }));
 
-  it("releases request-start bounds when a filtered query is evicted from the cache", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true, now: Date.parse("2026-11-25T01:15:00Z") });
-    try {
-      const template = (W5["/logs"] as { items: Rec[] }).items[0]!;
-      const makeRow = (n: number, qname: string, tsIso: string): Rec => ({ ...template, id: `ev-${n}`, seq: n, qname, ts: tsIso });
-      let responseRows = [makeRow(1, "first-load.example", "2026-11-25T01:05:00Z")];
+  it("releases request-start bounds when a filtered query is evicted from the cache", () =>
+    withFakeClock("2026-11-25T01:15:00Z", async () => {
+      let responseRows = [makeLogRow("ev-1", "2026-11-25T01:05:00Z", { qname: "first-load.example", seq: 1 })];
       mockApi([{ method: "GET", path: "/logs", body: () => ({ items: responseRows, next_cursor: null }) }]);
       const { queryClient, router } = renderApp("/queries?range=15m&tz=utc&name=old.example");
       await screen.findByText("first-load.example", undefined, T);
@@ -985,21 +853,15 @@ describe("live and paused", () => {
       // A row from 01:30Z is older than the new 02:00Z window start; if the evicted 01:00Z request-start
       // had leaked, inWindow would hide it (01:00 <= 01:30 < 02:00) instead of treating 02:00Z as fresh.
       vi.setSystemTime(new Date("2026-11-25T02:15:00Z"));
-      responseRows = [makeRow(2, "after-evict.example", "2026-11-25T01:30:00Z")];
+      responseRows = [makeLogRow("ev-2", "2026-11-25T01:30:00Z", { qname: "after-evict.example", seq: 2 })];
       await act(() => router.navigate({ to: "/queries", search: { range: "15m", tz: "utc", name: "old.example" } }));
       expect(await screen.findByText("after-evict.example", undefined, T)).toBeInTheDocument();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+    }));
 
-  it("revalidates pruned boundary pages, revisits empty boundaries, preserves merged rows on poll and Retry, and recovers merged-head checkpoints", async () => {
-    const base = Date.parse("2026-11-25T01:15:00Z");
-    vi.useFakeTimers({ shouldAdvanceTime: true, now: base });
-    try {
+  it("revalidates pruned boundary pages, revisits empty boundaries, preserves merged rows on poll and Retry, and recovers merged-head checkpoints", () =>
+    withFakeClock("2026-11-25T01:15:00Z", async () => {
       const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
-      const template = (W5["/logs"] as { items: Rec[] }).items[0]!;
-      const makeRow = (n: number, tsIso: string, id = `r-${n}`): Rec => ({ ...template, id, seq: n, qname: `${id}.example`, ts: tsIso });
+      const makeRow = (n: number, tsIso: string, id = `r-${n}`): Rec => makeLogRow(id, tsIso, { seq: n });
       // Every row starts inside [01:00:00Z, 01:15:00Z]: 6 rows across 3 pages of 2.
       let allRows: Rec[] = [
         makeRow(6, "2026-11-25T01:14:50Z"),
@@ -1011,27 +873,16 @@ describe("live and paused", () => {
       ];
       let failHead: string | null = null;
       let failCursor: string | null = null;
-      const { calls } = mockApi([
-        {
-          method: "GET",
-          path: "/logs",
-          body: (c: Call) => {
-            if (failHead) return reply(503, { error: { code: "unavailable", message: failHead } });
-            if (failCursor && c.query.get("cursor") === failCursor) {
-              return reply(503, { error: { code: "unavailable", message: "older page busy" } });
-            }
-            const fromMs = c.query.get("from") ? Date.parse(c.query.get("from")!) : 0;
-            const inRange = [...allRows]
-              .filter((r) => Date.parse(String(r.ts)) >= fromMs)
-              .sort((a, b) => Date.parse(String(b.ts)) - Date.parse(String(a.ts)));
-            const cursor = c.query.get("cursor");
-            const start = cursor ? inRange.findIndex((r) => r.id === cursor) + 1 : 0;
-            const slice = inRange.slice(start, start + 2);
-            const hasMore = start + 2 < inRange.length;
-            return { items: slice, next_cursor: hasMore ? String(slice.at(-1)!.id) : null };
-          },
+      const { reads } = mockPagedLogs(() => allRows, {
+        pageSize: () => 2,
+        fail: (c) => {
+          if (failHead) return reply(503, { error: { code: "unavailable", message: failHead } });
+          if (failCursor && c.query.get("cursor") === failCursor) {
+            return reply(503, { error: { code: "unavailable", message: "older page busy" } });
+          }
+          return null;
         },
-      ]);
+      });
       const { queryClient } = renderApp("/queries?range=15m&tz=utc");
       await screen.findByText("r-6.example", undefined, T);
       // Load page 2 (rows 4 and 3): rows 2 and 1 remain behind next_cursor "r-3" inside the window.
@@ -1040,12 +891,8 @@ describe("live and paused", () => {
       expect(screen.getByRole("button", { name: "Load older records" })).toBeInTheDocument();
 
       const cached = () => {
-        const entry = queryClient.getQueriesData<InfiniteData<{ items: { id: string }[]; next_cursor: string | null }>>({ queryKey: ["logs"] })[0]?.[1];
-        return {
-          ids: entry?.pages.flatMap((p) => p.items.map((r) => r.id)) ?? [],
-          pages: entry?.pages.length ?? 0,
-          next: entry?.pages.at(-1)?.next_cursor ?? null,
-        };
+        const { ids, pages, next } = cachedLogPages(queryClient);
+        return { ids, pages, next };
       };
 
       // Step 1: advance 30 s (window [01:00:30Z, 01:15:30Z]) with one overlapping new row.
@@ -1078,10 +925,10 @@ describe("live and paused", () => {
       expect(nextErr).toHaveTextContent("older page busy");
       expect(screen.queryByTestId("refetch-error")).toBeNull();
       failCursor = null;
-      const beforeOlderRetry = gets(calls, "/logs").length;
+      const beforeOlderRetry = reads().length;
       await user.click(within(nextErr).getByRole("button", { name: /Retry/ }));
       await screen.findByText("r-3c.example", undefined, T);
-      expect(gets(calls, "/logs").slice(beforeOlderRetry).map((c) => c.query.get("cursor"))).toEqual(["r-3b"]);
+      expect(reads().slice(beforeOlderRetry).map((c) => c.query.get("cursor"))).toEqual(["r-3b"]);
       expect(cached()).toEqual({ ids: ["r-8", "r-7", "r-6", "r-5", "r-4", "r-3b", "r-3c"], pages: 3, next: null });
 
       // Step 3: jump clock so window starts at 01:09:00Z (r-4, r-3b, r-3c all age out; empty boundary
@@ -1138,11 +985,11 @@ describe("live and paused", () => {
       await act(() => vi.advanceTimersByTimeAsync(31_000));
       await waitFor(() => expect(cached()).toEqual({ ids: ["r-10d", "r-10c", "r-10b", "r-10a", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5", "r-4b", "r-4c"], pages: 2, next: "r-4c" }), T);
       // While next_cursor "r-4c" is active, a live poll issues only the head request (no extra boundary probe).
-      const beforeNormalPoll = gets(calls, "/logs").length;
+      const beforeNormalPoll = reads().length;
       allRows = [makeRow(104, "2026-11-25T01:26:10Z", "r-10e"), ...allRows];
       await act(() => vi.advanceTimersByTimeAsync(31_000));
       await screen.findByText("r-10e.example", undefined, T);
-      expect(gets(calls, "/logs").slice(beforeNormalPoll).map((c) => c.query.get("cursor"))).toEqual([null]);
+      expect(reads().slice(beforeNormalPoll).map((c) => c.query.get("cursor"))).toEqual([null]);
 
       // Step 5c (user-initiated Load older exhausts restored cursor "r-4c", then later still-in-window
       // r-4e arrives): preserving the final next-page cursor "r-4c" allows subsequent refreshes to
@@ -1179,17 +1026,11 @@ describe("live and paused", () => {
       await waitFor(() => expect(cached()).toEqual({ ids: ["r-11", "r-10h", "r-10g", "r-10f", "r-10e", "r-10d", "r-10c", "r-10b", "r-10a", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5b"], pages: 2, next: null }), T);
       expect(screen.getByText("r-5b.example")).toBeInTheDocument();
       expect(screen.queryByText("r-5.example")).toBeNull();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+    }));
 
   it("clears a failed focus refresh when reconnect returns identical cached pages", async ({ onTestFinished }) => {
     onTestFinished(() => focusManager.setFocused(undefined));
-    const template = (W5["/logs"] as { items: Rec[] }).items[0]!;
-    const row = (id: string, age: number) => ({
-      ...template, id, qname: `${id}.example`, ts: new Date(Date.now() - age).toISOString(),
-    });
+    const row = (id: string, age: number) => makeLogRow(id, new Date(Date.now() - age).toISOString());
     const first = { items: [row("newer", 2000)], next_cursor: "previous" };
     const last = { items: [row("older", 4000)], next_cursor: null };
     let fail = false;
@@ -1227,47 +1068,25 @@ describe("live and paused", () => {
     await waitFor(() => expect(screen.queryByTestId("refetch-error")).toBeNull());
   });
 
-  it("keeps terminal-tail boundary tracking across successful changed-head and same-head reconnects", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true, now: Date.parse("2026-11-25T01:15:00Z") });
-    try {
+  it("keeps terminal-tail boundary tracking across successful changed-head and same-head reconnects", () =>
+    withFakeClock("2026-11-25T01:15:00Z", async () => {
       const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
-      const template = (W5["/logs"] as { items: Rec[] }).items[0]!;
-      const makeRow = (n: number, tsIso: string, id = `rc-${n}`): Rec => ({ ...template, id, seq: n, qname: `${id}.example`, ts: tsIso });
+      const makeRow = (n: number, tsIso: string, id = `rc-${n}`): Rec => makeLogRow(id, tsIso, { seq: n });
       let allRows: Rec[] = [
         makeRow(6, "2026-11-25T01:14:00Z"),
         makeRow(5, "2026-11-25T01:13:00Z"),
         makeRow(4, "2026-11-25T01:12:00Z"),
         makeRow(3, "2026-11-25T01:02:00Z"),
       ];
-      mockApi([
-        {
-          method: "GET",
-          path: "/logs",
-          body: (c: Call) => {
-            const fromMs = c.query.get("from") ? Date.parse(c.query.get("from")!) : 0;
-            const inRange = [...allRows]
-              .filter((r) => Date.parse(String(r.ts)) >= fromMs)
-              .sort((a, b) => Date.parse(String(b.ts)) - Date.parse(String(a.ts)));
-            const cursor = c.query.get("cursor");
-            const start = cursor ? inRange.findIndex((r) => r.id === cursor) + 1 : 0;
-            const slice = inRange.slice(start, start + 2);
-            const hasMore = start + 2 < inRange.length;
-            return { items: slice, next_cursor: hasMore ? String(slice.at(-1)!.id) : null };
-          },
-        },
-      ]);
+      mockPagedLogs(() => allRows, { pageSize: () => 2 });
       const { queryClient } = renderApp("/queries?range=15m&tz=utc");
       await screen.findByText("rc-6.example", undefined, T);
       await user.click(screen.getByRole("button", { name: "Load older records" }));
       await screen.findByText("rc-3.example", undefined, T);
 
       const cached = () => {
-        const entry = queryClient.getQueriesData<InfiniteData<{ items: { id: string }[]; next_cursor: string | null }>>({ queryKey: ["logs"] })[0]?.[1];
-        return {
-          ids: entry?.pages.flatMap((p) => p.items.map((r) => r.id)) ?? [],
-          pageParams: entry?.pageParams ?? [],
-          next: entry?.pages.at(-1)?.next_cursor ?? null,
-        };
+        const { ids, pageParams, next } = cachedLogPages(queryClient);
+        return { ids, pageParams, next };
       };
 
       // Age out rc-3 (01:02Z) to enter terminal-tail tracking on the live Query instance.
@@ -1299,10 +1118,7 @@ describe("live and paused", () => {
       await act(() => vi.advanceTimersByTimeAsync(31_000));
       await screen.findByText("rc-4c.example", undefined, T);
       await waitFor(() => expect(cached()).toEqual({ ids: ["rc-7", "rc-6", "rc-5", "rc-4", "rc-4b", "rc-4c"], pageParams: [undefined, "rc-6", "rc-4"], next: null }), T);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+    }));
 });
 
 describe("a record (GET logs/{id})", () => {

@@ -32,6 +32,76 @@ const data = (...pages: P[]): InfiniteData<P, string | undefined> => ({ pages, p
 const rows = (d: InfiniteData<P>) => d.pages.flatMap((p) => p.items.map((r) => r.id));
 const byId = (r: { id: string }) => r.id;
 
+function makePagedClient() {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 15_000 } } });
+  const wrapper = ({ children }: { children: React.ReactNode }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>;
+  return { qc, wrapper };
+}
+
+function staleRefocus(qc: QueryClient, queryKey: readonly unknown[]) {
+  act(() => void qc.invalidateQueries({ queryKey, refetchType: "none" }));
+  refocus();
+}
+
+async function mountTwoPages<Page extends { items: unknown[]; next_cursor?: string | null }, S = undefined>(
+  wrapper: ({ children }: { children: React.ReactNode }) => React.ReactNode,
+  opts: Parameters<typeof usePagedList<Page, S>>[0],
+) {
+  const rendered = renderHook(() => usePagedList(opts), { wrapper });
+  await waitFor(() => expect(rendered.result.current.data?.pages).toHaveLength(1));
+  await act(() => rendered.result.current.fetchNextPage());
+  await waitFor(() => expect(rendered.result.current.data?.pages).toHaveLength(2));
+  return rendered;
+}
+
+async function mountPausedBoundaryFixture(
+  queryKey: readonly unknown[],
+  opts: { onOlderCursor?: () => Promise<P>; onDeferredHead?: () => Promise<P> } = {},
+) {
+  const { qc, wrapper } = makePagedClient();
+  let minId = 1;
+  let releaseBoundary: ((p: P) => void) | undefined;
+  const fetchPage = (cursor: string | undefined): Promise<P> => {
+    if (!cursor) {
+      if (minId === 3 && opts.onDeferredHead) return opts.onDeferredHead();
+      return Promise.resolve(minId === 1 ? page(["4", "3"], "c3") : page(["5", "4"], "c4"));
+    }
+    if (cursor === "c3" && minId === 1) return Promise.resolve(page(["2", "1"], "c1"));
+    if (cursor === "c1" && opts.onOlderCursor) return opts.onOlderCursor();
+    return new Promise<P>((resolve) => {
+      releaseBoundary = resolve;
+    });
+  };
+  const mounted = await mountTwoPages(wrapper, {
+    queryKey,
+    fetchPage,
+    rowKey: byId,
+    snapshot: () => minId,
+    keep: (m) => (r) => Number(r.id) >= m,
+  });
+  const pauseBoundary = async () => {
+    releaseBoundary = undefined;
+    minId = 2;
+    staleRefocus(qc, queryKey);
+    await waitFor(() => expect(releaseBoundary).toBeDefined());
+  };
+  const resolveBoundary = async (p: P) => {
+    await act(async () => {
+      releaseBoundary?.(p);
+    });
+  };
+  return {
+    qc,
+    ...mounted,
+    setMinId: (n: number) => {
+      minId = n;
+    },
+    pauseBoundary,
+    resolveBoundary,
+    cachedQuery: () => qc.getQueryCache().get(hashKey(queryKey))!,
+  };
+}
+
 // ---------------------------------------------------------------------------------------------
 // G2
 
@@ -163,20 +233,15 @@ describe("a paged list past its first page still shows new rows, reading only it
   });
 
   it("cancels a first-page read still out when the list goes (usePagedList)", async () => {
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 15_000 } } });
+    const { qc, wrapper } = makePagedClient();
     const signals: AbortSignal[] = [];
     const fetchPage = (cursor: string | undefined, signal: AbortSignal): Promise<P> => {
       if (cursor) return Promise.resolve(page(["1"], null));
       signals.push(signal);
       return signals.length === 1 ? Promise.resolve(page(["2"], "c1")) : new Promise<P>(() => undefined);
     };
-    const wrapper = ({ children }: { children: React.ReactNode }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>;
-    const { result, unmount } = renderHook(() => usePagedList({ queryKey: ["list"], fetchPage, rowKey: byId }), { wrapper });
-    await waitFor(() => expect(result.current.data?.pages).toHaveLength(1));
-    await act(() => result.current.fetchNextPage());
-    await waitFor(() => expect(result.current.data?.pages).toHaveLength(2));
-    act(() => void qc.invalidateQueries({ queryKey: ["list"], refetchType: "none" }));
-    refocus();
+    const { unmount } = await mountTwoPages(wrapper, { queryKey: ["list"], fetchPage, rowKey: byId });
+    staleRefocus(qc, ["list"]);
     expect(signals).toHaveLength(2);
     expect(signals[1]!.aborted).toBe(false);
     unmount();
@@ -185,66 +250,38 @@ describe("a paged list past its first page still shows new rows, reading only it
   });
 
   it("drops a pending boundary response if the query was cleared or updated in the same millisecond (usePagedList)", async () => {
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 15_000 } } });
-    let minId = 1;
-    let releaseBoundary: ((p: P) => void) | undefined;
-    const fetchPage = (cursor: string | undefined): Promise<P> => {
-      if (!cursor) return Promise.resolve(minId === 1 ? page(["4", "3"], "c3") : page(["5", "4"], "c4"));
-      if (cursor === "c3" && minId === 1) return Promise.resolve(page(["2", "1"], "c1"));
-      return new Promise<P>((resolve) => {
-        releaseBoundary = resolve;
-      });
-    };
-    const wrapper = ({ children }: { children: React.ReactNode }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>;
-    const { result, unmount } = renderHook(
-      () => usePagedList({ queryKey: ["bounded"], fetchPage, rowKey: byId, snapshot: () => minId, keep: (m) => (r) => Number(r.id) >= m }),
-      { wrapper },
-    );
-    await waitFor(() => expect(result.current.data?.pages).toHaveLength(1));
-    await act(() => result.current.fetchNextPage());
-    await waitFor(() => expect(result.current.data?.pages).toHaveLength(2));
+    const fx = await mountPausedBoundaryFixture(["bounded"]);
 
-    // Trigger a boundary revalidation that waits on releaseBoundary, then commit newer data at the
+    // Trigger a boundary revalidation that waits while in flight, then commit newer data at the
     // exact same millisecond (same dataUpdatedAt, higher dataUpdateCount).
-    minId = 2;
-    act(() => void qc.invalidateQueries({ queryKey: ["bounded"], refetchType: "none" }));
-    refocus();
-    await waitFor(() => expect(releaseBoundary).toBeDefined());
-    const cachedQuery = qc.getQueryCache().get(hashKey(["bounded"]))!;
+    await fx.pauseBoundary();
+    const cachedQuery = fx.cachedQuery();
     const prevAt = cachedQuery.state.dataUpdatedAt;
     const prevCount = cachedQuery.state.dataUpdateCount;
     act(() => {
-      qc.setQueryData(["bounded"], data(page(["99", "98"], null)), { updatedAt: prevAt });
+      fx.qc.setQueryData(["bounded"], data(page(["99", "98"], null)), { updatedAt: prevAt });
     });
     expect(cachedQuery.state.dataUpdatedAt).toBe(prevAt);
     expect(cachedQuery.state.dataUpdateCount).toBe(prevCount + 1);
-    await act(async () => {
-      releaseBoundary?.(page(["2"], null));
-    });
-    expect(rows(qc.getQueryData(["bounded"])!)).toEqual(["99", "98"]);
+    await fx.resolveBoundary(page(["2"], null));
+    expect(rows(fx.qc.getQueryData(["bounded"])!)).toEqual(["99", "98"]);
 
     // Now test eviction/clear: start another pending boundary read, clear the cache, then resolve it.
-    releaseBoundary = undefined;
-    minId = 1;
+    fx.setMinId(1);
     act(() => {
-      qc.setQueryData(["bounded"], data(page(["4", "3"], "c3"), page(["2", "1"], "c1")));
+      fx.qc.setQueryData(["bounded"], data(page(["4", "3"], "c3"), page(["2", "1"], "c1")));
     });
-    minId = 2;
-    act(() => void qc.invalidateQueries({ queryKey: ["bounded"], refetchType: "none" }));
-    refocus();
-    await waitFor(() => expect(releaseBoundary).toBeDefined());
+    await fx.pauseBoundary();
     act(() => {
-      qc.clear();
+      fx.qc.clear();
     });
-    await act(async () => {
-      releaseBoundary?.(page(["2"], null));
-    });
-    expect(qc.getQueryCache().findAll({ queryKey: ["bounded"] })).toHaveLength(0);
-    unmount();
+    await fx.resolveBoundary(page(["2"], null));
+    expect(fx.qc.getQueryCache().findAll({ queryKey: ["bounded"] })).toHaveLength(0);
+    fx.unmount();
   });
 
   it("lets non-bounded lists (such as active allows) replace a collapsed single page so removed rows disappear", async () => {
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 15_000 } } });
+    const { qc, wrapper } = makePagedClient();
     let phase = 0;
     const fetchPage = (cursor: string | undefined): Promise<P> => {
       if (cursor) return Promise.resolve(page(["3", "2", "1"], "c1"));
@@ -254,109 +291,74 @@ describe("a paged list past its first page still shows new rows, reading only it
       // Phase 2: "1" also expired on core, while "7" arrived; a single-page refetch must replace page 0 cleanly.
       return Promise.resolve(page(["7", "6", "5"], "after-5"));
     };
-    const wrapper = ({ children }: { children: React.ReactNode }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>;
-    const { result, unmount } = renderHook(() => usePagedList({ queryKey: ["allows"], fetchPage, rowKey: byId }), { wrapper });
-    await waitFor(() => expect(result.current.data?.pages).toHaveLength(1));
-    await act(() => result.current.fetchNextPage());
-    await waitFor(() => expect(result.current.data?.pages).toHaveLength(2));
+    const { result, unmount } = await mountTwoPages(wrapper, { queryKey: ["allows"], fetchPage, rowKey: byId });
 
     phase = 1;
-    act(() => void qc.invalidateQueries({ queryKey: ["allows"], refetchType: "none" }));
-    refocus();
+    staleRefocus(qc, ["allows"]);
     await waitFor(() => expect(rows(result.current.data!)).toEqual(["6", "5", "2", "1"]));
     expect(result.current.data!.pages).toHaveLength(1);
 
     phase = 2;
-    act(() => void qc.invalidateQueries({ queryKey: ["allows"], refetchType: "none" }));
-    refocus();
+    staleRefocus(qc, ["allows"]);
     await waitFor(() => expect(rows(result.current.data!)).toEqual(["7", "6", "5"]));
     unmount();
     qc.clear();
   });
 
   it("preserves a newer pagination error when a pending head or boundary refresh settles (usePagedList)", async () => {
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 15_000 } } });
-    let minId = 1;
     let failOlder = true;
-    let releaseBoundary: ((p: P) => void) | undefined;
     let rejectHead: ((err: Error) => void) | undefined;
-    const fetchPage = (cursor: string | undefined): Promise<P> => {
-      if (!cursor) {
-        if (minId === 3) {
-          return new Promise<P>((_, reject) => {
-            rejectHead = reject;
-          });
-        }
-        return Promise.resolve(minId === 1 ? page(["4", "3"], "c3") : page(["5", "4"], "c4"));
-      }
-      if (cursor === "c3" && minId === 1) return Promise.resolve(page(["2", "1"], "c1"));
-      if (cursor === "c1") {
-        return failOlder ? Promise.reject(new Error("older page unavailable")) : Promise.resolve(page(["0"], null));
-      }
-      return new Promise<P>((resolve) => {
-        releaseBoundary = resolve;
-      });
-    };
-    const wrapper = ({ children }: { children: React.ReactNode }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>;
-    const { result, unmount } = renderHook(
-      () => usePagedList({ queryKey: ["bounded-err"], fetchPage, rowKey: byId, snapshot: () => minId, keep: (m) => (r) => Number(r.id) >= m }),
-      { wrapper },
-    );
-    await waitFor(() => expect(result.current.data?.pages).toHaveLength(1));
-    await act(() => result.current.fetchNextPage());
-    await waitFor(() => expect(result.current.data?.pages).toHaveLength(2));
+    const fx = await mountPausedBoundaryFixture(["bounded-err"], {
+      onOlderCursor: () => (failOlder ? Promise.reject(new Error("older page unavailable")) : Promise.resolve(page(["0"], null))),
+      onDeferredHead: () =>
+        new Promise<P>((_, reject) => {
+          rejectHead = reject;
+        }),
+    });
 
-    // Start a boundary revalidation that pauses while in flight.
-    minId = 2;
-    act(() => void qc.invalidateQueries({ queryKey: ["bounded-err"], refetchType: "none" }));
-    refocus();
-    await waitFor(() => expect(releaseBoundary).toBeDefined());
-
-    // While the boundary read is pending, user-initiated Load older fails (errorUpdateCount advances
-    // while dataUpdatedAt and dataUpdateCount stay unchanged).
-    const cachedQuery = qc.getQueryCache().get(hashKey(["bounded-err"]))!;
+    // Start a boundary revalidation that pauses while in flight; while pending, user-initiated
+    // Load older fails (errorUpdateCount advances while dataUpdatedAt and dataUpdateCount stay unchanged).
+    await fx.pauseBoundary();
+    const cachedQuery = fx.cachedQuery();
     const prevAt = cachedQuery.state.dataUpdatedAt;
     const prevCount = cachedQuery.state.dataUpdateCount;
-    await act(() => result.current.fetchNextPage());
-    await waitFor(() => expect(result.current.isFetchNextPageError).toBe(true));
-    expect(result.current.error?.message).toBe("older page unavailable");
+    await act(() => fx.result.current.fetchNextPage());
+    await waitFor(() => expect(fx.result.current.isFetchNextPageError).toBe(true));
+    expect(fx.result.current.error?.message).toBe("older page unavailable");
     expect(cachedQuery.state.dataUpdatedAt).toBe(prevAt);
     expect(cachedQuery.state.dataUpdateCount).toBe(prevCount);
     expect(cachedQuery.state.errorUpdateCount).toBe(1);
 
     // Settling the older boundary response must not overwrite data or clear the pagination error.
-    await act(async () => {
-      releaseBoundary?.(page(["2"], null));
-    });
-    expect(rows(result.current.data!)).toEqual(["4", "3", "2", "1"]);
-    expect(result.current.isFetchNextPageError).toBe(true);
-    expect(result.current.error?.message).toBe("older page unavailable");
+    await fx.resolveBoundary(page(["2"], null));
+    expect(rows(fx.result.current.data!)).toEqual(["4", "3", "2", "1"]);
+    expect(fx.result.current.isFetchNextPageError).toBe(true);
+    expect(fx.result.current.error?.message).toBe("older page unavailable");
 
     // A pending head rejection that settles after another pagination error also leaves the pagination error intact.
-    minId = 3;
-    act(() => void qc.invalidateQueries({ queryKey: ["bounded-err"], refetchType: "none" }));
-    refocus();
+    fx.setMinId(3);
+    staleRefocus(fx.qc, ["bounded-err"]);
     await waitFor(() => expect(rejectHead).toBeDefined());
-    await act(() => result.current.fetchNextPage());
+    await act(() => fx.result.current.fetchNextPage());
     await waitFor(() => expect(cachedQuery.state.errorUpdateCount).toBe(2));
     await act(async () => {
       rejectHead?.(new Error("head refresh failed"));
     });
-    expect(result.current.isFetchNextPageError).toBe(true);
-    expect(result.current.error?.message).toBe("older page unavailable");
+    expect(fx.result.current.isFetchNextPageError).toBe(true);
+    expect(fx.result.current.error?.message).toBe("older page unavailable");
 
     // Retrying Load older still reads only that older page and clears the pagination error.
     failOlder = false;
-    await act(() => result.current.fetchNextPage());
-    await waitFor(() => expect(rows(result.current.data!)).toEqual(["4", "3", "2", "1", "0"]));
-    expect(result.current.error).toBeNull();
-    expect(result.current.isFetchNextPageError).toBe(false);
-    unmount();
-    qc.clear();
+    await act(() => fx.result.current.fetchNextPage());
+    await waitFor(() => expect(rows(fx.result.current.data!)).toEqual(["4", "3", "2", "1", "0"]));
+    expect(fx.result.current.error).toBeNull();
+    expect(fx.result.current.isFetchNextPageError).toBe(false);
+    fx.unmount();
+    fx.qc.clear();
   });
 
   it("preserves terminal-tail tracking across changed-head and same-head reconnects, error/retry, and isolates eviction, keys, and unbounded lists (usePagedList)", async () => {
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 15_000 } } });
+    const { qc, wrapper } = makePagedClient();
     type Item = { id: string; score: number };
     type Page = { items: Item[]; next_cursor: string | null };
     const item = (id: string, score: number): Item => ({ id, score });
@@ -375,27 +377,20 @@ describe("a paged list past its first page still shows new rows, reading only it
       const hasMore = start + 2 < inWindow.length;
       return Promise.resolve({ items: slice, next_cursor: hasMore ? slice.at(-1)!.id : null });
     };
-    const wrapper = ({ children }: { children: React.ReactNode }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>;
+    const boundedOpts = (queryKey: readonly unknown[]) => ({
+      queryKey,
+      fetchPage,
+      rowKey: (r: Item) => r.id,
+      snapshot: () => minScore,
+      keep: (m: number) => (r: Item) => r.score >= m,
+    });
 
-    const { result, unmount } = renderHook(
-      () =>
-        usePagedList({
-          queryKey: ["bounded-tail", "a"],
-          fetchPage,
-          rowKey: (r) => r.id,
-          snapshot: () => minScore,
-          keep: (m) => (r) => r.score >= m,
-        }),
-      { wrapper },
-    );
-    await waitFor(() => expect(ids(result.current.data!)).toEqual(["6", "5"]));
-    await act(() => result.current.fetchNextPage());
-    await waitFor(() => expect(ids(result.current.data!)).toEqual(["6", "5", "4", "3"]));
+    const { result, unmount } = await mountTwoPages(wrapper, boundedOpts(["bounded-tail", "a"]));
+    expect(ids(result.current.data!)).toEqual(["6", "5", "4", "3"]);
 
     // Prune "3" (score 30 < 40) to enter terminal-tail tracking on this Query instance.
     minScore = 40;
-    act(() => void qc.invalidateQueries({ queryKey: ["bounded-tail", "a"], refetchType: "none" }));
-    refocus();
+    staleRefocus(qc, ["bounded-tail", "a"]);
     await waitFor(() => expect(ids(result.current.data!)).toEqual(["6", "5", "4"]));
     const beforeChangedReconnectPage0 = result.current.data!.pages[0];
 
@@ -410,14 +405,12 @@ describe("a paged list past its first page still shows new rows, reading only it
     // Late in-window "4b" arrives below "4": refocus re-reads current last cursor "6" and restores cursor "4".
     store = [...store, item("4b", 40 - 0.1)];
     minScore = 39;
-    act(() => void qc.invalidateQueries({ queryKey: ["bounded-tail", "a"], refetchType: "none" }));
-    refocus();
+    staleRefocus(qc, ["bounded-tail", "a"]);
     await waitFor(() => expect(result.current.data!.pages.at(-1)!.next_cursor).toBe("4"));
 
     // Normal pagination while next_cursor "4" is active: refocus reads only head (no extra boundary fetch).
     const beforeNormal = seenCursors.length;
-    act(() => void qc.invalidateQueries({ queryKey: ["bounded-tail", "a"], refetchType: "none" }));
-    refocus();
+    staleRefocus(qc, ["bounded-tail", "a"]);
     await waitFor(() => expect(seenCursors.length).toBeGreaterThan(beforeNormal));
     expect(seenCursors.slice(beforeNormal)).toEqual([undefined]);
 
@@ -430,8 +423,7 @@ describe("a paged list past its first page still shows new rows, reading only it
     await act(() => qc.invalidateQueries({ queryKey: ["bounded-tail", "a"] }));
     await waitFor(() => expect(qc.isFetching()).toBe(0));
     store = [...store, item("4c", 39.5)];
-    act(() => void qc.invalidateQueries({ queryKey: ["bounded-tail", "a"], refetchType: "none" }));
-    refocus();
+    staleRefocus(qc, ["bounded-tail", "a"]);
     await waitFor(() => expect(ids(result.current.data!)).toEqual(["7", "6", "5", "4", "4b", "4c"]));
 
     // 3. Reconnect error + Retry preserves bounded depth, clears the error, and retains tail tracking.
@@ -447,67 +439,25 @@ describe("a paged list past its first page still shows new rows, reading only it
     expect(result.current.data!.pages.at(-1)!.next_cursor).toBe("4c");
     unmount();
 
-    // 4. Key isolation: a sibling bounded query key that never pruned does not inherit tail tracking.
+    const assertSingleHeadOnRefocus = async (queryKey: readonly unknown[], isBounded: boolean) => {
+      const mounted = isBounded
+        ? await mountTwoPages(wrapper, boundedOpts(queryKey))
+        : await mountTwoPages(wrapper, { queryKey, fetchPage, rowKey: (r: Item) => r.id });
+      expect(ids(mounted.result.current.data!)).toEqual(["6", "5", "4"]);
+      const before = seenCursors.length;
+      staleRefocus(qc, queryKey);
+      await waitFor(() => expect(seenCursors.length).toBeGreaterThan(before));
+      expect(seenCursors.slice(before)).toEqual([undefined]);
+      mounted.unmount();
+    };
+
+    // 4. Key isolation, 5. eviction isolation, and 6. ordinary unbounded lists never inherit tail tracking.
     store = [item("6", 60), item("5", 50), item("4", 40)];
     minScore = 30;
-    const sibling = renderHook(
-      () =>
-        usePagedList({
-          queryKey: ["bounded-tail", "b"],
-          fetchPage,
-          rowKey: (r) => r.id,
-          snapshot: () => minScore,
-          keep: (m) => (r) => r.score >= m,
-        }),
-      { wrapper },
-    );
-    await waitFor(() => expect(ids(sibling.result.current.data!)).toEqual(["6", "5"]));
-    await act(() => sibling.result.current.fetchNextPage());
-    await waitFor(() => expect(ids(sibling.result.current.data!)).toEqual(["6", "5", "4"]));
-    const beforeSibling = seenCursors.length;
-    act(() => void qc.invalidateQueries({ queryKey: ["bounded-tail", "b"], refetchType: "none" }));
-    refocus();
-    await waitFor(() => expect(seenCursors.length).toBeGreaterThan(beforeSibling));
-    expect(seenCursors.slice(beforeSibling)).toEqual([undefined]);
-    sibling.unmount();
-
-    // 5. Eviction isolation: removing key "a" drops its Query instance's tail tracking cleanly.
+    await assertSingleHeadOnRefocus(["bounded-tail", "b"], true);
     act(() => qc.removeQueries({ queryKey: ["bounded-tail", "a"] }));
-    const freshA = renderHook(
-      () =>
-        usePagedList({
-          queryKey: ["bounded-tail", "a"],
-          fetchPage,
-          rowKey: (r) => r.id,
-          snapshot: () => minScore,
-          keep: (m) => (r) => r.score >= m,
-        }),
-      { wrapper },
-    );
-    await waitFor(() => expect(ids(freshA.result.current.data!)).toEqual(["6", "5"]));
-    await act(() => freshA.result.current.fetchNextPage());
-    await waitFor(() => expect(ids(freshA.result.current.data!)).toEqual(["6", "5", "4"]));
-    const beforeFreshA = seenCursors.length;
-    act(() => void qc.invalidateQueries({ queryKey: ["bounded-tail", "a"], refetchType: "none" }));
-    refocus();
-    await waitFor(() => expect(seenCursors.length).toBeGreaterThan(beforeFreshA));
-    expect(seenCursors.slice(beforeFreshA)).toEqual([undefined]);
-    freshA.unmount();
-
-    // 6. Ordinary unbounded list never enters tail tracking and reads only head past page 1.
-    const unbounded = renderHook(
-      () => usePagedList({ queryKey: ["unbounded-list"], fetchPage, rowKey: (r) => r.id }),
-      { wrapper },
-    );
-    await waitFor(() => expect(ids(unbounded.result.current.data!)).toEqual(["6", "5"]));
-    await act(() => unbounded.result.current.fetchNextPage());
-    await waitFor(() => expect(ids(unbounded.result.current.data!)).toEqual(["6", "5", "4"]));
-    const beforeUnbounded = seenCursors.length;
-    act(() => void qc.invalidateQueries({ queryKey: ["unbounded-list"], refetchType: "none" }));
-    refocus();
-    await waitFor(() => expect(seenCursors.length).toBeGreaterThan(beforeUnbounded));
-    expect(seenCursors.slice(beforeUnbounded)).toEqual([undefined]);
-    unbounded.unmount();
+    await assertSingleHeadOnRefocus(["bounded-tail", "a"], true);
+    await assertSingleHeadOnRefocus(["unbounded-list"], false);
     qc.clear();
   });
 

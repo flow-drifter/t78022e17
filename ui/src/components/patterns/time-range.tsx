@@ -168,6 +168,103 @@ export interface TimeRangeBarProps {
   className?: string;
 }
 
+function maxRetentionSeconds(retention: Retention[]): number | null {
+  let max: number | null = null;
+  for (const r of retention) {
+    if (r.seconds === null) return null;
+    if (max === null || r.seconds > max) max = r.seconds;
+  }
+  return max;
+}
+
+function PresetList({
+  presets,
+  value,
+  retentionS,
+  onSelect,
+}: {
+  presets: readonly RelativePreset[];
+  value: TimeRange;
+  retentionS: number | null;
+  onSelect: (p: RelativePreset) => void;
+}) {
+  return (
+    <ul>
+      {presets.map((p) => {
+        const available = presetAvailable(p, retentionS);
+        const active = value.kind === "relative" && value.preset === p;
+        return (
+          <li key={p}>
+            <button
+              type="button"
+              disabled={!available}
+              aria-pressed={active}
+              onClick={() => onSelect(p)}
+              className={cn(
+                "flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-body hover:bg-accent disabled:cursor-not-allowed disabled:text-muted-foreground disabled:hover:bg-transparent",
+                active && "bg-accent font-medium",
+              )}
+            >
+              <span>{presetLabel(p)}</span>
+              {active && <CheckIcon className="size-3.5" aria-hidden />}
+              {!available && retentionS !== null && <span className="text-caption">kept {spanText(retentionS)}</span>}
+            </button>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+function RangeModeControl({
+  value,
+  following,
+  onFollowingChange,
+}: {
+  value: TimeRange;
+  following: boolean;
+  onFollowingChange?: (following: boolean) => void;
+}) {
+  if (value.kind !== "relative") {
+    return (
+      <span className="inline-flex items-center gap-1 px-1 text-small text-muted-foreground" title="An exact interval never moves.">
+        <PinIcon className="size-3.5" aria-hidden /> Pinned
+      </span>
+    );
+  }
+  if (!onFollowingChange) {
+    return (
+      <span className="inline-flex items-center gap-1 px-1 text-small text-muted-foreground" title="These figures are always read up to now; the page reads them again as time passes." data-slot="range-mode">
+        <PlayIcon className="size-3.5" aria-hidden /> Ends now
+      </span>
+    );
+  }
+  const title = following
+    ? "The window moves forward as time passes and new data is read. Pause to hold this interval."
+    : "Held at this interval: nothing newer is read. Resume to follow new data.";
+  return (
+    <Button type="button" variant="ghost" size="sm" aria-pressed={following} onClick={() => onFollowingChange(!following)} title={title} className="font-normal" data-slot="range-mode">
+      {following ? <PauseIcon aria-hidden /> : <PlayIcon aria-hidden />}
+      {following ? "Live" : "Paused"}
+    </Button>
+  );
+}
+
+function RetentionGapNotice({ gap, zone }: { gap: Retention & { cov: ReturnType<typeof coverage> }; zone: Zone }) {
+  if (gap.cov.state === "full") return null;
+  const kept = spanText(gap.seconds ?? 0);
+  const at = formatInstant(gap.cov.retainedFrom, zone);
+  const message =
+    gap.cov.state === "none"
+      ? `Nothing in this interval is retained in ${gap.what}: it keeps ${kept}, back to ${at}.`
+      : `${capital(gap.what)} before ${at} is not retained (kept for ${kept}); the start of this interval is missing there.`;
+  return (
+    <p role="status" className="basis-full text-small text-attention-foreground" data-slot="range-coverage" data-source={gap.source}>
+      {message}
+    </p>
+  );
+}
+
 /**
  * The shared time-range control (DESIGN §6.1; #123, #130): relative presets, calendar shortcuts
  * and an exact interval with seconds; the active timezone; whether the range is moving, paused
@@ -180,10 +277,11 @@ export function TimeRangeBar({ value, onChange, zone, onZoneChange, resolved, fo
   const clock = useNow();
   const rangeKey = value.kind === "relative" ? value.preset : `${value.from}/${value.to}`;
   // A preset is offered while any source still holds that much; each source's own gap is said below.
-  const retentionS = retention.some((r) => r.seconds === null) ? null : retention.reduce<number | null>((m, r) => (m === null || (r.seconds ?? 0) > m ? r.seconds : m), null);
+  const retentionS = maxRetentionSeconds(retention);
   const gaps = retention.map((r) => ({ ...r, cov: coverage(resolved, r.seconds, clock) })).filter((r) => r.cov.state !== "full");
   const copy = async (r: TimeRange, what: string) => {
-    const href = router.buildLocation({ to: ".", search: ((prev: Record<string, unknown>) => ({ ...prev, window: undefined, ...(linkSearch ? linkSearch(r) : rangeSearch(r)) })) as never }).href;
+    const nextSearch = linkSearch ? linkSearch(r) : rangeSearch(r);
+    const href = router.buildLocation({ to: ".", search: ((prev: Record<string, unknown>) => ({ ...prev, window: undefined, ...nextSearch })) as never }).href;
     try {
       await navigator.clipboard.writeText(new URL(href, window.location.origin).toString());
       toast.success(`Copied a link to ${what}`);
@@ -191,6 +289,7 @@ export function TimeRangeBar({ value, onChange, zone, onZoneChange, resolved, fo
       toast.error("Could not copy the link");
     }
   };
+  const showEndDate = toInputValue(resolved.from, zone).slice(0, 10) !== toInputValue(resolved.to, zone).slice(0, 10);
   return (
     <div className={cn("flex flex-wrap items-center gap-x-2 gap-y-1.5", className)} data-slot="time-range">
       <Popover open={open} onOpenChange={setOpen}>
@@ -205,33 +304,15 @@ export function TimeRangeBar({ value, onChange, zone, onZoneChange, resolved, fo
           <div className="grid gap-0 sm:grid-cols-[11rem_1fr]">
             <div className="border-b p-2 sm:border-r sm:border-b-0">
               <div className="px-2 pb-1 text-caption font-medium text-muted-foreground">Moving window</div>
-              <ul>
-                {presets.map((p) => {
-                  const available = presetAvailable(p, retentionS);
-                  const active = value.kind === "relative" && value.preset === p;
-                  return (
-                    <li key={p}>
-                      <button
-                        type="button"
-                        disabled={!available}
-                        aria-pressed={active}
-                        onClick={() => {
-                          onChange({ kind: "relative", preset: p });
-                          setOpen(false);
-                        }}
-                        className={cn(
-                          "flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-body hover:bg-accent disabled:cursor-not-allowed disabled:text-muted-foreground disabled:hover:bg-transparent",
-                          active && "bg-accent font-medium",
-                        )}
-                      >
-                        <span>{presetLabel(p)}</span>
-                        {active && <CheckIcon className="size-3.5" aria-hidden />}
-                        {!available && retentionS !== null && <span className="text-caption">kept {spanText(retentionS)}</span>}
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
+              <PresetList
+                presets={presets}
+                value={value}
+                retentionS={retentionS}
+                onSelect={(p) => {
+                  onChange({ kind: "relative", preset: p });
+                  setOpen(false);
+                }}
+              />
             </div>
             <div className="space-y-3 p-3">
               {absolute ? (
@@ -278,50 +359,21 @@ export function TimeRangeBar({ value, onChange, zone, onZoneChange, resolved, fo
         </PopoverContent>
       </Popover>
 
-      {value.kind === "relative" && !onFollowingChange ? (
-        <span className="inline-flex items-center gap-1 px-1 text-small text-muted-foreground" title="These figures are always read up to now; the page reads them again as time passes." data-slot="range-mode">
-          <PlayIcon className="size-3.5" aria-hidden /> Ends now
-        </span>
-      ) : value.kind === "relative" ? (
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          aria-pressed={following}
-          onClick={() => onFollowingChange?.(!following)}
-          title={following ? "The window moves forward as time passes and new data is read. Pause to hold this interval." : "Held at this interval: nothing newer is read. Resume to follow new data."}
-          className="font-normal"
-          data-slot="range-mode"
-        >
-          {following ? <PauseIcon aria-hidden /> : <PlayIcon aria-hidden />}
-          {following ? "Live" : "Paused"}
-        </Button>
-      ) : (
-        <span className="inline-flex items-center gap-1 px-1 text-small text-muted-foreground" title="An exact interval never moves.">
-          <PinIcon className="size-3.5" aria-hidden /> Pinned
-        </span>
-      )}
+      <RangeModeControl value={value} following={following} onFollowingChange={onFollowingChange} />
 
       <span className="text-small text-muted-foreground" data-slot="range-resolved">
         {value.kind === "relative" && (
           <>
-            {formatInstant(resolved.from, zone)} – {formatInstant(resolved.to, zone, { date: toInputValue(resolved.from, zone).slice(0, 10) !== toInputValue(resolved.to, zone).slice(0, 10) })}
+            {formatInstant(resolved.from, zone)} – {formatInstant(resolved.to, zone, { date: showEndDate })}
             {" · "}
           </>
         )}
         {spanText((resolved.to.getTime() - resolved.from.getTime()) / 1000)} · {zoneLabel(zone, resolved.to)}
       </span>
 
-      {gaps.map(
-        (g) =>
-          g.cov.state !== "full" && (
-            <p key={g.source} role="status" className="basis-full text-small text-attention-foreground" data-slot="range-coverage" data-source={g.source}>
-              {g.cov.state === "none"
-                ? `Nothing in this interval is retained in ${g.what}: it keeps ${spanText(g.seconds ?? 0)}, back to ${formatInstant(g.cov.retainedFrom, zone)}.`
-                : `${capital(g.what)} before ${formatInstant(g.cov.retainedFrom, zone)} is not retained (kept for ${spanText(g.seconds ?? 0)}); the start of this interval is missing there.`}
-            </p>
-          ),
-      )}
+      {gaps.map((g) => (
+        <RetentionGapNotice key={g.source} gap={g} zone={zone} />
+      ))}
     </div>
   );
 }
@@ -344,6 +396,42 @@ function convertField(field: DraftField, fromZone: Zone, toZone: Zone): DraftFie
   return date ? makeField(date, toZone) : { text: field.text, instant: null };
 }
 
+function resolveDraftField(field: DraftField, zone: Zone) {
+  return field.instant ? { date: field.instant, adjusted: false, ambiguous: false } : fromInputValue(field.text, zone);
+}
+
+function pickFlaggedEndpoint(fromFlag: boolean, toFlag: boolean): "From" | "To" | null {
+  if (fromFlag) return "From";
+  if (toFlag) return "To";
+  return null;
+}
+
+function validateExactDraft(
+  f: ReturnType<typeof fromInputValue>,
+  t: ReturnType<typeof fromInputValue>,
+): { problem: string | null; adjusted: "From" | "To" | null; twice: "From" | "To" | null } {
+  if (!f) return { problem: "From is not a date and time.", adjusted: null, twice: null };
+  if (!t) return { problem: "To is not a date and time.", adjusted: null, twice: null };
+  if (f.date.getTime() >= t.date.getTime()) return { problem: "To must be after From.", adjusted: null, twice: null };
+  return {
+    problem: null,
+    adjusted: pickFlaggedEndpoint(f.adjusted, t.adjusted),
+    twice: pickFlaggedEndpoint(f.ambiguous, t.ambiguous),
+  };
+}
+
+function syncFieldsForZone(
+  from: DraftField,
+  to: DraftField,
+  dirty: boolean,
+  resolved: Resolved,
+  prevZone: Zone,
+  nextZone: Zone,
+): [DraftField, DraftField] {
+  if (!dirty) return [makeField(resolved.from, nextZone), makeField(resolved.to, nextZone)];
+  return [convertField(from, prevZone, nextZone), convertField(to, prevZone, nextZone)];
+}
+
 function ExactForm({ resolved, zone, onApply }: { resolved: Resolved; zone: Zone; onApply: (r: TimeRange) => void }) {
   const [from, setFrom] = React.useState<DraftField>(() => makeField(resolved.from, zone));
   const [to, setTo] = React.useState<DraftField>(() => makeField(resolved.to, zone));
@@ -351,20 +439,14 @@ function ExactForm({ resolved, zone, onApply }: { resolved: Resolved; zone: Zone
   const [shownZone, setShownZone] = React.useState(zone);
   if (shownZone !== zone) {
     setShownZone(zone);
-    if (!dirty) {
-      setFrom(makeField(resolved.from, zone));
-      setTo(makeField(resolved.to, zone));
-    } else {
-      setFrom(convertField(from, shownZone, zone));
-      setTo(convertField(to, shownZone, zone));
-    }
+    const [nextFrom, nextTo] = syncFieldsForZone(from, to, dirty, resolved, shownZone, zone);
+    setFrom(nextFrom);
+    setTo(nextTo);
   }
   const id = React.useId();
-  const f = from.instant ? { date: from.instant, adjusted: false, ambiguous: false } : fromInputValue(from.text, zone);
-  const t = to.instant ? { date: to.instant, adjusted: false, ambiguous: false } : fromInputValue(to.text, zone);
-  const problem = !f ? "From is not a date and time." : !t ? "To is not a date and time." : f.date.getTime() >= t.date.getTime() ? "To must be after From." : null;
-  const adjusted = (f?.adjusted && "From") || (t?.adjusted && "To") || null;
-  const twice = (f?.ambiguous && "From") || (t?.ambiguous && "To") || null;
+  const f = resolveDraftField(from, zone);
+  const t = resolveDraftField(to, zone);
+  const { problem, adjusted, twice } = validateExactDraft(f, t);
   return (
     <form
       className="space-y-2"
@@ -408,12 +490,12 @@ function ExactForm({ resolved, zone, onApply }: { resolved: Resolved; zone: Zone
           {problem}
         </p>
       )}
-      {!problem && adjusted && (
+      {adjusted && (
         <p role="status" className="text-small text-attention-foreground">
           {adjusted} names a time the clocks skipped in this zone (a daylight-saving change); the next existing time is used. Switch to UTC to avoid this.
         </p>
       )}
-      {!problem && twice && (
+      {twice && (
         <p role="status" className="text-small text-attention-foreground">
           {twice} names a time that happened twice in this zone (the clocks went back); the first of the two is used. Switch to UTC to choose the other.
         </p>
