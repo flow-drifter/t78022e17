@@ -767,6 +767,12 @@ async fn a_start_from_disk_serves_the_records_head_or_leaves_the_bundle_out() {
     let e = &unstaged("start_from_disk")[0];
     assert_eq!(e["bundles"]["b"]["head"], picket_api::ids::short_id(&id1));
     assert!(e["bundles"]["b"]["serves"].is_null(), "{e}");
+    // `status` counts this boot's under its reason (#153 §7).
+    let counts = r.edge.bundles.counts();
+    assert!(
+        counts.unstaged.get("start_from_disk").is_some_and(|n| *n >= 1),
+        "{counts:?}"
+    );
     let rec = r.edge.bundles.record();
     assert_eq!(rec.bundles.get("b"), Some(&id1));
     assert_eq!(rec.heads["b"].active, id2);
@@ -10947,6 +10953,9 @@ async fn a_step_whose_undo_cant_fit_is_taken_and_reported_once() {
     assert!(e["peak_bytes"].as_u64().unwrap() <= budget, "{e}");
     assert!(e["revert_peak_bytes"].as_u64().unwrap() > budget, "{e}");
     assert!(e["headroom_bytes"].as_u64().unwrap() < budget, "{e}");
+    // `status` counts it under its reason (#153 §7).
+    let counts = case.r.edge.bundles.counts();
+    assert_eq!(counts.unstaged.get("revert_headroom"), Some(&1), "{counts:?}");
     case.r.shutdown().await;
 }
 

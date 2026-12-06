@@ -163,6 +163,60 @@ mod tests {
     }
 
     #[test]
+    fn every_taint_and_unstaged_reason_counts_under_its_own_key() {
+        // The keys `status.activations` documents (#153 §7), one per reason: a reason no scripted
+        // run or gate reaches still lands under its own name.
+        use super::super::plan::taint::Taint;
+        let s = || "b".to_owned();
+        let taints = [
+            Taint::Global(s()),
+            Taint::Field(s()),
+            Taint::Upstream(s()),
+            Taint::BundleClass(s()),
+            Taint::AnswerRule {
+                allow: s(),
+                answers: s(),
+            },
+            Taint::PatternBudget(s()),
+            Taint::Closure(s()),
+        ];
+        let got: Vec<&str> = taints.iter().map(taint_reason).collect();
+        assert_eq!(
+            got,
+            [
+                "global_field",
+                "profile_field",
+                "upstream",
+                "bundle_class",
+                "answer_rule",
+                "pattern_budget",
+                "closure"
+            ]
+        );
+        let mut c = Counts::default();
+        let reasons = ["headroom", "revert_headroom", "after_degraded", "start_from_disk"];
+        for r in reasons {
+            c.unstaged(r);
+        }
+        for r in reasons {
+            assert_eq!(c.unstaged.get(r), Some(&1), "{r}: {c:?}");
+        }
+        c.resumed();
+        c.recovery_unavailable();
+        c.revert_completed();
+        c.revert_failed();
+        assert_eq!(
+            (
+                c.resumes,
+                c.recovery_unavailable,
+                c.reverts.completed,
+                c.reverts.failed
+            ),
+            (1, 1, 1, 1)
+        );
+    }
+
+    #[test]
     fn planned_distinguishes_several_from_staged() {
         use super::super::plan::batch::Batch;
         use super::super::plan::object::{
