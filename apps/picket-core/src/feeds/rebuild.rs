@@ -77,8 +77,12 @@ pub fn request(state: &SharedState) -> bool {
 /// Persists the `feed_store.damaged` mark for any closed store currently marked damaged in memory.
 /// Closed stores are retained only for historical reads and are never rebuilt, so no rebuild setup
 /// will write their mark; recording it in SQLite ensures scrubs, restarts and backups skip them.
-async fn persist_closed_damage(state: &SharedState, persisted: &mut HashMap<u64, u64>) {
-    let reg = state.entries.registry();
+/// Returns `true` when persistence failed and must be retried.
+async fn persist_closed_damage(
+    reg: &Arc<crate::store::feed::Registry>,
+    db: &crate::db::Db,
+    persisted: &mut HashMap<u64, u64>,
+) -> bool {
     let current = reg.damaged();
     persisted.retain(|dir, _| current.contains(dir));
     let pending: Vec<(u64, u64, String)> = current
@@ -94,12 +98,11 @@ async fn persist_closed_damage(state: &SharedState, persisted: &mut HashMap<u64,
         })
         .collect();
     if pending.is_empty() {
-        return;
+        return false;
     }
     let done: Vec<(u64, u64)> = pending.iter().map(|(dir, marks, _)| (*dir, *marks)).collect();
     let reg = reg.clone();
-    match state
-        .db
+    match db
         .write(move |c| {
             for (dir, _, why) in pending {
                 if reg.is_damaged(dir) {
@@ -110,33 +113,51 @@ async fn persist_closed_damage(state: &SharedState, persisted: &mut HashMap<u64,
         })
         .await
     {
-        Ok(()) => persisted.extend(done),
+        Ok(()) => {
+            persisted.extend(done);
+            false
+        }
         Err(e) => {
             tracing::warn!(error = %format!("{e:#}"), "cannot record a damaged closed feed store");
+            true
+        }
+    }
+}
+
+async fn run_watch_with(
+    reg: Arc<crate::store::feed::Registry>,
+    db: crate::db::Db,
+    shutdown: tokio_util::sync::CancellationToken,
+    found: Arc<tokio::sync::Notify>,
+    retry: Duration,
+    mut request_live: impl FnMut() -> bool,
+) {
+    let mut persisted = HashMap::new();
+    loop {
+        let retry_closed = persist_closed_damage(&reg, &db, &mut persisted).await;
+        let waiting = request_live() || retry_closed;
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = found.notified() => {}
+            () = tokio::time::sleep(retry), if waiting => {}
         }
     }
 }
 
 /// Starts the task that rebuilds damaged stores: at start (a store that did not load, or whose
 /// rebuild a stop interrupted), whenever a reader finds damage, and again after [`RETRY`] while
-/// a store is still damaged.
+/// a store is still damaged (or a closed store's damage mark could not be persisted).
 pub fn spawn_watch(state: &SharedState) {
     let found = Arc::new(tokio::sync::Notify::new());
     let hook = found.clone();
     state.entries.registry().on_damage(move || hook.notify_one());
     let s = state.clone();
-    tokio::spawn(async move {
-        let mut persisted = HashMap::new();
-        loop {
-            persist_closed_damage(&s, &mut persisted).await;
-            let waiting = request(&s);
-            tokio::select! {
-                () = s.shutdown.cancelled() => return,
-                () = found.notified() => {}
-                () = tokio::time::sleep(RETRY), if waiting => {}
-            }
-        }
-    });
+    let reg = s.entries.registry().clone();
+    let db = s.db.clone();
+    let shutdown = s.shutdown.clone();
+    tokio::spawn(run_watch_with(reg, db, shutdown, found, RETRY, move || {
+        request(&s)
+    }));
 }
 
 /// Queues the rebuild of a feed the caller holds busy. A job the heavy lane refuses frees it;
@@ -1202,5 +1223,115 @@ impl HeavyJob for RebuildJob {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::db::{Db, DbOptions};
+    use crate::store::control::{close_store, ensure_store};
+    use crate::store::feed::Registry;
+    use crate::store::segment::tests::mem;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn watcher_retries_closed_store_damage_persistence_without_live_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = DbOptions::core(dir.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let db = Db::open(opts).unwrap();
+
+        let (fs, _m) = mem();
+        let reg = Registry::new(fs, Path::new("/d"));
+
+        let closed_dir = {
+            let reg = reg.clone();
+            db.write(move |c| {
+                let d = ensure_store(c, "deleted")?.dir;
+                let row = close_store(c, "deleted", 5)?.unwrap();
+                reg.install(row.view(Vec::new()));
+                // Inject a transient DB write failure on persisting `feed_store.damaged`.
+                c.execute_batch(
+                    "CREATE TRIGGER fail_closed_damage
+                     BEFORE UPDATE OF damaged ON feed_store
+                     BEGIN
+                         SELECT RAISE(ABORT, 'transient db write failure');
+                     END;",
+                )?;
+                Ok::<_, anyhow::Error>(d)
+            })
+            .await
+            .unwrap()
+        };
+
+        assert!(reg.mark_damaged(closed_dir, "closed store block corrupt"));
+
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let found = Arc::new(tokio::sync::Notify::new());
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticks_in = ticks.clone();
+        let handle = tokio::spawn(run_watch_with(
+            reg.clone(),
+            db.clone(),
+            shutdown.clone(),
+            found,
+            Duration::from_millis(20),
+            move || {
+                ticks_in.fetch_add(1, Ordering::SeqCst);
+                // No live damaged stores: retry must come solely from failed closed-store persistence.
+                false
+            },
+        ));
+
+        // Wait for at least two failed persistence attempts to confirm the watcher armed retry
+        // even without any live rebuild or additional `found` notification.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while ticks.load(Ordering::SeqCst) < 2 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "watcher did not retry failed closed-store persistence"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let still_unset = db
+            .read(move |c| control::store(c, closed_dir))
+            .await
+            .unwrap()
+            .unwrap()
+            .damaged;
+        assert_eq!(still_unset, None);
+
+        // Lift the transient DB failure without sending any new notification: the watcher's retry
+        // timer must persist `feed_store.damaged` on its own.
+        db.write(|c| {
+            c.execute_batch("DROP TRIGGER fail_closed_damage;")?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let saved = db
+                .read(move |c| control::store(c, closed_dir))
+                .await
+                .unwrap()
+                .unwrap()
+                .damaged;
+            if saved.as_deref() == Some("closed store block corrupt") {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "watcher failed to persist closed-store damage after retry"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        shutdown.cancel();
+        handle.await.unwrap();
     }
 }

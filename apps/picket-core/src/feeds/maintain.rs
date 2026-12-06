@@ -456,6 +456,10 @@ fn damaged(
 
 /// One bounded step of the scrub; `Ok(true)` while a segment is being read or another is due.
 async fn scrub_step(cx: &MaintainCx) -> Result<bool> {
+    scrub_step_inner(cx, |_| {}).await
+}
+
+async fn scrub_step_inner(cx: &MaintainCx, after_select: impl FnOnce(u64)) -> Result<bool> {
     let slot = &cx.stores.slot.scrub;
     let reg = cx.stores.entries.registry().clone();
     let now = cx.clock.now().as_second();
@@ -475,6 +479,7 @@ async fn scrub_step(cx: &MaintainCx) -> Result<bool> {
             else {
                 return Ok(false);
             };
+            after_select(dir);
             // The file as the store's view holds it; a store that changed since the row was
             // read is looked at again by the next pass.
             let Some(view) = reg.view(dir) else {
@@ -737,5 +742,134 @@ impl HeavyJob for MaintainJob {
                 Step::Done
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::clock::{Clock, ManualTime};
+    use crate::compiler::keyset::Keys;
+    use crate::db::{Db, DbOptions};
+    use crate::entries::Entries;
+    use crate::settings::Settings;
+    use crate::store::control::{Head, SegKind, close_store, ensure_store, publish_run, scrubbed};
+    use crate::store::feed::Registry;
+    use crate::store::keys::KeyRegistry;
+    use crate::store::record::tests::name;
+    use crate::store::segment::tests::mem;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn scrub_continues_when_selected_store_is_marked_damaged_concurrently() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = DbOptions::core(dir.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let db = Db::open(opts).unwrap();
+
+        let (fs, _m) = mem();
+        let reg = Registry::new(fs.clone(), Path::new("/d"));
+        let key_reg = KeyRegistry::new(fs, Path::new("/d"));
+        let time = ManualTime::new();
+        let clock = Arc::new(Clock::with_time(Some(time.clone())));
+
+        let (closed_dir, healthy_dir) = {
+            let reg = reg.clone();
+            db.write(move |c| {
+                let closed_dir = ensure_store(c, "deleted")?.dir;
+                let closed_seg = crate::store::control::tests::placed(
+                    &reg,
+                    closed_dir,
+                    "10-b.seg",
+                    SegKind::Base,
+                    4,
+                    vec![name(1, "a.example", 4)],
+                );
+                publish_run(
+                    c,
+                    closed_dir,
+                    0,
+                    Some(&closed_seg),
+                    &Head {
+                        run: 4,
+                        open: [1, 0, 0],
+                        listed: [None; 3],
+                        dropped_min: [None; 3],
+                    },
+                )?;
+                close_store(c, "deleted", 5)?;
+
+                let healthy_dir = ensure_store(c, "healthy")?.dir;
+                let healthy_seg = crate::store::control::tests::placed(
+                    &reg,
+                    healthy_dir,
+                    "11-b.seg",
+                    SegKind::Base,
+                    6,
+                    vec![name(2, "b.example", 6)],
+                );
+                publish_run(
+                    c,
+                    healthy_dir,
+                    0,
+                    Some(&healthy_seg),
+                    &Head {
+                        run: 6,
+                        open: [1, 0, 0],
+                        listed: [None; 3],
+                        dropped_min: [None; 3],
+                    },
+                )?;
+                scrubbed(c, closed_dir, "10-b.seg", 100)?;
+                scrubbed(c, healthy_dir, "11-b.seg", 100)?;
+                control::load(&reg, c)?;
+                Ok::<_, anyhow::Error>((closed_dir, healthy_dir))
+            })
+            .await
+            .unwrap()
+        };
+        assert!(closed_dir < healthy_dir);
+
+        let cx = MaintainCx {
+            db: db.clone(),
+            clock: Arc::clone(&clock),
+            settings: Arc::new(Settings::default()),
+            stores: Stores::new(
+                Entries::new(reg.clone()),
+                Keys::new(key_reg, &dir.path().join("staging")),
+                Arc::new(Maintain::default()),
+            ),
+        };
+
+        // Simulate a concurrent reader marking `closed_dir` damaged right after `scrub_next`
+        // selected it (while `feed_store.damaged` is still NULL in SQLite).
+        let reg_hook = reg.clone();
+        let more = scrub_step_inner(&cx, move |picked| {
+            assert_eq!(picked, closed_dir);
+            assert!(reg_hook.mark_damaged(picked, "concurrent reader damage"));
+        })
+        .await
+        .unwrap();
+        assert!(
+            more,
+            "scrub_step must return Ok(true) to continue rather than stopping the pass"
+        );
+
+        // The immediate next step must skip `closed_dir` and scrub `healthy_dir`.
+        let now = clock.now().as_second();
+        assert!(scrub_step(&cx).await.unwrap());
+        let healthy_checked: i64 = db
+            .read(move |c| {
+                Ok::<_, anyhow::Error>(c.query_row(
+                    "SELECT checked_at FROM feed_segments WHERE dir = ?1",
+                    [i64::try_from(healthy_dir).unwrap()],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(healthy_checked, now, "healthy store must be scrubbed next");
+        assert!(!scrub_step(&cx).await.unwrap(), "no other segments are due");
     }
 }

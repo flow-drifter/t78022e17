@@ -4397,6 +4397,20 @@ async fn a_rebuild_fails_visibly_when_retained_feed_blob_digest_mismatches() {
     assert!(c.state.entries.registry().is_damaged(dir));
     assert_eq!(runs(&c, "hash-plain").await, 1);
 
+    // Next: append a second valid gzip member onto the genuine member; recovery must decode and
+    // hash all members and fail visibly rather than accepting the extra rules or succeeding.
+    let mut multi_member = original_gz.clone();
+    multi_member.extend_from_slice(&gzip(b"tampered-member2.example\n"));
+    std::fs::write(&plain_gz, &multi_member).unwrap();
+    let failed_before = c.state.scheduler.heavy.stats().failed;
+    assert!(picket_core::feeds::rebuild::request(&c.state));
+    wait_until("failed rebuild on multi-member tampered gzip blob", || async {
+        c.state.scheduler.heavy.stats().failed > failed_before && !c.state.feeds.is_busy("hash-plain")
+    })
+    .await;
+    assert!(c.state.entries.registry().is_damaged(dir));
+    assert_eq!(runs(&c, "hash-plain").await, 1);
+
     // Restoring the genuine bytes lets the retry succeed and restores the authentic rules.
     std::fs::write(&plain_gz, &original_gz).unwrap();
     assert!(picket_core::feeds::rebuild::request(&c.state));

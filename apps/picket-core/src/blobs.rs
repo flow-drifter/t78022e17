@@ -147,7 +147,7 @@ impl std::fmt::Display for DigestMismatch {
 impl std::error::Error for DigestMismatch {}
 
 enum TextKind {
-    Gz(Box<flate2::read::GzDecoder<std::io::BufReader<std::fs::File>>>),
+    Gz(Box<flate2::bufread::MultiGzDecoder<std::io::BufReader<std::fs::File>>>),
     Plain(std::fs::File),
 }
 
@@ -213,7 +213,7 @@ impl std::io::Read for Text {
 pub fn open_text(data_dir: &Path, b3: &str) -> std::io::Result<Text> {
     let gz = gz_path(data_dir, b3).map_err(std::io::Error::other)?;
     let kind = match std::fs::File::open(&gz) {
-        Ok(f) => TextKind::Gz(Box::new(flate2::read::GzDecoder::new(
+        Ok(f) => TextKind::Gz(Box::new(flate2::bufread::MultiGzDecoder::new(
             std::io::BufReader::with_capacity(64 * 1024, f),
         ))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => TextKind::Plain(std::fs::File::open(
@@ -789,6 +789,61 @@ mod tests {
         assert_eq!(mismatch.expected, gz_id);
         assert_eq!(mismatch.actual, picket_api::ids::object_id(b"evil.example\n"));
         assert!(!bad_gz.is_verified());
+    }
+
+    #[test]
+    fn open_text_verifies_all_gzip_members_and_rejects_trailing_garbage() {
+        use std::io::{Read, Write};
+
+        let gzip = |bytes: &[u8]| -> Vec<u8> {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(bytes).unwrap();
+            enc.finish().unwrap()
+        };
+
+        let d = tempfile::tempdir().unwrap();
+        let opts = crate::db::DbOptions::core(d.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let mut c = crate::db::open_connection(&opts, 1024).unwrap();
+        let tx = c.transaction().unwrap();
+
+        // Concatenated valid gzip members matching the expected digest decode and verify cleanly.
+        let combined_id = put(&tx, d.path(), kind::DOWNLOAD, b"first.example\nsecond.example\n").unwrap();
+        let mut two_members = gzip(b"first.example\n");
+        two_members.extend_from_slice(&gzip(b"second.example\n"));
+        std::fs::write(gz_path(d.path(), &combined_id).unwrap(), &two_members).unwrap();
+        let mut ok_multi = open_text(d.path(), &combined_id).unwrap();
+        let mut text = String::new();
+        ok_multi.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "first.example\nsecond.example\n");
+        assert!(ok_multi.is_verified());
+
+        // Appending a second gzip member to a valid member must trigger DigestMismatch.
+        let single_id = put(&tx, d.path(), kind::DOWNLOAD, b"first.example\n").unwrap();
+        std::fs::write(gz_path(d.path(), &single_id).unwrap(), &two_members).unwrap();
+        let mut bad_multi = open_text(d.path(), &single_id).unwrap();
+        let mut out = String::new();
+        let err = bad_multi.read_to_string(&mut out).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let mismatch = err
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<DigestMismatch>())
+            .expect("expected DigestMismatch for extra gzip member");
+        assert_eq!(mismatch.expected, single_id);
+        assert_eq!(
+            mismatch.actual,
+            picket_api::ids::object_id(b"first.example\nsecond.example\n")
+        );
+        assert!(!bad_multi.is_verified());
+
+        // Appending trailing non-gzip bytes after a valid member must fail rather than verify.
+        let mut with_garbage = gzip(b"first.example\n");
+        with_garbage.extend_from_slice(b"not-a-gzip-member");
+        std::fs::write(gz_path(d.path(), &single_id).unwrap(), &with_garbage).unwrap();
+        let mut bad_tail = open_text(d.path(), &single_id).unwrap();
+        let mut out = String::new();
+        assert!(bad_tail.read_to_string(&mut out).is_err());
+        assert!(!bad_tail.is_verified());
     }
 }
 

@@ -309,6 +309,7 @@ enum Msg {
 }
 
 /// Why a parser thread gave nothing.
+#[derive(Debug)]
 enum ParseFailed {
     /// The file itself: it is gone, its bytes are lost or damaged, or it is not a document of
     /// its format.
@@ -373,7 +374,9 @@ pub(super) struct Parsed {
 /// Digest and underlying blob-read state observed across every parser pass over a blob.
 #[derive(Default)]
 struct ReadAudit {
-    verified: bool,
+    opened: usize,
+    verified_passes: usize,
+    cancelled: bool,
     mismatch: Option<String>,
     io_err: Option<ParseFailed>,
 }
@@ -383,37 +386,78 @@ impl ReadAudit {
         if let Some(msg) = self.mismatch.take() {
             return Some(ParseFailed::DigestMismatch(msg));
         }
-        self.io_err.take()
+        if let Some(err) = self.io_err.take() {
+            return Some(err);
+        }
+        if self.cancelled {
+            return Some(ParseFailed::Other("the ingest stopped".into()));
+        }
+        None
+    }
+
+    fn verify_all_passes(&mut self) -> std::result::Result<(), ParseFailed> {
+        if let Some(err) = self.take_err() {
+            return Err(err);
+        }
+        if self.opened == 0 || self.verified_passes != self.opened {
+            return Err(ParseFailed::Other("blob verification did not complete".into()));
+        }
+        Ok(())
     }
 }
 
 /// The file as the parser reads it, reporting the bytes read to the job ([`Msg::Progress`]),
 /// which ends a parse step after [`STEP_BYTES`]. The bounded channel makes the parser wait
 /// while the job is between steps.
+///
+/// If a parser drops this reader before EOF (e.g. a MISP JSON syntax error or an early failure),
+/// `Drop` drains the remainder of this exact opened byte stream so [`crate::blobs::Text`] checks
+/// its BLAKE3 digest at EOF without reopening the path, while preserving step preemption, bounded
+/// memory and cancellation.
 struct Progress {
     inner: crate::blobs::Text,
     tx: tokio::sync::mpsc::Sender<Msg>,
     unreported: u64,
     audit: std::rc::Rc<std::cell::RefCell<ReadAudit>>,
+    verified_counted: bool,
+    failed: bool,
+    cancelled: bool,
+}
+
+impl Progress {
+    fn record_verified(&mut self) {
+        if !self.verified_counted && self.inner.is_verified() {
+            self.verified_counted = true;
+            self.audit.borrow_mut().verified_passes += 1;
+        }
+    }
 }
 
 impl std::io::Read for Progress {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancelled || self.tx.is_closed() {
+            self.cancelled = true;
+            self.audit.borrow_mut().cancelled = true;
+            return Err(std::io::Error::other("the ingest stopped"));
+        }
         match std::io::Read::read(&mut self.inner, buf) {
             Ok(n) => {
                 self.unreported += n as u64;
                 if self.unreported >= PROGRESS_BYTES || (n == 0 && self.unreported > 0) {
                     let bytes = std::mem::take(&mut self.unreported);
-                    self.tx
-                        .blocking_send(Msg::Progress(bytes))
-                        .map_err(|_| std::io::Error::other("the ingest stopped"))?;
+                    if self.tx.blocking_send(Msg::Progress(bytes)).is_err() {
+                        self.cancelled = true;
+                        self.audit.borrow_mut().cancelled = true;
+                        return Err(std::io::Error::other("the ingest stopped"));
+                    }
                 }
-                if n == 0 && self.inner.is_verified() {
-                    self.audit.borrow_mut().verified = true;
+                if n == 0 {
+                    self.record_verified();
                 }
                 Ok(n)
             }
             Err(e) => {
+                self.failed = true;
                 let mut audit = self.audit.borrow_mut();
                 if e.get_ref()
                     .and_then(|r| r.downcast_ref::<crate::blobs::DigestMismatch>())
@@ -426,6 +470,26 @@ impl std::io::Read for Progress {
                     audit.io_err = Some(ParseFailed::read(&e));
                 }
                 Err(e)
+            }
+        }
+    }
+}
+
+impl Drop for Progress {
+    fn drop(&mut self) {
+        if self.verified_counted || self.failed || self.cancelled {
+            return;
+        }
+        if self.tx.is_closed() || self.audit.borrow().cancelled {
+            self.cancelled = true;
+            self.audit.borrow_mut().cancelled = true;
+            return;
+        }
+        let mut buf = [0u8; 8 * 1024];
+        loop {
+            match std::io::Read::read(self, &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
             }
         }
     }
@@ -469,6 +533,27 @@ fn parse_thread(
     run_time: Timestamp,
     tx: &tokio::sync::mpsc::Sender<Msg>,
 ) -> std::result::Result<Parsed, ParseFailed> {
+    parse_with_open(
+        fs,
+        staging,
+        || crate::blobs::open_text(data_dir, blob),
+        params,
+        run_time,
+        tx,
+    )
+}
+
+fn parse_with_open<O>(
+    fs: &FsRef,
+    staging: &std::path::Path,
+    mut open_blob: O,
+    params: &IngestParams,
+    run_time: Timestamp,
+    tx: &tokio::sync::mpsc::Sender<Msg>,
+) -> std::result::Result<Parsed, ParseFailed>
+where
+    O: FnMut() -> std::io::Result<crate::blobs::Text>,
+{
     let mut cfg =
         picket_rules::formats::ParseConfig::new(params.rules_format(), params.rules_domains_as(), run_time);
     cfg.strict_hostnames = params.strict_hostnames;
@@ -482,22 +567,27 @@ fn parse_thread(
     let mut failed: Option<String> = None;
     let audit = std::rc::Rc::new(std::cell::RefCell::new(ReadAudit::default()));
     // Every pass over the file goes through `Progress`, so each parse step stays bounded by the
-    // bytes it reads (core.md §3 preemption by splitting), the MISP metadata passes included.
-    let open = || -> std::io::Result<std::io::BufReader<Progress>> {
-        audit.borrow_mut().verified = false;
+    // bytes it reads (core.md §3 preemption by splitting) and every opened stream verifies its own
+    // decoded digest at EOF, the MISP metadata passes included.
+    let mut open = || -> std::io::Result<std::io::BufReader<Progress>> {
+        let inner = open_blob()?;
+        audit.borrow_mut().opened += 1;
         Ok(std::io::BufReader::with_capacity(
             64 * 1024,
             Progress {
-                inner: crate::blobs::open_text(data_dir, blob)?,
+                inner,
                 tx: tx.clone(),
                 unreported: 0,
                 audit: std::rc::Rc::clone(&audit),
+                verified_counted: false,
+                failed: false,
+                cancelled: false,
             },
         ))
     };
     // Notices are about rules kept: counted here, past the mode and the rule policy.
     let mut kept = picket_rules::formats::ParseStats::default();
-    let parse_res = picket_rules::formats::parse_feed(&open, &cfg, |e: picket_rules::Entry| {
+    let parse_res = picket_rules::formats::parse_feed(&mut open, &cfg, |e: picket_rules::Entry| {
         if failed.is_some() {
             return;
         }
@@ -549,16 +639,7 @@ fn parse_thread(
         return Err(err);
     }
     let mut stats = parse_res.map_err(|e| ParseFailed::read(&e))?;
-    // A parser that stopped before EOF (such as MISP JSON syntax failure on pass 1) never gave
-    // `blobs::Text` a chance to verify the full decoded stream: drain once through `Progress`
-    // before accepting the parse result.
-    if !audit.borrow().verified {
-        let drain_res = open().and_then(|mut r| std::io::copy(&mut r, &mut std::io::sink()));
-        if let Some(err) = audit.borrow_mut().take_err() {
-            return Err(err);
-        }
-        drain_res.map_err(|e| ParseFailed::read(&e))?;
-    }
+    audit.borrow_mut().verify_all_passes()?;
     stats.notices = kept.notices;
     stats.notice_samples = kept.notice_samples;
     if let Some(e) = failed {
@@ -567,29 +648,35 @@ fn parse_thread(
     let mut misp_type = None;
     if params.format == crate::config::model::FeedFormat::MispWarninglist {
         // The list's type, and its `picket_first_seen` dates (feeds.md §4): each dates the
-        // staged entries written as its value, the earliest winning. A document the rule parser
-        // couldn't read has no rows to date.
-        misp_type = open().and_then(super::misp::list_type).ok().flatten();
+        // staged entries written as its value, the earliest winning. Open/read/digest failures
+        // propagate; only a JSON syntax error on a verified malformed document yields no metadata.
+        let type_reader = open().map_err(|e| ParseFailed::read(&e))?;
+        let type_res = super::misp::list_type(type_reader);
+        audit.borrow_mut().verify_all_passes()?;
+        misp_type = match type_res {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => None,
+            Err(e) => return Err(ParseFailed::read(&e)),
+        };
+
         let mut stage_err: Option<String> = None;
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "date extraction is best-effort; staging errors are captured in stage_err"
-        )]
-        let _ = open().and_then(|f| {
-            super::misp::first_seen(f, |k, d| {
-                let date =
-                    picket_rules::formats::parse_rfc3339(d.trim()).map(|t| t.min(run_time).as_microsecond());
-                stage.push_date(&k, date).map_err(|e| {
-                    stage_err = Some(e.to_string());
-                    std::io::Error::other("cannot stage a date")
-                })
+        let dates_reader = open().map_err(|e| ParseFailed::read(&e))?;
+        let dates_res = super::misp::first_seen(dates_reader, |k, d| {
+            let date =
+                picket_rules::formats::parse_rfc3339(d.trim()).map(|t| t.min(run_time).as_microsecond());
+            stage.push_date(&k, date).map_err(|e| {
+                stage_err = Some(e.to_string());
+                std::io::Error::other("cannot stage a date")
             })
         });
-        if let Some(err) = audit.borrow_mut().take_err() {
-            return Err(err);
-        }
+        audit.borrow_mut().verify_all_passes()?;
         if let Some(e) = stage_err {
             return Err(format!("cannot stage the file's dates: {e}").into());
+        }
+        match dates_res {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {}
+            Err(e) => return Err(ParseFailed::read(&e)),
         }
     }
     let collapse = stage
@@ -2218,5 +2305,210 @@ impl IngestJob {
             }
             Phase::Done => Ok(Step::Done),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::model::{FeedFormat, Modes, RulePolicy, UpdateGates};
+    use crate::store::fs::RealFs;
+
+    fn misp_params() -> IngestParams {
+        IngestParams {
+            strict_hostnames: false,
+            mixed_hostname_policies: false,
+            mixed_format_settings: false,
+            replay_from: None,
+            format: FeedFormat::MispWarninglist,
+            domains_as: None,
+            modes: Modes::default(),
+            rule_policy: RulePolicy::default().resolved(true),
+            update_gates: UpdateGates::default(),
+        }
+    }
+
+    fn write_plain_blob(dir: &std::path::Path, id: &str, bytes: &[u8]) {
+        let p = crate::blobs::path(dir, id).unwrap();
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, bytes).unwrap();
+    }
+
+    fn run_parse<O>(open_blob: O, params: &IngestParams) -> std::result::Result<Parsed, ParseFailed>
+    where
+        O: FnMut() -> std::io::Result<crate::blobs::Text>,
+    {
+        let stage_dir = tempfile::tempdir().unwrap();
+        let fs: FsRef = Arc::new(RealFs);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Msg>(64);
+        // Drain progress messages on a background thread so bounded channel sends never block.
+        let drainer = std::thread::spawn(move || while rx.blocking_recv().is_some() {});
+        let res = parse_with_open(&fs, stage_dir.path(), open_blob, params, Timestamp::now(), &tx);
+        drop(tx);
+        drainer.join().unwrap();
+        res
+    }
+
+    #[test]
+    fn parse_verifies_same_opened_stream_on_early_misp_exit_without_reopening() {
+        let genuine_dir = tempfile::tempdir().unwrap();
+        let tampered_dir = tempfile::tempdir().unwrap();
+        let genuine = br#"{"name":"m","type":"hostname","list":["good.example"]}"#;
+        let id = picket_api::ids::object_id(genuine);
+        write_plain_blob(genuine_dir.path(), &id, genuine);
+        // Tampered invalid JSON causes `parse_misp` pass 1 to exit before EOF.
+        write_plain_blob(tampered_dir.path(), &id, b"{not valid json");
+
+        let mut calls = 0usize;
+        let res = run_parse(
+            || {
+                calls += 1;
+                if calls == 1 {
+                    crate::blobs::open_text(tampered_dir.path(), &id)
+                } else {
+                    // A second open would observe genuine bytes: must never be used to verify pass 1.
+                    crate::blobs::open_text(genuine_dir.path(), &id)
+                }
+            },
+            &misp_params(),
+        );
+        assert!(
+            matches!(res, Err(ParseFailed::DigestMismatch(_))),
+            "expected DigestMismatch from pass 1's own opened stream, got {:?}",
+            res.err()
+        );
+        assert_eq!(calls, 1, "early-exit verification must not reopen the path");
+    }
+
+    #[test]
+    fn parse_accepts_verified_malformed_misp_json_for_gate_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_json = b"{not valid json";
+        let id = picket_api::ids::object_id(bad_json);
+        write_plain_blob(dir.path(), &id, bad_json);
+
+        let parsed = run_parse(|| crate::blobs::open_text(dir.path(), &id), &misp_params())
+            .expect("genuine malformed JSON matching its BLAKE3 must reach the parse gate");
+        assert_eq!(parsed.stats.errors, 1);
+        assert_eq!(parsed.misp_type, None);
+    }
+
+    #[test]
+    fn parse_propagates_misp_metadata_pass_open_and_digest_failures() {
+        let genuine_dir = tempfile::tempdir().unwrap();
+        let tampered_dir = tempfile::tempdir().unwrap();
+        let genuine = br#"{"name":"m","type":"hostname","list":["good.example"],"picket_first_seen":{"good.example":"2026-01-01T00:00:00Z"}}"#;
+        let id = picket_api::ids::object_id(genuine);
+        write_plain_blob(genuine_dir.path(), &id, genuine);
+        write_plain_blob(tampered_dir.path(), &id, b"{corrupt json");
+
+        // Happy path: all 4 passes (parse pass 1 & 2, list_type, first_seen) verify and keep metadata.
+        let mut ok_calls = 0usize;
+        let parsed = run_parse(
+            || {
+                ok_calls += 1;
+                crate::blobs::open_text(genuine_dir.path(), &id)
+            },
+            &misp_params(),
+        )
+        .expect("genuine MISP file parses with metadata");
+        assert_eq!(ok_calls, 4);
+        assert_eq!(parsed.misp_type.as_deref(), Some("hostname"));
+        assert!(parsed.collapse.has_dates());
+
+        // Pass 3 (`list_type`) open failure propagates rather than yielding `misp_type: None`.
+        let mut calls = 0usize;
+        let res = run_parse(
+            || {
+                calls += 1;
+                if calls == 3 {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "metadata open denied",
+                    ))
+                } else {
+                    crate::blobs::open_text(genuine_dir.path(), &id)
+                }
+            },
+            &misp_params(),
+        );
+        assert!(matches!(res, Err(ParseFailed::Other(_))));
+        assert_eq!(calls, 3);
+
+        // Pass 3 (`list_type`) early-exit tampered stream fails with DigestMismatch without reopening.
+        let mut calls = 0usize;
+        let res = run_parse(
+            || {
+                calls += 1;
+                if calls == 3 {
+                    crate::blobs::open_text(tampered_dir.path(), &id)
+                } else {
+                    crate::blobs::open_text(genuine_dir.path(), &id)
+                }
+            },
+            &misp_params(),
+        );
+        assert!(matches!(res, Err(ParseFailed::DigestMismatch(_))));
+        assert_eq!(calls, 3);
+
+        // Pass 4 (`first_seen`) open failure propagates rather than dropping dates.
+        let mut calls = 0usize;
+        let res = run_parse(
+            || {
+                calls += 1;
+                if calls == 4 {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "dates open denied",
+                    ))
+                } else {
+                    crate::blobs::open_text(genuine_dir.path(), &id)
+                }
+            },
+            &misp_params(),
+        );
+        assert!(matches!(res, Err(ParseFailed::Other(_))));
+        assert_eq!(calls, 4);
+
+        // Pass 4 (`first_seen`) early-exit tampered stream fails with DigestMismatch without reopening.
+        let mut calls = 0usize;
+        let res = run_parse(
+            || {
+                calls += 1;
+                if calls == 4 {
+                    crate::blobs::open_text(tampered_dir.path(), &id)
+                } else {
+                    crate::blobs::open_text(genuine_dir.path(), &id)
+                }
+            },
+            &misp_params(),
+        );
+        assert!(matches!(res, Err(ParseFailed::DigestMismatch(_))));
+        assert_eq!(calls, 4);
+    }
+
+    #[test]
+    fn parse_early_stop_drain_stops_immediately_on_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let genuine = br#"{"name":"m","type":"hostname","list":["good.example"]}"#;
+        let id = picket_api::ids::object_id(genuine);
+        let mut large_bad = b"{not valid json".to_vec();
+        large_bad.resize(2 * 1024 * 1024, b' ');
+        write_plain_blob(dir.path(), &id, &large_bad);
+
+        let stage_dir = tempfile::tempdir().unwrap();
+        let fs: FsRef = Arc::new(RealFs);
+        let (tx, rx) = tokio::sync::mpsc::channel::<Msg>(1);
+        // Cancel immediately before parsing begins: Progress must abort rather than draining 2 MiB.
+        drop(rx);
+        let res = parse_with_open(
+            &fs,
+            stage_dir.path(),
+            || crate::blobs::open_text(dir.path(), &id),
+            &misp_params(),
+            Timestamp::now(),
+            &tx,
+        );
+        assert!(matches!(res, Err(ParseFailed::Other(ref m)) if m.contains("the ingest stopped")));
     }
 }
