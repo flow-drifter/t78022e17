@@ -10,7 +10,6 @@
 use std::{fmt, net::SocketAddr, sync::Arc};
 
 use anyhow::{Result, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{ClientBuilder, Url, header::HeaderValue};
 
 use crate::Socks5;
@@ -58,21 +57,8 @@ pub fn valid_tls_name(name: &str) -> bool {
         && matches!(url::Host::parse(name), Ok(url::Host::Domain(host)) if host.eq_ignore_ascii_case(name))
 }
 
-fn basic_header((user, password): (String, String)) -> Result<HeaderValue> {
-    ensure!(
-        (1..=255).contains(&user.len()) && (1..=255).contains(&password.len()),
-        "proxy username and password must each contain 1 to 255 bytes"
-    );
-    ensure!(
-        !user.contains(':') && !user.chars().any(char::is_control),
-        "Basic proxy username contains a colon or control character"
-    );
-    ensure!(
-        !password.chars().any(char::is_control),
-        "Basic proxy password contains a control character"
-    );
-    let encoded = STANDARD.encode(format!("{user}:{password}"));
-    let mut header = HeaderValue::from_str(&format!("Basic {encoded}"))?;
+fn basic_header(credentials: (String, String)) -> Result<HeaderValue> {
+    let mut header = HeaderValue::from_str(&crate::stream::basic_credentials(credentials)?)?;
     header.set_sensitive(true);
     Ok(header)
 }
