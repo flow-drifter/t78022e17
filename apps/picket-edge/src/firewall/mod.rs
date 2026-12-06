@@ -1993,6 +1993,16 @@ impl FwClient {
                 if new == old {
                     continue;
                 }
+                // An answer's `ensure` still awaiting its ack went out before this one lowers
+                // the key, and the shadow map takes its expiry only with the ack: the ack is
+                // followed by an `ensure` for what the answer wants ([`Self::complete`]), even
+                // when that matches what it carried.
+                if send
+                    && new < old
+                    && let Some(f) = self.inflight().get_mut(k)
+                {
+                    f.correct = true;
+                }
                 if new <= now {
                     sh.remove(k);
                     if send {
@@ -4797,6 +4807,56 @@ mod tests {
         });
         assert!(until(Duration::from_secs(5), || !c.inflight().contains_key(&k)).await);
         assert!(c.live_exp(&k).is_some(), "b's answer is b's");
+    }
+
+    /// A revoke that lowers a key while a DNS answer's `ensure` for it awaits its ack (its
+    /// expiry reaches the shadow map only with the ack) queues a delete behind that `ensure`:
+    /// the ack is followed by an `ensure` for the answer, so the kernel keeps the entry. The
+    /// allow's entry isn't known to be in the kernel (as after a refused re-send), so the answer
+    /// sends its own `ensure` and waits for it.
+    #[tokio::test]
+    async fn a_revoke_while_an_answers_ensure_awaits_its_ack_keeps_the_answers_entry() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let a = [0x02, 0, 0, 0, 0, 1];
+        let k = pkey("192.168.1.50", "100.100.100.100");
+        let ip = k.src.unwrap();
+        c.neighbours.replace(&[(ip, a)]);
+        c.neighbour_event(NeighbourEvent::Gained { mac: a, ip });
+        let a_text = crate::neighbours::format_mac(&a);
+        let keys = c.grant_allow(&a_text, &[ip], k.dst, 60).await.unwrap();
+        assert_eq!(keys, vec![k]);
+        c.shadow().unconfirm(&k);
+        let sent = ops_on(&f, &k).len();
+        let pause = Arc::new(Notify::new());
+        f.st().pause_ensure = Some(Arc::clone(&pause));
+        let (out, ()) = tokio::join!(ensure_mac(&c, ip, a, k.dst, 600), async {
+            assert!(until(Duration::from_secs(5), || ops_on(&f, &k).len() > sent).await);
+            assert!(c.inflight().contains_key(&k), "the answer waits for its own ack");
+            c.revoke_allow(&a_text, &keys);
+            pause.notify_one();
+        });
+        assert!(!out.servfail(), "{out:?}");
+        assert!(until(Duration::from_secs(5), || !c.inflight().contains_key(&k)).await);
+        assert!(c.live_exp(&k).is_some(), "the answer's entry is live");
+        // The revoke's delete reaches the helper behind the answer's ensure; an ensure follows.
+        assert!(
+            until(Duration::from_secs(5), || ops_on(&f, &k)[sent..]
+                .iter()
+                .any(|(ensure, _)| !ensure))
+            .await,
+            "{:?}",
+            ops_on(&f, &k)
+        );
+        assert!(
+            until(Duration::from_secs(5), || ops_on(&f, &k)
+                .last()
+                .is_some_and(|(ensure, _)| *ensure))
+            .await,
+            "the kernel keeps the answer's entry: {:?}",
+            ops_on(&f, &k)
+        );
     }
 
     /// A replay that finds the address in the table as its allow's device's records it as seen
