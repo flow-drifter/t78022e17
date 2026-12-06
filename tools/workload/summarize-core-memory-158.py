@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -79,6 +80,13 @@ def sanitize_text(text: str, scratch_root: str | None, repo_root: str | None) ->
     return out
 
 
+def massif_number(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        raise ValueError("invalid Massif number")
+    return number
+
+
 def parse_massif_timeline(text: str, win_start_s: float | None, win_end_s: float | None) -> dict[str, Any]:
     """Parse Massif snapshots and relate them to the settled window relative to core start."""
     time_unit = "ms"
@@ -91,14 +99,11 @@ def parse_massif_timeline(text: str, win_start_s: float | None, win_end_s: float
         elif s.startswith("snapshot="):
             if cur is not None and "time" in cur and "mem_heap_B" in cur:
                 snapshots.append(cur)
-            cur = {"snapshot": float(s.split("=", 1)[1])}
+            cur = {"snapshot": massif_number(s.split("=", 1)[1])}
         elif cur is not None and "=" in s:
             k, v = s.split("=", 1)
             if k in ("time", "mem_heap_B", "mem_heap_extra_B", "mem_stacks_B"):
-                try:
-                    cur[k] = float(v)
-                except ValueError:
-                    pass
+                cur[k] = massif_number(v)
     if cur is not None and "time" in cur and "mem_heap_B" in cur:
         snapshots.append(cur)
 
@@ -323,7 +328,7 @@ def cmd_summarize(args: argparse.Namespace) -> int:
                 if sc.get("restarted") is not expect_restart:
                     errors.append(f"{ctx}: settled_core.restarted mismatch")
                 if sc.get("pids_seen") != 1:
-                    errors.append(f"{ctx}: settled window observed {sc.get('pids_seen')!r} PIDs")
+                    errors.append(f"{ctx}: settled window must contain exactly one PID")
                 if sc.get("pid_matches_expected") is not True:
                     errors.append(f"{ctx}: settled PID verification failed")
                 if expect_restart and sc.get("pid") == sc.get("initial_core_pid"):
@@ -407,16 +412,19 @@ def cmd_summarize(args: argparse.Namespace) -> int:
         whitelisted.append(ht_sum_rel)
     if ht_info["massif_present"]:
         whitelisted.append(ht_mas_rel)
-        massif_text = (out_dir / ht_mas_rel).read_text(encoding="utf-8", errors="replace")
-        ht_info["massif_alignment"] = parse_massif_timeline(
-            massif_text,
-            ht_info.get("window_start_since_core_start_s"),
-            ht_info.get("window_end_since_core_start_s"),
-        )
+        try:
+            massif_text = (out_dir / ht_mas_rel).read_text(encoding="utf-8", errors="replace")
+            ht_info["massif_alignment"] = parse_massif_timeline(
+                massif_text,
+                ht_info.get("window_start_since_core_start_s"),
+                ht_info.get("window_end_since_core_start_s"),
+            )
+        except (OSError, ValueError, TypeError, OverflowError):
+            errors.append(f"{ht_mas_rel}: invalid Massif timeline")
 
     if ht_requested:
         if not ht_info.get("collected"):
-            errors.append(f"heaptrack: profile not collected ({ht_info.get('reason')})")
+            errors.append("heaptrack/status.json: profile not collected")
         if not ht_info.get("verified_restarted_run"):
             errors.append("heaptrack: restarted core process run was not verified")
         if ht_info.get("core_exe_name") != "picket-core":
