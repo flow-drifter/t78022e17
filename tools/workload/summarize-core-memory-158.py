@@ -131,7 +131,7 @@ def massif_number(value: str) -> float:
 
 def parse_massif_timeline(text: str, win_start_s: float | None, win_end_s: float | None) -> dict[str, Any]:
     """Parse Massif snapshots and relate them to the settled window relative to core start."""
-    time_unit = "ms"
+    time_unit = None
     snapshots: list[dict[str, float]] = []
     cur: dict[str, float] | None = None
     for line in text.splitlines():
@@ -169,6 +169,7 @@ def parse_massif_timeline(text: str, win_start_s: float | None, win_end_s: float
         "end_heap_mib": round(end_mib, 3),
         "window_start_s": win_start_s,
         "window_end_s": win_end_s,
+        "covers_window_start": False,
         "covers_window_end": False,
         "in_window_snapshots": 0,
         "in_window_heap_mib": None,
@@ -182,8 +183,8 @@ def parse_massif_timeline(text: str, win_start_s: float | None, win_end_s: float
         result["trace_end_s"] = round(trace_end, 3)
         if valid_win:
             assert win_start_s is not None and win_end_s is not None
-            tol_s = min(1.0, (win_end_s - win_start_s) * 0.25)
-            result["covers_window_end"] = trace_end >= (win_end_s - tol_s)
+            result["covers_window_start"] = trace_start <= win_start_s
+            result["covers_window_end"] = trace_end >= win_end_s
             in_win = [mib for t_s, mib in timed if win_start_s <= t_s <= win_end_s]
             result["in_window_snapshots"] = len(in_win)
             result["in_window_heap_mib"] = med_range(in_win)
@@ -525,6 +526,8 @@ def cmd_summarize(args: argparse.Namespace) -> int:
                     errors.append("heaptrack: massif timeline uses unsupported non-time unit")
                 if ma.get("in_window_snapshots", 0) < 1:
                     errors.append("heaptrack: massif timeline has no snapshots inside settled window")
+                if ma.get("covers_window_start") is not True:
+                    errors.append("heaptrack: massif timeline begins after settled window start")
                 if ma.get("covers_window_end") is not True:
                     errors.append("heaptrack: massif timeline ends before settled window end")
 
