@@ -43,12 +43,12 @@ use std::time::{Duration, Instant};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use bytes::{BufMut, BytesMut};
 use futures_util::{FutureExt, Stream, StreamExt, ready};
-use netlink_packet_route::address::{AddressAttribute, AddressHeader, AddressMessage};
+use netlink_packet_route::address::{AddressAttribute, AddressMessage};
 use netlink_packet_route::link::{LinkAttribute, LinkFlags, LinkInfo, LinkLayerType, LinkMessage};
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use rtnetlink::packet_core::{
-    ErrorMessage, NLM_F_CAPPED, NLM_F_DUMP, NLM_F_DUMP_INTR, NLM_F_REQUEST, NetlinkBuffer,
-    NetlinkDeserializable, NetlinkHeader, NetlinkMessage, NetlinkPayload, NetlinkSerializable,
+    ErrorMessage, NLM_F_ACK_TLVS, NLM_F_CAPPED, NLM_F_DUMP, NLM_F_DUMP_INTR, NLM_F_REQUEST, NetlinkBuffer,
+    NetlinkDeserializable, NetlinkHeader, NetlinkMessage, NetlinkPayload, NetlinkSerializable, NlaBuffer,
 };
 use rtnetlink::proto::{NetlinkCodec, NetlinkMessageCodec};
 use rtnetlink::sys::{AsyncSocket, Socket, SocketAddr, TokioSocket, protocols::NETLINK_ROUTE};
@@ -833,9 +833,6 @@ impl NetlinkMessageCodec for StrictNetlinkCodec {
 }
 
 const NETLINK_HEADER_LEN: usize = 16;
-/// `RTM_GETADDR` (linux/rtnetlink.h): echoed in `nlmsgerr.msg.nlmsg_type` when the kernel rejects
-/// an unsupported address-family dump request.
-const RTM_GETADDR: u16 = 22;
 
 fn dump_request(msg: RouteNetlinkMessage) -> NetlinkMessage<RouteNetlinkMessage> {
     let mut req = NetlinkMessage::from(msg);
@@ -849,40 +846,65 @@ fn address_dump_request(family: AddressFamily) -> NetlinkMessage<RouteNetlinkMes
     dump_request(RouteNetlinkMessage::GetAddress(msg))
 }
 
-/// Returns `true` only when `err` is an `-EAFNOSUPPORT` or `-EOPNOTSUPP` `nlmsgerr` whose echoed
-/// request header identifies our matching `RTM_GETADDR` dump request (and, when not `NLM_F_CAPPED`,
-/// whose echoed `ifaddrmsg` header matches `expected_family`).
+fn serialize_nlmsg(mut msg: NetlinkMessage<RouteNetlinkMessage>, seq: u32) -> Vec<u8> {
+    msg.header.sequence_number = seq;
+    msg.finalize();
+    let mut buf = vec![0u8; msg.buffer_len()];
+    msg.serialize(&mut buf);
+    buf
+}
+
+fn valid_ack_tlvs(mut tail: &[u8]) -> bool {
+    while !tail.is_empty() {
+        let Ok(nla) = NlaBuffer::new_checked(tail) else {
+            return false;
+        };
+        let len = usize::from(nla.length());
+        let step = if len == tail.len() {
+            len
+        } else {
+            let Some(aligned) = align4(len) else {
+                return false;
+            };
+            if aligned > tail.len() {
+                return false;
+            }
+            aligned
+        };
+        tail = &tail[step..];
+    }
+    true
+}
+
+/// Returns `true` only when `err` is an `-EAFNOSUPPORT` or `-EOPNOTSUPP` `nlmsgerr` echoing the
+/// exact request we sent (its full serialized header + payload when uncapped, or its exact 16-byte
+/// `nlmsghdr` when `NLM_F_CAPPED`), with any trailing bytes present only under `NLM_F_ACK_TLVS`
+/// and framed as valid NLAs.
 fn is_matching_unsupported_family_error(
+    expected_req: &NetlinkMessage<RouteNetlinkMessage>,
     outer: &NetlinkHeader,
     err: &ErrorMessage,
-    expected_family: AddressFamily,
 ) -> bool {
     let unsupported_errno = err.code.and_then(|c| c.get().checked_neg()).is_some_and(|errno| {
         errno == rustix::io::Errno::AFNOSUPPORT.raw_os_error()
             || errno == rustix::io::Errno::OPNOTSUPP.raw_os_error()
     });
-    if !unsupported_errno || outer.sequence_number == 0 || err.header.len() < NETLINK_HEADER_LEN {
+    if !unsupported_errno || outer.sequence_number == 0 {
         return false;
     }
-    let echoed = NetlinkBuffer::new(&err.header[..NETLINK_HEADER_LEN]);
-    let Ok(echoed_len) = usize::try_from(echoed.length()) else {
+    let expected_wire = serialize_nlmsg(expected_req.clone(), outer.sequence_number);
+    let expected_echo = if outer.flags & NLM_F_CAPPED != 0 {
+        let Some(hdr) = expected_wire.get(..NETLINK_HEADER_LEN) else {
+            return false;
+        };
+        hdr
+    } else {
+        expected_wire.as_slice()
+    };
+    let Some(tail) = err.header.strip_prefix(expected_echo) else {
         return false;
     };
-    if echoed_len < NETLINK_HEADER_LEN
-        || echoed.message_type() != RTM_GETADDR
-        || echoed.sequence_number() != outer.sequence_number
-        || echoed.flags() & (NLM_F_REQUEST | NLM_F_DUMP) != (NLM_F_REQUEST | NLM_F_DUMP)
-    {
-        return false;
-    }
-    if outer.flags & NLM_F_CAPPED != 0 {
-        return true;
-    }
-    if echoed_len > err.header.len() {
-        return false;
-    }
-    AddressHeader::parse(&err.header[NETLINK_HEADER_LEN..echoed_len])
-        .is_ok_and(|hdr| hdr.family == expected_family)
+    tail.is_empty() || (outer.flags & NLM_F_ACK_TLVS != 0 && valid_ack_tlvs(tail))
 }
 
 struct LinkCollector<'a> {
@@ -1023,7 +1045,7 @@ async fn collect_dump<S, U>(
     stream: S,
     unsolicited: &mut U,
     what: &str,
-    unsupported_family: Option<AddressFamily>,
+    expected_req: Option<&NetlinkMessage<RouteNetlinkMessage>>,
     mut on_inner: impl FnMut(RouteNetlinkMessage) -> anyhow::Result<()>,
 ) -> anyhow::Result<DumpOutcome>
 where
@@ -1062,9 +1084,9 @@ where
                 break;
             }
             NetlinkPayload::Error(err) => {
-                if let Some(expected_family) = unsupported_family
+                if let Some(expected_req) = expected_req
                     && !saw_inner
-                    && is_matching_unsupported_family_error(&header, &err, expected_family)
+                    && is_matching_unsupported_family_error(expected_req, &header, &err)
                 {
                     drain_unsolicited(unsolicited, what)?;
                     return Ok(DumpOutcome::UnsupportedFamily);
@@ -1119,6 +1141,7 @@ async fn collect_address_family<S, U>(
     unsolicited: &mut U,
     what: &str,
     expected_family: AddressFamily,
+    expected_req: &NetlinkMessage<RouteNetlinkMessage>,
     collector: &mut AddrCollector<'_>,
 ) -> anyhow::Result<DumpOutcome>
 where
@@ -1129,7 +1152,7 @@ where
         stream,
         unsolicited,
         what,
-        Some(expected_family),
+        Some(expected_req),
         |inner| match inner {
             RouteNetlinkMessage::NewAddress(a) => collector.record(&a, expected_family),
             other => anyhow::bail!("{what} dump returned unexpected message: {other:?}"),
@@ -1182,9 +1205,10 @@ where
             (AddressFamily::Inet, "IPv4 address"),
             (AddressFamily::Inet6, "IPv6 address"),
         ] {
-            let addrs = handle.request(address_dump_request(family), kernel)?;
+            let req = address_dump_request(family);
+            let addrs = handle.request(req.clone(), kernel)?;
             if matches!(
-                collect_address_family(addrs, &mut unsolicited, what, family, &mut collector).await?,
+                collect_address_family(addrs, &mut unsolicited, what, family, &req, &mut collector).await?,
                 DumpOutcome::Completed
             ) {
                 supported_families += 1;
@@ -1893,11 +1917,13 @@ mod tests {
             seen_nets: HashSet::new(),
             truncated: false,
         };
+        let v4_req = address_dump_request(AddressFamily::Inet);
         collect_address_family(
             futures_util::stream::iter(addrs),
             &mut unsolicited,
             "IPv4 address",
             AddressFamily::Inet,
+            &v4_req,
             &mut collector,
         )
         .await?;
@@ -1933,19 +1959,23 @@ mod tests {
             seen_nets: HashSet::new(),
             truncated: false,
         };
+        let v4_req = address_dump_request(AddressFamily::Inet);
         collect_address_family(
             futures_util::stream::iter(v4_addrs),
             &mut unsolicited,
             "IPv4 address",
             AddressFamily::Inet,
+            &v4_req,
             &mut collector,
         )
         .await?;
+        let v6_req = address_dump_request(AddressFamily::Inet6);
         collect_address_family(
             futures_util::stream::iter(v6_addrs),
             &mut unsolicited,
             "IPv6 address",
             AddressFamily::Inet6,
+            &v6_req,
             &mut collector,
         )
         .await?;
@@ -2196,12 +2226,8 @@ mod tests {
         task.abort();
     }
 
-    fn encode_nlmsg(mut msg: NetlinkMessage<RouteNetlinkMessage>, seq: u32) -> Vec<u8> {
-        msg.header.sequence_number = seq;
-        msg.finalize();
-        let mut buf = vec![0u8; msg.buffer_len()];
-        msg.serialize(&mut buf);
-        buf
+    fn encode_nlmsg(msg: NetlinkMessage<RouteNetlinkMessage>, seq: u32) -> Vec<u8> {
+        serialize_nlmsg(msg, seq)
     }
 
     fn concat_aligned(frames: &[Vec<u8>]) -> Vec<u8> {
@@ -2392,15 +2418,25 @@ mod tests {
         }
     }
 
-    fn noop_nlmsg(seq: u32) -> Vec<u8> {
+    fn noop_nlmsg_with_flags(seq: u32, flags: u16) -> Vec<u8> {
         let mut nl = NetlinkMessage::<RouteNetlinkMessage>::new(
             rtnetlink::packet_core::NetlinkHeader::default(),
             NetlinkPayload::Noop,
         );
-        nl.header.sequence_number = seq;
-        nl.finalize();
-        let mut buf = vec![0u8; nl.buffer_len()];
-        nl.serialize(&mut buf);
+        nl.header.flags = flags;
+        serialize_nlmsg(nl, seq)
+    }
+
+    fn noop_nlmsg(seq: u32) -> Vec<u8> {
+        noop_nlmsg_with_flags(seq, 0)
+    }
+
+    fn encode_nla(kind: u16, value: &[u8]) -> Vec<u8> {
+        use rtnetlink::packet_core::{DefaultNla, Emitable};
+
+        let nla = DefaultNla::new(kind, value.to_vec());
+        let mut buf = vec![0u8; nla.buffer_len()];
+        nla.emit(&mut buf);
         buf
     }
 
@@ -2429,7 +2465,7 @@ mod tests {
             nl.header.flags |= NLM_F_CAPPED;
         }
         if !extra_tail.is_empty() {
-            nl.header.flags |= rtnetlink::packet_core::NLM_F_ACK_TLVS;
+            nl.header.flags |= NLM_F_ACK_TLVS;
         }
         nl
     }
@@ -2437,10 +2473,6 @@ mod tests {
     #[test]
     fn strict_netlink_codec_rejects_truncation_and_decode_errors() {
         use rtnetlink::packet_core::NLM_F_MULTIPART;
-
-        // Verify RTM_GETADDR matches the serialized GetAddress wire header type.
-        let req_wire = encode_nlmsg(address_dump_request(AddressFamily::Inet), 1);
-        assert_eq!(NetlinkBuffer::new(&req_wire).message_type(), RTM_GETADDR);
 
         assert!(check_recv_len(MAX_DATAGRAM_BYTES, MAX_DATAGRAM_BYTES).is_ok());
         assert!(check_recv_len(MAX_DATAGRAM_BYTES + 1, MAX_DATAGRAM_BYTES).is_err());
@@ -2517,6 +2549,21 @@ mod tests {
             ])[..],
         );
         assert!(StrictNetlinkCodec::decode::<RouteNetlinkMessage>(&mut err_then_link).is_err());
+
+        // Interrupted trailing NLMSG_NOOP (NLM_F_DUMP_INTR) after NLMSG_DONE or NLMSG_ERROR
+        // fails closed before emitting the terminal reply.
+        let mut done_then_intr_noop = BytesMut::from(
+            &concat_aligned(&[
+                encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), 1),
+                noop_nlmsg_with_flags(1, NLM_F_DUMP_INTR),
+            ])[..],
+        );
+        assert!(StrictNetlinkCodec::decode::<RouteNetlinkMessage>(&mut done_then_intr_noop).is_err());
+
+        let mut err_then_intr_noop = BytesMut::from(
+            &concat_aligned(&[valid_err.clone(), noop_nlmsg_with_flags(1, NLM_F_DUMP_INTR)])[..],
+        );
+        assert!(StrictNetlinkCodec::decode::<RouteNetlinkMessage>(&mut err_then_intr_noop).is_err());
 
         let mut err_then_noop = BytesMut::from(&concat_aligned(&[valid_err, noop_nlmsg(1)])[..]);
         assert!(matches!(
@@ -2803,24 +2850,41 @@ mod tests {
         assert_eq!(dump.table.addrs.get(&lan6), Some(&2));
         assert_eq!(dump.table.addrs.len(), 1);
 
-        // 4. Kernel with IPv6 disabled: realistic uncapped, NLM_F_CAPPED, NLM_F_CAPPED+extack,
-        // and trailing-NOOP nlmsgerr replies for -EAFNOSUPPORT / -EOPNOTSUPP all succeed.
+        // 4. Kernel with IPv6 disabled: realistic uncapped, uncapped+extack, NLM_F_CAPPED,
+        // NLM_F_CAPPED+extack (including non-4-byte-aligned padded string NLAs), and trailing
+        // clean NOOP nlmsgerr replies for -EAFNOSUPPORT / -EOPNOTSUPP all succeed.
         let afnosupp = -rustix::io::Errno::AFNOSUPPORT.raw_os_error();
         let opnot = -rustix::io::Errno::OPNOTSUPP.raw_os_error();
-        let extack_tlv = [8u8, 0, 1, 0, b'o', b'k', 0, 0];
+        let mut extack_tlvs = encode_nla(1, b"Operation not supported\0"); // NLMSGERR_ATTR_MSG (28 B aligned, len 28)
+        extack_tlvs.extend_from_slice(&encode_nla(2, &16u32.to_ne_bytes())); // NLMSGERR_ATTR_OFFS
+        let unaligned_padded_tlv = encode_nla(1, b"fail\0"); // nla_len = 9, padded to 12 bytes
         for (label, errno, capped, tail, append_noop) in [
             ("uncapped -EAFNOSUPPORT", afnosupp, false, &[][..], false),
             ("uncapped -EOPNOTSUPP", opnot, false, &[][..], false),
+            (
+                "uncapped -EOPNOTSUPP with valid ACK_TLVS",
+                opnot,
+                false,
+                extack_tlvs.as_slice(),
+                false,
+            ),
             ("capped -EAFNOSUPPORT", afnosupp, true, &[][..], false),
             (
-                "capped -EOPNOTSUPP with extack TLVs",
+                "capped -EOPNOTSUPP with multi-NLA ACK_TLVS",
                 opnot,
                 true,
-                &extack_tlv[..],
+                extack_tlvs.as_slice(),
                 false,
             ),
             (
-                "capped -EAFNOSUPPORT + trailing NOOP",
+                "capped -EAFNOSUPPORT with padded non-aligned NLA ACK_TLVS",
+                afnosupp,
+                true,
+                unaligned_padded_tlv.as_slice(),
+                false,
+            ),
+            (
+                "capped -EAFNOSUPPORT + clean trailing NOOP",
                 afnosupp,
                 true,
                 &[][..],
@@ -2845,6 +2909,39 @@ mod tests {
             assert_eq!(dump.table.addrs.get(&lan4), Some(&2));
         }
 
+        // Clean trailing NLMSG_NOOP after NLMSG_DONE succeeds, while interrupted trailing NOOP fails.
+        let ok_trailing_noop = dump_on_socket(FakeNetlinkSocket::scripted(
+            |seq| {
+                vec![FakeRecv::Datagram(concat_aligned(&[
+                    encode_nlmsg(link_nlmsg(2, "br0", NLM_F_MULTIPART), seq),
+                    encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                    noop_nlmsg(seq),
+                ]))]
+            },
+            one_v4,
+            empty_done,
+        ))
+        .await
+        .expect("clean trailing NOOP after NLMSG_DONE succeeds");
+        assert_eq!(ok_trailing_noop.table.addrs.get(&lan4), Some(&2));
+
+        assert!(
+            dump_on_socket(FakeNetlinkSocket::scripted(
+                |seq| {
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        encode_nlmsg(link_nlmsg(2, "br0", NLM_F_MULTIPART), seq),
+                        encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                        noop_nlmsg_with_flags(seq, NLM_F_DUMP_INTR),
+                    ]))]
+                },
+                one_v4,
+                empty_done,
+            ))
+            .await
+            .is_err(),
+            "interrupted trailing NOOP after link NLMSG_DONE must fail"
+        );
+
         // 5. Both families unsupported (even with valid echoed headers): must fail closed.
         assert!(
             dump_on_socket(FakeNetlinkSocket::scripted(
@@ -2867,8 +2964,8 @@ mod tests {
             "reject dump if neither IPv4 nor IPv6 is supported"
         );
 
-        // 6. IPv4 succeeds, IPv6 fails: includes mismatched/malformed nlmsgerr echoed headers,
-        // terminal-error datagram tail corruption, and mid-dump failure modes.
+        // 6. IPv4 succeeds, IPv6 fails: exact echoed-request binding, ACK_TLVS framing,
+        // terminal-tail validation (including interrupted NOOP), and mid-dump failure modes.
         let ipv6_failures: Vec<(&str, ExchangeFn)> = vec![
             (
                 "IPv6 EACCES with valid echoed header",
@@ -2937,6 +3034,46 @@ mod tests {
                 }),
             ),
             (
+                "IPv6 capped EAFNOSUPPORT echoing extra flag bit (NLM_F_ACK)",
+                Box::new(move |seq| {
+                    let mut req = address_dump_request(AddressFamily::Inet6);
+                    req.header.flags |= rtnetlink::packet_core::NLM_F_ACK;
+                    let req_bytes = encode_nlmsg(req, seq);
+                    let mut err = ErrorMessage::default();
+                    err.code = std::num::NonZeroI32::new(afnosupp);
+                    err.header = req_bytes[..NETLINK_HEADER_LEN].to_vec();
+                    let mut nl = NetlinkMessage::new(NetlinkHeader::default(), NetlinkPayload::Error(err));
+                    nl.header.flags |= NLM_F_CAPPED;
+                    vec![FakeRecv::Datagram(encode_nlmsg(nl, seq))]
+                }),
+            ),
+            (
+                "IPv6 capped EAFNOSUPPORT echoing wrong nlmsg_len (16 instead of 24)",
+                Box::new(move |seq| {
+                    let mut req_bytes = encode_nlmsg(address_dump_request(AddressFamily::Inet6), seq);
+                    NetlinkBuffer::new(&mut req_bytes).set_length(16);
+                    let mut err = ErrorMessage::default();
+                    err.code = std::num::NonZeroI32::new(afnosupp);
+                    err.header = req_bytes[..NETLINK_HEADER_LEN].to_vec();
+                    let mut nl = NetlinkMessage::new(NetlinkHeader::default(), NetlinkPayload::Error(err));
+                    nl.header.flags |= NLM_F_CAPPED;
+                    vec![FakeRecv::Datagram(encode_nlmsg(nl, seq))]
+                }),
+            ),
+            (
+                "IPv6 capped EAFNOSUPPORT echoing non-zero port_number",
+                Box::new(move |seq| {
+                    let mut req_bytes = encode_nlmsg(address_dump_request(AddressFamily::Inet6), seq);
+                    NetlinkBuffer::new(&mut req_bytes).set_port_number(4242);
+                    let mut err = ErrorMessage::default();
+                    err.code = std::num::NonZeroI32::new(afnosupp);
+                    err.header = req_bytes[..NETLINK_HEADER_LEN].to_vec();
+                    let mut nl = NetlinkMessage::new(NetlinkHeader::default(), NetlinkPayload::Error(err));
+                    nl.header.flags |= NLM_F_CAPPED;
+                    vec![FakeRecv::Datagram(encode_nlmsg(nl, seq))]
+                }),
+            ),
+            (
                 "IPv6 uncapped EAFNOSUPPORT with truncated echoed payload",
                 Box::new(move |seq| {
                     let req_bytes = encode_nlmsg(address_dump_request(AddressFamily::Inet6), seq);
@@ -2952,6 +3089,104 @@ mod tests {
                 Box::new(move |seq| {
                     let nl = kernel_addr_error_nlmsg(afnosupp, seq, AddressFamily::Inet, false, &[]);
                     vec![FakeRecv::Datagram(encode_nlmsg(nl, seq))]
+                }),
+            ),
+            (
+                "IPv6 uncapped EAFNOSUPPORT echoing modified ifaddrmsg payload (non-zero index)",
+                Box::new(move |seq| {
+                    let mut req = address_dump_request(AddressFamily::Inet6);
+                    if let NetlinkPayload::InnerMessage(RouteNetlinkMessage::GetAddress(ref mut a)) =
+                        req.payload
+                    {
+                        a.header.index = 99;
+                    }
+                    let mut err = ErrorMessage::default();
+                    err.code = std::num::NonZeroI32::new(afnosupp);
+                    err.header = encode_nlmsg(req, seq);
+                    let nl = NetlinkMessage::new(NetlinkHeader::default(), NetlinkPayload::Error(err));
+                    vec![FakeRecv::Datagram(encode_nlmsg(nl, seq))]
+                }),
+            ),
+            (
+                "IPv6 capped EAFNOSUPPORT with trailing NLA bytes but missing NLM_F_ACK_TLVS",
+                Box::new(move |seq| {
+                    let mut nl = kernel_addr_error_nlmsg(
+                        afnosupp,
+                        seq,
+                        AddressFamily::Inet6,
+                        true,
+                        &encode_nla(1, b"ok\0"),
+                    );
+                    nl.header.flags &= !NLM_F_ACK_TLVS;
+                    vec![FakeRecv::Datagram(encode_nlmsg(nl, seq))]
+                }),
+            ),
+            (
+                "IPv6 uncapped EAFNOSUPPORT with trailing NLA bytes but missing NLM_F_ACK_TLVS",
+                Box::new(move |seq| {
+                    let mut nl = kernel_addr_error_nlmsg(
+                        afnosupp,
+                        seq,
+                        AddressFamily::Inet6,
+                        false,
+                        &encode_nla(1, b"ok\0"),
+                    );
+                    nl.header.flags &= !NLM_F_ACK_TLVS;
+                    vec![FakeRecv::Datagram(encode_nlmsg(nl, seq))]
+                }),
+            ),
+            (
+                "IPv6 capped EAFNOSUPPORT with NLM_F_ACK_TLVS and truncated NLA header (< 4 B)",
+                Box::new(move |seq| {
+                    let nl = kernel_addr_error_nlmsg(afnosupp, seq, AddressFamily::Inet6, true, &[8, 0]);
+                    vec![FakeRecv::Datagram(encode_nlmsg(nl, seq))]
+                }),
+            ),
+            (
+                "IPv6 capped EAFNOSUPPORT with NLM_F_ACK_TLVS and invalid nla_len (< 4)",
+                Box::new(move |seq| {
+                    let nl =
+                        kernel_addr_error_nlmsg(afnosupp, seq, AddressFamily::Inet6, true, &[2, 0, 1, 0]);
+                    vec![FakeRecv::Datagram(encode_nlmsg(nl, seq))]
+                }),
+            ),
+            (
+                "IPv6 capped EAFNOSUPPORT with NLM_F_ACK_TLVS and truncated NLA value",
+                Box::new(move |seq| {
+                    let nl = kernel_addr_error_nlmsg(
+                        afnosupp,
+                        seq,
+                        AddressFamily::Inet6,
+                        true,
+                        &[12, 0, 1, 0, b'a', b'b', 0, 0],
+                    );
+                    vec![FakeRecv::Datagram(encode_nlmsg(nl, seq))]
+                }),
+            ),
+            (
+                "IPv6 capped EAFNOSUPPORT with NLM_F_ACK_TLVS and truncated NLA alignment padding",
+                Box::new(move |seq| {
+                    // nla_len = 9 requires 12 aligned bytes when extra bytes follow; 10 bytes is truncated padding.
+                    let nl = kernel_addr_error_nlmsg(
+                        afnosupp,
+                        seq,
+                        AddressFamily::Inet6,
+                        true,
+                        &[9, 0, 1, 0, b'f', b'a', b'i', b'l', 0, 0],
+                    );
+                    vec![FakeRecv::Datagram(encode_nlmsg(nl, seq))]
+                }),
+            ),
+            (
+                "IPv6 valid EAFNOSUPPORT followed by interrupted trailing NOOP (NLM_F_DUMP_INTR)",
+                Box::new(move |seq| {
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        encode_nlmsg(
+                            kernel_addr_error_nlmsg(afnosupp, seq, AddressFamily::Inet6, true, &[]),
+                            seq,
+                        ),
+                        noop_nlmsg_with_flags(seq, NLM_F_DUMP_INTR),
+                    ]))]
                 }),
             ),
             (
