@@ -954,10 +954,18 @@ async fn duplicate_entries_for_one_allow_count_once_and_conflicting_ones_are_ref
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_batch_leaves_existing_ip_allows_as_they_were() {
     let h = helperkit::start();
+    let d = dirs();
+    std::fs::create_dir_all(&d.run).unwrap();
+    // The helper refuses every entry for 9.9.9.9.
+    let gate = refuse_gate(
+        h.path.clone(),
+        d.run.join("refuse.sock"),
+        vec!["9.9.9.9".parse().unwrap()],
+    );
     let e = env(
         json!({"self_service": true, "max_duration": "1h", "ips": true}),
         json!({"interfaces": [{"name": "lo", "mode": "enforce"}], "ack_wait_ms": 1000}),
-        Some(h.path.clone()),
+        Some(gate),
     )
     .await;
     let edge = Arc::clone(&e.r.edge);
@@ -977,19 +985,24 @@ async fn a_failed_batch_leaves_existing_ip_allows_as_they_were() {
         .await;
     assert_eq!(st, 200, "{v}");
     let before = edge.allows.list();
-    // Extend one, shorten the other, then an entry the firewall can't take (this IPv4-only
-    // device has no IPv6 address to pair it with): 503, and nothing changes.
+    // Extend one, shorten the other, then an entry the helper refuses once the extension's
+    // grant has gone through: 503, and nothing changes (the extension is put back).
     let (st, v) = e
         .ext(
             "PATCH",
             Some(json!([
                 {"ip": "1.2.3.4", "expires_at": now() + 1200},
                 {"ip": "5.6.7.8", "expires_at": now() + 60},
-                {"ip": "2001:db8::1", "expires_at": now() + 600},
+                {"ip": "9.9.9.9", "expires_at": now() + 600},
             ])),
         )
         .await;
     assert_eq!(st, 503, "{v}");
+    assert_eq!(
+        (&v["error"]["code"], &v["error"]["index"]),
+        (&json!("firewall"), &json!(2)),
+        "{v}"
+    );
     let mut after = edge.allows.list();
     let mut b = before.clone();
     after.sort_by(|x, y| x.allow_id.cmp(&y.allow_id));
@@ -1349,8 +1362,10 @@ fn gate_ensure(b: &Bytes, refused: &[IpAddr]) -> Gated {
     let Ok(req) = serde_json::from_value::<EnsureRequest>(f.data) else {
         return Gated::Pass;
     };
-    let (out, kept): (Vec<usize>, Vec<usize>) =
-        (0..req.entries.len()).partition(|&i| req.entries[i].src.is_some_and(|s| refused.contains(&s)));
+    let (out, kept): (Vec<usize>, Vec<usize>) = (0..req.entries.len()).partition(|&i| {
+        let x = &req.entries[i];
+        x.src.is_some_and(|s| refused.contains(&s)) || refused.contains(&x.dst)
+    });
     if out.is_empty() {
         return Gated::Pass;
     }
@@ -1399,8 +1414,8 @@ fn ensure_reply_id(b: &Bytes) -> Option<u64> {
         .and_then(|f| f.id)
 }
 
-/// The real helper behind a socket of its own that refuses every `ensure` entry for one of the
-/// `refused` source addresses: those entries aren't passed on, the rest are, and the reply
+/// The real helper behind a socket of its own that refuses every `ensure` entry from or to one
+/// of the `refused` addresses: those entries aren't passed on, the rest are, and the reply
 /// reports the refused ones failed along with whatever the helper reports for the others.
 fn refuse_gate(upstream: PathBuf, path: PathBuf, refused: Vec<IpAddr>) -> PathBuf {
     use futures_util::{SinkExt, StreamExt};
@@ -1709,10 +1724,15 @@ fn revoked_by_config(e: &Env) -> bool {
         .any(|r| r["action"] == "revoked" && r["via"] == "config")
 }
 
-/// The extension's `PATCH` with `body`, all of it but the first byte held back until `release`
-/// fires: the edge has taken the request (and charged its declared length to the body budget)
-/// but can't read the body meanwhile. (status, JSON body.)
-async fn held_patch(e: &Env, body: Value, release: tokio::sync::oneshot::Receiver<()>) -> (u16, Value) {
+/// The extension's `method` (`PUT` or `PATCH`) with `body`, all of it but the first byte held
+/// back until `release` fires: the edge has taken the request (and charged its declared length
+/// to the body budget) but can't read the body meanwhile. (status, JSON body.)
+async fn held_change(
+    e: &Env,
+    method: &str,
+    body: Value,
+    release: tokio::sync::oneshot::Receiver<()>,
+) -> (u16, Value) {
     use futures_util::StreamExt;
     use hyper::body::Frame;
     let payload = Bytes::from(serde_json::to_vec(&body).unwrap());
@@ -1734,7 +1754,7 @@ async fn held_patch(e: &Env, body: Value, release: tokio::sync::oneshot::Receive
         })),
     );
     let req = http::Request::builder()
-        .method("PATCH")
+        .method(method)
         .uri(format!("https://{SNI}/v1/temporary-allows"))
         .header("x-picket-client", "extension")
         .header("origin", "moz-extension://abc")
@@ -1767,7 +1787,12 @@ async fn a_change_whose_body_arrives_after_bypass_is_turned_off_is_refused() {
     let edge = Arc::clone(&e.r.edge);
     let bid = block_id(&udp_q(e.dns(), &Q::new("blocked.example", 1)).await);
     let (release, held) = tokio::sync::oneshot::channel();
-    let req = held_patch(&e, json!([{"block_id": bid, "expires_at": now() + 600}]), held);
+    let req = held_change(
+        &e,
+        "PATCH",
+        json!([{"block_id": bid, "expires_at": now() + 600}]),
+        held,
+    );
     let turn_off = async {
         assert!(wait_until(T, || reading_a_body(&e)).await);
         activate_bypass(&e, json!({"self_service": false})).await;
@@ -1780,11 +1805,13 @@ async fn a_change_whose_body_arrives_after_bypass_is_turned_off_is_refused() {
     e.r.shutdown().await;
 }
 
-/// ... and by the device its address belongs to when it runs: a `PATCH` from an address that
-/// moved to another device while its body was read is that device's, whose ring holds no such
-/// block (#134 item 85). Back with the first device, the block is still its to lift.
+/// A change is made for the device its request came from, or not at all (#134 item 85): a
+/// `PATCH` or `PUT` from an address that moved to another device while its body was read is
+/// refused, 403, and neither device's allows change. The `PUT`, which names no allow, would
+/// otherwise revoke every allow of the device the address belongs to now. Back with the first
+/// device, its change goes through, for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_change_from_an_address_that_moved_meanwhile_is_the_new_devices() {
+async fn a_change_from_an_address_that_moved_meanwhile_is_refused() {
     use picket_edge::neighbours::{Change, format_mac};
     let e = env(
         json!({"self_service": true, "max_duration": "1h"}),
@@ -1794,35 +1821,137 @@ async fn a_change_from_an_address_that_moved_meanwhile_is_the_new_devices() {
     .await;
     let edge = Arc::clone(&e.r.edge);
     let (a, b) = ([0x02, 0, 0, 0, 0, 0x0a], [0x02, 0, 0, 0, 0, 0x0b]);
-    edge.neighbours.apply(&[Change::Upsert {
-        ip: loopback(),
-        mac: a,
-    }]);
-    let bid = block_id(&udp_q(e.dns(), &Q::new("blocked.example", 1)).await);
+    let owner = |mac| edge.neighbours.apply(&[Change::Upsert { ip: loopback(), mac }]);
+    // b's allow, made while the address was b's; then a's block, once the address is a's.
+    owner(b);
+    let b_allow = one_dns_allow(&e).await;
+    owner(a);
+    let bid = block_id(&udp_q(e.dns(), &Q::new("block2.example", 1)).await);
     let entry = json!([{"block_id": bid, "expires_at": now() + 600}]);
-    let (release, held) = tokio::sync::oneshot::channel();
-    let req = held_patch(&e, entry.clone(), held);
-    let mover = async {
-        assert!(wait_until(T, || reading_a_body(&e)).await);
-        edge.neighbours.apply(&[Change::Upsert {
-            ip: loopback(),
-            mac: b,
-        }]);
-        release.send(()).unwrap();
+    let devices = || {
+        edge.allows
+            .list()
+            .into_iter()
+            .map(|x| (x.allow_id, x.device))
+            .collect::<Vec<_>>()
     };
-    let ((st, v), ()) = tokio::join!(req, mover);
-    assert_eq!(st, 409, "{v}");
-    assert_eq!(v["error"]["code"], "no_block", "{v}");
-    assert!(edge.allows.list().is_empty());
-    edge.neighbours.apply(&[Change::Upsert {
-        ip: loopback(),
-        mac: a,
-    }]);
+    let b_only = vec![(b_allow.clone(), format_mac(&b))];
+    assert_eq!(devices(), b_only);
+    for (method, body) in [("PATCH", entry.clone()), ("PUT", json!([]))] {
+        owner(a);
+        let (release, held) = tokio::sync::oneshot::channel();
+        let req = held_change(&e, method, body, held);
+        let mover = async {
+            assert!(wait_until(T, || reading_a_body(&e)).await);
+            owner(b);
+            release.send(()).unwrap();
+        };
+        let ((st, v), ()) = tokio::join!(req, mover);
+        assert_eq!(st, 403, "{method}: {v}");
+        assert_eq!(v["error"]["code"], "forbidden", "{method}: {v}");
+        assert_eq!(devices(), b_only, "{method}");
+    }
+    owner(a);
     let (st, v) = e.ext("PATCH", Some(entry)).await;
     assert_eq!(st, 200, "{v}");
-    let list = edge.allows.list();
-    assert_eq!(list.len(), 1);
-    assert_eq!(list[0].device, format_mac(&a));
+    let a_allow = v[0]["allow_id"].as_str().unwrap().to_owned();
+    let mut got = devices();
+    got.sort();
+    let mut want = vec![(a_allow, format_mac(&a)), (b_allow, format_mac(&b))];
+    want.sort();
+    assert_eq!(got, want);
+    e.r.shutdown().await;
+}
+
+/// A re-check reads the clock once it has its turn (README §2 Clocks; #134): the activation's
+/// re-check, queued behind another change while the clock was synchronised, finds it
+/// unsynchronised when its turn comes and is skipped; it runs once the clock syncs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_recheck_reads_the_clock_when_its_turn_comes() {
+    let e = env(
+        json!({"self_service": true, "max_duration": "1h"}),
+        json!({"interfaces": []}),
+        None,
+    )
+    .await;
+    let edge = Arc::clone(&e.r.edge);
+    one_dns_allow(&e).await;
+    let turn = edge.bypass.hold_turn().await;
+    activate_bypass(&e, json!({"self_service": false})).await;
+    // Time for the activation to reach its re-check and queue. How long only decides how surely
+    // a re-check that read the clock before its turn would be caught, never whether this passes.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    edge.clock.set(false);
+    drop(turn);
+    // The lock is fair: once this has the turn, a re-check queued before it has had its own.
+    drop(edge.bypass.hold_turn().await);
+    assert_eq!(
+        edge.allows.list().len(),
+        1,
+        "no re-check on an unsynchronised clock"
+    );
+    edge.clock.set(true);
+    assert!(
+        wait_until(T, || edge.allows.list().is_empty()).await,
+        "the skipped re-check ran once the clock synced"
+    );
+    assert!(wait_until(T, || revoked_by_config(&e)).await);
+    e.r.shutdown().await;
+}
+
+/// A device with no address in an IP's family has nothing there an IP allow could lift (#134
+/// item 84): the extension's PTR probe for such an IP misses, and a request naming one is
+/// refused, 503 `firewall` at its index, before any of the request's grants reaches the helper.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ip_in_a_family_the_device_has_no_address_in_is_refused_before_any_grant() {
+    use std::sync::atomic::Ordering;
+    let h = helperkit::start();
+    let d = dirs();
+    std::fs::create_dir_all(&d.run).unwrap();
+    let gate = ack_gate(h.path.clone(), d.run.join("gate.sock"));
+    let e = env(
+        json!({"self_service": true, "max_duration": "1h", "ips": true}),
+        enforce_lo(),
+        Some(gate.path.clone()),
+    )
+    .await;
+    let edge = Arc::clone(&e.r.edge);
+    assert!(wait_until(T, || edge.fw.state.load().connected).await);
+    let (st, v) = e
+        .ext(
+            "PATCH",
+            Some(json!([{"ip": "1.2.3.4", "expires_at": now() + 600}])),
+        )
+        .await;
+    assert_eq!(st, 200, "{v}");
+    let before = edge.allows.list();
+    // From this IPv4-only device, an IPv4 IP is a block to lift; an IPv6 one isn't.
+    let p = e.probe(&ptr_name("192.0.2.5".parse().unwrap()), 12).await;
+    assert_eq!((p.rcode, p.ede()), (3, vec![(15, "cause=firewall".to_owned())]));
+    let p = e.probe(&ptr_name("2001:db8::1".parse().unwrap()), 12).await;
+    assert_eq!((p.rcode, p.ede()), (0, vec![]));
+    // With acks held, any grant made before the refusal would wait here for its ack.
+    gate.held.store(0, Ordering::SeqCst);
+    gate.hold.send_replace(true);
+    let (st, v) = e
+        .ext(
+            "PATCH",
+            Some(json!([
+                {"ip": "1.2.3.4", "expires_at": now() + 1200},
+                {"ip": "2001:db8::1", "expires_at": now() + 600},
+            ])),
+        )
+        .await;
+    gate.hold.send_replace(false);
+    assert_eq!(st, 503, "{v}");
+    assert_eq!(
+        (&v["error"]["code"], &v["error"]["index"]),
+        (&json!("firewall"), &json!(1)),
+        "{v}"
+    );
+    assert_eq!(gate.held.load(Ordering::SeqCst), 0, "a grant reached the helper");
+    assert_eq!(edge.allows.list(), before);
+    assert!(h.members("picket6").is_empty(), "{:?}", h.members("picket6"));
     e.r.shutdown().await;
 }
 
@@ -2110,6 +2239,7 @@ async fn a_move_the_firewall_missed_still_takes_the_old_devices_entries_off() {
 /// while every other destination still counts as blocked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unifi_local_networks_get_no_firewall_block_and_no_ip_allow() {
+    use picket_edge::firewall::IpBlock;
     use picket_edge_helper::ipset::{Elem, SetFamily, SetType};
     use picket_edge_helper::iptables::{Family, TableName};
     let h = helperkit::start();
@@ -2147,7 +2277,8 @@ async fn unifi_local_networks_get_no_firewall_block_and_no_ip_allow() {
     let edge = Arc::clone(&e.r.edge);
     let client: IpAddr = "127.0.0.1".parse().unwrap();
     let ip = |s: &str| s.parse::<IpAddr>().unwrap();
-    let blocked = |s: &str| edge.fw.ip_blocked(client, &by_addr(client), ip(s));
+    let block = |s: &str| edge.fw.ip_block(client, &by_addr(client), ip(s));
+    let blocked = |s: &str| block(s) == IpBlock::Blocked;
     assert!(
         wait_until(T, || !blocked("198.51.100.10")).await,
         "the helper's local networks reach the edge: {:?}",
@@ -2165,9 +2296,10 @@ async fn unifi_local_networks_get_no_firewall_block_and_no_ip_allow() {
     }
     assert!(edge.allows.list().is_empty());
     assert!(h.members("picket4").is_empty(), "{:?}", h.members("picket4"));
-    // IPv6 has its own set; an IPv4 member doesn't make the same bits local in IPv6.
-    assert!(!blocked("2001:db8:20::10"));
-    assert!(blocked("2001:db8:99::10"));
+    // IPv6 has its own set; an IPv4 member doesn't make the same bits local in IPv6. (This
+    // IPv4-only device has no IPv6 address an allow could pair a non-local one with.)
+    assert_eq!(block("2001:db8:20::10"), IpBlock::Open);
+    assert_eq!(block("2001:db8:99::10"), IpBlock::NoAddress);
     // Outside the set (the WAN side, or the rest of a routed /24): blocked, and allowable with the
     // one allow the limits leave (the refusals above spent none of them).
     assert!(blocked("203.0.113.70"));

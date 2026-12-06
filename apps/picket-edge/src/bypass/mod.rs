@@ -25,8 +25,9 @@
 //!   ([`MAX_WAITING_PER_DEVICE`] per device) wait for their turn (else 503). Once its body is
 //!   read a change runs to its end in its own task, so a request that goes away mid-change (a
 //!   stream reset) leaves the allow either recorded with its firewall entries or neither. It is
-//!   decided on the config active, for the device its source address belongs to, once it has
-//!   its turn: not as they stood when the request arrived.
+//!   decided on the config active once it has its turn, not the one it arrived under, and made
+//!   for the device it came from or not at all: one whose source address belongs to another
+//!   device by then is refused (403) before that device's allows are looked at.
 //! - **Durations:** `max_duration` is bounded at activation to 24 days, within the longest
 //!   timeout a firewall entry can hold ([`crate::dns::runtime::bounds::BYPASS_MAX_DURATION_S`];
 //!   ~24.8 days: an IP allow outliving its kernel entry would lapse unseen), as core's
@@ -82,8 +83,8 @@ use crate::dns::profiles::{Choice, DeviceKey};
 use crate::dns::runtime::{DnsRuntime, ProfileRt, bounds};
 use crate::dns::{BlockNote, RecentBlocks};
 use crate::edge::Edge;
-use crate::firewall::FwClient;
 use crate::firewall::shadow::{FwKey, SetId};
+use crate::firewall::{FwClient, IpBlock};
 use ring::{Entry, Ring, Source};
 
 /// The bypass API's path.
@@ -479,6 +480,14 @@ impl Bypass {
         })
     }
 
+    /// Takes the allow changes' turn, as a change or a re-check does, until the guard drops
+    /// (tests: what queues behind it, and a barrier after it, as the lock is fair).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub async fn hold_turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.ops.lock().await
+    }
+
     /// A place in the queue for `ops`, or `None` when it is full (in total or for the device).
     fn queue(&self, device: &str) -> Option<Waiting> {
         let mut g = self.waiting.lock().unwrap_or_else(|p| p.into_inner());
@@ -570,10 +579,10 @@ impl Bypass {
                 ));
             }
         }
-        // The runtime only, and only to find the device on arrival: a change decides on the
-        // policy and the device as they stand when it runs ([`Self::change`]). The active state
-        // (its bundles) isn't held across the body read and the queue, as a swap waits for the
-        // parts it replaces to be freed (bundles.md §6).
+        // The runtime only, and only to find the device the request comes from: a change decides
+        // on the policy as it stands when it runs, for this device only ([`Self::change`]). The
+        // active state (its bundles) isn't held across the body read and the queue, as a swap
+        // waits for the parts it replaces to be freed (bundles.md §6).
         let Some(rt) = edge.active().dns.clone() else {
             return refusal_response(&no_config());
         };
@@ -640,7 +649,7 @@ impl Bypass {
                 // allow is recorded with its firewall entries, or neither).
                 let (me, edge2) = (Arc::clone(self), Arc::clone(edge));
                 let job = tokio::spawn(async move {
-                    let r = me.change(&edge2, src, entries, put, "extension").await;
+                    let r = me.change(&edge2, &key, src, entries, put, "extension").await;
                     drop((place, charge, slot));
                     r
                 });
@@ -669,18 +678,21 @@ impl Bypass {
         }
     }
 
-    /// Creates, re-times and revokes the allows of the device `src` belongs to (`PATCH`; `PUT`
-    /// also revokes every allow it leaves out). All or nothing. Returns the device's allows after
-    /// the change.
+    /// Creates, re-times and revokes the allows of `device`, the device the request came from at
+    /// `src` (`PATCH`; `PUT` also revokes every allow it leaves out). All or nothing. Returns the
+    /// device's allows after the change.
     ///
-    /// The active config and the device `src` belongs to are read once the change has its turn,
-    /// not when the request arrived (#134): a config activated, or an address that moved to
-    /// another device, while the body was read or the change waited decides it. The re-check
-    /// after an activation takes the same turn, so it either follows this change (and revokes
-    /// what the new config no longer permits) or this change already sees the new config.
+    /// The active config is read once the change has its turn, not when the request arrived
+    /// (#134): a config activated while the body was read or the change waited decides it. The
+    /// re-check after an activation takes the same turn, so it either follows this change (and
+    /// revokes what the new config no longer permits) or this change already sees the new
+    /// config. So is the device `src` belongs to: if it is no longer `device` (the address moved,
+    /// or the config names it otherwise), the change is refused, 403, before any allow of the
+    /// device the address belongs to now is read; a `PUT` would otherwise revoke them.
     pub async fn change(
         &self,
         edge: &Edge,
+        device: &DeviceKey,
         src: IpAddr,
         entries: Vec<AllowEntry>,
         put: bool,
@@ -701,9 +713,17 @@ impl Bypass {
         };
         let rt = &*active;
         let src = src.to_canonical();
-        let device = rt.device(src, edge.neighbours.mac_of(&src));
-        let key = &rt.clients.key(&device);
-        let device_name = rt.clients.log_name(&device);
+        let now_device = rt.device(src, edge.neighbours.mac_of(&src));
+        let key = &rt.clients.key(&now_device);
+        if key != device {
+            return Err(Refusal::new(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "this address belongs to another device now",
+                None,
+            ));
+        }
+        let device_name = rt.clients.log_name(&now_device);
         let now = Timestamp::now();
         let text = key.text();
         let addrs = device_addrs(edge, key, src);
@@ -965,13 +985,27 @@ impl Bypass {
                                     Some(i),
                                 ));
                             }
-                            if !edge.fw.ip_blocked(src, key, ip) {
-                                return Err(Refusal::new(
-                                    StatusCode::CONFLICT,
-                                    "not_blocked",
-                                    "nothing to lift: Picket doesn't block this IP for this device",
-                                    Some(i),
-                                ));
+                            match edge.fw.ip_block(src, key, ip) {
+                                IpBlock::Blocked => {}
+                                IpBlock::Open => {
+                                    return Err(Refusal::new(
+                                        StatusCode::CONFLICT,
+                                        "not_blocked",
+                                        "nothing to lift: Picket doesn't block this IP for this device",
+                                        Some(i),
+                                    ));
+                                }
+                                // Refused before any grant: the firewall can't take it (a pair
+                                // needs an address in the IP's family), as a grant would say.
+                                IpBlock::NoAddress => {
+                                    return Err(Refusal::new(
+                                        StatusCode::SERVICE_UNAVAILABLE,
+                                        "firewall",
+                                        "the firewall didn't take the allow: the device has no address in \
+                                         the IP's family",
+                                        Some(i),
+                                    ));
+                                }
                             }
                             StoredAllow {
                                 allow_id: new_allow_id(),
@@ -1301,6 +1335,14 @@ impl Bypass {
     }
 
     async fn recheck(&self, edge: &Edge, scope: Scope<'_>) {
+        let only = match scope {
+            Scope::Device(d) => Some(d),
+            Scope::All | Scope::CatchUp => None,
+        };
+        let expand = scope != Scope::All;
+        // The clock and the config as they stand once the re-check has its turn (#134): it can
+        // wait behind a change that waits for the helper.
+        let _g = self.ops.lock().await;
         // README §2 Clocks: expiries are wall-clock times. Remembered, so the task that follows
         // the clock runs a full re-check once it syncs.
         if !edge.clock.synced() {
@@ -1312,14 +1354,7 @@ impl Bypass {
                 return;
             }
         }
-        let only = match scope {
-            Scope::Device(d) => Some(d),
-            Scope::All | Scope::CatchUp => None,
-        };
-        let expand = scope != Scope::All;
-        let _g = self.ops.lock().await;
-        // The config active once the re-check has its turn (#134): one activated while it waited
-        // governs, not one it replaced.
+        // One activated while it waited governs, not one it replaced.
         let Some(rt) = edge.active().dns.clone() else {
             return;
         };

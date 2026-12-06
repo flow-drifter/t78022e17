@@ -545,6 +545,22 @@ pub(crate) fn is_disputed(mac: &Mac) -> bool {
 /// Room `last_seen` keeps spare for the query path's sightings ([`FwClient::observe`]).
 const SIGHTING_ROOM: usize = 256;
 
+/// What an IP allow would lift for a device ([`FwClient::ip_block`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IpBlock {
+    /// Nothing to lift: the rules hold the IP from none of the device's addresses, or entries
+    /// already let it through.
+    Open,
+    /// Held from one of the device's addresses in the IP's family, which has no pair for it: an
+    /// IP allow lifts it.
+    Blocked,
+    /// Held from the client's own path, but the device has no known address in the IP's family
+    /// to pair it with (a dual-stack device's other family not seen yet): no IP allow can lift
+    /// it, so none is offered (the PTR probe misses) and a request for one is refused, 503
+    /// `firewall`, before any grant.
+    NoAddress,
+}
+
 /// The owner the neighbour watch last recorded for each address ([`FwClient`]'s `addr_owner`),
 /// each with the order it was recorded in, bounded as the neighbour table is on every path that
 /// records one: past the bound, the older half goes, as the other owner records' do
@@ -1883,15 +1899,16 @@ impl FwClient {
     // ------------------------------------------------------------------------------------------
     // Temporary IP allows (edge.md §12)
 
-    /// Whether `ip` counts as blocked for `device`, which asks from `client` (edge.md §12 "IP
-    /// allow"): the shadow map has no global entry for it, and from one of the device's addresses
-    /// in `ip`'s family ([`Self::expand`], as an IP allow is granted across them) the rules
-    /// decide what the address reaches (its interface is in `enforce`, it isn't exempt), the IP
-    /// isn't in `always_reachable` or one of that interface's local networks, and the map has no
-    /// (address, IP) pair. A dual-stack device asking over one family about an IP of the other is
-    /// checked on its addresses in the IP's family, never on a pair across families, which no
-    /// set holds (#134); with none known, on `client`'s path and the global entry alone.
-    pub fn ip_blocked(&self, client: IpAddr, device: &crate::dns::profiles::DeviceKey, ip: IpAddr) -> bool {
+    /// What an IP allow for `ip` would lift for `device`, which asks from `client` (edge.md §12
+    /// "IP allow"), checked on the device's addresses in `ip`'s family ([`Self::expand`], as an
+    /// IP allow is granted across them): [`IpBlock::Blocked`] when the shadow map has no global
+    /// entry for it and, from one of those addresses, the rules decide what the address reaches
+    /// (its interface is in `enforce`, it isn't exempt), the IP isn't in `always_reachable` or one
+    /// of that interface's local networks, and the map has no (address, IP) pair. A dual-stack
+    /// device asking over one family about an IP of the other is never checked on a pair across
+    /// families, which no set holds (#134). With no address in `ip`'s family known, the client's
+    /// own path and the global entry decide between [`IpBlock::Open`] and [`IpBlock::NoAddress`].
+    pub fn ip_block(&self, client: IpAddr, device: &crate::dns::profiles::DeviceKey, ip: IpAddr) -> IpBlock {
         let v = self.view.load();
         let ip = ip.to_canonical();
         let v4 = ip.is_ipv4();
@@ -1916,7 +1933,7 @@ impl FwClient {
             !pairs.is_empty()
         };
         if !held {
-            return false;
+            return IpBlock::Open;
         }
         let now = self.now_s();
         let sh = self.shadow();
@@ -1925,8 +1942,21 @@ impl FwClient {
             src: None,
             dst: ip,
         };
-        sh.live(&global, now).is_none()
-            && (pairs.is_empty() || pairs.iter().any(|k| sh.live(k, now).is_none()))
+        if sh.live(&global, now).is_some() {
+            IpBlock::Open
+        } else if addrs.is_empty() {
+            IpBlock::NoAddress
+        } else if pairs.iter().any(|k| sh.live(k, now).is_none()) {
+            IpBlock::Blocked
+        } else {
+            IpBlock::Open
+        }
+    }
+
+    /// Whether an IP allow would lift a block on `ip` for `device` ([`Self::ip_block`]): the
+    /// extension's PTR probe reports only such a block.
+    pub fn ip_blocked(&self, client: IpAddr, device: &crate::dns::profiles::DeviceKey, ip: IpAddr) -> bool {
+        self.ip_block(client, device, ip) == IpBlock::Blocked
     }
 
     /// Grants an IP allow: a per-client pair in `picket4`/`picket6` for each of `addrs` in `ip`'s
@@ -6006,7 +6036,8 @@ mod tests {
 
     /// A dual-stack device asking over IPv4 whether an IPv6 address is blocked is answered from
     /// its IPv6 addresses (#134 item 84): an IP allow granted across them lifts the block, and
-    /// an address of its that the allow doesn't cover yet still counts.
+    /// an address of its that the allow doesn't cover yet still counts. A device with no address
+    /// in the IP's family has nothing an IP allow could lift.
     #[tokio::test]
     async fn a_dual_stack_device_is_checked_on_its_addresses_in_the_ips_family() {
         let f = fake(Duration::ZERO);
@@ -6035,11 +6066,21 @@ mod tests {
         // A new IPv6 address the allow doesn't cover yet: blocked from it.
         c.neighbours.replace(&[(v4, m), (v6, m), (v6b, m)]);
         assert!(c.ip_blocked(v4, &dev, dst6));
-        // A device known by its IPv4 address alone has no IPv6 address to be granted on: the
-        // global entry alone decides.
+        // A device known by its IPv4 address alone has no IPv6 address to be granted on: held
+        // from its path, but not a block an IP allow lifts; a global entry opens it.
         let by_v4 = DeviceKey::Addr(v4);
-        assert!(c.ip_blocked(v4, &by_v4, dst6));
+        assert_eq!(c.ip_block(v4, &by_v4, dst6), IpBlock::NoAddress);
+        assert!(!c.ip_blocked(v4, &by_v4, dst6));
         assert!(c.grant_allow(&v4.to_string(), &[v4], dst6, 600).await.is_err());
+        let global = FwKey {
+            set: SetId::G6,
+            src: None,
+            dst: dst6,
+        };
+        let now = c.now_s();
+        c.shadow().upsert_dns(global, now + 600, owner_of("x"), None, now);
+        assert_eq!(c.ip_block(v4, &by_v4, dst6), IpBlock::Open);
+        assert_eq!(c.ip_block(v6b, &dev, dst6), IpBlock::Open);
     }
 
     /// An ack refused under a dispute takes only its own answer's expiry: another device's
