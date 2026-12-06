@@ -109,6 +109,11 @@ pub struct Bypass {
     waiting: Arc<Mutex<HashMap<String, usize>>>,
     /// A re-check was skipped on an unsynchronised clock: a full one runs once it syncs.
     skipped: AtomicBool,
+    /// Neighbour events the event re-checks have finished with, the re-check each started
+    /// included: a test's checkpoint that none it caused is still to come.
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub events_handled: std::sync::atomic::AtomicU64,
 }
 
 /// What a re-check covers (edge.md §12).
@@ -467,6 +472,8 @@ impl Bypass {
             ops: tokio::sync::Mutex::new(()),
             waiting: Arc::new(Mutex::new(HashMap::new())),
             skipped: AtomicBool::new(false),
+            #[cfg(feature = "testkit")]
+            events_handled: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -1275,6 +1282,12 @@ impl Bypass {
     }
 
     /// Checks one device's allows (it gained an address), and expands its IP allows to it.
+    /// Counts a neighbour event the event re-checks have finished with (tests).
+    fn event_handled(&self) {
+        #[cfg(feature = "testkit")]
+        self.events_handled.fetch_add(1, Ordering::SeqCst);
+    }
+
     pub async fn recheck_device(&self, edge: &Edge, device: &str) {
         self.recheck(edge, Scope::Device(device)).await;
     }
@@ -1521,24 +1534,28 @@ impl Bypass {
                 self.recheck(&edge, Scope::CatchUp).await;
             }
             catch_up = tokio::select! {
-                r = rx.recv() => match r {
-                    Ok(crate::neighbours::NeighbourEvent::Gained { mac, .. }) => {
-                        let text = crate::neighbours::format_mac(&mac);
-                        if edge.allows.list().iter().any(|a| a.device == text) {
-                            self.recheck_device(&edge, &text).await;
+                r = rx.recv() => {
+                    let catch_up = match r {
+                        Ok(crate::neighbours::NeighbourEvent::Gained { mac, .. }) => {
+                            let text = crate::neighbours::format_mac(&mac);
+                            if edge.allows.list().iter().any(|a| a.device == text) {
+                                self.recheck_device(&edge, &text).await;
+                            }
+                            false
                         }
-                        false
-                    }
-                    Ok(_) => false,
-                    Err(RecvError::Lagged(n)) => {
-                        tracing::warn!("{n} neighbour events missed: re-checking every temporary allow");
-                        true
-                    }
-                    Err(RecvError::Closed) => {
-                        rx = edge.neighbours.subscribe();
-                        false
-                    }
-                },
+                        Ok(_) => false,
+                        Err(RecvError::Lagged(n)) => {
+                            tracing::warn!("{n} neighbour events missed: re-checking every temporary allow");
+                            true
+                        }
+                        Err(RecvError::Closed) => {
+                            rx = edge.neighbours.subscribe();
+                            false
+                        }
+                    };
+                    self.event_handled();
+                    catch_up
+                }
                 r = clock.changed(), if clock_open => {
                     clock_open = r.is_ok();
                     clock_open
