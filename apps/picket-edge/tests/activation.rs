@@ -4747,10 +4747,13 @@ async fn a_head_that_cant_be_fetched_stops_the_object_before_any_bundle_changes(
     assert_eq!(v.bundles.get("z"), Some(&plain(&t.z1)));
     assert_eq!(t.r.edge.active().object_id.as_deref(), Some(t.cfg1.as_str()));
     assert!(!blocked(&t.r, "a-two.example").await);
+    // The heartbeat and the shipped event travel separately: the event can reach core after the
+    // heartbeat that reports the failure.
     assert!(
-        events(&t.core, "activation_failed")
+        wait_until(T, || events(&t.core, "activation_failed")
             .iter()
-            .any(|e| e["bundle"] == "z" && e["part"] == "head"),
+            .any(|e| e["bundle"] == "z" && e["part"] == "head"))
+        .await,
         "{:#?}",
         events(&t.core, "activation_failed")
     );
@@ -7165,10 +7168,11 @@ async fn boundary_events_snapshot_ids_and_failed_attempts() {
             "exactly one activation_failed per attempt {aid}: {pre_fails:?}"
         );
     }
-    core.with(|s| s.unavailable.remove(&withheld_pre));
 
     // Post-swap failure: incremental update whose cold delta is withheld, so the hot shard swaps
-    // first (`published == true`) and then the cold step fails.
+    // first (`published == true`) and then the cold step fails. `cfg_pre`'s blob stays withheld
+    // until `cfg3` has failed: released earlier, a retry of `cfg_pre` could go live before the
+    // edge fetches `cfg3`, which would then start from `h_pre` rather than `cfg2`.
     let (h2, s2, _, _) = incremental(
         &b1.head,
         &b1.blobs,
@@ -7206,6 +7210,8 @@ async fn boundary_events_snapshot_ids_and_failed_attempts() {
         .unwrap();
     let failed_aid = post_fail["attempt_id"].as_str().unwrap().to_owned();
     assert_eq!(post_fail["previous_object"], cfg2);
+    // `cfg3` is the edge's target now, so `cfg_pre` is never tried again.
+    core.with(|s| s.unavailable.remove(&withheld_pre));
 
     // Queries served while the partial swap is live carry the attempt's attempt_id and a newer
     // publication_id.
@@ -8825,14 +8831,14 @@ async fn check_object_transition(
         // hold point, in the spirit of record 0004, which is what #54 asks for): the fetch is
         // answered with T2, which core set while it was
         // held, so the edge fetches once and never sees T. The edge has one config fetch in
-        // flight at a time, and the hold is shut before T is offered, so no answer can carry T.
-        // The session's welcome wakes a fetch of its own, which can pass the mock's gate before
-        // the gate is shut and then be answered with T. So the hold waits for the edge to have
-        // settled on O: its activation over, and that second fetch behind it.
+        // flight at a time, and the hold is shut before T is offered, so no answer can carry T:
+        // the mock decides each answer under the lock it checks the gate under, so a GET that
+        // passed the gate before it was shut was answered with O, and any later one is held.
+        // That covers the fetch the session's welcome wakes, whenever it runs. How many fetches
+        // the edge made by now is not fixed: the welcome's wake-up is a stored `Notify` permit,
+        // and when it is stored before the convergence loop first waits, that loop's first fetch
+        // can take it, leaving no second fetch.
         activation_ended(&r).await;
-        if !wait_until(T, || core.with(|st| st.fetches.len() >= 2)).await {
-            v.0.push(phase("supersede: the edge settled on O without a second fetch"));
-        }
         let mut steps = core.step_config_fetches();
         let t_id = core.set_config(t_cfg.as_ref().expect("T's config on a superseding seed"));
         core.changed(&t_id);
