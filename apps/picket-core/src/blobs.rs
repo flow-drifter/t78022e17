@@ -84,6 +84,21 @@ pub(crate) fn parse_negative_year_ts(s: &str) -> Option<(i32, &str)> {
     (year < 0).then_some((year, &tail[dash + 1..]))
 }
 
+/// Temporally compares two stored RFC 3339 / ISO 8601 UTC timestamps (or hour keys), keeping the
+/// direct lexical fast path whenever neither value has a negative year.
+#[inline]
+pub(crate) fn cmp_ts(a: &str, b: &str) -> std::cmp::Ordering {
+    if !a.starts_with('-') && !b.starts_with('-') {
+        return a.cmp(b);
+    }
+    match (parse_negative_year_ts(a), parse_negative_year_ts(b)) {
+        (Some((ya, ra)), Some((yb, rb))) => ya.cmp(&yb).then_with(|| ra.cmp(rb)),
+        // Any negative year precedes any non-negative year (`'-' < '0'`), and lexical ordering
+        // handles any non-standard input consistently.
+        _ => a.cmp(b),
+    }
+}
+
 /// SQLite predicate matching stored RFC 3339 / ISO 8601 UTC TEXT timestamps (`expr`) temporally
 /// earlier than a negative-year cutoff `(year_param, rest_param)` where `year_param < 0` and
 /// `rest_param` is `MM-DDTHH:MM:SS.ffffffZ`.
@@ -104,6 +119,18 @@ pub(crate) fn negative_year_before_sql(expr: &str, year_param: &str, rest_param:
 }
 
 /// SQLite predicate matching stored RFC 3339 / ISO 8601 UTC TEXT timestamps (`expr`) at or
+/// temporally earlier than a negative-year cutoff `(year_param, rest_param)`.
+pub(crate) fn negative_year_at_or_before_sql(expr: &str, year_param: &str, rest_param: &str) -> String {
+    format!(
+        "({expr} >= '-' AND {expr} < '.' AND instr(substr({expr}, 2), '-') > 1 AND (\
+            CAST(substr({expr}, 1, instr(substr({expr}, 2), '-')) AS INTEGER) < {year_param} \
+            OR (CAST(substr({expr}, 1, instr(substr({expr}, 2), '-')) AS INTEGER) = {year_param} \
+                AND substr({expr}, instr(substr({expr}, 2), '-') + 2) <= {rest_param})\
+        ))"
+    )
+}
+
+/// SQLite predicate matching stored RFC 3339 / ISO 8601 UTC TEXT timestamps (`expr`) at or
 /// temporally later than a negative-year cutoff `(year_param, rest_param)` where `year_param < 0`
 /// and `rest_param` is `MM-DDTHH:MM:SS.ffffffZ`.
 ///
@@ -116,6 +143,75 @@ pub(crate) fn negative_year_at_or_after_sql(expr: &str, year_param: &str, rest_p
             OR (CAST(substr({expr}, 1, instr(substr({expr}, 2), '-')) AS INTEGER) = {year_param} \
                 AND substr({expr}, instr(substr({expr}, 2), '-') + 2) >= {rest_param})\
         )))"
+    )
+}
+
+/// SQLite expression returning the temporally earlier of two nullable RFC 3339 / ISO 8601 UTC
+/// timestamp expressions `a` and `b`. Preserves the direct SQLite `min(a, b)` fast path whenever
+/// either operand is non-negative (since `'-' < '0'` already orders negative years before
+/// non-negative years).
+pub(crate) fn ts_min_sql(a: &str, b: &str) -> String {
+    format!(
+        "CASE \
+            WHEN ({a}) IS NULL THEN ({b}) \
+            WHEN ({b}) IS NULL THEN ({a}) \
+            WHEN ({a}) >= '-' AND ({a}) < '.' AND ({b}) >= '-' AND ({b}) < '.' \
+                 AND instr(substr(({a}), 2), '-') > 1 AND instr(substr(({b}), 2), '-') > 1 THEN \
+                CASE \
+                    WHEN CAST(substr(({a}), 1, instr(substr(({a}), 2), '-')) AS INTEGER) \
+                       < CAST(substr(({b}), 1, instr(substr(({b}), 2), '-')) AS INTEGER) \
+                      OR (CAST(substr(({a}), 1, instr(substr(({a}), 2), '-')) AS INTEGER) \
+                        = CAST(substr(({b}), 1, instr(substr(({b}), 2), '-')) AS INTEGER) \
+                        AND substr(({a}), instr(substr(({a}), 2), '-') + 2) \
+                          < substr(({b}), instr(substr(({b}), 2), '-') + 2)) \
+                    THEN ({a}) \
+                    ELSE ({b}) \
+                END \
+            ELSE min(({a}), ({b})) \
+        END"
+    )
+}
+
+/// SQLite expression returning the temporally later of two nullable RFC 3339 / ISO 8601 UTC
+/// timestamp expressions `a` and `b`. Preserves the direct SQLite `max(a, b)` fast path whenever
+/// either operand is non-negative.
+pub(crate) fn ts_max_sql(a: &str, b: &str) -> String {
+    format!(
+        "CASE \
+            WHEN ({a}) IS NULL THEN ({b}) \
+            WHEN ({b}) IS NULL THEN ({a}) \
+            WHEN ({a}) >= '-' AND ({a}) < '.' AND ({b}) >= '-' AND ({b}) < '.' \
+                 AND instr(substr(({a}), 2), '-') > 1 AND instr(substr(({b}), 2), '-') > 1 THEN \
+                CASE \
+                    WHEN CAST(substr(({a}), 1, instr(substr(({a}), 2), '-')) AS INTEGER) \
+                       > CAST(substr(({b}), 1, instr(substr(({b}), 2), '-')) AS INTEGER) \
+                      OR (CAST(substr(({a}), 1, instr(substr(({a}), 2), '-')) AS INTEGER) \
+                        = CAST(substr(({b}), 1, instr(substr(({b}), 2), '-')) AS INTEGER) \
+                        AND substr(({a}), instr(substr(({a}), 2), '-') + 2) \
+                          > substr(({b}), instr(substr(({b}), 2), '-') + 2)) \
+                    THEN ({a}) \
+                    ELSE ({b}) \
+                END \
+            ELSE max(({a}), ({b})) \
+        END"
+    )
+}
+
+/// SQLite boolean predicate testing whether non-null timestamp (or hour key) `a` is temporally
+/// `>= b`, preserving direct lexical `a >= b` whenever either operand is non-negative.
+pub(crate) fn ts_ge_sql(a: &str, b: &str) -> String {
+    format!(
+        "(CASE \
+            WHEN ({a}) >= '-' AND ({a}) < '.' AND ({b}) >= '-' AND ({b}) < '.' \
+                 AND instr(substr(({a}), 2), '-') > 1 AND instr(substr(({b}), 2), '-') > 1 THEN \
+                CAST(substr(({a}), 1, instr(substr(({a}), 2), '-')) AS INTEGER) \
+                > CAST(substr(({b}), 1, instr(substr(({b}), 2), '-')) AS INTEGER) \
+                OR (CAST(substr(({a}), 1, instr(substr(({a}), 2), '-')) AS INTEGER) \
+                  = CAST(substr(({b}), 1, instr(substr(({b}), 2), '-')) AS INTEGER) \
+                  AND substr(({a}), instr(substr(({a}), 2), '-') + 2) \
+                    >= substr(({b}), instr(substr(({b}), 2), '-') + 2)) \
+            ELSE ({a}) >= ({b}) \
+        END)"
     )
 }
 
@@ -838,6 +934,65 @@ mod tests {
                 "pos_2020_before",
             ])
         );
+    }
+
+    #[test]
+    fn temporal_ts_helpers_order_negative_zero_and_positive_years() {
+        let ordered = [
+            "-009999-01-01T00:00:00.000000Z",
+            "-000006-01-01T00:00:00.000000Z",
+            "-000006-12-31T23:59:59.999999Z",
+            "-000005-06-15T11:59:59.999999Z",
+            "-000005-06-15T12:00:00.000000Z",
+            "-000001-12-31T23:59:59.999999Z",
+            "0000-01-01T00:00:00.000000Z",
+            "2026-12-06T15:00:00.000000Z",
+        ];
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        let min_sql = format!("SELECT {}", ts_min_sql("?1", "?2"));
+        let max_sql = format!("SELECT {}", ts_max_sql("?1", "?2"));
+        let ge_sql = format!("SELECT {}", ts_ge_sql("?1", "?2"));
+        for (i, a) in ordered.iter().enumerate() {
+            for (j, b) in ordered.iter().enumerate() {
+                assert_eq!(cmp_ts(a, b), i.cmp(&j), "cmp_ts({a}, {b})");
+                let got_min: String = c.query_row(&min_sql, [a, b], |r| r.get(0)).unwrap();
+                let got_max: String = c.query_row(&max_sql, [a, b], |r| r.get(0)).unwrap();
+                let got_ge: i64 = c.query_row(&ge_sql, [a, b], |r| r.get(0)).unwrap();
+                assert_eq!(got_min, if i <= j { *a } else { *b }, "ts_min_sql({a}, {b})");
+                assert_eq!(got_max, if i >= j { *a } else { *b }, "ts_max_sql({a}, {b})");
+                assert_eq!(got_ge != 0, i >= j, "ts_ge_sql({a}, {b})");
+            }
+        }
+        // NULL semantics: non-null wins, both NULL stays NULL.
+        let sample = Some("-000005-06-15T12:00:00.000000Z");
+        let none: Option<&str> = None;
+        let r1: Option<String> = c
+            .query_row(&min_sql, rusqlite::params![none, sample], |r| r.get(0))
+            .unwrap();
+        let r2: Option<String> = c
+            .query_row(&max_sql, rusqlite::params![sample, none], |r| r.get(0))
+            .unwrap();
+        let r3: Option<String> = c
+            .query_row(&min_sql, rusqlite::params![none, none], |r| r.get(0))
+            .unwrap();
+        assert_eq!(r1.as_deref(), sample);
+        assert_eq!(r2.as_deref(), sample);
+        assert_eq!(r3, None);
+
+        // Hour-key ordering across negative, year-0, and positive years.
+        let hours = [
+            "-0006-06-15T12",
+            "-0005-06-15T12",
+            "0000-01-01T00",
+            "2026-12-06T15",
+        ];
+        for (i, a) in hours.iter().enumerate() {
+            for (j, b) in hours.iter().enumerate() {
+                assert_eq!(cmp_ts(a, b), i.cmp(&j), "cmp_ts hour({a}, {b})");
+                let got_ge: i64 = c.query_row(&ge_sql, [a, b], |r| r.get(0)).unwrap();
+                assert_eq!(got_ge != 0, i >= j, "ts_ge_sql hour({a}, {b})");
+            }
+        }
     }
 }
 

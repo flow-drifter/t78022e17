@@ -321,15 +321,31 @@ impl crate::retention::RetentionHook for EdgesRetention {
                     // Expire activation windows once both their boundary (`closed_at`, or
                     // `started_at` for an open window whose close event was lost) and their newest
                     // retained query record have passed `query_logs` retention (#153 §4).
-                    tx.execute(
-                        "DELETE FROM activation_windows
-                         WHERE max(coalesce(closed_at, started_at), coalesce(last_query_at, started_at)) < ?1",
-                        [&cutoff],
-                    )?;
-                    tx.execute(
-                        "DELETE FROM activation_query_bounds WHERE last_query_at < ?1",
-                        [&cutoff],
-                    )?;
+                    if let Some((year, rest)) = crate::blobs::parse_negative_year_ts(&cutoff) {
+                        let win_sql = format!(
+                            "DELETE FROM activation_windows
+                             WHERE {} AND {}",
+                            crate::blobs::negative_year_before_sql("coalesce(closed_at, started_at)", "?1", "?2"),
+                            crate::blobs::negative_year_before_sql("coalesce(last_query_at, started_at)", "?1", "?2"),
+                        );
+                        tx.prepare_cached(&win_sql)?.execute(params![year, rest])?;
+                        let bounds_sql = format!(
+                            "DELETE FROM activation_query_bounds WHERE {}",
+                            crate::blobs::negative_year_before_sql("last_query_at", "?1", "?2"),
+                        );
+                        tx.prepare_cached(&bounds_sql)?.execute(params![year, rest])?;
+                    } else {
+                        tx.execute(
+                            "DELETE FROM activation_windows
+                             WHERE coalesce(closed_at, started_at) < ?1
+                               AND coalesce(last_query_at, started_at) < ?1",
+                            [&cutoff],
+                        )?;
+                        tx.execute(
+                            "DELETE FROM activation_query_bounds WHERE last_query_at < ?1",
+                            [&cutoff],
+                        )?;
+                    }
                     // Pin manifests and configs referenced by open/pending activation windows
                     // (pins release once a closed window reaches `checked`; a late record arriving
                     // after an old non-current revision has aged past `cutoff` marks the window

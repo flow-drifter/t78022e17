@@ -397,28 +397,46 @@ pub fn close_older_boots_from_batch_in(
                 latest = Some((boot.as_str(), max_ts.as_str()));
                 tied = false;
             }
-            Some((_, prev_ts)) if max_ts.as_str() > prev_ts => {
-                latest = Some((boot.as_str(), max_ts.as_str()));
-                tied = false;
-            }
-            Some((_, prev_ts)) if max_ts.as_str() == prev_ts => {
-                tied = true;
-            }
-            _ => {}
+            Some((_, prev_ts)) => match crate::blobs::cmp_ts(max_ts.as_str(), prev_ts) {
+                std::cmp::Ordering::Greater => {
+                    latest = Some((boot.as_str(), max_ts.as_str()));
+                    tied = false;
+                }
+                std::cmp::Ordering::Equal => {
+                    tied = true;
+                }
+                std::cmp::Ordering::Less => {}
+            },
         }
     }
     let Some((boot, max_ts)) = latest.filter(|_| !tied) else {
         return Ok(0);
     };
-    tx.execute(
-        "UPDATE activation_windows
-         SET status = 'pending',
-             close_reason = coalesce(close_reason, 'new_boot'),
-             closed_at = coalesce(closed_at, ?3),
-             dirty = dirty + 1
-         WHERE edge_id = ?1 AND boot <> ?2 AND status = 'open' AND started_at <= ?3",
-        params![edge, boot, max_ts],
-    )
+    if let Some((year, rest)) = crate::blobs::parse_negative_year_ts(max_ts) {
+        static CLOSE_OLDER_BOOTS_NEG_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            format!(
+                "UPDATE activation_windows
+                 SET status = 'pending',
+                     close_reason = coalesce(close_reason, 'new_boot'),
+                     closed_at = coalesce(closed_at, ?3),
+                     dirty = dirty + 1
+                 WHERE edge_id = ?1 AND boot <> ?2 AND status = 'open' AND {}",
+                crate::blobs::negative_year_at_or_before_sql("started_at", "?4", "?5"),
+            )
+        });
+        tx.prepare_cached(&CLOSE_OLDER_BOOTS_NEG_SQL)?
+            .execute(params![edge, boot, max_ts, year, rest])
+    } else {
+        tx.prepare_cached(
+            "UPDATE activation_windows
+             SET status = 'pending',
+                 close_reason = coalesce(close_reason, 'new_boot'),
+                 closed_at = coalesce(closed_at, ?3),
+                 dirty = dirty + 1
+             WHERE edge_id = ?1 AND boot <> ?2 AND status = 'open' AND started_at <= ?3",
+        )?
+        .execute(params![edge, boot, max_ts])
+    }
 }
 
 /// What one batch brought of an attempt's queries (#153 §4; decision record 0043).
@@ -455,10 +473,10 @@ fn merge_transition_counts(json: &str, add: &BTreeMap<String, (i64, i64)>) -> (S
 impl AttemptQueries {
     /// A query at `ts` (RFC 3339, as stored).
     pub fn note(&mut self, ts: &str) {
-        if self.first.is_empty() || ts < self.first.as_str() {
+        if self.first.is_empty() || crate::blobs::cmp_ts(ts, &self.first).is_lt() {
             self.first = ts.to_string();
         }
-        if ts > self.last.as_str() {
+        if self.last.is_empty() || crate::blobs::cmp_ts(ts, &self.last).is_gt() {
             self.last = ts.to_string();
         }
     }
@@ -501,18 +519,44 @@ pub fn mark_attempts_dirty_in(
     if attempts.is_empty() {
         return Ok(0);
     }
-    let mut upd = tx.prepare_cached(
-        "UPDATE activation_windows
-         SET dirty = dirty + 1,
-             first_query_at = min(coalesce(first_query_at, ?3), ?3),
-             last_query_at = max(coalesce(last_query_at, ?4), ?4),
-             scan_hour = CASE
-                 WHEN scan_hour IS NOT NULL AND (?5 IS NULL OR scan_hour >= ?5) THEN NULL
-                 ELSE scan_hour
-             END,
-             status = CASE WHEN status IN ('checked', 'unavailable') THEN 'pending' ELSE status END
-         WHERE edge_id = ?1 AND attempt_id = ?2",
-    )?;
+    static MARK_WINDOW_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "UPDATE activation_windows
+             SET dirty = dirty + 1,
+                 first_query_at = {},
+                 last_query_at = {},
+                 scan_hour = CASE
+                     WHEN scan_hour IS NOT NULL AND (?5 IS NULL OR {}) THEN NULL
+                     ELSE scan_hour
+                 END,
+                 status = CASE WHEN status IN ('checked', 'unavailable') THEN 'pending' ELSE status END
+             WHERE edge_id = ?1 AND attempt_id = ?2",
+            crate::blobs::ts_min_sql("first_query_at", "?3"),
+            crate::blobs::ts_max_sql("last_query_at", "?4"),
+            crate::blobs::ts_ge_sql("scan_hour", "?5"),
+        )
+    });
+    static UPSERT_BOUNDS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "INSERT INTO activation_query_bounds(
+                 edge_id, attempt_id, first_query_at, last_query_at,
+                 transition_counts_json, transition_only_count, transition_only_not_kept
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(edge_id, attempt_id) DO UPDATE SET
+                 first_query_at = {},
+                 last_query_at = {},
+                 transition_counts_json = excluded.transition_counts_json,
+                 transition_only_count = excluded.transition_only_count,
+                 transition_only_not_kept = excluded.transition_only_not_kept",
+            crate::blobs::ts_min_sql(
+                "activation_query_bounds.first_query_at",
+                "excluded.first_query_at"
+            ),
+            crate::blobs::ts_max_sql("activation_query_bounds.last_query_at", "excluded.last_query_at"),
+        )
+    });
+    let mut upd = tx.prepare_cached(&MARK_WINDOW_SQL)?;
     let counts_of = |table: &str, aid: &str| -> rusqlite::Result<Option<String>> {
         tx.prepare_cached(&format!(
             "SELECT transition_counts_json FROM {table} WHERE edge_id = ?1 AND attempt_id = ?2"
@@ -547,20 +591,8 @@ pub fn mark_attempts_dirty_in(
                 &counts_of("activation_query_bounds", aid)?.unwrap_or_default(),
                 &a.hours,
             );
-            tx.prepare_cached(
-                "INSERT INTO activation_query_bounds(
-                     edge_id, attempt_id, first_query_at, last_query_at,
-                     transition_counts_json, transition_only_count, transition_only_not_kept
-                 )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(edge_id, attempt_id) DO UPDATE SET
-                     first_query_at = min(activation_query_bounds.first_query_at, excluded.first_query_at),
-                     last_query_at = max(activation_query_bounds.last_query_at, excluded.last_query_at),
-                     transition_counts_json = excluded.transition_counts_json,
-                     transition_only_count = excluded.transition_only_count,
-                     transition_only_not_kept = excluded.transition_only_not_kept",
-            )?
-            .execute(params![edge, aid, a.first, a.last, json, kept, not_kept])?;
+            tx.prepare_cached(&UPSERT_BOUNDS_SQL)?
+                .execute(params![edge, aid, a.first, a.last, json, kept, not_kept])?;
         }
         changed = changed.saturating_add(n);
     }
@@ -598,17 +630,21 @@ fn consume_pending_query_bounds_in(
     let (counts, transition_only, not_kept) = merge_transition_counts(&window_counts, &add);
     tx.prepare_cached("DELETE FROM activation_query_bounds WHERE edge_id = ?1 AND attempt_id = ?2")?
         .execute(params![edge, attempt_id])?;
-    tx.prepare_cached(
-        "UPDATE activation_windows
-         SET first_query_at = min(coalesce(first_query_at, ?3), ?3),
-             last_query_at = max(coalesce(last_query_at, ?4), ?4),
-             scan_hour = NULL,
-             transition_counts_json = ?5,
-             transition_only_count = ?6,
-             transition_only_not_kept = ?7
-         WHERE edge_id = ?1 AND attempt_id = ?2",
-    )?
-    .execute(params![
+    static CONSUME_BOUNDS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "UPDATE activation_windows
+             SET first_query_at = {},
+                 last_query_at = {},
+                 scan_hour = NULL,
+                 transition_counts_json = ?5,
+                 transition_only_count = ?6,
+                 transition_only_not_kept = ?7
+             WHERE edge_id = ?1 AND attempt_id = ?2",
+            crate::blobs::ts_min_sql("first_query_at", "?3"),
+            crate::blobs::ts_max_sql("last_query_at", "?4"),
+        )
+    });
+    tx.prepare_cached(&CONSUME_BOUNDS_SQL)?.execute(params![
         edge,
         attempt_id,
         first_ts,
@@ -1239,62 +1275,65 @@ pub fn record_event_in(tx: &Transaction<'_>, edge: &str, e: &EventRecord) -> rus
                 && (kind == KIND_AFTER_DEGRADED || !merged_leftovers.is_empty())
                 && init_status == STATUS_OPEN;
 
-            tx.execute(
-                "INSERT INTO activation_windows(
-                     edge_id, attempt_id, boot, kind, prev_object_id, target_object_id,
-                     leftover_objects_json, leftover_sources_json, start_seq, end_seq, started_at,
-                     start_seen, closed_at, close_reason, status, dirty
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?13, ?14, 1)
-                 ON CONFLICT(edge_id, attempt_id) DO UPDATE SET
-                     kind = excluded.kind,
-                     prev_object_id = coalesce(activation_windows.prev_object_id, excluded.prev_object_id),
-                     target_object_id = coalesce(activation_windows.target_object_id, excluded.target_object_id),
-                     leftover_objects_json = excluded.leftover_objects_json,
-                     leftover_sources_json = excluded.leftover_sources_json,
-                     scan_hour = NULL,
-                     leftover_cursor_json = CASE
-                         WHEN ?15 THEN '{}'
-                         ELSE activation_windows.leftover_cursor_json
-                     END,
-                     leftover_unavailable = CASE
-                         WHEN ?15 THEN 0
-                         ELSE activation_windows.leftover_unavailable
-                     END,
-                     start_seq = min(activation_windows.start_seq, excluded.start_seq),
-                     end_seq = coalesce(activation_windows.end_seq, excluded.end_seq),
-                     started_at = min(activation_windows.started_at, excluded.started_at),
-                     start_seen = 1,
-                     closed_at = CASE
-                         WHEN ?16 THEN NULL
-                         ELSE coalesce(activation_windows.closed_at, excluded.closed_at)
-                     END,
-                     close_reason = coalesce(activation_windows.close_reason, excluded.close_reason),
-                     status = CASE
-                         WHEN ?16 THEN 'open'
-                         WHEN activation_windows.status = 'open' AND excluded.status = 'pending' THEN 'pending'
-                         WHEN activation_windows.status IN ('checked', 'unavailable') THEN 'pending'
-                         ELSE activation_windows.status
-                     END,
-                     dirty = activation_windows.dirty + 1",
-                params![
-                    edge,
-                    attempt_id,
-                    e.h.boot,
-                    kind,
-                    prev,
-                    target,
-                    leftover_json,
-                    leftover_sources_json,
-                    start_seq,
-                    init_end_seq,
-                    ts,
-                    init_closed_at,
-                    init_close_reason,
-                    init_status,
-                    need_leftover_reclass,
-                    reopen_for_leftovers,
-                ],
-            )?;
+            static START_UPSERT_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+                format!(
+                    "INSERT INTO activation_windows(
+                         edge_id, attempt_id, boot, kind, prev_object_id, target_object_id,
+                         leftover_objects_json, leftover_sources_json, start_seq, end_seq, started_at,
+                         start_seen, closed_at, close_reason, status, dirty
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?13, ?14, 1)
+                     ON CONFLICT(edge_id, attempt_id) DO UPDATE SET
+                         kind = excluded.kind,
+                         prev_object_id = coalesce(activation_windows.prev_object_id, excluded.prev_object_id),
+                         target_object_id = coalesce(activation_windows.target_object_id, excluded.target_object_id),
+                         leftover_objects_json = excluded.leftover_objects_json,
+                         leftover_sources_json = excluded.leftover_sources_json,
+                         scan_hour = NULL,
+                         leftover_cursor_json = CASE
+                             WHEN ?15 THEN '{{}}'
+                             ELSE activation_windows.leftover_cursor_json
+                         END,
+                         leftover_unavailable = CASE
+                             WHEN ?15 THEN 0
+                             ELSE activation_windows.leftover_unavailable
+                         END,
+                         start_seq = min(activation_windows.start_seq, excluded.start_seq),
+                         end_seq = coalesce(activation_windows.end_seq, excluded.end_seq),
+                         started_at = {},
+                         start_seen = 1,
+                         closed_at = CASE
+                             WHEN ?16 THEN NULL
+                             ELSE coalesce(activation_windows.closed_at, excluded.closed_at)
+                         END,
+                         close_reason = coalesce(activation_windows.close_reason, excluded.close_reason),
+                         status = CASE
+                             WHEN ?16 THEN 'open'
+                             WHEN activation_windows.status = 'open' AND excluded.status = 'pending' THEN 'pending'
+                             WHEN activation_windows.status IN ('checked', 'unavailable') THEN 'pending'
+                             ELSE activation_windows.status
+                         END,
+                         dirty = activation_windows.dirty + 1",
+                    crate::blobs::ts_min_sql("activation_windows.started_at", "excluded.started_at"),
+                )
+            });
+            tx.prepare_cached(&START_UPSERT_SQL)?.execute(params![
+                edge,
+                attempt_id,
+                e.h.boot,
+                kind,
+                prev,
+                target,
+                leftover_json,
+                leftover_sources_json,
+                start_seq,
+                init_end_seq,
+                ts,
+                init_closed_at,
+                init_close_reason,
+                init_status,
+                need_leftover_reclass,
+                reopen_for_leftovers,
+            ])?;
             consume_pending_query_bounds_in(tx, edge, &attempt_id)?;
             if endpoints_changed {
                 reset_window_scan_in(tx, edge, &attempt_id)?;
@@ -1604,54 +1643,57 @@ pub fn record_event_in(tx: &Transaction<'_>, edge: &str, e: &EventRecord) -> rus
                 && existing
                     .as_ref()
                     .is_some_and(|ex| ex.cursor_json != "{}" && ex.false_block_count > 0);
-            tx.execute(
-                "INSERT INTO activation_windows(
-                     edge_id, attempt_id, boot, kind, prev_object_id, target_object_id,
-                     leftover_objects_json, leftover_sources_json, start_seq, end_seq, started_at,
-                     start_seen, closed_at, close_reason, status, dirty
-                 ) VALUES (?1, ?2, ?3, 'start_from_disk', ?4, NULL, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?12, 1)
-                 ON CONFLICT(edge_id, attempt_id) DO UPDATE SET
-                     kind = 'start_from_disk',
-                     prev_object_id = coalesce(activation_windows.prev_object_id, excluded.prev_object_id),
-                     leftover_objects_json = excluded.leftover_objects_json,
-                     leftover_sources_json = excluded.leftover_sources_json,
-                     scan_hour = NULL,
-                     leftover_cursor_json = CASE
-                         WHEN ?13 THEN '{}'
-                         ELSE activation_windows.leftover_cursor_json
-                     END,
-                     leftover_unavailable = CASE
-                         WHEN ?13 THEN 0
-                         ELSE activation_windows.leftover_unavailable
-                     END,
-                     start_seq = min(activation_windows.start_seq, excluded.start_seq),
-                     end_seq = coalesce(activation_windows.end_seq, excluded.end_seq),
-                     started_at = min(activation_windows.started_at, excluded.started_at),
-                     start_seen = 1,
-                     closed_at = coalesce(activation_windows.closed_at, excluded.closed_at),
-                     close_reason = coalesce(activation_windows.close_reason, excluded.close_reason),
-                     status = CASE
-                         WHEN activation_windows.status = 'open' AND excluded.status = 'pending' THEN 'pending'
-                         WHEN activation_windows.status IN ('checked', 'unavailable') THEN 'pending'
-                         ELSE activation_windows.status
-                     END,
-                     dirty = activation_windows.dirty + 1",
-                params![
-                    edge,
-                    attempt_id,
-                    e.h.boot,
-                    prev,
-                    leftover_json,
-                    leftover_sources_json,
-                    start_seq,
-                    init_end_seq,
-                    ts,
-                    init_closed_at,
-                    init_close_reason,
-                    init_status,
-                    need_leftover_reclass,
-                ],
-            )?;
+            static UNSTAGED_UPSERT_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+                format!(
+                    "INSERT INTO activation_windows(
+                         edge_id, attempt_id, boot, kind, prev_object_id, target_object_id,
+                         leftover_objects_json, leftover_sources_json, start_seq, end_seq, started_at,
+                         start_seen, closed_at, close_reason, status, dirty
+                     ) VALUES (?1, ?2, ?3, 'start_from_disk', ?4, NULL, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?12, 1)
+                     ON CONFLICT(edge_id, attempt_id) DO UPDATE SET
+                         kind = 'start_from_disk',
+                         prev_object_id = coalesce(activation_windows.prev_object_id, excluded.prev_object_id),
+                         leftover_objects_json = excluded.leftover_objects_json,
+                         leftover_sources_json = excluded.leftover_sources_json,
+                         scan_hour = NULL,
+                         leftover_cursor_json = CASE
+                             WHEN ?13 THEN '{{}}'
+                             ELSE activation_windows.leftover_cursor_json
+                         END,
+                         leftover_unavailable = CASE
+                             WHEN ?13 THEN 0
+                             ELSE activation_windows.leftover_unavailable
+                         END,
+                         start_seq = min(activation_windows.start_seq, excluded.start_seq),
+                         end_seq = coalesce(activation_windows.end_seq, excluded.end_seq),
+                         started_at = {},
+                         start_seen = 1,
+                         closed_at = coalesce(activation_windows.closed_at, excluded.closed_at),
+                         close_reason = coalesce(activation_windows.close_reason, excluded.close_reason),
+                         status = CASE
+                             WHEN activation_windows.status = 'open' AND excluded.status = 'pending' THEN 'pending'
+                             WHEN activation_windows.status IN ('checked', 'unavailable') THEN 'pending'
+                             ELSE activation_windows.status
+                         END,
+                         dirty = activation_windows.dirty + 1",
+                    crate::blobs::ts_min_sql("activation_windows.started_at", "excluded.started_at"),
+                )
+            });
+            tx.prepare_cached(&UNSTAGED_UPSERT_SQL)?.execute(params![
+                edge,
+                attempt_id,
+                e.h.boot,
+                prev,
+                leftover_json,
+                leftover_sources_json,
+                start_seq,
+                init_end_seq,
+                ts,
+                init_closed_at,
+                init_close_reason,
+                init_status,
+                need_leftover_reclass,
+            ])?;
             consume_pending_query_bounds_in(tx, edge, &attempt_id)?;
             if endpoints_changed {
                 reset_window_scan_in(tx, edge, &attempt_id)?;
@@ -2244,34 +2286,32 @@ fn mark_unavailable(
     // Reconcile stale alerts and evidence produced before late-arriving endpoints reset the scan,
     // even when the newly supplied revision is unavailable.
     let deleted_any = w.reset_alerts && delete_window_alerts(tx, alerts, w, ch)?;
-    tx.execute(
-        "UPDATE activation_windows
-         SET status = CASE WHEN dirty = ?3 THEN ?4 ELSE status END,
-             dirty = CASE WHEN dirty = ?3 THEN 0 ELSE dirty END,
-             scan_hour = NULL,
-             first_query_at = CASE
-                 WHEN ?6 IS NOT NULL THEN min(coalesce(first_query_at, ?6), ?6)
-                 ELSE first_query_at
-             END,
-             last_query_at = CASE
-                 WHEN ?7 IS NOT NULL THEN max(coalesce(last_query_at, ?7), ?7)
-                 ELSE last_query_at
-             END,
-             reset_alerts = 0,
-             error_count = 0,
-             retry_after = NULL,
-             checked_at = ?5
-         WHERE edge_id = ?1 AND attempt_id = ?2",
-        params![
-            w.edge_id,
-            w.attempt_id,
-            w.dirty,
-            new_status,
-            now_s,
-            outcome.min_query_ts,
-            outcome.max_query_ts,
-        ],
-    )?;
+    static COMMIT_UNAVAILABLE_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "UPDATE activation_windows
+             SET status = CASE WHEN dirty = ?3 THEN ?4 ELSE status END,
+                 dirty = CASE WHEN dirty = ?3 THEN 0 ELSE dirty END,
+                 scan_hour = NULL,
+                 first_query_at = {},
+                 last_query_at = {},
+                 reset_alerts = 0,
+                 error_count = 0,
+                 retry_after = NULL,
+                 checked_at = ?5
+             WHERE edge_id = ?1 AND attempt_id = ?2",
+            crate::blobs::ts_min_sql("first_query_at", "?6"),
+            crate::blobs::ts_max_sql("last_query_at", "?7"),
+        )
+    });
+    tx.prepare_cached(&COMMIT_UNAVAILABLE_SQL)?.execute(params![
+        w.edge_id,
+        w.attempt_id,
+        w.dirty,
+        new_status,
+        now_s,
+        outcome.min_query_ts,
+        outcome.max_query_ts,
+    ])?;
     Ok(deleted_any)
 }
 
@@ -2378,52 +2418,50 @@ fn write_progress(
     } else {
         STATUS_CHECKED
     };
-    tx.execute(
-        "UPDATE activation_windows
-         SET status = CASE WHEN ?14 AND dirty = ?3 AND leftover_cursor_json IS NULL THEN ?4 ELSE status END,
-             dirty = CASE WHEN ?14 AND dirty = ?3 AND leftover_cursor_json IS NULL THEN 0 ELSE dirty END,
-             cursor_json = ?5,
-             scan_hour = CASE WHEN dirty = ?3 THEN ?17 ELSE NULL END,
-             first_query_at = CASE
-                 WHEN ?15 IS NOT NULL THEN min(coalesce(first_query_at, ?15), ?15)
-                 ELSE first_query_at
-             END,
-             last_query_at = CASE
-                 WHEN ?16 IS NOT NULL THEN max(coalesce(last_query_at, ?16), ?16)
-                 ELSE last_query_at
-             END,
-             reset_alerts = 0,
-             error_count = 0,
-             retry_after = NULL,
-             checked_count = ?6,
-             determined_count = ?7,
-             indeterminate_count = ?8,
-             false_block_count = ?9,
-             false_allow_count = ?10,
-             mixed_state = ?11,
-             mixed_state_revisions_json = ?12,
-             checked_at = ?13
-         WHERE edge_id = ?1 AND attempt_id = ?2",
-        params![
-            w.edge_id,
-            w.attempt_id,
-            w.dirty,
-            next_status,
-            next_cursor_json,
-            t.checked,
-            t.determined,
-            t.indeterminate,
-            t.false_blocks,
-            t.false_allows,
-            i64::from(t.mixed_state),
-            mixed_revs_json,
-            cx.now_s,
-            t.finished,
-            outcome.min_query_ts,
-            outcome.max_query_ts,
-            cx.next_scan_hour,
-        ],
-    )?;
+    static WRITE_PROGRESS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "UPDATE activation_windows
+             SET status = CASE WHEN ?14 AND dirty = ?3 AND leftover_cursor_json IS NULL THEN ?4 ELSE status END,
+                 dirty = CASE WHEN ?14 AND dirty = ?3 AND leftover_cursor_json IS NULL THEN 0 ELSE dirty END,
+                 cursor_json = ?5,
+                 scan_hour = CASE WHEN dirty = ?3 THEN ?17 ELSE NULL END,
+                 first_query_at = {},
+                 last_query_at = {},
+                 reset_alerts = 0,
+                 error_count = 0,
+                 retry_after = NULL,
+                 checked_count = ?6,
+                 determined_count = ?7,
+                 indeterminate_count = ?8,
+                 false_block_count = ?9,
+                 false_allow_count = ?10,
+                 mixed_state = ?11,
+                 mixed_state_revisions_json = ?12,
+                 checked_at = ?13
+             WHERE edge_id = ?1 AND attempt_id = ?2",
+            crate::blobs::ts_min_sql("first_query_at", "?15"),
+            crate::blobs::ts_max_sql("last_query_at", "?16"),
+        )
+    });
+    tx.prepare_cached(&WRITE_PROGRESS_SQL)?.execute(params![
+        w.edge_id,
+        w.attempt_id,
+        w.dirty,
+        next_status,
+        next_cursor_json,
+        t.checked,
+        t.determined,
+        t.indeterminate,
+        t.false_blocks,
+        t.false_allows,
+        i64::from(t.mixed_state),
+        mixed_revs_json,
+        cx.now_s,
+        t.finished,
+        outcome.min_query_ts,
+        outcome.max_query_ts,
+        cx.next_scan_hour,
+    ])?;
     Ok(())
 }
 
@@ -3153,7 +3191,10 @@ fn load_window_page(
     let hours: Vec<Timestamp> = cache.hours.iter().map(|(h, _)| *h).collect();
     'hours: for hour in hours {
         let hour_key = super::partition::hour_key(&hour);
-        if w.scan_hour.as_deref().is_some_and(|sh| hour_key.as_str() <= sh) {
+        if w.scan_hour
+            .as_deref()
+            .is_some_and(|sh| crate::blobs::cmp_ts(&hour_key, sh).is_le())
+        {
             continue;
         }
         let in_bounds = lo_hour.is_none_or(|lo| hour >= lo) && hi_hour.is_none_or(|hi| hour <= hi);
@@ -3340,12 +3381,12 @@ fn evaluate_window(
     let min_query_ts = records
         .iter()
         .map(|(_, r)| r.ts.as_str())
-        .min()
+        .min_by(|a, b| crate::blobs::cmp_ts(a, b))
         .map(str::to_string);
     let max_query_ts = records
         .iter()
         .map(|(_, r)| r.ts.as_str())
-        .max()
+        .max_by(|a, b| crate::blobs::cmp_ts(a, b))
         .map(str::to_string);
     let mut out = CheckOutcome {
         unavailable: None,

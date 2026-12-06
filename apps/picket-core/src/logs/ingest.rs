@@ -950,7 +950,7 @@ impl Sorted {
             .batch_boots
             .entry(h.boot.clone())
             .or_insert_with(|| ts.clone());
-        if ts > *e {
+        if crate::blobs::cmp_ts(&ts, e).is_gt() {
             *e = ts;
         }
     }
