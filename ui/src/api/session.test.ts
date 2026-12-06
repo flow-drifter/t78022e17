@@ -18,6 +18,18 @@ function renewal() {
 }
 
 describe("the page's session across a renewal", () => {
+  it("applies a current 401 when a queued cookie change fails after an earlier change succeeded", async () => {
+    const first = renewal();
+    const second = renewal();
+    noteUnauthenticated("session_expired", session.mark());
+    first.ok();
+    await first.done;
+    noteUnauthenticated("unauthenticated", session.mark());
+    second.fail();
+    await second.done;
+    expect(session.get()).toBe("signed_out");
+  });
+
   it("a 401 for the cookie a renewal replaced leaves the page signed in", async () => {
     const before = session.mark();
     const r = renewal();

@@ -108,6 +108,111 @@ describe("sign-out", () => {
   });
 });
 
+describe("a sign-out's own failure and the session's", () => {
+  const signedInWith = () => {
+    let signedIn = true;
+    const routes = [
+      { method: "GET", path: "/session", refuses: true, body: () => (signedIn ? SESSION : expired()) },
+      {
+        method: "POST",
+        path: "/session",
+        refuses: true,
+        body: () => {
+          signedIn = true;
+          return SESSION;
+        },
+      },
+    ];
+    return { routes, end: () => (signedIn = false) };
+  };
+  const signIn = async (user: ReturnType<typeof userEvent.setup>, dialog: HTMLElement) => {
+    await user.type(within(dialog).getByLabelText("Admin password"), "the admin password");
+    await user.click(within(dialog).getByRole("button", { name: "Sign in" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), T);
+  };
+  const unconfirmed = () => document.querySelector("[data-slot=sign-out-unconfirmed]");
+
+  it("a 401 answering the DELETE is the sign-out's own failure: unconfirmed, with Try again, the page signed in", async () => {
+    const user = userEvent.setup();
+    let answers: (() => unknown)[] = [() => expired(), () => reply(204, undefined)];
+    const { calls } = mockApi([{ method: "DELETE", path: "/session", refuses: true, body: () => answers.shift()!() }]);
+    renderApp("/system");
+    await user.click(await screen.findByRole("button", { name: "Sign out" }, T));
+    const note = await screen.findByRole("alert", undefined, T);
+    expect(note).toHaveTextContent("Sign-out not confirmed");
+    expect(note).toHaveTextContent("the session ended");
+    // Not taken for news about the page's session: no sign-in asked, the page usable.
+    await new Promise((r) => setTimeout(r, 200));
+    expect(screen.queryByRole("dialog", { name: /Sign in to Picket|Your session ended/ })).toBeNull();
+    expect(document.querySelector("main")?.closest("[inert]")).toBeNull();
+    await user.click(within(unconfirmed() as HTMLElement).getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("dialog", { name: "Sign in to Picket" }, T)).toBeInTheDocument();
+    expect(mutations(calls).map((c) => `${c.method} ${c.path}`)).toEqual(["DELETE /session", "DELETE /session"]);
+    answers = [];
+  });
+
+  it("a warning about the session the socket then found ended is gone after signing in again, and acts on nothing", async () => {
+    const user = userEvent.setup();
+    const s = signedInWith();
+    const { calls } = mockApi([...s.routes, { method: "DELETE", path: "/session", refuses: true, body: () => reply(503, { error: { code: "starting", message: "core is starting" } }) }]);
+    renderApp("/system");
+    await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThan(0), T);
+    act(() => socket().open());
+    await user.click(await screen.findByRole("button", { name: "Sign out" }, T));
+    expect(await screen.findByRole("alert", undefined, T)).toHaveTextContent("Sign-out not confirmed");
+    // The session ends anyway (expiry, another tab), and the socket says so.
+    s.end();
+    act(() => socket().onclose?.({ code: 4401 }));
+    const dialog = await screen.findByRole("dialog", { name: "Your session ended" }, T);
+    await signIn(user, dialog);
+    // The new sign-in shows nothing of the earlier sign-out, and nothing more was sent for it.
+    const button = await screen.findByRole("button", { name: "Sign out" }, T);
+    expect(button).toBeEnabled();
+    await new Promise((r) => setTimeout(r, 300));
+    expect(unconfirmed()).toBeNull();
+    expect(screen.queryByText("Sign-out not confirmed")).toBeNull();
+    expect(mutations(calls).map((c) => `${c.method} ${c.path}`)).toEqual(["DELETE /session", "POST /session"]);
+  });
+
+  it("a DELETE answered late, after the socket found the session ended, leaves no warning on the next sign-in", async () => {
+    const user = userEvent.setup();
+    const s = signedInWith();
+    let answer!: () => void;
+    const order: string[] = [];
+    const { calls } = mockApi([
+      ...s.routes.map((r) => ({ ...r, body: () => (order.push(`${r.method} ${r.path}`), r.body()) })),
+      {
+        method: "DELETE",
+        path: "/session",
+        refuses: true,
+        body: () =>
+          new Promise((resolve) => {
+            answer = () => resolve(reply(503, { error: { code: "starting", message: "core is starting" } }));
+          }),
+      },
+    ]);
+    renderApp("/system");
+    await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThan(0), T);
+    act(() => socket().open());
+    await user.click(await screen.findByRole("button", { name: "Sign out" }, T));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    s.end();
+    order.length = 0;
+    act(() => socket().onclose?.({ code: 4401 }));
+    // The socket's check waits for the sign-out out (a cookie change), then asks.
+    await new Promise((r) => setTimeout(r, 300));
+    expect(order).toEqual([]);
+    act(() => answer());
+    const dialog = await screen.findByRole("dialog", { name: "Your session ended" }, T);
+    expect(order).toEqual(["GET /session"]);
+    await signIn(user, dialog);
+    await screen.findByRole("button", { name: "Sign out" }, T);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(unconfirmed()).toBeNull();
+    expect(mutations(calls).map((c) => `${c.method} ${c.path}`)).toEqual(["DELETE /session", "POST /session"]);
+  });
+});
+
 describe("a password change made here", () => {
   it("stays signed in when the socket's check of the ended session races the change's answer", async () => {
     const user = userEvent.setup();

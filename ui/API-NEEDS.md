@@ -1110,7 +1110,11 @@ end.
 - Sign-out sends `DELETE /api/ui/v1/session`; only core's `204` confirms it, and then the page
   drops the query cache and shows the sign-in. When the request fails, its answer is lost or it
   is anything else (a `200` page from a proxy), the page stays as it is and says the sign-out
-  wasn't confirmed (this browser may still hold the session), with *Try again* (#131).
+  wasn't confirmed (this browser may still hold the session), with *Try again* (#131). A `401`
+  answering the DELETE is the sign-out's own failure, not news about the page's session (other
+  answers keep telling that). The warning belongs to the cookie it was sent with: once the
+  session ended or the cookie changed (a sign-in, a password change), it is no longer shown and
+  its *Try again* acts on nothing.
 - Sign-in, password change and sign-out change the session cookie. A tab sends them one at a
   time, in the order asked, and applies each one's outcome to the page before sending the next,
   so a late answer never overrides a later change (`api/session.ts` `changeCookie`).

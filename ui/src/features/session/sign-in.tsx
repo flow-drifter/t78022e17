@@ -119,16 +119,29 @@ export function SignInDialog() {
   );
 }
 
-/** Where a sign-out stands: none asked, waiting for core, or core's answer said it failed, never arrived or wasn't its 204. */
-type SignOut = { state: "idle" } | { state: "pending" } | { state: "unconfirmed"; reason: string };
+/**
+ * Where a sign-out stands: none asked, waiting for core, or core's answer said it failed, never
+ * arrived or wasn't its 204. A pending or unconfirmed one belongs to the session generation it was
+ * sent in (api/session.ts `generation`): once the cookie changed (a sign-in, a password change) or
+ * the page stopped being signed in, it is over.
+ */
+type SignOut = { state: "idle" } | { state: "pending"; generation: number } | { state: "unconfirmed"; generation: number; reason: string };
 
-/** The one answer that confirms a sign-out is core's `204` (DELETE /session); any other is not a confirmation. */
+/**
+ * The one answer that confirms a sign-out is core's `204` (DELETE /session); any other is not a
+ * confirmation. Its failure, a 401 included, is the sign-out's own outcome (`notesSession`): it
+ * says nothing about the page's session, which other answers keep telling.
+ */
 export async function signOutConfirmed(): Promise<void> {
-  const r = await request<Response>("DELETE", "/session", { raw: true });
+  const r = await request<Response>("DELETE", "/session", { raw: true, notesSession: false });
   if (r.status === 204) return;
   // Something other than core's own answer (a proxy's page, say): what happened is unknown.
   void r.body?.cancel().catch(() => undefined);
   throw new Error(`The answer to the sign-out was not core's confirmation (HTTP ${r.status}).`);
+}
+
+function useSessionGeneration(): number {
+  return React.useSyncExternalStore((l) => session.subscribe(l), () => session.generation(), () => session.generation());
 }
 
 /**
@@ -138,32 +151,46 @@ export async function signOutConfirmed(): Promise<void> {
  * (DELETE /session answered 204): core ended the session and cleared the cookie. When the
  * DELETE fails, its answer is lost or it is anything but that 204, this browser may still hold
  * the session, so the page stays as it is and says so, with Try again. A sign-out waits for a
- * sign-in or password change sent before it (api/session.ts `changeCookie`), and only the latest
- * attempt's outcome is shown.
+ * sign-in or password change sent before it (api/session.ts `changeCookie`); only the latest
+ * attempt's outcome is shown, and only while the cookie it was sent with is still this browser's
+ * and the page is signed in: after the session ended and a new sign-in, nothing of it is shown
+ * or retried.
  */
 export function SignOutButton() {
   const state = useSessionState();
+  const generation = useSessionGeneration();
   const current = useSession();
   const queryClient = useQueryClient();
-  const [signOut, setSignOut] = React.useState<SignOut>({ state: "idle" });
+  const [stored, setSignOut] = React.useState<SignOut>({ state: "idle" });
   const attempts = React.useRef(0);
   if (state !== "ok" || !current.data) return null;
+  // Of an earlier generation (the session it was about ended, or the cookie changed): over.
+  const signOut: SignOut = stored.state !== "idle" && stored.generation === generation ? stored : { state: "idle" };
   const send = () => {
     const attempt = ++attempts.current;
     const latest = () => attempt === attempts.current;
-    setSignOut({ state: "pending" });
+    // The generation the DELETE goes in: read again when it is sent, after any change queued before it.
+    let sentIn = session.generation();
+    setSignOut({ state: "pending", generation: sentIn });
     session
-      .changeCookie(signOutConfirmed, () => {
-        // What was read belongs to the session that ended.
-        queryClient.clear();
-        session.set("signed_out");
-      })
+      .changeCookie(
+        () => {
+          sentIn = session.generation();
+          if (latest()) setSignOut({ state: "pending", generation: sentIn });
+          return signOutConfirmed();
+        },
+        () => {
+          // What was read belongs to the session that ended.
+          queryClient.clear();
+          session.set("signed_out");
+        },
+      )
       .then(
         () => {
           if (latest()) setSignOut({ state: "idle" });
         },
         (e: unknown) => {
-          if (latest()) setSignOut({ state: "unconfirmed", reason: errorMessage(e) });
+          if (latest()) setSignOut({ state: "unconfirmed", generation: sentIn, reason: errorMessage(e) });
         },
       );
   };

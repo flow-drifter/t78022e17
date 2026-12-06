@@ -39,8 +39,12 @@ let queue: Promise<unknown> = Promise.resolve();
 let held: { code: string; epoch: number } | null = null;
 let settledWaiters: (() => void)[] = [];
 
+/** Times the page stopped being signed in (`ok` to another state). */
+let ends = 0;
+
 function setState(next: SessionState) {
   if (next === state) return;
+  if (state === "ok") ends++;
   state = next;
   for (const fn of listeners) fn();
 }
@@ -71,6 +75,12 @@ export const session = {
   /** Taken as a request is sent (api/http.ts): the cookie it carries is the one of this epoch. */
   mark: (): SessionMark => ({ epoch }),
   /**
+   * Moves on whenever this browser's cookie changes (`changeCookie`) or the page stops being
+   * signed in; listeners hear it as they hear the state. What a view showed about the session of
+   * an earlier generation (a sign-out's warning) is over in a later one.
+   */
+  generation: (): number => epoch + ends,
+  /**
    * Runs a request that changes this browser's session cookie when it succeeds: a sign-in or a
    * password change (a new cookie), a sign-out (none). Such requests run one at a time in this
    * tab, in the order asked: `send` is called once every earlier one settled, and `changed` (what
@@ -85,6 +95,9 @@ export const session = {
       try {
         const out = await send();
         epoch++;
+        held = null;
+        // Views of the cookie before (a sign-out's warning about it) are over.
+        for (const fn of listeners) fn();
         changed?.(out);
         return out;
       } finally {

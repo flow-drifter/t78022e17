@@ -109,6 +109,12 @@ export interface RequestOptions {
   /** Return the raw Response (downloads); errors are still thrown. */
   raw?: boolean;
   headers?: Record<string, string>;
+  /**
+   * `false`: a 401 answering this request is the caller's outcome to handle, not news about the
+   * page's session (a sign-out's: its failure stays with the sign-out). Default: core's session
+   * codes ask for a sign-in (api/session.ts).
+   */
+  notesSession?: boolean;
 }
 
 /** A request URL: `undefined` and `null` leave a parameter out; `""` sends it empty (e.g. `safety_check_against=`: none). */
@@ -166,7 +172,7 @@ export async function request<T = unknown>(method: string, path: string, opts: R
   }
   if (!r.ok) {
     const body = await readBody(r).catch(() => null);
-    throw toApiError(r, body, path.split("?")[0], mark);
+    throw toApiError(r, body, path.split("?")[0], opts.notesSession === false ? null : mark);
   }
   if (opts.raw) return r as unknown as T;
   // An answer whose body never arrived whole is a lost answer, as a fetch that failed is: what
