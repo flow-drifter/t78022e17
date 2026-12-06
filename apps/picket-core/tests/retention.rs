@@ -1105,6 +1105,16 @@ async fn bundle_retention_uses_core_manual_clock() {
     c.state.clock.pin(true);
     common::settled(&c).await;
 
+    let earliest_time = ManualTime::starting_at(jiff::Timestamp::MIN);
+    let earliest = RetentionCx {
+        clock: picket_core::clock::Clock::with_time(Some(earliest_time)).into(),
+        settings: c.state.settings(),
+    };
+    BundleRetention::of(&c.state)
+        .step(&earliest)
+        .await
+        .expect("the blob grace window saturates at the earliest supported timestamp");
+
     manual_feed(&c, "f", serde_json::json!({})).await;
     put_entity(
         &c,

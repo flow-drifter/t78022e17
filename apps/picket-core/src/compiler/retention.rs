@@ -196,7 +196,7 @@ impl RetentionHook for BundleRetention {
             let now = cx.clock.now();
             let cutoff = crate::util::ts(&crate::util::window_start(now, window));
             let log_cutoff = crate::util::ts(&crate::util::window_start(now, log_window));
-            let grace = crate::util::ts(&(now - BLOB_GRACE));
+            let grace = crate::util::ts(&picket_api::time::saturating_sub(now, BLOB_GRACE));
             let now_s = crate::util::ts(&now);
             let named = self.named_heads();
             let data_dir = self.0.data_dir.clone();
