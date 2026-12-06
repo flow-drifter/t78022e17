@@ -31,6 +31,23 @@ export function useProfileResolved(id: string | undefined) {
   return useQuery({ queryKey: profileResolvedKey(id ?? ""), queryFn: ({ signal }) => getProfileResolved(id ?? "", signal), enabled: id !== undefined && id !== "" });
 }
 
+/**
+ * Core's view of a profile to copy (#71): read when the copy's page opens, never taken from a read
+ * another page cached, and not read again under the reader's edits.
+ */
+export function useProfileCopySource(id: string | undefined) {
+  return useQuery({
+    queryKey: ["profile-copy", id ?? ""],
+    queryFn: ({ signal }) => getProfileResolved(id ?? "", signal),
+    enabled: id !== undefined && id !== "",
+    gcTime: 0,
+    staleTime: Infinity,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    retry: false,
+  });
+}
+
 /** The key a profile's saved change is followed under on its way to the edges (features/rollout/follow.ts). */
 export const profileFollowKey = (id: string) => `profile:${id}`;
 

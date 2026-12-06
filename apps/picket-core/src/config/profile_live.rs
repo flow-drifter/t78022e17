@@ -144,7 +144,7 @@ pub fn adopted(body: &Value) -> Value {
 
 /// The profile resolved from its intent with this release's defaults.
 pub fn resolve_definition(p: &ProfileDef) -> Result<ProfileDef, String> {
-    if matches!(p.stored, Some(Value::String(_))) {
+    if p.stored.as_ref().is_some_and(|s| !s.is_object()) {
         return Err("its stored intent can't be read".into());
     }
     let (mut def, _) = resolve(&managed_of(p), &stored_of(p))?;

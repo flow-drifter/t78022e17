@@ -38,7 +38,7 @@ export const trialMetric = (profile: string, bundle: string, counts: number[], e
 export function core(initial: Rec[] = [DEFAULT, VALIDATOR, KIDS], extra: Route[] = []) {
   // Profiles store their intent (#71): core's view of it answers `/resolved`, and reads get what
   // each runs with.
-  const profiles = entityStore("profiles", initial, { view: profileIntentView, intentOf: (e) => profileView(e).stored });
+  const profiles = entityStore("profiles", initial, { view: profileIntentView, intentOf: (e) => profileView(e).stored, kept: ["system"] });
   const api = mockApi([...extra, ...profiles.routes, { method: "GET", path: "/bundles", body: page(BUNDLES) }, { method: "GET", path: "/clients", body: page(CLIENTS) }]);
   return { ...api, elsewhere: profiles.elsewhere, elsewhereIntent: profiles.elsewhereIntent, intent: profiles.intent, profile: profiles.get };
 }

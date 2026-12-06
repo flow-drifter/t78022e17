@@ -1131,6 +1131,88 @@ describe("an edge's settings", () => {
     expect(budget.closest("[data-slot=field]")).toHaveTextContent("24 MiB");
   });
 
+  it("say on one snapshot what the memory and the log retention are: inherited, set to the platform's, set here (#71)", async () => {
+    const user = userEvent.setup();
+    // Core's view: the platform gives 24 MiB, the overlay budget is set here to null (the
+    // platform's), and core keeps query logs 48 hours. The list's read of the edge is older (72).
+    const view = edgeView(EDGE);
+    const served = {
+      ...view,
+      stored: { ...view.stored, overlay_budget_mib: null, bundle_budget_mib: 512 },
+      inherited: { ...(view.inherited as object), overlay_budget_mib: 24 },
+      effective: { ...view.effective, overlay_budget_mib: null, bundle_budget_mib: 512, logging: { ...(view.effective.logging as object), retention_h: 48 } },
+    };
+    networkCore({ statuses: { [EDGE_ID]: edgeStatus() } }, [{ method: "GET", path: `/edges/${EDGE_ID}/resolved`, body: served }]);
+    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    const form = await screen.findByRole("form", { name: "Edge settings" }, T);
+    // Collapsed: what is set here, in words; the null budget is the platform's, not "no limit".
+    const memory = within(form).getByRole("button", { name: /^Memory/ });
+    expect(memory).toHaveTextContent("Memory for recent changes 24 MiB, the default on UniFi gateway");
+    expect(memory).toHaveTextContent("Memory for bundles 512 MiB");
+    expect(memory).not.toHaveTextContent("no limit");
+    await user.click(memory);
+    const budget = within(form).getByLabelText(/^Memory for recent changes/);
+    const field = budget.closest("[data-slot=field]") as HTMLElement;
+    expect(field.querySelector("[data-provenance]")).toHaveTextContent("Set here");
+    expect(field).toHaveTextContent("24 MiB, the default");
+    expect(within(form).getByLabelText(/^Memory planned for lookup verdicts/).closest("[data-slot=field]")?.querySelector("[data-provenance]")).toHaveTextContent("Default");
+    await user.click(within(form).getByRole("button", { name: /^Query log delivery/ }));
+    expect(form).toHaveTextContent("48 hours");
+    expect(form).not.toHaveTextContent("72 hours");
+  });
+
+  it("ask again when the other side's overlay budget goes from left out to null while the question is open (#71)", async () => {
+    const user = userEvent.setup();
+    // What the page starts from: the budget set here to 16.
+    const base = edgeView(EDGE);
+    let stored: Record<string, unknown> = { ...base.stored, overlay_budget_mib: 16 };
+    const { calls } = networkCore({ statuses: { [EDGE_ID]: edgeStatus() } }, [
+      { method: "GET", path: `/edges/${EDGE_ID}/resolved`, body: () => ({ ...base, stored, effective: { ...base.effective, overlay_budget_mib: stored.overlay_budget_mib ?? 16 } }) },
+    ]);
+    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    const form = await screen.findByRole("form", { name: "Edge settings" }, T);
+    await user.click(within(form).getByRole("button", { name: /^Memory/ }));
+    const budget = within(form).getByLabelText(/^Memory for recent changes/);
+    await user.clear(budget);
+    await user.type(budget, "8");
+    // Elsewhere, the budget is reset: left out.
+    stored = Object.fromEntries(Object.entries(stored).filter(([k]) => k !== "overlay_budget_mib"));
+    await user.click(within(form).getByRole("button", { name: "Save settings" }));
+    await user.click(await within(form).findByRole("button", { name: "Save mine over it" }, T));
+    const first = await screen.findByRole("alertdialog", { name: "Saving yours replaces a change made elsewhere" }, T);
+    // While it is open, the other side sets it to null: a different change, asked about again.
+    stored = { ...stored, overlay_budget_mib: null };
+    await user.click(within(first).getByRole("button", { name: "Save mine over it" }));
+    const again = await screen.findByRole("alertdialog", { name: "Saving yours replaces a change made elsewhere" }, T);
+    expect(mutations(calls)).toHaveLength(0);
+    await user.click(within(again).getByRole("button", { name: "Save mine over it" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    expect(mutations(calls)[0]!.body).toMatchObject({ overlay_budget_mib: 8 });
+  });
+
+  it("leave nothing waiting when the page goes while the question is open (#71)", async () => {
+    const user = userEvent.setup();
+    const base = edgeView(EDGE);
+    let stored: Record<string, unknown> = { ...base.stored };
+    const { calls } = networkCore({ statuses: { [EDGE_ID]: edgeStatus() } }, [{ method: "GET", path: `/edges/${EDGE_ID}/resolved`, body: () => ({ ...base, stored, effective: { ...base.effective, overlay_budget_mib: stored.overlay_budget_mib ?? 16 } }) }]);
+    const first = renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    let form = await screen.findByRole("form", { name: "Edge settings" }, T);
+    await user.click(within(form).getByRole("button", { name: /^Memory/ }));
+    await user.type(within(form).getByLabelText(/^Memory for recent changes/), "8");
+    stored = { ...stored, overlay_budget_mib: 12 };
+    await user.click(within(form).getByRole("button", { name: "Save settings" }));
+    await user.click(await within(form).findByRole("button", { name: "Save mine over it" }, T));
+    await screen.findByRole("alertdialog", undefined, T);
+    first.unmount();
+    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    form = await screen.findByRole("form", { name: "Edge settings" }, T);
+    await user.clear(within(form).getByLabelText(/^Name/));
+    await user.type(within(form).getByLabelText(/^Name/), "Renamed");
+    await user.click(within(form).getByRole("button", { name: "Save settings" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    expect(mutations(calls)[0]!.body).toMatchObject({ name: "Renamed", overlay_budget_mib: 12 });
+  });
+
   it("take their values from one read of core's view, not from an older read of the edges (#71)", async () => {
     const user = userEvent.setup();
     // Core's view: the cache set here to 32 MiB; the edges' list read is older (8 MiB).

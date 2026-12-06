@@ -21,7 +21,7 @@ import { useDeleteEntity, useEntity } from "@/api/queries";
 import type { ProfileDef, ResolvedView } from "@/api/types";
 import { endFollow } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
-import { profileFollowKey, useProfileResolved, useReach } from "./data";
+import { profileFollowKey, useProfileCopySource, useProfileResolved, useReach } from "./data";
 import { ProfileHistory } from "./history";
 import { ProfileImpact } from "./impact";
 import { FIELDS, bodyOf, copyOf, fieldOf, overridesOf } from "./model";
@@ -245,11 +245,12 @@ function NewProfileForm({ initial, initialOverrides }: { initial?: Partial<Profi
 
 export function NewProfilePage() {
   const search: NewProfileSearch = useSearch({ strict: false });
-  const source = useEntity("profiles", search.from);
-  // The copy sets here what the original sets, and inherits what it inherits (#71).
-  const sourceView = useProfileResolved(search.from);
-  const initial = React.useMemo(() => (source.data ? copyOf(source.data) : undefined), [source.data]);
-  const initialOverrides = React.useMemo(() => (source.data && sourceView.data ? overridesOf(sourceView.data.stored) : undefined), [source.data, sourceView.data]);
+  // The copy is drawn from one read of core's view of the original, made for this page: what it
+  // runs with and what it sets here together (#71), never an older read of the profile, nor a
+  // view read for another page. A read that fails offers Retry and no form.
+  const copy = useProfileCopySource(search.from);
+  const initial = React.useMemo(() => (copy.data ? copyOf(copy.data.effective as ProfileDef) : undefined), [copy.data]);
+  const initialOverrides = React.useMemo(() => (copy.data ? overridesOf(copy.data.stored) : undefined), [copy.data]);
   return (
     <div className="space-y-4">
       <PageHeader
@@ -258,21 +259,22 @@ export function NewProfilePage() {
         description="A profile is the protection a set of devices gets. It reaches no device until a client entry assigns it, it is made the default, or a device uses its DoH URL or DoT name."
       />
       {search.from ? (
-        <QueryView query={source} what="The profile to copy" rows={6}>
-          {(profile) => (
-            <QueryView query={sourceView} what="The source profile’s settings" rows={6}>
-              {() => (
-                <>
-                  <Explain>
-                    Started as a copy of <SafeText>{profile.name || profile.id}</SafeText>: everything but its name and id. The two profiles are separate from here on.
-                  </Explain>
-                  <NewProfileForm key={profile.id} initial={initial} initialOverrides={initialOverrides} />
-                </>
-              )}
-            </QueryView>
-          )}
+        <QueryView query={{ data: copy.error ? undefined : copy.data, isPending: copy.isPending, error: copy.error, refetch: copy.refetch }} what="The profile to copy" rows={6}>
+          {(view) => {
+            const profile = view.effective as ProfileDef;
+            return (
+              <>
+                <Explain>
+                  Started as a copy of <SafeText>{profile.name || profile.id}</SafeText>: everything but its name and id. The two profiles are separate from here on.
+                </Explain>
+                <NewProfileForm key={profile.id} initial={initial} initialOverrides={initialOverrides} />
+              </>
+            );
+          }}
         </QueryView>
-      ) : <NewProfileForm />}
+      ) : (
+        <NewProfileForm />
+      )}
     </div>
   );
 }

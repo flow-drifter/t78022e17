@@ -470,6 +470,17 @@ describe("a profile's intent changed elsewhere (#71)", () => {
     expect(puts(c.calls)[0]!.body).toMatchObject({ block: ["block-common", "block-new"], query_log: "blocked_and_problems" });
   });
 
+  it("keeps a system profile system through a save (#71)", async () => {
+    const user = userEvent.setup();
+    const c = core([DEFAULT, { ...KIDS, system: true }]);
+    renderApp("/profiles/kids?tab=settings");
+    await user.type(await screen.findByLabelText("Name", undefined, T), " two");
+    await user.click(screen.getByRole("button", { name: "Save profile" }));
+    await waitFor(() => expect(puts(c.calls)).toHaveLength(1), T);
+    expect(puts(c.calls)[0]!.body).not.toHaveProperty("system");
+    expect(c.profile("kids")).toMatchObject({ name: "Kids two", system: true });
+  });
+
   it("says before saving where both sides set the same setting differently", async () => {
     const user = userEvent.setup();
     const c = core();

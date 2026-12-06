@@ -3,7 +3,7 @@
 // happens when the profile changed elsewhere, and the change's way to the edges. Against core's
 // captured answers with a small stateful profile list of its own.
 import { afterEach, describe, expect, it } from "vitest";
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { mutations, reply } from "@/test/mock-api";
 import { profileIntentView } from "@/test/local-core";
@@ -94,6 +94,49 @@ describe("creating a profile", () => {
     await user.click(retry);
     await user.click(await screen.findByRole("button", { name: "Create profile" }, T));
     await waitFor(() => expect(mutations(calls).find((c) => c.path === "/profiles")?.body).toHaveProperty("query_log", "none"), T);
+  });
+
+  it("copies from core's view alone, not from an older read of the profile (#71)", async () => {
+    const user = userEvent.setup();
+    // Core's view: the query log set here to none; an older read of the profile says all.
+    const { calls } = core([{ ...KIDS, query_log: "none" }], [{ method: "GET", path: "/profiles/kids", body: { ...KIDS, query_log: "all" } }]);
+    renderApp("/new/profile?from=kids");
+    await user.click(await screen.findByRole("button", { name: "Create profile" }, T));
+    await waitFor(() => expect(mutations(calls).find((c) => c.path === "/profiles")?.body).toHaveProperty("query_log", "none"), T);
+  });
+
+  it("reads the original again when the copy opens, rather than a view read for another page (#71)", async () => {
+    let refuse = false;
+    core([{ ...KIDS, query_log: "none" }], [
+      { method: "GET", path: "/profiles/kids/resolved", refuses: true, body: () => (refuse ? reply(409, { error: { code: "intent_unreadable", message: "this profile's stored settings can't be read" } }) : profileIntentView({ ...KIDS, query_log: "none" })) },
+    ]);
+    const { router } = renderApp("/profiles/kids?tab=settings");
+    await screen.findByLabelText("Name", undefined, T);
+    refuse = true;
+    await act(() => router.navigate({ to: "/new/profile", search: { from: "kids" } }));
+    expect(await screen.findByRole("button", { name: "Retry" }, T)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Create profile" })).toBeNull();
+  });
+
+  it("copies a profile that sets nothing here as one that sets nothing, and keeps the reader's edits", async () => {
+    const user = userEvent.setup();
+    const { calls, queryClient } = { ...core([KIDS]), ...renderApp("/new/profile?from=kids") };
+    const name = await screen.findByLabelText("Name", undefined, T);
+    await user.clear(name);
+    await user.type(name, "Copy two");
+    // Whatever is read again meanwhile, the copy keeps the reader's edits.
+    await act(() => queryClient.invalidateQueries());
+    expect(screen.getByLabelText("Name")).toHaveValue("Copy two");
+    await user.click(screen.getByRole("button", { name: "Create profile" }));
+    const post = await waitFor(() => {
+      const c = mutations(calls).find((x) => x.path === "/profiles");
+      expect(c).toBeDefined();
+      return c!;
+    }, T);
+    expect(post.body).toMatchObject({ name: "Copy two", block: ["block-common"] });
+    // The original sets none of its behaviour here: the copy inherits it all.
+    expect(post.body).not.toHaveProperty("query_log");
+    expect(post.body).not.toHaveProperty("firewall");
   });
 
   it("offers no copy while core cannot read what the source sets here (#71)", async () => {

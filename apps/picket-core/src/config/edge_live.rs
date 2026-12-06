@@ -130,7 +130,7 @@ pub fn stored_of(e: &EdgeDef) -> Value {
 
 /// The edge resolved from its intent with this release's defaults and platform presets.
 pub fn resolve_definition(e: &EdgeDef) -> Result<EdgeDef, String> {
-    if matches!(e.stored, Some(Value::String(_))) {
+    if e.stored.as_ref().is_some_and(|s| !s.is_object()) {
         return Err("its stored intent can't be read".into());
     }
     resolve(&managed_of(e), &stored_of(e)).map(|(d, _)| d)

@@ -56,7 +56,7 @@ async fn edge_resolved(State(s): State<SharedState>, ApiPath(id): ApiPath<String
 /// form, copy or read-modify-write may start from it (#71). Its definition is still served by
 /// `GET`; a save of a whole intent replaces the unreadable one.
 fn unreadable(stored: &Option<Value>, what: &str) -> ApiResult<()> {
-    if matches!(stored, Some(Value::String(_))) {
+    if stored.as_ref().is_some_and(|intent| !intent.is_object()) {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "intent_unreadable",

@@ -460,7 +460,10 @@ effective definition, as before. `GET profiles/{id}/resolved`, `POST profile-dra
 edges/{id}/resolved` and `POST edge-drafts/resolve` return the view lookup providers have
 (`stored`, `inherited`, `effective`, `provenance`, `chain`). An edge's chain names its platform as
 the preset, and an edge draft's view has the installation's log retention. A profile or an edge
-whose stored intent can't be read has no view (`409 intent_unreadable`): what it sets here isn't
+whose stored intent can't be read (text that doesn't parse, or JSON that isn't an object: `null`,
+an array, a scalar; SQL NULL is a row with no recorded intent, adopted as above) has no view
+(`409 intent_unreadable`), keeps its last definition through restarts, and its row is left as it
+is: what it sets here isn't
 known, so no form, copy, trial action or read-modify-write starts from it and drops what it sets;
 `GET` still serves the definition it runs with, and a save of a whole intent replaces the
 unreadable one. An intent of `{}` sets nothing and is valid. An edge's `overlay_budget_mib: null`
@@ -480,7 +483,10 @@ draft didn't touch is taken as it is now (a reset made elsewhere stays reset), w
 its own, and where both changed the same path differently the page names it before saving. While
 the reader decides, nothing holds the entity's write queue; a yes reads the entity again and merges
 on what it holds then, so a change landing meanwhile is kept, and asks again if either side's value
-at a confirmed path moved. Leaving the page answers no. Enforcing or
+at a confirmed path moved (a value left out and an explicit `null` are different values there).
+Leaving the page answers no. Duplicate draws the copy, values and what is set here, from one read
+of the original's view made when the copy's page opens, and offers Retry, not a form, when that
+read fails. Enforcing or
 stopping a trial reads the profile's intent in the same turn and changes only its bundle lists.
 The edge form takes its platform's budget from core's view (`inherited`), and asks core for a
 draft's when its platform changes.

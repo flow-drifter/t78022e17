@@ -333,8 +333,15 @@ function GroupError({ form, name }: { form: FormApi<EdgeValues>; name: string })
 }
 
 /** The settings of a section set here (#71), for its collapsed summary. */
-function changed(v: EdgeValues, fields: (NumberField | "overlay_budget_mib" | "logging.ssd_spool_max_mib")[]): SectionNote[] {
-  return fields.filter((f) => v.$overrides.includes(f)).map((f) => ({ label: LABELS[f] ?? f, value: Object.hasOwn(NUMBERS, f) ? withUnit(Number(v[f]) || 0, NUMBERS[f as NumberField].unit) : v[f] === "" ? "no limit" : `${v[f]} MiB` }));
+function changed(v: EdgeValues, fields: (NumberField | "overlay_budget_mib" | "logging.ssd_spool_max_mib")[], view: Pick<ResolvedView, "inherited"> | undefined): SectionNote[] {
+  const words = (f: NumberField | "overlay_budget_mib" | "logging.ssd_spool_max_mib") => {
+    if (Object.hasOwn(NUMBERS, f)) return withUnit(Number(v[f]) || 0, NUMBERS[f as NumberField].unit);
+    if (v[f] !== "") return `${v[f]} MiB`;
+    // Set here to null: the overlay budget is then the platform's, as core states it; the SSD
+    // spool has no limit of its own.
+    return f === "overlay_budget_mib" ? `${String(inheritedAt(view, "overlay_budget_mib", v.platform))} MiB, the default on ${label(PLATFORM, v.platform)}` : "no limit";
+  };
+  return fields.filter((f) => v.$overrides.includes(f)).map((f) => ({ label: LABELS[f] ?? f, value: words(f) }));
 }
 
 const errorsIn = (form: FormApi<EdgeValues>, prefix: string) => Object.keys(form.errors).filter((k) => k === prefix || k.startsWith(`${prefix}.`)).length;
@@ -450,7 +457,7 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
         // said first, and asked again if either side's value there moved since.
         const ancestor = bodyOf(valuesOf(from.edge, edgeOverridesOf(from.view.stored)));
         const overlap = overlapsOf(ancestor, mine, now.stored, EDGE_LAYERS);
-        const signature = overlap.map((p): [string, string] => [p, JSON.stringify([at(now.stored, p) ?? null, at(mine, p) ?? null])]);
+        const signature = overlap.map((p): [string, string] => [p, JSON.stringify({ theirs: at(now.stored, p), mine: at(mine, p) })]);
         if (signature.some(([p, sig]) => confirmed.get(p) !== sig)) {
           throw new NeedsConfirmation(overlap.map((p) => `${Object.hasOwn(LABELS, p) ? LABELS[p] : p}: yours replaces what was set elsewhere.`), signature);
         }
@@ -527,10 +534,10 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
       "firewall.interfaces",
       names.map((n) => fw.find((i) => i.name === n) ?? { name: n, mode: "monitor" }),
     );
-  const budgetNotes = changed(v, ["bundle_budget_mib", "overlay_budget_mib", "verdict_budget_mib"]);
-  const cacheNotes = changed(v, ["cache.size_mib", "cache.stale_ttl_s", "cache.stale_max_s", "cache.prefetch_min_hits"]);
-  const limitNotes = changed(v, ["limits.client_qps", "limits.client_inflight", "limits.max_rrset_records"]);
-  const logNotes = changed(v, ["logging.spool_after_s", "logging.spool_max_mib", "logging.ssd_spool_max_mib", "logging.batch_max"]);
+  const budgetNotes = changed(v, ["bundle_budget_mib", "overlay_budget_mib", "verdict_budget_mib"], live.view);
+  const cacheNotes = changed(v, ["cache.size_mib", "cache.stale_ttl_s", "cache.stale_max_s", "cache.prefetch_min_hits"], live.view);
+  const limitNotes = changed(v, ["limits.client_qps", "limits.client_inflight", "limits.max_rrset_records"], live.view);
+  const logNotes = changed(v, ["logging.spool_after_s", "logging.spool_max_mib", "logging.ssd_spool_max_mib", "logging.batch_max"], live.view);
   if (v["logging.query_waterfall"]) logNotes.push({ label: "Request waterfalls", value: "On" });
   return (
     <>
@@ -744,7 +751,7 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
             provenance={{ source: "managed", reason: "Follows the query log retention in Settings; it cannot be set per edge." }}
             effective={
               <>
-                {edge.logging?.retention_h ?? 72} hours{retention ? `, from the query log retention of ${retention}` : ""}.{" "}
+                {current.logging?.retention_h ?? 72} hours{retention ? `, from the query log retention of ${retention}` : ""}.{" "}
                 <Link to="/settings" search={{ tab: "retention" }} className="underline underline-offset-2">
                   Retention settings
                 </Link>

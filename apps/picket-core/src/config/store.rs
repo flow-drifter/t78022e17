@@ -66,6 +66,26 @@ fn intent_json(s: Option<String>) -> Option<Value> {
     }
 }
 
+/// A profile's or an edge's `intent_json` (#71): an object is its intent; SQL NULL is a row with
+/// no recorded intent (adopted from what the row holds). Anything else (JSON `null`, an array, a
+/// scalar, text that doesn't parse) is unreadable: kept as its own text, as a `Value::String`, so
+/// the entity runs with its last definition, the row keeps it, and no view or write starts from
+/// it until a save sets a whole intent.
+fn object_intent(s: Option<String>) -> Option<Value> {
+    let s = s?;
+    match serde_json::from_str::<Value>(&s) {
+        Ok(v) if v.is_object() => Some(v),
+        Ok(_) => {
+            tracing::warn!("a stored intent isn't an object; keeping the last definition");
+            Some(Value::String(s))
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "a stored intent can't be read; keeping the last definition");
+            Some(Value::String(s))
+        }
+    }
+}
+
 fn to_json<T: Serialize>(v: &T) -> Result<String> {
     Ok(serde_json::to_string(v)?)
 }
@@ -294,7 +314,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 platform: parse_enum(&r.get::<_, String>(3)?),
                 settings: json("edge settings", raw),
                 created_at: r.get(5)?,
-                stored: intent_json(intent).or(adopted),
+                stored: object_intent(intent).or(adopted),
             })
         })?;
         for e in rows {
@@ -382,7 +402,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
             p.id = id;
             p.name = name;
             p.system = system != 0;
-            p.stored = intent_json(intent).or(adopted);
+            p.stored = object_intent(intent).or(adopted);
             // Live defaults (#71): resolved again from its intent with this release's defaults.
             let p = super::profile_live::refreshed(p);
             m.profiles.insert(p.id.clone(), p);

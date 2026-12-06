@@ -522,7 +522,8 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
   // A `dns` draft's view (#12): its overrides applied over what it inherits. Saving a provider is
   // not part of the demo; a preset the demo cannot build is not supported (the answer at the end).
   if (method === "POST" && path === "/profile-drafts/resolve") return ok(profileIntentView((body ?? {}) as Record<string, unknown>));
-  if (method === "POST" && path === "/edge-drafts/resolve") return ok(edgeIntentView((body ?? {}) as Record<string, unknown>));
+  // A draft's view has the installation's log retention, as core gives it (#71).
+  if (method === "POST" && path === "/edge-drafts/resolve") return ok(edgeIntentView((body ?? {}) as Record<string, unknown>, demoRetentionH(s)));
   if (method === "POST" && path === "/lookup-modules/dns/resolve") {
     const view = dnsDraft(s.fixtures, body);
     if (view) return ok(view);

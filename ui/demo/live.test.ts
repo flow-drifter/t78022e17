@@ -59,4 +59,20 @@ describe("the demo's profiles and edges (#71)", () => {
     expect(cc.stored).toContain("crosscheck.max_per_minute");
     expect(request("PUT", "/settings", { crosscheck: null }).status).toBe(200);
   });
+
+  it("give an edge draft and an edge's save the installation's log retention, and answer a save without runtime status", () => {
+    const { state, request } = demo();
+    const e = state.edges[0]!.def;
+    const id = e.id ?? "";
+    expect(request("PUT", "/settings", { retention: { query_logs: "2d" } }).status).toBe(200);
+    const draft = request("POST", "/edge-drafts/resolve", { platform: "debian", logging: { retention_h: 5 } }).body as View;
+    expect((draft.effective.logging as Rec).retention_h).toBe(48);
+    const put = request("PUT", `/edges/${id}`, { name: e.name, key: e.key, platform: e.platform, limits: { client_qps: 50 } });
+    expect(put.status).toBe(200);
+    const entity = (put.body as { entity: Rec }).entity;
+    expect((entity.logging as Rec).retention_h).toBe(48);
+    expect(entity).not.toHaveProperty("status");
+    // A read of it still says how it is.
+    expect(request("GET", `/edges/${id}`).body as Rec).toHaveProperty("status");
+  });
 });

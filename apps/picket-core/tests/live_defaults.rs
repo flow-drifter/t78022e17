@@ -402,3 +402,38 @@ async fn an_unreadable_profile_intent_gives_no_view_and_edge_drafts_follow_core_
     assert_eq!(v["effective"]["logging"]["retention_h"], 48, "{v}");
     assert_eq!(v["effective"]["overlay_budget_mib"], 4);
 }
+
+/// #71 review: an edge whose `intent_json` is a JSON array gives no view (`409`), not a view of its
+/// managed fields alone; it keeps its last settings through a restart; a save of a whole intent
+/// repairs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edge_intent_that_isn_t_an_object_gives_no_view_and_survives_a_restart() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    let key = format!("SHA256:{}A", "C".repeat(42));
+    let out = ok(&c, Method::POST, "/edges", json!({"name": "e1", "key": key, "platform": "debian", "cache": {"size_mib": 32}})).await;
+    let id = out["id"].as_str().unwrap().to_string();
+    for raw in ["[]", "null"] {
+        let r = raw.to_string();
+        c.state
+            .db
+            .write(move |db| {
+                db.execute("UPDATE edges SET intent_json = ?1", [&r])?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        let (st, v) = send(&c, Method::GET, &format!("/edges/{id}/resolved"), Value::Null).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{raw}: {v}");
+        assert_eq!(v["error"]["code"], "intent_unreadable");
+        let (_, e) = get(&c, &format!("/edges/{id}")).await;
+        assert_eq!(e["cache"]["size_mib"], 32, "{raw}: its last settings: {e}");
+    }
+    let c = restarted(c).await;
+    let (_, e) = get(&c, &format!("/edges/{id}")).await;
+    assert_eq!(e["cache"]["size_mib"], 32, "after a restart: {e}");
+    let (st, _) = send(&c, Method::GET, &format!("/edges/{id}/resolved"), Value::Null).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    ok(&c, Method::PUT, &format!("/edges/{id}"), json!({"name": "e1", "key": key, "platform": "debian", "cache": {"size_mib": 32}})).await;
+    let v = ok(&c, Method::GET, &format!("/edges/{id}/resolved"), Value::Null).await;
+    assert_eq!(v["provenance"]["cache.size_mib"]["source"], "override", "{v}");
+}

@@ -53,6 +53,8 @@ export interface EntityStore {
 export interface LiveKind {
   view: (intent: Rec) => { stored: unknown; effective: unknown };
   intentOf: (entity: Rec) => Rec;
+  /** Fields core keeps whatever a save sends (a profile's `system`). */
+  kept?: string[];
 }
 
 const isRec = (v: unknown): v is Rec => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -86,7 +88,9 @@ export function entityStore(kind: string, initial: Rec[], live?: LiveKind): Enti
   /** Stores what a write sends: the intent of a live kind, the entity of another. */
   const written = (id: string, body: Rec): Rec => {
     if (!live) return body;
-    intents.set(id, { ...body, id });
+    const before = items.find((e) => e.id === id);
+    const kept = Object.fromEntries((live.kept ?? []).map((k) => [k, before?.[k] ?? (k === "system" ? false : undefined)]));
+    intents.set(id, { ...body, ...kept, id });
     return effective({ id });
   };
   return {

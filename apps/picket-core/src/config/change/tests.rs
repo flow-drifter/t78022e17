@@ -572,3 +572,84 @@ fn profiles_and_edges_keep_their_intent_as_core_reads_it() {
     assert!(refresh(&mut c) > 0, "the adopted intents are recorded");
     assert_eq!(refresh(&mut c), 0);
 }
+
+/// #71 review: an `intent_json` that isn't an object (JSON `null`, an array, a scalar, text that
+/// doesn't parse) is unreadable, for profiles and edges alike: the entity keeps its last
+/// definition, a start rewrites neither row, and a save of a whole intent repairs it. SQL NULL is
+/// a row with no recorded intent, adopted from what it holds.
+#[test]
+fn a_profile_or_edge_intent_that_isn_t_an_object_keeps_the_last_definition() {
+    let (_dir, mut c) = db();
+    let key = format!("SHA256:{}A", "B".repeat(42));
+    ok(
+        &mut c,
+        EntityKind::Profile,
+        Op::Create(json!({"id": "kids", "name": "Kids", "query_log": "none"})),
+    );
+    let e1 = ok(
+        &mut c,
+        EntityKind::Edge,
+        Op::Create(json!({"name": "e1", "key": key, "platform": "debian", "cache": {"size_mib": 32}})),
+    )
+    .id;
+    let rows = |c: &Connection| -> (String, String, String, String) {
+        c.query_row(
+            "SELECT p.body_json, p.intent_json, e.settings_json, e.intent_json FROM profiles p, edges e WHERE p.id = 'kids'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap()
+    };
+    for raw in ["[]", "null", "3", "\"x\"", "{broken"] {
+        c.execute("UPDATE profiles SET intent_json = ?1 WHERE id = 'kids'", [raw])
+            .unwrap();
+        c.execute("UPDATE edges SET intent_json = ?1", [raw]).unwrap();
+        let m = crate::config::store::load_model(&c).unwrap();
+        let kids = &m.profiles["kids"];
+        assert_eq!(kids.stored, Some(Value::String(raw.into())), "{raw}");
+        assert_eq!(
+            kids.edge.query_log,
+            picket_api::edge_config::QueryLog::None,
+            "{raw}: last definition"
+        );
+        let edge = &m.edges[&e1];
+        assert_eq!(edge.stored, Some(Value::String(raw.into())), "{raw}");
+        assert_eq!(edge.settings.cache.size_mib, 32, "{raw}: last definition");
+        assert!(crate::config::profile_live::resolve_definition(kids).is_err());
+        assert!(crate::config::edge_live::resolve_definition(edge).is_err());
+        // A start leaves both rows as they are.
+        let before = rows(&c);
+        let tx = c.transaction().unwrap();
+        crate::config::store::refresh_effective(&tx, &Default::default()).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(rows(&c), before, "{raw}");
+    }
+    // A save of a whole intent repairs each.
+    ok(
+        &mut c,
+        EntityKind::Profile,
+        Op::Update(
+            "kids".into(),
+            json!({"id": "kids", "name": "Kids", "query_log": "none"}),
+        ),
+    );
+    ok(
+        &mut c,
+        EntityKind::Edge,
+        Op::Update(
+            e1.clone(),
+            json!({"name": "e1", "key": key, "platform": "debian", "cache": {"size_mib": 32}}),
+        ),
+    );
+    let m = crate::config::store::load_model(&c).unwrap();
+    assert_eq!(m.profiles["kids"].stored, Some(json!({"query_log": "none"})));
+    assert_eq!(m.edges[&e1].stored, Some(json!({"cache": {"size_mib": 32}})));
+    // SQL NULL: adopted from what the rows hold.
+    c.execute("UPDATE profiles SET intent_json = NULL WHERE id = 'kids'", [])
+        .unwrap();
+    let m = crate::config::store::load_model(&c).unwrap();
+    assert_eq!(
+        m.profiles["kids"].stored.as_ref().unwrap()["query_log"],
+        json!("none")
+    );
+}

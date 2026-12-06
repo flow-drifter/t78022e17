@@ -5,6 +5,7 @@
 // itself it passes on, and it adds what the edges report to the edge reads.
 import { intents } from "./intents";
 import { edgeIntentView } from "../src/test/local-core";
+import { demoRetentionH } from "./system";
 import { createHash, X509Certificate } from "node:crypto";
 import type { EdgeDef, ListenerDef } from "../src/api/types";
 import { hex, iso, type DemoState } from "./seed";
@@ -641,10 +642,12 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
       // its settings' objects whole (an edit of one field keeps the others). The log retention is core's.
       const intent = { ...(body as Record<string, unknown>), id: e.def.id };
       intents(s, "edges").set(e.def.id ?? seg[1], intent);
-      const runs = edgeIntentView(intent).effective as Record<string, unknown>;
-      e.def = { ...e.def, ...runs, logging: { ...(runs.logging as object), retention_h: e.def.logging?.retention_h }, id: e.def.id, status: e.def.status } as typeof e.def;
+      const runs = edgeIntentView(intent, demoRetentionH(s)).effective as Record<string, unknown>;
+      e.def = { ...e.def, ...runs, id: e.def.id, status: e.def.status } as typeof e.def;
       republish();
-      return ok({ id: seg[1], entity: e.def, warnings: [] });
+      // Core answers the edge as stored: its settings, not the runtime status a list read adds.
+      const { status: _status, ...entity } = e.def as typeof e.def & { status?: unknown };
+      return ok({ id: seg[1], entity, warnings: [] });
     }
 
     return inner(s, method, rawPath, q, body, now);

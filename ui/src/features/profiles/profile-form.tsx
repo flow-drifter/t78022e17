@@ -192,7 +192,7 @@ export function useProfileForm({
         const ancestor = bodyOf(fromValues, from.profile);
         const theirs = valuesOf(now.effective as ProfileDef, overridesOf(now.stored));
         const overlap = overlapsOf(ancestor, mine, now.stored, PROFILE_LAYERS);
-        const signature = overlap.map((p): [string, string] => [p, JSON.stringify([at(now.stored, p) ?? null, at(mine, p) ?? null])]);
+        const signature = overlap.map((p): [string, string] => [p, JSON.stringify({ theirs: at(now.stored, p), mine: at(mine, p) })]);
         if (signature.some(([p, sig]) => confirmed.get(p) !== sig)) {
           const coupled = overlap.filter((p) => (COUPLED_FIELDS.profiles ?? []).flat().includes(p));
           const lines = [
