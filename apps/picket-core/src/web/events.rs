@@ -364,6 +364,10 @@ where
     S: Sink<Message> + Unpin,
     F: Fn() -> session::Limits + Sync,
 {
+    // Acquiring the session lock can take us past the send deadline after readiness.
+    if ctx.shutdown.is_cancelled() || tokio::time::Instant::now() >= deadline.deadline() {
+        return SendOutcome::Aborted;
+    }
     if Pin::new(&mut *socket).start_send(frame.0).is_err() {
         return SendOutcome::Closed;
     }
@@ -2306,6 +2310,28 @@ mod tests {
             .unwrap();
         assert_eq!(ctl.flushed_len.load(Ordering::Acquire), 0);
         assert_eq!(ctl.enqueued.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn committed_frame_checks_shutdown_and_deadline_before_writing() {
+        let clock = std::sync::Arc::new(crate::clock::Clock::new());
+        let sessions = session::Sessions::new(clock.clone());
+        for cancel in [false, true] {
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            let ctx = AuthCtx::new(&sessions, &clock, &shutdown, || unreachable!(), SEND_DEADLINE);
+            let (mut sink, ctl) = GateSink::new(true, true);
+            let deadline = tokio::time::sleep(SEND_DEADLINE);
+            tokio::pin!(deadline);
+            let frame = CommittedFrame(Message::Text("alert".into()));
+            if cancel {
+                shutdown.cancel();
+            } else {
+                tokio::time::advance(SEND_DEADLINE).await;
+            }
+            let result = write_committed_frame(&ctx, &mut sink, frame, deadline.as_mut()).await;
+            assert_eq!(result, SendOutcome::Aborted);
+            assert!(ctl.enqueued.lock().unwrap().is_empty());
+        }
     }
 
     /// A ping that comes due while waiting on readiness for a broadcast frame must not spin on
