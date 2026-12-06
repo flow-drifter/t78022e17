@@ -32,6 +32,7 @@ dir="${PICKET_TOP_LISTS_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/picket/top-lists}"
 keep=3
 MANIFEST_NAME='MANIFEST.tsv'
 SNAPSHOTS_DIR='snapshots'
+CURRENT_LINK='current'
 tab=$(printf '\t')
 cr=$(printf '\r')
 nl='
@@ -147,6 +148,7 @@ split_manifest_row() { # line -> sets row_name, row_bytes, row_sum, row_url, row
 
 validate_manifest_snapshot() { # captured-file display-path require-https [expected-id]
 	vms_copy="$1"; vms_display="$2"; vms_require_https="$3"; vms_want_id="${4:-}"
+	validated_manifest_id=""; validated_rows=""
 	vms_raw_bytes=$(file_bytes "$vms_copy") || { err "cannot read manifest $vms_display"; return 1; }
 	vms_clean_bytes=$(tr -d '\000' < "$vms_copy" | wc -c | tr -d ' \t') || { err "cannot read manifest $vms_display"; return 1; }
 	[ "$vms_raw_bytes" = "$vms_clean_bytes" ] || { err "NUL byte in manifest: $vms_display"; return 1; }
@@ -212,9 +214,16 @@ capture_and_validate_manifest() { # manifest require-https expected-id out-copy
 	validate_manifest_snapshot "$cvm_copy" "$cvm_manifest" "$cvm_require_https" "$cvm_want_id"
 }
 
+mktemp_manifest() {
+	mktemp "${TMPDIR:-/tmp}/fetch-top-lists-manifest.XXXXXX" || {
+		err "cannot create temp file for manifest"
+		return 1
+	}
+}
+
 validate_manifest() { # manifest require-https [expected-id]
 	vm_manifest="$1"; vm_require_https="$2"; vm_want_id="${3:-}"
-	vm_copy=$(mktemp "${TMPDIR:-/tmp}/fetch-top-lists-manifest.XXXXXX") || { err "cannot create temp file for manifest"; return 1; }
+	vm_copy=$(mktemp_manifest) || return 1
 	vm_rc=0
 	capture_and_validate_manifest "$vm_manifest" "$vm_require_https" "$vm_want_id" "$vm_copy" || vm_rc=$?
 	rm -f -- "$vm_copy"
@@ -298,42 +307,121 @@ remove_tree() { # path
 	rm -rf -- "$rt_path"
 }
 
+# Copies regular manifest and list files from `src-dir` into an invocation-owned private directory
+# inside `snapshots/`, verifies that immutable copy against `expected-id`, optionally copies its
+# exact verified manifest to `out-manifest`, and moves the verified directory to `dest`. Never
+# promotes a tree that changed during or after verification. Caller holds the exclusive lock.
+promote_verified_backup_locked() { # src-dir dest-dir expected-id snapshots-dir [out-manifest]
+	pvb_src="$1"; pvb_dest="$2"; pvb_want_id="$3"; pvb_snaps="$4"; pvb_out_manifest="${5:-}"
+	recovery_staging=$(mktemp -d "$pvb_snaps/.staging.recover.XXXXXX") || return 1
+	trap cleanup_work EXIT
+	if ! check_regular_file "$pvb_src/$MANIFEST_NAME" "manifest" 2>/dev/null ||
+		! cat < "$pvb_src/$MANIFEST_NAME" > "$recovery_staging/$MANIFEST_NAME" 2>/dev/null; then
+		rm -rf -- "$recovery_staging"; recovery_staging=""
+		return 1
+	fi
+	while IFS= read -r pvb_entry || [ -n "$pvb_entry" ]; do
+		[ -n "$pvb_entry" ] || continue
+		pvb_name="${pvb_entry%% *}"
+		if ! check_regular_file "$pvb_src/$pvb_name" "$pvb_name" 2>/dev/null ||
+			! cat < "$pvb_src/$pvb_name" > "$recovery_staging/$pvb_name" 2>/dev/null; then
+			rm -rf -- "$recovery_staging"; recovery_staging=""
+			return 1
+		fi
+	done <<-EOF
+		$LISTS
+	EOF
+	if ! ( verify_dir "$recovery_staging" "$pvb_want_id" ) >/dev/null 2>&1; then
+		rm -rf -- "$recovery_staging"; recovery_staging=""
+		return 1
+	fi
+	if [ -n "$pvb_out_manifest" ]; then
+		if ! cat < "$recovery_staging/$MANIFEST_NAME" > "$pvb_out_manifest" 2>/dev/null; then
+			rm -rf -- "$recovery_staging"; recovery_staging=""
+			return 1
+		fi
+	fi
+	if mv -- "$recovery_staging" "$pvb_dest"; then
+		recovery_staging=""
+		return 0
+	fi
+	rm -rf -- "$recovery_staging"; recovery_staging=""
+	return 1
+}
+
 # Recovers an interrupted repair where `current` dangles at `snapshots/<id>` while a verified
 # `.hold.<id>.*` or verified `.replacing.*/old` backup remains. Unverified/damaged backups are
-# left in place rather than promoted to `current`. Caller must hold the exclusive publish lock.
-recover_dangling_current_locked() { # cache-dir
-	rdcl_root="$1"
+# left in place rather than promoted to `current`. Sets `recovered_snapshot_id` when promoted and
+# writes the verified manifest bytes to optional `out-manifest`. Caller holds the exclusive lock.
+recover_dangling_current_locked() { # cache-dir [out-manifest]
+	rdcl_root="$1"; rdcl_out_manifest="${2:-}"
+	recovered_snapshot_id=""
 	[ -L "$rdcl_root/current" ] && [ ! -e "$rdcl_root/current" ] || return 0
 	rdcl_cur_target=$(readlink -- "$rdcl_root/current" 2>/dev/null || true)
 	case "$rdcl_cur_target" in "$SNAPSHOTS_DIR"/*) rdcl_target_id="${rdcl_cur_target#"$SNAPSHOTS_DIR"/}" ;; *) return 0 ;; esac
 	is_hex_len "$rdcl_target_id" 16 || return 0
-	rdcl_dest="$rdcl_root/$SNAPSHOTS_DIR/$rdcl_target_id"
+	rdcl_snaps="$rdcl_root/$SNAPSHOTS_DIR"
+	rdcl_dest="$rdcl_snaps/$rdcl_target_id"
 	[ ! -e "$rdcl_dest" ] && [ ! -L "$rdcl_dest" ] || return 0
 
-	for rdcl_cand in "$rdcl_root/$SNAPSHOTS_DIR/.hold.$rdcl_target_id".*; do
+	for rdcl_cand in "$rdcl_snaps/.hold.$rdcl_target_id".*; do
 		[ -d "$rdcl_cand" ] && [ ! -L "$rdcl_cand" ] || continue
-		if ( verify_dir "$rdcl_cand" "$rdcl_target_id" ) >/dev/null 2>&1; then
-			chmod u+rwx -- "$rdcl_cand" 2>/dev/null || true
-			mv -- "$rdcl_cand" "$rdcl_dest" && return 0
+		if promote_verified_backup_locked "$rdcl_cand" "$rdcl_dest" "$rdcl_target_id" "$rdcl_snaps" "$rdcl_out_manifest"; then
+			remove_tree "$rdcl_cand"
+			recovered_snapshot_id="$rdcl_target_id"
+			return 0
 		fi
 	done
-	for rdcl_cand in "$rdcl_root/$SNAPSHOTS_DIR/.replacing.$rdcl_target_id".* "$rdcl_root/$SNAPSHOTS_DIR/.replacing".*; do
+	for rdcl_cand in "$rdcl_snaps/.replacing.$rdcl_target_id".* "$rdcl_snaps/.replacing".*; do
 		[ -d "$rdcl_cand" ] && [ ! -L "$rdcl_cand" ] && [ -d "$rdcl_cand/old" ] && [ ! -L "$rdcl_cand/old" ] || continue
-		if ( verify_dir "$rdcl_cand/old" "$rdcl_target_id" ) >/dev/null 2>&1; then
-			chmod u+rwx -- "$rdcl_cand/old" 2>/dev/null || true
-			mv -- "$rdcl_cand/old" "$rdcl_dest" && { remove_tree "$rdcl_cand"; return 0; }
+		if promote_verified_backup_locked "$rdcl_cand/old" "$rdcl_dest" "$rdcl_target_id" "$rdcl_snaps" "$rdcl_out_manifest"; then
+			remove_tree "$rdcl_cand"
+			recovered_snapshot_id="$rdcl_target_id"
+			return 0
 		fi
 	done
 	return 0
 }
 
-recover_dangling_current() { # cache-dir
-	rdc_root="$1"
+recover_dangling_current() { # cache-dir [out-manifest]
+	rdc_root="$1"; rdc_out_manifest="${2:-}"
+	recovered_snapshot_id=""
 	is_real_dir "$rdc_root/$SNAPSHOTS_DIR" && [ -L "$rdc_root/current" ] && [ ! -e "$rdc_root/current" ] || return 0
 	exec 9<"$rdc_root/$SNAPSHOTS_DIR"
 	flock -x 9
-	recover_dangling_current_locked "$rdc_root"
+	recover_dangling_current_locked "$rdc_root" "$rdc_out_manifest"
 	exec 9>&-
+}
+
+# Returns 0 iff `manifest-arg` names either `<cache-root>/current/MANIFEST.tsv` or
+# `<cache-root>/snapshots/<dangling-target-id>/MANIFEST.tsv` for a dangling `current` symlink.
+targets_dangling_current_manifest() { # manifest-arg cache-root
+	tdcm_arg="$1"; tdcm_root="$2"
+	[ "$(basename -- "$tdcm_arg")" = "$MANIFEST_NAME" ] || return 1
+	[ -L "$tdcm_root/current" ] && [ ! -e "$tdcm_root/current" ] || return 1
+	tdcm_link=$(readlink -- "$tdcm_root/current" 2>/dev/null || true)
+	case "$tdcm_link" in "$SNAPSHOTS_DIR"/*) tdcm_id="${tdcm_link#"$SNAPSHOTS_DIR"/}" ;; *) return 1 ;; esac
+	is_hex_len "$tdcm_id" 16 || return 1
+	tdcm_dir=$(dirname -- "$tdcm_arg")
+	while [ "$tdcm_dir" != "/" ]; do
+		case "$tdcm_dir" in
+		*/) tdcm_dir="${tdcm_dir%/}"; [ -n "$tdcm_dir" ] || tdcm_dir="/" ;;
+		*/.) tdcm_dir="${tdcm_dir%/.}"; [ -n "$tdcm_dir" ] || tdcm_dir="/" ;;
+		*) break ;;
+		esac
+	done
+	tdcm_leaf=$(basename -- "$tdcm_dir")
+	tdcm_parent=$(cd -P -- "$(dirname -- "$tdcm_dir")" 2>/dev/null && pwd -P) || return 1
+	tdcm_root_abs=$(cd -P -- "$tdcm_root" 2>/dev/null && pwd -P) || return 1
+	if [ "$tdcm_leaf" = "$CURRENT_LINK" ] && [ "$tdcm_parent" = "$tdcm_root_abs" ]; then
+		requested_dangling_id="$tdcm_id"
+		return 0
+	fi
+	if [ "$tdcm_leaf" = "$tdcm_id" ] && [ "$tdcm_parent" = "$tdcm_root_abs/$SNAPSHOTS_DIR" ]; then
+		requested_dangling_id="$tdcm_id"
+		return 0
+	fi
+	return 1
 }
 
 # When `reproduce` is pointed at a missing snapshot manifest (through a dangling `current` symlink
@@ -355,7 +443,7 @@ capture_recovery_backup_manifest() { # manifest-arg snapshots-dir out-copy
 		fbm_leaf=$(basename -- "$fbm_dir")
 		fbm_parent=$(cd -P -- "$(dirname -- "$fbm_dir")" 2>/dev/null && pwd -P || true)
 		fbm_target_id=""
-		if [ -n "$fbm_parent" ] && [ "$fbm_leaf" = "current" ] && [ "$fbm_parent/$SNAPSHOTS_DIR" = "$fbm_snaps_dir" ]; then
+		if [ -n "$fbm_parent" ] && [ "$fbm_leaf" = "$CURRENT_LINK" ] && [ "$fbm_parent/$SNAPSHOTS_DIR" = "$fbm_snaps_dir" ]; then
 			if [ -L "$fbm_parent/current" ] && [ ! -e "$fbm_parent/current" ]; then
 				fbm_link=$(readlink -- "$fbm_parent/current" 2>/dev/null || true)
 				case "$fbm_link" in "$SNAPSHOTS_DIR"/*) fbm_target_id="${fbm_link#"$SNAPSHOTS_DIR"/}" ;; *) ;; esac
@@ -572,11 +660,15 @@ publish() { # staging-dir [expected-id]
 
 # The exit trap owns only paths allocated by this invocation.
 staging=
+recovery_staging=
 captured_manifest=
 
 cleanup_work() {
 	if [ -n "${staging:-}" ]; then
 		rm -rf -- "$staging"
+	fi
+	if [ -n "${recovery_staging:-}" ]; then
+		rm -rf -- "$recovery_staging"
 	fi
 	if [ -n "${captured_manifest:-}" ]; then
 		rm -f -- "$captured_manifest"
@@ -662,7 +754,7 @@ find_snapshots_lock_dir() { # dir-path
 	*)
 		fsd_leaf=$(basename -- "$fsd_p")
 		fsd_parent_abs=$(cd -P -- "$(dirname -- "$fsd_p")" 2>/dev/null && pwd -P) || return 0
-		if [ "$fsd_leaf" = "current" ]; then
+		if [ "$fsd_leaf" = "$CURRENT_LINK" ]; then
 			if is_real_dir "$fsd_parent_abs/$SNAPSHOTS_DIR"; then
 				printf '%s\n' "$fsd_parent_abs/$SNAPSHOTS_DIR"
 			fi
@@ -697,34 +789,71 @@ resolve_required_lock_dir() { # resolved-dir orig-arg
 	find_snapshots_lock_dir "$rrl_orig"
 }
 
+# Acquires a shared lock on the persistent `snapshots/` directory that actually protects
+# `dir-arg` (if managed) and resolves `dir-arg` under that lock, retrying until the held lock
+# converges to the resolved snapshot's required lock. Leaves FD 8 open iff
+# `locked_snapshots_dir` is non-empty. Sets `locked_snapshots_dir` and `locked_resolved_dir`.
+lock_and_resolve_dir() { # dir-arg
+	lrd_arg="$1"
+	locked_snapshots_dir=""
+	locked_resolved_dir=""
+	lrd_lock=$(find_snapshots_lock_dir "$lrd_arg")
+	if [ -n "$lrd_lock" ]; then
+		exec 8<"$lrd_lock"
+		flock -s 8
+		locked_snapshots_dir="$lrd_lock"
+	fi
+	locked_resolved_dir=$(cd -P -- "$lrd_arg" 2>/dev/null && pwd -P || true)
+
+	lrd_round=0
+	while [ "$lrd_round" -lt 4 ]; do
+		lrd_needed=$(resolve_required_lock_dir "$locked_resolved_dir" "$lrd_arg")
+		if [ -z "$lrd_needed" ]; then
+			if [ -n "$locked_snapshots_dir" ]; then
+				exec 8>&-
+				locked_snapshots_dir=""
+			fi
+			return 0
+		fi
+		if [ "$lrd_needed" = "$locked_snapshots_dir" ]; then
+			return 0
+		fi
+		if [ -n "$locked_snapshots_dir" ]; then
+			exec 8>&-
+			locked_snapshots_dir=""
+		fi
+		exec 8<"$lrd_needed"
+		flock -s 8
+		locked_snapshots_dir="$lrd_needed"
+		locked_resolved_dir=$(cd -P -- "$lrd_arg" 2>/dev/null && pwd -P || true)
+		lrd_round=$((lrd_round + 1))
+	done
+
+	lrd_needed=$(resolve_required_lock_dir "$locked_resolved_dir" "$lrd_arg")
+	if [ -n "$lrd_needed" ] && [ "$lrd_needed" != "$locked_snapshots_dir" ]; then
+		if [ -n "$locked_snapshots_dir" ]; then
+			exec 8>&-
+			locked_snapshots_dir=""
+		fi
+		err "snapshot lock did not converge for $lrd_arg"
+		return 1
+	fi
+	return 0
+}
+
 verify() { # snapshot-dir
 	ver_arg="$1"
-	ver_lock_dir=$(find_snapshots_lock_dir "$ver_arg")
-	if [ -n "$ver_lock_dir" ]; then
-		exec 8<"$ver_lock_dir"
-		flock -s 8
-	fi
-	ver_resolved=$(cd -P -- "$ver_arg" 2>/dev/null && pwd -P || true)
-	ver_needed_lock=$(resolve_required_lock_dir "$ver_resolved" "$ver_arg")
-	if [ -n "$ver_needed_lock" ] && [ "$ver_needed_lock" != "$ver_lock_dir" ]; then
-		if [ -n "$ver_lock_dir" ]; then
-			exec 8>&-
-		fi
-		ver_lock_dir="$ver_needed_lock"
-		exec 8<"$ver_lock_dir"
-		flock -s 8
-		ver_resolved=$(cd -P -- "$ver_arg" 2>/dev/null && pwd -P || true)
-	fi
-	if [ -z "$ver_resolved" ]; then
-		if [ -n "$ver_lock_dir" ]; then
+	lock_and_resolve_dir "$ver_arg" || exit 1
+	if [ -z "$locked_resolved_dir" ]; then
+		if [ -n "$locked_snapshots_dir" ]; then
 			exec 8>&-
 		fi
 		err "snapshot directory not found: $ver_arg"
 		exit 1
 	fi
 	ver_status=0
-	verify_dir "$ver_resolved" || ver_status=$?
-	if [ -n "$ver_lock_dir" ]; then
+	verify_dir "$locked_resolved_dir" || ver_status=$?
+	if [ -n "$locked_snapshots_dir" ]; then
 		exec 8>&-
 	fi
 	exit "$ver_status"
@@ -733,52 +862,63 @@ verify() { # snapshot-dir
 reproduce() { # manifest
 	rep_arg="$1"
 	rep_dir_arg=$(dirname -- "$rep_arg")
+	rep_promoted_id=""
 	if [ ! -e "$rep_arg" ]; then
 		rep_recover_lock=$(find_snapshots_lock_dir "$rep_dir_arg")
 		if [ -n "$rep_recover_lock" ]; then
-			recover_dangling_current "$(dirname -- "$rep_recover_lock")"
+			rep_recover_root=$(dirname -- "$rep_recover_lock")
+			if targets_dangling_current_manifest "$rep_arg" "$rep_recover_root"; then
+				rep_req_id="$requested_dangling_id"
+				captured_manifest=$(mktemp_manifest) || exit 1
+				trap cleanup_work EXIT
+				recover_dangling_current "$rep_recover_root" "$captured_manifest"
+				if [ "$recovered_snapshot_id" = "$rep_req_id" ]; then
+					rep_promoted_id="$recovered_snapshot_id"
+				else
+					rm -f -- "$captured_manifest"
+					captured_manifest=""
+				fi
+			else
+				recover_dangling_current "$rep_recover_root"
+			fi
 		fi
-		recover_dangling_current "$dir"
-	fi
-	# Acquire shared lock on persistent `snapshots/` before resolving `current` so concurrent
-	# publication cannot remove a `.hold` dir or prune the snapshot while the manifest is read;
-	# release it before downloading and publishing to avoid upgrade deadlocks.
-	rep_lock_dir=$(find_snapshots_lock_dir "$rep_dir_arg")
-	if [ -n "$rep_lock_dir" ]; then
-		exec 8<"$rep_lock_dir"
-		flock -s 8
-	fi
-	rep_man_dir=$(cd -P -- "$rep_dir_arg" 2>/dev/null && pwd -P || true)
-	rep_needed_lock=$(resolve_required_lock_dir "$rep_man_dir" "$rep_dir_arg")
-	if [ -n "$rep_needed_lock" ] && [ "$rep_needed_lock" != "$rep_lock_dir" ]; then
-		if [ -n "$rep_lock_dir" ]; then
-			exec 8>&-
+		if [ -z "$rep_promoted_id" ]; then
+			recover_dangling_current "$dir"
 		fi
-		rep_lock_dir="$rep_needed_lock"
-		exec 8<"$rep_lock_dir"
-		flock -s 8
-		rep_man_dir=$(cd -P -- "$rep_dir_arg" 2>/dev/null && pwd -P || true)
 	fi
-	if [ -z "$rep_man_dir" ] && [ -z "$rep_lock_dir" ]; then
-		die "manifest directory not found: $rep_dir_arg"
-	fi
-	captured_manifest=$(mktemp "${TMPDIR:-/tmp}/fetch-top-lists-manifest.XXXXXX") || {
-		if [ -n "$rep_lock_dir" ]; then
-			exec 8>&-
-		fi
-		die "cannot create temp file for manifest"
-	}
-	trap cleanup_work EXIT
-	rep_status=0
-	if [ -n "$rep_man_dir" ]; then
-		capture_and_validate_manifest "$rep_man_dir/$(basename -- "$rep_arg")" 1 "" "$captured_manifest" || rep_status=$?
+
+	if [ -n "$rep_promoted_id" ]; then
+		validate_manifest_snapshot "$captured_manifest" "$rep_arg" 1 "$rep_promoted_id" || exit 1
 	else
-		capture_recovery_backup_manifest "$rep_arg" "$rep_lock_dir" "$captured_manifest" || rep_status=$?
+		# Acquire shared lock on persistent `snapshots/` before resolving `current` and converge
+		# until the held lock protects the resolved snapshot; release before downloading/publishing.
+		lock_and_resolve_dir "$rep_dir_arg" || exit 1
+		if [ -z "$locked_resolved_dir" ] && [ -z "$locked_snapshots_dir" ]; then
+			die "manifest directory not found: $rep_dir_arg"
+		fi
+		captured_manifest=$(mktemp_manifest) || {
+			if [ -n "$locked_snapshots_dir" ]; then
+				exec 8>&-
+			fi
+			exit 1
+		}
+		trap cleanup_work EXIT
+		rep_status=0
+		if [ -n "$locked_resolved_dir" ]; then
+			rep_want_id=""
+			if [ -n "$locked_snapshots_dir" ] && [ "$(dirname -- "$locked_resolved_dir")" = "$locked_snapshots_dir" ]; then
+				classify_snapshot_entry "$locked_snapshots_dir" "$(basename -- "$locked_resolved_dir")"
+				rep_want_id="$entry_id"
+			fi
+			capture_and_validate_manifest "$locked_resolved_dir/$(basename -- "$rep_arg")" 1 "$rep_want_id" "$captured_manifest" || rep_status=$?
+		else
+			capture_recovery_backup_manifest "$rep_arg" "$locked_snapshots_dir" "$captured_manifest" || rep_status=$?
+		fi
+		if [ -n "$locked_snapshots_dir" ]; then
+			exec 8>&-
+		fi
+		[ "$rep_status" -eq 0 ] || exit "$rep_status"
 	fi
-	if [ -n "$rep_lock_dir" ]; then
-		exec 8>&-
-	fi
-	[ "$rep_status" -eq 0 ] || exit "$rep_status"
 	rep_expected_id="$validated_manifest_id"
 	rep_manifest_rows="$validated_rows"
 	stage

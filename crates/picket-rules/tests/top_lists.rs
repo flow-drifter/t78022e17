@@ -548,25 +548,52 @@ fn open_unmanifested_files(
     (files, errors)
 }
 
-fn open_snapshot_with_all_hooks(
+const MAX_LOCK_DISCOVERY_ROUNDS: usize = 4;
+
+fn acquire_converged_snapshot_lock(
     root_or_dir: &Path,
     resolve_current: bool,
-    after_initial_lock: impl FnOnce(),
-    after_late_lock: impl FnOnce(),
-    after_discovery: impl FnOnce(),
-) -> Result<OpenedSnapshot, String> {
+    mut on_lock_step: impl FnMut(usize, Option<&Path>),
+) -> Result<(Option<SharedCacheLock>, ResolvedDir), String> {
     let mut held_lock = acquire_shared_cache_lock(root_or_dir)?;
-    after_initial_lock();
-    let mut initial = resolve_target_dir(root_or_dir, resolve_current);
-    if let Some(needed_dir) = needed_lock_dir(&initial, root_or_dir)
-        && held_lock.as_ref().is_none_or(|lock| lock.dir != needed_dir)
-    {
+    on_lock_step(0, held_lock.as_ref().map(|l| l.dir.as_path()));
+    let mut resolved = resolve_target_dir(root_or_dir, resolve_current);
+
+    for step in 1..=MAX_LOCK_DISCOVERY_ROUNDS {
+        let Some(needed_dir) = needed_lock_dir(&resolved, root_or_dir) else {
+            drop(held_lock);
+            return Ok((None, resolved?));
+        };
+        if held_lock.as_ref().is_some_and(|lock| lock.dir == needed_dir) {
+            return Ok((held_lock, resolved?));
+        }
         drop(held_lock);
         held_lock = acquire_shared_lock_on_dir(&needed_dir)?;
-        after_late_lock();
-        initial = resolve_target_dir(root_or_dir, resolve_current);
+        on_lock_step(step, held_lock.as_ref().map(|l| l.dir.as_path()));
+        resolved = resolve_target_dir(root_or_dir, resolve_current);
     }
-    let resolved = initial?;
+
+    let Some(needed_dir) = needed_lock_dir(&resolved, root_or_dir) else {
+        drop(held_lock);
+        return Ok((None, resolved?));
+    };
+    if held_lock.as_ref().is_some_and(|lock| lock.dir == needed_dir) {
+        return Ok((held_lock, resolved?));
+    }
+    Err(format!(
+        "snapshot lock did not converge for {} (needed {})",
+        root_or_dir.display(),
+        needed_dir.display()
+    ))
+}
+
+fn open_snapshot_with_step_hook(
+    root_or_dir: &Path,
+    resolve_current: bool,
+    on_lock_step: impl FnMut(usize, Option<&Path>),
+    after_discovery: impl FnOnce(),
+) -> Result<OpenedSnapshot, String> {
+    let (held_lock, resolved) = acquire_converged_snapshot_lock(root_or_dir, resolve_current, on_lock_step)?;
     after_discovery();
     let dir = match resolved {
         ResolvedDir::Existing(dir) => dir,
@@ -592,6 +619,33 @@ fn open_snapshot_with_all_hooks(
         files,
         unmanifested_errors,
     })
+}
+
+fn open_snapshot_with_all_hooks(
+    root_or_dir: &Path,
+    resolve_current: bool,
+    after_initial_lock: impl FnOnce(),
+    after_late_lock: impl FnOnce(),
+    after_discovery: impl FnOnce(),
+) -> Result<OpenedSnapshot, String> {
+    let mut initial_hook = Some(after_initial_lock);
+    let mut late_hook = Some(after_late_lock);
+    open_snapshot_with_step_hook(
+        root_or_dir,
+        resolve_current,
+        |step, _| {
+            if step == 0
+                && let Some(f) = initial_hook.take()
+            {
+                f();
+            } else if step == 1
+                && let Some(f) = late_hook.take()
+            {
+                f();
+            }
+        },
+        after_discovery,
+    )
 }
 
 /// Streams an already-open regular list file in fixed chunks to check its byte count and SHA-256
@@ -3546,5 +3600,370 @@ mod manifest_tests {
         assert!(vo.status.success(), "{}", String::from_utf8_lossy(&vo.stderr));
         assert!(po.status.success(), "{}", String::from_utf8_lossy(&po.stderr));
         assert!(!real_cache.join("snapshots").join(&ids[0]).exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn promoted_full_backup_preserves_identity_immutable_manifest_and_blocks_tamper() {
+        use std::os::unix::fs::symlink;
+
+        let rig = ShellRig::new("promoted-backup-bind");
+        let (ids, manifests) = rig.build_snapshot_fixtures(&["s1", "s2"]);
+        let (id_a, id_b) = (&ids[0], &ids[1]);
+
+        let orig_a = std::fs::read_to_string(&manifests[0]).unwrap();
+        let marked_a = format!("{orig_a}# promoted-exact-A\n");
+        let marked_path_a = rig.tmp.path().join("marked-a.tsv");
+        std::fs::write(&marked_path_a, &marked_a).unwrap();
+
+        // 1) Valid full `.replacing.<A>.intact/old` backup promoted before `reproduce`:
+        //    even if `current` is flipped to B AND `snapshots/A/MANIFEST.tsv` is overwritten with
+        //    B right after promotion completes, `reproduce` carries A's immutable validated
+        //    manifest bytes and requested ID A through download, staging, and publication.
+        let cache = rig.tmp.path().join("cache-promo");
+        let snap_a = cache.join("snapshots").join(id_a);
+        let snap_b = cache.join("snapshots").join(id_b);
+        let cur = cache.join("current");
+        let cur_m = cur.join(MANIFEST_NAME);
+        assert!(rig.repro(&cache, &marked_path_a).status.success());
+        assert!(rig.repro(&cache, &manifests[1]).status.success());
+        std::fs::remove_file(&cur).unwrap();
+        symlink(format!("snapshots/{id_a}"), &cur).unwrap();
+        let rep_intact = cache.join("snapshots").join(format!(".replacing.{id_a}.intact"));
+        std::fs::create_dir_all(&rep_intact).unwrap();
+        std::fs::rename(&snap_a, rep_intact.join("old")).unwrap();
+        assert!(!cur.exists());
+
+        let tamper_bin = rig.tmp.path().join("tamper-post-promo");
+        std::fs::create_dir_all(&tamper_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), tamper_bin.join("curl")).unwrap();
+        let tamper_flag = rig.tmp.path().join("tamper-post-promo.flag");
+        ShellRig::write_exec(
+            &tamper_bin.join("mv"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "/usr/bin/mv \"$@\"\n",
+                "for last in \"$@\"; do :; done\n",
+                "if [ ! -f \"$TAMPER_FLAG\" ]; then\n",
+                "  case \"$last\" in\n",
+                "    */snapshots/\"$TARGET_A\")\n",
+                "      : > \"$TAMPER_FLAG\"\n",
+                "      ln -sfn \"snapshots/$TARGET_B\" \"$TAMPER_CACHE/.cur.tamper\"\n",
+                "      /usr/bin/mv -T \"$TAMPER_CACHE/.cur.tamper\" \"$TAMPER_CACHE/current\"\n",
+                "      cp \"$MANIFEST_B\" \"$last/MANIFEST.tsv\"\n",
+                "      ;;\n",
+                "  esac\n",
+                "fi\n",
+            ),
+        );
+        let out = rig.run(
+            &cache,
+            Some(&tamper_bin),
+            &[
+                ("TAMPER_FLAG", tamper_flag.to_str().unwrap()),
+                ("TARGET_A", id_a.as_str()),
+                ("TARGET_B", id_b.as_str()),
+                ("TAMPER_CACHE", cache.to_str().unwrap()),
+                ("MANIFEST_B", manifests[1].to_str().unwrap()),
+            ],
+            &["reproduce", cur_m.to_str().unwrap()],
+        );
+        assert!(tamper_flag.exists(), "post-promotion tamper hook did not fire");
+        assert!(
+            out.status.success(),
+            "promoted reproduce failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(&format!("snapshot {id_a} is current:")),
+            "reproduce announced unexpected ID: {stdout}"
+        );
+        assert_eq!(verify_snapshot_checked(&cur), Ok(Some(id_a.clone())));
+        assert_eq!(
+            std::fs::read(snap_a.join(MANIFEST_NAME)).unwrap(),
+            marked_a.as_bytes()
+        );
+
+        // 2) Mutating a `.hold.<A>.*` backup BEFORE its list file is copied into private staging
+        //    must block promotion so a tree that no longer matches is never promoted.
+        let c2 = rig.tmp.path().join("cache-hold-mut");
+        let s2_a = c2.join("snapshots").join(id_a);
+        let c2_cur = c2.join("current");
+        assert!(rig.repro(&c2, &marked_path_a).status.success());
+        let hold_mid = c2.join("snapshots").join(format!(".hold.{id_a}.mid"));
+        std::fs::rename(&s2_a, &hold_mid).unwrap();
+        assert!(!c2_cur.exists());
+
+        let cat_bin = rig.tmp.path().join("cat-corrupt-bin");
+        std::fs::create_dir_all(&cat_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), cat_bin.join("curl")).unwrap();
+        let cat_flag = rig.tmp.path().join("cat-corrupt.flag");
+        ShellRig::write_exec(
+            &cat_bin.join("cat"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "/usr/bin/cat \"$@\"\n",
+                "if [ ! -f \"$CAT_FLAG\" ] && [ -f \"$MUTATE_TARGET\" ]; then\n",
+                "  : > \"$CAT_FLAG\"\n",
+                "  printf 'corrupted-mid-copy\\n' > \"$MUTATE_TARGET\"\n",
+                "fi\n",
+            ),
+        );
+        let drifted = rig.tmp.path().join("drifted-hold");
+        let _ = write_fixture_files(&drifted.join("s1"), "s1");
+        std::fs::write(drifted.join("s1/easylist.txt"), b"||drifted^\n").unwrap();
+        let mid_out = rig.run(
+            &c2,
+            Some(&cat_bin),
+            &[
+                ("CAT_FLAG", cat_flag.to_str().unwrap()),
+                ("MUTATE_TARGET", hold_mid.join("easylist.txt").to_str().unwrap()),
+                ("STUB_CURL_SRC", drifted.to_str().unwrap()),
+            ],
+            &["reproduce", c2_cur.join(MANIFEST_NAME).to_str().unwrap()],
+        );
+        assert!(cat_flag.exists(), "mid-copy corruption hook did not fire");
+        assert!(!mid_out.status.success());
+        assert!(
+            !s2_a.exists(),
+            "corrupted .hold backup was promoted into snapshots/{id_a}"
+        );
+        assert!(!c2_cur.exists(), "corrupted .hold backup became live current");
+
+        // 3) Direct `reproduce "$cache/snapshots/<A>/MANIFEST.tsv"` when `snapshots/<A>/MANIFEST.tsv`
+        //    was replaced with B's manifest must fail and never publish B.
+        let c3 = rig.tmp.path().join("cache-direct-bind");
+        assert!(rig.repro(&c3, &manifests[0]).status.success());
+        std::fs::copy(&manifests[1], c3.join("snapshots").join(id_a).join(MANIFEST_NAME)).unwrap();
+        assert!(
+            !rig.repro(&c3, &c3.join("snapshots").join(id_a).join(MANIFEST_NAME))
+                .status
+                .success(),
+            "direct snapshots/<A>/MANIFEST.tsv reproduce accepted B's manifest"
+        );
+        assert!(!c3.join("snapshots").join(id_b).exists());
+        assert!(snap_b.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn multi_step_lock_discovery_converges_and_cleanup_is_invocation_scoped() {
+        let rig = ShellRig::new("converge-and-cleanup");
+        let (ids, manifests) = rig.build_snapshot_fixtures(&["s1", "s2", "s3", "s4"]);
+        let flock_bin = rig.install_flock_probe("flock-bin");
+
+        // 1) Rust 2-step convergence: previously MISSING root named `snapshots` -> empty root
+        //    named `snapshots` appears -> inner `snapshots/` + `current` appear in sequence.
+        //    Reader must converge from None -> outer root -> inner `snapshots/` and visibly
+        //    contend against a pruning shell publisher on the inner `snapshots/`.
+        let root = rig.tmp.path().join("seq-outer").join("snapshots");
+        assert!(!root.exists());
+        let s1_dir = root.join("snapshots").join(&ids[0]);
+        let pub_marker = rig.tmp.path().join("seq-pub-marker");
+        let pub_state = rig.tmp.path().join("seq-pub-state");
+        let mut pub_thread = None;
+        let mut steps_seen = Vec::new();
+
+        let mut opened = open_snapshot_with_step_hook(
+            &root,
+            true,
+            |step, locked| {
+                steps_seen.push(step);
+                match step {
+                    0 => {
+                        assert!(locked.is_none());
+                        std::fs::create_dir_all(&root).unwrap();
+                    }
+                    1 => {
+                        assert_eq!(locked, Some(std::fs::canonicalize(&root).unwrap().as_path()));
+                        rig.seed_legacy_cache(&root, &ids, &["s1", "s2", "s3"]);
+                    }
+                    2 => {
+                        assert_eq!(
+                            locked,
+                            Some(std::fs::canonicalize(root.join("snapshots")).unwrap().as_path())
+                        );
+                        let t = rig.spawn_shell(
+                            &root,
+                            &flock_bin,
+                            None,
+                            &[
+                                ("FLOCK_MARKER", pub_marker.to_str().unwrap()),
+                                ("FLOCK_STATE", pub_state.to_str().unwrap()),
+                            ],
+                            &["reproduce", manifests[3].to_str().unwrap()],
+                        );
+                        ShellRig::wait_for_path(&pub_marker, "publisher after 2-step Rust convergence");
+                        assert_eq!(
+                            std::fs::read_to_string(&pub_state).unwrap().trim(),
+                            "contended",
+                            "reader did not converge to inner snapshots/ lock"
+                        );
+                        assert!(s1_dir.exists(), "publisher pruned s1 during converged lock");
+                        pub_thread = Some(t);
+                    }
+                    _ => panic!("unexpected extra lock discovery step {step}"),
+                }
+            },
+            || {},
+        )
+        .unwrap();
+
+        assert_eq!(steps_seen, vec![0, 1, 2]);
+        let pub_out = pub_thread.unwrap().join().unwrap();
+        assert!(
+            pub_out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&pub_out.stderr)
+        );
+        assert!(!s1_dir.exists());
+        ShellRig::verify_all_opened_lists(&mut opened, &ids[0]);
+
+        // 2) Shell `verify` 2-step convergence: missing outer `snapshots` dir -> dangling alias
+        //    inside `decoy/snapshots/` appears -> real cache's `snapshots/` + `current` appear.
+        let decoy_snaps = rig.tmp.path().join("seq-decoy").join("snapshots");
+        let real_cache = rig.tmp.path().join("seq-real");
+        std::fs::create_dir_all(&real_cache).unwrap();
+        let alias = decoy_snaps.join("alias");
+        assert!(!decoy_snaps.exists());
+
+        let seed_src = rig.tmp.path().join("seq-seed");
+        rig.seed_legacy_cache(&seed_src, &ids, &["s1", "s2", "s3"]);
+        let seq_bin = rig.tmp.path().join("seq-sh-bin");
+        std::fs::create_dir_all(&seq_bin).unwrap();
+        let dn_cnt = rig.tmp.path().join("seq-dn-cnt");
+        let fl_cnt = rig.tmp.path().join("seq-fl-cnt");
+        let sha_pause = rig.tmp.path().join("seq-sha-pause");
+        let sha_go = rig.tmp.path().join("seq-sha-go");
+        ShellRig::write_exec(
+            &seq_bin.join("dirname"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "n=0; [ -f \"$DN_CNT\" ] && n=$(cat \"$DN_CNT\"); n=$((n + 1)); printf '%s' \"$n\" > \"$DN_CNT\"\n",
+                "if [ \"$n\" -eq 2 ] && [ ! -e \"$DECOY_SNAPS\" ]; then\n",
+                "  mkdir -p \"$DECOY_SNAPS\"\n",
+                "  ln -s \"$REAL_CACHE/current\" \"$DECOY_SNAPS/alias\"\n",
+                "fi\n",
+                "exec /usr/bin/dirname \"$@\"\n",
+            ),
+        );
+        ShellRig::write_exec(
+            &seq_bin.join("flock"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "n=0; [ -f \"$FL_CNT\" ] && n=$(cat \"$FL_CNT\"); n=$((n + 1)); printf '%s' \"$n\" > \"$FL_CNT\"\n",
+                "if [ \"$n\" -eq 1 ] && [ ! -e \"$REAL_CACHE/snapshots\" ]; then\n",
+                "  cp -a \"$SEED_SRC/snapshots\" \"$REAL_CACHE/snapshots\"\n",
+                "  cp -a \"$SEED_SRC/current\" \"$REAL_CACHE/current\"\n",
+                "fi\n",
+                "exec /usr/bin/flock \"$@\"\n",
+            ),
+        );
+        ShellRig::write_exec(
+            &seq_bin.join("sha256sum"),
+            "#!/bin/sh\nset -eu\nif [ ! -f \"$SHA_PAUSE\" ]; then : > \"$SHA_PAUSE\"; i=0; while [ ! -f \"$SHA_GO\" ]; do i=$((i + 1)); [ \"$i\" -lt 500 ] || break; sleep 0.01; done; fi\nexec /usr/bin/sha256sum \"$@\"\n",
+        );
+
+        let ver_thread = rig.spawn_shell(
+            &real_cache,
+            &seq_bin,
+            None,
+            &[
+                ("DN_CNT", dn_cnt.to_str().unwrap()),
+                ("FL_CNT", fl_cnt.to_str().unwrap()),
+                ("DECOY_SNAPS", decoy_snaps.to_str().unwrap()),
+                ("REAL_CACHE", real_cache.to_str().unwrap()),
+                ("SEED_SRC", seed_src.to_str().unwrap()),
+                ("SHA_PAUSE", sha_pause.to_str().unwrap()),
+                ("SHA_GO", sha_go.to_str().unwrap()),
+            ],
+            &["verify", alias.to_str().unwrap()],
+        );
+        ShellRig::wait_for_path(&sha_pause, "shell verify 2-step convergence");
+        assert_eq!(std::fs::read_to_string(&fl_cnt).unwrap().trim(), "2");
+
+        let sh_m = rig.tmp.path().join("seq-sh-pub-m");
+        let sh_s = rig.tmp.path().join("seq-sh-pub-s");
+        let sh_pub = rig.spawn_shell(
+            &real_cache,
+            &flock_bin,
+            None,
+            &[
+                ("FLOCK_MARKER", sh_m.to_str().unwrap()),
+                ("FLOCK_STATE", sh_s.to_str().unwrap()),
+            ],
+            &["reproduce", manifests[3].to_str().unwrap()],
+        );
+        ShellRig::wait_for_path(&sh_m, "publisher contending after 2-step shell convergence");
+        assert_eq!(std::fs::read_to_string(&sh_s).unwrap().trim(), "contended");
+        assert!(real_cache.join("snapshots").join(&ids[0]).exists());
+
+        std::fs::write(&sha_go, b"go").unwrap();
+        let vo = ver_thread.join().unwrap();
+        let po = sh_pub.join().unwrap();
+        assert!(vo.status.success(), "{}", String::from_utf8_lossy(&vo.stderr));
+        assert!(po.status.success(), "{}", String::from_utf8_lossy(&po.stderr));
+        assert!(!real_cache.join("snapshots").join(&ids[0]).exists());
+
+        // 3) Cleanup is strictly limited to invocation-owned paths: inherited environment values
+        //    for `staging`, `recovery_staging`, or `captured_manifest` are never deleted on either
+        //    failing or succeeding runs.
+        let canary_staging = rig.tmp.path().join("canary-staging");
+        let canary_recovery = rig.tmp.path().join("canary-recovery");
+        let canary_manifest = rig.tmp.path().join("canary-manifest.tsv");
+        std::fs::create_dir_all(&canary_staging).unwrap();
+        std::fs::create_dir_all(&canary_recovery).unwrap();
+        std::fs::write(canary_staging.join("keep.txt"), b"keep-staging\n").unwrap();
+        std::fs::write(canary_recovery.join("keep.txt"), b"keep-recovery\n").unwrap();
+        std::fs::write(&canary_manifest, b"keep-manifest\n").unwrap();
+        let bad_m = rig.tmp.path().join("bad-cleanup.tsv");
+        std::fs::write(&bad_m, b"# bad\n").unwrap();
+        let clean_cache = rig.tmp.path().join("clean-env-cache");
+        let env_canaries = [
+            ("staging", canary_staging.to_str().unwrap()),
+            ("recovery_staging", canary_recovery.to_str().unwrap()),
+            ("captured_manifest", canary_manifest.to_str().unwrap()),
+        ];
+
+        assert!(
+            !rig.run(
+                &clean_cache,
+                Some(&rig.bin),
+                &env_canaries,
+                &["reproduce", bad_m.to_str().unwrap()],
+            )
+            .status
+            .success()
+        );
+        assert!(
+            rig.run(
+                &clean_cache,
+                Some(&rig.bin),
+                &env_canaries,
+                &["reproduce", manifests[0].to_str().unwrap()],
+            )
+            .status
+            .success()
+        );
+        assert!(
+            rig.run(
+                &clean_cache,
+                None,
+                &env_canaries,
+                &["verify", clean_cache.join("current").to_str().unwrap()],
+            )
+            .status
+            .success()
+        );
+        assert_eq!(
+            std::fs::read(canary_staging.join("keep.txt")).unwrap(),
+            b"keep-staging\n"
+        );
+        assert_eq!(
+            std::fs::read(canary_recovery.join("keep.txt")).unwrap(),
+            b"keep-recovery\n"
+        );
+        assert_eq!(std::fs::read(&canary_manifest).unwrap(), b"keep-manifest\n");
     }
 }
