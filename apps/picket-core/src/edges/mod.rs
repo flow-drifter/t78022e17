@@ -626,9 +626,10 @@ pub fn follow_registry(
     csr: &crate::edge_api::api::CsrLimiter,
     c: &rusqlite::Connection,
 ) -> rusqlite::Result<()> {
-    hub.refresh_registry(c)?;
+    // Retired also when some rows couldn't be read: the readable ones were followed.
+    let refreshed = hub.refresh_registry(c);
     csr.retire();
-    Ok(())
+    refreshed
 }
 
 /// The registered edge holding `key`, if any (the edge API pins by it).

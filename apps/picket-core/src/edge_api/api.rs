@@ -24,9 +24,16 @@ use crate::state::SharedState;
 pub const BODY_DEADLINE: Duration = Duration::from_secs(60);
 /// Largest CSR request body.
 pub const MAX_CSR_BODY: usize = 64 << 10;
-/// CSRs one edge may have signed per window (signing costs CPU; an edge needs one per managed
-/// listener and renews them after 265 days).
+/// CSRs one registration may have admitted per window (signing costs CPU; an edge needs one per
+/// managed listener and renews them after 265 days). One admitted but answered `503` without a
+/// certificate (core couldn't finish it: the listeners or the registration couldn't be read, or
+/// its clock stopped being synchronised) is given back to its window, at most
+/// [`CSR_GIVEN_BACK_PER_WINDOW`] times, so a retry after core's own failure doesn't cost the
+/// edge its allowance, and signing stays bounded however often core fails.
 pub const CSR_PER_WINDOW: u32 = 30;
+/// Admitted CSRs given back per registration and window ([`CSR_PER_WINDOW`]): at most
+/// `CSR_PER_WINDOW` plus this many are signed per registration and window.
+pub const CSR_GIVEN_BACK_PER_WINDOW: u32 = 5;
 pub const CSR_WINDOW: Duration = Duration::from_secs(600);
 
 /// An error with the API's body shape.
@@ -147,39 +154,40 @@ pub(super) fn registration_unknown() -> Response {
     r
 }
 
-/// What the last check before release found ([`release_refused`]).
+/// What the last check before release found ([`release_check`]).
 enum Release {
     Granted,
     Ended,
     Unknown,
 }
 
-/// The refusal of a signed certificate, if any: its CSR's registration (`incarnation`) must still
+/// Whether a signed certificate may be released: its CSR's registration (`incarnation`) must still
 /// be `peer`'s edge's. Decided in one short task on core.db's writer, the linearization point:
 /// every configuration commit runs on the writer as one task with the registry refresh its hook
 /// makes (the incarnations published), so the task reads core.db's row and the published
 /// registrations as of one point in commit order, every commit before it published, none after
 /// it begun. A deletion, a key change, or a re-creation with the same id and key committed before
-/// it ends the registration (`403`); one committed after it orders after the release. While the
-/// registry is doubted or stale (a refresh failed), or core.db can't be read, it can't be told:
-/// `503` with `Retry-After`. Only this read runs on the writer; signing, the body and the network
-/// stay off it.
-async fn release_refused(state: &SharedState, peer: &EdgePeer, incarnation: u64) -> Option<Response> {
+/// it ends the registration; one committed after it orders after the release. The registration's
+/// own status decides, never another edge's: a row of another edge that can't be read changes
+/// nothing here. Unknown when this registration can't be told (its row, or the rows, can't be
+/// read; [`crate::edges::hub::Registration::Unknown`]) or core.db can't be read. Only this read
+/// runs on the writer; signing, the body and the network stay off it.
+async fn release_check(state: &SharedState, peer: &EdgePeer, incarnation: u64) -> Release {
     let (st, edge, key) = (state.clone(), peer.edge_id.clone(), peer.fingerprint.clone());
     let queued = state
         .db
         .enqueue_write(move |c| {
+            use crate::edges::hub::Registration;
             let held = crate::edges::holds_key(c, &edge, &key)?;
-            let hub = &st.edges.hub;
-            let now = hub.incarnations();
+            let now = st.edges.hub.incarnations();
             Ok::<_, crate::error::CoreError>(if !held {
                 Release::Ended
-            } else if now.doubted() || hub.registry_stale() {
-                Release::Unknown
-            } else if now.of(&edge, &key) == Some(incarnation) {
-                Release::Granted
             } else {
-                Release::Ended
+                match now.pinned(&edge, &key, incarnation) {
+                    Registration::Current(_) => Release::Granted,
+                    Registration::Unknown => Release::Unknown,
+                    Registration::Gone => Release::Ended,
+                }
             })
         })
         .await;
@@ -192,24 +200,28 @@ async fn release_refused(state: &SharedState, peer: &EdgePeer, incarnation: u64)
         Err(e) => Err(e),
     };
     match decided {
-        Ok(Release::Granted) => None,
-        Ok(Release::Ended) => Some(key_gone()),
-        Ok(Release::Unknown) => Some(registration_unknown()),
+        Ok(r) => r,
         Err(e) => {
-            tracing::warn!(edge = %peer.edge_id, error = %e, "listener certificate dropped: its registration can't be read");
-            Some(registration_unknown())
+            tracing::warn!(edge = %peer.edge_id, error = %e, "listener certificate held back: its registration can't be read");
+            Release::Unknown
         }
     }
 }
 
-/// The refusal of a CSR whose registration (`incarnation`) is no longer `peer`'s edge's: `403`
-/// when it ended, `503` while the incarnations are doubted; `None` while it is.
+/// The refusal of a CSR whose registration (`incarnation`) is no longer known to be `peer`'s
+/// edge's: `403` when it ended, `503` while it can't be told; `None` while it is.
 fn registration_ended(state: &SharedState, peer: &EdgePeer, incarnation: u64) -> Option<Response> {
-    let now = state.edges.hub.incarnations();
-    if now.doubted() {
-        return Some(unsettled());
+    use crate::edges::hub::Registration;
+    match state
+        .edges
+        .hub
+        .incarnations()
+        .pinned(&peer.edge_id, &peer.fingerprint, incarnation)
+    {
+        Registration::Current(_) => None,
+        Registration::Unknown => Some(registration_unknown()),
+        Registration::Gone => Some(key_gone()),
     }
-    (now.of(&peer.edge_id, &peer.fingerprint) != Some(incarnation)).then(key_gone)
 }
 
 /// `503` with `Retry-After`: the edge retries the batch.
@@ -336,28 +348,47 @@ struct CsrWindows {
     passes: u64,
 }
 
-/// One edge's CSR window: the incarnation it counts, when it began, and the CSRs taken in it.
+/// One edge's CSR window: the incarnation it counts, when it began, the CSRs taken in it, and how
+/// many were given back ([`CsrLimiter::give_back`]).
 struct CsrWindow {
     incarnation: u64,
     start: tokio::time::Instant,
     taken: u32,
+    given_back: u32,
 }
 
 impl CsrWindow {
-    /// Takes one CSR; a window that has ended is followed by the next, for the same incarnation.
-    fn take(&mut self, now: tokio::time::Instant) -> CsrAdmission {
-        if now.duration_since(self.start) >= CSR_WINDOW {
-            self.start = now;
-            self.taken = 1;
-            return CsrAdmission::Admitted;
-        }
-        self.taken = self.taken.saturating_add(1);
-        if self.taken <= CSR_PER_WINDOW {
-            CsrAdmission::Admitted
-        } else {
-            CsrAdmission::Spent
+    fn new(incarnation: u64, start: tokio::time::Instant) -> Self {
+        Self {
+            incarnation,
+            start,
+            taken: 1,
+            given_back: 0,
         }
     }
+
+    /// Takes one CSR, if any is left; a window that has ended is followed by the next, for the
+    /// same incarnation. Its start then names the window the CSR was taken from.
+    fn take(&mut self, now: tokio::time::Instant) -> bool {
+        if now.duration_since(self.start) >= CSR_WINDOW {
+            *self = Self::new(self.incarnation, now);
+            return true;
+        }
+        if self.taken >= CSR_PER_WINDOW {
+            return false;
+        }
+        self.taken += 1;
+        true
+    }
+}
+
+/// One admitted CSR: the registration window it was taken from ([`CsrLimiter::admit_ticket`]),
+/// to give back to that window only ([`CsrLimiter::give_back`]).
+#[derive(Debug)]
+pub struct CsrTicket {
+    edge: String,
+    incarnation: u64,
+    start: tokio::time::Instant,
 }
 
 impl CsrLimiter {
@@ -371,22 +402,29 @@ impl CsrLimiter {
         }
     }
 
+    /// [`CsrLimiter::admit_ticket`], said as a [`CsrAdmission`].
+    pub fn admit(&self, edge: &str, key: &str, incarnation: u64) -> CsrAdmission {
+        match self.admit_ticket(edge, key, incarnation) {
+            Ok(_) => CsrAdmission::Admitted,
+            Err(refused) => refused,
+        }
+    }
+
     /// Takes one CSR for the registration of `edge` with `key` its request was pinned to
     /// (`incarnation`), while the registrations published now still give it that incarnation:
-    /// read, checked and counted under the windows lock.
-    pub fn admit(&self, edge: &str, key: &str, incarnation: u64) -> CsrAdmission {
+    /// read, checked and counted under the windows lock. The ticket names the window it was
+    /// taken from; the refusal is never [`CsrAdmission::Admitted`].
+    pub fn admit_ticket(&self, edge: &str, key: &str, incarnation: u64) -> Result<CsrTicket, CsrAdmission> {
+        use crate::edges::hub::Registration;
         let t = tokio::time::Instant::now();
         let Ok(mut g) = self.windows.lock() else {
-            return CsrAdmission::Unsettled;
+            return Err(CsrAdmission::Unsettled);
         };
-        {
-            let now = self.hub.incarnations();
-            if now.doubted() {
-                return CsrAdmission::Unsettled;
-            }
-            if now.of(edge, key) != Some(incarnation) {
-                return CsrAdmission::Ended;
-            }
+        let now = self.hub.incarnations();
+        match now.pinned(edge, key, incarnation) {
+            Registration::Current(_) => {}
+            Registration::Unknown => return Err(CsrAdmission::Unsettled),
+            Registration::Gone => return Err(CsrAdmission::Ended),
         }
         let w = &mut *g;
         if w.dropped_at.is_none_or(|d| t.duration_since(d) >= CSR_WINDOW) {
@@ -394,26 +432,55 @@ impl CsrLimiter {
             w.dropped_at = Some(t);
             w.passes += 1;
         }
-        match w.by_edge.get_mut(edge) {
-            Some(e) if e.incarnation == incarnation => e.take(t),
-            // Opened for a newer registration: this CSR's is over.
-            Some(e) if e.incarnation > incarnation => CsrAdmission::Ended,
-            _ => {
-                w.by_edge.insert(
-                    edge.to_string(),
-                    CsrWindow {
-                        incarnation,
-                        start: t,
-                        taken: 1,
-                    },
-                );
-                CsrAdmission::Admitted
+        let start = match w.by_edge.get_mut(edge) {
+            Some(e) if e.incarnation == incarnation || now.renews(edge, e.incarnation) => {
+                // An earlier number of this lineage: its count and its window's end carry over.
+                e.incarnation = incarnation;
+                if !e.take(t) {
+                    return Err(CsrAdmission::Spent);
+                }
+                e.start
             }
+            // Opened for a newer registration: this CSR's is over.
+            Some(e) if e.incarnation > incarnation => return Err(CsrAdmission::Ended),
+            _ => {
+                w.by_edge.insert(edge.to_string(), CsrWindow::new(incarnation, t));
+                t
+            }
+        };
+        Ok(CsrTicket {
+            edge: edge.to_string(),
+            incarnation,
+            start,
+        })
+    }
+
+    /// Gives an admitted CSR back to the window it was taken from, when core answered it `503`
+    /// without a certificate: only while that window (the same registration, the same start) is
+    /// still the edge's, and at most [`CSR_GIVEN_BACK_PER_WINDOW`] times in it. True when given.
+    pub fn give_back(&self, ticket: CsrTicket) -> bool {
+        let Ok(mut g) = self.windows.lock() else {
+            return false;
+        };
+        match g.by_edge.get_mut(&ticket.edge) {
+            Some(w)
+                if w.incarnation == ticket.incarnation
+                    && w.start == ticket.start
+                    && w.taken > 0
+                    && w.given_back < CSR_GIVEN_BACK_PER_WINDOW =>
+            {
+                w.taken -= 1;
+                w.given_back += 1;
+                true
+            }
+            _ => false,
         }
     }
 
     /// Drops the windows of registrations that ended (the commit hook, after the registry refresh
     /// has published the registrations): a deleted or replaced registration's count goes with it.
+    /// One renewed in the same lineage (it came back with the same key after its registration
+    /// couldn't be read) keeps its count and its window's end under its new number.
     pub fn retire(&self) {
         let Ok(mut g) = self.windows.lock() else {
             return;
@@ -422,7 +489,16 @@ impl CsrLimiter {
         if now.doubted() {
             return;
         }
-        g.by_edge.retain(|edge, e| !now.ended(edge, e.incarnation));
+        g.by_edge.retain(|edge, e| {
+            if now.renews(edge, e.incarnation)
+                && let Some(n) = now.current(edge)
+            {
+                // The same lineage under a new number: the count and the window's end carry over.
+                e.incarnation = n;
+                return true;
+            }
+            !now.ended(edge, e.incarnation)
+        });
     }
 
     /// Tests: the incarnation `edge`'s window counts, if it has one.
@@ -540,7 +616,7 @@ pub fn listener_sans(l: &crate::config::model::ListenerDef) -> Option<(Vec<Strin
 /// request was pinned to ([`super::PinnedRegistration`], its incarnation): one deleted, replaced
 /// or re-created while the request was pending gets no certificate (`403`; api.md §1 Key change),
 /// checked once the body is in, at admission, and before release, decided on core.db's writer
-/// ([`release_refused`]). Whether a key is still registered can't always be told (the registry
+/// ([`release_check`]). Whether a key is still registered can't always be told (the registry
 /// doesn't vouch for it and core.db can't be read, or a refresh failed): then `503` with
 /// `Retry-After`, never `403`. Each registration has its own CSR allowance ([`CsrLimiter`]).
 pub async fn csr(
@@ -606,25 +682,30 @@ pub async fn csr(
         return clock_refusal();
     }
     state.edges.csr.paused_at(CsrPoint::BeforeAdmission).await;
-    match state
+    // The admitted CSR's ticket: given back to its window if core answers it 503 without a
+    // certificate (core's own failure), kept otherwise.
+    let ticket = match state
         .edges
         .csr
-        .admit(&peer.edge_id, &peer.fingerprint, incarnation)
+        .admit_ticket(&peer.edge_id, &peer.fingerprint, incarnation)
     {
-        CsrAdmission::Admitted => {}
-        CsrAdmission::Ended => return key_gone(),
-        CsrAdmission::Unsettled => return unsettled(),
-        CsrAdmission::Spent => {
+        Ok(t) => t,
+        Err(CsrAdmission::Ended) => return key_gone(),
+        Err(CsrAdmission::Unsettled | CsrAdmission::Admitted) => return registration_unknown(),
+        Err(CsrAdmission::Spent) => {
             return error(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limited",
                 "too many CSRs; retry later",
             );
         }
-    }
+    };
     let model = match state.config.model_of(crate::config::EntityKind::Listener).await {
         Ok(m) => m,
-        Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "retry later"),
+        Err(_) => {
+            state.edges.csr.give_back(ticket);
+            return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "retry later");
+        }
     };
     let forbidden = || {
         error(
@@ -665,15 +746,28 @@ pub async fn csr(
     })
     .await;
     match signed {
-        Ok(None) => clock_refusal(),
+        Ok(None) => {
+            state.edges.csr.give_back(ticket);
+            clock_refusal()
+        }
         Ok(Some(Ok(cert))) => {
             // The registration the CSR is bound to must still be the edge's when the certificate
             // is released (api.md §1 Key change), decided at one point in commit order
-            // ([`release_refused`]).
+            // ([`release_check`]).
             state.edges.csr.paused_at(CsrPoint::AfterSigning).await;
-            if let Some(r) = release_refused(&state, &peer, incarnation).await {
-                tracing::info!(edge = %peer.edge_id, listener = %req.listener, "listener certificate dropped: its registration ended or can't be checked");
-                return r;
+            match release_check(&state, &peer, incarnation).await {
+                Release::Granted => {}
+                Release::Ended => {
+                    tracing::info!(edge = %peer.edge_id, listener = %req.listener, "listener certificate dropped: its registration ended");
+                    return key_gone();
+                }
+                Release::Unknown => {
+                    // Core's own failure: the edge retries, with its allowance given back
+                    // (bounded per window, CSR_GIVEN_BACK_PER_WINDOW).
+                    tracing::info!(edge = %peer.edge_id, listener = %req.listener, "listener certificate held back: its registration can't be checked");
+                    state.edges.csr.give_back(ticket);
+                    return registration_unknown();
+                }
             }
             // What the listener serves shows once the edge reports it (`cert_roots`,
             // lanca::rotation), not when core signs: the edge may never install it.

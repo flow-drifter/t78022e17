@@ -26,12 +26,14 @@
 //!   refresh runs on the writer with every commit, so a deletion and a re-creation with the same
 //!   id and key, or a key changed away and back, give a new number, and an edit that leaves the
 //!   edge's key as it was keeps it. What must not outlive its registration (a CSR's certificate
-//!   and allowance, `edge_api::api`) is bound to the number. After a refresh fails, which
-//!   registrations changed meanwhile isn't known: the numbers are doubted until the next refresh
-//!   that succeeds, which gives every registration a new one.
+//!   and allowance, `edge_api::api`) is bound to the number. Rows are followed one by one: a row
+//!   that can't be read makes only its own edge's registration unknown (every edge missing from
+//!   the rows, when its id can't be read), and the others keep their numbers. When the rows can't
+//!   be read at all, the numbers are doubted until they can, and every registration then gets a
+//!   new one.
 //! - Every map here holds at most one entry per registered edge.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -202,37 +204,210 @@ pub struct Registered {
     pub fingerprint: String,
 }
 
+/// One edge's registration as the registry knows it: its key, its incarnation, and the
+/// incarnation its lineage began with (`since`). A lineage is unbroken while each change of
+/// number happened only because continuity couldn't be told (the rows, or this edge's row,
+/// couldn't be read for a while) and the edge came back with the same key: its CSR count carries
+/// over (`edge_api::api::CsrLimiter`), though requests pinned before stay unconfirmed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Lineage {
+    key: String,
+    n: u64,
+    since: u64,
+}
+
 /// Each registered edge's registration and its incarnation ([`Hub::incarnations`]), as the last
-/// refresh that succeeded found them.
+/// refresh found them. Registrations are read row by row: a row that can't be read leaves the
+/// others as they are, and only its own edge's registration unknown.
 #[derive(Clone, Debug, Default)]
 pub struct Incarnations {
-    by_edge: HashMap<String, (String, u64)>,
+    by_edge: HashMap<String, Lineage>,
+    /// Edges whose row is there but whose key can't be read: their registration isn't known.
+    unknown: HashSet<String>,
+    /// A row's id can't be read: an edge missing from `by_edge` may be that row.
+    ids_unreadable: bool,
+    /// What an edge whose registration is unknown now was when last known, to renew it should
+    /// it come back with the same key. At most one per edge known before.
+    suspended: HashMap<String, Lineage>,
     /// The next number to give: every number below it has been given.
     next: u64,
-    /// A refresh failed since: what changed meanwhile isn't known.
+    /// The registrations couldn't be read at all since: what changed meanwhile isn't known
+    /// (`by_edge` holds what was known before).
     doubted: bool,
 }
 
+/// What [`Incarnations::status`] says of an edge registered with a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Registration {
+    /// That is its registration, this incarnation of it.
+    Current(u64),
+    /// It isn't: the edge is gone, or registered with another key.
+    Gone,
+    /// Can't be told now: its row (or the rows) can't be read.
+    Unknown,
+}
+
 impl Incarnations {
-    /// The incarnation of `edge` registered with `key`, while that is its registration; `None`
-    /// otherwise, or while the numbers are doubted.
-    pub fn of(&self, edge: &str, key: &str) -> Option<u64> {
+    /// Whether `edge` is registered with `key`, and which incarnation of that registration.
+    pub fn status(&self, edge: &str, key: &str) -> Registration {
         if self.doubted {
-            return None;
+            return Registration::Unknown;
         }
-        self.by_edge.get(edge).filter(|(k, _)| k == key).map(|(_, n)| *n)
+        match self.by_edge.get(edge) {
+            Some(l) if l.key == key => Registration::Current(l.n),
+            Some(_) => Registration::Gone,
+            None if self.ids_unreadable || self.unknown.contains(edge) => Registration::Unknown,
+            None => Registration::Gone,
+        }
     }
 
-    /// True while a refresh that failed left the numbers doubted.
+    /// What a request of `edge` with `key` pinned to `incarnation` may rely on now: `Current`
+    /// when that is still its registration; `Unknown` when that can't be told, also when the
+    /// pin is of an earlier incarnation of the same lineage (the edge came back with the same key
+    /// after its registration couldn't be read: whether it is the same one isn't known, so the
+    /// request is neither granted nor refused as if its key had gone); `Gone` otherwise.
+    pub fn pinned(&self, edge: &str, key: &str, incarnation: u64) -> Registration {
+        match self.status(edge, key) {
+            Registration::Current(n) if n == incarnation => Registration::Current(n),
+            Registration::Current(_) if self.renews(edge, incarnation) => Registration::Unknown,
+            Registration::Current(_) | Registration::Gone => Registration::Gone,
+            Registration::Unknown => Registration::Unknown,
+        }
+    }
+
+    /// True when `incarnation` is an earlier number of `edge`'s current lineage: its CSR count
+    /// carries over to the current one.
+    pub fn renews(&self, edge: &str, incarnation: u64) -> bool {
+        !self.doubted
+            && self
+                .by_edge
+                .get(edge)
+                .is_some_and(|l| l.since <= incarnation && incarnation < l.n)
+    }
+
+    /// The incarnation of `edge` registered with `key`, while that is known to be its
+    /// registration; `None` otherwise.
+    pub fn of(&self, edge: &str, key: &str) -> Option<u64> {
+        match self.status(edge, key) {
+            Registration::Current(n) => Some(n),
+            Registration::Gone | Registration::Unknown => None,
+        }
+    }
+
+    /// The incarnation of `edge` now, whatever its key, while known.
+    pub fn current(&self, edge: &str) -> Option<u64> {
+        (!self.doubted)
+            .then(|| self.by_edge.get(edge).map(|l| l.n))
+            .flatten()
+    }
+
+    /// True while the registrations couldn't be read at all (the refresh's query failed).
     pub fn doubted(&self) -> bool {
         self.doubted
     }
 
-    /// True when `incarnation` of `edge` is over: given before this snapshot and not the edge's
-    /// now. An incarnation never returns, so this holds for good.
+    /// True when `incarnation` of `edge` is over: given before this snapshot, known not to be the
+    /// edge's now, and not of its current lineage. An incarnation never returns, so this holds
+    /// for good.
     pub fn ended(&self, edge: &str, incarnation: u64) -> bool {
-        incarnation < self.next && self.by_edge.get(edge).map(|(_, n)| *n) != Some(incarnation)
+        if self.doubted || incarnation >= self.next {
+            return false;
+        }
+        match self.by_edge.get(edge) {
+            Some(l) => l.n != incarnation && !(l.since <= incarnation && incarnation < l.n),
+            None => !(self.ids_unreadable || self.unknown.contains(edge)),
+        }
     }
+
+    /// The incarnations after a refresh that read `known` (each edge's id and key) and found
+    /// `unknown` (edges whose key it couldn't read), `ids_unreadable` when a row's id couldn't be
+    /// read. A registration known before and still as it was keeps its number. One whose
+    /// continuity couldn't be told meanwhile (the rows couldn't be read at all, or its own row,
+    /// or it was missing while an id couldn't be read) and that comes back with the same key gets
+    /// the next number in the same lineage; any other (a new edge, a new key, an edge re-created
+    /// after its deletion was seen) the next number in a lineage of its own. What an edge that
+    /// is unknown now was, when last known, is kept to renew it.
+    fn followed(
+        &self,
+        known: &HashMap<String, String>,
+        unknown: HashSet<String>,
+        ids_unreadable: bool,
+    ) -> Self {
+        // What each edge was when last known, and whether its continuity since is unknown.
+        let last_known = |id: &str| -> Option<(&Lineage, bool)> {
+            match self.by_edge.get(id) {
+                Some(l) => Some((l, self.doubted)),
+                None => self.suspended.get(id).map(|l| (l, true)),
+            }
+        };
+        let mut next = self.next;
+        let mut by_edge = HashMap::with_capacity(known.len());
+        for (id, key) in known {
+            let lineage = match last_known(id) {
+                Some((l, false)) if l.key == *key => l.clone(),
+                was => {
+                    let n = next;
+                    next += 1;
+                    let since = match was {
+                        Some((l, true)) if l.key == *key => l.since,
+                        _ => n,
+                    };
+                    Lineage {
+                        key: key.clone(),
+                        n,
+                        since,
+                    }
+                }
+            };
+            by_edge.insert(id.clone(), lineage);
+        }
+        let mut suspended = HashMap::new();
+        for id in self.by_edge.keys().chain(self.suspended.keys()) {
+            if !known.contains_key(id)
+                && (ids_unreadable || unknown.contains(id))
+                && let Some((l, _)) = last_known(id)
+            {
+                suspended.insert(id.clone(), l.clone());
+            }
+        }
+        Self {
+            by_edge,
+            unknown,
+            ids_unreadable,
+            suspended,
+            next,
+            doubted: false,
+        }
+    }
+}
+
+/// Why a registry refresh failed ([`Hub::refresh_registry`]).
+enum RefreshFailed {
+    /// The rows couldn't be read at all: the incarnations are doubted.
+    Query(rusqlite::Error),
+    /// Some rows couldn't be read: the others' incarnations were followed.
+    Rows(rusqlite::Error),
+}
+
+/// Each `edges` row's id and key, each read on its own: the edges with both (id → key), those
+/// whose key can't be read, and whether some row's id can't be read. Fails only when the rows
+/// can't be read at all.
+fn read_identities(c: &Connection) -> rusqlite::Result<(HashMap<String, String>, HashSet<String>, bool)> {
+    let mut st = c.prepare("SELECT id, key_sha256 FROM edges")?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0), r.get::<_, String>(1))))?;
+    let (mut known, mut unknown, mut ids_unreadable) = (HashMap::new(), HashSet::new(), false);
+    for row in rows {
+        match row? {
+            (Ok(id), Ok(key)) => {
+                known.insert(id, key);
+            }
+            (Ok(id), Err(_)) => {
+                unknown.insert(id);
+            }
+            (Err(_), _) => ids_unreadable = true,
+        }
+    }
+    Ok((known, unknown, ids_unreadable))
 }
 
 /// Where the registry stood when an admission read the database ([`Hub::registry_generation`]):
@@ -301,24 +476,29 @@ impl Hub {
 
     /// Re-reads the registered keys; closes the sessions of edges whose key went away or
     /// changed (api.md §1 Key change: the old key is refused from now on), and gives each new
-    /// registration its incarnation ([`Incarnations`]). A refresh that fails leaves the
-    /// incarnations doubted until one succeeds.
+    /// registration its incarnation ([`Incarnations`]). A row that can't be read fails the
+    /// refresh (the registry stays as it was, stale), but the registrations whose id and key can
+    /// be read are followed all the same, so one bad row leaves the others' incarnations as they
+    /// are; only a refresh that can't read the rows at all leaves them doubted until one can.
     pub fn refresh_registry(&self, c: &Connection) -> rusqlite::Result<()> {
-        let r = self.read_registry(c);
-        if r.is_err() {
-            let _g = self
-                .registry_gen
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let now = self.incarnations.load_full();
-            if !now.doubted {
-                self.incarnations.store(Arc::new(Incarnations {
-                    doubted: true,
-                    ..Incarnations::clone(&now)
-                }));
+        match self.read_registry(c) {
+            Ok(()) => Ok(()),
+            Err(RefreshFailed::Rows(e)) => Err(e),
+            Err(RefreshFailed::Query(e)) => {
+                let _g = self
+                    .registry_gen
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let now = self.incarnations.load_full();
+                if !now.doubted {
+                    self.incarnations.store(Arc::new(Incarnations {
+                        doubted: true,
+                        ..Incarnations::clone(&now)
+                    }));
+                }
+                Err(e)
             }
         }
-        r
     }
 
     /// Each registration's incarnation now: a lock-free snapshot.
@@ -326,17 +506,22 @@ impl Hub {
         self.incarnations.load_full()
     }
 
-    fn read_registry(&self, c: &Connection) -> rusqlite::Result<()> {
-        let mut st = c.prepare("SELECT id, name, key_sha256 FROM edges")?;
+    fn read_registry(&self, c: &Connection) -> Result<(), RefreshFailed> {
+        let mut st = c
+            .prepare("SELECT id, name, key_sha256 FROM edges")
+            .map_err(RefreshFailed::Query)?;
         let mut map: HashMap<String, Registered> = HashMap::new();
         let mut unreadable = None;
-        for row in st.query_map([], |r| {
-            Ok(Registered {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                fingerprint: r.get(2)?,
+        for row in st
+            .query_map([], |r| {
+                Ok(Registered {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    fingerprint: r.get(2)?,
+                })
             })
-        })? {
+            .map_err(RefreshFailed::Query)?
+        {
             match row {
                 Ok(e) => {
                     map.insert(e.fingerprint.clone(), e);
@@ -385,7 +570,18 @@ impl Hub {
             if let (Some(p), Ok(mut l)) = (&present, self.live.lock()) {
                 l.retain(|edge, _| p.contains_key(edge));
             }
-            return Err(e);
+            // The registrations whose id and key can be read are followed as a full refresh
+            // would follow them; an edge whose key can't be read, or every edge missing from them
+            // when an id can't be read, is unknown until its row can be read again.
+            let (known, unknown, ids_unreadable) = read_identities(c).map_err(RefreshFailed::Query)?;
+            let _g = self
+                .registry_gen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let was = self.incarnations.load_full();
+            self.incarnations
+                .store(Arc::new(was.followed(&known, unknown, ids_unreadable)));
+            return Err(RefreshFailed::Rows(e));
         }
         // The new registry first, then the sessions: a session registering meanwhile either sees
         // the new registry (and is refused) or is closed below (it checks under the same lock).
@@ -399,27 +595,10 @@ impl Hub {
             g.notes = Default::default();
             self.registry_stale.store(false, Ordering::Release);
             // An unchanged registration keeps its number; a new one (a new edge, a new key, an
-            // edge re-created) gets the next. After a failed refresh, every one gets a new number.
+            // edge re-created) gets the next ([`Incarnations::followed`]).
             let was = self.incarnations.load_full();
-            let mut next = was.next;
-            let mut by_edge = HashMap::with_capacity(by_id.len());
-            for (id, fp) in &by_id {
-                let kept = was
-                    .by_edge
-                    .get(id)
-                    .filter(|(k, _)| !was.doubted && k == fp)
-                    .map(|(_, n)| *n);
-                let n = kept.unwrap_or_else(|| {
-                    next += 1;
-                    next - 1
-                });
-                by_edge.insert(id.clone(), (fp.clone(), n));
-            }
-            self.incarnations.store(Arc::new(Incarnations {
-                by_edge,
-                next,
-                doubted: false,
-            }));
+            self.incarnations
+                .store(Arc::new(was.followed(&by_id, Default::default(), false)));
         }
         if let Ok(mut s) = self.sessions.lock() {
             s.retain(|edge, slot| {
