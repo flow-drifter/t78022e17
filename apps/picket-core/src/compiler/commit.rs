@@ -81,6 +81,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
     let runs = ctx.runs.clone();
     let def_hash = ctx.spec.def_hash.clone();
     let built_hash = def_hash.clone();
+    let saved_def_hash = ctx.saved_def_hash.clone();
     // Replay reads each member feed as this version took it (core.md §6 step 1).
     let def_json = crate::logs::replay::definition_json(&ctx.spec);
     let mode = ctx.mode;
@@ -174,7 +175,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
     let hot_max = ctx.spec.hot_max_mib;
     // A build that just applied new cutoffs never asks for another re-rank (no loop).
     let reranked = ctx.request.rerank;
-    let request_seq = ctx.request.request_seq;
+    let request_seqs = ctx.request.request_seqs.clone();
     let touched_browser = ctx.touched.browser;
     let touched_ip = ctx.touched.ip;
     let changed_keys =
@@ -342,21 +343,19 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                     published = Some(hb.id.clone());
                 }
             }
-            let cur_state = store::build_state(tx, &b)?.unwrap_or_default();
+            let mut cur_state = store::build_state(tx, &b)?.unwrap_or_default();
+            let _ = store::reset_if_stale_incarnation(&mut cur_state, incarnation);
             let mut next_state = st.clone();
+            next_state.incarnation = Some(incarnation);
             next_state.attempt = cur_state.attempt.saturating_add(1);
             next_state.attempt_definition_hash = Some(def_hash.clone());
-            next_state.next_request_id = cur_state.next_request_id.max(next_state.next_request_id);
-            next_state.last_request = match request_seq {
-                Some((req_inc, seq)) if req_inc == incarnation => {
-                    next_state.next_request_id = next_state.next_request_id.max(seq);
-                    Some(store::BuildRequestOutcome {
-                        id: store::format_request_id(req_inc, seq),
-                        outcome: "ok".into(),
-                    })
-                }
-                _ => cur_state.last_request,
-            };
+            next_state.attempt_saved_definition_hash = Some(saved_def_hash.clone());
+            next_state.next_request_id = cur_state.next_request_id;
+            next_state.pending_requests = cur_state.pending_requests;
+            next_state.request_outcomes = cur_state.request_outcomes;
+            if let Some(seqs) = request_seqs.get(&incarnation) {
+                store::apply_request_outcome(&mut next_state, incarnation, seqs, "ok");
+            }
             let state_s = serde_json::to_string(&next_state).unwrap_or_else(|_| "{}".into());
             tx.execute(
                 "INSERT INTO bundle_builds(bundle_id, feed_runs_json, definition_hash, head_id, built_at, status, error,
@@ -445,7 +444,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
         Ended::Committed(ch, published, changed) => (ch, published, changed),
         Ended::Deleted => {
             tracing::info!(bundle = %bundle, "bundle deleted (or created again) while it built; nothing committed");
-            return super::retire(cx, bundle).await;
+            return super::retire_incarnation(cx, bundle, Some(incarnation)).await;
         }
     };
     cx.alerts.announce(ch);
@@ -532,18 +531,31 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
     Ok(())
 }
 
+/// Both the effective definition hash a build of `bundle` would apply now (honoring any tiering
+/// dry-run hold) and the saved originating definition hash (`Spec::of`).
+pub(super) async fn current_hashes(cx: &BuildCx, bundle: &str) -> (Option<String>, Option<String>) {
+    let Ok(model) = cx.config.model().await else {
+        return (None, None);
+    };
+    let Some(def) = model.bundles.get(bundle) else {
+        return (None, None);
+    };
+    let saved = super::spec::Spec::of(def, &model);
+    let saved_hash = saved.def_hash.clone();
+    let now = cx.clock.now();
+    let eff_hash = cx
+        .db
+        .read(move |c| super::tier::effective_in(c, &saved, now))
+        .await
+        .ok()
+        .map(|(spec, _)| spec.def_hash);
+    (eff_hash, Some(saved_hash))
+}
+
 /// The definition hash a build of `bundle` would take now (the split it would apply, as
 /// [`super::derive_pending`] compares it); `None` when it can't be read or the bundle is gone.
 /// Read only: a split the dry run released is recorded by the build that applies it
 /// ([`super::tier::effective_spec`]), not here.
 pub(super) async fn current_hash(cx: &BuildCx, bundle: &str) -> Option<String> {
-    let model = cx.config.model().await.ok()?;
-    let spec = super::spec::Spec::of(model.bundles.get(bundle)?, &model);
-    let now = cx.clock.now();
-    let (spec, _) = cx
-        .db
-        .read(move |c| super::tier::effective_in(c, &spec, now))
-        .await
-        .ok()?;
-    Some(spec.def_hash)
+    current_hashes(cx, bundle).await.0
 }

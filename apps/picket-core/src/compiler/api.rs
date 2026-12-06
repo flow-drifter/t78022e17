@@ -298,48 +298,57 @@ async fn bundle_status(
         .db
         .read(move |c| {
             let def = &model.bundles[&b];
+            let inc = super::store::incarnation(c, &b)?;
             let row = super::store::build_row(c, &b)?;
+            let stale_row = row
+                .as_ref()
+                .is_some_and(|r| r.state.incarnation.is_some_and(|old| inc != Some(old)));
             let open_alerts: i64 = c.query_row(
                 "SELECT count(*) FROM alerts WHERE state = 'open' AND bundle_id = ?1",
                 [&b],
                 |r| r.get(0),
             )?;
-            let status = super::status_from_row(def, row.as_ref(), building.contains(&b), open_alerts);
-            let mut st = c.prepare(
-                "SELECT part, shard, keys, base_blake3, deltas, overlay_entries, mem_bytes, disk_bytes, created_at
-                 FROM bundle_shards WHERE bundle_id = ?1 ORDER BY part DESC, shard",
-            )?;
-            let shards = st
-                .query_map([&b], |r| {
-                    Ok(ShardView {
-                        part: r.get(0)?,
-                        shard: u32::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
-                        keys: crate::util::nonneg(r.get(2)?),
-                        base: r.get(3)?,
-                        deltas: crate::util::nonneg(r.get(4)?),
-                        overlay_entries: crate::util::nonneg(r.get(5)?),
-                        mem_bytes: crate::util::nonneg(r.get(6)?),
-                        disk_bytes: crate::util::nonneg(r.get(7)?),
-                        created_at: r.get(8)?,
-                    })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut st = c.prepare(
-                "SELECT ip_shard, runs, base_blake3, deltas, overlay_entries, mem_bytes FROM bundle_ip_shards
-                 WHERE bundle_id = ?1 ORDER BY ip_shard",
-            )?;
-            let ips = st
-                .query_map([&b], |r| {
-                    Ok(IpShardView {
-                        ip_shard: r.get(0)?,
-                        runs: crate::util::nonneg(r.get(1)?),
-                        base: r.get(2)?,
-                        deltas: crate::util::nonneg(r.get(3)?),
-                        overlay_entries: crate::util::nonneg(r.get(4)?),
-                        mem_bytes: crate::util::nonneg(r.get(5)?),
-                    })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let status = super::status_from_row(def, inc, row.as_ref(), building.contains(&b), open_alerts);
+            let (shards, ips) = if stale_row {
+                (Vec::new(), Vec::new())
+            } else {
+                let mut st = c.prepare(
+                    "SELECT part, shard, keys, base_blake3, deltas, overlay_entries, mem_bytes, disk_bytes, created_at
+                     FROM bundle_shards WHERE bundle_id = ?1 ORDER BY part DESC, shard",
+                )?;
+                let shards = st
+                    .query_map([&b], |r| {
+                        Ok(ShardView {
+                            part: r.get(0)?,
+                            shard: u32::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+                            keys: crate::util::nonneg(r.get(2)?),
+                            base: r.get(3)?,
+                            deltas: crate::util::nonneg(r.get(4)?),
+                            overlay_entries: crate::util::nonneg(r.get(5)?),
+                            mem_bytes: crate::util::nonneg(r.get(6)?),
+                            disk_bytes: crate::util::nonneg(r.get(7)?),
+                            created_at: r.get(8)?,
+                        })
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let mut st = c.prepare(
+                    "SELECT ip_shard, runs, base_blake3, deltas, overlay_entries, mem_bytes FROM bundle_ip_shards
+                     WHERE bundle_id = ?1 ORDER BY ip_shard",
+                )?;
+                let ips = st
+                    .query_map([&b], |r| {
+                        Ok(IpShardView {
+                            ip_shard: r.get(0)?,
+                            runs: crate::util::nonneg(r.get(1)?),
+                            base: r.get(2)?,
+                            deltas: crate::util::nonneg(r.get(3)?),
+                            overlay_entries: crate::util::nonneg(r.get(4)?),
+                            mem_bytes: crate::util::nonneg(r.get(5)?),
+                        })
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                (shards, ips)
+            };
             let dry = super::tier::last_dry_run(c, &b)?;
             let checks = super::warn::safety_checks(c, &model, &b, &building)?;
             Ok::<_, anyhow::Error>((status, shards, ips, dry, checks))
@@ -707,7 +716,7 @@ async fn build_now(
         super::Request {
             reasons: ["build now (UI)".into()].into(),
             force: true,
-            request_seq: Some((incarnation, seq)),
+            request_seqs: BTreeMap::from([(incarnation, std::collections::BTreeSet::from([seq]))]),
             ..super::Request::default()
         },
         Priority::P0,

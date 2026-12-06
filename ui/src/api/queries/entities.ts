@@ -1,6 +1,5 @@
 // Config entities: reads, and writes serialised per entity.
-import * as React from "react";
-import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient, type Query, type QueryClient } from "@tanstack/react-query";
 import { deepEqual } from "@/lib/merge";
 import { createEntity, deleteEntity, entityId, getEntity, listEntities, updateEntity, type EntityKind, type EntityTypes, type SaveFlags } from "../entities";
 import { StaleEntity } from "../errors";
@@ -9,55 +8,19 @@ import { nextOrder } from "../order";
 import type { Outcome } from "../types";
 import { qk } from "./keys";
 
-interface EntityReadStore {
-  /** Highest `nextOrder()` at which a successful GET of `${kind}/${id}` started. */
-  started: Map<string, number>;
-  listeners: Set<() => void>;
+// Highest page order (`api/order.ts`) at which a successful `GET` started for each live cached
+// `Query`. Bound strictly to the `Query` object via `WeakMap`, so entries are garbage-collected
+// automatically whenever TanStack Query evicts or removes the query from `QueryCache`.
+const queryReadOrders = new WeakMap<Query, number>();
+
+/** Highest page order at which a successful `GET` started for this live cached `Query`, or 0. */
+export function queryReadOrder(query: Query | undefined): number {
+  return query ? (queryReadOrders.get(query) ?? 0) : 0;
 }
 
-const entityReads = new WeakMap<QueryClient, EntityReadStore>();
-
-function readStoreOf(qc: QueryClient): EntityReadStore {
-  let s = entityReads.get(qc);
-  if (!s) {
-    s = { started: new Map(), listeners: new Set() };
-    entityReads.set(qc, s);
-  }
-  return s;
-}
-
-function recordEntityRead(qc: QueryClient, kind: EntityKind, id: string, startedAt: number) {
-  const s = readStoreOf(qc);
-  const k = entityKey(kind, id);
-  const prev = s.started.get(k) ?? 0;
-  if (startedAt > prev) {
-    s.started.set(k, startedAt);
-    s.listeners.forEach((fn) => fn());
-  }
-}
-
-/** Highest page order (`api/order.ts`) at which a successful `GET` of `(kind, id)` started in `qc`. */
+/** Highest page order (`api/order.ts`) at which a successful `GET` of `(kind, id)` started on its live cached query. */
 export function latestEntityReadOrder(qc: QueryClient, kind: EntityKind, id: string): number {
-  return readStoreOf(qc).started.get(entityKey(kind, id)) ?? 0;
-}
-
-/**
- * Subscribes to the newest successful `GET` start order for `(kind, id)` in this QueryClient.
- * Survives TanStack Query cache GC so conflict guards can require a fresh read started strictly
- * after a conflict even across remounts or GC.
- */
-export function useEntityReadOrder(kind: EntityKind, id: string | undefined): number {
-  const qc = useQueryClient();
-  const k = id ? entityKey(kind, id) : "";
-  return React.useSyncExternalStore(
-    (fn) => {
-      const s = readStoreOf(qc);
-      s.listeners.add(fn);
-      return () => void s.listeners.delete(fn);
-    },
-    () => (k ? (readStoreOf(qc).started.get(k) ?? 0) : 0),
-    () => 0,
-  );
+  return queryReadOrder(qc.getQueryCache().find({ queryKey: qk.entity(kind, id), exact: true }));
 }
 
 export function useEntities<K extends EntityKind>(kind: K, opts: { enabled?: boolean; refetchInterval?: number } = {}) {
@@ -72,10 +35,13 @@ export function useEntities<K extends EntityKind>(kind: K, opts: { enabled?: boo
 export function useEntity<K extends EntityKind>(kind: K, id: string | undefined) {
   return useQuery({
     queryKey: qk.entity(kind, id ?? ""),
-    queryFn: async ({ client: queryClient, signal }) => {
+    queryFn: async ({ client: queryClient, queryKey, signal }) => {
       const startedAt = nextOrder();
+      const target = queryClient.getQueryCache().find({ queryKey, exact: true });
       const v = await getEntity(kind, id ?? "", signal);
-      if (!signal.aborted) recordEntityRead(queryClient, kind, id ?? "", startedAt);
+      if (!signal.aborted && target && queryClient.getQueryCache().find({ queryKey, exact: true }) === target) {
+        queryReadOrders.set(target, Math.max(queryReadOrders.get(target) ?? 0, startedAt));
+      }
       return v;
     },
     enabled: !!id,

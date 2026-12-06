@@ -14,8 +14,8 @@ import { getEntity } from "@/api/entities";
 import { qk, useEntities, useSaveEntity } from "@/api/queries";
 import type { Issue, ProfileDef } from "@/api/types";
 import { COUPLED_FIELDS, mergeKeepingMine } from "@/lib/merge";
-import { endFollow, followEffects } from "@/features/rollout/follow";
-import { followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
+import { endFollow, reserveFollow, startFollow, type Follow } from "@/features/rollout/follow";
+import { configBaseline, useEdgeStatuses } from "@/features/rollout/rollout";
 import { profileFollowKey } from "./data";
 import { FIELDS, bodyOf, changeLines, changedFields, defaultOf, fieldOf, hiddenWhy, provenanceOf, validateProfile, valueWords, valuesOf, type ProfileField, type ProfileTab, type ProfileValues } from "./model";
 
@@ -100,11 +100,14 @@ export function useProfileForm({
     save: async (values, { overwrite, base }) => {
       const key = profileFollowKey(values.id);
       const write = async (args: Parameters<typeof save.mutateAsync>[0], what: string) => {
-        // What each edge is served now, to tell the configuration this save produces from it.
-        const followId = followConfigChange(key, what, edges);
+        // Reserve ownership before the write starts so an older save cannot replace a newer follow.
+        const baseline = configBaseline(edges);
+        const since = Date.now();
+        const followId = reserveFollow(key);
         try {
           const outcome = await save.mutateAsync(args);
-          followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects, followId);
+          const effects = (outcome as { effects?: Follow["effects"] }).effects;
+          startFollow(key, { what, since, baseline, effects }, followId);
           setWarnings(((outcome as { warnings?: Issue[] }).warnings ?? []).filter((w) => w.severity !== "error"));
         } catch (e) {
           endFollow(key, followId);

@@ -2,7 +2,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { mockApi } from "@/test/mock-api";
+import { buildProgress, buildRequestResult } from "./data";
+import { mockApi, reply } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { jobFrame } from "@/test/events";
 import { socket, openSocket, sleep } from "@/test/sockets";
@@ -247,8 +248,9 @@ describe("Build now follows a build whose events come before its request's answe
       status: "ok",
       error: null,
       failed_at: null,
+      incarnation: inc,
       attempt: 1,
-      last_request: { id: `${inc}:1`, outcome: "ok" },
+      request_outcomes: [{ incarnation: inc, seqs: [1], attempt: 1, outcome: "ok" }],
     };
     const { calls } = mockApi([
       {
@@ -283,12 +285,15 @@ describe("Build now follows a build whose events come before its request's answe
     st.error = "out of memory";
     st.failed_at = "2026-11-24T09:00:00.000000Z";
     st.attempt = 3;
-    st.last_request = { id: `${inc}:2`, outcome: "failed" };
+    st.request_outcomes = [
+      { incarnation: inc, seqs: [1], attempt: 1, outcome: "ok" },
+      { incarnation: inc, seqs: [2], attempt: 3, outcome: "failed" },
+    ];
     act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 1500, outcome: "ok" })));
     expect(await within(progress).findByText(/Failed after 2 s/, undefined, T)).toBeInTheDocument();
     expect(within(progress).queryByText(/Finished/)).toBeNull();
 
-    // A later automatic retry succeeds and emits end/ok while preserving last_request (:2, "failed"):
+    // A later automatic retry succeeds and emits end/ok while preserving request_outcomes (:2, "failed"):
     // Build now retains its own failed outcome instead of being rewritten to "Finished",
     // while the bundle's Delivery to edges panel reflects the retried build's ok status.
     st.building = false;
@@ -304,5 +309,115 @@ describe("Build now follows a build whose events come before its request's answe
     expect(within(progress).queryByText(/Finished/)).toBeNull();
     const chain = screen.getByRole("list", { name: "Delivery to edges" });
     await waitFor(() => expect(within(chain).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
+  }, 20000);
+
+  it("distinguishes coalesced vs separate attempts with opposite outcomes across two tabs", () => {
+    const inc = "9007199254740993";
+    // Attempt 2 failed for Tab 1 (seq 1); separate Attempt 3 succeeded for Tab 2 (seq 2);
+    // Attempt 4 coalesced seqs [3, 4] and succeeded.
+    const status = {
+      bundle: "block-common",
+      purpose: "block",
+      building: false,
+      status: "ok",
+      error: null,
+      failed_at: null,
+      incarnation: inc,
+      attempt: 4,
+      request_outcomes: [
+        { incarnation: inc, seqs: [1], attempt: 2, outcome: "failed" },
+        { incarnation: inc, seqs: [2], attempt: 3, outcome: "ok" },
+        { incarnation: inc, seqs: [3, 4], attempt: 4, outcome: "ok" },
+      ],
+      feed_runs: {},
+      edges: {},
+      shards: [],
+      ip_shards: [],
+      safety_checks: [],
+      open_alerts: 0,
+    } as never;
+
+    expect(buildRequestResult(`${inc}:1`, status)).toEqual({ kind: "failed", attempt: 2 });
+    expect(buildRequestResult(`${inc}:2`, status)).toEqual({ kind: "ok", attempt: 3 });
+    expect(buildRequestResult(`${inc}:3`, status)).toEqual({ kind: "ok", attempt: 4 });
+    expect(buildRequestResult(`${inc}:4`, status)).toEqual({ kind: "ok", attempt: 4 });
+
+    // Tab 1 reading status only after Attempt 4 ended still sees its own failed outcome (and does
+    // not attach Attempt 4's duration to Attempt 2's failure).
+    const laterEnd = { job: "bundle_build:block-common", kind: "bundle_build", target: "block-common", phase: "end", outcome: "ok", ms: 400, seen: 0 } as never;
+    expect(buildProgress({ at: 1000, answered: 1, requestId: `${inc}:1`, settled: null }, laterEnd, status)).toEqual({
+      state: "failed",
+      ms: null,
+    });
+    // Tab 2 sees its separate "ok" outcome.
+    expect(buildProgress({ at: 1100, answered: 1, requestId: `${inc}:2`, settled: null }, laterEnd, status)).toEqual({
+      state: "done",
+      ms: null,
+    });
+    // Both coalesced tabs (3 and 4) see "done".
+    expect(buildProgress({ at: 1200, answered: 1, requestId: `${inc}:3`, settled: null }, undefined, status)).toEqual({
+      state: "done",
+      ms: null,
+    });
+    expect(buildProgress({ at: 1200, answered: 1, requestId: `${inc}:4`, settled: null }, undefined, status)).toEqual({
+      state: "done",
+      ms: null,
+    });
+  });
+
+  it("gives an obsolete Build now ask a terminal superseded result when the bundle incarnation changes or is deleted", async () => {
+    const user = userEvent.setup();
+    const { fixtures } = mockApi();
+    const inc1 = "9007199254740993";
+    const inc2 = "9007199254740994";
+    let deleted = false;
+    const st: Record<string, unknown> = {
+      ...(fixtures["/bundles/block-common/status"] as object),
+      building: true,
+      status: "ok",
+      error: null,
+      failed_at: null,
+      incarnation: inc1,
+      attempt: 1,
+      request_outcomes: [],
+    };
+    mockApi([
+      {
+        method: "POST",
+        path: "/bundles/block-common/build",
+        status: 202,
+        body: () => ({ queued: true, request_id: `${inc1}:1` }),
+      },
+      {
+        method: "GET",
+        path: "/bundles/block-common/status",
+        body: () => (deleted ? reply(404, { error: { code: "not_found", message: "no such bundle" } }) : { ...st }),
+      },
+    ]);
+    renderApp("/bundles/block-common");
+    const buildNow = await screen.findByRole("button", { name: /Build now/ }, T);
+    openSocket();
+    await user.click(buildNow);
+    const progress = await screen.findByLabelText("Build progress", undefined, T);
+    await waitFor(() => expect(within(progress).getByText("Building now")).toBeInTheDocument(), T);
+
+    // Bundle is deleted and recreated with a new incarnation: the obsolete ask settles terminally.
+    st.incarnation = inc2;
+    st.building = false;
+    st.status = "never";
+    st.attempt = 0;
+    act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 200, outcome: "ok" })));
+    expect(await within(progress).findByText("Replaced by a newer build before it finished", undefined, T)).toBeInTheDocument();
+    expect(within(progress).getByRole("button", { name: "Dismiss" })).toBeInTheDocument();
+
+    // Dismiss and verify 404 deletion also settles an in-flight ask terminally instead of hanging.
+    await user.click(within(progress).getByRole("button", { name: "Dismiss" }));
+    st.incarnation = inc1;
+    st.building = true;
+    await user.click(buildNow);
+    const progress2 = await screen.findByLabelText("Build progress", undefined, T);
+    deleted = true;
+    act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 100, outcome: "ok" })));
+    expect(await within(progress2).findByText("Replaced by a newer build before it finished", undefined, T)).toBeInTheDocument();
   }, 20000);
 });

@@ -21,7 +21,7 @@ import { TimeRangeBar } from "@/components/patterns/time-range";
 import { Button } from "@/components/ui/button";
 import { errorMessage } from "@/api/errors";
 import { nextOrder } from "@/api/order";
-import { StaleEntity, latestEntityReadOrder, useBundleStatuses, useEntity, useEntityReadOrder, useSaveEntity } from "@/api/queries";
+import { StaleEntity, latestEntityReadOrder, queryReadOrder, useBundleStatuses, useEntity, useSaveEntity } from "@/api/queries";
 import type { ProfileDef, TrialResults } from "@/api/types";
 import { formatNumber, formatTime } from "@/lib/format";
 import { MATCH_ROLE, QUERY_LOG, label } from "@/lib/terms";
@@ -30,7 +30,7 @@ import { describeRange } from "@/lib/time-range";
 import { useSeenDevices } from "@/features/devices/devices-page";
 import { deviceLabel, sourceAddressOf } from "@/features/devices/mac";
 import { stageText } from "@/features/queries/reason";
-import { startFollow } from "@/features/rollout/follow";
+import { endFollow, reserveFollow, startFollow, type Follow } from "@/features/rollout/follow";
 import { ConfigRollout, configBaseline, useEdgeStatuses } from "@/features/rollout/rollout";
 import { CHANGES_READ, TRIAL_SERIES, profileFollowKey, trialCount, trialLines, useNewestChanges, useReach, useTrialCounts, useTrialResults } from "./data";
 import { endpointLine, reachConsumers, reachLines } from "./impact";
@@ -57,30 +57,63 @@ interface PendingProfileConflict {
 interface ConflictStore {
   entries: Map<string, PendingProfileConflict>;
   listeners: Set<() => void>;
+  /** Active only while `entries.size > 0` so resolved conflicts clear eagerly even when unmounted. */
+  unsubscribeCache: (() => void) | null;
 }
 
-// Scoped to each QueryClient so per-profile stale-conflict guards survive cached route navigation
-// within an app session without leaking across independent QueryClient instances (such as tests).
+// Scoped to each QueryClient: retains ONLY currently unresolved profile conflict guards so they
+// survive remounts, cached navigation, and cache GC, while read ordering lives on the live cached
+// Query itself. Unsubscribes from QueryCache and drops empty stores as soon as conflicts resolve.
 const conflictStores = new WeakMap<QueryClient, ConflictStore>();
 
 function storeOf(qc: QueryClient): ConflictStore {
   let s = conflictStores.get(qc);
   if (!s) {
-    s = { entries: new Map(), listeners: new Set() };
+    s = { entries: new Map(), listeners: new Set(), unsubscribeCache: null };
     conflictStores.set(qc, s);
   }
   return s;
 }
 
+function stopCacheWatch(qc: QueryClient, s: ConflictStore) {
+  if (s.entries.size === 0 && s.unsubscribeCache) {
+    s.unsubscribeCache();
+    s.unsubscribeCache = null;
+    if (s.listeners.size === 0) conflictStores.delete(qc);
+  }
+}
+
+function ensureCacheWatch(qc: QueryClient, s: ConflictStore) {
+  if (s.unsubscribeCache || s.entries.size === 0) return;
+  s.unsubscribeCache = qc.getQueryCache().subscribe((ev) => {
+    if (ev.type !== "updated" || ev.action.type !== "success") return;
+    const key = ev.query.queryKey as readonly unknown[];
+    if (key.length !== 3 || key[0] !== "config" || key[1] !== "profiles" || typeof key[2] !== "string") return;
+    const id = key[2];
+    const pending = s.entries.get(id);
+    if (!pending) return;
+    if (queryReadOrder(ev.query) > pending.conflictAt) {
+      s.entries.delete(id);
+      stopCacheWatch(qc, s);
+      s.listeners.forEach((fn) => fn());
+    }
+  });
+}
+
 function setProfileConflict(qc: QueryClient, id: string, entry: PendingProfileConflict) {
   const s = storeOf(qc);
   s.entries.set(id, entry);
+  ensureCacheWatch(qc, s);
   s.listeners.forEach((fn) => fn());
 }
 
 function clearProfileConflict(qc: QueryClient, id: string) {
-  const s = storeOf(qc);
-  if (s.entries.delete(id)) s.listeners.forEach((fn) => fn());
+  const s = conflictStores.get(qc);
+  if (!s) return;
+  if (s.entries.delete(id)) {
+    stopCacheWatch(qc, s);
+    s.listeners.forEach((fn) => fn());
+  }
 }
 
 function useProfileConflict(id: string): PendingProfileConflict | null {
@@ -89,9 +122,12 @@ function useProfileConflict(id: string): PendingProfileConflict | null {
     (fn) => {
       const s = storeOf(qc);
       s.listeners.add(fn);
-      return () => void s.listeners.delete(fn);
+      return () => {
+        s.listeners.delete(fn);
+        if (s.entries.size === 0 && s.listeners.size === 0) conflictStores.delete(qc);
+      };
     },
-    () => storeOf(qc).entries.get(id) ?? null,
+    () => conflictStores.get(qc)?.entries.get(id) ?? null,
     () => null,
   );
 }
@@ -110,7 +146,7 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
   // across remounts, cached navigation, and cache GC until a GET of this profile that STARTED
   // strictly after the conflict succeeds.
   const pendingConflict = useProfileConflict(id);
-  const lastReadOrder = useEntityReadOrder("profiles", id);
+  const lastReadOrder = latestEntityReadOrder(qc, "profiles", id);
   const unresolvedConflict = pendingConflict !== null && lastReadOrder <= pendingConflict.conflictAt;
   const [reloadingNow, setReloadingNow] = React.useState(false);
   const [reloaded, setReloaded] = React.useState(false);
@@ -149,6 +185,7 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
     const key = profileFollowKey(id);
     const baseline = configBaseline(edges);
     const since = Date.now();
+    const followId = reserveFollow(key);
     setReloaded(false);
     const conflictAt = await action.run(
       what === "enforce"
@@ -157,10 +194,12 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
       async () => {
         try {
           // Sent only while the profile is still the one this page showed: never merged here.
-          await save.mutateAsync({ id, body: next, base: profile });
-          startFollow(key, { what: what === "enforce" ? `${bundleId} enforced` : `Trial of ${bundleId} stopped`, since, baseline });
+          const outcome = await save.mutateAsync({ id, body: next, base: profile });
+          const effects = (outcome as { effects?: Follow["effects"] }).effects;
+          startFollow(key, { what: what === "enforce" ? `${bundleId} enforced` : `Trial of ${bundleId} stopped`, since, baseline, effects }, followId);
           return null;
         } catch (e) {
+          endFollow(key, followId);
           if (!(e instanceof StaleEntity)) throw e;
           return e.at;
         }

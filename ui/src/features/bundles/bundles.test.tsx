@@ -904,4 +904,107 @@ describe("adding feeds to a bundle", () => {
       vi.useRealTimers();
     }
   });
+
+  it("shows first-build failure during a tiering dry-run hold via attempt_saved_definition_hash while keeping proposal delivery distinct", async () => {
+    const user = userEvent.setup();
+    const base = mockApi().fixtures;
+    const baseStatus = base["/bundles/block-common/status"] as Rec;
+    let bundleDoc: Rec = { purpose: "block", feeds: [{ feed: "manual-block" }], hot_max_mib: null, id: "b-ads", max_shard_keys: 1_000_000, name: "Ads" };
+    let statusBody: Rec = {
+      ...baseStatus,
+      bundle: "b-ads",
+      building: false,
+      status: "never",
+      error: null,
+      failed_at: null,
+      attempt: 0,
+      built_definition_hash: null,
+      attempt_definition_hash: null,
+      attempt_saved_definition_hash: null,
+      head: null,
+      built_at: null,
+      feed_runs: {},
+      edges: {},
+    };
+    const { calls } = core([
+      { method: "GET", path: "/bundles/b-ads", pure: true, body: () => bundleDoc },
+      {
+        method: "PUT",
+        path: "/bundles/b-ads",
+        body: (c: Call) => {
+          bundleDoc = c.body as Rec;
+          return {
+            id: "b-ads",
+            entity: bundleDoc,
+            warnings: [],
+            effects: { builds: ["b-ads"], build_definitions: { "b-ads": "saved-cold-split" }, edges: [], none: false },
+          };
+        },
+      },
+      { method: "GET", path: "/bundles/b-ads/status", body: () => ({ ...statusBody }) },
+    ]);
+    renderApp("/bundles/b-ads");
+    const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
+    await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting"), T);
+    openSocket();
+
+    // Save a tiering change whose dry run holds the split (effective hash = eff-hot, saved hash = saved-cold-split).
+    await user.click(screen.getByRole("tab", { name: "Settings" }));
+    const nameInput = await screen.findByLabelText("Name", undefined, T);
+    await user.clear(nameInput);
+    await user.type(nameInput, "Ads tiered");
+    await user.click(screen.getByRole("button", { name: "Save bundle" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    await user.click(screen.getByRole("tab", { name: "Overview" }));
+
+    // 1. First-build failure under the dry-run hold: attempt_definition_hash is eff-hot (!= saved-cold-split),
+    //    but attempt_saved_definition_hash is saved-cold-split, so the failure is visible immediately.
+    statusBody = {
+      ...statusBody,
+      building: false,
+      status: "failed",
+      error: "held first build failed",
+      failed_at: "2026-11-23T10:00:00.000000Z",
+      attempt: 1,
+      attempt_definition_hash: "eff-hot",
+      attempt_saved_definition_hash: "saved-cold-split",
+    };
+    act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 200, outcome: "ok" })));
+    await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "failed"), T);
+    expect(screen.getByText("held first build failed")).toBeInTheDocument();
+
+    // 2. When the held build succeeds with eff-hot (proposal still waiting for dry run),
+    //    actual proposal delivery stays distinct (Built remains waiting until saved-cold-split builds).
+    statusBody = {
+      ...statusBody,
+      building: false,
+      status: "ok",
+      error: null,
+      failed_at: null,
+      attempt: 2,
+      head: "h-eff-hot",
+      built_at: "2026-11-23T10:05:00Z",
+      feed_runs: { "manual-block": 7 },
+      built_definition_hash: "eff-hot",
+      attempt_definition_hash: "eff-hot",
+      attempt_saved_definition_hash: "saved-cold-split",
+    };
+    const beforeHeldOk = calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length;
+    act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 200, outcome: "ok" })));
+    await waitFor(() => expect(calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length).toBeGreaterThan(beforeHeldOk), T);
+    expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting");
+
+    // 3. Once the dry run releases the proposed split and core builds saved-cold-split, Built settles as done.
+    statusBody = {
+      ...statusBody,
+      attempt: 3,
+      head: "h-cold-split",
+      built_at: "2026-11-23T10:10:00Z",
+      built_definition_hash: "saved-cold-split",
+      attempt_definition_hash: "saved-cold-split",
+      attempt_saved_definition_hash: "saved-cold-split",
+    };
+    act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 250, outcome: "ok" })));
+    await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
+  });
 });

@@ -19,7 +19,7 @@ import { qk, useEntities, useSaveSettings, useSettings } from "@/api/queries";
 import { client, request, unwrap } from "@/api/http";
 import type { ClientDef, SeenDevice } from "@/api/types";
 import { formatCompact } from "@/lib/format";
-import { startFollow } from "@/features/rollout/follow";
+import { endFollow, reserveFollow, startFollow } from "@/features/rollout/follow";
 import { ConfigRollout, configBaseline, useEdgeStatuses } from "@/features/rollout/rollout";
 import { DeviceMacs, MacList, deviceLabel } from "./mac";
 import { devicesUsingProfile, protectionFor, type Protection } from "./protection";
@@ -196,11 +196,17 @@ function DefaultProfile() {
   const submit = () => {
     const baseline = configBaseline(edges);
     const since = Date.now();
+    const followId = reserveFollow(DEFAULT_PROFILE_FOLLOW);
     void action
       .run({ doing: "Saving the default profile…", done: "Default profile saved", failed: "The default profile was not saved" }, async () => {
-        const result = await save.mutateAsync({ patch: { default_profile: next } });
-        startFollow(DEFAULT_PROFILE_FOLLOW, { what: "Default profile saved", since, baseline });
-        return result;
+        try {
+          const result = await save.mutateAsync({ patch: { default_profile: next } });
+          startFollow(DEFAULT_PROFILE_FOLLOW, { what: "Default profile saved", since, baseline }, followId);
+          return result;
+        } catch (e) {
+          endFollow(DEFAULT_PROFILE_FOLLOW, followId);
+          throw e;
+        }
       })
       .then((ok) => ok !== undefined && setChoice(undefined));
   };
@@ -267,13 +273,15 @@ function ClientTable({ clients }: { clients: ClientDef[] }) {
     const previous = qc.getQueryData(key);
     const baseline = configBaseline(edges);
     const since = Date.now();
+    const followId = reserveFollow(CLIENTS_FOLLOW);
     // Optimistic: the order is ours alone, and a failure rolls it back and stays on the page.
     qc.setQueryData(key, next);
     void action.run({ doing: "Saving the order…", done: `Order saved: ${x.name} is now number ${to + 1}`, failed: "The order was not saved, and is shown as it was" }, async () => {
       try {
         await request("PUT", "/clients/order", { body: { names: next.map((c) => c.name) } });
-        startFollow(CLIENTS_FOLLOW, { what: "Order saved", since, baseline });
+        startFollow(CLIENTS_FOLLOW, { what: "Order saved", since, baseline }, followId);
       } catch (e) {
+        endFollow(CLIENTS_FOLLOW, followId);
         qc.setQueryData(key, previous);
         throw e;
       } finally {

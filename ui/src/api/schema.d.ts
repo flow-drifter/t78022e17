@@ -3236,12 +3236,22 @@ export interface components {
             /** @description Restart-safe identity for this accepted build request (`<incarnation>:<seq>`). */
             request_id?: string | null;
         };
-        /** @description The terminal outcome of an explicit `Build now` request (`bundle_builds.state_json`). */
+        /**
+         * @description The terminal outcome of one completed build attempt that served one or more coalesced
+         *     explicit `Build now` requests (`seqs`) of one bundle incarnation (`bundle_builds.state_json`).
+         */
         BuildRequestOutcome: {
-            /** @description Restart-safe identity `<incarnation>:<seq>` returned by `POST /bundles/{id}/build`. */
-            id: string;
-            /** @description `ok` or `failed`: the outcome of the attempt that ran this request. */
+            /**
+             * Format: uint64
+             * @description Durable monotonic attempt number of the build that served these requests.
+             */
+            attempt: number;
+            /** @description Bundle incarnation as a decimal string (preserves full 64-bit precision in JSON). */
+            incarnation: string;
+            /** @description `ok` or `failed`: the outcome of the attempt that served these requests. */
             outcome: string;
+            /** @description Accepted `Build now` sequence numbers coalesced into and served by this attempt. */
+            seqs: number[];
         };
         BundleDef: {
             /** @default [] */
@@ -3290,6 +3300,12 @@ export interface components {
              *     (or the last committed build when no attempt hash was recorded and status is `ok`).
              */
             attempt_definition_hash?: string | null;
+            /**
+             * @description The saved originating definition hash (`Spec::of`) that triggered the most recent
+             *     completed build attempt (differs from `attempt_definition_hash` while a tiering dry-run
+             *     hold applies the previous split).
+             */
+            attempt_saved_definition_hash?: string | null;
             /** @description The browser list's URL path, when the bundle has one. */
             browser_list?: string | null;
             /** @description A build is running or waiting. */
@@ -3320,18 +3336,24 @@ export interface components {
             };
             /** @description The head core names (null: no edge bundle, or none yet). */
             head?: string | null;
-            ip_shards: components["schemas"]["IpShardView"][];
             /**
-             * @description The most recently completed explicit `Build now` request and its terminal outcome,
-             *     preserved across subsequent automatic retries and core restarts.
+             * @description Live bundle incarnation as a decimal string (changes if the bundle is deleted and
+             *     recreated with the same id, allowing UI callers to settle obsolete `Build now` asks).
              */
-            last_request?: components["schemas"]["BuildRequestOutcome"] | null;
+            incarnation?: string | null;
+            ip_shards: components["schemas"]["IpShardView"][];
             /**
              * Format: int64
              * @description Open guardrail and build alerts of the bundle.
              */
             open_alerts: number;
             purpose: string;
+            /**
+             * @description Recent completed explicit `Build now` attempts and their terminal outcomes, preserved
+             *     across separate attempts, automatic retries, and core restarts.
+             * @default []
+             */
+            request_outcomes?: components["schemas"]["BuildRequestOutcome"][];
             /**
              * @description Whether its safety checks ran (UI need A-42): a block bundle's against each warn and allow
              *     bundle concerned, a warn or allow bundle's of each block bundle it concerns; empty for a
@@ -3418,6 +3440,12 @@ export interface components {
              *     (or the last committed build when no attempt hash was recorded and status is `ok`).
              */
             attempt_definition_hash?: string | null;
+            /**
+             * @description The saved originating definition hash (`Spec::of`) that triggered the most recent
+             *     completed build attempt (differs from `attempt_definition_hash` while a tiering dry-run
+             *     hold applies the previous split).
+             */
+            attempt_saved_definition_hash?: string | null;
             /** @description The browser list's URL path, when the bundle has one. */
             browser_list?: string | null;
             /** @description A build is running or waiting. */
@@ -3436,16 +3464,22 @@ export interface components {
             /** @description The head core names (null: no edge bundle, or none yet). */
             head?: string | null;
             /**
-             * @description The most recently completed explicit `Build now` request and its terminal outcome,
-             *     preserved across subsequent automatic retries and core restarts.
+             * @description Live bundle incarnation as a decimal string (changes if the bundle is deleted and
+             *     recreated with the same id, allowing UI callers to settle obsolete `Build now` asks).
              */
-            last_request?: components["schemas"]["BuildRequestOutcome"] | null;
+            incarnation?: string | null;
             /**
              * Format: int64
              * @description Open guardrail and build alerts of the bundle.
              */
             open_alerts: number;
             purpose: string;
+            /**
+             * @description Recent completed explicit `Build now` attempts and their terminal outcomes, preserved
+             *     across separate attempts, automatic retries, and core restarts.
+             * @default []
+             */
+            request_outcomes?: components["schemas"]["BuildRequestOutcome"][];
             /** @description The last build's counts and sizes. */
             stats?: unknown;
             /** @description `ok`, `failed`, or `never` (not built yet). */

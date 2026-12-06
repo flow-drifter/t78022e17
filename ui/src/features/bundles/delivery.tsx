@@ -15,7 +15,7 @@ import { formatRelative } from "@/lib/format";
 import { BUNDLE_PURPOSE, label } from "@/lib/terms";
 import { FOLLOW_MAX_MS, useFollow, useFollowClock, type BundleBuildBaseline, type Follow } from "@/features/rollout/follow";
 import { bundleBaseline, bundleRollout, publishedStage, rolloutSettled, useEdgeStatuses } from "@/features/rollout/rollout";
-import { buildRequestOutcome, type BuildAsk, type BuildProgress } from "./data";
+import { buildRequestResult, type BuildAsk, type BuildProgress } from "./data";
 
 /** How a profile uses a bundle: it blocks with it, allows with it, or has it on trial. */
 export type BundleUse = "block" | "allow" | "trial";
@@ -115,7 +115,7 @@ export function followBuildState(opts: {
       case "queued":
         return { waiting: true };
       case "failed":
-        return d.status === "ok" && build.ask.requestId && buildRequestOutcome(build.ask.requestId, d.last_request) === "failed"
+        return d.status === "ok" && build.ask.requestId && buildRequestResult(build.ask.requestId, d)?.kind === "failed"
           ? undefined
           : { waiting: false, failed: true };
       case "done":
@@ -140,12 +140,20 @@ export function followBuildState(opts: {
 
   // Bind to THIS write's definition hash from `Outcome.effects.build_definitions`, never a later
   // superseding edit's hash: a newer change with the same feed IDs must not settle this follow.
+  // For failures during a tiering dry-run hold, `attempt_saved_definition_hash` associates the
+  // failed effective-tier attempt with its originating saved definition so first-build failures
+  // stay visible; successful proposal delivery still checks `built_definition_hash` so held builds
+  // remain distinct from the actual proposed split.
   const targetDefHash = follow.effects?.build_definitions?.[id] ?? null;
   const builtHash = d.built_definition_hash ?? null;
   const attemptHash = d.attempt_definition_hash ?? null;
+  const attemptSavedHash = d.attempt_saved_definition_hash ?? null;
   const wrongAttemptDef = targetDefHash !== null && attemptHash !== null && attemptHash !== targetDefHash;
   const wrongBuiltDef = targetDefHash !== null && builtHash !== null && builtHash !== targetDefHash;
-  const matchedAttemptDef = targetDefHash !== null && attemptHash === targetDefHash;
+  const matchedAttemptDef =
+    targetDefHash !== null && (attemptHash === targetDefHash || attemptSavedHash === targetDefHash);
+  const wrongFailureAttemptDef =
+    targetDefHash !== null && (attemptHash !== null || attemptSavedHash !== null) && !matchedAttemptDef;
 
   if (report?.phase === "start") {
     if (!reportOver(report, read, d.building)) return { waiting: true, running: true };
@@ -155,7 +163,7 @@ export function followBuildState(opts: {
     // so an `end` event waits for a status refetch sent after it arrived before judging the outcome.
     if (read > 0 && read <= report.seen) return { waiting: true };
     if (report.outcome === "failed") {
-      return wrongAttemptDef ? { waiting: true } : { waiting: false, failed: true };
+      return wrongFailureAttemptDef ? { waiting: true } : { waiting: false, failed: true };
     }
     // Scheduler `end`/`ok`: fall through to determine the actual outcome from `d`, so neither a
     // compiler failure nor a delayed prior `end`/`ok` settles this save falsely.
@@ -172,8 +180,8 @@ export function followBuildState(opts: {
     (report?.phase === "start" && reportOver(report, read, d.building));
 
   if (d.status === "failed") {
-    if (wrongAttemptDef) return { waiting: true };
-    if (targetDefHash !== null && attemptHash === null && !attemptAdvanced && !failedAtChanged) {
+    if (wrongFailureAttemptDef) return { waiting: true };
+    if (targetDefHash !== null && attemptHash === null && attemptSavedHash === null && !attemptAdvanced && !failedAtChanged) {
       return { waiting: true };
     }
     const isNewFailure =
@@ -252,7 +260,8 @@ export function BundleDelivery({
   const isOwnOutcomeWithoutBaseline =
     targetDefHash !== null
       ? d.attempt_definition_hash === targetDefHash ||
-        (d.attempt_definition_hash == null && d.status === "failed" && !d.built_at && !d.head)
+        (d.status === "failed" && d.attempt_saved_definition_hash === targetDefHash) ||
+        (d.attempt_definition_hash == null && d.attempt_saved_definition_hash == null && d.status === "failed" && !d.built_at && !d.head)
       : d.status === "failed" && !d.built_at && !d.head;
   const fallbackBaseline = reset
     ? follow && !follow.bundle && !isOwnOutcomeWithoutBaseline

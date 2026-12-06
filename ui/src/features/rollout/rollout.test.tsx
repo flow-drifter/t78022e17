@@ -2,7 +2,7 @@ import { act, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { EdgeStatusView, EdgeView } from "@/api/types";
 import { appliedStage } from "@/components/patterns/rollout";
-import { FOLLOW_MAX_MS, FOLLOW_POLL_MS, SETTLE_MS, clearFollows, endFollow, followEffects, startFollow, useFollow, useFollowClock, type Follow } from "./follow";
+import { FOLLOW_MAX_MS, FOLLOW_POLL_MS, SETTLE_MS, clearFollows, endFollow, followEffects, reserveFollow, startFollow, useFollow, useFollowClock, type Follow } from "./follow";
 import { bundleRollout, configBaseline, configRollout, edgeVersions, publishedStage, rolloutSettled, type EdgeStatuses, type RolloutItem } from "./rollout";
 
 // Where a saved change is on its way to the edges (DESIGN §6.4): what is said about each edge
@@ -219,6 +219,41 @@ describe("following a change", () => {
     });
     act(() => endFollow("clients:list"));
     expect(here.result.current).toBeNull();
+  });
+
+  it("reserves follow ownership on action start so stale late commits cannot replace a newer writer and failed writes preserve an earlier displayed follow", () => {
+    const here = renderHook(() => useFollow("profile:kids"));
+    let priorId = 0;
+    let olderWriteId = 0;
+    let newerWriteId = 0;
+    act(() => {
+      priorId = startFollow("profile:kids", { what: "Prior save", since: SAVED });
+      olderWriteId = reserveFollow("profile:kids");
+    });
+    // Reserving does not prematurely clobber the prior displayed follow.
+    expect(here.result.current).toMatchObject({ id: priorId, what: "Prior save" });
+
+    // A newer write reserves ownership while the older write is still in flight.
+    act(() => {
+      newerWriteId = reserveFollow("profile:kids");
+      // Older write finishes late: rejected because newerWriteId owns the key.
+      startFollow("profile:kids", { what: "Older write", since: SAVED + 1_000 }, olderWriteId);
+    });
+    expect(here.result.current).toMatchObject({ id: priorId, what: "Prior save" });
+
+    // Newer write succeeds and applies its follow.
+    act(() => {
+      startFollow("profile:kids", { what: "Newer write", since: SAVED + 2_000, effects: { builds: [], edges: ["e1"], none: false } }, newerWriteId);
+    });
+    expect(here.result.current).toMatchObject({ id: newerWriteId, what: "Newer write", effects: { builds: [], edges: ["e1"], none: false } });
+
+    // Another write reserves and fails: rolling back its reservation leaves Newer write displayed.
+    let failedWriteId = 0;
+    act(() => {
+      failedWriteId = reserveFollow("profile:kids");
+      endFollow("profile:kids", failedWriteId);
+    });
+    expect(here.result.current).toMatchObject({ id: newerWriteId, what: "Newer write" });
   });
 
   it("polls while the change is on its way, says it is late after the settle time, and stops asking in the end", () => {

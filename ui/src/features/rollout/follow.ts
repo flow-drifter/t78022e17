@@ -48,13 +48,33 @@ export const SETTLE_MS = 45_000;
 export const FOLLOW_POLL_MS = 3_000;
 
 const follows = new Map<string, Follow>();
+/** Latest writer id that reserved or started a follow under `key` (prevents older in-flight writes from replacing newer follows). */
+const owners = new Map<string, number>();
 const listeners = new Set<() => void>();
 const emit = () => listeners.forEach((fn) => fn());
 
 let nextFollowId = 0;
 
-export function startFollow(key: string, follow: Omit<Follow, "since" | "id"> & { since?: number }): number {
+/**
+ * Reserves ownership for a write starting on `key` without prematurely showing a rollout banner.
+ * Pass the returned id to `startFollow` on success and `endFollow` on failure so an older write
+ * finishing late cannot overwrite or clear a newer writer's follow.
+ */
+export function reserveFollow(key: string): number {
   const id = ++nextFollowId;
+  owners.set(key, id);
+  return id;
+}
+
+export function startFollow(key: string, follow: Omit<Follow, "since" | "id"> & { since?: number }, expectedId?: number): number {
+  if (expectedId !== undefined) {
+    if (owners.get(key) !== expectedId) return expectedId;
+    follows.set(key, { ...follow, id: expectedId, since: follow.since ?? Date.now() });
+    emit();
+    return expectedId;
+  }
+  const id = ++nextFollowId;
+  owners.set(key, id);
   follows.set(key, { ...follow, id, since: follow.since ?? Date.now() });
   emit();
   return id;
@@ -64,20 +84,33 @@ export function startFollow(key: string, follow: Omit<Follow, "since" | "id"> & 
 export function followEffects(key: string, effects: Follow["effects"] | null | undefined, id?: number) {
   const f = follows.get(key);
   if (!f) return;
-  if (id !== undefined && f.id !== id) return;
+  if (id !== undefined && (f.id !== id || owners.get(key) !== id)) return;
   if (!effects && !f.pendingWrite) return;
   follows.set(key, { ...f, ...(effects ? { effects } : {}), pendingWrite: false });
   emit();
 }
 
 export function endFollow(key: string, id?: number) {
-  if (id !== undefined && follows.get(key)?.id !== id) return;
-  if (follows.delete(key)) emit();
+  if (id === undefined) {
+    owners.delete(key);
+    if (follows.delete(key)) emit();
+    return;
+  }
+  const cur = follows.get(key);
+  if (cur?.id === id) {
+    if (owners.get(key) === id) owners.delete(key);
+    follows.delete(key);
+    emit();
+  } else if (owners.get(key) === id) {
+    if (cur?.id !== undefined) owners.set(key, cur.id);
+    else owners.delete(key);
+  }
 }
 
 /** For tests: nothing is followed. */
 export function clearFollows() {
   follows.clear();
+  owners.clear();
   emit();
 }
 

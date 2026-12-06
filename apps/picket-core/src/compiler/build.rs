@@ -32,7 +32,7 @@
 //! afterwards. Work tables are scratch: a restart empties them and re-derives the build
 //! (README §2 Restarts).
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
@@ -169,8 +169,8 @@ pub struct Request {
     /// bundle's build found them the largest overlays on an edge past its `overlay_budget_mib`
     /// (bundles.md §5).
     pub compact: BTreeSet<String>,
-    /// Accepted UI `Build now` request `(bundle_incarnation, seq)` satisfied by this build.
-    pub request_seq: Option<(i64, u64)>,
+    /// Accepted UI `Build now` request sequence numbers grouped by bundle incarnation.
+    pub request_seqs: BTreeMap<i64, BTreeSet<u64>>,
 }
 
 impl Request {
@@ -179,11 +179,9 @@ impl Request {
         self.rerank |= o.rerank;
         self.force |= o.force;
         self.compact.extend(o.compact);
-        self.request_seq = match (self.request_seq, o.request_seq) {
-            (Some((i1, s1)), Some((i2, s2))) if i1 == i2 => Some((i1, s1.max(s2))),
-            (_, Some(r)) => Some(r),
-            (r, None) => r,
-        };
+        for (inc, seqs) in o.request_seqs {
+            self.request_seqs.entry(inc).or_default().extend(seqs);
+        }
     }
 }
 
@@ -201,6 +199,8 @@ pub struct Ctx {
     /// The bundle-wide inputs while they are read.
     pub wide_pass: Option<WidePass>,
     pub spec: Spec,
+    /// Saved originating definition hash (`Spec::of`) before any tiering dry-run hold.
+    pub saved_def_hash: String,
     pub runs: Runs,
     /// Keeps the member feeds readable at `runs` until the build ends.
     pub pin: crate::entries::Pin,
@@ -317,11 +317,16 @@ pub struct BuildJob {
     bundle: String,
     phase: Phase,
     ctx: Option<Box<Ctx>>,
+    /// The bundle incarnation captured at the start of this build attempt, so even early setup
+    /// failures never overwrite a deleted or recreated bundle's state.
+    attempt_incarnation: Option<i64>,
     /// The effective definition hash this build attempt is compiling (captured before failures so
     /// status readers can distinguish which definition an attempt targeted).
     attempt_def_hash: Option<String>,
-    /// Explicit UI `Build now` request `(incarnation, seq)` carried by this attempt.
-    attempt_request: Option<(i64, u64)>,
+    /// The saved originating definition hash (`Spec::of`) that triggered this build attempt.
+    attempt_saved_def_hash: Option<String>,
+    /// Explicit UI `Build now` request sequences carried by this attempt, per incarnation.
+    attempt_requests: BTreeMap<i64, BTreeSet<u64>>,
     started: std::time::Instant,
     /// Holds the bundle's "building" mark; dropping it (end, failure, panic) clears it.
     guard: Option<super::RunGuard>,
@@ -334,8 +339,10 @@ impl BuildJob {
             bundle: bundle.to_string(),
             phase: Phase::Setup,
             ctx: None,
+            attempt_incarnation: None,
             attempt_def_hash: None,
-            attempt_request: None,
+            attempt_saved_def_hash: None,
+            attempt_requests: BTreeMap::new(),
             started: std::time::Instant::now(),
             guard: None,
         }
@@ -488,7 +495,12 @@ impl BuildJob {
     /// True while the bundle this build set up for is still defined: not deleted, nor created
     /// again with its id since (#168). True when it can't be read.
     async fn same_bundle(&self) -> bool {
-        let Some(incarnation) = self.ctx.as_deref().map(|c| c.incarnation) else {
+        let Some(incarnation) = self
+            .ctx
+            .as_deref()
+            .map(|c| c.incarnation)
+            .or(self.attempt_incarnation)
+        else {
             return true;
         };
         let b = self.bundle.clone();
@@ -509,20 +521,36 @@ impl BuildJob {
         };
         self.guard = Some(guard);
         let request = self.cx.compiler.take_request(&self.bundle);
-        self.attempt_request = request.request_seq;
+        self.attempt_requests = request.request_seqs.clone();
+        let b_inc = self.bundle.clone();
+        let live_inc = self
+            .cx
+            .db
+            .read(move |c| Ok::<_, anyhow::Error>(store::incarnation(c, &b_inc)?))
+            .await?;
+        let Some(incarnation) = live_inc else {
+            super::retire_incarnation(&self.cx, &self.bundle, None).await?;
+            return Ok(None);
+        };
+        self.attempt_incarnation = Some(incarnation);
         if let Some(error) = self.cx.compiler.take_injected_failure(&self.bundle) {
-            self.attempt_def_hash = super::commit::current_hash(&self.cx, &self.bundle).await;
+            let (eff, saved) = super::commit::current_hashes(&self.cx, &self.bundle).await;
+            self.attempt_def_hash = eff;
+            self.attempt_saved_def_hash = saved;
             anyhow::bail!(error);
         }
         let model = self.cx.config.model().await?;
         let Some(def) = model.bundles.get(&self.bundle).cloned() else {
             // Deleted: its rows go (versions age out with retention).
-            super::retire(&self.cx, &self.bundle).await?;
+            super::retire_incarnation(&self.cx, &self.bundle, Some(incarnation)).await?;
             return Ok(None);
         };
+        let saved_spec = Spec::of(&def, &model);
+        let saved_def_hash = saved_spec.def_hash.clone();
+        self.attempt_saved_def_hash = Some(saved_def_hash.clone());
         // A proposed split (a tier or `hot_max_mib` change) waits for its dry run (bundles.md §2
         // Tiering): meanwhile the build applies the split the bundle's builds last applied.
-        let spec = super::tier::effective_spec(&self.cx, Spec::of(&def, &model)).await?;
+        let spec = super::tier::effective_spec(&self.cx, saved_spec).await?;
         self.attempt_def_hash = Some(spec.def_hash.clone());
         let bundle = self.bundle.clone();
         let dd = self.cx.data_dir.clone();
@@ -532,11 +560,15 @@ impl BuildJob {
             .cx
             .db
             .read(move |c| {
-                let Some(incarnation) = store::incarnation(c, &bundle)? else {
+                let Some(now_inc) = store::incarnation(c, &bundle)? else {
                     return Ok::<_, anyhow::Error>(None);
                 };
+                if now_inc != incarnation {
+                    return Ok(None);
+                }
                 let snapshot = spec::snapshot(&entries, &spec2);
-                let row = store::build_row(c, &bundle)?;
+                let row = store::build_row(c, &bundle)?
+                    .filter(|r| !r.state.incarnation.is_some_and(|old| old != incarnation));
                 let prev = match row.as_ref().and_then(|r| r.head_id.clone()) {
                     Some(h) => match store::read_head(c, &dd, &h)? {
                         Some((head, _)) => {
@@ -566,8 +598,8 @@ impl BuildJob {
             })
             .await?;
         let Some((crate::entries::Snapshot { runs, pin }, row, prev, seed_head, incarnation)) = read else {
-            // Deleted since the model was read: as above.
-            super::retire(&self.cx, &self.bundle).await?;
+            // Deleted or recreated since setup began: retire only our old incarnation.
+            super::retire_incarnation(&self.cx, &self.bundle, Some(incarnation)).await?;
             return Ok(None);
         };
         let seed = bundle_hash_seed(&self.bundle);
@@ -631,7 +663,8 @@ impl BuildJob {
             tracing::debug!(bundle = %self.bundle, "bundle up to date");
             let b = self.bundle.clone();
             let def_hash = spec.def_hash.clone();
-            let req = self.attempt_request.take();
+            let saved_hash = saved_def_hash.clone();
+            let reqs = std::mem::take(&mut self.attempt_requests);
             let lock = Arc::clone(&self.cx.lock);
             if let Err(e) = self
                 .cx
@@ -639,7 +672,7 @@ impl BuildJob {
                 .write(move |c| {
                     let _held = &lock;
                     let tx = c.transaction()?;
-                    store::record_up_to_date(&tx, &b, incarnation, &def_hash, req)?;
+                    store::record_up_to_date(&tx, &b, incarnation, &def_hash, &saved_hash, &reqs)?;
                     tx.commit()?;
                     Ok::<_, anyhow::Error>(())
                 })
@@ -721,6 +754,7 @@ impl BuildJob {
             rerank,
             wide_pass: Some(WidePass::new(purpose)),
             spec,
+            saved_def_hash,
             runs,
             pin,
             old_runs,
@@ -1980,15 +2014,17 @@ impl HeavyJob for BuildJob {
                     Ok(Step::Done)
                 }
                 // A step that failed because the bundle was deleted meanwhile, or created again
-                // (its retirement took the work rows): it retires, raising nothing and retrying
-                // nothing (#168).
-                Err(e) if self.ctx.is_some() && !self.same_bundle().await => {
+                // (its retirement took the work rows): retire only our old incarnation, raising
+                // nothing and retrying nothing (#168).
+                Err(e) if self.attempt_incarnation.is_some() && !self.same_bundle().await => {
                     tracing::info!(bundle = %self.bundle, error = %format!("{e:#}"), "a build step failed after its bundle was deleted");
                     self.ctx = None;
+                    let retiring = self.attempt_incarnation.take();
                     self.attempt_def_hash = None;
-                    self.attempt_request = None;
+                    self.attempt_saved_def_hash = None;
+                    self.attempt_requests.clear();
                     self.phase = Phase::Done;
-                    super::retire(&self.cx, &self.bundle).await?;
+                    super::retire_incarnation(&self.cx, &self.bundle, retiring).await?;
                     self.guard = None;
                     Ok(Step::Done)
                 }
@@ -1999,8 +2035,10 @@ impl HeavyJob for BuildJob {
                         &self.cx,
                         &self.bundle,
                         &msg,
+                        self.attempt_incarnation.take(),
                         self.attempt_def_hash.take(),
-                        self.attempt_request.take(),
+                        self.attempt_saved_def_hash.take(),
+                        std::mem::take(&mut self.attempt_requests),
                     )
                     .await;
                     self.ctx = None;

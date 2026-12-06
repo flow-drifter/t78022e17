@@ -1733,19 +1733,36 @@
         "type": "object"
       },
       "BuildRequestOutcome": {
-        "description": "The terminal outcome of an explicit `Build now` request (`bundle_builds.state_json`).",
+        "description": "The terminal outcome of one completed build attempt that served one or more coalesced\nexplicit `Build now` requests (`seqs`) of one bundle incarnation (`bundle_builds.state_json`).",
         "properties": {
-          "id": {
-            "description": "Restart-safe identity `<incarnation>:<seq>` returned by `POST /bundles/{id}/build`.",
+          "attempt": {
+            "description": "Durable monotonic attempt number of the build that served these requests.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "incarnation": {
+            "description": "Bundle incarnation as a decimal string (preserves full 64-bit precision in JSON).",
             "type": "string"
           },
           "outcome": {
-            "description": "`ok` or `failed`: the outcome of the attempt that ran this request.",
+            "description": "`ok` or `failed`: the outcome of the attempt that served these requests.",
             "type": "string"
+          },
+          "seqs": {
+            "description": "Accepted `Build now` sequence numbers coalesced into and served by this attempt.",
+            "items": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
           }
         },
         "required": [
-          "id",
+          "incarnation",
+          "seqs",
+          "attempt",
           "outcome"
         ],
         "type": "object"
@@ -1843,6 +1860,13 @@
               "null"
             ]
           },
+          "attempt_saved_definition_hash": {
+            "description": "The saved originating definition hash (`Spec::of`) that triggered the most recent\ncompleted build attempt (differs from `attempt_definition_hash` while a tiering dry-run\nhold applies the previous split).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "browser_list": {
             "description": "The browser list's URL path, when the bundle has one.",
             "type": [
@@ -1916,22 +1940,18 @@
               "null"
             ]
           },
+          "incarnation": {
+            "description": "Live bundle incarnation as a decimal string (changes if the bundle is deleted and\nrecreated with the same id, allowing UI callers to settle obsolete `Build now` asks).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "ip_shards": {
             "items": {
               "$ref": "#/components/schemas/IpShardView"
             },
             "type": "array"
-          },
-          "last_request": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/BuildRequestOutcome"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "The most recently completed explicit `Build now` request and its terminal outcome,\npreserved across subsequent automatic retries and core restarts."
           },
           "open_alerts": {
             "description": "Open guardrail and build alerts of the bundle.",
@@ -1940,6 +1960,14 @@
           },
           "purpose": {
             "type": "string"
+          },
+          "request_outcomes": {
+            "default": [],
+            "description": "Recent completed explicit `Build now` attempts and their terminal outcomes, preserved\nacross separate attempts, automatic retries, and core restarts.",
+            "items": {
+              "$ref": "#/components/schemas/BuildRequestOutcome"
+            },
+            "type": "array"
           },
           "safety_checks": {
             "description": "Whether its safety checks ran (UI need A-42): a block bundle's against each warn and allow\nbundle concerned, a warn or allow bundle's of each block bundle it concerns; empty for a\nbundle in no such pair.",
@@ -2134,6 +2162,13 @@
               "null"
             ]
           },
+          "attempt_saved_definition_hash": {
+            "description": "The saved originating definition hash (`Spec::of`) that triggered the most recent\ncompleted build attempt (differs from `attempt_definition_hash` while a tiering dry-run\nhold applies the previous split).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "browser_list": {
             "description": "The browser list's URL path, when the bundle has one.",
             "type": [
@@ -2189,16 +2224,12 @@
               "null"
             ]
           },
-          "last_request": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/BuildRequestOutcome"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "The most recently completed explicit `Build now` request and its terminal outcome,\npreserved across subsequent automatic retries and core restarts."
+          "incarnation": {
+            "description": "Live bundle incarnation as a decimal string (changes if the bundle is deleted and\nrecreated with the same id, allowing UI callers to settle obsolete `Build now` asks).",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "open_alerts": {
             "description": "Open guardrail and build alerts of the bundle.",
@@ -2207,6 +2238,14 @@
           },
           "purpose": {
             "type": "string"
+          },
+          "request_outcomes": {
+            "default": [],
+            "description": "Recent completed explicit `Build now` attempts and their terminal outcomes, preserved\nacross separate attempts, automatic retries, and core restarts.",
+            "items": {
+              "$ref": "#/components/schemas/BuildRequestOutcome"
+            },
+            "type": "array"
           },
           "stats": {
             "description": "The last build's counts and sizes."

@@ -3,6 +3,7 @@
 import * as React from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { JOB_KIND, reportOver, useConnection, useJobReports, type JobReport } from "@/api/events";
+import { ApiError } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
 import { nextOrder, ordered, readOrder } from "@/api/order";
 import { qk } from "@/api/queries";
@@ -51,30 +52,60 @@ export function parseBuildRequestId(id: string | null | undefined): { inc: strin
   return { inc: id.slice(0, idx), seq };
 }
 
-/** Returns the durable terminal outcome (`"ok"` or `"failed"`) if `last` satisfies `askId`, else null. */
-export function buildRequestOutcome(
+export type BuildRequestResult =
+  | { kind: "ok" | "failed"; attempt: number }
+  | { kind: "superseded" };
+
+/**
+ * Resolves the exact completed attempt/outcome for `askId` (`<incarnation>:<seq>`) from core's
+ * durable `request_outcomes` list. Returns `{ kind: "superseded" }` when the bundle's live
+ * incarnation changed (deleted & recreated) or the sequence aged out of the bounded retention
+ * window while no build is running.
+ */
+export function buildRequestResult(
   askId: string | null | undefined,
-  last: BundleDetail["last_request"],
-): "ok" | "failed" | null {
-  if (!askId || !last) return null;
+  status: BundleDetail | undefined,
+): BuildRequestResult | null {
+  if (!askId || !status) return null;
   const want = parseBuildRequestId(askId);
-  const got = parseBuildRequestId(last.id);
-  if (!want || !got || want.inc !== got.inc || got.seq < want.seq) return null;
-  return last.outcome === "failed" ? "failed" : "ok";
+  if (!want) return null;
+  const outcomes = status.request_outcomes ?? [];
+  for (const o of outcomes) {
+    if (o.incarnation === want.inc && o.seqs.includes(want.seq)) {
+      return { kind: o.outcome === "failed" ? "failed" : "ok", attempt: o.attempt };
+    }
+  }
+  if (status.incarnation && status.incarnation !== want.inc) {
+    return { kind: "superseded" };
+  }
+  if (!status.building && outcomes.length > 0) {
+    let minSeq = Infinity;
+    for (const o of outcomes) {
+      if (o.incarnation !== want.inc) continue;
+      for (const s of o.seqs) {
+        if (s < minSeq) minSeq = s;
+      }
+    }
+    if (Number.isFinite(minSeq) && want.seq < minSeq) {
+      return { kind: "superseded" };
+    }
+  }
+  return null;
 }
 
 /**
  * The build asked for is over by the bundle's status: when core gave the accepted request a
- * durable `requestId`, only a status carrying a matching `last_request` (same incarnation,
- * `seq >= ask.seq`) settles it — an older run's `job end` cannot. Without a `requestId` (legacy
- * mocks), an `end`/`ok` report waits for a status read sent after it arrived before declaring the
- * build over, and a missed end resolves once a post-answer read shows `!building`.
+ * durable `requestId`, only a status containing that exact request's outcome in `request_outcomes`
+ * (or reporting that its incarnation was retired/replaced) settles it — an older run's `job end`
+ * or another attempt's outcome cannot. Without a `requestId` (legacy mocks), an `end`/`ok` report
+ * waits for a status read sent after it arrived before declaring the build over, and a missed end
+ * resolves once a post-answer read shows `!building`.
  */
 export function buildOver(ask: BuildAsk, report: JobReport | undefined, status: BundleDetail | undefined): boolean {
   if (ask.settled) return true;
   if (ask.answered === null) return false;
   if (ask.requestId) {
-    if (buildRequestOutcome(ask.requestId, status?.last_request) !== null) return true;
+    if (buildRequestResult(ask.requestId, status) !== null) return true;
     // Unhandled heavy-lane panic (never reached `fail_attempt`): settle only if the job stopped and nothing runs.
     if (
       report?.phase === "end" &&
@@ -111,15 +142,17 @@ export function buildProgress(ask: BuildAsk, report: JobReport | undefined, stat
   if (ask.answered === null) return report?.phase === "start" ? { state: "running" } : { state: "queued" };
   const over = buildOver(ask, report, status);
   if (ask.requestId) {
-    const outcome = buildRequestOutcome(ask.requestId, status?.last_request);
-    if (outcome !== null) {
+    const result = buildRequestResult(ask.requestId, status);
+    if (result !== null) {
+      if (result.kind === "superseded") return { state: "superseded" };
       const freshEnd =
         report?.phase === "end" &&
         status !== undefined &&
         readOrder(status) > report.seen &&
-        report.seen > (ask.staleEndSeen ?? 0);
+        report.seen > (ask.staleEndSeen ?? 0) &&
+        (status.attempt === undefined || status.attempt === result.attempt);
       const ms = freshEnd ? (report.ms ?? null) : null;
-      return outcome === "failed" ? { state: "failed", ms } : { state: "done", ms };
+      return result.kind === "failed" ? { state: "failed", ms } : { state: "done", ms };
     }
     if (over && report?.phase === "end" && report.outcome === "failed") {
       return { state: "failed", ms: report.ms ?? null };
@@ -157,7 +190,11 @@ export function useBundleBuild(bundleId: string) {
     queryFn: ordered((signal) => unwrap(client.GET("/api/ui/v1/bundles/{id}/status", { params: { path: { id: bundleId } }, signal }))),
     structuralSharing: false,
     refetchInterval: (q) =>
-      ask !== null && !ask.settled && (!live || (report?.phase === "end" && q.state.status === "error")) && !buildOver(ask, report, q.state.data)
+      ask !== null &&
+      !ask.settled &&
+      !(q.state.error instanceof ApiError && q.state.error.status === 404) &&
+      (!live || (report?.phase === "end" && q.state.status === "error")) &&
+      !buildOver(ask, report, q.state.data)
         ? 3000
         : false,
   });
@@ -176,7 +213,12 @@ export function useBundleBuild(bundleId: string) {
       setRefusal(e);
     },
   });
-  const progress = ask ? buildProgress(ask, report, detail.data) : null;
+  const deletedBundle = detail.error instanceof ApiError && detail.error.status === 404;
+  const progress = ask
+    ? deletedBundle && ask.answered !== null && ask.requestId
+      ? { state: "superseded" as const }
+      : buildProgress(ask, report, detail.data)
+    : null;
   // Latch the terminal result once this request settles so later automatic retries or events never rewrite it.
   if (ask && !ask.settled && progress && (progress.state === "done" || progress.state === "failed" || progress.state === "superseded")) {
     setAsk({ ...ask, settled: progress });

@@ -18,7 +18,7 @@ import { formatCompact } from "@/lib/format";
 import { CATEGORY, RULE_TYPE, TIER, label } from "@/lib/terms";
 import { useSeenDevices } from "@/features/devices/devices-page";
 import { devicesUsingProfile } from "@/features/devices/protection";
-import { startFollow, type Follow } from "@/features/rollout/follow";
+import { endFollow, reserveFollow, startFollow, type Follow } from "@/features/rollout/follow";
 import { bundleBaseline } from "@/features/rollout/rollout";
 import { bundleFollowKey, profilesUsing } from "./delivery";
 
@@ -218,7 +218,10 @@ export function BundleFeeds({ bundle, d, locked }: { bundle: BundleDef; d?: Bund
     },
   ];
   const saveFeeds = () => {
+    const key = bundleFollowKey(bundle.id ?? "");
     const before = bundleBaseline(d);
+    const since = Date.now();
+    const followId = reserveFollow(key);
     void purpose
       .run({ doing: "Saving the bundle's feeds…", done: "Feeds saved. The bundle is being rebuilt; its way to the edges is shown above.", failed: "The feeds were not saved" }, () =>
         save.mutateAsync({
@@ -227,11 +230,14 @@ export function BundleFeeds({ bundle, d, locked }: { bundle: BundleDef; d?: Bund
         }),
       )
       .then((ok) => {
-        if (ok === undefined) return;
+        if (ok === undefined) {
+          endFollow(key, followId);
+          return;
+        }
         setAdded([]);
         setRemoved([]);
         const effects = ok ? (ok as { effects?: Follow["effects"] }).effects : undefined;
-        startFollow(bundleFollowKey(bundle.id ?? ""), { what: "Feeds saved", effects, bundle: before });
+        startFollow(key, { what: "Feeds saved", since, effects, bundle: before }, followId);
       });
   };
   return (

@@ -4,7 +4,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { qk } from "@/api/queries";
+import { latestEntityReadOrder, qk } from "@/api/queries";
 import { W5 } from "@/test/core-w5";
 import { reply, type Call } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
@@ -533,5 +533,60 @@ describe("deciding a trial", () => {
     } finally {
       vi.stubGlobal("fetch", c.fetchMock);
     }
+  });
+
+  it("binds entity read ordering to the live QueryCache lifecycle and clears resolved conflicts even while unmounted", async () => {
+    const user = userEvent.setup();
+    let failRefetch = false;
+    let conflictReadSeen = false;
+    let currentKids: Rec = { ...KIDS, trial_bundles: ["block-new", "block-extra"] };
+    const def: Rec = { ...DEFAULT, trial_bundles: ["block-new"] };
+    const c = core([def, VALIDATOR, currentKids], [
+      {
+        method: "GET",
+        path: "/profiles/kids",
+        body: () => {
+          if (failRefetch) {
+            if (!conflictReadSeen) {
+              conflictReadSeen = true;
+              return currentKids;
+            }
+            return reply(503, { error: { code: "unavailable", message: "core is busy" } });
+          }
+          return currentKids;
+        },
+      },
+    ]);
+    const { router, queryClient } = renderApp(TRIAL);
+    await screen.findByRole("button", { name: "Enforce…" }, T);
+    expect(latestEntityReadOrder(queryClient, "profiles", "kids")).toBeGreaterThan(0);
+
+    // Trigger a conflict whose immediate refetch fails.
+    await user.click(screen.getByRole("button", { name: "Enforce…" }));
+    const dialog = await screen.findByRole("alertdialog", { name: "Enforce block-new for the whole profile Kids?" }, T);
+    currentKids = { ...currentKids, name: "Children", block: ["block-extra", "block-common"] };
+    c.elsewhere("kids", () => currentKids);
+    failRefetch = true;
+    await user.click(within(dialog).getByRole("button", { name: "Enforce for the whole profile" }));
+    expect(await screen.findByRole("alert", undefined, T)).toHaveTextContent(/It could not be read again/);
+
+    // Navigate away from TrialPage to the profile's own page (Decide is unmounted) and let a fresh GET succeed.
+    failRefetch = false;
+    await act(() => router.navigate({ to: "/profiles/$profileId", params: { profileId: "kids" } }));
+    await screen.findByRole("heading", { name: "Children", level: 1 }, T);
+
+    // Navigate away and GC the cached query: read order is tied strictly to the live QueryCache entry (drops to 0 on removal).
+    await act(() => router.navigate({ to: "/profiles/$profileId/trials/$bundleId", params: { profileId: "default", bundleId: "block-new" } }));
+    await waitFor(() => expect(screen.getByRole("link", { name: "Profile: default" })).toBeInTheDocument(), T);
+    act(() => {
+      queryClient.removeQueries({ queryKey: qk.entity("profiles", "kids") });
+    });
+    expect(latestEntityReadOrder(queryClient, "profiles", "kids")).toBe(0);
+
+    // Returning to kids' trial shows no lingering conflict (it was cleared eagerly when /profiles/kids read fresh).
+    await act(() => router.navigate({ to: "/profiles/$profileId/trials/$bundleId", params: { profileId: "kids", bundleId: "block-new" } }));
+    await waitFor(() => expect(screen.getByRole("link", { name: "Profile: kids" })).toBeInTheDocument(), T);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Enforce…" })).toBeEnabled(), T);
+    expect(screen.queryByText(/It could not be read again/)).toBeNull();
   });
 });

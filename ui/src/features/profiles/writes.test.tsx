@@ -3,11 +3,11 @@
 // one from undoing the other when both are under way.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { QueryClientProvider } from "@tanstack/react-query";
-import { act, renderHook, screen, waitFor } from "@testing-library/react";
+import { act, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { StaleEntity, useSaveEntity } from "@/api/queries";
 import type { ProfileDef } from "@/api/types";
-import { clearFollows, startFollow, useFollow } from "@/features/rollout/follow";
+import { clearFollows, reserveFollow, startFollow, useFollow } from "@/features/rollout/follow";
 import { makeQueryClient } from "@/lib/query-client";
 import { reply } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
@@ -88,6 +88,59 @@ describe("writes to one profile", () => {
       expect(renderHook(() => useFollow("profile:kids")).result.current).toMatchObject({ what: "block-new enforced" });
     } finally {
       vi.stubGlobal("fetch", c.fetchMock);
+    }
+  });
+
+  it("reserves profile follow ownership on action start so a late-succeeding profile-form or trial write cannot replace a newer follow", async () => {
+    const user = userEvent.setup();
+    // Case 1: profile-form starts, a newer writer takes ownership while PUT is in flight, then profile-form succeeds late.
+    const c1 = core();
+    const hold1 = holdFirst(c1.fetchMock, (req) => req.method === "PUT" && new URL(req.url).pathname.endsWith("/profiles/kids"));
+    try {
+      const view1 = renderApp("/profiles/kids?tab=settings");
+      const nameInput = await screen.findByLabelText("Name", undefined, T);
+      await user.clear(nameInput);
+      await user.type(nameInput, "Kids renamed late");
+      await user.click(screen.getByRole("button", { name: "Save profile" }));
+      await waitFor(() => expect(hold1.held()).toBe(true), T);
+
+      act(() => {
+        startFollow("profile:kids", { what: "block-new enforced" });
+      });
+
+      await act(async () => hold1.release());
+      await waitFor(() => expect(c1.profile("kids")).toMatchObject({ name: "Kids renamed late" }), T);
+      // Late-succeeding profile-form save must NOT overwrite the newer trial follow.
+      expect(renderHook(() => useFollow("profile:kids")).result.current).toMatchObject({ what: "block-new enforced" });
+      view1.unmount();
+    } finally {
+      vi.stubGlobal("fetch", c1.fetchMock);
+    }
+
+    clearFollows();
+
+    // Case 2: trial Enforce starts (reserves ownership), a newer writer reserves/starts while Enforce PUT is in flight, then Enforce succeeds late.
+    const c2 = core();
+    const hold2 = holdFirst(c2.fetchMock, (req) => req.method === "PUT" && new URL(req.url).pathname.endsWith("/profiles/kids"));
+    try {
+      renderApp("/profiles/kids/trials/block-new");
+      await user.click(await screen.findByRole("button", { name: "Enforce…" }, T));
+      const dialog = await screen.findByRole("alertdialog", undefined, T);
+      await user.click(within(dialog).getByRole("button", { name: "Enforce for the whole profile" }));
+      await waitFor(() => expect(hold2.held()).toBe(true), T);
+
+      let newerId = 0;
+      act(() => {
+        newerId = reserveFollow("profile:kids");
+        startFollow("profile:kids", { what: "Profile saved" }, newerId);
+      });
+
+      await act(async () => hold2.release());
+      await waitFor(() => expect(puts(c2.calls)).toHaveLength(1), T);
+      // Late-succeeding trial Enforce must NOT replace the newer profile-form follow.
+      expect(renderHook(() => useFollow("profile:kids")).result.current).toMatchObject({ id: newerId, what: "Profile saved" });
+    } finally {
+      vi.stubGlobal("fetch", c2.fetchMock);
     }
   });
 });

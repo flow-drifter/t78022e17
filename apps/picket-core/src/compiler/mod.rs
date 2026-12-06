@@ -572,11 +572,17 @@ impl Compiler {
         self.touch();
     }
 
-    /// Drops any retry timer for a retired bundle without discarding queued requests for a
-    /// newly recreated bundle with the same id.
-    fn clear_retired(&self, bundle: &str) {
+    /// Drops any retry timer for a retired bundle and prunes stale explicit requests for
+    /// `retiring_inc` without discarding queued requests for a newly recreated bundle with the
+    /// same id.
+    fn clear_retired(&self, bundle: &str, retiring_inc: Option<i64>) {
         if let Ok(mut g) = self.inner.lock() {
             g.retry_at.remove(bundle);
+            if let Some(old_inc) = retiring_inc
+                && let Some(req) = g.requests.get_mut(bundle)
+            {
+                req.request_seqs.remove(&old_inc);
+            }
         }
     }
 
@@ -643,15 +649,17 @@ impl Drop for RunGuard {
 /// Records a failed build: the previous version stays, `bundle_build_failed` is raised, the work
 /// rows go, and a retry is scheduled (bundles.md §2; core.md §9).
 pub async fn fail(cx: &BuildCx, bundle: &str, error: &str) {
-    fail_attempt(cx, bundle, error, None, None).await;
+    fail_attempt(cx, bundle, error, None, None, None, BTreeMap::new()).await;
 }
 
 pub(crate) async fn fail_attempt(
     cx: &BuildCx,
     bundle: &str,
     error: &str,
+    expected_incarnation: Option<i64>,
     definition_hash: Option<String>,
-    request_seq: Option<(i64, u64)>,
+    saved_definition_hash: Option<String>,
+    request_seqs: BTreeMap<i64, BTreeSet<u64>>,
 ) {
     let b = bundle.to_string();
     let msg = crate::util::sanitize_for_message(error, 1000);
@@ -667,7 +675,21 @@ pub(crate) async fn fail_attempt(
             // Stamped inside the write, as the failure is recorded, not when it was queued.
             let now = clock.now_ts();
             let tx = c.transaction()?;
-            store::record_failure_attempt(&tx, &b, &msg, &now, def_hash_for_db, request_seq)?;
+            let recorded = store::record_failure_attempt(
+                &tx,
+                &b,
+                &msg,
+                &now,
+                expected_incarnation,
+                def_hash_for_db,
+                saved_definition_hash,
+                &request_seqs,
+            )?;
+            if !recorded {
+                store::clear_work(&tx, &b)?;
+                tx.commit()?;
+                return Ok::<_, anyhow::Error>(None);
+            }
             store::clear_work(&tx, &b)?;
             let mut ch = Changes::default();
             let spec = RaiseSpec::new(
@@ -681,12 +703,20 @@ pub(crate) async fn fail_attempt(
             alerts.raise_in(&tx, &spec, &mut ch)?;
             tx.commit()?;
             alerts.committed(&ch);
-            Ok::<_, anyhow::Error>(ch)
+            Ok(Some(ch))
         })
         .await;
     cx.keys.end_build(bundle);
     match r {
-        Ok(ch) => cx.alerts.announce(ch),
+        Ok(None) => {
+            // Stale in-flight failure for an already deleted/recreated incarnation: retire only
+            // that old incarnation without clobbering the replacement or raising an alert.
+            if let Err(e) = retire_incarnation(cx, bundle, expected_incarnation).await {
+                tracing::warn!(bundle = %bundle, error = %format!("{e:#}"), "cannot retire stale failed build");
+            }
+            return;
+        }
+        Ok(Some(ch)) => cx.alerts.announce(ch),
         Err(e) => tracing::warn!(bundle = %bundle, error = %format!("{e:#}"), "cannot record a failed build"),
     }
     // A definition saved while this build ran, other than the one that failed (#168): build the
@@ -715,30 +745,87 @@ pub(crate) async fn fail_attempt(
 /// A deleted bundle: its compiled state goes (its versions age out with retention, while edges
 /// still run them).
 pub async fn retire(cx: &BuildCx, bundle: &str) -> anyhow::Result<()> {
+    retire_incarnation(cx, bundle, None).await
+}
+
+enum RetireOutcome {
+    /// Compiled state of the deleted or replaced old incarnation was cleaned up.
+    Retired(Changes),
+    /// A replacement incarnation already owns committed state (or the bundle was recreated
+    /// before an untargeted `retire` ran): nothing in SQLite or keyset was removed.
+    Skipped,
+}
+
+/// Retires compiled state for a deleted bundle or a specific superseded `retiring_inc`, never
+/// removing `bundle_builds` rows or committed state owned by a live replacement incarnation.
+pub(crate) async fn retire_incarnation(
+    cx: &BuildCx,
+    bundle: &str,
+    retiring_inc: Option<i64>,
+) -> anyhow::Result<()> {
     let b = bundle.to_string();
     let alerts = cx.alerts.clone();
     let keys = cx.keys.clone();
-    let ch = cx
+    let outcome = cx
         .db
         .write(move |c| {
             let published = crate::store::publish::publish(c, Vec::new(), |tx, swaps| {
+                let live_inc = store::incarnation(tx, &b)?;
+                // Untargeted retire (from `derive_pending` seeing a deleted bundle): if a live
+                // replacement now exists, leave it alone; its own setup/build owns its state.
+                if retiring_inc.is_none() && live_inc.is_some() {
+                    return Ok(crate::store::publish::Decision::Drop(RetireOutcome::Skipped));
+                }
+                if retiring_inc.is_some() && live_inc == retiring_inc {
+                    return Ok(crate::store::publish::Decision::Drop(RetireOutcome::Skipped));
+                }
+                let row_state = store::build_state(tx, &b)?;
+                let row_belongs_to_live =
+                    live_inc.is_some() && row_state.as_ref().and_then(|s| s.incarnation) == live_inc;
+                let live_already_committed =
+                    row_belongs_to_live && row_state.as_ref().is_some_and(|s| s.attempt > 0);
+                if live_already_committed {
+                    return Ok(crate::store::publish::Decision::Drop(RetireOutcome::Skipped));
+                }
                 let mut ch = Changes::default();
                 guard::retire_public_suffix(tx, &alerts, &b, &mut ch)?;
                 let retired = keys.retire(tx, &b)?;
                 swaps.then(move || retired.install());
-                for t in ["bundle_shards", "bundle_ip_shards", "bundle_builds"] {
+                for t in ["bundle_shards", "bundle_ip_shards"] {
                     tx.execute(&format!("DELETE FROM {t} WHERE bundle_id = ?1"), [&b])?;
                 }
+                // Preserve `bundle_builds` when a replacement incarnation already recorded
+                // durable state (e.g. accepted `Build now` requests waiting to run).
+                if !row_belongs_to_live {
+                    tx.execute("DELETE FROM bundle_builds WHERE bundle_id = ?1", [&b])?;
+                }
                 store::clear_work(tx, &b)?;
-                Ok(crate::store::publish::Decision::Publish(ch))
+                Ok(crate::store::publish::Decision::Publish(RetireOutcome::Retired(
+                    ch,
+                )))
             })?;
-            alerts.committed(&published.value);
+            if let RetireOutcome::Retired(ref ch) = published.value {
+                alerts.committed(ch);
+            }
             Ok::<_, anyhow::Error>(published.value)
         })
         .await?;
-    cx.keys.end_build(bundle);
-    cx.compiler.clear_retired(bundle);
-    cx.alerts.announce(ch);
+    match outcome {
+        RetireOutcome::Skipped => {
+            if retiring_inc.is_some() {
+                cx.compiler.clear_retired(bundle, retiring_inc);
+                cx.compiler.announce(BuildEvent::Retired {
+                    bundle: bundle.to_string(),
+                });
+            }
+            return Ok(());
+        }
+        RetireOutcome::Retired(ch) => {
+            cx.keys.end_build(bundle);
+            cx.compiler.clear_retired(bundle, retiring_inc);
+            cx.alerts.announce(ch);
+        }
+    }
     tracing::info!(bundle = %bundle, "a deleted bundle's compiled state was retired");
     // Edges get configs without it at once, then its warnings resolve (bundles.md §3: no block
     // bundle holds the feed any more).
@@ -787,18 +874,17 @@ async fn derive_pending_inner(cx: &BuildCx, reason: &str, recover_requests: bool
         .db
         .read(move |c| {
             let rows = store::build_rows(c)?;
-            let incs = if recover_requests {
-                store::incarnations(c)?
-            } else {
-                BTreeMap::new()
-            };
-            let mut due: Vec<(String, Option<(i64, u64)>)> = Vec::new();
+            let incs = store::incarnations(c)?;
+            let mut due: Vec<(String, BTreeMap<i64, BTreeSet<u64>>)> = Vec::new();
             for s in &specs2 {
                 // The split a build would apply now: a proposed one waits for its dry run.
                 let (s, _) = tier::effective_in(c, s, now)?;
                 let s = &s;
                 let runs = spec::snapshot(&entries, s).runs;
-                let row = rows.get(&s.id);
+                let live_inc = incs.get(&s.id).copied();
+                let row = rows
+                    .get(&s.id)
+                    .filter(|r| !r.state.incarnation.is_some_and(|old| live_inc != Some(old)));
                 let behind = match row {
                     None => true,
                     Some(r) => {
@@ -809,23 +895,16 @@ async fn derive_pending_inner(cx: &BuildCx, reason: &str, recover_requests: bool
                                 .any(|(f, run)| r.feed_runs.get(f).copied().unwrap_or(0) < *run)
                     }
                 };
-                let pending_req = if recover_requests
+                let mut pending_reqs: BTreeMap<i64, BTreeSet<u64>> = BTreeMap::new();
+                if recover_requests
                     && let Some(r) = row
-                    && let Some(&inc) = incs.get(&s.id)
+                    && let Some(inc) = live_inc
+                    && !r.state.pending_requests.is_empty()
                 {
-                    let done_seq = r
-                        .state
-                        .last_request
-                        .as_ref()
-                        .and_then(|o| store::parse_request_id(&o.id))
-                        .filter(|(i, _)| *i == inc)
-                        .map_or(0, |(_, seq)| seq);
-                    (r.state.next_request_id > done_seq).then_some((inc, r.state.next_request_id))
-                } else {
-                    None
-                };
-                if behind || pending_req.is_some() {
-                    due.push((s.id.clone(), pending_req));
+                    pending_reqs.insert(inc, r.state.pending_requests.clone());
+                }
+                if behind || !pending_reqs.is_empty() {
+                    due.push((s.id.clone(), pending_reqs));
                 }
             }
             let ids: HashSet<&str> = specs2.iter().map(|s| s.id.as_str()).collect();
@@ -840,14 +919,16 @@ async fn derive_pending_inner(cx: &BuildCx, reason: &str, recover_requests: bool
     for b in &gone {
         retire(cx, b).await?;
     }
-    for (b, pending_req) in &due {
+    let count = due.len();
+    for (b, pending_reqs) in due {
+        let force = !pending_reqs.is_empty();
         cx.compiler.request(
             cx,
-            b,
+            &b,
             Request {
                 reasons: [reason.to_string()].into(),
-                force: pending_req.is_some(),
-                request_seq: *pending_req,
+                force,
+                request_seqs: pending_reqs,
                 ..Request::default()
             },
             Priority::P0,
@@ -855,7 +936,7 @@ async fn derive_pending_inner(cx: &BuildCx, reason: &str, recover_requests: bool
     }
     // A changed tier or `hot_max_mib` is dry run as soon as it is seen (bundles.md §2 Tiering).
     tier::submit_dry_runs(cx).await;
-    Ok(due.len())
+    Ok(count)
 }
 
 /// What start does after a stop that may have interrupted builds (README §2 Restarts): empties
@@ -1097,6 +1178,9 @@ pub struct BundleStatus {
     pub failed_at: Option<String>,
     /// A build is running or waiting.
     pub building: bool,
+    /// Live bundle incarnation as a decimal string (changes if the bundle is deleted and
+    /// recreated with the same id, allowing UI callers to settle obsolete `Build now` asks).
+    pub incarnation: Option<String>,
     /// Durable monotonic count of completed build attempts for this bundle incarnation
     /// (persisted across core restarts and cleared when the bundle retires).
     #[serde(default)]
@@ -1106,9 +1190,14 @@ pub struct BundleStatus {
     /// The effective definition hash targeted by the most recent completed build attempt
     /// (or the last committed build when no attempt hash was recorded and status is `ok`).
     pub attempt_definition_hash: Option<String>,
-    /// The most recently completed explicit `Build now` request and its terminal outcome,
-    /// preserved across subsequent automatic retries and core restarts.
-    pub last_request: Option<store::BuildRequestOutcome>,
+    /// The saved originating definition hash (`Spec::of`) that triggered the most recent
+    /// completed build attempt (differs from `attempt_definition_hash` while a tiering dry-run
+    /// hold applies the previous split).
+    pub attempt_saved_definition_hash: Option<String>,
+    /// Recent completed explicit `Build now` attempts and their terminal outcomes, preserved
+    /// across separate attempts, automatic retries, and core restarts.
+    #[serde(default)]
+    pub request_outcomes: Vec<store::BuildRequestOutcome>,
     /// The head core names (null: no edge bundle, or none yet).
     pub head: Option<String>,
     pub built_at: Option<String>,
@@ -1133,14 +1222,21 @@ fn has_browser_list(def: &crate::config::model::BundleDef) -> bool {
     })
 }
 
-/// Builds one [`BundleStatus`] view from its definition, durable `bundle_builds` row, busy mark,
-/// and open alert count without cloning or hashing other bundles.
+/// Builds one [`BundleStatus`] view from its definition, live incarnation, durable
+/// `bundle_builds` row, busy mark, and open alert count without cloning or hashing other bundles.
 pub(crate) fn status_from_row(
     def: &crate::config::model::BundleDef,
+    live_incarnation: Option<i64>,
     r: Option<&store::BuildRow>,
     building: bool,
     open_alerts: i64,
 ) -> BundleStatus {
+    let r = r.filter(|r| {
+        !r.state
+            .incarnation
+            .is_some_and(|old| live_incarnation != Some(old))
+    });
+    let inc_str = live_incarnation.map(|i| i.to_string());
     let built_definition_hash = r
         .filter(|r| !r.definition_hash.is_empty())
         .map(|r| r.definition_hash.clone());
@@ -1151,6 +1247,17 @@ pub(crate) fn status_from_row(
                 .then(|| built_definition_hash.clone())
                 .flatten()
         });
+    let attempt_saved_definition_hash = r.and_then(|r| r.state.attempt_saved_definition_hash.clone());
+    let request_outcomes = r
+        .map(|r| {
+            r.state
+                .request_outcomes
+                .iter()
+                .filter(|o| inc_str.as_deref().is_none_or(|live| o.incarnation == live))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
     BundleStatus {
         bundle: def.id.clone(),
         purpose: def.purpose.as_str().into(),
@@ -1158,10 +1265,12 @@ pub(crate) fn status_from_row(
         error: r.and_then(|r| r.error.clone()),
         failed_at: r.and_then(|r| r.failed_at.clone()),
         building,
+        incarnation: inc_str,
         attempt: r.map_or(0, |r| r.state.attempt),
         built_definition_hash,
         attempt_definition_hash,
-        last_request: r.and_then(|r| r.state.last_request.clone()),
+        attempt_saved_definition_hash,
+        request_outcomes,
         head: r.and_then(|r| r.head_id.clone()),
         built_at: r.and_then(|r| r.built_at.clone()),
         feed_runs: r.map(|r| r.feed_runs.clone()).unwrap_or_default(),
@@ -1177,17 +1286,18 @@ pub async fn statuses(cx: &BuildCx) -> anyhow::Result<Vec<BundleStatus>> {
     // committed `bundle_builds` row.
     let busy = cx.compiler.busy_bundles();
     let model = cx.config.model().await?;
-    let (rows, open) = cx
+    let (rows, incs, open) = cx
         .db
         .read(|c| {
             let rows = store::build_rows(c)?;
+            let incs = store::incarnations(c)?;
             let mut st = c.prepare(
                 "SELECT bundle_id, count(*) FROM alerts WHERE state = 'open' AND bundle_id IS NOT NULL GROUP BY bundle_id",
             )?;
             let open = st
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
                 .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
-            Ok::<_, anyhow::Error>((rows, open))
+            Ok::<_, anyhow::Error>((rows, incs, open))
         })
         .await?;
     Ok(model
@@ -1196,6 +1306,7 @@ pub async fn statuses(cx: &BuildCx) -> anyhow::Result<Vec<BundleStatus>> {
         .map(|d| {
             status_from_row(
                 d,
+                incs.get(&d.id).copied(),
                 rows.get(&d.id),
                 busy.contains(&d.id),
                 open.get(&d.id).copied().unwrap_or(0),
