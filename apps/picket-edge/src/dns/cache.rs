@@ -290,11 +290,11 @@ impl DnsCache {
         let Some(entry) = self.cache.get(key) else {
             return Lookup::Miss;
         };
-        // Fetched by work from before a flush, inserted while the flush ran: removed (unless a
-        // current entry replaced it meanwhile), so it stops counting toward the cache's size.
-        let epoch = self.epoch();
-        if entry.epoch != epoch {
-            self.cache.remove_if(key, |e| e.epoch != epoch);
+        // Fetched by work from before a flush, inserted while the flush ran: removed, so it stops
+        // counting toward the cache's size. Only this entry goes: a replacement inserted since
+        // (after further flushes, a newer epoch than the one read here) stays (issue #142).
+        if entry.epoch != self.epoch() {
+            self.remove_entry(key, &entry);
             return Lookup::Miss;
         }
         let age = entry.value.age_s(now);
@@ -305,9 +305,15 @@ impl DnsCache {
         if u64::from(age) < u64::from(ttl) + u64::from(stale_max_s) {
             Lookup::Expired { entry, age }
         } else {
-            self.cache.remove(key);
+            self.remove_entry(key, &entry);
             Lookup::Miss
         }
+    }
+
+    /// Removes `entry` from under `key` if it is still the one there: a lookup that read an entry
+    /// never removes a replacement another lookup inserted since.
+    fn remove_entry(&self, key: &KeyRef<'_>, entry: &Arc<Entry>) {
+        self.cache.remove_if(key, |e| Arc::ptr_eq(e, entry));
     }
 
     /// Inserts an answer that may be cached (edge.md §8) from work started since the last flush;
@@ -371,6 +377,50 @@ mod tests {
         );
         assert!(matches!(c.get(&key, Instant::now(), 0), Lookup::Fresh { .. }));
         assert_eq!(c.len(), 1);
+    }
+
+    /// Issue #142: a lookup that read an entry from before two flushes removes only that entry,
+    /// not a replacement a newer lookup inserted after the second flush.
+    #[test]
+    fn an_older_lookup_leaves_a_newer_replacement_after_successive_flushes() {
+        let c = DnsCache::new(CacheSettings::default());
+        let name = picket_wire::QName::from_text("www.example").unwrap();
+        let key = KeyRef::new(name.as_name(), 1, 1, false, false, "g", 0);
+        let old = Arc::new(Entry::new(value(), "old".into(), c.epoch()));
+        c.flush();
+        // Inserted while the first flush ran; the older lookup reads it and sees epoch 1.
+        c.cache.insert(key.to_owned(), Arc::clone(&old));
+        let read = c.cache.get(&key).unwrap();
+        assert!(Arc::ptr_eq(&read, &old) && read.epoch != c.epoch());
+        // Before it removes what it read, another flush runs and a newer lookup replaces it.
+        c.flush();
+        let new = Arc::new(Entry::new(value(), "new".into(), c.epoch()));
+        c.insert(key.to_owned(), Arc::clone(&new));
+        c.remove_entry(&key, &read);
+        match c.get(&key, Instant::now(), 0) {
+            Lookup::Fresh { entry, .. } => assert!(Arc::ptr_eq(&entry, &new)),
+            other => panic!("the newer entry was removed: {other:?}"),
+        }
+        // The stale entry itself still goes when read.
+        c.cache.insert(key.to_owned(), Arc::clone(&old));
+        assert!(matches!(c.get(&key, Instant::now(), 0), Lookup::Miss));
+        assert!(c.is_empty());
+    }
+
+    /// An expired lookup past `stale_max` removes the entry it read, not a refreshed replacement.
+    #[test]
+    fn a_lapsed_read_leaves_a_refreshed_replacement() {
+        let c = DnsCache::new(CacheSettings::default());
+        let name = picket_wire::QName::from_text("www.example").unwrap();
+        let key = KeyRef::new(name.as_name(), 1, 1, false, false, "g", 0);
+        let old = Arc::new(Entry::new(value(), "old".into(), c.epoch()));
+        c.insert(key.to_owned(), Arc::clone(&old));
+        let new = Arc::new(Entry::new(value(), "new".into(), c.epoch()));
+        c.insert(key.to_owned(), Arc::clone(&new));
+        c.remove_entry(&key, &old);
+        assert_eq!(c.len(), 1);
+        c.remove_entry(&key, &new);
+        assert!(c.is_empty());
     }
 
     /// #153 §3.6: how long an expired entry stays servable is the caller's `stale_max_s` (a

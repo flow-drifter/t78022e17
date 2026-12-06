@@ -587,6 +587,9 @@ impl UpstreamPool {
         }
     }
 
+    /// Picks an upstream the query hasn't tried and admits it. One that was selectable but
+    /// refuses admission (another lookup took its half-open probe slot meanwhile) is passed over
+    /// for the rest; `None` only once no eligible upstream admits the query (issue #142).
     fn pick(
         &self,
         g: &Group,
@@ -599,23 +602,40 @@ impl UpstreamPool {
             .iter()
             .filter(|u| !tried.contains(&u.id) && exclude != Some(&u.id) && u.breaker.selectable(now))
             .collect();
-        let chosen = match g.strategy {
-            GroupStrategy::Failover => candidates.first().copied(),
-            GroupStrategy::Fastest => match candidates.len() {
-                0 => None,
-                1 => candidates.first().copied(),
-                n => {
-                    let a = rand::random_range(0..n);
-                    let mut b = rand::random_range(0..n - 1);
-                    if b >= a {
-                        b += 1;
+        Self::choose(g.strategy, candidates, |u| u.breaker.admit(now))
+    }
+
+    /// Chooses among `candidates` by `strategy` until `admit` takes one, dropping each it refuses.
+    fn choose(
+        strategy: GroupStrategy,
+        mut candidates: smallvec::SmallVec<[&Arc<Upstream>; 8]>,
+        mut admit: impl FnMut(&Upstream) -> Option<bool>,
+    ) -> Option<(Arc<Upstream>, bool)> {
+        loop {
+            let i = match strategy {
+                GroupStrategy::Failover => 0,
+                GroupStrategy::Fastest => match candidates.len() {
+                    0 | 1 => 0,
+                    n => {
+                        let a = rand::random_range(0..n);
+                        let mut b = rand::random_range(0..n - 1);
+                        if b >= a {
+                            b += 1;
+                        }
+                        if candidates[a].score() <= candidates[b].score() {
+                            a
+                        } else {
+                            b
+                        }
                     }
-                    let (ua, ub) = (candidates[a], candidates[b]);
-                    Some(if ua.score() <= ub.score() { ua } else { ub })
-                }
-            },
-        }?;
-        chosen.breaker.admit(now).map(|probe| (Arc::clone(chosen), probe))
+                },
+            };
+            let chosen = *candidates.get(i)?;
+            if let Some(probe) = admit(chosen) {
+                return Some((Arc::clone(chosen), probe));
+            }
+            candidates.remove(i);
+        }
     }
 
     async fn attempt(
@@ -1232,6 +1252,55 @@ mod tests {
             u64::from(BREAKER_FAILURES)
         );
         assert!(!u.healthy(), "undecodable answers count against it");
+    }
+
+    /// Issue #142: when another lookup takes a half-open upstream's probe slot between selection
+    /// and admission, the remaining eligible upstreams are tried; nothing is picked only once
+    /// every eligible choice refuses.
+    #[test]
+    fn a_probe_taken_by_another_lookup_moves_on_to_the_remaining_upstreams() {
+        let (logs, _rx) = crate::logs::LogProducer::new("b".into(), Arc::default());
+        let pool = UpstreamPool::new(Metrics::new(), Conditions::new(logs));
+        let cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
+            "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
+            "listeners": [],
+            "upstreams": {
+                "u": {"protocol": "udp", "ip": "127.0.0.1", "port": 5399},
+                "v": {"protocol": "udp", "ip": "127.0.0.1", "port": 5398},
+            },
+            "upstream_groups": {"g": {"upstreams": ["u", "v"], "strategy": "failover"}},
+        }))
+        .unwrap();
+        assert!(pool.configure(&cfg).is_empty());
+        let ups = pool.upstreams.load();
+        let (u, v) = (Arc::clone(&ups["u"]), Arc::clone(&ups["v"]));
+        let past = Instant::now()
+            .checked_sub(BREAKER_OPEN_MAX + Duration::from_secs(1))
+            .unwrap();
+        for _ in 0..BREAKER_FAILURES {
+            u.breaker.failure(past);
+        }
+        let now = Instant::now();
+        assert!(u.breaker.selectable(now), "u is half-open, its probe slot free");
+        // Another lookup takes u's probe after this one selected u, before it admits.
+        let racing = |x: &Upstream| {
+            if x.id == u.id {
+                assert_eq!(u.breaker.admit(now), Some(true), "the other lookup's probe");
+            }
+            x.breaker.admit(now)
+        };
+        for strategy in [GroupStrategy::Failover, GroupStrategy::Fastest] {
+            let (picked, probe) = UpstreamPool::choose(strategy, smallvec::smallvec![&u, &v], racing)
+                .expect("v is still eligible");
+            assert!(picked.id == v.id && !probe);
+            u.breaker.release_probe();
+        }
+        // With u the only eligible choice, the lookup finds nothing.
+        assert!(UpstreamPool::choose(GroupStrategy::Failover, smallvec::smallvec![&u], racing).is_none());
+        // Every eligible choice refusing exhausts the candidates.
+        assert!(
+            UpstreamPool::choose(GroupStrategy::Fastest, smallvec::smallvec![&u, &v], |_| None).is_none()
+        );
     }
 
     /// edge.md §6 Health: an open breaker whose time is up takes one probe but stays unhealthy
