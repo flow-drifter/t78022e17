@@ -1558,11 +1558,11 @@ async fn live_window() {
             };
             let window_end_us = clock_origin.elapsed().as_micros() as u64;
             let elapsed = at.elapsed();
-            assert_child_alive(&mut child, &format!("{variant} rep {rep}"));
             let proc_cpu1_ns = capture_process_cpu_ns(pid).unwrap_or_else(|e| {
                 panic!("{variant} rep {rep}: end process CPU clock read failed: {e}")
             });
             let cpu1 = proc_values(pid);
+            assert_child_alive(&mut child, &format!("{variant} rep {rep}"));
             let host1 = host_cpu_ticks();
             done.store(true, Ordering::Relaxed);
             let peak_rss_kib = sampler.join().unwrap().max(cpu0.0).max(cpu1.0);
@@ -1871,11 +1871,11 @@ async fn rich_activation_cpu() {
                 core.changed(&o2);
                 wait_applied(&socket, &o2, "b", &id2).await;
                 let wall = t0.elapsed().as_secs_f64() * 1000.0;
-                assert_child_alive(&mut child, &format!("{fixture} {upd_kind} rep {rep}"));
                 let c1 = proc_values(pid).1;
                 let sc1 = capture_process_cpu_ns(pid).unwrap_or_else(|e| {
                     panic!("{fixture} {upd_kind} rep {rep}: end process CPU clock failed: {e}")
                 });
+                assert_child_alive(&mut child, &format!("{fixture} {upd_kind} rep {rep}"));
                 act_wall_ms.push(wall);
                 act_cpu_ms.push((c1 - c0) as f64 / hz * 1000.0);
                 let delta = process_cpu_window_ms(sc0, sc1).unwrap_or_else(|e| {
@@ -2821,8 +2821,8 @@ async fn regression_live_child_process_cpu_clock_and_ssd_scratch_isolation() {
     let o2 = core.set_config(&cfg(&id2));
     core.changed(&o2);
     wait_applied(&socket, &o2, "b", &id2).await;
-    assert_child_alive(&mut child, "live_reg");
     let sc1 = capture_process_cpu_ns(pid).expect("end child process CPU clock");
+    assert_child_alive(&mut child, "live_reg");
     let ms = process_cpu_window_ms(sc0, sc1).expect("process CPU clock delta");
     eprintln!("live child process CPU clock delta={ms:.3}ms");
     assert!(ms > 0.0, "expected positive CPU time during live activation, got {ms}");

@@ -87,7 +87,7 @@ pub fn self_cpu_ns() -> io::Result<u64> {
 }
 
 /// Returns total CPU time in nanoseconds consumed by process `pid` across all live and retired
-/// threads. Fails closed if `pid == 0`, overflows `pid_t`, does not exist (`ESRCH`), or is not
+/// threads. Fails closed if `pid == 0`, cannot be encoded in a Linux CPU clock ID, does not exist (`ESRCH`), or is not
 /// readable (`EPERM`).
 pub fn process_cpu_ns(pid: u32) -> io::Result<u64> {
     if pid == 0 {
@@ -96,9 +96,14 @@ pub fn process_cpu_ns(pid: u32) -> io::Result<u64> {
             "process_cpu_ns requires a non-zero pid (use self_cpu_ns for the calling process)",
         ));
     }
-    let raw_pid = i32::try_from(pid)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("pid {pid} exceeds i32::MAX")))?;
-    imp::read_cpu_ns(raw_pid)
+    // Dynamic Linux CPU clocks use a signed clock ID with three low bits for the clock type.
+    if pid > (i32::MAX as u32 >> 3) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("pid {pid} does not fit a process CPU clock ID"),
+        ));
+    }
+    imp::read_cpu_ns(pid as i32)
 }
 
 /// Computes elapsed CPU time in milliseconds between two readings from [`self_cpu_ns`] or
@@ -144,6 +149,12 @@ mod tests {
     fn rejects_zero_pid_and_clock_regression() {
         let err = process_cpu_ns(0).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let alias = std::process::id() + (1 << 29);
+        assert_eq!(
+            process_cpu_ns(alias).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
 
         let err = cpu_delta_ms(100, 99).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
