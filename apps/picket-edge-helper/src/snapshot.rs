@@ -160,19 +160,20 @@ impl<B: Backend + ?Sized> Ctx<'_, B> {
         Self::remaining_secs(self.mono_start, start, t_s, self.b.mono())
     }
 
-    /// Classifies unresolved entries when giving up on a batch: entries whose remaining TTL was
-    /// consumed by the final unsuccessful attempt (`< 1 s` left with full `Duration` precision)
-    /// are counted as `skipped` (expired), and only entries still having `>= 1 s` left are
-    /// counted as `failed`.
-    fn account_unresolved(&mut self, start: Duration, pending: &mut Vec<(&'static str, Elem, u32)>) {
-        let now = self.b.mono();
-        for (_, _, t_s) in pending.drain(..) {
-            if Self::remaining_secs(self.mono_start, start, t_s, now).is_none() {
-                self.report.skipped += 1;
-            } else {
-                self.report.failed += 1;
-            }
+    /// Called for a nonempty retry, after filtering out entries that expired during the previous call.
+    fn begin_retry(&mut self, attempts: usize, previous_resolved: usize) -> bool {
+        if (attempts > 1 && previous_resolved == 0)
+            || self.total_retries >= MAX_TOTAL_RETRIES
+            || self.recovery_spent >= self.recovery_budget
+        {
+            self.transport_aborted = true;
+            return false;
         }
+        if attempts > MAX_BATCH_RETRIES {
+            return false;
+        }
+        self.total_retries += 1;
+        true
     }
 
     /// Flushes buffered entries with per-chunk re-aging (after socket open/negotiation and prior
@@ -194,7 +195,8 @@ impl<B: Backend + ?Sized> Ctx<'_, B> {
         let mut pending = std::mem::take(&mut self.batch);
         let mut live: Vec<(&'static str, Elem, u32)> = Vec::with_capacity(pending.len());
         let mut ops: Vec<AgedAddOp> = Vec::with_capacity(pending.len());
-        let mut batch_retries = 0usize;
+        let mut attempts = 0;
+        let mut previous_resolved = 0;
 
         loop {
             let now = self.b.mono();
@@ -212,7 +214,7 @@ impl<B: Backend + ?Sized> Ctx<'_, B> {
             if ops.is_empty() {
                 break;
             }
-            if self.transport_aborted {
+            if self.transport_aborted || (attempts > 0 && !self.begin_retry(attempts, previous_resolved)) {
                 self.report.failed += ops.len();
                 break;
             }
@@ -248,7 +250,7 @@ impl<B: Backend + ?Sized> Ctx<'_, B> {
                     }
                 }
             }
-            if batch_retries > 0 {
+            if attempts > 0 {
                 // Recovery retries count in full against the transport-recovery budget.
                 self.recovery_spent = self.recovery_spent.saturating_add(attempt_dur);
             } else if !pending.is_empty() {
@@ -266,25 +268,8 @@ impl<B: Backend + ?Sized> Ctx<'_, B> {
                 break;
             }
 
-            let restore_budget_left =
-                self.total_retries < MAX_TOTAL_RETRIES && self.recovery_spent < self.recovery_budget;
-            let can_retry = batch_retries < MAX_BATCH_RETRIES && restore_budget_left;
-            if (batch_retries > 0 && socket_resolved == 0) || !restore_budget_left {
-                // Fresh socket made zero progress, or restore-wide transport recovery budget ran
-                // out while transport is still failing: abort further transport calls so
-                // persistent or recurring partial outages do not pay a timeout per batch.
-                self.transport_aborted = true;
-                self.account_unresolved(start, &mut pending);
-                break;
-            }
-            if !can_retry {
-                // Only this batch's retry cap was hit while restore-wide budget remains: leave
-                // `transport_aborted` clear so subsequent healthy batches can still restore.
-                self.account_unresolved(start, &mut pending);
-                break;
-            }
-            batch_retries += 1;
-            self.total_retries += 1;
+            attempts += 1;
+            previous_resolved = socket_resolved;
         }
         pending.clear();
         self.batch = pending;
@@ -965,6 +950,46 @@ mod tests {
                 clock_earlier: false,
             }
         );
+    }
+
+    #[test]
+    fn entries_expiring_before_a_retry_leave_the_retry_budget_for_live_entries() {
+        let b = FakeBackend::new();
+        make_timed_set(
+            &b,
+            sets::PICKET_G4,
+            SetType::HashIp,
+            SetFamily::Inet,
+            sets::MAXELEM,
+        );
+        let batches = MAX_TOTAL_RETRIES as u32;
+        let rows = BATCH as u32;
+        let mut entries = Vec::new();
+        for batch in 0..batches {
+            // The first attempt for this batch ends at the entry's original expiry.
+            entries.extend(g4_entries_json(batch * rows, rows, batch + 1));
+        }
+        entries.extend(g4_entries_json(batches * rows, rows + 1, 120));
+        let body = format!(r#"{{"set":"picket-g4","entries":[{}]}}"#, entries.join(","));
+        write_snap_json(&b, b.wall_ms(), &body);
+        {
+            let mut st = b.st();
+            st.uptime = Some(Duration::ZERO);
+            st.add_ctl_delay = Duration::from_secs(1);
+            st.ctl_log = Some(Vec::new());
+            for _ in 0..=batches {
+                st.add_ctl_faults.push_back((0, IpsetError::Timeout));
+            }
+        }
+        let rep = restore(&b, &[sets::PICKET_G4]).unwrap();
+        assert_eq!(rep.skipped, MAX_TOTAL_RETRIES * BATCH);
+        assert_eq!(
+            rep.restored,
+            BATCH + 1,
+            "the live batch retries, then the last row restores"
+        );
+        assert_eq!(rep.failed, 0);
+        assert_eq!(b.st().ctl_log.as_ref().unwrap().len(), MAX_TOTAL_RETRIES + 3);
     }
 
     #[test]

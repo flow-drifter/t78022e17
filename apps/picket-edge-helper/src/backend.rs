@@ -206,7 +206,7 @@ impl Backend for RealBackend {
             return Vec::new();
         }
         let origin = self.origin;
-        let mut g = self.ctl.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.ctl.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let sock = match g.take() {
             Some(s) => s,
             None => match NetlinkIpset::open() {
