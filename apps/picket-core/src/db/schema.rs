@@ -8,7 +8,10 @@
 //! replaced by a new one (`picket-core init`). An instance backup restores only into a release of
 //! its own schema version (decision record 0240); nothing carries a configuration across versions.
 //! A missing `metrics.db` is created empty: it only holds chart data, which a recovery leaves out
-//! too.
+//! too. It is built whole under another name and renamed into place ([`publish_metrics`]), so a
+//! start that stops part way never leaves a `metrics.db` without its schema; one that holds no
+//! schema at all (no table, index or version: an older start stopped between creating the file
+//! and its schema) is demonstrably empty and is replaced the same way rather than refused.
 //!
 //! **Changing a schema:** edit [`CORE`]'s or [`METRICS`]'s SQL and bump its version. Tables are
 //! `STRICT` (a test checks it), and `tests` lists every table, so a table added or dropped shows
@@ -150,22 +153,103 @@ pub fn check(opts: &DbOptions, s: &Schema) -> Result<(), ExitError> {
 }
 
 /// Checks `core.db` and `metrics.db` in `data_dir` before core opens them ([`check`]): a missing
-/// or other-version `core.db` exits 78, as does an other-version `metrics.db`; a missing
-/// `metrics.db` is created empty.
+/// or other-version `core.db` exits 78, as does an other-version `metrics.db`; a missing or
+/// demonstrably empty `metrics.db` is replaced by a new one ([`publish_metrics`]).
 pub fn check_databases(data_dir: &Path) -> Result<(), ExitError> {
     check_core(data_dir)?;
     let metrics = DbOptions::metrics(data_dir);
-    if !metrics
-        .path
-        .try_exists()
-        .map_err(|e| ExitError::config(format!("cannot check {}: {e}", metrics.path.display())))?
-    {
+    let cannot = |what: &str, e: anyhow::Error| {
+        ExitError::config(format!("cannot {what} {}: {e:#}", metrics.path.display()))
+    };
+    let exists = metrics.path.try_exists().map_err(|e| cannot("check", e.into()))?;
+    let replace = if !exists {
         tracing::warn!(path = %metrics.path.display(), "metrics.db is missing; creating it empty");
-        crate::util::write_private_new(&metrics.path, b"")
-            .and_then(|()| create_fresh(&metrics, &METRICS))
-            .map_err(|e| ExitError::config(format!("cannot create {}: {e:#}", metrics.path.display())))?;
+        true
+    } else if holds_no_schema(&metrics.path).map_err(|e| cannot("read", e))? {
+        tracing::warn!(path = %metrics.path.display(), "metrics.db holds no schema; creating it again");
+        true
+    } else {
+        false
+    };
+    if replace {
+        publish_metrics(&metrics).map_err(|e| cannot("create", e))?;
     }
     check(&metrics, &METRICS)
+}
+
+/// Whether the database file at `path` holds no schema ([`is_empty`]), read through SQLite so
+/// a journal or WAL it left is applied first. The connection is closed on return.
+fn holds_no_schema(path: &Path) -> Result<bool> {
+    let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
+    let empty = is_empty(&conn)?;
+    conn.close().map_err(|(_, e)| e)?;
+    Ok(empty)
+}
+
+/// The files SQLite keeps beside the database `path`.
+fn side_files(path: &Path) -> [std::path::PathBuf; 3] {
+    ["-wal", "-shm", "-journal"].map(|s| {
+        let mut p = path.as_os_str().to_owned();
+        p.push(s);
+        p.into()
+    })
+}
+
+/// Removes `path` if it is there.
+fn remove_if_present(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("remove {}", path.display())),
+    }
+}
+
+/// Builds a new `metrics.db` whole under another name in its directory (0600, schema created,
+/// WAL checkpointed into it and closed, fsynced), then renames it over `opts.path` and fsyncs
+/// the directory. A start that stops before the rename leaves the old file (missing, or holding
+/// no schema), so the next start builds it again; the build file it left is removed first. The
+/// old file holds nothing ([`holds_no_schema`]), so its side files go before the rename: SQLite
+/// must not apply an old WAL to the new file.
+fn publish_metrics(opts: &DbOptions) -> Result<()> {
+    let dir = opts.path.parent().context("metrics.db has no directory")?;
+    let mut name = opts
+        .path
+        .file_name()
+        .context("metrics.db has no name")?
+        .to_owned();
+    name.push(".init");
+    let build = DbOptions {
+        path: dir.join(name),
+        ..opts.clone()
+    };
+    remove_if_present(&build.path)?;
+    for p in side_files(&build.path) {
+        remove_if_present(&p)?;
+    }
+    // Created 0600 first, whatever the umask: SQLite gives its WAL and SHM the file's mode.
+    crate::util::write_private_new(&build.path, b"")?;
+    {
+        let mut conn = open_connection(&build, build.writer_cache_kib)?;
+        create(&mut conn, &METRICS)?;
+        let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        if busy != 0 {
+            bail!("cannot checkpoint {}", build.path.display());
+        }
+        conn.close().map_err(|(_, e)| e)?;
+    }
+    // Checkpointed: whatever side file the close left holds nothing.
+    for p in side_files(&build.path) {
+        remove_if_present(&p)?;
+    }
+    std::fs::File::open(&build.path)
+        .and_then(|f| f.sync_all())
+        .with_context(|| format!("fsync {}", build.path.display()))?;
+    for p in side_files(&opts.path) {
+        remove_if_present(&p)?;
+    }
+    std::fs::rename(&build.path, &opts.path)
+        .with_context(|| format!("rename {} to {}", build.path.display(), opts.path.display()))?;
+    crate::util::fsync_dir(dir)
 }
 
 /// `core.db` alone, as [`check_databases`] checks it: what an instance backup holds.
@@ -2040,5 +2124,78 @@ mod tests {
         assert_eq!(e.code, 78);
         assert!(e.message.contains("missing"), "{}", e.message);
         assert!(!core.path.exists(), "the check never creates core.db");
+    }
+
+    /// The files a fully initialized `metrics.db` has: its version, every table,
+    /// `auto_vacuum = INCREMENTAL`, mode 0600, and no build file left beside it.
+    fn assert_published(dir: &Path, metrics: &DbOptions) {
+        use std::os::unix::fs::PermissionsExt;
+        let c = Connection::open(&metrics.path).unwrap();
+        assert_eq!(user_version(&c).unwrap(), METRICS.version);
+        assert_eq!(tables(&c).len(), METRICS_TABLES.len());
+        let av: i64 = c.query_row("PRAGMA auto_vacuum", [], |r| r.get(0)).unwrap();
+        assert_eq!(av, 2);
+        let mode = std::fs::metadata(&metrics.path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let left: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("metrics.db.init"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// Item 10 of #140: a start that stopped while it created `metrics.db` (an empty file, or
+    /// one SQLite set up with no schema yet, or a build file never renamed) is resumed; a file
+    /// with any schema object, or one that isn't a database, is refused and left as it is.
+    #[test]
+    fn an_interrupted_metrics_db_creation_is_resumed() {
+        let d = tempfile::tempdir().unwrap();
+        let (_, metrics) = fresh(d.path());
+
+        // The file created, the schema never.
+        std::fs::remove_file(&metrics.path).unwrap();
+        crate::util::write_private_new(&metrics.path, b"").unwrap();
+        check_databases(d.path()).unwrap();
+        assert_published(d.path(), &metrics);
+
+        // The file set up by SQLite (WAL, auto_vacuum), the schema never.
+        std::fs::remove_file(&metrics.path).unwrap();
+        crate::util::write_private_new(&metrics.path, b"").unwrap();
+        drop(open_connection(&metrics, 1024).unwrap());
+        assert!(std::fs::metadata(&metrics.path).unwrap().len() > 0);
+        check_databases(d.path()).unwrap();
+        assert_published(d.path(), &metrics);
+
+        // A build stopped before its rename: its files go, the old file stays until replaced.
+        std::fs::remove_file(&metrics.path).unwrap();
+        let build = d.path().join("metrics.db.init");
+        std::fs::write(&build, b"half a database").unwrap();
+        std::fs::write(d.path().join("metrics.db.init-wal"), b"stale").unwrap();
+        check_databases(d.path()).unwrap();
+        assert_published(d.path(), &metrics);
+
+        // Any schema object at version 0: not empty, refused and left alone.
+        std::fs::remove_file(&metrics.path).unwrap();
+        crate::util::write_private_new(&metrics.path, b"").unwrap();
+        Connection::open(&metrics.path)
+            .unwrap()
+            .execute_batch("CREATE TABLE kept(x INTEGER)")
+            .unwrap();
+        let e = check_databases(d.path()).unwrap_err();
+        assert_eq!(e.code, 78);
+        let c = Connection::open(&metrics.path).unwrap();
+        assert!(c.prepare("SELECT x FROM kept").is_ok());
+        drop(c);
+
+        // Not a database: refused, left alone.
+        std::fs::remove_file(&metrics.path).unwrap();
+        std::fs::write(&metrics.path, b"not a database, just some bytes in a file....").unwrap();
+        let e = check_databases(d.path()).unwrap_err();
+        assert_eq!(e.code, 78);
+        assert_eq!(
+            std::fs::read(&metrics.path).unwrap(),
+            b"not a database, just some bytes in a file...."
+        );
     }
 }

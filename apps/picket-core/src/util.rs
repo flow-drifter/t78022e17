@@ -110,6 +110,47 @@ pub fn ensure_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// [`ensure_dir`] for a directory whose files rows will name: each directory this creates gets
+/// mode 0750 and its parent is fsynced, and so is `path`'s own parent even when `path` was
+/// already there (another thread, or a run that stopped before its fsync, may have created
+/// it). After this returns, a crash cannot lose `path`'s entry, so a commit that names a file
+/// renamed into it (then the directory fsynced) never names a file a crash took away.
+pub fn ensure_dir_durable(path: &Path) -> Result<()> {
+    // The missing levels, deepest first.
+    let mut missing = Vec::new();
+    let mut p = path;
+    loop {
+        match fs::metadata(p) {
+            Ok(m) if m.is_dir() => break,
+            Ok(_) => anyhow::bail!("{} exists and is not a directory", p.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(p);
+                p = p
+                    .parent()
+                    .with_context(|| format!("{} has no parent", path.display()))?;
+            }
+            Err(e) => return Err(e).with_context(|| format!("stat {}", p.display())),
+        }
+    }
+    // The last level's parent is fsynced below when it was there already.
+    let created_none = missing.is_empty();
+    for d in missing.into_iter().rev() {
+        match fs::create_dir(d) {
+            Ok(()) => fs::set_permissions(d, fs::Permissions::from_mode(0o750))
+                .with_context(|| format!("chmod {}", d.display()))?,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    && fs::metadata(d).is_ok_and(|m| m.is_dir()) => {}
+            Err(e) => return Err(e).with_context(|| format!("create {}", d.display())),
+        }
+        fsync_dir(d.parent().context("directory has no parent")?)?;
+    }
+    if created_none {
+        fsync_dir(path.parent().context("directory has no parent")?)?;
+    }
+    Ok(())
+}
+
 const ALNUM: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
 
 /// A random password of `len` characters from an unambiguous alphanumeric alphabet (no 0/O,
@@ -280,5 +321,23 @@ mod tests {
         let file = d.path().join("not-a-dir");
         fs::write(&file, b"hello").unwrap();
         assert!(ensure_dir(&file).is_err());
+    }
+
+    #[test]
+    fn ensure_dir_durable_creates_every_level() {
+        let d = tempfile::tempdir().unwrap();
+        let leaf = d.path().join("a").join("b").join("c");
+        ensure_dir_durable(&leaf).unwrap();
+        for p in [d.path().join("a"), d.path().join("a/b"), leaf.clone()] {
+            let m = fs::metadata(&p).unwrap();
+            assert!(m.is_dir());
+            assert_eq!(m.permissions().mode() & 0o777, 0o750, "{}", p.display());
+        }
+        // Already there: nothing to create, its entry is still made durable.
+        ensure_dir_durable(&leaf).unwrap();
+        let file = d.path().join("f");
+        fs::write(&file, b"x").unwrap();
+        assert!(ensure_dir_durable(&file).is_err());
+        assert!(ensure_dir_durable(&file.join("below")).is_err());
     }
 }

@@ -29,6 +29,12 @@
 //! before the commit that would have registered it (a compiler's or verdict set's build, an edge
 //! release's registration); its run's own cleanup never came, and a later
 //! one need not name the same bytes (a core upgraded after such a crash offers another release).
+//! The sweep reads the store a bounded batch at a time, so its memory does not grow with the
+//! number of files.
+//!
+//! **Durability.** A blob's prefix directory is made durable before the file goes in
+//! ([`crate::util::ensure_dir_durable`]), and the directory is fsynced after the rename, so a
+//! row committed afterwards never names a file a crash can lose.
 
 use std::path::{Path, PathBuf};
 
@@ -178,8 +184,7 @@ fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
 
 /// Moves the finished file `tmp` (under `staging/`, synced) into the store at `dst`.
 fn place(tmp: &Path, dst: &Path) -> Result<()> {
-    let dir = dst.parent().context("blob dir")?;
-    crate::util::ensure_dir(dir)?;
+    let dir = prefix_dir(dst)?;
     if let Err(e) = std::fs::rename(tmp, dst) {
         #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
         let _ = std::fs::remove_file(tmp);
@@ -238,27 +243,10 @@ pub fn put(tx: &Transaction<'_>, data_dir: &Path, kind: &str, bytes: &[u8]) -> R
 pub fn write_file(data_dir: &Path, bytes: &[u8]) -> Result<String> {
     let b3 = picket_api::ids::object_id(bytes);
     let p = path(data_dir, &b3)?;
-    let matches = || -> std::io::Result<bool> {
-        let mut file = std::fs::File::open(&p)?;
-        if file.metadata()?.len() != bytes.len() as u64 {
-            return Ok(false);
-        }
-        let mut hash = blake3::Hasher::new();
-        hash.update_reader(&mut file)?;
-        Ok(hash.finalize().to_hex().as_str() == b3)
-    };
-    match matches() {
-        Ok(true) => return Ok(b3),
-        Ok(false) => {}
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-            ) => {}
-        Err(e) => return Err(e.into()),
+    if existing_matches(&p, &b3, bytes.len() as u64)?.is_some() {
+        return Ok(b3);
     }
-    let dir = p.parent().context("blob dir")?;
-    crate::util::ensure_dir(dir)?;
+    let dir = prefix_dir(&p)?;
     let staging = data_dir.join("staging");
     crate::util::ensure_dir(&staging)?;
     let tmp = staging.join(format!("blob-{}-{}.tmp", &b3[..16], crate::util::random_hex(8)));
@@ -278,18 +266,57 @@ pub fn register_named(tx: &Transaction<'_>, b3: &str, kind: &str, size: u64) -> 
     register(tx, b3, kind, size)
 }
 
+/// Creates the prefix directory of the blob file `dst` when missing, durably
+/// ([`crate::util::ensure_dir_durable`]): a row committed after a file is renamed into it (and
+/// the directory fsynced) never names a file a crash can lose with its directory.
+fn prefix_dir(dst: &Path) -> Result<&Path> {
+    let dir = dst.parent().context("blob dir")?;
+    crate::util::ensure_dir_durable(dir)?;
+    Ok(dir)
+}
+
+/// The size of the file at the blob path `p` when it holds `b3`'s bytes, at most `max` of
+/// them; `None` when it holds other bytes, is missing or unreadable (a writer replaces it with
+/// verified bytes). Other filesystem errors (a symlink loop) propagate.
+fn existing_matches(p: &Path, b3: &str, max: u64) -> Result<Option<u64>> {
+    let check = || -> std::io::Result<Option<u64>> {
+        let mut file = std::fs::File::open(p)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() > max {
+            return Ok(None);
+        }
+        let mut hash = blake3::Hasher::new();
+        hash.update_reader(&mut file)?;
+        Ok((hash.finalize().to_hex().as_str() == b3).then_some(meta.len()))
+    };
+    match check() {
+        Ok(found) => Ok(found),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e).with_context(|| format!("check {}", p.display())),
+    }
+}
+
 /// Streams the file at `src` into the blob store as `expected` (its BLAKE3), through
 /// `staging/` (emptied at every start), checking the hash and the size bound before the rename,
-/// so the store never holds a partial or different file. Filesystem only: register it with
-/// [`register`]. Returns the size.
+/// so the store never holds a partial or different file. A file already at `expected`'s path is
+/// reused only when its bytes hash to `expected`: one with other bytes (a damaged disk, a hand
+/// edit, the same length or not) is replaced by `src`'s verified copy, or, when `src` fails its
+/// check too, the error is returned and the caller offers nothing. Filesystem only: register it
+/// with [`register`]. Returns the size.
 pub fn copy_in(data_dir: &Path, src: &Path, expected: &str, max: u64) -> Result<u64> {
     use std::io::{Read, Write};
     let dst = path(data_dir, expected)?;
-    if let Ok(m) = std::fs::metadata(&dst) {
-        return Ok(m.len());
+    if let Some(len) = existing_matches(&dst, expected, max)? {
+        return Ok(len);
     }
-    let dir = dst.parent().context("blob dir")?;
-    crate::util::ensure_dir(dir)?;
+    let dir = prefix_dir(&dst)?;
     let staging = data_dir.join("staging");
     crate::util::ensure_dir(&staging)?;
     let tmp = staging.join(format!(
@@ -420,38 +447,67 @@ pub fn info(c: &rusqlite::Connection, b3: &str) -> Result<Option<(String, u64, S
     .optional()?)
 }
 
-fn list_blob_files(root: &Path) -> Vec<(String, PathBuf)> {
-    let Ok(dirs) = std::fs::read_dir(root) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for d in dirs.flatten() {
-        if !d.file_type().is_ok_and(|t| t.is_dir()) {
-            continue;
-        }
-        let Some(prefix) = d.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        if prefix.len() != 2 {
-            continue;
-        }
-        let Ok(entries) = std::fs::read_dir(d.path()) else {
-            continue;
-        };
-        for e in entries.flatten() {
-            let name = e.file_name();
-            let Some(name) = name.to_str() else { continue };
-            // Only what this store names `blobs/<b3[0:2]>/<b3>`, or a feed file's `<b3>.gz`.
-            let b3 = name.strip_suffix(GZ).unwrap_or(name);
-            if picket_api::ids::is_object_id(b3)
-                && b3.starts_with(&prefix)
-                && e.file_type().is_ok_and(|t| t.is_file())
-            {
-                out.push((b3.to_string(), e.path()));
-            }
+/// How many files the start sweep holds at once: its memory stays bounded whatever the store
+/// holds, every file registered or not.
+const SWEEP_BATCH: usize = 1024;
+
+/// The store's files, what it names `blobs/<b3[0:2]>/<b3>` or a feed file's `<b3>.gz`, read a
+/// batch at a time ([`Self::next_batch`]) from the open directories, never listed whole.
+struct BlobFiles {
+    prefixes: Option<std::fs::ReadDir>,
+    current: Option<(String, std::fs::ReadDir)>,
+}
+
+impl BlobFiles {
+    fn new(root: &Path) -> Self {
+        Self {
+            prefixes: std::fs::read_dir(root).ok(),
+            current: None,
         }
     }
-    out
+
+    /// Up to `n` more files with their blob ids; empty once the walk is done. A file removed
+    /// after it was returned does not disturb the rest of the walk.
+    fn next_batch(&mut self, n: usize) -> Vec<(String, PathBuf)> {
+        let mut out = Vec::new();
+        while out.len() < n {
+            if let Some((prefix, entries)) = self.current.as_mut() {
+                match entries.next() {
+                    Some(Ok(e)) => {
+                        let name = e.file_name();
+                        let Some(name) = name.to_str() else { continue };
+                        let b3 = name.strip_suffix(GZ).unwrap_or(name);
+                        if picket_api::ids::is_object_id(b3)
+                            && b3.starts_with(prefix.as_str())
+                            && e.file_type().is_ok_and(|t| t.is_file())
+                        {
+                            out.push((b3.to_string(), e.path()));
+                        }
+                    }
+                    Some(Err(_)) => {}
+                    None => self.current = None,
+                }
+                continue;
+            }
+            let Some(d) = self.prefixes.as_mut().and_then(Iterator::next) else {
+                break;
+            };
+            let Ok(d) = d else { continue };
+            if !d.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let Some(prefix) = d.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if prefix.len() != 2 {
+                continue;
+            }
+            if let Ok(entries) = std::fs::read_dir(d.path()) {
+                self.current = Some((prefix, entries));
+            }
+        }
+        out
+    }
 }
 
 fn unnamed_files(c: &rusqlite::Connection, files: Vec<(String, PathBuf)>) -> Result<Vec<PathBuf>> {
@@ -481,24 +537,43 @@ fn remove_unnamed(files: Vec<PathBuf>) -> usize {
 /// Synchronous [`sweep_unregistered`] for tools. Run at startup before any blob writer starts.
 #[doc(hidden)]
 pub fn sweep_unregistered_sync(c: &rusqlite::Connection, data_dir: &Path) -> Result<usize> {
-    let files = list_blob_files(&data_dir.join(BLOBS_DIR));
-    if files.is_empty() {
-        return Ok(0);
+    let mut files = BlobFiles::new(&data_dir.join(BLOBS_DIR));
+    let mut removed = 0;
+    loop {
+        let batch = files.next_batch(SWEEP_BATCH);
+        if batch.is_empty() {
+            return Ok(removed);
+        }
+        removed += remove_unnamed(unnamed_files(c, batch)?);
     }
-    Ok(remove_unnamed(unnamed_files(c, files)?))
 }
 
 /// Removes the store's files that no `blobs` row names (module docs: at start); how many. Only
 /// at start, before anything writes blobs: a writer puts a blob's file in place before the commit
 /// that registers it, and reuses a file already there.
 pub async fn sweep_unregistered(db: &crate::db::Db, data_dir: &Path) -> Result<usize> {
+    sweep_in_batches(db, data_dir, SWEEP_BATCH).await
+}
+
+/// [`sweep_unregistered`], holding at most `batch` files at once: each batch is read from the
+/// directories, checked against the rows and its unnamed files removed before the next.
+async fn sweep_in_batches(db: &crate::db::Db, data_dir: &Path, batch: usize) -> Result<usize> {
     let root = data_dir.join(BLOBS_DIR);
-    let files = tokio::task::spawn_blocking(move || list_blob_files(&root)).await?;
-    if files.is_empty() {
-        return Ok(0);
+    let mut files = tokio::task::spawn_blocking(move || BlobFiles::new(&root)).await?;
+    let mut removed = 0;
+    loop {
+        let (walk, next) = tokio::task::spawn_blocking(move || {
+            let next = files.next_batch(batch);
+            (files, next)
+        })
+        .await?;
+        files = walk;
+        if next.is_empty() {
+            return Ok(removed);
+        }
+        let unnamed = db.read(move |c| unnamed_files(c, next)).await?;
+        removed += tokio::task::spawn_blocking(move || remove_unnamed(unnamed)).await?;
     }
-    let unnamed = db.read(move |c| unnamed_files(c, files)).await?;
-    Ok(tokio::task::spawn_blocking(move || remove_unnamed(unnamed)).await?)
 }
 
 /// Reads a whole blob after checking its hash.
@@ -561,6 +636,104 @@ mod tests {
         symlink(&blob, &blob).unwrap();
         assert!(write_file(dir.path(), good).is_err());
         assert_eq!(std::fs::read_link(&blob).unwrap(), blob);
+    }
+
+    /// A file already at a release's address is reused only when its bytes are the release's:
+    /// one of the same length with other bytes is replaced from the verified source, and when
+    /// the source does not verify either, nothing is reused.
+    #[test]
+    fn copy_in_verifies_a_cached_blob_before_reusing_it() {
+        let d = tempfile::tempdir().unwrap();
+        let good = b"release tarball bytes";
+        let id = picket_api::ids::object_id(good);
+        let src = d.path().join("src.tar");
+        std::fs::write(&src, good).unwrap();
+        let dst = path(d.path(), &id).unwrap();
+        assert_eq!(copy_in(d.path(), &src, &id, 1 << 20).unwrap(), good.len() as u64);
+        assert_eq!(std::fs::read(&dst).unwrap(), good);
+
+        // Same length, other bytes: repaired.
+        let bad = b"release tarball BYTES";
+        assert_eq!(bad.len(), good.len());
+        std::fs::write(&dst, bad).unwrap();
+        assert_eq!(copy_in(d.path(), &src, &id, 1 << 20).unwrap(), good.len() as u64);
+        assert_eq!(std::fs::read(&dst).unwrap(), good);
+
+        // Other length: repaired too.
+        std::fs::write(&dst, b"short").unwrap();
+        assert_eq!(copy_in(d.path(), &src, &id, 1 << 20).unwrap(), good.len() as u64);
+        assert_eq!(std::fs::read(&dst).unwrap(), good);
+
+        // The cached file and the source are both wrong: refused, the cached file not reused.
+        std::fs::write(&dst, bad).unwrap();
+        std::fs::write(&src, bad).unwrap();
+        assert!(copy_in(d.path(), &src, &id, 1 << 20).is_err());
+        assert_eq!(std::fs::read_dir(d.path().join("staging")).unwrap().count(), 0);
+
+        // A cached file past the bound is not hashed or reused.
+        std::fs::write(&src, good).unwrap();
+        std::fs::write(&dst, vec![0u8; 64]).unwrap();
+        assert!(copy_in(d.path(), &src, &id, 32).is_ok());
+        assert_eq!(std::fs::read(&dst).unwrap(), good);
+    }
+
+    /// The sweep's walk returns every store file once, never more than a batch at a time.
+    #[test]
+    fn the_blob_walk_is_batched() {
+        let d = tempfile::tempdir().unwrap();
+        let mut want = Vec::new();
+        for i in 0..40u32 {
+            want.push(write_file(d.path(), format!("blob {i}").as_bytes()).unwrap());
+        }
+        // Not blob files: skipped.
+        let root = d.path().join(BLOBS_DIR);
+        std::fs::write(root.join("stray"), b"x").unwrap();
+        std::fs::create_dir_all(root.join("zz")).unwrap();
+        std::fs::write(root.join("zz").join(&want[0]), b"x").unwrap();
+        let mut walk = BlobFiles::new(&root);
+        let mut got = Vec::new();
+        loop {
+            let batch = walk.next_batch(3);
+            assert!(batch.len() <= 3);
+            if batch.is_empty() {
+                break;
+            }
+            got.extend(batch.into_iter().map(|(b3, _)| b3));
+        }
+        got.sort();
+        want.sort();
+        assert_eq!(got, want);
+        assert!(BlobFiles::new(&d.path().join("missing")).next_batch(3).is_empty());
+    }
+
+    /// The start sweep removes, batch by batch, every file no row names and keeps the others.
+    #[tokio::test]
+    async fn the_start_sweep_works_in_batches() {
+        let d = tempfile::tempdir().unwrap();
+        let opts = crate::db::DbOptions::core(d.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let mut named = Vec::new();
+        {
+            let mut c = crate::db::open_connection(&opts, 1024).unwrap();
+            let tx = c.transaction().unwrap();
+            for i in 0..9u32 {
+                named.push(put(&tx, d.path(), kind::BUNDLE, format!("named {i}").as_bytes()).unwrap());
+            }
+            tx.commit().unwrap();
+        }
+        let mut unnamed = Vec::new();
+        for i in 0..11u32 {
+            unnamed.push(write_file(d.path(), format!("unnamed {i}").as_bytes()).unwrap());
+        }
+        let db = crate::db::Db::open(opts).unwrap();
+        assert_eq!(sweep_in_batches(&db, d.path(), 4).await.unwrap(), 11);
+        for b in &named {
+            assert!(path(d.path(), b).unwrap().exists());
+        }
+        for b in &unnamed {
+            assert!(!path(d.path(), b).unwrap().exists());
+        }
+        assert_eq!(sweep_in_batches(&db, d.path(), 4).await.unwrap(), 0);
     }
 
     #[test]
