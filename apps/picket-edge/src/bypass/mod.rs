@@ -117,16 +117,47 @@ pub struct Bypass {
     #[cfg(feature = "testkit")]
     #[doc(hidden)]
     pub events_handled: std::sync::atomic::AtomicU64,
-    /// Re-checks queued for their turn behind another holder (counted when the lock first
-    /// answers `Pending`: the wait is registered, before the turn, the clock or the config is
-    /// read), and re-checks that have ended, run or skipped: a test's checkpoints.
+    /// The re-checks' checkpoints, for tests ([`RecheckMarks`]).
     #[cfg(feature = "testkit")]
     #[doc(hidden)]
-    pub rechecks_queued: std::sync::atomic::AtomicU64,
-    #[cfg(feature = "testkit")]
-    #[doc(hidden)]
-    pub rechecks_ended: std::sync::atomic::AtomicU64,
+    pub recheck_marks: Mutex<RecheckMarks>,
 }
+
+/// A test's checkpoints of the re-checks ([`Bypass::recheck_marks`]): each re-check is numbered
+/// as it starts (1, 2, …), and the numbers of the latest ([`RecheckMarks::KEPT`]) that queued
+/// for their turn behind another holder and that ended are kept, so a test follows one
+/// re-check from its queueing to its end. Queued is marked when the lock first answers
+/// `Pending`: its wait registered, before it reads the clock or the config.
+#[cfg(feature = "testkit")]
+#[doc(hidden)]
+#[derive(Debug, Default)]
+pub struct RecheckMarks {
+    /// Re-checks started.
+    pub started: u64,
+    /// Re-checks ended, run or skipped.
+    pub ended: u64,
+    pub queued_ids: VecDeque<u64>,
+    pub ended_ids: VecDeque<u64>,
+}
+
+#[cfg(feature = "testkit")]
+impl RecheckMarks {
+    /// Most numbers kept in each list.
+    pub const KEPT: usize = 64;
+
+    fn keep(list: &mut VecDeque<u64>, id: u64) {
+        list.push_back(id);
+        if list.len() > Self::KEPT {
+            list.pop_front();
+        }
+    }
+}
+
+/// A re-check's number in [`RecheckMarks`] (nothing outside tests).
+#[cfg(feature = "testkit")]
+type RecheckId = u64;
+#[cfg(not(feature = "testkit"))]
+type RecheckId = ();
 
 /// What a re-check covers (edge.md §12).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -487,9 +518,7 @@ impl Bypass {
             #[cfg(feature = "testkit")]
             events_handled: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "testkit")]
-            rechecks_queued: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(feature = "testkit")]
-            rechecks_ended: std::sync::atomic::AtomicU64::new(0),
+            recheck_marks: Mutex::new(RecheckMarks::default()),
         })
     }
 
@@ -1010,15 +1039,7 @@ impl Bypass {
                                 }
                                 // Refused before any grant: the firewall can't take it (a pair
                                 // needs an address in the IP's family), as a grant would say.
-                                IpBlock::NoAddress => {
-                                    return Err(Refusal::new(
-                                        StatusCode::SERVICE_UNAVAILABLE,
-                                        "firewall",
-                                        "the firewall didn't take the allow: the device has no address in \
-                                         the IP's family",
-                                        Some(i),
-                                    ));
-                                }
+                                IpBlock::NoAddress => return Err(no_family_address(Some(i))),
                             }
                             StoredAllow {
                                 allow_id: new_allow_id(),
@@ -1085,20 +1106,44 @@ impl Bypass {
         // If one fails (or the write after them does), each is put back as it was: a new one's
         // entries removed, an extended one's back at its previous expiry (all or nothing).
         // Shortenings and revocations can't fail the request and follow the write.
-        let mut granted: Vec<(Vec<FwKey>, Option<StoredAllow>)> = Vec::new();
-        for p in &plans {
-            let (a, prev): (&StoredAllow, Option<&StoredAllow>) = match p {
-                Plan::Create(a) => (a, None),
-                Plan::Retime { old, new } => (new, Some(old)),
-                Plan::Revoke(_) => continue,
-            };
-            if a.kind != AllowKind::Ip || prev.is_some_and(|o| a.expires_at < o.expires_at) {
-                continue;
+        // The grants planned: each new and extended IP allow, with the addresses its pairs go to
+        // (an extension's are the stored allow's).
+        let grants: Vec<(&StoredAllow, Option<&StoredAllow>, IpAddr, Vec<IpAddr>)> = plans
+            .iter()
+            .filter_map(|p| {
+                let (a, prev) = match p {
+                    Plan::Create(a) => (&**a, None),
+                    Plan::Retime { old, new } => (&**new, Some(&**old)),
+                    Plan::Revoke(_) => return None,
+                };
+                if a.kind != AllowKind::Ip || prev.is_some_and(|o| a.expires_at < o.expires_at) {
+                    return None;
+                }
+                let ip = a.target.parse::<IpAddr>().ok()?.to_canonical();
+                let addrs = a.addresses.iter().filter_map(|s| s.parse().ok()).collect();
+                Some((a, prev, ip, addrs))
+            })
+            .collect();
+        // The entry that names an allow.
+        let entry_of = |a: &StoredAllow| {
+            entries.iter().position(|e| {
+                e.ip.as_deref()
+                    .and_then(|x| x.parse::<IpAddr>().ok())
+                    .map(|x| x.to_canonical().to_string())
+                    == Some(a.target.clone())
+                    || e.allow_id.as_deref() == Some(a.allow_id.as_str())
+            })
+        };
+        // Checked before any reaches the helper: a grant with no address in its IP's family
+        // can't be made (a pair needs one), an extension's included (its addresses can have
+        // moved away), so the request is refused as that grant would be, with nothing to undo.
+        for (a, _, ip, addrs) in &grants {
+            if !addrs.iter().any(|x| x.to_canonical().is_ipv4() == ip.is_ipv4()) {
+                return Err(no_family_address(entry_of(a)));
             }
-            let Ok(ip) = a.target.parse::<IpAddr>() else {
-                continue;
-            };
-            let addrs: Vec<IpAddr> = a.addresses.iter().filter_map(|s| s.parse().ok()).collect();
+        }
+        let mut granted: Vec<(Vec<FwKey>, Option<StoredAllow>)> = Vec::new();
+        for (a, prev, ip, addrs) in grants {
             match edge
                 .fw
                 .grant_allow(&text, &addrs, ip, secs_until(a.expires_at, now))
@@ -1107,18 +1152,11 @@ impl Bypass {
                 Ok(keys) => granted.push((keys, prev.cloned())),
                 Err(reason) => {
                     undo_grants(edge, &text, &granted);
-                    let idx = entries.iter().position(|e| {
-                        e.ip.as_deref()
-                            .and_then(|x| x.parse::<IpAddr>().ok())
-                            .map(|x| x.to_canonical().to_string())
-                            == Some(a.target.clone())
-                            || e.allow_id.as_deref() == Some(a.allow_id.as_str())
-                    });
                     return Err(Refusal::new(
                         StatusCode::SERVICE_UNAVAILABLE,
                         "firewall",
                         format!("the firewall didn't take the allow: {reason}"),
-                        idx,
+                        entry_of(a),
                     ));
                 }
             }
@@ -1348,24 +1386,36 @@ impl Bypass {
     }
 
     async fn recheck(&self, edge: &Edge, scope: Scope<'_>) {
-        self.recheck_in_turn(edge, scope).await;
         #[cfg(feature = "testkit")]
-        self.rechecks_ended.fetch_add(1, Ordering::SeqCst);
+        {
+            let id = {
+                let mut m = self.recheck_marks.lock().unwrap_or_else(|p| p.into_inner());
+                m.started += 1;
+                m.started
+            };
+            self.recheck_in_turn(edge, scope, id).await;
+            let mut m = self.recheck_marks.lock().unwrap_or_else(|p| p.into_inner());
+            m.ended += 1;
+            RecheckMarks::keep(&mut m.ended_ids, id);
+        }
+        #[cfg(not(feature = "testkit"))]
+        self.recheck_in_turn(edge, scope, ()).await;
     }
 
-    /// The allow changes' turn for a re-check. Under `testkit`, a re-check that finds the turn
-    /// held is counted as queued once its wait is registered: when the lock first answers
-    /// `Pending` (the lock is fair: it then has its place in line).
+    /// The allow changes' turn for re-check `id`. Under `testkit`, one that finds the turn held
+    /// is marked queued once its wait is registered: when the lock first answers `Pending` (the
+    /// lock is fair: it then has its place in line).
     #[cfg(feature = "testkit")]
-    async fn recheck_turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+    async fn recheck_turn(&self, id: RecheckId) -> tokio::sync::MutexGuard<'_, ()> {
         use std::future::Future as _;
         let mut lock = std::pin::pin!(self.ops.lock());
-        let mut counted = false;
+        let mut marked = false;
         std::future::poll_fn(|cx| {
             let p = lock.as_mut().poll(cx);
-            if p.is_pending() && !counted {
-                counted = true;
-                self.rechecks_queued.fetch_add(1, Ordering::SeqCst);
+            if p.is_pending() && !marked {
+                marked = true;
+                let mut m = self.recheck_marks.lock().unwrap_or_else(|p| p.into_inner());
+                RecheckMarks::keep(&mut m.queued_ids, id);
             }
             p
         })
@@ -1373,12 +1423,12 @@ impl Bypass {
     }
 
     #[cfg(not(feature = "testkit"))]
-    async fn recheck_turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+    async fn recheck_turn(&self, _id: RecheckId) -> tokio::sync::MutexGuard<'_, ()> {
         self.ops.lock().await
     }
 
-    /// [`Self::recheck`]: waits for its turn, then reads the clock and the config.
-    async fn recheck_in_turn(&self, edge: &Edge, scope: Scope<'_>) {
+    /// [`Self::recheck`] number `id`: waits for its turn, then reads the clock and the config.
+    async fn recheck_in_turn(&self, edge: &Edge, scope: Scope<'_>, id: RecheckId) {
         let only = match scope {
             Scope::Device(d) => Some(d),
             Scope::All | Scope::CatchUp => None,
@@ -1386,7 +1436,7 @@ impl Bypass {
         let expand = scope != Scope::All;
         // The clock and the config as they stand once the re-check has its turn (#134): it can
         // wait behind a change that waits for the helper.
-        let _g = self.recheck_turn().await;
+        let _g = self.recheck_turn(id).await;
         // README §2 Clocks: expiries are wall-clock times. Remembered, so the task that follows
         // the clock runs a full re-check once it syncs.
         if !edge.clock.synced() {
@@ -1802,6 +1852,17 @@ fn unicast(ip: IpAddr) -> bool {
         IpAddr::V4(v) => !(v.is_unspecified() || v.is_loopback() || v.is_multicast() || v.is_broadcast()),
         IpAddr::V6(v) => !(v.is_unspecified() || v.is_loopback() || v.is_multicast()),
     }
+}
+
+/// An IP allow the firewall can't take: the device has no address in the IP's family to pair it
+/// with (503 `firewall`, as the grant would refuse it; nothing was changed).
+fn no_family_address(index: Option<usize>) -> Refusal {
+    Refusal::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "firewall",
+        "the firewall didn't take the allow: the device has no address in the IP's family",
+        index,
+    )
 }
 
 /// No config is active: nothing about the device can be decided, and nothing was changed.

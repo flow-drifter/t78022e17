@@ -1865,10 +1865,11 @@ async fn a_change_from_an_address_that_moved_meanwhile_is_refused() {
 
 /// A re-check reads the clock once it has its turn (README §2 Clocks; #134): the activation's
 /// re-check, queued behind another holder of the turn while the clock is synchronised, finds
-/// it unsynchronised when its turn comes and is skipped; it runs once the clock syncs.
+/// it unsynchronised when its turn comes and is skipped; it runs once the clock syncs. The
+/// fixture starts from quiet (every re-check started so far has ended) and follows that one
+/// re-check, by its number, from its queueing to its end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_queued_recheck_reads_the_clock_when_its_turn_comes() {
-    use std::sync::atomic::Ordering::SeqCst;
     let e = env(
         json!({"self_service": true, "max_duration": "1h"}),
         json!({"interfaces": []}),
@@ -1877,17 +1878,32 @@ async fn a_queued_recheck_reads_the_clock_when_its_turn_comes() {
     .await;
     let edge = Arc::clone(&e.r.edge);
     one_dns_allow(&e).await;
-    let (queued, ended) = (
-        edge.bypass.rechecks_queued.load(SeqCst),
-        edge.bypass.rechecks_ended.load(SeqCst),
+    let marks = || edge.bypass.recheck_marks.lock().unwrap();
+    assert!(
+        wait_until(T, || {
+            let m = marks();
+            m.ended == m.started
+        })
+        .await,
+        "startup's re-checks ended"
     );
+    let armed = marks().started;
     let turn = edge.bypass.hold_turn().await;
     activate_bypass(&e, json!({"self_service": false})).await;
-    // The activation's re-check is queued for the turn, with the clock synchronised.
-    assert!(wait_until(T, || edge.bypass.rechecks_queued.load(SeqCst) > queued).await);
+    // The activation's re-check, started since, is queued for the turn with the clock
+    // synchronised.
+    let mut id = None;
+    assert!(
+        wait_until(T, || {
+            id = marks().queued_ids.iter().copied().find(|&n| n > armed);
+            id.is_some()
+        })
+        .await
+    );
+    let id = id.unwrap();
     edge.clock.set(false);
     drop(turn);
-    assert!(wait_until(T, || edge.bypass.rechecks_ended.load(SeqCst) > ended).await);
+    assert!(wait_until(T, || marks().ended_ids.contains(&id)).await);
     assert_eq!(
         edge.allows.list().len(),
         1,
@@ -1899,6 +1915,87 @@ async fn a_queued_recheck_reads_the_clock_when_its_turn_comes() {
         "the skipped re-check ran once the clock synced"
     );
     assert!(wait_until(T, || revoked_by_config(&e)).await);
+    e.r.shutdown().await;
+}
+
+/// An extension is checked before any grant as a new allow is (#134 item 84): a stored IP
+/// allow whose addresses hold none in its IP's family (they moved away) can't be extended, so
+/// a request extending it is refused, 503 `firewall` at its entry, before the request's other
+/// grant reaches the helper, and nothing changes. Shortening and revoking it need no grant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_extension_with_no_address_in_its_family_is_refused_before_any_grant() {
+    use std::sync::atomic::Ordering;
+    let h = helperkit::start();
+    let d = dirs();
+    std::fs::create_dir_all(&d.run).unwrap();
+    let gate = ack_gate(h.path.clone(), d.run.join("gate.sock"));
+    let e = env(
+        json!({"self_service": true, "max_duration": "1h", "ips": true}),
+        enforce_lo(),
+        Some(gate.path.clone()),
+    )
+    .await;
+    let edge = Arc::clone(&e.r.edge);
+    assert!(wait_until(T, || edge.fw.state.load().connected).await);
+    // This device's stored IP allow, its addresses gone (an IPv6 one left: none in IPv4).
+    let now_ts = Timestamp::now();
+    let stored = picket_edge::allows::StoredAllow {
+        allow_id: "a-000000000001".into(),
+        kind: picket_api::logs::AllowKind::Ip,
+        device: "127.0.0.1".into(),
+        device_name: None,
+        source_addr: "127.0.0.1".into(),
+        target: "1.2.3.4".into(),
+        subdomains: None,
+        block_id: None,
+        profile: None,
+        block_time: None,
+        block_ttl: None,
+        addresses: vec!["::1".into()],
+        created_at: now_ts,
+        expires_at: now_ts + jiff::SignedDuration::from_secs(600),
+        extra: Default::default(),
+    };
+    edge.allows.upsert(stored.clone()).unwrap();
+    let before = edge.allows.list();
+    gate.held.store(0, Ordering::SeqCst);
+    gate.hold.send_replace(true);
+    let (st, v) = e
+        .ext(
+            "PATCH",
+            Some(json!([
+                {"ip": "5.6.7.8", "expires_at": now() + 600},
+                {"allow_id": stored.allow_id, "expires_at": now() + 1200},
+            ])),
+        )
+        .await;
+    gate.hold.send_replace(false);
+    assert_eq!(st, 503, "{v}");
+    assert_eq!(
+        (&v["error"]["code"], &v["error"]["index"]),
+        (&json!("firewall"), &json!(1)),
+        "{v}"
+    );
+    assert_eq!(gate.held.load(Ordering::SeqCst), 0, "a grant reached the helper");
+    assert_eq!(edge.allows.list(), before);
+    assert!(h.members("picket4").is_empty(), "{:?}", h.members("picket4"));
+    // Shortening it needs no grant; nor does revoking it.
+    let (st, v) = e
+        .ext(
+            "PATCH",
+            Some(json!([{"allow_id": stored.allow_id, "expires_at": now() + 120}])),
+        )
+        .await;
+    assert_eq!(st, 200, "{v}");
+    assert!(edge.allows.list()[0].expires_at < stored.expires_at);
+    let (st, v) = e
+        .ext(
+            "PATCH",
+            Some(json!([{"allow_id": stored.allow_id, "expires_at": now() - 1}])),
+        )
+        .await;
+    assert_eq!(st, 200, "{v}");
+    assert!(edge.allows.list().is_empty());
     e.r.shutdown().await;
 }
 
