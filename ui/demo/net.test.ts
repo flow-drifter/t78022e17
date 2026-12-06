@@ -80,15 +80,33 @@ describe("the demo's refusals and seeds (CodeRabbit)", () => {
       { name: "printers", macs: [], source_ips: ["10.0.20.0/28"], profile: null, tags: [], position: 4 },
     ];
     const request = (method: string, path: string, body?: unknown) => handle(state, method, path, new URLSearchParams(), body);
-    const devices = (request("GET", "/devices").body as { items: { key: string; configured: { profile?: string | null; reason: string; client?: string | null } }[] }).items;
-    // 192.168.50.23 gets narrow (/24) over earlier broad (/16).
-    expect(devices.find((d) => d.key === "192.168.50.23")?.configured).toEqual({ profile: "kids", reason: "client_range", client: "narrow" });
-    // emma-tablet (MAC in named-only, IP 192.168.1.140) falls through to more specific lan-kids (/24) over broad (/16).
-    expect(devices.find((d) => d.key === "emma-tablet")?.configured).toEqual({ profile: "kids", reason: "client_range", client: "lan-kids" });
+    const devices = (request("GET", "/devices").body as { items: { key: string; name?: string | null; client?: string | null; configured: { profile?: string | null; reason: string; client?: string | null } }[] }).items;
+    // 192.168.50.23: display name/client follows core `logs::query::devices` (first mentioning entry: `broad`),
+    // separate from `configured` (most specific range: `narrow` /24 over earlier `broad` /16).
+    expect(devices.find((d) => d.key === "192.168.50.23")).toMatchObject({
+      name: "broad",
+      client: "broad",
+      configured: { profile: "kids", reason: "client_range", client: "narrow" },
+    });
+    // emma-tablet (MAC in named-only, IP 192.168.1.140) falls through to more specific lan-kids (/24) over broad (/16),
+    // while display name/client follows first mentioning entry (`broad`).
+    expect(devices.find((d) => d.key === "emma-tablet")).toMatchObject({
+      name: "broad",
+      client: "broad",
+      configured: { profile: "kids", reason: "client_range", client: "lan-kids" },
+    });
     // 192.168.7.12 matches broad (guests), but guests only admits guest-wifi (192.168.50.0/24), so it falls through to default with client: null.
-    expect(devices.find((d) => d.key === "192.168.7.12")?.configured).toEqual({ profile: state.defaultProfile, reason: "default", client: null });
-    // 10.0.20.5 is named by names-only printers with no broader range -> default with client: null (matching core).
-    expect(devices.find((d) => d.key === "10.0.20.5")?.configured).toEqual({ profile: state.defaultProfile, reason: "default", client: null });
+    expect(devices.find((d) => d.key === "192.168.7.12")).toMatchObject({
+      name: "broad",
+      client: "broad",
+      configured: { profile: state.defaultProfile, reason: "default", client: null },
+    });
+    // 10.0.20.5 is mentioned by names-only printers with no broader range -> display name/client is printers, configured is default with client: null.
+    expect(devices.find((d) => d.key === "10.0.20.5")).toMatchObject({
+      name: "printers",
+      client: "printers",
+      configured: { profile: state.defaultProfile, reason: "default", client: null },
+    });
     // Device protection endpoint mirrors core's `identity`: an address-only key like `10.0.20.5` has top-level `client: null`,
     // and historical `observed` comes from `s.logs` (edge `e-office`, listener `doh-lan`, logged profile `default`).
     const prot = request("GET", "/devices/10.0.20.5/protection").body as {
@@ -146,6 +164,26 @@ describe("the demo's refusals and seeds (CodeRabbit)", () => {
     expect(emmaProt.observed.length).toBeGreaterThan(0);
     expect(emmaProt.observed[0]).toMatchObject({ profile: "kids", edge: "e-home", listener: "doh-lan" });
 
+    // Historical profile reach comes from `s.logs`, not current config: after moving emma-tablet from `kids`
+    // to `default`, `kids/reach` still lists emma-tablet in `devices` (while `clients` updates) and `default/reach`
+    // does not add emma-tablet to historical `devices` (while `clients` updates).
+    const kidsReach = handle(s2, "GET", "/profiles/kids/reach", new URLSearchParams(), undefined);
+    expect(kidsReach.status).toBe(200);
+    expect(kidsReach.body).toMatchObject({
+      profile: "kids",
+      clients: ["kids-console"],
+      is_default: false,
+    });
+    const kidsReachBody = kidsReach.body as { devices: { device: string; queries: number }[]; devices_total: number; by_reason: Record<string, number> };
+    expect(kidsReachBody.devices.some((d) => d.device === "emma-tablet" && d.queries > 0)).toBe(true);
+    expect(kidsReachBody.devices_total).toBe(kidsReachBody.devices.length);
+    const defaultReach = handle(s2, "GET", "/profiles/default/reach", new URLSearchParams(), undefined);
+    expect(defaultReach.status).toBe(200);
+    const defaultReachBody = defaultReach.body as { clients: string[]; devices: { device: string }[] };
+    expect(defaultReachBody.clients).toContain("emma-tablet");
+    expect(defaultReachBody.devices.some((d) => d.device === "emma-tablet")).toBe(false);
+    expect(handle(s2, "GET", "/profiles/does-not-exist/reach", new URLSearchParams(), undefined).status).toBe(404);
+
     // Unseen named client with wildcard (`everyone`) profile and no logs/IP matches core's configured: none.
     expect(handle(s2, "POST", "/clients", new URLSearchParams(), { name: "unseen-box", macs: ["02:11:22:33:44:99"], source_ips: [], profile: "kids", tags: [] }).status).toBe(200);
     const unseenProt = handle(s2, "GET", "/devices/unseen-box/protection", new URLSearchParams(), undefined).body as {
@@ -157,11 +195,13 @@ describe("the demo's refusals and seeds (CodeRabbit)", () => {
     expect(unseenProt.configured).toEqual({ profile: null, reason: "none", client: null });
     expect(unseenProt.observed).toEqual([]);
 
-    // 3) First-owner MAC tie: adding an earlier client with the same MAC wins over emma-tablet.
+    // 3) First-owner MAC tie: adding an earlier client with the same MAC wins `configured` selection,
+    //    while `GET /devices` display name/client keeps exact key match `emma-tablet` (matching core `logs::query::devices`).
     s2.clients.unshift({ name: "earlier-owner", macs: [newMac], source_ips: [], profile: "default", tags: [], position: 0 });
-    const devsTied = (handle(s2, "GET", "/devices", new URLSearchParams(), undefined).body as { items: { key: string; client?: string | null; configured: { profile?: string | null; reason: string; client?: string | null } }[] }).items;
+    const devsTied = (handle(s2, "GET", "/devices", new URLSearchParams(), undefined).body as { items: { key: string; name?: string | null; client?: string | null; configured: { profile?: string | null; reason: string; client?: string | null } }[] }).items;
     const emmaTied = devsTied.find((d) => d.key === "emma-tablet");
-    expect(emmaTied?.client).toBe("earlier-owner");
+    expect(emmaTied?.name).toBe("emma-tablet");
+    expect(emmaTied?.client).toBe("emma-tablet");
     expect(emmaTied?.configured).toEqual({ profile: "default", reason: "client_mac", client: "earlier-owner" });
 
     // 4) PUT renaming ANY client (unreferenced OR referenced) is rejected with 422 invalid (`take_id`),

@@ -35,7 +35,9 @@ export {
   compileClients,
   configuredSelection,
   deviceMac,
+  evaluateAt,
   inRange,
+  lastIpOf,
   namingForCompiled,
   parseIp,
   parseRange,
@@ -361,27 +363,28 @@ function findPossibleRangeFallthrough(
   }
   const clients: string[] = [];
   let hasUnknown = false;
+  const combineStatus = (
+    cur: "possible" | "unknown" | "no",
+    nextStatus: "possible" | "unknown" | "no",
+  ): "possible" | "unknown" | "no" => {
+    if (nextStatus === "possible" || cur === "possible") return "possible";
+    if (nextStatus === "unknown" || cur === "unknown") return "unknown";
+    return "no";
+  };
   for (const [otherIdx, otherRanges] of compiled.ownedRangesByClient) {
     if (otherIdx === entryIndex) continue;
     const other = compiled.clients[otherIdx];
     if (!other?.profile) continue;
     let status: "possible" | "unknown" | "no" = "no";
     if (entryOwnedMacs.length > 0) {
-      const base = admissions.mayAdmitInRanges(other.profile, null, otherRanges);
-      status = base.status;
-      if (status === "no") {
-        for (const m of entryOwnedMacs) {
-          const byMac = admissions.mayAdmitInRanges(other.profile, m, otherRanges);
-          if (byMac.status === "possible") {
-            status = "possible";
-            break;
-          }
-          if (byMac.status === "unknown") status = "unknown";
-        }
+      for (const m of entryOwnedMacs) {
+        status = combineStatus(status, admissions.mayAdmitInRanges(other.profile, m, otherRanges).status);
+        if (status === "possible") break;
       }
-    } else {
-      // A future query named by one of `entry`'s owned ranges can fall through to a strictly broader
-      // enclosing range owned by `other`.
+    }
+    if (status !== "possible" && entryOwnedRanges.length > 0) {
+      // A future query named by one of `entry`'s owned ranges (with no configured MAC, possibly an
+      // unconfigured MAC) can fall through to a strictly broader enclosing range owned by `other`.
       const covered = entryOwnedRanges.filter((dr) =>
         otherRanges.some(
           (or) =>
@@ -391,7 +394,7 @@ function findPossibleRangeFallthrough(
         ),
       );
       if (covered.length > 0) {
-        status = admissions.mayAdmitInRanges(other.profile, null, covered).status;
+        status = combineStatus(status, admissions.mayAdmitInRanges(other.profile, null, covered, { allowUnconfiguredMac: true }).status);
       }
     }
     if (status === "possible" || status === "unknown") {
@@ -440,10 +443,10 @@ function mayChangeAfterUnknown(
     beforeRanges.every((r, idx) => r.key === afterRanges[idx]?.key);
   if (next !== null && (saved.profile ?? null) === (next.profile ?? null) && sameRanges) return false;
   const beforeCould = Boolean(
-    saved.profile && beforeRanges.length > 0 && beforeAdmissions.mayAdmitInRanges(saved.profile, mac, beforeRanges).status !== "no",
+    saved.profile && beforeRanges.length > 0 && beforeAdmissions.mayAdmitInRanges(saved.profile, mac, beforeRanges, { allowUnconfiguredMac: mac === null }).status !== "no",
   );
   const afterCould = Boolean(
-    next?.profile && afterRanges.length > 0 && afterAdmissions.mayAdmitInRanges(next.profile, mac, afterRanges).status !== "no",
+    next?.profile && afterRanges.length > 0 && afterAdmissions.mayAdmitInRanges(next.profile, mac, afterRanges, { allowUnconfiguredMac: mac === null }).status !== "no",
   );
   return beforeCould || afterCould;
 }
@@ -645,8 +648,35 @@ export function evaluateClientDraft(
       if (!draftMatchesSlot) continue;
 
       if (after.source === "unknown") {
-        unknownSlots.push({ address, outcome: after });
-        continue;
+        // Use the same fallthrough reachability probe as `evaluateEntryChangeWithSubject`: only
+        // report unknown reach if this draft (or `saved` on an edit) can actually be reached when
+        // earlier unknown entries deny admission, not when an intermediate unconditional entry
+        // (e.g. a /16 above an edited /8) definitely intercepts fallthrough first.
+        const afterFallthrough = evaluateAt(afterCompiled, afterAdmissions, mac, ip, defaultProfile, {
+          skipUnknownExceptIndex: draftIndex,
+        });
+        const draftReachableAfterUnknown =
+          afterFallthrough.profileClient?.index === draftIndex ||
+          (afterFallthrough.source === "unknown" && afterFallthrough.unknownClientIndex === draftIndex);
+        const editChangesAfterUnknown =
+          saved !== undefined &&
+          mayChangeAfterUnknown(
+            mac,
+            ip,
+            saved,
+            draft,
+            savedIndex,
+            draftIndex,
+            beforeCompiled,
+            beforeAdmissions,
+            afterCompiled,
+            afterAdmissions,
+            defaultProfile,
+          );
+        if (draftReachableAfterUnknown || editChangesAfterUnknown) {
+          unknownSlots.push({ address, outcome: after });
+          continue;
+        }
       }
 
       const winner = after.naming;

@@ -13,8 +13,8 @@ import { withSettingsVersion, withSystem } from "./system";
 import { LISTED, hex, iso, type DemoBundle, type DemoState } from "./seed";
 import { rolloutFromNamed, rolloutItem } from "../src/test/rollout";
 import { resolveLayers } from "../src/test/layers";
-import { normalizeMac, normalizeMacKey, parseIpExact } from "../src/lib/net";
-import { CompiledAdmissions, compileClients, configuredForCompiled, namingForCompiled } from "../src/features/devices/selection";
+import { normalizeMac, normalizeMacKey, parseIp, parseIpExact, rangeContains, type ParsedIp } from "../src/lib/net";
+import { CompiledAdmissions, compileClients, configuredForCompiled } from "../src/features/devices/selection";
 
 const MAX_DEVICE_MACS = 16;
 
@@ -61,32 +61,65 @@ function buildDemoDeviceSnapshot(s: DemoState) {
       }
       mac = macs[0] ?? null;
     }
+    const parsedAddrs = d.addresses.map(parseIp).filter((x): x is ParsedIp => x !== null);
+    // Mirror core `logs::query::devices`: exact client-name match on `key`, else the first entry
+    // in list order mentioning `key` (as MAC) or any observed address — separate from the most-specific
+    // selection reported in `configured.client`.
+    const displayEntry =
+      clientByName.get(d.key) ??
+      s.clients.find((c) => {
+        const members = compiled.membersByName.get(c.name ?? "");
+        if (!members) return false;
+        if (keyMac !== null && members.macs.has(keyMac)) return true;
+        return parsedAddrs.some((ip) => members.ranges.some((r) => rangeContains(r, ip)));
+      });
     const identity = { key: d.key, mac, addresses: d.addresses };
-    const owner = namingForCompiled(identity, compiled);
     const configured = configuredForCompiled(identity, compiled, admissions, s.defaultProfile);
     return {
       ...d,
       mac,
       macs,
-      client: owner?.entry.name ?? null,
-      name: keyMac || byAddress ? d.name : (owner?.entry.name ?? null),
+      client: displayEntry?.name ?? null,
+      name: displayEntry?.name ?? null,
       configured,
     };
   });
   return { compiled, admissions, clientByName, items };
 }
 
-function demoProtectionAnswer(s: DemoState, path: string, q: URLSearchParams, now: number): unknown {
-  const m = /^\/devices\/([^/]+)\/protection$/.exec(path);
-  if (!m) return undefined;
-  const key = decodeURIComponent(m[1]);
-  const { compiled, admissions, clientByName } = buildDemoDeviceSnapshot(s);
+function demoScope(q: URLSearchParams, now: number) {
   const spanS = WINDOW_S[q.get("window") ?? "24h"] ?? 86_400;
   const rawFrom = q.get("from");
   const rawTo = q.get("to");
   const toMs = rawTo ? Date.parse(rawTo) : now;
   const fromMs = rawFrom ? Date.parse(rawFrom) : toMs - spanS * 1000;
   const edgeFilter = q.get("edge");
+  const inScope = (r: LogRecord): boolean => {
+    const t = Date.parse(r.ts);
+    if (t < fromMs || (rawTo ? t >= toMs : t > toMs)) return false;
+    if (edgeFilter && edgeFilter !== "all" && r.edge !== edgeFilter) return false;
+    return true;
+  };
+  return {
+    inScope,
+    range: {
+      from: new Date(fromMs).toISOString(),
+      to: new Date(toMs).toISOString(),
+      step_s: spanS,
+      retained_from: null,
+      clipped: false,
+      complete: true,
+      incomplete_reason: null,
+    },
+  };
+}
+
+function demoProtectionAnswer(s: DemoState, path: string, q: URLSearchParams, now: number): Answer | null {
+  const m = /^\/devices\/([^/]+)\/protection$/.exec(path);
+  if (!m) return null;
+  const key = decodeURIComponent(m[1]);
+  const { compiled, admissions, clientByName } = buildDemoDeviceSnapshot(s);
+  const scope = demoScope(q, now);
 
   // Compute historical observed rows and newest logged IP from `s.logs`, matching core
   // `logs::protection::observed`, independent of live `configured` changes.
@@ -95,10 +128,7 @@ function demoProtectionAnswer(s: DemoState, path: string, q: URLSearchParams, no
   let newestIpTuple: { ts: string; edge: string; boot: string; seq: number } | null = null;
   for (const r of s.logs) {
     const matchesKey = r.device === key || (!r.device && r.source_addr === key);
-    if (!matchesKey) continue;
-    const t = Date.parse(r.ts);
-    if (t < fromMs || (rawTo ? t >= toMs : t > toMs)) continue;
-    if (edgeFilter && edgeFilter !== "all" && r.edge !== edgeFilter) continue;
+    if (!matchesKey || !scope.inScope(r)) continue;
     if (r.source_addr) {
       const boot = r.boot ?? "";
       const seq = r.seq ?? 0;
@@ -138,37 +168,66 @@ function demoProtectionAnswer(s: DemoState, path: string, q: URLSearchParams, no
   const client = entry?.name ?? (macClientIdx !== undefined ? (compiled.clients[macClientIdx]?.name ?? null) : null);
   const configured = configuredForCompiled({ key, mac, addresses }, compiled, admissions, s.defaultProfile);
 
-  const from = new Date(fromMs).toISOString();
-  const to = new Date(toMs).toISOString();
-  return {
+  return ok({
     device: key,
     client,
     configured,
     observed,
     complete: true,
-    range: { from, to, step_s: spanS, retained_from: null, clipped: false, complete: true, incomplete_reason: null },
-  };
+    range: scope.range,
+  });
 }
 
-function demoReachAnswer(s: DemoState, path: string): unknown {
+function demoReachAnswer(s: DemoState, path: string, q: URLSearchParams, now: number): Answer | null {
   const m = /^\/profiles\/([^/]+)\/reach$/.exec(path);
-  if (!m) return undefined;
+  if (!m) return null;
   const id = decodeURIComponent(m[1]);
-  const { items } = buildDemoDeviceSnapshot(s);
-  const mine = items.filter((d) => d.configured.profile === id && d.queries > 0);
+  if (!s.profiles.some((p) => p.id === id)) return notFound("profile");
+  const scope = demoScope(q, now);
+
+  // Compute historical reach from `s.logs` (mirroring core `logs::protection::{reach, by_reason}`),
+  // independent of live client/default config edits.
+  const groups = new Map<string, { device: string; selected: string | null; queries: number; last_seen: string }>();
+  for (const r of s.logs) {
+    if (r.profile !== id || !scope.inScope(r)) continue;
+    const dev = r.device ?? r.source_addr;
+    if (!dev) continue;
+    const selected = (r as LogRecord & { selected?: string | null }).selected ?? null;
+    const gk = `${dev}\t${selected ?? "\0"}`;
+    const g = groups.get(gk);
+    if (g) {
+      g.queries += 1;
+      if (r.ts > g.last_seen) g.last_seen = r.ts;
+    } else {
+      groups.set(gk, { device: dev, selected, queries: 1, last_seen: r.ts });
+    }
+  }
+  const devices = [...groups.values()].sort((a, b) => b.queries - a.queries || (a.device < b.device ? -1 : a.device > b.device ? 1 : 0));
+  const perReason = new Map<string, Set<string>>();
+  const allDevices = new Set<string>();
+  for (const row of devices) {
+    const reasonKey = row.selected ?? "not_recorded";
+    let set = perReason.get(reasonKey);
+    if (!set) {
+      set = new Set<string>();
+      perReason.set(reasonKey, set);
+    }
+    set.add(row.device);
+    allDevices.add(row.device);
+  }
   const by_reason: Record<string, number> = {};
-  for (const d of mine) by_reason[d.configured.reason] = (by_reason[d.configured.reason] ?? 0) + 1;
-  const to = new Date().toISOString();
-  return {
+  for (const [k, set] of perReason) by_reason[k] = set.size;
+
+  return ok({
     profile: id,
-    devices: mine.map((d) => ({ device: d.key, selected: d.configured.reason, queries: d.queries, last_seen: d.last_seen ?? to })),
+    devices,
     by_reason,
-    devices_total: mine.length,
+    devices_total: allDevices.size,
     complete: true,
     clients: s.clients.filter((c) => c.profile === id).map((c) => c.name ?? ""),
     is_default: s.defaultProfile === id,
-    range: { from: new Date(Date.now() - 86_400_000).toISOString(), to, step_s: 86_400, retained_from: null, clipped: false, complete: true, incomplete_reason: null },
-  };
+    range: scope.range,
+  });
 }
 
 export interface Answer {
@@ -518,8 +577,8 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
       const { items } = buildDemoDeviceSnapshot(s);
       return ok({ items, total: items.length, complete: true, next_cursor: null });
     }
-    const protection = demoProtectionAnswer(s, path, q, now) ?? demoReachAnswer(s, path);
-    if (protection !== undefined) return ok(protection);
+    const protection = demoProtectionAnswer(s, path, q, now) ?? demoReachAnswer(s, path, q, now);
+    if (protection !== null) return protection;
     if (path === "/feeds") return ok(page(s.feeds));
     if (seg[0] === "feeds" && seg.length === 2) {
       const f = s.feeds.find((x) => x.id === seg[1]);

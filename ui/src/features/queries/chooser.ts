@@ -86,18 +86,19 @@ export function chooseProfile(
         : undefined;
   const macEntry = macIdx !== undefined ? clients[macIdx] : undefined;
   // On the edge (`Clients::log_name`), a query carrying any MAC that matched no client logs its MAC
-  // rather than `null`, so a record with `device: null` had no MAC. A range-named record (non-null
-  // client name, not a MAC) hid any unconfigured MAC behind the client name, so an unconfigured MAC
-  // could still satisfy a network-based MAC admission rule.
+  // rather than `null`, so a record with `device: null` had no MAC. Any non-MAC client name in
+  // `source.device` hid any unconfigured MAC behind that client name at query time — even if that
+  // range entry has since been moved or removed — so preserve unconfigured-MAC uncertainty unless a
+  // definite configured MAC entry was inferred.
   const hasClientName = Boolean(source.device) && loggedMac === null;
-  const allowUnconfiguredMac = hasClientName && macIdx === undefined && winningRange !== undefined;
+  const allowUnconfiguredMac = hasClientName && macIdx === undefined;
   const candidateMacs =
     loggedMac !== null
       ? [loggedMac]
       : macIdx !== undefined || macOrRangeAmbiguous
         ? ownedNamedMacs
         : [];
-  const dependsEntryName = (macOrRangeAmbiguous ? named.name : macEntry?.name) ?? "";
+  const dependsEntryName = (macOrRangeAmbiguous ? named.name : macEntry?.name) ?? (hasClientName ? (source.device ?? "") : "");
 
   const passedOver: PassedOver[] = [];
   const tryEntry = (

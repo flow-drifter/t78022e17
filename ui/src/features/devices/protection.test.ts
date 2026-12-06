@@ -753,5 +753,33 @@ describe("client draft impact preview (edge selection rules)", () => {
     expect(emptyDraft.possibleRangeFallthrough).toEqual({ clients: ["broad"], hasUnknown: false });
     const disjointDraft = evaluateClientDraft(client("other", { source_ips: ["172.16.0.0/16"], profile: null }), undefined, [broad], [], null, ctx);
     expect(disjointDraft.possibleRangeFallthrough).toEqual({ clients: [], hasUnknown: false });
+
+    // 6) Empty-inventory names-only /16 falling through to /8 admitted by an unconfigured MAC stays possible,
+    //    and disappears once another client entry owns that MAC.
+    const unconfMac = "02:aa:bb:cc:dd:99";
+    const unconfNets: NetworkDef[] = [...localNets, { id: "unconf-only", name: "UnconfOnly", entries: [unconfMac], system: false }];
+    const unconfProfs: ProfileDef[] = [...localProfs, { id: "unconf-vip", admitted_sources: [{ network: "unconf-only" }] }];
+    const broadUnconf = client("broad-vip", { source_ips: ["10.0.0.0/8"], profile: "unconf-vip", position: 0 });
+    const unconfDraft = evaluateClientDraft(sub16, undefined, [broadUnconf], [], null, { profiles: unconfProfs, networks: unconfNets });
+    expect(unconfDraft.possibleRangeFallthrough).toEqual({ clients: ["broad-vip"], hasUnknown: false });
+    const macOwnedElsewhere = client("owner", { macs: [unconfMac], profile: "default", position: 1 });
+    const ownedDraft = evaluateClientDraft(sub16, undefined, [broadUnconf, macOwnedElsewhere], [], null, { profiles: unconfProfs, networks: unconfNets });
+    expect(ownedDraft.possibleRangeFallthrough).toEqual({ clients: [], hasUnknown: false });
+
+    // 7) Addressless names-only device cannot be promised refusal when a range client could supply a profile.
+    const namedNoProf = client("laptop", { macs: [mac], profile: null, position: 0 });
+    const unseenNamedOnly = evaluateClientDraft(namedNoProf, namedNoProf, [namedNoProf, officeRange], [unseenLaptop], null, ctx);
+    expect(unseenNamedOnly.named[0]?.addresses[0]?.outcome).toMatchObject({ source: "unknown", unknownCause: "address" });
+    const unseenNoRange = evaluateClientDraft(namedNoProf, namedNoProf, [namedNoProf], [unseenLaptop], null, ctx);
+    expect(unseenNoRange.named[0]?.addresses[0]?.outcome).toMatchObject({ source: "none", profileId: null });
+
+    // 8) Client draft evaluator matches device evaluator when editing /8 below unread /24 and unconditional /16:
+    //    10.1.2.5 is definitively shadowed by narrow/mid and must NOT appear in `unknown`.
+    const draftBlockedByMid = evaluateClientDraft({ ...broad, profile: "p2" }, broad, [narrow, mid, broad], [devIn24, devIn8Only], "default", unreadCtx);
+    expect(draftBlockedByMid.unknown).toEqual([]);
+    expect(draftBlockedByMid.shadowed.map((s) => s.device.key)).toEqual(["10.1.2.5"]);
+    expect(draftBlockedByMid.shadowed[0]?.addresses[0]?.reason).toBe("more_specific_range");
+    const draftUnblocked = evaluateClientDraft({ ...broad, profile: "p2" }, broad, [narrow, broad], [devIn24, devIn8Only], "default", unreadCtx);
+    expect(draftUnblocked.unknown.map((u) => u.device.key)).toEqual(["10.1.2.5"]);
   });
 });

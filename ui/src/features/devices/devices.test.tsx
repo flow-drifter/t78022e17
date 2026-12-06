@@ -1232,6 +1232,171 @@ describe("clients and the default profile", () => {
     vProfErr.unmount();
   });
 
+  it("handles unconfigured-MAC /8 fallthrough, addressless names-only range fallback, unconditional /16 shadowing, dual-stack all-changed default counts, and unknown previous defaults", async () => {
+    const user = userEvent.setup();
+    const mac = "02:aa:bb:cc:dd:01";
+    const unconfMac = "02:aa:bb:cc:dd:99";
+    const P2 = { ...DEFAULT, id: "p2", name: "Office" };
+    const h = (key: string, addresses: string[] = [key]) => ({
+      key,
+      mac: null,
+      macs: [],
+      addresses,
+      name: null,
+      ptr: null,
+      dhcp_name: null,
+      client: null,
+      edge: EDGE,
+      last_seen: "2026-11-25T01:18:20Z",
+      queries: 2,
+      blocked: 0,
+      configured: { profile: "default", reason: "default", client: null },
+    });
+
+    // 1) Empty-inventory names-only /16 under /8 admitted by an unconfigured MAC stays possible instead of promising refusal.
+    const unconfVip = { ...DEFAULT, id: "vip", name: "VIP", admitted_sources: [{ network: "onlymac" }] };
+    const broadVip = { name: "broad-vip", position: 0, macs: [], source_ips: ["10.0.0.0/8"], profile: "vip", tags: [] };
+    core([
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [broadVip], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, unconfVip], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/networks",
+        body: {
+          items: [
+            { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+            { id: "onlymac", name: "OnlyMAC", entries: [unconfMac], system: false },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/settings", body: { ...fx["/settings"], settings: { ...(fx["/settings"]!.settings as Rec), default_profile: null } } },
+    ]);
+    const v1 = renderApp("/new/client");
+    const f1 = await screen.findByRole("form", { name: "New client" }, T);
+    await user.type(within(f1).getByLabelText("Source ranges"), "10.1.0.0/16{Enter}");
+    await waitFor(
+      () =>
+        expect(f1.querySelector("[data-slot=impact]")).toHaveTextContent(
+          "It assigns no profile; matching queries fall through to another matching source range (such as broad-vip) or, if none applies, are refused because no default profile is set.",
+        ),
+      T,
+    );
+    expect(f1.querySelector("[data-slot=impact]")).not.toHaveTextContent("no default profile is set, so their queries are refused");
+    v1.unmount();
+
+    // 2) Addressless names-only device cannot be promised future refusal on device-page when a range client could supply a profile.
+    const namedOnly = { name: "laptop", position: 0, macs: [mac], source_ips: [], profile: null, tags: [] };
+    const officeRange = { name: "office", position: 1, macs: [], source_ips: ["10.0.0.0/8"], profile: "p2", tags: [] };
+    core([
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [namedOnly, officeRange], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, P1, P2], next_cursor: null } },
+      { method: "GET", path: "/settings", body: { ...fx["/settings"], settings: { ...(fx["/settings"]!.settings as Rec), default_profile: null } } },
+      {
+        method: "GET",
+        path: "/devices/laptop/protection",
+        body: {
+          device: "laptop",
+          client: "laptop",
+          configured: { profile: null, reason: "none", client: null },
+          observed: [],
+          complete: true,
+          range: { from: "2026-11-24T00:00:00Z", to: "2026-11-25T00:00:00Z", step_s: 86400, retained_from: null, clipped: false, complete: true, incomplete_reason: null },
+        },
+      },
+    ]);
+    const v2 = renderApp("/devices/laptop");
+    expect(await screen.findByText(/No profile is confirmed by the current configuration without a seen source address/, undefined, T)).toBeInTheDocument();
+    expect(screen.queryByText(/Its queries are refused\./)).toBeNull();
+    v2.unmount();
+
+    // 3) Client draft evaluator editing /8 below unread /24 and unconditional /16 classifies 10.1.2.5 as shadowed, not unknown reach.
+    const customVip = { ...DEFAULT, id: "custom-vip", name: "CustomVIP", admitted_sources: [{ network: "custom" }] };
+    const narrow = { name: "narrow", position: 0, macs: [], source_ips: ["10.1.2.0/24"], profile: "custom-vip", tags: [] };
+    const mid = { name: "mid", position: 1, macs: [], source_ips: ["10.1.0.0/16"], profile: "default", tags: [] };
+    const broad = { name: "broad", position: 2, macs: [], source_ips: ["10.0.0.0/8"], profile: "p1", tags: [] };
+    core([
+      { method: "GET", path: "/devices", body: { items: [h("10.1.2.5"), h("10.2.0.5")], next_cursor: null, total: 2, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [narrow, mid, broad], next_cursor: null } },
+      { method: "GET", path: "/clients/broad", body: broad },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, P1, P2, customVip], next_cursor: null } },
+      { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
+    ]);
+    const v3 = renderApp("/clients/broad");
+    const f3 = await screen.findByRole("form", { name: "Edit client" }, T);
+    await waitFor(
+      () =>
+        expect(f3.querySelector("[data-slot=impact]")).toHaveTextContent(
+          "1 matching device is matched by another entry's more specific source range, which takes precedence: 10.1.2.5.",
+        ),
+      T,
+    );
+    expect(f3.querySelector("[data-slot=impact]")).not.toHaveTextContent("Whether this entry reaches 1 matching device is not known yet");
+    v3.unmount();
+
+    // 5) DefaultProfile counts changed addresses independently of destination: dual-stack device with IPv4 -> v4-only
+    //    and IPv6 -> refused counts as 1 seen device changed (not "on some observed addresses"), with per-address detail.
+    const v4Only = { ...DEFAULT, id: "v4-only", name: "V4Only", admitted_sources: [{ network: "lan4" }] };
+    const dual = { ...h("dual-box", ["fd00::1", "192.168.1.20"]), dhcp_name: "dual-box" };
+    core([
+      { method: "GET", path: "/devices", body: { items: [dual], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, v4Only], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/networks",
+        body: {
+          items: [
+            { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+            { id: "lan4", name: "LAN v4", entries: ["192.168.1.0/24"], system: false },
+          ],
+          next_cursor: null,
+        },
+      },
+    ]);
+    const v5 = renderApp("/devices?tab=clients");
+    await screen.findByText("No clients yet.", undefined, T);
+    await user.click(screen.getByRole("combobox", { name: "Default profile" }));
+    await user.click(await screen.findByRole("option", { name: "V4Only (v4-only)" }));
+    await waitFor(
+      () =>
+        expect(document.querySelector("[data-slot=impact]")).toHaveTextContent(
+          "This changes the profile of 1 seen device that no client entry gives one, and of any such device that connects later.",
+        ),
+      T,
+    );
+    expect(document.querySelector("[data-slot=impact]")).not.toHaveTextContent("on some observed addresses");
+    expect(document.querySelector("[data-slot=impact]")).toHaveTextContent(
+      "Per-address effect: dual-box: 192.168.1.20 goes from the default profile (default) to the default profile (v4-only); fd00::1 loses the default profile (default): queries will be refused.",
+    );
+    v5.unmount();
+
+    // 6) Client-page previous-assignment copy preserves an unknown previous default (settings failed), including with range fallthrough.
+    const sub16 = { name: "sub16", position: 0, macs: [], source_ips: ["10.1.0.0/16"], profile: null, tags: [] };
+    core([
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [sub16, broad], next_cursor: null } },
+      { method: "GET", path: "/clients/sub16", body: sub16 },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, P1, P2], next_cursor: null } },
+      { method: "GET", path: "/settings", status: 500, body: { error: { code: "internal", message: "settings down" } } },
+    ]);
+    const v6 = renderApp("/clients/sub16");
+    const f6 = await screen.findByRole("form", { name: "Edit client" }, T);
+    await user.click(within(f6).getByLabelText("Profile"));
+    await user.click(await screen.findByRole("option", { name: "Office (p2)" }));
+    await waitFor(
+      () =>
+        expect(f6.querySelector("[data-slot=impact]")).toHaveTextContent(
+          "Before this change: fell through to another matching source range (such as broad) or an unknown default fallback (the default profile is not known yet).",
+        ),
+      T,
+    );
+    expect(f6.querySelector("[data-slot=impact]")).not.toHaveTextContent("or no profile.");
+    v6.unmount();
+  });
+
   it("reorders the list, which decides which entry wins", async () => {
     const user = userEvent.setup();
     const { calls } = core();

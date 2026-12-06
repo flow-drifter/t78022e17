@@ -27,9 +27,13 @@ import { Activity } from "./activity";
 import { isDeviceListPartial, useSeenDevices } from "./devices-page";
 import { DeviceMacs, MacBadges, deviceLabel, normalizeMac, normalizeMacKey } from "./mac";
 import {
+  CompiledAdmissions,
   canonicalDeviceIps,
   compileClients,
+  deviceMac,
+  evaluateAt,
   evaluateEntryChangeWithSubject,
+  lastIpOf,
   namingForCompiled,
   outcomeChanged,
   protectionOf,
@@ -101,7 +105,17 @@ function ClientLink({ name }: { name: string }) {
 const MATCHED_BY = { mac: "which lists its MAC address", source_range: "whose source range contains its address" } as const;
 
 /** Which profile, and why (DESIGN §4), by the configuration as it is now. */
-function Why({ p, defaultProfile, noAddress }: { p: Protection; defaultProfile: string | null | undefined; noAddress: boolean }) {
+function Why({
+  p,
+  defaultProfile,
+  noAddress,
+  prediction,
+}: {
+  p: Protection;
+  defaultProfile: string | null | undefined;
+  noAddress: boolean;
+  prediction: SelectionOutcome | null;
+}) {
   if (p.source === "client" && p.entry && p.profileId)
     return (
       <p className="text-body">
@@ -121,7 +135,10 @@ function Why({ p, defaultProfile, noAddress }: { p: Protection; defaultProfile: 
         )}
       </p>
     );
-  if (noAddress && (p.entry?.profile || defaultProfile)) {
+  // Use the shared future-query prediction (`evaluateAt`) rather than a per-view heuristic:
+  // when core returned `configured: none` without a seen IP, do not promise future refusal if the
+  // device's entry, any matching source range, or the default could still supply a profile.
+  if (noAddress && prediction !== null && prediction.source !== "none") {
     return (
       <p className="text-body text-muted-foreground">
         No profile is confirmed by the current configuration without a seen source address. Once this device sends queries from an IP address, the edge matches its client entry, source ranges, or the default profile.
@@ -331,7 +348,7 @@ function ChangeProfile({
                 ? "None: use the default profile"
                 : defaultProfile
                   ? `None: use the default profile (${defaultProfile})`
-                  : "None: no default profile is set, queries are refused"
+                  : "None: only names its devices (no default profile is set)"
             }
             options={options}
             onChange={(v) => {
@@ -389,6 +406,7 @@ export function DevicePage() {
   const devices = useSeenDevices();
   const clients = useEntities("clients");
   const profiles = useEntities("profiles");
+  const networks = useEntities("networks");
   const settings = useSettings();
   const seen = devices.data?.items.find((d) => d.key === deviceKey);
   const prot = useProtection(deviceKey);
@@ -423,6 +441,14 @@ export function DevicePage() {
   const partial = isDeviceListPartial(devices.data);
   const noAddress = device.addresses.length === 0 && parseIpExact(device.key) === null;
   const defaultProfile = settings.data !== undefined ? (settings.data.settings.default_profile ?? null) : undefined;
+  const prediction = React.useMemo(() => {
+    if (!compiledClients || !ready) return null;
+    const admissions = new CompiledAdmissions(compiledClients, {
+      profiles: profiles.data,
+      networks: networks.data,
+    });
+    return evaluateAt(compiledClients, admissions, deviceMac(device), lastIpOf(device), defaultProfile);
+  }, [compiledClients, ready, profiles.data, networks.data, device, defaultProfile]);
   const name = deviceLabel(device);
   return (
     <div className="space-y-4">
@@ -463,7 +489,7 @@ export function DevicePage() {
         ) : (
           <div className="space-y-4">
             <div className="space-y-2">
-              <Why p={p} defaultProfile={defaultProfile} noAddress={noAddress} />
+              <Why p={p} defaultProfile={defaultProfile} noAddress={noAddress} prediction={prediction} />
               {prot.data && <Observed answer={prot.data} p={p} />}
               {p.profile ? <ProfileSummary profile={p.profile} device={device.key} /> : p.profileId ? <p className="text-small text-critical-foreground">The profile {p.profileId} does not exist.</p> : null}
               <Explain>A listener endpoint that names a profile (a DNS-over-HTTPS path or a DNS-over-TLS name) takes precedence for queries sent to it; what its queries got says where that happened.</Explain>

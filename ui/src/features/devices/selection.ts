@@ -240,14 +240,25 @@ export class CompiledAdmissions {
     return { status: "denied" };
   }
 
+  /** Whether `rule.macs` contains at least one MAC not owned by any client entry. */
+  private hasUnconfiguredAdmittedMac(rule: CompiledProfileAdmission): boolean {
+    for (const admittedMac of rule.macs) {
+      if (!this.compiled.macOwner.has(admittedMac)) return true;
+    }
+    return false;
+  }
+
   /**
    * Whether `profileId` could admit `(mac, some ip)` for at least one address in `ownedRanges`
    * (matching core `logs::protection::missing_address_can_change_profile::may_admit`).
+   * When `mac === null` and `opts.allowUnconfiguredMac` is true (e.g. a future query matching a
+   * range-only client entry), an unconfigured admitted MAC can also admit the query.
    */
   mayAdmitInRanges(
     profileId: string | null | undefined,
     mac: string | null,
     ownedRanges: readonly ParsedRange[],
+    opts: { allowUnconfiguredMac?: boolean } = {},
   ): { status: "possible" | "no" } | { status: "unknown"; cause: "profiles" | "networks" } {
     if (!profileId || ownedRanges.length === 0) return { status: "no" };
     if (!this.profilesById) {
@@ -257,6 +268,9 @@ export class CompiledAdmissions {
     if (rule === null || rule.kind === "none") return { status: "no" };
     if (rule.kind === "all") return { status: "possible" };
     if (mac !== null && rule.macs.has(mac)) return { status: "possible" };
+    if (mac === null && opts.allowUnconfiguredMac && this.hasUnconfiguredAdmittedMac(rule)) {
+      return { status: "possible" };
+    }
     for (const r of rule.ranges) {
       for (const o of ownedRanges) {
         if (rangesIntersect(o, r)) return { status: "possible" };
@@ -299,12 +313,8 @@ export class CompiledAdmissions {
         return { status: "depends_on_mac", reason: "partial_macs" };
       }
     }
-    if (opts.allowUnconfiguredMac && rule.macs.size > 0) {
-      for (const admittedMac of rule.macs) {
-        if (!this.compiled.macOwner.has(admittedMac)) {
-          return { status: "depends_on_mac", reason: "unconfigured_mac" };
-        }
-      }
+    if (opts.allowUnconfiguredMac && this.hasUnconfiguredAdmittedMac(rule)) {
+      return { status: "depends_on_mac", reason: "unconfigured_mac" };
     }
     if (rule.hasUnknownNetworks) return { status: "unknown" };
     return { status: "denied" };
@@ -533,7 +543,7 @@ export function evaluateAt(
       const c = compiled.clients[idx];
       if (!c?.profile) continue;
       if (defaultOutcome.source === "default" && defaultOutcome.profileId === c.profile) continue;
-      const res = admissions.mayAdmitInRanges(c.profile, mac, ownedRanges);
+      const res = admissions.mayAdmitInRanges(c.profile, mac, ownedRanges, { allowUnconfiguredMac: mac === null });
       if (res.status === "possible") {
         return {
           naming,

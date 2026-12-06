@@ -33,6 +33,7 @@ import {
   parseIp,
   type DraftLostSlot,
   type EntryDeviceChange,
+  type ProfileStatus,
   type SelectionOutcome,
   type UnknownCause,
 } from "./protection";
@@ -108,6 +109,19 @@ function describeOutcome(o: SelectionOutcome): string {
       : `an unknown fallback profile (${unknownCauseText(o.unknownCause)})`;
   }
   return "no profile (queries refused)";
+}
+
+function describeDefaultFallback(status: ProfileStatus, def: string | null | undefined): string {
+  if (status.kind === "unknown") {
+    return def
+      ? `an unknown default fallback (whether ${def} admits it is not known yet: ${unknownCauseText(status.cause)})`
+      : `an unknown default fallback (${unknownCauseText(status.cause)})`;
+  }
+  if (status.kind === "denies_all") return `no profile (the default ${def} admits no sources)`;
+  if (status.kind === "missing") return `no profile (the default ${def} does not exist)`;
+  if (status.kind === "conditional") return `the default (${def}) when its admitted sources allow them (otherwise no profile)`;
+  if (status.kind === "admitted_all" && def) return `the default (${def})`;
+  return "no profile";
 }
 
 function describeShortBefore(o: SelectionOutcome): string {
@@ -377,14 +391,13 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
       if (impact.savedProfileStatus.kind === "unknown") return ` Before this change: ${saved.profile} (admission not known yet).`;
       return ` Before this change: ${saved.profile}.`;
     }
+    const prevDefault = describeDefaultFallback(impact.defaultProfileStatus, def);
     if (impact.savedPossibleRangeFallthrough.clients.length > 0) {
-      return ` Before this change: fell through to another matching source range (such as ${formatList(impact.savedPossibleRangeFallthrough.clients, 3)}) or ${def ? `the default (${def})` : "no profile"}.`;
+      const fallthroughNames = formatList(impact.savedPossibleRangeFallthrough.clients, 3);
+      const unknownSuffix = impact.savedPossibleRangeFallthrough.hasUnknown ? " (whose admission is not known yet)" : "";
+      return ` Before this change: fell through to another matching source range (such as ${fallthroughNames})${unknownSuffix} or ${prevDefault}.`;
     }
-    if (impact.defaultProfileStatus.kind === "unknown") return "";
-    if (impact.defaultProfileStatus.kind === "denies_all" || impact.defaultProfileStatus.kind === "missing") {
-      return " Before this change: no profile (fell through).";
-    }
-    return ` Before this change: ${def ? `the default (${def})` : "no profile"}.`;
+    return ` Before this change: ${prevDefault}.`;
   })();
 
   const namedDisplayLabels = impact.named.flatMap((x) => {

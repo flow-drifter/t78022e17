@@ -237,6 +237,25 @@ describe("the profile the client list gives a source, in the edge's order (unit)
       passedOver: [{ entry: "lan", why: "not_admitted", profile: "vip" }],
     });
     expect(chooseProfile({ device: null, address: "10.0.0.1" }, rangeOnly, vipProfiles, "default", vipNets).dependsOnMac).toBeUndefined();
+
+    // After a previously range-named entry disappears (or moves away), a record logged with its client name
+    // still hid any unconfigured MAC, so default profile `vip` preserves `unconfigured_mac` uncertainty;
+    // a null-device row under the same config still rules out a hidden MAC.
+    expect(chooseProfile({ device: "old-lan", address: "10.0.0.1" }, [], vipProfiles, "vip", vipNets)).toMatchObject({
+      profileId: null,
+      dependsOnMac: { profile: "vip", entry: "old-lan", reason: "unconfigured_mac" },
+    });
+    const movedAway = [client("old-lan", [], ["192.168.9.0/24"], "default")];
+    expect(chooseProfile({ device: "old-lan", address: "10.0.0.1" }, movedAway, vipProfiles, "vip", vipNets)).toMatchObject({
+      profileId: null,
+      dependsOnMac: { profile: "vip", entry: "old-lan", reason: "unconfigured_mac" },
+    });
+    expect(chooseProfile({ device: null, address: "10.0.0.1" }, [], vipProfiles, "vip", vipNets)).toMatchObject({
+      profileId: null,
+      through: { kind: "none" },
+      defaultPassedOver: "not_admitted",
+    });
+    expect(chooseProfile({ device: null, address: "10.0.0.1" }, [], vipProfiles, "vip", vipNets).dependsOnMac).toBeUndefined();
   });
 });
 
@@ -326,6 +345,35 @@ describe("the record's page", () => {
     const why = await panel("Why this profile");
     const now = (await within(why).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
     expect(now).toHaveTextContent(`Depends on the device's MAC, which the record does not hold: the profile ${record.profile} admits a MAC address that is not listed on another client entry.`);
+  });
+
+  it("preserves hidden-MAC ambiguity on the record page after the previously range-named client disappears", async () => {
+    mockApi([
+      {
+        method: "GET",
+        path: "/profiles",
+        body: page([stock, { ...stock, id: "vip", name: "VIP", admitted_sources: [{ network: "onlymac" }] }]),
+      },
+      {
+        method: "GET",
+        path: "/networks",
+        body: page([
+          { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+          { id: "onlymac", name: "OnlyMAC", entries: ["02:aa:bb:cc:dd:99"], system: false },
+        ]),
+      },
+      {
+        method: "GET",
+        path: "/settings",
+        body: { ...fixtures["/settings"], settings: { ...fixtures["/settings"].settings, default_profile: "vip" } },
+      },
+      // Client list no longer contains `record.device`: its name still hid any unconfigured MAC at query time.
+      { method: "GET", path: "/clients", body: page([]) },
+    ]);
+    renderApp(`/queries/${recordId(2)}`);
+    const why = await panel("Why this profile");
+    const now = (await within(why).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    expect(now).toHaveTextContent("Depends on the device's MAC, which the record does not hold: the profile vip admits a MAC address that is not listed on another client entry.");
   });
 
   it("names an entry that names the source and gives it no profile, instead of saying no entry names it", async () => {
