@@ -14,10 +14,17 @@ type Paged = { state: { data?: unknown } };
  * - `revisit`: cursor to revisit on subsequent refreshes after an empty boundary read, so late
  *   records arriving below the last retained row remain reachable.
  */
+interface RevisitBoundary {
+  cursor: string;
+  afterKey: string;
+  /** True when the last loaded page itself came from `cursor` and should be replaced on re-read. */
+  replaceTail: boolean;
+}
+
 interface HeadMeta {
   merged: boolean;
   checkpoints: Map<string, string>;
-  revisit?: { cursor: string; afterKey: string };
+  revisit?: RevisitBoundary;
 }
 
 const headMeta = new WeakMap<object, HeadMeta>();
@@ -139,7 +146,11 @@ function mergeHead<P extends ListPage>(
       const lastPage = tailPages.at(-1) ?? mergedPage0;
       const lastItem = lastPage.items.at(-1);
       const revisit =
-        prevMeta?.revisit && lastPage.next_cursor == null && lastItem !== undefined && rowKey(lastItem) === prevMeta.revisit.afterKey
+        prevMeta?.revisit &&
+        lastPage.next_cursor == null &&
+        lastItem !== undefined &&
+        rowKey(lastItem) === prevMeta.revisit.afterKey &&
+        (!prevMeta.revisit.replaceTail || tailPages.length > 0)
           ? prevMeta.revisit
           : undefined;
       return {
@@ -204,18 +215,30 @@ function planBoundary<P extends ListPage>(
     }
     return { kind: "prune" };
   }
-  // No row aged out: if a previous boundary read came back empty, revisit that cursor so late
-  // records arriving below the last retained row remain reachable.
+  // No row aged out: if a previous boundary read ended with `next_cursor: null` (either empty or
+  // a tail page that ended the window), revisit that cursor so late older records remain reachable.
   const lastPage = merged.pages.at(-1);
   const lastItem = lastPage?.items.at(-1);
   if (meta.revisit && lastPage && lastPage.next_cursor == null && lastItem !== undefined && rowKey(lastItem) === meta.revisit.afterKey) {
-    return {
-      kind: "revalidate",
-      prefixPages: merged.pages,
-      prefixParams: merged.pageParams,
-      cursor: meta.revisit.cursor,
-      prefixMeta: { merged: meta.merged, checkpoints: new Map(meta.checkpoints) },
-    };
+    if (meta.revisit.replaceTail) {
+      if (merged.pages.length > 1 && merged.pageParams.at(-1) === meta.revisit.cursor) {
+        return {
+          kind: "revalidate",
+          prefixPages: merged.pages.slice(0, -1),
+          prefixParams: merged.pageParams.slice(0, -1),
+          cursor: meta.revisit.cursor,
+          prefixMeta: { merged: meta.merged, checkpoints: new Map(meta.checkpoints) },
+        };
+      }
+    } else {
+      return {
+        kind: "revalidate",
+        prefixPages: merged.pages,
+        prefixParams: merged.pageParams,
+        cursor: meta.revisit.cursor,
+        prefixMeta: { merged: meta.merged, checkpoints: new Map(meta.checkpoints) },
+      };
+    }
   }
   return { kind: "none" };
 }
@@ -323,7 +346,7 @@ export function usePagedList<P extends ListPage, S = undefined>({
     latest.current = { fetchPage, rowKey, snapshot, keep };
   });
   const hash = hashKey(queryKey);
-  const [failed, setFailed] = React.useState<{ hash: string; query: object; updateCount: number; error: Error } | null>(null);
+  const [failed, setFailed] = React.useState<{ hash: string; query: object; updateCount: number; errorCount: number; error: Error } | null>(null);
   const retryHeadRef = React.useRef<(() => Promise<boolean>) | null>(null);
   React.useEffect(() => {
     const ctrl = new AbortController();
@@ -392,19 +415,26 @@ export function usePagedList<P extends ListPage, S = undefined>({
           if (lastPrefix && lastPrefix.next_cursor !== plan.cursor) {
             pages[pages.length - 1] = { ...lastPrefix, next_cursor: plan.cursor };
           }
+          const tailItem = boundary.items.at(-1);
+          const revisit: RevisitBoundary | undefined =
+            boundary.next_cursor == null && tailItem !== undefined
+              ? { cursor: plan.cursor, afterKey: latest.current.rowKey(tailItem), replaceTail: true }
+              : undefined;
           return commit(
             { pages: [...pages, boundary], pageParams: [...plan.prefixParams, plan.cursor] },
-            plan.prefixMeta,
+            { ...plan.prefixMeta, revisit },
           );
         }
         const nextCursor = boundary.next_cursor ?? null;
         if (lastPrefix) pages[pages.length - 1] = { ...lastPrefix, next_cursor: nextCursor };
         const tailItem = pages.at(-1)?.items.at(-1);
-        const revisit =
-          nextCursor == null && tailItem !== undefined ? { cursor: plan.cursor, afterKey: latest.current.rowKey(tailItem) } : undefined;
+        const revisit: RevisitBoundary | undefined =
+          nextCursor == null && tailItem !== undefined
+            ? { cursor: plan.cursor, afterKey: latest.current.rowKey(tailItem), replaceTail: false }
+            : undefined;
         return commit({ pages, pageParams: [...plan.prefixParams] }, { ...plan.prefixMeta, revisit });
       } catch (e) {
-        if (!superseded()) setFailed({ hash, query, updateCount, error: e instanceof Error ? e : new Error(String(e)) });
+        if (!superseded()) setFailed({ hash, query, updateCount, errorCount, error: e instanceof Error ? e : new Error(String(e)) });
       } finally {
         reading = false;
       }
@@ -476,12 +506,21 @@ export function usePagedList<P extends ListPage, S = undefined>({
   }, [qc, hash, interval]);
   const cached = qc.getQueryCache().get(hash);
   const refreshError =
-    failed && cached && failed.hash === hash && failed.query === cached && failed.updateCount === cached.state.dataUpdateCount ? failed.error : null;
-  if (!refreshError || q.error) return q;
+    !q.isFetchNextPageError &&
+    failed &&
+    cached &&
+    failed.hash === hash &&
+    failed.query === cached &&
+    failed.updateCount === cached.state.dataUpdateCount &&
+    failed.errorCount === cached.state.errorUpdateCount
+      ? failed.error
+      : null;
+  const wrapRefetch = bounded && !q.isFetchNextPageError;
+  if (!refreshError && !wrapRefetch) return q;
   return new Proxy(q, {
     get(target, prop) {
-      if (prop === "error") return refreshError;
-      if (prop === "refetch" && bounded) {
+      if (prop === "error" && refreshError) return refreshError;
+      if (prop === "refetch" && wrapRefetch) {
         return () =>
           retryHeadRef.current
             ? retryHeadRef.current().then((ran) => (ran ? undefined : target.refetch()))

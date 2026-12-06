@@ -274,4 +274,85 @@ describe("a paged list past its first page still shows new rows, reading only it
     qc.clear();
   });
 
+  it("preserves a newer pagination error when a pending head or boundary refresh settles (usePagedList)", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 15_000 } } });
+    let minId = 1;
+    let failOlder = true;
+    let releaseBoundary: ((p: P) => void) | undefined;
+    let rejectHead: ((err: Error) => void) | undefined;
+    const fetchPage = (cursor: string | undefined): Promise<P> => {
+      if (!cursor) {
+        if (minId === 3) {
+          return new Promise<P>((_, reject) => {
+            rejectHead = reject;
+          });
+        }
+        return Promise.resolve(minId === 1 ? page(["4", "3"], "c3") : page(["5", "4"], "c4"));
+      }
+      if (cursor === "c3" && minId === 1) return Promise.resolve(page(["2", "1"], "c1"));
+      if (cursor === "c1") {
+        return failOlder ? Promise.reject(new Error("older page unavailable")) : Promise.resolve(page(["0"], null));
+      }
+      return new Promise<P>((resolve) => {
+        releaseBoundary = resolve;
+      });
+    };
+    const wrapper = ({ children }: { children: React.ReactNode }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>;
+    const { result, unmount } = renderHook(
+      () => usePagedList({ queryKey: ["bounded-err"], fetchPage, rowKey: byId, snapshot: () => minId, keep: (m) => (r) => Number(r.id) >= m }),
+      { wrapper },
+    );
+    await waitFor(() => expect(result.current.data?.pages).toHaveLength(1));
+    await act(() => result.current.fetchNextPage());
+    await waitFor(() => expect(result.current.data?.pages).toHaveLength(2));
+
+    // Start a boundary revalidation that pauses while in flight.
+    minId = 2;
+    act(() => void qc.invalidateQueries({ queryKey: ["bounded-err"], refetchType: "none" }));
+    refocus();
+    await waitFor(() => expect(releaseBoundary).toBeDefined());
+
+    // While the boundary read is pending, user-initiated Load older fails (errorUpdateCount advances
+    // while dataUpdatedAt and dataUpdateCount stay unchanged).
+    const cachedQuery = qc.getQueryCache().get(hashKey(["bounded-err"]))!;
+    const prevAt = cachedQuery.state.dataUpdatedAt;
+    const prevCount = cachedQuery.state.dataUpdateCount;
+    await act(() => result.current.fetchNextPage());
+    await waitFor(() => expect(result.current.isFetchNextPageError).toBe(true));
+    expect(result.current.error?.message).toBe("older page unavailable");
+    expect(cachedQuery.state.dataUpdatedAt).toBe(prevAt);
+    expect(cachedQuery.state.dataUpdateCount).toBe(prevCount);
+    expect(cachedQuery.state.errorUpdateCount).toBe(1);
+
+    // Settling the older boundary response must not overwrite data or clear the pagination error.
+    await act(async () => {
+      releaseBoundary?.(page(["2"], null));
+    });
+    expect(rows(result.current.data!)).toEqual(["4", "3", "2", "1"]);
+    expect(result.current.isFetchNextPageError).toBe(true);
+    expect(result.current.error?.message).toBe("older page unavailable");
+
+    // A pending head rejection that settles after another pagination error also leaves the pagination error intact.
+    minId = 3;
+    act(() => void qc.invalidateQueries({ queryKey: ["bounded-err"], refetchType: "none" }));
+    refocus();
+    await waitFor(() => expect(rejectHead).toBeDefined());
+    await act(() => result.current.fetchNextPage());
+    await waitFor(() => expect(cachedQuery.state.errorUpdateCount).toBe(2));
+    await act(async () => {
+      rejectHead?.(new Error("head refresh failed"));
+    });
+    expect(result.current.isFetchNextPageError).toBe(true);
+    expect(result.current.error?.message).toBe("older page unavailable");
+
+    // Retrying Load older still reads only that older page and clears the pagination error.
+    failOlder = false;
+    await act(() => result.current.fetchNextPage());
+    await waitFor(() => expect(rows(result.current.data!)).toEqual(["4", "3", "2", "1", "0"]));
+    expect(result.current.error).toBeNull();
+    expect(result.current.isFetchNextPageError).toBe(false);
+    unmount();
+    qc.clear();
+  });
+
 });

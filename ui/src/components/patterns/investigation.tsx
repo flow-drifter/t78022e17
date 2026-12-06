@@ -1,7 +1,7 @@
 import * as React from "react";
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import type { Window } from "@/api/types";
-import { DEFAULT_RANGE, contextSearch, legacyWindow, parseRange, presetSeconds, rangeSearch, resolveRange, toUrlInstant, type Resolved, type Scope, type TimeRange, type Zone } from "@/lib/time-range";
+import { DEFAULT_RANGE, contextSearch, legacyWindow, nextDayStart, parseRange, presetSeconds, rangeSearch, resolveRange, toUrlInstant, type Resolved, type Scope, type TimeRange, type Zone } from "@/lib/time-range";
 import { useRetention, type HistorySource, type Retention } from "./scope";
 import { LIVE_TICK_MS, useResolvedRange, useZone, type TimeRangeBarProps } from "./time-range";
 
@@ -105,14 +105,22 @@ export function useInvestigation({ sources, windowsOnly = false, fallback = DEFA
   const calendar = following && presetSeconds(range.preset) === null;
 
   // Reads take the interval at the moment they are sent: a followed rolling window resolves at
-  // now, while a followed calendar window stays aligned with its keyed calendar day and triggers a
-  // rollover refresh if midnight has already passed before the next live tick.
+  // now, while a followed calendar window stays aligned with its keyed calendar day, caps a
+  // rolled-over Today key to its own half-open day [from, nextDayStart), and triggers a rollover
+  // refresh if midnight has already passed before the next live tick.
   const bounds = React.useCallback(() => {
     const open = following && range.preset !== "yesterday";
     if (calendar) {
       const current = resolveRange(range, Date.now(), zone);
-      if (toUrlInstant(current.from) !== toUrlInstant(resolved.from)) refresh();
-      return { from: toUrlInstant(resolved.from), to: open ? undefined : toUrlInstant(resolved.to) };
+      const rolled = toUrlInstant(current.from) !== toUrlInstant(resolved.from);
+      if (rolled) refresh();
+      const to =
+        range.preset === "yesterday"
+          ? toUrlInstant(resolved.to)
+          : rolled
+            ? toUrlInstant(new Date(nextDayStart(resolved.from.getTime(), zone)))
+            : undefined;
+      return { from: toUrlInstant(resolved.from), to };
     }
     const r = following ? resolveRange(range, Date.now(), zone) : resolved;
     return { from: toUrlInstant(r.from), to: open ? undefined : toUrlInstant(r.to) };
