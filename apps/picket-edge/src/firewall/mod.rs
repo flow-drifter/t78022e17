@@ -1998,7 +1998,8 @@ impl FwClient {
     /// Makes room in `last_seen` at its bound: keeps the newer half of the sightings, and every
     /// address an active IP allow lists whatever its age (the allow's device extends it on them,
     /// and an older owner left in `addr_owner` by a move the watch missed would refuse that).
-    /// What is still over the bound then goes.
+    /// Still over the bound, the listed addresses go ahead of the other recent sightings, and
+    /// with more of them than the bound allows, the newer half of the bound's worth stays.
     fn evict_sightings(&self, g: &mut HashMap<IpAddr, (Mac, u64)>) {
         let cutoff = self
             .sightings
@@ -2016,7 +2017,14 @@ impl FwClient {
             .collect();
         g.retain(|ip, &mut (_, seen)| seen > cutoff || listed.contains(ip));
         if g.len() > crate::neighbours::MAX_ADDRESSES {
-            g.clear();
+            g.retain(|ip, _| listed.contains(ip));
+        }
+        if g.len() > crate::neighbours::MAX_ADDRESSES {
+            let mut ats: Vec<u64> = g.values().map(|&(_, at)| at).collect();
+            let from = ats.len() - crate::neighbours::MAX_ADDRESSES / 2;
+            let (_, floor, _) = ats.select_nth_unstable(from);
+            let floor = *floor;
+            g.retain(|_, &mut (_, at)| at >= floor);
         }
     }
 
@@ -5285,6 +5293,43 @@ mod tests {
             !dns_granted(&c, &k, &b),
             "b's grant is on the address m was seen with since"
         );
+    }
+
+    /// As above with more listed addresses than half the bound, all older than the recent
+    /// sightings of other addresses, and together over the bound: the listed ones go ahead.
+    #[tokio::test]
+    async fn listed_sightings_go_ahead_of_recent_ones_at_the_bound() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let (a, b) = ([0xaa, 0, 0, 0, 0, 1], [0xbb, 0, 0, 0, 0, 2]);
+        let x: IpAddr = "192.168.1.50".parse().unwrap();
+        let dst: IpAddr = "100.100.100.100".parse().unwrap();
+        c.neighbours.replace(&[(x, a)]);
+        c.neighbour_event(NeighbourEvent::Gained { mac: a, ip: x });
+        // x moves to b; the watch's event for it never arrives.
+        c.neighbours.replace(&[(x, b)]);
+        let b_text = crate::neighbours::format_mac(&b);
+        c.grant_allow(&b_text, &[x], dst, 600).await.unwrap();
+        let ip = |i: u32| IpAddr::from((0x0a00_0000 | i).to_be_bytes());
+        let (listed, other) = (50_000u32, 20_000u32);
+        let mut stored = crate::allows::tests::allow("b-1", picket_api::logs::AllowKind::Ip, 600);
+        stored.device = b_text.clone();
+        stored.source_addr = x.to_string();
+        stored.target = dst.to_string();
+        stored.addresses = std::iter::once(x.to_string())
+            .chain((0..listed).map(|i| ip(i).to_string()))
+            .collect();
+        c.allows.upsert(stored).unwrap();
+        c.neighbours.replace(&[]);
+        for i in 0..listed {
+            c.saw(ip(i), [0x02, 0, 0, 0, 0, 9]);
+        }
+        for i in listed..listed + other {
+            c.saw(ip(i), [0x02, 0, 0, 0, 0, 9]);
+        }
+        assert!(c.last_seen.lock().unwrap().len() <= crate::neighbours::MAX_ADDRESSES + 1);
+        c.grant_allow(&b_text, &[x], dst, 900).await.unwrap();
     }
 
     /// Two answers for one address, to two destinations, each checked against the table while
