@@ -1949,9 +1949,13 @@ impl FwClient {
     /// Writes the allow expiry of `keys`; with `device`, only where `device` holds the allow,
     /// and with `on_its_address` also only where the address is still `device`'s.
     fn write_allow(&self, keys: &[FwKey], secs: Option<u64>, device: Option<&str>, on_its_address: bool) {
-        if keys.is_empty() || !self.needed() {
+        if keys.is_empty() {
             return;
         }
+        // With the firewall out of use the helper is sent nothing, but the shadow map still
+        // takes the change: it is what the firewall reconciles to once it is in use again, and a
+        // revoke it missed would put the revoked allow back then.
+        let send = self.needed();
         let now = self.now_s();
         let new_allow = secs.map(|s| now + s).unwrap_or(0);
         let guard = device.map(owner_of);
@@ -1961,7 +1965,11 @@ impl FwClient {
             for k in keys {
                 let Some(e) = sh.get(k).copied() else { continue };
                 if let Some(owner) = guard {
-                    let moved = on_its_address && k.src.is_some_and(|ip| !self.holds(owner, &ip));
+                    // A re-time that would keep the allow on longer skips an address another
+                    // device owns now (its move's cleanup takes the entry); one that ends it
+                    // sooner only narrows the device's own allow, and always goes ahead.
+                    let later = new_allow > e.allow_exp;
+                    let moved = on_its_address && later && k.src.is_some_and(|ip| !self.holds(owner, &ip));
                     if e.allow_owner != Some(owner) || moved {
                         continue;
                     }
@@ -1974,8 +1982,10 @@ impl FwClient {
                 }
                 if new <= now {
                     sh.remove(k);
-                    out.delete(*k);
-                } else {
+                    if send {
+                        out.delete(*k);
+                    }
+                } else if send {
                     out.ensure(&mut sh, *k, new - now);
                 }
             }
@@ -4575,6 +4585,61 @@ mod tests {
             c.grant_allow(&b_text, &[x], "100.100.100.101".parse().unwrap(), 600)
                 .await
                 .is_err()
+        );
+    }
+
+    /// A revoke while the firewall is out of use still updates the shadow map, so the firewall
+    /// doesn't put the revoked allow back when it is in use again.
+    #[tokio::test]
+    async fn a_revoke_while_the_firewall_is_out_of_use_is_kept() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let a = [0xaa, 0, 0, 0, 0, 1];
+        let x: IpAddr = "192.168.1.50".parse().unwrap();
+        c.neighbours.replace(&[(x, a)]);
+        c.neighbour_event(NeighbourEvent::Gained { mac: a, ip: x });
+        let a_text = crate::neighbours::format_mac(&a);
+        let keys = c
+            .grant_allow(&a_text, &[x], "100.100.100.100".parse().unwrap(), 600)
+            .await
+            .unwrap();
+        c.set_needed(false);
+        c.revoke_allow(&a_text, &keys);
+        c.set_needed(true);
+        assert!(c.live_exp(&keys[0]).is_none(), "the revoked allow stays revoked");
+    }
+
+    /// Shortening a device's own allow goes ahead on an address another device was last seen
+    /// with: it only narrows the allow. Keeping it on longer there does not. (A device known by
+    /// its address, whose address a lookup then saw with b's MAC, with the watch's event for
+    /// that lost, before the address aged out.)
+    #[tokio::test]
+    async fn a_shortening_goes_ahead_where_a_lengthening_does_not() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let b = [0xbb, 0, 0, 0, 0, 2];
+        let x: IpAddr = "192.168.1.50".parse().unwrap();
+        let dev = x.to_string();
+        let keys = c
+            .grant_allow(&dev, &[x], "100.100.100.100".parse().unwrap(), 600)
+            .await
+            .unwrap();
+        c.neighbours.replace(&[(x, b)]);
+        assert_eq!(c.owner_mac(&x), Some(b));
+        c.neighbours.replace(&[]);
+        let exp = c.shadow().get(&keys[0]).map(|e| e.allow_exp).unwrap();
+        c.retime_allow(&dev, &keys, 1200);
+        assert_eq!(
+            c.shadow().get(&keys[0]).map(|e| e.allow_exp),
+            Some(exp),
+            "not lengthened"
+        );
+        c.retime_allow(&dev, &keys, 60);
+        assert!(
+            c.shadow().get(&keys[0]).is_some_and(|e| e.allow_exp < exp),
+            "shortened"
         );
     }
 
