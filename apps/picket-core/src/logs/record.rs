@@ -470,6 +470,7 @@ pub(crate) fn load_in_hour_or_legacy(
         )?
         .into_iter()
         .next()
+        && r.time().map(|t| super::partition::hour_start(&t)) == Some(*hour)
     {
         return Ok(Some((p, r)));
     }

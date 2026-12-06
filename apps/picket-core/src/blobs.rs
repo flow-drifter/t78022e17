@@ -146,6 +146,19 @@ pub(crate) fn negative_year_at_or_after_sql(expr: &str, year_param: &str, rest_p
     )
 }
 
+/// SQLite predicate matching stored RFC 3339 / ISO 8601 UTC TEXT timestamps (`expr`) strictly
+/// temporally later than a negative-year cutoff `(year_param, rest_param)` where `year_param < 0`
+/// and `rest_param` is `MM-DDTHH:MM:SS.ffffffZ`.
+pub(crate) fn negative_year_after_sql(expr: &str, year_param: &str, rest_param: &str) -> String {
+    format!(
+        "({expr} >= '0' OR ({expr} >= '-' AND {expr} < '.' AND instr(substr({expr}, 2), '-') > 1 AND (\
+            CAST(substr({expr}, 1, instr(substr({expr}, 2), '-')) AS INTEGER) > {year_param} \
+            OR (CAST(substr({expr}, 1, instr(substr({expr}, 2), '-')) AS INTEGER) = {year_param} \
+                AND substr({expr}, instr(substr({expr}, 2), '-') + 2) > {rest_param})\
+        )))"
+    )
+}
+
 /// SQLite expression returning the temporally earlier of two nullable RFC 3339 / ISO 8601 UTC
 /// timestamp expressions `a` and `b`. Preserves the direct SQLite `min(a, b)` fast path whenever
 /// either operand is non-negative (since `'-' < '0'` already orders negative years before
@@ -1126,14 +1139,26 @@ mod tests {
         assert_eq!(pair(2), (Some(neg6.into()), Some(neg5.into())));
         assert_eq!(pair(3), (Some(neg6.into()), Some(y0.into())));
 
-        // Legacy reversed negative-year detection predicates.
+        // Legacy reversed negative-year detection and strict negative-year after predicates.
         let rev_sql = format!("SELECT {}", negative_year_reversed_sql("?1", "?2"));
+        let after_sql = format!("SELECT {}", negative_year_after_sql("?1", "?2", "?3"));
         let neg5_early = "-000005-01-01T02:00:00.000000Z";
         let is_rev = |a: &str, b: &str| -> bool {
             c.query_row(&rev_sql, [a, b], |r| r.get::<_, i64>(0)).unwrap() != 0
         };
+        let is_after = |ts: &str, yr: i32, rest: &str| -> bool {
+            c.query_row(&after_sql, rusqlite::params![ts, yr, rest], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+                != 0
+        };
         assert!(is_reversed_negative_pair(neg5_early, neg6));
         assert!(is_rev(neg5_early, neg6));
+        assert!(!is_after(neg5_early, -5, "01-01T02:00:00.000000Z"));
+        assert!(is_after(neg5, -5, "01-01T02:00:00.000000Z"));
+        assert!(!is_after(neg6, -5, "01-01T02:00:00.000000Z"));
+        assert!(is_after(y0, -5, "01-01T02:00:00.000000Z"));
         // Already ordered negative pair or non-negative pair is not reversed.
         assert!(!is_reversed_negative_pair(neg6, neg5_early));
         assert!(!is_rev(neg6, neg5_early));

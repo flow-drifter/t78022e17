@@ -213,6 +213,8 @@ struct Filters {
     would_block: Option<String>,
 }
 
+type SqlArgs = Vec<Box<dyn rusqlite::ToSql>>;
+
 impl Filters {
     fn of(q: &LogQuery, retention: std::time::Duration, now: Timestamp) -> Result<Self> {
         let oldest = crate::util::window_start(now, retention);
@@ -241,27 +243,28 @@ impl Filters {
         })
     }
 
-    /// The `WHERE` clause of these filters on partition `p` and its arguments; `None` when no
-    /// record of `p` can match (a would-block filter on a partition without would-blocks).
-    fn clause(&self, p: &super::partition::Partition) -> Option<(String, Vec<Box<dyn rusqlite::ToSql>>)> {
-        self.clause_in_range(p, self.from, self.to)
-    }
-
-    /// Like [`Self::clause`], bounded to `[from, to)` (used per logical hour on pre-epoch
-    /// overlapping partitions). Preserves the direct indexed `e.ts >= ?1 AND e.ts < ?2` predicate
+    /// The `WHERE` clause of these filters on partition `p`, bounded to `[from, to)`, and its
+    /// arguments; `None` when no record of `p` can match (a would-block filter on a partition
+    /// without would-blocks). Preserves the direct indexed `e.ts >= ?1 AND e.ts < ?2` predicate
     /// for all non-negative bounds while comparing negative years temporally.
     fn clause_in_range(
         &self,
         p: &super::partition::Partition,
         from: Timestamp,
         to: Timestamp,
-    ) -> Option<(String, Vec<Box<dyn rusqlite::ToSql>>)> {
+    ) -> Option<(String, SqlArgs)> {
         if self.would_block.is_some() && !p.has_table("would_blocks") {
             return None;
         }
         // Half-open, as every range is (A-1): a record at `to` belongs to the next range.
+        // Stored `e.ts` has microsecond precision (floored via `format_micros`), so a sub-us
+        // `from` (`rem_ns > 0`) excludes `floor_us(from)` (`>`), and a sub-us `to` (`rem_ns > 0`)
+        // includes `floor_us(to)` (`<=`), preserving honest `[from, to)` nanosecond semantics
+        // while keeping `events_ts` indexed range scans on non-negative bounds.
         let from_s = crate::util::ts(&from);
         let to_s = crate::util::ts(&to);
+        let from_strict = from.subsec_nanosecond().rem_euclid(1_000) != 0;
+        let to_inclusive = to.subsec_nanosecond().rem_euclid(1_000) != 0;
         let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         let mut clause = String::from("WHERE ");
         if let Some((y, rest)) = crate::blobs::parse_negative_year_ts(&from_s) {
@@ -270,14 +273,16 @@ impl Filters {
             let p1 = args.len();
             args.push(Box::new(rest));
             let p2 = args.len();
-            clause.push_str(&crate::blobs::negative_year_at_or_after_sql(
-                "e.ts",
-                &format!("?{p1}"),
-                &format!("?{p2}"),
-            ));
+            let pred = if from_strict {
+                crate::blobs::negative_year_after_sql("e.ts", &format!("?{p1}"), &format!("?{p2}"))
+            } else {
+                crate::blobs::negative_year_at_or_after_sql("e.ts", &format!("?{p1}"), &format!("?{p2}"))
+            };
+            clause.push_str(&pred);
         } else {
             args.push(Box::new(from_s));
-            clause.push_str(&format!("e.ts >= ?{}", args.len()));
+            let op = if from_strict { ">" } else { ">=" };
+            clause.push_str(&format!("e.ts {op} ?{}", args.len()));
         }
         clause.push_str(" AND ");
         if let Some((y, rest)) = crate::blobs::parse_negative_year_ts(&to_s) {
@@ -286,14 +291,16 @@ impl Filters {
             let p1 = args.len();
             args.push(Box::new(rest));
             let p2 = args.len();
-            clause.push_str(&crate::blobs::negative_year_before_sql(
-                "e.ts",
-                &format!("?{p1}"),
-                &format!("?{p2}"),
-            ));
+            let pred = if to_inclusive {
+                crate::blobs::negative_year_at_or_before_sql("e.ts", &format!("?{p1}"), &format!("?{p2}"))
+            } else {
+                crate::blobs::negative_year_before_sql("e.ts", &format!("?{p1}"), &format!("?{p2}"))
+            };
+            clause.push_str(&pred);
         } else {
             args.push(Box::new(to_s));
-            clause.push_str(&format!("e.ts < ?{}", args.len()));
+            let op = if to_inclusive { "<=" } else { "<" };
+            clause.push_str(&format!("e.ts {op} ?{}", args.len()));
         }
         let mut add = |cond: &str, v: Box<dyn rusqlite::ToSql>, clause: &mut String| {
             args.push(v);
@@ -420,8 +427,32 @@ pub const TOTALS_MAX_PARTITIONS: usize = SUMMARY_MAX_PARTITIONS;
 // The descriptions that state it say 74.
 const _: () = assert!(TOTALS_MAX_PARTITIONS == 74);
 
+fn count_partition_decisions(
+    p: &Partition,
+    clause: &str,
+    args: &[Box<dyn rusqlite::ToSql>],
+    total: &mut u64,
+    by: &mut BTreeMap<String, u64>,
+) -> Result<()> {
+    let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
+    let mut st = p.conn.prepare(&format!(
+        "SELECT e.decision, count(*) FROM events e {clause} GROUP BY e.decision"
+    ))?;
+    let mut rows = st.query(refs.as_slice())?;
+    while let Some(r) = rows.next()? {
+        let d: Option<String> = r.get(0)?;
+        let n = crate::util::nonneg(r.get(1)?);
+        *total += n;
+        if let Some(d) = d {
+            *by.entry(d).or_default() += n;
+        }
+    }
+    Ok(())
+}
+
 /// The totals of `GET logs`'s filters (`cursor` and `limit` are ignored), over the newest
-/// [`TOTALS_MAX_PARTITIONS`] partitions of the range.
+/// [`TOTALS_MAX_PARTITIONS`] logical hours of the range, matching [`search`]'s logical bounds,
+/// ordering, and cross-partition record uniqueness.
 pub fn totals(
     store: &LogStore,
     q: &LogQuery,
@@ -434,31 +465,81 @@ pub fn totals(
         .map(|d| (d.to_string(), 0))
         .collect();
     let mut total = 0u64;
-    let hours = partitions_between(store, f.from, f.to)?;
-    let complete = hours.len() <= TOTALS_MAX_PARTITIONS;
+    let buckets = search_buckets(store, f.from, f.to, None)?;
+    let complete = buckets.len() <= TOTALS_MAX_PARTITIONS;
     let mut from = f.from;
-    for hour in hours.into_iter().take(TOTALS_MAX_PARTITIONS) {
+    for bucket in buckets.into_iter().take(TOTALS_MAX_PARTITIONS) {
         if !complete {
-            // Newest first: the last one counted is where counting began.
-            from = f.from.max(hour);
+            // Newest first: the last logical hour counted is where counting began.
+            from = f.from.max(bucket.hour);
         }
-        let Some(p) = store.open(&hour, false)? else {
-            continue;
+        let (range_from, range_to) = if bucket.clamp_to_hour {
+            (
+                f.from.max(bucket.hour),
+                f.to.min(super::partition::hour_end(&bucket.hour)),
+            )
+        } else {
+            (f.from, f.to)
         };
-        let Some((clause, args)) = f.clause(&p) else {
+        if bucket.partitions.len() == 1 {
+            let Some(p) = store.open(&bucket.partitions[0], false)? else {
+                continue;
+            };
+            let Some((clause, args)) = f.clause_in_range(&p, range_from, range_to) else {
+                continue;
+            };
+            count_partition_decisions(&p, &clause, &args, &mut total, &mut by)?;
             continue;
-        };
-        let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
-        let mut st = p.conn.prepare(&format!(
-            "SELECT e.decision, count(*) FROM events e {clause} GROUP BY e.decision"
-        ))?;
-        let mut rows = st.query(refs.as_slice())?;
-        while let Some(r) = rows.next()? {
-            let d: Option<String> = r.get(0)?;
-            let n = crate::util::nonneg(r.get(1)?);
-            total += n;
-            if let Some(d) = d {
-                *by.entry(d).or_default() += n;
+        }
+        // Overlapping pre-epoch pair (`[canonical, legacy]`): aggregate the canonical partition
+        // directly, then count only rows from the legacy neighbour not already matched in the
+        // canonical partition (keyed by primary key `(edge_id, boot, seq)`).
+        let mut primary: Option<(Partition, String, SqlArgs)> = None;
+        if let Some(p0) = store.open(&bucket.partitions[0], false)?
+            && let Some((clause0, args0)) = f.clause_in_range(&p0, range_from, range_to)
+        {
+            count_partition_decisions(&p0, &clause0, &args0, &mut total, &mut by)?;
+            primary = Some((p0, clause0, args0));
+        }
+        for part_hour in &bucket.partitions[1..] {
+            let Some(p) = store.open(part_hour, false)? else {
+                continue;
+            };
+            let Some((clause, args)) = f.clause_in_range(&p, range_from, range_to) else {
+                continue;
+            };
+            let Some((p0, clause0, args0)) = primary.as_ref() else {
+                count_partition_decisions(&p, &clause, &args, &mut total, &mut by)?;
+                continue;
+            };
+            let k1 = args0.len() + 1;
+            let k2 = args0.len() + 2;
+            let k3 = args0.len() + 3;
+            let mut check = p0.conn.prepare(&format!(
+                "SELECT 1 FROM events e {clause0} AND e.edge_id = ?{k1} AND e.boot = ?{k2} AND e.seq = ?{k3} LIMIT 1"
+            ))?;
+            let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
+            let mut st = p.conn.prepare(&format!(
+                "SELECT e.edge_id, e.boot, e.seq, e.decision FROM events e {clause}"
+            ))?;
+            let mut rows = st.query(refs.as_slice())?;
+            while let Some(r) = rows.next()? {
+                let edge_id: String = r.get(0)?;
+                let boot: String = r.get(1)?;
+                let seq: i64 = r.get(2)?;
+                let mut check_refs: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(args0.len() + 3);
+                check_refs.extend(args0.iter().map(|b| b.as_ref()));
+                check_refs.push(&edge_id);
+                check_refs.push(&boot);
+                check_refs.push(&seq);
+                if check.exists(check_refs.as_slice())? {
+                    continue;
+                }
+                let d: Option<String> = r.get(3)?;
+                total += 1;
+                if let Some(d) = d {
+                    *by.entry(d).or_default() += 1;
+                }
             }
         }
     }
@@ -707,11 +788,21 @@ pub fn search(
     };
     let cursor_hour: Option<Timestamp> = match &cursor {
         None => None,
-        Some(c) => Some(
-            crate::util::parse_stored_ts(&c.h)
+        Some(c) => {
+            let ch = crate::util::parse_stored_ts(&c.h)
                 .map(|t| hour_start(&t))
-                .ok_or_else(|| bad("cursor: the next_cursor of a previous page"))?,
-        ),
+                .ok_or_else(|| bad("cursor: the next_cursor of a previous page"))?;
+            let ts = crate::util::parse_stored_ts(&c.ts)
+                .ok_or_else(|| bad("cursor: the next_cursor of a previous page"))?;
+            let ts_hour = hour_start(&ts);
+            // Accept valid pre-upgrade cursors whose `h` was computed by pre-fix `hour_start`
+            // (next hour for a pre-epoch final-second record) and anchor them to `ts`'s true
+            // logical hour so the bucket cursor filter runs instead of repeating the cursor row.
+            if ch != ts_hour && super::partition::possible_legacy_hour(&ts) != Some(ch) {
+                return Err(bad("cursor: the next_cursor of a previous page"));
+            }
+            Some(ts_hour)
+        }
     };
     let mut items: Vec<LogRecord> = Vec::new();
     let mut last: Option<(Rec, Timestamp)> = None;
@@ -3504,5 +3595,378 @@ mod legacy_overlap_tests {
             assert_eq!(det.record.seq, item.seq);
             assert_eq!(det.record.qname, item.qname);
         }
+    }
+
+    /// Group 3 + Group 4 regressions:
+    /// - Duplicate `(edge, boot, seq)` present in both adjacent pre-epoch partitions is counted
+    ///   once in `totals` (matching `search`).
+    /// - Capped `totals` over 75 distinct pre-epoch partitions never counts a legacy row before
+    ///   advertised `totals.from` and matches `search` over `[totals.from, totals.to)`.
+    /// - Valid pre-upgrade cursors (`h` pointing at the legacy neighbour hour) advance past the
+    ///   cursor row without repeating it, while inconsistent cursors fail with `BadQuery`.
+    /// - Sub-microsecond `+100ns` half-open `to` / `from` bounds include/exclude stored microsecond
+    ///   rows honestly across pre-epoch, negative-year, and post-epoch ranges.
+    /// - Wrong-logical-hour IDs are rejected even when the record lives in that direct physical
+    ///   partition.
+    /// - Ordinary post-epoch queries still use `events_ts` and cross-partition dedup checks use
+    ///   the `events` primary key.
+    #[test]
+    fn totals_cap_duplicates_pre_upgrade_cursor_sub_us_precision_wrong_id_and_index_plans() {
+        let d = tempfile::tempdir().unwrap();
+        let store = LogStore::new(d.path());
+        let core = test_core_db();
+        let retention = std::time::Duration::from_secs(400 * 3600);
+        let now: Timestamp = "1970-01-01T00:10:00Z".parse().unwrap();
+
+        // 1. Seed rows 4, 3 in `1969-12-31T23.db`, rows 2, 1 in `1970-01-01T00.db`, PLUS an
+        // identical duplicate copy of row 2 in `1969-12-31T23.db`.
+        seed_row(
+            &store,
+            "1969-12-31T23:00:00Z",
+            ("e1", "b1", 4),
+            "1969-12-31T23:59:59.900000Z",
+            "four.example",
+            "block",
+        );
+        seed_row(
+            &store,
+            "1969-12-31T23:00:00Z",
+            ("e1", "b1", 3),
+            "1969-12-31T23:59:59.700000Z",
+            "three.example",
+            "allow",
+        );
+        seed_row(
+            &store,
+            "1969-12-31T23:00:00Z",
+            ("e1", "b1", 2),
+            "1969-12-31T23:59:59.500000Z",
+            "two.example",
+            "block",
+        );
+        seed_row(
+            &store,
+            "1970-01-01T00:00:00Z",
+            ("e1", "b1", 2),
+            "1969-12-31T23:59:59.500000Z",
+            "two.example",
+            "block",
+        );
+        seed_row(
+            &store,
+            "1970-01-01T00:00:00Z",
+            ("e1", "b1", 1),
+            "1969-12-31T23:59:59.200000Z",
+            "one.example",
+            "allow",
+        );
+
+        let q_23 = LogQuery {
+            from: Some("1969-12-31T23:00:00Z".into()),
+            to: Some("1970-01-01T00:00:00Z".into()),
+            ..LogQuery::default()
+        };
+        let search_items = page_all(&store, &q_23, retention, now, 1);
+        let search_seqs: Vec<i64> = search_items.iter().map(|r| r.seq).collect();
+        assert_eq!(search_seqs, vec![4, 3, 2, 1]);
+        let tot = totals(&store, &q_23, retention, now).unwrap();
+        assert_eq!(
+            tot.total, 4,
+            "duplicate row 2 across both partitions counted once"
+        );
+        assert_eq!(tot.by_decision["block"], 2);
+        assert_eq!(tot.by_decision["allow"], 2);
+
+        // 2. Valid pre-upgrade cursor on row 2 (`h` was pre-fix `hour_start` = `1970-01-01T00`,
+        // `ts` = `1969-12-31T23:59:59.500000Z`) must advance directly to row 1 without repeating 2.
+        let old_cursor = crate::web::api::encode_cursor(
+            &serde_json::to_string(&Cursor {
+                h: "1970-01-01T00:00:00.000000Z".into(),
+                ts: "1969-12-31T23:59:59.500000Z".into(),
+                e: "e1".into(),
+                b: "b1".into(),
+                s: 2,
+            })
+            .unwrap(),
+        );
+        let page_after_old = search(
+            &store,
+            &LogQuery {
+                cursor: Some(old_cursor),
+                limit: Some(1),
+                ..q_23.clone()
+            },
+            retention,
+            now,
+        )
+        .unwrap();
+        let after_seqs: Vec<i64> = page_after_old.items.iter().map(|r| r.seq).collect();
+        assert_eq!(
+            after_seqs,
+            vec![1],
+            "pre-upgrade cursor must reach seq 1, never repeat seq 2"
+        );
+        assert!(page_after_old.next_cursor.is_none());
+
+        // Inconsistent cursor (`h` not matching `ts`'s hour or legacy neighbour) is rejected.
+        let bad_cursor = crate::web::api::encode_cursor(
+            &serde_json::to_string(&Cursor {
+                h: "1970-01-01T00:00:00.000000Z".into(),
+                ts: "1969-12-31T23:10:00.000000Z".into(),
+                e: "e1".into(),
+                b: "b1".into(),
+                s: 2,
+            })
+            .unwrap(),
+        );
+        let err = search(
+            &store,
+            &LogQuery {
+                cursor: Some(bad_cursor),
+                ..q_23.clone()
+            },
+            retention,
+            now,
+        )
+        .unwrap_err();
+        assert!(
+            err.downcast_ref::<BadQuery>().is_some(),
+            "expected BadQuery: {err}"
+        );
+
+        // 3. Wrong-logical-hour ID naming the direct physical partition (`1970-01-01T00`) for
+        // misfiled row 1 (`ts = 1969-12-31T23:59:59.200000Z`) must NOT resolve, while its true
+        // logical-hour ID (`1969-12-31T23`) resolves to row 1 in `1970-01-01T00.db`.
+        let wrong_direct_id = record::record_id("1970-01-01T00:00:00.000000Z", "e1", "b1", 1);
+        assert!(
+            detail(&store, &core, &wrong_direct_id).unwrap().is_none(),
+            "wrong logical hour must not resolve misfiled row in direct physical partition"
+        );
+        let good_id = record::record_id("1969-12-31T23:59:59.200000Z", "e1", "b1", 1);
+        assert_eq!(detail(&store, &core, &good_id).unwrap().unwrap().record.seq, 1);
+
+        // 4. Honest half-open precision at +100ns across pre-epoch, negative-year, and post-epoch.
+        let q_to_exact = LogQuery {
+            from: Some("1969-12-31T23:59:59.200000Z".into()),
+            to: Some("1969-12-31T23:59:59.500000Z".into()),
+            ..LogQuery::default()
+        };
+        assert_eq!(
+            page_all(&store, &q_to_exact, retention, now, 10)
+                .into_iter()
+                .map(|r| r.seq)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert_eq!(totals(&store, &q_to_exact, retention, now).unwrap().total, 1);
+
+        let q_to_100ns = LogQuery {
+            from: Some("1969-12-31T23:59:59.200000Z".into()),
+            to: Some("1969-12-31T23:59:59.500000100Z".into()),
+            ..LogQuery::default()
+        };
+        assert_eq!(
+            page_all(&store, &q_to_100ns, retention, now, 10)
+                .into_iter()
+                .map(|r| r.seq)
+                .collect::<Vec<_>>(),
+            vec![2, 1],
+            "upper-exclusive to +100ns after stored row 2 must include row 2"
+        );
+        assert_eq!(totals(&store, &q_to_100ns, retention, now).unwrap().total, 2);
+
+        let q_from_100ns = LogQuery {
+            from: Some("1969-12-31T23:59:59.200000100Z".into()),
+            to: Some("1969-12-31T23:59:59.500000100Z".into()),
+            ..LogQuery::default()
+        };
+        assert_eq!(
+            page_all(&store, &q_from_100ns, retention, now, 10)
+                .into_iter()
+                .map(|r| r.seq)
+                .collect::<Vec<_>>(),
+            vec![2],
+            "lower-inclusive from +100ns after stored row 1 must exclude row 1"
+        );
+        assert_eq!(totals(&store, &q_from_100ns, retention, now).unwrap().total, 1);
+
+        // Signed-year pre-upgrade cursor + +100ns precision.
+        seed_row(
+            &store,
+            "0000-01-01T00:00:00Z",
+            ("e1", "bn", 2),
+            "-000001-12-31T23:59:59.500000Z",
+            "neg-two.example",
+            "block",
+        );
+        seed_row(
+            &store,
+            "0000-01-01T00:00:00Z",
+            ("e1", "bn", 1),
+            "-000001-12-31T23:59:59.200000Z",
+            "neg-one.example",
+            "allow",
+        );
+        let neg_now_exact: Timestamp = "-000001-12-31T23:59:59.500000Z".parse().unwrap();
+        let neg_now_100ns: Timestamp = "-000001-12-31T23:59:59.500000100Z".parse().unwrap();
+        assert_eq!(
+            page_all(&store, &LogQuery::default(), retention, neg_now_exact, 10)
+                .into_iter()
+                .map(|r| r.seq)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert_eq!(
+            page_all(&store, &LogQuery::default(), retention, neg_now_100ns, 10)
+                .into_iter()
+                .map(|r| r.seq)
+                .collect::<Vec<_>>(),
+            vec![2, 1]
+        );
+        assert_eq!(
+            totals(&store, &LogQuery::default(), retention, neg_now_100ns)
+                .unwrap()
+                .total,
+            2
+        );
+        let neg_old_cursor = crate::web::api::encode_cursor(
+            &serde_json::to_string(&Cursor {
+                h: "0000-01-01T00:00:00.000000Z".into(),
+                ts: "-000001-12-31T23:59:59.500000Z".into(),
+                e: "e1".into(),
+                b: "bn".into(),
+                s: 2,
+            })
+            .unwrap(),
+        );
+        let neg_page = search(
+            &store,
+            &LogQuery {
+                cursor: Some(neg_old_cursor),
+                limit: Some(1),
+                ..LogQuery::default()
+            },
+            retention,
+            neg_now_100ns,
+        )
+        .unwrap();
+        assert_eq!(neg_page.items.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![1]);
+
+        // 5. Capped `totals` over 75 distinct pre-epoch partitions (`TOTALS_MAX_PARTITIONS = 74`):
+        // never counts a legacy misfiled row before advertised `totals.from` and matches `search`.
+        let d75 = tempfile::tempdir().unwrap();
+        let store75 = LogStore::new(d75.path());
+        let top_hour: Timestamp = "1970-01-01T00:00:00Z".parse().unwrap();
+        for i in 0..75i64 {
+            let h = top_hour - SignedDuration::from_hours(i);
+            seed_row(
+                &store75,
+                &crate::util::ts(&h),
+                ("e75", "b75", 1000 - i),
+                &crate::util::ts(&(h + SignedDuration::from_mins(5))),
+                "h.example",
+                "block",
+            );
+        }
+        // In the 74th newest partition (`top_hour - 73h`), seed a legacy misfiled row belonging to
+        // the 75th hour (`top_hour - 73h - 0.5s` < advertised `totals.from = top_hour - 73h`).
+        let h_74 = top_hour - SignedDuration::from_hours(73);
+        let before_from_ts = h_74 - SignedDuration::from_millis(500);
+        seed_row(
+            &store75,
+            &crate::util::ts(&h_74),
+            ("e75", "b75", 9999),
+            &crate::util::ts(&before_from_ts),
+            "before-from-legacy.example",
+            "allow",
+        );
+        let range_from = top_hour - SignedDuration::from_hours(75);
+        let range_to = top_hour + SignedDuration::from_hours(1);
+        let q75 = LogQuery {
+            from: Some(crate::util::ts(&range_from)),
+            to: Some(crate::util::ts(&range_to)),
+            ..LogQuery::default()
+        };
+        let t75 = totals(&store75, &q75, retention, range_to).unwrap();
+        assert!(!t75.complete);
+        assert_eq!(t75.from, crate::util::ts(&h_74));
+        assert_eq!(t75.total, 74, "must not count legacy row before advertised from");
+        assert_eq!(t75.by_decision["block"], 74);
+        assert_eq!(t75.by_decision["allow"], 0);
+        let s75 = page_all(
+            &store75,
+            &LogQuery {
+                from: Some(t75.from.clone()),
+                to: Some(t75.to.clone()),
+                ..LogQuery::default()
+            },
+            retention,
+            range_to,
+            50,
+        );
+        assert_eq!(s75.len() as u64, t75.total);
+        assert!(s75.iter().all(|r| r.seq != 9999));
+
+        // 6. Verify ordinary post-epoch indexed reads use `events_ts` (both microsecond and +100ns)
+        // and overlapping-partition dedup probes use the `events` primary key.
+        let p_post_h: Timestamp = "2026-11-13T10:00:00Z".parse().unwrap();
+        seed_row(
+            &store,
+            "2026-11-13T10:00:00Z",
+            ("e1", "bp", 1),
+            "2026-11-13T10:00:00.500000Z",
+            "idx.example",
+            "allow",
+        );
+        let p_post = store.open(&p_post_h, false).unwrap().unwrap();
+        let f_post = Filters::of(
+            &LogQuery {
+                from: Some("2026-11-13T10:00:00.000000Z".into()),
+                to: Some("2026-11-13T10:00:00.500000100Z".into()),
+                ..LogQuery::default()
+            },
+            retention,
+            "2026-11-13T11:00:00Z".parse().unwrap(),
+        )
+        .unwrap();
+        let (clause, args) = f_post.clause_in_range(&p_post, f_post.from, f_post.to).unwrap();
+        let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
+        let plan: Vec<String> = p_post
+            .conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN SELECT e.decision, count(*) FROM events e {clause} GROUP BY e.decision"
+            ))
+            .unwrap()
+            .query_map(refs.as_slice(), |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan.iter().any(|line| line.contains("events_ts")),
+            "ordinary post-epoch query must use events_ts index: {plan:?}"
+        );
+        let mut pk_refs: Vec<&dyn rusqlite::ToSql> = refs.clone();
+        let pk_edge = "e1";
+        let pk_boot = "bp";
+        let pk_seq = 1i64;
+        pk_refs.push(&pk_edge);
+        pk_refs.push(&pk_boot);
+        pk_refs.push(&pk_seq);
+        let pk_plan: Vec<String> = p_post
+            .conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN SELECT 1 FROM events e {clause} AND e.edge_id = ?3 AND e.boot = ?4 AND e.seq = ?5 LIMIT 1"
+            ))
+            .unwrap()
+            .query_map(pk_refs.as_slice(), |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            pk_plan
+                .iter()
+                .any(|line| line.contains("PRIMARY KEY") || line.contains("sqlite_autoindex_events_1")),
+            "cross-partition dedup check must use events primary key: {pk_plan:?}"
+        );
     }
 }

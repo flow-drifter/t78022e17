@@ -900,4 +900,34 @@ async fn offline_schema6_legacy_neighbour_search_detail_and_grants() {
         }
         other => panic!("expected record load to succeed and hit profile self_service policy, got {other:?}"),
     }
+
+    // Wrong-logical-hour ID naming the direct physical partition (`1970-01-01T00`) for misfiled
+    // row 2 (`ts = 1969-12-31T23:59:59.500000Z`) must be rejected by both `detail` and `grants`.
+    let wrong_direct_id =
+        picket_core::logs::record::record_id("1970-01-01T00:00:00.000000Z", &s.edge.id, boot, 2);
+    let store_c = store.clone();
+    let wrong_c = wrong_direct_id.clone();
+    assert!(
+        s.c.state
+            .db
+            .read(move |conn| detail(&store_c, conn, &wrong_c))
+            .await
+            .unwrap()
+            .is_none(),
+        "detail must reject wrong logical hour even when row lives in that physical partition"
+    );
+    let wrong_grant = picket_core::edges::grants::create(
+        &s.c.state,
+        &s.edge.id,
+        picket_core::edges::grants::GrantBody {
+            record: wrong_direct_id,
+            duration_s: 300,
+            subdomains: false,
+        },
+    )
+    .await;
+    assert!(
+        matches!(wrong_grant, Err(picket_core::error::CoreError::NotFound(_))),
+        "grants::create must reject wrong-logical-hour id: {wrong_grant:?}"
+    );
 }
