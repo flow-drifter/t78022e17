@@ -357,6 +357,107 @@ describe("clients and the default profile", () => {
     expect(form.querySelector("[data-slot=impact]")).toHaveTextContent("Their queries get the profile p1.");
   });
 
+  it("matches client impact previews to edge specificity, MAC precedence, fallthrough and strict prefix/MAC parsing", async () => {
+    const user = userEvent.setup();
+    const seen = [
+      { key: "192.168.1.20", mac: null, macs: [], addresses: ["192.168.1.20"], name: null, ptr: null, dhcp_name: null, client: null, edge: EDGE, last_seen: "2026-11-25T01:18:20Z", queries: 4, blocked: 0 },
+      { key: "02:aa:bb:cc:dd:02", mac: "02:aa:bb:cc:dd:02", macs: ["02:aa:bb:cc:dd:02"], addresses: ["192.168.1.25"], name: null, ptr: null, dhcp_name: null, client: null, edge: EDGE, last_seen: "2026-11-25T01:18:20Z", queries: 2, blocked: 0 },
+      { key: "2001:db8::ab:cd:e", mac: null, macs: [], addresses: ["2001:db8::ab:cd:e"], name: null, ptr: null, dhcp_name: null, client: null, edge: EDGE, last_seen: "2026-11-25T01:18:20Z", queries: 1, blocked: 0 },
+    ];
+    const clientsList = [
+      { name: "broad", macs: [], source_ips: ["192.168.0.0/16"], profile: "p1", tags: [], position: 0 },
+    ];
+    core([
+      { method: "GET", path: "/devices", body: { items: seen, next_cursor: null } },
+      { method: "GET", path: "/clients", pure: true, body: { items: clientsList, next_cursor: null } },
+    ]);
+    renderApp("/new/client");
+    const form = await screen.findByRole("form", { name: "New client" }, T);
+    const impact = () => form.querySelector("[data-slot=impact]") as HTMLElement;
+
+    // Incomplete or malformed prefixes must not match every IPv4 device as /0.
+    const rangesInput = within(form).getByLabelText("Source ranges");
+    await user.type(rangesInput, "192.168.1.0/{Enter}");
+    await waitFor(() => expect(impact()).toHaveTextContent("None of its MAC addresses or source ranges is complete and valid yet, so it names no device."), T);
+    await user.click(within(form).getByRole("button", { name: "Remove 192.168.1.0/" }));
+
+    // A more specific /24 draft beats the earlier /16 broad subnet.
+    await user.type(rangesInput, "192.168.1.0/24{Enter}");
+    await waitFor(() => expect(impact()).toHaveTextContent("It names 2 seen devices: 192.168.1.20, 02:aa:bb:cc:dd:02."), T);
+    // Names-only /24 falls through to broad (p1), not the default profile.
+    expect(impact()).toHaveTextContent("It assigns no profile, so their queries fall through: 192.168.1.20, 02:aa:bb:cc:dd:02 get profile p1 (from broad).");
+    expect(impact()).not.toHaveTextContent(/already named|already matched|higher in the list/);
+
+    // Clear range and verify a MAC that collides with the 12 hex digits of 2001:db8::ab:cd:e does not match the IPv6 device.
+    await user.click(within(form).getByRole("button", { name: "Remove 192.168.1.0/24" }));
+    const macsInput = within(form).getByLabelText("MAC addresses");
+    await user.type(macsInput, "20:01:db:8a:bc:de{Enter}");
+    await waitFor(() => expect(impact()).toHaveTextContent("It names no device seen in the retained query log."), T);
+    await user.click(within(form).getByRole("button", { name: "Remove 20:01:db:8a:bc:de" }));
+
+    // A new names-only MAC entry beats broad for naming and reports fallthrough to broad's profile (p1).
+    await user.type(macsInput, "02:aa:bb:cc:dd:02{Enter}");
+    await waitFor(() => expect(impact()).toHaveTextContent("It names 1 seen device: 02:aa:bb:cc:dd:02."), T);
+    expect(impact()).toHaveTextContent("It assigns no profile, so their queries fall through: 02:aa:bb:cc:dd:02 gets profile p1 (from broad).");
+  });
+
+  it("shows fallthrough reach when a range draft gives a profile to a device named by a names-only MAC entry", async () => {
+    const user = userEvent.setup();
+    const seen = [
+      { key: "named-tablet", mac: "02:aa:bb:cc:dd:02", macs: ["02:aa:bb:cc:dd:02"], addresses: ["192.168.1.25"], name: "named-tablet", ptr: null, dhcp_name: null, client: "named-tablet", edge: EDGE, last_seen: "2026-11-25T01:18:20Z", queries: 2, blocked: 0 },
+    ];
+    const clientsList = [
+      { name: "named-tablet", macs: ["02:aa:bb:cc:dd:02"], source_ips: [], profile: null, tags: [], position: 0 },
+    ];
+    core([
+      { method: "GET", path: "/devices", body: { items: seen, next_cursor: null } },
+      { method: "GET", path: "/clients", pure: true, body: { items: clientsList, next_cursor: null } },
+    ]);
+    renderApp("/new/client");
+    const form = await screen.findByRole("form", { name: "New client" }, T);
+    await user.type(within(form).getByLabelText("Source ranges"), "192.168.1.0/24{Enter}");
+    await user.click(within(form).getByLabelText("Profile"));
+    await user.click(await screen.findByRole("option", { name: "Kids (p1)" }));
+    const impact = form.querySelector("[data-slot=impact]") as HTMLElement;
+    await waitFor(() => expect(impact).toHaveTextContent("It gives profile p1 to 1 seen device named by another entry with no usable profile: named-tablet."), T);
+  });
+
+  it("shows a narrower later subnet taking precedence when editing a broad entry, and keeps device-page affected devices accurate", async () => {
+    const user = userEvent.setup();
+    const broad = { name: "broad", macs: [], source_ips: ["192.168.0.0/16"], profile: "p1", tags: [], position: 0 };
+    const narrow = { name: "narrow", macs: [], source_ips: ["192.168.1.0/24"], profile: "default", tags: [], position: 1 };
+    const namedMac = { name: "named-mac", macs: ["02:aa:bb:cc:dd:02"], source_ips: [], profile: null, tags: [], position: 2 };
+    const seen = [
+      { key: "192.168.1.20", mac: null, macs: [], addresses: ["192.168.1.20"], name: null, ptr: null, dhcp_name: "office-pc", client: null, edge: EDGE, last_seen: "2026-11-25T01:18:20Z", queries: 4, blocked: 0 },
+      { key: "192.168.2.20", mac: null, macs: [], addresses: ["192.168.2.20"], name: null, ptr: null, dhcp_name: "desk", client: null, edge: EDGE, last_seen: "2026-11-25T01:18:20Z", queries: 3, blocked: 0 },
+      { key: "named-mac", mac: "02:aa:bb:cc:dd:02", macs: ["02:aa:bb:cc:dd:02"], addresses: ["192.168.2.30"], name: "named-mac", ptr: null, dhcp_name: null, client: "named-mac", edge: EDGE, last_seen: "2026-11-25T01:18:20Z", queries: 2, blocked: 0 },
+    ];
+    core([
+      { method: "GET", path: "/devices", body: { items: seen, next_cursor: null } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [broad, narrow, namedMac], next_cursor: null } },
+      { method: "GET", path: "/clients/broad", body: broad },
+    ]);
+    const { router } = renderApp("/clients/broad");
+    const form = await screen.findByRole("form", { name: "Edit client" }, T);
+    await waitFor(() => expect(form.querySelector("[data-slot=impact]")).toHaveTextContent("It names 1 seen device: desk."), T);
+    expect(form.querySelector("[data-slot=impact]")).toHaveTextContent("It also gives profile p1 to 1 seen device named by another entry with no usable profile: named-mac.");
+    expect(form.querySelector("[data-slot=impact]")).toHaveTextContent("1 matching device is matched by another entry's more specific source range, which takes precedence: office-pc.");
+
+    // On 192.168.2.20's device page, changing broad's profile lists named-mac (fallthrough) and excludes narrow's device.
+    await act(() => router.navigate({ to: "/devices/$deviceKey", params: { deviceKey: "192.168.2.20" } }));
+    const select = await screen.findByLabelText("Profile assigned by the client entry broad", undefined, T);
+    await user.click(select);
+    await user.click(await screen.findByRole("option", { name: "Default (default)" }));
+    const devImpact = document.querySelector("[data-slot=impact]") as HTMLElement;
+    expect(devImpact).toHaveTextContent("The entry broad also affects 1 other seen device, which change with it: named-mac.");
+    expect(devImpact).not.toHaveTextContent("office-pc");
+
+    // An IPv6 device key with 12 hex digits keeps its identity on its device page (no private-MAC badge).
+    await act(() => router.navigate({ to: "/devices/$deviceKey", params: { deviceKey: "2201:db8::ab:cd:e" } }));
+    expect(await screen.findByRole("heading", { level: 1, name: "2201:db8::ab:cd:e" }, T)).toBeInTheDocument();
+    expect(screen.queryByText("private MAC")).toBeNull();
+  });
+
   it("reorders the list, which decides which entry wins", async () => {
     const user = userEvent.setup();
     const { calls } = core();

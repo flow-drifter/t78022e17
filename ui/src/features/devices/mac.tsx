@@ -1,4 +1,4 @@
-import { normalizeMac } from "@/components/patterns/inputs";
+import { normalizeMac, normalizeMacKey } from "@/components/patterns/inputs";
 import { SafeText } from "@/components/patterns/text";
 import { Badge } from "@/components/ui/badge";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -10,7 +10,7 @@ import type { ClientDef, SeenDevice } from "@/api/types";
 export const PRIVATE_MAC_TEXT =
   "This device uses a private MAC address. Profile, allow and firewall settings may not stay assigned if the address changes.";
 
-export { normalizeMac };
+export { normalizeMac, normalizeMacKey };
 
 /** A locally administered MAC: bit 0x02 of the first byte. */
 export function isPrivateMac(mac: string): boolean {
@@ -112,7 +112,7 @@ export const isAddressKey = (key: string) => /^\d{1,3}(\.\d{1,3}){3}$/.test(key)
  * devices, a profile's devices and a trial's all use that key). Such a key is still a device's:
  * it has a device page like any other.
  */
-export const sourceAddressOf = (key: string): string | null => (!normalizeMac(key) && isAddressKey(key) ? key : null);
+export const sourceAddressOf = (key: string): string | null => (!normalizeMacKey(key) && isAddressKey(key) ? key : null);
 
 /**
  * "Add as client" for a seen device (only those no client names): by its MAC when the edges keyed
@@ -123,7 +123,7 @@ export const sourceAddressOf = (key: string): string | null => (!normalizeMac(ke
  * that name, so its history goes on under it.
  */
 export function newClientOf(dev: SeenDevice): Partial<ClientDef> {
-  const own = normalizeMac(dev.key);
+  const own = normalizeMacKey(dev.key);
   const formerName = !own && !isAddressKey(dev.key) && !dev.addresses.includes(dev.key) ? dev.key : "";
   const name = dev.name ?? dev.dhcp_name ?? dev.ptr ?? formerName;
   return own && dev.mac === own ? { name, macs: [own], source_ips: [] } : { name, macs: [], source_ips: dev.addresses };

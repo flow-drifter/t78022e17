@@ -8,9 +8,9 @@
 // A record holds the source address and the name the edge logged for the device: the name of the
 // client entry that named it (the MAC entry before a range entry), else its MAC, else nothing. It
 // does not hold the MAC of a device an entry named. So the MAC entry is found by that name.
-import { normalizeMac } from "@/components/patterns/inputs";
+import { normalizeMac, normalizeMacKey } from "@/components/patterns/inputs";
 import type { ClientDef, NetworkDef, ProfileDef, SourceRef } from "@/api/types";
-import { inRange } from "@/features/devices/protection";
+import { inRange, parseRange } from "@/features/devices/protection";
 import { EVERYONE, expandSources } from "@/features/networks/model";
 
 export type PassedOver = { entry: string; why: "no_profile" | "profile_missing" | "not_admitted"; profile?: string };
@@ -32,8 +32,7 @@ export interface ProfileChoice {
 
 /** The length of a range's prefix: an address alone is the whole address. */
 function prefixLength(range: string): number {
-  const [net = "", len] = range.trim().split("/");
-  return len !== undefined ? Number(len) : net.includes(":") ? 128 : 32;
+  return parseRange(range)?.prefixLen ?? -1;
 }
 
 /** The most specific of an entry's ranges that holds the address. */
@@ -53,7 +52,7 @@ export function chooseProfile(
   networks: NetworkDef[],
 ): ProfileChoice {
   const { address } = source;
-  const loggedMac = source.device ? normalizeMac(source.device) : null;
+  const loggedMac = source.device ? normalizeMacKey(source.device) : null;
   const named = source.device && !loggedMac ? clients.find((c) => c.name === source.device) : undefined;
   // The entry that lists the device's MAC: by the MAC the edge logged, or the entry the edge named
   // the device by when that entry lists MACs and none of its ranges holds the address.
@@ -66,7 +65,7 @@ export function chooseProfile(
     let depends = false;
     for (const s of expandSources(p.admitted_sources ?? DEFAULT_SOURCES, networks, clients)) {
       if (inRange(address, s)) return true;
-      const mac = normalizeMac(s);
+      const mac = normalizeMacKey(s.trim());
       const admitted = mac ? [mac] : (clients.find((c) => c.name === s)?.macs ?? []).map((m) => normalizeMac(m)).filter((m): m is string => !!m);
       if (!mac) {
         const member = clients.find((c) => c.name === s);

@@ -3,22 +3,33 @@
 // worked out from the clients and the default profile served, the way core does (an entry by
 // MAC, else by range, else the default). A test that states its own answer keeps it. The matcher
 // is passed in: the demo (tsconfig.node.json, no path aliases or JSX) brings a simpler one.
-import type { ClientDef, SeenDevice } from "../api/types";
+import type { ClientDef, NetworkDef, ProfileDef, SeenDevice } from "../api/types";
 
 /** How a client entry is found for a device. */
 export type EntryFor = (d: Pick<SeenDevice, "key" | "mac" | "addresses">, clients: ClientDef[]) => { entry: ClientDef; matchedBy: "mac" | "source_range" } | null;
 
-export function deviceAnswers(entryFor: EntryFor) {
+/** Optional full core-style configured matcher (with fallthrough and admission). */
+export type ConfiguredMatcher = (
+  d: Pick<SeenDevice, "key" | "mac" | "addresses">,
+  clients: ClientDef[],
+  defaultProfile: string | null,
+  ctx: { profiles?: ProfileDef[]; networks?: NetworkDef[] },
+) => SeenDevice["configured"];
+
+export function deviceAnswers(entryFor: EntryFor, matchConfigured?: ConfiguredMatcher) {
   type Lookup = (p: string) => unknown;
 
-  function config(lookup: Lookup): { clients: ClientDef[]; def: string | null } {
+  function config(lookup: Lookup): { clients: ClientDef[]; def: string | null; profiles?: ProfileDef[]; networks?: NetworkDef[] } {
     const clients = (lookup("/clients") as { items?: ClientDef[] } | undefined)?.items ?? [];
     const def = (lookup("/settings") as { settings?: { default_profile?: string | null } } | undefined)?.settings?.default_profile ?? null;
-    return { clients, def };
+    const profiles = (lookup("/profiles") as { items?: ProfileDef[] } | undefined)?.items;
+    const networks = (lookup("/networks") as { items?: NetworkDef[] } | undefined)?.items;
+    return { clients, def, profiles, networks };
   }
 
   function configuredFor(d: Pick<SeenDevice, "key" | "mac" | "addresses">, lookup: Lookup): SeenDevice["configured"] {
-    const { clients, def } = config(lookup);
+    const { clients, def, profiles, networks } = config(lookup);
+    if (matchConfigured) return matchConfigured(d, clients, def, { profiles, networks });
     const found = entryFor(d, clients);
     const reason = found?.matchedBy === "mac" ? "client_mac" : "client_range";
     if (found?.entry.profile) return { profile: found.entry.profile, reason, client: found.entry.name ?? null };

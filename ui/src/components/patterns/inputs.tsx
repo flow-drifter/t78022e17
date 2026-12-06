@@ -26,11 +26,29 @@ export function isAddressOrRange(text: string): boolean {
   return halves.length === 2 ? groups.length <= 7 : groups.length === 8;
 }
 
+const COLON_MAC = /^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$/i;
+const HYPHEN_MAC = /^[0-9a-f]{2}(?:-[0-9a-f]{2}){5}$/i;
+const CISCO_MAC = /^[0-9a-f]{4}\.[0-9a-f]{4}\.[0-9a-f]{4}$/i;
+
+/**
+ * A MAC device key (six pairs of hex digits joined by `:` or `-`) in core's canonical lowercase
+ * `aa:bb:cc:dd:ee:ff` form, or null. Rejects IPv6 addresses and client names (including Cisco-style
+ * `aabb.ccdd.eeff`, which core allows as a client name).
+ */
+export function normalizeMacKey(key: string): string | null {
+  if (!COLON_MAC.test(key) && !HYPHEN_MAC.test(key)) return null;
+  return key.toLowerCase().replaceAll("-", ":");
+}
+
 /** A MAC address in the form core stores (`aa:bb:cc:dd:ee:ff`), or null when the text is not one. */
 export function normalizeMac(mac: string): string | null {
-  const hex = mac.toLowerCase().replace(/[^0-9a-f]/g, "");
-  const pairs = hex.length === 12 ? hex.match(/../g) : null;
-  return pairs ? pairs.join(":") : null;
+  const s = mac.trim();
+  if (COLON_MAC.test(s) || HYPHEN_MAC.test(s)) return s.toLowerCase().replaceAll("-", ":");
+  if (CISCO_MAC.test(s)) {
+    const hex = s.toLowerCase().replaceAll(".", "");
+    return hex.match(/../g)?.join(":") ?? null;
+  }
+  return null;
 }
 
 function Problems({ id, what, items }: { id: string; what: string; items: string[] }) {
@@ -45,7 +63,7 @@ function Problems({ id, what, items }: { id: string; what: string; items: string
 const describedBy = (control: Partial<ControlProps>, extra: string | false) => [control["aria-describedby"], extra].filter(Boolean).join(" ") || undefined;
 
 /** A MAC address as core reads one: six pairs of hex digits joined by `:` or `-`. */
-const isMac = (text: string) => /^[0-9a-f]{2}([:-][0-9a-f]{2}){5}$/i.test(text.trim());
+const isMac = (text: string) => normalizeMacKey(text.trim()) !== null;
 
 /**
  * A list of addresses and address ranges (CIDR). Entries that are neither are named under the

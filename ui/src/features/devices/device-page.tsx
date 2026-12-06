@@ -24,8 +24,8 @@ import { endFollow } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { Activity } from "./activity";
 import { useSeenDevices } from "./devices-page";
-import { DeviceMacs, MacBadges, deviceLabel, normalizeMac } from "./mac";
-import { devicesOf, protectionOf, type Protection } from "./protection";
+import { DeviceMacs, MacBadges, deviceLabel, normalizeMacKey } from "./mac";
+import { evaluateEntryChange, protectionOf, type Protection } from "./protection";
 
 /**
  * What a profile does, in the terms an operator chose it for. `device`: the device whose page
@@ -173,6 +173,7 @@ function ChangeProfile({ device, p, clients, profiles, devices }: { device: Seen
   const statuses = useEdgeStatuses();
   const action = useOutcome();
   const settings = useSettings();
+  const networks = useEntities("networks");
   const defaultProfile = settings.data?.settings.default_profile ?? null;
   const options = profiles.map((x) => ({ value: x.id ?? "", label: x.name ? `${x.name} (${x.id})` : x.id }));
   if (!p.entry) {
@@ -197,8 +198,21 @@ function ChangeProfile({ device, p, clients, profiles, devices }: { device: Seen
   const current = entry.profile ?? null;
   const next = choice === undefined ? current : choice;
   const changed = choice !== undefined && choice !== current;
-  const others = devicesOf(entry, devices, clients).filter((d) => d.key !== device.key);
-  const result = next ?? defaultProfile;
+  const ctx = { profiles, networks: networks.data };
+  const changes = changed ? evaluateEntryChange(entry, { ...entry, profile: next }, clients, devices, defaultProfile, ctx) : [];
+  const otherChanges = changes.filter((c) => c.device.key !== device.key);
+  const others = otherChanges.map((c) => c.device);
+  const allOthersNamedByEntry = otherChanges.every((c) => c.before.naming?.entry.name === entry.name);
+  const ownChange = changed
+    ? (changes.find((c) => c.device.key === device.key) ?? evaluateEntryChange(entry, { ...entry, profile: next }, clients, [device], defaultProfile, ctx)[0])
+    : undefined;
+  const result = ownChange ? ownChange.after.profileId : (next ?? defaultProfile);
+  const resultLabel =
+    ownChange && ownChange.after.source === "client" && ownChange.after.profileClient && ownChange.after.profileClient.entry.name !== entry.name
+      ? `profile ${ownChange.after.profileId} (from ${ownChange.after.profileClient.entry.name})`
+      : result
+        ? `profile ${result}`
+        : "no profile: its queries will be refused";
   const submit = () => {
     const key = followKey(entry.name ?? "");
     followConfigChange(key, next ? `Profile ${next} assigned` : "Profile assignment removed", statuses);
@@ -231,10 +245,10 @@ function ChangeProfile({ device, p, clients, profiles, devices }: { device: Seen
           <ImpactNote
             title="What this change does"
             lines={[
-              `This device goes from ${current ? `profile ${current}` : defaultProfile ? `the default profile (${defaultProfile})` : "no profile"} to ${result ? `profile ${result}` : "no profile: its queries will be refused"}.`,
+              `This device goes from ${current ? `profile ${current}` : defaultProfile ? `the default profile (${defaultProfile})` : "no profile"} to ${resultLabel}.`,
               others.length === 0
                 ? `The entry ${entry.name} names no other seen device.`
-                : `The entry ${entry.name} also names ${others.length} other seen ${others.length === 1 ? "device" : "devices"}, which change with it: ${others
+                : `The entry ${entry.name} also ${allOthersNamedByEntry ? "names" : "affects"} ${others.length} other seen ${others.length === 1 ? "device" : "devices"}, which change with it: ${others
                     .slice(0, 5)
                     .map(deviceLabel)
                     .join(", ")}${others.length > 5 ? ` and ${others.length - 5} more` : ""}.`,
@@ -267,7 +281,7 @@ export function DevicePage() {
   const seen = devices.data?.items.find((d) => d.key === deviceKey);
   const prot = useProtection(deviceKey);
   // A device that is not in the retained log is still a subject: its key is all that is known.
-  const device: SeenDevice = seen ?? { key: deviceKey, addresses: [], macs: [], queries: 0, blocked: 0, mac: normalizeMac(deviceKey), configured: prot.data?.configured ?? { reason: "none" } };
+  const device: SeenDevice = seen ?? { key: deviceKey, addresses: [], macs: [], queries: 0, blocked: 0, mac: normalizeMacKey(deviceKey), configured: prot.data?.configured ?? { reason: "none" } };
   const ready = clients.data !== undefined && profiles.data !== undefined && settings.data !== undefined && devices.data !== undefined;
   const failed = clients.error ?? profiles.error ?? settings.error ?? devices.error ?? prot.error;
   const p = ready && prot.data ? protectionOf(prot.data.configured, seen?.client ?? null, clients.data, profiles.data) : null;
@@ -288,7 +302,7 @@ export function DevicePage() {
               </PairBadge>
             )}
             {seen?.last_seen && <PairBadge k="Last seen">{formatRelative(seen.last_seen)}</PairBadge>}
-            {normalizeMac(device.key) && <MacBadges mac={device.key} />}
+            {normalizeMacKey(device.key) && <MacBadges mac={device.key} />}
           </PairBadges>
         }
       />

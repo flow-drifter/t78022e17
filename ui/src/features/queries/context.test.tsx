@@ -94,6 +94,15 @@ describe("the profile the client list gives a source, in the edge's order (unit)
     expect(chooseProfile({ device: "lan", address: "192.168.1.50" }, clients, profiles, "fallback", NETS)).toMatchObject({ profileId: "lan-profile", through: { kind: "range_entry", entry: "lan", range: "192.168.1.0/24" } });
     // A MAC the edge logged, which an entry lists now.
     expect(chooseProfile({ device: "AA-BB-CC-DD-EE-02", address: "10.9.9.9" }, clients, profiles, null, NETS)).toMatchObject({ profileId: "kids", through: { kind: "mac_entry", entry: "kids-tablet" } });
+    // IPv6 addresses and client names with 12 hex characters keep their identity rather than normalizing to a MAC.
+    const collisionClients = [
+      client("bogus-mac", ["20:01:db:8a:bc:de", "ff:ce:be:ef:12:34", "aa:bb:cc:dd:ee:ff"], [], "adults"),
+      client("office-beef-1234", [], ["192.168.1.0/24"], "lan-profile"),
+      client("aabb.ccdd.eeff", [], ["192.168.2.0/24"], "tv"),
+    ];
+    expect(chooseProfile({ device: "2001:db8::ab:cd:e", address: "2001:db8::ab:cd:e" }, collisionClients, profiles, "fallback", NETS)).toMatchObject({ profileId: "fallback", through: { kind: "default" } });
+    expect(chooseProfile({ device: "office-beef-1234", address: "192.168.1.10" }, collisionClients, profiles, "fallback", NETS)).toMatchObject({ profileId: "lan-profile", through: { kind: "range_entry", entry: "office-beef-1234" } });
+    expect(chooseProfile({ device: "aabb.ccdd.eeff", address: "192.168.2.10" }, collisionClients, profiles, "fallback", NETS)).toMatchObject({ profileId: "tv", through: { kind: "range_entry", entry: "aabb.ccdd.eeff" } });
   });
 
   it("a MAC entry without a profile falls through to the range entries, the most specific range first, then to the default", () => {

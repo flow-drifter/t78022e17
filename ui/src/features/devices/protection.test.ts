@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
-import type { ClientDef, ProfileDef, SeenDevice } from "@/api/types";
-import { clientEntryFor, devicesOf, devicesUsingProfile, inRange, protectionFor } from "./protection";
+import type { ClientDef, NetworkDef, ProfileDef, SeenDevice } from "@/api/types";
+import { newClientOf, sourceAddressOf } from "./mac";
+import { devicesNamedBy } from "./client-page";
+import { clientEntryFor, devicesOf, devicesUsingProfile, evaluateClientDraft, evaluateEntryChange, inRange, parseRange, protectionFor } from "./protection";
 
 // Which protection a device gets, worked out from the configuration as it is now (DESIGN §4).
 
@@ -26,6 +28,41 @@ describe("source ranges", () => {
     expect(inRange("192.168.1.20", "192.168.1.0/33")).toBe(false);
     expect(inRange("192.168.1.20", "lan")).toBe(false);
   });
+
+  it("rejects incomplete or malformed CIDR prefixes and handles host-bit truncation and IPv4-mapped IPv6", () => {
+    // Incomplete CIDR lengths must never collapse to /0, and extra slashes must be rejected.
+    for (const bad of [
+      "192.168.1.0/",
+      "192.168.1.0/ ",
+      "fd00::/",
+      "192.168.1.0/24/32",
+      "192.168.1.0/24/",
+      "fd00::/64/128",
+      "192.168.1.0/+24",
+      "192.168.1.0/-1",
+      "192.168.1.0/0x18",
+      "192.168.1.0/1e1",
+      "192.168.1.0 /24",
+      "192.168.1.0/ 24",
+      "192.168.01.0/24",
+      "010.0.0.1",
+      "fd00::/129",
+      "2001:db8:::1/64",
+    ]) {
+      expect(parseRange(bad), bad).toBeNull();
+      expect(inRange("192.168.1.20", bad), bad).toBe(false);
+      expect(inRange("fd00::1", bad), bad).toBe(false);
+    }
+    // Truncates host bits and folds IPv4-mapped IPv6 ranges (>= /96) to IPv4 as core/edge do.
+    expect(inRange("192.168.1.20", "192.168.1.99/24")).toBe(true);
+    expect(parseRange("192.168.1.99/24")?.key).toBe(parseRange("192.168.1.0/24")?.key);
+    expect(inRange("::ffff:192.168.1.20", "192.168.1.0/24")).toBe(true);
+    expect(inRange("192.168.1.20", "::ffff:192.168.1.0/120")).toBe(true);
+    expect(parseRange("::ffff:192.168.1.0/120")?.key).toBe(parseRange("192.168.1.0/24")?.key);
+    expect(inRange("10.1.2.3", "::ffff:10.0.0.0/104")).toBe(true);
+    expect(inRange("192.168.1.20", "::ffff:0.0.0.0/96")).toBe(true);
+    expect(parseRange("::ffff:192.168.1.0/64")?.family).toBe(6);
+  });
 });
 
 describe("the client entry that names a device", () => {
@@ -38,10 +75,55 @@ describe("the client entry that names a device", () => {
     expect(clientEntryFor(device("02:aa:bb:cc:dd:01"), clients)).toMatchObject({ entry: { name: "tablet" }, matchedBy: "mac" });
   });
 
-  it("is otherwise the first entry in the list's order whose range contains one of its addresses", () => {
+  it("otherwise picks the most specific source range, with ties going to the first listed", () => {
     expect(clientEntryFor(device("192.168.1.30", { addresses: ["192.168.1.30"] }), clients)).toMatchObject({ entry: { name: "lan" }, matchedBy: "source_range" });
     expect(clientEntryFor(device("10.1.2.3", { addresses: ["10.1.2.3"] }), clients)).toMatchObject({ entry: { name: "guests" }, matchedBy: "source_range" });
     expect(clientEntryFor(device("192.0.2.11", { addresses: ["192.0.2.11"] }), clients)).toBeNull();
+    // Longer prefix wins even when listed after a broader subnet.
+    const overlapping = [
+      client("broad", { source_ips: ["192.168.0.0/16"], profile: "default" }),
+      client("narrow", { source_ips: ["192.168.1.0/24"], profile: "kids" }),
+    ];
+    expect(clientEntryFor(device("192.168.1.30", { addresses: ["192.168.1.30"] }), overlapping)).toMatchObject({ entry: { name: "narrow" }, matchedBy: "source_range" });
+    // Identical canonical prefixes (even with different host bits or IPv4-mapped form) tie to the first owner.
+    const tied = [
+      client("first", { source_ips: ["192.168.1.99/24"] }),
+      client("second", { source_ips: ["::ffff:192.168.1.0/120"] }),
+    ];
+    expect(clientEntryFor(device("192.168.1.30", { addresses: ["192.168.1.30"] }), tied)).toMatchObject({ entry: { name: "first" }, matchedBy: "source_range" });
+  });
+
+  it("never misreads an IPv6 device key or client name as a MAC address", () => {
+    const macClients = [
+      client("v6-collision", { macs: ["20:01:db:8a:bc:de"], profile: "kids" }),
+      client("fe80-collision", { macs: ["fe:80:12:34:56:78"], profile: "kids" }),
+      client("mapped-collision", { macs: ["ff:ff:19:21:68:11"], profile: "kids" }),
+      client("name-collision", { macs: ["ff:ce:be:ef:12:34", "de:ad:be:ef:ca:fe", "aa:bb:cc:dd:ee:ff"], profile: "kids" }),
+      client("v6-net", { source_ips: ["2001:db8::/32"], profile: "guests" }),
+    ];
+    const v6Dev = device("2001:db8::ab:cd:e", { mac: null, addresses: ["2001:db8::ab:cd:e"] });
+    expect(clientEntryFor(v6Dev, macClients)).toMatchObject({ entry: { name: "v6-net" }, matchedBy: "source_range" });
+    expect(clientEntryFor(device("fe80::1234:5678", { mac: null, addresses: ["fe80::1234:5678"] }), macClients)).toBeNull();
+    expect(clientEntryFor(device("::ffff:192.168.1.1", { mac: null, addresses: ["::ffff:192.168.1.1"] }), macClients)).toBeNull();
+    expect(clientEntryFor(device("office-beef-1234", { mac: null, addresses: ["192.0.2.50"] }), macClients)).toBeNull();
+    expect(clientEntryFor(device("deadbeefcafe", { mac: null, addresses: ["192.0.2.50"] }), macClients)).toBeNull();
+    expect(clientEntryFor(device("aabb.ccdd.eeff", { mac: null, addresses: ["192.0.2.50"] }), macClients)).toBeNull();
+    expect(devicesNamedBy({ macs: ["20:01:db:8a:bc:de", "ff:ce:be:ef:12:34", "aa:bb:cc:dd:ee:ff"], source_ips: [] }, [
+      v6Dev,
+      device("office-beef-1234", { mac: null, addresses: ["192.0.2.50"] }),
+      device("aabb.ccdd.eeff", { mac: null, addresses: ["192.0.2.50"] }),
+    ])).toEqual([]);
+    expect(sourceAddressOf("2001:db8::ab:cd:e")).toBe("2001:db8::ab:cd:e");
+    expect(newClientOf(device("office-beef-1234", { mac: null, addresses: ["192.0.2.50"] }))).toEqual({
+      name: "office-beef-1234",
+      macs: [],
+      source_ips: ["192.0.2.50"],
+    });
+    expect(newClientOf(device("aabb.ccdd.eeff", { mac: null, addresses: ["192.0.2.50"] }))).toEqual({
+      name: "aabb.ccdd.eeff",
+      macs: [],
+      source_ips: ["192.0.2.50"],
+    });
   });
 });
 
@@ -80,5 +162,187 @@ describe("protection", () => {
     expect(devicesUsingProfile("kids", got).map((d) => d.key)).toEqual(["02:aa:bb:cc:dd:01"]);
     expect(devicesUsingProfile("default", got).map((d) => d.key)).toEqual(["02:aa:bb:cc:dd:02", "192.168.1.9"]);
     expect(devicesUsingProfile("default", devices)).toEqual([]);
+  });
+
+  it("falls through from a names-only MAC or narrower subnet to the most specific eligible range profile", () => {
+    const nets: NetworkDef[] = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      { id: "ten", name: "Ten", entries: ["10.0.0.0/8"], system: false },
+    ];
+    const profs: ProfileDef[] = [
+      { id: "kids" },
+      { id: "default" },
+      { id: "guests" },
+      { id: "ten-only", admitted_sources: [{ network: "ten" }] },
+    ];
+    const list = [
+      client("named-mac", { macs: ["02:aa:bb:cc:dd:01"], profile: null }),
+      client("broad", { source_ips: ["192.168.0.0/16"], profile: "guests" }),
+      client("narrow-not-admitted", { source_ips: ["192.168.1.0/24"], profile: "ten-only" }),
+    ];
+    const d = device("02:aa:bb:cc:dd:01", { mac: "02:aa:bb:cc:dd:01", addresses: ["192.168.1.20"] });
+    // Names-only MAC falls through to /24 (skipped because ten-only doesn't admit 192.168.1.20), then /16 (guests).
+    expect(protectionFor(d, list, profs, "default", nets)).toMatchObject({
+      profileId: "guests",
+      source: "client",
+      entry: { name: "broad" },
+      matchedBy: "source_range",
+    });
+    // Canonical prefix ownership stays with the first owner even when names-only: duplicate /24 later does not take over.
+    const dupPrefix = [
+      client("first-names-only", { source_ips: ["192.168.1.0/24"], profile: null }),
+      client("dup-with-profile", { source_ips: ["192.168.1.0/24"], profile: "kids" }),
+      client("broad", { source_ips: ["192.168.0.0/16"], profile: "guests" }),
+    ];
+    expect(protectionFor(device("192.168.1.20", { addresses: ["192.168.1.20"] }), dupPrefix, profs, "default", nets)).toMatchObject({
+      profileId: "guests",
+      source: "client",
+      entry: { name: "broad" },
+      matchedBy: "source_range",
+    });
+  });
+});
+
+describe("client draft impact preview (edge selection rules)", () => {
+  const nets: NetworkDef[] = [
+    { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+    { id: "ten", name: "Ten", entries: ["10.0.0.0/8"], system: false },
+  ];
+  const profs: ProfileDef[] = [
+    { id: "kids" },
+    { id: "default" },
+    { id: "guests" },
+    { id: "ten-only", admitted_sources: [{ network: "ten" }] },
+  ];
+  const ctx = { profiles: profs, networks: nets };
+
+  it("lets a new MAC or more specific subnet beat an earlier broad subnet", () => {
+    const existing = [client("broad", { source_ips: ["192.168.0.0/16"], profile: "guests", position: 0 })];
+    const devs = [
+      device("02:aa:bb:cc:dd:01", { mac: "02:aa:bb:cc:dd:01", addresses: ["192.168.1.20"] }),
+      device("192.168.1.30", { mac: null, addresses: ["192.168.1.30"] }),
+    ];
+
+    const newMac = evaluateClientDraft(client("tablet", { macs: ["02:aa:bb:cc:dd:01"], profile: "kids" }), undefined, existing, devs, "default", ctx);
+    expect(newMac.named.map((x) => x.device.key)).toEqual(["02:aa:bb:cc:dd:01"]);
+    expect(newMac.named[0]?.outcome).toMatchObject({ profileId: "kids", source: "client" });
+    expect(newMac.shadowed).toEqual([]);
+
+    const newNarrow = evaluateClientDraft(client("narrow", { source_ips: ["192.168.1.0/24"], profile: "kids" }), undefined, existing, devs, "default", ctx);
+    expect(newNarrow.named.map((x) => x.device.key)).toEqual(["02:aa:bb:cc:dd:01", "192.168.1.30"]);
+    expect(newNarrow.shadowed).toEqual([]);
+  });
+
+  it("shadows an edited broad subnet at position 0 behind a later MAC or narrower subnet", () => {
+    const broad = client("broad", { source_ips: ["192.168.0.0/16"], profile: "guests", position: 0 });
+    const existing = [
+      broad,
+      client("narrow", { source_ips: ["192.168.1.0/24"], profile: "kids", position: 1 }),
+      client("tablet", { macs: ["02:aa:bb:cc:dd:01"], profile: "kids", position: 2 }),
+    ];
+    const devs = [
+      device("192.168.1.30", { mac: null, addresses: ["192.168.1.30"] }),
+      device("02:aa:bb:cc:dd:01", { mac: "02:aa:bb:cc:dd:01", addresses: ["192.168.2.10"] }),
+      device("192.168.3.10", { mac: null, addresses: ["192.168.3.10"] }),
+    ];
+    const impact = evaluateClientDraft(broad, broad, existing, devs, "default", ctx);
+    expect(impact.named.map((x) => x.device.key)).toEqual(["192.168.3.10"]);
+    expect(impact.shadowed).toMatchObject([
+      { device: { key: "192.168.1.30" }, winner: { name: "narrow" }, reason: "more_specific_range" },
+      { device: { key: "02:aa:bb:cc:dd:01" }, winner: { name: "tablet" }, reason: "mac" },
+    ]);
+  });
+
+  it("applies first-owner tie breaking in intended list position without dropping colliding existing names on create", () => {
+    const first = client("first", { source_ips: ["192.168.1.0/24"], profile: null, position: 0 });
+    const second = client("second", { source_ips: ["192.168.1.0/24"], profile: "kids", position: 1 });
+    const devs = [device("192.168.1.20", { mac: null, addresses: ["192.168.1.20"] })];
+
+    // Editing first keeps position 0 and wins the tie.
+    const editFirst = evaluateClientDraft({ ...first, profile: "guests" }, first, [first, second], devs, "default", ctx);
+    expect(editFirst.named.map((x) => x.device.key)).toEqual(["192.168.1.20"]);
+    expect(editFirst.shadowed).toEqual([]);
+
+    // Editing second at position 1 loses the canonical prefix tie to first, even though first is names-only.
+    const editSecond = evaluateClientDraft(second, second, [first, second], devs, "default", ctx);
+    expect(editSecond.named).toEqual([]);
+    expect(editSecond.profileOnly).toEqual([]);
+    expect(editSecond.shadowed).toMatchObject([{ device: { key: "192.168.1.20" }, winner: { name: "first" }, reason: "earlier" }]);
+
+    // Creating a new client that happens to share an existing name does not remove the existing client from contention.
+    const collidingCreate = evaluateClientDraft(client("first", { source_ips: ["192.168.1.0/24"], profile: "kids" }), undefined, [first], devs, "default", ctx);
+    expect(collidingCreate.named).toEqual([]);
+    expect(collidingCreate.shadowed).toMatchObject([{ device: { key: "192.168.1.20" }, winner: { name: "first" }, reason: "earlier" }]);
+  });
+
+  it("models profile fallthrough both from a names-only draft and into a range draft", () => {
+    const devs = [device("02:aa:bb:cc:dd:01", { mac: "02:aa:bb:cc:dd:01", addresses: ["192.168.1.20"] })];
+
+    // Names-only MAC draft over an existing range client: draft names it, range client supplies the profile.
+    const existingRange = [client("lan", { source_ips: ["192.168.1.0/24"], profile: "kids", position: 0 })];
+    const namesOnlyMac = evaluateClientDraft(client("tablet", { macs: ["02:aa:bb:cc:dd:01"], profile: null }), undefined, existingRange, devs, "default", ctx);
+    expect(namesOnlyMac.named).toHaveLength(1);
+    expect(namesOnlyMac.named[0]?.outcome).toMatchObject({
+      profileId: "kids",
+      source: "client",
+      profileClient: { entry: { name: "lan" }, matchedBy: "source_range" },
+    });
+
+    // Range draft with a profile under an existing names-only MAC client: MAC client names it, range draft supplies the profile.
+    const existingMac = [client("tablet", { macs: ["02:aa:bb:cc:dd:01"], profile: null, position: 0 })];
+    const rangeDraft = evaluateClientDraft(client("lan", { source_ips: ["192.168.1.0/24"], profile: "kids" }), undefined, existingMac, devs, "default", ctx);
+    expect(rangeDraft.named).toEqual([]);
+    expect(rangeDraft.shadowed).toEqual([]);
+    expect(rangeDraft.profileOnly).toMatchObject([
+      { device: { key: "02:aa:bb:cc:dd:01" }, namedBy: { name: "tablet" }, outcome: { profileId: "kids", source: "client" } },
+    ]);
+
+    // Draft whose assigned profile does not admit the device still names it and falls through.
+    const notAdmitted = evaluateClientDraft(client("tablet", { macs: ["02:aa:bb:cc:dd:01"], profile: "ten-only" }), undefined, existingRange, devs, "default", ctx);
+    expect(notAdmitted.named).toHaveLength(1);
+    expect(notAdmitted.named[0]?.outcome).toMatchObject({
+      profileId: "kids",
+      source: "client",
+      profileClient: { entry: { name: "lan" } },
+    });
+  });
+
+  it("ignores incomplete or malformed prefixes and handles dual-stack addresses per family", () => {
+    const devs = [
+      device("192.168.1.20", { mac: null, addresses: ["192.168.1.20"] }),
+      device("dual", { mac: null, addresses: ["192.168.1.20", "fd00::1"] }),
+    ];
+    const malformed = evaluateClientDraft(client("draft", { source_ips: ["192.168.1.0/", "192.168.1.0/24/32"] }), undefined, [], devs, "default", ctx);
+    expect(malformed.validMatchers).toBe(0);
+    expect(malformed.named).toEqual([]);
+    expect(malformed.shadowed).toEqual([]);
+
+    // Dual-stack device matched by IPv6 draft is not shadowed by an IPv4-only client.
+    const existingV4 = [client("lan4", { source_ips: ["192.168.1.0/24"], profile: "guests", position: 0 })];
+    const v6Draft = evaluateClientDraft(client("lan6", { source_ips: ["fd00::/64"], profile: "kids" }), undefined, existingV4, devs, "default", ctx);
+    expect(v6Draft.named.map((x) => x.device.key)).toEqual(["dual"]);
+    expect(v6Draft.shadowed).toEqual([]);
+  });
+
+  it("computes affected devices on profile edits and deletes with fallthrough and specificity", () => {
+    const broad = client("broad", { source_ips: ["192.168.0.0/16"], profile: "guests", position: 0 });
+    const narrow = client("narrow", { source_ips: ["192.168.1.0/24"], profile: "kids", position: 1 });
+    const namedMac = client("named-mac", { macs: ["02:aa:bb:cc:dd:01"], profile: null, position: 2 });
+    const all = [broad, narrow, namedMac];
+    const devs = [
+      device("192.168.1.20", { mac: null, addresses: ["192.168.1.20"] }),
+      device("192.168.2.20", { mac: null, addresses: ["192.168.2.20"] }),
+      device("02:aa:bb:cc:dd:01", { mac: "02:aa:bb:cc:dd:01", addresses: ["192.168.2.30"] }),
+    ];
+
+    // Editing broad's profile affects 192.168.2.20 (named by broad) and 02:aa:bb:cc:dd:01 (falls through from named-mac), not 192.168.1.20 (narrow wins).
+    const editBroad = evaluateEntryChange(broad, { ...broad, profile: "default" }, all, devs, "default", ctx);
+    expect(editBroad.map((c) => c.device.key)).toEqual(["192.168.2.20", "02:aa:bb:cc:dd:01"]);
+
+    // Deleting narrow moves 192.168.1.20 from kids to guests (from broad), not default.
+    const deleteNarrow = evaluateEntryChange(narrow, null, all, devs, "default", ctx);
+    expect(deleteNarrow).toHaveLength(1);
+    expect(deleteNarrow[0]?.device.key).toBe("192.168.1.20");
+    expect(deleteNarrow[0]?.after).toMatchObject({ profileId: "guests", source: "client", profileClient: { entry: { name: "broad" } } });
   });
 });
