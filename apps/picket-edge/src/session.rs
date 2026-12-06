@@ -168,20 +168,10 @@ async fn session(
     helper_cpu: &mut HelperCpu,
 ) -> anyhow::Result<String> {
     let (mut sink, mut stream) = ws.split();
-    // The interface report goes in `hello`, then in a heartbeat whenever its generation or
-    // effective availability changes (including deadline expiry and identical-inventory recovery)
-    // and every `interfaces_resend` (#125). Read `generation` before building `hello` so a change
-    // in between is sent on the next heartbeat.
-    let generation_before = edge.dns.interfaces.generation();
-    let hello = report::hello(edge);
-    let mut interfaces_sent = InterfacesSent::from_hello(
-        generation_before,
-        hello.interfaces.as_ref(),
-        tokio::time::Instant::now(),
-        t.interfaces_resend,
-    );
+    let (hello, stamp) = report::hello_stamped(edge);
     let hello_conditions = hello.conditions.clone();
     send(&mut sink, &SessionMessage::Hello(Box::new(hello)), t.write).await?;
+    let mut interfaces_sent = InterfacesSent::new(stamp, tokio::time::Instant::now(), t.interfaces_resend);
 
     let welcome: Welcome = tokio::time::timeout(t.welcome, async {
         loop {
@@ -278,20 +268,8 @@ struct InterfacesSent {
 }
 
 impl InterfacesSent {
-    fn from_hello(
-        generation_before: u64,
-        hello_report: Option<&InterfaceReport>,
-        at: tokio::time::Instant,
-        resend: Duration,
-    ) -> Self {
-        Self {
-            stamp: ReportStamp {
-                generation: generation_before,
-                available: hello_report.map(|r| r.available),
-            },
-            at,
-            resend,
-        }
+    fn new(stamp: ReportStamp, at: tokio::time::Instant, resend: Duration) -> Self {
+        Self { stamp, at, resend }
     }
 
     fn take_if_needed(
@@ -368,10 +346,9 @@ mod tests {
 
         // Session starting before any interface read sends once the first read lands.
         let ifs_empty = Interfaces::with_manual_clock();
-        let gen0 = ifs_empty.generation();
-        let hello0 = ifs_empty.report();
+        let (hello0, stamp) = ifs_empty.report_stamped();
+        let mut sent0 = InterfacesSent::new(stamp, t0, resend);
         assert!(hello0.is_none());
-        let mut sent0 = InterfacesSent::from_hello(gen0, hello0.as_ref(), t0, resend);
         assert!(
             sent0
                 .take_if_needed(&ifs_empty, t0 + Duration::from_secs(30))
@@ -383,14 +360,26 @@ mod tests {
             .expect("first completed read must be sent on the next heartbeat");
         assert!(first.available);
         assert_eq!(first.items.len(), 1);
+        // Capture the hello at this generation. A second refresh during its send must be
+        // reported once, even though both generations are available.
+        let (hello, stamp) = ifs_empty.report_stamped();
+        assert_eq!(hello.unwrap().items.len(), 1);
+        ifs_empty.refresh_simple_for_test(
+            vec![br0.clone(), wan0.clone()],
+            vec![(lan4, 24, 2), (wan4, 24, 5)],
+        );
+        let mut reconnected = InterfacesSent::new(stamp, t0, resend);
+        assert_eq!(reconnected.take_if_needed(&ifs_empty, t0).unwrap().items.len(), 2);
+        assert!(reconnected.take_if_needed(&ifs_empty, t0).is_none());
 
         // Existing session that sent a healthy report in `hello`.
         let ifs = Interfaces::with_manual_clock();
         ifs.refresh_simple_for_test(vec![br0.clone()], vec![(lan4, 24, 2)]);
-        let gen_before = ifs.generation();
-        let hello_report = ifs.report().expect("initial healthy report");
+        let (hello_report, stamp) = ifs.report_stamped();
+        let mut sent = InterfacesSent::new(stamp, t0, resend);
+        let gen_before = stamp.generation;
+        let hello_report = hello_report.expect("initial healthy report");
         assert!(hello_report.available);
-        let mut sent = InterfacesSent::from_hello(gen_before, Some(&hello_report), t0, resend);
 
         // Steady healthy heartbeat before `interfaces_resend` sends nothing.
         assert!(sent.take_if_needed(&ifs, t0 + Duration::from_secs(30)).is_none());
@@ -482,7 +471,9 @@ mod tests {
 
         // Empty (NeverLoaded) periodic resend performs zero clones even when `resend` elapses.
         let ifs_empty = Interfaces::with_manual_clock();
-        let mut sent_empty = InterfacesSent::from_hello(ifs_empty.generation(), None, t0, resend);
+        let (hello, stamp) = ifs_empty.report_stamped();
+        let mut sent_empty = InterfacesSent::new(stamp, t0, resend);
+        assert!(hello.is_none());
         assert!(
             sent_empty
                 .take_if_needed(&ifs_empty, t0 + Duration::from_secs(30))
@@ -497,11 +488,11 @@ mod tests {
         assert_eq!(ifs.report_build_count_for_test(), 1);
         assert_eq!(ifs.report_clone_count_for_test(), 0);
 
-        let gen_before = ifs.generation();
-        let hello_report = ifs.report().expect("initial populated report");
+        let (hello_report, stamp) = ifs.report_stamped();
+        let mut sent = InterfacesSent::new(stamp, t0, resend);
+        let hello_report = hello_report.expect("initial populated report");
         assert_eq!(hello_report.items.len(), 16);
         assert_eq!(ifs.report_clone_count_for_test(), 1);
-        let mut sent = InterfacesSent::from_hello(gen_before, Some(&hello_report), t0, resend);
 
         // Ten consecutive unchanged heartbeats before `resend` must perform ZERO report clones.
         for step in 1..=10u64 {
