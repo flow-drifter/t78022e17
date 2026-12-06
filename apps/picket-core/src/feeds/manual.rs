@@ -725,9 +725,8 @@ pub(crate) async fn store_and_check(
     {
         let b3 = c.blake3.clone();
         let size = file.size();
-        let mut need_registry = !c.blob_registered;
         enum RepairStep {
-            Done(String, Timestamp),
+            Done(String, Timestamp, bool),
             Retry(StagedFile),
         }
         for _ in 0..crate::blobs::MAX_ADOPT_RETRIES {
@@ -739,7 +738,7 @@ pub(crate) async fn store_and_check(
             .await
             .map_err(|e| anyhow::anyhow!("checking manual feed file stopped: {e}"))??;
             file = prepared_file;
-            if !plan.needs_write() && !need_registry {
+            if !plan.needs_write() && c.blob_registered && c.size == size {
                 let f = feed.to_string();
                 let b3_r = b3.clone();
                 let g = guard.clone();
@@ -750,14 +749,13 @@ pub(crate) async fn store_and_check(
                             Ok(live) => live,
                             Err(e) => return Ok::<_, anyhow::Error>(Err(e)),
                         };
-                        let registered = crate::blobs::info(conn, &b3_r)?.is_some();
+                        let registered =
+                            crate::blobs::info(conn, &b3_r)?.is_some_and(|(_, bytes, _)| bytes == size);
                         Ok(Ok((live, registered)))
                     })
                     .await??;
                 let (live, registered) = verified;
-                if !registered {
-                    need_registry = true;
-                } else {
+                if registered {
                     file.discard();
                     let (_, version, saved_at) = live.ok_or_else(|| SaveError::Conflict {
                         current: String::new(),
@@ -789,6 +787,7 @@ pub(crate) async fn store_and_check(
                     if live_b3 != b3_w {
                         return Ok(Err(SaveError::Conflict { current: version }));
                     }
+                    let damaged_bytes = plan.needs_write();
                     match crate::blobs::adopt_prepared_staged(&data_dir, &mut file, plan) {
                         Ok(()) => {}
                         Err(crate::blobs::AdoptError::Changed) => {
@@ -796,26 +795,38 @@ pub(crate) async fn store_and_check(
                         }
                         Err(crate::blobs::AdoptError::Other(e)) => return Err(e),
                     }
-                    if crate::blobs::info(&tx, &b3_w)?.is_none() {
+                    let row = crate::blobs::info(&tx, &b3_w)?;
+                    if row.is_none() {
                         crate::blobs::register(&tx, &b3_w, crate::blobs::kind::MANUAL_FILE, size)?;
+                    } else {
+                        tx.execute(
+                            "UPDATE blobs SET size = ?2 WHERE blake3 = ?1 AND size <> ?2",
+                            rusqlite::params![b3_w, size],
+                        )?;
                     }
                     tx.commit()?;
-                    Ok(Ok(RepairStep::Done(version, saved_at)))
+                    Ok(Ok(RepairStep::Done(
+                        version,
+                        saved_at,
+                        damaged_bytes || row.is_none(),
+                    )))
                 })
                 .await??;
             match step {
-                RepairStep::Done(version, saved_at) => {
-                    tracing::warn!(
-                        feed = %feed,
-                        version = %version,
-                        "repaired a damaged or unregistered manual feed file from an identical replacement"
-                    );
-                    let reg = state.entries.registry();
-                    if reg.live(feed).is_some_and(|v| reg.is_damaged(v.dir)) {
-                        state.feeds.want_rebuild(state, feed);
-                        reg.notify_damage();
+                RepairStep::Done(version, saved_at, needs_run) => {
+                    if needs_run {
+                        tracing::warn!(
+                            feed = %feed,
+                            version = %version,
+                            "repaired a damaged or unregistered manual feed file from an identical replacement"
+                        );
+                        let reg = state.entries.registry();
+                        if reg.live(feed).is_some_and(|v| reg.is_damaged(v.dir)) {
+                            state.feeds.want_rebuild(state, feed);
+                            reg.notify_damage();
+                        }
+                        state.feeds.trigger_manual(state, feed);
                     }
-                    state.feeds.trigger_manual(state, feed);
                     return Ok(SaveResult {
                         version,
                         saved_at: Some(crate::util::ts(&saved_at)),

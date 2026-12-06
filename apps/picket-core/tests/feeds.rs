@@ -3439,6 +3439,41 @@ async fn manual_file_get_failure_and_full_replacement_recovery() {
         ))
     );
 
+    let reg_before = c
+        .state
+        .db
+        .write({
+            let blob = blob2.clone();
+            move |db| -> anyhow::Result<i64> {
+                Ok(db.query_row(
+                    "UPDATE blobs SET size = 1 WHERE blake3 = ?1 RETURNING refcount",
+                    [blob],
+                    |row| row.get(0),
+                )?)
+            }
+        })
+        .await
+        .unwrap();
+    let same = put_file(&c, "man-rec", replaced_text, Some(&v2)).await;
+    assert_eq!(same.status(), StatusCode::OK);
+    assert_eq!(same.json::<Value>().await.unwrap()["changed"], false);
+    let meta = c
+        .state
+        .db
+        .read({
+            let blob = blob2.clone();
+            move |db| -> anyhow::Result<(u64, i64)> {
+                Ok(db.query_row(
+                    "SELECT size, refcount FROM blobs WHERE blake3 = ?1",
+                    [blob],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(meta, (replaced_text.len() as u64, reg_before));
+
     // 6. Empty append on a misp-warninglist feed (and on deleted feed) is refused by guard.
     create_feed(
         &c,
