@@ -9,7 +9,7 @@ import { Input } from "@/components/ui/input";
 import { ApiError, errorMessage } from "@/api/errors";
 import { request } from "@/api/http";
 import { qk, useSession } from "@/api/queries";
-import { noteSessionView, session, SKIPPED, type SessionState, type SessionView } from "@/api/session";
+import { noteSessionView, session, SKIPPED, type SessionMark, type SessionState, type SessionView } from "@/api/session";
 
 // Signing in and out with core's cookie session (API-NEEDS A-21, docs/decisions/0009):
 // POST /session {user, password}, DELETE /session, and GET /session once at startup, which tells
@@ -125,11 +125,13 @@ export function SignInDialog() {
 
 /**
  * Where a sign-out stands: none asked, waiting for core, or core's answer said it failed, never
- * arrived or wasn't its 204. A pending or unconfirmed one belongs to the session generation it was
- * sent in (api/session.ts `generation`): once the cookie changed (a sign-in, a password change) or
- * the page stopped being signed in, it is over.
+ * arrived or wasn't its 204. A pending or unconfirmed one belongs to the cookie its DELETE was sent
+ * with (`mark`, api/session.ts `isCurrent`): once a later request is known to carry another (a
+ * sign-in or password change here, another tab's replacement that core showed) or the page stopped
+ * being signed in, it is over. A replacement core showed for an earlier request doesn't end it:
+ * its DELETE carried the new cookie already.
  */
-type SignOut = { state: "idle" } | { state: "pending"; generation: number } | { state: "unconfirmed"; generation: number; reason: string };
+type SignOut = { state: "idle" } | { state: "pending"; mark: SessionMark } | { state: "unconfirmed"; mark: SessionMark; reason: string };
 
 /**
  * The one answer that confirms a sign-out is core's `204` (DELETE /session); any other is not a
@@ -144,7 +146,8 @@ export async function signOutConfirmed(): Promise<void> {
   throw new Error(`The answer to the sign-out was not core's confirmation (HTTP ${r.status}).`);
 }
 
-function useSessionGeneration(): number {
+/** Re-renders whenever what `session.isCurrent` answers may change. */
+function useSessionChanges(): number {
   return React.useSyncExternalStore((l) => session.subscribe(l), () => session.generation(), () => session.generation());
 }
 
@@ -156,40 +159,40 @@ function useSessionGeneration(): number {
  * DELETE fails, its answer is lost or it is anything but that 204, this browser may still hold
  * the session, so the page stays as it is and says so, with Try again. A sign-out waits for a
  * sign-in or password change sent before it (api/session.ts `changeCookie`); only the latest
- * attempt's outcome is shown, and only while the cookie it was sent with is still this browser's
- * and the page is signed in: after the session ended and a new sign-in, nothing of it is shown
- * or retried.
+ * attempt's outcome is shown, and only while the cookie its DELETE carried is still this
+ * browser's and the page is signed in: after the session was replaced or ended, nothing of it is
+ * shown or retried.
  */
 export function SignOutButton() {
   const state = useSessionState();
-  const generation = useSessionGeneration();
+  useSessionChanges();
   const current = useSession();
   const queryClient = useQueryClient();
   const [stored, setSignOut] = React.useState<SignOut>({ state: "idle" });
   const attempts = React.useRef(0);
   if (state !== "ok" || !current.data) return null;
-  // Of an earlier generation (the session it was about ended, or the cookie changed): over.
-  const signOut: SignOut = stored.state !== "idle" && stored.generation === generation ? stored : { state: "idle" };
+  // About a cookie the browser no longer holds, or a session that ended: over.
+  const signOut: SignOut = stored.state !== "idle" && session.isCurrent(stored.mark) ? stored : { state: "idle" };
   /**
    * Sends a sign-out. A fresh one (the button) goes with whatever cookie the browser holds when
-   * its turn comes, after any change queued before it. A retry (Try again) is about the session
-   * its warning was about (`retryOf`, that warning's generation): when the generation moved on
-   * since (the cookie changed here or in another tab, the session ended), a click that still
-   * reaches the button (its exit animation) does nothing, and a retry queued behind a change that
-   * moved it is skipped when its turn comes: nothing is sent and nothing it showed changes.
+   * its turn comes, after any change queued before it. A retry (Try again) is about the cookie
+   * its warning's DELETE carried (`retryOf`): once that is no longer this browser's (a change here
+   * or in another tab that a later request showed, the session ended), a click that still reaches
+   * the button (its exit animation) does nothing, and a retry queued behind a change that replaced
+   * it is skipped when its turn comes: nothing is sent and nothing it showed changes.
    */
-  const send = (retryOf?: number) => {
-    if (retryOf !== undefined && retryOf !== session.generation()) return;
+  const send = (retryOf?: SessionMark) => {
+    if (retryOf !== undefined && !session.isCurrent(retryOf)) return;
     const attempt = ++attempts.current;
     const latest = () => attempt === attempts.current;
-    // The generation the DELETE goes in: read again when it is sent, after any change queued before it.
-    let sentIn = retryOf ?? session.generation();
-    setSignOut({ state: "pending", generation: sentIn });
+    // What the DELETE goes with: marked again as it is sent, after any change queued before it.
+    let sentWith = retryOf ?? session.mark();
+    setSignOut({ state: "pending", mark: sentWith });
     session
       .changeCookie(
         () => {
-          sentIn = session.generation();
-          if (latest()) setSignOut({ state: "pending", generation: sentIn });
+          sentWith = session.mark();
+          if (latest()) setSignOut({ state: "pending", mark: sentWith });
           return signOutConfirmed();
         },
         () => {
@@ -197,14 +200,14 @@ export function SignOutButton() {
           queryClient.clear();
           session.set("signed_out");
         },
-        retryOf === undefined ? undefined : () => session.generation() === retryOf,
+        retryOf === undefined ? undefined : () => session.isCurrent(retryOf),
       )
       .then(
         (out) => {
           if (out !== SKIPPED && latest()) setSignOut({ state: "idle" });
         },
         (e: unknown) => {
-          if (latest()) setSignOut({ state: "unconfirmed", generation: sentIn, reason: errorMessage(e) });
+          if (latest()) setSignOut({ state: "unconfirmed", mark: sentWith, reason: errorMessage(e) });
         },
       );
   };
@@ -236,8 +239,8 @@ export function SignOutButton() {
             <Button size="sm" variant="ghost" onClick={() => setSignOut({ state: "idle" })}>
               Close
             </Button>
-            {/* Bound to the warning's own generation: a click after it went stale (its exit animation) does nothing. */}
-            <Button size="sm" onClick={() => stored.state === "unconfirmed" && send(stored.generation)}>
+            {/* Bound to the cookie the warning's DELETE carried: a click after it went stale (its exit animation) does nothing. */}
+            <Button size="sm" onClick={() => stored.state === "unconfirmed" && send(stored.mark)}>
               Try again
             </Button>
           </div>

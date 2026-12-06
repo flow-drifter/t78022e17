@@ -6,10 +6,10 @@
 // connects again once signed in.
 import * as React from "react";
 import { useQueryClient, type Query, type QueryClient, type QueryFilters } from "@tanstack/react-query";
-import { API_BASE, request } from "./http";
+import { API_BASE, ApiError, request } from "./http";
 import { pagesLoaded, qk, refreshPagedLists } from "./queries";
 import { nextOrder } from "./order";
-import { WS_SESSION_ENDED, noteSessionView, session, type SessionView } from "./session";
+import { WS_SESSION_ENDED, session, type Confirmation, type SessionView } from "./session";
 import type { AlertEvent, AlertEventItem, DnssecEvent, FeedRunEvent, FeedRunItem, JobEvent, JobsView, LancaEvent, TempAllowEvent, UiEventFrame } from "./types";
 import { timeOrder } from "@/lib/format";
 
@@ -504,6 +504,20 @@ export function useUiEvent(fn: Listener) {
   }, []);
 }
 
+/**
+ * `GET session?activity=false`: core's word on this browser's session, not counted as activity.
+ * Its 401 is the confirmation's to judge (`notesSession: false`); no answer or another error is no
+ * evidence either way.
+ */
+async function confirmSession(): Promise<Confirmation> {
+  try {
+    return { view: await request<SessionView>("GET", "/session", { query: { activity: false }, notesSession: false }) };
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 401 && (e.code === "session_expired" || e.code === "unauthenticated")) return { ended: e.code };
+    return null;
+  }
+}
+
 /** A close without a close frame (RFC 6455 §7.1.5): a refused upgrade, a lost connection. */
 const WS_ABNORMAL = 1006;
 const MIN_BACKOFF = 1000;
@@ -524,6 +538,18 @@ export function useEventStream(enabled = true): ConnectionState {
     setStateOnly(c);
     setConnection(c);
   }, []);
+
+  // How the page asks core about its session when an answer leaves it unclear (api/session.ts
+  // `confirm`), and where a view it gets goes: the session query, so a startup read that got no
+  // answer doesn't keep the sign-out hidden. Later reads still out land after it with their own.
+  React.useEffect(() => {
+    session.setConfirmer(confirmSession);
+    const off = session.onConfirmedView((view) => qc.setQueryData(qk.session, view));
+    return () => {
+      session.setConfirmer(null);
+      off();
+    };
+  }, [qc]);
 
   React.useEffect(() => {
     if (!enabled || typeof WebSocket === "undefined") return;
@@ -569,35 +595,17 @@ export function useEventStream(enabled = true): ConnectionState {
         ws?.close();
       };
     };
-    // Asks core about the session, once no sign-in or password change made here is in flight
-    // (one ends every session, the socket's included, and gives this browser a new one: asked
-    // before its answer lands, core would see the ended cookie). A 401 signs the page out
-    // (api/errors.ts; `enabled` then turns false until the sign-in, which connects anew); a 200
-    // reconnects; no answer (offline, core down) keeps reconnecting with the backoff. The check
-    // is `activity=false`: an idle page retrying its socket doesn't keep its session alive.
+    // Asks core about the session (api/session.ts `confirm`: once no sign-in, password change or
+    // sign-out made here is out, without counting as activity, so an idle page retrying its socket
+    // doesn't keep its session alive). A 401 signs the page out (`enabled` then turns false until
+    // the sign-in, which connects anew); a view reconnects, and becomes what the page shows of its
+    // session; no answer (offline, core down) keeps reconnecting with the backoff. An answer that
+    // comes after this socket was retired changes nothing here.
     const revalidate = () => {
-      void session
-        .settled()
-        .then(() => {
-          if (stopped) return undefined;
-          const mark = session.mark();
-          return request<SessionView>("GET", "/session", { query: { activity: false } }).then((view) => ({ view, mark }));
-        })
-        .then((answer) => {
-          if (stopped) return;
-          // The session core answers for may be another tab's replacement (a password change
-          // there): what this page showed about the one before is over (api/session.ts). A view of
-          // the cookie held now is what the page shows of its session (`GET session`'s query, e.g.
-          // the sign-out), replacing a read still out with an older cookie or one that got no
-          // answer at startup.
-          if (answer && noteSessionView(answer.view, answer.mark)) {
-            void qc.cancelQueries({ queryKey: qk.session, exact: true });
-            qc.setQueryData(qk.session, answer.view);
-          }
-          schedule();
-        }, () => {
-          if (session.get() === "ok") schedule();
-        });
+      void session.confirm().then((outcome) => {
+        if (stopped || outcome === "ended" || session.get() !== "ok") return;
+        schedule();
+      });
     };
     const schedule = () => {
       if (stopped) return;

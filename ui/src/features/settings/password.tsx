@@ -29,7 +29,7 @@ export function passwordRefusal(e: unknown): string {
     case 403:
       return "The current password is wrong. Nothing was changed. Wrong attempts count toward the limit on failed sign-ins.";
     case 409:
-      return "The password was changed somewhere else at the same moment. Yours was not applied, and that change ended every sign-in, this one too: sign in with the password that was set there.";
+      return "The password was changed somewhere else at the same moment. Yours was not applied.";
     case 413:
       return "The request was too large for core. Nothing was changed. A password can be at most 1,024 bytes.";
     case 422:
@@ -89,7 +89,6 @@ export function PasswordTab() {
     e.preventDefault();
     setTried(true);
     if (problems.current || problems.next || problems.repeat) return;
-    let refusal: unknown = null;
     await run(
       { doing: "Changing the password…", done: "Password changed. Every other browser was signed out; this one has a new sign-in.", failed: "The password was not changed" },
       async () => {
@@ -100,7 +99,6 @@ export function PasswordTab() {
           // after it (api/session.ts).
           await sessionState.changeCookie(() => unwrap(client.POST("/api/ui/v1/account/password", { body: { current, new: next } })));
         } catch (err) {
-          refusal = err;
           throw new Error(passwordRefusal(err), { cause: err });
         }
         setCurrent("");
@@ -109,9 +107,7 @@ export function PasswordTab() {
         setTried(false);
       },
     );
-    // The new session's times; and after a change made elsewhere (409) every session has ended:
-    // asking for the session again is answered 401, which opens the sign-in (api/session.ts).
-    if (refusal instanceof ApiError && refusal.status === 409) sessionState.set("expired");
+    // A conflicting change may have given this browser a replacement session. Read the current cookie.
     void qc.invalidateQueries({ queryKey: qk.session });
   };
   return (

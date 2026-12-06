@@ -8,6 +8,7 @@ import { mockApi, mutations, reply, type Call } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { FakeWebSocket } from "@/test/setup";
 import { noteSessionView, session } from "@/api/session";
+import { qk } from "@/api/queries";
 import fixtures from "@/test/fixtures/core.json";
 
 const T = { timeout: 8000 };
@@ -569,6 +570,217 @@ describe("one replacement, seen once", () => {
     // The sign-out offered works.
     await user.click(screen.getByRole("button", { name: "Sign out" }));
     expect(await screen.findByRole("dialog", { name: "Sign in to Picket" }, T)).toBeInTheDocument();
+  });
+});
+
+describe("an unclear 401 is checked with core", () => {
+  const SESSION_B = { ...SESSION, created_at: "2026-11-24T02:30:00.000000Z", expires_at: "2026-11-24T14:30:00.000000Z" };
+  const signInDialog = () => screen.queryByRole("dialog", { name: /Sign in to Picket|Your session ended/ });
+  const checks = (calls: Call[]) => gets(calls, "/session").filter((c) => c.query.get("activity") === "false");
+  function later() {
+    let answer!: (body: unknown) => void;
+    const promise = new Promise<unknown>((resolve) => (answer = resolve));
+    return { promise, answer: (body: unknown) => answer(body) };
+  }
+
+  it.each([
+    ["ended since: the page asks for the password", false],
+    ["still current: the page stays", true],
+  ])("a 401 sent before a later read saw the same session, %s", async (_, current) => {
+    const identity = later();
+    let identityReads = 0;
+    const { calls } = mockApi([
+      { method: "GET", path: "/session", refuses: true, body: (c: Call) => (c.query.get("activity") === "false" && !current ? expired() : SESSION) },
+      { method: "GET", path: "/identity", refuses: true, body: () => (identityReads++ === 0 ? identity.promise : IDENTITY) },
+    ]);
+    const { queryClient } = renderApp("/system");
+    await screen.findByRole("button", { name: "Sign out" }, T);
+    await waitFor(() => expect(identityReads).toBe(1), T);
+    // A later read of the session (sent after the identity read) sees it current.
+    await act(() => queryClient.invalidateQueries({ queryKey: qk.session }));
+    // The earlier read's 401 lands only now: it may be older news, or the session ended since.
+    await act(async () => identity.answer(expired()));
+    await waitFor(() => expect(checks(calls)).toHaveLength(1), T);
+    if (current) {
+      await new Promise((r) => setTimeout(r, 300));
+      expect(signInDialog()).toBeNull();
+    } else {
+      expect(await screen.findByRole("dialog", { name: "Your session ended" }, T)).toBeInTheDocument();
+    }
+  });
+
+  it("B's own 401, sent after the check that then showed B, signs the page out; A's, sent before it, doesn't", async () => {
+    const jar = { cookie: "A" as "A" | "B" };
+    const check = later();
+    const forA = later();
+    const forB = later();
+    let identityReads = 0;
+    let attentionHeld = false;
+    let attentionReads = 0;
+    let checksSent = 0;
+    let bEnded = false;
+    const NOTHING = { alerts: [], waiting: { config_errors: 0, config_warnings: 0, edges_pending: 0, edges_pending_since: null, secrets_empty: 0, clock_synced: true }, watched: [], counts: { total: 0, by_area: {}, by_kind: {}, by_severity: {} }, state: "ok" };
+    const { calls } = mockApi([
+      {
+        method: "GET",
+        path: "/session",
+        refuses: true,
+        // The socket's check is answered late; later checks say what core holds then.
+        body: (c: Call) => (c.query.get("activity") === "false" ? (checksSent++ === 0 ? check.promise : bEnded ? expired() : SESSION_B) : jar.cookie === "A" ? SESSION : SESSION_B),
+      },
+      // Core's identity is read first, with A; the attention summary is read again after the check went out, with B.
+      { method: "GET", path: "/identity", refuses: true, body: () => (identityReads++ === 0 ? forA.promise : IDENTITY) },
+      { method: "GET", path: "/attention", refuses: true, body: () => (attentionHeld && attentionReads++ === 0 ? forB.promise : NOTHING) },
+    ]);
+    const { queryClient } = renderApp("/system");
+    await screen.findByRole("button", { name: "Sign out" }, T);
+    await waitFor(() => expect(identityReads).toBe(1), T);
+    act(() => socket().open());
+    jar.cookie = "B";
+    act(() => socket().onclose?.({ code: 4401 }));
+    await waitFor(() => expect(checks(calls)).toHaveLength(1), T);
+    attentionHeld = true;
+    act(() => void queryClient.invalidateQueries({ queryKey: ["alerts", "attention"] }));
+    await waitFor(() => expect(attentionReads).toBe(1), T);
+    // The check shows B; then A's late 401 is older news, checked again with core (B).
+    await act(async () => check.answer(SESSION_B));
+    await act(async () => forA.answer(expired()));
+    await new Promise((r) => setTimeout(r, 300));
+    expect(signInDialog()).toBeNull();
+    // B ends; its own 401 is about the session held now.
+    bEnded = true;
+    await act(async () => forB.answer(expired()));
+    expect(await screen.findByRole("dialog", { name: "Your session ended" }, T)).toBeInTheDocument();
+  });
+
+  it.each([
+    ["ended: the page asks for the password", false],
+    ["current: the page stays", true],
+  ])("a 401 held behind a password change that fails, while a read showed another session, is checked once it settled: %s", async (_, current) => {
+    const user = userEvent.setup();
+    let refuse!: () => void;
+    let sessionView: unknown = SESSION;
+    let identityFails = false;
+    const { calls } = mockApi([
+      { method: "GET", path: "/session", refuses: true, body: (c: Call) => (c.query.get("activity") === "false" && !current ? expired() : sessionView) },
+      { method: "GET", path: "/identity", refuses: true, body: () => (identityFails ? expired() : IDENTITY) },
+      {
+        method: "POST",
+        path: "/account/password",
+        refuses: true,
+        body: () => new Promise((resolve) => (refuse = () => resolve(reply(403, { error: { code: "forbidden", message: "the current password is wrong" } })))),
+      },
+    ]);
+    const { queryClient } = renderApp("/settings?tab=password");
+    const form = await screen.findByRole("form", { name: "Change the administrator password" }, T);
+    await user.type(within(form).getByLabelText("Current password"), "not the password");
+    await user.type(within(form).getByLabelText("New password"), "a new long password");
+    await user.type(within(form).getByLabelText("Repeat the new password"), "a new long password");
+    await user.click(within(form).getByRole("button", { name: "Change password" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    // While the change is out: a read shows another session, and another read gets a 401.
+    sessionView = SESSION_B;
+    await act(() => queryClient.invalidateQueries({ queryKey: qk.session }));
+    identityFails = true;
+    await act(() => queryClient.invalidateQueries({ queryKey: qk.identity }).catch(() => undefined));
+    await new Promise((r) => setTimeout(r, 200));
+    expect(checks(calls)).toHaveLength(0);
+    expect(signInDialog()).toBeNull();
+    act(() => refuse());
+    expect(await within(form).findByText("The password was not changed", undefined, T)).toBeInTheDocument();
+    await waitFor(() => expect(checks(calls)).toHaveLength(1), T);
+    if (current) {
+      await new Promise((r) => setTimeout(r, 300));
+      expect(signInDialog()).toBeNull();
+    } else {
+      expect(await screen.findByRole("dialog", { name: "Your session ended" }, T)).toBeInTheDocument();
+    }
+  });
+});
+
+describe("a warning about the session held now stays", () => {
+  const SESSION_B = { ...SESSION, created_at: "2026-11-24T02:30:00.000000Z", expires_at: "2026-11-24T14:30:00.000000Z" };
+  const unconfirmed = () => document.querySelector<HTMLElement>("[data-slot=sign-out-unconfirmed]");
+
+  it("a fresh sign-out sent with B fails; the check sent before it then shows B: its warning and Try again stand", async () => {
+    const user = userEvent.setup();
+    const jar = { cookie: "A" as "A" | "B" };
+    let answerCheck!: () => void;
+    let deletes: (() => unknown)[] = [() => reply(503, { error: { code: "starting", message: "core is starting" } }), () => reply(204, undefined)];
+    const { calls } = mockApi([
+      {
+        method: "GET",
+        path: "/session",
+        refuses: true,
+        body: (c: Call) =>
+          c.query.get("activity") === "false" ? new Promise((resolve) => (answerCheck = () => resolve(jar.cookie === "A" ? SESSION : SESSION_B))) : jar.cookie === "A" ? SESSION : SESSION_B,
+      },
+      { method: "DELETE", path: "/session", refuses: true, body: () => deletes.shift()!() },
+    ]);
+    renderApp("/system");
+    await screen.findByRole("button", { name: "Sign out" }, T);
+    act(() => socket().open());
+    jar.cookie = "B";
+    act(() => socket().onclose?.({ code: 4401 }));
+    await waitFor(() => expect(gets(calls, "/session").some((c) => c.query.get("activity") === "false")).toBe(true), T);
+    await user.click(screen.getByRole("button", { name: "Sign out" }));
+    expect(await screen.findByRole("alert", undefined, T)).toHaveTextContent("Sign-out not confirmed");
+    // The check went out before the sign-out: B was already the browser's, so the DELETE carried it.
+    await act(async () => answerCheck());
+    await new Promise((r) => setTimeout(r, 300));
+    expect(unconfirmed()).not.toBeNull();
+    await user.click(within(unconfirmed()!).getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("dialog", { name: "Sign in to Picket" }, T)).toBeInTheDocument();
+    expect(mutations(calls).map((c) => `${c.method} ${c.path}`)).toEqual(["DELETE /session", "DELETE /session"]);
+    deletes = [];
+  });
+});
+
+describe("the socket's check and the page's own reads of the session", () => {
+  const SESSION_B = { ...SESSION, created_at: "2026-11-24T02:30:00.000000Z", expires_at: "2026-11-24T14:30:00.000000Z" };
+
+  it.each([
+    ["the later read lands first", "read first"],
+    ["the check lands first", "check first"],
+  ])("an older check doesn't cancel or undo a later read of the session: %s", async (_, order) => {
+    const jar = { cookie: "A" as "A" | "B" };
+    let answerCheck!: () => void;
+    let answerRead: (() => void) | null = null;
+    let holdReads = false;
+    const { calls } = mockApi([
+      {
+        method: "GET",
+        path: "/session",
+        refuses: true,
+        body: (c: Call) => {
+          // The check was sent with A (and is answered so); the later read with B.
+          if (c.query.get("activity") === "false") return new Promise((resolve) => (answerCheck = () => resolve(SESSION)));
+          const view = jar.cookie === "A" ? SESSION : SESSION_B;
+          return holdReads ? new Promise((resolve) => (answerRead = () => resolve(view))) : view;
+        },
+      },
+    ]);
+    const { queryClient } = renderApp("/system");
+    await screen.findByRole("button", { name: "Sign out" }, T);
+    act(() => socket().open());
+    act(() => socket().onclose?.({ code: 1006 }));
+    await waitFor(() => expect(gets(calls, "/session").some((c) => c.query.get("activity") === "false")).toBe(true), T);
+    jar.cookie = "B";
+    holdReads = order === "check first";
+    const read = act(() => queryClient.invalidateQueries({ queryKey: qk.session }));
+    if (order === "read first") {
+      await read;
+      expect(queryClient.getQueryData(qk.session)).toEqual(SESSION_B);
+      await act(async () => answerCheck());
+    } else {
+      await waitFor(() => expect(answerRead).not.toBeNull(), T);
+      await act(async () => answerCheck());
+      await act(async () => answerRead!());
+      await read;
+    }
+    await new Promise((r) => setTimeout(r, 200));
+    expect(queryClient.getQueryData(qk.session)).toEqual(SESSION_B);
+    expect(screen.getByRole("button", { name: "Sign out" })).toBeVisible();
   });
 });
 

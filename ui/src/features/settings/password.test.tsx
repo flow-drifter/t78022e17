@@ -2,8 +2,9 @@
 // refusals in words, a change made elsewhere at the same moment, and a sign-in with no password
 // in Picket to change.
 import { describe, expect, it } from "vitest";
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { qk } from "@/api/queries";
 import { ApiError } from "@/api/errors";
 import { mockApi, mutations, reply, type Call } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
@@ -104,6 +105,33 @@ describe("Settings → Password", () => {
     const form = await fill(user, "the old password", "a new long password");
     expect(await screen.findByRole("dialog", { name: "Your session ended" }, T)).toBeInTheDocument();
     expect(form).toHaveTextContent("The password was changed somewhere else at the same moment. Yours was not applied");
+  });
+
+  it("keeps the replacement session confirmed while a password change was pending", async () => {
+    const user = userEvent.setup();
+    const replacement = { ...SESSION, created_at: "2026-11-24T02:00:00.000000Z" };
+    let current = SESSION;
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    const { calls } = mockApi([
+      { method: "GET", path: "/session", body: () => current },
+      { method: "POST", path: "/account/password", refuses: true, body: async () => {
+        await pending;
+        return refusal(409, "conflict", "the password changed during this request");
+      } },
+    ]);
+    const { queryClient } = renderApp("/settings?tab=password");
+    const form = await fill(user, "the old password", "a new long password");
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    current = replacement;
+    await act(() => queryClient.invalidateQueries({ queryKey: qk.session }));
+    expect(queryClient.getQueryData(qk.session)).toEqual(replacement);
+    const reads = gets(calls, "/session").length;
+    await act(async () => { finish(); });
+    await within(form).findByText("The password was not changed", undefined, T);
+    await waitFor(() => expect(gets(calls, "/session").length).toBeGreaterThan(reads), T);
+    expect(screen.queryByRole("dialog", { name: "Your session ended" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Sign out" })).toBeVisible();
   });
 
   it("offers no form when the sign-in was not checked against Picket's own password, and no way to it in the top bar", async () => {
