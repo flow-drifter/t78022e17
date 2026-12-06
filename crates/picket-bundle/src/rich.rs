@@ -1584,6 +1584,46 @@ mod tests {
             RichSegment::from_bytes_within_cached(rule_with_ignored.as_bytes(), rec_peak_esc, Some(&cache))
                 .expect("warm load with huge ignored rule field succeeds under recognized-field budget");
         assert_eq!(warm_ign.memory_usage(), rec_ram);
+
+        // Positional `dnsrewrite` array (`[rcode, rrtype, value, cname]`) accepted by serde's
+        // derived `Deserialize` must charge the same escape scratch as the object form on both
+        // cold and warm paths.
+        let pos_escaped = format!(
+            r#"{{"format":1,"entities":{ent},"rules":[{{"flags":1,"denyallow_entities":[{{"prefix":"alpha"}}],"dnsrewrite":[0,16,{{"text":"{plain_prefix}\""}},null]}}],"sets":[[0]]}}"#
+        );
+        let (pos_ram, pos_peak) = RichSegment::measure_cost(pos_escaped.as_bytes()).unwrap();
+        assert_eq!(pos_ram, rec_ram);
+        assert!(
+            pos_peak >= rec_peak_plain + 3 * 8192,
+            "positional dnsrewrite escaped text must charge full scratch: pos_peak={pos_peak}, plain={rec_peak_plain}"
+        );
+        assert!(matches!(
+            RichSegment::from_bytes_within_cached(
+                pos_escaped.as_bytes(),
+                rec_peak_plain + 1024,
+                Some(&cache),
+            ),
+            Err(RichError::Limits)
+        ));
+
+        // Wrong-type escaped string in a decoded numeric array (`dnstype.permitted`) triggers
+        // `serde_json::peek_invalid_type` unescaping before failing; under a tight budget it must
+        // be rejected with `RichError::Limits` before allocating uncharged scratch.
+        let bad_dnstype = format!(
+            r#"{{"format":1,"entities":{ent},"rules":[{{"flags":1,"dnstype":{{"permitted":["{plain_prefix}\""]}}}}],"sets":[[0]]}}"#
+        );
+        assert!(matches!(
+            RichSegment::from_bytes_within(bad_dnstype.as_bytes(), rec_peak_plain + 1024),
+            Err(RichError::Limits)
+        ));
+        assert!(matches!(
+            RichSegment::from_bytes_within_cached(
+                bad_dnstype.as_bytes(),
+                rec_peak_plain + 1024,
+                Some(&cache),
+            ),
+            Err(RichError::Limits)
+        ));
         drop(held);
     }
 

@@ -610,7 +610,8 @@ enum ScratchSchema {
 
 const SCHEMA_ENTITY_REF: ScratchSchema = ScratchSchema::Obj(&[("prefix", ScratchSchema::Any)]);
 const SCHEMA_ENTITY_REFS: ScratchSchema = ScratchSchema::Seq(&SCHEMA_ENTITY_REF);
-const SCHEMA_SUFFIX_RULE: ScratchSchema = ScratchSchema::Obj(&[("rule", ScratchSchema::Any)]);
+const SCHEMA_SUFFIX_RULE: ScratchSchema =
+    ScratchSchema::Obj(&[("rule", ScratchSchema::Any), ("icann", ScratchSchema::Any)]);
 const SCHEMA_SUFFIX_RULES: ScratchSchema = ScratchSchema::Seq(&SCHEMA_SUFFIX_RULE);
 const SCHEMA_ENTITY: ScratchSchema =
     ScratchSchema::Obj(&[("prefix", ScratchSchema::Any), ("rules", SCHEMA_SUFFIX_RULES)]);
@@ -625,17 +626,33 @@ const SCHEMA_CTAG_SIDE: ScratchSchema = ScratchSchema::Obj(&[
     ("permitted", ScratchSchema::Any),
     ("restricted", ScratchSchema::Any),
 ]);
-const SCHEMA_EMPTY_OBJ: ScratchSchema = ScratchSchema::Obj(&[]);
+const SCHEMA_DNSTYPE_SIDE: ScratchSchema = ScratchSchema::Obj(&[
+    ("permitted", ScratchSchema::Any),
+    ("restricted", ScratchSchema::Any),
+]);
+const SCHEMA_ORDER: ScratchSchema =
+    ScratchSchema::Obj(&[("gram", ScratchSchema::Any), ("seq", ScratchSchema::Any)]);
 const SCHEMA_SUPP: ScratchSchema = ScratchSchema::Obj(&[
-    ("dnstype", SCHEMA_EMPTY_OBJ),
+    ("dnstype", SCHEMA_DNSTYPE_SIDE),
     ("denyallow", ScratchSchema::Any),
     ("denyallow_entities", SCHEMA_ENTITY_REFS),
 ]);
 const SCHEMA_UNLESS: ScratchSchema = ScratchSchema::Seq(&SCHEMA_SUPP);
-const SCHEMA_REWRITE_MX: ScratchSchema = ScratchSchema::Obj(&[("exchange", ScratchSchema::Any)]);
-const SCHEMA_REWRITE_SRV: ScratchSchema = ScratchSchema::Obj(&[("target", ScratchSchema::Any)]);
-const SCHEMA_REWRITE_SVCB: ScratchSchema =
-    ScratchSchema::Obj(&[("target", ScratchSchema::Any), ("params", ScratchSchema::Any)]);
+const SCHEMA_REWRITE_MX: ScratchSchema = ScratchSchema::Obj(&[
+    ("preference", ScratchSchema::Any),
+    ("exchange", ScratchSchema::Any),
+]);
+const SCHEMA_REWRITE_SRV: ScratchSchema = ScratchSchema::Obj(&[
+    ("priority", ScratchSchema::Any),
+    ("weight", ScratchSchema::Any),
+    ("port", ScratchSchema::Any),
+    ("target", ScratchSchema::Any),
+]);
+const SCHEMA_REWRITE_SVCB: ScratchSchema = ScratchSchema::Obj(&[
+    ("priority", ScratchSchema::Any),
+    ("target", ScratchSchema::Any),
+    ("params", ScratchSchema::Any),
+]);
 const SCHEMA_REWRITE_VALUE: ScratchSchema = ScratchSchema::Obj(&[
     ("ip", ScratchSchema::Any),
     ("text", ScratchSchema::Any),
@@ -644,22 +661,31 @@ const SCHEMA_REWRITE_VALUE: ScratchSchema = ScratchSchema::Obj(&[
     ("srv", SCHEMA_REWRITE_SRV),
     ("svcb", SCHEMA_REWRITE_SVCB),
 ]);
-const SCHEMA_DNSREWRITE: ScratchSchema =
-    ScratchSchema::Obj(&[("value", SCHEMA_REWRITE_VALUE), ("cname", ScratchSchema::Any)]);
+const SCHEMA_DNSREWRITE: ScratchSchema = ScratchSchema::Obj(&[
+    ("rcode", ScratchSchema::Any),
+    ("rrtype", ScratchSchema::Any),
+    ("value", SCHEMA_REWRITE_VALUE),
+    ("cname", ScratchSchema::Any),
+]);
 const SCHEMA_RULE: ScratchSchema = ScratchSchema::Obj(&[
-    ("dnstype", SCHEMA_EMPTY_OBJ),
+    ("flags", ScratchSchema::Any),
+    ("dnstype", SCHEMA_DNSTYPE_SIDE),
     ("client", SCHEMA_CLIENT_SIDE),
     ("ctag", SCHEMA_CTAG_SIDE),
     ("denyallow", ScratchSchema::Any),
     ("denyallow_entities", SCHEMA_ENTITY_REFS),
     ("dnsrewrite", SCHEMA_DNSREWRITE),
     ("hosts_ip", ScratchSchema::Any),
-    ("order", SCHEMA_EMPTY_OBJ),
+    ("order", SCHEMA_ORDER),
     ("unless", SCHEMA_UNLESS),
 ]);
 const SCHEMA_RULES: ScratchSchema = ScratchSchema::Seq(&SCHEMA_RULE);
-const SCHEMA_FILE: ScratchSchema =
-    ScratchSchema::Obj(&[("entities", SCHEMA_ENTITIES), ("rules", SCHEMA_RULES)]);
+const SCHEMA_FILE: ScratchSchema = ScratchSchema::Obj(&[
+    ("format", ScratchSchema::Any),
+    ("entities", SCHEMA_ENTITIES),
+    ("rules", SCHEMA_RULES),
+    ("sets", ScratchSchema::Any),
+]);
 
 fn lookup_schema_field(
     key_raw: &[u8],
@@ -696,7 +722,11 @@ fn scan_escaped_value(s: &[u8], schema: ScratchSchema) -> (usize, usize) {
         ScratchSchema::Any => scan_escaped_any(rest),
         ScratchSchema::Seq(elem) if rest.first().copied() == Some(b'[') => scan_escaped_seq(rest, *elem),
         ScratchSchema::Obj(fields) if rest.first().copied() == Some(b'{') => scan_escaped_obj(rest, fields),
-        ScratchSchema::Seq(_) | ScratchSchema::Obj(_) => (skip_json_value(rest), 0),
+        // Known/decoded `Seq` or `Obj` receiving an unexpected token (e.g. a quoted string that
+        // `serde_json::peek_invalid_type` unescapes before reporting the type error, or a
+        // positional array `[...]` for a serde-derived struct like `DnsRewrite`) may still decode
+        // escaped strings into `serde_json`'s scratch buffer.
+        ScratchSchema::Seq(_) | ScratchSchema::Obj(_) => scan_escaped_any(rest),
     };
     (ws.saturating_add(consumed), max_esc)
 }
@@ -822,11 +852,15 @@ fn deserialize_warm_value<'a>(
     sets: &mut Option<(usize, Vec<u32>, Vec<u32>)>,
     budget: &Budget,
 ) -> Result<&'a [u8], RichError> {
-    // Only `rules` may decode strings through `serde_json`'s unescape scratch (`sets` is `[[u32]]`,
-    // and `IgnoredAny` skips unknown values via `SliceRead::ignore_str` with zero scratch).
+    // `IgnoredAny` skips unknown fields via `SliceRead::ignore_str` with zero scratch, whereas
+    // recognized fields (`rules`, `sets`) may decode escaped strings (including wrong-type strings
+    // decoded by `serde_json::peek_invalid_type` before reporting a type error).
     let scratch = match field {
         FileField::Rules if rules.is_none() => {
             scratch_bytes_for_raw(scan_escaped_value(rest, SCHEMA_RULES).1)
+        }
+        FileField::Sets if sets.is_none() => {
+            scratch_bytes_for_raw(scan_escaped_value(rest, ScratchSchema::Any).1)
         }
         _ => 0,
     };
