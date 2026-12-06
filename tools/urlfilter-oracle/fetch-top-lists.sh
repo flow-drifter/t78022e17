@@ -118,14 +118,18 @@ is_valid_utf8() { iconv -f UTF-8 -t UTF-16LE >/dev/null 2>&1; }
 
 # Returns 0 on valid UTF-8, 1 on confirmed invalid UTF-8, or 2 on iconv operational failure.
 check_valid_utf8() { # captured manifest
+	cvu_file="$1"
 	# GNU iconv uses status 1 for both malformed input and read errors. Only its
 	# encoding diagnostics in the C locale establish that the manifest is invalid.
-	cvu_error=$(iconv -f UTF-8 -t UTF-16LE 2>&1 >/dev/null < "$1") && return 0
-	[ "$?" -eq 1 ] || return 2
+	cvu_rc=0
+	cvu_error=$(iconv -f UTF-8 -t UTF-16LE 2>&1 >/dev/null < "$cvu_file") || cvu_rc=$?
+	[ "$cvu_rc" -eq 0 ] && return 0
+	[ "$cvu_rc" -eq 1 ] || return 2
 	case "$cvu_error" in
 	"iconv: incomplete character or shift sequence at end of buffer") return 1 ;;
 	"iconv: illegal input sequence at position "*)
 		if is_canonical_uint "${cvu_error#"iconv: illegal input sequence at position "}"; then return 1; fi ;;
+	*) ;;
 	esac
 	return 2
 }
@@ -444,12 +448,16 @@ fd_stat_id() { # fd [display-path]
 	printf '%s\n' "$fsi_id"
 }
 
+reset_cand_lock_chain() {
+	cand_lock_count=0
+	cand_lock_1=""; cand_lock_2=""; cand_lock_3=""; cand_lock_4=""
+}
+
 reset_enclosing_lock_vars() {
 	enclosing_fd3_dir=""; enclosing_fd3_id=""
 	enclosing_fd4_dir=""; enclosing_fd4_id=""
 	enclosing_fd5_dir=""; enclosing_fd5_id=""
 	enclosing_lock_count=0
-	enclosing_chain=""
 	enclosing_last_dir=""
 }
 
@@ -465,7 +473,6 @@ release_reader_locks() {
 		exec 8>&-
 		locked_snapshots_dir=""
 	fi
-	locked_chain=""
 	release_enclosing_locks
 }
 
@@ -495,21 +502,63 @@ enclosing_locks_match_live() {
 	return 0
 }
 
+enclosing_locks_match_cand_chain() {
+	[ "$enclosing_lock_count" -eq "$cand_lock_count" ] || return 1
+	if [ "$enclosing_lock_count" -ge 1 ] && [ "$enclosing_fd3_dir" != "$cand_lock_1" ]; then return 1; fi
+	if [ "$enclosing_lock_count" -ge 2 ] && [ "$enclosing_fd4_dir" != "$cand_lock_2" ]; then return 1; fi
+	if [ "$enclosing_lock_count" -ge 3 ] && [ "$enclosing_fd5_dir" != "$cand_lock_3" ]; then return 1; fi
+	return 0
+}
+
+reset_cand_lock_chain
 reset_enclosing_lock_vars
 
-absolutize_path() { # path
-	ap_path="$1"
-	case "$ap_path" in
-	/*) printf '%s\n' "$ap_path" ;;
+# Path helpers preserving embedded and trailing newlines (using an `x` sentinel around
+# command substitutions so POSIX `$()` never strips trailing newlines from directory names).
+canon_dir_to() { # path -> sets canon_dir
+	cdt_path="$1"
+	canon_dir=""
+	cdt_raw=$(cd -P -- "$cdt_path" 2>/dev/null && pwd -P && printf 'x') || return 1
+	canon_dir="${cdt_raw%"${nl}x"}"
+}
+
+dirname_to() { # path -> sets path_dir
+	dt_path="$1"
+	dt_raw=$(dirname -- "$dt_path" && printf 'x') || return 1
+	path_dir="${dt_raw%"${nl}x"}"
+}
+
+basename_to() { # path -> sets path_base
+	bt_path="$1"
+	bt_raw=$(basename -- "$bt_path" && printf 'x') || return 1
+	path_base="${bt_raw%"${nl}x"}"
+}
+
+absolutize_path_to() { # path -> sets abs_path
+	apt_path="$1"
+	case "$apt_path" in
+	/*) abs_path="$apt_path" ;;
 	*)
-		ap_pwd=$(pwd -P) || return 1
-		if [ "$ap_pwd" = "/" ]; then
-			printf '/%s\n' "$ap_path"
+		canon_dir_to . || return 1
+		if [ "$canon_dir" = "/" ]; then
+			abs_path="/$apt_path"
 		else
-			printf '%s/%s\n' "$ap_pwd" "$ap_path"
+			abs_path="$canon_dir/$apt_path"
 		fi
 		;;
 	esac
+}
+
+strip_path_suffixes_to() { # path -> sets stripped_path
+	sps_p="$1"
+	while [ "$sps_p" != "/" ]; do
+		case "$sps_p" in
+		*/) sps_p="${sps_p%/}"; [ -n "$sps_p" ] || sps_p="/" ;;
+		*/.) sps_p="${sps_p%/.}"; [ -n "$sps_p" ] || sps_p="/" ;;
+		*) break ;;
+		esac
+	done
+	stripped_path="$sps_p"
 }
 
 # Verifies every segment of a non-empty relative path under `.` is a real non-symlink directory.
@@ -544,14 +593,16 @@ parent_snapshots_matches_fd() { # fd
 pin_root_and_snapshots_fds() { # root-dir display-snaps
 	prs_root="$1"; prs_display="$2"
 	stage_root_id=""; stage_snaps_id=""
-	prs_root_abs=$(absolutize_path "$prs_root") || { err "could not access $prs_root"; return 1; }
-	prs_root_canon=$(cd -P -- "$prs_root_abs" 2>/dev/null && pwd -P) || { err "could not access $prs_root"; return 1; }
-	prs_need_enclosing=$(collect_enclosing_managed_snapshots "$prs_root_canon" $((MAX_MANAGED_LOCK_DEPTH - 1))) || return 1
-	if [ "$prs_need_enclosing" != "${enclosing_chain:-}" ] ||
-		{ [ -n "$prs_need_enclosing" ] && ! enclosing_locks_match_live; }; then
+	absolutize_path_to "$prs_root" || { err "could not access $prs_root"; return 1; }
+	prs_root_abs="$abs_path"
+	canon_dir_to "$prs_root_abs" || { err "could not access $prs_root"; return 1; }
+	prs_root_canon="$canon_dir"
+	collect_enclosing_managed_snapshots "$prs_root_canon" $((MAX_MANAGED_LOCK_DEPTH - 1)) || return 1
+	if ! enclosing_locks_match_cand_chain ||
+		{ [ "$cand_lock_count" -gt 0 ] && ! enclosing_locks_match_live; }; then
 		release_enclosing_locks
-		if [ -n "$prs_need_enclosing" ]; then
-			acquire_enclosing_lock_chain "$prs_need_enclosing" || return 1
+		if [ "$cand_lock_count" -gt 0 ]; then
+			acquire_enclosing_cand_chain || return 1
 		fi
 	fi
 	if [ -n "${enclosing_last_dir:-}" ]; then
@@ -639,18 +690,6 @@ switch_current_coherent() { # rel-target display-snaps
 		return 1
 	fi
 	mv -T -- "$scc_tmp_link" "./$CURRENT_LINK"
-}
-
-strip_path_suffixes() { # path
-	sps_p="$1"
-	while [ "$sps_p" != "/" ]; do
-		case "$sps_p" in
-		*/) sps_p="${sps_p%/}"; [ -n "$sps_p" ] || sps_p="/" ;;
-		*/.) sps_p="${sps_p%/.}"; [ -n "$sps_p" ] || sps_p="/" ;;
-		*) break ;;
-		esac
-	done
-	printf '%s\n' "$sps_p"
 }
 
 # Restores directory permissions only (never regular or hard-linked files) before removing a tree.
@@ -786,10 +825,12 @@ recover_dangling_current() { # cache-dir [out-manifest] [required-id]
 	rdc_res=$(
 		clear_staging_vars
 		clear_recovery_staging_vars
+		reset_cand_lock_chain
 		reset_enclosing_lock_vars
 		captured_manifest=""
 		captured_manifest_id=""
-		rdc_root_abs=$(absolutize_path "$rdc_root") || exit 1
+		absolutize_path_to "$rdc_root" || exit 1
+		rdc_root_abs="$abs_path"
 		rdc_display="$rdc_root_abs/$SNAPSHOTS_DIR"
 		pin_root_and_snapshots_fds "$rdc_root_abs" "$rdc_display" || exit 1
 		if ! flock -x 9; then
@@ -812,15 +853,22 @@ recover_dangling_current() { # cache-dir [out-manifest] [required-id]
 # `<cache-root>/snapshots/<dangling-target-id>/MANIFEST.tsv` for a dangling `current` symlink.
 targets_dangling_current_manifest() { # manifest-arg cache-root
 	tdcm_arg="$1"; tdcm_root="$2"
-	[ "$(basename -- "$tdcm_arg")" = "$MANIFEST_NAME" ] || return 1
+	basename_to "$tdcm_arg" || return 1
+	[ "$path_base" = "$MANIFEST_NAME" ] || return 1
 	[ -L "$tdcm_root/$CURRENT_LINK" ] && [ ! -e "$tdcm_root/$CURRENT_LINK" ] || return 1
 	tdcm_link=$(readlink -- "$tdcm_root/$CURRENT_LINK" 2>/dev/null || true)
 	case "$tdcm_link" in "$SNAPSHOTS_DIR"/*) tdcm_id="${tdcm_link#"$SNAPSHOTS_DIR"/}" ;; *) return 1 ;; esac
 	is_hex_len "$tdcm_id" 16 || return 1
-	tdcm_dir=$(strip_path_suffixes "$(dirname -- "$tdcm_arg")")
-	tdcm_leaf=$(basename -- "$tdcm_dir")
-	tdcm_parent=$(cd -P -- "$(dirname -- "$tdcm_dir")" 2>/dev/null && pwd -P) || return 1
-	tdcm_root_abs=$(cd -P -- "$tdcm_root" 2>/dev/null && pwd -P) || return 1
+	dirname_to "$tdcm_arg" || return 1
+	strip_path_suffixes_to "$path_dir"
+	tdcm_dir="$stripped_path"
+	basename_to "$tdcm_dir" || return 1
+	tdcm_leaf="$path_base"
+	dirname_to "$tdcm_dir" || return 1
+	canon_dir_to "$path_dir" || return 1
+	tdcm_parent="$canon_dir"
+	canon_dir_to "$tdcm_root" || return 1
+	tdcm_root_abs="$canon_dir"
 	if [ "$tdcm_leaf" = "$CURRENT_LINK" ] && [ "$tdcm_parent" = "$tdcm_root_abs" ]; then
 		requested_dangling_id="$tdcm_id"
 		return 0
@@ -834,11 +882,17 @@ targets_dangling_current_manifest() { # manifest-arg cache-root
 
 explicit_missing_snapshot_id() { # manifest-arg snapshots-lock-dir
 	ems_arg="$1"; ems_snaps="$2"
-	[ "$(basename -- "$ems_arg")" = "$MANIFEST_NAME" ] || return 1
-	ems_dir=$(strip_path_suffixes "$(dirname -- "$ems_arg")")
-	ems_leaf=$(basename -- "$ems_dir")
+	basename_to "$ems_arg" || return 1
+	[ "$path_base" = "$MANIFEST_NAME" ] || return 1
+	dirname_to "$ems_arg" || return 1
+	strip_path_suffixes_to "$path_dir"
+	ems_dir="$stripped_path"
+	basename_to "$ems_dir" || return 1
+	ems_leaf="$path_base"
 	is_hex_len "$ems_leaf" 16 || return 1
-	ems_parent=$(cd -P -- "$(dirname -- "$ems_dir")" 2>/dev/null && pwd -P) || return 1
+	dirname_to "$ems_dir" || return 1
+	canon_dir_to "$path_dir" || return 1
+	ems_parent="$canon_dir"
 	if [ "$ems_parent" = "$ems_snaps" ]; then
 		requested_dangling_id="$ems_leaf"
 		return 0
@@ -1005,59 +1059,83 @@ has_line() {
 	case "$hl_set" in *"${nl}${hl_line}${nl}"*) return 0 ;; *) return 1 ;; esac
 }
 
-is_live_verified_snapshot() { # snaps-dir id current-id
-	ilv_snaps="$1"; ilv_id="$2"; ilv_cur="$3"
-	[ "$ilv_id" = "$ilv_cur" ] && return 0
-	[ -d "$ilv_snaps/$ilv_id" ] && [ ! -L "$ilv_snaps/$ilv_id" ] &&
-		( verify_dir "$ilv_snaps/$ilv_id" "$ilv_id" ) >/dev/null 2>&1
+is_live_verified_snapshot_cached() { # snaps-dir id
+	ilvc_snaps="$1"; ilvc_id="$2"
+	if has_word "$psl_live_verified_ids" "$ilvc_id"; then
+		return 0
+	fi
+	if has_word "$psl_live_checked_ids" "$ilvc_id"; then
+		return 1
+	fi
+	psl_live_checked_ids="${psl_live_checked_ids}${ilvc_id} "
+	if [ -d "$ilvc_snaps/$ilvc_id" ] && [ ! -L "$ilvc_snaps/$ilvc_id" ] &&
+		( verify_dir "$ilvc_snaps/$ilvc_id" "$ilvc_id" ) >/dev/null 2>&1; then
+		psl_live_verified_ids="${psl_live_verified_ids}${ilvc_id} "
+		return 0
+	fi
+	return 1
 }
 
-prune_recovery_entry() { # snaps-dir entry-name current-id
-	pre_snaps="$1"; pre_name="$2"; pre_current_id="$3"
-	classify_snapshot_entry "$pre_snaps" "$pre_name"
+prune_recovery_entry() { # snaps-dir entry-kind entry-id entry-name
+	pre_snaps="$1"; pre_kind="$2"; pre_id="$3"; pre_name="$4"
 	pre_path="$pre_snaps/$pre_name"
-	case "$entry_kind" in
-	debris) remove_tree "$pre_path" ;;
+	case "$pre_kind" in
+	debris)
+		remove_tree "$pre_path"
+		psl_removed_names="${psl_removed_names}${pre_name}${nl}"
+		;;
 	uncertain) ;;
 	hold)
-		if is_live_verified_snapshot "$pre_snaps" "$entry_id" "$pre_current_id" ||
-			has_word "$psl_kept_holds" "$entry_id"; then
+		if is_live_verified_snapshot_cached "$pre_snaps" "$pre_id" ||
+			has_word "$psl_kept_holds" "$pre_id"; then
 			remove_tree "$pre_path"
+			psl_removed_names="${psl_removed_names}${pre_name}${nl}"
 		elif is_real_dir "$pre_path"; then
 			pre_hold_rc=0
-			( verify_dir "$pre_path" "$entry_id" ) >/dev/null 2>&1 || pre_hold_rc=$?
+			( verify_dir "$pre_path" "$pre_id" ) >/dev/null 2>&1 || pre_hold_rc=$?
 			if [ "$pre_hold_rc" -eq 0 ]; then
-				psl_kept_holds="${psl_kept_holds}${entry_id} "
+				psl_kept_holds="${psl_kept_holds}${pre_id} "
 			elif [ "$pre_hold_rc" -eq 1 ]; then
 				remove_tree "$pre_path"
+				psl_removed_names="${psl_removed_names}${pre_name}${nl}"
+			else
+				psl_uncertain_names="${psl_uncertain_names}${pre_name}${nl}"
 			fi
 		else
 			remove_tree "$pre_path"
+			psl_removed_names="${psl_removed_names}${pre_name}${nl}"
 		fi
 		;;
 	replacing)
-		if is_live_verified_snapshot "$pre_snaps" "$entry_id" "$pre_current_id"; then
+		if is_live_verified_snapshot_cached "$pre_snaps" "$pre_id"; then
 			remove_tree "$pre_path"
-		elif has_word "$psl_full_backup_ids" "$entry_id"; then
+			psl_removed_names="${psl_removed_names}${pre_name}${nl}"
+		elif has_word "$psl_full_backup_ids" "$pre_id"; then
 			if ! has_line "$psl_full_backup_names" "$pre_name"; then
 				remove_tree "$pre_path"
+				psl_removed_names="${psl_removed_names}${pre_name}${nl}"
 			fi
-		elif has_line "$psl_uncertain_backup_names" "$pre_name"; then
+		elif has_line "$psl_uncertain_names" "$pre_name"; then
 			# Verification was operationally inconclusive in pass 1; preserve this
 			# potentially complete backup rather than downgrading or deleting it.
 			:
-		elif has_word "$psl_kept_backups" "$entry_id"; then
+		elif has_word "$psl_kept_backups" "$pre_id"; then
 			remove_tree "$pre_path"
+			psl_removed_names="${psl_removed_names}${pre_name}${nl}"
 		elif is_real_dir "$pre_path/old"; then
 			pre_vm_rc=0
-			( validate_manifest "$pre_path/old/$MANIFEST_NAME" 1 "$entry_id" ) >/dev/null 2>&1 || pre_vm_rc=$?
+			( validate_manifest "$pre_path/old/$MANIFEST_NAME" 1 "$pre_id" ) >/dev/null 2>&1 || pre_vm_rc=$?
 			if [ "$pre_vm_rc" -eq 0 ]; then
-				psl_kept_backups="${psl_kept_backups}${entry_id} "
+				psl_kept_backups="${psl_kept_backups}${pre_id} "
 			elif [ "$pre_vm_rc" -eq 1 ]; then
 				remove_tree "$pre_path"
+				psl_removed_names="${psl_removed_names}${pre_name}${nl}"
+			else
+				psl_uncertain_names="${psl_uncertain_names}${pre_name}${nl}"
 			fi
 		else
 			remove_tree "$pre_path"
+			psl_removed_names="${psl_removed_names}${pre_name}${nl}"
 		fi
 		;;
 	*) ;;
@@ -1069,6 +1147,8 @@ prune_recovery_entry() { # snaps-dir entry-name current-id
 # manifest-only backup; deferring deletion whenever verification/classification is operationally
 # inconclusive; none once that id is live and verified), reclaims interrupted recovery scratch,
 # and applies `keep` retention to distinct snapshot IDs (always retaining `current-id`).
+# Classifies entries once under the exclusive FD 9 lock and carries known identities and
+# uncertainty consistently across all prune passes and final retention.
 # Caller holds pinned root FD 7 (CWD `.`) and exclusively locked `./snapshots` FD 9.
 prune_snapshots_locked() { # current-id display-snaps
 	psl_current_id="$1"; psl_display="$2"
@@ -1082,18 +1162,23 @@ prune_snapshots_locked() { # current-id display-snaps
 	psl_snaps="./$SNAPSHOTS_DIR"
 	psl_kept_holds=" "; psl_kept_backups=" "
 	psl_full_backup_ids=" "; psl_full_backup_names="$nl"
-	psl_uncertain_backup_names="$nl"
+	psl_uncertain_names="$nl"; psl_removed_names="$nl"
+	psl_live_verified_ids=" $psl_current_id "
+	psl_live_checked_ids=" $psl_current_id "
+	psl_classified=""
 	# shellcheck disable=SC2012 # snapshot/recovery names are ASCII ids without newlines
 	psl_entries=$(ls -1At "$psl_snaps")
 	while IFS= read -r psl_name || [ -n "$psl_name" ]; do
 		[ -n "$psl_name" ] || continue
 		classify_snapshot_entry "$psl_snaps" "$psl_name"
+		[ -n "$entry_kind" ] || continue
+		psl_classified="${psl_classified}${entry_kind}${tab}${entry_id}${tab}${psl_name}${nl}"
 		if [ "$entry_kind" = "$KIND_UNCERTAIN" ]; then
-			psl_uncertain_backup_names="${psl_uncertain_backup_names}${psl_name}${nl}"
+			psl_uncertain_names="${psl_uncertain_names}${psl_name}${nl}"
 			continue
 		fi
 		[ "$entry_kind" = "$KIND_REPLACING" ] || continue
-		if is_live_verified_snapshot "$psl_snaps" "$entry_id" "$psl_current_id" ||
+		if is_live_verified_snapshot_cached "$psl_snaps" "$entry_id" ||
 			has_word "$psl_full_backup_ids" "$entry_id"; then
 			continue
 		fi
@@ -1104,37 +1189,46 @@ prune_snapshots_locked() { # current-id display-snaps
 				psl_full_backup_ids="${psl_full_backup_ids}${entry_id} "
 				psl_full_backup_names="${psl_full_backup_names}${psl_name}${nl}"
 			elif [ "$psl_vd_rc" -eq 2 ]; then
-				psl_uncertain_backup_names="${psl_uncertain_backup_names}${psl_name}${nl}"
+				psl_uncertain_names="${psl_uncertain_names}${psl_name}${nl}"
 			fi
 		fi
 	done <<-EOF
 		$psl_entries
 	EOF
 
-	while IFS= read -r psl_name || [ -n "$psl_name" ]; do
-		[ -n "$psl_name" ] || continue
-		prune_recovery_entry "$psl_snaps" "$psl_name" "$psl_current_id"
+	while IFS= read -r psl_rec || [ -n "$psl_rec" ]; do
+		[ -n "$psl_rec" ] || continue
+		psl_kind="${psl_rec%%"$tab"*}"; psl_rest="${psl_rec#*"$tab"}"
+		psl_id="${psl_rest%%"$tab"*}"; psl_name="${psl_rest#*"$tab"}"
+		prune_recovery_entry "$psl_snaps" "$psl_kind" "$psl_id" "$psl_name"
 	done <<-EOF
-		$psl_entries
+		$psl_classified
 	EOF
 
 	psl_kept_ids=" $psl_current_id "; psl_kept_count=1
-	# shellcheck disable=SC2012 # snapshot/recovery names are ASCII ids without newlines
-	psl_entries=$(ls -1At "$psl_snaps")
-	while IFS= read -r psl_name || [ -n "$psl_name" ]; do
-		[ -n "$psl_name" ] || continue
-		classify_snapshot_entry "$psl_snaps" "$psl_name"
-		[ -n "$entry_id" ] || continue
-		if has_word "$psl_kept_ids" "$entry_id"; then
+	psl_uncertain_slot=0
+	while IFS= read -r psl_rec || [ -n "$psl_rec" ]; do
+		[ -n "$psl_rec" ] || continue
+		psl_kind="${psl_rec%%"$tab"*}"; psl_rest="${psl_rec#*"$tab"}"
+		psl_id="${psl_rest%%"$tab"*}"; psl_name="${psl_rest#*"$tab"}"
+		has_line "$psl_removed_names" "$psl_name" && continue
+		if [ "$psl_kind" = "$KIND_UNCERTAIN" ]; then
+			[ "$psl_kept_count" -lt "$keep" ] && psl_uncertain_slot=1
+			continue
+		fi
+		[ -n "$psl_id" ] || continue
+		if has_word "$psl_kept_ids" "$psl_id"; then
 			continue
 		elif [ "$psl_kept_count" -lt "$keep" ]; then
-			psl_kept_ids="${psl_kept_ids}${entry_id} "
+			psl_kept_ids="${psl_kept_ids}${psl_id} "
 			psl_kept_count=$((psl_kept_count + 1))
+		elif has_line "$psl_uncertain_names" "$psl_name" || [ "$psl_uncertain_slot" -eq 1 ]; then
+			continue
 		else
 			remove_tree "$psl_snaps/$psl_name"
 		fi
 	done <<-EOF
-		$psl_entries
+		$psl_classified
 	EOF
 }
 
@@ -1286,11 +1380,12 @@ cleanup_work() {
 }
 
 stage() {
-	st_dir_abs=$(absolutize_path "$dir") || exit 1
+	absolutize_path_to "$dir" || exit 1
+	st_dir_abs="$abs_path"
 	st_snaps_display="$st_dir_abs/$SNAPSHOTS_DIR"
-	st_enclosing=$(find_enclosing_locks_for_root "$st_dir_abs") || exit 1
-	if [ -n "$st_enclosing" ]; then
-		acquire_enclosing_lock_chain "$st_enclosing" || exit 1
+	find_enclosing_locks_for_root "$st_dir_abs" || exit 1
+	if [ "$cand_lock_count" -gt 0 ]; then
+		acquire_enclosing_cand_chain || exit 1
 	fi
 	check_not_symlink_dir "$st_snaps_display" || { release_enclosing_locks; exit 1; }
 	mkdir -p "$st_snaps_display" || { release_enclosing_locks; exit 1; }
@@ -1374,142 +1469,158 @@ err_nested_depth() { # [path]
 	fi
 }
 
-# Walks `canonical-abs-dir` upward and prints enclosing managed `snapshots` ancestors in
-# strict outer-to-inner order (one per line). A strict ancestor `S` named `snapshots` is a
-# managed enclosing container when its immediate child along `canonical-abs-dir` is a managed
-# snapshot/recovery entry name (`16-hex`, `.hold.*`, `.replacing.*`, `.staging.*`) or when its
-# parent directory has a `current` entry. Fails closed if more than `max-depth` apply.
+# Prepends `dir` to delimiter-free fixed slots `cand_lock_1..4` (used during upward ancestor
+# walk to produce strict outer-to-inner order safely even for paths with embedded/trailing
+# newlines). Fails closed if adding would exceed `max-depth`.
+prepend_cand_lock() { # dir max-depth [display-path]
+	pcl_dir="$1"; pcl_max="$2"; pcl_display="${3:-$1}"
+	if [ "$cand_lock_count" -ge "$pcl_max" ]; then
+		err_nested_depth "$pcl_display"
+		return 1
+	fi
+	cand_lock_4="$cand_lock_3"
+	cand_lock_3="$cand_lock_2"
+	cand_lock_2="$cand_lock_1"
+	cand_lock_1="$pcl_dir"
+	cand_lock_count=$((cand_lock_count + 1))
+	return 0
+}
+
+# Appends `dir` to `cand_lock_1..4` if not already present. Fails closed if > `max-depth`.
+append_cand_lock() { # dir max-depth
+	acl_dir="$1"; acl_max="$2"
+	if [ "$cand_lock_count" -ge 1 ] && [ "$cand_lock_1" = "$acl_dir" ]; then return 0; fi
+	if [ "$cand_lock_count" -ge 2 ] && [ "$cand_lock_2" = "$acl_dir" ]; then return 0; fi
+	if [ "$cand_lock_count" -ge 3 ] && [ "$cand_lock_3" = "$acl_dir" ]; then return 0; fi
+	if [ "$cand_lock_count" -ge 4 ] && [ "$cand_lock_4" = "$acl_dir" ]; then return 0; fi
+	if [ "$cand_lock_count" -ge "$acl_max" ]; then
+		err_nested_depth "$acl_dir"
+		return 1
+	fi
+	cand_lock_count=$((cand_lock_count + 1))
+	case "$cand_lock_count" in
+	1) cand_lock_1="$acl_dir" ;;
+	2) cand_lock_2="$acl_dir" ;;
+	3) cand_lock_3="$acl_dir" ;;
+	4) cand_lock_4="$acl_dir" ;;
+	*) return 1 ;;
+	esac
+	return 0
+}
+
+get_cand_lock_slot() { # idx -> sets cand_lock_slot
+	gcls_idx="$1"
+	case "$gcls_idx" in
+	1) cand_lock_slot="$cand_lock_1" ;;
+	2) cand_lock_slot="$cand_lock_2" ;;
+	3) cand_lock_slot="$cand_lock_3" ;;
+	4) cand_lock_slot="$cand_lock_4" ;;
+	*) cand_lock_slot="" ;;
+	esac
+}
+
+# Walks `canonical-abs-dir` upward and populates `cand_lock_1..N` (`cand_lock_count`) with
+# enclosing managed `snapshots` ancestors in strict outer-to-inner order without any string
+# delimiter. A strict ancestor `S` named `snapshots` is a managed enclosing container when its
+# immediate child along `canonical-abs-dir` is a managed snapshot/recovery entry name
+# (`16-hex`, `.hold.*`, `.replacing.*`, `.staging.*`) or when its parent directory has a
+# `current` entry. Fails closed if more than `max-depth` apply.
 collect_enclosing_managed_snapshots() { # canonical-abs-dir [max-depth]
 	cems_abs="$1"; cems_max="${2:-$MAX_MANAGED_LOCK_DEPTH}"
+	reset_cand_lock_chain
 	cems_cur="$cems_abs"
-	cems_chain=""
-	cems_count=0
 	while [ -n "$cems_cur" ] && [ "$cems_cur" != "/" ]; do
 		cems_child="${cems_cur##*/}"
 		cems_parent="${cems_cur%/*}"
 		[ -n "$cems_parent" ] || cems_parent="/"
 		if [ "${cems_parent##*/}" = "$SNAPSHOTS_DIR" ] && is_real_dir "$cems_parent"; then
 			if is_managed_snapshot_entry_name "$cems_child" || parent_has_current "$cems_parent"; then
-				cems_count=$((cems_count + 1))
-				if [ "$cems_count" -gt "$cems_max" ]; then
-					err_nested_depth "$cems_abs"
-					return 1
-				fi
-				cems_chain="${cems_parent}${cems_chain:+$nl$cems_chain}"
+				prepend_cand_lock "$cems_parent" "$cems_max" "$cems_abs" || return 1
 			fi
 		fi
 		[ "$cems_parent" != "/" ] || break
 		cems_cur="$cems_parent"
 	done
-	[ -n "$cems_chain" ] && printf '%s\n' "$cems_chain"
 	return 0
 }
 
-append_lock_dir_to_chain() { # chain new-dir max-depth
-	aldc_chain="$1"; aldc_new="$2"; aldc_max="$3"
-	aldc_count=0
-	aldc_present=0
-	while IFS= read -r aldc_item || [ -n "$aldc_item" ]; do
-		[ -n "$aldc_item" ] || continue
-		aldc_count=$((aldc_count + 1))
-		[ "$aldc_item" = "$aldc_new" ] && aldc_present=1
-	done <<-EOF
-		$aldc_chain
-	EOF
-	if [ "$aldc_present" -eq 0 ]; then
-		aldc_count=$((aldc_count + 1))
-		if [ "$aldc_count" -gt "$aldc_max" ]; then
-			err_nested_depth "$aldc_new"
-			return 1
-		fi
-		aldc_chain="${aldc_chain:+$aldc_chain$nl}${aldc_new}"
-	fi
-	[ -n "$aldc_chain" ] && printf '%s\n' "$aldc_chain"
-	return 0
-}
-
-lock_chain_for_canonical() { # canonical-abs-dir
+lock_chain_for_canonical() { # canonical-abs-dir -> sets cand_lock_*
 	lcfc_abs="$1"
-	lcfc_chain=$(collect_enclosing_managed_snapshots "$lcfc_abs" "$MAX_MANAGED_LOCK_DEPTH") || return 1
+	collect_enclosing_managed_snapshots "$lcfc_abs" "$MAX_MANAGED_LOCK_DEPTH" || return 1
 	if is_real_dir "$lcfc_abs/$SNAPSHOTS_DIR"; then
-		append_lock_dir_to_chain "$lcfc_chain" "$lcfc_abs/$SNAPSHOTS_DIR" "$MAX_MANAGED_LOCK_DEPTH" || return 1
-		return 0
+		append_cand_lock "$lcfc_abs/$SNAPSHOTS_DIR" "$MAX_MANAGED_LOCK_DEPTH" || return 1
 	elif [ "${lcfc_abs##*/}" = "$SNAPSHOTS_DIR" ] && is_real_dir "$lcfc_abs"; then
-		append_lock_dir_to_chain "$lcfc_chain" "$lcfc_abs" "$MAX_MANAGED_LOCK_DEPTH" || return 1
-		return 0
+		append_cand_lock "$lcfc_abs" "$MAX_MANAGED_LOCK_DEPTH" || return 1
 	fi
-	[ -n "$lcfc_chain" ] && printf '%s\n' "$lcfc_chain"
 	return 0
 }
 
 # Resolves the ordered outer-to-inner chain of managed `snapshots` directories protecting
-# `dir-path` (cache root, including a cache root named `snapshots`, `current`, direct or nested
-# `snapshots/.../<id>`, nested managed caches `snapshots/B/snapshots/A`, relative `.` / `current`
-# / `../<id>`, trailing `/` or `/.`) without resolving a `current` symlink before locking.
-# Returns empty for standalone, flat legacy, or unrelated directories named `snapshots`.
-find_snapshots_lock_chain() { # dir-path
+# `dir-path` into delimiter-free fixed slots `cand_lock_1..4` (`cand_lock_count`) without
+# resolving a `current` symlink before locking. Leaves `cand_lock_count=0` for standalone,
+# flat legacy, or unrelated directories named `snapshots`.
+find_snapshots_lock_chain() { # dir-path -> sets cand_lock_*
 	fsd_arg="$1"
-	fsd_p=$(strip_path_suffixes "$fsd_arg")
+	reset_cand_lock_chain
+	strip_path_suffixes_to "$fsd_arg"
+	fsd_p="$stripped_path"
 	case "$fsd_p" in
 	"" | "." | ".." | "/" | */..)
-		fsd_abs=$(cd -P -- "${fsd_p:-.}" 2>/dev/null && pwd -P) || return 0
-		lock_chain_for_canonical "$fsd_abs"
+		canon_dir_to "${fsd_p:-.}" || return 0
+		lock_chain_for_canonical "$canon_dir"
 		return $?
 		;;
 	*)
-		fsd_leaf=$(basename -- "$fsd_p")
-		fsd_parent_abs=$(cd -P -- "$(dirname -- "$fsd_p")" 2>/dev/null && pwd -P) || return 0
+		basename_to "$fsd_p" || return 0
+		fsd_leaf="$path_base"
+		dirname_to "$fsd_p" || return 0
+		canon_dir_to "$path_dir" || return 0
+		fsd_parent_abs="$canon_dir"
 		if [ "$fsd_leaf" = "$CURRENT_LINK" ]; then
-			fsd_chain=$(collect_enclosing_managed_snapshots "$fsd_parent_abs" "$MAX_MANAGED_LOCK_DEPTH") || return 1
+			collect_enclosing_managed_snapshots "$fsd_parent_abs" "$MAX_MANAGED_LOCK_DEPTH" || return 1
 			if is_real_dir "$fsd_parent_abs/$SNAPSHOTS_DIR"; then
-				append_lock_dir_to_chain "$fsd_chain" "$fsd_parent_abs/$SNAPSHOTS_DIR" "$MAX_MANAGED_LOCK_DEPTH"
+				append_cand_lock "$fsd_parent_abs/$SNAPSHOTS_DIR" "$MAX_MANAGED_LOCK_DEPTH"
 				return $?
 			elif [ "${fsd_parent_abs##*/}" = "$SNAPSHOTS_DIR" ] && is_real_dir "$fsd_parent_abs"; then
-				append_lock_dir_to_chain "$fsd_chain" "$fsd_parent_abs" "$MAX_MANAGED_LOCK_DEPTH"
+				append_cand_lock "$fsd_parent_abs" "$MAX_MANAGED_LOCK_DEPTH"
 				return $?
 			fi
-			[ -n "$fsd_chain" ] && printf '%s\n' "$fsd_chain"
 			return 0
 		else
 			fsd_cand="$fsd_parent_abs/$fsd_leaf"
 			[ "$fsd_parent_abs" = "/" ] && fsd_cand="/$fsd_leaf"
-			if [ -d "$fsd_cand" ] && fsd_cand_abs=$(cd -P -- "$fsd_cand" 2>/dev/null && pwd -P); then
-				fsd_found=$(lock_chain_for_canonical "$fsd_cand_abs") || return 1
-				if [ -n "$fsd_found" ]; then
-					printf '%s\n' "$fsd_found"
-					return 0
-				fi
-				if is_real_dir "$fsd_cand"; then
+			if [ -d "$fsd_cand" ] && canon_dir_to "$fsd_cand"; then
+				fsd_cand_abs="$canon_dir"
+				lock_chain_for_canonical "$fsd_cand_abs" || return 1
+				if [ "$cand_lock_count" -gt 0 ] || is_real_dir "$fsd_cand"; then
 					return 0
 				fi
 			fi
-			fsd_chain=$(collect_enclosing_managed_snapshots "$fsd_parent_abs" "$MAX_MANAGED_LOCK_DEPTH") || return 1
+			collect_enclosing_managed_snapshots "$fsd_parent_abs" "$MAX_MANAGED_LOCK_DEPTH" || return 1
 			if [ "${fsd_parent_abs##*/}" = "$SNAPSHOTS_DIR" ] && is_real_dir "$fsd_parent_abs"; then
-				append_lock_dir_to_chain "$fsd_chain" "$fsd_parent_abs" "$MAX_MANAGED_LOCK_DEPTH"
+				append_cand_lock "$fsd_parent_abs" "$MAX_MANAGED_LOCK_DEPTH"
 				return $?
 			fi
-			[ -n "$fsd_chain" ] && printf '%s\n' "$fsd_chain"
 			return 0
 		fi
 		;;
 	esac
 }
 
-find_snapshots_lock_dir() { # dir-path
+find_snapshots_lock_dir_to() { # dir-path -> sets found_lock_dir
 	fsld_arg="$1"
-	fsld_chain=$(find_snapshots_lock_chain "$fsld_arg") || return 1
-	fsld_last=""
-	while IFS= read -r fsld_item || [ -n "$fsld_item" ]; do
-		[ -n "$fsld_item" ] && fsld_last="$fsld_item"
-	done <<-EOF
-		$fsld_chain
-	EOF
-	[ -n "$fsld_last" ] && printf '%s\n' "$fsld_last"
+	found_lock_dir=""
+	find_snapshots_lock_chain "$fsld_arg" || return 1
+	if [ "$cand_lock_count" -gt 0 ]; then
+		get_cand_lock_slot "$cand_lock_count"
+		found_lock_dir="$cand_lock_slot"
+	fi
 	return 0
 }
 
-find_enclosing_locks_for_root() { # abs-root-dir
+find_enclosing_locks_for_root() { # abs-root-dir -> sets cand_lock_*
 	felr_cur="$1"
+	reset_cand_lock_chain
 	felr_suffix=""
 	while [ -n "$felr_cur" ] && [ "$felr_cur" != "/" ] && [ ! -d "$felr_cur" ]; do
 		felr_seg="${felr_cur##*/}"
@@ -1517,7 +1628,8 @@ find_enclosing_locks_for_root() { # abs-root-dir
 		felr_cur="${felr_cur%/*}"
 		[ -n "$felr_cur" ] || felr_cur="/"
 	done
-	felr_base=$(cd -P -- "${felr_cur:-/}" 2>/dev/null && pwd -P) || return 0
+	canon_dir_to "${felr_cur:-/}" || return 0
+	felr_base="$canon_dir"
 	if [ -n "$felr_suffix" ]; then
 		if [ "$felr_base" = "/" ]; then
 			felr_virtual="/$felr_suffix"
@@ -1530,14 +1642,11 @@ find_enclosing_locks_for_root() { # abs-root-dir
 	collect_enclosing_managed_snapshots "$felr_virtual" $((MAX_MANAGED_LOCK_DEPTH - 1))
 }
 
-resolve_required_lock_chain() { # resolved-dir orig-arg
+resolve_required_lock_chain() { # resolved-dir orig-arg -> sets cand_lock_*
 	rrl_resolved="$1"; rrl_orig="$2"
 	if [ -n "$rrl_resolved" ]; then
-		rrl_chain=$(find_snapshots_lock_chain "$rrl_resolved") || return 1
-		if [ -n "$rrl_chain" ]; then
-			printf '%s\n' "$rrl_chain"
-			return 0
-		fi
+		find_snapshots_lock_chain "$rrl_resolved" || return 1
+		[ "$cand_lock_count" -gt 0 ] && return 0
 	fi
 	find_snapshots_lock_chain "$rrl_orig"
 }
@@ -1612,27 +1721,26 @@ record_enclosing_slot() { # fd dir id
 	*) return 1 ;;
 	esac
 	enclosing_lock_count=$((enclosing_lock_count + 1))
-	enclosing_chain="${enclosing_chain:+$enclosing_chain$nl}${res_dir}"
 	enclosing_last_dir="$res_dir"
 }
 
-# Acquires enclosing shared locks (FDs 3..5) in strict outer-to-inner order for a nested writer.
-# Leaves CWD `.` bound to the innermost enclosing lock directory (`enclosing_last_dir`).
-acquire_enclosing_lock_chain() { # enclosing-chain
-	aelc_chain="$1"
+# Acquires enclosing shared locks (FDs 3..5) from `cand_lock_1..N` in strict outer-to-inner
+# order for a nested writer. Leaves CWD `.` bound to `enclosing_last_dir`.
+acquire_enclosing_cand_chain() {
+	if [ "$cand_lock_count" -ge "$MAX_MANAGED_LOCK_DEPTH" ]; then
+		err_nested_depth
+		return 1
+	fi
 	aelc_round=0
 	while [ "$aelc_round" -lt 4 ]; do
 		release_enclosing_locks
-		aelc_fd=3
+		aelc_idx=1
 		aelc_prev=""
 		aelc_rc=0
-		while IFS= read -r aelc_dir || [ -n "$aelc_dir" ]; do
-			[ -n "$aelc_dir" ] || continue
-			if [ "$aelc_fd" -gt 5 ]; then
-				err_nested_depth
-				release_enclosing_locks
-				return 1
-			fi
+		while [ "$aelc_idx" -le "$cand_lock_count" ]; do
+			aelc_fd=$((2 + aelc_idx))
+			get_cand_lock_slot "$aelc_idx"
+			aelc_dir="$cand_lock_slot"
 			aelc_step_rc=0
 			acquire_one_shared_lock_fd "$aelc_fd" "$aelc_dir" 0 "$aelc_prev" || aelc_step_rc=$?
 			if [ "$aelc_step_rc" -ne 0 ]; then
@@ -1641,10 +1749,8 @@ acquire_enclosing_lock_chain() { # enclosing-chain
 			fi
 			record_enclosing_slot "$aelc_fd" "$aelc_dir" "$acquired_lock_id"
 			aelc_prev="$aelc_dir"
-			aelc_fd=$((aelc_fd + 1))
-		done <<-EOF
-			$aelc_chain
-		EOF
+			aelc_idx=$((aelc_idx + 1))
+		done
 		if [ "$aelc_rc" -eq 0 ] && enclosing_locks_match_live; then
 			return 0
 		fi
@@ -1656,31 +1762,25 @@ acquire_enclosing_lock_chain() { # enclosing-chain
 	return 1
 }
 
-# Acquires an outer-to-inner shared lock chain (enclosing FDs 3..5 + innermost FD 8), leaving
-# CWD `.` bound to FD 8 without `/proc/self/fd`. Returns 0 (ok), 1 (transient retry), or 2 (hard error).
-acquire_shared_lock_chain() { # chain
-	aslc_chain="$1"
-	aslc_total=0
-	while IFS= read -r aslc_item || [ -n "$aslc_item" ]; do
-		[ -n "$aslc_item" ] && aslc_total=$((aslc_total + 1))
-	done <<-EOF
-		$aslc_chain
-	EOF
-	if [ "$aslc_total" -gt "$MAX_MANAGED_LOCK_DEPTH" ]; then
+# Acquires an outer-to-inner shared lock chain from `cand_lock_1..N` (enclosing FDs 3..5 +
+# innermost FD 8), leaving CWD `.` bound to FD 8 without `/proc/self/fd`.
+# Returns 0 (ok), 1 (transient retry), or 2 (hard error).
+acquire_shared_lock_cand_chain() {
+	if [ "$cand_lock_count" -gt "$MAX_MANAGED_LOCK_DEPTH" ]; then
 		err_nested_depth
 		return 2
 	fi
 	release_reader_locks
-	aslc_idx=0
+	aslc_idx=1
 	aslc_prev=""
-	while IFS= read -r aslc_dir || [ -n "$aslc_dir" ]; do
-		[ -n "$aslc_dir" ] || continue
-		aslc_idx=$((aslc_idx + 1))
-		if [ "$aslc_idx" -lt "$aslc_total" ]; then
+	while [ "$aslc_idx" -le "$cand_lock_count" ]; do
+		if [ "$aslc_idx" -lt "$cand_lock_count" ]; then
 			aslc_fd=$((2 + aslc_idx))
 		else
 			aslc_fd=8
 		fi
+		get_cand_lock_slot "$aslc_idx"
+		aslc_dir="$cand_lock_slot"
 		aslc_rc=0
 		acquire_one_shared_lock_fd "$aslc_fd" "$aslc_dir" 1 "$aslc_prev" || aslc_rc=$?
 		if [ "$aslc_rc" -ne 0 ]; then
@@ -1693,18 +1793,22 @@ acquire_shared_lock_chain() { # chain
 			record_enclosing_slot "$aslc_fd" "$aslc_dir" "$acquired_lock_id"
 		fi
 		aslc_prev="$aslc_dir"
-	done <<-EOF
-		$aslc_chain
-	EOF
-	locked_chain="$aslc_chain"
+		aslc_idx=$((aslc_idx + 1))
+	done
 	return 0
 }
 
 # Returns 0 iff all held shared locks (enclosing FDs 3..5 and innermost FD 8 with CWD `.`)
-# match `needed-chain` by path and live filesystem identity (dev:ino).
-held_locks_match_chain() { # needed-chain
-	hlmc_chain="$1"
-	[ -n "$locked_snapshots_dir" ] && [ "$hlmc_chain" = "$locked_chain" ] || return 1
+# match `cand_lock_1..N` by exact path and live filesystem identity (dev:ino).
+held_locks_match_cand_chain() {
+	[ -n "$locked_snapshots_dir" ] || return 1
+	[ "$cand_lock_count" -gt 0 ] || return 1
+	[ $((enclosing_lock_count + 1)) -eq "$cand_lock_count" ] || return 1
+	if [ "$enclosing_lock_count" -ge 1 ] && [ "$enclosing_fd3_dir" != "$cand_lock_1" ]; then return 1; fi
+	if [ "$enclosing_lock_count" -ge 2 ] && [ "$enclosing_fd4_dir" != "$cand_lock_2" ]; then return 1; fi
+	if [ "$enclosing_lock_count" -ge 3 ] && [ "$enclosing_fd5_dir" != "$cand_lock_3" ]; then return 1; fi
+	get_cand_lock_slot "$cand_lock_count"
+	[ "$locked_snapshots_dir" = "$cand_lock_slot" ] || return 1
 	enclosing_locks_match_live || return 1
 	is_real_dir "$locked_snapshots_dir" || return 1
 	hlmc_fd_id=$(fd_stat_id 8) || return 1
@@ -1720,23 +1824,28 @@ resolve_target_for_lock() { # dir-arg -> sets locked_resolved_dir, locked_resolv
 	rtl_info=$(
 		cd -P -- "$rtl_arg" 2>/dev/null || exit 1
 		rtl_id=$(stat_id .) || exit 1
-		rtl_pwd=$(pwd -P) || exit 1
-		printf '%s\n%s\n' "$rtl_id" "$rtl_pwd"
+		rtl_pwd=$(pwd -P && printf 'x') || exit 1
+		printf '%s\n%s' "$rtl_id" "$rtl_pwd"
 	) || return 0
 	locked_resolved_id="${rtl_info%%"$nl"*}"
-	locked_resolved_dir="${rtl_info#*"$nl"}"
+	rtl_dir_x="${rtl_info#*"$nl"}"
+	locked_resolved_dir="${rtl_dir_x%"${nl}x"}"
 }
 
 compute_missing_kind_for_fd8() { # dir-arg -> sets locked_missing_kind
 	cmk_arg="$1"
 	locked_missing_kind=""
-	cmk_p=$(strip_path_suffixes "$cmk_arg")
+	strip_path_suffixes_to "$cmk_arg"
+	cmk_p="$stripped_path"
 	case "$cmk_p" in
 	"" | "." | ".." | "/" | */..) return 0 ;;
 	*) ;;
 	esac
-	cmk_leaf=$(basename -- "$cmk_p")
-	cmk_parent=$(cd -P -- "$(dirname -- "$cmk_p")" 2>/dev/null && pwd -P || true)
+	basename_to "$cmk_p" || return 0
+	cmk_leaf="$path_base"
+	dirname_to "$cmk_p" || return 0
+	canon_dir_to "$path_dir" || return 0
+	cmk_parent="$canon_dir"
 	if [ -n "$cmk_parent" ] && [ "$cmk_leaf" = "$CURRENT_LINK" ] && [ "$cmk_parent/$SNAPSHOTS_DIR" = "$locked_snapshots_dir" ]; then
 		locked_missing_kind="$CURRENT_LINK"
 	elif [ -n "$cmk_parent" ] && [ "$cmk_parent" = "$locked_snapshots_dir" ] && is_hex_len "$cmk_leaf" 16; then
@@ -1796,33 +1905,34 @@ anchor_target_on_fd8() { # orig-abs-arg
 # Retries until all lock identities and handle-bound targets converge, or fails closed.
 lock_and_resolve_dir() { # dir-arg
 	lrd_arg="$1"
-	lrd_abs_arg=$(absolutize_path "$lrd_arg") || return 1
+	absolutize_path_to "$lrd_arg" || return 1
+	lrd_abs_arg="$abs_path"
 	locked_snapshots_dir=""
-	locked_chain=""
 	locked_resolved_dir=""
 	locked_resolved_id=""
 	locked_target_rel=""
 	locked_missing_kind=""
+	reset_cand_lock_chain
 	reset_enclosing_lock_vars
-	lrd_lock_chain=$(find_snapshots_lock_chain "$lrd_abs_arg") || return 1
-	if [ -n "$lrd_lock_chain" ]; then
+	find_snapshots_lock_chain "$lrd_abs_arg" || return 1
+	if [ "$cand_lock_count" -gt 0 ]; then
 		lrd_rc=0
-		acquire_shared_lock_chain "$lrd_lock_chain" || lrd_rc=$?
+		acquire_shared_lock_cand_chain || lrd_rc=$?
 		[ "$lrd_rc" -le 1 ] || return 1
 	fi
 	resolve_target_for_lock "$lrd_abs_arg"
 
 	lrd_round=0
 	while [ "$lrd_round" -lt 4 ]; do
-		lrd_needed=$(resolve_required_lock_chain "$locked_resolved_dir" "$lrd_abs_arg") || {
+		resolve_required_lock_chain "$locked_resolved_dir" "$lrd_abs_arg" || {
 			release_reader_locks
 			return 1
 		}
-		if [ -z "$lrd_needed" ]; then
+		if [ "$cand_lock_count" -eq 0 ]; then
 			release_reader_locks
 			return 0
 		fi
-		if held_locks_match_chain "$lrd_needed"; then
+		if held_locks_match_cand_chain; then
 			lrd_anc_rc=0
 			anchor_target_on_fd8 "$lrd_abs_arg" || lrd_anc_rc=$?
 			if [ "$lrd_anc_rc" -eq 0 ]; then
@@ -1834,18 +1944,18 @@ lock_and_resolve_dir() { # dir-arg
 			fi
 		fi
 		lrd_rc=0
-		acquire_shared_lock_chain "$lrd_needed" || lrd_rc=$?
+		acquire_shared_lock_cand_chain || lrd_rc=$?
 		[ "$lrd_rc" -le 1 ] || return 1
 		resolve_target_for_lock "$lrd_abs_arg"
 		lrd_round=$((lrd_round + 1))
 	done
 
-	lrd_needed=$(resolve_required_lock_chain "$locked_resolved_dir" "$lrd_abs_arg") || {
+	resolve_required_lock_chain "$locked_resolved_dir" "$lrd_abs_arg" || {
 		release_reader_locks
 		return 1
 	}
-	if [ -n "$lrd_needed" ]; then
-		if held_locks_match_chain "$lrd_needed"; then
+	if [ "$cand_lock_count" -gt 0 ]; then
+		if held_locks_match_cand_chain; then
 			lrd_anc_rc=0
 			anchor_target_on_fd8 "$lrd_abs_arg" || lrd_anc_rc=$?
 			[ "$lrd_anc_rc" -eq 0 ] && return 0
@@ -1886,16 +1996,21 @@ verify() { # snapshot-dir
 
 reproduce() { # manifest
 	rep_arg="$1"
-	rep_arg_base=$(basename -- "$rep_arg")
-	rep_dir_arg=$(dirname -- "$rep_arg")
-	rep_dir_abs=$(absolutize_path "$rep_dir_arg") || exit 1
+	basename_to "$rep_arg" || exit 1
+	rep_arg_base="$path_base"
+	dirname_to "$rep_arg" || exit 1
+	rep_dir_arg="$path_dir"
+	absolutize_path_to "$rep_dir_arg" || exit 1
+	rep_dir_abs="$abs_path"
 	rep_promoted_id=""
 	rep_required_id=""
 	rep_recover_lock=""
 	if [ ! -e "$rep_arg" ]; then
-		rep_recover_lock=$(find_snapshots_lock_dir "$rep_dir_arg") || exit 1
+		find_snapshots_lock_dir_to "$rep_dir_arg" || exit 1
+		rep_recover_lock="$found_lock_dir"
 		if [ -n "$rep_recover_lock" ]; then
-			rep_recover_root=$(dirname -- "$rep_recover_lock")
+			dirname_to "$rep_recover_lock" || exit 1
+			rep_recover_root="$path_dir"
 			if targets_dangling_current_manifest "$rep_arg" "$rep_recover_root"; then
 				rep_required_id="$requested_dangling_id"
 				captured_manifest=$(mktemp_manifest) || exit 1
@@ -1928,6 +2043,7 @@ reproduce() { # manifest
 		rep_captured_path=$(
 			clear_staging_vars
 			clear_recovery_staging_vars
+			reset_cand_lock_chain
 			reset_enclosing_lock_vars
 			stage_root_id=""
 			stage_snaps_id=""
@@ -1978,9 +2094,9 @@ reproduce() { # manifest
 				rm -f -- "$rep_sub_manifest"
 				exit "$rep_status"
 			fi
-			printf '%s\n' "$rep_sub_manifest"
+			printf '%sx' "$rep_sub_manifest"
 		) || exit 1
-		captured_manifest="$rep_captured_path"
+		captured_manifest="${rep_captured_path%x}"
 		captured_manifest_id=$(stat_id "$captured_manifest" || true)
 		trap cleanup_work EXIT
 		validate_manifest_snapshot "$captured_manifest" "$rep_arg" 1 "$rep_required_id" || exit 1
@@ -2015,7 +2131,8 @@ reproduce() { # manifest
 	trap - EXIT
 }
 
-scratch_dir=$(absolutize_path "${TMPDIR:-/tmp}") || die "cannot resolve the temporary directory"
+absolutize_path_to "${TMPDIR:-/tmp}" || die "cannot resolve the temporary directory"
+scratch_dir="$abs_path"
 case "${1:-fetch}" in
 fetch) [ $# -le 1 ] || die "usage: $0 [fetch | verify [SNAPSHOT] | reproduce MANIFEST.tsv]"; fetch_all ;;
 verify) [ $# -le 2 ] || die "usage: $0 verify [SNAPSHOT]"; verify "${2:-$dir/current}" ;;

@@ -7834,4 +7834,391 @@ mod manifest_tests {
             String::from_utf8_lossy(&sh_deep.stderr)
         );
     }
+
+    #[cfg(target_os = "linux")]
+    fn seed_keep3_slot_race_cache(
+        rig: &ShellRig,
+        ids: &[String],
+        manifests: &[PathBuf],
+        name: &str,
+    ) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
+        let cache = rig.tmp.path().join(name);
+        let snaps = cache.join("snapshots");
+        for m in manifests {
+            assert!(rig.repro(&cache, m).status.success());
+        }
+        // D is current (400), C is live (300), A's newer manifest-only backup is at 250 (slot 3),
+        // B is live at 200 (4th distinct ID), A's only complete copy is at 100, and corrupt debris
+        // sits at 260.
+        let (id_a, id_b, id_c, id_d) = (&ids[0], &ids[1], &ids[2], &ids[3]);
+        let rep_complete = snaps.join(format!(".replacing.{id_a}.complete"));
+        let _ = write_fixture_files(&rep_complete.join("old"), "s1");
+        std::fs::copy(&manifests[0], rep_complete.join("old").join(MANIFEST_NAME)).unwrap();
+
+        let rep_partial = snaps.join(format!(".replacing.{id_a}.partial"));
+        let _ = write_fixture_files(&rep_partial.join("old"), "s1");
+        std::fs::copy(&manifests[0], rep_partial.join("old").join(MANIFEST_NAME)).unwrap();
+        std::fs::write(rep_partial.join("old").join("easylist.txt"), b"damaged\n").unwrap();
+
+        let rep_corrupt = snaps.join(format!(".replacing.{id_a}.corrupt"));
+        std::fs::create_dir_all(rep_corrupt.join("old")).unwrap();
+        std::fs::write(rep_corrupt.join("old").join(MANIFEST_NAME), b"corrupt\n").unwrap();
+
+        set_mtime(&rep_complete, 1_700_000_100);
+        set_mtime(&snaps.join(id_b), 1_700_000_200);
+        set_mtime(&rep_partial, 1_700_000_250);
+        set_mtime(&rep_corrupt, 1_700_000_260);
+        set_mtime(&snaps.join(id_c), 1_700_000_300);
+        set_mtime(&snaps.join(id_d), 1_700_000_400);
+        (cache, rep_complete, rep_partial, rep_corrupt, snaps.join(id_b))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn final_pass_inconclusive_classification_preserves_complete_backup_and_slot() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let rig = ShellRig::new("final-pass-slot");
+        let (ids, manifests) = rig.build_snapshot_fixtures(&["s1", "s2", "s3", "s4"]);
+        let id_a = &ids[0];
+
+        // 1) A is within keep=3 via newer `.replacing.<A>.partial` (250 > B at 200), while A's
+        //    only complete backup `.replacing.<A>.complete` (100) hits a transient list read error.
+        //    Once `.replacing.<A>.complete` is inspected in Pass 0, make `.replacing.<A>.partial`'s
+        //    manifest validation hit a transient iconv read error on Pass 2 / any later pass.
+        //    Stable learned identities carried across passes must keep A's slot 3 and preserve
+        //    `.replacing.<A>.complete`, while pruning proved corrupt debris and expired B.
+        let (c1, rep_comp1, rep_part1, rep_bad1, live_b1) =
+            seed_keep3_slot_race_cache(&rig, &ids, &manifests, "c1-late-inconclusive");
+        let saw_complete = rig.tmp.path().join("c1-saw-complete");
+        let late_bin = rig.tmp.path().join("c1-late-bin");
+        std::fs::create_dir_all(&late_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), late_bin.join("curl")).unwrap();
+        ShellRig::write_exec(
+            &late_bin.join("sha256sum"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "case \"$(pwd -P)\" in\n",
+                "  */.replacing.*.complete/old)\n",
+                "    : > \"$SAW_COMPLETE\"\n",
+                "    exit 1 ;;\n",
+                "esac\n",
+                "exec /usr/bin/sha256sum \"$@\"\n",
+            ),
+        );
+        ShellRig::write_exec(
+            &late_bin.join("iconv"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "if [ -f \"$SAW_COMPLETE\" ]; then\n",
+                "  echo 'iconv: error while reading the input: Input/output error' >&2\n",
+                "  exit 1\n",
+                "fi\n",
+                "exec /usr/bin/iconv \"$@\"\n",
+            ),
+        );
+
+        let out1 = rig.run(
+            &c1,
+            Some(&late_bin),
+            &[("SAW_COMPLETE", saw_complete.to_str().unwrap())],
+            &["reproduce", manifests[3].to_str().unwrap()],
+        );
+        assert!(out1.status.success(), "{}", String::from_utf8_lossy(&out1.stderr));
+        assert!(
+            saw_complete.exists(),
+            "list-error hook on complete backup did not fire"
+        );
+        assert!(
+            rep_comp1.exists(),
+            "complete backup for A was deleted during final retention after late inconclusive check"
+        );
+        assert!(
+            rep_part1.exists(),
+            "newer manifest-only backup for A should stay while uncertain"
+        );
+        assert!(!rep_bad1.exists(), "proved corrupt debris was not pruned");
+        assert!(
+            !live_b1.exists(),
+            "older B outside keep=3 should expire once A holds slot 3"
+        );
+
+        // Once transient errors clear: republishing D prefers `.replacing.<A>.complete`, prunes
+        // `.replacing.<A>.partial`, and offline recovery from `.replacing.<A>.complete/old` works.
+        assert!(rig.repro(&c1, &manifests[3]).status.success());
+        assert!(rep_comp1.exists(), "complete backup disappeared once readable");
+        assert!(
+            !rep_part1.exists(),
+            "manifest-only backup was not pruned once complete backup verified"
+        );
+        let cur1 = c1.join("current");
+        std::fs::remove_file(&cur1).unwrap();
+        symlink(format!("snapshots/{id_a}"), &cur1).unwrap();
+        let off_bin = rig.tmp.path().join("c1-offline-curl");
+        std::fs::create_dir_all(&off_bin).unwrap();
+        ShellRig::write_exec(&off_bin.join("curl"), "#!/bin/sh\nexit 1\n");
+        let rec1 = rig.run(
+            &c1,
+            Some(&off_bin),
+            &[],
+            &["reproduce", cur1.join(MANIFEST_NAME).to_str().unwrap()],
+        );
+        assert!(!rec1.status.success());
+        assert_eq!(verify_snapshot_checked(&cur1), Ok(Some(id_a.clone())));
+        assert!(!rep_comp1.exists());
+
+        // 2) Even if `.replacing.<A>.partial` (mtime 250, ahead of B at 200) is already unreadable
+        //    in Pass 0 (KIND_UNCERTAIN before the keep=3 cutoff) while `.replacing.<A>.complete`
+        //    (100) is readable, final retention must not let B steal A's slot and evict A's only
+        //    complete copy. Once readable, verified-full preference and normal keep=3 expiry resume.
+        let (c2, rep_comp2, rep_part2, rep_bad2, _) =
+            seed_keep3_slot_race_cache(&rig, &ids, &manifests, "c2-early-uncertain-slot");
+        let part2_m = rep_part2.join("old").join(MANIFEST_NAME);
+        std::fs::set_permissions(&part2_m, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let _perm_guard = ModeGuard(vec![part2_m.clone()]);
+        if std::fs::File::open(&part2_m).is_err() {
+            let out2 = rig.repro(&c2, &manifests[3]);
+            assert!(out2.status.success(), "{}", String::from_utf8_lossy(&out2.stderr));
+            assert!(
+                rep_comp2.exists(),
+                "uncertain newer backup before keep=3 cutoff evicted older complete copy"
+            );
+            assert!(rep_part2.exists());
+            assert!(!rep_bad2.exists(), "proved corrupt debris was not pruned");
+        }
+        std::fs::set_permissions(&part2_m, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Now readable with D (400), C (300), B (200) all strictly newer than A (100):
+        // verified-full `.replacing.<A>.complete` replaces `.replacing.<A>.partial`, and once B
+        // stays newer than `.replacing.<A>.complete`, normal keep=3 expires A cleanly.
+        assert!(rig.repro(&c2, &manifests[3]).status.success());
+        assert!(
+            !rep_part2.exists(),
+            "manifest-only backup should be pruned once readable"
+        );
+        assert!(
+            !rep_comp2.exists(),
+            "once readable with 3 strictly newer verified IDs (D, C, B), A should expire normally"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn newline_cache_roots_support_verify_reproduce_and_nested_lock_protection() {
+        let rig = ShellRig::new("newline-paths");
+        let (ids, manifests) = rig.build_snapshot_fixtures(&["s1", "s2", "s3", "s4"]);
+        let flock_bin = rig.install_flock_probe("nl-flock");
+
+        // 1) Cache roots containing embedded newlines AND trailing newlines (plus TMPDIR with
+        //    embedded/trailing newlines) work through reproduce, direct/current/root verify, and
+        //    managed reproduce under both `/bin/sh` (dash) and `bash`, agreeing with Rust.
+        let nl_tmp = rig.tmp.path().join("tmp\nscratch\n");
+        std::fs::create_dir_all(&nl_tmp).unwrap();
+        for (label, dir_name, shell_bin) in [
+            ("dash-embedded", "cache\nline2", "/bin/sh"),
+            ("bash-embedded", "cache\nline2-bash", "bash"),
+            ("dash-trailing", "cache-trail\n", "/bin/sh"),
+            ("bash-trailing", "cache-trail-bash\n", "bash"),
+        ] {
+            let cache = rig.tmp.path().join(dir_name);
+            let tmp_env = [("TMPDIR", nl_tmp.to_str().unwrap())];
+            let rep_init = rig.run_with_shell(
+                shell_bin,
+                &cache,
+                Some(&rig.bin),
+                &tmp_env,
+                &["reproduce", manifests[0].to_str().unwrap()],
+            );
+            assert!(
+                rep_init.status.success(),
+                "[{label}] initial reproduce failed: {}",
+                String::from_utf8_lossy(&rep_init.stderr)
+            );
+            let cur = cache.join("current");
+            let direct = cache.join("snapshots").join(&ids[0]);
+            for target in [cur.as_path(), direct.as_path()] {
+                let ver = rig.run_with_shell(
+                    shell_bin,
+                    &cache,
+                    None,
+                    &tmp_env,
+                    &["verify", target.to_str().unwrap()],
+                );
+                assert!(
+                    ver.status.success(),
+                    "[{label}] verify {:?} failed: {}",
+                    target,
+                    String::from_utf8_lossy(&ver.stderr)
+                );
+            }
+            let ver_default = rig.run_with_shell(shell_bin, &cache, None, &tmp_env, &["verify"]);
+            assert!(
+                ver_default.status.success(),
+                "[{label}] default verify failed: {}",
+                String::from_utf8_lossy(&ver_default.stderr)
+            );
+            assert_eq!(verify_snapshot_checked(&cur), Ok(Some(ids[0].clone())));
+            assert_eq!(verify_snapshot_checked(&direct), Ok(Some(ids[0].clone())));
+            let mut opened_root = open_snapshot(&cache, true).unwrap();
+            ShellRig::verify_all_opened_lists(&mut opened_root, &ids[0]);
+
+            // Standalone snapshot directory itself containing embedded/trailing newlines.
+            let standalone = rig.tmp.path().join(format!("standalone-{dir_name}"));
+            let _ = write_fixture_files(&standalone, "s1");
+            std::fs::copy(&manifests[0], standalone.join(MANIFEST_NAME)).unwrap();
+            let ver_standalone = rig.run_with_shell(
+                shell_bin,
+                &standalone,
+                None,
+                &tmp_env,
+                &["verify", standalone.to_str().unwrap()],
+            );
+            assert!(
+                ver_standalone.status.success(),
+                "[{label}] standalone verify failed: {}",
+                String::from_utf8_lossy(&ver_standalone.stderr)
+            );
+            assert_eq!(verify_snapshot_checked(&standalone), Ok(Some(ids[0].clone())));
+
+            // Managed reproduce reading from `<newline-cache>/current/MANIFEST.tsv` and
+            // `<newline-cache>/snapshots/<id>/MANIFEST.tsv` into another newline cache root.
+            let dst = rig.tmp.path().join(format!("dst\n{label}\n"));
+            for src_m in [cur.join(MANIFEST_NAME), direct.join(MANIFEST_NAME)] {
+                let rep_from = rig.run_with_shell(
+                    shell_bin,
+                    &dst,
+                    Some(&rig.bin),
+                    &tmp_env,
+                    &["reproduce", src_m.to_str().unwrap()],
+                );
+                assert!(
+                    rep_from.status.success(),
+                    "[{label}] managed reproduce from {:?} failed: {}",
+                    src_m,
+                    String::from_utf8_lossy(&rep_from.stderr)
+                );
+            }
+            assert_eq!(
+                verify_snapshot_checked(&dst.join("current")),
+                Ok(Some(ids[0].clone()))
+            );
+        }
+
+        // 2) Nested managed cache under an embedded-newline outer root
+        //    (`outer\nline2/snapshots/<B>/snapshots/<A>`, `outer\nline2/current -> ...`):
+        //    Shell verify (via current AND direct) and nested inner writer hold both enclosing
+        //    and inner locks cleanly without newline-splitting corruption.
+        let pause_bin = rig.tmp.path().join("nl-pause-bin");
+        std::fs::create_dir_all(&pause_bin).unwrap();
+        let pause_hdr = concat!(
+            "#!/bin/sh\nset -eu\n",
+            "if [ -n \"${PAUSE_AT:-}\" ] && [ ! -f \"$PAUSE_AT\" ]; then\n",
+            "  : > \"$PAUSE_AT\"\n",
+            "  while [ ! -f \"$PAUSE_GO\" ]; do sleep 0.01; done\n",
+            "fi\n",
+        );
+        ShellRig::write_exec(
+            &pause_bin.join("sha256sum"),
+            &format!("{pause_hdr}exec /usr/bin/sha256sum \"$@\"\n"),
+        );
+        let curl_pause_bin = rig.tmp.path().join("nl-curl-pause-bin");
+        std::fs::create_dir_all(&curl_pause_bin).unwrap();
+        ShellRig::write_exec(
+            &curl_pause_bin.join("curl"),
+            &format!("{pause_hdr}exec \"{}\" \"$@\"\n", rig.bin.join("curl").display()),
+        );
+
+        for (label, via_current) in [("nl-nested-cur", true), ("nl-nested-dir", false)] {
+            let (out_c, b_c, a_c) = build_nested_managed_cache(&rig, &ids, &format!("outer\n{label}"));
+            let canon_out = std::fs::canonicalize(out_c.join("snapshots")).unwrap();
+            let canon_in = std::fs::canonicalize(b_c.join("snapshots")).unwrap();
+            assert_eq!(
+                find_snapshots_lock_chain_in(&a_c, rig.tmp.path()),
+                Ok(vec![canon_out, canon_in])
+            );
+            assert_eq!(
+                verify_snapshot_checked(&out_c.join("current")),
+                Ok(Some(ids[1].clone()))
+            );
+            assert_eq!(verify_snapshot_checked(&a_c), Ok(Some(ids[1].clone())));
+
+            let p_at = rig.tmp.path().join(format!("{label}.pause"));
+            let p_go = rig.tmp.path().join(format!("{label}.go"));
+            let target = if via_current {
+                out_c.join("current")
+            } else {
+                a_c.clone()
+            };
+            let t_ver = rig.spawn_shell(
+                &out_c,
+                &pause_bin,
+                None,
+                &[
+                    ("PAUSE_AT", p_at.to_str().unwrap()),
+                    ("PAUSE_GO", p_go.to_str().unwrap()),
+                ],
+                &["verify", target.to_str().unwrap()],
+            );
+            ShellRig::wait_for_path(&p_at, label);
+            let (tp_out, tp_in) =
+                spawn_outer_and_inner_publishers(&rig, &flock_bin, &out_c, &b_c, &manifests[3], &a_c, label);
+            std::fs::write(&p_go, b"go").unwrap();
+            let ver_out = t_ver.join().unwrap();
+            assert!(
+                ver_out.status.success(),
+                "[{label}] nested newline verify failed: {}",
+                String::from_utf8_lossy(&ver_out.stderr)
+            );
+            assert!(
+                tp_in.join().unwrap().status.success(),
+                "[{label}] inner pub failed"
+            );
+            assert!(
+                tp_out.join().unwrap().status.success(),
+                "[{label}] outer pub failed"
+            );
+            assert!(!a_c.exists());
+        }
+
+        // Nested inner publisher under an embedded-newline outer root blocks outer prune of B.
+        let (nw_out, nw_b, _) = build_nested_managed_cache(&rig, &ids, "outer\nnested-writer\n");
+        let nw_pause = rig.tmp.path().join("nw.pause");
+        let nw_go = rig.tmp.path().join("nw.go");
+        let t_nw_in = rig.spawn_shell(
+            &nw_b,
+            &curl_pause_bin,
+            None,
+            &[
+                ("PAUSE_AT", nw_pause.to_str().unwrap()),
+                ("PAUSE_GO", nw_go.to_str().unwrap()),
+            ],
+            &["reproduce", manifests[3].to_str().unwrap()],
+        );
+        ShellRig::wait_for_path(&nw_pause, "nl nested writer paused");
+        let nw_state = rig.tmp.path().join("nw-out.state");
+        let t_nw_out = rig.spawn_shell(
+            &nw_out,
+            &flock_bin,
+            None,
+            &[("FLOCK_STATE", nw_state.to_str().unwrap())],
+            &["reproduce", manifests[3].to_str().unwrap()],
+        );
+        wait_for_contended_state(&nw_state, "nl outer pub vs nested writer");
+        assert!(
+            nw_b.exists(),
+            "outer publisher pruned B under newline root while inner writer ran"
+        );
+        std::fs::write(&nw_go, b"go").unwrap();
+        let nw_in_out = t_nw_in.join().unwrap();
+        assert!(
+            nw_in_out.status.success(),
+            "nested newline inner writer failed: {}",
+            String::from_utf8_lossy(&nw_in_out.stderr)
+        );
+        assert!(t_nw_out.join().unwrap().status.success());
+        assert_eq!(
+            verify_snapshot_checked(&nw_b.join("current")),
+            Ok(Some(ids[3].clone()))
+        );
+    }
 }
