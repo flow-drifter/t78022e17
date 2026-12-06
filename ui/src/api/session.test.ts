@@ -648,6 +648,70 @@ describe("the newest 401 that signed the page out", () => {
       expect(session.get()).toBe("ok");
     });
 
+    it("a successful read sent after receipt of the 401 settles the replacement", () => {
+      noteSessionView(A, session.mark());
+      const earlier = session.mark();
+      const refused = session.mark();
+      const concurrent = session.mark();
+      noteUnauthenticated("session_expired", refused);
+      noteSessionView(B, concurrent);
+      noteSessionView(B, session.mark());
+      noteSessionView(B, earlier);
+      expect(session.get()).toBe("ok");
+    });
+
+    it.each([
+      ["shows the same session: the page stays out, never having opened", B, "expired"],
+      ["shows another session: the page opens", { ...A, created_at: "2026-11-24T03:00:00.000000Z" }, "ok"],
+      ["gets no answer: the page opens", null, "ok"],
+    ])("an earlier read still out holds back the release until it settles; it %s", (_, shows, final) => {
+      noteSessionView(A, session.mark());
+      const p = session.mark();
+      const done = session.trackRead(p);
+      const i = session.mark();
+      const r = session.mark();
+      noteUnauthenticated("session_expired", i);
+      noteSessionView(B, r);
+      expect(session.get()).toBe("expired");
+      if (shows) noteSessionView(shows, p);
+      done();
+      expect(session.get()).toBe(final);
+      expect(session.pendingWaits().reads).toBe(0);
+    });
+
+    it("a read sent after the 401 arrived releases it at once, an earlier read still out or not", () => {
+      noteSessionView(A, session.mark());
+      const p = session.mark();
+      const done = session.trackRead(p);
+      noteUnauthenticated("session_expired", session.mark());
+      noteSessionView(B, session.mark());
+      expect(session.get()).toBe("ok");
+      noteSessionView(B, p);
+      done();
+      expect(session.get()).toBe("ok");
+    });
+
+    it("leaves no read out after a retirement, a sign-in, a cookie change or a reset", async () => {
+      let answer!: (c: Confirmation) => void;
+      session.setConfirmer(() => new Promise<Confirmation>((resolve) => (answer = resolve)));
+      const check = session.confirm();
+      await vi.waitFor(() => expect(answer).toBeDefined());
+      expect(session.pendingWaits().reads).toBe(1);
+      session.setConfirmer(null);
+      await check;
+      expect(session.pendingWaits().reads).toBe(0);
+
+      const ordinary = session.trackRead(session.mark());
+      session.set("ok");
+      await session.changeCookie(() => Promise.resolve());
+      ordinary();
+      expect(session.pendingWaits().reads).toBe(0);
+
+      session.trackRead(session.mark());
+      session.reset();
+      expect(session.pendingWaits().reads).toBe(0);
+    });
+
     it("a later read alone never restores the lock a replacement released", () => {
       const { r } = sent();
       noteSessionView(B, r);
@@ -823,11 +887,11 @@ describe("what checks leave behind", () => {
       const change = renewal();
       const c = session.confirm();
       await vi.advanceTimersByTimeAsync(20_000);
-      expect(session.pendingWaits()).toEqual({ retire: 1, settled: 1 });
+      expect(session.pendingWaits()).toEqual({ retire: 1, settled: 1, reads: 0 });
       change.ok();
       await change.done;
       await c;
-      expect(session.pendingWaits()).toEqual({ retire: 0, settled: 0 });
+      expect(session.pendingWaits()).toEqual({ retire: 0, settled: 0, reads: 0 });
       clear.mockClear();
       detach();
       expect(clear).not.toHaveBeenCalled();

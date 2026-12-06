@@ -10,6 +10,7 @@ import { FakeWebSocket } from "@/test/setup";
 import { noteSessionView, session } from "@/api/session";
 import { qk } from "@/api/queries";
 import fixtures from "@/test/fixtures/core.json";
+import { formatTime } from "@/lib/format";
 
 const T = { timeout: 8000 };
 /** Core's identity as a real core answered it (the captured fixture). */
@@ -1042,12 +1043,12 @@ describe("a 401 while the startup read of the session is still out", () => {
 });
 
 /**
- * A page that read A, then, in this order: the socket's check (`check`, answered with `checkShows`),
- * a read of core's identity (answered 401), and an ordinary read of the session (answered B), each
- * held until the test answers it. Requests sent after them get no answer (core out of reach), so
- * the page decides from these replies alone.
+ * Settings → Password, after the page read session A, then sent, in this order: the socket's check
+ * (answered with `check`: a session, or no answer), a read of core's identity (answered 401), and
+ * an ordinary read of the session (answered B), each held until the test answers it. Requests sent
+ * after them are answered `later` (B, or no answer: core out of reach).
  */
-async function replyOrder(checkShows: typeof SESSION, extra: Parameters<typeof mockApi>[0] = []) {
+async function replyOrder(check: typeof SESSION | "offline", later: "B" | "offline" = "offline", extra: Parameters<typeof mockApi>[0] = []) {
   const SESSION_B = { ...SESSION, created_at: "2026-11-24T02:30:00.000000Z", expires_at: "2026-11-24T14:30:00.000000Z" };
   const held: Record<string, () => void> = {};
   let phase: "startup" | "holding" | "after" = "startup";
@@ -1055,6 +1056,7 @@ async function replyOrder(checkShows: typeof SESSION, extra: Parameters<typeof m
   const offline = () => {
     throw new TypeError("Failed to fetch");
   };
+  const after = () => (later === "B" ? SESSION_B : offline());
   mockApi([
     ...extra,
     {
@@ -1063,8 +1065,9 @@ async function replyOrder(checkShows: typeof SESSION, extra: Parameters<typeof m
       refuses: true,
       body: (c: Call) => {
         if (phase === "startup") return SESSION;
-        if (phase === "after") return offline();
-        if (c.query.get("activity") === "false") return new Promise((resolve) => (held.check = () => resolve(checkShows)));
+        if (phase === "after") return after();
+        if (c.query.get("activity") === "false")
+          return new Promise((resolve, reject) => (held.check = () => (check === "offline" ? reject(new TypeError("Failed to fetch")) : resolve(check))));
         return new Promise((resolve) => (held.read = () => resolve(SESSION_B)));
       },
     },
@@ -1075,11 +1078,11 @@ async function replyOrder(checkShows: typeof SESSION, extra: Parameters<typeof m
       body: () => {
         if (identityReads++ === 0) return IDENTITY;
         if (phase === "holding") return new Promise((resolve) => (held.identity = () => resolve(expired())));
-        return offline();
+        return later === "B" ? IDENTITY : offline();
       },
     },
   ]);
-  const { queryClient } = renderApp("/system");
+  const { queryClient } = renderApp("/settings?tab=password");
   await screen.findByRole("button", { name: "Sign out" }, T);
   phase = "holding";
   act(() => socket().open());
@@ -1090,45 +1093,92 @@ async function replyOrder(checkShows: typeof SESSION, extra: Parameters<typeof m
   act(() => void queryClient.invalidateQueries({ queryKey: qk.session }));
   await waitFor(() => expect(held.read).toBeDefined(), T);
   phase = "after";
-  return { queryClient, SESSION_B, answer: async (name: "check" | "identity" | "read") => act(async () => held[name]!()) };
+  // Whether the sign-in dialog was showing after each reply, in order.
+  const shown: boolean[] = [];
+  const dialog = () => screen.queryByRole("dialog", { name: "Your session ended" });
+  return {
+    queryClient,
+    SESSION_B,
+    shown,
+    dialog,
+    answer: async (name: "check" | "identity" | "read") => {
+      await act(async () => held[name]!());
+      await new Promise((r) => setTimeout(r, 50));
+      shown.push(dialog() !== null);
+    },
+    /** What Settings shows as this browser's sign-in start. */
+    signedIn: () => (screen.getByText("This browser's sign-in").closest("section") as HTMLElement).textContent,
+  };
 }
 
-describe("a 401 between a check and a read of the session, replies in either order", () => {
+describe("a 401 between a check and a read of the session, Settings open", () => {
   const SESSION_C = { ...SESSION, created_at: "2026-11-24T03:00:00.000000Z", expires_at: "2026-11-24T15:00:00.000000Z" };
   const settle = () => new Promise((r) => setTimeout(r, 400));
+  const orders = [
+    ["identity", "check", "read"],
+    ["identity", "read", "check"],
+    ["check", "identity", "read"],
+    ["read", "identity", "check"],
+    ["check", "read", "identity"],
+    ["read", "check", "identity"],
+  ] as const;
+  /** Once shown, the dialog stays until the page is signed in for good: it never closes and opens again. */
+  const noFlash = (shown: boolean[]) => expect(shown.join()).not.toMatch(/true,false(,false)*,true/);
 
-  it.each([
-    ["the check, then the read", ["identity", "check", "read"] as const],
-    ["the read, then the check", ["identity", "read", "check"] as const],
-  ])("both show B: the 401 concerned B, and the page ends signed out showing B (%s)", async (_, order) => {
+  it.each(orders)("the check and the read both show B: replies %s, %s, %s", async (...order) => {
     const r = await replyOrder({ ...SESSION, created_at: "2026-11-24T02:30:00.000000Z", expires_at: "2026-11-24T14:30:00.000000Z" });
     for (const name of order) await r.answer(name);
     await settle();
-    expect(screen.getByRole("dialog", { name: "Your session ended" })).toBeInTheDocument();
+    // The 401 concerned B whenever it arrived before the read showed B (else it is checked with
+    // core, which can't be reached here).
+    expect(r.dialog() !== null).toBe(order.indexOf("identity") < order.indexOf("read"));
     expect(r.queryClient.getQueryData(qk.session)).toEqual(r.SESSION_B);
+    noFlash(r.shown);
   });
 
-  it.each([
-    ["the check, then the read", ["identity", "check", "read"] as const],
-    ["the read, then the check", ["identity", "read", "check"] as const],
-  ])("the check shows C, the read B: B replaced it, and the page ends signed in showing B (%s)", async (_, order) => {
+  it.each(orders)("the check shows C, the read B: B replaced it, signed in: replies %s, %s, %s", async (...order) => {
     const r = await replyOrder(SESSION_C);
     for (const name of order) await r.answer(name);
     await settle();
-    expect(screen.queryByRole("dialog", { name: /Sign in to Picket|Your session ended/ })).toBeNull();
+    expect(r.dialog()).toBeNull();
     expect(r.queryClient.getQueryData(qk.session)).toEqual(r.SESSION_B);
-    expect(screen.getByRole("button", { name: "Sign out" })).toBeVisible();
+    expect(r.signedIn()).toContain(formatTime(r.SESSION_B.created_at));
+    noFlash(r.shown);
   });
 
-  it("a sign-out made after the read signed the page in stays one when the check replies", async () => {
+  it("the read shows B before the earlier check answers: the page stays out until the check gets no answer", async () => {
+    const r = await replyOrder("offline");
+    await r.answer("identity");
+    await r.answer("read");
+    expect(r.dialog()).not.toBeNull();
+    await r.answer("check");
+    await settle();
+    expect(r.dialog()).toBeNull();
+    expect(r.signedIn()).toContain(formatTime(r.SESSION_B.created_at));
+  });
+
+  it("a read sent after the 401 arrived signs the page in at once; the earlier check showing B later changes nothing", async () => {
+    const r = await replyOrder({ ...SESSION, created_at: "2026-11-24T02:30:00.000000Z", expires_at: "2026-11-24T14:30:00.000000Z" }, "B");
+    await r.answer("identity");
+    await act(() => r.queryClient.invalidateQueries({ queryKey: qk.session }).catch(() => undefined));
+    await waitFor(() => expect(r.dialog()).toBeNull(), T);
+    await r.answer("read");
+    await r.answer("check");
+    await settle();
+    expect(r.dialog()).toBeNull();
+    expect(r.signedIn()).toContain(formatTime(r.SESSION_B.created_at));
+  });
+
+  it("a sign-out made after a fresh read signed the page in stays one when the earlier check replies", async () => {
     const user = userEvent.setup();
-    const r = await replyOrder({ ...SESSION, created_at: "2026-11-24T02:30:00.000000Z", expires_at: "2026-11-24T14:30:00.000000Z" }, [
+    const r = await replyOrder({ ...SESSION, created_at: "2026-11-24T02:30:00.000000Z", expires_at: "2026-11-24T14:30:00.000000Z" }, "B", [
       { method: "DELETE", path: "/session", refuses: true, body: () => reply(204, undefined) },
     ]);
     await r.answer("identity");
-    await r.answer("read");
+    await act(() => r.queryClient.invalidateQueries({ queryKey: qk.session }).catch(() => undefined));
     await user.click(await screen.findByRole("button", { name: "Sign out" }, T));
     expect(await screen.findByRole("dialog", { name: "Sign in to Picket" }, T)).toBeInTheDocument();
+    await r.answer("read");
     await r.answer("check");
     await settle();
     expect(screen.getByRole("dialog", { name: "Sign in to Picket" })).toBeInTheDocument();

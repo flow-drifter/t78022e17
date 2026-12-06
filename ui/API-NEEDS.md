@@ -1142,7 +1142,10 @@ end.
   already signed in again by that read is signed out again, and the result follows the order the
   requests were sent in, not the order their replies came. When the page is signed in again, the
   view that showed the replacement stays its session view even if the re-read that follows gets no
-  answer.
+  answer. While a read of the session sent before that `401` (an ordinary read or the page's own
+  check) is still out and may show it concerned the same session, the page stays signed out rather
+  than opening and closing again. It opens once that read shows another session or gets no answer,
+  or at once on a read sent after the `401` arrived.
 - Sign-in, password change and sign-out change the session cookie. A tab sends them one at a
   time, in the order asked, and applies each one's outcome to the page before sending the next,
   so a late answer never overrides a later change (`api/session.ts` `changeCookie`).

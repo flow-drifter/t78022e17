@@ -215,6 +215,8 @@ const RETIRED: unique symbol = Symbol("retired");
  * A deliberate state change (a sign-out, a sign-in) clears it.
  */
 interface Lock {
+  /** Last request already sent when the 401 arrived. */
+  receivedThrough: number;
   /** When the 401's request was sent. */
   seq: number;
   /** What it signed the page out as. */
@@ -232,6 +234,19 @@ let lock: Lock | null = null;
  * cookie change made here, a newer lock and a reset end it.
  */
 let released: Lock | null = null;
+
+/**
+ * Reads of the session still out (ordinary and the page's own checks), by when they were sent.
+ * One sent between a lock's known view and its 401 may still tell which session that 401
+ * concerned: until it settles, only fresh evidence releases the lock (`unlockReplacement`).
+ */
+const readsOut = new Set<number>();
+
+/** Whether a read that could still tell which session `l`'s 401 concerned is out. */
+function evidenceOut(l: Lock): boolean {
+  for (const sent of readsOut) if (sent >= l.aboutSeq && sent <= l.seq) return true;
+  return false;
+}
 
 /** Newer evidence from before `l`'s 401 tells which session that 401 concerned. Returns whether it did. */
 function refine(l: Lock | null, sentAt: number, view: SessionView | null): boolean {
@@ -255,6 +270,7 @@ function setState(next: SessionState) {
 
 /** A 401's code, from a request sent at `sentAt` (Infinity: order unknown), signs the page out. */
 function apply(code: string, sentAt: number) {
+  const receivedThrough = seq;
   const was = state;
   if (code === "session_expired") setState("expired");
   // A page that held a session and lost it keeps saying so: a later answer may say only
@@ -264,7 +280,7 @@ function apply(code: string, sentAt: number) {
   // The newest such 401 is what a later view must come after, and the session it concerned is
   // what that view must differ from. A sign-out made here (no lock) stays one.
   if (was === "ok" || (lock !== null && sentAt >= lock.seq)) {
-    lock = { seq: sentAt, state, about: current, aboutSeq: currentSeq };
+    lock = { seq: sentAt, receivedThrough, state, about: current, aboutSeq: currentSeq };
     released = null;
   }
 }
@@ -280,7 +296,12 @@ const sameSession = (a: Partial<SessionView>, b: Partial<SessionView>) => a.user
  */
 function unlockReplacement() {
   if (lock && currentSeq > lock.seq && lock.about && current && !sameSession(lock.about, current)) {
-    released = lock;
+    // Evidence from a request sent after the 401 arrived is fresh: it settles the question. Older
+    // evidence waits for any earlier read still out, which may show the 401 concerned this very
+    // session: the page stays signed out meanwhile, rather than opening and closing again.
+    const fresh = currentSeq > lock.receivedThrough;
+    if (!fresh && evidenceOut(lock)) return;
+    released = fresh ? null : lock;
     lock = null;
     setState("ok");
   }
@@ -336,6 +357,20 @@ export const session = {
   },
   /** Taken as a request is sent (api/http.ts): its place in the order of this page's requests. */
   mark: (): SessionMark => ({ seq: ++seq, ends }),
+  /**
+   * Notes a read of the session sent with `mark` as out, until the returned function is called
+   * (once it settled: answered, failed, cancelled, or no longer awaited). Its view is noted
+   * (`noteSessionView`) before that; then the page decides whether a lock it held back is released.
+   */
+  trackRead(mark: SessionMark): () => void {
+    const sent = mark.seq;
+    const started = lifetime;
+    readsOut.add(sent);
+    return () => {
+      if (started !== lifetime || !readsOut.delete(sent)) return;
+      unlockReplacement();
+    };
+  },
   /**
    * Whether what a request (a sign-out's) was sent with is still this browser's session: no
    * cookie was revealed since that a later request carried first (a change made here after it, a
@@ -453,35 +488,44 @@ export const session = {
           // This check covers every ask so far; one that comes after it is sent needs another round.
           confirmAgain = false;
           const mark = session.mark();
+          const untrack = session.trackRead(mark);
           const asked = (async () => mine.ask())().catch((): Confirmation => null);
           const answer = await unlessRetired(mine, asked);
-          // A retired owner's answer changes nothing, its pacing included.
-          if (answer === RETIRED || stale()) return finish("unknown");
-          checked(mine);
-          if (answer === null) {
-            outcome = "unknown";
-          } else if ("ended" in answer) {
-            if (decisive(mark)) {
-              apply(answer.ended, mark.seq);
-              outcome = "ended";
-            } else {
-              // A change made meanwhile: what it ended is unclear; ask again after it.
-              confirmAgain = askedAgain() || mark.seq >= cookieFrom;
+          // A retired owner's answer changes nothing, its pacing included; nor does its read wait.
+          if (answer === RETIRED || stale()) {
+            untrack();
+            return finish("unknown");
+          }
+          try {
+            checked(mine);
+            if (answer === null) {
               outcome = "unknown";
-            }
-          } else if (noteSessionView(answer.view, mark)) {
-            const view = current;
-            // A listener that asks again (re-entering `confirm`) gets another round; one that
-            // fails doesn't stop the others or the run.
-            if (view)
-              for (const fn of [...mine.views]) {
-                try {
-                  fn(view);
-                } catch (e) {
-                  console.error(e);
-                }
+            } else if ("ended" in answer) {
+              if (decisive(mark)) {
+                apply(answer.ended, mark.seq);
+                outcome = "ended";
+              } else {
+                // A change made meanwhile: what it ended is unclear; ask again after it.
+                confirmAgain = askedAgain() || mark.seq >= cookieFrom;
+                outcome = "unknown";
               }
-            outcome = "ok";
+            } else if (noteSessionView(answer.view, mark)) {
+              const view = current;
+              // A listener that asks again (re-entering `confirm`) gets another round; one that
+              // fails doesn't stop the others or the run.
+              if (view)
+                for (const fn of [...mine.views]) {
+                  try {
+                    fn(view);
+                  } catch (e) {
+                    console.error(e);
+                  }
+                }
+              outcome = "ok";
+            }
+          } finally {
+            // The check settled: its view is noted; then whether a held-back lock is released.
+            untrack();
           }
           if (!askedAgain()) return finish(outcome);
         }
@@ -497,9 +541,9 @@ export const session = {
     if (confirmingTicket === ticket) confirming = promise;
     return promise;
   },
-  /** What checks wait for now: retirement subscriptions and cookie-change waiters (tests). */
-  pendingWaits(): { retire: number; settled: number } {
-    return { retire: owner?.onRetire.size ?? 0, settled: settledWaiters.size };
+  /** What checks wait for now: retirement subscriptions, cookie-change waiters, reads of the session out (tests). */
+  pendingWaits(): { retire: number; settled: number; reads: number } {
+    return { retire: owner?.onRetire.size ?? 0, settled: settledWaiters.size, reads: readsOut.size };
   },
   /** Resolves once no cookie change and no check of the session is out (tests). */
   async idle(): Promise<void> {
@@ -520,6 +564,7 @@ export const session = {
     replaceOwner(null);
     lock = null;
     released = null;
+    readsOut.clear();
     confirming = null;
     confirmingFor = null;
     confirmingTicket = null;
@@ -579,6 +624,7 @@ export function noteSessionView(view: unknown, mark?: SessionMark): boolean {
   if (before !== null && !same) newCookie(sentAt);
   current = shown;
   currentSeq = sentAt;
+  if (shown && released && sentAt > released.receivedThrough) released = null;
   unlockReplacement();
   relockIfSameSession(refined);
   return true;
