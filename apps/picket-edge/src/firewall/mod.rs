@@ -1069,8 +1069,12 @@ impl FwClient {
             if *res == OpResult::Ok && !repaired {
                 sh.settle(&op.key, op.tag);
             }
+            // The flight leaves `inflight`, and its ack's owner is decided, under the inflight lock,
+            // which every observation of the table holds ([`Self::observe`]): one made meanwhile
+            // has reached the flight, or comes after the decision.
+            let mut held = Some(self.inflight());
             let mut flight = match op.record {
-                Some(_) => self.inflight().remove(&op.key),
+                Some(_) => held.as_mut().and_then(|g| g.remove(&op.key)),
                 None => None,
             };
             let reserved = op
@@ -1087,7 +1091,11 @@ impl FwClient {
                 let mut dns_owner = flight.as_ref().map_or(r.dns_owner, |f| f.dns_owner);
                 let revoked = flight.as_ref().is_some_and(|f| f.revoked);
                 let seen = flight.as_ref().and_then(|f| f.seen);
-                let (current, from_flight) = op.key.src.map_or((None, false), |ip| self.ack_owner(&ip, seen));
+                let (current, from_flight) = op
+                    .key
+                    .src
+                    .zip(held.as_mut())
+                    .map_or((None, false), |(ip, fl)| self.ack_owner(fl, &ip, seen));
                 let mut stale = revoked;
                 if let (Some(ip), Some(mac)) = (op.key.src, current) {
                     let owner = owner_of_mac(&mac);
@@ -1109,6 +1117,7 @@ impl FwClient {
                         self.saw_since(ip, mac, since);
                     }
                 }
+                drop(held.take());
                 // An unreserved flight relied on the map's charge for the key. If that entry went
                 // away (or lapsed under another owner) while the ensure was out, recording it
                 // would charge the key again without a room check.
@@ -1195,6 +1204,7 @@ impl FwClient {
                     }
                 }
             }
+            drop(held);
             if confirmed && repaired {
                 confirmed = false;
                 if let Some(secs) = sh.live(&op.key, now).map(|e| e.exp() - now) {
@@ -1418,9 +1428,8 @@ impl FwClient {
         // another MAC still removes it (it's not adopted after a known move). The table is
         // read as one observation ([`Self::observe`]), which the address's other flights get.
         if let Some(src) = k.src
-            && let (Some(current), at) = self.observe(src, false)
+            && let (Some(current), at) = self.observe(inf, src, false)
         {
-            Self::share_sighting(inf, src, current, at);
             if owner_of_mac(&current) != owner {
                 a.failed.push((ip, FwRefusal::AddressChanged));
                 return false;
@@ -1898,19 +1907,17 @@ impl FwClient {
     /// answer's ack) keeps its owner known after it ages out, a move the watch missed included.
     pub(crate) fn owner_mac(&self, ip: &IpAddr) -> Option<crate::neighbours::Mac> {
         let ip = ip.to_canonical();
-        match self.observe(ip, true) {
-            (Some(mac), _) => Some(mac),
-            (None, _) => self.last_owner(&ip),
-        }
+        let (mac, _) = self.observe(&mut self.inflight(), ip, true);
+        mac.or_else(|| self.last_owner(&ip))
     }
 
     /// The owner an answer's ack is checked against: [`Self::owner_mac`], except that for an
     /// address out of the table the owner the answer's flight saw it with (`seen`, with the
     /// `sightings` count then) goes ahead of a last-seen record made before it, and of the
     /// watch's record. Also says whether the flight's owner was taken.
-    fn ack_owner(&self, ip: &IpAddr, seen: Option<(Mac, u64)>) -> (Option<Mac>, bool) {
+    fn ack_owner(&self, flights: &mut Flights, ip: &IpAddr, seen: Option<(Mac, u64)>) -> (Option<Mac>, bool) {
         let ip = ip.to_canonical();
-        if let (Some(mac), _) = self.observe(ip, true) {
+        if let (Some(mac), _) = self.observe(flights, ip, true) {
             return (Some(mac), false);
         }
         let last = self
@@ -1991,15 +1998,15 @@ impl FwClient {
     /// Reads the owner the neighbour table has for `ip` as one observation, and records it as
     /// seen: its order is taken and the table read under the `last_seen` lock, so no other
     /// observation comes between the two, and observations are ordered as their reads are (one
-    /// that reads the table later always comes out the newer). Off the query path (`off_path`)
-    /// the record may grow, and the observation also goes to the address's pending flights
-    /// ([`Self::share_sighting`], once `last_seen` is released: `inflight` is locked before it),
-    /// so their acks have it however the record fares; the caller mustn't hold `inflight`. On
-    /// the query path, a new address takes only the room the map keeps spare
-    /// ([`SIGHTING_ROOM`]), and isn't recorded with none left; the caller, holding `inflight`,
-    /// shares the observation itself. Returns the owner read, if any, and the observation's
-    /// order.
-    fn observe(&self, ip: IpAddr, off_path: bool) -> (Option<Mac>, u64) {
+    /// that reads the table later always comes out the newer). The observation also goes to the
+    /// address's pending flights ([`Self::share_sighting`]), whose acks are thereby checked
+    /// against it however the record fares. The caller holds the inflight lock (`flights`,
+    /// taken before `last_seen` as the lock order has it) throughout, as an ack's ownership
+    /// decision does ([`Self::complete`]), so no ack is decided between the record and the
+    /// sharing. Off the query path (`off_path`) the record may grow; on it, a new address takes
+    /// only the room the map keeps spare ([`SIGHTING_ROOM`]), and isn't recorded with none left.
+    /// Returns the owner read, if any, and the observation's order.
+    fn observe(&self, flights: &mut Flights, ip: IpAddr, off_path: bool) -> (Option<Mac>, u64) {
         let (mac, at) = {
             let mut g = self.last_seen.lock().unwrap_or_else(|p| p.into_inner());
             let at = self.next_sighting();
@@ -2016,8 +2023,8 @@ impl FwClient {
             }
             (mac, at)
         };
-        if off_path && let Some(mac) = mac {
-            Self::share_sighting(&mut self.inflight(), ip, mac, at);
+        if let Some(mac) = mac {
+            Self::share_sighting(flights, ip, mac, at);
         }
         (mac, at)
     }
@@ -2413,7 +2420,7 @@ impl FwClient {
             // Serialize the authoritative owner read with grants and cleanup. A new
             // owner's grant cannot land between this read and removal of old access. The read
             // is an observation ([`Self::observe`]).
-            let (now_mac, at) = self.observe(ip, true);
+            let (now_mac, at) = self.observe(&mut self.inflight(), ip, true);
             let mac = now_mac.unwrap_or(mac);
             let owner_text = crate::neighbours::format_mac(&mac);
             let owner = owner_of(&owner_text);
@@ -5549,6 +5556,40 @@ mod tests {
         assert!(dns_granted(&c, &k2, &m));
     }
 
+    /// An ack's own observation of the table runs under the inflight lock, which the ack holds
+    /// from taking its flight out of the map through its ownership decision: an observation
+    /// elsewhere (which holds the same lock) either reached the flight first or comes after.
+    #[tokio::test]
+    async fn an_acks_owner_is_decided_under_the_inflight_lock() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let b = [0x02, 0, 0, 0, 0, 2];
+        let k = pkey("192.168.1.50", "100.100.100.100");
+        let ip = k.src.unwrap();
+        c.neighbours.replace(&[(ip, b)]);
+        let pause = Arc::new(Notify::new());
+        f.st().pause_ensure = Some(Arc::clone(&pause));
+        let answer = {
+            let c = Arc::clone(&c);
+            tokio::spawn(async move { ensure_mac(&c, ip, b, k.dst, 600).await })
+        };
+        assert!(until(Duration::from_secs(5), || !ops_on(&f, &k).is_empty()).await);
+        let held = Arc::new(AtomicBool::new(false));
+        let hook = {
+            let (c, held) = (Arc::clone(&c), Arc::clone(&held));
+            Box::new(move || held.store(c.inflight.try_lock().is_err(), Relaxed))
+        };
+        *c.between_order_and_read.lock().unwrap() = Some(hook);
+        pause.notify_one();
+        answer.await.unwrap();
+        assert!(
+            held.load(Relaxed),
+            "the ack's owner is decided outside the inflight lock"
+        );
+        assert!(dns_granted(&c, &k, &b));
+    }
+
     /// A lookup off the query path (a grant's ownership check) that finds a move the watch
     /// missed gives it to the address's pending flights too: with its record then evicted and
     /// the address out of the table, an earlier answer's ack is still refused.
@@ -5589,7 +5630,9 @@ mod tests {
 
     /// An observation takes its order and reads the table under the last-seen lock, so no other
     /// observation (an answer's, a lookup's, the watch's) comes between the two: observations
-    /// are ordered as their reads are. A move landing between them is what the read finds.
+    /// are ordered as their reads are. A move landing between them is what the read finds. The
+    /// inflight lock is held too, as an ack's ownership decision holds it, so no ack is decided
+    /// between the record and the sharing with the address's flights.
     #[tokio::test]
     async fn an_observation_takes_its_order_and_reads_the_table_as_one() {
         let f = fake(Duration::ZERO);
@@ -5602,7 +5645,10 @@ mod tests {
         let hook = {
             let (c, held) = (Arc::clone(&c), Arc::clone(&held));
             Box::new(move || {
-                held.store(c.last_seen.try_lock().is_err(), Relaxed);
+                held.store(
+                    c.last_seen.try_lock().is_err() && c.inflight.try_lock().is_err(),
+                    Relaxed,
+                );
                 c.neighbours.replace(&[(ip, m)]);
             })
         };
@@ -5610,7 +5656,7 @@ mod tests {
         assert_eq!(c.owner_mac(&ip), Some(m));
         assert!(
             held.load(Relaxed),
-            "the order is taken outside the last-seen lock"
+            "the order is taken outside the last-seen and inflight locks"
         );
         let at = c.sightings.load(std::sync::atomic::Ordering::SeqCst);
         assert_eq!(c.last_seen.lock().unwrap().get(&ip), Some(&(m, at)));
