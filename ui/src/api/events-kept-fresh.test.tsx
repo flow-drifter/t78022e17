@@ -140,7 +140,7 @@ describe("views kept fresh only by events read once more when the event socket f
     const file = JSON.stringify(qk.manualFile("manual-block"));
     expect(marked.has(file)).toBe(true);
     expect(keys.filter((k) => keptByEvents(k)).map((k) => JSON.stringify(k))).toEqual(keys.map((k) => JSON.stringify(k)).filter((k) => marked.has(k) && k !== file));
-    // Not a backtest (read only when Run asks), a manual feed's file or an alert's evidence (their pages decide).
-    expect([qk.provider("hagezi", "backtest"), qk.manualFile("manual-block"), qk.alertEvidence(7)].map((k) => keptByEvents(k))).toEqual([false, false, false]);
+    // Not a backtest (read only when Run asks), a manual feed's file or recovery fallback, or an alert's evidence (their pages decide).
+    expect([qk.provider("hagezi", "backtest"), qk.manualFile("manual-block"), qk.manualFileRecovery("manual-block"), qk.alertEvidence(7)].map((k) => keptByEvents(k))).toEqual([false, false, false, false]);
   });
 });

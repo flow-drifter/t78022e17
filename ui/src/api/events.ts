@@ -97,7 +97,8 @@ export function parseEvent(raw: unknown): UiEvent | null {
  * one keeps its earlier state, marked stale.
  */
 export function invalidateAll(qc: QueryClient) {
-  const notManualFile = (q: { queryKey: readonly unknown[] }) => q.queryKey[0] !== qk.manualFile("")[0];
+  const notManualFile = (q: { queryKey: readonly unknown[] }) =>
+    q.queryKey[0] !== qk.manualFile("")[0] && q.queryKey[0] !== qk.manualFileRecovery("")[0];
   void qc.cancelQueries({ predicate: notManualFile }, { silent: true });
   void qc.invalidateQueries({ predicate: notManualFile });
   markClosedFilesStale(qc);
@@ -157,7 +158,10 @@ export function invalidateFresh(qc: QueryClient, filters: QueryFilters | QueryFi
  */
 export function resync(qc: QueryClient, replaced = false) {
   invalidateAll(qc);
-  if (replaced) qc.removeQueries({ queryKey: qk.manualFile("").slice(0, 1), type: "inactive" });
+  if (replaced) {
+    qc.removeQueries({ queryKey: qk.manualFile("").slice(0, 1), type: "inactive" });
+    qc.removeQueries({ queryKey: qk.manualFileRecovery("").slice(0, 1), type: "inactive" });
+  }
   for (const l of listeners) l({ type: "resync", data: replaced ? { replaced: true } : null });
 }
 

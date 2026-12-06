@@ -11,15 +11,16 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { ApiError, errorMessage, hasIssues } from "@/api/errors";
+import { isReplaced, useUiEvent } from "@/api/events";
 import { request } from "@/api/http";
 import { downloadCap, invalidateConfig, qk } from "@/api/queries";
-import type { FeedDef, Imported } from "@/api/types";
+import type { FeedDef, FeedFile, Imported } from "@/api/types";
 import { formatBytes, formatCompact } from "@/lib/format";
 import { EMPTY_SOURCE, HEAD_BYTES, KIND_LABEL, declaresSettings, hasSource, importBody, importSizeProblem, inspectFile, inspectImport, type DeclaredSettings, type ImportSourceValue } from "@/lib/import-file";
 import { CATEGORY, FEED_FORMAT, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { declaredDomainsAs, importBaseVersion, importIntoQuery, importMismatch } from "./data";
-import { pageWrite, recordSave, setRecoveryBase, type Line } from "./manual-line";
+import { getRecoveryBase, pageWrite, recordSave, replaceRecoveryBase, type Line } from "./manual-line";
 
 /** The settings an export declares, as the form shows them (feeds.md §4). */
 export function DeclaredView({ d }: { d: DeclaredSettings }) {
@@ -174,7 +175,11 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
   const [src, setSrc] = React.useState<ImportSourceValue>(EMPTY_SOURCE);
   const [mode, setMode] = React.useState<"replace" | "merge">(manual ? "replace" : "merge");
   const [failed, setFailed] = React.useState<string | null>(null);
+  const [retryFresh, setRetryFresh] = React.useState(false);
   const kind = src.info?.kind ?? "list";
+  useUiEvent((ev) => {
+    if (isReplaced(ev)) setRetryFresh(false);
+  });
   const m = useMutation({
     mutationFn: async () => {
       setFailed(null);
@@ -192,13 +197,20 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
       return pageWrite(
         line,
         async () => {
-          const base = await importBaseVersion(qc, id, line);
+          const base = await importBaseVersion(qc, id, line, retryFresh);
           const { body, kind: sent } = await importBody(src);
           return request<Imported>("POST", `/feeds/${encodeURIComponent(id)}/import`, { query: { mode, base_version: base ?? undefined, ...importIntoQuery(sent, feed) }, body });
         },
         (r) => {
-          const hadError = !!qc.getQueryState(qk.manualFile(id))?.error;
-          if (r.changed && r.version) {
+          const state = qc.getQueryState<FeedFile | null>(qk.manualFile(id));
+          const hadRecovery = getRecoveryBase(line) !== null || (state?.data === undefined && !!state?.error);
+          const hadError = hadRecovery || !!state?.error;
+          if (hadRecovery && r.version) {
+            replaceRecoveryBase(line, null);
+            qc.removeQueries({ queryKey: qk.manualFileRecovery(id), exact: true });
+            void qc.resetQueries({ queryKey: qk.manualFile(id), exact: true });
+            if (r.changed) recordSave(line, { version: r.version, at: r.saved_at ?? null, content: null });
+          } else if (r.changed && r.version) {
             void qc.invalidateQueries({ queryKey: qk.manualFile(id), refetchType: hadError ? "active" : "none" });
             recordSave(line, { version: r.version, at: r.saved_at ?? null, content: null });
           } else if (hadError && r.version) {
@@ -227,10 +239,12 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
     },
     onError: (e) => {
       if (manual && e instanceof ApiError && e.status === 409) {
-        // A stale base_version (api.md §7): the cached file (or recovery base) is older than
-        // core's; the next try reads the current version again.
-        setRecoveryBase(line, null);
-        void qc.invalidateQueries({ queryKey: qk.manualFile(id), refetchType: "none" });
+        // A stale base_version (api.md §7): the next try inside this dialog reads core's current
+        // version without unpinning or disturbing a recovery screen behind the dialog.
+        setRetryFresh(true);
+        if (getRecoveryBase(line) === null) {
+          void qc.invalidateQueries({ queryKey: qk.manualFile(id), refetchType: "none" });
+        }
         setFailed("The file changed since this page read it (a save, an import or an append elsewhere). Import again to use the current file.");
         return;
       }
@@ -277,6 +291,7 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
             value={src}
             onChange={(v) => {
               setSrc(v);
+              setRetryFresh(false);
               setFailed(null);
               m.reset();
             }}

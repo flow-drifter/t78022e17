@@ -33,6 +33,19 @@ export interface SaveNotice {
 }
 
 /**
+ * The unreadable file metadata displayed on the recovery screen: pinned once shown so background
+ * `/file` or `/status` reads cannot silently advance the displayed version or `base_version` for
+ * direct replacement or `Import… -> Replace` until an explicit reload/retry, a successful save or
+ * import, or a genuine instance replacement (`replaced`).
+ */
+export interface RecoveryBase {
+  version: string;
+  saved_at: string | null;
+  size: number | null;
+  message: string;
+}
+
+/**
  * What a manual feed's page knows of its saves: the newest one, and the page's writes in flight.
  * Held by the feed's page, so an editor reopened on another tab (even while a save is in flight)
  * still knows it, and dropped with the page.
@@ -55,18 +68,12 @@ export interface Line {
   replacements: Set<(reread: boolean) => void>;
   /** Replacements so far (`replaced`): a read that lands in a later era than it was sent in is of what a recovery replaced. */
   era: number;
-  /**
-   * The unreadable file's version displayed on the recovery screen: retained for `Import… -> Replace`
-   * across concurrent saves until explicitly reloaded, cleared on a 409 retry, or superseded by a
-   * readable file or instance recovery.
-   */
-  recoveryBase: string | null;
 }
 
 export { timeOrder };
 
 export function createLine(): Line {
-  return { newest: null, writes: 0, listeners: new Set(), rechecks: new Set(), recorded: 0, replacements: new Set(), era: 0, recoveryBase: null };
+  return { newest: null, writes: 0, listeners: new Set(), rechecks: new Set(), recorded: 0, replacements: new Set(), era: 0 };
 }
 
 /** True while nothing core reports can be of a write of the page whose answer hasn't arrived. */
@@ -132,21 +139,75 @@ export function recordSave(l: Line, n: SaveNotice): void {
   for (const f of [...l.listeners]) f(n);
 }
 
-/** Records or clears the unreadable file version currently displayed on the recovery screen. */
-export function setRecoveryBase(l: Line, version: string | null): void {
-  l.recoveryBase = version;
+interface RecoverySlot {
+  base: RecoveryBase | null;
+  listeners: Set<() => void>;
+}
+
+/** Per-page recovery base pinned by the recovery screen, scoped to each `Line` instance's lifetime. */
+const recoverySlots = new WeakMap<Line, RecoverySlot>();
+
+function recoverySlot(l: Line): RecoverySlot {
+  let slot = recoverySlots.get(l);
+  if (!slot) {
+    slot = { base: null, listeners: new Set() };
+    recoverySlots.set(l, slot);
+  }
+  return slot;
+}
+
+function notifyRecovery(slot: RecoverySlot): void {
+  for (const f of [...slot.listeners]) f();
+}
+
+/** The pinned unreadable-file recovery metadata for this feed page, or null when not in recovery. */
+export function getRecoveryBase(l: Line): RecoveryBase | null {
+  return recoverySlots.get(l)?.base ?? null;
+}
+
+/** Pins the unreadable file metadata once shown; ignores background reads while already pinned. */
+export function pinRecoveryBase(l: Line, base: RecoveryBase): boolean {
+  const slot = recoverySlot(l);
+  if (slot.base !== null) return false;
+  slot.base = base;
+  notifyRecovery(slot);
+  return true;
+}
+
+/** Explicitly updates or clears the pinned recovery base (reload, successful replace/import, or instance replacement). */
+export function replaceRecoveryBase(l: Line, base: RecoveryBase | null): void {
+  const slot = recoverySlot(l);
+  slot.base = base;
+  notifyRecovery(slot);
+}
+
+/** Subscribes to changes in this line's pinned recovery base (for `React.useSyncExternalStore`). */
+export function subscribeRecoveryBase(l: Line, cb: () => void): () => void {
+  const slot = recoverySlot(l);
+  slot.listeners.add(cb);
+  return () => {
+    slot.listeners.delete(cb);
+  };
 }
 
 /**
  * A recovery replaced core's data (decision record 0240): core keeps a recovered file's own save time, which
  * can be older than saves the page knew, so the newest save it knew of is forgotten, and a new era
- * begins (reads sent before it are discarded as they land). Each open editor reads the file and
- * takes its save (an editor opened later reads it anyway: closed editors' cached files are
- * dropped, api/events.ts `resync`).
+ * begins (reads sent before it are discarded as they land). Each open editor (normal or recovery)
+ * reads the file and updates or preserves its draft; when no editor is mounted, any pinned recovery
+ * base is dropped so the next open reads the recovered instance fresh (closed editors' cached files
+ * are dropped in api/events.ts `resync`).
  */
 export function replaced(l: Line, reread = false): void {
   l.era++;
   l.newest = null;
-  l.recoveryBase = null;
+  if (l.replacements.size === 0) {
+    const slot = recoverySlots.get(l);
+    if (slot && slot.base !== null) {
+      slot.base = null;
+      notifyRecovery(slot);
+    }
+    return;
+  }
   for (const f of [...l.replacements]) f(reread);
 }

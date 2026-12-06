@@ -21,29 +21,34 @@ import { formatBytes, formatTime } from "@/lib/format";
 import { utf8Length } from "@/lib/text";
 import { feedRuns, fetchManualFile, rereadFileOut } from "./data";
 import { DISABLED_NOTICE } from "./import";
-import { learn, movedPast, pageWrite, placeable, recordSave, setRecoveryBase, timeOrder, type Line, type Save, type SaveNotice } from "./manual-line";
+import { getRecoveryBase, learn, movedPast, pageWrite, pinRecoveryBase, placeable, recordSave, replaceRecoveryBase, subscribeRecoveryBase, timeOrder, type Line, type RecoveryBase, type Save, type SaveNotice } from "./manual-line";
 import { UpdateResult } from "./updates";
-
-interface RecoveryMeta {
-  version: string;
-  saved_at: string | null;
-  size: number | null;
-}
 
 interface RecoveryCarry {
   feedId: string;
   waiting: Waiting | null;
   notice: string | null;
   said: { tone: "info" | "ok" | "failed"; text: string };
-  /** Document currently held in the recovery editor when PUT landed (includes in-flight edits). */
-  doc: Text;
-  /** Exact snapshot submitted to core (the clean baseline matching the saved version). */
-  clean: Text;
+  /** Document currently held in the recovery editor when transitioning (includes in-flight edits or drafts). */
+  doc?: Text;
+  /** Exact clean baseline matching the saved/original version. */
+  clean?: Text;
+  /** Explicit stale base (e.g. pre-recovery version when preserving a dirty draft across instance replacement). */
+  baseOverride?: FeedFile | null;
+  /** Version to display immediately in "The file changed elsewhere" banner on mount. */
+  elsewhere?: string | null;
+}
+
+interface RecoveryRetryResult {
+  loaded: boolean;
+  file: FeedFile | null;
+  meta: RecoveryBase | null;
+  error: unknown;
 }
 
 const saveOf = (f: FeedFile | null): Save => (f ? { version: f.version, at: f.saved_at } : { version: null, at: null });
 
-function unreadableMetaOf(error: unknown): RecoveryMeta | null {
+function unreadableMetaOf(error: unknown): RecoveryBase | null {
   if (!(error instanceof ApiError) || error.code !== "file_unreadable" || !error.details) return null;
   const { version, saved_at, size } = error.details;
   if (typeof version !== "string" || !version) return null;
@@ -51,6 +56,7 @@ function unreadableMetaOf(error: unknown): RecoveryMeta | null {
     version,
     saved_at: typeof saved_at === "string" && saved_at ? saved_at : null,
     size: typeof size === "number" && Number.isFinite(size) && size >= 0 ? size : null,
+    message: errorMessage(error),
   };
 }
 
@@ -93,63 +99,91 @@ const REPLACED_UNCHECKED = "An instance recovery replaced the file before this s
 export function ManualFileEditor({ feed, line }: { feed: FeedDef; line: Line }) {
   const id = feed.id ?? "";
   const [afterRecovery, setAfterRecovery] = React.useState<RecoveryCarry | null>(null);
+  const pinnedRecovery = React.useSyncExternalStore(
+    React.useCallback((cb) => subscribeRecoveryBase(line, cb), [line]),
+    () => getRecoveryBase(line),
+  );
   const file = useQuery<FeedFile | null>({
     queryKey: qk.manualFile(id),
     queryFn: ({ signal }) => fetchManualFile(id, signal),
     // Up to the download cap: read when the editor opens (again after the usual staleness, or
     // after a feed_run while it was closed, so a change made elsewhere shows) or when the editor
-    // asks; never on focus, on reconnect or by the events that refresh feed views (its key is
-    // outside the `feeds` prefix).
+    // asks; never on focus, on reconnect, on remount while recovery is pinned, or by the events
+    // that refresh feed views (its key is outside the `feeds` prefix).
+    enabled: pinnedRecovery === null,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   });
   const directRecovery = file.error ? unreadableMetaOf(file.error) : null;
-  const needsFallback = file.data === undefined && !!file.error && !directRecovery && isRecoverableReadError(file.error);
+  const needsFallback = pinnedRecovery === null && file.data === undefined && !!file.error && !directRecovery && isRecoverableReadError(file.error);
   const fallbackStatus = useQuery<FeedStatus>({
-    queryKey: [...qk.feed(id, "status"), "file-recovery"],
+    queryKey: qk.manualFileRecovery(id),
     queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/feeds/{id}/status", { params: { path: { id } }, signal })),
     enabled: needsFallback,
+    staleTime: Infinity,
     retry: false,
+    refetchOnMount: false,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   });
+  const observedRecovery = React.useMemo<RecoveryBase | null>(() => {
+    if (file.data !== undefined || !file.error || file.isFetching) return null;
+    if (directRecovery) return directRecovery;
+    if (needsFallback && !fallbackStatus.isFetching && fallbackStatus.data?.version) {
+      return {
+        version: fallbackStatus.data.version,
+        saved_at: fallbackStatus.data.saved_at ?? null,
+        size: null,
+        message: errorMessage(file.error),
+      };
+    }
+    return null;
+  }, [file.data, file.error, file.isFetching, directRecovery, needsFallback, fallbackStatus.isFetching, fallbackStatus.data]);
+
   React.useEffect(() => {
-    if (file.data !== undefined) {
-      setRecoveryBase(line, null);
+    if (pinnedRecovery === null && observedRecovery !== null) {
+      pinRecoveryBase(line, observedRecovery);
     }
-  }, [file.data, line]);
+  }, [line, pinnedRecovery, observedRecovery]);
+
+  const activeRecovery = pinnedRecovery ?? observedRecovery;
+  if (activeRecovery) {
+    return (
+      <ManualFileRecovery
+        key={id}
+        feed={feed}
+        line={line}
+        meta={activeRecovery}
+        onRecovered={setAfterRecovery}
+        onRetry={async (join) => {
+          const r = await file.refetch({ cancelRefetch: !join });
+          if (r.data !== undefined && !r.error) return { loaded: true, file: r.data, meta: null, error: null };
+          const direct = r.error ? unreadableMetaOf(r.error) : null;
+          if (direct) return { loaded: false, file: null, meta: direct, error: r.error };
+          if (r.error && isRecoverableReadError(r.error)) {
+            const sr = await fallbackStatus.refetch({ cancelRefetch: !join });
+            const meta = sr.data?.version
+              ? { version: sr.data.version, saved_at: sr.data.saved_at ?? null, size: null, message: errorMessage(r.error) }
+              : null;
+            return { loaded: false, file: null, meta, error: sr.error ?? r.error };
+          }
+          return { loaded: false, file: null, meta: null, error: r.error };
+        }}
+      />
+    );
+  }
   if (file.data === undefined) {
-    if (!file.error) return <LoadingState rows={8} />;
+    if (!file.error || file.isFetching) return <LoadingState rows={8} />;
     if (needsFallback && fallbackStatus.isPending) return <LoadingState rows={8} />;
-    const recovery: RecoveryMeta | null =
-      directRecovery ??
-      (needsFallback && fallbackStatus.data?.version
-        ? { version: fallbackStatus.data.version, saved_at: fallbackStatus.data.saved_at ?? null, size: null }
-        : null);
-    if (recovery) {
-      return (
-        <ManualFileRecovery
-          key={id}
-          feed={feed}
-          line={line}
-          error={file.error}
-          meta={recovery}
-          onRecovered={setAfterRecovery}
-          onRetry={async () => {
-            const r = await file.refetch();
-            if (r.data !== undefined && !r.error) return { loaded: true, version: null };
-            const direct = r.error ? unreadableMetaOf(r.error) : null;
-            if (direct) return { loaded: false, version: direct.version };
-            if (r.error && isRecoverableReadError(r.error)) {
-              const sr = await fallbackStatus.refetch();
-              return { loaded: false, version: sr.data?.version ?? null };
-            }
-            return { loaded: false, version: null };
-          }}
-        />
-      );
-    }
-    return <ErrorState error={file.error} onRetry={() => void file.refetch()} />;
+    return (
+      <ErrorState
+        error={file.error}
+        onRetry={() => {
+          void file.refetch();
+          if (needsFallback) void fallbackStatus.refetch();
+        }}
+      />
+    );
   }
   // Once open, a failed read never closes the editor (its text may be a draft): it says so above it.
   return (
@@ -174,23 +208,23 @@ export function ManualFileEditor({ feed, line }: { feed: FeedDef; line: Line }) 
 
 /**
  * Full-file replacement path when `GET feeds/{id}/file` fails to verify or read the stored blob on
- * disk. Never loads partial or unverified text into the editor; sends `PUT feeds/{id}/file` with
- * the authoritative `base_version` so optimistic concurrency (409) stays intact.
+ * disk. Never loads partial or unverified text into the editor; keeps the displayed base pinned
+ * across background invalidations and tab switches, sends `PUT feeds/{id}/file` with the pinned
+ * `base_version` so optimistic concurrency (409) stays intact, and preserves typed drafts across
+ * reloads and instance replacements.
  */
 function ManualFileRecovery({
   feed,
   line,
-  error,
   meta,
   onRecovered,
   onRetry,
 }: {
   feed: FeedDef;
   line: Line;
-  error: unknown;
-  meta: RecoveryMeta;
-  onRecovered: (carry: RecoveryCarry) => void;
-  onRetry: () => Promise<{ loaded: boolean; version: string | null }>;
+  meta: RecoveryBase;
+  onRecovered: (carry: RecoveryCarry | null) => void;
+  onRetry: (join?: boolean) => Promise<RecoveryRetryResult>;
 }) {
   const id = feed.id ?? "";
   const qc = useQueryClient();
@@ -200,40 +234,100 @@ function ManualFileRecovery({
   const [conflict, setConflict] = React.useState(false);
   const [reloading, setReloading] = React.useState(false);
   const [said, setSaid] = React.useState<{ tone: "info" | "ok" | "failed"; text: string } | null>(null);
+  const metaRef = React.useRef(meta);
+  const dirtyRef = React.useRef(dirty);
+  const reloadingRef = React.useRef(false);
+  const replacedPendingRef = React.useRef(false);
 
-  React.useEffect(() => {
-    setRecoveryBase(line, meta.version);
-  }, [line, meta.version]);
-
-  const doReload = async () => {
-    if (reloading) return;
+  const doReload = async (auto?: "replaced") => {
+    if (reloadingRef.current) {
+      if (auto === "replaced") replacedPendingRef.current = true;
+      return;
+    }
+    reloadingRef.current = true;
     setReloading(true);
-    const before = meta.version;
+    const era = line.era;
+    const before = metaRef.current;
+    const docBefore = editor.current?.doc();
     try {
-      const res = await onRetry();
+      const res = await onRetry(auto === "replaced");
+      const wasReplaced = auto === "replaced" || line.era !== era;
       if (res.loaded) {
-        setRecoveryBase(line, null);
+        qc.removeQueries({ queryKey: qk.manualFileRecovery(id), exact: true });
+        const currentDoc = editor.current?.doc() ?? Text.of([""]);
+        const isDirty = dirtyRef.current || (editor.current != null && docBefore != null && currentDoc !== docBefore);
+        if (wasReplaced) {
+          learn(line, saveOf(res.file));
+          if (isDirty) {
+            onRecovered({
+              feedId: id,
+              waiting: null,
+              notice: null,
+              said: { tone: "info", text: "An instance recovery replaced the file. Copy what you want to keep, then reload." },
+              doc: currentDoc,
+              clean: Text.of([""]),
+              baseOverride: { version: before.version, saved_at: before.saved_at ?? "", size: before.size ?? 0, content: "" },
+              elsewhere: res.file?.version ?? "none",
+            });
+          } else {
+            onRecovered({
+              feedId: id,
+              waiting: null,
+              notice: null,
+              said: { tone: "info", text: "An instance recovery replaced the file: reloaded." },
+            });
+          }
+        } else {
+          onRecovered(null);
+        }
+        replaceRecoveryBase(line, null);
         return;
       }
-      if (res.version) {
-        setRecoveryBase(line, res.version);
-      }
-      if (res.version && res.version !== before) {
-        setConflict(false);
-        setSaid({ tone: "info", text: `Reloaded current version ${res.version.slice(0, 16)}. Click Replace file to overwrite it.` });
-      } else if (res.version) {
-        setSaid({ tone: "info", text: "The stored file is still unreadable at the same version." });
+      if (res.meta) {
+        replaceRecoveryBase(line, res.meta);
+        if (wasReplaced) {
+          setConflict(false);
+          setSaid({ tone: "info", text: `An instance recovery replaced the file, and the recovered file (version ${res.meta.version.slice(0, 16)}) could not be read.` });
+        } else if (res.meta.version !== before.version) {
+          setConflict(false);
+          setSaid({ tone: "info", text: `Reloaded current version ${res.meta.version.slice(0, 16)}. Click Replace file to overwrite it.` });
+        } else {
+          setSaid({ tone: "info", text: "The stored file is still unreadable at the same version." });
+        }
+      } else {
+        setSaid({ tone: "failed", text: `The file was not reloaded: ${errorMessage(res.error)}` });
       }
     } finally {
+      reloadingRef.current = false;
       setReloading(false);
+      if (replacedPendingRef.current) {
+        replacedPendingRef.current = false;
+        void doReload("replaced");
+      }
     }
   };
+
+  const onReplacedRef = React.useRef<(reread: boolean) => void>(() => {});
+  React.useEffect(() => {
+    metaRef.current = meta;
+    onReplacedRef.current = (reread: boolean) => {
+      if (reread && reloadingRef.current) rereadFileOut(qc, id);
+      void doReload("replaced");
+    };
+  });
+  React.useEffect(() => {
+    const fn = (reread: boolean) => onReplacedRef.current(reread);
+    line.replacements.add(fn);
+    return () => {
+      line.replacements.delete(fn);
+    };
+  }, [line]);
 
   const replace = useMutation({
     mutationFn: async () => {
       const snapshot = editor.current?.doc() ?? Text.of([""]);
       const content = snapshot.toString();
-      const sent = meta.version;
+      const sent = metaRef.current.version;
       return pageWrite(
         line,
         () =>
@@ -245,7 +339,7 @@ function ManualFileRecovery({
           const currentDoc = editor.current?.doc() ?? snapshot;
           const savedFile: FeedFile = {
             version: r.version,
-            saved_at: r.saved_at ?? meta.saved_at ?? "",
+            saved_at: r.saved_at ?? metaRef.current.saved_at ?? "",
             size: utf8Length(content),
             content,
           };
@@ -259,8 +353,9 @@ function ManualFileRecovery({
             doc: currentDoc,
             clean: snapshot,
           };
-          setRecoveryBase(line, null);
+          qc.removeQueries({ queryKey: qk.manualFileRecovery(id), exact: true });
           onRecovered(carry);
+          replaceRecoveryBase(line, null);
           qc.setQueryData<FeedFile>(qk.manualFile(id), savedFile);
           if (r.changed) recordSave(line, { version: r.version, at: r.saved_at ?? null, content });
           return r;
@@ -282,7 +377,7 @@ function ManualFileRecovery({
         <p className="flex items-center gap-2 font-medium text-critical-foreground">
           <AlertTriangleIcon className="size-4 shrink-0" aria-hidden /> The stored file could not be read
         </p>
-        <p>{errorMessage(error)}</p>
+        <p>{meta.message}</p>
         <p className="text-small text-muted-foreground">
           Current version <Mono>{meta.version.slice(0, 16)}</Mono>
           {meta.saved_at ? `, saved ${formatTime(meta.saved_at)}` : ""}
@@ -325,6 +420,7 @@ function ManualFileRecovery({
           ref={editor}
           initial=""
           onDirtyChange={(d) => {
+            dirtyRef.current = d;
             setDirty(d);
             if (d) setSaid(null);
           }}
@@ -369,12 +465,12 @@ function ManualFileEditorInner({
   const editor = React.useRef<CodeEditorHandle>(null);
   const [initial] = React.useState<string | Text>(() => initialRecovery?.doc ?? (latest?.content ?? ""));
   const [cleanInitial] = React.useState<Text | undefined>(() => initialRecovery?.clean);
-  const [base, setBaseState] = React.useState(latest);
-  const [dirty, setDirtyState] = React.useState(() => (initialRecovery ? !initialRecovery.doc.eq(initialRecovery.clean) : false));
+  const [base, setBaseState] = React.useState<FeedFile | null>(() => (initialRecovery?.baseOverride !== undefined ? initialRecovery.baseOverride : latest));
+  const [dirty, setDirtyState] = React.useState(() => (initialRecovery?.doc && initialRecovery.clean ? !initialRecovery.doc.eq(initialRecovery.clean) : false));
   // Unsaved text: its tab keeps it while another shows (components/patterns/drafts.tsx).
   useDraft(dirty);
   const [conflict, setConflict] = React.useState(false);
-  const [elsewhere, setElsewhere] = React.useState<string | null>(null);
+  const [elsewhere, setElsewhere] = React.useState<string | null>(() => initialRecovery?.elsewhere ?? null);
   const [waiting, setWaitingState] = React.useState<Waiting | null>(() => initialRecovery?.waiting ?? null);
   const [slow, setSlow] = React.useState(false);
   const [retryAt, setRetryAt] = React.useState<string | null>(null);
@@ -387,7 +483,7 @@ function ManualFileEditorInner({
   // What the async handlers read: kept in step with the state above.
   const baseRef = React.useRef(base);
   /** The save the "changed elsewhere" banner was shown for: not shown again after Keep editing. */
-  const bannerAt = React.useRef<string | null | undefined>(undefined);
+  const bannerAt = React.useRef<string | null | undefined>(initialRecovery?.elsewhere ? (latest?.saved_at ?? null) : undefined);
   const dirtyRef = React.useRef(dirty);
   const waitingRef = React.useRef<Waiting | null>(waiting);
   const reloadingRef = React.useRef(false);

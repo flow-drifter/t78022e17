@@ -9,7 +9,10 @@ import { EditorView } from "@codemirror/view";
 import { mockApi, mutations, reply, type Call } from "@/test/mock-api";
 import { manualCore } from "@/test/manual-core";
 import { renderApp } from "@/test/render";
+import { feedRunFrame } from "@/test/events";
+import { resync } from "@/api/events";
 import { qk } from "@/api/queries";
+import { socket } from "@/test/sockets";
 import captured from "@/test/fixtures/core.json";
 import { fetchManualFile } from "./data";
 
@@ -489,5 +492,351 @@ describe("manual file recovery on GET /file failure", () => {
     expect(secondPut.query.get("base_version")).toBe(savedVersion);
     expect(secondPut.body).toBe("later.example\n");
     expect(core.st.content).toBe("later.example\n");
+  });
+
+  it("pins fallback /status recovery base across feed_run and lagged events while Import… dialog is open", async () => {
+    const user = userEvent.setup();
+    const core = manualCore();
+    const v1 = core.st.version;
+    let partial = true;
+    const sentVersions: (string | null)[] = [];
+    mockApi([
+      ...core.routes.filter((r) => !(r.method === "GET" && r.path === "/feeds/manual-block/file")),
+      {
+        method: "GET",
+        path: "/feeds/manual-block/file",
+        refuses: true,
+        body: () => {
+          core.st.fileReads++;
+          if (partial) return { version: core.st.version, saved_at: core.st.savedAt, size: core.st.content.length };
+          return { version: core.st.version, content: core.st.content, saved_at: core.st.savedAt, size: core.st.content.length };
+        },
+      },
+      {
+        method: "POST",
+        path: "/feeds/manual-block/import",
+        refuses: true,
+        body: (c: Call) => {
+          const base = c.query.get("base_version");
+          sentVersions.push(base);
+          if (base !== core.st.version) {
+            return reply(409, { error: { code: "conflict", message: `the file changed (version ${core.st.version})` } });
+          }
+          partial = false;
+          const text = typeof c.body === "string" ? c.body : "";
+          core.save(text);
+          return { feed: "manual-block", created: false, version: core.st.version, saved_at: core.st.savedAt, changed: true, run_queued: false, entries: null };
+        },
+      },
+    ]);
+
+    renderApp("/feeds/manual-block");
+    expect(await screen.findByTestId("file-recovery-alert", undefined, T)).toBeInTheDocument();
+    expect(screen.getByTestId("file-recovery-alert")).toHaveTextContent(v1.slice(0, 16));
+    const statusReadsAtPin = core.st.statusReads;
+    expect(statusReadsAtPin).toBeGreaterThanOrEqual(1);
+
+    // Keep a draft in the recovery editor behind the Import dialog.
+    await setEditorText("||typed-draft.example^\n");
+    act(() => socket().open());
+    await new Promise((r) => setTimeout(r, 100));
+
+    await user.click(screen.getByRole("button", { name: /Import…/ }));
+    const dialog = await screen.findByRole("dialog");
+    await user.upload(within(dialog).getByLabelText("File"), new File(["||imported-fresh.example^\n"], "new.txt"));
+    await within(dialog).findByText(/a plain list file/, undefined, T);
+
+    // Another writer saves v2 and core broadcasts feed_run + lagged while the Import dialog is open.
+    const v2 = core.save("||concurrent-writer.example^\n");
+    const run = core.finishRun(v2);
+    act(() => socket().emit(feedRunFrame([core.item(run)])));
+    act(() => socket().emit({ type: "lagged", data: { missed: 3 } }));
+    await new Promise((r) => setTimeout(r, 150));
+
+    // Background invalidations must not refetch fallback /status or drift the pinned recovery base.
+    expect(core.st.statusReads).toBe(statusReadsAtPin);
+
+    // Submitting Import must send pinned v1 and get 409 rather than silently overwriting v2.
+    await user.click(within(dialog).getByRole("button", { name: "Import" }));
+    expect(await within(dialog).findByText(/The file changed since this page read it/, undefined, T)).toBeInTheDocument();
+    expect(sentVersions).toEqual([v1]);
+
+    // Cancelling the dialog after 409 leaves the recovery screen behind it pinned at v1 with its draft intact.
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), T);
+    expect(screen.getByTestId("file-recovery-alert")).toHaveTextContent(v1.slice(0, 16));
+    expect(editorView().state.doc.toString()).toBe("||typed-draft.example^\n");
+
+    // Reopening Import still respects pinned v1 until explicit 409 retry inside the dialog.
+    await user.click(screen.getByRole("button", { name: /Import…/ }));
+    const dialog2 = await screen.findByRole("dialog");
+    await user.upload(within(dialog2).getByLabelText("File"), new File(["||imported-fresh.example^\n"], "new.txt"));
+    await within(dialog2).findByText(/a plain list file/, undefined, T);
+    await user.click(within(dialog2).getByRole("button", { name: "Import" }));
+    expect(await within(dialog2).findByText(/The file changed since this page read it/, undefined, T)).toBeInTheDocument();
+    expect(sentVersions).toEqual([v1, v1]);
+
+    // Explicit retry after 409 reads current v2 and succeeds cleanly.
+    await user.click(within(dialog2).getByRole("button", { name: "Import" }));
+    await waitFor(() => expect(screen.queryByTestId("file-recovery-alert")).toBeNull(), T);
+    expect(sentVersions).toEqual([v1, v1, v2]);
+    expect(editorView().state.doc.toString()).toBe("||imported-fresh.example^\n");
+  });
+
+  it("pins fallback /status recovery base for direct PUT across background feed_run, lagged, and tab remounts", async () => {
+    const user = userEvent.setup();
+    const core = manualCore();
+    const v1 = core.st.version;
+    let partial = true;
+    const { calls } = mockApi([
+      ...core.routes.filter((r) => !(r.method === "GET" && r.path === "/feeds/manual-block/file") && !(r.method === "PUT" && r.path === "/feeds/manual-block/file")),
+      {
+        method: "GET",
+        path: "/feeds/manual-block/file",
+        refuses: true,
+        body: () => {
+          core.st.fileReads++;
+          if (partial) return { version: core.st.version, saved_at: core.st.savedAt, size: core.st.content.length };
+          return { version: core.st.version, content: core.st.content, saved_at: core.st.savedAt, size: core.st.content.length };
+        },
+      },
+      {
+        method: "PUT",
+        path: "/feeds/manual-block/file",
+        refuses: true,
+        body: (c: Call) => {
+          if ((c.query.get("base_version") ?? null) !== core.st.version) {
+            return reply(409, { error: { code: "conflict", message: `the file changed (version ${core.st.version})` } });
+          }
+          partial = false;
+          const text = typeof c.body === "string" ? c.body : "";
+          core.save(text);
+          return { version: core.st.version, saved_at: core.st.savedAt, changed: true };
+        },
+      },
+    ]);
+
+    const { queryClient } = renderApp("/feeds/manual-block");
+    expect(await screen.findByTestId("file-recovery-alert", undefined, T)).toBeInTheDocument();
+    expect(screen.getByTestId("file-recovery-alert")).toHaveTextContent(v1.slice(0, 16));
+    const readsAfterInitial = core.st.fileReads;
+    const statusAfterInitial = core.st.statusReads;
+
+    // Clean tab switch (File -> Overview -> File) while another writer saves v2 and events fire.
+    await user.click(screen.getByRole("tab", { name: "Overview" }));
+    await waitFor(() => expect(screen.queryByTestId("file-recovery-alert")).toBeNull(), T);
+
+    const v2 = core.save("||concurrent.example^\n");
+    const run = core.finishRun(v2);
+    act(() => socket().open());
+    act(() => socket().emit(feedRunFrame([core.item(run)])));
+    act(() => socket().emit({ type: "lagged", data: { missed: 1 } }));
+    act(() => resync(queryClient, false));
+    await new Promise((r) => setTimeout(r, 150));
+
+    // Returning to File tab stays pinned at v1 without refetching /file or fallback /status,
+    // even though Overview's live status query already read v2 while we were on Overview.
+    const statusBeforeReturn = core.st.statusReads;
+    expect(statusBeforeReturn).toBeGreaterThan(statusAfterInitial);
+    await user.click(screen.getByRole("tab", { name: "File" }));
+    expect(await screen.findByTestId("file-recovery-alert", undefined, T)).toBeInTheDocument();
+    expect(screen.getByTestId("file-recovery-alert")).toHaveTextContent(v1.slice(0, 16));
+    expect(core.st.fileReads).toBe(readsAfterInitial);
+    expect(core.st.statusReads).toBe(statusBeforeReturn);
+
+    // Typing a draft, switching tabs while dirty, and receiving more events preserves draft and v1.
+    await setEditorText("||my-replacement.example^\n");
+    await user.click(screen.getByRole("tab", { name: "Overview" }));
+    act(() => socket().emit(feedRunFrame([core.item(run)])));
+    act(() => resync(queryClient, false));
+    await new Promise((r) => setTimeout(r, 100));
+    await user.click(screen.getByRole("tab", { name: /File/ }));
+    expect(editorView().state.doc.toString()).toBe("||my-replacement.example^\n");
+    expect(screen.getByTestId("file-recovery-alert")).toHaveTextContent(v1.slice(0, 16));
+
+    // Direct PUT sends pinned v1 -> 409; explicit Reload updates to v2 without losing draft -> second PUT succeeds.
+    await user.click(screen.getByRole("button", { name: "Replace file" }));
+    expect(await screen.findByText("The file changed since you opened it", undefined, T)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Reload the file/ }));
+    await waitFor(() => expect(screen.getByTestId("file-recovery-alert")).toHaveTextContent(v2.slice(0, 16)), T);
+    expect(editorView().state.doc.toString()).toBe("||my-replacement.example^\n");
+
+    await user.click(screen.getByRole("button", { name: "Replace file" }));
+    await waitFor(() => expect(screen.queryByTestId("file-recovery-alert")).toBeNull(), T);
+    expect(editorView().state.doc.toString()).toBe("||my-replacement.example^\n");
+    const puts = mutations(calls).filter((c) => c.method === "PUT" && c.path === "/feeds/manual-block/file");
+    expect(puts.map((c) => c.query.get("base_version"))).toEqual([v1, v2]);
+  });
+
+  it("handles genuine instance replacement from recovery mode: clean reload, dirty draft preservation, and still-unreadable update", async () => {
+    const user = userEvent.setup();
+
+    // Case 1: Dirty recovery draft + recovered instance has readable file -> draft preserved with changed-elsewhere banner.
+    {
+      const core = manualCore();
+      const v1 = core.st.version;
+      let damaged = true;
+      const { calls } = mockApi([
+        ...core.routes.filter((r) => !(r.method === "GET" && r.path === "/feeds/manual-block/file") && !(r.method === "PUT" && r.path === "/feeds/manual-block/file")),
+        {
+          method: "GET",
+          path: "/feeds/manual-block/file",
+          refuses: true,
+          body: () => {
+            core.st.fileReads++;
+            if (damaged) return unreadableReply(core.st.version, core.st.savedAt, core.st.content.length);
+            return { version: core.st.version, content: core.st.content, saved_at: core.st.savedAt, size: core.st.content.length };
+          },
+        },
+        {
+          method: "PUT",
+          path: "/feeds/manual-block/file",
+          refuses: true,
+          body: (c: Call) => {
+            if ((c.query.get("base_version") ?? null) !== core.st.version) {
+              return reply(409, { error: { code: "conflict", message: `the file changed (version ${core.st.version})` } });
+            }
+            const text = typeof c.body === "string" ? c.body : "";
+            core.save(text);
+            return { version: core.st.version, saved_at: core.st.savedAt, changed: true };
+          },
+        },
+      ]);
+      const { queryClient, unmount } = renderApp("/feeds/manual-block");
+      expect(await screen.findByTestId("file-recovery-alert", undefined, T)).toBeInTheDocument();
+      await setEditorText("||unsaved-recovery-draft.example^\n");
+
+      // Instance recovery replaces core with a healthy backup.
+      core.replace("||backup-healthy.example^\n", "2026-11-20T08:00:00.000000Z");
+      damaged = false;
+      act(() => resync(queryClient, true));
+
+      expect(await screen.findByText("The file changed elsewhere", undefined, T)).toBeInTheDocument();
+      expect(screen.queryByTestId("file-recovery-alert")).toBeNull();
+      expect(editorView().state.doc.toString()).toBe("||unsaved-recovery-draft.example^\n");
+
+      // Accidental Save without reloading sends stale pre-recovery v1 -> 409 rather than overwriting backup.
+      await user.click(screen.getByRole("button", { name: "Save" }));
+      expect(await screen.findByText("The file changed since you opened it", undefined, T)).toBeInTheDocument();
+      expect(mutations(calls).filter((c) => c.method === "PUT")[0]!.query.get("base_version")).toBe(v1);
+
+      // Explicit Reload adopts the recovered backup file.
+      await user.click(screen.getByRole("button", { name: /Reload the file/ }));
+      await waitFor(() => expect(editorView().state.doc.toString()).toBe("||backup-healthy.example^\n"), T);
+      unmount();
+    }
+
+    // Case 2: Clean recovery screen + recovered instance has readable file -> loads recovered file directly.
+    {
+      const core = manualCore();
+      let damaged = true;
+      mockApi([
+        ...core.routes.filter((r) => !(r.method === "GET" && r.path === "/feeds/manual-block/file")),
+        {
+          method: "GET",
+          path: "/feeds/manual-block/file",
+          refuses: true,
+          body: () => {
+            core.st.fileReads++;
+            if (damaged) return unreadableReply(core.st.version, core.st.savedAt, core.st.content.length);
+            return { version: core.st.version, content: core.st.content, saved_at: core.st.savedAt, size: core.st.content.length };
+          },
+        },
+      ]);
+      const { queryClient, unmount } = renderApp("/feeds/manual-block");
+      expect(await screen.findByTestId("file-recovery-alert", undefined, T)).toBeInTheDocument();
+
+      core.replace("||clean-backup.example^\n", "2026-11-20T08:00:00.000000Z");
+      damaged = false;
+      act(() => resync(queryClient, true));
+
+      await waitFor(() => expect(screen.queryByTestId("file-recovery-alert")).toBeNull(), T);
+      expect(editorView().state.doc.toString()).toBe("||clean-backup.example^\n");
+      expect(screen.getByText("An instance recovery replaced the file: reloaded.")).toBeInTheDocument();
+      unmount();
+    }
+
+    // Case 3: Dirty recovery draft + recovered instance is still unreadable at a new version -> updates base and keeps draft.
+    {
+      const core = manualCore();
+      let damaged = true;
+      const { calls } = mockApi([
+        ...core.routes.filter((r) => !(r.method === "GET" && r.path === "/feeds/manual-block/file") && !(r.method === "PUT" && r.path === "/feeds/manual-block/file")),
+        {
+          method: "GET",
+          path: "/feeds/manual-block/file",
+          refuses: true,
+          body: () => {
+            core.st.fileReads++;
+            if (damaged) return unreadableReply(core.st.version, core.st.savedAt, core.st.content.length);
+            return { version: core.st.version, content: core.st.content, saved_at: core.st.savedAt, size: core.st.content.length };
+          },
+        },
+        {
+          method: "PUT",
+          path: "/feeds/manual-block/file",
+          refuses: true,
+          body: (c: Call) => {
+            if ((c.query.get("base_version") ?? null) !== core.st.version) {
+              return reply(409, { error: { code: "conflict", message: "conflict" } });
+            }
+            damaged = false;
+            const text = typeof c.body === "string" ? c.body : "";
+            core.save(text);
+            return { version: core.st.version, saved_at: core.st.savedAt, changed: true };
+          },
+        },
+      ]);
+      const { queryClient, unmount } = renderApp("/feeds/manual-block");
+      expect(await screen.findByTestId("file-recovery-alert", undefined, T)).toBeInTheDocument();
+      await setEditorText("||keep-this-draft.example^\n");
+
+      const recoveredVersion = core.replace("||still-corrupt-backup.example^\n", "2026-11-20T08:00:00.000000Z");
+      act(() => resync(queryClient, true));
+
+      await waitFor(() => expect(screen.getByTestId("file-recovery-alert")).toHaveTextContent(recoveredVersion.slice(0, 16)), T);
+      expect(editorView().state.doc.toString()).toBe("||keep-this-draft.example^\n");
+
+      await user.click(screen.getByRole("button", { name: "Replace file" }));
+      await waitFor(() => expect(screen.queryByTestId("file-recovery-alert")).toBeNull(), T);
+      expect(mutations(calls).filter((c) => c.method === "PUT")[0]!.query.get("base_version")).toBe(recoveredVersion);
+      expect(editorView().state.doc.toString()).toBe("||keep-this-draft.example^\n");
+      unmount();
+    }
+
+    // Case 4: Clean recovery screen unmounted on Overview tab + genuine instance replacement -> drops stale pin and loads recovered file on return.
+    {
+      const core = manualCore();
+      let damaged = true;
+      mockApi([
+        ...core.routes.filter((r) => !(r.method === "GET" && r.path === "/feeds/manual-block/file")),
+        {
+          method: "GET",
+          path: "/feeds/manual-block/file",
+          refuses: true,
+          body: () => {
+            core.st.fileReads++;
+            if (damaged) return unreadableReply(core.st.version, core.st.savedAt, core.st.content.length);
+            return { version: core.st.version, content: core.st.content, saved_at: core.st.savedAt, size: core.st.content.length };
+          },
+        },
+      ]);
+      const { queryClient, unmount } = renderApp("/feeds/manual-block");
+      expect(await screen.findByTestId("file-recovery-alert", undefined, T)).toBeInTheDocument();
+
+      await user.click(screen.getByRole("tab", { name: "Overview" }));
+      await waitFor(() => expect(screen.queryByTestId("file-recovery-alert")).toBeNull(), T);
+
+      core.replace("||recovered-while-away.example^\n", "2026-11-20T08:00:00.000000Z");
+      damaged = false;
+      act(() => resync(queryClient, true));
+      await new Promise((r) => setTimeout(r, 100));
+
+      await user.click(screen.getByRole("tab", { name: "File" }));
+      await screen.findByTestId("code-editor", undefined, T);
+      expect(screen.queryByTestId("file-recovery-alert")).toBeNull();
+      expect(editorView().state.doc.toString()).toBe("||recovered-while-away.example^\n");
+      unmount();
+    }
   });
 });

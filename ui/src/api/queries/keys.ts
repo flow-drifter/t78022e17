@@ -58,6 +58,13 @@ export const qk = {
    * invalidations that refresh feed views never download it again; the editor decides.
    */
   manualFile: (id: string) => ["manual-file", id] as const,
+  /**
+   * Fallback `/status` metadata for a manual feed's unreadable-file recovery screen: outside the
+   * `feeds` prefix (and excluded from `invalidateAll`), so background `feed_run`, `lagged`, or
+   * `resync` invalidations never silently overwrite the pinned recovery base behind an open editor
+   * or Import dialog.
+   */
+  manualFileRecovery: (id: string) => ["manual-file-recovery", id] as const,
   safety_findings_by_reference: ["safety_findings_by_reference"] as const,
 };
 

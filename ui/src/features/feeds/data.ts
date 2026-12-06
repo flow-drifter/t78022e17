@@ -9,6 +9,7 @@ import type { BundleDef, FeedDef, FeedFile, FeedStatus, ResolvedView, RunRow } f
 import type { Tone } from "@/components/patterns/status";
 import { effectiveOptions, readsAlike } from "@/lib/feed-formats";
 import type { DeclaredSettings, ImportKind } from "@/lib/import-file";
+import { getRecoveryBase, type Line } from "./manual-line";
 
 /** The key a feed's way to the edges is followed under. */
 export const feedFollowKey = (id: string) => `feed:${id}`;
@@ -80,6 +81,13 @@ export async function fetchManualFile(id: string, signal?: AbortSignal): Promise
  */
 export function rereadFileOut(qc: QueryClient, id: string) {
   const key = qk.manualFile(id);
+  const recoveryKey = qk.manualFileRecovery(id);
+  if (qc.getQueryState(recoveryKey)?.fetchStatus === "fetching") {
+    void qc.cancelQueries({ queryKey: recoveryKey, exact: true }, { silent: true });
+    qc.removeQueries({ queryKey: recoveryKey, exact: true });
+    void qc.resetQueries({ queryKey: key, exact: true });
+    return;
+  }
   if (qc.getQueryState(key)?.fetchStatus !== "fetching") return;
   void qc.cancelQueries({ queryKey: key, exact: true }, { silent: true });
   void qc.refetchQueries({ queryKey: key, exact: true, type: "active" });
@@ -91,16 +99,23 @@ export async function feedRuns(id: string): Promise<RunRow[]> {
 }
 
 /**
- * An import's `base_version` (api.md §7): the manual file's version the page shows (the editor
- * keeps it in the cache, or the recovery screen keeps it on `line.recoveryBase` across concurrent
- * saves until explicitly reloaded or retried after a 409); without it, or once it may be stale (a
- * `feed_run` while the editor was closed, a 409), the feed's status says the file's version
- * without its content.
+ * An import's `base_version` (api.md §7): the manual file's version the page shows (the pinned
+ * recovery base on `line.recoveryBase`, or the editor's cached file); without it, or once it may
+ * be stale (a `feed_run` while the editor was closed, or an explicit retry after a 409 with
+ * `fresh = true`), the feed's status says the file's version without its content.
  */
-export async function importBaseVersion(qc: QueryClient, id: string, line?: { recoveryBase: string | null }): Promise<string | null> {
-  const state = qc.getQueryState<FeedFile | null>(qk.manualFile(id));
-  if (state?.data !== undefined && !state.isInvalidated) return state.data?.version ?? null;
-  if (state?.data === undefined && line?.recoveryBase) return line.recoveryBase;
+export async function importBaseVersion(
+  qc: QueryClient,
+  id: string,
+  line?: Line,
+  fresh = false,
+): Promise<string | null> {
+  if (!fresh) {
+    const recovery = line ? getRecoveryBase(line) : null;
+    if (recovery) return recovery.version;
+    const state = qc.getQueryState<FeedFile | null>(qk.manualFile(id));
+    if (state?.data !== undefined && !state.isInvalidated) return state.data?.version ?? null;
+  }
   const st = await unwrap(client.GET("/api/ui/v1/feeds/{id}/status", { params: { path: { id } } }));
   return st.version ?? null;
 }
