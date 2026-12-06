@@ -124,7 +124,7 @@ struct SharedCacheLock {
     #[cfg(unix)]
     dev_ino: (u64, u64),
     #[cfg(unix)]
-    _file: std::fs::File,
+    file: std::fs::File,
 }
 
 impl SharedCacheLock {
@@ -146,6 +146,16 @@ impl SharedCacheLock {
             true
         }
     }
+}
+
+#[cfg(unix)]
+fn fd_dir_path(file: &std::fs::File, expected_dev_ino: (u64, u64)) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::AsRawFd;
+
+    let path = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+    let meta = std::fs::metadata(&path).ok()?;
+    (meta.file_type().is_dir() && (meta.dev(), meta.ino()) == expected_dev_ino).then_some(path)
 }
 
 #[cfg(unix)]
@@ -175,7 +185,7 @@ fn acquire_shared_lock_on_dir(lock_dir: &Path) -> Result<Option<SharedCacheLock>
     Ok(Some(SharedCacheLock {
         dir: lock_dir.to_path_buf(),
         dev_ino: (fmeta.dev(), fmeta.ino()),
-        _file: file,
+        file,
     }))
 }
 
@@ -195,16 +205,51 @@ fn acquire_shared_cache_lock(path: &Path) -> Result<Option<SharedCacheLock>, Str
 }
 
 enum ResolvedDir {
-    Existing(PathBuf),
+    Existing {
+        path: PathBuf,
+        #[cfg(unix)]
+        dev_ino: (u64, u64),
+    },
     Absent(PathBuf),
 }
 
 impl ResolvedDir {
     fn existing(&self) -> Option<&Path> {
         match self {
-            Self::Existing(p) => Some(p.as_path()),
+            Self::Existing { path, .. } => Some(path.as_path()),
             Self::Absent(_) => None,
         }
+    }
+}
+
+struct AnchoredDir {
+    display_dir: PathBuf,
+    read_dir: PathBuf,
+    #[cfg(unix)]
+    _pinned_dir: Option<std::fs::File>,
+}
+
+enum AnchoredTarget {
+    Existing(AnchoredDir),
+    Absent(PathBuf),
+}
+
+fn existing_resolved_dir(pinned: PathBuf, display: &Path, require_dir: bool) -> Result<ResolvedDir, String> {
+    let meta = std::fs::metadata(&pinned).map_err(|e| format!("inspecting {}: {e}", pinned.display()))?;
+    if require_dir && !meta.is_dir() {
+        return Err(format!("{} is not a directory", display.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(ResolvedDir::Existing {
+            path: pinned,
+            dev_ino: (meta.dev(), meta.ino()),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(ResolvedDir::Existing { path: pinned })
     }
 }
 
@@ -218,23 +263,129 @@ fn resolve_snapshot_dir(root: &Path) -> Result<ResolvedDir, String> {
         Ok(_) => {
             let pinned = std::fs::canonicalize(&current)
                 .map_err(|e| format!("resolving {}: {e}", current.display()))?;
-            let meta =
-                std::fs::metadata(&pinned).map_err(|e| format!("inspecting {}: {e}", pinned.display()))?;
-            if !meta.is_dir() {
-                return Err(format!("{} is not a directory", current.display()));
-            }
-            Ok(ResolvedDir::Existing(pinned))
+            existing_resolved_dir(pinned, &current, true)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => match std::fs::symlink_metadata(root) {
-            Ok(_) => std::fs::canonicalize(root)
-                .map(ResolvedDir::Existing)
-                .map_err(|e| format!("resolving {}: {e}", root.display())),
+            Ok(_) => {
+                let pinned =
+                    std::fs::canonicalize(root).map_err(|e| format!("resolving {}: {e}", root.display()))?;
+                existing_resolved_dir(pinned, root, false)
+            }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 Ok(ResolvedDir::Absent(root.to_path_buf()))
             }
             Err(err) => Err(format!("inspecting {}: {err}", root.display())),
         },
         Err(e) => Err(format!("inspecting {}: {e}", current.display())),
+    }
+}
+
+#[cfg(unix)]
+fn lock_relative_path(lock: &SharedCacheLock, dir: &Path) -> Option<PathBuf> {
+    let lock_fd = fd_dir_path(&lock.file, lock.dev_ino)?;
+    if dir == lock.dir {
+        return Some(lock_fd);
+    }
+    if dir.parent() == Some(lock.dir.as_path())
+        && let Some(leaf) = dir.file_name()
+    {
+        return Some(lock_fd.join(leaf));
+    }
+    if lock.dir.parent() == Some(dir) {
+        return Some(lock_fd.join(".."));
+    }
+    if dir.parent() == lock.dir.parent() && dir.file_name().is_some_and(|n| n == "current") {
+        return Some(lock_fd.join("..").join("current"));
+    }
+    None
+}
+
+#[cfg(unix)]
+fn pin_dir_fd(candidate: &Path, expected_dev_ino: (u64, u64)) -> Option<(PathBuf, Option<std::fs::File>)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = if candidate.file_name().is_some() {
+        std::fs::symlink_metadata(candidate).ok()?
+    } else {
+        std::fs::metadata(candidate).ok()?
+    };
+    if meta.file_type().is_symlink()
+        || !meta.file_type().is_dir()
+        || (meta.dev(), meta.ino()) != expected_dev_ino
+    {
+        return None;
+    }
+    match std::fs::File::open(candidate) {
+        Ok(file) => {
+            let fmeta = file.metadata().ok()?;
+            if !fmeta.file_type().is_dir() || (fmeta.dev(), fmeta.ino()) != expected_dev_ino {
+                return None;
+            }
+            let read_dir = fd_dir_path(&file, expected_dev_ino).unwrap_or_else(|| candidate.to_path_buf());
+            Some((read_dir, Some(file)))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Some((candidate.to_path_buf(), None)),
+        Err(_) => None,
+    }
+}
+
+#[cfg(unix)]
+fn anchor_resolved_target(
+    held_lock: Option<&SharedCacheLock>,
+    resolved: ResolvedDir,
+) -> Option<AnchoredTarget> {
+    match resolved {
+        ResolvedDir::Absent(dir) => {
+            if let Some(lock) = held_lock
+                && let Some(cand) = lock_relative_path(lock, &dir)
+                && std::fs::symlink_metadata(&cand).is_ok()
+            {
+                return None;
+            }
+            Some(AnchoredTarget::Absent(dir))
+        }
+        ResolvedDir::Existing { path, dev_ino } => {
+            if let Some(lock) = held_lock {
+                if path == lock.dir {
+                    if lock.dev_ino != dev_ino {
+                        return None;
+                    }
+                    let read_dir = fd_dir_path(&lock.file, lock.dev_ino).unwrap_or_else(|| path.clone());
+                    return Some(AnchoredTarget::Existing(AnchoredDir {
+                        display_dir: path,
+                        read_dir,
+                        _pinned_dir: None,
+                    }));
+                }
+                let candidate = lock_relative_path(lock, &path).unwrap_or_else(|| path.clone());
+                let (read_dir, pinned) = pin_dir_fd(&candidate, dev_ino)?;
+                return Some(AnchoredTarget::Existing(AnchoredDir {
+                    display_dir: path,
+                    read_dir,
+                    _pinned_dir: pinned,
+                }));
+            }
+            let (read_dir, pinned) = pin_dir_fd(&path, dev_ino).unwrap_or_else(|| (path.clone(), None));
+            Some(AnchoredTarget::Existing(AnchoredDir {
+                display_dir: path,
+                read_dir,
+                _pinned_dir: pinned,
+            }))
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn anchor_resolved_target(
+    _held_lock: Option<&SharedCacheLock>,
+    resolved: ResolvedDir,
+) -> Option<AnchoredTarget> {
+    match resolved {
+        ResolvedDir::Absent(dir) => Some(AnchoredTarget::Absent(dir)),
+        ResolvedDir::Existing { path } => Some(AnchoredTarget::Existing(AnchoredDir {
+            display_dir: path.clone(),
+            read_dir: path,
+        })),
     }
 }
 
@@ -275,27 +426,29 @@ fn is_valid_manifest_url(url: &str) -> bool {
 
 /// Checks via `symlink_metadata` that `path` is a regular file (never a symlink, dangling symlink,
 /// FIFO, directory, or device) before opening it, and re-checks the opened descriptor.
-fn open_regular_file(path: &Path) -> Result<std::fs::File, String> {
-    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+fn open_regular_file(path: &Path, display_path: &Path) -> Result<std::fs::File, String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", display_path.display()))?;
     if meta.file_type().is_symlink() {
         return Err(format!(
             "{} must be a regular file, not a symlink",
-            path.display()
+            display_path.display()
         ));
     }
     if !meta.file_type().is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
+        return Err(format!("{} is not a regular file", display_path.display()));
     }
-    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let fmeta = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", display_path.display()))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", display_path.display()))?;
     if !fmeta.file_type().is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
+        return Err(format!("{} is not a regular file", display_path.display()));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if (meta.dev(), meta.ino()) != (fmeta.dev(), fmeta.ino()) {
-            return Err(format!("{} changed while opening", path.display()));
+            return Err(format!("{} changed while opening", display_path.display()));
         }
     }
     Ok(file)
@@ -387,31 +540,32 @@ fn parse_manifest(text: &str) -> Result<VerifiedManifest, String> {
     Ok(VerifiedManifest { id, entries })
 }
 
-/// Loads and validates `MANIFEST.tsv` from `d` before any list file is opened.
-/// Returns `Ok(None)` strictly when `MANIFEST.tsv` does not exist (`NotFound`), never for a
-/// dangling symlink, symlink, FIFO, directory, or non-UTF-8 file.
-fn load_manifest(d: &Path) -> Result<Option<VerifiedManifest>, String> {
-    let manifest_path = d.join(MANIFEST_NAME);
+/// Loads and validates `MANIFEST.tsv` from `read_dir` (anchored to any held directory descriptor)
+/// before any list file is opened. Returns `Ok(None)` strictly when `MANIFEST.tsv` does not exist
+/// (`NotFound`), never for a dangling symlink, symlink, FIFO, directory, or non-UTF-8 file.
+fn load_manifest(read_dir: &Path, display_dir: &Path) -> Result<Option<VerifiedManifest>, String> {
+    let manifest_path = read_dir.join(MANIFEST_NAME);
+    let display_path = display_dir.join(MANIFEST_NAME);
     match std::fs::symlink_metadata(&manifest_path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("inspecting {}: {e}", manifest_path.display())),
+        Err(e) => return Err(format!("inspecting {}: {e}", display_path.display())),
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(format!(
                 "{} must be a regular file, not a symlink",
-                manifest_path.display()
+                display_path.display()
             ));
         }
         Ok(meta) if !meta.file_type().is_file() => {
-            return Err(format!("{} is not a regular file", manifest_path.display()));
+            return Err(format!("{} is not a regular file", display_path.display()));
         }
         Ok(_) => {}
     }
-    let mut file = open_regular_file(&manifest_path)?;
+    let mut file = open_regular_file(&manifest_path, &display_path)?;
     let mut raw = Vec::new();
     file.read_to_end(&mut raw)
-        .map_err(|e| format!("reading {}: {e}", manifest_path.display()))?;
+        .map_err(|e| format!("reading {}: {e}", display_path.display()))?;
     let text =
-        String::from_utf8(raw).map_err(|e| format!("{} is not valid UTF-8: {e}", manifest_path.display()))?;
+        String::from_utf8(raw).map_err(|e| format!("{} is not valid UTF-8: {e}", display_path.display()))?;
     parse_manifest(&text).map(Some)
 }
 
@@ -474,9 +628,11 @@ fn resolve_target_dir(root_or_dir: &Path, resolve_current: bool) -> Result<Resol
         resolve_snapshot_dir(root_or_dir)
     } else {
         match std::fs::symlink_metadata(root_or_dir) {
-            Ok(_) => std::fs::canonicalize(root_or_dir)
-                .map(ResolvedDir::Existing)
-                .map_err(|e| format!("resolving {}: {e}", root_or_dir.display())),
+            Ok(_) => {
+                let pinned = std::fs::canonicalize(root_or_dir)
+                    .map_err(|e| format!("resolving {}: {e}", root_or_dir.display()))?;
+                existing_resolved_dir(pinned, root_or_dir, false)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 Ok(ResolvedDir::Absent(root_or_dir.to_path_buf()))
             }
@@ -498,6 +654,7 @@ fn open_snapshot(root_or_dir: &Path, resolve_current: bool) -> Result<OpenedSnap
     open_snapshot_with_all_hooks(root_or_dir, resolve_current, || {}, || {}, || {})
 }
 
+#[cfg(target_os = "linux")]
 fn open_snapshot_with_hook(
     root_or_dir: &Path,
     resolve_current: bool,
@@ -506,6 +663,7 @@ fn open_snapshot_with_hook(
     open_snapshot_with_all_hooks(root_or_dir, resolve_current, after_lock, || {}, || {})
 }
 
+#[cfg(target_os = "linux")]
 fn open_snapshot_with_hooks(
     root_or_dir: &Path,
     resolve_current: bool,
@@ -522,21 +680,26 @@ fn open_snapshot_with_hooks(
 }
 
 fn open_manifested_files(
-    dir: &Path,
+    read_dir: &Path,
+    display_dir: &Path,
     manifest: &VerifiedManifest,
 ) -> Result<BTreeMap<&'static str, std::fs::File>, String> {
     let mut files = BTreeMap::new();
     for entry in &manifest.entries {
         let &list_name = LISTS.iter().find(|&&l| l == entry.name).unwrap();
-        let path = dir.join(list_name);
-        let file = open_regular_file(&path)?;
-        let meta = file
-            .metadata()
-            .map_err(|e| format!("{list_name}, listed in {}/{MANIFEST_NAME}: {e}", dir.display()))?;
+        let path = read_dir.join(list_name);
+        let display_path = display_dir.join(list_name);
+        let file = open_regular_file(&path, &display_path)?;
+        let meta = file.metadata().map_err(|e| {
+            format!(
+                "{list_name}, listed in {}/{MANIFEST_NAME}: {e}",
+                display_dir.display()
+            )
+        })?;
         if meta.len().to_string() != entry.bytes {
             return Err(format!(
                 "{list_name} isn't the file {MANIFEST_NAME} records in {} (run fetch-top-lists.sh verify)",
-                dir.display()
+                display_dir.display()
             ));
         }
         files.insert(list_name, file);
@@ -545,7 +708,8 @@ fn open_manifested_files(
 }
 
 fn open_unmanifested_files(
-    dir: &Path,
+    read_dir: &Path,
+    display_dir: &Path,
 ) -> (
     BTreeMap<&'static str, std::fs::File>,
     BTreeMap<&'static str, String>,
@@ -553,13 +717,14 @@ fn open_unmanifested_files(
     let mut files = BTreeMap::new();
     let mut errors = BTreeMap::new();
     for &list in LISTS {
-        let path = dir.join(list);
+        let path = read_dir.join(list);
+        let display_path = display_dir.join(list);
         match std::fs::symlink_metadata(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
-                errors.insert(list, format!("inspecting {}: {e}", path.display()));
+                errors.insert(list, format!("inspecting {}: {e}", display_path.display()));
             }
-            Ok(_) => match open_regular_file(&path) {
+            Ok(_) => match open_regular_file(&path, &display_path) {
                 Ok(file) => {
                     files.insert(list, file);
                 }
@@ -574,11 +739,35 @@ fn open_unmanifested_files(
 
 const MAX_LOCK_DISCOVERY_ROUNDS: usize = 4;
 
-fn acquire_converged_snapshot_lock(
+fn try_converged_anchor(
+    held_lock: &Option<SharedCacheLock>,
+    needed_dir: &Path,
+    resolved: Result<ResolvedDir, String>,
+) -> Result<Option<AnchoredTarget>, String> {
+    let Some(lock) = held_lock.as_ref() else {
+        return Ok(None);
+    };
+    if !lock.matches_dir(needed_dir) {
+        return Ok(None);
+    }
+    let resolved_dir = resolved?;
+    Ok(anchor_resolved_target(Some(lock), resolved_dir))
+}
+
+fn acquire_converged_snapshot_lock_with(
     root_or_dir: &Path,
     resolve_current: bool,
+    supports_dir_lock: bool,
     mut on_lock_step: impl FnMut(usize, Option<&Path>),
-) -> Result<(Option<SharedCacheLock>, ResolvedDir), String> {
+) -> Result<(Option<SharedCacheLock>, AnchoredTarget), String> {
+    if !supports_dir_lock {
+        on_lock_step(0, None);
+        let resolved_dir = resolve_target_dir(root_or_dir, resolve_current)?;
+        let anchored = anchor_resolved_target(None, resolved_dir)
+            .ok_or_else(|| format!("resolving {} changed while opening", root_or_dir.display()))?;
+        return Ok((None, anchored));
+    }
+
     let mut held_lock = acquire_shared_cache_lock(root_or_dir)?;
     on_lock_step(0, held_lock.as_ref().map(|l| l.dir.as_path()));
     let mut resolved = resolve_target_dir(root_or_dir, resolve_current);
@@ -586,13 +775,12 @@ fn acquire_converged_snapshot_lock(
     for step in 1..=MAX_LOCK_DISCOVERY_ROUNDS {
         let Some(needed_dir) = needed_lock_dir(&resolved, root_or_dir) else {
             drop(held_lock);
-            return Ok((None, resolved?));
+            let anchored = anchor_resolved_target(None, resolved?)
+                .ok_or_else(|| format!("resolving {} changed while opening", root_or_dir.display()))?;
+            return Ok((None, anchored));
         };
-        if held_lock
-            .as_ref()
-            .is_some_and(|lock| lock.matches_dir(&needed_dir))
-        {
-            return Ok((held_lock, resolved?));
+        if let Some(anchored) = try_converged_anchor(&held_lock, &needed_dir, resolved)? {
+            return Ok((held_lock, anchored));
         }
         drop(held_lock);
         held_lock = acquire_shared_lock_on_dir(&needed_dir)?;
@@ -602,13 +790,12 @@ fn acquire_converged_snapshot_lock(
 
     let Some(needed_dir) = needed_lock_dir(&resolved, root_or_dir) else {
         drop(held_lock);
-        return Ok((None, resolved?));
+        let anchored = anchor_resolved_target(None, resolved?)
+            .ok_or_else(|| format!("resolving {} changed while opening", root_or_dir.display()))?;
+        return Ok((None, anchored));
     };
-    if held_lock
-        .as_ref()
-        .is_some_and(|lock| lock.matches_dir(&needed_dir))
-    {
-        return Ok((held_lock, resolved?));
+    if let Some(anchored) = try_converged_anchor(&held_lock, &needed_dir, resolved)? {
+        return Ok((held_lock, anchored));
     }
     Err(format!(
         "snapshot lock did not converge for {} (needed {})",
@@ -617,17 +804,19 @@ fn acquire_converged_snapshot_lock(
     ))
 }
 
-fn open_snapshot_with_step_hook(
+fn open_snapshot_with_mode_and_hooks(
     root_or_dir: &Path,
     resolve_current: bool,
+    supports_dir_lock: bool,
     on_lock_step: impl FnMut(usize, Option<&Path>),
     after_discovery: impl FnOnce(),
 ) -> Result<OpenedSnapshot, String> {
-    let (held_lock, resolved) = acquire_converged_snapshot_lock(root_or_dir, resolve_current, on_lock_step)?;
+    let (held_lock, anchored) =
+        acquire_converged_snapshot_lock_with(root_or_dir, resolve_current, supports_dir_lock, on_lock_step)?;
     after_discovery();
-    let dir = match resolved {
-        ResolvedDir::Existing(dir) => dir,
-        ResolvedDir::Absent(dir) => {
+    let anchored_dir = match anchored {
+        AnchoredTarget::Existing(dir) => dir,
+        AnchoredTarget::Absent(dir) => {
             drop(held_lock);
             return Ok(OpenedSnapshot {
                 dir,
@@ -637,18 +826,39 @@ fn open_snapshot_with_step_hook(
             });
         }
     };
-    let manifest = load_manifest(&dir)?;
-    let (files, unmanifested_errors) = match &manifest {
-        Some(m) => (open_manifested_files(&dir, m)?, BTreeMap::new()),
-        None => open_unmanifested_files(&dir),
+    let (display_dir, manifest, files, unmanifested_errors) = {
+        let manifest = load_manifest(&anchored_dir.read_dir, &anchored_dir.display_dir)?;
+        let (files, unmanifested_errors) = match &manifest {
+            Some(m) => (
+                open_manifested_files(&anchored_dir.read_dir, &anchored_dir.display_dir, m)?,
+                BTreeMap::new(),
+            ),
+            None => open_unmanifested_files(&anchored_dir.read_dir, &anchored_dir.display_dir),
+        };
+        (anchored_dir.display_dir, manifest, files, unmanifested_errors)
     };
     drop(held_lock);
     Ok(OpenedSnapshot {
-        dir,
+        dir: display_dir,
         manifest,
         files,
         unmanifested_errors,
     })
+}
+
+fn open_snapshot_with_step_hook(
+    root_or_dir: &Path,
+    resolve_current: bool,
+    on_lock_step: impl FnMut(usize, Option<&Path>),
+    after_discovery: impl FnOnce(),
+) -> Result<OpenedSnapshot, String> {
+    open_snapshot_with_mode_and_hooks(
+        root_or_dir,
+        resolve_current,
+        cfg!(unix),
+        on_lock_step,
+        after_discovery,
+    )
 }
 
 fn open_snapshot_with_all_hooks(
@@ -2620,7 +2830,7 @@ mod manifest_tests {
                 "#!/bin/sh\n",
                 "for last in \"$@\"; do :; done\n",
                 "case \"$last\" in\n",
-                "  */snapshots/\"$FAIL_TARGET_ID\") exit 1 ;;\n",
+                "  */snapshots/\"$FAIL_TARGET_ID\"|./\"$FAIL_TARGET_ID\") exit 1 ;;\n",
                 "  *) exec /usr/bin/mv \"$@\" ;;\n",
                 "esac\n",
             ),
@@ -2689,7 +2899,7 @@ mod manifest_tests {
                 "#!/bin/sh\n",
                 "for last in \"$@\"; do :; done\n",
                 "case \"$last\" in\n",
-                "  */snapshots/\"$FAIL_TARGET_ID\") exit 1 ;;\n",
+                "  */snapshots/\"$FAIL_TARGET_ID\"|./\"$FAIL_TARGET_ID\") exit 1 ;;\n",
                 "  *) exec /usr/bin/mv \"$@\" ;;\n",
                 "esac\n",
             ),
@@ -2756,7 +2966,9 @@ mod manifest_tests {
         set_mtime(&holds_before[0], 1_700_000_050);
         set_mtime(&reps_before[0], 1_700_000_050);
 
-        // Publish unrelated B: A's newest valid hold and usable backup MUST survive; debris pruned.
+        // Publish unrelated B: A's newest valid hold and its fully verified backup (`old_rep`,
+        // preferred over the newer manifest-only corrupt backup `reps_before[0]`) MUST survive;
+        // duplicate/corrupt debris is pruned.
         assert!(rig.repro(&c1, &manifests[1]).status.success());
         rig.assert_verify_agrees("c1-after-b", &c1.join("current"), true);
         assert_eq!(
@@ -2766,8 +2978,8 @@ mod manifest_tests {
         );
         assert_eq!(
             matching_entries(&snaps1, &format!(".replacing.{id_a}.")),
-            reps_before,
-            "B publication discarded A's backup or failed to prune duplicate/corrupt backups"
+            vec![old_rep],
+            "B publication did not prefer A's fully verified backup over the newer manifest-only backup"
         );
         assert!(!junk_hold.exists());
 
@@ -3695,7 +3907,7 @@ mod manifest_tests {
                 "for last in \"$@\"; do :; done\n",
                 "if [ ! -f \"$TAMPER_FLAG\" ]; then\n",
                 "  case \"$last\" in\n",
-                "    */snapshots/\"$TARGET_A\")\n",
+                "    */snapshots/\"$TARGET_A\"|./\"$TARGET_A\")\n",
                 "      : > \"$TAMPER_FLAG\"\n",
                 "      ln -sfn \"snapshots/$TARGET_B\" \"$TAMPER_CACHE/.cur.tamper\"\n",
                 "      /usr/bin/mv -T \"$TAMPER_CACHE/.cur.tamper\" \"$TAMPER_CACHE/current\"\n",
@@ -4345,6 +4557,709 @@ mod manifest_tests {
         assert!(
             std::fs::read_to_string(&rig.curl_log).unwrap().is_empty(),
             "reproduce downloaded lists after flock failed"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn post_convergence_cache_replacement_stays_fd_anchored_for_readers_and_readonly() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let rig = ShellRig::new("fd-anchor-readers");
+        let (ids, manifests) = rig.build_snapshot_fixtures(&["s1", "s2"]);
+
+        // 1) Rust `open_snapshot`: cache directory renamed away and replaced AFTER final lock
+        //    convergence (`after_discovery`) with a cache whose same-path `snapshots/s1` is
+        //    corrupted and whose `current` points to `s2`. Must finish coherently against the
+        //    locked old cache.
+        let r_cache = rig.tmp.path().join("rust-post");
+        let r_old = rig.tmp.path().join("rust-post.old");
+        let r_seed = rig.tmp.path().join("rust-post.seed");
+        assert!(rig.repro(&r_cache, &manifests[0]).status.success());
+        assert!(rig.repro(&r_seed, &manifests[0]).status.success());
+        assert!(rig.repro(&r_seed, &manifests[1]).status.success());
+        std::fs::write(
+            r_seed.join("snapshots").join(&ids[0]).join("easylist.txt"),
+            b"corrupt-new-cache\n",
+        )
+        .unwrap();
+        let mut opened = open_snapshot_with_all_hooks(
+            &r_cache,
+            true,
+            || {},
+            || {},
+            || {
+                std::fs::rename(&r_cache, &r_old).unwrap();
+                std::fs::rename(&r_seed, &r_cache).unwrap();
+            },
+        )
+        .expect("Rust reader must remain anchored to converged FD after cache replacement");
+        ShellRig::verify_all_opened_lists(&mut opened, &ids[0]);
+        assert!(verify_snapshot_checked(&r_cache.join("snapshots").join(&ids[0])).is_err());
+
+        // 2) Read-only (0555) managed and standalone caches keep working for Rust and shell
+        //    without needing write permissions or creating new lock files.
+        let ro_managed = rig.tmp.path().join("ro-managed");
+        assert!(rig.repro(&ro_managed, &manifests[0]).status.success());
+        let ro_snap = ro_managed.join("snapshots").join(&ids[0]);
+        let ro_standalone = rig.tmp.path().join("ro-standalone");
+        let ro_rows = write_fixture_files(&ro_standalone, "s1");
+        std::fs::write(
+            ro_standalone.join(MANIFEST_NAME),
+            build_manifest(&ro_rows, None, true, true).1,
+        )
+        .unwrap();
+        for p in [
+            &ro_snap,
+            &ro_managed.join("snapshots"),
+            &ro_managed,
+            &ro_standalone,
+        ] {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        let ro_rust_m = open_snapshot(&ro_managed, true);
+        let ro_rust_s = open_snapshot(&ro_standalone, false);
+        let ro_ver_m = rig.run(
+            &ro_managed,
+            None,
+            &[],
+            &["verify", ro_managed.join("current").to_str().unwrap()],
+        );
+        let ro_ver_s = rig.run(
+            &ro_standalone,
+            None,
+            &[],
+            &["verify", ro_standalone.to_str().unwrap()],
+        );
+        let ro_out = rig.tmp.path().join("ro-repro-target");
+        let ro_rep_m = rig.repro(&ro_out, &ro_managed.join("current").join(MANIFEST_NAME));
+        for p in [
+            &ro_managed,
+            &ro_managed.join("snapshots"),
+            &ro_snap,
+            &ro_standalone,
+        ] {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        ShellRig::verify_all_opened_lists(&mut ro_rust_m.unwrap(), &ids[0]);
+        ShellRig::verify_all_opened_lists(&mut ro_rust_s.unwrap(), &ids[0]);
+        assert!(
+            ro_ver_m.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ro_ver_m.stderr)
+        );
+        assert!(
+            ro_ver_s.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ro_ver_s.stderr)
+        );
+        assert!(
+            ro_rep_m.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ro_rep_m.stderr)
+        );
+        assert_eq!(
+            verify_snapshot_checked(&ro_out.join("current")),
+            Ok(Some(ids[0].clone()))
+        );
+
+        // 3) Shell `verify`: cache replaced after final lock convergence (on first `mktemp`,
+        //    inside `verify_dir`) with a cache whose `snapshots/s1` is corrupted. Must verify
+        //    the locked old cache coherently.
+        let v_cache = rig.tmp.path().join("sh-ver-post");
+        let v_old = rig.tmp.path().join("sh-ver-post.old");
+        let v_seed = rig.tmp.path().join("sh-ver-post.seed");
+        assert!(rig.repro(&v_cache, &manifests[0]).status.success());
+        assert!(rig.repro(&v_seed, &manifests[0]).status.success());
+        std::fs::write(
+            v_seed.join("snapshots").join(&ids[0]).join("easylist.txt"),
+            b"corrupt-sh-ver\n",
+        )
+        .unwrap();
+        let swap_mktemp_bin = rig.tmp.path().join("swap-mktemp-bin");
+        std::fs::create_dir_all(&swap_mktemp_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), swap_mktemp_bin.join("curl")).unwrap();
+        ShellRig::write_exec(
+            &swap_mktemp_bin.join("mktemp"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "if [ ! -f \"$SWAP_FLAG\" ]; then\n",
+                "  : > \"$SWAP_FLAG\"\n",
+                "  /usr/bin/mv \"$SWAP_CACHE\" \"$SWAP_OLD\"\n",
+                "  /usr/bin/mv \"$SWAP_SEED\" \"$SWAP_CACHE\"\n",
+                "fi\n",
+                "exec /usr/bin/mktemp \"$@\"\n",
+            ),
+        );
+        let v_flag = rig.tmp.path().join("sh-ver-swap.flag");
+        let v_out = rig.run(
+            &v_cache,
+            Some(&swap_mktemp_bin),
+            &[
+                ("SWAP_FLAG", v_flag.to_str().unwrap()),
+                ("SWAP_CACHE", v_cache.to_str().unwrap()),
+                ("SWAP_OLD", v_old.to_str().unwrap()),
+                ("SWAP_SEED", v_seed.to_str().unwrap()),
+            ],
+            &["verify", v_cache.join("current").to_str().unwrap()],
+        );
+        assert!(v_flag.exists(), "verify post-convergence swap hook did not fire");
+        assert!(
+            v_out.status.success(),
+            "shell verify followed recreated cache instead of FD 8: {}",
+            String::from_utf8_lossy(&v_out.stderr)
+        );
+        assert!(verify_snapshot_checked(&v_cache.join("current")).is_err());
+
+        // 4) Shell `reproduce`: cache replaced right after `lock_and_resolve_dir` returns (on
+        //    `mktemp_manifest`, BEFORE `anchor_to_fd 8` runs). Must capture the manifest from
+        //    FD 8's locked old cache rather than the recreated unlocked cache.
+        let orig_s1 = std::fs::read_to_string(&manifests[0]).unwrap();
+        let old_marker_m = rig.tmp.path().join("old-marker.tsv");
+        let new_marker_m = rig.tmp.path().join("new-marker.tsv");
+        std::fs::write(&old_marker_m, format!("{orig_s1}# from-locked-old-cache\n")).unwrap();
+        std::fs::write(&new_marker_m, format!("{orig_s1}# from-unlocked-new-cache\n")).unwrap();
+        let rep_cache = rig.tmp.path().join("sh-rep-post");
+        let rep_old = rig.tmp.path().join("sh-rep-post.old");
+        let rep_seed = rig.tmp.path().join("sh-rep-post.seed");
+        let rep_target = rig.tmp.path().join("sh-rep-target");
+        assert!(rig.repro(&rep_cache, &old_marker_m).status.success());
+        assert!(rig.repro(&rep_seed, &new_marker_m).status.success());
+        let rep_flag = rig.tmp.path().join("sh-rep-swap.flag");
+        let rep_out = rig.run(
+            &rep_target,
+            Some(&swap_mktemp_bin),
+            &[
+                ("SWAP_FLAG", rep_flag.to_str().unwrap()),
+                ("SWAP_CACHE", rep_cache.to_str().unwrap()),
+                ("SWAP_OLD", rep_old.to_str().unwrap()),
+                ("SWAP_SEED", rep_seed.to_str().unwrap()),
+            ],
+            &[
+                "reproduce",
+                rep_cache.join("current").join(MANIFEST_NAME).to_str().unwrap(),
+            ],
+        );
+        assert!(
+            rep_flag.exists(),
+            "reproduce post-convergence swap hook did not fire"
+        );
+        assert!(
+            rep_out.status.success(),
+            "shell reproduce failed after post-convergence swap: {}",
+            String::from_utf8_lossy(&rep_out.stderr)
+        );
+        let published_m =
+            std::fs::read_to_string(rep_target.join("snapshots").join(&ids[0]).join(MANIFEST_NAME)).unwrap();
+        assert!(
+            published_m.contains("# from-locked-old-cache"),
+            "reproduce read unlocked recreated cache instead of FD 8: {published_m}"
+        );
+        assert!(!published_m.contains("# from-unlocked-new-cache"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn publish_stays_fd9_anchored_and_rejects_pre_lock_or_detached_replacement() {
+        let rig = ShellRig::new("fd9-publish");
+        let (ids, manifests) = rig.build_snapshot_fixtures(&["s1", "s2", "s3", "s4"]);
+
+        // 1) Cache replaced BETWEEN `stage()` and `publish()` (on 2nd `mkdir`, right before
+        //    `publish()` opens FD 9): must detect snapshots inode mismatch, fail cleanly, and
+        //    leave the recreated cache untouched (including cleanup).
+        let p1_cache = rig.tmp.path().join("pub-pre-lock");
+        let p1_old = rig.tmp.path().join("pub-pre-lock.old");
+        let p1_seed = rig.tmp.path().join("pub-pre-lock.seed");
+        assert!(rig.repro(&p1_cache, &manifests[0]).status.success());
+        assert!(rig.repro(&p1_seed, &manifests[1]).status.success());
+        let pre_bin = rig.tmp.path().join("pre-lock-bin");
+        std::fs::create_dir_all(&pre_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), pre_bin.join("curl")).unwrap();
+        ShellRig::write_exec(
+            &pre_bin.join("mkdir"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "n=0; [ -f \"$MK_CNT\" ] && n=$(cat \"$MK_CNT\"); n=$((n + 1)); printf '%s' \"$n\" > \"$MK_CNT\"\n",
+                "if [ \"$n\" -eq 2 ] && [ ! -f \"$MK_FLAG\" ]; then\n",
+                "  : > \"$MK_FLAG\"\n",
+                "  /usr/bin/mv \"$SWAP_CACHE\" \"$SWAP_OLD\"\n",
+                "  /usr/bin/mv \"$SWAP_SEED\" \"$SWAP_CACHE\"\n",
+                "fi\n",
+                "exec /usr/bin/mkdir \"$@\"\n",
+            ),
+        );
+        let mk_cnt = rig.tmp.path().join("mk-cnt");
+        let mk_flag = rig.tmp.path().join("mk-flag");
+        let p1_out = rig.run(
+            &p1_cache,
+            Some(&pre_bin),
+            &[
+                ("MK_CNT", mk_cnt.to_str().unwrap()),
+                ("MK_FLAG", mk_flag.to_str().unwrap()),
+                ("SWAP_CACHE", p1_cache.to_str().unwrap()),
+                ("SWAP_OLD", p1_old.to_str().unwrap()),
+                ("SWAP_SEED", p1_seed.to_str().unwrap()),
+            ],
+            &["reproduce", manifests[2].to_str().unwrap()],
+        );
+        assert!(mk_flag.exists(), "pre-publish cache swap hook did not fire");
+        assert!(
+            !p1_out.status.success(),
+            "publish must fail when cache changed after stage()"
+        );
+        assert!(
+            String::from_utf8_lossy(&p1_out.stderr).contains("snapshots directory changed before publish"),
+            "unexpected stderr: {}",
+            String::from_utf8_lossy(&p1_out.stderr)
+        );
+        assert_eq!(
+            verify_snapshot_checked(&p1_cache.join("current")),
+            Ok(Some(ids[1].clone()))
+        );
+        assert!(!p1_cache.join("snapshots").join(&ids[2]).exists());
+        assert!(matching_entries(&p1_cache.join("snapshots"), ".staging.").is_empty());
+
+        // 2) Cache replaced AFTER `publish()` acquires exclusive FD 9: all install, `current`
+        //    switching, and pruning must complete coherently against locked `p2_old`, leaving
+        //    recreated `p2_cache` completely untouched.
+        let p2_cache = rig.tmp.path().join("pub-post-lock");
+        let p2_old = rig.tmp.path().join("pub-post-lock.old");
+        let p2_seed = rig.tmp.path().join("pub-post-lock.seed");
+        rig.seed_legacy_cache(&p2_cache, &ids, &["s1", "s2", "s3"]);
+        assert!(rig.repro(&p2_seed, &manifests[0]).status.success());
+        let post_bin = rig.tmp.path().join("post-lock-bin");
+        std::fs::create_dir_all(&post_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), post_bin.join("curl")).unwrap();
+        ShellRig::write_exec(
+            &post_bin.join("flock"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "/usr/bin/flock \"$@\"\n",
+                "for a in \"$@\"; do\n",
+                "  case \"$a\" in\n",
+                "  -x)\n",
+                "    if [ ! -f \"$SWAP_FLAG\" ]; then\n",
+                "      : > \"$SWAP_FLAG\"\n",
+                "      /usr/bin/mv \"$SWAP_CACHE\" \"$SWAP_OLD\"\n",
+                "      /usr/bin/mv \"$SWAP_SEED\" \"$SWAP_CACHE\"\n",
+                "    fi\n",
+                "    ;;\n",
+                "  esac\n",
+                "done\n",
+            ),
+        );
+        let p2_flag = rig.tmp.path().join("post-lock.flag");
+        let p2_out = rig.run(
+            &p2_cache,
+            Some(&post_bin),
+            &[
+                ("SWAP_FLAG", p2_flag.to_str().unwrap()),
+                ("SWAP_CACHE", p2_cache.to_str().unwrap()),
+                ("SWAP_OLD", p2_old.to_str().unwrap()),
+                ("SWAP_SEED", p2_seed.to_str().unwrap()),
+            ],
+            &["reproduce", manifests[3].to_str().unwrap()],
+        );
+        assert!(p2_flag.exists(), "post-FD9 swap hook did not fire");
+        assert!(
+            p2_out.status.success(),
+            "publish failed after post-FD9 cache rename: {}",
+            String::from_utf8_lossy(&p2_out.stderr)
+        );
+        assert_eq!(
+            verify_snapshot_checked(&p2_old.join("current")),
+            Ok(Some(ids[3].clone()))
+        );
+        assert!(
+            !p2_old.join("snapshots").join(&ids[0]).exists(),
+            "locked old cache was not pruned"
+        );
+        assert_eq!(
+            verify_snapshot_checked(&p2_cache.join("current")),
+            Ok(Some(ids[0].clone()))
+        );
+        assert!(
+            !p2_cache.join("snapshots").join(&ids[3]).exists(),
+            "publish leaked snapshot into recreated cache"
+        );
+        assert!(matching_entries(&p2_cache, ".current.new.").is_empty());
+
+        // 3) `snapshots/` detached from its parent cache root AFTER FD 9 acquisition: publish
+        //    must fail cleanly without switching `cache/current` to a mismatched `snapshots/`.
+        let p3_cache = rig.tmp.path().join("pub-detach");
+        assert!(rig.repro(&p3_cache, &manifests[0]).status.success());
+        let detach_bin = rig.tmp.path().join("detach-bin");
+        std::fs::create_dir_all(&detach_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), detach_bin.join("curl")).unwrap();
+        ShellRig::write_exec(
+            &detach_bin.join("flock"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "/usr/bin/flock \"$@\"\n",
+                "for a in \"$@\"; do\n",
+                "  case \"$a\" in\n",
+                "  -x)\n",
+                "    if [ ! -f \"$DETACH_FLAG\" ]; then\n",
+                "      : > \"$DETACH_FLAG\"\n",
+                "      /usr/bin/mv \"$CACHE/snapshots\" \"$CACHE/snapshots.detached\"\n",
+                "      /usr/bin/mkdir -p \"$CACHE/snapshots\"\n",
+                "    fi\n",
+                "    ;;\n",
+                "  esac\n",
+                "done\n",
+            ),
+        );
+        let d_flag = rig.tmp.path().join("detach.flag");
+        let p3_out = rig.run(
+            &p3_cache,
+            Some(&detach_bin),
+            &[
+                ("DETACH_FLAG", d_flag.to_str().unwrap()),
+                ("CACHE", p3_cache.to_str().unwrap()),
+            ],
+            &["reproduce", manifests[1].to_str().unwrap()],
+        );
+        assert!(d_flag.exists(), "detach hook did not fire");
+        assert!(
+            !p3_out.status.success(),
+            "publish must reject detached snapshots/ dir"
+        );
+        assert!(
+            String::from_utf8_lossy(&p3_out.stderr).contains("detached from cache root"),
+            "unexpected stderr: {}",
+            String::from_utf8_lossy(&p3_out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_link(p3_cache.join("current")).unwrap(),
+            PathBuf::from(format!("snapshots/{}", ids[0]))
+        );
+    }
+
+    #[test]
+    fn non_unix_lock_mode_opens_managed_and_standalone_snapshots_without_convergence_loop() {
+        let tmp = TempDir::new("non-unix-mode");
+        let standalone = tmp.path().join("standalone");
+        let rows = write_fixture_files(&standalone, "s1");
+        let (id, manifest_text) = build_manifest(&rows, None, true, true);
+        std::fs::write(standalone.join(MANIFEST_NAME), &manifest_text).unwrap();
+
+        let cache = tmp.path().join("managed");
+        let snap = cache.join("snapshots").join(&id);
+        let _ = write_fixture_files(&snap, "s1");
+        std::fs::write(snap.join(MANIFEST_NAME), &manifest_text).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(format!("snapshots/{id}"), cache.join("current")).unwrap();
+
+        #[cfg(unix)]
+        let current = cache.join("current");
+        let cases: Vec<(&Path, bool)> = vec![
+            (&snap, false),
+            (&standalone, true),
+            #[cfg(unix)]
+            (&cache, true),
+            #[cfg(unix)]
+            (&current, false),
+        ];
+        for (target, resolve_current) in cases {
+            let mut steps = Vec::new();
+            let mut opened = open_snapshot_with_mode_and_hooks(
+                target,
+                resolve_current,
+                false,
+                |step, locked| {
+                    steps.push((step, locked.map(Path::to_path_buf)));
+                },
+                || {},
+            )
+            .unwrap_or_else(|e| panic!("non-unix lock mode failed for {}: {e}", target.display()));
+            assert_eq!(steps, vec![(0, None)]);
+            assert_eq!(opened.manifest.as_ref().map(|m| m.id.as_str()), Some(id.as_str()));
+            for &list in LISTS {
+                assert!(matches!(
+                    opened.take_list_text(list, true).unwrap(),
+                    LoadedList::Text(_)
+                ));
+            }
+        }
+
+        let absent = cache.join("snapshots").join("missing");
+        let opened_absent =
+            open_snapshot_with_mode_and_hooks(&absent, false, false, |_, _| {}, || {}).unwrap();
+        assert!(opened_absent.manifest.is_none());
+        assert!(opened_absent.files.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pruning_prefers_fully_verified_backup_over_newer_manifest_only_and_reclaims_owned_recovery_staging() {
+        use std::os::unix::fs::symlink;
+
+        let rig = ShellRig::new("prune-backup-and-staging");
+        let (ids, manifests) = rig.build_snapshot_fixtures(&["s1", "s2", "s3", "s4"]);
+        let id_a = &ids[0];
+        let manifest_a = std::fs::read_to_string(&manifests[0]).unwrap();
+
+        // 1) Older fully verified `.replacing.A.*/old` is preferred over a newer manifest-only
+        //    (damaged) `.replacing.A.*/old`, older duplicate full backups, and garbage backups;
+        //    distinct-ID retention (keep=3) still expires A on the 4th distinct snapshot.
+        let c1 = rig.tmp.path().join("c1");
+        let snaps1 = c1.join("snapshots");
+        assert!(rig.repro(&c1, &manifests[0]).status.success());
+        assert!(rig.repro(&c1, &manifests[1]).status.success());
+        // Make A missing while `current` points to live B so pruning (not dangling-current
+        // recovery) decides which `.replacing.A.*` backup is retained.
+        std::fs::remove_dir_all(snaps1.join(id_a)).unwrap();
+
+        let full0 = snaps1.join(format!(".replacing.{id_a}.full0"));
+        let full1 = snaps1.join(format!(".replacing.{id_a}.full1"));
+        let partial = snaps1.join(format!(".replacing.{id_a}.partial"));
+        let bad = snaps1.join(format!(".replacing.{id_a}.bad"));
+        for (dir, ts, corrupt_list, corrupt_manifest) in [
+            (&full0, 1_700_000_010u64, false, false),
+            (&full1, 1_700_000_020, false, false),
+            (&partial, 1_700_000_030, true, false),
+            (&bad, 1_700_000_040, false, true),
+        ] {
+            let old_dir = dir.join("old");
+            let _ = write_fixture_files(&old_dir, "s1");
+            std::fs::write(
+                old_dir.join(MANIFEST_NAME),
+                if corrupt_manifest {
+                    "bad\n"
+                } else {
+                    manifest_a.as_str()
+                },
+            )
+            .unwrap();
+            if corrupt_list {
+                std::fs::write(old_dir.join("easylist.txt"), b"damaged\n").unwrap();
+            }
+            set_mtime(dir, ts);
+        }
+
+        // Also plant interrupted protocol-owned `.staging.recover.*` scratch dirs alongside a
+        // live fetch `.staging.*` dir and caller-owned paths that must never be touched.
+        let own_empty = snaps1.join(".staging.recover.abc123");
+        let own_partial = snaps1.join(".staging.recover.def456");
+        let live_fetch = snaps1.join(".staging.live99");
+        let caller_extra = snaps1.join(".staging.recover.usr999");
+        let caller_sym = snaps1.join(".staging.recover.sym123");
+        let caller_sub = snaps1.join(".staging.recover.sub123");
+        let caller_long = snaps1.join(".staging.recover.customlong");
+        let ext_canary = rig.tmp.path().join("ext-canary");
+        let caller_link_dir = snaps1.join(".staging.recover.lnk123");
+        for d in [
+            &own_empty,
+            &own_partial,
+            &live_fetch,
+            &caller_extra,
+            &caller_sym,
+            &caller_sub,
+            &caller_long,
+            &ext_canary,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(own_partial.join(MANIFEST_NAME), &manifest_a).unwrap();
+        std::fs::write(own_partial.join("adguard-dns.txt"), b"partial\n").unwrap();
+        std::fs::write(live_fetch.join("easylist.txt"), b"in-flight\n").unwrap();
+        std::fs::write(caller_extra.join("notes.txt"), b"keep-caller\n").unwrap();
+        std::fs::write(ext_canary.join("secret.txt"), b"keep-canary\n").unwrap();
+        symlink(ext_canary.join("secret.txt"), caller_sym.join("easylist.txt")).unwrap();
+        std::fs::create_dir_all(caller_sub.join("adguard-dns.txt")).unwrap();
+        symlink(&ext_canary, &caller_link_dir).unwrap();
+
+        // Publish B: keep `full1` (not newer `partial`), reclaim ONLY owned `.staging.recover.*`.
+        assert!(rig.repro(&c1, &manifests[1]).status.success());
+        assert_eq!(
+            matching_entries(&snaps1, &format!(".replacing.{id_a}.")),
+            vec![full1.clone()],
+            "pruning did not prefer the newest fully verified backup over a newer manifest-only backup"
+        );
+        assert_eq!(
+            verify_snapshot_checked(&full1.join("old")),
+            Ok(Some(id_a.clone()))
+        );
+        assert!(
+            !own_empty.exists(),
+            "empty interrupted .staging.recover.* was not reclaimed"
+        );
+        assert!(
+            !own_partial.exists(),
+            "partial interrupted .staging.recover.* was not reclaimed"
+        );
+        assert_eq!(
+            std::fs::read(live_fetch.join("easylist.txt")).unwrap(),
+            b"in-flight\n"
+        );
+        assert_eq!(
+            std::fs::read(caller_extra.join("notes.txt")).unwrap(),
+            b"keep-caller\n"
+        );
+        assert!(caller_sym.join("easylist.txt").symlink_metadata().is_ok());
+        assert!(caller_sub.join("adguard-dns.txt").is_dir());
+        assert!(caller_long.is_dir());
+        assert!(caller_link_dir.symlink_metadata().is_ok());
+        assert_eq!(
+            std::fs::read(ext_canary.join("secret.txt")).unwrap(),
+            b"keep-canary\n"
+        );
+
+        // Distinct-ID retention: C keeps A (3 distinct IDs: C, B, A); D expires A.
+        set_mtime(&snaps1.join(&ids[1]), 1_700_000_050);
+        assert!(rig.repro(&c1, &manifests[2]).status.success());
+        set_mtime(&snaps1.join(&ids[2]), 1_700_000_060);
+        assert!(
+            full1.exists(),
+            "A's verified backup expired early with only 3 distinct IDs"
+        );
+        assert!(rig.repro(&c1, &manifests[3]).status.success());
+        assert!(
+            !full1.exists(),
+            "A's verified backup failed to expire on 4th distinct ID"
+        );
+
+        // 2) Manifest-only fallback: when NO full backup exists for A, keep the newest valid
+        //    manifest-only backup and prune older/corrupt ones.
+        let c2 = rig.tmp.path().join("c2");
+        let snaps2 = c2.join("snapshots");
+        assert!(rig.repro(&c2, &manifests[0]).status.success());
+        std::fs::remove_dir_all(snaps2.join(id_a)).unwrap();
+        let m1 = snaps2.join(format!(".replacing.{id_a}.m1"));
+        let m2 = snaps2.join(format!(".replacing.{id_a}.m2"));
+        let mbad = snaps2.join(format!(".replacing.{id_a}.mbad"));
+        for (dir, ts, corrupt_manifest) in [
+            (&m1, 1_700_000_010u64, false),
+            (&m2, 1_700_000_020, false),
+            (&mbad, 1_700_000_030, true),
+        ] {
+            let old_dir = dir.join("old");
+            let _ = write_fixture_files(&old_dir, "s1");
+            std::fs::write(old_dir.join("easylist.txt"), b"damaged\n").unwrap();
+            std::fs::write(
+                old_dir.join(MANIFEST_NAME),
+                if corrupt_manifest {
+                    "bad\n"
+                } else {
+                    manifest_a.as_str()
+                },
+            )
+            .unwrap();
+            set_mtime(dir, ts);
+        }
+        assert!(rig.repro(&c2, &manifests[1]).status.success());
+        assert_eq!(
+            matching_entries(&snaps2, &format!(".replacing.{id_a}.")),
+            vec![m2],
+            "manifest-only fallback did not retain the newest valid manifest-only backup"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reproduce_dangling_id_mismatch_makes_no_mutations_when_current_switches_to_dangling_b() {
+        use std::os::unix::fs::symlink;
+
+        let rig = ShellRig::new("dangling-a-to-b-no-mutate");
+        let (ids, manifests) = rig.build_snapshot_fixtures(&["s1", "s2"]);
+        let (id_a, id_b) = (&ids[0], &ids[1]);
+
+        // 1) `reproduce "$cache/current/MANIFEST.tsv"` pins dangling A, then before FD 9 is
+        //    locked, another writer removes A and switches `current` to a DIFFERENT dangling
+        //    target `snapshots/B` that has intact `.replacing.B.intact/old` and `.hold.B.intact`.
+        //    `reproduce` must reject the mismatch BEFORE any mutation, leaving B's backups and
+        //    dangling `current -> snapshots/B` untouched.
+        let c1 = rig.tmp.path().join("c1");
+        let snaps1 = c1.join("snapshots");
+        let cur1 = c1.join("current");
+        assert!(rig.repro(&c1, &manifests[0]).status.success());
+        assert!(rig.repro(&c1, &manifests[1]).status.success());
+        let hold_b = snaps1.join(format!(".hold.{id_b}.intact"));
+        let rep_b = snaps1.join(format!(".replacing.{id_b}.intact"));
+        let rows_b = write_fixture_files(&hold_b, "s2");
+        std::fs::write(
+            hold_b.join(MANIFEST_NAME),
+            build_manifest(&rows_b, None, true, true).1,
+        )
+        .unwrap();
+        std::fs::create_dir_all(&rep_b).unwrap();
+        std::fs::rename(snaps1.join(id_b), rep_b.join("old")).unwrap();
+        std::fs::remove_dir_all(snaps1.join(id_a)).unwrap();
+        std::fs::remove_file(&cur1).unwrap();
+        symlink(format!("snapshots/{id_a}"), &cur1).unwrap();
+
+        let switch_bin = rig.tmp.path().join("switch-dangling-b-bin");
+        std::fs::create_dir_all(&switch_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), switch_bin.join("curl")).unwrap();
+        ShellRig::write_exec(
+            &switch_bin.join("flock"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "if [ ! -f \"$HOOK_FLAG\" ]; then\n",
+                "  : > \"$HOOK_FLAG\"\n",
+                "  ln -sfn \"snapshots/$ID_B\" \"$CACHE/.cur.other\"\n",
+                "  /usr/bin/mv -T \"$CACHE/.cur.other\" \"$CACHE/current\"\n",
+                "fi\n",
+                "exec /usr/bin/flock \"$@\"\n",
+            ),
+        );
+        let hook = rig.tmp.path().join("switch-b.flag");
+        std::fs::write(&rig.curl_log, b"").unwrap();
+        let out1 = rig.run(
+            &c1,
+            Some(&switch_bin),
+            &[
+                ("HOOK_FLAG", hook.to_str().unwrap()),
+                ("CACHE", c1.to_str().unwrap()),
+                ("ID_B", id_b.as_str()),
+            ],
+            &["reproduce", cur1.join(MANIFEST_NAME).to_str().unwrap()],
+        );
+        assert!(hook.exists(), "dangling A->B switch hook did not fire");
+        assert!(
+            !out1.status.success(),
+            "reproduce must fail when requested A is unavailable"
+        );
+        assert!(std::fs::read_to_string(&rig.curl_log).unwrap().is_empty());
+        assert!(
+            !snaps1.join(id_b).exists(),
+            "reproduce mutated cache by promoting B"
+        );
+        assert_eq!(
+            verify_snapshot_checked(&rep_b.join("old")),
+            Ok(Some(id_b.clone()))
+        );
+        assert_eq!(verify_snapshot_checked(&hold_b), Ok(Some(id_b.clone())));
+        assert_eq!(
+            std::fs::read_link(&cur1).unwrap(),
+            PathBuf::from(format!("snapshots/{id_b}"))
+        );
+        assert!(matching_entries(&snaps1, ".staging.recover.").is_empty());
+
+        // 2) Direct missing `snapshots/A/MANIFEST.tsv` while `current` already dangles at B:
+        //    must also leave B's backup and dangling `current -> snapshots/B` untouched.
+        let out2 = rig.run(
+            &c1,
+            Some(&rig.bin),
+            &[],
+            &[
+                "reproduce",
+                snaps1.join(id_a).join(MANIFEST_NAME).to_str().unwrap(),
+            ],
+        );
+        assert!(!out2.status.success());
+        assert!(std::fs::read_to_string(&rig.curl_log).unwrap().is_empty());
+        assert!(
+            !snaps1.join(id_b).exists(),
+            "missing snapshots/A reproduce promoted dangling B"
+        );
+        assert_eq!(
+            verify_snapshot_checked(&rep_b.join("old")),
+            Ok(Some(id_b.clone()))
+        );
+        assert_eq!(
+            std::fs::read_link(&cur1).unwrap(),
+            PathBuf::from(format!("snapshots/{id_b}"))
         );
     }
 }
