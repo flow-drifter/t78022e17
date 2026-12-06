@@ -35,6 +35,7 @@ if [[ -z $block_dev || $block_dev == */* || $block_dev == "." || $block_dev == "
 fi
 # Overridable only for offline runner fixture tests; bundle_measure itself always reads real /sys/block.
 sys_block="${PLAN153_SYS_BLOCK_DIR:-/sys/block}"
+dev_root="${PLAN153_DEV_DIR:-/dev}"
 if [[ ! -r "$sys_block/$block_dev/stat" ]]; then
   echo "ERROR: physical block device counter unreadable at $sys_block/$block_dev/stat" >&2
   exit 1
@@ -59,11 +60,12 @@ fi
 [[ -f "$work_dir/public_suffix_list.dat" ]] || { echo "ERROR: missing $work_dir/public_suffix_list.dat" >&2; exit 1; }
 [[ -f "$work_dir/hagezi_nov_history.json" ]] || { echo "ERROR: missing $work_dir/hagezi_nov_history.json" >&2; exit 1; }
 
-# Verify BEFORE claiming out_arg that work_dir resides on a real block filesystem physically
-# backed by /dev/$block_dev (whole disk, partition, or stacked device), not tmpfs or an unrelated disk.
+# Verify BEFORE claiming out_arg that work_dir resides on a real block filesystem backed solely
+# by the single physical whole disk /dev/$block_dev (whole disk, direct partition, stacked device,
+# or partition on a stacked device), not tmpfs, a multi-disk dm/md array, or an unrelated disk.
 mount_src=$(findmnt -n -o SOURCE --target "$work_dir" 2>/dev/null || df -P "$work_dir" | awk 'NR==2{print $1}')
 mount_fstype=$(findmnt -n -o FSTYPE --target "$work_dir" 2>/dev/null || awk -v src="$mount_src" '$1==src{print $3; exit}' /proc/mounts)
-storage_meta=$(python3 "$validator" check-storage "$mount_src" "$mount_fstype" "$block_dev" --sys-block "$sys_block")
+storage_meta=$(python3 "$validator" check-storage "$mount_src" "$mount_fstype" "$block_dev" --sys-block "$sys_block" --dev-root "$dev_root")
 nvme_logical_bs=$(printf '%s\n' "$storage_meta" | awk -F= '$1=="storage_logical_block_size"{print $2; exit}')
 
 # A run's results stand alone: the output directory must not exist yet, and the run claims it

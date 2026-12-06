@@ -231,6 +231,58 @@ def _check_edge_sha_arg(expected_edge_sha256, context="edge_prod_sha256"):
 def _check_block_dev_name(dev, context):
     if not isinstance(dev, str) or not dev or "/" in dev or dev in (".", ".."):
         raise ValidationError(f"{context}: invalid block device name {dev!r}")
+    if any(ch.isspace() for ch in dev):
+        raise ValidationError(f"{context}: invalid block device name {dev!r}")
+    return dev
+
+
+VIRTUAL_OR_STACKED_DEV_RE = re.compile(
+    r"^(dm-[0-9]+|md[0-9]+|md_d[0-9]+|loop[0-9]+|zram[0-9]+|ram[0-9]+|"
+    r"nbd[0-9]+|bcache[0-9]+|drbd[0-9]+|rbd[0-9]+|zd[0-9]+)(p[0-9]+)?$"
+)
+STACKED_WHOLE_DEV_RE = re.compile(
+    r"^(dm-[0-9]+|md[0-9]+|md_d[0-9]+|bcache[0-9]+|drbd[0-9]+|rbd[0-9]+)$"
+)
+STACKED_PART_DEV_RE = re.compile(
+    r"^(dm-[0-9]+|md[0-9]+|md_d[0-9]+|bcache[0-9]+|drbd[0-9]+|rbd[0-9]+)p([0-9]+)$"
+)
+PARTITION_SHAPED_DEV_RE = re.compile(
+    r"^(nvme[0-9]+n[0-9]+p[0-9]+|mmcblk[0-9]+p[0-9]+|loop[0-9]+p[0-9]+|"
+    r"(sd|vd|hd|xvd|dasd)[a-z]+[0-9]+|"
+    r"(dm-[0-9]+|md[0-9]+|md_d[0-9]+|bcache[0-9]+|drbd[0-9]+|rbd[0-9]+)p[0-9]+)$"
+)
+DISK_ALIAS_SUBDIRS = ("by-uuid", "by-partuuid", "by-id", "by-path", "by-label", "by-partlabel")
+NON_LVM_DEV_SUBDIRS = frozenset(
+    {
+        "disk",
+        "block",
+        "mapper",
+        "md",
+        "pts",
+        "shm",
+        "fd",
+        "snd",
+        "bus",
+        "input",
+        "dri",
+        "char",
+        "cpu",
+        "net",
+        "vfio",
+    }
+)
+
+
+def _check_physical_whole_disk_name(dev, context):
+    _check_block_dev_name(dev, context)
+    if VIRTUAL_OR_STACKED_DEV_RE.match(dev):
+        raise ValidationError(
+            f"{context}: {dev!r} is a virtual/stacked block device, not a single physical backing disk"
+        )
+    if PARTITION_SHAPED_DEV_RE.match(dev):
+        raise ValidationError(
+            f"{context}: {dev!r} is a partition name, not a physical whole disk"
+        )
     return dev
 
 
@@ -261,20 +313,110 @@ def _strip_mount_subvol(mount_source):
     return mount_source.split("[", 1)[0].strip()
 
 
-def resolve_storage_lineage(mount_source, mount_fstype, block_dev, *, sys_block_dir="/sys/block"):
-    """Verify that `mount_source` (`mount_fstype`) is physically backed by `block_dev` in sysfs.
+def _find_partition_parent(dev_name, sys_block):
+    """Return the sysfs parent block device name if `dev_name` is a partition under `sys_block`."""
+    if not sys_block.is_dir():
+        return None
+    matches = []
+    for parent_dir in sorted(sys_block.iterdir(), key=lambda p: p.name):
+        if not parent_dir.is_dir():
+            continue
+        parent = parent_dir.name
+        if not _is_partition_of(dev_name, parent):
+            continue
+        part_dir = parent_dir / dev_name
+        if not part_dir.is_dir():
+            continue
+        part_file = part_dir / "partition"
+        if part_file.exists():
+            try:
+                part_num = int(part_file.read_text().strip())
+            except (OSError, ValueError):
+                continue
+            if part_num < 1:
+                continue
+        matches.append(parent)
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise ValidationError(
+            f"ambiguous sysfs partition parents for {dev_name!r}: {matches!r}"
+        )
+    return None
 
-    Returns a dict with:
-      - `mount_source`: stripped mount source path
-      - `mount_resolved`: resolved `/dev/<dev>` path
-      - `mount_fstype`: normalized filesystem type
-      - `block_dev`: validated plain physical device name
-      - `logical_block_size`: validated power-of-two logical block size (>= 512)
-      - `lineage`: `<kind>:<chain[,chain...]>` where `<kind>` is `whole_disk`, `partition`,
-        or `stacked_device`
+
+def _check_mount_source_matches_resolved(stripped_src, resolved_dev, kind, context):
+    """Ensure `storage_mount_source` is either `/dev/<resolved_dev>` or a valid Linux device alias."""
+    if not stripped_src.startswith("/dev/"):
+        raise ValidationError(
+            f"{context}: storage_mount_source={stripped_src!r} must be a /dev/ block device"
+        )
+    src_tail = stripped_src[len("/dev/"):]
+    parts = src_tail.split("/")
+    if any(not p or p in (".", "..") or any(ch.isspace() for ch in p) for p in parts):
+        raise ValidationError(
+            f"{context}: malformed storage_mount_source {stripped_src!r}"
+        )
+
+    # Direct `/dev/<name>` must match `resolved_dev` verbatim — rejects e.g. `/dev/sda1` claiming
+    # to resolve to `/dev/nvme0n1p1`.
+    if len(parts) == 1:
+        if parts[0] != resolved_dev:
+            raise ValidationError(
+                f"{context}: direct storage_mount_source={stripped_src!r} conflicts with "
+                f"storage_mount_resolved='/dev/{resolved_dev}'"
+            )
+        return
+
+    # Valid udev generic block device aliases (`/dev/disk/by-*/*`, `/dev/block/<maj>:<min>`).
+    if parts[0] == "disk" and len(parts) == 3 and parts[1] in DISK_ALIAS_SUBDIRS:
+        return
+    if parts[0] == "block" and len(parts) == 2 and re.fullmatch(r"[0-9]+:[0-9]+", parts[1]):
+        return
+
+    # Stacked-device-only aliases (`/dev/mapper/<name>`, `/dev/md/<name>`, `/dev/<vg>/<lv>`).
+    if kind == "stacked_device":
+        if parts[0] == "mapper" and len(parts) == 2 and (
+            resolved_dev.startswith("dm-")
+        ):
+            return
+        if parts[0] == "md" and len(parts) == 2 and resolved_dev.startswith("md"):
+            return
+        if (
+            len(parts) == 2
+            and parts[0] not in NON_LVM_DEV_SUBDIRS
+            and resolved_dev.startswith("dm-")
+        ):
+            return
+
+    raise ValidationError(
+        f"{context}: storage_mount_source={stripped_src!r} is not a valid alias for "
+        f"{kind} device /dev/{resolved_dev}"
+    )
+
+
+def resolve_storage_lineage(
+    mount_source,
+    mount_fstype,
+    block_dev,
+    *,
+    sys_block_dir="/sys/block",
+    dev_root="/dev",
+):
+    """Verify that `mount_source` (`mount_fstype`) is backed solely by physical disk `block_dev`.
+
+    Proves:
+      1. `block_dev` is a single physical whole disk in sysfs (readable `stat`, valid power-of-two
+         `logical_block_size`, not a partition, not a virtual/stacked device, zero `slaves`).
+      2. `mount_source` resolves to a real block device (supporting direct paths, `/dev/disk/by-*`,
+         `/dev/mapper/*`, `/dev/<vg>/<lv>`, `/dev/md/*`, `/dev/block/<maj>:<min>`, and `[subvol]`
+         suffixes).
+      3. Walking partition parents and stacked `slaves/` terminates exclusively on `block_dev`
+         (accepting whole disk, direct partition, single/multi-layer stacked devices, and valid
+         partitions on stacked devices; rejecting `tmpfs`, unrelated disks, and multi-disk arrays).
     """
     ctx = f"storage({mount_source!r} on {block_dev!r})"
-    _check_block_dev_name(block_dev, ctx)
+    _check_physical_whole_disk_name(block_dev, ctx)
     ft = _check_block_fstype(mount_fstype, ctx)
     if not isinstance(mount_source, str) or not mount_source.strip():
         raise ValidationError(f"{ctx}: missing or empty mount source")
@@ -283,6 +425,10 @@ def resolve_storage_lineage(mount_source, mount_fstype, block_dev, *, sys_block_
         raise ValidationError(
             f"{ctx}: mount source {mount_source!r} is not a /dev/ block device"
         )
+    rel_src = stripped_src[len("/dev/"):]
+    rel_parts = rel_src.split("/")
+    if any(not p or p in (".", "..") or any(ch.isspace() for ch in p) for p in rel_parts):
+        raise ValidationError(f"{ctx}: malformed mount source path {mount_source!r}")
 
     sys_block = Path(sys_block_dir)
     dev_sys = sys_block / block_dev
@@ -296,6 +442,17 @@ def resolve_storage_lineage(mount_source, mount_fstype, block_dev, *, sys_block_
     if len(stat_fields) < 7 or not all(f.isdigit() for f in stat_fields[:7]):
         raise ValidationError(
             f"{ctx}: invalid /sys/block stat format at {stat_path}: {stat_fields!r}"
+        )
+    if (dev_sys / "partition").exists():
+        raise ValidationError(
+            f"{ctx}: /sys/block/{block_dev} is a partition, not a physical whole disk"
+        )
+    block_slaves_dir = dev_sys / "slaves"
+    if block_slaves_dir.is_dir() and any(block_slaves_dir.iterdir()):
+        slaves = sorted(p.name for p in block_slaves_dir.iterdir())
+        raise ValidationError(
+            f"{ctx}: /dev/{block_dev} has underlying slaves {slaves!r}; "
+            "expected a single physical whole disk, not a stacked/multi-disk device"
         )
 
     lbs_path = dev_sys / "queue" / "logical_block_size"
@@ -311,64 +468,122 @@ def resolve_storage_lineage(mount_source, mount_fstype, block_dev, *, sys_block_
             f"{ctx}: logical_block_size must be a power of two >= {SECTOR_BYTES}, got {lbs}"
         )
 
-    # Resolve symlinks (e.g. /dev/mapper/vg-data -> /dev/dm-0 or /dev/disk/by-uuid/... -> /dev/nvme0n1p1)
-    # when the device node exists; otherwise allow pure-path resolution for offline fixture tests.
-    resolved_path = os.path.realpath(stripped_src) if os.path.exists(stripped_src) else stripped_src
-    if not resolved_path.startswith("/dev/"):
-        raise ValidationError(
-            f"{ctx}: resolved mount source {resolved_path!r} is not under /dev/"
-        )
-    mount_dev = resolved_path[len("/dev/"):]
-    if "/" in mount_dev and os.path.exists(stripped_src):
-        try:
-            st = os.stat(stripped_src)
-        except OSError:
-            st = None
-        if st is not None and stat.S_ISBLK(st.st_mode):
+    # Resolve symlinks and block device nodes under `dev_root` (default `/dev`).
+    live_host_mode = (
+        os.path.realpath(sys_block_dir) == os.path.realpath("/sys/block")
+        and os.path.realpath(dev_root) == os.path.realpath("/dev")
+    )
+    host_dev_root = Path(os.path.realpath(dev_root))
+    candidate = Path(dev_root) / rel_src
+    if candidate.is_symlink() and not candidate.exists():
+        raise ValidationError(f"{ctx}: dangling device symlink {stripped_src!r}")
+    if candidate.exists():
+        st = os.stat(candidate)
+        if live_host_mode and not stat.S_ISBLK(st.st_mode):
+            raise ValidationError(
+                f"{ctx}: mount source {stripped_src!r} is not a block device node"
+            )
+        if stat.S_ISBLK(st.st_mode) and os.path.realpath(sys_block_dir) == os.path.realpath(
+            "/sys/block"
+        ):
             sys_dev_entry = Path("/sys/dev/block") / f"{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}"
-            if sys_dev_entry.exists():
-                mount_dev = os.path.basename(os.path.realpath(sys_dev_entry))
+            if not sys_dev_entry.exists():
+                raise ValidationError(
+                    f"{ctx}: block device {stripped_src!r} has no /sys/dev/block entry"
+                )
+            mount_dev = os.path.basename(os.path.realpath(sys_dev_entry))
+        else:
+            resolved_path = Path(os.path.realpath(candidate))
+            try:
+                mount_dev = resolved_path.relative_to(host_dev_root).as_posix()
+            except ValueError as exc:
+                raise ValidationError(
+                    f"{ctx}: resolved mount source {str(resolved_path)!r} escapes {dev_root!r}"
+                ) from exc
+    else:
+        if live_host_mode:
+            raise ValidationError(f"{ctx}: mount source device does not exist: {stripped_src!r}")
+        if "/" in rel_src:
+            raise ValidationError(
+                f"{ctx}: unresolved device alias {stripped_src!r} not found under {dev_root!r}"
+            )
+        mount_dev = rel_src
+
     _check_block_dev_name(mount_dev, f"{ctx}:resolved_mount_dev")
 
     if mount_dev == block_dev:
         lineage = f"whole_disk:{block_dev}->{block_dev}"
-    elif (dev_sys / mount_dev).is_dir():
+    elif _is_partition_of(mount_dev, block_dev) and (dev_sys / mount_dev).is_dir():
         lineage = f"partition:{mount_dev}->{block_dev}"
     else:
-        # Stacked block device (dm-*, md*, LVM, LUKS): trace all leaf slaves under sys_block.
-        slaves_dir = sys_block / mount_dev / "slaves"
-        if not slaves_dir.is_dir():
-            raise ValidationError(
-                f"{ctx}: workload device /dev/{mount_dev} ({ft}) is not /dev/{block_dev}, "
-                f"a partition of {block_dev}, or a stacked device backed by {block_dev}"
-            )
+        # Stacked block device (dm-*, md*, LVM, LUKS) OR partition on a stacked device (e.g. md0p1,
+        # dm-0p1): walk both `slaves/` and sysfs partition parents and prove EVERY leaf terminates
+        # on the single physical backing disk `block_dev`.
         chains = []
 
         def _walk(cur_dev, path_so_far):
             cur_slaves_dir = sys_block / cur_dev / "slaves"
-            entries = sorted(p.name for p in cur_slaves_dir.iterdir()) if cur_slaves_dir.is_dir() else []
-            if not entries:
-                if cur_dev == block_dev:
-                    chains.append("->".join(path_so_far))
-                    return
-                if (dev_sys / cur_dev).is_dir():
+            entries = (
+                sorted(p.name for p in cur_slaves_dir.iterdir())
+                if cur_slaves_dir.is_dir()
+                else []
+            )
+            if entries:
+                for slave in entries:
+                    if slave in path_so_far:
+                        raise ValidationError(
+                            f"{ctx}: cycle detected in block device slaves at {slave!r}"
+                        )
+                    _walk(slave, path_so_far + [slave])
+                return
+
+            parent = _find_partition_parent(cur_dev, sys_block)
+            if parent is not None:
+                if parent in path_so_far:
+                    raise ValidationError(
+                        f"{ctx}: cycle detected in block device parents at {parent!r}"
+                    )
+                if parent == block_dev:
                     chains.append("->".join(path_so_far + [block_dev]))
                     return
-                raise ValidationError(
-                    f"{ctx}: stacked device chain {'->'.join(path_so_far)} terminates on "
-                    f"unrelated block device {cur_dev!r} (expected {block_dev!r})"
-                )
-            for slave in entries:
-                if slave in path_so_far:
-                    raise ValidationError(f"{ctx}: cycle detected in block device slaves at {slave!r}")
-                _walk(slave, path_so_far + [slave])
+                _walk(parent, path_so_far + [parent])
+                return
 
+            if cur_dev == block_dev:
+                chains.append("->".join(path_so_far))
+                return
+            raise ValidationError(
+                f"{ctx}: workload chain {'->'.join(path_so_far)} terminates on "
+                f"unrelated block device {cur_dev!r} (expected single backing disk {block_dev!r})"
+            )
+
+        # `mount_dev` itself must have either slaves or a partition parent (reject bare unrelated
+        # whole disks like `/dev/sda` or sysfs non-device names like `/dev/queue`).
+        has_slaves = (sys_block / mount_dev / "slaves").is_dir() and any(
+            (sys_block / mount_dev / "slaves").iterdir()
+        )
+        parent0 = _find_partition_parent(mount_dev, sys_block)
+        if not has_slaves and parent0 is None:
+            raise ValidationError(
+                f"{ctx}: workload device /dev/{mount_dev} ({ft}) is not /dev/{block_dev}, "
+                f"a partition of {block_dev}, or a stacked device backed by {block_dev}"
+            )
         _walk(mount_dev, [mount_dev])
         if not chains:
             raise ValidationError(
                 f"{ctx}: stacked device /dev/{mount_dev} has no underlying physical slaves"
             )
         lineage = "stacked_device:" + ",".join(chains)
+
+    # Guarantee online output strictly satisfies the offline validator contract too.
+    _validate_offline_storage_lineage(
+        stripped_src,
+        ft,
+        block_dev,
+        f"/dev/{mount_dev}",
+        lineage,
+        ctx,
+    )
 
     return {
         "mount_source": stripped_src,
@@ -388,6 +603,7 @@ def _validate_offline_storage_lineage(
     block_lineage,
     context,
 ):
+    _check_physical_whole_disk_name(block_dev, context)
     _check_block_fstype(mount_fstype, context)
     stripped_src = _strip_mount_subvol(mount_source)
     if not stripped_src.startswith("/dev/"):
@@ -424,6 +640,7 @@ def _validate_offline_storage_lineage(
                     f"{context}: whole_disk lineage {block_lineage!r} inconsistent with "
                     f"resolved={resolved_dev!r}, block_dev={block_dev!r}"
                 )
+            _check_mount_source_matches_resolved(stripped_src, resolved_dev, kind, context)
         elif kind == "partition":
             if (
                 len(chains) != 1
@@ -434,6 +651,7 @@ def _validate_offline_storage_lineage(
                     f"{context}: partition lineage {block_lineage!r} inconsistent with "
                     f"resolved={resolved_dev!r}, block_dev={block_dev!r}"
                 )
+            _check_mount_source_matches_resolved(stripped_src, resolved_dev, kind, context)
         elif kind == "stacked_device":
             if mount_resolved is None:
                 raise ValidationError(
@@ -444,7 +662,12 @@ def _validate_offline_storage_lineage(
                     f"{context}: stacked_device lineage {block_lineage!r} is inconsistent with "
                     f"non-stacked resolved device {resolved_dev!r}"
                 )
-            stacked_node_re = re.compile(r"^(dm-[0-9]+|md[0-9]+p?[0-9]*|bcache[0-9]+|drbd[0-9]+|rbd[0-9]+)$")
+            if not (STACKED_WHOLE_DEV_RE.match(resolved_dev) or STACKED_PART_DEV_RE.match(resolved_dev)):
+                raise ValidationError(
+                    f"{context}: stacked_device resolved device {resolved_dev!r} is not a "
+                    "recognized stacked device or partition of a stacked device"
+                )
+            _check_mount_source_matches_resolved(stripped_src, resolved_dev, kind, context)
             for chain in chains:
                 nodes = [n.strip() for n in chain.split("->")]
                 if len(nodes) < 2 or nodes[0] != resolved_dev or nodes[-1] != block_dev:
@@ -458,15 +681,35 @@ def _validate_offline_storage_lineage(
                     )
                 for n in nodes:
                     _check_block_dev_name(n, f"{context}:storage_block_lineage")
-                # Intermediate nodes must be stacked block layers (e.g. dm-*, md*) or a
-                # partition of `block_dev` immediately preceding `block_dev` — never an
-                # unrelated disk or partition (e.g. sda1 or nvme0n10).
-                for idx, mid in enumerate(nodes[1:-1], start=1):
-                    is_leaf_part = (idx == len(nodes) - 2) and _is_partition_of(mid, block_dev)
-                    if not is_leaf_part and not stacked_node_re.match(mid):
+                # Validate every transition in the chain:
+                # - A partition of a stacked device (e.g. md0p1, dm-0p1) must step directly to its
+                #   exact parent stacked device (`md0`, `dm-0`).
+                # - A partition of `block_dev` (e.g. nvme0n1p2) may appear ONLY at `nodes[-2]`,
+                #   stepping directly to `block_dev`.
+                # - Every other non-final node must be a whole stacked device (`dm-*`, `md*`, etc.).
+                for idx in range(len(nodes) - 1):
+                    cur = nodes[idx]
+                    nxt = nodes[idx + 1]
+                    part_m = STACKED_PART_DEV_RE.match(cur)
+                    if part_m is not None:
+                        expected_parent = part_m.group(1)
+                        if nxt != expected_parent:
+                            raise ValidationError(
+                                f"{context}: stacked partition {cur!r} in chain {chain!r} must "
+                                f"step directly to its stacked parent {expected_parent!r}, got {nxt!r}"
+                            )
+                    elif idx == len(nodes) - 2 and _is_partition_of(cur, block_dev):
+                        if nxt != block_dev:
+                            raise ValidationError(
+                                f"{context}: partition {cur!r} in chain {chain!r} must terminate "
+                                f"at {block_dev!r}"
+                            )
+                    elif STACKED_WHOLE_DEV_RE.match(cur):
+                        continue
+                    else:
                         raise ValidationError(
-                            f"{context}: stacked_device chain {chain!r} intermediate node "
-                            f"{mid!r} is neither a stacked device nor a partition of {block_dev!r}"
+                            f"{context}: stacked_device chain {chain!r} node {cur!r} is neither a "
+                            f"stacked device, a stacked partition, nor a partition of {block_dev!r}"
                         )
         else:
             raise ValidationError(
@@ -482,6 +725,8 @@ def _validate_offline_storage_lineage(
                 f"{context}: workload mount source {mount_source!r} is unrelated to "
                 f"selected physical block device /dev/{block_dev}"
             )
+        expected_kind = "whole_disk" if resolved_dev == block_dev else "partition"
+        _check_mount_source_matches_resolved(stripped_src, resolved_dev, expected_kind, context)
 
 
 def _reject_duplicate_keys(pairs):
@@ -796,6 +1041,7 @@ def _validate_planned_batches(
     deltas = []
     peaks = []
     finite_rev_peaks = []
+    prev_end = None
     for bi, entry in enumerate(pb):
         ectx = f"{context}.planned_batches[{bi}]"
         if not isinstance(entry, dict) or not entry:
@@ -810,10 +1056,26 @@ def _validate_planned_batches(
         )
         start = _require_int(entry, "start", ectx, min_val=0)
         peak = _require_int(entry, "peak", ectx, min_val=start)
-        _require_int(entry, "end", ectx, min_val=0)
+        end = _require_int(entry, "end", ectx, min_val=0)
+        if end > peak:
+            raise ValidationError(f"{ectx}: planned end ({end}) exceeds planned peak ({peak})")
+        if bi == 0:
+            if start > plan_start:
+                raise ValidationError(
+                    f"{ectx}: planned_batches[0].start ({start}) exceeds plan_start ({plan_start})"
+                )
+        elif start > prev_end:
+            raise ValidationError(
+                f"{ectx}: planned_batches[{bi}].start ({start}) exceeds prior batch end ({prev_end})"
+            )
+        prev_end = end
         pms = _require_int(entry, "peak_minus_start", ectx, exact=peak - start)
         _require_int(entry, "peak_minus_plan_start", ectx, exact=max(0, peak - plan_start))
         rev_peak = _require_opt_int(entry, "revert_peak", ectx, min_val=0)
+        if rev_peak is not None and rev_peak < U64_MAX and rev_peak < end:
+            raise ValidationError(
+                f"{ectx}: finite revert_peak ({rev_peak}) is below batch end ({end})"
+            )
         if require_live_fields:
             _require_bool(entry, "is_joining_batch", ectx, exact=(steps >= 2))
             _require_bool(entry, "revert_headroom", ectx)
@@ -1335,6 +1597,10 @@ def validate_heap_verify(path, *, schema="current", expected_arch=None):
         excess_heap = _require_int(c, "excess_live_heap_vs_activation_plan_peak_bytes", cctx)
         covers_heap = _require_bool(c, "reserve_covers_activation_live_heap_excess", cctx)
         if schema == "current":
+            if peak_heap < start_heap:
+                raise ValidationError(
+                    f"{cctx}: peak_live_heap_bytes ({peak_heap}) < start_live_heap_bytes ({start_heap})"
+                )
             if delta_heap != max(0, peak_heap - start_heap):
                 raise ValidationError(
                     f"{cctx}: delta_live_heap_bytes ({delta_heap}) != max(0, peak - start)"
@@ -1363,7 +1629,8 @@ def validate_heap_verify(path, *, schema="current", expected_arch=None):
                 f"{cctx}: per_batch_observations len ({len(per_batch)}) != batches_count ({batches})"
             )
 
-        # Track per-batch observations to recompute and cross-check every case-level aggregate.
+        # Track per-batch observations to recompute and cross-check every case-level aggregate,
+        # boundary continuity, and activation-vs-batch reconciliation.
         recomp_p_deltas = []
         recomp_p_peaks = []
         recomp_layers = []
@@ -1378,11 +1645,17 @@ def validate_heap_verify(path, *, schema="current", expected_arch=None):
         recomp_join_rss_b_exc = []
         recomp_join_rss_m_exc = []
         recomp_join_hwm = []
+        recomp_all_hwm = []
+        recomp_batch_heap_peaks = []
+        recomp_batch_rss_maxes = []
+        prev_p_end = None
+        prev_pub_end_h = None
 
         for bi, b in enumerate(per_batch):
             bctx = f"{cctx}.per_batch_observations[{bi}]"
-            if not isinstance(b, dict) or b.get("batch_index") != bi:
-                raise ValidationError(f"{bctx}: missing or wrong batch_index")
+            if not isinstance(b, dict):
+                raise ValidationError(f"{bctx}: per_batch_observations entry must be an object")
+            _require_int(b, "batch_index", bctx, exact=bi)
             if schema == "current":
                 steps = _require_int(b, "steps", bctx, exact=step_counts[bi])
                 is_join = _require_bool(b, "is_joining_batch", bctx, exact=(steps >= 2))
@@ -1392,6 +1665,20 @@ def validate_heap_verify(path, *, schema="current", expected_arch=None):
                 p_start = _require_int(b, "planned_start", bctx, min_val=0)
                 p_peak = _require_int(b, "planned_peak", bctx, min_val=p_start)
                 p_end = _require_int(b, "planned_end", bctx, min_val=0)
+                if p_end > p_peak:
+                    raise ValidationError(
+                        f"{bctx}: planned_end ({p_end}) exceeds planned_peak ({p_peak})"
+                    )
+                if bi == 0:
+                    if p_start > plan_start:
+                        raise ValidationError(
+                            f"{bctx}: planned_start ({p_start}) exceeds plan_start_bytes ({plan_start})"
+                        )
+                elif p_start > prev_p_end:
+                    raise ValidationError(
+                        f"{bctx}: planned_start ({p_start}) exceeds prior batch planned_end ({prev_p_end})"
+                    )
+                prev_p_end = p_end
                 p_delta = _require_int(b, "planned_batch_delta", bctx, exact=p_peak - p_start)
                 _require_int(
                     b,
@@ -1399,7 +1686,11 @@ def validate_heap_verify(path, *, schema="current", expected_arch=None):
                     bctx,
                     exact=max(0, p_peak - plan_start),
                 )
-                _require_opt_int(b, "planned_revert_peak", bctx, min_val=0)
+                p_rev_peak = _require_opt_int(b, "planned_revert_peak", bctx, min_val=0)
+                if p_rev_peak is not None and p_rev_peak < U64_MAX and p_rev_peak < p_end:
+                    raise ValidationError(
+                        f"{bctx}: finite planned_revert_peak ({p_rev_peak}) < planned_end ({p_end})"
+                    )
                 obs_acc = _require_int(b, "obs_total_accounted_bytes", bctx, min_val=0)
                 _require_int(
                     b,
@@ -1416,9 +1707,29 @@ def validate_heap_verify(path, *, schema="current", expected_arch=None):
                 b_start_h = _require_int(b, "boundary_start_heap_bytes", bctx)
                 b_min_h = _require_int(b, "batch_min_heap_bytes", bctx)
                 b_peak_h = _require_int(b, "batch_peak_heap_bytes", bctx)
-                if b_peak_h < b_min_h:
-                    raise ValidationError(f"{bctx}: batch_peak_heap_bytes < batch_min_heap_bytes")
-                _require_int(b, "pub_end_heap_bytes", bctx)
+                b_end_h = _require_int(b, "pub_end_heap_bytes", bctx)
+                if bi == 0:
+                    if b_start_h != start_heap:
+                        raise ValidationError(
+                            f"{bctx}: boundary_start_heap_bytes ({b_start_h}) != "
+                            f"start_live_heap_bytes ({start_heap})"
+                        )
+                elif b_start_h != prev_pub_end_h:
+                    raise ValidationError(
+                        f"{bctx}: boundary_start_heap_bytes ({b_start_h}) != "
+                        f"prior batch pub_end_heap_bytes ({prev_pub_end_h})"
+                    )
+                prev_pub_end_h = b_end_h
+                if not (b_min_h <= b_start_h <= b_peak_h):
+                    raise ValidationError(
+                        f"{bctx}: heap start ordering violated "
+                        f"(min={b_min_h}, start={b_start_h}, peak={b_peak_h})"
+                    )
+                if not (b_min_h <= b_end_h <= b_peak_h):
+                    raise ValidationError(
+                        f"{bctx}: heap end ordering violated "
+                        f"(min={b_min_h}, end={b_end_h}, peak={b_peak_h})"
+                    )
                 h_delta_b = _require_int(
                     b,
                     "batch_heap_delta_from_boundary_bytes",
@@ -1426,10 +1737,11 @@ def validate_heap_verify(path, *, schema="current", expected_arch=None):
                     exact=max(0, b_peak_h - b_start_h),
                 )
                 h_delta_m = _require_int(b, "batch_heap_delta_from_min_bytes", bctx, min_val=0)
-                if h_delta_m > b_peak_h - b_min_h:
+                min_causal_h_rise = max(0, b_peak_h - b_start_h, b_end_h - b_min_h)
+                if h_delta_m < min_causal_h_rise or h_delta_m > b_peak_h - b_min_h:
                     raise ValidationError(
-                        f"{bctx}: batch_heap_delta_from_min_bytes ({h_delta_m}) exceeds "
-                        f"batch_peak - batch_min ({b_peak_h - b_min_h})"
+                        f"{bctx}: batch_heap_delta_from_min_bytes ({h_delta_m}) outside causal "
+                        f"bounds [{min_causal_h_rise}, {b_peak_h - b_min_h}]"
                     )
                 _require_int(
                     b,
@@ -1452,7 +1764,21 @@ def validate_heap_verify(path, *, schema="current", expected_arch=None):
                 b_start_r = _require_int(b, "boundary_start_rss_kib", bctx, min_val=1)
                 b_min_r = _require_int(b, "batch_min_rss_sampled_kib", bctx, min_val=1)
                 b_peak_r = _require_int(b, "batch_peak_rss_kib", bctx, min_val=b_min_r)
-                _require_int(b, "pub_end_rss_kib", bctx, min_val=1)
+                b_end_r = _require_int(b, "pub_end_rss_kib", bctx, min_val=1)
+                if bi == 0 and b_start_r != start_rss:
+                    raise ValidationError(
+                        f"{bctx}: boundary_start_rss_kib ({b_start_r}) != start_rss_kib ({start_rss})"
+                    )
+                if not (b_min_r <= b_start_r <= b_peak_r):
+                    raise ValidationError(
+                        f"{bctx}: RSS start ordering violated "
+                        f"(min={b_min_r}, start={b_start_r}, peak={b_peak_r})"
+                    )
+                if not (b_min_r <= b_end_r <= b_peak_r):
+                    raise ValidationError(
+                        f"{bctx}: RSS end ordering violated "
+                        f"(min={b_min_r}, end={b_end_r}, peak={b_peak_r})"
+                    )
                 b_hwm = _require_bool(b, "batch_rss_vm_hwm_backed", bctx)
                 _require_str(
                     b,
@@ -1477,6 +1803,17 @@ def validate_heap_verify(path, *, schema="current", expected_arch=None):
                     exact=max(0, b_peak_r - b_start_r) * 1024,
                 )
                 r_delta_m = _require_int(b, "batch_rss_delta_from_min_observed_bytes", bctx, min_val=0)
+                if r_delta_m % 1024 != 0:
+                    raise ValidationError(
+                        f"{bctx}: batch_rss_delta_from_min_observed_bytes ({r_delta_m}) must be a multiple of 1024"
+                    )
+                min_causal_r_rise = max(0, b_peak_r - b_start_r, b_end_r - b_min_r) * 1024
+                max_r_rise = (b_peak_r - b_min_r) * 1024
+                if r_delta_m < min_causal_r_rise or r_delta_m > max_r_rise:
+                    raise ValidationError(
+                        f"{bctx}: batch_rss_delta_from_min_observed_bytes ({r_delta_m}) outside "
+                        f"causal bounds [{min_causal_r_rise}, {max_r_rise}]"
+                    )
                 r_exc_b = _require_int(
                     b,
                     "batch_rss_excess_vs_planned_delta_from_boundary_bytes",
@@ -1513,6 +1850,9 @@ def validate_heap_verify(path, *, schema="current", expected_arch=None):
                 recomp_all_heap_exc.append(h_exc_m)
                 recomp_all_rss_b_exc.append(r_exc_b)
                 recomp_all_rss_m_exc.append(r_exc_m)
+                recomp_all_hwm.append(b_hwm)
+                recomp_batch_heap_peaks.append(b_peak_h)
+                recomp_batch_rss_maxes.append(max(b_start_r, b_peak_r, b_end_r))
                 if is_join:
                     recomp_join_heap_exc.append(h_exc_m)
                     recomp_join_heap_cov.append(h_cov_m)
@@ -1525,12 +1865,53 @@ def validate_heap_verify(path, *, schema="current", expected_arch=None):
             _require_str(
                 c, "heap_measurement", cctx, exact="linearizable_allocator_exact_rust_live_bytes"
             )
+            _require_int(c, "start_total_accounted_bytes", cctx, min_val=1)
+            _require_int(c, "end_total_accounted_bytes", cctx, min_val=1)
+            _require_int(c, "start_target_accounted_bytes", cctx, min_val=1)
+            _require_int(c, "end_target_accounted_bytes", cctx, exact=recomp_target_mems[-1])
+
+            # Reconcile activation-wide peaks against the continuous per-batch timeline (covering
+            # leading work in batch 0 through the final commit batch with zero gaps).
+            max_batch_heap_peak = max(recomp_batch_heap_peaks)
+            if peak_heap != max_batch_heap_peak:
+                raise ValidationError(
+                    f"{cctx}: peak_live_heap_bytes ({peak_heap}) != max per-batch "
+                    f"batch_peak_heap_bytes ({max_batch_heap_peak})"
+                )
+            max_batch_rss_peak = max(start_rss, max(recomp_batch_rss_maxes))
+            if peak_rss < max_batch_rss_peak:
+                raise ValidationError(
+                    f"{cctx}: peak_rss_kib ({peak_rss}) < max per-batch RSS ({max_batch_rss_peak})"
+                )
+
             hwm_backed = _require_bool(c, "rss_vm_hwm_window_backed", cctx)
             reset_err = c.get("rss_vm_hwm_reset_error")
             if reset_err is not None and (not isinstance(reset_err, str) or not reset_err.strip()):
                 raise ValidationError(
                     f"{cctx}: rss_vm_hwm_reset_error must be null or non-empty string, got {reset_err!r}"
                 )
+            if hwm_backed:
+                if reset_err is not None:
+                    raise ValidationError(
+                        f"{cctx}: rss_vm_hwm_window_backed=True conflicts with non-null rss_vm_hwm_reset_error"
+                    )
+                if not all(recomp_all_hwm):
+                    raise ValidationError(
+                        f"{cctx}: rss_vm_hwm_window_backed=True conflicts with non-HWM-backed batch"
+                    )
+            else:
+                if reset_err is None:
+                    raise ValidationError(
+                        f"{cctx}: rss_vm_hwm_window_backed=False requires non-empty rss_vm_hwm_reset_error"
+                    )
+                seen_false = False
+                for bi, hwm_ok in enumerate(recomp_all_hwm):
+                    if not hwm_ok:
+                        seen_false = True
+                    elif seen_false:
+                        raise ValidationError(
+                            f"{cctx}: batch[{bi}] batch_rss_vm_hwm_backed=True after earlier HWM reset failure"
+                        )
             expected_kind = (
                 "proc_status_vm_hwm_and_500us_observed"
                 if hwm_backed
@@ -1742,6 +2123,13 @@ def validate_revert_verify(path, *, schema="current", expected_arch=None):
                     not isinstance(s, str) or not s for s in steps
                 ):
                     raise ValidationError(f"{cctx}: executed_ran[{bi}] must be non-empty list of strings")
+            recomp_rev = sum(1 for steps in ex_ran if any(s.startswith("revert ") for s in steps))
+            recomp_fwd = len(ex_ran) - recomp_rev
+            if recomp_fwd != fwd or recomp_rev != rev:
+                raise ValidationError(
+                    f"{cctx}: executed_ran forward/revert split ({recomp_fwd}/{recomp_rev}) != "
+                    f"reported ({fwd}/{rev})"
+                )
             _validate_planned_batches(pb, plan_start, len(pb), cctx, require_live_fields=False)
     _check_exact_keys(names, REVERT_CASES, f"{ctx}.cases")
 
@@ -2214,8 +2602,10 @@ def validate_machine_txt(
             required_keys.extend(
                 [
                     "storage_mount_source",
+                    "storage_mount_resolved",
                     "storage_mount_fstype",
                     "storage_logical_block_size",
+                    "storage_block_lineage",
                 ]
             )
     for key in required_keys:
@@ -2245,6 +2635,8 @@ def validate_machine_txt(
                 f"{ctx}: storage_block_dev must start with '/dev/', got {raw_dev!r}"
             )
         parsed_block_dev = _check_block_dev_name(raw_dev[len("/dev/"):], f"{ctx}:storage_block_dev")
+        if schema == "current":
+            _check_physical_whole_disk_name(parsed_block_dev, f"{ctx}:storage_block_dev")
         if expected_block_dev is not None and parsed_block_dev != expected_block_dev:
             raise ValidationError(
                 f"{ctx}: storage_block_dev={raw_dev!r} does not match expected '/dev/{expected_block_dev}'"
@@ -2304,7 +2696,10 @@ def validate_stage(
     if runner not in RUNNER_EXPECTED_ARCH:
         raise ValidationError(f"unknown runner kind: {runner!r}")
     if expected_block_dev is not None:
-        _check_block_dev_name(expected_block_dev, str(stage))
+        if schema == "current":
+            _check_physical_whole_disk_name(expected_block_dev, str(stage))
+        else:
+            _check_block_dev_name(expected_block_dev, str(stage))
     _check_edge_sha_arg(expected_edge_sha256)
 
     expected_arch = RUNNER_EXPECTED_ARCH[runner]
@@ -2530,6 +2925,7 @@ def main(argv=None):
     p_stor.add_argument("mount_fstype")
     p_stor.add_argument("block_dev")
     p_stor.add_argument("--sys-block", default="/sys/block")
+    p_stor.add_argument("--dev-root", default="/dev")
 
     args = parser.parse_args(argv)
     try:
@@ -2565,6 +2961,7 @@ def main(argv=None):
                 args.mount_fstype,
                 args.block_dev,
                 sys_block_dir=args.sys_block,
+                dev_root=args.dev_root,
             )
             print(f"storage_mount_source={info['mount_source']}")
             print(f"storage_mount_resolved={info['mount_resolved']}")

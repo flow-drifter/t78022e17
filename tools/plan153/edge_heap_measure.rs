@@ -161,16 +161,6 @@ struct BatchRssStats {
     reset_error: Option<String>,
 }
 
-impl Drop for BatchRssStats {
-    fn drop(&mut self) {
-        if self.reset_error.is_some() {
-            GLOBAL.without_tracking(|| {
-                let _ = self.reset_error.take();
-            });
-        }
-    }
-}
-
 fn machine_meta() -> Value {
     let uname = std::process::Command::new("uname")
         .args(["-s", "-r", "-m", "-o"])
@@ -198,16 +188,6 @@ struct RssBatchState {
     batch_hwm_valid: bool,
     window_hwm_valid: bool,
     reset_error: Option<String>,
-}
-
-impl Drop for RssBatchState {
-    fn drop(&mut self) {
-        if self.reset_error.is_some() {
-            GLOBAL.without_tracking(|| {
-                let _ = self.reset_error.take();
-            });
-        }
-    }
 }
 
 impl RssBatchState {
@@ -428,6 +408,11 @@ struct RssSampler {
 }
 
 impl RssSampler {
+    /// Spawns the 500 us `/proc/self/status` sampler thread and blocks until it has entered
+    /// `GLOBAL.without_tracking` and completed one warm-up sample.
+    ///
+    /// Always call this strictly BEFORE both `rss.start_window()` and `GLOBAL.start_window()` so
+    /// thread creation, stack page faults, and initial `/proc` reads precede BOTH baselines.
     fn start(rss: Arc<SharedRss>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let ready = Arc::new(AtomicBool::new(false));
@@ -435,10 +420,16 @@ impl RssSampler {
         let r = Arc::clone(&ready);
         let thread = std::thread::spawn(move || {
             GLOBAL.without_tracking(|| {
+                // Warm thread stack and `/proc/self/status` read before signalling readiness so
+                // startup page faults occur strictly before `rss.start_window()` / `GLOBAL.start_window()`.
+                rss.sample();
                 r.store(true, Ordering::Release);
                 while !s.load(Ordering::Relaxed) {
-                    rss.sample();
                     std::thread::sleep(Duration::from_micros(500));
+                    if s.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    rss.sample();
                 }
             });
         });
@@ -862,18 +853,8 @@ struct CaptureState {
     snaps: Vec<PubSnapshot>,
 }
 
-impl Drop for CaptureState {
-    fn drop(&mut self) {
-        GLOBAL.without_tracking(|| {
-            let _ = std::mem::take(&mut self.target_object);
-            let _ = self.final_rss_reset_error.take();
-            let _ = std::mem::take(&mut self.snaps);
-        });
-    }
-}
-
-/// Captured observer outputs whose heap buffers were allocated inside `GLOBAL.without_tracking`
-/// and are released inside `GLOBAL.without_tracking` on drop so `GLOBAL.live_bytes()` stays exact.
+/// Captured observer outputs. `PeakAlloc`'s inline per-allocation ownership tags preserve exact
+/// lifetime automatically when these buffers are dropped outside `GLOBAL.without_tracking`.
 struct ObservedCapture {
     final_peak_heap: Option<isize>,
     final_peak_rss_kib: Option<u64>,
@@ -882,12 +863,87 @@ struct ObservedCapture {
     snaps: Vec<PubSnapshot>,
 }
 
-impl Drop for ObservedCapture {
-    fn drop(&mut self) {
-        GLOBAL.without_tracking(|| {
-            let _ = self.final_rss_reset_error.take();
-            let _ = std::mem::take(&mut self.snaps);
+/// Read-only `PageReader` backed by `edge.bundles.pages.get(file)` that reads registered cold page
+/// files directly without mutating `edge.metrics.cold`, preventing witness probes from lazily
+/// allocating or rehashing product metric maps inside `GLOBAL.without_tracking`.
+struct ReadOnlyPages<'a>(&'a picket_edge::bundles::pages::FilePages);
+
+impl picket_bundle::page::PageReader for ReadOnlyPages<'_> {
+    fn read_page(
+        &self,
+        file: &str,
+        file_page: u64,
+        buf: &mut [u8; picket_bundle::page::PAGE_SIZE],
+    ) -> std::io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        let f = self
+            .0
+            .get(file)
+            .ok_or_else(|| std::io::Error::other("page file not held"))?;
+        if f.refetching {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ResourceBusy,
+                "page file being fetched again",
+            ));
+        }
+        let offset = file_page
+            .checked_mul(picket_bundle::page::PAGE_SIZE as u64)
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "page out of range")
+            })?;
+        let fh = std::fs::File::open(&f.path)?;
+        fh.read_exact_at(buf, offset)
+    }
+}
+
+/// Pre-split target config staged before RSS/heap baselines while `MockCore` still serves the
+/// previous config, so Edge cannot fetch `o2` prematurely and no `config_gate` receiver is held or
+/// dropped across the measured window.
+struct PreparedActivation {
+    object_id: String,
+    manifest: Vec<u8>,
+    config_id: String,
+}
+
+/// Keeps the staged `object_id` and replaced `MockCore` manifest/config_id alive until after
+/// capture stops so swapping in `o2` performs zero allocations and zero deallocations inside
+/// the measured window.
+struct ReplacedMockConfig {
+    _object_id: String,
+    _manifest: Option<Vec<u8>>,
+    _config_id: Option<String>,
+}
+
+fn prepare_activation(core: &support::MockCore, cfg: &Value) -> PreparedActivation {
+    let (manifest, config_id, config_bytes) = support::split_config(cfg);
+    let object_id = picket_api::ids::object_id(&manifest);
+    core.with(|s| {
+        s.by_id.insert(config_id.clone(), config_bytes);
+    });
+    PreparedActivation {
+        object_id,
+        manifest,
+        config_id,
+    }
+}
+
+impl PreparedActivation {
+    fn publish_and_notify(self, core: &support::MockCore) -> ReplacedMockConfig {
+        let object_id = self.object_id;
+        let manifest = self.manifest;
+        let config_id = self.config_id;
+        let (prev_manifest, prev_config_id) = core.with(|s| {
+            (
+                s.config.replace(manifest),
+                s.config_id.replace(config_id),
+            )
         });
+        GLOBAL.without_tracking(|| core.changed(&object_id));
+        ReplacedMockConfig {
+            _object_id: object_id,
+            _manifest: prev_manifest,
+            _config_id: prev_config_id,
+        }
     }
 }
 
@@ -1039,9 +1095,11 @@ impl PublicationObserver for WitnessObserver {
                     qtype: 1,
                     ..Default::default()
                 };
-                let out = match state.bundles.pages.as_deref() {
-                    Some(reader) => b.lookup_labels_full(&labels, &ctx, reader),
-                    None => b.lookup_labels(&labels, &ctx),
+                let out = if state.bundles.pages.is_some() {
+                    let reader = ReadOnlyPages(&edge.bundles.pages);
+                    b.lookup_labels_full(&labels, &ctx, &reader)
+                } else {
+                    b.lookup_labels(&labels, &ctx)
                 };
                 let blocked = matches!(out.outcome, picket_rules::matcher::Outcome::Block);
                 cap.snaps.push(PubSnapshot {
@@ -1293,19 +1351,16 @@ async fn verify_layers_batches_and_reserve() {
             .memory_usage();
         drop(active_before);
 
-        // Hold config fetches across `set_config` -> observer arming so the edge cannot start
-        // activating `o2` before `WitnessObserver` and `GLOBAL`/`rss` are armed for `o2`.
-        // Spawn `RssSampler` BEFORE `GLOBAL.start_window()` so thread-spawn allocations stay
-        // outside the measured window; its background `/proc` sampling runs in `without_tracking`.
-        let config_gate = core.step_config_fetches();
-        let o2 = core.set_config(&make_cfg(&id2));
-        let start_rss = rss.start_window();
+        // Stage `o2` before baselines while `MockCore` still serves `o1`, and start/synchronize
+        // `RssSampler` strictly BEFORE BOTH `rss.start_window()` and `GLOBAL.start_window()` so
+        // neither sampler startup nor config-gate disposal can perturb exact baselines.
+        let prepared = prepare_activation(&core, &make_cfg(&id2));
+        let o2 = prepared.object_id.clone();
         let sampler = RssSampler::start(Arc::clone(&rss));
+        let start_rss = rss.start_window();
         let start_heap = GLOBAL.start_window();
         observer.arm(&o2, true, start_heap, start_rss);
-        core.resume_config_fetches();
-        drop(config_gate);
-        core.changed(&o2);
+        let replaced_cfg = prepared.publish_and_notify(&core);
 
         assert!(
             support::wait_until(T, || {
@@ -1323,6 +1378,7 @@ async fn verify_layers_batches_and_reserve() {
 
         sampler.finish();
         let obs_capture = observer.stop_and_take();
+        drop(replaced_cfg);
         let final_peak_heap = obs_capture.final_peak_heap;
         let final_peak_rss = obs_capture.final_peak_rss_kib;
         let final_rss_window_hwm_backed = obs_capture.final_rss_window_hwm_backed;
@@ -1861,14 +1917,12 @@ async fn verify_revert_publications() {
                         .collect()
                 });
 
-                let config_gate = core.step_config_fetches();
-                let o2 = core.set_config(&make_cfg(&id2));
+                let prepared = prepare_activation(&core, &make_cfg(&id2));
+                let o2 = prepared.object_id.clone();
                 let start_rss = rss.start_window();
                 let start_heap = GLOBAL.start_window();
                 observer.arm(&o2, false, start_heap, start_rss);
-                core.resume_config_fetches();
-                drop(config_gate);
-                core.changed(&o2);
+                let replaced_cfg = prepared.publish_and_notify(&core);
                 assert!(
                     support::wait_until(T, || {
                         let c = running.edge.bundles.counts();
@@ -1892,6 +1946,7 @@ async fn verify_revert_publications() {
                     running.edge.bundles.counts()
                 );
                 let revert_obs = observer.stop_and_take();
+                drop(replaced_cfg);
                 let revert_captured = &revert_obs.snaps;
 
                 let (plan_object_id, runtime_plan) = running
@@ -2184,10 +2239,10 @@ async fn regression_observer_filters_background_refreshes_and_uses_runtime_plan(
         "v1 did not load"
     );
 
-    let config_gate = core.step_config_fetches();
-    let o2 = core.set_config(&make_cfg(&id2));
-    let start_rss = rss.start_window();
+    let prepared = prepare_activation(&core, &make_cfg(&id2));
+    let o2 = prepared.object_id.clone();
     let sampler = RssSampler::start(Arc::clone(&rss));
+    let start_rss = rss.start_window();
     let start_heap = GLOBAL.start_window();
     observer.arm(&o2, true, start_heap, start_rss);
     // Directly invoke `follow_locations` (which calls `refresh_versions` -> `store_active` ->
@@ -2199,9 +2254,7 @@ async fn regression_observer_filters_background_refreshes_and_uses_runtime_plan(
         "background follow_locations refresh_versions before o2 must be ignored"
     );
     assert_eq!(observer.captured_len(), 0);
-    core.resume_config_fetches();
-    drop(config_gate);
-    core.changed(&o2);
+    let replaced_cfg = prepared.publish_and_notify(&core);
 
     assert!(
         support::wait_until(T, || {
@@ -2218,6 +2271,7 @@ async fn regression_observer_filters_background_refreshes_and_uses_runtime_plan(
     running.edge.bundles.follow_locations(&running.edge).await;
     sampler.finish();
     let reg_obs = observer.stop_and_take();
+    drop(replaced_cfg);
     let peak_heap = reg_obs
         .final_peak_heap
         .expect("final callback must record peak_heap");
@@ -2787,9 +2841,9 @@ fn observer_callback_boundary_preserves_retained_64kib_batch_delta() {
     // Phase 1: Completely quiet activation with live 500 us RssSampler + ignored refresh +
     // intermediate publication + final target commit publication.
     let live_before_quiet = GLOBAL.live_bytes();
+    let sampler_q = RssSampler::start(Arc::clone(&rss_heavy));
     proc_reads.store(0, Ordering::Relaxed);
     let start_r_q = rss_heavy.start_window();
-    let sampler_q = RssSampler::start(Arc::clone(&rss_heavy));
     let start_h_q = GLOBAL.start_window();
     obs_b.arm(&o2, false, start_h_q, start_r_q);
 
@@ -2858,9 +2912,9 @@ fn observer_callback_boundary_preserves_retained_64kib_batch_delta() {
 
     // Phase 2: Real retained 64 KiB allocation under the exact same live 500 us `/proc` sampler
     // + 68 KiB `executed.ran` + 62 KiB `rss_snap` + 62 KiB `reset_batch` scratch.
+    let sampler_b = RssSampler::start(Arc::clone(&rss_heavy));
     proc_reads.store(0, Ordering::Relaxed);
     let start_r_b = rss_heavy.start_window();
-    let sampler_b = RssSampler::start(Arc::clone(&rss_heavy));
     let start_h_b = GLOBAL.start_window();
     obs_b.arm(&o2, false, start_h_b, start_r_b);
 
@@ -2978,4 +3032,446 @@ fn resolve_fail_batch_index_uses_runtime_plan_when_batching_differs() {
     // Unknown bundle or shard returns None.
     assert_eq!(resolve_fail_batch_index(&runtime_plan, "other", fail_shard_num), None);
     assert_eq!(resolve_fail_batch_index(&runtime_plan, "b", u32::MAX), None);
+}
+
+#[test]
+fn actual_observed_edge_path_preserves_baselines_cold_counters_and_8kib_retained_delta() {
+    use picket_bundle::page::{PAGE_SIZE, PageReader};
+    use picket_edge::bundles::pages::{FilePages, Owner};
+    use picket_edge::metrics::Metrics;
+
+    // --- Part 1: Pre-baseline staging + RssSampler readiness must NOT understate 8,192 B ---
+    // Exercises the exact `prepare_activation` -> `RssSampler::start` -> `rss.start_window()` ->
+    // `GLOBAL.start_window()` -> `publish_and_notify` path on a live `MockCore` (current_thread
+    // runtime so no unrelated background thread allocates during the exact 0 B / 8,192 B check).
+    {
+        let rt_ctrl = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let core_ctrl = rt_ctrl.block_on(support::MockCore::start());
+        let mk = |tag: &str| {
+            json!({
+                "edge": {"id": "e-01", "name": tag, "platform": "debian"},
+                "listeners": [{"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"}],
+                "default_profile": "default",
+                "profiles": {"default": {"upstream_group": "g", "block": [], "block_response": {"type": "nxdomain", "ttl": 10}}},
+                "upstreams": {"up1": {"proto": "udp", "address": "127.0.0.1:5353"}},
+                "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
+                "bundles": {},
+                "logging": {"spool_after_s": 1},
+                "memory": {"bundle_budget_mib": 64, "overlay_budget_mib": 16}
+            })
+        };
+        let _o1 = core_ctrl.set_config(&mk("ctrl-v1"));
+        let rss = Arc::new(SharedRss::new());
+
+        // 1a. Quiet case: zero negative drop (no config-gate disposal inside window) & zero peak.
+        let prepared_q = prepare_activation(&core_ctrl, &mk("ctrl-v2"));
+        let sampler_q = RssSampler::start(Arc::clone(&rss));
+        let _start_r_q = rss.start_window();
+        let start_h_q = GLOBAL.start_window();
+        let replaced_q = prepared_q.publish_and_notify(&core_ctrl);
+        std::thread::sleep(Duration::from_millis(10));
+        let q_stats = GLOBAL.take_batch_and_reset();
+        sampler_q.finish();
+        drop(replaced_q);
+        assert_eq!(
+            q_stats.min_bytes, start_h_q,
+            "quiet pre-baseline staging dipped below baseline: start={start_h_q} stats={q_stats:?}"
+        );
+        assert_eq!(
+            q_stats.peak_bytes - start_h_q,
+            0,
+            "quiet pre-baseline staging inflated peak: start={start_h_q} stats={q_stats:?}"
+        );
+        assert_eq!(q_stats.max_rise_bytes, 0);
+
+        // 1b. Retained 8,192 B case: MUST report exact 8,192 B (never understated as 6,624 B).
+        let prepared_r = prepare_activation(&core_ctrl, &mk("ctrl-v3"));
+        let sampler_r = RssSampler::start(Arc::clone(&rss));
+        let _start_r_r = rss.start_window();
+        let start_h_r = GLOBAL.start_window();
+        let replaced_r = prepared_r.publish_and_notify(&core_ctrl);
+        let retained_8k = vec![0x5Au8; 8192];
+        std::hint::black_box(&retained_8k);
+        std::thread::sleep(Duration::from_millis(10));
+        let r_stats = GLOBAL.take_batch_and_reset();
+        sampler_r.finish();
+        drop(retained_8k);
+        drop(replaced_r);
+        assert_eq!(
+            r_stats.min_bytes, start_h_r,
+            "retained 8 KiB case dipped below baseline: start={start_h_r} stats={r_stats:?}"
+        );
+        assert_eq!(
+            r_stats.peak_bytes - start_h_r,
+            8192,
+            "retained 8,192 B was understated/distorted: start={start_h_r} stats={r_stats:?}"
+        );
+        assert_eq!(r_stats.end_bytes - start_h_r, 8192);
+        assert_eq!(r_stats.max_rise_bytes, 8192);
+
+        drop(core_ctrl);
+        rt_ctrl.shutdown_timeout(Duration::from_secs(5));
+    }
+
+    // --- Part 2: Real cold+hot Edge activation path + cold-counter ownership preservation ---
+    let cold_part = cold_if(&["coldparent"]);
+    let make_lines = |tag: &str, with_allow: bool| -> Vec<String> {
+        let mut lines: Vec<String> = (0..64u32)
+            .map(|i| format!("||edge-{tag}-{i:03}.plan153.example^"))
+            .collect();
+        lines.push("||coldparent.plan153.example^".to_owned());
+        if with_allow {
+            lines.push("@@||shop.coldparent.plan153.example^".to_owned());
+        }
+        lines
+    };
+    let v1_lines = make_lines("v1", false);
+    let v2_lines = make_lines("v2", true);
+    let v3_lines = make_lines("v3", true);
+    let v1_refs: Vec<&str> = v1_lines.iter().map(String::as_str).collect();
+    let v2_refs: Vec<&str> = v2_lines.iter().map(String::as_str).collect();
+    let v3_refs: Vec<&str> = v3_lines.iter().map(String::as_str).collect();
+
+    let b1 = build_sharded("b", &v1_refs, Some(&cold_part), 8);
+    assert!(
+        !b1.cold_keys.is_empty(),
+        "test bundle must place coldparent.plan153.example in a cold shard"
+    );
+    let (h2, blobs2, hot2, cold2) = incremental(
+        &b1.head,
+        &b1.blobs,
+        &b1.hot_keys,
+        &b1.cold_keys,
+        &v2_refs,
+        Some(&cold_part),
+        1,
+    );
+    let (h3, blobs3, _, _) = incremental(
+        &h2,
+        &blobs2,
+        &hot2,
+        &cold2,
+        &v3_refs,
+        Some(&cold_part),
+        2,
+    );
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let cold_page_path = rt.block_on(async {
+        let up = FakeUpstream::plain(|m, _| {
+            Act::Answer(Ans::records(vec![a(&m.qname, "192.0.2.1", 0)]))
+        })
+        .await;
+        let core = support::MockCore::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("edge.json");
+        let data = tmp.path().join("data");
+        let run = tmp.path().join("run");
+        support::write_edge_json(&config, Some(&core), json!({}));
+
+        let id1 = publish(&core, &b1.head, &b1.blobs);
+        let id2 = publish(&core, &h2, &blobs2);
+        let id3 = publish(&core, &h3, &blobs3);
+        let make_cfg = |head_id: &str| {
+            json!({
+                "edge": {"id": "e-01", "name": "real-cold-obs", "platform": "debian"},
+                "listeners": [{"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"}],
+                "default_profile": "default",
+                "profiles": {"default": {"upstream_group": "g", "block": ["b"], "block_response": {"type": "nxdomain", "ttl": 10}}},
+                "upstreams": {"up1": plain_upstream(&up, "udp")},
+                "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
+                "bundles": {"b": head_id},
+                "logging": {"spool_after_s": 1},
+                "memory": {"bundle_budget_mib": 64, "overlay_budget_mib": 16}
+            })
+        };
+
+        let witness_labels = vec![
+            b"shop".to_vec(),
+            b"coldparent".to_vec(),
+            b"plan153".to_vec(),
+            b"example".to_vec(),
+        ];
+        let rss = Arc::new(SharedRss::new());
+        let observer = Arc::new(WitnessObserver::new(
+            "b".into(),
+            witness_labels.clone(),
+            Arc::clone(&rss),
+        ));
+
+        let mut t = Tuning {
+            platform: Some(picket_edge::paths::HostPlatform::Debian),
+            clock: Some(picket_edge::clock::Clock::fixed(true)),
+            update_result: Some(data.join("no-update-result.json")),
+            service: Some(false),
+            firmware_file: data.join("no-such-version-file"),
+            ..Default::default()
+        };
+        t.bundles.step_by_step = true;
+        t.bundles.observe = Some(Arc::clone(&observer) as Arc<dyn PublicationObserver>);
+        t.firewall.socket = run.join("no-helper.sock");
+
+        let o1 = core.set_config(&make_cfg(&id1));
+        let running = service::start(
+            Options {
+                config: Some(config),
+                data_dir: Some(data),
+                runtime_dir: run,
+            },
+            t,
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            support::wait_until(T, || {
+                let a = running.edge.active();
+                a.object_id.as_deref() == Some(o1.as_str())
+                    && a.versions.as_deref().is_some_and(|v| v.not_loaded.is_empty())
+            })
+            .await,
+            "v1 did not load"
+        );
+        // Verify that the witness genuinely hits the cold bloom filter (requiring a cold page read
+        // during `lookup_labels_full`), and capture `edge.metrics.cold` page_reads before `v1 -> v2`.
+        let witness_slices: Vec<&[u8]> = witness_labels.iter().map(Vec::as_slice).collect();
+        let cold_check_v1 = running
+            .edge
+            .active()
+            .bundles
+            .bundles
+            .get("b")
+            .unwrap()
+            .lookup_labels(
+                &witness_slices,
+                &picket_rules::QueryCtx {
+                    qtype: 1,
+                    ..Default::default()
+                },
+            );
+        assert_eq!(
+            cold_check_v1.cold,
+            picket_bundle::matcher::ColdCheck::Needed,
+            "witness must trigger a real cold-shard probe during WitnessObserver::published"
+        );
+        let cold_reads_before_v2 = running
+            .edge
+            .metrics
+            .cold
+            .snapshot(|c| c.page_reads.load(Ordering::Relaxed))
+            .get("b")
+            .copied()
+            .unwrap_or(0);
+
+        // 2a. Quiet real Edge layered activation (`v1 -> v2`) with cold shard witness probes.
+        let prepared2 = prepare_activation(&core, &make_cfg(&id2));
+        let o2 = prepared2.object_id.clone();
+        let sampler2 = RssSampler::start(Arc::clone(&rss));
+        let start_rss2 = rss.start_window();
+        let start_heap2 = GLOBAL.start_window();
+        observer.arm(&o2, true, start_heap2, start_rss2);
+        let replaced2 = prepared2.publish_and_notify(&core);
+
+        assert!(
+            support::wait_until(T, || {
+                let a = running.edge.active();
+                a.object_id.as_deref() == Some(o2.as_str())
+                    && a.versions.as_deref().is_some_and(|v| v.not_loaded.is_empty())
+                    && observer.final_observed()
+            })
+            .await,
+            "v2 did not converge"
+        );
+        sampler2.finish();
+        let cap2 = observer.stop_and_take();
+        drop(replaced2);
+
+        let (_, plan2) = running.edge.bundles.last_plan().unwrap();
+        assert_eq!(cap2.snaps.len(), plan2.batches.len());
+        assert!(cap2.snaps.len() >= 2);
+        assert!(
+            cap2.snaps.iter().any(|s| s.layer_bytes > 0 && s.transition_heads >= 2),
+            "expected layered intermediate publication with overrides.bin"
+        );
+        assert!(
+            !cap2.snaps.iter().any(|s| s.witness_blocked == Some(true)),
+            "cold witness must NOT be false-blocked during layered intermediate publications"
+        );
+        // ReadOnlyPages must NOT have incremented or mutated product `edge.metrics.cold` across
+        // all intermediate cold witness probes!
+        let cold_reads_after_v2 = running
+            .edge
+            .metrics
+            .cold
+            .snapshot(|c| c.page_reads.load(Ordering::Relaxed))
+            .get("b")
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(
+            cold_reads_after_v2, cold_reads_before_v2,
+            "observer witness probes mutated product edge.metrics.cold (before={cold_reads_before_v2}, after={cold_reads_after_v2}, batches={})",
+            cap2.snaps.len()
+        );
+        // Exact continuity and activation-vs-batch peak reconciliation on real Edge activation.
+        assert_eq!(cap2.snaps[0].batch_start_heap_bytes, start_heap2);
+        for w in cap2.snaps.windows(2) {
+            assert_eq!(
+                w[1].batch_start_heap_bytes, w[0].pub_heap_bytes,
+                "broken inter-batch heap continuity"
+            );
+        }
+        let max_b_peak2 = cap2
+            .snaps
+            .iter()
+            .map(|s| s.batch_peak_heap_bytes)
+            .max()
+            .unwrap();
+        assert_eq!(cap2.final_peak_heap.unwrap(), max_b_peak2);
+        assert_eq!(cap2.snaps[0].batch_start_rss_kib, start_rss2);
+        let max_b_rss2 = cap2.snaps.iter().map(|s| s.batch_peak_rss_kib).max().unwrap();
+        assert!(cap2.final_peak_rss_kib.unwrap() >= max_b_rss2);
+
+        // 2b. Retained 64 KiB across actual observed Edge activation (`v2 -> v3`).
+        let prepared3 = prepare_activation(&core, &make_cfg(&id3));
+        let o3 = prepared3.object_id.clone();
+        let sampler3 = RssSampler::start(Arc::clone(&rss));
+        let start_rss3 = rss.start_window();
+        let start_heap3 = GLOBAL.start_window();
+        observer.arm(&o3, true, start_heap3, start_rss3);
+        let retained_64k = vec![0x3Cu8; 64 * 1024];
+        std::hint::black_box(&retained_64k);
+        let replaced3 = prepared3.publish_and_notify(&core);
+
+        assert!(
+            support::wait_until(T, || {
+                let a = running.edge.active();
+                a.object_id.as_deref() == Some(o3.as_str())
+                    && a.versions.as_deref().is_some_and(|v| v.not_loaded.is_empty())
+                    && observer.final_observed()
+            })
+            .await,
+            "v3 did not converge"
+        );
+        sampler3.finish();
+        let cap3 = observer.stop_and_take();
+        drop(retained_64k);
+        drop(replaced3);
+        assert!(
+            cap3.final_peak_heap.unwrap() - start_heap3 >= 64 * 1024,
+            "actual observed Edge activation missed 64 KiB retained allocation: delta={}",
+            cap3.final_peak_heap.unwrap() - start_heap3
+        );
+        assert_eq!(
+            cap3.final_peak_heap.unwrap(),
+            cap3.snaps
+                .iter()
+                .map(|s| s.batch_peak_heap_bytes)
+                .max()
+                .unwrap()
+        );
+        let cold_reads_after_v3 = running
+            .edge
+            .metrics
+            .cold
+            .snapshot(|c| c.page_reads.load(Ordering::Relaxed))
+            .get("b")
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(
+            cold_reads_after_v3, cold_reads_before_v2,
+            "observer witness probes mutated product edge.metrics.cold during v2->v3 (before={cold_reads_before_v2}, after={cold_reads_after_v3})"
+        );
+
+        // Grab a real cold page file copy before shutting down so Part 3 can exercise real
+        // `FilePages::read_page` -> `Metrics.cold.get()` in complete thread isolation.
+        let cold_manifest =
+            picket_bundle::head::Manifest::from_bytes(&blobs3[&h3.cold_shards[0].base]).unwrap();
+        let cold_blob_id = cold_manifest.files[picket_bundle::head::COLD_PAGES]
+            .blake3
+            .clone();
+        let pf = running
+            .edge
+            .bundles
+            .pages
+            .get(&cold_blob_id)
+            .expect("cold shard page file must be registered in FilePages");
+        let page_bytes = std::fs::read(&pf.path).unwrap();
+        assert!(page_bytes.len() >= PAGE_SIZE);
+
+        running.shutdown().await;
+        drop(core);
+        drop(up);
+        (cold_blob_id, page_bytes)
+    });
+    rt.shutdown_timeout(Duration::from_secs(5));
+
+    // --- Part 3: Real `FilePages` -> `edge.metrics.cold` (393 B) ownership & tracking test ---
+    // Single-threaded after Tokio shutdown: verifies zero `-393 B` drift if a cold counter is
+    // allocated under suppression and dropped outside, AND verifies real tracked cold reads ARE
+    // tracked accurately and drop back to exact baseline.
+    let (cold_id, cold_bytes) = cold_page_path;
+    let tmp_cold = tempfile::tempdir().unwrap();
+    let page_file = tmp_cold.path().join("cold.page");
+    std::fs::write(&page_file, &cold_bytes).unwrap();
+    let mut buf = [0u8; PAGE_SIZE];
+
+    let live_before_suppressed_cold = GLOBAL.live_bytes();
+    {
+        let m = Metrics::new();
+        let fp = FilePages::new(Arc::clone(&m));
+        fp.register(
+            &cold_id,
+            page_file.clone(),
+            Owner::Bundle(Arc::from("b")),
+            Some(cold_bytes.len() as u64),
+        );
+        GLOBAL.without_tracking(|| {
+            fp.read_page(&cold_id, 0, &mut buf).unwrap();
+        });
+        assert_eq!(
+            m.cold
+                .snapshot(|c| c.page_reads.load(Ordering::Relaxed))
+                .get("b"),
+            Some(&1)
+        );
+        // Drop `fp` and `m` OUTSIDE `without_tracking`: inline ownership tag prevents `-393 B` drift!
+    }
+    assert_eq!(
+        GLOBAL.live_bytes(),
+        live_before_suppressed_cold,
+        "dropping real cold Edge counters allocated under without_tracking drifted GLOBAL.live_bytes()"
+    );
+
+    // Normal tracked product cold read MUST be tracked (> 0 B) and drop cleanly back to exact baseline.
+    let live_before_tracked_cold = GLOBAL.live_bytes();
+    {
+        let m = Metrics::new();
+        let fp = FilePages::new(Arc::clone(&m));
+        fp.register(
+            &cold_id,
+            page_file.clone(),
+            Owner::Bundle(Arc::from("b")),
+            Some(cold_bytes.len() as u64),
+        );
+        let w_start = GLOBAL.start_window();
+        fp.read_page(&cold_id, 0, &mut buf).unwrap();
+        let w_after = GLOBAL.take_batch_and_reset();
+        assert!(
+            w_after.end_bytes > w_start,
+            "tracked product FilePages::read_page must track real cold counter allocation"
+        );
+    }
+    assert_eq!(
+        GLOBAL.live_bytes(),
+        live_before_tracked_cold,
+        "dropping tracked cold Edge counters must return GLOBAL.live_bytes() to exact baseline"
+    );
 }

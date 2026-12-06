@@ -5,20 +5,24 @@ Tests:
 - Strict `--schema current` publication gate vs explicit `--schema legacy-archive` compatibility
   (proving historical `2026-12-05-*` runs pass only under `legacy-archive` and are rejected by
   the default `current` publication gate).
-- Valid `--schema current` fixtures for `hosted-x86`, `hosted-arm64`, and `unifi-arm64`, verified
-  through both `verify_campaign.py` and `summarise.py` (including `-` for non-definitive sampled
-  RSS verdicts, stale RSS verdict suppression in direct current rendering, and exact live-heap
-  verdicts).
+- Realistic, self-contained, immutable synthetic `--schema current` fixtures for `hosted-x86`,
+  `hosted-arm64`, and `unifi-arm64`, verified through both `verify_campaign.py` and `summarise.py`
+  (including `-` for non-definitive sampled RSS verdicts, stale RSS verdict suppression, exact
+  live-heap verdicts, and zero fixture mutation during runner execution).
 - End-to-end tests of BOTH publication entry points (`run_campaign.sh` for `hosted-x86` and
-  `hosted-arm64`, and `run_unifi_arm.sh` for `unifi-arm64`) covering acceptance and refusal:
+  `hosted-arm64`, including Cargo JSON target/kind executable selection against a stale default
+  path, and `run_unifi_arm.sh` for `unifi-arm64`) covering acceptance and refusal:
   - Omitted/`null` `planned_batches` on tight-delta repeats, empty `{}` revert-plan entries,
-    reserve verdicts inconsistent with the largest joining batch vs reserve, and strict JSON
-    type checks (`false` vs numeric `0`, `true` vs `1`) across streamed and summary rows.
+    reserve verdicts inconsistent with the largest joining batch vs reserve, strict JSON type
+    checks (`false` vs numeric `0`, `true` vs `1`), boolean `batch_index`, batch peak 128 MiB
+    above baseline with zero activation peak growth, unreconciled activation peaks, leading and
+    inter-batch continuity breaks, and HWM monotonicity.
   - Production binary `edge_prod_sha256` parity between `machine.txt` and all four live-edge logs.
-  - UniFi workload filesystem -> selected physical block device lineage (whole disk, partition,
-    stacked dm/LVM device acceptance vs `tmpfs`, unrelated `/dev/sda1`, prefix-trap
-    `/dev/nvme0n10`, and unrelated/mixed dm slaves refusal) plus 512-byte and logical-block-size
-    sector granularity checks.
+  - UniFi workload filesystem -> single physical measured backing disk lineage (whole disk, direct
+    partition, udev/LVM/md/mapper symlinks, stacked dm/LVM/LUKS devices, and valid partitions on
+    stacked devices acceptance vs multi-disk `dm` as `block_dev`, multi-disk `dm`/`md` slaves,
+    offline `/dev/sda1` claimed as NVMe partition, `tmpfs`, `/dev/queue`, `/dev/nvme0n10`, and
+    dangling aliases refusal) plus 512-byte and logical-block-size sector granularity checks.
   - Malformed/truncated/duplicate-key JSON, zero-match/wrong-test/ignored `libtest`, `flock` lock
     contention, and invalid `PLAN153_REPEATS`.
 """
@@ -31,6 +35,7 @@ import json
 import os
 import shutil
 import stat
+import statistics
 import subprocess
 import tempfile
 import unittest
@@ -45,19 +50,84 @@ ARCHIVED_X86 = RESULTS_DIR / "2026-12-05-x86"
 ARCHIVED_ARM64 = RESULTS_DIR / "2026-12-05-arm64"
 ARCHIVED_UNIFI = RESULTS_DIR / "2026-12-06-unifi"
 
+DEFAULT_SYNTH_SHA = "1" * 64
+
 
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _copy_run(src: Path, dst: Path) -> Path:
-    shutil.copytree(src, dst)
+def _snapshot_tree_hashes(root: Path) -> dict[str, str]:
+    snap = {}
+    for p in sorted(root.rglob("*")):
+        if p.is_file():
+            snap[p.relative_to(root).as_posix()] = _sha256(p)
+    return snap
+
+
+def _freeze_tree(root: Path) -> None:
+    for p in sorted(root.rglob("*"), reverse=True):
+        if p.is_file() and not p.is_symlink():
+            p.chmod(0o444)
+        elif p.is_dir() and not p.is_symlink():
+            p.chmod(0o555)
+    root.chmod(0o555)
+
+
+def _unfreeze_tree(root: Path) -> None:
+    if not root.exists():
+        return
+    root.chmod(0o755)
+    for p in sorted(root.rglob("*")):
+        if p.is_dir() and not p.is_symlink():
+            p.chmod(0o755)
+        elif p.is_file() and not p.is_symlink():
+            p.chmod(0o644)
+
+
+@contextlib.contextmanager
+def _temp_root():
+    td = tempfile.mkdtemp(prefix="plan153_test_")
+    root = Path(td)
+    try:
+        yield root
+    finally:
+        _unfreeze_tree(root)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def _clone_writable_fixture(src: Path, dst: Path) -> Path:
+    dst.mkdir(parents=True, exist_ok=True)
+    for item in sorted(src.iterdir()):
+        if item.is_file():
+            target = dst / item.name
+            target.write_bytes(item.read_bytes())
+            target.chmod(0o644)
     return dst
 
 
 def _write_executable(path: Path, body: str) -> None:
     path.write_text(body)
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def _align_up(val: int, gran: int) -> int:
+    return ((val + gran - 1) // gran) * gran
+
+
+def _libtest_wrap(test_name: str, body_lines: list[str], filtered_out: int = 4) -> str:
+    return "\n".join(
+        [
+            "",
+            "running 1 test",
+            f"test {test_name} ... {body_lines[0]}",
+            *body_lines[1:],
+            "ok",
+            "",
+            f"test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; {filtered_out} filtered out; finished in 0.12s",
+            "",
+        ]
+    )
 
 
 def _rewrite_summary_log(path: Path, tag: str, mutate) -> None:
@@ -95,145 +165,257 @@ def _rewrite_stream_and_summary_log(
     path.write_text("\n".join(out_lines) + "\n")
 
 
-def _upgrade_heap_case_to_current(case: dict) -> None:
-    budget_mib = case["budget_mib"]
+def _make_planned_batches(
+    plan_start: int,
+    step_counts: list[int],
+    *,
+    include_live_fields: bool,
+) -> tuple[list[dict], int, int, int, int]:
+    """Build a continuous, realistic `planned_batches` array plus its exact aggregates."""
+    cur = plan_start
+    out = []
+    max_delta = 0
+    max_peak = plan_start
+    max_rev = None
+    for bi, steps in enumerate(step_counts):
+        delta = 180_000 + steps * 95_000 + bi * 12_000
+        peak = cur + delta
+        end = cur + (20_000 if bi % 2 == 0 else -15_000)
+        end = max(1, min(peak, end))
+        is_final = bi == len(step_counts) - 1
+        rev_peak = None if is_final else (end + 140_000 + steps * 40_000)
+        entry = {
+            "batch_index": bi,
+            "steps": steps,
+            "start": cur,
+            "peak": peak,
+            "peak_minus_start": peak - cur,
+            "peak_minus_plan_start": max(0, peak - plan_start),
+            "revert_peak": rev_peak,
+            "end": end,
+        }
+        if include_live_fields:
+            entry["is_joining_batch"] = steps >= 2
+            entry["revert_headroom"] = False
+        out.append(entry)
+        max_delta = max(max_delta, peak - cur)
+        max_peak = max(max_peak, peak)
+        if rev_peak is not None:
+            max_rev = rev_peak if max_rev is None else max(max_rev, rev_peak)
+        cur = end
+    return out, max_delta, max_peak, max(0, max_peak - plan_start), max_rev
+
+
+def _make_synth_heap_case(
+    cname: str,
+    *,
+    budget_mib: int,
+    step_counts: list[int],
+    peak_batch_idx: int,
+    rss_observer_gap_kib: int = 0,
+) -> dict:
+    """Build one continuous, fully reconciled `HEAP_VERIFY_SUMMARY` case."""
     reserve = vc._expected_reserve_bytes(budget_mib)
-    case["plan_source"] = "runtime_plan_object"
-    case["heap_measurement"] = "linearizable_allocator_exact_rust_live_bytes"
-    case["rss_vm_hwm_window_backed"] = True
-    case["rss_vm_hwm_reset_error"] = None
-    case["activation_rss_measurement_kind"] = "proc_status_vm_hwm_and_500us_observed"
-    case["activation_rss_verdict_note"] = vc.RSS_VERDICT_NOTE
-    case["batch_reserve_bytes"] = reserve
-    case["plan_reserve_bytes"] = reserve
+    plan_start = max(8_000_000, budget_mib * (1 << 20) - 4 * (1 << 20))
+    pb_entries, max_p_delta, max_p_peak, plan_pas, max_p_rev = _make_planned_batches(
+        plan_start, step_counts, include_live_fields=False
+    )
+    plan_steady = pb_entries[-1]["end"]
+    has_join = any(s >= 2 for s in step_counts)
 
-    plan_start = case["plan_start_bytes"]
-    has_join = case["has_multi_step_joining_batch"]
-    p_deltas = []
-    p_peaks = []
-    layers = []
-    trans = []
-    target_mems = []
-    max_all_h = -10**18
-    max_all_r_b = -10**18
-    max_all_r_m = -10**18
-    max_join_h = None
-    max_join_r_b = None
-    max_join_r_m = None
-    for b in case["per_batch_observations"]:
-        p_start = b["planned_start"]
-        p_peak = max(p_start, b["planned_peak"])
-        p_delta = p_peak - p_start
-        b["planned_peak"] = p_peak
-        b["planned_batch_delta"] = p_delta
-        b["planned_peak_above_activation_start"] = max(0, p_peak - plan_start)
-        b["obs_total_accounted_minus_planned_end"] = b["obs_total_accounted_bytes"] - b["planned_end"]
-        b_start_h = b["boundary_start_heap_bytes"]
-        b_min_h = b["batch_min_heap_bytes"]
-        b_peak_h = max(b_min_h, b["batch_peak_heap_bytes"])
-        b["batch_peak_heap_bytes"] = b_peak_h
-        h_d_b = max(0, b_peak_h - b_start_h)
-        h_d_m = min(b["batch_heap_delta_from_min_bytes"], b_peak_h - b_min_h)
-        b["batch_heap_delta_from_boundary_bytes"] = h_d_b
-        b["batch_heap_delta_from_min_bytes"] = h_d_m
-        b["batch_heap_excess_vs_planned_delta_from_boundary_bytes"] = h_d_b - p_delta
-        h_exc_m = h_d_m - p_delta
-        b["batch_heap_excess_vs_planned_delta_from_min_bytes"] = h_exc_m
-        b["reserve_covers_batch_heap_excess_from_min"] = h_exc_m <= reserve
+    start_heap = 48_000_000 + budget_mib * 65_536
+    start_rss_kib = 96_000 + budget_mib * 64
+    cur_heap = start_heap
+    cur_rss_kib = start_rss_kib
 
-        b_start_r = b["boundary_start_rss_kib"]
-        b_min_r = b.get("batch_min_rss_sampled_kib", b.get("batch_min_rss_kib", b_start_r))
-        b_peak_r = max(b_min_r, b["batch_peak_rss_kib"])
-        b["batch_min_rss_sampled_kib"] = b_min_r
-        b["batch_peak_rss_kib"] = b_peak_r
-        b["batch_rss_vm_hwm_backed"] = True
-        b["batch_rss_from_boundary_measurement_kind"] = "proc_status_vm_hwm_and_500us_observed"
-        b["batch_rss_from_min_measurement_kind"] = "proc_status_500us_sampled_observed"
-        r_d_b = max(0, b_peak_r - b_start_r) * 1024
-        r_d_m = max(0, b_peak_r - b_min_r) * 1024
-        r_exc_b = r_d_b - p_delta
-        r_exc_m = r_d_m - p_delta
-        b["batch_rss_delta_from_boundary_bytes"] = r_d_b
-        b["batch_rss_delta_from_min_observed_bytes"] = r_d_m
-        b["batch_rss_excess_vs_planned_delta_from_boundary_bytes"] = r_exc_b
-        b["batch_rss_excess_vs_planned_delta_from_min_observed_bytes"] = r_exc_m
-        b["batch_rss_from_boundary_observed_relation_to_reserve"] = vc._expected_rss_relation(
-            r_exc_b, reserve
+    per_batch = []
+    recomp_all_h = []
+    recomp_all_r_b = []
+    recomp_all_r_m = []
+    recomp_join_h = []
+    recomp_join_r_b = []
+    recomp_join_r_m = []
+    batch_heap_peaks = []
+    batch_rss_peaks = []
+
+    for bi, p_entry in enumerate(pb_entries):
+        steps = p_entry["steps"]
+        is_join = steps >= 2
+        p_start = p_entry["start"]
+        p_peak = p_entry["peak"]
+        p_end = p_entry["end"]
+        p_delta = p_entry["peak_minus_start"]
+
+        # Put the activation peak deliberately on `peak_batch_idx` (e.g. batch 0 leading work,
+        # mid joining batch, or final commit batch) while staying within exact reserve bounds.
+        if bi == peak_batch_idx:
+            rise_from_start = p_delta + min(reserve // 3, 256_000)
+        else:
+            rise_from_start = max(32_768, p_delta // 2)
+        dip = 16_384 if bi > 0 else 0
+        b_start_h = cur_heap
+        b_min_h = b_start_h - dip
+        b_peak_h = b_start_h + rise_from_start
+        b_end_h = b_start_h + (8_192 if bi < len(pb_entries) - 1 else 4_096)
+        b_end_h = min(b_peak_h, max(b_min_h, b_end_h))
+        # Causal rise lies within [max(peak-start, end-min), peak-min].
+        h_delta_b = b_peak_h - b_start_h
+        h_delta_m = max(h_delta_b, b_end_h - b_min_h)
+        h_exc_b = h_delta_b - p_delta
+        h_exc_m = h_delta_m - p_delta
+
+        b_start_r = cur_rss_kib
+        b_min_r = b_start_r - (4 if bi > 0 else 0)
+        b_peak_r = b_start_r + (280 if bi == peak_batch_idx else 64)
+        b_end_r = b_start_r + 16
+        r_delta_b = (b_peak_r - b_start_r) * 1024
+        r_delta_m = (b_peak_r - b_min_r) * 1024
+        r_exc_b = r_delta_b - p_delta
+        r_exc_m = r_delta_m - p_delta
+
+        is_final = bi == len(pb_entries) - 1
+        layer_bytes = 0 if is_final else 112_640
+        trans_heads = 1 if is_final else 2
+        obs_target = 2_450_000 + (layer_bytes if not is_final else 0)
+        obs_acc = p_end + 4_096
+
+        per_batch.append(
+            {
+                "batch_index": bi,
+                "steps": steps,
+                "is_joining_batch": is_join,
+                "step_names": [f"b hot shard {bi * 10 + s}" for s in range(steps)],
+                "planned_start": p_start,
+                "planned_peak": p_peak,
+                "planned_end": p_end,
+                "planned_batch_delta": p_delta,
+                "planned_peak_above_activation_start": p_entry["peak_minus_plan_start"],
+                "planned_revert_peak": p_entry["revert_peak"],
+                "obs_total_accounted_bytes": obs_acc,
+                "obs_total_accounted_minus_planned_end": obs_acc - p_end,
+                "obs_target_bundle_bytes": obs_target,
+                "obs_layer_bytes": layer_bytes,
+                "obs_transition_heads": trans_heads,
+                "witness_blocked": False,
+                "boundary_start_heap_bytes": b_start_h,
+                "batch_min_heap_bytes": b_min_h,
+                "batch_peak_heap_bytes": b_peak_h,
+                "pub_end_heap_bytes": b_end_h,
+                "batch_heap_delta_from_boundary_bytes": h_delta_b,
+                "batch_heap_delta_from_min_bytes": h_delta_m,
+                "batch_heap_excess_vs_planned_delta_from_boundary_bytes": h_exc_b,
+                "batch_heap_excess_vs_planned_delta_from_min_bytes": h_exc_m,
+                "boundary_start_rss_kib": b_start_r,
+                "batch_min_rss_sampled_kib": b_min_r,
+                "batch_peak_rss_kib": b_peak_r,
+                "pub_end_rss_kib": b_end_r,
+                "batch_rss_vm_hwm_backed": True,
+                "batch_rss_from_boundary_measurement_kind": "proc_status_vm_hwm_and_500us_observed",
+                "batch_rss_from_min_measurement_kind": "proc_status_500us_sampled_observed",
+                "batch_rss_delta_from_boundary_bytes": r_delta_b,
+                "batch_rss_delta_from_min_observed_bytes": r_delta_m,
+                "batch_rss_excess_vs_planned_delta_from_boundary_bytes": r_exc_b,
+                "batch_rss_excess_vs_planned_delta_from_min_observed_bytes": r_exc_m,
+                "batch_rss_from_boundary_observed_relation_to_reserve": vc._expected_rss_relation(
+                    r_exc_b, reserve
+                ),
+                "batch_rss_from_min_observed_relation_to_reserve": vc._expected_rss_relation(
+                    r_exc_m, reserve
+                ),
+                "reserve_covers_batch_heap_excess_from_min": h_exc_m <= reserve,
+                "reserve_covers_batch_rss_excess_from_boundary": None,
+                "reserve_covers_batch_rss_excess_from_min": None,
+            }
         )
-        b["batch_rss_from_min_observed_relation_to_reserve"] = vc._expected_rss_relation(
-            r_exc_m, reserve
-        )
-        b["reserve_covers_batch_rss_excess_from_boundary"] = None
-        b["reserve_covers_batch_rss_excess_from_min"] = None
-        b.pop("reserve_covers_batch_rss_excess", None)
-        b.pop("batch_rss_delta_from_min_bytes", None)
-        b.pop("batch_rss_excess_vs_planned_delta_from_min_bytes", None)
+        batch_heap_peaks.append(b_peak_h)
+        batch_rss_peaks.append(b_peak_r)
+        recomp_all_h.append(h_exc_m)
+        recomp_all_r_b.append(r_exc_b)
+        recomp_all_r_m.append(r_exc_m)
+        if is_join:
+            recomp_join_h.append(h_exc_m)
+            recomp_join_r_b.append(r_exc_b)
+            recomp_join_r_m.append(r_exc_m)
+        cur_heap = b_end_h
+        cur_rss_kib = b_end_r
 
-        p_deltas.append(p_delta)
-        p_peaks.append(p_peak)
-        layers.append(b["obs_layer_bytes"])
-        trans.append(b["obs_transition_heads"])
-        target_mems.append(b["obs_target_bundle_bytes"])
-        max_all_h = max(max_all_h, h_exc_m)
-        max_all_r_b = max(max_all_r_b, r_exc_b)
-        max_all_r_m = max(max_all_r_m, r_exc_m)
-        if b["is_joining_batch"]:
-            max_join_h = h_exc_m if max_join_h is None else max(max_join_h, h_exc_m)
-            max_join_r_b = r_exc_b if max_join_r_b is None else max(max_join_r_b, r_exc_b)
-            max_join_r_m = r_exc_m if max_join_r_m is None else max(max_join_r_m, r_exc_m)
+    peak_heap = max(batch_heap_peaks)
+    delta_heap = peak_heap - start_heap
+    excess_heap = delta_heap - plan_pas
+    peak_rss_kib = max(batch_rss_peaks) + rss_observer_gap_kib
+    delta_rss_bytes = (peak_rss_kib - start_rss_kib) * 1024
+    excess_rss = delta_rss_bytes - plan_pas
 
-    max_p_peak = max(p_peaks)
-    plan_pas = max(0, max_p_peak - plan_start)
-    case["max_planned_batch_delta_bytes"] = max(p_deltas)
-    case["max_planned_batch_peak_bytes"] = max_p_peak
-    case["plan_peak_above_activation_start_bytes"] = plan_pas
-    case["max_layer_bytes_observed"] = max(layers)
-    case["max_transition_heads_observed"] = max(trans)
-    case["max_published_target_accounted_bytes"] = max(target_mems)
+    max_join_h = max(recomp_join_h) if has_join else None
+    max_join_r_b = max(recomp_join_r_b) if has_join else None
+    max_join_r_m = max(recomp_join_r_m) if has_join else None
 
-    start_h = case["start_live_heap_bytes"]
-    peak_h = case["peak_live_heap_bytes"]
-    delta_h = max(0, peak_h - start_h)
-    exc_h = delta_h - plan_pas
-    case["delta_live_heap_bytes"] = delta_h
-    case["excess_live_heap_vs_activation_plan_peak_bytes"] = exc_h
-    case["reserve_covers_activation_live_heap_excess"] = exc_h <= reserve
-
-    start_r = case["start_rss_kib"]
-    peak_r = max(start_r, case["peak_rss_kib"])
-    delta_r = (peak_r - start_r) * 1024
-    exc_r = delta_r - plan_pas
-    case["peak_rss_kib"] = peak_r
-    case["delta_rss_bytes"] = delta_r
-    case["excess_rss_vs_activation_plan_peak_bytes"] = exc_r
-    case["activation_rss_observed_relation_to_reserve"] = vc._expected_rss_relation(exc_r, reserve)
-    case["reserve_covers_activation_rss_excess"] = None
-
-    case["max_all_batch_heap_excess_from_min_bytes"] = max_all_h
-    case["max_all_batch_rss_excess_from_boundary_bytes"] = max_all_r_b
-    case["max_all_batch_rss_excess_from_min_observed_bytes"] = max_all_r_m
-    case["joining_batches_all_rss_hwm_backed"] = has_join
-    case["max_joining_batch_heap_excess_from_min_bytes"] = max_join_h
-    case["reserve_covers_joining_batch_heap_excess"] = (
-        None if max_join_h is None else (max_join_h <= reserve)
-    )
-    case["max_joining_batch_rss_excess_from_boundary_bytes"] = max_join_r_b
-    case["max_joining_batch_rss_excess_from_min_observed_bytes"] = max_join_r_m
-    case["joining_batch_rss_from_boundary_observed_relation_to_reserve"] = (
-        None if max_join_r_b is None else vc._expected_rss_relation(max_join_r_b, reserve)
-    )
-    case["joining_batch_rss_from_min_observed_relation_to_reserve"] = (
-        None if max_join_r_m is None else vc._expected_rss_relation(max_join_r_m, reserve)
-    )
-    case["reserve_covers_joining_batch_rss_excess_from_boundary"] = None
-    case["reserve_covers_joining_batch_rss_excess_from_min"] = None
-    case.pop("reserve_covers_joining_batch_rss_excess", None)
-    case.pop("max_all_batch_rss_excess_from_min_bytes", None)
-    case.pop("max_joining_batch_rss_excess_from_min_bytes", None)
-
-
-def _align_up(val: int, gran: int) -> int:
-    return ((val + gran - 1) // gran) * gran
+    return {
+        "case": cname,
+        "plan_source": "runtime_plan_object",
+        "heap_measurement": "linearizable_allocator_exact_rust_live_bytes",
+        "rss_vm_hwm_window_backed": True,
+        "rss_vm_hwm_reset_error": None,
+        "activation_rss_measurement_kind": "proc_status_vm_hwm_and_500us_observed",
+        "activation_rss_observed_relation_to_reserve": vc._expected_rss_relation(
+            excess_rss, reserve
+        ),
+        "activation_rss_verdict_note": vc.RSS_VERDICT_NOTE,
+        "budget_mib": budget_mib,
+        "plan_all_at_once": False,
+        "plan_start_bytes": plan_start,
+        "plan_steady_bytes": plan_steady,
+        "plan_reserve_bytes": reserve,
+        "batch_reserve_bytes": reserve,
+        "max_planned_batch_delta_bytes": max_p_delta,
+        "max_planned_batch_peak_bytes": max_p_peak,
+        "plan_peak_above_activation_start_bytes": plan_pas,
+        "max_planned_revert_peak_bytes": max_p_rev,
+        "executed_outcome": "normal",
+        "executed_modes": {"b": "layer"},
+        "batches_count": len(step_counts),
+        "batch_step_counts": list(step_counts),
+        "has_multi_step_joining_batch": has_join,
+        "divergences": [],
+        "publications_observed": len(step_counts),
+        "max_layer_bytes_observed": max(b["obs_layer_bytes"] for b in per_batch),
+        "max_transition_heads_observed": max(b["obs_transition_heads"] for b in per_batch),
+        "witness_false_blocked_any_pub": False,
+        "start_total_accounted_bytes": plan_start,
+        "end_total_accounted_bytes": plan_steady,
+        "start_target_accounted_bytes": 2_400_000,
+        "max_published_target_accounted_bytes": max(b["obs_target_bundle_bytes"] for b in per_batch),
+        "end_target_accounted_bytes": per_batch[-1]["obs_target_bundle_bytes"],
+        "start_live_heap_bytes": start_heap,
+        "peak_live_heap_bytes": peak_heap,
+        "delta_live_heap_bytes": delta_heap,
+        "excess_live_heap_vs_activation_plan_peak_bytes": excess_heap,
+        "reserve_covers_activation_live_heap_excess": excess_heap <= reserve,
+        "start_rss_kib": start_rss_kib,
+        "peak_rss_kib": peak_rss_kib,
+        "delta_rss_bytes": delta_rss_bytes,
+        "excess_rss_vs_activation_plan_peak_bytes": excess_rss,
+        "reserve_covers_activation_rss_excess": None,
+        "max_all_batch_heap_excess_from_min_bytes": max(recomp_all_h),
+        "max_all_batch_rss_excess_from_boundary_bytes": max(recomp_all_r_b),
+        "max_all_batch_rss_excess_from_min_observed_bytes": max(recomp_all_r_m),
+        "max_joining_batch_heap_excess_from_min_bytes": max_join_h,
+        "max_joining_batch_rss_excess_from_boundary_bytes": max_join_r_b,
+        "max_joining_batch_rss_excess_from_min_observed_bytes": max_join_r_m,
+        "joining_batches_all_rss_hwm_backed": has_join,
+        "reserve_covers_joining_batch_heap_excess": (
+            None if max_join_h is None else (max_join_h <= reserve)
+        ),
+        "joining_batch_rss_from_boundary_observed_relation_to_reserve": (
+            None if max_join_r_b is None else vc._expected_rss_relation(max_join_r_b, reserve)
+        ),
+        "joining_batch_rss_from_min_observed_relation_to_reserve": (
+            None if max_join_r_m is None else vc._expected_rss_relation(max_join_r_m, reserve)
+        ),
+        "reserve_covers_joining_batch_rss_excess_from_boundary": None,
+        "reserve_covers_joining_batch_rss_excess_from_min": None,
+        "per_batch_observations": per_batch,
+    }
 
 
 def _build_current_fixture(
@@ -247,33 +429,48 @@ def _build_current_fixture(
     mount_fstype: str = "ext4",
     block_lineage: str | None = None,
     edge_sha256: str | None = None,
+    repeats: int = 5,
+    rounds: int = 15,
+    inpage_rounds: int = 15,
+    cold_rounds: int = 8,
+    readonly: bool = False,
 ) -> Path:
-    """Build a realistic `--schema current` staged campaign directory for `runner`."""
-    src = ARCHIVED_X86 if runner == "hosted-x86" else ARCHIVED_ARM64
-    _copy_run(src, dst)
+    """Generate a self-contained, realistic synthetic `--schema current` campaign directory.
 
-    m_path = dst / "machine.txt"
-    m_lines = m_path.read_text().splitlines()
-    if edge_sha256 is not None:
-        m_lines = [
-            f"edge_prod_sha256={edge_sha256}" if l.startswith("edge_prod_sha256=") else l
-            for l in m_lines
-        ]
-    else:
-        edge_sha256 = next(
-            l.split("=", 1)[1].strip() for l in m_lines if l.startswith("edge_prod_sha256=")
-        )
+    Builds every artifact from scratch (never copying or mutating archived 2026-12-05 logs).
+    When `readonly=True`, freezes all files (`0o444`) and directories (`0o555`) so tests can
+    verify immutability across both campaign runners.
+    """
+    dst.mkdir(parents=True, exist_ok=True)
+    arch = vc.RUNNER_EXPECTED_ARCH[runner]
+    uname = (
+        "Linux 6.8.0-synth x86_64 GNU/Linux"
+        if arch == "x86_64"
+        else "Linux 6.8.0-synth aarch64 GNU/Linux"
+    )
+    cpu_model = "Synthetic x86_64 CPU" if arch == "x86_64" else "Synthetic ARMv8 Cortex-A57"
+    sha = edge_sha256 or DEFAULT_SYNTH_SHA
+    base_machine = {"uname": uname, "cpu_model": cpu_model}
+    live_machine = {
+        "uname": uname,
+        "cpu_model": cpu_model,
+        "edge_prod_sha256": sha,
+    }
 
-    if runner == "hosted-x86":
-        cold = dst / "arm_cold_probe.json"
-        if cold.exists():
-            cold.unlink()
-    else:
-        shutil.copy2(ARCHIVED_UNIFI / "arm_cold_probe.json", dst / "arm_cold_probe.json")
-
+    # 1. machine.txt
+    m_lines = [
+        "date_utc=2026-12-06T12:00:00Z",
+        "product_sha=0123456789abcdef0123456789abcdef01234567",
+        f"uname={uname}",
+        "rustc=rustc 1.100.0 (synthetic)",
+        f"edge_prod_sha256={sha}",
+        "edge_prod_features=default_none_verified_no_testkit",
+        f"model name\t: {cpu_model}",
+        "nproc=4",
+    ]
     if runner == "unifi-arm64":
         ms = mount_source or f"/dev/{block_dev}p1"
-        mr = mount_resolved or ms
+        mr = mount_resolved or (ms if ms.startswith("/dev/") and "/" not in ms[5:] else f"/dev/{block_dev}p1")
         lin = block_lineage or (
             f"whole_disk:{block_dev}->{block_dev}"
             if mr == f"/dev/{block_dev}"
@@ -287,100 +484,636 @@ def _build_current_fixture(
                 f"storage_mount_fstype={mount_fstype}",
                 f"storage_logical_block_size={logical_block_size}",
                 f"storage_block_lineage={lin}",
+                "storage_nvme_model=SYNTH-NVME-1TB",
+                "storage_nvme_size_gib=931.5",
             ]
         )
-        cs_path = dst / "compaction_ssd_x86.json"
-        cs = json.loads(cs_path.read_text())
-        sw = cs["ssd_writes"]
-        sw["block_dev"] = block_dev
-        sw["idle_before"]["block_dev_host_write_bytes"] = 0
-        sw["idle_after"]["block_dev_host_write_bytes"] = _align_up(4096, logical_block_size)
-        for r in sw["compacted_churn_runs"]:
-            ww = r["write_window"]
-            ww["block_dev_host_write_bytes"] = _align_up(
-                max(4096, ww["proc_io_raw_write_bytes"] + 4096), logical_block_size
-            )
-        for r in sw["identical_replacement_scale1"]["runs"]:
-            r["block_dev_host_write_bytes"] = _align_up(
-                max(4096, r["proc_io_raw_write_bytes"] + 4096), logical_block_size
-            )
-        cs_path.write_text(json.dumps(cs, indent=2) + "\n")
+    (dst / "machine.txt").write_text("\n".join(m_lines) + "\n")
 
-    m_path.write_text("\n".join(m_lines) + "\n")
+    # 2. ip_deltas.json
+    ip_cases = []
+    for idx, cname in enumerate(vc.IP_DELTA_CASES):
+        json_wire = 90_000 + idx * 12_000
+        bin_wire = 24_000 + idx * 3_500
+        decs = []
+        for d_idx, enc in enumerate(vc.IP_DELTA_DECODERS):
+            samples = [round(1.2 + idx * 0.2 + d_idx * 0.15 + (r % 3) * 0.02, 3) for r in range(rounds)]
+            decs.append(
+                {
+                    "encoding": enc,
+                    "wire_bytes": bin_wire if enc.startswith("binary") else json_wire,
+                    "allocations": 120 + d_idx * 40,
+                    "peak_live_bytes": 160_000 + d_idx * 24_000,
+                    "per_shard_max_peak_live_bytes": 64_000 + d_idx * 8_000,
+                    "per_shard_max_allocations": 48 + d_idx * 10,
+                    "decode_ms": {
+                        "samples": samples,
+                        "median": round(statistics.median(samples), 3),
+                    },
+                }
+            )
+        ip_cases.append(
+            {
+                "case": cname,
+                "total_ops": 4_100 + idx * 400,
+                "shards": 4 + (idx % 3),
+                "json_wire_bytes": json_wire,
+                "binary_wire_bytes": bin_wire,
+                "wire_ratio_bin_vs_json": round(bin_wire / json_wire, 4),
+                "decoders": decs,
+            }
+        )
+    (dst / "ip_deltas.json").write_text(
+        json.dumps(
+            {
+                "measurement": "ip_range_deltas",
+                "machine": base_machine,
+                "rounds": rounds,
+                "cases": ip_cases,
+            },
+            indent=2,
+        )
+        + "\n"
+    )
 
-    def _upgrade_rich_act(obj):
-        obj["machine"]["edge_prod_sha256"] = edge_sha256
-        for r in obj["results"]:
-            r["cpu_clock"] = "clock_getcpuclockid"
-            if not r.get("activation_sched_cpu_ms_samples"):
-                r["activation_sched_cpu_ms_samples"] = [10.0] * obj["repeats"]
-            if not r.get("standalone_parse_sched_cpu_ms_median"):
-                r["standalone_parse_sched_cpu_ms_median"] = r["standalone_parse_wall_ms_median"]
-            if not r.get("activation_sched_cpu_ms_median"):
-                r["activation_sched_cpu_ms_median"] = r["activation_wall_ms_median"]
-            if r.get("parse_pct_of_activation_sched_cpu") is None:
-                r["parse_pct_of_activation_sched_cpu"] = (
-                    r["standalone_parse_sched_cpu_ms_median"]
-                    / r["activation_sched_cpu_ms_median"]
-                    * 100.0
+    # 3. rich_and_overrides.json
+    rich_rows = []
+    for idx, fname in enumerate(vc.RICH_RULE_FIXTURES):
+        rj = 64_000 + idx * 18_000
+        ch = int(rj * 2.1)
+        wall = [round(2.4 + idx * 0.35 + (r % 3) * 0.05, 3) for r in range(rounds)]
+        cpu = [round(2.1 + idx * 0.3 + (r % 3) * 0.04, 3) for r in range(rounds)]
+        rich_rows.append(
+            {
+                "fixture": fname,
+                "compiled_rich_rules": 1_000 + idx * 2_000,
+                "rich_json_bytes": rj,
+                "charged_bytes": ch,
+                "charged_to_json_ratio": round(ch / rj, 3),
+                "peak_live_alloc_bytes": ch + 32_768,
+                "total_allocations": 4_200 + idx * 800,
+                "actual_parse_count": rounds,
+                "parse_wall_ms": {"samples": wall, "median": round(statistics.median(wall), 3)},
+                "parse_cpu_ms": {"samples": cpu, "median": round(statistics.median(cpu), 3)},
+            }
+        )
+    ov_rows = []
+    for idx, bname in enumerate(vc.OVERRIDE_BUNDLES):
+        ov_rows.append(
+            {
+                "bundle": bname,
+                "compiled_keys": 50_000 + idx * 15_000,
+                "overrides": {
+                    "blob_bytes": 48_000 + idx * 4_096,
+                    "loaded_memory_usage": 96_000 + idx * 8_192,
+                    "override_keys": 1_200 + idx * 150,
+                    "pattern_cost": 12_288 + idx * 1_024,
+                    "head_ram_hint": 96_000 + idx * 8_192,
+                    "head_scratch_hint": 131_072,
+                    "override_rich_rules": 120 + idx * 20,
+                    "has_answers": False,
+                },
+            }
+        )
+    (dst / "rich_and_overrides.json").write_text(
+        json.dumps(
+            {
+                "measurement": "rich_rules_and_overrides",
+                "machine": base_machine,
+                "rounds": rounds,
+                "rich_rules": rich_rows,
+                "overrides": ov_rows,
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+
+    # 4. compaction_ssd_x86.json
+    is_unifi = runner == "unifi-arm64"
+    sims = []
+    for idx, (mode, budget, copies) in enumerate(vc.COMPACTION_SIM_TUPLES):
+        sims.append(
+            {
+                "mode": mode,
+                "overlay_budget_mib": budget,
+                "bundle_copies": copies,
+                "budget_compaction_events": 0 if budget >= 16 else (4 + idx % 5),
+                "budget_rebuilds_hot": 0 if budget >= 16 else (2 + idx % 3),
+                "budget_rebuilds_cold": 0 if budget >= 16 else (1 + idx % 2),
+                "split_merge_rebuilds_hot": 1,
+                "split_merge_rebuilds_cold": 0,
+                "peak_overlay_bytes": 1_200_000 + idx * 64_000,
+                "end_overlay_bytes": 900_000 + idx * 32_000,
+            }
+        )
+
+    def _ww(label: str, *, logical: int, files: int, raw: int, elapsed: float, idle: bool) -> dict:
+        w = {
+            "label": label,
+            "logical_bytes": logical,
+            "files_written": files,
+            "proc_io_raw_write_bytes": raw,
+            "proc_io_net_write_bytes": raw,
+            "proc_io_wchar_bytes": logical,
+            "elapsed_ms": elapsed,
+        }
+        if is_unifi:
+            w["block_dev_host_write_bytes"] = (
+                0
+                if idle and label == "idle_before"
+                else _align_up(max(4096, raw + 4096), logical_block_size)
+            )
+        else:
+            w["block_dev_host_write_bytes"] = None
+        return w
+
+    churn_runs = []
+    for idx, (tag, mode) in enumerate(vc.COMPACTION_CHURN_RUNS):
+        base_b = 6_000_000 if "whole_base" in tag else (1_200_000 + idx * 120_000)
+        delta_b = 0 if "whole_base" in tag else (420_000 + idx * 32_000)
+        logical = base_b + delta_b
+        raw = _align_up(logical + 65_536, 4096)
+        churn_runs.append(
+            {
+                "tag": tag,
+                "mode": mode,
+                "base_logical_bytes": base_b,
+                "delta_logical_bytes": delta_b,
+                "write_window": _ww(
+                    f"{tag}_{mode}",
+                    logical=logical,
+                    files=48 + idx * 4,
+                    raw=raw,
+                    elapsed=180.0 + idx * 25.0,
+                    idle=False,
+                ),
+            }
+        )
+    ir_runs = [
+        _ww(
+            lbl,
+            logical=4_096_000 + idx * 16_384,
+            files=8,
+            raw=4_128_768 + idx * 16_384,
+            elapsed=42.5 + idx * 1.5,
+            idle=False,
+        )
+        for idx, lbl in enumerate(vc.COMPACTION_IDENTICAL_LABELS)
+    ]
+    (dst / "compaction_ssd_x86.json").write_text(
+        json.dumps(
+            {
+                "measurement": "compaction_and_ssd_writes",
+                "machine": base_machine,
+                "history": {"revisions": 69, "span_days": 30.0},
+                "simulations": sims,
+                "ssd_writes": {
+                    "block_dev": block_dev if is_unifi else None,
+                    "idle_before": _ww(
+                        "idle_before", logical=0, files=0, raw=0, elapsed=100.0, idle=True
+                    ),
+                    "idle_after": _ww(
+                        "idle_after", logical=0, files=0, raw=0, elapsed=100.0, idle=True
+                    ),
+                    "compacted_churn_runs": churn_runs,
+                    "identical_replacement_scale1": {"runs": ir_runs},
+                },
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+
+    # 5. arm_cold_probe.json (aarch64 runners only)
+    if runner in ("hosted-arm64", "unifi-arm64"):
+        def _cold_sec(base_us: float) -> dict:
+            sec = {
+                "rounds": cold_rounds,
+                "hits_per_round": 64,
+                "misses_per_round": 64,
+                "codec1_hit_rejected_rounds": 0,
+                "codec2_hit_rejected_rounds": 0,
+                "codec1_miss_rejected_rounds": 0,
+                "codec2_miss_rejected_rounds": 0,
+            }
+            for metric, mult in (
+                ("codec1_hit_wall_us_per_probe_by_round", 1.15),
+                ("codec2_hit_wall_us_per_probe_by_round", 1.00),
+                ("codec1_miss_wall_us_per_probe_by_round", 1.10),
+                ("codec2_miss_wall_us_per_probe_by_round", 0.95),
+                ("codec1_hit_cpu_us_per_probe_by_round", 0.25),
+                ("codec2_hit_cpu_us_per_probe_by_round", 0.22),
+                ("codec1_miss_cpu_us_per_probe_by_round", 0.20),
+                ("codec2_miss_cpu_us_per_probe_by_round", 0.18),
+            ):
+                s = [round(base_us * mult + (r % 3) * 0.4, 2) for r in range(cold_rounds)]
+                sec[metric] = {"samples": s, "median": round(statistics.median(s), 2)}
+            sec["codec2_hit_wall_us_all_probes"] = {"p50_us": base_us, "p99_us": base_us * 1.4, "n": 512}
+            return sec
+
+        layouts = []
+        for idx, lname in enumerate(vc.COLD_PROBE_LAYOUTS):
+            warm = {"rounds": inpage_rounds}
+            for m, val in (
+                ("codec1_hit_ns_per_probe", 520.0),
+                ("codec2_hit_ns_per_probe", 440.0),
+                ("codec1_miss_ns_per_probe", 490.0),
+                ("codec2_miss_ns_per_probe", 410.0),
+                ("codec1_hit_cpu_ns_per_probe", 510.0),
+                ("codec2_hit_cpu_ns_per_probe", 430.0),
+                ("codec1_miss_cpu_ns_per_probe", 480.0),
+                ("codec2_miss_cpu_ns_per_probe", 400.0),
+            ):
+                s = [round(val + idx * 15.0 + (r % 3) * 4.0, 1) for r in range(inpage_rounds)]
+                warm[m] = {"samples": s, "median": round(statistics.median(s), 1)}
+            layouts.append(
+                {
+                    "layout": lname,
+                    "keys": 250_000 + idx * 50_000,
+                    "codec1_pages_bytes": 6_400_000 + idx * 200_000,
+                    "codec2_pages_bytes": 4_100_000 + idx * 150_000,
+                    "codec1_record_pages": 1_560 + idx * 48,
+                    "codec2_record_pages": 1_000 + idx * 36,
+                    "miss_queries_inpage": 1_000,
+                    "miss_filtered_by_bf8_no_disk_read": 988,
+                    "inpage_decode": warm,
+                    "os_cold_probe": _cold_sec(180.0 + idx * 12.0),
+                    "end_to_end": _cold_sec(195.0 + idx * 12.0),
+                }
+            )
+        (dst / "arm_cold_probe.json").write_text(
+            json.dumps(
+                {
+                    "measurement": "arm_cold_probe",
+                    "machine_before": base_machine,
+                    "machine_after": base_machine,
+                    "cpu_clock": "CLOCK_THREAD_CPUTIME_ID",
+                    "read_ahead_kib": 128,
+                    "min_page_spacing": 64,
+                    "layouts": layouts,
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+
+    # 6. rich_activation_cpu.log
+    rich_act_results = []
+    for idx, (fixture, ukind) in enumerate(vc.RICH_ACTIVATION_PAIRS):
+        rj = 72_000 + idx * 9_000
+        ch = int(rj * 2.05)
+        parse_wall = [round(2.1 + idx * 0.12 + (r % 3) * 0.03, 3) for r in range(15)]
+        act_wall = [round(120.0 + idx * 8.0 + r * 1.5, 2) for r in range(repeats)]
+        act_cpu = [round(95.0 + idx * 6.0 + r * 1.0, 2) for r in range(repeats)]
+        act_sched = [round(98.0 + idx * 6.2 + r * 1.1, 2) for r in range(repeats)]
+        parse_wall_med = round(statistics.median(parse_wall), 3)
+        parse_sched_med = round(parse_wall_med * 0.92, 3)
+        act_wall_med = round(statistics.median(act_wall), 2)
+        act_sched_med = round(statistics.median(act_sched), 2)
+        rich_act_results.append(
+            {
+                "fixture": fixture,
+                "update_kind": ukind,
+                "cpu_clock": "clock_getcpuclockid",
+                "rich_rules": 1_200 + idx * 500,
+                "rich_json_bytes": rj,
+                "rich_charged_bytes": ch,
+                "charged_to_json_ratio": round(ch / rj, 3),
+                "standalone_parse_wall_ms_samples": parse_wall,
+                "standalone_parse_wall_ms_median": parse_wall_med,
+                "standalone_parse_sched_cpu_ms_median": parse_sched_med,
+                "activation_wall_ms_samples": act_wall,
+                "activation_wall_ms_median": act_wall_med,
+                "activation_cpu_ms_samples": act_cpu,
+                "activation_sched_cpu_ms_samples": act_sched,
+                "activation_sched_cpu_ms_median": act_sched_med,
+                "parse_pct_of_activation_wall": round(parse_wall_med / act_wall_med * 100.0, 4),
+                "parse_pct_of_activation_sched_cpu": round(
+                    parse_sched_med / act_sched_med * 100.0, 4
+                ),
+            }
+        )
+    (dst / "rich_activation_cpu.log").write_text(
+        _libtest_wrap(
+            "rich_activation_cpu",
+            [
+                "RICH_ACTIVATION_SUMMARY "
+                + json.dumps(
+                    {
+                        "measurement": "rich_activation_cpu",
+                        "machine": live_machine,
+                        "repeats": repeats,
+                        "results": rich_act_results,
+                    }
                 )
+            ],
+        )
+    )
 
-    _rewrite_summary_log(dst / "rich_activation_cpu.log", "RICH_ACTIVATION_SUMMARY", _upgrade_rich_act)
+    # 7. heap_verify.log (exercises leading-batch peak, mid joining-batch peak, final-batch peak,
+    #    and observer-gap RSS >= batch peak while keeping exact PeakAlloc continuity!)
+    heap_case_specs = [
+        ("hagezi_delta_layered_tight", 48, [1, 2, 1], 0, 12),
+        ("hagezi_delta_layered_128mib", 128, [1, 3, 1], 1, 8),
+        ("hagezi_delta_layered_384mib", 384, [1, 4, 1], 2, 0),
+        ("hagezi_base_layered_tight", 56, [1, 2, 1], 1, 4),
+        ("adguard_delta_tight", 44, [1, 1, 1], 0, 0),
+        ("adguard_base_tight", 44, [1, 1, 1], 2, 0),
+    ]
+    heap_cases = [
+        _make_synth_heap_case(
+            cname,
+            budget_mib=bmib,
+            step_counts=sc,
+            peak_batch_idx=pidx,
+            rss_observer_gap_kib=gap,
+        )
+        for cname, bmib, sc, pidx, gap in heap_case_specs
+    ]
+    (dst / "heap_verify.log").write_text(
+        _libtest_wrap(
+            "verify_layers_batches_and_reserve",
+            [
+                "HEAP_VERIFY_SUMMARY "
+                + json.dumps(
+                    {
+                        "measurement": "layer_batch_reserve_verification",
+                        "machine": base_machine,
+                        "cases": heap_cases,
+                    }
+                )
+            ],
+        )
+    )
 
-    def _upgrade_heap(obj):
-        for c in obj["cases"]:
-            _upgrade_heap_case_to_current(c)
+    # 8. revert_verify.log
+    rv_cases = []
+    for idx, (cname, (bundle, mode, fixed_budget)) in enumerate(vc.REVERT_CASE_SPECS.items()):
+        bmib = fixed_budget or 48
+        plan_start = bmib * (1 << 20) - 3 * (1 << 20)
+        sc = [1, 2, 1, 1]
+        pb_entries, _, _, _, _ = _make_planned_batches(
+            plan_start, sc, include_live_fields=False
+        )
+        ex_ran = [
+            ["b hot shard 0"],
+            ["b hot shard 1", "b hot shard 2"],
+            ["revert b hot shard 2", "revert b hot shard 1"],
+            ["revert b hot shard 0"],
+        ]
+        rv_cases.append(
+            {
+                "case": cname,
+                "bundle": bundle,
+                "mode": mode,
+                "budget_mib": bmib,
+                "plan_source": "runtime_plan_object",
+                "plan_start_bytes": plan_start,
+                "plan_reserve_bytes": vc._expected_reserve_bytes(bmib),
+                "planned_batches": pb_entries,
+                "fail_batch_index": 2,
+                "tuned_fail_batch_index": 2,
+                "fail_shard_num": 3,
+                "forward_batches_published": 2,
+                "revert_batches_published": 2,
+                "publications_observed": 4,
+                "executed_ran": ex_ran,
+                "old_companion_heads_checked": 3,
+                "unconditional_old_object_fetches": 0,
+                "failed_blob_404_gets": 1,
+                "target_new_blobs_200_distinct": 3,
+                "target_new_blobs_200_total_gets": 3,
+                "reverts_completed": 1,
+                "reverting_ms": round(4.2 + idx * 0.4, 2),
+            }
+        )
+    (dst / "revert_verify.log").write_text(
+        _libtest_wrap(
+            "verify_revert_publications",
+            [
+                "REVERT_VERIFY_SUMMARY "
+                + json.dumps(
+                    {
+                        "measurement": "revert_publications_verification",
+                        "machine": base_machine,
+                        "cases": rv_cases,
+                    }
+                )
+            ],
+        )
+    )
 
-    _rewrite_summary_log(dst / "heap_verify.log", "HEAP_VERIFY_SUMMARY", _upgrade_heap)
-
-    def _upgrade_revert(obj):
-        for c in obj["cases"]:
-            c["plan_source"] = "runtime_plan_object"
-            c["tuned_fail_batch_index"] = c["fail_batch_index"]
-            c["old_companion_heads_checked"] = 3
-            c["publications_observed"] = len(c["executed_ran"])
-
-    _rewrite_summary_log(dst / "revert_verify.log", "REVERT_VERIFY_SUMMARY", _upgrade_revert)
-
-    def _upgrade_live(obj):
-        obj["machine"]["edge_prod_sha256"] = edge_sha256
-        for r in obj["rows"]:
-            r["window_cpu_clock"] = "clock_getcpuclockid"
-            if not r.get("window_sched_cpu_ms") or r["window_sched_cpu_ms"] <= 0:
-                r["window_sched_cpu_ms"] = 12.5
-            r["rss_measurement_kind"] = "proc_status_1ms_sampled_observed"
-            r["rss_verdict_note"] = vc.RSS_VERDICT_NOTE
-            r["reserve_covers_activation_rss_excess"] = None
-            if r["variant"] in vc.LIVE_UPDATE_VARIANTS:
-                r["rss_observed_relation_to_reserve"] = vc._expected_rss_relation(
-                    r["excess_rss_vs_activation_plan_peak_bytes"], r["batch_reserve_bytes"]
+    # 9. live_window.log
+    delta_tight_mib = 48
+    base_tight_mib = 56
+    variant_meta = {
+        "no_update_384": (384, 0, False, None, None),
+        "delta_fast_384": (384, 0, False, True, [3]),
+        "no_update_tight": (delta_tight_mib, 3, False, None, None),
+        "delta_layered_tight": (delta_tight_mib, 3, True, False, [1, 2, 1]),
+        "base_layered_tight": (base_tight_mib, 2, True, False, [1, 2, 1]),
+        "no_update_128_companions": (128, 4, False, None, None),
+        "delta_layered_128_companions": (128, 4, True, False, [1, 3, 1]),
+        "no_update_384_companions": (384, 6, False, None, None),
+        "delta_layered_384_companions": (384, 6, True, False, [1, 4, 1]),
+    }
+    live_rows = []
+    for pos, variant in enumerate(vc.LIVE_VARIANTS):
+        bmib, comps, layered, all_at_once, step_counts = variant_meta[variant]
+        reserve = vc._expected_reserve_bytes(bmib)
+        for rep in range(repeats):
+            start_rss = 88_000 + bmib * 64 + rep * 16
+            delta_rss_kib = 320 + rep * 8 if variant in vc.LIVE_UPDATE_VARIANTS else 32
+            peak_rss = start_rss + delta_rss_kib
+            delta_rss_bytes = delta_rss_kib * 1024
+            row = {
+                "variant": variant,
+                "rep": rep,
+                "position": pos,
+                "bundle_budget_mib": bmib,
+                "batch_reserve_bytes": reserve,
+                "companion_count": comps,
+                "b1_steady_ram_bytes": 2_400_000,
+                "layered_expected": layered,
+                "delta_multi_batches_status": 1 if layered else 0,
+                "initial_rss_kib": start_rss - 64,
+                "activation_start_rss_kib": start_rss,
+                "peak_rss_kib": peak_rss,
+                "delta_rss_kib": delta_rss_kib,
+                "delta_rss_bytes": delta_rss_bytes,
+                "update_ms": 210.0 + rep * 4.0,
+                "window_samples": 420 + rep * 5,
+                "window_p99_us": 410.0 + rep * 6.0,
+                "all_dns_p99_us": 380.0 + rep * 5.0,
+                "sender_lag_p99_us": 18.0 + rep * 0.5,
+                "edge_write_bytes": 65_536 if variant in vc.LIVE_UPDATE_VARIANTS else 0,
+                "contended_gt_025_cores": False,
+                "window_cpu_ms": 22.0 + rep * 0.5,
+                "window_cpu_clock": "clock_getcpuclockid",
+                "window_sched_cpu_ms": 24.0 + rep * 0.6,
+                "foreign_cpu_cores": 0.02,
+                "steal_cpu_cores": 0.0,
+                "rss_measurement_kind": "proc_status_1ms_sampled_observed",
+                "rss_verdict_note": vc.RSS_VERDICT_NOTE,
+                "reserve_covers_activation_rss_excess": None,
+                "status_after": {"activations": {"by_mode": {"several": 1}}},
+            }
+            if variant in vc.LIVE_UPDATE_VARIANTS:
+                plan_start = bmib * (1 << 20) - 4 * (1 << 20)
+                pb, max_d, max_p, pas, _ = _make_planned_batches(
+                    plan_start, step_counts, include_live_fields=True
+                )
+                exc_rss = delta_rss_bytes - pas
+                row.update(
+                    {
+                        "plan_start_bytes": plan_start,
+                        "plan_steady_bytes": pb[-1]["end"],
+                        "plan_all_at_once": all_at_once,
+                        "plan_batches_count": len(step_counts),
+                        "plan_batch_step_counts": list(step_counts),
+                        "has_multi_step_joining_batch": any(s > 1 for s in step_counts),
+                        "max_planned_batch_delta_bytes": max_d,
+                        "max_planned_batch_peak_bytes": max_p,
+                        "plan_peak_above_activation_start_bytes": pas,
+                        "planned_batches": pb,
+                        "excess_rss_vs_activation_plan_peak_bytes": exc_rss,
+                        "rss_observed_relation_to_reserve": vc._expected_rss_relation(
+                            exc_rss, reserve
+                        ),
+                    }
                 )
             else:
-                r["rss_observed_relation_to_reserve"] = None
+                for k in (
+                    "plan_start_bytes",
+                    "plan_steady_bytes",
+                    "plan_all_at_once",
+                    "plan_batches_count",
+                    "plan_batch_step_counts",
+                    "has_multi_step_joining_batch",
+                    "max_planned_batch_delta_bytes",
+                    "max_planned_batch_peak_bytes",
+                    "plan_peak_above_activation_start_bytes",
+                    "planned_batches",
+                    "excess_rss_vs_activation_plan_peak_bytes",
+                    "rss_observed_relation_to_reserve",
+                ):
+                    row[k] = None
+            live_rows.append(row)
 
-    _rewrite_stream_and_summary_log(
-        dst / "live_window.log", "LIVE_ROW", "LIVE_SUMMARY", "rows", _upgrade_live
+    live_body = [f"LIVE_ROW {json.dumps(r)}" for r in live_rows]
+    live_body.append(
+        "LIVE_SUMMARY "
+        + json.dumps(
+            {
+                "measurement": "live_update_window",
+                "machine": live_machine,
+                "repeats": repeats,
+                "delta_tight_budget_mib": delta_tight_mib,
+                "base_tight_budget_mib": base_tight_mib,
+                "rows": live_rows,
+            }
+        )
+    )
+    (dst / "live_window.log").write_text(_libtest_wrap("live_window", live_body))
+
+    # 10. overrides_revert.log
+    ov_rev_cases = []
+    for idx, (cname, (bundle, mode, fixed_budget)) in enumerate(vc.REVERT_CASE_SPECS.items()):
+        bmib = fixed_budget or 48
+        plan_start = bmib * (1 << 20) - 3 * (1 << 20)
+        sc = [1, 2, 1, 1]
+        pb, max_d, max_p, pas, max_rev = _make_planned_batches(
+            plan_start, sc, include_live_fields=True
+        )
+        ov_rev_cases.append(
+            {
+                "case": cname,
+                "bundle": bundle,
+                "mode": mode,
+                "budget_mib": bmib,
+                "batches_count": len(sc),
+                "batch_step_counts": sc,
+                "has_multi_step_joining_batch": True,
+                "plan_start_bytes": plan_start,
+                "plan_reserve_bytes": vc._expected_reserve_bytes(bmib),
+                "max_planned_batch_delta_bytes": max_d,
+                "max_planned_batch_peak_bytes": max_p,
+                "plan_peak_above_activation_start_bytes": pas,
+                "max_planned_revert_peak_bytes": max_rev,
+                "planned_batches": pb,
+                "fail_batch_index": 2,
+                "layer_ram_bytes": 112_640,
+                "status_reverting_ms": [round(5.0 + idx * 0.2 + r * 0.1, 2) for r in range(repeats)],
+                "attempt_plus_revert_wall_ms": [
+                    round(45.0 + idx * 1.5 + r * 0.5, 2) for r in range(repeats)
+                ],
+                "store_cache_state": "warm_disk_store",
+                "old_companion_heads_checked": 3,
+                "unconditional_old_object_fetches_during_revert": 0,
+                "failed_blob_404_gets": [1] * repeats,
+                "target_new_blobs_200_distinct": [3] * repeats,
+                "target_new_blobs_200_total_gets": [3] * repeats,
+                "prior_batch_new_blobs_expected": 3,
+                "prior_batch_new_blobs_200_fetched": [3] * repeats,
+            }
+        )
+    ov_rev_body = [f"OVERRIDES_REVERT_CASE {json.dumps(c)}" for c in ov_rev_cases]
+    ov_rev_body.append(
+        "OVERRIDES_REVERT_SUMMARY "
+        + json.dumps(
+            {
+                "measurement": "overrides_batches_and_revert",
+                "machine": live_machine,
+                "repeats": repeats,
+                "cases": ov_rev_cases,
+            }
+        )
+    )
+    (dst / "overrides_revert.log").write_text(
+        _libtest_wrap("overrides_batches_and_revert", ov_rev_body)
     )
 
-    def _upgrade_overrides(obj):
-        obj["machine"]["edge_prod_sha256"] = edge_sha256
-        for c in obj["cases"]:
-            c["old_companion_heads_checked"] = 3
-
-    _rewrite_stream_and_summary_log(
-        dst / "overrides_revert.log",
-        "OVERRIDES_REVERT_CASE",
-        "OVERRIDES_REVERT_SUMMARY",
-        "cases",
-        _upgrade_overrides,
+    # 11. activations_counts.log
+    (dst / "activations_counts.log").write_text(
+        _libtest_wrap(
+            "activations_counts_campaign",
+            [
+                "ACTIVATIONS_COUNTS_SUMMARY "
+                + json.dumps(
+                    {
+                        "measurement": "status_activations_counts",
+                        "machine": live_machine,
+                        "routine_boot": {
+                            "activations": {
+                                "by_mode": {"several": 2, "all_at_once": 1},
+                                "batches": {"completed": 6},
+                                "taints": 0,
+                                "reverts": {"completed": 0},
+                                "unstaged": 0,
+                                "resumes": 0,
+                                "recovery_unavailable": 0,
+                            }
+                        },
+                        "injected_fault_boot": {
+                            "activations": {
+                                "by_mode": {"several": 1, "refused": 1, "degraded": 1},
+                                "batches": {"completed": 3},
+                                "taints": 1,
+                                "reverts": {"completed": 1},
+                                "unstaged": 0,
+                                "resumes": 0,
+                                "recovery_unavailable": 0,
+                            }
+                        },
+                    }
+                )
+            ],
+        )
     )
 
-    def _upgrade_counts(obj):
-        obj["machine"]["edge_prod_sha256"] = edge_sha256
-
-    _rewrite_summary_log(
-        dst / "activations_counts.log", "ACTIVATIONS_COUNTS_SUMMARY", _upgrade_counts
-    )
+    if readonly:
+        _freeze_tree(dst)
     return dst
 
 
@@ -391,33 +1124,68 @@ def _make_mock_sys_block(
     logical_block_size: int = 512,
     partitions: tuple[str, ...] = (),
     stacked_devices: dict[str, tuple[str, ...]] | None = None,
+    stacked_partitions: dict[str, tuple[str, ...]] | None = None,
     other_disks: dict[str, tuple[str, ...]] | None = None,
+    block_dev_slaves: tuple[str, ...] = (),
 ) -> Path:
     sys_block = root / "sys_block"
     dev_dir = sys_block / block_dev
-    (dev_dir / "device").mkdir(parents=True)
-    (dev_dir / "queue").mkdir(parents=True)
+    (dev_dir / "device").mkdir(parents=True, exist_ok=True)
+    (dev_dir / "queue").mkdir(parents=True, exist_ok=True)
     (dev_dir / "stat").write_text("0 0 0 0 0 0 1024 0 0 0 0\n")
     (dev_dir / "device/model").write_text("TEST-NVME-1TB\n")
     (dev_dir / "size").write_text("1953525168\n")
     (dev_dir / "queue/logical_block_size").write_text(f"{logical_block_size}\n")
+    if block_dev_slaves:
+        sdir = dev_dir / "slaves"
+        sdir.mkdir(parents=True, exist_ok=True)
+        for s in block_dev_slaves:
+            (sdir / s).mkdir(exist_ok=True)
     for part in partitions:
         (dev_dir / part).mkdir(parents=True, exist_ok=True)
         (dev_dir / part / "partition").write_text("1\n")
     for dm, slaves in (stacked_devices or {}).items():
-        slaves_dir = sys_block / dm / "slaves"
+        dm_dir = sys_block / dm
+        (dm_dir / "queue").mkdir(parents=True, exist_ok=True)
+        (dm_dir / "stat").write_text("0 0 0 0 0 0 1024 0 0 0 0\n")
+        (dm_dir / "queue/logical_block_size").write_text(f"{logical_block_size}\n")
+        slaves_dir = dm_dir / "slaves"
         slaves_dir.mkdir(parents=True, exist_ok=True)
         for s in slaves:
             (slaves_dir / s).mkdir(exist_ok=True)
+    for parent_stacked, parts in (stacked_partitions or {}).items():
+        for idx, p in enumerate(parts, start=1):
+            pdir = sys_block / parent_stacked / p
+            pdir.mkdir(parents=True, exist_ok=True)
+            (pdir / "partition").write_text(f"{idx}\n")
     for disk, dparts in (other_disks or {}).items():
         od = sys_block / disk
         (od / "queue").mkdir(parents=True, exist_ok=True)
         (od / "stat").write_text("0 0 0 0 0 0 1024 0 0 0 0\n")
         (od / "queue/logical_block_size").write_text("512\n")
-        for p in dparts:
+        for idx, p in enumerate(dparts, start=1):
             (od / p).mkdir(parents=True, exist_ok=True)
-            (od / p / "partition").write_text("1\n")
+            (od / p / "partition").write_text(f"{idx}\n")
     return sys_block
+
+
+def _make_mock_dev_root(
+    root: Path,
+    nodes: tuple[str, ...] = (),
+    symlinks: dict[str, str] | None = None,
+) -> Path:
+    """Create a synthetic `/dev`-shaped root with plain device files and relative symlinks."""
+    dev_root = root / "dev_root"
+    dev_root.mkdir(parents=True, exist_ok=True)
+    for n in nodes:
+        p = dev_root / n
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("")
+    for alias, target in (symlinks or {}).items():
+        link = dev_root / alias
+        link.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(target, link)
+    return dev_root
 
 
 class VerifyCampaignSchemaAndArchiveTests(unittest.TestCase):
@@ -438,11 +1206,13 @@ class VerifyCampaignSchemaAndArchiveTests(unittest.TestCase):
             expected_arch="aarch64",
         )
 
-    def test_valid_current_fixtures_pass_strict_gate_and_summarise_cleanly(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+    def test_valid_immutable_synthetic_fixtures_pass_strict_gate_and_summarise_cleanly(self):
+        with _temp_root() as root:
             for runner in ("hosted-x86", "hosted-arm64", "unifi-arm64"):
-                stage = _build_current_fixture(root / runner, runner=runner, block_dev="nvme0n1")
+                stage = _build_current_fixture(
+                    root / runner, runner=runner, block_dev="nvme0n1", readonly=True
+                )
+                before_hashes = _snapshot_tree_hashes(stage)
                 vc.validate_stage(
                     stage,
                     runner=runner,
@@ -472,10 +1242,11 @@ class VerifyCampaignSchemaAndArchiveTests(unittest.TestCase):
                     self.assertIn("CLOCK_THREAD_CPUTIME_ID", rendered)
                 else:
                     self.assertNotIn("#### Item 3 - cold probe", rendered)
+                self.assertEqual(_snapshot_tree_hashes(stage), before_hashes)
 
     def test_current_summary_ignores_stale_sampled_rss_verdicts(self):
-        with tempfile.TemporaryDirectory() as td:
-            stage = _build_current_fixture(Path(td) / "run", runner="hosted-x86")
+        with _temp_root() as root:
+            stage = _build_current_fixture(root / "run", runner="hosted-x86")
             _rewrite_stream_and_summary_log(
                 stage / "live_window.log",
                 "LIVE_ROW",
@@ -499,8 +1270,8 @@ class VerifyCampaignSchemaAndArchiveTests(unittest.TestCase):
 
 class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
     def test_truncated_malformed_and_duplicate_key_json_rejected(self):
-        with tempfile.TemporaryDirectory() as td:
-            stage = _build_current_fixture(Path(td) / "stage", runner="hosted-arm64")
+        with _temp_root() as root:
+            stage = _build_current_fixture(root / "stage", runner="hosted-arm64", readonly=True)
             for kind, fname in (
                 ("ip_deltas", "ip_deltas.json"),
                 ("rich_and_overrides", "rich_and_overrides.json"),
@@ -509,30 +1280,29 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
             ):
                 p = stage / fname
                 raw = p.read_text()
-                trunc = Path(td) / f"trunc_{fname}"
+                trunc = root / f"trunc_{fname}"
                 trunc.write_text(raw[: len(raw) // 2])
                 with self.assertRaisesRegex(vc.ValidationError, "malformed or truncated JSON"):
                     vc.validate_artifact(kind, trunc, schema="current", expected_arch="aarch64")
 
-                garbage = Path(td) / f"garbage_{fname}"
+                garbage = root / f"garbage_{fname}"
                 garbage.write_text(raw + "\nTRAILING_GARBAGE")
                 with self.assertRaisesRegex(vc.ValidationError, "malformed or truncated JSON"):
                     vc.validate_artifact(kind, garbage, schema="current", expected_arch="aarch64")
 
-            dup_key = Path(td) / "dup_key.json"
+            dup_key = root / "dup_key.json"
             dup_key.write_text('{"measurement": "ip_range_deltas", "measurement": "ip_range_deltas"}')
             with self.assertRaisesRegex(vc.ValidationError, "duplicate JSON object key"):
                 vc.validate_ip_deltas(dup_key, schema="current")
 
     def test_live_window_negative_matrix_including_planned_batches_and_strict_json_types(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            base = _build_current_fixture(root / "base", runner="hosted-x86")
+        with _temp_root() as root:
+            base = _build_current_fixture(root / "base", runner="hosted-x86", readonly=True)
             src_live = base / "live_window.log"
 
-            # 1. Omitted `planned_batches` on all tight-delta repeats MUST be rejected!
+            # 1. Omitted `planned_batches` on tight-delta repeats MUST be rejected!
             p_omit_pb = root / "omit_pb.log"
-            shutil.copy2(src_live, p_omit_pb)
+            p_omit_pb.write_bytes(src_live.read_bytes())
 
             def _omit_tight_pb(s):
                 for r in s["rows"]:
@@ -543,23 +1313,43 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
             with self.assertRaisesRegex(vc.ValidationError, "planned_batches"):
                 vc.validate_live_window(p_omit_pb, expected_repeats=5, schema="current", expected_arch="x86_64")
 
-            # 1b. Empty dict entry in `planned_batches` rejected.
+            # 1b. Empty dict entry and boolean batch_index in `planned_batches` rejected.
             p_empty_pb = root / "empty_pb.log"
-            shutil.copy2(src_live, p_empty_pb)
-
-            def _empty_pb(s):
-                row = next(r for r in s["rows"] if r["variant"] == "delta_layered_tight")
-                row["planned_batches"][0] = {}
-
-            _rewrite_stream_and_summary_log(p_empty_pb, "LIVE_ROW", "LIVE_SUMMARY", "rows", _empty_pb)
+            p_empty_pb.write_bytes(src_live.read_bytes())
+            _rewrite_stream_and_summary_log(
+                p_empty_pb,
+                "LIVE_ROW",
+                "LIVE_SUMMARY",
+                "rows",
+                lambda s: next(r for r in s["rows"] if r["variant"] == "delta_layered_tight")[
+                    "planned_batches"
+                ].__setitem__(0, {}),
+            )
             with self.assertRaisesRegex(vc.ValidationError, "non-empty object"):
                 vc.validate_live_window(p_empty_pb, expected_repeats=5, schema="current", expected_arch="x86_64")
 
+            p_bool_pb = root / "bool_pb.log"
+            p_bool_pb.write_bytes(src_live.read_bytes())
+            _rewrite_stream_and_summary_log(
+                p_bool_pb,
+                "LIVE_ROW",
+                "LIVE_SUMMARY",
+                "rows",
+                lambda s: next(r for r in s["rows"] if r["variant"] == "delta_layered_tight")[
+                    "planned_batches"
+                ][0].__setitem__("batch_index", False),
+            )
+            with self.assertRaisesRegex(vc.ValidationError, "batch_index"):
+                vc.validate_live_window(p_bool_pb, expected_repeats=5, schema="current", expected_arch="x86_64")
+
             # 2. Missing / null window_p99_us rejected.
             p = root / "null_p99.log"
-            shutil.copy2(src_live, p)
+            p.write_bytes(src_live.read_bytes())
             _rewrite_stream_and_summary_log(
-                p, "LIVE_ROW", "LIVE_SUMMARY", "rows",
+                p,
+                "LIVE_ROW",
+                "LIVE_SUMMARY",
+                "rows",
                 lambda s: s["rows"][0].__setitem__("window_p99_us", None),
             )
             with self.assertRaisesRegex(vc.ValidationError, "window_p99_us"):
@@ -574,7 +1364,6 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
             first_row = next(i for i, l in enumerate(lines) if "LIVE_ROW " in l)
             pre, js = lines[first_row].split("LIVE_ROW ", 1)
             row = json.loads(js)
-            # Mutate nested field inside status_after (same Python `==` value: False vs 0!)
             row["status_after"]["flag_zero_vs_false"] = False
             lines[first_row] = f"{pre}LIVE_ROW {json.dumps(row)}"
             s_idx = next(i for i, l in enumerate(lines) if "LIVE_SUMMARY " in l)
@@ -601,7 +1390,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
             # 5. Non-null RSS verdict (both `true` AND `false`) rejected in current schema!
             for bad_verdict in (True, False):
                 p_rss = root / f"rss_{bad_verdict}.log"
-                shutil.copy2(src_live, p_rss)
+                p_rss.write_bytes(src_live.read_bytes())
 
                 def _set_verdict(s, v=bad_verdict):
                     for r in s["rows"]:
@@ -615,7 +1404,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
 
             # 6. Companion & paired-control & budget contracts enforced.
             p_pair = root / "bad_pair.log"
-            shutil.copy2(src_live, p_pair)
+            p_pair.write_bytes(src_live.read_bytes())
 
             def _unpair(s):
                 for r in s["rows"]:
@@ -626,33 +1415,153 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
             with self.assertRaisesRegex(vc.ValidationError, "paired variants"):
                 vc.validate_live_window(p_pair, expected_repeats=5, schema="current", expected_arch="x86_64")
 
-    def test_heap_verify_recomputed_joining_reserve_verdict_and_negative_matrix(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            base = _build_current_fixture(root / "base", runner="hosted-x86")
+    def test_heap_verify_continuity_typed_indices_and_peak_reconciliation_matrix(self):
+        with _temp_root() as root:
+            base = _build_current_fixture(root / "base", runner="hosted-x86", readonly=True)
             src_hv = base / "heap_verify.log"
 
-            # 1. Case-level reserve-failure verdict inconsistent with largest joining batch vs reserve
-            #    (both case-level lie AND mutated max_joining_batch_heap_excess_from_min_bytes!).
-            p_join_lie = root / "hv_join_lie.log"
-            shutil.copy2(src_hv, p_join_lie)
+            def _run_mut(name: str, mut, err_re: str):
+                p = root / f"hv_{name}.log"
+                p.write_bytes(src_hv.read_bytes())
+                _rewrite_summary_log(p, "HEAP_VERIFY_SUMMARY", mut)
+                with self.assertRaisesRegex(vc.ValidationError, err_re):
+                    vc.validate_heap_verify(p, schema="current", expected_arch="x86_64")
 
-            def _lie_joining_failure(o):
+            # 1. Batch peak 128 MiB above baseline with ZERO activation peak growth MUST be rejected!
+            def _batch_128m_zero_act_growth(o):
+                c = o["cases"][0]
+                start_h = c["start_live_heap_bytes"]
+                c["peak_live_heap_bytes"] = start_h
+                c["delta_live_heap_bytes"] = 0
+                c["excess_live_heap_vs_activation_plan_peak_bytes"] = (
+                    0 - c["plan_peak_above_activation_start_bytes"]
+                )
+                c["reserve_covers_activation_live_heap_excess"] = (
+                    c["excess_live_heap_vs_activation_plan_peak_bytes"] <= c["plan_reserve_bytes"]
+                )
+                b = c["per_batch_observations"][1]
+                b["batch_peak_heap_bytes"] = start_h + 128 * (1 << 20)
+                b["batch_heap_delta_from_boundary_bytes"] = (
+                    b["batch_peak_heap_bytes"] - b["boundary_start_heap_bytes"]
+                )
+                b["batch_heap_delta_from_min_bytes"] = (
+                    b["batch_peak_heap_bytes"] - b["batch_min_heap_bytes"]
+                )
+                b["batch_heap_excess_vs_planned_delta_from_boundary_bytes"] = (
+                    b["batch_heap_delta_from_boundary_bytes"] - b["planned_batch_delta"]
+                )
+                b["batch_heap_excess_vs_planned_delta_from_min_bytes"] = (
+                    b["batch_heap_delta_from_min_bytes"] - b["planned_batch_delta"]
+                )
+                b["reserve_covers_batch_heap_excess_from_min"] = False
+                c["max_all_batch_heap_excess_from_min_bytes"] = max(
+                    x["batch_heap_excess_vs_planned_delta_from_min_bytes"]
+                    for x in c["per_batch_observations"]
+                )
+                if b["is_joining_batch"]:
+                    c["max_joining_batch_heap_excess_from_min_bytes"] = b[
+                        "batch_heap_excess_vs_planned_delta_from_min_bytes"
+                    ]
+                    c["reserve_covers_joining_batch_heap_excess"] = False
+
+            _run_mut(
+                "batch_128m_zero_act",
+                _batch_128m_zero_act_growth,
+                "peak_live_heap_bytes.*!= max per-batch",
+            )
+
+            # 2. Unreconciled phantom activation peak 128 MiB above all batch peaks MUST be rejected!
+            def _phantom_act_peak(o):
+                c = o["cases"][0]
+                c["peak_live_heap_bytes"] = c["peak_live_heap_bytes"] + 128 * (1 << 20)
+                c["delta_live_heap_bytes"] = c["peak_live_heap_bytes"] - c["start_live_heap_bytes"]
+                c["excess_live_heap_vs_activation_plan_peak_bytes"] = (
+                    c["delta_live_heap_bytes"] - c["plan_peak_above_activation_start_bytes"]
+                )
+                c["reserve_covers_activation_live_heap_excess"] = False
+
+            _run_mut("phantom_act_peak", _phantom_act_peak, "peak_live_heap_bytes.*!= max per-batch")
+
+            # 3. Boolean batch_index (`False` at 0 and `True` at 1) MUST be rejected!
+            _run_mut(
+                "bool_idx_0",
+                lambda o: o["cases"][0]["per_batch_observations"][0].__setitem__("batch_index", False),
+                "batch_index",
+            )
+            _run_mut(
+                "bool_idx_1",
+                lambda o: o["cases"][0]["per_batch_observations"][1].__setitem__("batch_index", True),
+                "batch_index",
+            )
+
+            # 4. Leading continuity break (b[0].boundary_start_heap_bytes != start_live_heap_bytes)
+            _run_mut(
+                "leading_heap_gap",
+                lambda o: o["cases"][0]["per_batch_observations"][0].__setitem__(
+                    "boundary_start_heap_bytes", o["cases"][0]["start_live_heap_bytes"] + 4096
+                ),
+                "boundary_start_heap_bytes.*!= start_live_heap_bytes",
+            )
+            _run_mut(
+                "leading_rss_gap",
+                lambda o: o["cases"][0]["per_batch_observations"][0].__setitem__(
+                    "boundary_start_rss_kib", o["cases"][0]["start_rss_kib"] + 4
+                ),
+                "boundary_start_rss_kib.*!= start_rss_kib",
+            )
+
+            # 5. Inter-batch continuity break (b[1].boundary_start != b[0].pub_end)
+            _run_mut(
+                "inter_batch_gap",
+                lambda o: o["cases"][0]["per_batch_observations"][1].__setitem__(
+                    "boundary_start_heap_bytes",
+                    o["cases"][0]["per_batch_observations"][0]["pub_end_heap_bytes"] + 1024,
+                ),
+                "boundary_start_heap_bytes.*!= prior batch pub_end_heap_bytes",
+            )
+
+            # 6. Batch RSS peak 128 MiB above baseline with zero activation RSS growth rejected!
+            def _batch_rss_exceeds_act(o):
+                c = o["cases"][0]
+                c["peak_rss_kib"] = c["start_rss_kib"]
+                c["delta_rss_bytes"] = 0
+                c["excess_rss_vs_activation_plan_peak_bytes"] = (
+                    0 - c["plan_peak_above_activation_start_bytes"]
+                )
+                c["activation_rss_observed_relation_to_reserve"] = vc._expected_rss_relation(
+                    c["excess_rss_vs_activation_plan_peak_bytes"], c["plan_reserve_bytes"]
+                )
+
+            _run_mut("rss_batch_gt_act", _batch_rss_exceeds_act, "peak_rss_kib.*< max per-batch RSS")
+
+            # 7. Per-batch causal rise below `batch_peak - boundary_start` rejected!
+            def _causal_under(o):
+                b = o["cases"][0]["per_batch_observations"][0]
+                b["batch_heap_delta_from_min_bytes"] = 0
+                b["batch_heap_excess_vs_planned_delta_from_min_bytes"] = -b["planned_batch_delta"]
+
+            _run_mut("causal_rise_under", _causal_under, "outside causal bounds")
+
+            # 8. Non-monotone HWM backing (False -> True) rejected!
+            def _hwm_non_mono(o):
+                c = o["cases"][0]
+                c["rss_vm_hwm_window_backed"] = False
+                c["rss_vm_hwm_reset_error"] = "EPERM"
+                c["activation_rss_measurement_kind"] = "proc_status_500us_sampled_observed"
+                c["per_batch_observations"][0]["batch_rss_vm_hwm_backed"] = False
+                c["per_batch_observations"][0]["batch_rss_from_boundary_measurement_kind"] = (
+                    "proc_status_500us_sampled_observed"
+                )
+
+            _run_mut("hwm_non_mono", _hwm_non_mono, "after earlier HWM reset failure")
+
+            # 9. Recomputed joining-batch reserve verdict lie rejected!
+            def _lie_joining(o):
                 c = next(x for x in o["cases"] if x["has_multi_step_joining_batch"])
-                # Even if attacker changes both case-level max_joining AND verdict to False while
-                # per_batch_observations joining batches are all within reserve, recomputation catches it!
                 c["max_joining_batch_heap_excess_from_min_bytes"] = c["plan_reserve_bytes"] + 4096
                 c["reserve_covers_joining_batch_heap_excess"] = False
 
-            _rewrite_summary_log(p_join_lie, "HEAP_VERIFY_SUMMARY", _lie_joining_failure)
-            with self.assertRaisesRegex(
-                vc.ValidationError, "max_joining_batch_heap_excess_from_min_bytes"
-            ):
-                vc.validate_heap_verify(p_join_lie, schema="current", expected_arch="x86_64")
-
-            # 1b. Per-batch joining verdict disagrees with batch excess vs reserve.
-            p_batch_lie = root / "hv_batch_lie.log"
-            shutil.copy2(src_hv, p_batch_lie)
+            _run_mut("join_lie", _lie_joining, "max_joining_batch_heap_excess_from_min_bytes")
 
             def _lie_batch_verdict(o):
                 c = next(x for x in o["cases"] if x["has_multi_step_joining_batch"])
@@ -661,13 +1570,9 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                     "reserve_covers_batch_heap_excess_from_min"
                 ]
 
-            _rewrite_summary_log(p_batch_lie, "HEAP_VERIFY_SUMMARY", _lie_batch_verdict)
-            with self.assertRaisesRegex(
-                vc.ValidationError, "reserve_covers_batch_heap_excess_from_min"
-            ):
-                vc.validate_heap_verify(p_batch_lie, schema="current", expected_arch="x86_64")
+            _run_mut("batch_lie", _lie_batch_verdict, "reserve_covers_batch_heap_excess_from_min")
 
-            # 2. Non-null RSS verdict (BOTH True AND False) rejected at activation, joining, and batch levels!
+            # 10. Non-null RSS verdict (BOTH True AND False) rejected at activation, joining, and batch!
             for field, target in (
                 ("reserve_covers_activation_rss_excess", "case"),
                 ("reserve_covers_joining_batch_rss_excess_from_boundary", "case"),
@@ -676,44 +1581,55 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                 ("reserve_covers_batch_rss_excess_from_min", "batch"),
             ):
                 for bad_v in (True, False):
-                    p = root / f"hv_{field}_{bad_v}.log"
-                    shutil.copy2(src_hv, p)
-
-                    def _mut(obj, f=field, t=target, v=bad_v):
-                        if t == "case":
-                            obj["cases"][0][f] = v
-                        else:
-                            obj["cases"][0]["per_batch_observations"][0][f] = v
-
-                    _rewrite_summary_log(p, "HEAP_VERIFY_SUMMARY", _mut)
-                    with self.assertRaisesRegex(vc.ValidationError, f"{field}.*must be null"):
-                        vc.validate_heap_verify(p, schema="current", expected_arch="x86_64")
+                    _run_mut(
+                        f"{field}_{bad_v}",
+                        lambda obj, f=field, t=target, v=bad_v: (
+                            obj["cases"][0].__setitem__(f, v)
+                            if t == "case"
+                            else obj["cases"][0]["per_batch_observations"][0].__setitem__(f, v)
+                        ),
+                        f"{field}.*must be null",
+                    )
 
     def test_overrides_revert_and_revert_verify_empty_plan_entries_and_strict_types(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            base = _build_current_fixture(root / "base", runner="hosted-x86")
+        with _temp_root() as root:
+            base = _build_current_fixture(root / "base", runner="hosted-x86", readonly=True)
 
-            # 1. Empty `{}` revert-plan entries rejected in BOTH overrides_revert.log AND revert_verify.log!
+            # 1. Empty `{}` revert-plan entries rejected in BOTH overrides_revert and revert_verify!
             p_ov_empty = root / "ov_empty_pb.log"
-            shutil.copy2(base / "overrides_revert.log", p_ov_empty)
+            p_ov_empty.write_bytes((base / "overrides_revert.log").read_bytes())
             _rewrite_stream_and_summary_log(
-                p_ov_empty, "OVERRIDES_REVERT_CASE", "OVERRIDES_REVERT_SUMMARY", "cases",
+                p_ov_empty,
+                "OVERRIDES_REVERT_CASE",
+                "OVERRIDES_REVERT_SUMMARY",
+                "cases",
                 lambda o: o["cases"][0]["planned_batches"].__setitem__(0, {}),
             )
             with self.assertRaisesRegex(vc.ValidationError, "non-empty object"):
                 vc.validate_overrides_revert(p_ov_empty, expected_repeats=5, schema="current", expected_arch="x86_64")
 
             p_rv_empty = root / "rv_empty_pb.log"
-            shutil.copy2(base / "revert_verify.log", p_rv_empty)
+            p_rv_empty.write_bytes((base / "revert_verify.log").read_bytes())
             _rewrite_summary_log(
-                p_rv_empty, "REVERT_VERIFY_SUMMARY",
+                p_rv_empty,
+                "REVERT_VERIFY_SUMMARY",
                 lambda o: o["cases"][0]["planned_batches"].__setitem__(0, {}),
             )
             with self.assertRaisesRegex(vc.ValidationError, "non-empty object"):
                 vc.validate_revert_verify(p_rv_empty, schema="current", expected_arch="x86_64")
 
-            # 2. Streamed `false` vs numeric `0` in OVERRIDES_REVERT_CASE vs OVERRIDES_REVERT_SUMMARY rejected!
+            # 1b. Revert executed_ran forward/revert split mismatch rejected!
+            p_rv_split = root / "rv_bad_split.log"
+            p_rv_split.write_bytes((base / "revert_verify.log").read_bytes())
+            _rewrite_summary_log(
+                p_rv_split,
+                "REVERT_VERIFY_SUMMARY",
+                lambda o: o["cases"][0]["executed_ran"].__setitem__(2, ["b hot shard 2"]),
+            )
+            with self.assertRaisesRegex(vc.ValidationError, "forward/revert split"):
+                vc.validate_revert_verify(p_rv_split, schema="current", expected_arch="x86_64")
+
+            # 2. Streamed `false` vs numeric `0` in OVERRIDES_REVERT_CASE vs OVERRIDES_REVERT_SUMMARY!
             p_ov_type = root / "ov_bool_int.log"
             lines = (base / "overrides_revert.log").read_text().splitlines()
             c_idx = next(i for i, l in enumerate(lines) if "OVERRIDES_REVERT_CASE " in l)
@@ -740,17 +1656,19 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                 "attempt_plus_revert_wall_ms",
             ):
                 p = root / f"ov_short_{arr_key}.log"
-                shutil.copy2(base / "overrides_revert.log", p)
+                p.write_bytes((base / "overrides_revert.log").read_bytes())
                 _rewrite_stream_and_summary_log(
-                    p, "OVERRIDES_REVERT_CASE", "OVERRIDES_REVERT_SUMMARY", "cases",
+                    p,
+                    "OVERRIDES_REVERT_CASE",
+                    "OVERRIDES_REVERT_SUMMARY",
+                    "cases",
                     lambda o, k=arr_key: o["cases"][0][k].pop(),
                 )
                 with self.assertRaisesRegex(vc.ValidationError, f"{arr_key}.*expected 5 samples"):
                     vc.validate_overrides_revert(p, expected_repeats=5, schema="current", expected_arch="x86_64")
 
     def test_production_binary_sha256_checked_across_all_live_artifacts(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+        with _temp_root() as root:
             wrong_sha = "f" * 64
             for fname, tag in (
                 ("rich_activation_cpu.log", "RICH_ACTIVATION_SUMMARY"),
@@ -768,9 +1686,8 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                     with self.assertRaisesRegex(vc.ValidationError, "does not match machine.txt"):
                         vc.validate_stage(stage, runner="hosted-x86", expected_repeats=5, schema="current")
 
-    def test_unifi_storage_lineage_and_sector_granularity_acceptance_and_refusal(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+    def test_unifi_storage_lineage_aliases_stacked_partitions_and_refusals(self):
+        with _temp_root() as root:
             sys_block = _make_mock_sys_block(
                 root,
                 "nvme0n1",
@@ -778,8 +1695,18 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                 partitions=("nvme0n1p1", "nvme0n1p2"),
                 stacked_devices={
                     "dm-0": ("nvme0n1p2",),
+                    "dm-two-parts": ("nvme0n1p1", "nvme0n1p2"),
+                    "dm-whole": ("nvme0n1",),
+                    "dm-1": ("md0p1",),
+                    "md0": ("nvme0n1p2",),
+                    "md1": ("nvme0n1p1", "sda1"),
                     "dm-bad": ("sda1",),
                     "dm-mixed": ("nvme0n1p1", "sda1"),
+                },
+                stacked_partitions={
+                    "md0": ("md0p1",),
+                    "md1": ("md1p1",),
+                    "dm-0": ("dm-0p1",),
                 },
                 other_disks={
                     "sda": ("sda1",),
@@ -787,149 +1714,276 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                     "nvme1n1": ("nvme1n1p1",),
                 },
             )
-
-            # --- Acceptance via resolve_storage_lineage (whole disk, partition, stacked dm-0) ---
-            info_part = vc.resolve_storage_lineage(
-                "/dev/nvme0n1p1", "ext4", "nvme0n1", sys_block_dir=str(sys_block)
+            dev_root = _make_mock_dev_root(
+                root,
+                nodes=(
+                    "nvme0n1",
+                    "nvme0n1p1",
+                    "nvme0n1p2",
+                    "dm-0",
+                    "dm-0p1",
+                    "dm-1",
+                    "dm-two-parts",
+                    "dm-whole",
+                    "dm-bad",
+                    "dm-mixed",
+                    "md0",
+                    "md0p1",
+                    "md1",
+                    "md1p1",
+                    "sda",
+                    "sda1",
+                    "nvme0n10",
+                    "nvme1n1p1",
+                ),
+                symlinks={
+                    "disk/by-id/nvme-TEST-1TB": "../../nvme0n1",
+                    "disk/by-uuid/1111-2222": "../../nvme0n1p1",
+                    "mapper/vg0-data": "../dm-0",
+                    "mapper/crypt0p1": "../dm-0p1",
+                    "vg0/data": "../dm-two-parts",
+                    "md/data1": "../md0p1",
+                    "disk/by-uuid/dangling": "../../no-such-dev",
+                },
             )
-            self.assertEqual(info_part["lineage"], "partition:nvme0n1p1->nvme0n1")
 
-            info_whole = vc.resolve_storage_lineage(
-                "/dev/nvme0n1", "ext4", "nvme0n1", sys_block_dir=str(sys_block)
+            # --- 1. Online acceptance (whole disk, partition, aliases, subvols, stacked partitions) ---
+            accepted_online = [
+                ("/dev/nvme0n1", "ext4", "whole_disk:nvme0n1->nvme0n1", "/dev/nvme0n1"),
+                ("/dev/disk/by-id/nvme-TEST-1TB", "ext4", "whole_disk:nvme0n1->nvme0n1", "/dev/nvme0n1"),
+                ("/dev/nvme0n1p1", "ext4", "partition:nvme0n1p1->nvme0n1", "/dev/nvme0n1p1"),
+                ("/dev/nvme0n1p1[/@var]", "btrfs", "partition:nvme0n1p1->nvme0n1", "/dev/nvme0n1p1"),
+                ("/dev/disk/by-uuid/1111-2222", "ext4", "partition:nvme0n1p1->nvme0n1", "/dev/nvme0n1p1"),
+                ("/dev/mapper/vg0-data", "ext4", "stacked_device:dm-0->nvme0n1p2->nvme0n1", "/dev/dm-0"),
+                ("/dev/md0p1", "ext4", "stacked_device:md0p1->md0->nvme0n1p2->nvme0n1", "/dev/md0p1"),
+                ("/dev/md/data1", "ext4", "stacked_device:md0p1->md0->nvme0n1p2->nvme0n1", "/dev/md0p1"),
+                ("/dev/dm-0p1", "ext4", "stacked_device:dm-0p1->dm-0->nvme0n1p2->nvme0n1", "/dev/dm-0p1"),
+                ("/dev/mapper/crypt0p1", "ext4", "stacked_device:dm-0p1->dm-0->nvme0n1p2->nvme0n1", "/dev/dm-0p1"),
+                ("/dev/dm-1", "ext4", "stacked_device:dm-1->md0p1->md0->nvme0n1p2->nvme0n1", "/dev/dm-1"),
+            ]
+            for src, fs, exp_lin, exp_res in accepted_online:
+                with self.subTest(online_accept=src):
+                    info = vc.resolve_storage_lineage(
+                        src, fs, "nvme0n1", sys_block_dir=str(sys_block), dev_root=str(dev_root)
+                    )
+                    self.assertEqual(info["lineage"], exp_lin)
+                    self.assertEqual(info["mount_resolved"], exp_res)
+
+            # Same physical disk backing two partitions under one LVM volume (using valid dm-2 name):
+            sys_block_lvm = _make_mock_sys_block(
+                root / "lvm2",
+                "nvme0n1",
+                partitions=("nvme0n1p1", "nvme0n1p2"),
+                stacked_devices={"dm-2": ("nvme0n1p1", "nvme0n1p2")},
             )
-            self.assertEqual(info_whole["lineage"], "whole_disk:nvme0n1->nvme0n1")
-
-            info_dm = vc.resolve_storage_lineage(
-                "/dev/dm-0", "ext4", "nvme0n1", sys_block_dir=str(sys_block)
+            dev_root_lvm = _make_mock_dev_root(
+                root / "lvm2",
+                nodes=("nvme0n1", "nvme0n1p1", "nvme0n1p2", "dm-2"),
+                symlinks={"vg0/data": "../dm-2"},
             )
-            self.assertEqual(info_dm["lineage"], "stacked_device:dm-0->nvme0n1p2->nvme0n1")
+            info_lvm2 = vc.resolve_storage_lineage(
+                "/dev/vg0/data",
+                "ext4",
+                "nvme0n1",
+                sys_block_dir=str(sys_block_lvm),
+                dev_root=str(dev_root_lvm),
+            )
+            self.assertEqual(
+                info_lvm2["lineage"],
+                "stacked_device:dm-2->nvme0n1p1->nvme0n1,dm-2->nvme0n1p2->nvme0n1",
+            )
 
-            # --- Refusal via resolve_storage_lineage (tmpfs, unrelated disk, prefix trap, bad dm) ---
-            for bad_src, bad_fs in (
-                ("tmpfs", "tmpfs"),
-                ("/dev/nvme0n1p1", "tmpfs"),
-                ("overlay", "overlay"),
-                ("/dev/sda1", "ext4"),
-                ("/dev/nvme1n1p1", "ext4"),
-                ("/dev/nvme0n10", "ext4"),
-                ("/dev/dm-bad", "ext4"),
-                ("/dev/dm-mixed", "ext4"),
-            ):
-                with self.subTest(src=bad_src, fs=bad_fs):
-                    with self.assertRaises(vc.ValidationError):
+            # --- 2. Online refusal (multi-disk dm as block_dev, multi-disk slaves, tmpfs, traps) ---
+            refused_online = [
+                # CRITICAL Finding (4): multi-disk dm passed as its own physical `block_dev`!
+                ("/dev/dm-0", "ext4", "dm-0", "virtual/stacked block device"),
+                ("/dev/dm-mixed", "ext4", "dm-mixed", "has underlying slaves"),
+                # Partition passed as `block_dev`!
+                ("/dev/nvme0n1p1", "ext4", "nvme0n1p1", "partition name"),
+                # Multi-disk dm and multi-disk md stacked partition!
+                ("/dev/dm-mixed", "ext4", "nvme0n1", "unrelated block device"),
+                ("/dev/md1p1", "ext4", "nvme0n1", "unrelated block device"),
+                # Virtual filesystems, unrelated disks, prefix traps, sysfs subdir trap, dangling link!
+                ("tmpfs", "tmpfs", "nvme0n1", "non-block / virtual filesystem"),
+                ("/dev/nvme0n1p1", "tmpfs", "nvme0n1", "non-block / virtual filesystem"),
+                ("overlay", "overlay", "nvme0n1", "non-block / virtual filesystem"),
+                ("/dev/sda1", "ext4", "nvme0n1", "unrelated block device"),
+                ("/dev/nvme1n1p1", "ext4", "nvme0n1", "unrelated block device"),
+                ("/dev/nvme0n10", "ext4", "nvme0n1", "not /dev/nvme0n1"),
+                ("/dev/dm-bad", "ext4", "nvme0n1", "unrelated block device"),
+                ("/dev/queue", "ext4", "nvme0n1", "not /dev/nvme0n1"),
+                ("/dev/disk/by-uuid/dangling", "ext4", "nvme0n1", "dangling device symlink"),
+                ("/dev/disk/by-uuid/missing", "ext4", "nvme0n1", "unresolved device alias"),
+            ]
+            for src, fs, bdev, err_re in refused_online:
+                with self.subTest(online_refuse=(src, bdev)):
+                    with self.assertRaisesRegex(vc.ValidationError, err_re):
                         vc.resolve_storage_lineage(
-                            bad_src, bad_fs, "nvme0n1", sys_block_dir=str(sys_block)
+                            src, fs, bdev, sys_block_dir=str(sys_block), dev_root=str(dev_root)
                         )
 
-            # --- Offline stage acceptance: whole_disk (4Kn), partition (512B), stacked_device ---
-            u_whole_4k = _build_current_fixture(
-                root / "u_whole_4k",
-                runner="unifi-arm64",
-                block_dev="nvme0n1",
-                logical_block_size=4096,
-                mount_source="/dev/nvme0n1",
-                mount_resolved="/dev/nvme0n1",
-                block_lineage="whole_disk:nvme0n1->nvme0n1",
+            # Even a non-dm-named block_dev with underlying slaves in sysfs is rejected!
+            sys_block_hidden = _make_mock_sys_block(
+                root / "hidden_multi",
+                "nvme0n1",
+                block_dev_slaves=("sda", "sdb"),
             )
-            vc.validate_stage(
-                u_whole_4k,
-                runner="unifi-arm64",
-                expected_repeats=5,
-                schema="current",
-                expected_block_dev="nvme0n1",
-            )
-
-            u_dm = _build_current_fixture(
-                root / "u_dm",
-                runner="unifi-arm64",
-                block_dev="nvme0n1",
-                logical_block_size=512,
-                mount_source="/dev/mapper/vg0-data",
-                mount_resolved="/dev/dm-0",
-                block_lineage="stacked_device:dm-0->nvme0n1p2->nvme0n1",
-            )
-            vc.validate_stage(
-                u_dm,
-                runner="unifi-arm64",
-                expected_repeats=5,
-                schema="current",
-                expected_block_dev="nvme0n1",
-            )
-
-            # --- Offline stage refusal: tmpfs, unrelated device, prefix trap, bad sector granularity ---
-            u_tmpfs = _build_current_fixture(
-                root / "u_tmpfs",
-                runner="unifi-arm64",
-                block_dev="nvme0n1",
-                mount_source="tmpfs",
-                mount_resolved="tmpfs",
-                mount_fstype="tmpfs",
-                block_lineage="whole_disk:nvme0n1->nvme0n1",
-            )
-            with self.assertRaisesRegex(vc.ValidationError, "non-block / virtual filesystem"):
-                vc.validate_stage(u_tmpfs, runner="unifi-arm64", expected_repeats=5, schema="current")
-
-            u_unrel = _build_current_fixture(
-                root / "u_unrel",
-                runner="unifi-arm64",
-                block_dev="nvme0n1",
-                mount_source="/dev/sda1",
-                mount_resolved="/dev/sda1",
-                block_lineage="partition:sda1->nvme0n1",
-            )
-            with self.assertRaisesRegex(vc.ValidationError, "partition lineage"):
-                vc.validate_stage(u_unrel, runner="unifi-arm64", expected_repeats=5, schema="current")
-
-            u_prefix = _build_current_fixture(
-                root / "u_prefix",
-                runner="unifi-arm64",
-                block_dev="nvme0n1",
-                mount_source="/dev/nvme0n10",
-                mount_resolved="/dev/nvme0n10",
-                block_lineage="partition:nvme0n10->nvme0n1",
-            )
-            with self.assertRaisesRegex(vc.ValidationError, "partition lineage"):
-                vc.validate_stage(u_prefix, runner="unifi-arm64", expected_repeats=5, schema="current")
-
-            # Whole-disk stacked device (`dm-0->nvme0n1`) and multi-layer stacked (`dm-1->dm-0->nvme0n1`) accepted!
-            u_dm_whole = _build_current_fixture(
-                root / "u_dm_whole",
-                runner="unifi-arm64",
-                block_dev="nvme0n1",
-                mount_source="/dev/mapper/luks-nvme",
-                mount_resolved="/dev/dm-0",
-                block_lineage="stacked_device:dm-0->nvme0n1",
-            )
-            vc.validate_stage(u_dm_whole, runner="unifi-arm64", expected_repeats=5, schema="current")
-
-            u_dm_multi = _build_current_fixture(
-                root / "u_dm_multi",
-                runner="unifi-arm64",
-                block_dev="nvme0n1",
-                mount_source="/dev/mapper/vg0-data",
-                mount_resolved="/dev/dm-1",
-                block_lineage="stacked_device:dm-1->dm-0->nvme0n1",
-            )
-            vc.validate_stage(u_dm_multi, runner="unifi-arm64", expected_repeats=5, schema="current")
-
-            # Forged stacked chains routing through an unrelated disk/prefix-trap or cycle rejected!
-            for bad_label, bad_chain, err_re in (
-                ("forged_sda1", "stacked_device:dm-0->sda1->nvme0n1", "neither a stacked device nor a partition"),
-                ("forged_prefix", "stacked_device:dm-0->nvme0n10->nvme0n1", "neither a stacked device nor a partition"),
-                ("forged_cycle", "stacked_device:dm-0->dm-0->nvme0n1", "contains a cycle"),
-            ):
-                u_bad_stack = _build_current_fixture(
-                    root / f"u_{bad_label}",
-                    runner="unifi-arm64",
-                    block_dev="nvme0n1",
-                    mount_source="/dev/mapper/vg0-bad",
-                    mount_resolved="/dev/dm-0",
-                    block_lineage=bad_chain,
+            with self.assertRaisesRegex(vc.ValidationError, "has underlying slaves"):
+                vc.resolve_storage_lineage(
+                    "/dev/nvme0n1", "ext4", "nvme0n1", sys_block_dir=str(sys_block_hidden)
                 )
-                with self.assertRaisesRegex(vc.ValidationError, err_re):
-                    vc.validate_stage(u_bad_stack, runner="unifi-arm64", expected_repeats=5, schema="current")
 
-            # Non-512-byte sector granularity rejected!
+            # --- 3. Offline stage acceptance (4Kn whole disk, aliases, stacked partitions) ---
+            for label, kwargs in (
+                (
+                    "whole_4k_alias",
+                    {
+                        "logical_block_size": 4096,
+                        "mount_source": "/dev/disk/by-id/nvme-TEST-1TB",
+                        "mount_resolved": "/dev/nvme0n1",
+                        "block_lineage": "whole_disk:nvme0n1->nvme0n1",
+                    },
+                ),
+                (
+                    "part_uuid_alias",
+                    {
+                        "logical_block_size": 512,
+                        "mount_source": "/dev/disk/by-uuid/1111-2222",
+                        "mount_resolved": "/dev/nvme0n1p1",
+                        "block_lineage": "partition:nvme0n1p1->nvme0n1",
+                    },
+                ),
+                (
+                    "stacked_md_part",
+                    {
+                        "logical_block_size": 512,
+                        "mount_source": "/dev/md/data1",
+                        "mount_resolved": "/dev/md0p1",
+                        "block_lineage": "stacked_device:md0p1->md0->nvme0n1p2->nvme0n1",
+                    },
+                ),
+                (
+                    "stacked_dm_whole",
+                    {
+                        "logical_block_size": 4096,
+                        "mount_source": "/dev/mapper/luks-nvme",
+                        "mount_resolved": "/dev/dm-0",
+                        "block_lineage": "stacked_device:dm-0->nvme0n1",
+                    },
+                ),
+                (
+                    "stacked_luks_on_md_part",
+                    {
+                        "logical_block_size": 512,
+                        "mount_source": "/dev/mapper/luks-md",
+                        "mount_resolved": "/dev/dm-1",
+                        "block_lineage": "stacked_device:dm-1->md0p1->md0->nvme0n1p2->nvme0n1",
+                    },
+                ),
+            ):
+                with self.subTest(offline_accept=label):
+                    st = _build_current_fixture(
+                        root / f"off_ok_{label}", runner="unifi-arm64", block_dev="nvme0n1", **kwargs
+                    )
+                    vc.validate_stage(
+                        st,
+                        runner="unifi-arm64",
+                        expected_repeats=5,
+                        schema="current",
+                        expected_block_dev="nvme0n1",
+                    )
+
+            # --- 4. Offline stage refusal (CRITICAL: /dev/sda1 claimed as NVMe partition!) ---
+            offline_refusals = [
+                (
+                    "sda1_claimed_as_nvme_partition",
+                    {
+                        "block_dev": "nvme0n1",
+                        "mount_source": "/dev/sda1",
+                        "mount_resolved": "/dev/nvme0n1p1",
+                        "block_lineage": "partition:nvme0n1p1->nvme0n1",
+                    },
+                    "conflicts with storage_mount_resolved",
+                ),
+                (
+                    "mapper_claimed_as_direct_partition",
+                    {
+                        "block_dev": "nvme0n1",
+                        "mount_source": "/dev/mapper/vg0-data",
+                        "mount_resolved": "/dev/nvme0n1p1",
+                        "block_lineage": "partition:nvme0n1p1->nvme0n1",
+                    },
+                    "not a valid alias for partition",
+                ),
+                (
+                    "dm_as_block_dev",
+                    {
+                        "block_dev": "dm-0",
+                        "mount_source": "/dev/dm-0",
+                        "mount_resolved": "/dev/dm-0",
+                        "block_lineage": "whole_disk:dm-0->dm-0",
+                    },
+                    "virtual/stacked block device",
+                ),
+                (
+                    "tmpfs",
+                    {
+                        "block_dev": "nvme0n1",
+                        "mount_source": "tmpfs",
+                        "mount_resolved": "/dev/nvme0n1p1",
+                        "mount_fstype": "tmpfs",
+                        "block_lineage": "partition:nvme0n1p1->nvme0n1",
+                    },
+                    "non-block / virtual filesystem",
+                ),
+                (
+                    "prefix_trap_nvme0n10",
+                    {
+                        "block_dev": "nvme0n1",
+                        "mount_source": "/dev/nvme0n10",
+                        "mount_resolved": "/dev/nvme0n10",
+                        "block_lineage": "partition:nvme0n10->nvme0n1",
+                    },
+                    "partition lineage",
+                ),
+                (
+                    "forged_stacked_sda1",
+                    {
+                        "block_dev": "nvme0n1",
+                        "mount_source": "/dev/mapper/vg0-bad",
+                        "mount_resolved": "/dev/dm-0",
+                        "block_lineage": "stacked_device:dm-0->sda1->nvme0n1",
+                    },
+                    "neither a stacked device",
+                ),
+                (
+                    "forged_stacked_part_skip_parent",
+                    {
+                        "block_dev": "nvme0n1",
+                        "mount_source": "/dev/md0p1",
+                        "mount_resolved": "/dev/md0p1",
+                        "block_lineage": "stacked_device:md0p1->nvme0n1",
+                    },
+                    "must step directly to its stacked parent 'md0'",
+                ),
+                (
+                    "forged_stacked_cycle",
+                    {
+                        "block_dev": "nvme0n1",
+                        "mount_source": "/dev/mapper/vg0-cyc",
+                        "mount_resolved": "/dev/dm-0",
+                        "block_lineage": "stacked_device:dm-0->dm-0->nvme0n1",
+                    },
+                    "contains a cycle",
+                ),
+            ]
+            for label, kwargs, err_re in offline_refusals:
+                with self.subTest(offline_refuse=label):
+                    st = _build_current_fixture(root / f"off_bad_{label}", runner="unifi-arm64", **kwargs)
+                    with self.assertRaisesRegex(vc.ValidationError, err_re):
+                        vc.validate_stage(st, runner="unifi-arm64", expected_repeats=5, schema="current")
+
+            # Sector granularity refusals (non-512B and non-4Kn)!
             u_bad_sec = _build_current_fixture(root / "u_bad_sec", runner="unifi-arm64", block_dev="nvme0n1")
             cs_p = u_bad_sec / "compaction_ssd_x86.json"
             cs = json.loads(cs_p.read_text())
@@ -938,7 +1992,6 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
             with self.assertRaisesRegex(vc.ValidationError, "multiple of 512-byte sectors"):
                 vc.validate_stage(u_bad_sec, runner="unifi-arm64", expected_repeats=5, schema="current")
 
-            # 512-byte count on a 4096-byte logical block device rejected!
             u_bad_4k = _build_current_fixture(
                 root / "u_bad_4k",
                 runner="unifi-arm64",
@@ -956,20 +2009,20 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                 vc.validate_stage(u_bad_4k, runner="unifi-arm64", expected_repeats=5, schema="current")
 
     def test_architecture_and_libtest_checks(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+        with _temp_root() as root:
             x86 = _build_current_fixture(root / "x86_stray", runner="hosted-x86")
-            shutil.copy2(ARCHIVED_UNIFI / "arm_cold_probe.json", x86 / "arm_cold_probe.json")
+            arm = _build_current_fixture(root / "arm_src", runner="hosted-arm64", readonly=True)
+            shutil.copy2(arm / "arm_cold_probe.json", x86 / "arm_cold_probe.json")
             with self.assertRaisesRegex(vc.ValidationError, "must not include arm_cold_probe.json"):
                 vc.validate_stage(x86, runner="hosted-x86", expected_repeats=5, schema="current")
 
-            arm = _build_current_fixture(root / "arm_bad", runner="hosted-arm64")
-            cp_p = arm / "arm_cold_probe.json"
+            arm_bad = _clone_writable_fixture(arm, root / "arm_bad")
+            cp_p = arm_bad / "arm_cold_probe.json"
             cp_bad = json.loads(cp_p.read_text())
             cp_bad["machine_after"]["uname"] = "Linux 6.8.0 x86_64 GNU/Linux"
             cp_p.write_text(json.dumps(cp_bad))
             with self.assertRaisesRegex(vc.ValidationError, "does not match expected architecture 'aarch64'"):
-                vc.validate_stage(arm, runner="hosted-arm64", expected_repeats=5, schema="current")
+                vc.validate_stage(arm_bad, runner="hosted-arm64", expected_repeats=5, schema="current")
 
             zero = root / "zero.log"
             zero.write_text(
@@ -999,14 +2052,18 @@ class RunnerEndToEndTests(unittest.TestCase):
         mount_fstype: str = "ext4",
         logical_block_size: int = 512,
         stacked_devices: dict[str, tuple[str, ...]] | None = None,
+        stacked_partitions: dict[str, tuple[str, ...]] | None = None,
         other_disks: dict[str, tuple[str, ...]] | None = None,
+        block_dev_slaves: tuple[str, ...] = (),
+        dev_nodes: tuple[str, ...] = (),
+        dev_symlinks: dict[str, str] | None = None,
         uname_arch: str = "aarch64",
         create_sys_block: bool = True,
         mutate_fixtures=None,
         drop_companions_if_skipped: bool = True,
         force_drop_companions: bool = False,
         zero_match_heap: bool = False,
-    ) -> tuple[Path, dict[str, str]]:
+    ) -> tuple[Path, dict[str, str], Path]:
         tools_bin = root / "tools_bin"
         work = root / "work"
         (work / "bin").mkdir(parents=True)
@@ -1052,12 +2109,15 @@ fi
             runner="unifi-arm64",
             block_dev=block_dev,
             logical_block_size=logical_block_size,
-            mount_source=ms if ms.startswith("/dev/") else f"/dev/{block_dev}p1",
+            mount_source=f"/dev/{block_dev}p1",
+            mount_resolved=f"/dev/{block_dev}p1",
             mount_fstype="ext4",
             edge_sha256=edge_sha,
+            readonly=(mutate_fixtures is None),
         )
         if mutate_fixtures is not None:
             mutate_fixtures(fixtures)
+            _freeze_tree(fixtures)
 
         _write_executable(
             work / "bin/plan153_bundle_measure",
@@ -1129,16 +2189,29 @@ esac
                 logical_block_size=logical_block_size,
                 partitions=(f"{block_dev}p1", f"{block_dev}p2"),
                 stacked_devices=stacked_devices,
+                stacked_partitions=stacked_partitions,
                 other_disks=other_disks,
+                block_dev_slaves=block_dev_slaves,
             )
             if create_sys_block
             else (root / "missing_sys")
         )
+        all_nodes = tuple(
+            set(dev_nodes)
+            | {block_dev, f"{block_dev}p1", f"{block_dev}p2"}
+            | set((stacked_devices or {}).keys())
+            | {p for ps in (stacked_partitions or {}).values() for p in ps}
+            | {d for d in (other_disks or {}).keys()}
+            | {p for ps in (other_disks or {}).values() for p in ps}
+        )
+        dev_root = _make_mock_dev_root(root, nodes=all_nodes, symlinks=dev_symlinks)
+
         env = os.environ.copy()
         env.update(
             {
                 "PATH": f"{tools_bin}:{env.get('PATH', '')}",
                 "PLAN153_SYS_BLOCK_DIR": str(sys_block),
+                "PLAN153_DEV_DIR": str(dev_root),
                 "PLAN153_EDGE_SHA256_VERIFIED": edge_sha,
                 "PLAN153_BUNDLE_MEASURE_SHA256": _sha256(work / "bin/plan153_bundle_measure"),
                 "PLAN153_EDGE_LIVE_SHA256": _sha256(work / "bin/plan153_edge_live"),
@@ -1146,25 +2219,24 @@ esac
                 "PLAN153_REPEATS": "5",
             }
         )
-        return work, env
+        return work, env, fixtures
 
     def _stage_hosted_runner_repo(
         self,
         root: Path,
         *,
         runner: str = "hosted-x86",
-        uname_arch: str | None = None,
         mutate_fixtures=None,
-    ) -> tuple[Path, Path, dict[str, str]]:
-        """Create a tiny disposable git repo + PATH stubs to run `run_campaign.sh` end-to-end."""
-        arch = uname_arch or ("x86_64" if runner == "hosted-x86" else "aarch64")
+    ) -> tuple[Path, Path, dict[str, str], Path]:
+        arch = vc.RUNNER_EXPECTED_ARCH[runner]
         repo = root / "repo"
         (repo / "tools/plan153").mkdir(parents=True)
         (repo / "crates/picket-bundle/examples").mkdir(parents=True)
-        (repo / "crates/picket-bundle/examples/.gitkeep").write_text("")
         (repo / "apps/picket-edge/tests").mkdir(parents=True)
-        (repo / "apps/picket-edge/tests/.gitkeep").write_text("")
         (repo / "apps/picket-core/data").mkdir(parents=True)
+        (repo / "crates/picket-bundle/examples/.gitkeep").write_text("")
+        (repo / "apps/picket-edge/tests/.gitkeep").write_text("")
+
         for name in (
             "run_campaign.sh",
             "verify_campaign.py",
@@ -1194,11 +2266,13 @@ esac
 
         fixtures = _build_current_fixture(
             root / "fixtures",
-            runner=runner if runner in ("hosted-x86", "hosted-arm64") else "hosted-x86",
+            runner=runner,
             edge_sha256=edge_sha,
+            readonly=(mutate_fixtures is None),
         )
         if mutate_fixtures is not None:
             mutate_fixtures(fixtures)
+            _freeze_tree(fixtures)
 
         _write_executable(
             tools_bin / "nm",
@@ -1218,6 +2292,7 @@ else
 fi
 """,
         )
+        # Exercises Cargo JSON artifact selection by target name/kind against stale default paths.
         _write_executable(
             tools_bin / "cargo",
             f"""#!/usr/bin/env bash
@@ -1231,6 +2306,7 @@ if [[ "$*" == *"--bin picket-edge"* ]]; then
   printf '{{"reason":"compiler-artifact","package_id":"picket-edge 0.1.0","features":[],"target":{{"name":"picket-edge","kind":["bin"]}},"executable":"%s/native-target/release/picket-edge"}}\\n' "$CARGO_TARGET_DIR"
 elif [[ "$*" == *"plan153_bundle_measure"* ]]; then
   mkdir -p "$CARGO_TARGET_DIR/native-target/release/examples"
+  echo stale > "$CARGO_TARGET_DIR/release/examples/plan153_bundle_measure"
   cat > "$CARGO_TARGET_DIR/native-target/release/examples/plan153_bundle_measure" <<'EOF'
 #!/usr/bin/env bash
 case "$1" in
@@ -1276,15 +2352,16 @@ fi
         env["PATH"] = f"{tools_bin}:{env.get('PATH', '')}"
         env["PLAN153_REPEATS"] = "5"
         work = root / "work"
-        return repo, work, env
+        return repo, work, env, fixtures
 
-    def test_unifi_runner_accepts_partition_whole_disk_and_stacked_device_end_to_end(self):
+    def test_unifi_runner_accepts_all_valid_storage_topologies_end_to_end(self):
         configs = [
             (
-                "partition_512",
+                "partition_512_uuid_alias",
                 {
-                    "mount_source": "/dev/nvme0n1p1",
+                    "mount_source": "/dev/disk/by-uuid/1111-2222",
                     "logical_block_size": 512,
+                    "dev_symlinks": {"disk/by-uuid/1111-2222": "../../nvme0n1p1"},
                 },
                 "partition:nvme0n1p1->nvme0n1",
             ),
@@ -1297,13 +2374,25 @@ fi
                 "whole_disk:nvme0n1->nvme0n1",
             ),
             (
-                "stacked_dm",
+                "stacked_dm_mapper_alias",
                 {
-                    "mount_source": "/dev/dm-0",
+                    "mount_source": "/dev/mapper/vg0-data",
                     "logical_block_size": 512,
                     "stacked_devices": {"dm-0": ("nvme0n1p2",)},
+                    "dev_symlinks": {"mapper/vg0-data": "../dm-0"},
                 },
                 "stacked_device:dm-0->nvme0n1p2->nvme0n1",
+            ),
+            (
+                "stacked_md_partition_alias",
+                {
+                    "mount_source": "/dev/md/data1",
+                    "logical_block_size": 512,
+                    "stacked_devices": {"md0": ("nvme0n1p2",)},
+                    "stacked_partitions": {"md0": ("md0p1",)},
+                    "dev_symlinks": {"md/data1": "../md0p1"},
+                },
+                "stacked_device:md0p1->md0->nvme0n1p2->nvme0n1",
             ),
             (
                 "stacked_dm_whole_disk",
@@ -1316,9 +2405,9 @@ fi
             ),
         ]
         for label, kwargs, expected_lineage in configs:
-            with self.subTest(topology=label), tempfile.TemporaryDirectory() as td:
-                root = Path(td)
-                work, env = self._stage_unifi_stubs(root, **kwargs)
+            with self.subTest(topology=label), _temp_root() as root:
+                work, env, fixtures = self._stage_unifi_stubs(root, **kwargs)
+                before_hashes = _snapshot_tree_hashes(fixtures)
                 env["PLAN153_SKIP_COMPANIONS"] = "1"
                 out = root / f"out_{label}"
                 res = subprocess.run(
@@ -1328,6 +2417,7 @@ fi
                     text=True,
                 )
                 self.assertEqual(res.returncode, 0, f"{label}: stdout={res.stdout}\nstderr={res.stderr}")
+                self.assertEqual(_snapshot_tree_hashes(fixtures), before_hashes)
                 m_txt = (out / "machine.txt").read_text()
                 self.assertIn(f"storage_block_lineage={expected_lineage}", m_txt)
                 vc.validate_stage(
@@ -1339,9 +2429,57 @@ fi
                 )
 
     def test_unifi_runner_refusal_matrix_never_publishes_machine_txt(self):
+        def _batch_128m_zero_act(fx: Path):
+            def _mut(o):
+                c = o["cases"][0]
+                s_h = c["start_live_heap_bytes"]
+                c["peak_live_heap_bytes"] = s_h
+                c["delta_live_heap_bytes"] = 0
+                c["excess_live_heap_vs_activation_plan_peak_bytes"] = (
+                    0 - c["plan_peak_above_activation_start_bytes"]
+                )
+                c["reserve_covers_activation_live_heap_excess"] = True
+                b = c["per_batch_observations"][1]
+                b["batch_peak_heap_bytes"] = s_h + 128 * (1 << 20)
+                b["batch_heap_delta_from_boundary_bytes"] = (
+                    b["batch_peak_heap_bytes"] - b["boundary_start_heap_bytes"]
+                )
+                b["batch_heap_delta_from_min_bytes"] = (
+                    b["batch_peak_heap_bytes"] - b["batch_min_heap_bytes"]
+                )
+                b["batch_heap_excess_vs_planned_delta_from_boundary_bytes"] = (
+                    b["batch_heap_delta_from_boundary_bytes"] - b["planned_batch_delta"]
+                )
+                b["batch_heap_excess_vs_planned_delta_from_min_bytes"] = (
+                    b["batch_heap_delta_from_min_bytes"] - b["planned_batch_delta"]
+                )
+                b["reserve_covers_batch_heap_excess_from_min"] = False
+                c["max_all_batch_heap_excess_from_min_bytes"] = b[
+                    "batch_heap_excess_vs_planned_delta_from_min_bytes"
+                ]
+                if b["is_joining_batch"]:
+                    c["max_joining_batch_heap_excess_from_min_bytes"] = b[
+                        "batch_heap_excess_vs_planned_delta_from_min_bytes"
+                    ]
+                    c["reserve_covers_joining_batch_heap_excess"] = False
+
+            _rewrite_summary_log(fx / "heap_verify.log", "HEAP_VERIFY_SUMMARY", _mut)
+
+        def _bool_batch_idx(fx: Path):
+            _rewrite_summary_log(
+                fx / "heap_verify.log",
+                "HEAP_VERIFY_SUMMARY",
+                lambda o: o["cases"][0]["per_batch_observations"][0].__setitem__(
+                    "batch_index", False
+                ),
+            )
+
         def _omit_tight_pb(fx: Path):
             _rewrite_stream_and_summary_log(
-                fx / "live_window.log", "LIVE_ROW", "LIVE_SUMMARY", "rows",
+                fx / "live_window.log",
+                "LIVE_ROW",
+                "LIVE_SUMMARY",
+                "rows",
                 lambda s: [
                     r.pop("planned_batches", None)
                     for r in s["rows"]
@@ -1351,7 +2489,10 @@ fi
 
         def _empty_rev_plan(fx: Path):
             _rewrite_stream_and_summary_log(
-                fx / "overrides_revert.log", "OVERRIDES_REVERT_CASE", "OVERRIDES_REVERT_SUMMARY", "cases",
+                fx / "overrides_revert.log",
+                "OVERRIDES_REVERT_CASE",
+                "OVERRIDES_REVERT_SUMMARY",
+                "cases",
                 lambda o: o["cases"][0]["planned_batches"].__setitem__(0, {}),
             )
 
@@ -1396,28 +2537,120 @@ fi
             p.write_text(p.read_text()[: len(p.read_text()) // 2])
 
         cases = [
-            ("tmpfs_plus_unrelated_nvme", {"mount_source": "tmpfs", "mount_fstype": "tmpfs"}, "non-block / virtual filesystem"),
-            ("unrelated_sda1_disk", {"mount_source": "/dev/sda1", "other_disks": {"sda": ("sda1",)}}, "not /dev/nvme0n1"),
-            ("unrelated_dm_slave", {"mount_source": "/dev/dm-bad", "stacked_devices": {"dm-bad": ("sda1",)}, "other_disks": {"sda": ("sda1",)}}, "unrelated block device"),
-            ("bad_sector_granularity", {"mutate_fixtures": _bad_sector_granularity}, "multiple of 512-byte sectors"),
-            ("omit_tight_planned_batches", {"mutate_fixtures": _omit_tight_pb}, "planned_batches"),
-            ("empty_revert_plan_entry", {"mutate_fixtures": _empty_rev_plan}, "non-empty object"),
-            ("inconsistent_joining_verdict", {"mutate_fixtures": _bad_join_verdict}, "max_joining_batch_heap_excess_from_min_bytes"),
-            ("streamed_false_vs_0", {"mutate_fixtures": _stream_bool_vs_int}, "disagrees with LIVE_SUMMARY.rows"),
-            ("wrong_edge_prod_sha256", {"mutate_fixtures": _bad_edge_sha}, "edge_prod_sha256"),
-            ("truncated_ip", {"mutate_fixtures": _trunc_ip}, "malformed or truncated JSON"),
-            ("missing_companions", {"force_drop_companions": True}, "missing="),
-            ("zero_match_heap", {"zero_match_heap": True}, "running 1 test"),
-            ("wrong_arch", {"uname_arch": "x86_64"}, "requires aarch64"),
-            ("missing_sys_block", {"create_sys_block": False}, "physical block device counter unreadable"),
+            (
+                "multi_disk_dm_as_block_dev",
+                {
+                    "block_dev": "dm-0",
+                    "mount_source": "/dev/dm-0",
+                    "block_dev_slaves": ("nvme0n1", "sda"),
+                    "other_disks": {"nvme0n1": (), "sda": ()},
+                },
+                "dm-0",
+                "virtual/stacked block device",
+            ),
+            (
+                "multi_disk_md_partition",
+                {
+                    "mount_source": "/dev/md1p1",
+                    "stacked_devices": {"md1": ("nvme0n1p1", "sda1")},
+                    "stacked_partitions": {"md1": ("md1p1",)},
+                    "other_disks": {"sda": ("sda1",)},
+                },
+                "nvme0n1",
+                "unrelated block device",
+            ),
+            (
+                "tmpfs_plus_unrelated_nvme",
+                {"mount_source": "tmpfs", "mount_fstype": "tmpfs"},
+                "nvme0n1",
+                "non-block / virtual filesystem",
+            ),
+            (
+                "unrelated_sda1_disk",
+                {"mount_source": "/dev/sda1", "other_disks": {"sda": ("sda1",)}},
+                "nvme0n1",
+                "unrelated block device",
+            ),
+            (
+                "unrelated_dm_slave",
+                {
+                    "mount_source": "/dev/dm-bad",
+                    "stacked_devices": {"dm-bad": ("sda1",)},
+                    "other_disks": {"sda": ("sda1",)},
+                },
+                "nvme0n1",
+                "unrelated block device",
+            ),
+            (
+                "batch_128m_zero_act_growth",
+                {"mutate_fixtures": _batch_128m_zero_act},
+                "nvme0n1",
+                "peak_live_heap_bytes",
+            ),
+            (
+                "boolean_batch_index",
+                {"mutate_fixtures": _bool_batch_idx},
+                "nvme0n1",
+                "batch_index",
+            ),
+            (
+                "bad_sector_granularity",
+                {"mutate_fixtures": _bad_sector_granularity},
+                "nvme0n1",
+                "multiple of 512-byte sectors",
+            ),
+            (
+                "omit_tight_planned_batches",
+                {"mutate_fixtures": _omit_tight_pb},
+                "nvme0n1",
+                "planned_batches",
+            ),
+            (
+                "empty_revert_plan_entry",
+                {"mutate_fixtures": _empty_rev_plan},
+                "nvme0n1",
+                "non-empty object",
+            ),
+            (
+                "inconsistent_joining_verdict",
+                {"mutate_fixtures": _bad_join_verdict},
+                "nvme0n1",
+                "max_joining_batch_heap_excess_from_min_bytes",
+            ),
+            (
+                "streamed_false_vs_0",
+                {"mutate_fixtures": _stream_bool_vs_int},
+                "nvme0n1",
+                "disagrees with LIVE_SUMMARY.rows",
+            ),
+            (
+                "wrong_edge_prod_sha256",
+                {"mutate_fixtures": _bad_edge_sha},
+                "nvme0n1",
+                "edge_prod_sha256",
+            ),
+            (
+                "truncated_ip",
+                {"mutate_fixtures": _trunc_ip},
+                "nvme0n1",
+                "malformed or truncated JSON",
+            ),
+            ("missing_companions", {"force_drop_companions": True}, "nvme0n1", "missing="),
+            ("zero_match_heap", {"zero_match_heap": True}, "nvme0n1", "running 1 test"),
+            ("wrong_arch", {"uname_arch": "x86_64"}, "nvme0n1", "requires aarch64"),
+            (
+                "missing_sys_block",
+                {"create_sys_block": False},
+                "nvme0n1",
+                "physical block device counter unreadable",
+            ),
         ]
-        for label, kwargs, expected_err in cases:
-            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
-                root = Path(td)
-                work, env = self._stage_unifi_stubs(root, **kwargs)
+        for label, kwargs, cli_bdev, expected_err in cases:
+            with self.subTest(case=label), _temp_root() as root:
+                work, env, _ = self._stage_unifi_stubs(root, **kwargs)
                 out = root / f"out_{label}"
                 res = subprocess.run(
-                    ["bash", str(PLAN153_DIR / "run_unifi_arm.sh"), str(work), str(out)],
+                    ["bash", str(PLAN153_DIR / "run_unifi_arm.sh"), str(work), str(out), cli_bdev],
                     env=env,
                     capture_output=True,
                     text=True,
@@ -1427,11 +2660,12 @@ fi
                 self.assertFalse((out / "machine.txt").exists())
 
     def test_hosted_runner_end_to_end_acceptance_and_refusal_both_arches(self):
-        # 1. Acceptance end-to-end for BOTH hosted-x86 AND hosted-arm64 through real `run_campaign.sh`.
+        # 1. Acceptance end-to-end for BOTH hosted-x86 AND hosted-arm64 through real `run_campaign.sh`
+        #    using immutable synthetic fixtures and stale default Cargo output paths.
         for runner in ("hosted-x86", "hosted-arm64"):
-            with self.subTest(runner=runner), tempfile.TemporaryDirectory() as td:
-                root = Path(td)
-                repo, work, env = self._stage_hosted_runner_repo(root, runner=runner)
+            with self.subTest(runner=runner), _temp_root() as root:
+                repo, work, env, fixtures = self._stage_hosted_runner_repo(root, runner=runner)
+                before_hashes = _snapshot_tree_hashes(fixtures)
                 env["PLAN153_SKIP_COMPANIONS"] = "1"
                 out = root / f"out_{runner}"
                 res = subprocess.run(
@@ -1442,13 +2676,62 @@ fi
                     text=True,
                 )
                 self.assertEqual(res.returncode, 0, f"{runner}: stdout={res.stdout}\nstderr={res.stderr}")
+                self.assertEqual(_snapshot_tree_hashes(fixtures), before_hashes)
                 self.assertTrue((out / "machine.txt").is_file())
                 vc.validate_stage(out, runner=runner, expected_repeats=5, schema="current")
 
         # 2. Refusal matrix end-to-end through real `run_campaign.sh` (never publishes machine.txt!).
+        def _batch_128m_zero_act(fx: Path):
+            def _mut(o):
+                c = o["cases"][0]
+                s_h = c["start_live_heap_bytes"]
+                c["peak_live_heap_bytes"] = s_h
+                c["delta_live_heap_bytes"] = 0
+                c["excess_live_heap_vs_activation_plan_peak_bytes"] = (
+                    0 - c["plan_peak_above_activation_start_bytes"]
+                )
+                c["reserve_covers_activation_live_heap_excess"] = True
+                b = c["per_batch_observations"][1]
+                b["batch_peak_heap_bytes"] = s_h + 128 * (1 << 20)
+                b["batch_heap_delta_from_boundary_bytes"] = (
+                    b["batch_peak_heap_bytes"] - b["boundary_start_heap_bytes"]
+                )
+                b["batch_heap_delta_from_min_bytes"] = (
+                    b["batch_peak_heap_bytes"] - b["batch_min_heap_bytes"]
+                )
+                b["batch_heap_excess_vs_planned_delta_from_boundary_bytes"] = (
+                    b["batch_heap_delta_from_boundary_bytes"] - b["planned_batch_delta"]
+                )
+                b["batch_heap_excess_vs_planned_delta_from_min_bytes"] = (
+                    b["batch_heap_delta_from_min_bytes"] - b["planned_batch_delta"]
+                )
+                b["reserve_covers_batch_heap_excess_from_min"] = False
+                c["max_all_batch_heap_excess_from_min_bytes"] = b[
+                    "batch_heap_excess_vs_planned_delta_from_min_bytes"
+                ]
+                if b["is_joining_batch"]:
+                    c["max_joining_batch_heap_excess_from_min_bytes"] = b[
+                        "batch_heap_excess_vs_planned_delta_from_min_bytes"
+                    ]
+                    c["reserve_covers_joining_batch_heap_excess"] = False
+
+            _rewrite_summary_log(fx / "heap_verify.log", "HEAP_VERIFY_SUMMARY", _mut)
+
+        def _bool_batch_idx(fx: Path):
+            _rewrite_summary_log(
+                fx / "heap_verify.log",
+                "HEAP_VERIFY_SUMMARY",
+                lambda o: o["cases"][0]["per_batch_observations"][0].__setitem__(
+                    "batch_index", False
+                ),
+            )
+
         def _omit_tight_pb(fx: Path):
             _rewrite_stream_and_summary_log(
-                fx / "live_window.log", "LIVE_ROW", "LIVE_SUMMARY", "rows",
+                fx / "live_window.log",
+                "LIVE_ROW",
+                "LIVE_SUMMARY",
+                "rows",
                 lambda s: [
                     r.pop("planned_batches", None)
                     for r in s["rows"]
@@ -1458,7 +2741,8 @@ fi
 
         def _empty_rev_plan(fx: Path):
             _rewrite_summary_log(
-                fx / "revert_verify.log", "REVERT_VERIFY_SUMMARY",
+                fx / "revert_verify.log",
+                "REVERT_VERIFY_SUMMARY",
                 lambda o: o["cases"][0]["planned_batches"].__setitem__(0, {}),
             )
 
@@ -1493,15 +2777,16 @@ fi
             )
 
         for label, mut, expected_err in (
+            ("batch_128m_zero_act", _batch_128m_zero_act, "peak_live_heap_bytes"),
+            ("bool_batch_idx", _bool_batch_idx, "batch_index"),
             ("omit_tight_pb", _omit_tight_pb, "planned_batches"),
             ("empty_rev_plan", _empty_rev_plan, "non-empty object"),
             ("bad_join_verdict", _bad_join_verdict, "max_joining_batch_heap_excess_from_min_bytes"),
             ("stream_false_vs_0", _stream_bool_vs_int, "disagrees with LIVE_SUMMARY.rows"),
             ("wrong_edge_sha", _wrong_edge_sha, "edge_prod_sha256"),
         ):
-            with self.subTest(hosted_refusal=label), tempfile.TemporaryDirectory() as td:
-                root = Path(td)
-                repo, work, env = self._stage_hosted_runner_repo(
+            with self.subTest(hosted_refusal=label), _temp_root() as root:
+                repo, work, env, _ = self._stage_hosted_runner_repo(
                     root, runner="hosted-x86", mutate_fixtures=mut
                 )
                 out = root / f"out_{label}"
@@ -1517,10 +2802,9 @@ fi
                 self.assertFalse((out / "machine.txt").exists())
 
     def test_lock_contention_bad_repeats_and_unsupported_arch_fail_fast_on_both_runners(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+        with _temp_root() as root:
             # UniFi lock contention & bad repeats & slash in block_dev
-            work_u, env_u = self._stage_unifi_stubs(root / "u")
+            work_u, env_u, _ = self._stage_unifi_stubs(root / "u")
             with (work_u / ".plan153.lock").open("w") as lf:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 out_locked = root / "u_locked"

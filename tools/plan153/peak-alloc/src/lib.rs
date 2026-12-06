@@ -12,14 +12,25 @@
 //!   in flight.
 //!
 //! Accounting semantics:
-//! - `alloc` / `alloc_zeroed` record `+layout.size()` after a non-null `System` return.
-//! - `dealloc` records `-layout.size()` before `System::dealloc`, so memory recycled by the system
-//!   allocator across threads is never double-counted while simultaneously Rust-owned allocations
-//!   always overlap in `live`.
+//! - Each allocation carries an inline ownership tag (`TAG_TRACKED` vs `TAG_UNTRACKED`) stored
+//!   immediately before the returned user pointer in a `max(layout.align(), align_of::<usize>())`
+//!   prefix. This preserves exact allocation lifetime across scopes, threads, `realloc`, and
+//!   `dealloc` with O(1) cost and zero auxiliary maps or recursive allocator calls:
+//!   - Allocations created outside [`PeakAlloc::without_tracking`] remain tracked through any
+//!     subsequent `realloc` or `dealloc`, even if resized or freed inside `without_tracking` or on
+//!     another thread.
+//!   - Allocations created inside [`PeakAlloc::without_tracking`] remain untracked through any
+//!     subsequent `realloc` or `dealloc`, even if resized or freed outside `without_tracking` or on
+//!     another thread.
+//! - `alloc` / `alloc_zeroed` record `+layout.size()` (the exact Rust-requested size, excluding the
+//!   internal tag prefix) after a non-null `System` return when tracked.
+//! - `dealloc` records `-layout.size()` before `System::dealloc` when the allocation's tag is
+//!   tracked, so memory recycled by the system allocator across threads is never double-counted
+//!   while simultaneously Rust-owned allocations always overlap in `live`.
 //! - `realloc` records the net requested live-byte delta (`new_size - old_size` or
-//!   `old_size - new_size`) after a non-null `System::realloc` return. An out-of-place system
-//!   `realloc` may transiently hold `old_size + new_size` inside libc before returning; OS RSS
-//!   `VmHWM` tracks that allocator-internal copy separately.
+//!   `old_size - new_size`) after a non-null `System::realloc` return when the allocation's tag is
+//!   tracked. An out-of-place system `realloc` may transiently hold `old_size + new_size` inside
+//!   libc before returning; OS RSS `VmHWM` tracks that allocator-internal copy separately.
 //!
 //! Kept in its own excluded crate under `tools/plan153/` so workspace crates retain
 //! `unsafe_code = "forbid"`.
@@ -36,6 +47,31 @@ std::thread_local! {
     /// Constant-initialized TLS (`const { Cell::new(0) }`) uses direct ELF TLS with no heap
     /// allocation or destructor registration, so it is safe to query inside `GlobalAlloc` hooks.
     static TRACKING_SUPPRESSED: Cell<usize> = const { Cell::new(0) };
+}
+
+const HEADER_SIZE: usize = std::mem::size_of::<usize>();
+const HEADER_ALIGN: usize = std::mem::align_of::<usize>();
+
+const _: () = {
+    assert!(HEADER_SIZE == HEADER_ALIGN);
+    assert!(HEADER_ALIGN.is_power_of_two());
+};
+
+const TAG_UNTRACKED: usize = 0x504B_0000usize;
+const TAG_TRACKED: usize = 0x504B_0001usize;
+
+/// Returns `(prefix_bytes, underlying_layout)` for a user allocation with `layout`.
+///
+/// The inline ownership tag lives at `raw.add(prefix - HEADER_SIZE)` immediately before the
+/// returned `user_ptr = raw.add(prefix)`. Since `prefix` is a power of two `>= max(layout.align(),
+/// HEADER_ALIGN)`, both `raw` and `user_ptr` satisfy `layout.align()`, and the tag slot is aligned
+/// to `HEADER_ALIGN` strictly within `[raw, user_ptr)`.
+#[inline]
+fn underlying_layout(layout: Layout) -> Option<(usize, Layout)> {
+    let prefix = layout.align().max(HEADER_ALIGN);
+    let total = prefix.checked_add(layout.size())?;
+    let underlying = Layout::from_size_align(total, prefix).ok()?;
+    Some((prefix, underlying))
 }
 
 #[inline]
@@ -305,14 +341,15 @@ impl PeakAlloc {
         self.state.with_lock(PeakTracker::reset_batch)
     }
 
-    /// Executes `f` with allocator tracking suppressed on the calling thread only.
+    /// Executes `f` with new allocations marked untracked on the calling thread only.
     ///
     /// Calls may nest arbitrarily and an RAII guard restores the previous depth if `f` unwinds.
     /// Concurrent allocations on other threads continue to be tracked normally.
     ///
-    /// Any heap memory allocated inside `without_tracking` should also be deallocated inside
-    /// `without_tracking` (either before `f` returns or inside a matching `without_tracking` drop
-    /// scope) so `live_bytes()` remains exact.
+    /// Because ownership is stored inline per allocation, memory allocated inside
+    /// `without_tracking` stays untracked even if resized or freed outside `without_tracking` or on
+    /// another thread, and previously tracked allocations stay tracked even if resized or freed
+    /// inside `without_tracking`.
     pub fn without_tracking<R>(&self, f: impl FnOnce() -> R) -> R {
         struct Restore;
         impl Drop for Restore {
@@ -337,43 +374,103 @@ impl Default for PeakAlloc {
     }
 }
 
-// SAFETY: Every method delegates directly to `std::alloc::System` outside the tracking lock with
-// exact `Layout` and pointer contracts preserved; the tracking lock performs only non-allocating
-// atomic operations and arithmetic, and `TRACKING_SUPPRESSED` uses const-initialized TLS.
+// SAFETY: Every method delegates to `std::alloc::System` outside the tracking lock with a
+// power-of-two prefix `>= max(layout.align(), align_of::<usize>())` so returned user pointers
+// preserve exact alignment, zero-initialization (for `alloc_zeroed`), and byte-preservation (for
+// `realloc`). The inline ownership tag at `raw + prefix - HEADER_SIZE` is read/written strictly
+// within the allocated prefix, the tracking lock performs only non-allocating atomic operations
+// and arithmetic, and `TRACKING_SUPPRESSED` uses const-initialized ELF TLS.
 unsafe impl GlobalAlloc for PeakAlloc {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let ptr = unsafe { System.alloc(layout) };
-        if !ptr.is_null() && !is_tracking_suppressed() {
+        let Some((prefix, underlying)) = underlying_layout(layout) else {
+            return std::ptr::null_mut();
+        };
+        let raw = unsafe { System.alloc(underlying) };
+        if raw.is_null() {
+            return std::ptr::null_mut();
+        }
+        let tracked = !is_tracking_suppressed();
+        unsafe {
+            raw.add(prefix - HEADER_SIZE).cast::<usize>().write(if tracked {
+                TAG_TRACKED
+            } else {
+                TAG_UNTRACKED
+            });
+        }
+        if tracked {
             self.record_alloc(layout.size());
         }
-        ptr
+        unsafe { raw.add(prefix) }
     }
 
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let ptr = unsafe { System.alloc_zeroed(layout) };
-        if !ptr.is_null() && !is_tracking_suppressed() {
+        let Some((prefix, underlying)) = underlying_layout(layout) else {
+            return std::ptr::null_mut();
+        };
+        let raw = unsafe { System.alloc_zeroed(underlying) };
+        if raw.is_null() {
+            return std::ptr::null_mut();
+        }
+        let tracked = !is_tracking_suppressed();
+        unsafe {
+            raw.add(prefix - HEADER_SIZE).cast::<usize>().write(if tracked {
+                TAG_TRACKED
+            } else {
+                TAG_UNTRACKED
+            });
+        }
+        if tracked {
             self.record_alloc(layout.size());
         }
-        ptr
+        unsafe { raw.add(prefix) }
     }
 
     #[inline]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        if !is_tracking_suppressed() {
+        let prefix = layout.align().max(HEADER_ALIGN);
+        let raw = unsafe { ptr.sub(prefix) };
+        let tag = unsafe { raw.add(prefix - HEADER_SIZE).cast::<usize>().read() };
+        debug_assert!(
+            tag == TAG_TRACKED || tag == TAG_UNTRACKED,
+            "corrupt PeakAlloc tag: {tag:#x}"
+        );
+        if tag == TAG_TRACKED {
             self.record_dealloc(layout.size());
         }
-        unsafe { System.dealloc(ptr, layout) };
+        let underlying = unsafe { Layout::from_size_align_unchecked(prefix + layout.size(), prefix) };
+        unsafe { System.dealloc(raw, underlying) };
     }
 
     #[inline]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        let out = unsafe { System.realloc(ptr, layout, new_size) };
-        if !out.is_null() && !is_tracking_suppressed() {
+        let prefix = layout.align().max(HEADER_ALIGN);
+        let Some(new_total) = prefix.checked_add(new_size) else {
+            return std::ptr::null_mut();
+        };
+        if Layout::from_size_align(new_total, prefix).is_err() {
+            return std::ptr::null_mut();
+        }
+        let old_raw = unsafe { ptr.sub(prefix) };
+        let tag = unsafe { old_raw.add(prefix - HEADER_SIZE).cast::<usize>().read() };
+        debug_assert!(
+            tag == TAG_TRACKED || tag == TAG_UNTRACKED,
+            "corrupt PeakAlloc tag: {tag:#x}"
+        );
+        let old_underlying = unsafe { Layout::from_size_align_unchecked(prefix + layout.size(), prefix) };
+        let new_raw = unsafe { System.realloc(old_raw, old_underlying, new_total) };
+        if new_raw.is_null() {
+            return std::ptr::null_mut();
+        }
+        debug_assert_eq!(
+            unsafe { new_raw.add(prefix - HEADER_SIZE).cast::<usize>().read() },
+            tag
+        );
+        if tag == TAG_TRACKED {
             self.record_realloc(layout.size(), new_size);
         }
-        out
+        unsafe { new_raw.add(prefix) }
     }
 }
 
@@ -744,9 +841,9 @@ mod tests {
         assert_eq!(quiet.max_rise_bytes, 0);
         assert_eq!(quiet.global_peak_bytes, start);
 
-        // 2. Panic inside `without_tracking` restores tracking cleanly via RAII guard.
-        //    Drop the caught panic payload inside `without_tracking` since `std::panicking`
-        //    allocated it while tracking was suppressed.
+        // 2. Panic inside `without_tracking` restores tracking cleanly via RAII guard, AND
+        //    dropping the caught panic payload OUTSIDE `without_tracking` leaves `live_bytes`
+        //    exact because the payload retained its `TAG_UNTRACKED` inline ownership tag.
         let res = std::panic::catch_unwind(|| {
             GLOBAL.without_tracking(|| {
                 let scratch = vec![1u8; 32 * 1024];
@@ -755,7 +852,8 @@ mod tests {
             });
         });
         assert!(res.is_err());
-        GLOBAL.without_tracking(|| drop(res));
+        drop(res);
+        assert_eq!(GLOBAL.live_bytes(), start);
 
         // Subsequent tracked allocation on the same thread MUST be observed in full.
         let post_panic = GLOBAL.start_window();
@@ -766,8 +864,78 @@ mod tests {
         assert_eq!(after_panic.peak_bytes - post_panic, 64 * 1024);
         assert_eq!(after_panic.max_rise_bytes, 64 * 1024);
         assert_eq!(after_panic.global_peak_bytes - post_panic, 64 * 1024);
+        assert_eq!(GLOBAL.live_bytes(), start);
 
-        // 3. Concurrent thread running `without_tracking` does NOT mask a tracked worker thread,
+        // 3. Cross-scope and cross-thread ownership preservation:
+        //    (a) Suppressed 64 KiB alloc returned OUT of `without_tracking`, resized via realloc
+        //        (grow to 128 KiB, shrink to 16 KiB) outside suppression, and freed on another
+        //        thread outside suppression MUST NOT cause negative `-65536` drift or any peak!
+        let cross_start = GLOBAL.start_window();
+        let mut suppressed_buf = GLOBAL.without_tracking(|| vec![0x42u8; 64 * 1024]);
+        suppressed_buf.resize(128 * 1024, 0x24);
+        suppressed_buf.truncate(16 * 1024);
+        suppressed_buf.shrink_to_fit();
+        assert_eq!(suppressed_buf.len(), 16 * 1024);
+        assert!(suppressed_buf.iter().all(|&b| b == 0x42));
+        // Drop on the same thread outside `without_tracking`: zero perturbation.
+        drop(suppressed_buf);
+        let suppressed_buf_2 = GLOBAL.without_tracking(|| vec![0x99u8; 64 * 1024]);
+        let cross_drop_stats = GLOBAL.take_batch_and_reset();
+        assert_eq!(cross_drop_stats.end_bytes, cross_start);
+        assert_eq!(cross_drop_stats.min_bytes, cross_start);
+        assert_eq!(cross_drop_stats.peak_bytes, cross_start);
+        assert_eq!(cross_drop_stats.max_rise_bytes, 0);
+        assert_eq!(cross_drop_stats.global_peak_bytes, cross_start);
+        // Drop on another thread outside `without_tracking`: still zero drift.
+        let t_drop = std::thread::spawn(move || {
+            black_box(&suppressed_buf_2);
+            drop(suppressed_buf_2);
+        });
+        t_drop.join().unwrap();
+        assert_eq!(GLOBAL.live_bytes(), cross_start);
+
+        //    (b) Tracked 64 KiB product alloc resized (grow to 128 KiB) and freed INSIDE
+        //        `without_tracking` MUST still preserve full product tracking and exact 0 B drift!
+        let prod_start = GLOBAL.start_window();
+        let mut prod_buf = vec![0x11u8; 64 * 1024];
+        black_box(&prod_buf);
+        GLOBAL.without_tracking(|| {
+            prod_buf.resize(128 * 1024, 0x22);
+            black_box(&prod_buf);
+            drop(prod_buf);
+        });
+        let prod_stats = GLOBAL.take_batch_and_reset();
+        assert_eq!(prod_stats.end_bytes, prod_start);
+        assert_eq!(prod_stats.min_bytes, prod_start);
+        assert_eq!(prod_stats.peak_bytes - prod_start, 128 * 1024);
+        assert_eq!(prod_stats.max_rise_bytes, 128 * 1024);
+        assert_eq!(prod_stats.global_peak_bytes - prod_start, 128 * 1024);
+
+        //    (c) High-alignment `alloc_zeroed` (64 B and 4096 B) both tracked and untracked:
+        //        user memory is strictly zeroed, properly aligned, and tracked by exact `layout.size()`.
+        for align in [64usize, 4096usize] {
+            let layout = Layout::from_size_align(8192, align).unwrap();
+            let a_start = GLOBAL.start_window();
+            let p_tracked = unsafe { GLOBAL.alloc_zeroed(layout) };
+            assert!(!p_tracked.is_null());
+            assert_eq!(p_tracked as usize % align, 0);
+            let slice_t = unsafe { std::slice::from_raw_parts(p_tracked, layout.size()) };
+            assert!(slice_t.iter().all(|&b| b == 0));
+            let p_untracked = GLOBAL.without_tracking(|| unsafe { GLOBAL.alloc_zeroed(layout) });
+            assert!(!p_untracked.is_null());
+            assert_eq!(p_untracked as usize % align, 0);
+            let slice_u = unsafe { std::slice::from_raw_parts(p_untracked, layout.size()) };
+            assert!(slice_u.iter().all(|&b| b == 0));
+            let a_stats = GLOBAL.take_batch_and_reset();
+            assert_eq!(a_stats.peak_bytes - a_start, 8192);
+            assert_eq!(a_stats.end_bytes - a_start, 8192);
+            // Free untracked outside suppression and tracked inside suppression: exact return to `a_start`.
+            unsafe { GLOBAL.dealloc(p_untracked, layout) };
+            GLOBAL.without_tracking(|| unsafe { GLOBAL.dealloc(p_tracked, layout) });
+            assert_eq!(GLOBAL.live_bytes(), a_start);
+        }
+
+        // 4. Concurrent thread running `without_tracking` does NOT mask a tracked worker thread,
         //    nor does its 128 KiB scratch inflate the tracked worker's 32 KiB spike.
         let b_enter = Arc::new(Barrier::new(2));
         let b_alloc = Arc::new(Barrier::new(2));
