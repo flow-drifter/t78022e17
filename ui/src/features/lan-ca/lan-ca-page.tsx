@@ -36,10 +36,11 @@ import {
   clockPoll,
   listenersBehind,
   normalizeZones,
-  pemFingerprint,
+  derFingerprint,
   plainRootUrl,
   recoverySteps,
   replacedRoot,
+  rootCertificate,
   rotationBlocked,
   rotationOutcome,
   rotationSteps,
@@ -363,7 +364,10 @@ function DeviceTrust({ web, listeners }: { web: WebTls; listeners: ListenerRow[]
   );
 }
 
-/** What this page holds of a new root's certificate. */
+/**
+ * What this page holds of a new root's certificate: the one certificate core's answer held, as a
+ * PEM made from the bytes its fingerprint (`computed`) is of (`rootCertificate`).
+ */
 type Held = { state: "fetching" } | { state: "held"; pem: string; computed: string | null } | { state: "failed"; why: string };
 
 /**
@@ -373,13 +377,18 @@ type Held = { state: "fetching" } | { state: "held"; pem: string; computed: stri
  * link, another part of the UI) may fail. Leaving asks first until it is saved or copied, and only
  * a certificate whose fingerprint is the one core reported counts: one that differs (the root may
  * have changed again) or can't be checked here leaves the question in place, and a mismatch offers
- * a new fetch.
+ * a new fetch. What Save and Copy give is the certificate checked, byte for byte; an answer with
+ * more than one certificate is not taken. Copy's result is shown for the certificate it copied
+ * only, and is dropped when another fetch or Copy began before it finished.
  */
 function NewRoot({ ca, web, from, mine, ref }: { ca: LancaView; web: WebTls; /** The root it replaced, when known. */ from: string | null; /** This page's own change made it. */ mine: boolean; ref?: React.Ref<HTMLDivElement> }) {
   const [held, setHeld] = React.useState<Held>({ state: "fetching" });
   const [attempt, setAttempt] = React.useState(0);
   const [kept, setKept] = React.useState(false);
-  const [copy, setCopy] = React.useState<"" | "copied" | "refused">("");
+  /** Copy's result, for the certificate held when it was asked (`of`). */
+  const [copy, setCopy] = React.useState<{ of: Held; ok: boolean } | null>(null);
+  /** Counts Copy's and fetch's starts: a Copy that finishes after a later one began is not taken. */
+  const actions = React.useRef(0);
   const affected = browserEffect(web).affected;
   React.useEffect(() => {
     const state = { live: true };
@@ -387,10 +396,10 @@ function NewRoot({ ca, web, from, mine, ref }: { ca: LancaView; web: WebTls; /**
       try {
         const r = await fetch(ROOT_PEM, { cache: "no-store", credentials: "same-origin" });
         if (!r.ok) throw new Error(`core answered ${r.status}`);
-        const pem = await r.text();
-        if (!/-----BEGIN CERTIFICATE-----/.test(pem)) throw new Error("the answer holds no certificate");
-        const computed = await pemFingerprint(pem);
-        if (state.live) setHeld({ state: "held", pem, computed });
+        const root = rootCertificate(await r.text());
+        if ("why" in root) throw new Error(root.why);
+        const computed = await derFingerprint(root.der);
+        if (state.live) setHeld({ state: "held", pem: root.pem, computed });
       } catch (e) {
         if (state.live) setHeld({ state: "failed", why: e instanceof Error ? e.message : String(e) });
       }
@@ -404,8 +413,12 @@ function NewRoot({ ca, web, from, mine, ref }: { ca: LancaView; web: WebTls; /**
   const recovery = recoverySteps(web, ca.download);
   const mismatch = held.state === "held" && held.computed !== null && held.computed !== ca.fingerprint;
   /** The certificate held is the root core reported: saving or copying it is keeping the root. */
-  const verified = held.state === "held" && held.computed === ca.fingerprint;
+  const isRoot = (h: Held) => h.state === "held" && h.computed === ca.fingerprint;
+  const verified = isRoot(held);
+  const copied = copy?.of === held ? copy : null;
   const refetch = () => {
+    actions.current += 1;
+    setCopy(null);
     setHeld({ state: "fetching" });
     setAttempt((n) => n + 1);
   };
@@ -463,16 +476,19 @@ function NewRoot({ ca, web, from, mine, ref }: { ca: LancaView; web: WebTls; /**
                   size="sm"
                   variant="outline"
                   onClick={() => {
-                    void copyText(held.pem).then((ok) => {
-                      setCopy(ok ? "copied" : "refused");
-                      if (ok && verified) setKept(true);
+                    const of = held;
+                    const action = ++actions.current;
+                    void copyText(of.pem).then((ok) => {
+                      if (actions.current !== action) return;
+                      setCopy({ of, ok });
+                      if (ok && isRoot(of)) setKept(true);
                     });
                   }}
                 >
                   Copy the new root (PEM)
                 </Button>
                 <span role="status" className="text-small">
-                  {copy === "copied" ? "Copied." : copy === "refused" ? "The browser did not allow copying: save the file instead." : ""}
+                  {copied ? (copied.ok ? "Copied." : "The browser did not allow copying: save the file instead.") : ""}
                 </span>
               </div>
               {affected && (

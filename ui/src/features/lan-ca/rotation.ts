@@ -128,25 +128,62 @@ export function uncoveredNames(zones: string[], web: WebTls, listeners: { id?: s
   return out;
 }
 
+/** A root certificate as the LAN CA page holds it: its DER, and a PEM made from exactly those bytes. */
+export interface RootCertificate {
+  der: Uint8Array;
+  pem: string;
+}
+
+const UNREADABLE = "the certificate in the answer can't be read";
+
 /**
- * A root's fingerprint as core writes it (`SHA256:` and the lowercase hex SHA-256 of the
- * certificate's DER), computed from its PEM. Null when the text holds no certificate or the
- * browser has no `crypto.subtle` here (a page served over plain HTTP).
+ * The root in core's answer for `/lanca/ca.pem`, which serves the root alone: exactly one
+ * certificate block, decoded. Any other answer is refused, saying why: no certificate, several
+ * (which of them would be the root isn't known, so none is taken), or one that doesn't decode.
+ * The PEM is made again from the DER, never copied from the answer, so what the page checks
+ * (`derFingerprint`) and what it gives to save or copy are the same certificate, and nothing else
+ * the answer held goes with it.
  */
-export async function pemFingerprint(pem: string): Promise<string | null> {
-  const m = /-----BEGIN CERTIFICATE-----([A-Za-z0-9+/=\s]+)-----END CERTIFICATE-----/.exec(pem);
-  const subtle = (globalThis.crypto as { subtle?: SubtleCrypto } | undefined)?.subtle;
-  const body = m?.[1];
-  if (!body || !subtle) return null;
+export function rootCertificate(text: string): RootCertificate | { why: string } {
+  const blocks = text.match(/-----BEGIN CERTIFICATE-----/g)?.length ?? 0;
+  if (blocks === 0) return { why: "the answer holds no certificate" };
+  if (blocks > 1) return { why: `the answer holds ${blocks} certificates, not the one root` };
+  const body = /-----BEGIN CERTIFICATE-----([A-Za-z0-9+/=\s]+)-----END CERTIFICATE-----/.exec(text)?.[1]?.replace(/\s+/g, "");
+  if (!body) return { why: UNREADABLE };
+  let bin: string;
   try {
-    const bin = atob(body.replace(/\s+/g, ""));
-    const der = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) der[i] = bin.charCodeAt(i);
-    const hash = new Uint8Array(await subtle.digest("SHA-256", der));
+    bin = atob(body);
+  } catch {
+    return { why: UNREADABLE };
+  }
+  if (bin.length === 0) return { why: UNREADABLE };
+  const der = Uint8Array.from(bin, (ch) => ch.charCodeAt(0));
+  const lines = btoa(bin).match(/.{1,64}/g) ?? [];
+  return { der, pem: `-----BEGIN CERTIFICATE-----\n${lines.join("\n")}\n-----END CERTIFICATE-----\n` };
+}
+
+/**
+ * A certificate's fingerprint as core writes it (`SHA256:` and the lowercase hex SHA-256 of its
+ * DER). Null when the browser has no `crypto.subtle` here (a page served over plain HTTP).
+ */
+export async function derFingerprint(der: Uint8Array): Promise<string | null> {
+  const subtle = (globalThis.crypto as { subtle?: SubtleCrypto } | undefined)?.subtle;
+  if (!subtle) return null;
+  try {
+    const hash = new Uint8Array(await subtle.digest("SHA-256", new Uint8Array(der)));
     return `SHA256:${[...hash].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
   } catch {
     return null;
   }
+}
+
+/**
+ * The fingerprint of the one certificate a PEM text holds (`rootCertificate`). Null when it holds
+ * none, several or an unreadable one, or the browser can't compute it here.
+ */
+export async function pemFingerprint(pem: string): Promise<string | null> {
+  const root = rootCertificate(pem);
+  return "why" in root ? null : derFingerprint(root.der);
 }
 
 /** How often the LAN CA page reads the settings again while core's clock isn't synchronised (core sends no event when it is). */

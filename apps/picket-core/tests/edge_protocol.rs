@@ -2489,41 +2489,65 @@ async fn response_within(
     String::from_utf8_lossy(&got).into_owned()
 }
 
+/// Sends the rest of a [`partial_post`]'s body and reads its response.
+async fn finish_post(
+    mut post: tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
+    rest: &[u8],
+) -> String {
+    use tokio::io::AsyncWriteExt;
+    post.write_all(rest).await.unwrap();
+    post.flush().await.unwrap();
+    response_within(&mut post, Duration::from_secs(10)).await
+}
+
+/// Waits until core's CSR handler has read the first bytes of a body
+/// ([`picket_core::edge_api::api::CsrLimiter::notify_body_read`]).
+async fn body_read(read: &tokio::sync::Notify) {
+    tokio::time::timeout(Duration::from_secs(10), read.notified())
+        .await
+        .expect("core reads the CSR's body");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_csr_whose_key_was_replaced_or_edge_deleted_while_its_body_arrived_is_not_signed() {
     // api.md §1 Key change (#132): the key is checked again once a CSR's body is in, so a request
     // that began before the key change, then took its time over the body, gets no certificate.
+    // It is refused before the allowance: each registration's is exactly as it was.
     let c = common::start_core(plain()).await;
+    let csr = &c.state.edges.csr;
+    let per = picket_core::edge_api::api::CSR_PER_WINDOW;
     let a = FakeEdge::registered(&c, "edge-a").await;
     managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
     let body = csr_body("lan-dot").to_string().into_bytes();
-    let half = body.len() / 2;
+    let (head, rest) = body.split_at(body.len() / 2);
     let headers = "Content-Type: application/json\r\n";
-    // The same body, the key unchanged meanwhile: signed (the refusal below is the key's alone).
-    let mut post = partial_post(&a, "/v1/csr", headers, &body, half).await;
-    {
-        use tokio::io::AsyncWriteExt;
-        post.write_all(&body[half..]).await.unwrap();
-        post.flush().await.unwrap();
-    }
-    let r = response_within(&mut post, Duration::from_secs(10)).await;
+    // The same body, its first half read before the rest is sent, the key unchanged: signed (the
+    // refusal below is the key's alone), and one CSR of the registration's allowance taken.
+    let read = csr.notify_body_read();
+    let post = partial_post(&a, "/v1/csr", headers, &body, head.len()).await;
+    body_read(&read).await;
+    let r = finish_post(post, rest).await;
     assert!(r.starts_with("HTTP/1.1 200"), "signed: {r:?}");
     assert!(r.contains("BEGIN CERTIFICATE"), "{r:?}");
+    assert_eq!(csr.remaining(&a.id, &a.fingerprint), per - 1);
 
-    let mut post = partial_post(&a, "/v1/csr", headers, &body, half).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The key replaced once core has read part of the body.
+    let read = csr.notify_body_read();
+    let post = partial_post(&a, "/v1/csr", headers, &body, head.len()).await;
+    body_read(&read).await;
     let new = FakeEdge::new(&c, "edge-a");
     replace_key(&c, &a.id, &new.fingerprint).await;
-    {
-        use tokio::io::AsyncWriteExt;
-        post.write_all(&body[half..]).await.unwrap();
-        post.flush().await.unwrap();
-    }
-    let r = response_within(&mut post, Duration::from_secs(10)).await;
+    let r = finish_post(post, rest).await;
     assert!(r.starts_with("HTTP/1.1 403"), "refused: {r:?}");
     assert!(r.contains("this key is no longer registered"), "{r:?}");
     assert!(!r.contains("BEGIN CERTIFICATE"), "{r:?}");
-    // The edge's new key gets its certificate.
+    assert_eq!(
+        csr.remaining(&a.id, &a.fingerprint),
+        per - 1,
+        "refused before the allowance, not by the last check after signing"
+    );
+    assert_eq!(csr.remaining(&a.id, &new.fingerprint), per);
+    // The edge's new key gets its certificate, from an allowance of its own.
     let r = new
         .http
         .post(new.url("/v1/csr"))
@@ -2532,33 +2556,35 @@ async fn a_csr_whose_key_was_replaced_or_edge_deleted_while_its_body_arrived_is_
         .await
         .unwrap();
     assert_eq!(r.status(), 200);
+    assert_eq!(csr.remaining(&a.id, &new.fingerprint), per - 1);
 
-    // An edge deleted while the body arrived: the same.
+    // An edge deleted once core has read part of the body: the same.
     let d = FakeEdge::registered(&c, "edge-d").await;
     managed_listener(&c, "d-dot", &d.id, "192.168.1.2:853", "d.home.arpa").await;
     let body = csr_body("d-dot").to_string().into_bytes();
-    let mut post = partial_post(&d, "/v1/csr", headers, &body, half).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (head, rest) = body.split_at(body.len() / 2);
+    let read = csr.notify_body_read();
+    let post = partial_post(&d, "/v1/csr", headers, &body, head.len()).await;
+    body_read(&read).await;
     c.state
         .config
         .apply(EntityKind::Edge, Op::Delete(d.id.clone()), Actor::cli(), None)
         .await
         .unwrap();
-    {
-        use tokio::io::AsyncWriteExt;
-        post.write_all(&body[half..]).await.unwrap();
-        post.flush().await.unwrap();
-    }
-    let r = response_within(&mut post, Duration::from_secs(10)).await;
+    let r = finish_post(post, rest).await;
     assert!(r.starts_with("HTTP/1.1 403"), "refused: {r:?}");
     assert!(r.contains("this key is no longer registered"), "{r:?}");
+    assert_eq!(csr.remaining(&d.id, &d.fingerprint), per);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_csr_signed_as_its_key_was_replaced_or_edge_deleted_is_not_released() {
     // api.md §1 Key change (#132): the registration must still authorise the key when the LAN CA
-    // has signed; a change committed while the leaf was signed drops it.
+    // has signed; a change committed while the leaf was signed drops it. What the replaced key
+    // spent was its own registration's allowance, never the replacement's.
     let c = common::start_core(plain()).await;
+    let csr = &c.state.edges.csr;
+    let per = picket_core::edge_api::api::CSR_PER_WINDOW;
     let a = FakeEdge::registered(&c, "edge-a").await;
     managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
     let post = |e: &FakeEdge| {
@@ -2568,7 +2594,7 @@ async fn a_csr_signed_as_its_key_was_replaced_or_edge_deleted_is_not_released() 
             .send()
     };
     let new = FakeEdge::new(&c, "edge-a");
-    let pause = c.state.edges.csr.pause_after_signing();
+    let pause = csr.pause_after_signing();
     let change = async {
         tokio::time::timeout(Duration::from_secs(10), pause.reached.notified())
             .await
@@ -2581,9 +2607,11 @@ async fn a_csr_signed_as_its_key_was_replaced_or_edge_deleted_is_not_released() 
     assert_eq!(r.status(), 403);
     let v: Value = r.json().await.unwrap();
     assert_eq!(v["error"]["message"], "this key is no longer registered");
+    assert_eq!(csr.remaining(&a.id, &a.fingerprint), per - 1);
+    assert_eq!(csr.remaining(&a.id, &new.fingerprint), per);
 
     // The new key, its edge deleted while the leaf is signed: refused too.
-    let pause = c.state.edges.csr.pause_after_signing();
+    let pause = csr.pause_after_signing();
     let change = async {
         tokio::time::timeout(Duration::from_secs(10), pause.reached.notified())
             .await
@@ -2596,6 +2624,52 @@ async fn a_csr_signed_as_its_key_was_replaced_or_edge_deleted_is_not_released() 
         pause.resume.notify_one();
     };
     let (r, ()) = tokio::join!(post(&new), change);
+    let r = r.unwrap();
+    assert_eq!(r.status(), 403);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["error"]["message"], "this key is no longer registered");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_certificate_is_released_only_on_the_registration_core_db_has_committed() {
+    // api.md §1 Key change (#132): a commit refreshes the key registry just after it commits, so
+    // for a moment the registry still pins a key core.db no longer holds. The last check before a
+    // certificate is released reads core.db. The fixture is that moment held open: the key
+    // changed in core.db without the configuration store's commit hook, so the registry still
+    // pins the old key.
+    let c = common::start_core(plain()).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
+    let new = FakeEdge::new(&c, "edge-a");
+    let pause = c.state.edges.csr.pause_after_signing();
+    let change = async {
+        tokio::time::timeout(Duration::from_secs(10), pause.reached.notified())
+            .await
+            .expect("the CSR is signed");
+        let (id, fp) = (a.id.clone(), new.fingerprint.clone());
+        c.state
+            .db
+            .write(move |db| {
+                db.execute(
+                    "UPDATE edges SET key_sha256 = ?1 WHERE id = ?2",
+                    [fp, id],
+                )?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        assert!(
+            c.state.edges.hub.pins(&a.id, &a.fingerprint),
+            "the registry hasn't caught up with core.db"
+        );
+        pause.resume.notify_one();
+    };
+    let req = a
+        .http
+        .post(a.url("/v1/csr"))
+        .json(&csr_body("lan-dot"))
+        .send();
+    let (r, ()) = tokio::join!(req, change);
     let r = r.unwrap();
     assert_eq!(r.status(), 403);
     let v: Value = r.json().await.unwrap();

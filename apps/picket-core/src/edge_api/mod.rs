@@ -7,7 +7,8 @@
 //!   registered edge's name (core.md §4).
 //! - Every request is checked against the registry again, so a key replaced or an edge deleted
 //!   while its connection is open is refused from then on (api.md §1 Key change); a CSR is
-//!   checked again once its body is in and after it is signed ([`pinned`]).
+//!   checked again once its body is in ([`pinned`]), and its certificate is released only while
+//!   core.db still registers the key ([`crate::edges::holds_key`]).
 //! - The edge API (api.md §2): `GET /v1/session` ([`session`]), `POST /v1/logs` and
 //!   `POST /v1/csr` ([`api`]), and the `objects` bucket ([`objects`]).
 
@@ -291,7 +292,8 @@ async fn still_pinned(
 
 /// True while the registry still pins `peer`'s key to its edge (api.md §1 Key change). A
 /// request checks again before it acts when it may have waited since [`still_pinned`] (a CSR's
-/// body and signing, [`api::csr`]).
+/// body, [`api::csr`]). The registry follows a commit just after it commits, so what must not
+/// outlive a key change by even that moment reads core.db instead ([`crate::edges::holds_key`]).
 async fn pinned(state: &SharedState, peer: &EdgePeer) -> bool {
     // The pin and the stale mark read as one registry (`Hub::vouched`).
     match state.edges.hub.vouched(&peer.fingerprint) {

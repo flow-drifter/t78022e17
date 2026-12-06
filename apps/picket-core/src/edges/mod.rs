@@ -632,6 +632,27 @@ pub async fn by_key(db: &Db, key: &str) -> CoreResult<Option<(String, String)>> 
     .await
 }
 
+/// True when core.db has `edge` registered with `key` as committed now. Read from the database,
+/// never from the hub's registry: a commit refreshes that only after it has committed, so for a
+/// moment it may still vouch for a key the commit replaced. The edge API's last check before it
+/// hands out what a key change must stop (a signed certificate; api.md §1 Key change).
+pub async fn holds_key(db: &Db, edge: &str, key: &str) -> CoreResult<bool> {
+    let key = normalize_key(key)?;
+    let edge = edge.to_string();
+    db.read(move |c| {
+        Ok::<_, CoreError>(
+            c.query_row(
+                "SELECT 1 FROM edges WHERE id = ?1 AND key_sha256 = ?2",
+                [edge, key],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some(),
+        )
+    })
+    .await
+}
+
 /// The edge whose name an unknown key's certificate claims (`edge_key_mismatch`, core.md §4).
 pub async fn by_name(db: &Db, name: &str) -> CoreResult<Option<String>> {
     let name = name.to_string();

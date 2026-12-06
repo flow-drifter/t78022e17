@@ -2,7 +2,7 @@
 //! with the matching status.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Extension;
@@ -178,19 +178,80 @@ fn clock_refusal() -> Response {
     )
 }
 
-/// Per-edge CSR admission (fixed windows).
+/// CSR admission per registration: an edge and the key it is registered with (fixed windows). A
+/// replacement key starts with an allowance of its own, so nothing the replaced key's requests
+/// did, before the change or while it committed, spends it (api.md §1 Key change).
 #[derive(Default)]
 pub struct CsrLimiter {
-    edges: Mutex<HashMap<String, (tokio::time::Instant, u32)>>,
-    signed_pause: Mutex<Option<std::sync::Arc<crate::logs::analysis::Pause>>>,
+    windows: Mutex<HashMap<(String, String), (tokio::time::Instant, u32)>>,
+    body_read: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    signed_pause: Mutex<Option<Arc<crate::logs::analysis::Pause>>>,
 }
 
 impl CsrLimiter {
-    /// Tests: the next CSR signed signals `reached` and waits for `resume` before its key is
-    /// checked again ([`csr`]).
+    /// Takes one CSR from the allowance of `edge` registered with `key`; false once it is spent
+    /// for this window.
+    pub fn admit(&self, edge: &str, key: &str) -> bool {
+        let now = tokio::time::Instant::now();
+        let Ok(mut m) = self.windows.lock() else {
+            return false;
+        };
+        if m.len() > 4096 {
+            m.retain(|_, (t, _)| now.duration_since(*t) < CSR_WINDOW);
+        }
+        let e = m.entry((edge.to_string(), key.to_string())).or_insert((now, 0));
+        if now.duration_since(e.0) >= CSR_WINDOW {
+            *e = (now, 0);
+        }
+        e.1 += 1;
+        e.1 <= CSR_PER_WINDOW
+    }
+
+    /// The CSRs `edge` registered with `key` may still have signed in the current window.
+    pub fn remaining(&self, edge: &str, key: &str) -> u32 {
+        let now = tokio::time::Instant::now();
+        let Ok(m) = self.windows.lock() else {
+            return 0;
+        };
+        match m.get(&(edge.to_string(), key.to_string())) {
+            Some((start, n)) if now.duration_since(*start) < CSR_WINDOW => CSR_PER_WINDOW.saturating_sub(*n),
+            _ => CSR_PER_WINDOW,
+        }
+    }
+
+    /// Tests: the next CSR notifies the returned `Notify` once [`csr`] has read the first bytes
+    /// of its body.
     #[doc(hidden)]
-    pub fn pause_after_signing(&self) -> std::sync::Arc<crate::logs::analysis::Pause> {
-        let p = std::sync::Arc::new(crate::logs::analysis::Pause::default());
+    pub fn notify_body_read(&self) -> Arc<tokio::sync::Notify> {
+        let n = Arc::new(tokio::sync::Notify::new());
+        if let Ok(mut g) = self.body_read.lock() {
+            *g = Some(n.clone());
+        }
+        n
+    }
+
+    /// The body [`csr`] reads: as it came, or, when a test waits for it
+    /// ([`CsrLimiter::notify_body_read`]), saying when its first bytes are read.
+    fn watched(&self, body: Body) -> Body {
+        let Some(n) = self.body_read.lock().ok().and_then(|mut g| g.take()) else {
+            return body;
+        };
+        let mut first = Some(n);
+        Body::new(http_body_util::BodyExt::map_frame(body, move |f| {
+            if f.is_data()
+                && let Some(n) = first.take()
+            {
+                n.notify_one();
+            }
+            f
+        }))
+    }
+
+    /// Tests: the next CSR signed signals `reached` and waits for `resume` before its
+    /// registration is read for the last time ([`csr`]).
+    #[doc(hidden)]
+    pub fn pause_after_signing(&self) -> Arc<crate::logs::analysis::Pause> {
+        let p = Arc::new(crate::logs::analysis::Pause::default());
         if let Ok(mut g) = self.signed_pause.lock() {
             *g = Some(p.clone());
         }
@@ -203,22 +264,6 @@ impl CsrLimiter {
             p.reached.notify_one();
             p.resume.notified().await;
         }
-    }
-
-    pub fn admit(&self, edge: &str) -> bool {
-        let now = tokio::time::Instant::now();
-        let Ok(mut m) = self.edges.lock() else {
-            return false;
-        };
-        if m.len() > 4096 {
-            m.retain(|_, (t, _)| now.duration_since(*t) < CSR_WINDOW);
-        }
-        let e = m.entry(edge.to_string()).or_insert((now, 0));
-        if now.duration_since(e.0) >= CSR_WINDOW {
-            *e = (now, 0);
-        }
-        e.1 += 1;
-        e.1 <= CSR_PER_WINDOW
     }
 }
 
@@ -254,14 +299,18 @@ pub fn listener_sans(l: &crate::config::model::ListenerDef) -> Option<(Vec<Strin
 /// CA only for a managed listener assigned to the requesting edge (else `403`), with the subject
 /// and SANs from that listener's config; the CSR supplies only the public key, its signature
 /// checked. A leaf whose names or IPs would cover core's own is refused too, and nothing is signed
-/// while core's wall clock isn't synchronised (`503`). The key is checked again once the body is
-/// in (before the edge's CSR budget) and after signing, so a key replaced or its edge deleted
-/// while the request was pending gets no certificate (`403`; api.md §1 Key change).
+/// while core's wall clock isn't synchronised (`503`). A key replaced or its edge deleted while
+/// the request was pending gets no certificate (`403`; api.md §1 Key change): the registry is
+/// asked again once the body is in, so such a request isn't signed, and the certificate is
+/// released only when core.db, as committed then, still registers the key for the edge
+/// ([`crate::edges::holds_key`]). Each registration (edge and key) has its own CSR allowance
+/// ([`CsrLimiter`]).
 pub async fn csr(
     State(state): State<SharedState>,
     Extension(peer): Extension<EdgePeer>,
     body: Body,
 ) -> Response {
+    let body = state.edges.csr.watched(body);
     let bytes = match tokio::time::timeout(BODY_DEADLINE, axum::body::to_bytes(body, MAX_CSR_BODY)).await {
         Ok(Ok(b)) => b,
         Ok(Err(_)) => {
@@ -280,7 +329,9 @@ pub async fn csr(
         }
     };
     // The body may have taken up to BODY_DEADLINE since `still_pinned` let the request in: a key
-    // replaced or deleted meanwhile is refused here, before it spends the edge's CSR budget.
+    // replaced or deleted meanwhile is refused here, before anything is signed or counted. The
+    // registry may lag a commit for a moment; the release below reads core.db, and the allowance
+    // is the registration's own, so that moment neither releases nor costs a replacement anything.
     if !super::pinned(&state, &peer).await {
         return key_gone();
     }
@@ -301,7 +352,7 @@ pub async fn csr(
     if !state.clock.synced() {
         return clock_refusal();
     }
-    if !state.edges.csr.admit(&peer.edge_id) {
+    if !state.edges.csr.admit(&peer.edge_id, &peer.fingerprint) {
         return error(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limited",
@@ -353,13 +404,22 @@ pub async fn csr(
     match signed {
         Ok(None) => clock_refusal(),
         Ok(Some(Ok(cert))) => {
-            // The registration must still authorise the key when the certificate is released: a
-            // key change or deletion committed while the listener was looked up or the leaf was
-            // signed drops it (api.md §1 Key change).
+            // The registration must still authorise the key when the certificate is released,
+            // as core.db has it committed (not the registry, which a commit refreshes only after
+            // it commits): a key change or deletion committed before this read drops it (api.md
+            // §1 Key change). A read on a reader connection: signing stays off the writer, and the
+            // read sees every commit made before it starts.
             state.edges.csr.paused_after_signing().await;
-            if !super::pinned(&state, &peer).await {
-                tracing::info!(edge = %peer.edge_id, listener = %req.listener, "listener certificate dropped: the key is no longer registered");
-                return key_gone();
+            match crate::edges::holds_key(&state.db, &peer.edge_id, &peer.fingerprint).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::info!(edge = %peer.edge_id, listener = %req.listener, "listener certificate dropped: the key is no longer registered");
+                    return key_gone();
+                }
+                Err(e) => {
+                    tracing::warn!(edge = %peer.edge_id, error = %e, "listener certificate dropped: its registration can't be read");
+                    return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "retry later");
+                }
             }
             // What the listener serves shows once the edge reports it (`cert_roots`,
             // lanca::rotation), not when core signs: the edge may never install it.
