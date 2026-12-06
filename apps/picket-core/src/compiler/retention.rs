@@ -214,8 +214,11 @@ impl RetentionHook for BundleRetention {
                         let mut st = tx.prepare(
                             "SELECT bundle_id, head_id FROM bundle_versions
                              WHERE coalesce(last_used_at, superseded_at, published_at) < ?1
-                               AND NOT EXISTS (SELECT 1 FROM bundle_builds b WHERE b.bundle_id = bundle_versions.bundle_id
-                                                 AND b.head_id = bundle_versions.head_id)
+                               AND NOT EXISTS (SELECT 1 FROM bundle_builds b
+                                                 JOIN bundles bn ON bn.id = b.bundle_id
+                                                 WHERE b.bundle_id = bundle_versions.bundle_id
+                                                   AND b.head_id = bundle_versions.head_id
+                                                   AND json_extract(b.state_json, '$.incarnation') = bn.incarnation)
                                AND NOT EXISTS (SELECT 1 FROM edge_pins p WHERE p.kind = 'bundle'
                                                  AND p.target = bundle_versions.bundle_id AND p.id = bundle_versions.head_id)
                              LIMIT ?2",
@@ -296,7 +299,10 @@ fn stamp_in_use(
     )?;
     tx.execute(
         "UPDATE bundle_versions SET last_used_at = ?1 WHERE EXISTS (SELECT 1 FROM bundle_builds b
-           WHERE b.bundle_id = bundle_versions.bundle_id AND b.head_id = bundle_versions.head_id)",
+           JOIN bundles bn ON bn.id = b.bundle_id
+           WHERE b.bundle_id = bundle_versions.bundle_id
+             AND b.head_id = bundle_versions.head_id
+             AND json_extract(b.state_json, '$.incarnation') = bn.incarnation)",
         [now],
     )?;
     tx.execute(

@@ -91,9 +91,10 @@ pub fn coverage_rows(
         params![bundle, lo, hi],
         |r| r.get(0),
     )?;
-    let has_build = c
-        .prepare("SELECT 1 FROM bundle_versions WHERE bundle_id = ?1 LIMIT 1")?
-        .exists([bundle])?;
+    // Current trial coverage requires a live head for the bundle's current incarnation;
+    // historical `bundle_versions` rows stay available for history/replay without marking a
+    // never-built replacement complete.
+    let has_build = current_head(c, bundle)?.is_some();
     // The newest change of the profile that put the bundle on its trial list.
     let mut st = c.prepare(
         "SELECT at, diff_json FROM config_changes WHERE entity = 'profile' AND entity_id = ?1 ORDER BY id DESC LIMIT ?2",

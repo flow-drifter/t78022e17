@@ -294,21 +294,24 @@ async fn bundle_status(
         return Err(ApiError::not_found("no such bundle"));
     }
     let b = id.clone();
-    let (status, shards, ip_shards, dry_run, safety_checks) = s
+    let Some((status, shards, ip_shards, dry_run, safety_checks)) = s
         .db
         .read(move |c| {
             let def = &model.bundles[&b];
-            let inc = super::store::incarnation(c, &b)?;
+            let Some(inc) = super::store::incarnation(c, &b)? else {
+                // Deleted between the cached model snapshot and the DB read: never leak a leftover row.
+                return Ok::<_, anyhow::Error>(None);
+            };
             let row = super::store::build_row(c, &b)?;
             let stale_row = row
                 .as_ref()
-                .is_some_and(|r| !super::store::row_matches_incarnation(&r.state, inc));
+                .is_some_and(|r| !super::store::row_matches_incarnation(&r.state, Some(inc)));
             let open_alerts: i64 = c.query_row(
                 "SELECT count(*) FROM alerts WHERE state = 'open' AND bundle_id = ?1",
                 [&b],
                 |r| r.get(0),
             )?;
-            let status = super::status_from_row(def, inc, row.as_ref(), building.contains(&b), open_alerts);
+            let status = super::status_from_row(def, Some(inc), row.as_ref(), building.contains(&b), open_alerts);
             let has_live_shards = !stale_row && row.as_ref().is_some_and(|r| r.head_id.is_some());
             let (shards, ips) = if !has_live_shards {
                 (Vec::new(), Vec::new())
@@ -352,9 +355,12 @@ async fn bundle_status(
             };
             let dry = super::tier::last_dry_run(c, &b)?;
             let checks = super::warn::safety_checks(c, &model, &b, &building)?;
-            Ok::<_, anyhow::Error>((status, shards, ips, dry, checks))
+            Ok::<_, anyhow::Error>(Some((status, shards, ips, dry, checks)))
         })
-        .await?;
+        .await?
+    else {
+        return Err(ApiError::not_found("no such bundle"));
+    };
     let edges = crate::edges::rollout::fleet(&s)
         .await?
         .edges

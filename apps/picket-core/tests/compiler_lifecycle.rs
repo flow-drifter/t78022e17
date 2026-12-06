@@ -1036,9 +1036,9 @@ async fn bundle_status_distinguishes_identical_refailures_and_overlapping_defini
 }
 
 /// Covers end-to-end hardening from normal durable/route entry points:
-/// - pre-upgrade base-version `bundle_builds` rows (missing `incarnation`) keep valid heads and
-///   domain/IP shards on startup, while a replacement request never stamps the new incarnation on
-///   an unowned or deleted old bundle's head/shards;
+/// - pre-upgrade base-version `bundle_builds` rows (missing `incarnation`) have no durable owner
+///   proof and conservatively rebuild on startup, while a replacement request never stamps the new
+///   incarnation on an unowned or deleted old bundle's head/shards;
 /// - coalesced delete+recreate where the replacement builds automatically as a headless
 ///   `reference` bundle clears old `bundle_shards` / `bundle_ip_shards` on commit;
 /// - a panicked `BuildJob` durably records its failed `Build now` outcome and retries cleanly;
@@ -1103,11 +1103,16 @@ async fn hardened_incarnation_legacy_headless_panic_and_duration_bounds() {
     .await;
     idle(&c).await;
 
-    // Startup recovery backfilled `inc1` on the valid base row without discarding head or shards.
+    // Startup recovery leaves unowned legacy rows unowned (no synthetic owner) and conservatively
+    // rebuilds `b` cleanly under its live incarnation `inc1` with fresh head and shards.
     let (_, st_base) = get(&c, "/bundles/b/status").await;
     assert_eq!(st_base["status"], "ok", "{st_base}");
     assert_eq!(st_base["incarnation"].as_str(), Some(inc1.as_str()), "{st_base}");
-    assert_eq!(st_base["head"].as_str(), Some(h1.as_str()), "{st_base}");
+    assert_eq!(st_base["attempt"].as_u64(), Some(1), "{st_base}");
+    assert!(
+        st_base["head"].as_str().is_some(),
+        "rebuilt head present (was {h1}): {st_base}"
+    );
     assert!(!st_base["shards"].as_array().expect("base shards").is_empty());
     assert!(
         !st_base["ip_shards"]
@@ -1500,9 +1505,10 @@ async fn hardened_incarnation_legacy_headless_panic_and_duration_bounds() {
     );
 }
 
-/// Tests pre-upgrade (`c3df720`) base-DB migration, incarnation-scoped edge publication & head
-/// lookups, surviving DNS `lookup_scope`, orphan shard cleanup on headless builds, and
-/// unidentified setup-read retry without attributing a terminal failure to a freshly recreated bundle.
+/// Tests pre-upgrade (`c3df720`) base-DB upgrade under clock rollback & pruned journal prefixes,
+/// incarnation-scoped edge publication/budget/trial-coverage/retention/status-deletion gating,
+/// surviving DNS `lookup_scope` semantics, headless orphan shard retirement, and early setup-read
+/// retry preserving compaction work without contaminating a new bundle owner.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pre_upgrade_base_db_migration_publication_and_setup_read_retry() {
     let time = ManualTime::new();
@@ -1515,48 +1521,39 @@ async fn pre_upgrade_base_db_migration_publication_and_setup_read_retry() {
     save(&c, "g", "||g.example^\n||198.51.100.2^\n").await;
     idle(&c).await;
 
-    // Create base bundles covering every shape:
-    // - retained block, DNS lookup_scope (legitimately has an edge head!), and headless reference;
-    // - pre-upgrade recreated block, allow, reference, and browser-only (identical definitions);
-    // - pruned/ambiguous block (no retained lifecycle evidence).
+    // 1. Build base bundles on a simulated `c3df720` clock (+1h ahead of wall clock so later
+    //    real-clock delete+recreate simulates a clock rollback where `built_at > create_at`).
+    time.advance(std::time::Duration::from_secs(3600));
     let defs: &[(&str, serde_json::Value)] = &[
         (
-            "b-ret-block",
-            json!({"id": "b-ret-block", "name": "RetBlock", "feeds": [{"feed": "f"}]}),
+            "b-rollback",
+            json!({"id": "b-rollback", "name": "Rollback", "feeds": [{"feed": "f"}]}),
         ),
         (
-            "b-ret-scope",
-            json!({"id": "b-ret-scope", "name": "RetScope", "purpose": "lookup_scope", "feeds": [{"feed": "f", "rule_types": ["dns"]}]}),
+            "b-pruned",
+            json!({"id": "b-pruned", "name": "Pruned", "feeds": [{"feed": "f"}]}),
         ),
         (
-            "b-ret-ref",
-            json!({"id": "b-ret-ref", "name": "RetRef", "purpose": "reference", "feeds": [{"feed": "f"}]}),
+            "b-missing",
+            json!({"id": "b-missing", "name": "Missing", "feeds": [{"feed": "f"}]}),
         ),
         (
-            "b-rec-block",
-            json!({"id": "b-rec-block", "name": "RecBlock", "feeds": [{"feed": "f"}]}),
+            "b-scope",
+            json!({"id": "b-scope", "name": "Scope", "purpose": "lookup_scope", "feeds": [{"feed": "f", "rule_types": ["dns"]}]}),
+        ),
+        (
+            "b-headless",
+            json!({"id": "b-headless", "name": "Headless", "purpose": "reference", "feeds": [{"feed": "f"}]}),
         ),
         (
             "b-rec-allow",
             json!({"id": "b-rec-allow", "name": "RecAllow", "purpose": "allow", "feeds": [{"feed": "f"}]}),
         ),
         (
-            "b-rec-ref",
-            json!({"id": "b-rec-ref", "name": "RecRef", "purpose": "reference", "feeds": [{"feed": "f"}]}),
-        ),
-        (
             "b-rec-browser",
             json!({"id": "b-rec-browser", "name": "RecBrowser", "feeds": [{"feed": "f", "rule_types": ["browser"]}]}),
         ),
-        (
-            "b-pruned",
-            json!({"id": "b-pruned", "name": "Pruned", "feeds": [{"feed": "f"}]}),
-        ),
     ];
-    // Move ManualTime ahead of the real-clock `config_changes` creation stamps BEFORE creating
-    // the base bundles so their initial builds (which may start immediately on POST/PUT) stamp
-    // `built_at >= config_changes.at` just as production clocks do.
-    time.advance(std::time::Duration::from_secs(60));
     for (id, body) in defs {
         put_entity(&c, "bundles", id, body.clone()).await;
     }
@@ -1565,52 +1562,32 @@ async fn pre_upgrade_base_db_migration_publication_and_setup_read_retry() {
     }
     idle(&c).await;
 
-    let (_, st_ret_block_0) = get(&c, "/bundles/b-ret-block/status").await;
-    let (_, st_ret_scope_0) = get(&c, "/bundles/b-ret-scope/status").await;
-    let (_, st_ret_ref_0) = get(&c, "/bundles/b-ret-ref/status").await;
-    let h_ret_block_0 = st_ret_block_0["head"]
-        .as_str()
-        .expect("ret-block head")
-        .to_string();
-    let t_ret_block_0 = st_ret_block_0["built_at"]
-        .as_str()
-        .expect("ret-block built_at")
-        .to_string();
-    let h_ret_scope_0 = st_ret_scope_0["head"]
-        .as_str()
-        .expect("DNS lookup_scope head")
-        .to_string();
-    let t_ret_scope_0 = st_ret_scope_0["built_at"]
-        .as_str()
-        .expect("ret-scope built_at")
-        .to_string();
-    let t_ret_ref_0 = st_ret_ref_0["built_at"]
-        .as_str()
-        .expect("ret-ref built_at")
-        .to_string();
-    assert_eq!(st_ret_ref_0["head"], serde_json::Value::Null);
-
     let mut before_built_at = std::collections::BTreeMap::new();
-    for id in [
-        "b-rec-block",
-        "b-rec-allow",
-        "b-rec-ref",
-        "b-rec-browser",
-        "b-pruned",
-    ] {
+    let mut before_heads = std::collections::BTreeMap::new();
+    for (id, _) in defs {
         let (_, st) = get(&c, &format!("/bundles/{id}/status")).await;
         before_built_at.insert(
-            id.to_string(),
+            (*id).to_string(),
             st["built_at"].as_str().expect("built_at").to_string(),
         );
+        if let Some(h) = st["head"].as_str() {
+            before_heads.insert((*id).to_string(), h.to_string());
+        }
     }
+    assert!(
+        before_heads.contains_key("b-scope"),
+        "DNS lookup_scope builds an edge head"
+    );
+    assert!(!before_heads.contains_key("b-headless"), "reference is headless");
 
-    // Snapshot DB and mutate it offline to simulate an actual `c3df720` database at upgrade time:
-    // - strip `$.incarnation` from every `bundle_builds.state_json` (and reset attempt=0 as on c3df720);
-    // - seed orphan domain/IP shard rows on headless `b-ret-ref`;
-    // - simulate pre-upgrade delete+recreate with IDENTICAL definitions for all four `b-rec-*`
-    //   bundles (recording delete + create strictly after `built_at` and assigning new incarnations);
-    // - prune `config_changes` rows for `b-pruned` (ambiguous lifecycle evidence).
+    // Snapshot DB and mutate it offline to reproduce an actual `c3df720` database at upgrade time:
+    // - strip `$.incarnation` and `$.attempt` from every `bundle_builds.state_json`;
+    // - perform pre-upgrade delete+recreate with IDENTICAL definitions on `b-rollback`, `b-pruned`,
+    //   `b-missing`, `b-rec-allow`, and `b-rec-browser` via `config::change::apply` (real wall
+    //   clock is ~1h earlier than `built_at`, reproducing clock rollback);
+    // - prune `config_changes` on `b-pruned` to retain ONLY the last `"create"` row (single create,
+    //   zero deletes), and delete all `config_changes` on `b-missing`;
+    // - seed orphan domain/IP shard rows on headless `b-headless`.
     c.stop.cancel();
     let dir = tempfile::tempdir().unwrap();
     common::snapshot_dir(c.dir.path(), dir.path());
@@ -1618,56 +1595,123 @@ async fn pre_upgrade_base_db_migration_publication_and_setup_read_retry() {
     drop(c);
     {
         let db_path = dir.path().join("core.db");
-        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let mut conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.execute(
             "UPDATE bundle_builds SET state_json = json_remove(state_json, '$.incarnation', '$.attempt')",
+            [],
+        )
+        .unwrap();
+        for &(id, ref body) in defs {
+            if matches!(
+                id,
+                "b-rollback" | "b-pruned" | "b-missing" | "b-rec-allow" | "b-rec-browser"
+            ) {
+                let old_inc = picket_core::compiler::store::incarnation(&conn, id).unwrap();
+                let tx = conn.transaction().unwrap();
+                picket_core::config::change::apply(
+                    &tx,
+                    picket_core::config::model::EntityKind::Bundle,
+                    picket_core::config::change::Op::Delete(id.into()),
+                    &picket_core::config::change::Actor::cli(),
+                    None,
+                )
+                .unwrap();
+                tx.commit().unwrap();
+                let tx = conn.transaction().unwrap();
+                picket_core::config::change::apply(
+                    &tx,
+                    picket_core::config::model::EntityKind::Bundle,
+                    picket_core::config::change::Op::Create(body.clone()),
+                    &picket_core::config::change::Actor::cli(),
+                    None,
+                )
+                .unwrap();
+                tx.commit().unwrap();
+                assert_ne!(
+                    old_inc,
+                    picket_core::compiler::store::incarnation(&conn, id).unwrap()
+                );
+                // Re-strip `$.incarnation` to simulate actual `c3df720` delete/recreate (which did not seal).
+                conn.execute(
+                    "UPDATE bundle_builds SET state_json = json_remove(state_json, '$.incarnation') WHERE bundle_id = ?1",
+                    [id],
+                )
+                .unwrap();
+            }
+        }
+        // Retention pruned the old lifecycle prefix on `b-pruned`, leaving only its last `create`.
+        let last_pruned_id: i64 = conn
+            .query_row(
+                "SELECT max(id) FROM config_changes WHERE entity = 'bundle' AND entity_id = 'b-pruned'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "DELETE FROM config_changes WHERE entity = 'bundle' AND entity_id = 'b-pruned' AND id < ?1",
+            [last_pruned_id],
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM config_changes WHERE entity = 'bundle' AND entity_id = 'b-missing'",
             [],
         )
         .unwrap();
         conn.execute(
             "INSERT INTO bundle_shards(bundle_id, part, shard, prefix, prefix_bits, base_blake3, base_seq, seq,
                 overlay_bytes, created_at, keys, mem_bytes, disk_bytes, overlay_entries, deltas, overlay_key_bytes)
-             VALUES ('b-ret-ref', 'hot', 0, 0, 0, 'deadbeef', 1, 1, 0, '2026-12-01T00:00:00Z', 1, 1, 0, 0, 0, 0)",
+             VALUES ('b-headless', 'hot', 0, 0, 0, 'deadbeef', 1, 1, 0, '2026-12-01T00:00:00Z', 1, 1, 0, 0, 0, 0)",
             [],
         )
         .unwrap();
         conn.execute(
             "INSERT INTO bundle_ip_shards(bundle_id, ip_shard, base_blake3, base_seq, seq, overlay_bytes,
                 created_at, runs, mem_bytes, overlay_entries, deltas)
-             VALUES ('b-ret-ref', 'v4/10', 'deadbeef', 1, 1, 0, '2026-12-01T00:00:00Z', 1, 1, 0, 0)",
+             VALUES ('b-headless', 'v4/10', 'deadbeef', 1, 1, 0, '2026-12-01T00:00:00Z', 1, 1, 0, 0)",
             [],
         )
         .unwrap();
-        // Advance simulated clock past the initial builds so the pre-upgrade delete/recreate
-        // journal timestamps are strictly newer than the prior builds' `built_at`.
-        time.advance(std::time::Duration::from_secs(5));
-        let after_build_ts = picket_core::util::ts(&time.now());
-        for (i, id) in ["b-rec-block", "b-rec-allow", "b-rec-ref", "b-rec-browser"]
-            .into_iter()
-            .enumerate()
-        {
-            let new_inc = 777_000_i64 + i as i64;
-            conn.execute(
-                "UPDATE bundles SET incarnation = ?2 WHERE id = ?1",
-                rusqlite::params![id, new_inc],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO config_changes(at, entity, entity_id, diff_json) VALUES (?1, 'bundle', ?2, '{\"op\":\"delete\"}')",
-                rusqlite::params![after_build_ts, id],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO config_changes(at, entity, entity_id, diff_json) VALUES (?1, 'bundle', ?2, '{\"op\":\"create\"}')",
-                rusqlite::params![after_build_ts, id],
-            )
-            .unwrap();
+
+        // Offline pre-startup checks on the actual `c3df720` DB:
+        // - no unowned legacy row is exposed as a current head, published head, overlay part, or
+        //   live trial build (even though historical `bundle_versions` rows exist for replay!);
+        // - a deletion race between model read and incarnation read (`inc == None`) never passes
+        //   `row_matches_incarnation`.
+        let published = picket_core::edges::publish::current_bundle_heads(&conn).unwrap();
+        assert!(
+            published.is_empty(),
+            "unowned c3df720 rows must not publish before conservative rebuild: {published:?}"
+        );
+        let now_real = jiff::Timestamp::now();
+        let from = now_real - jiff::SignedDuration::from_hours(24);
+        let to = now_real + jiff::SignedDuration::from_hours(24);
+        for &(id, _) in defs {
+            assert_eq!(
+                picket_core::compiler::store::current_head(&conn, id).unwrap(),
+                None,
+                "{id} must not expose unowned legacy head"
+            );
+            let cov = picket_core::logs::trial::coverage_rows(&conn, "p", id, from, to).unwrap();
+            assert!(
+                !cov.has_build,
+                "historical bundle_versions must not make trial coverage complete for unowned {id}"
+            );
         }
-        conn.execute(
-            "DELETE FROM config_changes WHERE entity = 'bundle' AND entity_id = 'b-pruned'",
-            [],
-        )
-        .unwrap();
+        {
+            let tx = conn.transaction().unwrap();
+            tx.execute("DELETE FROM bundles WHERE id = 'b-missing'", [])
+                .unwrap();
+            let inc = picket_core::compiler::store::incarnation(&tx, "b-missing").unwrap();
+            assert_eq!(inc, None);
+            let leftover = picket_core::compiler::store::build_row(&tx, "b-missing")
+                .unwrap()
+                .unwrap();
+            assert!(
+                !picket_core::compiler::store::row_matches_incarnation(&leftover.state, inc),
+                "deletion between model and incarnation read must reject leftover bundle_builds row"
+            );
+            tx.rollback().unwrap();
+        }
     }
 
     // Advance clock before restart so rebuilt `built_at` timestamps are strictly newer than prior builds.
@@ -1684,41 +1728,42 @@ async fn pre_upgrade_base_db_migration_publication_and_setup_read_retry() {
     .await;
     idle(&c).await;
 
-    // Retained valid bundles kept their heads/timestamps without needless rebuilds, including
-    // DNS `lookup_scope`, while headless `b-ret-ref`'s orphan shards were cleared atomically.
-    let (_, st_ret_block_1) = get(&c, "/bundles/b-ret-block/status").await;
-    assert_eq!(st_ret_block_1["head"].as_str(), Some(h_ret_block_0.as_str()));
-    assert_eq!(st_ret_block_1["built_at"].as_str(), Some(t_ret_block_0.as_str()));
-    assert_eq!(
-        st_ret_block_1["attempt"].as_u64(),
-        Some(0),
-        "valid retained block did not needlessly rebuild"
+    // Every unowned legacy bundle (including clock-rollback `b-rollback`, pruned single-create
+    // `b-pruned`, missing journal `b-missing`, DNS `lookup_scope`, headless `reference`, allow,
+    // and browser-only) conservatively rebuilt fresh under its live incarnation.
+    for (id, _) in defs {
+        let (_, st) = get(&c, &format!("/bundles/{id}/status")).await;
+        assert_eq!(st["status"], "ok", "{id}: {st}");
+        assert_eq!(
+            st["attempt"].as_u64(),
+            Some(1),
+            "{id} rebuilt conservatively: {st}"
+        );
+        assert_ne!(
+            st["built_at"].as_str(),
+            Some(before_built_at[*id].as_str()),
+            "{id} must have a fresh post-upgrade build timestamp: {st}"
+        );
+    }
+    let (_, st_scope_1) = get(&c, "/bundles/b-scope/status").await;
+    assert!(
+        st_scope_1["head"].as_str().is_some(),
+        "DNS lookup_scope preserves edge-bundle head semantics after rebuild: {st_scope_1}"
     );
-
-    let (_, st_ret_scope_1) = get(&c, "/bundles/b-ret-scope/status").await;
-    assert_eq!(
-        st_ret_scope_1["head"].as_str(),
-        Some(h_ret_scope_0.as_str()),
-        "DNS lookup_scope head survived"
-    );
-    assert_eq!(st_ret_scope_1["built_at"].as_str(), Some(t_ret_scope_0.as_str()));
-    assert_eq!(st_ret_scope_1["attempt"].as_u64(), Some(0));
-
-    let (_, st_ret_ref_1) = get(&c, "/bundles/b-ret-ref/status").await;
-    assert_eq!(st_ret_ref_1["built_at"].as_str(), Some(t_ret_ref_0.as_str()));
-    assert_eq!(st_ret_ref_1["attempt"].as_u64(), Some(0));
-    let ref_orphan_shards: (i64, i64) = c
+    let (_, st_headless_1) = get(&c, "/bundles/b-headless/status").await;
+    assert_eq!(st_headless_1["head"], serde_json::Value::Null);
+    let headless_orphans: (i64, i64) = c
         .state
         .db
         .read(|db| {
             Ok::<_, anyhow::Error>((
                 db.query_row(
-                    "SELECT count(*) FROM bundle_shards WHERE bundle_id = 'b-ret-ref'",
+                    "SELECT count(*) FROM bundle_shards WHERE bundle_id = 'b-headless'",
                     [],
                     |r| r.get(0),
                 )?,
                 db.query_row(
-                    "SELECT count(*) FROM bundle_ip_shards WHERE bundle_id = 'b-ret-ref'",
+                    "SELECT count(*) FROM bundle_ip_shards WHERE bundle_id = 'b-headless'",
                     [],
                     |r| r.get(0),
                 )?,
@@ -1727,34 +1772,17 @@ async fn pre_upgrade_base_db_migration_publication_and_setup_read_retry() {
         .await
         .unwrap();
     assert_eq!(
-        ref_orphan_shards,
+        headless_orphans,
         (0, 0),
-        "orphan shards on retained headless reference were cleared"
+        "headless reference orphan shards were retired"
     );
+    let metric_rows_after = picket_core::metrics::export::bundle_rows(&c.state).await.unwrap();
+    assert!(metric_rows_after.iter().any(|r| r.bundle == "b-scope"));
+    assert!(metric_rows_after.iter().all(|r| r.bundle != "b-headless"));
 
-    // Pre-upgrade recreated bundles (across block, allow, reference, browser-only) with IDENTICAL
-    // definitions AND ambiguous/pruned `b-pruned` were all rebuilt fresh on startup.
-    for id in [
-        "b-rec-block",
-        "b-rec-allow",
-        "b-rec-ref",
-        "b-rec-browser",
-        "b-pruned",
-    ] {
-        let (_, st) = get(&c, &format!("/bundles/{id}/status")).await;
-        assert_eq!(st["status"], "ok", "{id}: {st}");
-        assert_eq!(st["attempt"].as_u64(), Some(1), "{id} rebuilt cleanly: {st}");
-        assert_ne!(
-            st["built_at"].as_str(),
-            Some(before_built_at[id].as_str()),
-            "{id} must have a fresh post-upgrade build timestamp: {st}"
-        );
-    }
-
-    // 2. Incarnation-scoped edge publication, budget resolution, versions, metrics & trial lookups:
-    //    attach `b-pub` to a profile so `edge` serves it, publish `h_pub_old`, then perform a
-    //    validated delete+recreate (while old build is held and config watch is paused) and prove
-    //    NO publication/budget/head reader selects `h_pub_old` for the new incarnation.
+    // 2. Incarnation-scoped edge publication, trial coverage, versions, metrics, status deletion,
+    //    and retention: attach `b-pub` to a profile, publish `h_pub_old`, then perform a validated
+    //    delete+recreate while `inc_old` is held and config watch is paused.
     put_entity(
         &c,
         "bundles",
@@ -1821,6 +1849,10 @@ async fn pre_upgrade_base_db_migration_publication_and_setup_read_retry() {
         .await
         .unwrap();
     assert!(del_pub.status().is_success());
+    // While deleted (before recreate), live status route returns 404 (never leaks leftover row).
+    let (del_status_code, _) = get(&c, "/bundles/b-pub/status").await;
+    assert_eq!(del_status_code, reqwest::StatusCode::NOT_FOUND);
+
     let create_pub = ui(&c, Method::POST, "/bundles")
         .json(&json!({"id": "b-pub", "name": "Pub2", "feeds": [{"feed": "g"}]}))
         .send()
@@ -1840,8 +1872,9 @@ async fn pre_upgrade_base_db_migration_publication_and_setup_read_retry() {
     .await;
 
     // Render edge publication right now (before `inc_old` retires and before `inc_new` builds):
-    // edge manifest, current_heads, versions API, trial current_head, and metrics export must all
-    // exclude `h_pub_old`.
+    // edge manifest, current_heads, trial current_head + coverage_rows, versions API, metrics,
+    // and retention must NOT treat `h_pub_old` as current (while keeping `h_pub_old` in
+    // `bundle_versions` for history/replay).
     c.state.edges.publisher.render(&c.state, None).await.unwrap();
     assert_eq!(
         c.state
@@ -1855,13 +1888,17 @@ async fn pre_upgrade_base_db_migration_publication_and_setup_read_retry() {
         None,
         "edge publication must NOT select old incarnation's head for recreated b-pub"
     );
-    let (heads_now, trial_head_now) = c
+    let now_real = jiff::Timestamp::now();
+    let from = now_real - jiff::SignedDuration::from_hours(24);
+    let to = now_real + jiff::SignedDuration::from_hours(24);
+    let (heads_now, trial_head_now, cov_now) = c
         .state
         .db
-        .read(|db| {
+        .read(move |db| {
             Ok::<_, anyhow::Error>((
                 picket_core::compiler::store::current_heads(db)?,
                 picket_core::logs::trial::current_head(db, "b-pub")?,
+                picket_core::logs::trial::coverage_rows(db, "p-pub", "b-pub", from, to)?,
             ))
         })
         .await
@@ -1871,14 +1908,65 @@ async fn pre_upgrade_base_db_migration_publication_and_setup_read_retry() {
         "current_heads excludes stale b-pub: {heads_now:?}"
     );
     assert_eq!(trial_head_now, None, "trial::current_head excludes stale b-pub");
+    assert!(
+        !cov_now.has_build,
+        "trial coverage must not mark replacement complete from historical bundle_versions"
+    );
+
+    // Backdate `last_used_at` on `h_pub_old` (still within retention window for replay, not served
+    // by edge after render above) and run BundleRetention: it must NOT refresh `h_pub_old` as current.
+    let stale_used = picket_core::util::ts(&(jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1)));
+    let h_pub_old_ret = h_pub_old.clone();
+    let stale_used_w = stale_used.clone();
+    c.state
+        .db
+        .write(move |db| {
+            db.execute(
+                "UPDATE bundle_versions SET last_used_at = ?3 WHERE bundle_id = ?1 AND head_id = ?2",
+                rusqlite::params!["b-pub", h_pub_old_ret, stale_used_w],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let ret_job = picket_core::compiler::retention::BundleRetention::of(&c.state);
+    while picket_core::retention::RetentionHook::step(
+        &ret_job,
+        &picket_core::retention::RetentionCx::of(&c.state),
+    )
+    .await
+    .unwrap()
+        == picket_core::scheduler::Step::More
+    {}
+    let h_pub_old_check = h_pub_old.clone();
+    let last_used_after: Option<String> = c
+        .state
+        .db
+        .read(move |db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT last_used_at FROM bundle_versions WHERE bundle_id = 'b-pub' AND head_id = ?1",
+                [h_pub_old_check],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        last_used_after.as_deref(),
+        Some(stale_used.as_str()),
+        "retention must not refresh stale/superseded bundle_builds head_id as current"
+    );
 
     let (_, versions) = get(&c, "/bundles/b-pub/versions").await;
+    let version_items = versions["items"].as_array().expect("versions items");
     assert!(
-        versions["items"]
-            .as_array()
-            .expect("versions items")
+        version_items
             .iter()
-            .all(|v| v["current"] == false),
+            .any(|v| v["head"].as_str() == Some(h_pub_old.as_str())),
+        "historical version stays available for history/replay: {versions}"
+    );
+    assert!(
+        version_items.iter().all(|v| v["current"] == false),
         "versions API must not mark old head current for never-built replacement: {versions}"
     );
     let metric_rows = picket_core::metrics::export::bundle_rows(&c.state).await.unwrap();
@@ -1887,7 +1975,7 @@ async fn pre_upgrade_base_db_migration_publication_and_setup_read_retry() {
         "metrics export must not attribute old head to never-built replacement"
     );
 
-    // Let old build retire and new incarnation build; publication now delivers `h_pub_new`.
+    // Let old build retire and new incarnation build; publication & trial coverage now see `h_pub_new`.
     let mut events = c.state.compiler.events();
     r_tx.send(()).unwrap();
     release_pub_old.send(()).unwrap();
@@ -1916,40 +2004,118 @@ async fn pre_upgrade_base_db_migration_publication_and_setup_read_retry() {
         Some(&h_pub_new),
         "edge publication delivers new incarnation's head once built"
     );
+    let cov_after = c
+        .state
+        .db
+        .read(move |db| {
+            Ok::<_, anyhow::Error>(picket_core::logs::trial::coverage_rows(
+                db, "p-pub", "b-pub", from, to,
+            )?)
+        })
+        .await
+        .unwrap();
+    assert!(
+        cov_after.has_build,
+        "trial coverage sees new live head once built"
+    );
 
-    // 3. Unidentified setup read failure: fail the initial DB read BEFORE `bundles.incarnation` is
-    //    read on a freshly recreated bundle. Must NOT persist a terminal failure or alert against
-    //    the replacement owner, and must recover on RETRY_AFTER retry.
-    let del_setup = ui(&c, Method::DELETE, "/bundles/b-ret-block")
+    // 3. Early setup read failure on explicit maintenance work (compaction):
+    //    (a) on the SAME live bundle, retry after RETRY_AFTER preserves `compact` and executes
+    //        `BuildEvent::Built` instead of returning `BuildEvent::UpToDate`;
+    //    (b) on a freshly recreated bundle, unidentified setup read failure does not persist a
+    //        terminal failure/alert or contaminate the new owner with old maintenance flags.
+    c.state
+        .compiler
+        .fail_next_setup_read("b-rollback", "transient compaction setup read error");
+    c.state.compiler.request(
+        &picket_core::compiler::BuildCx::of(&c.state),
+        "b-rollback",
+        Request {
+            reasons: ["explicit shard compaction".into()].into(),
+            compact: ["hot/0".to_string()].into(),
+            ..Request::default()
+        },
+        Priority::P0,
+    );
+    match next_build(&c, &mut events, "b-rollback").await {
+        BuildEvent::Failed { error, .. } => {
+            assert!(error.contains("transient compaction setup read error"), "{error}")
+        }
+        other => panic!("expected early setup read failure: {other:?}"),
+    }
+    idle(&c).await;
+    let p_compact = c.state.compiler.pending();
+    assert!(
+        p_compact.requested.is_empty() && p_compact.queued.is_empty() && p_compact.running.is_empty(),
+        "retry waits cleanly for RETRY_AFTER: {p_compact:?}"
+    );
+    assert!(p_compact.retrying.iter().any(|(b, _)| b == "b-rollback"));
+    assert_eq!(
+        alert_state(&c, "bundle_build_failed:b-rollback").await,
+        None,
+        "early setup read failure must not raise alert"
+    );
+    time.advance(RETRY_AFTER + std::time::Duration::from_secs(65));
+    let retry_outcome = next_build(&c, &mut events, "b-rollback").await;
+    assert!(
+        matches!(retry_outcome, BuildEvent::Built { head: Some(_), .. }),
+        "requested compaction must run on retry rather than UpToDate: {retry_outcome:?}"
+    );
+    idle(&c).await;
+
+    // 3(b): Fail early setup read on a maintenance request for old `b-rollback`, then delete &
+    // recreate `b-rollback`, fail initial setup read on the replacement too, and verify clean
+    // recovery without persisting a failure/alert or leaking old ownership.
+    c.state
+        .compiler
+        .fail_next_setup_read("b-rollback", "old incarnation compaction read err");
+    c.state.compiler.request(
+        &picket_core::compiler::BuildCx::of(&c.state),
+        "b-rollback",
+        Request {
+            reasons: ["old compaction".into()].into(),
+            compact: ["hot/0".to_string()].into(),
+            rerank: true,
+            force: true,
+        },
+        Priority::P0,
+    );
+    assert!(matches!(
+        next_build(&c, &mut events, "b-rollback").await,
+        BuildEvent::Failed { .. }
+    ));
+    idle(&c).await;
+
+    let del_setup = ui(&c, Method::DELETE, "/bundles/b-rollback")
         .json(&json!({}))
         .send()
         .await
         .unwrap();
     assert!(del_setup.status().is_success());
     assert_eq!(
-        next_build(&c, &mut events, "b-ret-block").await,
+        next_build(&c, &mut events, "b-rollback").await,
         BuildEvent::Retired {
-            bundle: "b-ret-block".into()
+            bundle: "b-rollback".into()
         }
     );
     idle(&c).await;
 
     c.state
         .compiler
-        .fail_next_setup_read("b-ret-block", "transient setup read error");
+        .fail_next_setup_read("b-rollback", "transient setup read error");
     let recreate_setup = ui(&c, Method::POST, "/bundles")
-        .json(&json!({"id": "b-ret-block", "name": "SetupRetry", "feeds": [{"feed": "f"}]}))
+        .json(&json!({"id": "b-rollback", "name": "SetupRetry", "feeds": [{"feed": "f"}]}))
         .send()
         .await
         .unwrap();
     assert!(recreate_setup.status().is_success());
-    match next_build(&c, &mut events, "b-ret-block").await {
+    match next_build(&c, &mut events, "b-rollback").await {
         BuildEvent::Failed { error, .. } => assert!(error.contains("transient setup read error"), "{error}"),
         other => panic!("expected setup read failure event: {other:?}"),
     }
     idle(&c).await;
 
-    let (_, st_unidentified) = get(&c, "/bundles/b-ret-block/status").await;
+    let (_, st_unidentified) = get(&c, "/bundles/b-rollback/status").await;
     assert_eq!(
         st_unidentified["status"], "never",
         "unidentified setup read error must not persist failed status against fresh owner: {st_unidentified}"
@@ -1961,7 +2127,7 @@ async fn pre_upgrade_base_db_migration_publication_and_setup_read_retry() {
         "{st_unidentified}"
     );
     assert_eq!(
-        alert_state(&c, "bundle_build_failed:b-ret-block").await,
+        alert_state(&c, "bundle_build_failed:b-rollback").await,
         None,
         "must not raise bundle_build_failed alert against unknown owner"
     );
@@ -1971,17 +2137,17 @@ async fn pre_upgrade_base_db_migration_publication_and_setup_read_retry() {
             .pending()
             .retrying
             .iter()
-            .any(|(b, _)| b == "b-ret-block"),
+            .any(|(b, _)| b == "b-rollback"),
         "unidentified setup read failure schedules RETRY_AFTER retry"
     );
 
-    time.advance(RETRY_AFTER);
+    time.advance(RETRY_AFTER + std::time::Duration::from_secs(65));
     assert!(matches!(
-        next_build(&c, &mut events, "b-ret-block").await,
+        next_build(&c, &mut events, "b-rollback").await,
         BuildEvent::Built { head: Some(_), .. }
     ));
     idle(&c).await;
-    let (_, st_setup_recovered) = get(&c, "/bundles/b-ret-block/status").await;
+    let (_, st_setup_recovered) = get(&c, "/bundles/b-rollback/status").await;
     assert_eq!(st_setup_recovered["status"], "ok", "{st_setup_recovered}");
     assert_eq!(
         st_setup_recovered["attempt"].as_u64(),

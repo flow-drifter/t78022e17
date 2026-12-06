@@ -549,7 +549,8 @@ describe("Build now follows a build whose events come before its request's answe
     expect(await within(progress).findByText("Replaced by a newer build before it finished", undefined, T)).toBeInTheDocument();
     expect(within(progress).getByRole("button", { name: "Dismiss" })).toBeInTheDocument();
 
-    // Dismiss and verify 404 deletion also settles an in-flight ask terminally instead of hanging.
+    // Dismiss and verify 404 deletion settles an in-flight ask with neutral removal wording
+    // (NOT "Replaced by a newer build", which requires actual supersession evidence).
     await user.click(within(progress).getByRole("button", { name: "Dismiss" }));
     st.incarnation = inc1;
     st.building = true;
@@ -557,7 +558,11 @@ describe("Build now follows a build whose events come before its request's answe
     const progress2 = await screen.findByLabelText("Build progress", undefined, T);
     deleted = true;
     act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 100, outcome: "ok" })));
-    expect(await within(progress2).findByText("Replaced by a newer build before it finished", undefined, T)).toBeInTheDocument();
+    expect(
+      await within(progress2).findByText("Bundle was removed; its build outcome is no longer available", undefined, T),
+    ).toBeInTheDocument();
+    expect(within(progress2).queryByText("Replaced by a newer build before it finished")).toBeNull();
+    expect(within(progress2).getByRole("button", { name: "Dismiss" })).toBeInTheDocument();
   }, 20000);
 
   it("does not let a late unrelated WebSocket end/failed settle a durable Build now waiting in backoff, and settles once its own outcome arrives", async () => {
@@ -701,5 +706,83 @@ describe("Build now follows a build whose events come before its request's answe
     // Dismissing clears the banner cleanly.
     await user.click(dismiss);
     expect(screen.queryByLabelText("Build progress")).toBeNull();
+  }, 20000);
+
+  it("keeps a latched Build now failure in the banner while showing current Built done after replacement or retention eviction", async () => {
+    const user = userEvent.setup();
+    const { fixtures } = mockApi();
+    const inc1 = "9007199254740993";
+    const inc2 = "9007199254740994";
+    const st: Record<string, unknown> = {
+      ...(fixtures["/bundles/block-common/status"] as object),
+      building: true,
+      status: "ok",
+      error: null,
+      failed_at: null,
+      incarnation: inc1,
+      attempt: 1,
+      request_outcomes: [],
+    };
+    const { calls } = mockApi([
+      {
+        method: "POST",
+        path: "/bundles/block-common/build",
+        status: 202,
+        body: () => ({ queued: true, request_id: `${inc1}:1` }),
+      },
+      { method: "GET", path: "/bundles/block-common/status", body: () => ({ ...st }) },
+    ]);
+    const statusReads = () => calls.filter((c) => c.method === "GET" && c.path === "/bundles/block-common/status").length;
+
+    renderApp("/bundles/block-common");
+    const buildNow = await screen.findByRole("button", { name: /Build now/ }, T);
+    openSocket();
+    await user.click(buildNow);
+    const progress = await screen.findByLabelText("Build progress", undefined, T);
+
+    // 1. Build now fails and latches in the banner while Built reflects the failure.
+    st.building = false;
+    st.status = "failed";
+    st.error = "feed read failed";
+    st.attempt = 2;
+    st.request_outcomes = [{ incarnation: inc1, from_seq: 1, to_seq: 1, attempt: 2, outcome: "failed", duration_ms: 1900 }];
+    act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 1900, outcome: "ok" })));
+    expect(await within(progress).findByText(/Failed after 2 s/, undefined, T)).toBeInTheDocument();
+    const chain = screen.getByRole("list", { name: "Delivery to edges" });
+    await waitFor(() => expect(within(chain).getByText("Built").closest("li")).toHaveAttribute("data-state", "failed"), T);
+
+    // 2. 64 newer successful builds evict seq 1 from retention: banner keeps historical failure,
+    //    while Delivery to edges shows current refreshed status `Built: done`.
+    st.status = "ok";
+    st.error = null;
+    st.attempt = 66;
+    st.head = "h-evicted-ok";
+    st.request_outcomes = Array.from({ length: 64 }, (_, i) => ({
+      incarnation: inc1,
+      from_seq: i + 2,
+      to_seq: i + 2,
+      attempt: i + 3,
+      outcome: "ok",
+      duration_ms: 100,
+    }));
+    const beforeEvict = statusReads();
+    act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 100, outcome: "ok" })));
+    await waitFor(() => expect(statusReads()).toBeGreaterThan(beforeEvict), T);
+    expect(within(progress).getByText(/Failed after 2 s/)).toBeInTheDocument();
+    await waitFor(() => expect(within(chain).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
+
+    // 3. Bundle is deleted & recreated (`inc2`) and succeeds: banner STILL keeps the historical
+    //    request failure until dismissed, while Delivery to edges shows `Built: done`.
+    st.incarnation = inc2;
+    st.status = "ok";
+    st.error = null;
+    st.attempt = 1;
+    st.head = "h-replacement-ok";
+    st.request_outcomes = [];
+    const beforeReplace = statusReads();
+    act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 150, outcome: "ok" })));
+    await waitFor(() => expect(statusReads()).toBeGreaterThan(beforeReplace), T);
+    expect(within(progress).getByText(/Failed after 2 s/)).toBeInTheDocument();
+    await waitFor(() => expect(within(chain).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
   }, 20000);
 });

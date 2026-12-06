@@ -91,6 +91,11 @@ const SWEEP_EVERY: Duration = Duration::from_secs(30);
 /// The compaction backstop and the re-rank run this often (bundles.md §2, §5).
 const DAILY: Duration = Duration::from_secs(86_400);
 
+struct RetryRequest {
+    incarnation: Option<i64>,
+    request: Request,
+}
+
 #[derive(Default)]
 struct Inner {
     running: HashSet<String>,
@@ -98,6 +103,7 @@ struct Inner {
     requests: HashMap<String, Request>,
     priorities: HashMap<String, Priority>,
     retry_at: HashMap<String, tokio::time::Instant>,
+    retry_requests: HashMap<String, RetryRequest>,
 }
 
 /// How a build ended, as [`Compiler::events`] reports it. Sent once its result is in core.db and
@@ -610,14 +616,20 @@ impl Compiler {
         })
     }
 
-    /// Takes the merged request for `bundle`.
-    pub(crate) fn take_request(&self, bundle: &str) -> Request {
+    /// Takes the merged request for `bundle` together with any maintenance work carried across a
+    /// prior failed attempt's retry backoff.
+    pub(crate) fn take_request_with_retry(&self, bundle: &str) -> (Request, Option<(Option<i64>, Request)>) {
         self.inner
             .lock()
             .ok()
-            .and_then(|mut g| {
+            .map(|mut g| {
                 g.priorities.remove(bundle);
-                g.requests.remove(bundle)
+                let req = g.requests.remove(bundle).unwrap_or_default();
+                let retry = g
+                    .retry_requests
+                    .remove(bundle)
+                    .map(|r| (r.incarnation, r.request));
+                (req, retry)
             })
             .unwrap_or_default()
     }
@@ -634,18 +646,47 @@ impl Compiler {
         None
     }
 
-    fn schedule_retry(&self, bundle: &str, now: tokio::time::Instant) {
+    pub(crate) fn schedule_retry_with(
+        &self,
+        bundle: &str,
+        now: tokio::time::Instant,
+        incarnation: Option<i64>,
+        req: Request,
+    ) {
         if let Ok(mut g) = self.inner.lock() {
             g.retry_at.insert(bundle.to_string(), now + RETRY_AFTER);
+            if !req.compact.is_empty() || req.rerank || req.force {
+                match g.retry_requests.get_mut(bundle) {
+                    Some(existing) if existing.incarnation == incarnation => {
+                        existing.request.merge(req);
+                    }
+                    _ => {
+                        g.retry_requests.insert(
+                            bundle.to_string(),
+                            RetryRequest {
+                                incarnation,
+                                request: req,
+                            },
+                        );
+                    }
+                }
+            }
         }
         self.touch();
     }
 
-    /// Drops any retry timer for a retired bundle without discarding queued requests for a
-    /// newly recreated bundle with the same id.
-    fn clear_retired(&self, bundle: &str) {
+    /// Drops any retry timer and carried retry maintenance flags for a retired bundle without
+    /// discarding queued requests or retries owned by a newly recreated bundle with the same id.
+    fn clear_retired(&self, bundle: &str, retiring_inc: Option<i64>) {
         if let Ok(mut g) = self.inner.lock() {
-            g.retry_at.remove(bundle);
+            let owned_by_other = retiring_inc.is_some()
+                && g.retry_requests
+                    .get(bundle)
+                    .is_some_and(|r| r.incarnation.is_some() && r.incarnation != retiring_inc);
+            if !owned_by_other {
+                g.retry_at.remove(bundle);
+                g.retry_requests.remove(bundle);
+            }
         }
     }
 
@@ -712,12 +753,12 @@ impl Drop for RunGuard {
 /// Records a failed build: the previous version stays, `bundle_build_failed` is raised, the work
 /// rows go, and a retry is scheduled (bundles.md §2; core.md §9).
 pub async fn fail(cx: &BuildCx, bundle: &str, error: &str) {
-    fail_attempt(cx, bundle, error, None, None, None, None, None).await;
+    fail_attempt(cx, bundle, error, None, None, None, None, None, None).await;
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "records a failed build attempt together with its durable metadata and request watermark"
+    reason = "records a failed build attempt together with its durable metadata, request watermark, and retry maintenance flags"
 )]
 pub(crate) async fn fail_attempt(
     cx: &BuildCx,
@@ -728,6 +769,7 @@ pub(crate) async fn fail_attempt(
     saved_definition_hash: Option<String>,
     target_request_seq: Option<u64>,
     duration_ms: Option<u64>,
+    retry_request: Option<Request>,
 ) {
     let b = bundle.to_string();
     let msg = crate::util::sanitize_for_message(error, 1000);
@@ -826,7 +868,12 @@ pub(crate) async fn fail_attempt(
             Priority::P0,
         );
     }
-    cx.compiler.schedule_retry(bundle, cx.clock.instant());
+    cx.compiler.schedule_retry_with(
+        bundle,
+        cx.clock.instant(),
+        expected_incarnation,
+        retry_request.unwrap_or_default(),
+    );
     cx.compiler.announce(BuildEvent::Failed {
         bundle: bundle.to_string(),
         error: error.to_string(),
@@ -904,7 +951,7 @@ pub(crate) async fn retire_incarnation(
     match outcome {
         RetireOutcome::Skipped => {
             if retiring_inc.is_some() {
-                cx.compiler.clear_retired(bundle);
+                cx.compiler.clear_retired(bundle, retiring_inc);
                 cx.compiler.announce(BuildEvent::Retired {
                     bundle: bundle.to_string(),
                 });
@@ -913,7 +960,7 @@ pub(crate) async fn retire_incarnation(
         }
         RetireOutcome::Retired(ch) => {
             cx.keys.end_build(bundle);
-            cx.compiler.clear_retired(bundle);
+            cx.compiler.clear_retired(bundle, retiring_inc);
             cx.alerts.announce(ch);
         }
     }
@@ -972,10 +1019,13 @@ async fn derive_pending_inner(cx: &BuildCx, reason: &str, recover_requests: bool
                 let (s, _) = tier::effective_in(c, s, now)?;
                 let s = &s;
                 let runs = spec::snapshot(&entries, s).runs;
-                let live_inc = incs.get(&s.id).copied();
+                let Some(live_inc) = incs.get(&s.id).copied() else {
+                    // Deleted between the cached model snapshot and the DB read: never schedule a build.
+                    continue;
+                };
                 let row = rows
                     .get(&s.id)
-                    .filter(|r| store::row_matches_incarnation(&r.state, live_inc));
+                    .filter(|r| store::row_matches_incarnation(&r.state, Some(live_inc)));
                 let behind = match row {
                     None => true,
                     Some(r) => {
@@ -992,7 +1042,11 @@ async fn derive_pending_inner(cx: &BuildCx, reason: &str, recover_requests: bool
                     due.push((s.id.clone(), has_pending_req));
                 }
             }
-            let ids: HashSet<&str> = specs2.iter().map(|s| s.id.as_str()).collect();
+            let ids: HashSet<&str> = specs2
+                .iter()
+                .filter(|s| incs.contains_key(&s.id))
+                .map(|s| s.id.as_str())
+                .collect();
             let gone: Vec<String> = rows
                 .keys()
                 .filter(|k| !ids.contains(k.as_str()))
@@ -1039,10 +1093,10 @@ pub async fn recover(cx: &BuildCx) -> anyhow::Result<usize> {
             for t in store::WORK_TABLES {
                 tx.execute(&format!("DELETE FROM {t}"), [])?;
             }
-            // Bind valid pre-upgrade base rows lacking `state.incarnation` to their live
-            // `bundles.incarnation` only when lifecycle evidence and compiler edge-bundle
-            // semantics prove ownership; ambiguous legacy rows stay unowned and rebuild cleanly.
-            let _ = store::backfill_missing_incarnations(&tx, &edge_bundles)?;
+            // Clear orphan shard rows on headless bundles (preserving DNS `lookup_scope` and other
+            // edge bundles via `Spec::has_edge_bundle`). Legacy unowned `bundle_builds` rows stay
+            // unowned without synthetic owners so `derive_pending_inner` conservatively rebuilds them.
+            let _ = store::retire_headless_orphans(&tx, &edge_bundles)?;
             tx.commit()?;
             Ok::<_, anyhow::Error>(())
         })
@@ -1395,14 +1449,15 @@ pub async fn statuses(cx: &BuildCx) -> anyhow::Result<Vec<BundleStatus>> {
     Ok(model
         .bundles
         .values()
-        .map(|d| {
-            status_from_row(
+        .filter_map(|d| {
+            let live_inc = incs.get(&d.id).copied()?;
+            Some(status_from_row(
                 d,
-                incs.get(&d.id).copied(),
+                Some(live_inc),
                 rows.get(&d.id),
                 busy.contains(&d.id),
                 open.get(&d.id).copied().unwrap_or(0),
-            )
+            ))
         })
         .collect())
 }

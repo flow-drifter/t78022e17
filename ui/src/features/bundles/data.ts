@@ -37,7 +37,7 @@ export interface BuildAsk {
   requestId?: string | null;
   baseline?: BundleBuildBaseline | null;
   /** Latched terminal outcome once this request finishes, so later retries or events cannot rewrite it. */
-  settled?: Extract<BuildProgress, { state: "done" | "failed" | "superseded" | "evicted" }> | null;
+  settled?: Extract<BuildProgress, { state: "done" | "failed" | "superseded" | "evicted" | "removed" }> | null;
 }
 
 /** Parses core's `<incarnation>:<seq>` request identity without losing 64-bit incarnation precision. */
@@ -137,7 +137,8 @@ export type BuildProgress =
   | { state: "done"; ms: number | null }
   | { state: "failed"; ms: number | null }
   | { state: "superseded" }
-  | { state: "evicted" };
+  | { state: "evicted" }
+  | { state: "removed" };
 
 export function buildProgress(ask: BuildAsk, report: JobReport | undefined, status: BundleDetail | undefined): BuildProgress {
   if (ask.settled) return ask.settled;
@@ -221,8 +222,8 @@ export function useBundleBuild(bundleId: string) {
   });
   const deletedBundle = !ask?.settled && isFresh404(detail.error, ask?.answered ?? null);
   const progress = ask
-    ? deletedBundle && ask.requestId
-      ? { state: "superseded" as const }
+    ? deletedBundle
+      ? { state: "removed" as const }
       : buildProgress(ask, report, detail.data)
     : null;
   // Latch the terminal result once this request settles so later automatic retries or events never rewrite it.
@@ -233,7 +234,8 @@ export function useBundleBuild(bundleId: string) {
     (progress.state === "done" ||
       progress.state === "failed" ||
       progress.state === "superseded" ||
-      progress.state === "evicted")
+      progress.state === "evicted" ||
+      progress.state === "removed")
   ) {
     setAsk({ ...ask, settled: progress });
   }

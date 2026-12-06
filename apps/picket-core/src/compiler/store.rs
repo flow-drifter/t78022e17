@@ -104,10 +104,12 @@ pub struct BuildState {
     pub request_outcomes: Vec<BuildRequestOutcome>,
 }
 
-/// True when `st` is owned by `live_inc`. An unowned legacy row without `incarnation` does not
-/// match a known live incarnation (startup recovery backfills valid base rows before serving).
+/// True when `st` is durably owned by a live `bundles.incarnation`.
+/// Returns `false` when the bundle no longer exists (`live_inc == None`), when the row is unowned
+/// (`st.incarnation == None`, e.g. legacy `c3df720` rows with no durable ownership proof), or when
+/// it belongs to an older incarnation.
 pub fn row_matches_incarnation(st: &BuildState, live_inc: Option<i64>) -> bool {
-    live_inc.is_none_or(|live| st.incarnation == Some(live))
+    live_inc.is_some_and(|live| st.incarnation == Some(live))
 }
 
 /// Resets `st` to a clean state owned by `live_inc` when an existing `bundle_builds` row does not
@@ -125,140 +127,41 @@ pub fn reset_if_stale_incarnation(st: &mut BuildState, live_inc: i64, existed: b
     false
 }
 
-/// Backfills missing `state.incarnation` on valid pre-upgrade (`c3df720`) `bundle_builds` rows at
-/// startup, binding each live bundle's existing build state to its current `bundles.incarnation`
-/// ONLY when:
-/// - the bundle's edge-bundle shape (`edge_bundles.contains(id)`, from `Spec::has_edge_bundle`)
-///   matches `head_id.is_some()` (so surviving DNS `lookup_scope` bundles keep their head while
-///   headless `reference` / browser-only bundles do not), and
-/// - `config_changes` retains lifecycle evidence proving this build committed for the current
-///   incarnation (a retained `"create"` record for `id` with no later `"delete"`, and `built_at`
-///   at/after creation — strictly after when any `"delete"` or earlier `"create"` exists).
+/// Retires orphan `bundle_shards` and `bundle_ip_shards` rows on bundles whose compiled
+/// [`super::spec::Spec::has_edge_bundle`] is `false` (headless `reference` / browser-only bundles
+/// or orphaned rows), while leaving DNS `lookup_scope` and other edge bundles intact.
 ///
-/// Ambiguous legacy rows (pruned/missing journal history, pre-upgrade delete/recreate whose
-/// replacement has not rebuilt yet, failed rows, or edge-shape mismatches) are left unowned so
-/// `derive_pending` rebuilds them cleanly even when `definition_hash` is identical.
-///
-/// For verified headless bundles, any orphan `bundle_shards` / `bundle_ip_shards` rows are cleared
-/// atomically in the same transaction.
-pub fn backfill_missing_incarnations(
+/// Legacy `c3df720` `bundle_builds` rows carry neither `state.incarnation` nor an independent
+/// durable lifecycle sequence proof (wall-clock `config_changes.at` and prunable journal prefixes
+/// cannot prove ownership across clock rollbacks or retention). They are left unowned without
+/// inventing synthetic owners so startup conservatively rebuilds them while gating heads, status,
+/// overlays, metrics, trial coverage, and retention.
+pub fn retire_headless_orphans(
     tx: &Transaction<'_>,
     edge_bundles: &HashSet<String>,
 ) -> rusqlite::Result<usize> {
-    struct Candidate {
-        id: String,
-        inc: i64,
-        status: String,
-        head_id: Option<String>,
-        built_at: Option<String>,
-        state_json: Option<String>,
-    }
     let mut st = tx.prepare(
-        "SELECT b.id, b.incarnation, bb.status, bb.head_id, bb.built_at, bb.state_json
-         FROM bundles b
-         JOIN bundle_builds bb ON bb.bundle_id = b.id",
+        "SELECT DISTINCT bundle_id FROM bundle_shards
+         UNION
+         SELECT DISTINCT bundle_id FROM bundle_ip_shards",
     )?;
-    let candidates: Vec<Candidate> = st
-        .query_map([], |r| {
-            Ok(Candidate {
-                id: r.get(0)?,
-                inc: r.get(1)?,
-                status: r.get(2)?,
-                head_id: r.get(3)?,
-                built_at: r.get(4)?,
-                state_json: r.get(5)?,
-            })
-        })?
+    let shard_bundles: Vec<String> = st
+        .query_map([], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(st);
 
-    let mut journal_st = tx.prepare_cached(
-        "SELECT id, at, json_extract(diff_json, '$.op')
-         FROM config_changes
-         WHERE entity = 'bundle' AND entity_id = ?1
-         ORDER BY id ASC",
-    )?;
-    let mut upd = tx.prepare_cached("UPDATE bundle_builds SET state_json = ?2 WHERE bundle_id = ?1")?;
     let mut clear_shards = tx.prepare_cached("DELETE FROM bundle_shards WHERE bundle_id = ?1")?;
     let mut clear_ip_shards = tx.prepare_cached("DELETE FROM bundle_ip_shards WHERE bundle_id = ?1")?;
-
-    let mut updated = 0usize;
-    for Candidate {
-        id,
-        inc,
-        status,
-        head_id,
-        built_at,
-        state_json,
-    } in candidates
-    {
-        let mut state: BuildState = state_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or_default();
-        if state.incarnation.is_some() {
-            continue;
-        }
-        let expects_edge = edge_bundles.contains(&id);
-        if status != "ok" || expects_edge != head_id.is_some() {
-            continue;
-        }
-        let Some(built_ts) = built_at.as_deref().and_then(crate::util::parse_ts) else {
-            continue;
-        };
-
-        let mut create_count = 0usize;
-        let mut delete_count = 0usize;
-        let mut last_create: Option<(i64, jiff::Timestamp)> = None;
-        let mut last_delete_id: Option<i64> = None;
-        let mut rows = journal_st.query([&id])?;
-        while let Some(r) = rows.next()? {
-            let row_id: i64 = r.get(0)?;
-            let at: String = r.get(1)?;
-            let op: Option<String> = r.get(2)?;
-            match op.as_deref() {
-                Some("create") => {
-                    create_count += 1;
-                    if let Some(ts) = crate::util::parse_ts(&at) {
-                        last_create = Some((row_id, ts));
-                    } else {
-                        last_create = None;
-                    }
-                }
-                Some("delete") => {
-                    delete_count += 1;
-                    last_delete_id = Some(row_id);
-                }
-                _ => {}
+    let mut cleared = 0usize;
+    for id in shard_bundles {
+        if !edge_bundles.contains(&id) {
+            let n = clear_shards.execute([&id])? + clear_ip_shards.execute([&id])?;
+            if n > 0 {
+                cleared += 1;
             }
         }
-        drop(rows);
-
-        let Some((create_id, create_ts)) = last_create else {
-            continue;
-        };
-        if last_delete_id.is_some_and(|del_id| del_id > create_id) {
-            continue;
-        }
-        let proven = if delete_count == 0 && create_count == 1 {
-            built_ts >= create_ts
-        } else {
-            built_ts > create_ts
-        };
-        if !proven {
-            continue;
-        }
-
-        state.incarnation = Some(inc);
-        let encoded = serde_json::to_string(&state).unwrap_or_else(|_| "{}".into());
-        upd.execute(params![&id, encoded])?;
-        if !expects_edge {
-            clear_shards.execute([&id])?;
-            clear_ip_shards.execute([&id])?;
-        }
-        updated += 1;
     }
-    Ok(updated)
+    Ok(cleared)
 }
 
 /// Seals a bundle's deleting incarnation onto any unowned `bundle_builds` row (`incarnation: None`)
@@ -1047,7 +950,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_base_rows_backfill_safely_and_unowned_rows_conservatively_reset() {
+    fn legacy_unowned_rows_stay_gated_and_headless_orphans_retire() {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE bundles (
@@ -1094,66 +997,47 @@ mod tests {
                  overlay_bytes INTEGER NOT NULL DEFAULT 0,
                  deltas INTEGER NOT NULL DEFAULT 0,
                  created_at TEXT
-             );
-             CREATE TABLE config_changes (
-                 id INTEGER PRIMARY KEY,
-                 at TEXT NOT NULL,
-                 entity TEXT NOT NULL,
-                 entity_id TEXT NOT NULL,
-                 diff_json TEXT NOT NULL
              );",
         )
         .unwrap();
 
-        // 1. Valid pre-upgrade base row with retained lifecycle evidence (created T1, built T2 >= T1).
+        // 1. Owned block bundle (`state.incarnation == bundles.incarnation`).
         conn.execute(
-            "INSERT INTO bundles(id, \"purpose\", incarnation) VALUES ('b-valid', 'block', 100)",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO config_changes(at, entity, entity_id, diff_json)
-             VALUES ('2026-12-01T00:00:00Z', 'bundle', 'b-valid', '{\"op\":\"create\"}')",
+            "INSERT INTO bundles(id, \"purpose\", incarnation) VALUES ('b-owned', 'block', 100)",
             [],
         )
         .unwrap();
         conn.execute(
             "INSERT INTO bundle_builds(bundle_id, definition_hash, head_id, built_at, status, state_json)
-             VALUES ('b-valid', 'd1', 'h-valid', '2026-12-01T00:01:00Z', 'ok', '{\"patterns_digest\":\"p1\"}')",
+             VALUES ('b-owned', 'd1', 'h-owned', '2026-12-01T00:01:00Z', 'ok', '{\"incarnation\":100,\"patterns_digest\":\"p1\"}')",
             [],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO bundle_versions(bundle_id, head_id) VALUES ('b-valid', 'h-valid')",
+            "INSERT INTO bundle_versions(bundle_id, head_id) VALUES ('b-owned', 'h-owned')",
             [],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO bundle_shards(bundle_id, part, shard, keys, overlay_bytes) VALUES ('b-valid', 'hot', 0, 10, 64)",
+            "INSERT INTO bundle_shards(bundle_id, part, shard, keys, overlay_bytes) VALUES ('b-owned', 'hot', 0, 10, 64)",
             [],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO bundle_ip_shards(bundle_id, ip_shard, runs, overlay_bytes) VALUES ('b-valid', 'v4/10', 2, 32)",
+            "INSERT INTO bundle_ip_shards(bundle_id, ip_shard, runs, overlay_bytes) VALUES ('b-owned', 'v4/10', 2, 32)",
             [],
         )
         .unwrap();
 
-        // 2. Surviving DNS `lookup_scope` bundle (in `edge_bundles`, carries legitimate edge head).
+        // 2. Owned DNS `lookup_scope` bundle (in `edge_bundles`, carries legitimate edge head).
         conn.execute(
             "INSERT INTO bundles(id, \"purpose\", incarnation) VALUES ('b-scope', 'lookup_scope', 120)",
             [],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO config_changes(at, entity, entity_id, diff_json)
-             VALUES ('2026-12-01T00:00:00Z', 'bundle', 'b-scope', '{\"op\":\"create\"}')",
-            [],
-        )
-        .unwrap();
-        conn.execute(
             "INSERT INTO bundle_builds(bundle_id, definition_hash, head_id, built_at, status, state_json)
-             VALUES ('b-scope', 'd-scope', 'h-scope', '2026-12-01T00:01:00Z', 'ok', '{}')",
+             VALUES ('b-scope', 'd-scope', 'h-scope', '2026-12-01T00:01:00Z', 'ok', '{\"incarnation\":120}')",
             [],
         )
         .unwrap();
@@ -1162,197 +1046,145 @@ mod tests {
             [],
         )
         .unwrap();
-
-        // 3. Valid headless `reference` bundle with retained lifecycle evidence AND orphan shards:
-        //    backfill binds it and atomically clears its orphan domain/IP shards.
         conn.execute(
-            "INSERT INTO bundles(id, \"purpose\", incarnation) VALUES ('b-ref-ok', 'reference', 140)",
+            "INSERT INTO bundle_shards(bundle_id, part, shard, keys, overlay_bytes) VALUES ('b-scope', 'hot', 0, 4, 16)",
             [],
         )
         .unwrap();
+
+        // 3. Headless `reference` bundle with orphan shards: `retire_headless_orphans` clears them.
         conn.execute(
-            "INSERT INTO config_changes(at, entity, entity_id, diff_json)
-             VALUES ('2026-12-01T00:00:00Z', 'bundle', 'b-ref-ok', '{\"op\":\"create\"}')",
+            "INSERT INTO bundles(id, \"purpose\", incarnation) VALUES ('b-ref', 'reference', 140)",
             [],
         )
         .unwrap();
         conn.execute(
             "INSERT INTO bundle_builds(bundle_id, definition_hash, head_id, built_at, status, state_json)
-             VALUES ('b-ref-ok', 'd-ref', NULL, '2026-12-01T00:01:00Z', 'ok', '{}')",
+             VALUES ('b-ref', 'd-ref', NULL, '2026-12-01T00:01:00Z', 'ok', '{}')",
             [],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO bundle_shards(bundle_id, part, shard, keys) VALUES ('b-ref-ok', 'hot', 0, 5)",
+            "INSERT INTO bundle_shards(bundle_id, part, shard, keys) VALUES ('b-ref', 'hot', 0, 5)",
             [],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO bundle_ip_shards(bundle_id, ip_shard, runs) VALUES ('b-ref-ok', 'v4/10', 1)",
+            "INSERT INTO bundle_ip_shards(bundle_id, ip_shard, runs) VALUES ('b-ref', 'v4/10', 1)",
             [],
         )
         .unwrap();
 
-        // 4. Pre-upgrade delete+recreate (built at T2, deleted at T3, recreated at T4): MUST NOT backfill.
+        // 4. Legacy unowned `c3df720` row (`state.incarnation == None`): stays unowned & gated.
         conn.execute(
-            "INSERT INTO bundles(id, \"purpose\", incarnation) VALUES ('b-recreated', 'block', 160)",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO config_changes(at, entity, entity_id, diff_json) VALUES
-             ('2026-12-01T00:00:00Z', 'bundle', 'b-recreated', '{\"op\":\"create\"}'),
-             ('2026-12-01T00:02:00Z', 'bundle', 'b-recreated', '{\"op\":\"delete\"}'),
-             ('2026-12-01T00:03:00Z', 'bundle', 'b-recreated', '{\"op\":\"create\"}')",
+            "INSERT INTO bundles(id, \"purpose\", incarnation) VALUES ('b-legacy', 'block', 160)",
             [],
         )
         .unwrap();
         conn.execute(
             "INSERT INTO bundle_builds(bundle_id, definition_hash, head_id, built_at, status, state_json)
-             VALUES ('b-recreated', 'd-same', 'h-old-rec', '2026-12-01T00:01:00Z', 'ok', '{}')",
+             VALUES ('b-legacy', 'd-same', 'h-legacy', '2026-12-01T00:01:00Z', 'ok', '{}')",
             [],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO bundle_versions(bundle_id, head_id) VALUES ('b-recreated', 'h-old-rec')",
+            "INSERT INTO bundle_versions(bundle_id, head_id) VALUES ('b-legacy', 'h-legacy')",
             [],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO bundle_shards(bundle_id, part, shard, keys, overlay_bytes) VALUES ('b-recreated', 'hot', 0, 5, 128)",
+            "INSERT INTO bundle_shards(bundle_id, part, shard, keys, overlay_bytes) VALUES ('b-legacy', 'hot', 0, 5, 128)",
             [],
         )
         .unwrap();
 
-        // 5. Ambiguous / pruned lifecycle evidence (no `config_changes` create row): MUST NOT backfill.
-        conn.execute(
-            "INSERT INTO bundles(id, \"purpose\", incarnation) VALUES ('b-pruned', 'block', 180)",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO bundle_builds(bundle_id, definition_hash, head_id, built_at, status, state_json)
-             VALUES ('b-pruned', 'd-pruned', 'h-pruned', '2026-12-01T00:01:00Z', 'ok', '{}')",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO bundle_versions(bundle_id, head_id) VALUES ('b-pruned', 'h-pruned')",
-            [],
-        )
-        .unwrap();
-
-        // 6. Headless reference bundle with a mismatched pre-upgrade edge head_id: MUST NOT backfill.
-        conn.execute(
-            "INSERT INTO bundles(id, \"purpose\", incarnation) VALUES ('b-ref-bad', 'reference', 150)",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO config_changes(at, entity, entity_id, diff_json)
-             VALUES ('2026-12-01T00:00:00Z', 'bundle', 'b-ref-bad', '{\"op\":\"create\"}')",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO bundle_builds(bundle_id, definition_hash, head_id, built_at, status, state_json)
-             VALUES ('b-ref-bad', 'd-old', 'h-stale', '2026-12-01T00:01:00Z', 'ok', '{}')",
-            [],
-        )
-        .unwrap();
-
-        let edge_bundles: HashSet<String> = ["b-valid", "b-scope", "b-recreated", "b-pruned"]
+        let edge_bundles: HashSet<String> = ["b-owned", "b-scope", "b-legacy"]
             .into_iter()
             .map(String::from)
             .collect();
         {
             let tx = conn.transaction().unwrap();
-            assert_eq!(backfill_missing_incarnations(&tx, &edge_bundles).unwrap(), 3);
+            assert_eq!(retire_headless_orphans(&tx, &edge_bundles).unwrap(), 1);
             tx.commit().unwrap();
         }
 
-        // Valid block + surviving DNS lookup_scope + valid headless reference backfilled cleanly.
-        let valid_row = build_row(&conn, "b-valid").unwrap().unwrap();
-        assert_eq!(valid_row.head_id.as_deref(), Some("h-valid"));
-        assert_eq!(valid_row.state.incarnation, Some(100));
-        assert_eq!(valid_row.state.patterns_digest.as_deref(), Some("p1"));
-        assert_eq!(shard_rows(&conn, "b-valid").unwrap().len(), 1);
-        assert_eq!(ip_shard_rows(&conn, "b-valid").unwrap().len(), 1);
+        // Headless orphan shards cleared; DNS lookup_scope and owned block shards preserved.
+        assert!(shard_rows(&conn, "b-ref").unwrap().is_empty());
+        assert!(ip_shard_rows(&conn, "b-ref").unwrap().is_empty());
+        assert_eq!(shard_rows(&conn, "b-scope").unwrap().len(), 1);
+        assert_eq!(shard_rows(&conn, "b-owned").unwrap().len(), 1);
+        assert_eq!(ip_shard_rows(&conn, "b-owned").unwrap().len(), 1);
 
-        let scope_row = build_row(&conn, "b-scope").unwrap().unwrap();
-        assert_eq!(scope_row.head_id.as_deref(), Some("h-scope"));
-        assert_eq!(scope_row.state.incarnation, Some(120));
+        // Legacy unowned rows stay unowned (no synthetic owner).
+        assert_eq!(build_state(&conn, "b-legacy").unwrap().unwrap().incarnation, None);
+        assert_eq!(build_state(&conn, "b-ref").unwrap().unwrap().incarnation, None);
 
-        let ref_ok_row = build_row(&conn, "b-ref-ok").unwrap().unwrap();
-        assert_eq!(ref_ok_row.state.incarnation, Some(140));
-        assert!(shard_rows(&conn, "b-ref-ok").unwrap().is_empty());
-        assert!(ip_shard_rows(&conn, "b-ref-ok").unwrap().is_empty());
+        // `row_matches_incarnation` rejects `None` live incarnation (e.g. deletion race) and unowned rows.
+        let owned_st = build_state(&conn, "b-owned").unwrap().unwrap();
+        let legacy_st = build_state(&conn, "b-legacy").unwrap().unwrap();
+        assert!(row_matches_incarnation(&owned_st, Some(100)));
+        assert!(!row_matches_incarnation(&owned_st, None));
+        assert!(!row_matches_incarnation(&legacy_st, Some(160)));
+        assert!(!row_matches_incarnation(&legacy_st, None));
 
-        // Recreated, pruned/ambiguous, and shape-mismatched rows stay unowned (not backfilled).
-        assert_eq!(
-            build_state(&conn, "b-recreated").unwrap().unwrap().incarnation,
-            None
-        );
-        assert_eq!(build_state(&conn, "b-pruned").unwrap().unwrap().incarnation, None);
-        assert_eq!(
-            build_state(&conn, "b-ref-bad").unwrap().unwrap().incarnation,
-            None
-        );
-
-        // `current_heads`, `current_head`, and `overlay_parts` expose ONLY live-incarnation rows.
+        // `current_heads`, `current_head`, and `overlay_parts` expose ONLY durably owned live rows.
         let heads = current_heads(&conn).unwrap();
         assert_eq!(
             heads,
             BTreeMap::from([
+                ("b-owned".into(), "h-owned".into()),
                 ("b-scope".into(), "h-scope".into()),
-                ("b-valid".into(), "h-valid".into()),
             ])
         );
-        assert_eq!(current_head(&conn, "b-recreated").unwrap(), None);
-        assert_eq!(current_head(&conn, "b-pruned").unwrap(), None);
-        let check_ids = ["b-valid".to_string(), "b-recreated".to_string()];
+        assert_eq!(current_head(&conn, "b-legacy").unwrap(), None);
+        let check_ids = [
+            "b-owned".to_string(),
+            "b-scope".to_string(),
+            "b-legacy".to_string(),
+        ];
         let parts = overlay_parts(&conn, check_ids.iter()).unwrap();
-        assert!(parts.contains_key("b-valid"));
-        assert!(!parts.contains_key("b-recreated"));
+        assert!(parts.contains_key("b-owned"));
+        assert!(parts.contains_key("b-scope"));
+        assert!(!parts.contains_key("b-legacy"));
 
-        // Accepting a Build now on backfilled `b-valid` preserves its valid head and shards.
+        // Accepting Build now on owned `b-owned` preserves its valid head and shards.
         {
             let tx = conn.transaction().unwrap();
-            assert_eq!(accept_build_request(&tx, "b-valid").unwrap(), Some((100, 1)));
+            assert_eq!(accept_build_request(&tx, "b-owned").unwrap(), Some((100, 1)));
             tx.commit().unwrap();
         }
         assert_eq!(
-            build_row(&conn, "b-valid").unwrap().unwrap().head_id.as_deref(),
-            Some("h-valid")
+            build_row(&conn, "b-owned").unwrap().unwrap().head_id.as_deref(),
+            Some("h-owned")
         );
-        assert_eq!(shard_rows(&conn, "b-valid").unwrap().len(), 1);
+        assert_eq!(shard_rows(&conn, "b-owned").unwrap().len(), 1);
 
-        // Unowned legacy row (`b-recreated`): accepting a Build now conservatively resets the
-        // stale head and shards rather than stamping `160` onto them.
+        // Unowned legacy row (`b-legacy`): accepting Build now conservatively resets the stale head
+        // and shards rather than stamping `160` onto them.
         {
             let tx = conn.transaction().unwrap();
-            assert_eq!(accept_build_request(&tx, "b-recreated").unwrap(), Some((160, 1)));
+            assert_eq!(accept_build_request(&tx, "b-legacy").unwrap(), Some((160, 1)));
             tx.commit().unwrap();
         }
-        let rec_row = build_row(&conn, "b-recreated").unwrap().unwrap();
+        let rec_row = build_row(&conn, "b-legacy").unwrap().unwrap();
         assert_eq!(rec_row.status, "never");
         assert_eq!(rec_row.head_id, None);
         assert_eq!(rec_row.state.incarnation, Some(160));
-        assert!(shard_rows(&conn, "b-recreated").unwrap().is_empty());
+        assert!(shard_rows(&conn, "b-legacy").unwrap().is_empty());
 
         // Delete sealing stamps the real deleting incarnation (`100`) without fabricating owners.
         conn.execute(
-            "UPDATE bundle_builds SET state_json = '{}' WHERE bundle_id = 'b-valid'",
+            "UPDATE bundle_builds SET state_json = '{}' WHERE bundle_id = 'b-owned'",
             [],
         )
         .unwrap();
         {
             let tx = conn.transaction().unwrap();
-            seal_incarnation_before_delete(&tx, "b-valid").unwrap();
+            seal_incarnation_before_delete(&tx, "b-owned").unwrap();
             tx.commit().unwrap();
         }
         assert_eq!(
-            build_state(&conn, "b-valid").unwrap().unwrap().incarnation,
+            build_state(&conn, "b-owned").unwrap().unwrap().incarnation,
             Some(100)
         );
     }

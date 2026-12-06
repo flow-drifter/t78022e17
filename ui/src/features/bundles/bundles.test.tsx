@@ -11,6 +11,7 @@ import { jobFrame } from "@/test/events";
 import { openSocket, socket } from "@/test/sockets";
 import { renderApp } from "@/test/render";
 import { builtStage, followBuildState } from "./delivery";
+import { buildProgress, type BuildAsk } from "./data";
 
 const T = { timeout: 8000 };
 type Rec = Record<string, unknown>;
@@ -588,6 +589,86 @@ describe("adding feeds to a bundle", () => {
         },
       }),
     ).toEqual({ waiting: true });
+
+    // A latched Build now failure stays in the Build now banner, but MUST NOT override current
+    // refreshed delivery (`Built`) after bundle replacement (different incarnation)...
+    const retiredAsk: BuildAsk = { at: 9000, answered: 3, requestId: "11:1", settled: { state: "failed", ms: 10 } };
+    const replacementOk: BundleDetail = {
+      ...okPrev,
+      incarnation: "22",
+      attempt: 1,
+      head: "h-replacement",
+      built_at: "2026-11-23T11:00:00Z",
+      built_definition_hash: "replacement",
+      attempt_definition_hash: "replacement",
+      attempt_saved_definition_hash: "replacement",
+      request_outcomes: [],
+    };
+    const retiredProg = buildProgress(retiredAsk, undefined, replacementOk);
+    expect(retiredProg).toEqual({ state: "failed", ms: 10 });
+    expect(
+      builtStage(
+        sameFeeds,
+        replacementOk,
+        followBuildState({
+          id: "b-ads",
+          bundle: sameFeeds,
+          d: replacementOk,
+          follow: null,
+          baseline: okBaseline,
+          fromPreSave: true,
+          sawBuilding: false,
+          buildingSeenAt: 0,
+          report: undefined,
+          build: { ask: retiredAsk, progress: retiredProg },
+        }),
+      ).state,
+    ).toBe("done");
+
+    // ...or after retention eviction (64 newer builds aged out seq 1 while current status recovered ok).
+    const evictedOk: BundleDetail = {
+      ...okPrev,
+      incarnation: "11",
+      attempt: 66,
+      head: "h-recovered",
+      built_at: "2026-11-23T11:10:00Z",
+      built_definition_hash: "saved-def-A",
+      attempt_definition_hash: "saved-def-A",
+      attempt_saved_definition_hash: "saved-def-A",
+      request_outcomes: Array.from({ length: 64 }, (_, i) => ({
+        incarnation: "11",
+        from_seq: i + 2,
+        to_seq: i + 2,
+        attempt: i + 3,
+        outcome: "ok",
+        duration_ms: 100,
+      })),
+    };
+    const evictedProg = buildProgress(retiredAsk, undefined, evictedOk);
+    expect(evictedProg).toEqual({ state: "failed", ms: 10 });
+    expect(
+      builtStage(
+        sameFeeds,
+        evictedOk,
+        followBuildState({
+          id: "b-ads",
+          bundle: sameFeeds,
+          d: evictedOk,
+          follow: {
+            id: 9,
+            what: "Bundle saved",
+            since: 8000,
+            effects: { builds: ["b-ads"], build_definitions: { "b-ads": "saved-def-A" }, edges: [], none: false },
+          },
+          baseline: { ...okBaseline, attempt: 1, builtDefinitionHash: "old", attemptDefinitionHash: "old" },
+          fromPreSave: true,
+          sawBuilding: false,
+          buildingSeenAt: 0,
+          report: undefined,
+          build: { ask: retiredAsk, progress: evictedProg },
+        }),
+      ).state,
+    ).toBe("done");
   });
 
   it("refetches status on scheduler end/ok and reports compiler failure in BundleDelivery", async () => {

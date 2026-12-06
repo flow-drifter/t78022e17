@@ -15,7 +15,7 @@ import { formatRelative } from "@/lib/format";
 import { BUNDLE_PURPOSE, label } from "@/lib/terms";
 import { FOLLOW_MAX_MS, useFollow, useFollowClock, type BundleBuildBaseline, type Follow } from "@/features/rollout/follow";
 import { bundleBaseline, bundleRollout, publishedStage, rolloutSettled, useEdgeStatuses } from "@/features/rollout/rollout";
-import { buildRequestResult, type BuildAsk, type BuildProgress } from "./data";
+import { parseBuildRequestId, type BuildAsk, type BuildProgress } from "./data";
 
 /** How a profile uses a bundle: it blocks with it, allows with it, or has it on trial. */
 export type BundleUse = "block" | "allow" | "trial";
@@ -120,19 +120,32 @@ export function followBuildState(opts: {
       case "queued":
         return { waiting: true };
       case "failed": {
-        if (
-          (targetDefHash !== null && failedSaveHash !== targetDefHash) ||
-          (d.status === "ok" &&
-            build.ask.requestId &&
-            buildRequestResult(build.ask.requestId, d, build.ask.answered)?.kind === "failed")
-        ) {
+        // Keep the historical failed `Build now` ask latched in `BuildNote`, but let the `Built`
+        // stage reflect current refreshed status (`d`) whenever an active follow targets another
+        // saved definition hash, the live incarnation changed, the request aged out of retention,
+        // a newer build is running, or current status already succeeded (`ok`).
+        if (targetDefHash !== null && failedSaveHash !== targetDefHash) {
           break;
+        }
+        if (build.ask.requestId) {
+          const want = parseBuildRequestId(build.ask.requestId);
+          const replaced = want !== null && !!d.incarnation && d.incarnation !== want.inc;
+          const evicted =
+            want !== null &&
+            (d.request_outcomes ?? []).some((o) => o.incarnation === want.inc && o.from_seq > want.seq) &&
+            !(d.request_outcomes ?? []).some(
+              (o) => o.incarnation === want.inc && o.from_seq <= want.seq && want.seq <= o.to_seq,
+            );
+          if (replaced || evicted || d.building || d.status === "ok") {
+            break;
+          }
         }
         return { waiting: false, failed: true };
       }
       case "done":
       case "superseded":
       case "evicted":
+      case "removed":
         break;
     }
   }
@@ -287,8 +300,9 @@ export function BundleDelivery({
   const targetDefHash = follow?.effects?.build_definitions?.[id] ?? null;
   const isOwnOutcomeWithoutBaseline =
     targetDefHash !== null
-      ? d.attempt_definition_hash === targetDefHash ||
-        (d.status === "failed" && d.attempt_saved_definition_hash === targetDefHash)
+      ? d.status === "failed"
+        ? (d.attempt_saved_definition_hash ?? d.attempt_definition_hash) === targetDefHash
+        : d.attempt_definition_hash === targetDefHash
       : d.status === "failed" && !d.built_at && !d.head;
   const fallbackBaseline = reset
     ? follow && !follow.bundle && !isOwnOutcomeWithoutBaseline

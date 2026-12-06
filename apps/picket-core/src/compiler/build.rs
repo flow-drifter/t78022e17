@@ -328,6 +328,12 @@ pub struct BuildJob {
     /// Highest accepted `Build now` sequence watermark snapshotted from SQLite at setup when
     /// unserved explicit requests existed for this incarnation.
     attempt_target_seq: Option<u64>,
+    /// Direct request consumed when this attempt began (kept so early setup read failures before
+    /// identifying the bundle's incarnation do not lose requested compaction/rerank/force work).
+    attempt_request: Option<Request>,
+    /// Maintenance request carried from a prior failed attempt's retry backoff until ownership is
+    /// verified in `setup()`.
+    attempt_retry_request: Option<(Option<i64>, Request)>,
     /// Monotonic instant when this attempt began executing (`BuildJob::setup` after acquiring
     /// `RunGuard`), excluding heavy-lane queue wait.
     started: Option<std::time::Instant>,
@@ -346,6 +352,8 @@ impl BuildJob {
             attempt_def_hash: None,
             attempt_saved_def_hash: None,
             attempt_target_seq: None,
+            attempt_request: None,
+            attempt_retry_request: None,
             started: None,
             guard: None,
         }
@@ -525,7 +533,9 @@ impl BuildJob {
         };
         self.guard = Some(guard);
         self.started = Some(std::time::Instant::now());
-        let mut request = self.cx.compiler.take_request(&self.bundle);
+        let (mut request, mut retry_req) = self.cx.compiler.take_request_with_retry(&self.bundle);
+        self.attempt_request = Some(request.clone());
+        self.attempt_retry_request = retry_req.clone();
         let b_inc = self.bundle.clone();
         #[cfg(feature = "testkit")]
         let inject_setup_read_err = self.cx.compiler.take_injected_setup_read_failure(&self.bundle);
@@ -547,10 +557,19 @@ impl BuildJob {
             })
             .await?;
         let Some(incarnation) = live_inc else {
+            self.attempt_request = None;
+            self.attempt_retry_request = None;
             super::retire_incarnation(&self.cx, &self.bundle, None).await?;
             return Ok(None);
         };
         self.attempt_incarnation = Some(incarnation);
+        if retry_req
+            .as_ref()
+            .is_some_and(|(ri, _)| ri.is_some_and(|id| id != incarnation))
+        {
+            retry_req = None;
+            self.attempt_retry_request = None;
+        }
         // Snapshot the durable Build now watermark for this incarnation so coalesced requests
         // stay O(1) and survive transient failure-persistence errors on automatic retries.
         self.attempt_target_seq = cur_state
@@ -644,6 +663,22 @@ impl BuildJob {
         } else {
             ok_row.is_some_and(|r| r.built_at.is_some())
         };
+        // Apply carried retry maintenance work only when ownership matches:
+        // - an incarnation-tagged retry applies solely to that exact incarnation;
+        // - an unidentified early-setup retry applies only when this live incarnation already has
+        //   committed state (never contaminating a brand-new replacement incarnation).
+        if let Some((retry_inc, carried)) = retry_req.take()
+            && (retry_inc == Some(incarnation) || (retry_inc.is_none() && has_state))
+        {
+            request.merge(carried);
+        }
+        self.attempt_retry_request = None;
+        self.attempt_request = Some(Request {
+            reasons: request.reasons.clone(),
+            rerank: request.rerank,
+            force: false,
+            compact: request.compact.clone(),
+        });
         let old_runs = row.as_ref().map(|r| r.feed_runs.clone()).unwrap_or_default();
         let old_hash = row
             .as_ref()
@@ -2066,12 +2101,15 @@ impl HeavyJob for BuildJob {
                     // Release the bundle's running mark (and queue any waiting follow-up build)
                     // before the scheduler emits the job `end` event, so the UI's refetch sees the
                     // final busy state.
+                    self.attempt_request = None;
+                    self.attempt_retry_request = None;
                     self.guard = None;
                     Ok(Step::Done)
                 }
                 // A step that failed before identifying the bundle's incarnation (e.g. transient
                 // initial setup DB read error): never attribute a terminal failure or alert to an
-                // unknown or freshly recreated owner; release work and retry cleanly.
+                // unknown or freshly recreated owner; release work, preserve consumed maintenance
+                // work for retry, and retry cleanly after RETRY_AFTER.
                 Err(e) if self.attempt_incarnation.is_none() => {
                     let msg = format!("{e:#}");
                     tracing::warn!(
@@ -2084,10 +2122,24 @@ impl HeavyJob for BuildJob {
                     self.attempt_def_hash = None;
                     self.attempt_saved_def_hash = None;
                     self.attempt_target_seq = None;
+                    let direct = self.attempt_request.take().unwrap_or_default();
+                    let carried = self.attempt_retry_request.take();
+                    let direct_has_work = !direct.compact.is_empty() || direct.rerank || direct.force;
+                    let (retry_inc, retry_req) = match carried {
+                        Some((Some(orig_inc), orig_req)) if !direct_has_work => (Some(orig_inc), orig_req),
+                        Some((None, mut orig_req)) => {
+                            orig_req.merge(direct);
+                            (None, orig_req)
+                        }
+                        _ => (None, direct),
+                    };
                     self.phase = Phase::Done;
-                    self.cx
-                        .compiler
-                        .schedule_retry(&self.bundle, self.cx.clock.instant());
+                    self.cx.compiler.schedule_retry_with(
+                        &self.bundle,
+                        self.cx.clock.instant(),
+                        retry_inc,
+                        retry_req,
+                    );
                     self.cx.compiler.announce(super::BuildEvent::Failed {
                         bundle: self.bundle.clone(),
                         error: msg.clone(),
@@ -2109,6 +2161,8 @@ impl HeavyJob for BuildJob {
                     self.attempt_def_hash = None;
                     self.attempt_saved_def_hash = None;
                     self.attempt_target_seq = None;
+                    self.attempt_request = None;
+                    self.attempt_retry_request = None;
                     self.phase = Phase::Done;
                     super::retire_incarnation(&self.cx, &self.bundle, retiring).await?;
                     self.guard = None;
@@ -2119,16 +2173,28 @@ impl HeavyJob for BuildJob {
                     let duration_ms = self
                         .started
                         .map(|s| picket_api::duration::as_millis_u64(s.elapsed()));
+                    let attempt_inc = self.attempt_incarnation.take();
+                    let mut retry_req = self.attempt_request.take().unwrap_or_default();
+                    if let Some((carried_inc, carried_req)) = self.attempt_retry_request.take()
+                        && carried_inc == attempt_inc
+                    {
+                        retry_req.merge(carried_req);
+                    }
+                    // Durable `status = 'failed'` (and `next_request_id` for Build now) already
+                    // drives the retry without carrying an in-memory `force` bit.
+                    retry_req.force = false;
+                    let retry_req = (!retry_req.compact.is_empty() || retry_req.rerank).then_some(retry_req);
                     tracing::warn!(bundle = %self.bundle, error = %msg, "bundle build failed; the previous version stays");
                     super::fail_attempt(
                         &self.cx,
                         &self.bundle,
                         &msg,
-                        self.attempt_incarnation.take(),
+                        attempt_inc,
                         self.attempt_def_hash.take(),
                         self.attempt_saved_def_hash.take(),
                         self.attempt_target_seq.take(),
                         duration_ms,
+                        retry_req,
                     )
                     .await;
                     self.ctx = None;
