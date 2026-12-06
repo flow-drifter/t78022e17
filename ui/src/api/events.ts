@@ -343,11 +343,26 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       break;
     case "job": {
       // A heavy job's start or end with the lanes' state as `GET jobs` gives it (JobEvent): the
-      // jobs view takes it as it is (no request); a bundle build's start and end refresh the
-      // bundle's status (`building`, its result; a failed build sends no bundle_version).
+      // jobs view takes it as it is (no request), unless a fresh `GET jobs` already holds newer
+      // counters (e.g. a buffered handshake or delayed frame arriving after a reconnect's read).
+      // A bundle build's start and end still refresh the bundle's status regardless.
       const j = ev.data as JobEvent | null;
       if (!j || typeof j !== "object" || typeof j.kind !== "string") break;
-      qc.setQueryData<JobsView>(qk.jobs, jobsOf(j));
+      const next = jobsOf(j);
+      const q = qc.getQueryCache().find<JobsView>({ queryKey: qk.jobs, exact: true });
+      const cur = q?.state.data;
+      const fresh = q !== undefined && !q.state.isInvalidated;
+      if (!cur || !fresh || !jobsBehind(next, cur)) {
+        // When `GET jobs` is already in flight (reconnect `resync`, `lagged`, or periodic poll),
+        // avoid overwriting an invalidated resync cache with a delayed frame and reconcile once
+        // the in-flight read settles (`invalidateFresh` adds no request when idle).
+        if (q?.state.fetchStatus === "fetching") {
+          if (!cur || !q.state.isInvalidated) qc.setQueryData<JobsView>(qk.jobs, next);
+          inv(qk.jobs);
+        } else {
+          qc.setQueryData<JobsView>(qk.jobs, next);
+        }
+      }
       if (j.kind === JOB_KIND.build) {
         inv(qk.bundleStatus);
         inv(qk.bundle(j.target, "status"));
@@ -412,6 +427,19 @@ function missedByJobs(key: readonly unknown[]): boolean {
 export function jobsOf(j: JobEvent): JobsView {
   const { light_depth, light_dropped, heavy_depth, heavy_dropped, heavy_completed, heavy_failed, heavy_running } = j;
   return { light_depth, light_dropped, heavy_depth, heavy_dropped, heavy_completed, heavy_failed, heavy_running: heavy_running ?? null };
+}
+
+/**
+ * Whether `next` carries a strictly lower monotonic lane counter than `cur` (within one core
+ * process: completed, failed and dropped counters only increase until core restarts).
+ */
+function jobsBehind(next: JobsView, cur: JobsView): boolean {
+  return (
+    next.heavy_completed < cur.heavy_completed ||
+    next.heavy_failed < cur.heavy_failed ||
+    next.heavy_dropped < cur.heavy_dropped ||
+    next.light_dropped < cur.light_dropped
+  );
 }
 
 type Listener = (ev: UiEvent) => void;

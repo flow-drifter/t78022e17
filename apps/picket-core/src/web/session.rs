@@ -145,6 +145,86 @@ impl Limits {
     }
 }
 
+/// A publication-identified snapshot of [`Limits`].
+///
+/// Comparing two snapshots checks publication identity (`Arc::ptr_eq` for live `ConfigStore`
+/// settings, or an explicit monotonic version for fixed/test snapshots) rather than field-value
+/// equality, preventing ABA when a newer publication restores identical limits.
+#[derive(Clone, Debug)]
+pub struct PolicySnapshot {
+    limits: Limits,
+    identity: PolicyIdentity,
+}
+
+#[derive(Clone, Debug)]
+enum PolicyIdentity {
+    /// Holds the live `Arc<Settings>` across the second load so its allocation cannot be reused
+    /// before comparison (`Arc::ptr_eq` is immune to ABA).
+    Settings(Arc<crate::settings::Settings>),
+    /// Explicit publication version for fixed limits or unit-test fixtures.
+    Version(u64),
+}
+
+impl PolicySnapshot {
+    /// Snapshot backed by a live `ConfigStore` `Arc<Settings>` publication.
+    pub fn from_settings(settings: Arc<crate::settings::Settings>) -> Self {
+        let limits = Limits::of(&settings);
+        Self {
+            limits,
+            identity: PolicyIdentity::Settings(settings),
+        }
+    }
+
+    /// Snapshot with a constant policy (for fixed-limit callers such as [`Sessions::check`]).
+    pub const fn fixed(limits: Limits) -> Self {
+        Self {
+            limits,
+            identity: PolicyIdentity::Version(0),
+        }
+    }
+
+    /// Snapshot tagged with an explicit publication version (unit tests).
+    #[cfg(test)]
+    pub(crate) const fn versioned(version: u64, limits: Limits) -> Self {
+        Self {
+            limits,
+            identity: PolicyIdentity::Version(version),
+        }
+    }
+
+    pub const fn limits(&self) -> Limits {
+        self.limits
+    }
+
+    fn same_publication(&self, other: &Self) -> bool {
+        match (&self.identity, &other.identity) {
+            (PolicyIdentity::Settings(a), PolicyIdentity::Settings(b)) => Arc::ptr_eq(a, b),
+            (PolicyIdentity::Version(a), PolicyIdentity::Version(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// Maximum attempts to bracket `clock.instant()` within a single unbroken settings publication
+/// before failing closed without spinning or holding `Sessions.store`.
+const MAX_POLICY_OBSERVATION_ATTEMPTS: usize = 8;
+
+/// Observes `(clock.instant(), limits)` from one unbroken settings publication: loads `before`,
+/// samples `now = clock.instant()`, loads `after`, and returns `(now, before.limits())` only when
+/// `before` and `after` identify the exact same publication. Runs outside `Sessions.store` with a
+/// strict retry bound.
+fn observe_policy(clock: &Clock, mut snapshot: impl FnMut() -> PolicySnapshot) -> Option<(Instant, Limits)> {
+    for _ in 0..MAX_POLICY_OBSERVATION_ATTEMPTS {
+        let before = snapshot();
+        let now = clock.instant();
+        let after = snapshot();
+        if before.same_publication(&after) {
+            return Some((now, before.limits()));
+        }
+    }
+    None
+}
+
 fn key_of(token: &str) -> Option<Key> {
     let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(token)
@@ -234,30 +314,34 @@ impl Sessions {
     /// The session `token` names, if it is current under `limits`; `touch` counts this as a use
     /// (requests do; the WebSocket's re-checks don't). An ended or expired session is removed.
     pub fn check(&self, token: &str, limits: Limits, touch: bool) -> Check {
-        self.check_with(token, || limits, touch)
+        self.check_with(token, || PolicySnapshot::fixed(limits), touch)
     }
 
-    /// [`Self::check`], evaluating `limits` inside the store lock after sampling the clock so a
-    /// concurrent settings extension cannot pair a stale limit with a later clock reading.
-    pub fn check_with(&self, token: &str, limits: impl FnOnce() -> Limits, touch: bool) -> Check {
+    /// [`Self::check`], observing a coherent `(clock, limits)` pair from one unbroken settings
+    /// publication outside `Sessions.store` so a concurrent settings change can neither resurrect
+    /// an already-expired session nor falsely expire a session kept live by an extension in effect.
+    pub fn check_with(&self, token: &str, snapshot: impl FnMut() -> PolicySnapshot, touch: bool) -> Check {
         match key_of(token) {
-            Some(key) => self.check_key_with(&key, limits, touch),
+            Some(key) => self.check_key_with(&key, snapshot, touch),
             None => Check::Ended,
         }
     }
 
     /// [`Self::check`] by key.
     pub fn check_key(&self, key: &Key, limits: Limits, touch: bool) -> Check {
-        self.check_key_with(key, || limits, touch)
+        self.check_key_with(key, || PolicySnapshot::fixed(limits), touch)
     }
 
-    /// [`Self::check_key`], sampling the clock before reading `limits` under the store lock.
-    pub fn check_key_with(&self, key: &Key, limits: impl FnOnce() -> Limits, touch: bool) -> Check {
+    /// [`Self::check_key`] using a coherent `(clock, limits)` observation obtained outside the
+    /// store lock before checking and (when `touch`) updating the session entry under the lock.
+    /// Fails closed without deleting the entry if the bounded observation retries exhaust.
+    pub fn check_key_with(&self, key: &Key, snapshot: impl FnMut() -> PolicySnapshot, touch: bool) -> Check {
+        let Some((now, limits)) = observe_policy(&self.clock, snapshot) else {
+            return Check::Ended;
+        };
         let Ok(mut s) = self.store.lock() else {
             return Check::Ended;
         };
-        let now = self.clock.instant();
-        let limits = limits();
         let Some(e) = s.map.get_mut(key) else {
             return Check::Ended;
         };
@@ -266,7 +350,7 @@ impl Sessions {
             return Check::Ended;
         }
         if touch {
-            e.last_used = now;
+            e.last_used = e.last_used.max(now);
         }
         Check::Valid(Authenticated {
             identity: e.identity.clone(),
@@ -275,24 +359,23 @@ impl Sessions {
         })
     }
 
-    /// Runs `f` while holding the session store lock if `key` is still current under the limits
-    /// returned by `limits` (without counting as a use), ordering `f` atomically with sign-out,
-    /// password changes, eviction and expiry. The clock is sampled before reading `limits` so a
-    /// concurrent settings extension cannot pair an older limit with a later age. Both `limits`
-    /// and `f` run under the store lock and must perform only O(1) synchronous, non-blocking
-    /// in-memory state transitions free of locks that could invert with the session store (never
-    /// await, wait on backpressure, or perform transport I/O or framing inside either).
+    /// Runs `f` while holding the session store lock if `key` is still current under a coherent
+    /// `(clock, limits)` observation (without counting as a use), ordering `f` atomically with
+    /// sign-out, password changes, eviction and expiry. The bounded policy observation runs
+    /// outside `Sessions.store` so retries never contend on the global mutex; `f` runs under the
+    /// store lock and must perform only O(1) synchronous, non-blocking in-memory state transitions
+    /// free of locks that could invert with the session store (never await, wait on backpressure,
+    /// or perform transport I/O or framing inside it).
     pub fn if_current<T>(
         &self,
         key: &Key,
-        limits: impl FnOnce() -> Limits,
+        snapshot: impl FnMut() -> PolicySnapshot,
         f: impl FnOnce() -> T,
     ) -> Option<T> {
+        let (now, limits) = observe_policy(&self.clock, snapshot)?;
         let Ok(mut s) = self.store.lock() else {
             return None;
         };
-        let now = self.clock.instant();
-        let limits = limits();
         let e = s.map.get(key)?;
         if !live(e, now, limits) {
             s.map.remove(key);
@@ -429,10 +512,11 @@ pub fn authenticate(state: &SharedState, headers: &HeaderMap, tls: bool, touch: 
         return Auth::Missing;
     }
     for t in &presented {
-        if let Check::Valid(a) = state
-            .auth
-            .sessions
-            .check_with(t, || Limits::of(&state.settings()), touch)
+        if let Check::Valid(a) =
+            state
+                .auth
+                .sessions
+                .check_with(t, || PolicySnapshot::from_settings(state.settings()), touch)
         {
             return Auth::Ok(a);
         }
@@ -796,16 +880,23 @@ mod tests {
 
         // Valid session runs the closure without extending idle timeout (60m).
         tokio::time::advance(Duration::from_secs(40 * 60)).await;
-        assert_eq!(s.if_current(&auth.key, || LIMITS, || 42), Some(42));
+        assert_eq!(
+            s.if_current(&auth.key, || PolicySnapshot::fixed(LIMITS), || 42),
+            Some(42)
+        );
         tokio::time::advance(Duration::from_secs(21 * 60)).await;
         assert_eq!(
-            s.if_current(&auth.key, || LIMITS, || panic!("expired session must not run")),
+            s.if_current(
+                &auth.key,
+                || PolicySnapshot::fixed(LIMITS),
+                || panic!("expired session must not run")
+            ),
             None
         );
         assert_eq!(s.check(&tok, LIMITS, false), Check::Ended);
         assert_eq!(s.count(), 0);
 
-        // Current limits are read inside the store lock: shortening them rejects immediately.
+        // Current limits are checked coherently: shortening them rejects immediately.
         let (_, auth_short) = s.create(admin(), s.generation(), LIMITS).unwrap();
         tokio::time::advance(Duration::from_secs(400)).await;
         let shortened = Limits {
@@ -815,16 +906,14 @@ mod tests {
         assert_eq!(
             s.if_current(
                 &auth_short.key,
-                || shortened,
+                || PolicySnapshot::fixed(shortened),
                 || { panic!("session expired under shortened limits must not run") }
             ),
             None
         );
         assert_eq!(s.count(), 0);
 
-        // Clock is sampled before `limits()` in both `if_current` and `check_with`: if time
-        // crosses the old idle limit while `limits()` runs (modeling a concurrent settings save),
-        // the session is judged against the earlier clock sample rather than falsely removed.
+        // Coherent (clock, policy) observation tests using ordinary local clock/settings fixtures:
         let manual = crate::clock::ManualTime::new();
         let manual_clock = Arc::new(Clock::with_time(Some(manual.clone())));
         let ms = Sessions::new(manual_clock);
@@ -836,54 +925,156 @@ mod tests {
             idle: Duration::from_secs(600),
             lifetime: LIMITS.lifetime,
         };
+
+        // 1. Review regression (CWE-613): if idle changes 5m -> 10m just after a session reaches
+        //    10m idle (expired under BOTH policies when each is in effect), straddling the
+        //    publication (now=599s before, limits=10m after) must retry and reject rather than
+        //    accepting or touching `last_used`.
+        for use_if_current in [false, true] {
+            let (tok_race, auth_race) = ms.create(admin(), ms.generation(), five_min).unwrap();
+            manual.advance(Duration::from_secs(599));
+            let mut reads = 0usize;
+            let mut snap = || {
+                assert!(
+                    ms.store_is_free(),
+                    "policy observation must not hold Sessions.store"
+                );
+                reads += 1;
+                if reads == 1 {
+                    PolicySnapshot::versioned(1, five_min)
+                } else {
+                    if reads == 2 {
+                        // Publication lands at t = 601s (> 10m) right after `now` was sampled.
+                        manual.advance(Duration::from_secs(2));
+                    }
+                    PolicySnapshot::versioned(2, ten_min)
+                }
+            };
+            if use_if_current {
+                assert_eq!(
+                    ms.if_current(&auth_race.key, &mut snap, || panic!(
+                        "expired session must not run"
+                    )),
+                    None
+                );
+            } else {
+                assert_eq!(ms.check_with(&tok_race, &mut snap, true), Check::Ended);
+            }
+            assert_eq!(
+                reads, 4,
+                "must reject straddled attempt 1 and decide on coherent attempt 2"
+            );
+            // Session was expired and removed, never refreshed to a new idle window.
+            assert_eq!(ms.check(&tok_race, ten_min, false), Check::Ended);
+        }
+
+        // 2. Concurrent extension in effect: if idle changes 5m -> 10m at t = 301s while the
+        //    session is live under the newly published 10m limit, retrying lands on the coherent
+        //    (301s, 10m) observation and keeps the session live (and honors `touch = false`).
         let (tok_ext, auth_ext) = ms.create(admin(), ms.generation(), five_min).unwrap();
         manual.advance(Duration::from_secs(299));
+        let mut reads = 0usize;
         assert_eq!(
             ms.if_current(
                 &auth_ext.key,
                 || {
-                    manual.advance(Duration::from_secs(2));
-                    five_min
+                    reads += 1;
+                    if reads == 1 {
+                        PolicySnapshot::versioned(1, five_min)
+                    } else {
+                        if reads == 2 {
+                            manual.advance(Duration::from_secs(2));
+                        }
+                        PolicySnapshot::versioned(2, ten_min)
+                    }
                 },
-                || "still-live"
+                || "extended-live"
             ),
-            Some("still-live"),
-            "clock must be sampled before limits() in if_current"
+            Some("extended-live")
         );
-        // At 301 s (> 5 m, < 10 m): an extended limit keeps the session live, while the stricter
-        // 5 m limit expires and removes it.
+        assert_eq!(reads, 4);
+        // `touch = false` (#131 activity=false / WS re-check) still keeps the session live under
+        // 10m without refreshing idle, and expires once past 10m from creation.
+        assert!(matches!(
+            ms.check_with(&tok_ext, || PolicySnapshot::versioned(2, ten_min), false),
+            Check::Valid(_)
+        ));
+        manual.advance(Duration::from_secs(300));
         assert_eq!(
-            ms.if_current(&auth_ext.key, || ten_min, || "extended"),
-            Some("extended")
+            ms.check_with(&tok_ext, || PolicySnapshot::versioned(2, ten_min), false),
+            Check::Ended
         );
-        assert!(matches!(
-            ms.check_with(&tok_ext, || ten_min, false),
-            Check::Valid(_)
-        ));
-        assert_eq!(ms.check_with(&tok_ext, || five_min, false), Check::Ended);
 
-        // Same ordering guarantee for `check_with` (used by `authenticate`).
-        let (tok_chk, _) = ms.create(admin(), ms.generation(), five_min).unwrap();
+        // 3. Value-equal ABA detection with real `ArcSwap<Settings>`: publishing a fresh
+        //    `Arc<Settings>` with identical `Limits` (5m -> 10m -> 5m) between `before` and
+        //    `after` is caught by `Arc::ptr_eq` because `before` stays alive across `after`.
+        let make_settings = |idle_mins: u64| {
+            let mut st = crate::settings::Settings::default();
+            st.web.session_idle = picket_api::DurationStr::minutes(idle_mins);
+            st.web.session_lifetime = picket_api::DurationStr::hours(12);
+            Arc::new(st)
+        };
+        let published = arc_swap::ArcSwap::new(make_settings(5));
+        let (tok_aba, _) = ms.create(admin(), ms.generation(), five_min).unwrap();
         manual.advance(Duration::from_secs(299));
-        assert!(
-            matches!(
-                ms.check_with(
-                    &tok_chk,
-                    || {
+        let mut aba_reads = 0usize;
+        assert_eq!(
+            ms.check_with(
+                &tok_aba,
+                || {
+                    aba_reads += 1;
+                    if aba_reads == 2 {
+                        // Simulate 5m -> 10m -> 5m (same Limits values, new Arc) + clock past 5m.
+                        published.store(make_settings(10));
+                        published.store(make_settings(5));
                         manual.advance(Duration::from_secs(2));
-                        five_min
-                    },
-                    false
-                ),
-                Check::Valid(_)
+                    }
+                    PolicySnapshot::from_settings(published.load_full())
+                },
+                true
             ),
-            "clock must be sampled before limits() in check_with"
+            Check::Ended,
+            "Arc::ptr_eq must detect value-equal ABA publication and retry at the coherent time"
         );
+        assert_eq!(aba_reads, 4);
+
+        // 4. Bounded retries under persistent publication churn: fails closed after
+        //    `MAX_POLICY_OBSERVATION_ATTEMPTS`, never holds `Sessions.store` across retries, and
+        //    does NOT delete a live session on an inconclusive churn fallback.
+        let (tok_churn, auth_churn) = ms.create(admin(), ms.generation(), five_min).unwrap();
+        let mut ver = 0u64;
+        assert_eq!(
+            ms.check_with(
+                &tok_churn,
+                || {
+                    assert!(ms.store_is_free());
+                    ver += 1;
+                    PolicySnapshot::versioned(ver, five_min)
+                },
+                true
+            ),
+            Check::Ended
+        );
+        assert_eq!(ver as usize, MAX_POLICY_OBSERVATION_ATTEMPTS * 2);
+        let mut ver2 = 100u64;
+        assert_eq!(
+            ms.if_current(
+                &auth_churn.key,
+                || {
+                    assert!(ms.store_is_free());
+                    ver2 += 1;
+                    PolicySnapshot::versioned(ver2, five_min)
+                },
+                || panic!("inconclusive churn must fail closed")
+            ),
+            None
+        );
+        assert_eq!((ver2 - 100) as usize, MAX_POLICY_OBSERVATION_ATTEMPTS * 2);
+        // The live session was NOT evicted by inconclusive churn; a coherent check still accepts it.
         assert!(matches!(
-            ms.check_with(&tok_chk, || ten_min, false),
+            ms.check_with(&tok_churn, || PolicySnapshot::fixed(five_min), false),
             Check::Valid(_)
         ));
-        assert_eq!(ms.check_with(&tok_chk, || five_min, false), Check::Ended);
 
         // Concurrent `end` is ordered with `if_current` under the store lock: while the callback
         // runs, another thread directly observes `TryLockError::WouldBlock` on `store.try_lock()`,
@@ -904,7 +1095,7 @@ mod tests {
         assert_eq!(
             s.if_current(
                 &auth2.key,
-                || LIMITS,
+                || PolicySnapshot::fixed(LIMITS),
                 || {
                     entered_tx.send(()).unwrap();
                     assert_eq!(
@@ -920,7 +1111,11 @@ mod tests {
         assert_eq!(ended_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
         ender.join().unwrap();
         assert_eq!(
-            s.if_current(&auth2.key, || LIMITS, || panic!("revoked session must not run")),
+            s.if_current(
+                &auth2.key,
+                || PolicySnapshot::fixed(LIMITS),
+                || panic!("revoked session must not run")
+            ),
             None
         );
     }
