@@ -1859,5 +1859,91 @@ describe("client draft impact preview (edge selection rules)", () => {
     expect(
       evaluateClientDraft(draft8, undefined, unreadNine, [], "default", { profiles: profs, networks: undefined }).reachability,
     ).toMatchObject({ canName: false, profile: "unknown", profileUnknownCause: "networks" });
+
+    // 9) Alternating halves of 1,024 host addresses (512 admitting all + 512 sharing a 4,096-MAC admission set):
+    //    must stay fast (no quadratic per-MAC one-by-one interval subtraction) for both shared and separate MAC profiles,
+    //    and accurately detect a reachable control gap.
+    const bigMacs = Array.from({ length: 4096 }, (_, i) =>
+      `02:00:02:00:${((i >>> 8) & 0xff).toString(16).padStart(2, "0")}:${(i & 0xff).toString(16).padStart(2, "0")}`,
+    );
+    const evenHosts: string[] = [];
+    const oddHosts: string[] = [];
+    for (let i = 0; i < 1024; i++) {
+      const host = `10.10.${i >>> 8}.${i & 255}/32`;
+      if ((i & 1) === 0) evenHosts.push(host);
+      else oddHosts.push(host);
+    }
+    const altNets: NetworkDef[] = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      { id: "mac-bank-a", name: "MacBankA", entries: bigMacs, system: false },
+      { id: "mac-bank-b", name: "MacBankB", entries: [...bigMacs], system: false },
+      { id: "mac-bank-short", name: "MacBankShort", entries: bigMacs.slice(0, 4095), system: false },
+    ];
+    const altProfs: ProfileDef[] = [
+      { id: "default" },
+      { id: "shared-macs", admitted_sources: [{ network: "mac-bank-a" }] },
+      { id: "copy-macs", admitted_sources: [{ network: "mac-bank-b" }] },
+      { id: "short-macs", admitted_sources: [{ network: "mac-bank-short" }] },
+    ];
+    const draft1024 = client("broad-22", { source_ips: ["10.10.0.0/22"], profile: "shared-macs" });
+    const altSharedClients = [
+      client("evens", { source_ips: evenHosts, profile: "default", position: 0 }),
+      client("odds", { source_ips: oddHosts, profile: "shared-macs", position: 1 }),
+    ];
+    const tAltShared = performance.now();
+    const resAltShared = evaluateClientDraft(draft1024, undefined, altSharedClients, [], "default", {
+      profiles: altProfs,
+      networks: altNets,
+    });
+    expect(performance.now() - tAltShared).toBeLessThan(500);
+    expect(resAltShared.reachability).toEqual({
+      canName: false,
+      profile: "unreachable",
+      allOwnedRangesCoveredForNaming: true,
+      profileOnlyByFallthrough: false,
+    });
+
+    // Separate profile referencing a separate network with the same 4,096 MACs (no shared Set reference):
+    const altCopyClients = [
+      client("evens", { source_ips: evenHosts, profile: "default", position: 0 }),
+      client("odds", { source_ips: oddHosts, profile: "copy-macs", position: 1 }),
+    ];
+    const tAltCopy = performance.now();
+    const resAltCopy = evaluateClientDraft(draft1024, undefined, altCopyClients, [], "default", {
+      profiles: altProfs,
+      networks: altNets,
+    });
+    expect(performance.now() - tAltCopy).toBeLessThan(500);
+    expect(resAltCopy.reachability).toEqual({
+      canName: false,
+      profile: "unreachable",
+      allOwnedRangesCoveredForNaming: true,
+      profileOnlyByFallthrough: false,
+    });
+
+    // Control: child admits 4,095 of the 4,096 MACs -> the 4,096th MAC reaches `broad-22` by fallthrough!
+    const altControlClients = [
+      client("evens", { source_ips: evenHosts, profile: "default", position: 0 }),
+      client("odds", { source_ips: oddHosts, profile: "short-macs", position: 1 }),
+    ];
+    const tAltCtrl = performance.now();
+    const resAltCtrl = evaluateClientDraft(draft1024, undefined, altControlClients, [], "default", {
+      profiles: altProfs,
+      networks: altNets,
+    });
+    expect(performance.now() - tAltCtrl).toBeLessThan(500);
+    expect(resAltCtrl.reachability).toEqual({
+      canName: false,
+      profile: "reachable",
+      allOwnedRangesCoveredForNaming: true,
+      profileOnlyByFallthrough: true,
+    });
+    const cCtrl = compileClients([...altControlClients, draft1024]);
+    const aCtrl = new CompiledAdmissions(cCtrl, { profiles: altProfs, networks: altNets });
+    expect(evaluateAt(cCtrl, aCtrl, bigMacs[4095] ?? null, parseIp("10.10.0.1"), "default")).toMatchObject({
+      naming: { entry: { name: "odds" } },
+      profileId: "shared-macs",
+      profileClient: { entry: { name: "broad-22" } },
+    });
   });
 });

@@ -4,6 +4,8 @@ import {
   appendDisjointV6Intervals,
   excludeMappedV6,
   inRange,
+  mergeV4Intervals,
+  mergeV6Intervals,
   normalizeMac,
   parseIp,
   parseRange,
@@ -408,6 +410,7 @@ interface FamilyIntervalOps<T> {
   split(rem: readonly T[], sub: readonly T[]): { intersected: boolean; admitted: T[]; remaining: T[] };
   splitRule(rem: readonly T[], rule: CompiledProfileAdmission): { intersected: boolean; admitted: T[]; remaining: T[] };
   union(a: readonly T[], b: readonly T[]): T[];
+  merge(intervals: readonly T[]): T[];
   appendDisjoint(out: T[], src: readonly T[]): void;
   nativeOf(interval: T): T[];
 }
@@ -416,6 +419,7 @@ const V4_OPS: FamilyIntervalOps<V4Interval> = {
   split: v4SplitIntervals,
   splitRule: (rem, rule) => v4SplitPieces(rem, rule.v4Pieces),
   union: v4UnionSorted,
+  merge: mergeV4Intervals,
   appendDisjoint: appendDisjointV4Intervals,
   nativeOf: (interval) => [interval],
 };
@@ -424,6 +428,7 @@ const V6_OPS: FamilyIntervalOps<V6Interval> = {
   split: v6SplitIntervals,
   splitRule: (rem, rule) => v6SplitPieces(rem, rule.v6Pieces),
   union: v6UnionSorted,
+  merge: mergeV6Intervals,
   appendDisjoint: appendDisjointV6Intervals,
   nativeOf: (interval) => excludeMappedV6([interval]),
 };
@@ -1140,10 +1145,10 @@ function computeDraftReachability(
       }
     };
 
-    const collectMacDescNodes = (rootId: number): { native: T[]; rule: CompiledProfileAdmission }[] => {
-      const out: { native: T[]; rule: CompiledProfileAdmission }[] = [];
+    const collectMacDescsByRule = (rootId: number): { rule: CompiledProfileAdmission; intervals: T[] }[] => {
+      const rawByRule = new Map<CompiledProfileAdmission, T[]>();
       const root = nodes[rootId];
-      if (!root || root.children.length === 0) return out;
+      if (!root || root.children.length === 0) return [];
       const stack = [...root.children];
       while (stack.length > 0) {
         const nid = stack.pop();
@@ -1157,8 +1162,18 @@ function computeDraftReachability(
         const rule = admissions.getRuleInfo(other.profile);
         if (rule && rule.kind === "rules" && rule.macPieces.length > 0) {
           const native = ops.nativeOf(v.interval);
-          if (native.length > 0) out.push({ native, rule });
+          if (native.length === 0) continue;
+          const list = rawByRule.get(rule);
+          if (list) {
+            for (const iv of native) list.push(iv);
+          } else {
+            rawByRule.set(rule, [...native]);
+          }
         }
+      }
+      const out: { rule: CompiledProfileAdmission; intervals: T[] }[] = [];
+      for (const [rule, raw] of rawByRule) {
+        out.push({ rule, intervals: ops.merge(raw) });
       }
       return out;
     };
@@ -1205,9 +1220,70 @@ function computeDraftReachability(
       }
 
       // Check MAC admission on reachable portion of `u` when IP alone did not admit.
+      // Group MAC-admitting descendants by distinct compiled rule (merging their intervals once)
+      // and share subtraction work across MACs with equivalent `(ownerRule, activeDescRules)` behavior.
       if (draftRule.macPieces.length > 0) {
-        const macDescs = collectMacDescNodes(ownId);
+        const macDescsByRule = collectMacDescsByRule(ownId);
+        const ownerRuleIds = new Map<CompiledProfileAdmission, number>();
+        const getOwnerRuleId = (r: CompiledProfileAdmission | null): number => {
+          if (!r || r.kind !== "rules") return -1;
+          const existing = ownerRuleIds.get(r);
+          if (existing !== undefined) return existing;
+          const id = ownerRuleIds.size;
+          ownerRuleIds.set(r, id);
+          return id;
+        };
+        const MAX_SIG_CACHE = 4096;
+        const EMPTY_INDICES: readonly number[] = [];
+
         for (const piece of draftRule.macPieces) {
+          let piecePoss = possibleAvail;
+          let pieceCert = certainAvail;
+          const remDescs: { rule: CompiledProfileAdmission; intervals: T[] }[] = [];
+          for (const d of macDescsByRule) {
+            if (d.rule === draftRule || d.rule.macPieces.includes(piece)) {
+              piecePoss = ops.split(piecePoss, d.intervals).remaining;
+              if (piecePoss.length === 0) {
+                pieceCert = [];
+                break;
+              }
+              if (pieceCert.length > 0) pieceCert = ops.split(pieceCert, d.intervals).remaining;
+            } else {
+              remDescs.push(d);
+            }
+          }
+          if (piecePoss.length === 0) continue;
+
+          let descIdsByMac: Map<string, number[]> | null = null;
+          if (remDescs.length > 16) {
+            descIdsByMac = new Map<string, number[]>();
+            for (let dIdx = 0; dIdx < remDescs.length; dIdx++) {
+              const d = remDescs[dIdx];
+              if (!d) continue;
+              if (d.rule.macUpperBound <= piece.size) {
+                for (const dPiece of d.rule.macPieces) {
+                  for (const dm of dPiece) {
+                    if (!piece.has(dm)) continue;
+                    const list = descIdsByMac.get(dm);
+                    if (list) {
+                      if (list[list.length - 1] !== dIdx) list.push(dIdx);
+                    } else {
+                      descIdsByMac.set(dm, [dIdx]);
+                    }
+                  }
+                }
+              } else {
+                for (const pm of piece) {
+                  if (!ruleHasMac(d.rule, pm)) continue;
+                  const list = descIdsByMac.get(pm);
+                  if (list) list.push(dIdx);
+                  else descIdsByMac.set(pm, [dIdx]);
+                }
+              }
+            }
+          }
+
+          const testedSignatures = new Set<string>();
           for (const m of piece) {
             const ownerIdx = compiled.macOwner.get(m);
             if (ownerIdx === entryIndex) continue;
@@ -1215,22 +1291,41 @@ function computeDraftReachability(
             const ownerRule = ownerProfile ? admissions.getRuleInfo(ownerProfile) : null;
             if (ownerRule && (ownerRule.kind === "all" || ruleHasMac(ownerRule, m))) continue;
 
-            let remPoss = ownerRule && ownerRule.kind === "rules" ? ops.splitRule(possibleAvail, ownerRule).remaining : possibleAvail;
+            let activeDescIndices: readonly number[];
+            if (descIdsByMac !== null) {
+              activeDescIndices = descIdsByMac.get(m) ?? EMPTY_INDICES;
+            } else if (remDescs.length === 0) {
+              activeDescIndices = EMPTY_INDICES;
+            } else {
+              const hits: number[] = [];
+              for (let dIdx = 0; dIdx < remDescs.length; dIdx++) {
+                const d = remDescs[dIdx];
+                if (d && ruleHasMac(d.rule, m)) hits.push(dIdx);
+              }
+              activeDescIndices = hits;
+            }
+
+            const sigKey = `${getOwnerRuleId(ownerRule)}:${activeDescIndices.join(",")}`;
+            if (testedSignatures.has(sigKey)) continue;
+            if (testedSignatures.size < MAX_SIG_CACHE) testedSignatures.add(sigKey);
+
+            let remPoss = ownerRule && ownerRule.kind === "rules" ? ops.splitRule(piecePoss, ownerRule).remaining : piecePoss;
             if (remPoss.length === 0) continue;
             let remCert = ownerRule?.hasUnknownNetworks
               ? []
               : ownerRule && ownerRule.kind === "rules"
-                ? ops.splitRule(certainAvail, ownerRule).remaining
-                : certainAvail;
+                ? ops.splitRule(pieceCert, ownerRule).remaining
+                : pieceCert;
 
-            for (const d of macDescs) {
-              if (!ruleHasMac(d.rule, m)) continue;
-              remPoss = ops.split(remPoss, d.native).remaining;
+            for (const dIdx of activeDescIndices) {
+              const d = remDescs[dIdx];
+              if (!d) continue;
+              remPoss = ops.split(remPoss, d.intervals).remaining;
               if (remPoss.length === 0) {
                 remCert = [];
                 break;
               }
-              if (remCert.length > 0) remCert = ops.split(remCert, d.native).remaining;
+              if (remCert.length > 0) remCert = ops.split(remCert, d.intervals).remaining;
             }
             if (remCert.length > 0) return "reachable";
             if (remPoss.length > 0) familyUnknown = true;
