@@ -1093,25 +1093,12 @@ describe("live and paused", () => {
       await waitFor(() => expect(screen.queryByTestId("refetch-error")).toBeNull(), T);
       expect(cached()).toEqual({ ids: ["r-10", "r-9", "r-8", "r-7", "r-6", "r-5"], pages: 1, next: null });
 
-      // Step 4b (failed reconnect / TanStack refetch + Retry on single merged page): Retry still
-      // preserves all 6 bounded merged rows rather than collapsing to a single fresh page.
-      failHead = "reconnect busy";
-      act(() => resync(queryClient));
-      const resyncErr = await screen.findByTestId("refetch-error", undefined, T);
-      expect(resyncErr).toHaveTextContent("reconnect busy");
-      failHead = null;
-      allRows = [makeRow(101, "2026-11-25T01:24:20Z", "r-10a"), ...allRows];
-      await user.click(within(resyncErr).getByRole("button", { name: /Retry/ }));
-      await screen.findByText("r-10a.example", undefined, T);
-      await waitFor(() => expect(screen.queryByTestId("refetch-error")).toBeNull(), T);
-      expect(cached()).toEqual({ ids: ["r-10a", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5"], pages: 1, next: null });
-
       // Step 5a (revisit empty boundary): a first late-ingested record r-4b (01:13:45Z) arrives
       // below r-5 (01:13:50Z) with next_cursor: null.
       allRows = [makeRow(100, "2026-11-25T01:24:40Z", "r-10b"), makeRow(41, "2026-11-25T01:13:45Z", "r-4b"), ...allRows];
       await act(() => vi.advanceTimersByTimeAsync(31_000));
       await screen.findByText("r-4b.example", undefined, T);
-      await waitFor(() => expect(cached()).toEqual({ ids: ["r-10b", "r-10a", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5", "r-4b"], pages: 2, next: null }), T);
+      await waitFor(() => expect(cached()).toEqual({ ids: ["r-10b", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5", "r-4b"], pages: 2, next: null }), T);
 
       // Step 5b (second & third late older records after null next_cursor): r-4c (01:13:40Z) arrives
       // below r-4b and is surfaced by re-reading boundary "r-5"; then r-4d (01:13:35Z) restores
@@ -1120,11 +1107,11 @@ describe("live and paused", () => {
       allRows = [makeRow(102, "2026-11-25T01:25:10Z", "r-10c"), makeRow(42, "2026-11-25T01:13:40Z", "r-4c"), ...allRows];
       await act(() => vi.advanceTimersByTimeAsync(31_000));
       await screen.findByText("r-4c.example", undefined, T);
-      await waitFor(() => expect(cached()).toEqual({ ids: ["r-10c", "r-10b", "r-10a", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5", "r-4b", "r-4c"], pages: 2, next: null }), T);
+      await waitFor(() => expect(cached()).toEqual({ ids: ["r-10c", "r-10b", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5", "r-4b", "r-4c"], pages: 2, next: null }), T);
 
       allRows = [makeRow(103, "2026-11-25T01:25:40Z", "r-10d"), makeRow(43, "2026-11-25T01:13:35Z", "r-4d"), ...allRows];
       await act(() => vi.advanceTimersByTimeAsync(31_000));
-      await waitFor(() => expect(cached()).toEqual({ ids: ["r-10d", "r-10c", "r-10b", "r-10a", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5", "r-4b", "r-4c"], pages: 2, next: "r-4c" }), T);
+      await waitFor(() => expect(cached()).toEqual({ ids: ["r-10d", "r-10c", "r-10b", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5", "r-4b", "r-4c"], pages: 2, next: "r-4c" }), T);
       // While next_cursor "r-4c" is active, a live poll issues only the head request (no extra boundary probe).
       const beforeNormalPoll = reads().length;
       allRows = [makeRow(104, "2026-11-25T01:26:10Z", "r-10e"), ...allRows];
@@ -1137,36 +1124,51 @@ describe("live and paused", () => {
       // surface r-4e (01:13:30Z) and then restore next_cursor "r-4e" when r-4f (01:13:25Z) arrives.
       await user.click(screen.getByRole("button", { name: "Load older records" }));
       await screen.findByText("r-4d.example", undefined, T);
-      expect(cached()).toEqual({ ids: ["r-10e", "r-10d", "r-10c", "r-10b", "r-10a", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5", "r-4b", "r-4c", "r-4d"], pages: 3, next: null });
+      expect(cached()).toEqual({ ids: ["r-10e", "r-10d", "r-10c", "r-10b", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5", "r-4b", "r-4c", "r-4d"], pages: 3, next: null });
 
       allRows = [makeRow(105, "2026-11-25T01:26:40Z", "r-10f"), makeRow(44, "2026-11-25T01:13:30Z", "r-4e"), ...allRows];
       await act(() => vi.advanceTimersByTimeAsync(31_000));
       await screen.findByText("r-4e.example", undefined, T);
-      await waitFor(() => expect(cached()).toEqual({ ids: ["r-10f", "r-10e", "r-10d", "r-10c", "r-10b", "r-10a", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5", "r-4b", "r-4c", "r-4d", "r-4e"], pages: 3, next: null }), T);
+      await waitFor(() => expect(cached()).toEqual({ ids: ["r-10f", "r-10e", "r-10d", "r-10c", "r-10b", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5", "r-4b", "r-4c", "r-4d", "r-4e"], pages: 3, next: null }), T);
 
       // Step 5d (repeated late rows across a second Load older exhaustion): r-4f restores cursor "r-4e",
       // Load older exhausts "r-4e", and a subsequent late r-4g (01:13:20Z) is surfaced by revisiting "r-4e".
       allRows = [makeRow(106, "2026-11-25T01:27:10Z", "r-10g"), makeRow(45, "2026-11-25T01:13:25Z", "r-4f"), ...allRows];
       await act(() => vi.advanceTimersByTimeAsync(31_000));
-      await waitFor(() => expect(cached()).toEqual({ ids: ["r-10g", "r-10f", "r-10e", "r-10d", "r-10c", "r-10b", "r-10a", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5", "r-4b", "r-4c", "r-4d", "r-4e"], pages: 3, next: "r-4e" }), T);
+      await waitFor(() => expect(cached()).toEqual({ ids: ["r-10g", "r-10f", "r-10e", "r-10d", "r-10c", "r-10b", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5", "r-4b", "r-4c", "r-4d", "r-4e"], pages: 3, next: "r-4e" }), T);
       await user.click(screen.getByRole("button", { name: "Load older records" }));
       await screen.findByText("r-4f.example", undefined, T);
-      expect(cached()).toEqual({ ids: ["r-10g", "r-10f", "r-10e", "r-10d", "r-10c", "r-10b", "r-10a", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5", "r-4b", "r-4c", "r-4d", "r-4e", "r-4f"], pages: 4, next: null });
+      expect(cached()).toEqual({ ids: ["r-10g", "r-10f", "r-10e", "r-10d", "r-10c", "r-10b", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5", "r-4b", "r-4c", "r-4d", "r-4e", "r-4f"], pages: 4, next: null });
 
       allRows = [makeRow(107, "2026-11-25T01:27:40Z", "r-10h"), makeRow(46, "2026-11-25T01:13:20Z", "r-4g"), ...allRows];
       await act(() => vi.advanceTimersByTimeAsync(31_000));
       await screen.findByText("r-4g.example", undefined, T);
-      await waitFor(() => expect(cached()).toEqual({ ids: ["r-10h", "r-10g", "r-10f", "r-10e", "r-10d", "r-10c", "r-10b", "r-10a", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5", "r-4b", "r-4c", "r-4d", "r-4e", "r-4f", "r-4g"], pages: 4, next: null }), T);
+      await waitFor(() => expect(cached()).toEqual({ ids: ["r-10h", "r-10g", "r-10f", "r-10e", "r-10d", "r-10c", "r-10b", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5", "r-4b", "r-4c", "r-4d", "r-4e", "r-4f", "r-4g"], pages: 4, next: null }), T);
 
-      // Step 6 (checkpoint revalidation on merged page 0): late-ingested r-5b (01:14:20) arrives between
+      // Step 6 (checkpoint revalidation on merged page 0): late-ingested r-5b (01:14:40) arrives between
       // r-6 (01:14:50) and r-5 (01:13:50); advancing window start past 01:14:00Z prunes r-5/r-4b..r-4g and recovers r-5b.
-      allRows = [makeRow(11, "2026-11-25T01:29:10Z"), makeRow(51, "2026-11-25T01:14:20Z", "r-5b"), ...allRows];
+      allRows = [makeRow(11, "2026-11-25T01:29:10Z"), makeRow(51, "2026-11-25T01:14:40Z", "r-5b"), ...allRows];
       vi.setSystemTime(new Date("2026-11-25T01:29:00Z"));
       await act(() => vi.advanceTimersByTimeAsync(31_000));
       await screen.findByText("r-11.example", undefined, T);
-      await waitFor(() => expect(cached()).toEqual({ ids: ["r-11", "r-10h", "r-10g", "r-10f", "r-10e", "r-10d", "r-10c", "r-10b", "r-10a", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5b"], pages: 2, next: null }), T);
+      await waitFor(() => expect(cached()).toEqual({ ids: ["r-11", "r-10h", "r-10g", "r-10f", "r-10e", "r-10d", "r-10c", "r-10b", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5b"], pages: 2, next: null }), T);
       expect(screen.getByText("r-5b.example")).toBeInTheDocument();
       expect(screen.queryByText("r-5.example")).toBeNull();
+
+      // Step 7 (failed reconnect + Retry): pending authoritative resync survives the failure so Retry
+      // authoritatively recovers a new head row (r-12) and a missed interior row (r-7b) while keeping depth.
+      failHead = "reconnect busy";
+      act(() => resync(queryClient));
+      const resyncErr = await screen.findByTestId("refetch-error", undefined, T);
+      expect(resyncErr).toHaveTextContent("reconnect busy");
+      failHead = null;
+      allRows = [makeRow(12, "2026-11-25T01:29:40Z"), makeRow(71, "2026-11-25T01:15:05Z", "r-7b"), ...allRows];
+      await user.click(within(resyncErr).getByRole("button", { name: /Retry/ }));
+      await screen.findByText("r-12.example", undefined, T);
+      await screen.findByText("r-7b.example", undefined, T);
+      await waitFor(() => expect(screen.queryByTestId("refetch-error")).toBeNull(), T);
+      expect(cached().ids).toEqual(["r-12", "r-11", "r-10h", "r-10g", "r-10f", "r-10e", "r-10d", "r-10c", "r-10b", "r-10", "r-9", "r-8", "r-7", "r-7b", "r-6", "r-5b"]);
+      expect(cached().next).toBeNull();
     }));
 
   it("clears a failed focus refresh when reconnect returns identical cached pages", async ({ onTestFinished }) => {
@@ -1290,15 +1292,17 @@ describe("live and paused", () => {
       expect(cachedLogPages(queryClient).pages).toBe(1);
 
       // 1. Ordinary reconnect (resync with replaced=false): even with a stale pre-reconnect head read
-      // still in flight, resync aborts it, picks up missed head m-8 AND missed late row m-2b below m-3,
-      // and preserves all 5 still-in-window rows (m-7..m-3) without requiring Load older.
+      // still in flight, resync aborts it, authoritatively recovers missed head m-8 AND missed interior
+      // row m-5b while preserving m-7..m-3, and restores next_cursor "m-3" so Load older reaches m-2b.
       let releaseStale: (() => void) | undefined;
       let holdNextHead = true;
+      let failLogs = false;
       mockApi([
         {
           method: "GET",
           path: "/logs",
           body: (c: Call) => {
+            if (failLogs) return reply(503, { error: { code: "unavailable", message: "backup restoring" } });
             const evalPage = () => {
               const fromMs = c.query.get("from") ? Date.parse(c.query.get("from")!) : 0;
               const inRange = [...rowsOnCore]
@@ -1322,30 +1326,42 @@ describe("live and paused", () => {
       ]);
       wakeLogs(queryClient, "focus");
       await waitFor(() => expect(releaseStale).toBeDefined(), T);
-      rowsOnCore = [row(8, "2026-11-25T01:24:05Z"), row(21, "2026-11-25T01:14:00Z", "m-2b"), ...rowsOnCore];
+      rowsOnCore = [
+        row(8, "2026-11-25T01:24:05Z"),
+        row(51, "2026-11-25T01:20:25Z", "m-5b"),
+        row(21, "2026-11-25T01:14:00Z", "m-2b"),
+        row(22, "2026-11-25T01:13:30Z", "m-2c"),
+        ...rowsOnCore,
+      ];
       act(() => resync(queryClient));
       await screen.findByText("m-8.example", undefined, T);
-      await screen.findByText("m-2b.example", undefined, T);
+      await screen.findByText("m-5b.example", undefined, T);
       // Settling the aborted pre-reconnect response must not overwrite post-reconnect state.
       act(() => releaseStale?.());
-      await waitFor(() => expect(cachedLogPages(queryClient).ids).toEqual(["m-8", "m-7", "m-6", "m-5", "m-4", "m-3", "m-2b"]), T);
+      await waitFor(() => expect(cachedLogPages(queryClient).ids).toEqual(["m-8", "m-7", "m-6", "m-5b", "m-5", "m-4", "m-3", "m-2b"]), T);
+      expect(cachedLogPages(queryClient).next).toBe("m-2b");
       expect(screen.getByText("m-4.example")).toBeInTheDocument();
       expect(screen.getByText("m-3.example")).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "Load older records" }));
+      await screen.findByText("m-2c.example", undefined, T);
+      expect(cachedLogPages(queryClient).ids).toEqual(["m-8", "m-7", "m-6", "m-5b", "m-5", "m-4", "m-3", "m-2b", "m-2c"]);
 
-      // Collapse back to 1 merged page (expire m-2b) before testing true core replacement.
-      vi.setSystemTime(new Date("2026-11-25T01:29:30Z"));
-      await act(() => vi.advanceTimersByTimeAsync(31_000));
-      await waitFor(() => expect(cachedLogPages(queryClient).ids).toEqual(["m-8", "m-7", "m-6", "m-5", "m-4", "m-3"]), T);
-      expect(cachedLogPages(queryClient).pages).toBe(1);
-
-      // 2. True core dataset replacement (resync with replaced=true): even if the restored backup shares top IDs
-      // (m-8, m-7), old dataset rows (m-6..m-3) and revisit/tail metadata must NOT be spliced onto the replacement.
+      // 2. True core dataset replacement (resync with replaced=true) that fails on its first read:
+      // the replacement fence blocks Retry from splicing old rows (m-6..m-3) behind shared head IDs
+      // (m-8, m-7), then lifts after Retry commits the replacement's first page so Load older loads backup-old.
       rowsOnCore = [
         row(8, "2026-11-25T01:24:05Z"),
         row(7, "2026-11-25T01:20:20Z"),
         row(90, "2026-11-25T01:19:00Z", "backup-old"),
       ];
+      failLogs = true;
       act(() => resync(queryClient, true));
+      const replaceErr = await screen.findByTestId("refetch-error", undefined, T);
+      expect(replaceErr).toHaveTextContent("backup restoring");
+      // While the replacement fence is active, Load older is hidden so old pages cannot be extended.
+      expect(screen.queryByRole("button", { name: "Load older records" })).toBeNull();
+      failLogs = false;
+      await user.click(within(replaceErr).getByRole("button", { name: /Retry/ }));
       await waitFor(() => expect(cachedLogPages(queryClient).ids).toEqual(["m-8", "m-7"]), T);
       expect(cachedLogPages(queryClient).next).toBe("m-7");
       expect(screen.queryByText("m-6.example")).toBeNull();

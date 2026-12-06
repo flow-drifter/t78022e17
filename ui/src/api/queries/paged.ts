@@ -1,6 +1,16 @@
 // Lists read a page at a time with "Load more": how they refresh without re-reading every page.
 import * as React from "react";
-import { focusManager, hashKey, useInfiniteQuery, useQueryClient, type InfiniteData, type Query, type QueryClient, type QueryFilters } from "@tanstack/react-query";
+import {
+  focusManager,
+  hashKey,
+  onlineManager,
+  useInfiniteQuery,
+  useQueryClient,
+  type InfiniteData,
+  type Query,
+  type QueryClient,
+  type QueryFilters,
+} from "@tanstack/react-query";
 
 /** A list read a page at a time with "Load more" (api.md §7 paging). */
 type Paged = { state: { data?: unknown } };
@@ -20,7 +30,7 @@ interface HeadMeta {
   merged: boolean;
   checkpoints: Map<string, string>;
   revisit?: { cursor: string; afterKey: string };
-  pending?: { cursor: string; afterKey: string };
+  pending?: { cursor: string; afterKey: string; authoritative?: boolean };
 }
 
 const headMeta = new WeakMap<object, HeadMeta>();
@@ -31,6 +41,44 @@ const headMeta = new WeakMap<object, HeadMeta>();
  * query's lifetime, while cache eviction/clear or key changes release it automatically.
  */
 const tailTracked = new WeakSet<object>();
+/**
+ * Queries fenced by a true core dataset replacement (`resync(qc, true)`) until their first
+ * successful authoritative TanStack refetch advances `dataUpdateCount` past the recorded count.
+ */
+const pendingReplacement = new WeakMap<object, number>();
+/**
+ * Queries that received an ordinary `resync(qc, false)` and still require an authoritative
+ * bounded revalidation across their loaded range before returning to head-only refreshes.
+ */
+const pendingResync = new WeakSet<object>();
+
+interface ActiveQueryRead {
+  ctrl: AbortController;
+  token: number;
+}
+/** Shared per-`Query` in-flight custom refresh state so sibling observers do not race or duplicate reads. */
+const activeQueryReads = new WeakMap<object, ActiveQueryRead>();
+let globalReadToken = 0;
+
+function isReplacementPending(q: { state: { dataUpdateCount: number } } | undefined): boolean {
+  if (!q) return false;
+  const fencedAt = pendingReplacement.get(q);
+  if (fencedAt === undefined) return false;
+  if (q.state.dataUpdateCount > fencedAt) {
+    pendingReplacement.delete(q);
+    return false;
+  }
+  return true;
+}
+
+function abortQueryRead(query: object | undefined): void {
+  globalReadToken++;
+  if (!query) return;
+  const active = activeQueryReads.get(query);
+  if (!active) return;
+  activeQueryReads.delete(query);
+  active.ctrl.abort();
+}
 
 /** How many pages a paged list's query has loaded. */
 export const pagesLoaded = (q: Paged) => (q.state.data as Partial<InfiniteData<unknown>> | undefined)?.pages?.length ?? 0;
@@ -42,27 +90,24 @@ function hasPreservedHeadMeta(first: unknown): boolean {
 }
 
 function usesHeadRefresh(q: Paged, keepMerged: boolean): boolean {
+  if (isReplacementPending(q as { state: { dataUpdateCount: number } })) return false;
   const pages = (q.state.data as Partial<InfiniteData<unknown>> | undefined)?.pages;
   if (!pages || pages.length === 0) return false;
   if (pages.length > 1) return true;
   return keepMerged && hasPreservedHeadMeta(pages[0]);
 }
 
-function needsMergedResync(q: Paged): boolean {
-  const pages = (q.state.data as Partial<InfiniteData<unknown>> | undefined)?.pages;
-  return Boolean(pages && pages.length > 0 && hasPreservedHeadMeta(pages[0]));
-}
-
 /**
  * TanStack's own refresh of a paged list: a refetch reads every loaded page again, one request
- * each, so its focus refetch and polling (`interval`, for changes core sends no event for) run
- * only while one page is loaded (or one unmerged page when `keepMerged` is enabled); past that,
- * `usePagedList` reads the first page alone. Reconnects and most events still refresh every loaded
- * page (api/events.ts); events that only add rows go through `refreshPagedLists`.
+ * each, so its focus, reconnect, mount, and polling refreshes run only while one unmerged page is
+ * loaded (or while a dataset replacement fence is active); past that, `usePagedList` handles
+ * refreshes without discarding merged depth.
  */
 export function pagedRefresh(interval?: number, keepMerged = false) {
   return {
     refetchOnWindowFocus: (q: Paged) => !usesHeadRefresh(q, keepMerged),
+    refetchOnReconnect: (q: Paged) => !usesHeadRefresh(q, keepMerged),
+    refetchOnMount: (q: Paged) => !usesHeadRefresh(q, keepMerged),
     refetchInterval: (q: Paged) => (interval !== undefined && !usesHeadRefresh(q, keepMerged) ? interval : false),
   };
 }
@@ -188,23 +233,45 @@ function preservePending<P extends ListPage>(
   return findPendingSplit(prevPending, pages, rowKey) !== -1 ? prevPending : undefined;
 }
 
+function carryPending<P extends ListPage>(
+  prevPending: HeadMeta["pending"],
+  oldPages: readonly P[],
+  overlapPageIndex: number,
+  mergedPage: P,
+  nextPages: readonly P[],
+  rowKey: (row: P["items"][number]) => string,
+): HeadMeta["pending"] {
+  if (!prevPending) return undefined;
+  const kept = preservePending(prevPending, nextPages, rowKey);
+  if (kept) return kept;
+  if (overlapPageIndex !== findPendingSplit(prevPending, oldPages, rowKey)) return undefined;
+  if (mergedPage.next_cursor == null || nextPages.at(-1) === mergedPage) return undefined;
+  const tail = mergedPage.items.at(-1);
+  if (tail === undefined) return undefined;
+  return { cursor: mergedPage.next_cursor, afterKey: rowKey(tail), authoritative: prevPending.authoritative };
+}
+
 function mergeHead<P extends ListPage>(
   data: ListData<P>,
   head: P,
   rowKey: (row: P["items"][number]) => string,
-): { data: ListData<P>; meta: HeadMeta } {
+): { data: ListData<P>; meta: HeadMeta; disjoint: boolean } {
   const first = data.pageParams[0];
   const headTail = head.items.at(-1);
   const aloneCheckpoints = new Map<string, string>();
   if (headTail !== undefined && head.next_cursor != null) {
     aloneCheckpoints.set(rowKey(headTail), head.next_cursor);
   }
-  const alone = { data: { pages: [head], pageParams: [first] }, meta: { merged: false, checkpoints: aloneCheckpoints } };
-  if (head.next_cursor == null) return alone;
+  const alone = (disjoint: boolean) => ({
+    data: { pages: [head], pageParams: [first] },
+    meta: { merged: false, checkpoints: aloneCheckpoints },
+    disjoint,
+  });
+  if (head.next_cursor == null) return alone(false);
   const overlap = findOverlap(data.pages, new Set(head.items.map(rowKey)), rowKey);
-  if (!overlap) return alone;
+  if (!overlap) return alone(true);
   const page = data.pages[overlap.pageIndex];
-  if (!page) return alone;
+  if (!page) return alone(true);
   const prevMeta = data.pages[0] ? headMeta.get(data.pages[0]) : undefined;
   const rest = page.items.slice(overlap.rowIndex + 1);
   // Rows left on page m: go on where page m did. None: from `head`'s last row, which may be
@@ -224,8 +291,9 @@ function mergeHead<P extends ListPage>(
       merged: rest.length > 0,
       checkpoints: collectCheckpoints(data.pages, overlap.pageIndex, headTail, head.next_cursor, prevMeta?.checkpoints, mergedItems, rowKey),
       revisit: preserveRevisit(prevMeta?.revisit, lastPage, rowKey),
-      pending: preservePending(prevMeta?.pending, nextPages, rowKey),
+      pending: carryPending(prevMeta?.pending, data.pages, overlap.pageIndex, mergedPage0, nextPages, rowKey),
     },
+    disjoint: false,
   };
 }
 
@@ -240,6 +308,7 @@ type BoundaryPlan<P extends ListPage> =
       tailParams: (string | undefined)[];
       cursor: string;
       prefixMeta: HeadMeta;
+      authoritative?: boolean;
     };
 
 function findFirstPruned<P extends ListPage>(
@@ -335,6 +404,7 @@ function planPendingContinuation<P extends ListPage>(
     tailParams: merged.pageParams.slice(split + 1),
     cursor: meta.pending.cursor,
     prefixMeta: { merged: meta.merged, checkpoints: new Map(meta.checkpoints) },
+    authoritative: meta.pending.authoritative,
   };
 }
 
@@ -387,10 +457,13 @@ export function withHead<P extends ListPage>(
 /** The shortest time between two reads of a mounted paged list that its events cause (`refreshPagedLists`). */
 export const PAGED_EVENT_GAP_MS = 2_000;
 
-/** The mounted `usePagedList`s' event refreshes and reconnect handlers, per query client and query hash. */
+/** The mounted `usePagedList`s' event refreshes, reconnect handlers, and error sinks per client and query hash. */
 const pagedRefreshers = new WeakMap<QueryClient, Map<string, Set<() => void>>>();
-type PagedResyncHandler = (replaced: boolean) => boolean;
-const pagedResyncers = new WeakMap<QueryClient, Map<string, Set<PagedResyncHandler>>>();
+interface PagedObserverEntry {
+  onResync: (replaced: boolean) => boolean;
+  setFailed: React.Dispatch<React.SetStateAction<FailedHeadRead | null>>;
+}
+const pagedObservers = new WeakMap<QueryClient, Map<string, Set<PagedObserverEntry>>>();
 
 function registerInMap<Fn>(store: WeakMap<QueryClient, Map<string, Set<Fn>>>, qc: QueryClient, hash: string, fn: Fn): () => void {
   let byHash = store.get(qc);
@@ -411,32 +484,69 @@ function registerInMap<Fn>(store: WeakMap<QueryClient, Map<string, Set<Fn>>>, qc
   };
 }
 
-function clearBoundedCacheMeta(qc: QueryClient): void {
+function notifyObserversFailed(qc: QueryClient, hash: string, failed: FailedHeadRead | null): void {
+  const entries = pagedObservers.get(qc)?.get(hash);
+  if (!entries) return;
+  for (const entry of [...entries]) entry.setFailed(failed);
+}
+
+function fenceReplacementCache(qc: QueryClient): void {
   for (const query of qc.getQueryCache().getAll()) {
+    abortQueryRead(query);
     tailTracked.delete(query);
+    pendingResync.delete(query);
     const first = (query.state.data as Partial<InfiniteData<unknown>> | undefined)?.pages?.[0];
     if (first != null && typeof first === "object") headMeta.delete(first);
+    if (query.state.data !== undefined) pendingReplacement.set(query, query.state.dataUpdateCount);
   }
+}
+
+function markInactiveBoundedResync(qc: QueryClient, handled: ReadonlySet<string>): void {
+  for (const query of qc.getQueryCache().getAll()) {
+    if (handled.has(query.queryHash) || query.getObserversCount() > 0 || isReplacementPending(query)) continue;
+    const pages = (query.state.data as Partial<InfiniteData<unknown>> | undefined)?.pages;
+    if (pages && (pages.length > 1 || hasPreservedHeadMeta(pages[0]))) pendingResync.add(query);
+  }
+}
+
+function clearMountedErrors(qc: QueryClient): void {
+  const byHash = pagedObservers.get(qc);
+  if (!byHash) return;
+  for (const entries of [...byHash.values()]) {
+    for (const entry of [...entries]) entry.setFailed(null);
+  }
+}
+
+function resyncObserverGroup(entries: ReadonlySet<PagedObserverEntry>): boolean {
+  for (const entry of [...entries]) {
+    if (entry.onResync(false)) return true;
+  }
+  return false;
 }
 
 /**
  * Coordinates reconnect / `lagged` / core dataset replacement for mounted bounded paged lists.
- * - On `replaced = true`, clears cached bounded metadata and terminal-tail tracking, aborts any
- *   in-flight custom refresh, and returns an empty set so `invalidateAll` performs a clean reset.
- * - On `replaced = false`, mounted bounded lists holding merged history, a revisit checkpoint, or
- *   a pending burst continuation run a merge-preserving bounded refresh instead of TanStack's
- *   single-page refetch, returning their query hashes so `invalidateAll` does not overwrite them.
+ * - On `replaced = true`, fences cached queries against head-merge until the first successful
+ *   authoritative TanStack refetch, clears bounded metadata and terminal-tail tracking, aborts
+ *   in-flight custom reads, and returns an empty set so `invalidateAll` performs a clean reset.
+ * - On `replaced = false`, mounted bounded lists with loaded multi-page or merged history mark
+ *   themselves stale (`refetchType: "none"`) and run authoritative bounded range revalidation,
+ *   returning their query hashes so `invalidateAll` does not overwrite them with a single page.
  */
 export function resyncPagedLists(qc: QueryClient, replaced = false): Set<string> {
-  if (replaced) clearBoundedCacheMeta(qc);
   const handled = new Set<string>();
-  const byHash = pagedResyncers.get(qc);
-  if (!byHash) return handled;
-  for (const [hash, handlers] of [...byHash]) {
-    for (const handle of [...handlers]) {
-      if (handle(replaced)) handled.add(hash);
+  if (replaced) {
+    fenceReplacementCache(qc);
+    clearMountedErrors(qc);
+    return handled;
+  }
+  const byHash = pagedObservers.get(qc);
+  if (byHash) {
+    for (const [hash, entries] of [...byHash]) {
+      if (resyncObserverGroup(entries)) handled.add(hash);
     }
   }
+  markInactiveBoundedResync(qc, handled);
   return handled;
 }
 
@@ -482,7 +592,7 @@ function isSuperseded<P extends ListPage>(
   query: CachedPagedQuery<P>,
   baseline: { at: number; updateCount: number; errorCount: number },
 ): boolean {
-  if (signal.aborted || current !== query || query.state.fetchStatus !== "idle") return true;
+  if (signal.aborted || current !== query || query.state.fetchStatus !== "idle" || isReplacementPending(query)) return true;
   return (
     query.state.dataUpdatedAt !== baseline.at ||
     query.state.dataUpdateCount !== baseline.updateCount ||
@@ -598,7 +708,7 @@ function applyBoundaryStep<P extends ListPage>(args: {
   if (overlap && isAtOrPast(overlap, lastValid)) {
     return { done: { data: { pages, pageParams }, meta: { ...plan.prefixMeta, revisit: undefined } } };
   }
-  const spliced = trySpliceBoundaryTail(boundary, plan, overlap, retain, rowKey);
+  const spliced = plan.authoritative ? null : trySpliceBoundaryTail(boundary, plan, overlap, retain, rowKey);
   if (spliced) {
     pages[pages.length - 1] = spliced.page;
     pages.push(...spliced.afterPages);
@@ -645,9 +755,15 @@ function appendCappedTail<P extends ListPage>(args: {
   pageParams.push(resumeCursor);
   return {
     data: { pages, pageParams },
-    meta: { ...plan.prefixMeta, revisit: undefined, pending: { cursor: resumeCursor, afterKey: rowKey(afterItem) } },
+    meta: {
+      ...plan.prefixMeta,
+      revisit: undefined,
+      pending: { cursor: resumeCursor, afterKey: rowKey(afterItem), authoritative: plan.authoritative },
+    },
   };
 }
+
+const DUPLICATE_CURSOR_ERROR = "The server repeated a pagination cursor. Retry to refresh the list.";
 
 async function revalidateBoundary<P extends ListPage>(
   plan: Extract<BoundaryPlan<P>, { kind: "revalidate" }>,
@@ -655,24 +771,186 @@ async function revalidateBoundary<P extends ListPage>(
   superseded: () => boolean,
   retain: (row: P["items"][number]) => boolean,
   rowKey: (row: P["items"][number]) => string,
+  maxSteps = MAX_BOUNDARY_PAGES,
 ): Promise<{ data: ListData<P>; meta: HeadMeta } | null> {
   const pages = [...plan.prefixPages];
   const pageParams = [...plan.prefixParams];
   const lastValid = findLastValid(plan.tailPages, retain);
   const seenCursors = new Set(plan.prefixParams);
   let cursor = plan.cursor;
-  for (let step = 0; step < MAX_BOUNDARY_PAGES; step++) {
+  for (let step = 0; step < maxSteps; step++) {
     seenCursors.add(cursor);
     const rawBoundary = await fetchCursor(cursor);
     if (superseded()) return null;
     if (rawBoundary.next_cursor != null && seenCursors.has(rawBoundary.next_cursor)) {
-      throw new Error("The server repeated a pagination cursor. Retry to refresh the list.");
+      throw new Error(DUPLICATE_CURSOR_ERROR);
     }
     const outcome = applyBoundaryStep({ pages, pageParams, cursor, rawBoundary, plan, lastValid, retain, rowKey });
     if ("done" in outcome) return outcome.done;
     cursor = outcome.nextCursor;
   }
   return appendCappedTail({ pages, pageParams, resumeCursor: cursor, plan, retain, rowKey });
+}
+
+type HeadBridgeResult<P extends ListPage> =
+  | { kind: "done"; data: ListData<P>; meta: HeadMeta }
+  | { kind: "bridged"; data: ListData<P>; meta: HeadMeta; stepsUsed: number };
+
+function joinBridgeOverlap<P extends ListPage>(args: {
+  pages: P[];
+  pageParams: (string | undefined)[];
+  cursor: string;
+  bridge: P;
+  oldData: ListData<P>;
+  overlap: PagePos;
+  headMetaBase: HeadMeta;
+  rowKey: (row: P["items"][number]) => string;
+}): { data: ListData<P>; meta: HeadMeta } {
+  const { pages, pageParams, cursor, bridge, oldData, overlap, headMetaBase, rowKey } = args;
+  const matched = oldData.pages[overlap.pageIndex];
+  const rest = matched ? matched.items.slice(overlap.rowIndex + 1) : [];
+  const nextCursor = rest.length > 0 ? matched?.next_cursor : bridge.next_cursor;
+  const mergedBridge: P = { ...bridge, items: [...bridge.items, ...rest], next_cursor: nextCursor };
+  const keepTail = rest.length > 0 || bridge.next_cursor != null;
+  const tailPages = keepTail ? oldData.pages.slice(overlap.pageIndex + 1) : [];
+  const tailParams = keepTail ? oldData.pageParams.slice(overlap.pageIndex + 1) : [];
+  const nextPages = [...pages, mergedBridge, ...tailPages];
+  const nextParams = [...pageParams, cursor, ...tailParams];
+  const prevMeta = oldData.pages[0] ? headMeta.get(oldData.pages[0]) : undefined;
+  const lastPage = tailPages.at(-1) ?? mergedBridge;
+  return {
+    data: { pages: nextPages, pageParams: nextParams },
+    meta: {
+      merged: false,
+      checkpoints: new Map(headMetaBase.checkpoints),
+      revisit: preserveRevisit(prevMeta?.revisit, lastPage, rowKey),
+      pending: carryPending(prevMeta?.pending, oldData.pages, overlap.pageIndex, mergedBridge, nextPages, rowKey),
+    },
+  };
+}
+
+type BridgeStepOutcome<P extends ListPage> =
+  | { kind: "done"; result: HeadBridgeResult<P> }
+  | { kind: "continue"; nextCursor: string };
+
+function applyBridgeStep<P extends ListPage>(args: {
+  pages: P[];
+  pageParams: (string | undefined)[];
+  cursor: string;
+  raw: P;
+  oldData: ListData<P>;
+  headMetaBase: HeadMeta;
+  step: number;
+  retain: (row: P["items"][number]) => boolean;
+  rowKey: (row: P["items"][number]) => string;
+}): BridgeStepOutcome<P> {
+  const { pages, pageParams, cursor, raw, oldData, headMetaBase, step, retain, rowKey } = args;
+  const kept = raw.items.filter(retain);
+  const clipped = kept.length < raw.items.length;
+  const bridge: P = clipped ? { ...raw, items: kept, next_cursor: null } : raw;
+  if (bridge.items.length === 0) {
+    return { kind: "done", result: { kind: "done", ...finishEmptyBoundary(pages, pageParams, cursor, bridge.next_cursor ?? null, headMetaBase, rowKey) } };
+  }
+  const overlap = clipped ? null : findOverlap(oldData.pages, new Set(bridge.items.map(rowKey)), rowKey);
+  if (overlap) {
+    return {
+      kind: "done",
+      result: { kind: "bridged", ...joinBridgeOverlap({ pages, pageParams, cursor, bridge, oldData, overlap, headMetaBase, rowKey }), stepsUsed: step + 1 },
+    };
+  }
+  pages.push(bridge);
+  pageParams.push(cursor);
+  if (clipped || bridge.next_cursor == null) {
+    return { kind: "done", result: { kind: "done", data: { pages, pageParams }, meta: headMetaBase } };
+  }
+  return { kind: "continue", nextCursor: bridge.next_cursor };
+}
+
+/**
+ * Bridges a disjoint fresh head page to still-valid cached pages in bounded steps (<= MAX_BOUNDARY_PAGES),
+ * preserving existing loaded rows and pending burst continuations instead of discarding history on an ordinary burst.
+ */
+async function bridgeHeadGap<P extends ListPage>(args: {
+  oldData: ListData<P>;
+  head: P;
+  headMetaBase: HeadMeta;
+  fetchCursor: (cursor: string) => Promise<P>;
+  superseded: () => boolean;
+  retain: (row: P["items"][number]) => boolean;
+  rowKey: (row: P["items"][number]) => string;
+}): Promise<HeadBridgeResult<P> | null> {
+  const { oldData, head, headMetaBase, fetchCursor, superseded, retain, rowKey } = args;
+  const headItems = head.items.filter(retain);
+  if (headItems.length < head.items.length) {
+    return { kind: "done", data: { pages: [{ ...head, items: headItems, next_cursor: null }], pageParams: [oldData.pageParams[0]] }, meta: { merged: false, checkpoints: new Map() } };
+  }
+  if (head.next_cursor == null || !findLastValid(oldData.pages, retain)) {
+    return { kind: "done", data: { pages: [head], pageParams: [oldData.pageParams[0]] }, meta: headMetaBase };
+  }
+  const pages: P[] = [head];
+  const pageParams: (string | undefined)[] = [oldData.pageParams[0]];
+  const seenCursors = new Set<string | undefined>([undefined]);
+  let cursor = head.next_cursor;
+  for (let step = 0; step < MAX_BOUNDARY_PAGES; step++) {
+    seenCursors.add(cursor);
+    const raw = await fetchCursor(cursor);
+    if (superseded()) return null;
+    if (raw.next_cursor != null && seenCursors.has(raw.next_cursor)) throw new Error(DUPLICATE_CURSOR_ERROR);
+    const outcome = applyBridgeStep({ pages, pageParams, cursor, raw, oldData, headMetaBase, step, retain, rowKey });
+    if (outcome.kind === "done") return outcome.result;
+    cursor = outcome.nextCursor;
+  }
+  const cappedPlan: Extract<BoundaryPlan<P>, { kind: "revalidate" }> = {
+    kind: "revalidate",
+    prefixPages: pages,
+    prefixParams: pageParams,
+    tailPages: oldData.pages,
+    tailParams: oldData.pageParams,
+    cursor,
+    prefixMeta: headMetaBase,
+  };
+  return { kind: "done", ...appendCappedTail({ pages, pageParams, resumeCursor: cursor, plan: cappedPlan, retain, rowKey }) };
+}
+
+function makeHeadOnlyMeta<P extends ListPage>(head: P, rowKey: (row: P["items"][number]) => string): HeadMeta {
+  const checkpoints = new Map<string, string>();
+  const tail = head.items.at(-1);
+  if (tail !== undefined && head.next_cursor != null) checkpoints.set(rowKey(tail), head.next_cursor);
+  return { merged: false, checkpoints };
+}
+
+async function executeAuthoritativeResync<P extends ListPage>(args: {
+  oldData: ListData<P>;
+  head: P;
+  fetchCursor: (cursor: string) => Promise<P>;
+  superseded: () => boolean;
+  retain: (row: P["items"][number]) => boolean;
+  rowKey: (row: P["items"][number]) => string;
+}): Promise<{ data: ListData<P>; meta: HeadMeta } | null> {
+  const { oldData, head, fetchCursor, superseded, retain, rowKey } = args;
+  const headItems = head.items.filter(retain);
+  const clipped = headItems.length < head.items.length;
+  const cleanHead: P = clipped ? { ...head, items: headItems, next_cursor: null } : head;
+  const headMetaBase = makeHeadOnlyMeta(cleanHead, rowKey);
+  const lastValid = findLastValid(oldData.pages, retain);
+  if (clipped || cleanHead.next_cursor == null || !lastValid) {
+    return { data: { pages: [cleanHead], pageParams: [oldData.pageParams[0]] }, meta: headMetaBase };
+  }
+  const overlap = findOverlap(oldData.pages, new Set(cleanHead.items.map(rowKey)), rowKey);
+  if (overlap && isAtOrPast(overlap, lastValid)) {
+    return { data: { pages: [cleanHead], pageParams: [oldData.pageParams[0]] }, meta: headMetaBase };
+  }
+  const plan: Extract<BoundaryPlan<P>, { kind: "revalidate" }> = {
+    kind: "revalidate",
+    prefixPages: [cleanHead],
+    prefixParams: [oldData.pageParams[0]],
+    tailPages: oldData.pages,
+    tailParams: oldData.pageParams,
+    cursor: cleanHead.next_cursor,
+    prefixMeta: headMetaBase,
+    authoritative: true,
+  };
+  return revalidateBoundary(plan, fetchCursor, superseded, retain, rowKey, MAX_BOUNDARY_PAGES);
 }
 
 function commitHeadData<P extends ListPage>(
@@ -696,7 +974,89 @@ function commitHeadData<P extends ListPage>(
   clearError();
 }
 
-/** Reads the first page and joins it; false when the list's data changed meanwhile (the read is dropped). */
+type RefreshMode = "head" | "resync";
+
+type ResolvedRefresh<P extends ListPage> = {
+  data: ListData<P>;
+  meta: HeadMeta | undefined;
+  trackTail: boolean;
+  clearedResync: boolean;
+};
+
+async function resolveResyncRefresh<P extends ListPage>(args: {
+  query: CachedPagedQuery<P>;
+  oldData: ListData<P>;
+  head: P;
+  fetchCursor: (cursor: string) => Promise<P>;
+  superseded: () => boolean;
+  retain: ((row: P["items"][number]) => boolean) | undefined;
+  rowKey: (row: P["items"][number]) => string;
+}): Promise<ResolvedRefresh<P> | null> {
+  const { query, oldData, head, fetchCursor, superseded, retain, rowKey } = args;
+  const effectiveRetain = retain ?? (() => true);
+  const hadPruned = findFirstPruned(oldData.pages, effectiveRetain) !== null;
+  const res = await executeAuthoritativeResync({ oldData, head, fetchCursor, superseded, retain: effectiveRetain, rowKey });
+  if (!res) return null;
+  return {
+    data: res.data,
+    meta: retain ? res.meta : undefined,
+    trackTail: hadPruned || tailTracked.has(query),
+    clearedResync: true,
+  };
+}
+
+async function resolvePlannedBoundary<P extends ListPage>(args: {
+  query: CachedPagedQuery<P>;
+  merged: ListData<P>;
+  meta: HeadMeta;
+  headLength: number;
+  remainingSteps: number;
+  fetchCursor: (cursor: string) => Promise<P>;
+  superseded: () => boolean;
+  retain: (row: P["items"][number]) => boolean;
+  rowKey: (row: P["items"][number]) => string;
+}): Promise<ResolvedRefresh<P> | null> {
+  const { query, merged, meta, headLength, remainingSteps, fetchCursor, superseded, retain, rowKey } = args;
+  const plan = planBoundary(merged, meta, headLength, rowKey, retain, tailTracked.has(query));
+  if (plan.kind === "none") return { data: merged, meta, trackTail: false, clearedResync: false };
+  if (plan.kind === "prune") {
+    const pruned = buildPrunedCommit(merged, meta, headLength, retain, rowKey);
+    return { data: pruned.data, meta: pruned.meta, trackTail: false, clearedResync: false };
+  }
+  const revalidated = await revalidateBoundary(plan, fetchCursor, superseded, retain, rowKey, remainingSteps);
+  if (!revalidated) return null;
+  return { data: revalidated.data, meta: revalidated.meta, trackTail: true, clearedResync: false };
+}
+
+async function resolveBoundedRefresh<P extends ListPage>(args: {
+  query: CachedPagedQuery<P>;
+  oldData: ListData<P>;
+  head: P;
+  mode: RefreshMode;
+  fetchCursor: (cursor: string) => Promise<P>;
+  superseded: () => boolean;
+  retain: ((row: P["items"][number]) => boolean) | undefined;
+  rowKey: (row: P["items"][number]) => string;
+}): Promise<ResolvedRefresh<P> | null> {
+  const { query, oldData, head, mode, fetchCursor, superseded, retain, rowKey } = args;
+  if (mode === "resync") return resolveResyncRefresh(args);
+  const initial = mergeHead(oldData, head, rowKey);
+  if (!retain) return { data: initial.data, meta: undefined, trackTail: false, clearedResync: false };
+  let merged = initial.data;
+  let meta = initial.meta;
+  let remainingSteps = MAX_BOUNDARY_PAGES;
+  if (initial.disjoint) {
+    const bridged = await bridgeHeadGap({ oldData, head, headMetaBase: initial.meta, fetchCursor, superseded, retain, rowKey });
+    if (!bridged) return null;
+    if (bridged.kind === "done") return { data: bridged.data, meta: bridged.meta, trackTail: tailTracked.has(query), clearedResync: false };
+    merged = bridged.data;
+    meta = bridged.meta;
+    remainingSteps = MAX_BOUNDARY_PAGES - bridged.stepsUsed;
+  }
+  return resolvePlannedBoundary({ query, merged, meta, headLength: head.items.length, remainingSteps, fetchCursor, superseded, retain, rowKey });
+}
+
+/** Reads the first page and joins or authoritatively revalidates it; false when superseded. */
 async function executeHeadRead<P extends ListPage, S>(deps: {
   qc: QueryClient;
   hash: string;
@@ -704,9 +1064,9 @@ async function executeHeadRead<P extends ListPage, S>(deps: {
   query: CachedPagedQuery<P>;
   find: () => CachedPagedQuery<P> | undefined;
   latest: React.RefObject<PagedCallbacks<P, S>>;
-  setFailed: React.Dispatch<React.SetStateAction<FailedHeadRead | null>>;
+  mode: RefreshMode;
 }): Promise<boolean> {
-  const { qc, hash, signal, query, find, latest, setFailed } = deps;
+  const { qc, hash, signal, query, find, latest, mode } = deps;
   const baseline = {
     at: query.state.dataUpdatedAt,
     updateCount: query.state.dataUpdateCount,
@@ -714,37 +1074,29 @@ async function executeHeadRead<P extends ListPage, S>(deps: {
   };
   const superseded = () => isSuperseded(signal, find(), query, baseline);
   const snap = latest.current.snapshot ? latest.current.snapshot() : (undefined as S);
-  const commit = (result: ListData<P>, meta: HeadMeta | undefined, trackTail = false): boolean => {
-    if (superseded()) return false;
-    commitHeadData(qc, query, result, meta, latest.current.keep !== undefined, trackTail, () => setFailed(null));
-    return true;
-  };
   try {
     const head = await latest.current.fetchPage(undefined, signal, snap);
     if (superseded() || !query.state.data) return false;
     const retain = latest.current.keep?.(snap);
-    const { data: merged, meta } = mergeHead(query.state.data, head, latest.current.rowKey);
-    if (!retain) return commit(merged, undefined);
-    const plan = planBoundary(merged, meta, head.items.length, latest.current.rowKey, retain, tailTracked.has(query));
-    if (plan.kind === "none") return commit(merged, meta);
-    if (plan.kind === "prune") {
-      const pruned = buildPrunedCommit(merged, meta, head.items.length, retain, latest.current.rowKey);
-      return commit(pruned.data, pruned.meta);
-    }
-    // Revalidate from the server cursor immediately before the pruned or exhausted boundary using
-    // the same request snapshot, continuing through displaced still-valid rows and keeping cursors aligned.
-    const revalidated = await revalidateBoundary(
-      plan,
-      (cursor) => latest.current.fetchPage(cursor, signal, snap),
+    const resolved = await resolveBoundedRefresh({
+      query,
+      oldData: query.state.data,
+      head,
+      mode,
+      fetchCursor: (cursor) => latest.current.fetchPage(cursor, signal, snap),
       superseded,
       retain,
-      latest.current.rowKey,
+      rowKey: latest.current.rowKey,
+    });
+    if (!resolved || superseded()) return false;
+    if (resolved.clearedResync) pendingResync.delete(query);
+    commitHeadData(qc, query, resolved.data, resolved.meta, latest.current.keep !== undefined, resolved.trackTail, () =>
+      notifyObserversFailed(qc, hash, null),
     );
-    if (!revalidated) return false;
-    return commit(revalidated.data, revalidated.meta, true);
+    return true;
   } catch (e) {
     if (!superseded()) {
-      setFailed({ hash, query, updateCount: baseline.updateCount, errorCount: baseline.errorCount, error: toError(e) });
+      notifyObserversFailed(qc, hash, { hash, query, updateCount: baseline.updateCount, errorCount: baseline.errorCount, error: toError(e) });
     }
     return true;
   }
@@ -756,9 +1108,11 @@ function subscribeCacheSuccess(
   setFailed: React.Dispatch<React.SetStateAction<FailedHeadRead | null>>,
 ): () => void {
   // A refetch can succeed with identical pages, leaving every observed result field unchanged.
-  // Clear the head-read error on the cache's success notification in that case too.
+  // Clear the head-read error and lift any satisfied replacement fence on cache success too.
   return qc.getQueryCache().subscribe((event) => {
     if (event.type !== "updated" || event.action.type !== "success" || event.query.queryHash !== hash) return;
+    isReplacementPending(event.query);
+    pendingResync.delete(event.query);
     const completed = event.query.state.dataUpdateCount;
     setFailed((previous) => (previous?.query === event.query && previous.updateCount < completed ? null : previous));
   });
@@ -771,7 +1125,7 @@ interface PagedEventDeps<P extends ListPage> {
   find: () => CachedPagedQuery<P> | undefined;
   isReading: () => boolean;
   isBounded: () => boolean;
-  readHead: (query: CachedPagedQuery<P>) => Promise<boolean>;
+  readHead: (query: CachedPagedQuery<P>, mode?: RefreshMode) => Promise<boolean>;
 }
 
 function runPagedEventRead<P extends ListPage>(
@@ -791,7 +1145,8 @@ function runPagedEventRead<P extends ListPage>(
     void deps.qc.invalidateQueries({ queryKey: query.queryKey, exact: true });
     return;
   }
-  void deps.readHead(query).then((joined) => {
+  const mode: RefreshMode = pendingResync.has(query) ? "resync" : "head";
+  void deps.readHead(query, mode).then((joined) => {
     if (!joined && !deps.signal.aborted && !hasTimer()) schedule(PAGED_EVENT_GAP_MS);
   });
 }
@@ -833,44 +1188,54 @@ async function runHeadRefresh<P extends ListPage>(
   query: CachedPagedQuery<P> | undefined,
   bounded: boolean,
   reading: boolean,
-  onFocus: boolean,
-  readHead: (query: CachedPagedQuery<P>) => Promise<boolean>,
+  onlyIfStale: boolean,
+  readHead: (query: CachedPagedQuery<P>, mode?: RefreshMode) => Promise<boolean>,
 ): Promise<void> {
   if (reading || !query || !usesHeadRefresh(query, bounded)) return;
-  if (query.state.fetchStatus !== "idle" || (onFocus && !query.isStale())) return;
-  await readHead(query);
+  if (query.state.fetchStatus !== "idle" || (onlyIfStale && !query.isStale())) return;
+  await readHead(query, pendingResync.has(query) ? "resync" : "head");
 }
 
 async function runRetryHead<P extends ListPage>(
   query: CachedPagedQuery<P> | undefined,
   bounded: boolean,
   reading: boolean,
-  readHead: (query: CachedPagedQuery<P>) => Promise<boolean>,
+  readHead: (query: CachedPagedQuery<P>, mode?: RefreshMode) => Promise<boolean>,
 ): Promise<boolean> {
   if (!query || !usesHeadRefresh(query, bounded)) return false;
   if (reading || query.state.fetchStatus !== "idle") return true;
-  await readHead(query);
+  await readHead(query, pendingResync.has(query) ? "resync" : "head");
   return true;
 }
 
 function resyncAfterCancel<P extends ListPage>(args: {
   qc: QueryClient;
+  hash: string;
   query: CachedPagedQuery<P>;
   mountSignal: AbortSignal;
   isCurrent: () => boolean;
   find: () => CachedPagedQuery<P> | undefined;
-  readHead: (query: CachedPagedQuery<P>) => Promise<boolean>;
+  readHead: (query: CachedPagedQuery<P>, mode?: RefreshMode) => Promise<boolean>;
 }): void {
-  const { qc, query, mountSignal, isCurrent, find, readHead } = args;
+  const { qc, hash, query, mountSignal, isCurrent, find, readHead } = args;
   if (query.state.fetchStatus === "idle") {
-    void readHead(query);
+    void readHead(query, "resync");
     return;
   }
   void qc.cancelQueries({ queryKey: query.queryKey, exact: true }, { silent: true }).then(() => {
-    if (mountSignal.aborted || !isCurrent()) return;
+    if (!isCurrent()) return;
+    if (mountSignal.aborted) {
+      const sibling = pagedObservers.get(qc)?.get(hash)?.values().next().value;
+      sibling?.onResync(false);
+      return;
+    }
     const current = find();
-    if (current && current.state.fetchStatus === "idle") void readHead(current);
+    if (current && current.state.fetchStatus === "idle") void readHead(current, "resync");
   });
+}
+
+function clearActiveQueryRead(query: object, token: number): void {
+  if (activeQueryReads.get(query)?.token === token) activeQueryReads.delete(query);
 }
 
 function createReadRunner<P extends ListPage, S>(deps: {
@@ -879,39 +1244,79 @@ function createReadRunner<P extends ListPage, S>(deps: {
   mountSignal: AbortSignal;
   find: () => CachedPagedQuery<P> | undefined;
   latest: React.RefObject<PagedCallbacks<P, S>>;
-  setFailed: React.Dispatch<React.SetStateAction<FailedHeadRead | null>>;
 }) {
-  const { qc, hash, mountSignal, find, latest, setFailed } = deps;
-  let activeRead: { ctrl: AbortController; token: number } | null = null;
-  let nextToken = 0;
-  const abortActiveRead = () => {
-    nextToken++;
-    if (!activeRead) return;
-    activeRead.ctrl.abort();
-    activeRead = null;
+  const { qc, hash, mountSignal, find, latest } = deps;
+  const isReading = () => {
+    const q = find();
+    return q !== undefined && activeQueryReads.has(q);
   };
-  const clearIfCurrent = (token: number) => {
-    if (activeRead?.token === token) activeRead = null;
-  };
-  const readHead = async (query: CachedPagedQuery<P>): Promise<boolean> => {
+  const readHead = async (query: CachedPagedQuery<P>, mode: RefreshMode = "head"): Promise<boolean> => {
     const readCtrl = new AbortController();
-    const token = ++nextToken;
-    activeRead = { ctrl: readCtrl, token };
-    const onUnmount = () => readCtrl.abort();
-    mountSignal.addEventListener("abort", onUnmount, { once: true });
+    const token = ++globalReadToken;
+    activeQueryReads.set(query, { ctrl: readCtrl, token });
     try {
-      return await executeHeadRead({ qc, hash, signal: readCtrl.signal, query, find, latest, setFailed });
+      return await executeHeadRead({ qc, hash, signal: readCtrl.signal, query, find, latest, mode });
     } finally {
-      mountSignal.removeEventListener("abort", onUnmount);
-      clearIfCurrent(token);
+      clearActiveQueryRead(query, token);
     }
   };
   const resyncHead = (query: CachedPagedQuery<P>) => {
-    abortActiveRead();
-    const token = nextToken;
-    resyncAfterCancel({ qc, query, mountSignal, isCurrent: () => nextToken === token, find, readHead });
+    abortQueryRead(query);
+    const token = globalReadToken;
+    resyncAfterCancel({ qc, hash, query, mountSignal, isCurrent: () => globalReadToken === token, find, readHead });
   };
-  return { isReading: () => activeRead !== null, abortActiveRead, readHead, resyncHead };
+  return { isReading, readHead, resyncHead };
+}
+
+function handleObserverResync<P extends ListPage>(args: {
+  qc: QueryClient;
+  query: CachedPagedQuery<P> | undefined;
+  bounded: boolean;
+  resyncHead: (query: CachedPagedQuery<P>) => void;
+}): boolean {
+  const { qc, query, bounded, resyncHead } = args;
+  abortQueryRead(query);
+  if (!query || !bounded || !usesHeadRefresh(query, true)) return false;
+  pendingResync.add(query);
+  // Keep cache marked stale while the authoritative resync is in flight so an unmount/remount
+  // during disconnect recovery never treats missed updates as fresh.
+  void qc.invalidateQueries({ queryKey: query.queryKey, exact: true, refetchType: "none" });
+  resyncHead(query);
+  return true;
+}
+
+function triggerMountRefresh<P extends ListPage>(
+  initialQuery: CachedPagedQuery<P> | undefined,
+  signal: AbortSignal,
+  refresh: (onlyIfStale: boolean) => Promise<void>,
+): void {
+  if (initialQuery && pendingResync.has(initialQuery) && initialQuery.state.fetchStatus !== "idle") {
+    void initialQuery.promise?.finally(() => {
+      if (!signal.aborted) void refresh(true);
+    });
+    return;
+  }
+  void refresh(true);
+}
+
+function subscribeRefreshTriggers(interval: number | undefined, refresh: (onlyIfStale: boolean) => Promise<void>): () => void {
+  const poll =
+    interval === undefined
+      ? undefined
+      : setInterval(() => {
+          if (focusManager.isFocused()) void refresh(false);
+        }, interval);
+  const unsubscribeFocus = focusManager.subscribe((focused) => {
+    if (focused) void refresh(true);
+  });
+  const unsubscribeOnline = onlineManager.subscribe((online) => {
+    if (online) void refresh(true);
+  });
+  return () => {
+    clearInterval(poll);
+    unsubscribeFocus();
+    unsubscribeOnline();
+  };
 }
 
 function attachPagedRefresh<P extends ListPage, S>(deps: {
@@ -926,8 +1331,8 @@ function attachPagedRefresh<P extends ListPage, S>(deps: {
   const ctrl = new AbortController();
   const find = () => qc.getQueryCache().get<P, Error, ListData<P>>(hash);
   const isBounded = () => latest.current.keep !== undefined;
-  const runner = createReadRunner({ qc, hash, mountSignal: ctrl.signal, find, latest, setFailed });
-  const refresh = (onFocus: boolean) => runHeadRefresh(find(), isBounded(), runner.isReading(), onFocus, runner.readHead);
+  const runner = createReadRunner({ qc, hash, mountSignal: ctrl.signal, find, latest });
+  const refresh = (onlyIfStale: boolean) => runHeadRefresh(find(), isBounded(), runner.isReading(), onlyIfStale, runner.readHead);
   retryHeadRef.current = () => runRetryHead(find(), isBounded(), runner.isReading(), runner.readHead);
   const stopEvents = subscribePagedEvents({
     qc,
@@ -938,36 +1343,23 @@ function attachPagedRefresh<P extends ListPage, S>(deps: {
     isBounded,
     readHead: runner.readHead,
   });
-  const unregisterResync = registerInMap(pagedResyncers, qc, hash, (replaced: boolean) => {
-    runner.abortActiveRead();
-    if (replaced) {
-      setFailed(null);
-      return false;
-    }
-    const query = find();
-    if (!query || !isBounded() || !needsMergedResync(query)) return false;
-    runner.resyncHead(query);
-    return true;
+  const unregisterObserver = registerInMap(pagedObservers, qc, hash, {
+    setFailed,
+    onResync: () => handleObserverResync({ qc, query: find(), bounded: isBounded(), resyncHead: runner.resyncHead }),
   });
-  // As TanStack's own: polling only while the page is in view, the focus only for stale data.
-  const poll =
-    interval === undefined
-      ? undefined
-      : setInterval(() => {
-          if (focusManager.isFocused()) void refresh(false);
-        }, interval);
+  // Handle mount-on-stale and browser online reconnect via our depth-preserving path (since
+  // TanStack's built-in refetchOnMount / refetchOnReconnect are disabled while usesHeadRefresh holds).
+  triggerMountRefresh(find(), ctrl.signal, refresh);
+  const unsubscribeTriggers = subscribeRefreshTriggers(interval, refresh);
   const unsubscribeCache = subscribeCacheSuccess(qc, hash, setFailed);
-  const unsubscribeFocus = focusManager.subscribe((focused) => {
-    if (focused) void refresh(true);
-  });
   return () => {
     ctrl.abort();
     retryHeadRef.current = null;
-    clearInterval(poll);
     stopEvents();
-    unregisterResync();
+    unregisterObserver();
+    if (!pagedObservers.get(qc)?.get(hash)?.size) abortQueryRead(find());
+    unsubscribeTriggers();
     unsubscribeCache();
-    unsubscribeFocus();
   };
 }
 
@@ -1018,19 +1410,21 @@ export function usePagedList<P extends ListPage, S = undefined>({
 }) {
   const qc = useQueryClient();
   const bounded = keep !== undefined;
+  const hash = hashKey(queryKey);
   const q = useInfiniteQuery({
     queryKey,
     queryFn: ({ pageParam, signal }) => fetchPage(pageParam, signal),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (p, _pages, _param, params) =>
-      p.next_cursor != null && !params.includes(p.next_cursor) ? p.next_cursor : undefined,
+      !isReplacementPending(qc.getQueryCache().get(hash)) && p.next_cursor != null && !params.includes(p.next_cursor)
+        ? p.next_cursor
+        : undefined,
     ...pagedRefresh(interval, bounded),
   });
   const latest = React.useRef<PagedCallbacks<P, S>>({ fetchPage, rowKey, snapshot, keep });
   React.useEffect(() => {
     latest.current = { fetchPage, rowKey, snapshot, keep };
   });
-  const hash = hashKey(queryKey);
   const [failed, setFailed] = React.useState<FailedHeadRead | null>(null);
   const retryHeadRef = React.useRef<(() => Promise<boolean>) | null>(null);
   React.useEffect(() => attachPagedRefresh({ qc, hash, interval, latest, retryHeadRef, setFailed }), [qc, hash, interval]);
