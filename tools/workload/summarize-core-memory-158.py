@@ -387,6 +387,8 @@ def cmd_supervise_heaptrack(args: argparse.Namespace) -> int:
     comp_err_path = prof_dir / "raw-compressor.stderr"
     core_rc_path = prof_dir / "raw-core.rc"
     comp_rc_path = prof_dir / "raw-compressor.rc"
+    eof_status = prof_dir / "raw-eof.ok"
+    eof_status.write_text("0\n", encoding="ascii")
 
     core_args = list(args.core_args)
     if core_args and core_args[0] == "--":
@@ -398,6 +400,7 @@ def cmd_supervise_heaptrack(args: argparse.Namespace) -> int:
     core_proc: subprocess.Popen[bytes] | None = None
     core_rc: int | None = None
     comp_rc: int | None = None
+    flushed = False
     sig_received = False
 
     def _forward_term(_signum: int, _frame: Any) -> None:
@@ -482,7 +485,7 @@ def cmd_supervise_heaptrack(args: argparse.Namespace) -> int:
             while True:
                 c_rc = core_proc.poll()
                 p_rc = comp_proc.poll()
-                if p_rc is not None and c_rc is None:
+                if p_rc is not None:
                     # Compressor exited early (e.g. exit 73): unblock/stop core within bounded time.
                     comp_rc = p_rc
                     _close_dummy()
@@ -497,6 +500,7 @@ def cmd_supervise_heaptrack(args: argparse.Namespace) -> int:
                         p_rc = comp_proc.poll()
                         if p_rc is not None:
                             comp_rc = p_rc
+                            flushed = p_rc == 0
                             break
                         time.sleep(0.02)
                     if comp_rc is None:
@@ -535,6 +539,9 @@ def cmd_supervise_heaptrack(args: argparse.Namespace) -> int:
         return comp_rc if comp_rc > 0 else 128 + abs(comp_rc)
     if core_rc is not None and core_rc != 0:
         return core_rc if core_rc > 0 else 128 + abs(core_rc)
+    if not flushed:
+        return 1
+    eof_status.write_text("1\n", encoding="ascii")
     return 0
 
 
@@ -955,6 +962,11 @@ def cmd_finalize_heaptrack(args: argparse.Namespace) -> int:
 
     if raw_core_rc != 0 or raw_comp_rc != 0 or not raw_comp_stderr_clean:
         doc["reason"] = "raw recorder core or compressor exited non-zero or logged errors"
+        _write_ht_status(ht_dir, doc)
+        return 1
+
+    if _read_rc_file(ht_work / "raw-eof.ok") != 1:
+        doc["reason"] = "raw compressor did not finish at recorder EOF"
         _write_ht_status(ht_dir, doc)
         return 1
 
