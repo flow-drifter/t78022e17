@@ -467,20 +467,12 @@ impl HeavyLane {
     /// (a failed purge's retry), which then finds the lane closed instead of the lock held.
     /// The worker calls it when it stops; calling it again does nothing more.
     pub fn close(&self) {
-        let pending = match self.inner.queue.lock() {
-            Ok(mut q) => {
-                self.inner.closed.store(true, Ordering::Release);
-                let pending = std::mem::take(&mut *q);
-                self.bump(|s| s.queued = 0);
-                pending
-            }
-            Err(poisoned) => {
-                let mut q = poisoned.into_inner();
-                self.inner.closed.store(true, Ordering::Release);
-                let pending = std::mem::take(&mut *q);
-                self.bump(|s| s.queued = 0);
-                pending
-            }
+        let pending = {
+            let mut q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
+            self.inner.closed.store(true, Ordering::Release);
+            let pending = std::mem::take(&mut *q);
+            self.bump(|s| s.queued = 0);
+            pending
         };
         if !pending.is_empty() {
             tracing::debug!(jobs = pending.len(), "heavy lane closed; queued jobs dropped");
@@ -633,30 +625,54 @@ impl HeavyLane {
         Some(e)
     }
 
-    /// Puts a partly done job back for its next step; its wait starts again now, so the time
-    /// its step ran doesn't age it. A supersedable job is dropped instead when a newer one of
-    /// its kind and target is queued (false).
-    /// A closed lane takes nothing back: the entry is dropped (after the lock, as in
-    /// [`HeavyLane::close`]).
+    /// Puts a partly done job back for its next step and clears `running` atomically under
+    /// `queue -> stats -> snapshot`, so no observer sees the job both queued and running or sees
+    /// an idle lane between steps. Its wait starts again now, so the time its step ran doesn't
+    /// age it.
+    ///
+    /// A supersedable job whose newer replacement is queued, or any job on a closed lane, is
+    /// dropped after releasing `queue` and before clearing `running` (so any `Drop` follow-up
+    /// finishes without deadlocking and before the lane can report idle).
     fn requeue(&self, mut e: Entry) -> bool {
-        let Ok(mut q) = self.inner.queue.lock() else {
-            return false;
+        let drop_entry = {
+            let Ok(mut q) = self.inner.queue.lock() else {
+                drop(e);
+                self.bump(|s| {
+                    s.steps += 1;
+                    s.running = None;
+                    s.active = None;
+                });
+                return false;
+            };
+            if self.inner.closed.load(Ordering::Acquire)
+                || (e.job.supersedable() && q.iter().any(|x| !x.started && x.key() == e.key()))
+            {
+                Some(e)
+            } else {
+                e.started = true;
+                e.wait_start = Instant::now();
+                q.push(e);
+                let len = q.len();
+                self.bump(|s| {
+                    s.steps += 1;
+                    s.queued = len;
+                    s.running = None;
+                    s.active = None;
+                });
+                None
+            }
         };
-        if self.inner.closed.load(Ordering::Acquire) {
-            drop(q);
+        if let Some(e) = drop_entry {
             drop(e);
-            return false;
+            self.bump(|s| {
+                s.steps += 1;
+                s.running = None;
+                s.active = None;
+            });
+            false
+        } else {
+            true
         }
-        if e.job.supersedable() && q.iter().any(|x| !x.started && x.key() == e.key()) {
-            return false;
-        }
-        e.started = true;
-        e.wait_start = Instant::now();
-        q.push(e);
-        let len = q.len();
-        self.bump(|s| s.queued = len);
-        drop(q);
-        true
     }
 
     /// The lane's worker: runs until `shutdown`, then closes the lane ([`HeavyLane::close`]).
@@ -715,29 +731,36 @@ impl HeavyLane {
                 return;
             };
             entry.completed_steps += 1;
-            self.bump(|s| s.steps += 1);
             let ms = || Some(picket_api::duration::as_millis_u64(since.elapsed()));
             let wait_ms = picket_api::duration::as_millis_u64(entry.waited);
-            let (ended, completed_inc, failed_inc) = match r {
-                Ok(Step::More) => ((!self.requeue(entry)).then_some("superseded"), 0, 0),
+            let ended = match r {
+                Ok(Step::More) => (!self.requeue(entry)).then_some("superseded"),
                 Ok(Step::Done) => {
+                    // Drop the finished job before clearing `running`, so any Drop guard (such
+                    // as `RunGuard` clearing a build mark and resubmitting merged requests)
+                    // finishes before `JobsSnapshot` or `HeavyLane` can report idle.
+                    drop(entry);
+                    self.bump(|s| {
+                        s.steps += 1;
+                        s.completed += 1;
+                        s.running = None;
+                        s.active = None;
+                    });
                     tracing::debug!(job = %label, ms = picket_api::duration::as_millis_u64(started.elapsed()), "heavy job done");
-                    (Some("ok"), 1, 0)
+                    Some("ok")
                 }
                 Err(e) => {
+                    drop(entry);
+                    self.bump(|s| {
+                        s.steps += 1;
+                        s.failed += 1;
+                        s.running = None;
+                        s.active = None;
+                    });
                     tracing::warn!(job = %label, error = %format!("{e:#}"), "heavy job failed");
-                    (Some("failed"), 0, 1)
+                    Some("failed")
                 }
             };
-            // Only now: a job between two steps is always counted as queued or running, so the
-            // stats never show an idle lane while a job still has steps left, and completion/failure
-            // counters advance atomically with clearing `running`.
-            self.bump(|s| {
-                s.completed += completed_inc;
-                s.failed += failed_inc;
-                s.running = None;
-                s.active = None;
-            });
             if let Some(outcome) = ended {
                 let run_ms = ms();
                 self.record_times(
@@ -2258,5 +2281,439 @@ mod tests {
 
         stop.cancel();
         worker.await.unwrap();
+    }
+
+    /// Regression for heavy-lane snapshot coherence:
+    /// 1. A yielding multi-step job transitions atomically from `(depth=0, running=Some)` to
+    ///    `(depth=1, running=None)` in ONE `snapshot_seq` step — never appearing both queued and
+    ///    running, and never appearing idle between steps.
+    /// 2. Finished (`Step::Done`), failed (`Err`), and superseded (`Step::More` with replacement)
+    ///    jobs drop BEFORE `running` clears and BEFORE any idle snapshot or end report is emitted,
+    ///    so a `Drop` guard that submits a follow-up never deadlocks `queue` and never exposes a
+    ///    transient idle gap.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn jobs_snapshot_requeue_and_drop_followups_stay_coherent_and_non_idle() {
+        // --- 1. Two-step yielding job: exact atomic seq progression (no queued+running state) ---
+        struct TwoStepJob {
+            step: usize,
+            step1_started: Arc<Notify>,
+            step1_release: Arc<Notify>,
+            step2_started: Arc<Notify>,
+            step2_release: Arc<Notify>,
+        }
+        impl HeavyJob for TwoStepJob {
+            fn kind(&self) -> &str {
+                "two"
+            }
+            fn target(&self) -> &str {
+                "step"
+            }
+            fn step(&mut self) -> BoxFuture<'_, anyhow::Result<Step>> {
+                self.step += 1;
+                let step = self.step;
+                let s1_start = Arc::clone(&self.step1_started);
+                let s1_rel = Arc::clone(&self.step1_release);
+                let s2_start = Arc::clone(&self.step2_started);
+                let s2_rel = Arc::clone(&self.step2_release);
+                Box::pin(async move {
+                    if step == 1 {
+                        s1_start.notify_one();
+                        s1_rel.notified().await;
+                        Ok(Step::More)
+                    } else {
+                        s2_start.notify_one();
+                        s2_rel.notified().await;
+                        Ok(Step::Done)
+                    }
+                })
+            }
+        }
+
+        let sched = Scheduler::new();
+        let stop = CancellationToken::new();
+        let worker = sched.start(stop.clone());
+        let s1_start = Arc::new(Notify::new());
+        let s1_rel = Arc::new(Notify::new());
+        let s2_start = Arc::new(Notify::new());
+        let s2_rel = Arc::new(Notify::new());
+        assert_eq!(
+            sched.heavy.submit(
+                Priority::P1,
+                Box::new(TwoStepJob {
+                    step: 0,
+                    step1_started: Arc::clone(&s1_start),
+                    step1_release: Arc::clone(&s1_rel),
+                    step2_started: Arc::clone(&s2_start),
+                    step2_release: Arc::clone(&s2_rel),
+                }),
+            ),
+            Submitted::Queued
+        );
+        s1_start.notified().await;
+        let snap_step1 = sched.snapshot();
+        assert_eq!(snap_step1.seq, 2);
+        assert_eq!(snap_step1.heavy_depth, 0);
+        assert_eq!(snap_step1.heavy_running.as_deref(), Some("two:step"));
+
+        // Sample continuously while step 1 yields and step 2 is picked: must never see the job
+        // both queued AND running (`depth + running == 2`) or idle (`depth + running == 0`).
+        let sample_stop = Arc::new(AtomicBool::new(false));
+        let bad_sample = Arc::new(Mutex::new(None::<String>));
+        let s_obs = sched.clone();
+        let f_stop = Arc::clone(&sample_stop);
+        let f_bad = Arc::clone(&bad_sample);
+        let sampler = std::thread::spawn(move || {
+            while !f_stop.load(Ordering::Acquire) {
+                let snap = s_obs.snapshot();
+                let count = snap.heavy_depth + usize::from(snap.heavy_running.is_some());
+                if count != 1 {
+                    *f_bad.lock().unwrap() = Some(format!(
+                        "incoherent snapshot seq={}: depth={} running={:?}",
+                        snap.seq, snap.heavy_depth, snap.heavy_running
+                    ));
+                    break;
+                }
+                let qv = s_obs.heavy.queue_view(None);
+                let qcount = qv.waiting_total + u64::from(qv.running.is_some());
+                if qcount != 1 {
+                    *f_bad.lock().unwrap() = Some(format!(
+                        "incoherent queue_view: waiting={} running={:?}",
+                        qv.waiting_total,
+                        qv.running.map(|r| r.kind)
+                    ));
+                    break;
+                }
+            }
+        });
+        s1_rel.notify_one();
+        s2_start.notified().await;
+        sample_stop.store(true, Ordering::Release);
+        sampler.join().unwrap();
+        assert_eq!(bad_sample.lock().unwrap().as_deref(), None);
+
+        let snap_step2 = sched.snapshot();
+        assert_eq!(
+            snap_step2.seq,
+            snap_step1.seq + 2,
+            "requeue+clear_running must be 1 atomic seq bump (+1) and second pick (+1)"
+        );
+        assert_eq!(snap_step2.heavy_depth, 0);
+        assert_eq!(snap_step2.heavy_running.as_deref(), Some("two:step"));
+        let mut act = sched.heavy.activity();
+        act.borrow_and_update();
+        s2_rel.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if sched.snapshot().heavy_completed == 1 && sched.snapshot().heavy_running.is_none() {
+                    break;
+                }
+                act.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(sched.snapshot().seq, snap_step2.seq + 1);
+        stop.cancel();
+        worker.await.unwrap();
+
+        // --- 2. Controlled enqueue-on-drop across Step::Done, Err, and supersedable Step::More,
+        //     plus tight multi-step requeue + drop sampling (zero false idle, zero double count) ---
+        struct DropEnqueueJob {
+            kind: &'static str,
+            target: &'static str,
+            remaining: usize,
+            fail_on_last: bool,
+            supersedable: bool,
+            lane: HeavyLane,
+            followup_kind: &'static str,
+            followup_started: Arc<Notify>,
+            followup_release: Arc<Notify>,
+            in_drop_tx: Option<std::sync::mpsc::Sender<()>>,
+            drop_release_rx: Option<std::sync::mpsc::Receiver<()>>,
+        }
+        impl HeavyJob for DropEnqueueJob {
+            fn kind(&self) -> &str {
+                self.kind
+            }
+            fn target(&self) -> &str {
+                self.target
+            }
+            fn supersedable(&self) -> bool {
+                self.supersedable
+            }
+            fn step(&mut self) -> BoxFuture<'_, anyhow::Result<Step>> {
+                if self.remaining > 1 {
+                    self.remaining -= 1;
+                    Box::pin(async { Ok(Step::More) })
+                } else if self.fail_on_last {
+                    Box::pin(async { Err(anyhow::anyhow!("controlled failure")) })
+                } else {
+                    Box::pin(async { Ok(Step::Done) })
+                }
+            }
+        }
+        impl Drop for DropEnqueueJob {
+            fn drop(&mut self) {
+                if let Some(tx) = self.in_drop_tx.take() {
+                    #[expect(clippy::let_underscore_must_use, reason = "test drop synchronization channel")]
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.drop_release_rx.take() {
+                    #[expect(clippy::let_underscore_must_use, reason = "test drop synchronization channel")]
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+                let started = Arc::clone(&self.followup_started);
+                let release = Arc::clone(&self.followup_release);
+                self.lane
+                    .submit_fn(self.followup_kind, "f", Priority::P0, move || async move {
+                        started.notify_one();
+                        release.notified().await;
+                        Ok(())
+                    });
+            }
+        }
+
+        for fail_on_last in [false, true] {
+            let sched = Scheduler::new();
+            let end_snaps = Arc::new(Mutex::new(Vec::<(String, &'static str, JobsSnapshot)>::new()));
+            let obs_sched = sched.clone();
+            let obs_log = Arc::clone(&end_snaps);
+            sched.heavy.observe(Arc::new(move |r| {
+                if let Some(outcome) = r.outcome {
+                    obs_log
+                        .lock()
+                        .unwrap()
+                        .push((r.job, outcome, obs_sched.snapshot()));
+                }
+            }));
+            let stop = CancellationToken::new();
+            let worker = sched.start(stop.clone());
+
+            let followup_started = Arc::new(Notify::new());
+            let followup_release = Arc::new(Notify::new());
+            let (in_drop_tx, in_drop_rx) = std::sync::mpsc::channel();
+            let (drop_rel_tx, drop_rel_rx) = std::sync::mpsc::channel();
+            let parent_kind = if fail_on_last { "parent_err" } else { "parent_ok" };
+            let followup_kind = if fail_on_last { "after_err" } else { "after_ok" };
+
+            assert_eq!(
+                sched.heavy.submit(
+                    Priority::P0,
+                    Box::new(DropEnqueueJob {
+                        kind: parent_kind,
+                        target: "t",
+                        remaining: 25,
+                        fail_on_last,
+                        supersedable: false,
+                        lane: sched.heavy.clone(),
+                        followup_kind,
+                        followup_started: Arc::clone(&followup_started),
+                        followup_release: Arc::clone(&followup_release),
+                        in_drop_tx: Some(in_drop_tx),
+                        drop_release_rx: Some(drop_rel_rx),
+                    }),
+                ),
+                Submitted::Queued
+            );
+
+            // Continuous sampler across 25 Step::More requeues + Drop follow-up submission:
+            // never sees false idle (`depth == 0 && running == None`) and never sees double-count
+            // (`depth > 0 && running == parent` before Drop actually enqueues the follow-up).
+            let sample_stop = Arc::new(AtomicBool::new(false));
+            let saw_false_idle = Arc::new(AtomicBool::new(false));
+            let s_obs = sched.clone();
+            let f_stop = Arc::clone(&sample_stop);
+            let f_idle = Arc::clone(&saw_false_idle);
+            let sampler = std::thread::spawn(move || {
+                while !f_stop.load(Ordering::Acquire) {
+                    let snap = s_obs.snapshot();
+                    if snap.heavy_depth == 0 && snap.heavy_running.is_none() {
+                        f_idle.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+            });
+
+            // Deterministically paused inside `Drop::drop` BEFORE follow-up is submitted.
+            in_drop_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("job enters Drop before running clears");
+            let while_dropping = sched.snapshot();
+            assert_eq!(
+                while_dropping.heavy_running.as_deref(),
+                Some(format!("{parent_kind}:t").as_str()),
+                "job must still be marked running while Drop executes"
+            );
+            assert_eq!(while_dropping.heavy_completed, 0);
+            assert_eq!(while_dropping.heavy_failed, 0);
+            assert_eq!(while_dropping.heavy_depth, 0);
+
+            drop_rel_tx.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(10), followup_started.notified())
+                .await
+                .expect("follow-up starts right after parent drops");
+            sample_stop.store(true, Ordering::Release);
+            sampler.join().unwrap();
+            assert!(
+                !saw_false_idle.load(Ordering::Acquire),
+                "snapshot must never report idle across Step::More requeues or Drop follow-up (fail={fail_on_last})"
+            );
+
+            // End report for parent must have observed post-Drop state (counter incremented,
+            // follow-up already queued or running — never idle).
+            {
+                let log = end_snaps.lock().unwrap();
+                let (job, outcome, snap) = &log[0];
+                assert_eq!(job, &format!("{parent_kind}:t"));
+                assert_eq!(*outcome, if fail_on_last { "failed" } else { "ok" });
+                assert_eq!(snap.heavy_completed, u64::from(!fail_on_last));
+                assert_eq!(snap.heavy_failed, u64::from(fail_on_last));
+                assert!(
+                    snap.heavy_depth > 0 || snap.heavy_running.is_some(),
+                    "parent end report must see follow-up already admitted, never idle: {snap:?}"
+                );
+            }
+
+            let mut act = sched.heavy.activity();
+            act.borrow_and_update();
+            followup_release.notify_one();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let s = sched.snapshot();
+                    if s.heavy_depth == 0 && s.heavy_running.is_none() {
+                        break;
+                    }
+                    act.changed().await.unwrap();
+                }
+            })
+            .await
+            .unwrap();
+            let final_snap = sched.snapshot();
+            assert_eq!(final_snap.heavy_completed, if fail_on_last { 1 } else { 2 });
+            assert_eq!(final_snap.heavy_failed, u64::from(fail_on_last));
+            stop.cancel();
+            worker.await.unwrap();
+        }
+
+        // --- 3. Supersedable Step::More drops AFTER releasing `queue` and BEFORE clearing
+        //     `running`, so an enqueue-on-drop never deadlocks and never exposes idle ---
+        {
+            let sched = Scheduler::new();
+            let stop = CancellationToken::new();
+            let worker = sched.start(stop.clone());
+            let step1_entered = Arc::new(Notify::new());
+            let step1_go = Arc::new(Notify::new());
+            let followup_started = Arc::new(Notify::new());
+            let followup_release = Arc::new(Notify::new());
+            let (in_drop_tx, in_drop_rx) = std::sync::mpsc::channel();
+            let (drop_rel_tx, drop_rel_rx) = std::sync::mpsc::channel();
+
+            struct SupersededDropJob {
+                lane: HeavyLane,
+                entered: Arc<Notify>,
+                go: Arc<Notify>,
+                followup_started: Arc<Notify>,
+                followup_release: Arc<Notify>,
+                in_drop_tx: Option<std::sync::mpsc::Sender<()>>,
+                drop_release_rx: Option<std::sync::mpsc::Receiver<()>>,
+            }
+            impl HeavyJob for SupersededDropJob {
+                fn kind(&self) -> &str {
+                    "sup"
+                }
+                fn target(&self) -> &str {
+                    "x"
+                }
+                fn supersedable(&self) -> bool {
+                    true
+                }
+                fn step(&mut self) -> BoxFuture<'_, anyhow::Result<Step>> {
+                    let entered = Arc::clone(&self.entered);
+                    let go = Arc::clone(&self.go);
+                    Box::pin(async move {
+                        entered.notify_one();
+                        go.notified().await;
+                        Ok(Step::More)
+                    })
+                }
+            }
+            impl Drop for SupersededDropJob {
+                fn drop(&mut self) {
+                    if let Some(tx) = self.in_drop_tx.take() {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "test drop synchronization channel"
+                        )]
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.drop_release_rx.take() {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "test drop synchronization channel"
+                        )]
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                    }
+                    let started = Arc::clone(&self.followup_started);
+                    let release = Arc::clone(&self.followup_release);
+                    // Must not deadlock `queue` lock!
+                    self.lane
+                        .submit_fn("after_sup", "f", Priority::P1, move || async move {
+                            started.notify_one();
+                            release.notified().await;
+                            Ok(())
+                        });
+                }
+            }
+
+            assert_eq!(
+                sched.heavy.submit(
+                    Priority::P1,
+                    Box::new(SupersededDropJob {
+                        lane: sched.heavy.clone(),
+                        entered: Arc::clone(&step1_entered),
+                        go: Arc::clone(&step1_go),
+                        followup_started: Arc::clone(&followup_started),
+                        followup_release: Arc::clone(&followup_release),
+                        in_drop_tx: Some(in_drop_tx),
+                        drop_release_rx: Some(drop_rel_rx),
+                    }),
+                ),
+                Submitted::Queued
+            );
+            step1_entered.notified().await;
+            // Submit replacement of same (kind, target) so step 1 returning Step::More supersedes it.
+            assert_eq!(
+                sched
+                    .heavy
+                    .submit_fn("sup", "x", Priority::P0, || async { Ok(()) }),
+                Submitted::Queued
+            );
+            step1_go.notify_one();
+            in_drop_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("superseded job enters Drop before running clears");
+            assert_eq!(sched.snapshot().heavy_running.as_deref(), Some("sup:x"));
+            assert_eq!(sched.snapshot().heavy_depth, 1);
+            drop_rel_tx.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), followup_started.notified())
+                .await
+                .expect("follow-up enqueued from superseded Drop runs without deadlock");
+            let mut act = sched.heavy.activity();
+            act.borrow_and_update();
+            followup_release.notify_one();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let s = sched.snapshot();
+                    if s.heavy_depth == 0 && s.heavy_running.is_none() && s.heavy_completed == 2 {
+                        break;
+                    }
+                    act.changed().await.unwrap();
+                }
+            })
+            .await
+            .unwrap();
+            stop.cancel();
+            worker.await.unwrap();
+        }
     }
 }

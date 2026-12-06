@@ -115,6 +115,21 @@ pub enum IfCurrent<T> {
     Inconclusive,
 }
 
+/// What [`Sessions::create_with`] / [`Sessions::create_replacing_with`] produced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Created {
+    /// A new session was created under a coherent `(clock, limits)` policy observation, returning
+    /// `(token, authenticated, limits)` so callers (e.g. `POST session`) report [`SessionView`]
+    /// using the exact limits observed under the lock.
+    Created(String, Authenticated, Limits),
+    /// Credentials changed since `generation` was read (a password change committed); nothing was
+    /// created, pruned, replaced, or evicted.
+    StaleGeneration,
+    /// Settings policy kept changing across all bounded observation attempts so existing sessions
+    /// could not be pruned coherently; nothing was created, pruned, replaced, or evicted.
+    Inconclusive,
+}
+
 /// An authenticated request: who, and through which session. The guard puts it in the request's
 /// extensions.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,7 +164,7 @@ impl Default for Sessions {
 }
 
 /// The session lifetime settings, as a check reads them.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub idle: Duration,
     pub lifetime: Duration,
@@ -273,27 +288,125 @@ impl Sessions {
         generation: u64,
         limits: Limits,
     ) -> Option<(String, Authenticated)> {
+        match self.create_with(identity, generation, || PolicySnapshot::fixed(limits)) {
+            Created::Created(token, auth, _) => Some((token, auth)),
+            Created::StaleGeneration | Created::Inconclusive => None,
+        }
+    }
+
+    /// [`Self::create`], observing a coherent `(clock, limits)` pair from one unbroken settings
+    /// publication under `credentials -> store` so pruning never drops healthy unrelated sessions
+    /// using stale limits (e.g. limits extended while password verification ran) and releases both
+    /// locks between mismatch retries so concurrent password changes or session operations are
+    /// never blocked.
+    pub fn create_with(
+        &self,
+        identity: Identity,
+        generation: u64,
+        snapshot: impl FnMut() -> PolicySnapshot,
+    ) -> Created {
+        self.create_replacing_with(identity, generation, None, snapshot)
+    }
+
+    /// [`Self::create_with`], atomically ending `replacing` (if present) under the same
+    /// `credentials -> store` critical section once `generation` and the policy observation are
+    /// coherently validated. On [`Created::StaleGeneration`] or [`Created::Inconclusive`],
+    /// `replacing` and every existing session remain untouched.
+    pub fn create_replacing_with(
+        &self,
+        identity: Identity,
+        generation: u64,
+        replacing: Option<&Key>,
+        mut snapshot: impl FnMut() -> PolicySnapshot,
+    ) -> Created {
+        for _ in 0..MAX_POLICY_OBSERVATION_ATTEMPTS {
+            let credentials = self.credentials();
+            if *credentials != generation {
+                return Created::StaleGeneration;
+            }
+            let Ok(mut s) = self.store.lock() else {
+                return Created::StaleGeneration;
+            };
+            let before = snapshot();
+            let now = self.clock.instant();
+            let after = snapshot();
+            if !before.same_publication(&after) {
+                drop(s);
+                drop(credentials);
+                #[cfg(test)]
+                if let Some(hook) = &self.on_policy_retry {
+                    hook();
+                }
+                std::thread::yield_now();
+                continue;
+            }
+            let limits = before.limits();
+            let replaced = replacing.is_some_and(|key| s.map.remove(key).is_some());
+            s.map.retain(|_, e| live(e, now, limits));
+            let evicted = s.map.len() >= MAX_SESSIONS
+                && s.map
+                    .iter()
+                    .min_by_key(|(_, e)| e.last_used)
+                    .map(|(k, _)| *k)
+                    .is_some_and(|oldest| s.map.remove(&oldest).is_some());
+            let raw = crate::util::random_bytes::<32>();
+            let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
+            let key = *blake3::hash(&raw).as_bytes();
+            let created_at = self.clock.now();
+            s.map.insert(
+                key,
+                Entry {
+                    identity: identity.clone(),
+                    created: now,
+                    created_at,
+                    last_used: now,
+                },
+            );
+            drop(s);
+            drop(credentials);
+            if evicted {
+                tracing::info!(
+                    max = MAX_SESSIONS,
+                    "a UI session ended to make room for a new one: the least recently used"
+                );
+            }
+            if replaced || evicted {
+                // Replaced or evicted sessions' WebSockets close now rather than at their next ping.
+                self.ended.send_modify(|n| *n += 1);
+            }
+            return Created::Created(
+                token,
+                Authenticated {
+                    identity,
+                    key,
+                    created_at,
+                },
+                limits,
+            );
+        }
+        Created::Inconclusive
+    }
+
+    /// Inserts a replacement session after a committed password change without pruning any other
+    /// sessions, used only if settings policy churn made [`Self::create_with`] inconclusive right
+    /// after [`Self::change_credentials`] already committed.
+    pub(crate) fn create_without_pruning(
+        &self,
+        identity: Identity,
+        generation: u64,
+    ) -> Option<(String, Authenticated)> {
         let credentials = self.credentials();
         if *credentials != generation {
             return None;
         }
         let mut s = self.store.lock().ok()?;
         let now = self.clock.instant();
-        s.map.retain(|_, e| live(e, now, limits));
         let evicted = s.map.len() >= MAX_SESSIONS
             && s.map
                 .iter()
                 .min_by_key(|(_, e)| e.last_used)
                 .map(|(k, _)| *k)
                 .is_some_and(|oldest| s.map.remove(&oldest).is_some());
-        if evicted {
-            tracing::info!(
-                max = MAX_SESSIONS,
-                "a UI session ended to make room for a new one: the least recently used"
-            );
-            // Its WebSockets close now rather than at their next ping.
-            self.ended.send_modify(|n| *n += 1);
-        }
         let raw = crate::util::random_bytes::<32>();
         let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
         let key = *blake3::hash(&raw).as_bytes();
@@ -307,6 +420,15 @@ impl Sessions {
                 last_used: now,
             },
         );
+        drop(s);
+        drop(credentials);
+        if evicted {
+            tracing::info!(
+                max = MAX_SESSIONS,
+                "a UI session ended to make room for a new one: the least recently used"
+            );
+            self.ended.send_modify(|n| *n += 1);
+        }
         Some((
             token,
             Authenticated {
@@ -439,6 +561,12 @@ impl Sessions {
     #[cfg(test)]
     pub(crate) fn store_is_free(&self) -> bool {
         self.store.try_lock().is_ok()
+    }
+
+    /// Reports whether the credential generation mutex is currently unlocked (unit tests).
+    #[cfg(test)]
+    pub(crate) fn credentials_is_free(&self) -> bool {
+        self.credentials.try_lock().is_ok()
     }
 
     /// Ends one session (sign-out).
@@ -859,7 +987,6 @@ pub async fn login(
     ApiJson(body): ApiJson<Login>,
 ) -> Response {
     let tls = conn_tls(&s, conn.as_ref().map(|c| &c.0));
-    let limits = Limits::of(&s.settings());
     let ip = peer_ip(peer);
     let presented = match presented_for_login(
         &s.auth.sessions,
@@ -872,17 +999,24 @@ pub async fn login(
     };
     match s
         .auth
-        .login(ip, &body.user, &body.password, limits, presented.as_ref())
+        .login_with(
+            ip,
+            &body.user,
+            &body.password,
+            || PolicySnapshot::from_settings(s.settings()),
+            presented.as_ref(),
+        )
         .await
     {
-        Ok((token, a)) => {
+        Ok((token, a, limits)) => {
             tracing::info!(peer = %ip, user = %a.identity.subject, "signed in to the UI");
             let mut r = Json(SessionView::of(&a, limits)).into_response();
             r.headers_mut()
                 .insert(header::SET_COOKIE, set_cookie(tls, https_page(&headers), &token));
             r
         }
-        Err(r) => refused(r),
+        Err(super::auth::LoginRefused::Refused(r)) => refused(r),
+        Err(super::auth::LoginRefused::PolicyUnavailable) => policy_unavailable(),
     }
 }
 
@@ -1683,5 +1817,189 @@ mod tests {
             Auth::Ok(auth_first)
         );
         assert!(matches!(s.check(&tok_last, LIMITS, false), Check::Valid(_)));
+    }
+
+    #[test]
+    fn create_validates_latest_policy_coherently_across_limits_and_generation_interleavings() {
+        let manual = crate::clock::ManualTime::new();
+        let clock = Arc::new(Clock::with_time(Some(manual.clone())));
+        let s = Sessions::new(clock);
+        let five_min = Limits {
+            idle: Duration::from_secs(5 * 60),
+            lifetime: Duration::from_secs(12 * 3600),
+        };
+        let thirty_min = Limits {
+            idle: Duration::from_secs(30 * 60),
+            lifetime: Duration::from_secs(12 * 3600),
+        };
+
+        // 1. Review regression: idle extended 5m -> 30m before/during another login at minute 6.
+        //    Creating a new session observes the latest coherent 30m policy under locks so the
+        //    healthy unrelated session at minute 6 is NOT pruned and returned limits equal 30m.
+        let (unrelated_tok, _) = s.create(admin(), s.generation(), five_min).unwrap();
+        manual.advance(Duration::from_secs(6 * 60));
+        let Created::Created(new_tok, _, observed_limits) = s.create_with(admin(), s.generation(), || {
+            PolicySnapshot::versioned(2, thirty_min)
+        }) else {
+            panic!("expected coherent creation under extended 30m limits");
+        };
+        assert_eq!(observed_limits, thirty_min);
+        assert!(
+            matches!(s.check(&unrelated_tok, thirty_min, false), Check::Valid(_)),
+            "healthy unrelated session at minute 6 must survive concurrent 5m -> 30m extension"
+        );
+        assert!(matches!(s.check(&new_tok, thirty_min, false), Check::Valid(_)));
+
+        // 2. Straddled extension mid-create (before=v1 5m, now=6m, after=v2 30m): attempt 1 holds
+        //    both `credentials` and `store`, detects mismatch, releases both locks, retries on
+        //    attempt 2 with coherent (6m, 30m), and preserves the unrelated session.
+        let (unrelated2_tok, _) = s.create(admin(), s.generation(), five_min).unwrap();
+        manual.advance(Duration::from_secs(6 * 60));
+        let mut reads = 0usize;
+        let res = s.create_with(admin(), s.generation(), || {
+            assert!(
+                !s.credentials_is_free() && !s.store_is_free(),
+                "create_with must hold credentials -> store across (before, now, after)"
+            );
+            reads += 1;
+            if reads == 1 {
+                PolicySnapshot::versioned(1, five_min)
+            } else {
+                PolicySnapshot::versioned(2, thirty_min)
+            }
+        });
+        assert!(matches!(res, Created::Created(_, _, l) if l == thirty_min));
+        assert_eq!(reads, 4);
+        assert!(
+            matches!(s.check(&unrelated2_tok, thirty_min, false), Check::Valid(_)),
+            "straddled 5m -> 30m extension must retry and keep unrelated session alive"
+        );
+
+        // 3. Value-equal ABA (`5m -> 30m -> 5m` with live `ArcSwap<Settings>`) + clock advancing
+        //    past 5m between `before` and `after`: detected by `Arc::ptr_eq`, retried coherently,
+        //    and prunes the genuinely expired session.
+        let make_settings = |idle_mins: u64| {
+            let mut st = crate::settings::Settings::default();
+            st.web.session_idle = picket_api::DurationStr::minutes(idle_mins);
+            st.web.session_lifetime = picket_api::DurationStr::hours(12);
+            Arc::new(st)
+        };
+        let ms_aba = Sessions::new(Arc::new(Clock::with_time(Some(manual.clone()))));
+        let published = arc_swap::ArcSwap::new(make_settings(5));
+        let (expiring_tok, _) = ms_aba.create(admin(), ms_aba.generation(), five_min).unwrap();
+        manual.advance(Duration::from_secs(299));
+        let mut aba_reads = 0usize;
+        let res_aba = ms_aba.create_with(admin(), ms_aba.generation(), || {
+            aba_reads += 1;
+            if aba_reads == 2 {
+                published.store(make_settings(30));
+                published.store(make_settings(5));
+                manual.advance(Duration::from_secs(2));
+            }
+            PolicySnapshot::from_settings(published.load_full())
+        });
+        assert!(matches!(res_aba, Created::Created(_, _, l) if l == five_min));
+        assert_eq!(aba_reads, 4);
+        assert_eq!(
+            ms_aba.check(&expiring_tok, five_min, false),
+            Check::Ended,
+            "ABA retry must prune session genuinely expired at coherent 301s under 5m limits"
+        );
+
+        // 4. Deterministic generation + limits interleaving: attempt 1 mismatches policy and
+        //    releases BOTH `credentials` and `store`; a concurrent `change_credentials` commits
+        //    before attempt 2 re-acquires `credentials`; attempt 2 immediately returns
+        //    `StaleGeneration` without reading policy again or creating any session.
+        let mut s_gen = Sessions::new(Arc::new(Clock::with_time(Some(manual.clone()))));
+        let gen0 = s_gen.generation();
+        let (_, replacing_auth) = s_gen.create(admin(), gen0, thirty_min).unwrap();
+        let s_gen_clone = s_gen.clone();
+        s_gen.on_policy_retry = Some(Arc::new(move || {
+            assert!(
+                s_gen_clone.credentials_is_free() && s_gen_clone.store_is_free(),
+                "both credentials and store locks must be released before mismatch retry"
+            );
+            let s_other = s_gen_clone.clone();
+            std::thread::spawn(move || {
+                s_other
+                    .change_credentials(|| Ok::<(), std::convert::Infallible>(()))
+                    .unwrap();
+            })
+            .join()
+            .unwrap();
+        }));
+        let mut gen_reads = 0usize;
+        assert_eq!(
+            s_gen.create_replacing_with(admin(), gen0, Some(&replacing_auth.key), || {
+                assert!(!s_gen.credentials_is_free() && !s_gen.store_is_free());
+                gen_reads += 1;
+                PolicySnapshot::versioned(gen_reads as u64, thirty_min)
+            }),
+            Created::StaleGeneration
+        );
+        assert_eq!(
+            gen_reads, 2,
+            "attempt 2 must observe bumped generation before reading policy again"
+        );
+        assert_eq!(s_gen.count(), 0);
+
+        // 5. Persistent policy churn -> `Inconclusive`: leaves unrelated sessions, `replacing`,
+        //    and `ended` watch completely untouched even when at `MAX_SESSIONS`.
+        let s_churn = Sessions::new(Arc::new(Clock::with_time(Some(manual.clone()))));
+        let g = s_churn.generation();
+        let mut tokens_at_cap = Vec::with_capacity(MAX_SESSIONS);
+        let mut replacing_key = None;
+        for i in 0..MAX_SESSIONS {
+            manual.advance(Duration::from_secs(1));
+            let (tok, auth) = s_churn.create(admin(), g, thirty_min).unwrap();
+            if i == MAX_SESSIONS - 1 {
+                replacing_key = Some(auth.key);
+            }
+            tokens_at_cap.push(tok);
+        }
+        let mut ended_rx = s_churn.ended();
+        ended_rx.borrow_and_update();
+        let mut ver = 0u64;
+        assert_eq!(
+            s_churn.create_replacing_with(admin(), g, replacing_key.as_ref(), || {
+                ver += 1;
+                PolicySnapshot::versioned(ver, five_min)
+            }),
+            Created::Inconclusive
+        );
+        assert_eq!(ver as usize, MAX_POLICY_OBSERVATION_ATTEMPTS * 2);
+        assert_eq!(s_churn.count(), MAX_SESSIONS);
+        assert!(!ended_rx.has_changed().unwrap());
+        for tok in &tokens_at_cap {
+            assert!(matches!(s_churn.check(tok, thirty_min, false), Check::Valid(_)));
+        }
+
+        // 6. Coherent `create_replacing_with` at `MAX_SESSIONS` atomically removes `replacing`
+        //    without evicting any unrelated healthy session, and signals `ended`.
+        let Created::Created(replacement_tok, _, l) =
+            s_churn.create_replacing_with(admin(), g, replacing_key.as_ref(), || {
+                PolicySnapshot::versioned(999, thirty_min)
+            })
+        else {
+            panic!("expected coherent replacement");
+        };
+        assert_eq!(l, thirty_min);
+        assert_eq!(s_churn.count(), MAX_SESSIONS);
+        assert!(ended_rx.has_changed().unwrap());
+        assert_eq!(
+            s_churn.check(tokens_at_cap.last().unwrap(), thirty_min, false),
+            Check::Ended,
+            "replaced session must end"
+        );
+        for tok in &tokens_at_cap[..MAX_SESSIONS - 1] {
+            assert!(
+                matches!(s_churn.check(tok, thirty_min, false), Check::Valid(_)),
+                "no unrelated healthy session may be evicted when replacing makes room"
+            );
+        }
+        assert!(matches!(
+            s_churn.check(&replacement_tok, thirty_min, false),
+            Check::Valid(_)
+        ));
     }
 }

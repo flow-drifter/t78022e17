@@ -1298,10 +1298,16 @@ async fn change_password(
         }
         Err(r) => return Ok(session::refused(r)),
     };
-    let limits = session::Limits::of(&s.settings());
+    let settings_state = s.clone();
     let (token, _) = s
         .auth
-        .set_password(&s.data_dir, current, &body.new, limits, Some(ip.to_string()))
+        .set_password_with(
+            &s.data_dir,
+            current,
+            &body.new,
+            move || session::PolicySnapshot::from_settings(settings_state.settings()),
+            Some(ip.to_string()),
+        )
         .await?;
     tracing::info!(peer = %ip, "the UI admin password changed: every other session ended");
     let tls = session::conn_tls(&s, conn.as_ref().map(|c| &c.0));
