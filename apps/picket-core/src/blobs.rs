@@ -628,39 +628,70 @@ pub fn sweep_unregistered_sync(c: &rusqlite::Connection, data_dir: &Path) -> Res
 /// at start, before anything writes blobs: a writer puts a blob's file in place before the commit
 /// that registers it, and reuses a file already there.
 ///
-/// `lock` is the data directory's lock. Each blocking step (a batch read, a batch removed) holds
-/// a reference to it, so a start cancelled while one runs (its future dropped, the step detached)
-/// keeps the directory locked until the step ends: a later start can't begin, write and commit a
-/// blob while a removal decided before it is still under way.
+/// `lock` is the data directory's lock. Every detached step (the store's directory opened, a
+/// batch read, a batch looked up in the rows, a batch removed) holds a reference to it, so a
+/// start cancelled while one runs (its future dropped, the step running on) keeps the directory
+/// locked until the step ends: a later start can't begin, write and commit a blob while a
+/// lookup or removal decided before it is still under way.
 pub async fn sweep_unregistered(
     db: &crate::db::Db,
     data_dir: &Path,
     lock: std::sync::Arc<crate::instance::DataDirLock>,
 ) -> Result<usize> {
-    sweep_in_batches(db, data_dir, SWEEP_BATCH, lock, remove_unnamed).await
+    sweep_in_batches(db, data_dir, SWEEP_BATCH, lock, Sweep).await
 }
 
+/// A detached step of the sweep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SweepStep {
+    /// `blobs/` opened.
+    Open,
+    /// A batch read from the directories.
+    Walk,
+    /// A batch looked up in the rows.
+    Lookup,
+    /// A batch's unnamed files removed.
+    Remove,
+}
+
+/// What the sweep does at each step: [`Sweep`]; tests pause a step.
+trait SweepSteps: Clone + Send + Sync + 'static {
+    /// Called at the start of `step`, on the thread that runs it.
+    fn begin(&self, _step: SweepStep) {}
+    fn remove(&self, files: Vec<PathBuf>) -> usize {
+        remove_unnamed(files)
+    }
+}
+
+#[derive(Clone)]
+struct Sweep;
+
+impl SweepSteps for Sweep {}
+
 /// [`sweep_unregistered`], holding at most `batch` files at once: each batch is read from the
-/// directories, checked against the rows and its unnamed files removed (by `remove`) before the
-/// next.
-async fn sweep_in_batches<R>(
+/// directories, checked against the rows and its unnamed files removed before the next.
+async fn sweep_in_batches<S: SweepSteps>(
     db: &crate::db::Db,
     data_dir: &Path,
     batch: usize,
     lock: std::sync::Arc<crate::instance::DataDirLock>,
-    remove: R,
-) -> Result<usize>
-where
-    R: Fn(Vec<PathBuf>) -> usize + Clone + Send + 'static,
-{
+    steps: S,
+) -> Result<usize> {
     let root = data_dir.join(BLOBS_DIR);
-    let mut files = tokio::task::spawn_blocking(move || BlobFiles::new(&root)).await?;
+    let (held, s) = (lock.clone(), steps.clone());
+    let mut files = tokio::task::spawn_blocking(move || {
+        let _held = held;
+        s.begin(SweepStep::Open);
+        BlobFiles::new(&root)
+    })
+    .await?;
     let mut removed = 0;
     loop {
-        let held = lock.clone();
+        let (held, s) = (lock.clone(), steps.clone());
         let (walk, next) = tokio::task::spawn_blocking(move || {
+            let _held = held;
+            s.begin(SweepStep::Walk);
             let next = files.next_batch(batch);
-            drop(held);
             (files, next)
         })
         .await?;
@@ -668,13 +699,20 @@ where
         if next.is_empty() {
             return Ok(removed);
         }
-        let unnamed = db.read(move |c| unnamed_files(c, next)).await?;
-        let (held, remove) = (lock.clone(), remove.clone());
+        let (held, s) = (lock.clone(), steps.clone());
+        let unnamed = db
+            .read(move |c| {
+                let _held = held;
+                s.begin(SweepStep::Lookup);
+                unnamed_files(c, next)
+            })
+            .await?;
+        let (held, s) = (lock.clone(), steps.clone());
         removed += tokio::task::spawn_blocking(move || {
-            let n = remove(unnamed);
-            // Only once every file of the batch is gone.
-            drop(held);
-            n
+            let _held = held;
+            s.begin(SweepStep::Remove);
+            // The lock reference goes only once every file of the batch is gone.
+            s.remove(unnamed)
         })
         .await?;
     }
@@ -968,7 +1006,7 @@ mod tests {
         let db = crate::db::Db::open(opts).unwrap();
         let lock = std::sync::Arc::new(crate::instance::lock_data_dir(d.path()).unwrap());
         assert_eq!(
-            sweep_in_batches(&db, d.path(), 4, lock.clone(), remove_unnamed)
+            sweep_in_batches(&db, d.path(), 4, lock.clone(), Sweep)
                 .await
                 .unwrap(),
             11
@@ -979,71 +1017,87 @@ mod tests {
         for b in &unnamed {
             assert!(!path(d.path(), b).unwrap().exists());
         }
-        assert_eq!(
-            sweep_in_batches(&db, d.path(), 4, lock, remove_unnamed)
-                .await
-                .unwrap(),
-            0
-        );
+        assert_eq!(sweep_in_batches(&db, d.path(), 4, lock, Sweep).await.unwrap(), 0);
     }
 
-    /// A start cancelled while the sweep removes a batch keeps the data directory locked until
-    /// that batch is gone: a later start can't take the directory (and commit the same blob)
-    /// while a removal decided before it is still under way.
-    #[tokio::test]
-    async fn a_cancelled_sweep_keeps_the_lock_until_its_removal_ends() {
-        use std::sync::{Arc, Mutex, mpsc};
-        let d = tempfile::tempdir().unwrap();
-        let opts = crate::db::DbOptions::core(d.path());
-        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
-        let unnamed: Vec<String> = (0..3u32)
-            .map(|i| write_file(d.path(), format!("unnamed {i}").as_bytes()).unwrap())
-            .collect();
-        let db = crate::db::Db::open(opts).unwrap();
-        let lock = Arc::new(crate::instance::lock_data_dir(d.path()).unwrap());
-        let (started_tx, started_rx) = mpsc::channel::<()>();
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let release_rx = Arc::new(Mutex::new(release_rx));
-        let remove = move |files: Vec<PathBuf>| {
-            started_tx.send(()).unwrap();
-            release_rx.lock().unwrap().recv().unwrap();
-            remove_unnamed(files)
-        };
-        let dir = d.path().to_path_buf();
-        let start = tokio::spawn(async move { sweep_in_batches(&db, &dir, 1024, lock, remove).await });
-        tokio::task::spawn_blocking(move || started_rx.recv().unwrap())
-            .await
-            .unwrap();
-        start.abort();
-        assert!(start.await.unwrap_err().is_cancelled());
-        let busy = crate::instance::lock_data_dir(d.path()).unwrap_err();
-        assert_eq!(
-            busy.code,
-            crate::error::EXIT_IN_USE,
-            "the detached removal holds it"
-        );
-        for b in &unnamed {
-            assert!(
-                path(d.path(), b).unwrap().try_exists().unwrap(),
-                "not removed yet"
-            );
-        }
+    /// Pauses the sweep at one step until released.
+    #[derive(Clone)]
+    struct PauseAt {
+        step: SweepStep,
+        started: std::sync::mpsc::Sender<()>,
+        release: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+    }
 
-        release_tx.send(()).unwrap();
-        let mut free = None;
-        for _ in 0..500 {
-            if let Ok(l) = crate::instance::lock_data_dir(d.path()) {
-                free = Some(l);
-                break;
+    impl SweepSteps for PauseAt {
+        fn begin(&self, step: SweepStep) {
+            if step == self.step {
+                self.started.send(()).unwrap();
+                self.release.lock().unwrap().recv().unwrap();
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        assert!(free.is_some(), "the lock goes once the removal has ended");
-        for b in &unnamed {
-            assert!(
-                !path(d.path(), b).unwrap().try_exists().unwrap(),
-                "removed before the lock went"
+    }
+
+    /// A start cancelled while the sweep runs a detached step (the store's directory opened, a
+    /// batch looked up in the rows, a batch removed) keeps the data directory locked until that
+    /// step ends: a later start can't take the directory (and commit the same blob) while a
+    /// lookup or removal decided before it is still under way.
+    #[tokio::test]
+    async fn a_cancelled_sweep_keeps_the_lock_until_its_detached_step_ends() {
+        use std::sync::{Arc, Mutex, mpsc};
+        for step in [SweepStep::Open, SweepStep::Lookup, SweepStep::Remove] {
+            let d = tempfile::tempdir().unwrap();
+            let opts = crate::db::DbOptions::core(d.path());
+            crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+            let unnamed: Vec<String> = (0..3u32)
+                .map(|i| write_file(d.path(), format!("unnamed {i}").as_bytes()).unwrap())
+                .collect();
+            let db = crate::db::Db::open(opts).unwrap();
+            let lock = Arc::new(crate::instance::lock_data_dir(d.path()).unwrap());
+            let (started, started_rx) = mpsc::channel::<()>();
+            let (release_tx, release) = mpsc::channel::<()>();
+            let pause = PauseAt {
+                step,
+                started,
+                release: Arc::new(Mutex::new(release)),
+            };
+            let dir = d.path().to_path_buf();
+            let start = tokio::spawn(async move { sweep_in_batches(&db, &dir, 1024, lock, pause).await });
+            tokio::task::spawn_blocking(move || started_rx.recv().unwrap())
+                .await
+                .unwrap();
+            start.abort();
+            assert!(start.await.unwrap_err().is_cancelled(), "{step:?}");
+            let busy = crate::instance::lock_data_dir(d.path()).unwrap_err();
+            assert_eq!(
+                busy.code,
+                crate::error::EXIT_IN_USE,
+                "{step:?}: the detached step holds it"
             );
+            for b in &unnamed {
+                assert!(
+                    path(d.path(), b).unwrap().try_exists().unwrap(),
+                    "{step:?}: not removed yet"
+                );
+            }
+
+            release_tx.send(()).unwrap();
+            let mut free = None;
+            for _ in 0..500 {
+                if let Ok(l) = crate::instance::lock_data_dir(d.path()) {
+                    free = Some(l);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(free.is_some(), "{step:?}: the lock goes once the step has ended");
+            let gone = step == SweepStep::Remove;
+            for b in &unnamed {
+                assert_eq!(
+                    !path(d.path(), b).unwrap().try_exists().unwrap(),
+                    gone,
+                    "{step:?}: a removal under way finishes before the lock goes; no later step runs"
+                );
+            }
         }
     }
 

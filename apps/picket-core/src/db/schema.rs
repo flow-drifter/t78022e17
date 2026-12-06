@@ -27,6 +27,7 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::Connection;
 
+use super::evidence::{self, HEADER_LEN, SQLITE_HEADER, side_files};
 use super::{DbOptions, open_connection};
 use crate::error::ExitError;
 
@@ -136,21 +137,30 @@ pub fn create_fresh(opts: &DbOptions, s: &Schema) -> Result<()> {
     create(&mut conn, s)
 }
 
-/// Refuses a file whose schema version isn't `s.version` (exit 78). Never changes its schema:
-/// it reads the file through a read-only connection (core's pragmas are set when it opens the
-/// file), which can't apply a journal, checkpoint a WAL or remove one, so a file it refuses is
-/// left as it was.
+/// Refuses a file whose schema version isn't `s.version` (exit 78). Opens nothing: the version
+/// is what the files say was last committed ([`evidence::committed`]: a hot journal's first page,
+/// else the WAL's last committed first page, else the header), so refusing a file leaves it, and
+/// the WAL, SHM and journal beside it, exactly as they were, and none is created. A file of this
+/// version is opened afterwards (`Db::open`), where SQLite's own recovery (a journal rolled back,
+/// a WAL read) applies. A missing or empty file with a WAL or journal holding content is refused
+/// as ambiguous: SQLite would delete that WAL on opening a file of no pages.
 pub fn check(opts: &DbOptions, s: &Schema) -> Result<(), ExitError> {
-    let found = Connection::open_with_flags(
-        &opts.path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(anyhow::Error::from)
-    .and_then(|c| {
-        c.busy_timeout(opts.busy_timeout)?;
-        user_version(&c)
-    })
-    .map_err(|e| ExitError::config(format!("cannot read {}: {e:#}", opts.path.display())))?;
+    let path = opts.path.display();
+    let found = match evidence::committed(&opts.path)
+        .map_err(|e| ExitError::config(format!("cannot read {path}: {e:#}")))?
+    {
+        evidence::Committed::Version(v) => v,
+        evidence::Committed::Ambiguous(why) => {
+            return Err(ExitError::config(format!(
+                "{path} {why}; it may hold committed data that opening the file would discard, so \
+                 core leaves every file as it is. Restore it from a backup, or move it and the \
+                 files beside it away"
+            )));
+        }
+        evidence::Committed::NotDatabase(why) => {
+            return Err(ExitError::config(format!("cannot read {path}: it {why}")));
+        }
+    };
     if found != s.version {
         return Err(ExitError::config(format!(
             "{} has schema version {found}; this picket-core ({}) reads version {} only and never \
@@ -188,7 +198,8 @@ pub fn check_databases(data_dir: &Path) -> Result<(), ExitError> {
         }
         MetricsFile::Database => {}
     }
-    check(&metrics, &METRICS)
+    check(&metrics, &METRICS)?;
+    barrier(&metrics.path).map_err(|e| cannot("sync", e))
 }
 
 /// What the files of `metrics.db` are at start ([`classify_metrics`]).
@@ -204,12 +215,6 @@ enum MetricsFile {
     /// it is this release's, without writing to it.
     Database,
 }
-
-/// The first bytes of every SQLite database file.
-const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
-
-/// The size of the header [`classify_metrics`] reads.
-const HEADER_LEN: u64 = 100;
 
 #[cfg(test)]
 thread_local! {
@@ -269,12 +274,10 @@ fn classify_metrics(path: &Path) -> Result<MetricsFile> {
     std::fs::File::open(path)
         .and_then(|mut f| f.read_exact(&mut head))
         .with_context(|| format!("read {}", path.display()))?;
-    let page_size = match u16::from_be_bytes([head[16], head[17]]) {
-        1 => 65536,
-        n if n >= 512 && n.is_power_of_two() => u64::from(n),
-        _ => return Ok(MetricsFile::Database),
+    let Some(page_size) = evidence::page_size(u16::from_be_bytes([head[16], head[17]])) else {
+        return Ok(MetricsFile::Database);
     };
-    let version = u32::from_be_bytes([head[60], head[61], head[62], head[63]]);
+    let version = evidence::header_version(&head);
     if &head[..16] != SQLITE_HEADER || version != 0 || meta.len() != page_size || evidence {
         return Ok(MetricsFile::Database);
     }
@@ -322,15 +325,6 @@ fn immutable_uri(path: &Path) -> String {
     }
     uri.push_str("?immutable=1");
     uri
-}
-
-/// The files SQLite keeps beside the database `path`.
-fn side_files(path: &Path) -> [std::path::PathBuf; 3] {
-    ["-wal", "-shm", "-journal"].map(|s| {
-        let mut p = path.as_os_str().to_owned();
-        p.push(s);
-        p.into()
-    })
 }
 
 /// Removes `path` if it is there.
@@ -387,7 +381,55 @@ fn publish_metrics(opts: &DbOptions) -> Result<()> {
     }
     std::fs::rename(&build.path, &opts.path)
         .with_context(|| format!("rename {} to {}", build.path.display(), opts.path.display()))?;
+    sync_dir(dir)
+}
+
+/// The durability barrier of an accepted `metrics.db`, at every start before the check succeeds:
+/// the file and the directory that names it are fsynced. A start whose publication renamed the
+/// file in and then failed to sync the directory leaves a file the next start accepts; this
+/// makes its entry durable before anything writes to it, and fails the start again (every start
+/// until it succeeds) when the sync keeps failing. Two fsyncs, nothing read.
+fn barrier(path: &Path) -> Result<()> {
+    std::fs::File::open(path)
+        .and_then(|f| f.sync_all())
+        .with_context(|| format!("fsync {}", path.display()))?;
+    sync_dir(path.parent().context("metrics.db has no directory")?)
+}
+
+fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(test)]
+    sync_hook::observe(dir)?;
     crate::util::fsync_dir(dir)
+}
+
+/// Records, per thread, the directories [`sync_dir`] fsyncs, and fails the next ones asked to.
+#[cfg(test)]
+mod sync_hook {
+    use std::cell::{Cell, RefCell};
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static SYNCED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+        static FAILS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    pub(super) fn observe(dir: &Path) -> anyhow::Result<()> {
+        if FAILS.with(|f| f.get()) > 0 {
+            FAILS.with(|f| f.set(f.get() - 1));
+            anyhow::bail!("injected fsync failure for {}", dir.display());
+        }
+        SYNCED.with(|s| s.borrow_mut().push(dir.to_path_buf()));
+        Ok(())
+    }
+
+    pub(super) fn take() -> Vec<PathBuf> {
+        SYNCED.with(|s| std::mem::take(&mut *s.borrow_mut()))
+    }
+
+    /// The next `n` directory fsyncs on this thread fail.
+    pub(super) fn fail_next(n: u32) {
+        FAILS.with(|f| f.set(n));
+    }
 }
 
 /// `core.db` alone, as [`check_databases`] checks it: what an instance backup holds.
@@ -2488,11 +2530,11 @@ mod tests {
         let before = snapshot(d.path());
         assert_eq!(classify_metrics(&metrics.path).unwrap(), MetricsFile::Database);
         assert_eq!(check_databases(d.path()).unwrap_err().code, 78);
-        let after: Vec<_> = snapshot(d.path())
-            .into_iter()
-            .filter(|(n, _)| !n.ends_with("-shm"))
-            .collect();
-        assert_eq!(after, before, "no checkpoint, no WAL removed");
+        assert_eq!(
+            snapshot(d.path()),
+            before,
+            "no checkpoint, no WAL removed, no SHM created"
+        );
         assert_eq!(inspected(), 0);
 
         // This release's database (its schema checkpointed into the main file) with an
@@ -2559,5 +2601,225 @@ mod tests {
             immutable_uri(Path::new("/a b/m?#%.db")),
             "file:/a%20b/m%3F%23%25.db?immutable=1"
         );
+    }
+
+    /// Every file named `<name>*` in `dir` with its bytes, sorted.
+    fn files_of(dir: &Path, name: &str) -> Vec<(String, Vec<u8>)> {
+        let mut out: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(name))
+            .map(|e| {
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    std::fs::read(e.path()).unwrap(),
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// A rollback-journal `metrics.db` of this release's schema at `version` with 9,000
+    /// committed points, copied (main file and journal) while a transaction that first sets the
+    /// version to `in_flight` and then rewrites every point spills its pages into the main file:
+    /// a genuine hot journal, its records the original pages, the first page among them. SQLite
+    /// doesn't spill the first page; a crash during the commit's write-back leaves it written,
+    /// so the copy's header gets the in-flight version as that write-back puts it there.
+    /// Returns the main file, the journal and the sum of the committed values.
+    fn hot_journal_fixture(version: u32, in_flight: u32) -> (Vec<u8>, Vec<u8>, f64) {
+        let other = tempfile::tempdir().unwrap();
+        let src = other.path().join("m.db");
+        let c = Connection::open(&src).unwrap();
+        let mode: String = c
+            .query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+        c.execute_batch(METRICS_SQL).unwrap();
+        c.execute_batch(&format!(
+            "PRAGMA user_version = {version}; \
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 9000) \
+             INSERT INTO points(series_id, ts, value) SELECT i % 7, i, i * 0.5 FROM n;"
+        ))
+        .unwrap();
+        let sum: f64 = c
+            .query_row("SELECT sum(value) FROM points", [], |r| r.get(0))
+            .unwrap();
+        c.execute_batch(&format!(
+            "PRAGMA cache_size = 8; BEGIN; PRAGMA user_version = {in_flight}; \
+             UPDATE points SET value = value + 1;"
+        ))
+        .unwrap();
+        let mut main = std::fs::read(&src).unwrap();
+        assert_eq!(
+            evidence::header_version(&main),
+            version,
+            "the first page isn't spilled"
+        );
+        assert!(main.len() > 100 * 4096, "the spill wrote the main file");
+        main[60..64].copy_from_slice(&in_flight.to_be_bytes());
+        let journal = std::fs::read(&side_files(&src)[2]).unwrap();
+        drop(c);
+        (main, journal, sum)
+    }
+
+    /// #140 review: a hot rollback journal over a supported `metrics.db` (its committed version
+    /// read from the journal's first page, though the main file's header says another) is
+    /// accepted without the check touching a file, and SQLite's recovery on opening it restores
+    /// the 9,000 committed points. One whose committed version is foreign is refused, every file
+    /// kept as it was.
+    #[test]
+    fn a_hot_journal_is_recovered_when_supported_and_kept_when_foreign() {
+        let d = tempfile::tempdir().unwrap();
+        let (_, metrics) = fresh(d.path());
+        let journal_path = side_files(&metrics.path)[2].clone();
+        let lay_journal = |main: &[u8], journal: &[u8]| {
+            for p in std::iter::once(metrics.path.clone()).chain(side_files(&metrics.path)) {
+                remove_if_present(&p).unwrap();
+            }
+            std::fs::write(&metrics.path, main).unwrap();
+            std::fs::write(&journal_path, journal).unwrap();
+        };
+
+        let (main, journal, sum) = hot_journal_fixture(METRICS.version, 7);
+        lay_journal(&main, &journal);
+        let before = files_of(d.path(), "metrics.db");
+        assert_eq!(
+            evidence::committed(&metrics.path).unwrap(),
+            evidence::Committed::Version(METRICS.version)
+        );
+        inspected();
+        check_databases(d.path()).unwrap();
+        assert_eq!(inspected(), 0);
+        assert_eq!(
+            files_of(d.path(), "metrics.db"),
+            before,
+            "the check touched nothing"
+        );
+        let c = open_connection(&metrics, 1024).unwrap();
+        assert_eq!(user_version(&c).unwrap(), METRICS.version);
+        let (n, got): (i64, f64) = c
+            .query_row("SELECT count(*), sum(value) FROM points", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((n, got), (9000, sum), "rolled back to the committed points");
+        drop(c);
+
+        let (main, journal, _) = hot_journal_fixture(99, METRICS.version);
+        lay_journal(&main, &journal);
+        let before = files_of(d.path(), "metrics.db");
+        assert_eq!(
+            evidence::committed(&metrics.path).unwrap(),
+            evidence::Committed::Version(99)
+        );
+        let e = check_databases(d.path()).unwrap_err();
+        assert_eq!(e.code, 78);
+        assert!(e.message.contains("schema version 99;"), "{}", e.message);
+        assert_eq!(
+            files_of(d.path(), "metrics.db"),
+            before,
+            "main, journal: as they were"
+        );
+    }
+
+    /// #140 review: refusing an ordinary database of another version (WAL mode, nothing beside
+    /// it) creates no WAL or SHM; with a SHM, an empty WAL and a journal that isn't hot beside
+    /// it, every one of them is kept, content and existence. A zero-byte `core.db` with a
+    /// committed WAL is refused as ambiguous and its WAL kept: SQLite would delete it.
+    #[test]
+    fn refusals_keep_every_file_as_it_was() {
+        let d = tempfile::tempdir().unwrap();
+        let (core, metrics) = fresh(d.path());
+        {
+            let c = open_connection(&metrics, 1024).unwrap();
+            c.pragma_update(None, "user_version", 99).unwrap();
+        }
+        assert!(!side_files(&metrics.path)[0].try_exists().unwrap());
+        let before = files_of(d.path(), "metrics.db");
+        assert_eq!(check_databases(d.path()).unwrap_err().code, 78);
+        assert_eq!(files_of(d.path(), "metrics.db"), before, "no WAL, no SHM created");
+
+        let [wal, shm, journal] = side_files(&metrics.path);
+        std::fs::write(&shm, vec![7u8; 32 * 1024]).unwrap();
+        std::fs::write(&wal, b"").unwrap();
+        std::fs::write(&journal, vec![0u8; 4096]).unwrap();
+        let before = files_of(d.path(), "metrics.db");
+        assert_eq!(before.len(), 4);
+        assert_eq!(check_databases(d.path()).unwrap_err().code, 78);
+        assert_eq!(files_of(d.path(), "metrics.db"), before, "SHM, WAL, journal kept");
+
+        // A zero-byte core.db with a committed WAL beside it.
+        let other = tempfile::tempdir().unwrap();
+        let src = other.path().join("c.db");
+        crate::util::write_private_new(&src, b"").unwrap();
+        let mut writer = open_connection(
+            &DbOptions {
+                path: src.clone(),
+                ..core.clone()
+            },
+            1024,
+        )
+        .unwrap();
+        writer.execute_batch("PRAGMA wal_autocheckpoint = 0;").unwrap();
+        create(&mut writer, &CORE).unwrap();
+        let committed_wal = std::fs::read(&side_files(&src)[0]).unwrap();
+        assert!(committed_wal.len() > 4096);
+        drop(writer);
+        std::fs::write(&core.path, b"").unwrap();
+        std::fs::write(&side_files(&core.path)[0], &committed_wal).unwrap();
+        let before = files_of(d.path(), "core.db");
+        assert_eq!(
+            evidence::committed(&core.path).unwrap(),
+            evidence::Committed::Ambiguous("is empty but a WAL or journal with content is beside it")
+        );
+        let e = check_databases(d.path()).unwrap_err();
+        assert_eq!(e.code, 78);
+        assert!(e.message.contains("may hold committed data"), "{}", e.message);
+        assert_eq!(files_of(d.path(), "core.db"), before, "the committed WAL is kept");
+    }
+
+    /// The clean path: this release's `core.db` and `metrics.db` are accepted without a file
+    /// created or changed, the metrics file never inspected as a candidate, and the barrier syncs
+    /// the data directory.
+    #[test]
+    fn a_clean_start_opens_nothing_and_syncs_the_metrics_entry() {
+        let d = tempfile::tempdir().unwrap();
+        fresh(d.path());
+        let before = files_of(d.path(), "");
+        inspected();
+        sync_hook::take();
+        check_databases(d.path()).unwrap();
+        assert_eq!(files_of(d.path(), ""), before);
+        assert_eq!(inspected(), 0);
+        assert_eq!(sync_hook::take(), vec![d.path().to_path_buf()]);
+    }
+
+    /// #140 review: a start that published `metrics.db` and then failed to sync the directory
+    /// fails; the next starts retry the barrier before succeeding, failing again while it fails,
+    /// and never inspect the published file as a candidate.
+    #[test]
+    fn a_failed_sync_after_publishing_is_retried_by_the_next_starts() {
+        let d = tempfile::tempdir().unwrap();
+        let (_, metrics) = fresh(d.path());
+        std::fs::remove_file(&metrics.path).unwrap();
+        inspected();
+        sync_hook::take();
+        sync_hook::fail_next(1);
+        let e = check_databases(d.path()).unwrap_err();
+        assert!(e.message.contains("injected fsync failure"), "{}", e.message);
+        assert!(
+            metrics.path.try_exists().unwrap(),
+            "renamed in before the sync failed"
+        );
+        for _ in 0..2 {
+            sync_hook::fail_next(1);
+            let e = check_databases(d.path()).unwrap_err();
+            assert!(e.message.contains("cannot sync"), "{}", e.message);
+        }
+        check_databases(d.path()).unwrap();
+        assert_eq!(sync_hook::take(), vec![d.path().to_path_buf()]);
+        assert_eq!(inspected(), 0, "a published file is never a candidate");
+        assert_published(d.path(), &metrics);
     }
 }
