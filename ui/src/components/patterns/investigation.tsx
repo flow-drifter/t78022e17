@@ -123,11 +123,14 @@ export function useInvestigation({ sources, windowsOnly = false, fallback = DEFA
   // A followed calendar window's day boundaries depend on both the effective timezone and the
   // calendar day, so timezone changes and midnight rollovers key and fetch it separately; rolling
   // windows have timezone-independent bounds.
-  const key = following
-    ? calendar
-      ? `${range.preset}:${zone}:${toUrlInstant(resolved.from)}/${toUrlInstant(new Date(dayEnd))}`
-      : range.preset
-    : `${toUrlInstant(resolved.from)}/${toUrlInstant(resolved.to)}`;
+  let key: string;
+  if (!following) {
+    key = `${toUrlInstant(resolved.from)}/${toUrlInstant(resolved.to)}`;
+  } else if (calendar) {
+    key = `${range.preset}:${zone}:${toUrlInstant(resolved.from)}/${toUrlInstant(new Date(dayEnd))}`;
+  } else {
+    key = range.preset;
+  }
   const linkSearch = React.useCallback((scope: Scope = {}) => contextSearch(range, { edge: edge === "all" ? undefined : edge, ...scope }, zone), [range, edge, zone]);
   const selectSpan = React.useCallback((a: Date, b: Date) => setRange({ kind: "absolute", from: toUrlInstant(a), to: toUrlInstant(b) }), [setRange]);
 

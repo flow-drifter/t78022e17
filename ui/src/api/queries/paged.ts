@@ -87,10 +87,9 @@ export function prunePages<P extends ListPage>(data: ListData<P>, keep: (row: No
     if (!page) continue;
     const items = page.items.filter(keep);
     if (items.length < page.items.length) dropped = true;
-    if (items.length > 0) {
-      pages.push(items.length === page.items.length ? page : { ...page, items });
-      pageParams.push(data.pageParams[i]);
-    }
+    if (items.length === 0) continue;
+    pages.push(items.length === page.items.length ? page : { ...page, items });
+    pageParams.push(data.pageParams[i]);
   }
   if (!dropped) return data;
   if (pages.length === 0) {
