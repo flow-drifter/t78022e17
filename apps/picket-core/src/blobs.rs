@@ -32,11 +32,12 @@
 //! The sweep reads the store a bounded batch at a time, so its memory does not grow with the
 //! number of files.
 //!
-//! **Durability.** Before a writer hands back a blob file a row may then name, it fsyncs the
-//! file's directories up to the data directory ([`make_durable`]): the prefix directory, `blobs/`
-//! and the data directory. It does so whether it renamed the file in or found it already there
-//! (another writer's file not yet synced, or a retry after a sync that failed), so no committed
-//! row names a file, or a directory created at start, that a crash can still lose.
+//! **Durability.** Before a writer hands back a blob file a row may then name, it makes the
+//! file's entries durable up to the data directory ([`make_durable`]): the prefix directory every
+//! time, `blobs/` and the data directory the first time this process uses that prefix. It does so
+//! whether it renamed the file in or found it already there (another writer's file not yet
+//! synced, or a retry after a sync that failed), so no committed row names a file, or a
+//! directory created at start, that a crash can still lose.
 
 use std::path::{Path, PathBuf};
 
@@ -197,18 +198,47 @@ fn place(data_dir: &Path, b3: &str, tmp: &Path, dst: &Path) -> Result<()> {
     make_durable(data_dir, b3)
 }
 
-/// Makes blob `b3`'s entry durable through the data root: its prefix directory (the file's
-/// entry), `blobs/` (the prefix's entry) and the data directory (`blobs/`'s entry) are fsynced.
-/// Every path that hands back a blob file a row may then name calls it, the one that renamed the
-/// file in and one that found it there alike: a file another writer renamed in and has not
-/// synced yet, or one whose sync failed after the rename, is made durable by whoever reuses it.
+/// Makes blob `b3`'s entry durable through the data root. Every path that hands back a blob file
+/// a row may then name calls it, the one that renamed the file in and one that found it there
+/// alike: a file another writer renamed in and has not synced yet, or one whose sync failed
+/// after the rename, is made durable by whoever reuses it.
+///
+/// The prefix directory (the file's entry) is fsynced every time. `blobs/` (the prefix's entry)
+/// and the data directory (`blobs/`'s entry) are fsynced the first time this process makes a file
+/// in that prefix durable, which covers directories created at start or by a run that stopped
+/// before syncing them; a directory is remembered ([`DURABLE_DIRS`]) only once its sync has
+/// succeeded, so a failed one is retried by the next writer. One fsync per blob in the steady
+/// state, as before the rename was followed by its directory's.
 fn make_durable(data_dir: &Path, b3: &str) -> Result<()> {
     let file = path(data_dir, b3)?;
-    let root = data_dir.join(BLOBS_DIR);
-    for dir in [file.parent().context("blob dir")?, root.as_path(), data_dir] {
-        sync_dir(dir)?;
+    let prefix = file.parent().context("blob dir")?;
+    sync_dir(prefix)?;
+    if known_durable(prefix) {
+        return Ok(());
     }
+    let root = data_dir.join(BLOBS_DIR);
+    sync_dir(&root)?;
+    if !known_durable(&root) {
+        sync_dir(data_dir)?;
+        remember_durable(&root);
+    }
+    remember_durable(prefix);
     Ok(())
+}
+
+/// Directories whose own entry (in their parent) this process has fsynced: the data directory's
+/// `blobs/` and its prefix directories. The store never removes a directory.
+static DURABLE_DIRS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn known_durable(dir: &Path) -> bool {
+    DURABLE_DIRS.lock().is_ok_and(|s| s.contains(dir))
+}
+
+fn remember_durable(dir: &Path) {
+    if let Ok(mut s) = DURABLE_DIRS.lock() {
+        s.insert(dir.to_path_buf());
+    }
 }
 
 fn sync_dir(dir: &Path) -> Result<()> {
@@ -888,36 +918,48 @@ mod tests {
         // Another writer's rename, its sync not done.
         std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
         std::fs::write(&blob, plain).unwrap();
+        // The first file made durable in a prefix syncs the whole chain; later ones the prefix.
+        // The first in a prefix also syncs `blobs/`, and the very first the data directory.
+        let mut seen = std::collections::HashSet::new();
+        let mut expect = |b3: &str| {
+            let c = chain(d.path(), b3);
+            let first = seen.is_empty();
+            match (seen.insert(c[0].clone()), first) {
+                (true, true) => c,
+                (true, false) => c[..2].to_vec(),
+                (false, _) => c[..1].to_vec(),
+            }
+        };
         fsync_hook::take();
         assert_eq!(write_file(d.path(), plain).unwrap(), id);
-        assert_eq!(fsync_hook::take(), chain(d.path(), &id), "write_file");
+        assert_eq!(fsync_hook::take(), expect(&id), "write_file");
         let src = d.path().join("src");
         std::fs::write(&src, plain).unwrap();
         copy_in(d.path(), &src, &id, 1 << 20).unwrap();
-        assert_eq!(fsync_hook::take(), chain(d.path(), &id), "copy_in");
+        assert_eq!(fsync_hook::take(), expect(&id), "copy_in");
         put(&tx, d.path(), kind::BUNDLE, plain).unwrap();
-        assert_eq!(fsync_hook::take(), chain(d.path(), &id), "put");
+        assert_eq!(fsync_hook::take(), expect(&id), "put");
         // A feed file whose gzip form is there.
         let text = b"||a.example^\n";
         let t3 = put(&tx, d.path(), kind::DOWNLOAD, text).unwrap();
-        assert_eq!(fsync_hook::take(), chain(d.path(), &t3), "put, new");
+        assert_eq!(fsync_hook::take(), expect(&t3), "put, new");
         put(&tx, d.path(), kind::DOWNLOAD, text).unwrap();
-        assert_eq!(fsync_hook::take(), chain(d.path(), &t3), "put, reused");
+        assert_eq!(fsync_hook::take(), expect(&t3), "put, reused");
         std::fs::write(&src, text).unwrap();
         copy_in_text(d.path(), &src, &t3, 1 << 20).unwrap();
-        assert_eq!(fsync_hook::take(), chain(d.path(), &t3), "copy_in_text");
+        assert_eq!(fsync_hook::take(), expect(&t3), "copy_in_text");
     }
 
     /// A sync that fails after the rename fails the write; the retry finds the file in place and
     /// syncs it before handing it back.
     #[test]
     fn a_retry_after_a_failed_sync_makes_the_blob_durable() {
-        let d = tempfile::tempdir().unwrap();
         let bytes = b"synced on retry";
         let id = picket_api::ids::object_id(bytes);
-        let blob = path(d.path(), &id).unwrap();
-        for failing in chain(d.path(), &id) {
-            std::fs::remove_file(&blob).ok();
+        for at in 0..3 {
+            let d = tempfile::tempdir().unwrap();
+            let blob = path(d.path(), &id).unwrap();
+            let failing = chain(d.path(), &id)[at].clone();
             fsync_hook::take();
             fsync_hook::fail_next(&failing);
             assert!(write_file(d.path(), bytes).is_err(), "{}", failing.display());
@@ -928,8 +970,8 @@ mod tests {
         }
     }
 
-    /// Writers of the same bytes at once: each syncs the chain itself before it returns, the one
-    /// that finds the other's file as well as the one that renamed it in.
+    /// Writers of the same bytes at once: each syncs the file's entry itself before it returns,
+    /// the one that finds the other's file as well as the one that renamed it in.
     #[test]
     fn concurrent_writers_of_one_blob_each_make_it_durable() {
         let d = tempfile::tempdir().unwrap();
@@ -946,11 +988,17 @@ mod tests {
                     })
                 })
                 .collect();
+            // Each syncs the file's entry itself; the prefix's and `blobs/`'s entries were synced
+            // (by one of them) before any returned.
+            let full = chain(d.path(), &id);
+            let mut all = Vec::new();
             for h in handles {
                 let (got, synced) = h.join().unwrap();
                 assert_eq!(got, id);
-                assert_eq!(synced, chain(d.path(), &id));
+                assert_eq!(synced[0], full[0]);
+                all.extend(synced);
             }
+            assert!(full.iter().all(|dir| all.contains(dir)), "{all:?}");
         });
         assert_eq!(std::fs::read(path(d.path(), &id).unwrap()).unwrap(), bytes);
     }
