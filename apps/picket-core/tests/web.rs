@@ -934,15 +934,22 @@ async fn an_alert_emitted_during_the_upgrade_reaches_the_websocket() {
 
     // Valid session: an alert broadcast before `pump` starts is still delivered.
     let (client_end, conn) = start_held_ws_upgrade(&c, &c.cookie()).await;
-    raise_and_flush_alert(&c, "feed_held:x").await;
+    raise_and_flush_alert(&c, "feed_held:unrelated").await;
+    let expected_id = raise_and_flush_alert(&c, "feed_held:x").await;
     let mut ws = finish_ws_upgrade(client_end, conn).await;
-    let v: Value = tokio::time::timeout(Duration::from_secs(5), async {
+    let alert = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             match ws.next().await {
                 Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t))) => {
                     let v: Value = serde_json::from_str(&t).unwrap();
-                    if v["type"] == "alert" {
-                        return v;
+                    if v["type"] == "alert"
+                        && let Some(item) = v["data"]["alerts"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .find(|item| item["id"].as_i64() == Some(expected_id))
+                    {
+                        return item.clone();
                     }
                 }
                 Some(Ok(_)) => continue,
@@ -952,10 +959,9 @@ async fn an_alert_emitted_during_the_upgrade_reaches_the_websocket() {
     })
     .await
     .expect("alert emitted during the upgrade should reach the socket");
-    assert_eq!(v["type"], "alert");
-    assert_eq!(v["data"]["alerts"][0]["kind"], "feed_held", "{v}");
-    assert_eq!(v["data"]["alerts"][0]["state"], "open", "{v}");
-    assert_eq!(v["data"]["alerts"][0]["deleted"], false, "{v}");
+    assert_eq!(alert["kind"], "feed_held", "{alert}");
+    assert_eq!(alert["state"], "open", "{alert}");
+    assert_eq!(alert["deleted"], false, "{alert}");
     drop(ws);
 
     // Revoked session: even with an alert already buffered in the pre-subscribed receiver, the
