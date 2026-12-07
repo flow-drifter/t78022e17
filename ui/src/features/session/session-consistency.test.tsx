@@ -252,6 +252,14 @@ describe("sign-out", () => {
     await screen.findByRole("alert", undefined, T);
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.getByRole("button", { name: "Sign out" })).toHaveFocus(), T);
+    // A click elsewhere closes it too, and the focus it gave stays.
+    await user.click(screen.getByRole("button", { name: "Sign out" }));
+    await screen.findByRole("alert", undefined, T);
+    const elsewhere = screen.getByRole("link", { name: "Change password" });
+    await user.click(elsewhere);
+    await waitFor(() => expect(document.querySelector("[data-slot=sign-out-unconfirmed]")).toBeNull(), T);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(screen.getByRole("link", { name: "Change password" })).toHaveFocus();
   });
 
   it("only core's 204 confirms it: a 200 page from something in between is unconfirmed", async () => {
@@ -555,6 +563,48 @@ describe("a sign-out warning is about one session", () => {
     expect(order).toEqual(["DELETE sent", "password sent", "DELETE sent"]);
     expect(mutations(calls).map((c) => `${c.method} ${c.path}`)).toEqual(["DELETE /session", "POST /account/password", "DELETE /session"]);
     deletes = [];
+  });
+
+  it("a named Try again queued behind a password change that fails is skipped once a read sent before it shows B; Sign out is enabled again", async () => {
+    const user = userEvent.setup();
+    const B = { ...SESSION, created_at: "2026-11-24T02:30:00.000000Z", expires_at: "2026-11-24T14:30:00.000000Z", id: "c2Vzc2lvbi1CLWlkLTAwMg" };
+    let holdRead = false;
+    let showRead!: () => void;
+    let refuse!: () => void;
+    const { calls } = mockApi([
+      { method: "GET", path: "/session", refuses: true, body: () => (holdRead ? new Promise((resolve) => (showRead = () => resolve(B))) : SESSION) },
+      {
+        method: "POST",
+        path: "/account/password",
+        refuses: true,
+        body: () => new Promise((resolve) => (refuse = () => resolve(reply(403, { error: { code: "forbidden", message: "the current password is wrong" } })))),
+      },
+      { method: "DELETE", path: "/session", refuses: true, body: () => failed() },
+    ]);
+    const { queryClient } = renderApp("/settings?tab=password");
+    const form = await screen.findByRole("form", { name: "Change the administrator password" }, T);
+    await user.type(within(form).getByLabelText("Current password"), "a wrong password");
+    await user.type(within(form).getByLabelText("New password"), "a new long password");
+    await user.type(within(form).getByLabelText("Repeat the new password"), "a new long password");
+    await user.click(screen.getByRole("button", { name: "Sign out" }));
+    expect(await screen.findByRole("alert", undefined, T)).toHaveTextContent("Sign-out not confirmed");
+    // A read of the session goes (another tab's B is what it will show), then a retry naming A fails too.
+    holdRead = true;
+    act(() => void queryClient.invalidateQueries({ queryKey: qk.session }));
+    await waitFor(() => expect(showRead).toBeDefined(), T);
+    await user.click(within(unconfirmed()!).getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(calls.filter((c) => c.method === "DELETE")).toHaveLength(2), T);
+    await waitFor(() => expect(within(unconfirmed()!).getByRole("button", { name: "Try again" })).toBeInTheDocument(), T);
+    // The change goes, and the next retry (naming A) waits behind it.
+    fireEvent.submit(form);
+    await waitFor(() => expect(refuse).toBeDefined(), T);
+    await user.click(within(unconfirmed()!).getByRole("button", { name: "Try again" }));
+    // The read shows B; the change is refused (the cookie is as it was): the retry is skipped.
+    await act(async () => showRead());
+    await waitFor(() => expect(session.view()).toEqual(B), T);
+    await act(async () => refuse());
+    await waitFor(() => expect(screen.getByRole("button", { name: "Sign out" })).toBeEnabled(), T);
+    expect(calls.filter((c) => c.method === "DELETE").map((c) => c.query.get("session"))).toEqual([null, SESSION.id]);
   });
 
   it("a Try again clicked during the warning's exit animation, after the session it was about was replaced, sends nothing", async () => {

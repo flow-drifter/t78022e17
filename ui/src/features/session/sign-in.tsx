@@ -9,7 +9,7 @@ import { Input } from "@/components/ui/input";
 import { ApiError, errorMessage } from "@/api/errors";
 import { request } from "@/api/http";
 import { qk, useSession } from "@/api/queries";
-import { isSessionView, noteSessionView, OutcomeUnknown, session, signOutWarning, SKIPPED, withDeadline, type SessionMark, type SessionState } from "@/api/session";
+import { isSessionView, noteSessionView, OutcomeUnknown, session, signOutWarning, withDeadline, type SessionMark, type SessionState } from "@/api/session";
 
 // Signing in and out with core's cookie session (API-NEEDS A-21, docs/decisions/0009):
 // POST /session {user, password}, DELETE /session, and GET /session once at startup, which tells
@@ -296,6 +296,8 @@ export function SignOutButton() {
   const [stored, setSignOut] = React.useState<SignOut>({ state: "idle" });
   const attempts = React.useRef(0);
   const button = React.useRef<HTMLButtonElement>(null);
+  // Closed by Close or Escape: focus goes back to Sign out (an outside click keeps what it focused).
+  const refocus = React.useRef(false);
   if (state !== "ok" || !current.data) return null;
   // About a cookie the browser no longer holds, or a session that ended: over. Saying that another
   // session replaced it lasts while the page stays signed in: that replacement is what it is about.
@@ -345,8 +347,9 @@ export function SignOutButton() {
         retryOf === undefined ? undefined : () => named() !== null,
       )
       .then(
-        (out) => {
-          if (out !== SKIPPED && latest()) setSignOut({ state: "idle" });
+        () => {
+          // Confirmed, or skipped (what it was for is gone): nothing more to say, Sign out enabled.
+          if (latest()) setSignOut({ state: "idle" });
         },
         (e: unknown) => {
           // Another session holds the cookie now: which one, the page asks core.
@@ -380,17 +383,28 @@ export function SignOutButton() {
           align="end"
           data-slot="sign-out-unconfirmed"
           className="space-y-2"
-          // Anchored, not triggered: Radix has nowhere to return focus, so it goes back to Sign out,
-          // unless a retry's outcome opened the popover again meanwhile (focus stays in it).
+          // Anchored, not triggered: Radix has nowhere to return focus. Closed by Close or Escape, it
+          // goes back to Sign out, unless a retry's outcome opened the popover again meanwhile (focus
+          // stays in it); an outside click keeps the focus it gave.
+          onEscapeKeyDown={() => (refocus.current = true)}
           onCloseAutoFocus={(e) => {
             e.preventDefault();
-            if (!document.querySelector("[data-slot=sign-out-unconfirmed][data-state=open]")) button.current?.focus();
+            const back = refocus.current;
+            refocus.current = false;
+            if (back && !document.querySelector("[data-slot=sign-out-unconfirmed][data-state=open]")) button.current?.focus();
           }}
         >
           {/* What the attempt said, kept as it was while the popover closes; Try again acts only while it is current. */}
           <SignOutNote signOut={stored} />
           <div className="flex justify-end gap-2">
-            <Button size="sm" variant="ghost" onClick={() => setSignOut({ state: "idle" })}>
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                refocus.current = true;
+                setSignOut({ state: "idle" });
+              }}
+            >
               Close
             </Button>
             {/* Bound to the session the warning's DELETE was for: a click after it went stale (its exit animation) does nothing. */}
