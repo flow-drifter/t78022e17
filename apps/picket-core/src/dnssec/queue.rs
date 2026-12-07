@@ -7,6 +7,8 @@
 //!   record whose check already has a result takes it at once; one whose check is queued joins
 //!   the item, which gathers its edge, client and upstream group and the record's coverage count
 //!   ([`Context`]). A new item beyond the queue's cap, or its edge's share of it, is dropped.
+//!   An Indeterminate fallback or SERVFAIL result isn't reused: the next record checks again. A
+//!   fallback record that joins a SERVFAIL item makes it a fallback item (retried).
 //! - **Work:** due items by `next_at`; a result row replaces the item when its check ends.
 
 use std::collections::BTreeMap;
@@ -313,7 +315,7 @@ pub fn admit_in(
     dedupe_from: Option<&str>,
     sizes: &mut Sizes,
 ) -> rusqlite::Result<Admitted> {
-    let queued: Option<(i64, Option<String>)> = match a.kind {
+    let queued: Option<(i64, Option<String>, String)> = match a.kind {
         Kind::Answer => {
             let known: Option<(i64, String)> = tx
                 .query_row(
@@ -328,18 +330,18 @@ pub fn admit_in(
                 return Ok(Admitted::Known(o, false, id));
             }
             tx.query_row(
-                "SELECT id, context_json FROM dnssec_queue WHERE answer_id = ?1 AND received_at = ?2",
+                "SELECT id, context_json, kind FROM dnssec_queue WHERE answer_id = ?1 AND received_at = ?2",
                 params![a.answer_id, a.received_at],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?
         }
         Kind::Fallback | Kind::Servfail => {
             let q = tx
                 .query_row(
-                    "SELECT id, context_json FROM dnssec_queue WHERE answer_id IS NULL AND qname = ?1 AND qtype = ?2",
+                    "SELECT id, context_json, kind FROM dnssec_queue WHERE answer_id IS NULL AND qname = ?1 AND qtype = ?2",
                     params![a.qname, a.qtype],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
             if q.is_none()
@@ -353,8 +355,11 @@ pub fn admit_in(
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?;
+                // An inconclusive result isn't reused (issue #138): the check runs again, as a
+                // retry would (a SERVFAIL item is never retried).
                 if let Some((id, o)) = known
                     && let Some(o) = Outcome::parse(&o)
+                    && o != Outcome::Indeterminate
                 {
                     return Ok(Admitted::Known(o, true, id));
                 }
@@ -362,12 +367,18 @@ pub fn admit_in(
             q
         }
     };
-    if let Some((id, ctx)) = queued {
+    if let Some((id, ctx, kind)) = queued {
         let mut c = Context::parse(ctx.as_deref());
         c.join(&a.rec, a.ts_ms);
+        // A fallback record keeps its retries when it joins a SERVFAIL item (never retried): the
+        // item becomes a fallback item, read again when its check ends ([`kind_in`]).
+        let kind = match (Kind::parse(&kind), a.kind) {
+            (Kind::Servfail, Kind::Fallback) => Kind::Fallback,
+            (k, _) => k,
+        };
         tx.execute(
-            "UPDATE dnssec_queue SET context_json = ?2 WHERE id = ?1",
-            params![id, c.json()],
+            "UPDATE dnssec_queue SET context_json = ?2, kind = ?3 WHERE id = ?1",
+            params![id, c.json(), kind.as_str()],
         )?;
         return Ok(Admitted::Joined);
     }
@@ -451,6 +462,17 @@ pub fn context_in(tx: &Transaction<'_>, id: i64) -> rusqlite::Result<Option<Cont
         })
         .optional()?
         .map(|c| Context::parse(c.as_deref())))
+}
+
+/// A queued item's kind as it stands now (a fallback record that joined while it was checked
+/// makes a SERVFAIL item a fallback item); `None` when it is no longer queued.
+pub fn kind_in(tx: &Transaction<'_>, id: i64) -> rusqlite::Result<Option<Kind>> {
+    Ok(tx
+        .query_row("SELECT kind FROM dnssec_queue WHERE id = ?1", [id], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+        .map(|k| Kind::parse(&k)))
 }
 
 /// Ends an item with its result row; returns the item's context as it stood, or `None` when the

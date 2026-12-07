@@ -313,7 +313,14 @@ pub async fn admit(state: &SharedState, recs: &[Rec]) -> anyhow::Result<Admissio
     let relevant: Vec<Rec> = recs
         .iter()
         .filter(|r| r.decision == "allow" || r.decision == "servfail")
-        .cloned()
+        .map(|r| {
+            let mut r = r.clone();
+            // The root as log text spells it (issue #138): both spellings share one check.
+            if r.qname == "." {
+                r.qname.clear();
+            }
+            r
+        })
         .collect();
     if relevant.is_empty() {
         return Ok(Admission::default());
@@ -363,6 +370,8 @@ pub async fn admit(state: &SharedState, recs: &[Rec]) -> anyhow::Result<Admissio
     let dedupe_from = synced.then(|| crate::util::ts(&crate::util::window_start(now, window)));
     let cc_window = settings.crosscheck.dedupe_window.as_duration();
     let cc_from = synced.then(|| crate::util::ts(&crate::util::window_start(now, cc_window)));
+    let cc_negative =
+        settings.crosscheck.enabled && settings.crosscheck.negative && settings.crosscheck.group.is_some();
     let rows: Vec<(Rec, Class, Option<Vec<std::net::IpAddr>>)> = relevant
         .into_iter()
         .zip(classes)
@@ -383,6 +392,7 @@ pub async fn admit(state: &SharedState, recs: &[Rec]) -> anyhow::Result<Admissio
                 now_s: &now_s,
                 dedupe_from: dedupe_from.as_deref(),
                 cc_from: cc_from.as_deref(),
+                cc_negative,
             };
             let mut acc = Admitting {
                 sizes: queue::Sizes::load(&tx, cap)?,
@@ -432,6 +442,8 @@ struct AdmitCtx<'a> {
     now_s: &'a str,
     dedupe_from: Option<&'a str>,
     cc_from: Option<&'a str>,
+    /// The negative cross-check is on (`crosscheck.enabled`, `.negative` and a group).
+    cc_negative: bool,
 }
 
 /// What admitting a batch gathers in its transaction ([`admit`]).
@@ -539,6 +551,16 @@ fn admit_validation(
             } else {
                 acc.counts.push(coverage(&r.edge, o.as_str(), "", ts_ms, 1.0));
             }
+            // A record that takes a known Insecure result still owes its own negative cross-check
+            // (issue #138): the result's check came from the records it had, and a fallback
+            // result is shared by every rcode of (qname, qtype). The cross-check's dedupe window
+            // keeps one check per name.
+            if o == Outcome::Insecure
+                && cx.cc_negative
+                && candidate::negative_candidate(&r.rcode, &r.qtype, candidate::nodata(r))
+            {
+                admit_negative_record(tx, cx, r, rec, acc)?;
+            }
             if o == Outcome::Bogus
                 && let Some(n) = join_bogus_in(
                     cx.alerts,
@@ -566,6 +588,41 @@ fn admit_validation(
                 1.0,
             ));
         }
+    }
+    Ok(())
+}
+
+/// Queues the negative cross-check of a record that took a known Insecure result.
+fn admit_negative_record(
+    tx: &rusqlite::Transaction<'_>,
+    cx: &AdmitCtx<'_>,
+    r: &Rec,
+    rec: &RecRef,
+    acc: &mut Admitting,
+) -> anyhow::Result<()> {
+    let res = crosscheck::admit_in(
+        tx,
+        &crosscheck::Flag {
+            check: crosscheck::Check::Negative,
+            qname: &r.qname,
+            qtype: &r.qtype,
+            rcode: &r.rcode,
+            addrs: vec![],
+            rec: rec.clone(),
+            carried: None,
+        },
+        cx.now_s,
+        cx.cc_from,
+        &mut acc.cc_sizes,
+    )?;
+    if res == crosscheck::Admitted::Queued {
+        acc.queued = true;
+        acc.newly.crosscheck += 1;
+    }
+    if res == crosscheck::Admitted::Dropped {
+        acc.counts.push(crosscheck::count("negative", "dropped"));
+        acc.counts
+            .push(crate::queues::DropReason::Full.metric("crosscheck", cx.now, 1.0));
     }
     Ok(())
 }
@@ -926,6 +983,16 @@ fn apply_one(
     v: &Verdict,
     acc: &mut Applying,
 ) -> anyhow::Result<()> {
+    // A fallback record that joined while it was checked makes a SERVFAIL item a fallback item,
+    // which is retried (issue #138).
+    let current;
+    let it = match queue::kind_in(tx, it.id)? {
+        Some(kind) if kind != it.kind => {
+            current = Item { kind, ..it.clone() };
+            &current
+        }
+        _ => it,
+    };
     let fallback = it.kind != Kind::Answer;
     if fallback && !v.unreachable {
         acc.counts.push((

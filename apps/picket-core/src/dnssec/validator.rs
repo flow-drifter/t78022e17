@@ -30,6 +30,17 @@
 //!   logged by hickory (`debug!`), so the validation captures those events ([`ProofCapture`])
 //!   and names the first in the verdict; the RFC 8914 code is derived from it and the answer's
 //!   signatures ([`ede_for`]).
+//! - **CNAME chains** (issue #138): hickory judges a response by its question's name, so it
+//!   would check a target's NSEC records against the question's name, and it ignores the
+//!   authority section when there are answers. A CNAME chain ending in NXDOMAIN or NODATA is
+//!   judged part by part ([`Shape`]), once hickory has judged the whole response (a response it
+//!   refuses as a whole stays refused): each CNAME at its own owner as a positive answer (a
+//!   wildcard-expanded one with its zone's proof), then the target's denial as a response of its
+//!   own with the target zone's authority records. The worst part is the verdict, with that
+//!   part's proof error, response and signatures in its details. Every part is checked as of the
+//!   response's time (a logged answer's `received_at`, a fallback answer's arrival). NXDOMAIN
+//!   beside data of the question's type, or a CNAME with more than one target, is never Secure;
+//!   a loop or more than [`MAX_ALIAS_HOPS`] CNAMEs is Indeterminate.
 //! - Trust anchors: hickory's built-in root KSKs (tests inject their own); its work limits
 //!   (KeyTrap, NSEC3 iterations) stay at their defaults.
 
@@ -629,6 +640,8 @@ struct Trace {
     dnskeys: HashMap<Name, Vec<(u16, bool)>>,
     /// The response for the validated question, as received (before hickory's changes).
     original: Option<Message>,
+    /// When the fallback query's answer came: it and its parts are checked as of then.
+    fallback_at: Option<u64>,
 }
 
 /// The time a validation spent waiting for `dnssec.max_per_minute` tokens (core.md §8: work
@@ -739,8 +752,29 @@ pub struct Adapter {
     logged: Option<Arc<(Query, Vec<u8>)>>,
     /// The fallback question (not cached: each admission does its own query).
     fallback: Option<Query>,
+    /// The part of a CNAME chain being judged ([`parts`]): it answers its own lookup's first
+    /// request only, so hickory's chain lookups during it go to the chain, as of now.
+    part: Arc<Mutex<Option<Part>>>,
     trace: Arc<Mutex<Trace>>,
     waits: Arc<RateWaits>,
+}
+
+/// One part of a CNAME chain ([`parts`]): a question and the response the adapter answers it
+/// with, as of the same time as the response it comes from.
+#[derive(Clone, Debug)]
+struct Part {
+    question: Query,
+    wire: Vec<u8>,
+    /// The target's denial: it stands for the validated question's answer (its rcode, its proof).
+    target: bool,
+}
+
+/// What a response is checked as of ([`Adapter::respond`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Of {
+    Logged,
+    Fallback,
+    Chain,
 }
 
 fn same_question(a: &Query, b: &Query) -> bool {
@@ -851,20 +885,23 @@ impl Adapter {
     }
 
     /// Turns an answer into what hickory's own stack would hand the validator. `original`: the
-    /// answer to the validated question (the logged wire, or the fallback query's answer);
-    /// `logged`: the logged wire, checked as of its receive time, where everything else is
-    /// checked as of now (core.md §8).
-    fn respond(
-        &self,
-        q: &Query,
-        wire: Vec<u8>,
-        original: bool,
-        logged: bool,
-    ) -> Result<DnsResponse, NetError> {
+    /// answer to the validated question (the logged wire, the fallback query's answer, or a
+    /// CNAME chain's target part); `of`: what it is checked as of (core.md §8): the logged wire
+    /// and its parts as of its receive time, the fallback answer and its parts as of when it
+    /// came (taken once), a chain answer as of now.
+    fn respond(&self, q: &Query, wire: Vec<u8>, original: bool, of: Of) -> Result<DnsResponse, NetError> {
         let resp =
             DnsResponse::from_buffer(wire).map_err(|e| self.fail(format!("a malformed answer: {e}")))?;
-        let at = if logged { logged_time() } else { unix_now() };
-        self.note_message(&resp, q, logged, at);
+        let at = match of {
+            Of::Logged => logged_time(),
+            Of::Fallback => self
+                .trace
+                .lock()
+                .map(|mut t| *t.fallback_at.get_or_insert_with(unix_now))
+                .unwrap_or_else(|_| unix_now()),
+            Of::Chain => unix_now(),
+        };
+        self.note_message(&resp, q, of == Of::Logged, at);
         if original && let Ok(mut t) = self.trace.lock() {
             t.original = Some(resp.clone().into_message());
             t.rcode = Some(rcode_text(resp.metadata.response_code));
@@ -881,14 +918,27 @@ impl Adapter {
         if let Some(l) = &self.logged
             && same_question(&l.0, &q)
         {
-            return self.respond(&q, l.1.clone(), true, true);
+            return self.respond(&q, l.1.clone(), true, Of::Logged);
+        }
+        let part = self
+            .part
+            .lock()
+            .ok()
+            .and_then(|mut p| p.take_if(|p| same_question(&p.question, &q)));
+        if let Some(p) = part {
+            let of = if self.logged.is_some() {
+                Of::Logged
+            } else {
+                Of::Fallback
+            };
+            return self.respond(&q, p.wire, p.target, of);
         }
         let is_fallback = self.fallback.as_ref().is_some_and(|f| same_question(f, &q));
         let key = (q.name().to_lowercase().to_string(), u16::from(q.query_type()));
         if !is_fallback && let Some((wire, by)) = self.shared.cache.get(&key) {
             self.note_answered(by.as_ref());
             self.record_chain(&q, &wire);
-            return self.respond(&q, wire, false, false);
+            return self.respond(&q, wire, false, Of::Chain);
         }
         {
             let Ok(mut t) = self.trace.lock() else {
@@ -959,7 +1009,8 @@ impl Adapter {
             self.shared.cache.put(key, wire.clone(), by, cache_ttl(&msg));
             self.record_chain(&q, &wire);
         }
-        self.respond(&q, wire, is_fallback, false)
+        let of = if is_fallback { Of::Fallback } else { Of::Chain };
+        self.respond(&q, wire, is_fallback, of)
     }
 }
 
@@ -1010,6 +1061,321 @@ fn outcome_of(result: &Result<DnsResponse, NetError>) -> (Option<Outcome>, Optio
             (Some(Outcome::of(*proof)), Some(format!("NSEC proof: {proof}")))
         }
         Err(e) => (None, Some(e.to_string())),
+    }
+}
+
+/// The most CNAMEs a chain is followed through.
+pub const MAX_ALIAS_HOPS: usize = 16;
+
+/// What a response's answer section says about its question (issue #138).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Shape {
+    /// hickory judges the response as it is: no alias, a CNAME chain ending in data, or a CNAME
+    /// question.
+    Plain,
+    /// A CNAME chain ending in a denial (NXDOMAIN or NODATA), judged part by part ([`parts`]):
+    /// each CNAME's owner, then the target whose denial ends the chain.
+    Aliased { owners: Vec<Name>, target: Name },
+    /// NXDOMAIN whose name, or the end of its chain, holds data of the question's type, or a
+    /// CNAME whose target can't be told. Judged as hickory judges the whole response, never
+    /// Secure.
+    Contradicts(&'static str),
+    /// A chain not followed to its end: a loop, or more than [`MAX_ALIAS_HOPS`] CNAMEs.
+    Unfollowed(&'static str),
+}
+
+/// The CNAME at `name` in `m`'s answer section: its target. `Err` when the answer names more
+/// than one (a CNAME RRset holds a single record, RFC 2181 §10.1): no target can be told.
+fn cname_at(m: &Message, name: &Name) -> Result<Option<Name>, Ambiguous> {
+    let mut target: Option<Name> = None;
+    for r in &m.answers {
+        if let RData::CNAME(t) = &r.data
+            && r.name.to_lowercase() == *name
+        {
+            let t = t.0.to_lowercase();
+            match &target {
+                Some(seen) if *seen != t => return Err(Ambiguous),
+                _ => target = Some(t),
+            }
+        }
+    }
+    Ok(target)
+}
+
+/// A CNAME whose target can't be told ([`cname_at`]).
+#[derive(Debug)]
+struct Ambiguous;
+
+const AMBIGUOUS: &str = "a CNAME with more than one target";
+
+const CONTRADICTS: &str = "NXDOMAIN with an answer of the question's type";
+
+/// Follows `m`'s CNAME chain from the question's name (module docs, [`Shape`]).
+fn shape(query: &Query, m: &Message) -> Shape {
+    let qtype = query.query_type();
+    let nx = m.metadata.response_code == ResponseCode::NXDomain;
+    if qtype == RecordType::ANY || !(nx || m.metadata.response_code == ResponseCode::NoError) {
+        return Shape::Plain;
+    }
+    let mut name = query.name().to_lowercase();
+    // A CNAME question: the CNAME at the name is its answer (hickory's judgement), followed no
+    // further.
+    if qtype == RecordType::CNAME {
+        return match cname_at(m, &name) {
+            Err(Ambiguous) => Shape::Contradicts(AMBIGUOUS),
+            Ok(Some(_)) if nx => Shape::Contradicts(CONTRADICTS),
+            Ok(_) => Shape::Plain,
+        };
+    }
+    let mut owners: Vec<Name> = Vec::new();
+    loop {
+        if m.answers
+            .iter()
+            .any(|r| r.record_type() == qtype && r.name.to_lowercase() == name)
+        {
+            return if nx {
+                Shape::Contradicts(CONTRADICTS)
+            } else {
+                Shape::Plain
+            };
+        }
+        let Ok(next) = cname_at(m, &name) else {
+            return Shape::Contradicts(AMBIGUOUS);
+        };
+        let Some(next) = next else { break };
+        if owners.len() >= MAX_ALIAS_HOPS {
+            return Shape::Unfollowed("a CNAME chain longer than the 16 CNAMEs followed");
+        }
+        if next == name || owners.contains(&next) {
+            return Shape::Unfollowed("a CNAME loop");
+        }
+        owners.push(std::mem::replace(&mut name, next));
+    }
+    if owners.is_empty() {
+        Shape::Plain
+    } else {
+        Shape::Aliased { owners, target: name }
+    }
+}
+
+/// The zone whose authority records speak for `name`: the deepest zone, among the signers of
+/// `m`'s authority section and the owners of its SOA records, that encloses `name`. A response
+/// whose alias leaves its zone carries the target zone's SOA and proofs beside any proof for the
+/// alias's own owner.
+fn zone_for(m: &Message, name: &Name) -> Option<Name> {
+    m.authorities
+        .iter()
+        .filter_map(|r| match &r.data {
+            RData::DNSSEC(DNSSECRData::RRSIG(g)) => Some(g.input().signer_name.to_lowercase()),
+            RData::SOA(_) => Some(r.name.to_lowercase()),
+            _ => None,
+        })
+        .filter(|z| z.zone_of(name))
+        .max_by_key(Name::num_labels)
+}
+
+/// The authority records that speak for `name` ([`zone_for`]): those its zone signed, with their
+/// signatures, and the zone's unsigned records (an unsigned zone's SOA, or a record stripped of
+/// its signature). `soa`: whether the zone's SOA is kept.
+fn authority_for(m: &Message, name: &Name, soa: bool) -> Vec<Record> {
+    let Some(zone) = zone_for(m, name) else {
+        return Vec::new();
+    };
+    // Whether an NSEC is its zone's apex NSEC (SOA in its types). Two zones have an NSEC at a
+    // delegation point (the parent's, without SOA, and the child's apex NSEC, with SOA): each
+    // goes with its own zone, whatever the order of the section or the signatures present.
+    let apex = |r: &Record| match &r.data {
+        RData::DNSSEC(DNSSECRData::NSEC(n)) => Some(n.type_set().contains(RecordType::SOA)),
+        _ => None,
+    };
+    // The zone that signed a record: the signer of the RRSIGs over its owner and type (for an
+    // NSEC, one on the right side of its owner).
+    let signer = |r: &Record, covered: RecordType| {
+        let owner = r.name.to_lowercase();
+        let signers: Vec<Name> = m
+            .authorities
+            .iter()
+            .filter_map(|s| match &s.data {
+                RData::DNSSEC(DNSSECRData::RRSIG(g))
+                    if g.input().type_covered == covered && s.name.to_lowercase() == owner =>
+                {
+                    Some(g.input().signer_name.to_lowercase())
+                }
+                _ => None,
+            })
+            .collect();
+        match apex(r) {
+            Some(apex) => signers.into_iter().find(|s| (*s == owner) == apex),
+            None => signers.into_iter().next(),
+        }
+    };
+    m.authorities
+        .iter()
+        .filter(|r| {
+            let covered = match &r.data {
+                RData::DNSSEC(DNSSECRData::RRSIG(g)) => {
+                    return g.input().signer_name.to_lowercase() == zone
+                        && (soa || g.input().type_covered != RecordType::SOA);
+                }
+                _ => r.record_type(),
+            };
+            if covered == RecordType::SOA && !soa {
+                return false;
+            }
+            match (signer(r, covered), apex(r)) {
+                (Some(s), _) => s == zone,
+                (None, Some(apex)) => zone.zone_of(&r.name) && (zone == r.name.to_lowercase()) == apex,
+                (None, None) => zone.zone_of(&r.name),
+            }
+        })
+        .cloned()
+        .collect()
+}
+
+/// The CNAME at `owner` within `m`, as a positive answer of its own: the RRset with its
+/// signatures and, when it was expanded from a wildcard, the NSEC/NSEC3 records of its zone that
+/// prove no closer name exists (RFC 4035 §5.3.4; no SOA: hickory searches for the closest
+/// encloser from the name).
+fn cname_part(m: &Message, owner: &Name, class: DNSClass) -> Message {
+    let mut p = m.clone();
+    p.metadata.response_code = ResponseCode::NoError;
+    p.queries = vec![question_in(owner, RecordType::CNAME, class)];
+    p.answers = m
+        .answers
+        .iter()
+        .filter(|r| {
+            r.name.to_lowercase() == *owner
+                && match &r.data {
+                    RData::DNSSEC(DNSSECRData::RRSIG(g)) => g.input().type_covered == RecordType::CNAME,
+                    _ => r.record_type() == RecordType::CNAME,
+                }
+        })
+        .cloned()
+        .collect();
+    let wildcard = p.answers.iter().any(|r| {
+        matches!(&r.data, RData::DNSSEC(DNSSECRData::RRSIG(g)) if g.input().num_labels < owner.num_labels())
+    });
+    p.authorities = if wildcard {
+        authority_for(m, owner, false)
+            .into_iter()
+            .filter(|r| match &r.data {
+                RData::DNSSEC(DNSSECRData::RRSIG(g)) => {
+                    matches!(g.input().type_covered, RecordType::NSEC | RecordType::NSEC3)
+                }
+                _ => matches!(r.record_type(), RecordType::NSEC | RecordType::NSEC3),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    p.additionals.clear();
+    p
+}
+
+/// The denial of `(target, qtype)` within `m`, as a response of its own: `m`'s rcode and the
+/// authority records of the target's zone ([`authority_for`]), no answers. A DS denial is the
+/// parent's: the zone above the target, whose NSEC and SOA prove it, whatever child-signed
+/// records share the section.
+fn denial_part(m: &Message, target: &Name, qtype: RecordType, class: DNSClass) -> Message {
+    let mut p = m.clone();
+    p.queries = vec![question_in(target, qtype, class)];
+    p.answers.clear();
+    let proved_in = if qtype == RecordType::DS && !target.is_root() {
+        target.base_name()
+    } else {
+        target.clone()
+    };
+    p.authorities = authority_for(m, &proved_in, true);
+    p.additionals.clear();
+    p
+}
+
+/// The questions and responses a CNAME chain is judged by: each CNAME, then the target's denial.
+fn parts(query: &Query, m: &Message, owners: &[Name], target: &Name) -> Option<Vec<Part>> {
+    let class = query.query_class();
+    let mut out = Vec::with_capacity(owners.len() + 1);
+    for o in owners {
+        out.push(Part {
+            question: question_in(o, RecordType::CNAME, class),
+            wire: cname_part(m, o, class).to_vec().ok()?,
+            target: false,
+        });
+    }
+    out.push(Part {
+        question: question_in(target, query.query_type(), class),
+        wire: denial_part(m, target, query.query_type(), class).to_vec().ok()?,
+        target: true,
+    });
+    Some(out)
+}
+
+/// What decided a component's verdict, for the verdict's details: the proof errors hickory
+/// logged while judging it, the response it judged, and the signatures it saw (an EDE's
+/// timing is read from them, never from another component's).
+#[derive(Default)]
+struct Diag {
+    kinds: Vec<String>,
+    message: Option<Message>,
+    /// The signatures it saw: its range of the validation's [`Trace::rrsigs`].
+    sigs: Option<std::ops::Range<usize>>,
+}
+
+/// What hickory returned for a validation.
+enum Looked {
+    Plain(Result<DnsResponse, NetError>),
+    /// A CNAME chain's parts ([`Shape::Aliased`]), in order: each CNAME, then the target's
+    /// denial. hickory judged the whole response first and didn't refuse it.
+    Aliased(Vec<Result<DnsResponse, NetError>>),
+    Contradicts(Result<DnsResponse, NetError>, &'static str),
+    Unfollowed(&'static str),
+}
+
+impl Looked {
+    /// The outcome, its error text, the result the verdict's details are read from, and which
+    /// component decided it (a chain's part, else 0): a chain's first part with the worst
+    /// outcome, or the first without one.
+    fn verdict(
+        self,
+    ) -> (
+        Option<Outcome>,
+        Option<String>,
+        Result<DnsResponse, NetError>,
+        Option<usize>,
+    ) {
+        match self {
+            Self::Plain(r) => {
+                let (o, e) = outcome_of(&r);
+                (o, e, r, Some(0))
+            }
+            Self::Contradicts(r, why) => match outcome_of(&r) {
+                (Some(Outcome::Secure), _) => (Some(Outcome::Bogus), Some(why.into()), r, Some(0)),
+                (o, e) => (o, e, r, Some(0)),
+            },
+            Self::Unfollowed(why) => (
+                Some(Outcome::Indeterminate),
+                Some(why.into()),
+                Err(NetError::from(why.to_string())),
+                None,
+            ),
+            Self::Aliased(results) => {
+                let judged: Vec<(Option<Outcome>, Option<String>)> = results.iter().map(outcome_of).collect();
+                let pick = judged.iter().position(|(o, _)| o.is_none()).or_else(|| {
+                    let worst = judged.iter().filter_map(|(o, _)| *o).reduce(Outcome::worse)?;
+                    judged.iter().position(|(o, _)| *o == Some(worst))
+                });
+                match pick {
+                    Some(i) => {
+                        let (o, e) = judged.into_iter().nth(i).unwrap_or_default();
+                        let r = results
+                            .into_iter()
+                            .nth(i)
+                            .unwrap_or_else(|| Err(NetError::from("no part")));
+                        (o, e, r, Some(i))
+                    }
+                    None => (None, Some("no part".into()), Err(NetError::from("no part")), None),
+                }
+            }
+        }
     }
 }
 
@@ -1193,8 +1559,12 @@ pub enum Subject<'a> {
 }
 
 /// Parses a log-text name (`\DDD` escapes, api.md §5) into a fully qualified, lowercase name.
+/// The root is `""` in log text (`picket_wire::name`) and `.` when written out; both parse.
 pub fn parse_name(text: &str) -> Option<Name> {
-    if text.is_empty() || text.len() > 1100 {
+    if text.is_empty() || text == "." {
+        return Some(Name::root());
+    }
+    if text.len() > 1100 {
         return None;
     }
     let text = text.strip_suffix('.').unwrap_or(text);
@@ -1244,20 +1614,89 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
         Subject::Logged { query, wire } => (query.clone(), Some(Arc::new((query, wire.to_vec()))), None),
         Subject::Fallback { query } => (query.clone(), None, Some(query)),
     };
+    // A logged answer's CNAME chain is read from its wire, a fallback answer's once it came.
+    let logged_msg = logged.as_ref().and_then(|l| Message::from_vec(&l.1).ok());
     let trace = Arc::new(Mutex::new(Trace::default()));
     let waits = Arc::new(RateWaits::default());
+    let part: Arc<Mutex<Option<Part>>> = Arc::default();
     let adapter = Adapter {
         shared: shared.clone(),
         logged,
         fallback,
+        part: part.clone(),
         trace: trace.clone(),
         waits: waits.clone(),
     };
-    let handle =
-        DnssecDnsHandle::with_trust_anchor(adapter, shared.anchors.clone()).validation_cache_size(64);
+    // One validator, and so one validation cache, per lookup (issue #138): hickory's cache keys
+    // a proof by its query, not by the time it was judged against, so a chain proof judged as of
+    // now must never stand in for a part judged as of the response's time.
+    let fresh = || {
+        DnssecDnsHandle::with_trust_anchor(adapter.clone(), shared.anchors.clone()).validation_cache_size(64)
+    };
     let captured: Arc<Mutex<Vec<String>>> = Arc::default();
     let opts = DnsRequestOptions::default();
-    let fut = handle.lookup(query.clone(), opts).first_answer();
+    // hickory judges the whole response first (its response-wide checks, a fallback answer's
+    // fetch); a CNAME chain ending in a denial is then judged part by part ([`Shape::Aliased`]).
+    // Each lookup's proof errors are kept apart, so the verdict's details are those of the
+    // lookup that decided it ([`Diag`]).
+    let fut = {
+        let (fresh, query, trace, captured) = (&fresh, query.clone(), trace.clone(), captured.clone());
+        async move {
+            let kinds = || {
+                captured
+                    .lock()
+                    .map(|mut g| std::mem::take(&mut *g))
+                    .unwrap_or_default()
+            };
+            let sigs_seen = || trace.lock().map(|t| t.rrsigs.len()).unwrap_or(0);
+            let whole = fresh().lookup(query.clone(), opts).first_answer().await;
+            let fetched = match &logged_msg {
+                Some(_) => None,
+                None => trace.lock().ok().and_then(|t| t.original.clone()),
+            };
+            let whole_diag = Diag {
+                kinds: kinds(),
+                message: logged_msg.clone().or_else(|| fetched.clone()),
+                sigs: Some(0..sigs_seen()),
+            };
+            let Some(m) = logged_msg.as_ref().or(fetched.as_ref()) else {
+                return (Looked::Plain(whole), vec![whole_diag]);
+            };
+            // A response hickory refused as a whole (a foreign class, say) stays refused.
+            if matches!(&whole, Err(e) if !matches!(e, NetError::Dns(DnsError::Nsec { .. }))) {
+                return (Looked::Plain(whole), vec![whole_diag]);
+            }
+            match shape(&query, m) {
+                Shape::Plain => (Looked::Plain(whole), vec![whole_diag]),
+                Shape::Contradicts(why) => (Looked::Contradicts(whole, why), vec![whole_diag]),
+                Shape::Unfollowed(why) => (Looked::Unfollowed(why), Vec::new()),
+                Shape::Aliased { owners, target } => {
+                    let Some(parts) = parts(&query, m, &owners, &target) else {
+                        return (
+                            Looked::Plain(Err(NetError::from("the CNAME chain can't be written"))),
+                            Vec::new(),
+                        );
+                    };
+                    let mut results = Vec::with_capacity(parts.len());
+                    let mut diags = Vec::with_capacity(parts.len());
+                    for p in parts {
+                        let from = sigs_seen();
+                        let (q, message) = (p.question.clone(), Message::from_vec(&p.wire).ok());
+                        if let Ok(mut g) = part.lock() {
+                            *g = Some(p);
+                        }
+                        results.push(fresh().lookup(q, opts).first_answer().await);
+                        diags.push(Diag {
+                            kinds: kinds(),
+                            message,
+                            sigs: Some(from..sigs_seen()),
+                        });
+                    }
+                    (Looked::Aliased(results), diags)
+                }
+            }
+        }
+    };
     let fut = tracing::instrument::WithSubscriber::with_subscriber(fut, capture_dispatch());
     let times = Arc::new(AsOf {
         logged: as_of,
@@ -1269,23 +1708,33 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
     let mut fut = std::pin::pin!(fut);
     let mut deadline = tokio::time::Instant::now() + VALIDATION_TIMEOUT;
     let mut credited = Duration::ZERO;
-    let result = loop {
+    let (looked, diags) = loop {
         match tokio::time::timeout_at(deadline, fut.as_mut()).await {
             Ok(r) => break r,
             Err(_) => {
                 let waited = waits.total();
                 let extra = waited.saturating_sub(credited);
                 if extra.is_zero() {
-                    break Err(NetError::from("the validation timed out"));
+                    break (
+                        Looked::Plain(Err(NetError::from("the validation timed out"))),
+                        Vec::new(),
+                    );
                 }
                 credited = waited;
                 deadline += extra;
             }
         }
     };
-    let (outcome, err_text) = outcome_of(&result);
+    let (outcome, err_text, result, decided) = looked.verdict();
     let mut t = std::mem::take(&mut *trace.lock().unwrap_or_else(|p| p.into_inner()));
-    let kinds = captured.lock().map(|g| g.clone()).unwrap_or_default();
+    // The deciding lookup's proof errors, response and signatures; else whatever the validation
+    // saw.
+    let diag = decided.and_then(|i| diags.into_iter().nth(i)).unwrap_or_default();
+    let kinds = if diag.kinds.is_empty() && diag.message.is_none() {
+        captured.lock().map(|g| g.clone()).unwrap_or_default()
+    } else {
+        diag.kinds
+    };
     let mut v = Verdict {
         chain: std::mem::take(&mut t.chain),
         answered: std::mem::take(&mut t.answered),
@@ -1312,7 +1761,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
             .cloned();
         v.proof = kind.clone().or(err_text.clone());
         let nsec_error = matches!(result, Err(NetError::Dns(DnsError::Nsec { .. })));
-        let original = t.original.as_ref();
+        let original = diag.message.as_ref().or(t.original.as_ref());
         let had_nsec = original.is_some_and(|m| {
             m.authorities
                 .iter()
@@ -1330,24 +1779,27 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                 .collect(),
             _ => vec![],
         };
+        // The deciding lookup's signatures; every one the validation saw when none decided.
+        let seen: &[SigSeen] = match &diag.sigs {
+            Some(r) => t.rrsigs.get(r.clone()).unwrap_or_default(),
+            None => &t.rrsigs,
+        };
         let named = kind.as_deref().and_then(unverified_rrset);
         let mut covering: Vec<&SigSeen> = match &named {
-            Some((n, ty)) => t
-                .rrsigs
+            Some((n, ty)) => seen
                 .iter()
                 .filter(|s| s.covered == *ty && s.owner == *n)
                 .collect(),
             None => vec![],
         };
         if covering.is_empty() {
-            covering = t
-                .rrsigs
+            covering = seen
                 .iter()
                 .filter(|s| bogus.iter().any(|(_, bt)| *bt == s.covered))
                 .collect();
         }
         let windows: Vec<SigWindow> = if covering.is_empty() {
-            t.rrsigs.iter().map(|s| s.window).collect()
+            seen.iter().map(|s| s.window).collect()
         } else {
             covering.iter().map(|s| s.window).collect()
         };
@@ -1399,7 +1851,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
         // signature names is DNSKEY Missing (9); only keys without the Zone Key bit, No Zone Key
         // Bit Set (11) (RFC 8914 §4.10, §4.12).
         if v.ede == Some(6)
-            && let Some(sig) = covering.first().copied().or_else(|| t.rrsigs.first())
+            && let Some(sig) = covering.first().copied().or_else(|| seen.first())
             && let Some(keys) = t.dnskeys.get(&sig.signer)
         {
             let same_tag: Vec<bool> = keys
@@ -1423,8 +1875,12 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
 
 /// The question of a subject.
 pub fn question(qname: &Name, qtype: RecordType) -> Query {
+    question_in(qname, qtype, DNSClass::IN)
+}
+
+fn question_in(qname: &Name, qtype: RecordType, class: DNSClass) -> Query {
     let mut q = Query::query(qname.clone(), qtype);
-    q.set_query_class(DNSClass::IN);
+    q.set_query_class(class);
     q
 }
 
@@ -1440,6 +1896,382 @@ pub fn rrsig_window(sig: &RRSIG) -> (u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hickory_net::proto::dnssec::rdata::{NSEC, SigInput};
+    use hickory_net::proto::dnssec::{Algorithm, Proof};
+    use hickory_net::proto::op::{MessageType, OpCode};
+    use hickory_net::proto::rr::SerialNumber;
+    use hickory_net::proto::rr::rdata::{A, CNAME, SOA};
+
+    fn n(s: &str) -> Name {
+        Name::from_ascii(s).unwrap()
+    }
+
+    fn r(owner: &str, data: RData) -> Record {
+        Record::from_rdata(n(owner), 300, data)
+    }
+
+    fn cname(owner: &str, target: &str) -> Record {
+        r(owner, RData::CNAME(CNAME(n(target))))
+    }
+
+    fn a(owner: &str) -> Record {
+        r(owner, RData::A(A::new(192, 0, 2, 1)))
+    }
+
+    /// An RRSIG (no signature: these tests read structure only) over `covered` at `owner`.
+    fn sig(owner: &str, covered: RecordType, signer: &str, labels: u8) -> Record {
+        let input = SigInput {
+            type_covered: covered,
+            algorithm: Algorithm::ED25519,
+            num_labels: labels,
+            original_ttl: 300,
+            sig_expiration: SerialNumber::new(0),
+            sig_inception: SerialNumber::new(0),
+            key_tag: 1,
+            signer_name: n(signer),
+        };
+        r(
+            owner,
+            RData::DNSSEC(DNSSECRData::RRSIG(RRSIG::from_sig(input, vec![1]))),
+        )
+    }
+
+    fn soa(zone: &str) -> Record {
+        r(
+            zone,
+            RData::SOA(SOA::new(n("ns.test."), n("h.test."), 1, 1, 1, 1, 1)),
+        )
+    }
+
+    fn nsec(owner: &str, next: &str) -> Record {
+        r(
+            owner,
+            RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(n(next), [RecordType::A]))),
+        )
+    }
+
+    fn msg(qname: &str, qtype: RecordType, rcode: ResponseCode, answers: Vec<Record>) -> (Query, Message) {
+        let q = question(&n(qname), qtype);
+        let mut m = Message::new(1, MessageType::Response, OpCode::Query);
+        m.add_query(q.clone());
+        m.metadata.response_code = rcode;
+        m.answers = answers;
+        (q, m)
+    }
+
+    /// Issue #138: how an answer section reads, from its structure alone (pure classification:
+    /// no signature is checked here).
+    #[test]
+    fn cname_chains_take_their_shape() {
+        use RecordType::{A as TA, AAAA, CNAME as TC};
+        use ResponseCode::{NXDomain, NoError, ServFail};
+        let shape_of = |qname, qtype, rcode, answers| {
+            let (q, m) = msg(qname, qtype, rcode, answers);
+            shape(&q, &m)
+        };
+        // Data at the name, or at the end of a CNAME chain: hickory's own judgement.
+        assert_eq!(shape_of("a.test.", TA, NoError, vec![a("a.test.")]), Shape::Plain);
+        assert_eq!(
+            shape_of(
+                "a.test.",
+                TA,
+                NoError,
+                vec![cname("a.test.", "b.test."), a("b.test.")]
+            ),
+            Shape::Plain
+        );
+        // No CNAME, or any rcode hickory judges.
+        assert_eq!(shape_of("a.test.", TA, NXDomain, vec![]), Shape::Plain);
+        assert_eq!(
+            shape_of("a.test.", TA, ServFail, vec![cname("a.test.", "b.test.")]),
+            Shape::Plain
+        );
+        // A CNAME question: its CNAME is the answer (hickory's judgement); NXDOMAIN beside it is
+        // a contradiction.
+        assert_eq!(
+            shape_of("a.test.", TC, NoError, vec![cname("a.test.", "b.test.")]),
+            Shape::Plain
+        );
+        assert_eq!(
+            shape_of("a.test.", TC, NXDomain, vec![cname("a.test.", "b.test.")]),
+            Shape::Contradicts(CONTRADICTS)
+        );
+        // A chain ending without data: each CNAME, then the target's denial.
+        assert_eq!(
+            shape_of(
+                "A.test.",
+                TA,
+                NXDomain,
+                vec![cname("a.test.", "B.test."), cname("b.test.", "c.test.")]
+            ),
+            Shape::Aliased {
+                owners: vec![n("a.test."), n("b.test.")],
+                target: n("c.test."),
+            }
+        );
+        // NODATA for another type at the end of the chain is a denial.
+        assert_eq!(
+            shape_of(
+                "a.test.",
+                AAAA,
+                NoError,
+                vec![cname("a.test.", "b.test."), a("b.test.")]
+            ),
+            Shape::Aliased {
+                owners: vec![n("a.test.")],
+                target: n("b.test."),
+            }
+        );
+        // The rcode contradicts the data.
+        for answers in [
+            vec![a("a.test.")],
+            vec![cname("a.test.", "b.test."), a("b.test.")],
+        ] {
+            assert_eq!(
+                shape_of("a.test.", TA, NXDomain, answers),
+                Shape::Contradicts(CONTRADICTS)
+            );
+        }
+        // A CNAME that names more than one target can't be followed; the same target twice is
+        // one target.
+        for qtype in [TA, TC] {
+            assert_eq!(
+                shape_of(
+                    "a.test.",
+                    qtype,
+                    NoError,
+                    vec![cname("a.test.", "b.test."), cname("a.test.", "c.test.")]
+                ),
+                Shape::Contradicts(AMBIGUOUS)
+            );
+        }
+        assert!(matches!(
+            shape_of(
+                "a.test.",
+                TA,
+                NoError,
+                vec![cname("a.test.", "b.test."), cname("a.test.", "b.test.")]
+            ),
+            Shape::Aliased { .. }
+        ));
+        // The chain is followed through MAX_ALIAS_HOPS CNAMEs and ends there; one more is not
+        // followed, nor is a loop.
+        let chain = |len: usize| {
+            (0..len)
+                .map(|i| cname(&format!("h{i}.test."), &format!("h{}.test.", i + 1)))
+                .collect::<Vec<_>>()
+        };
+        match shape_of("h0.test.", TA, NXDomain, chain(MAX_ALIAS_HOPS)) {
+            Shape::Aliased { owners, target } => {
+                assert_eq!(owners.len(), MAX_ALIAS_HOPS);
+                assert_eq!(target, n(&format!("h{MAX_ALIAS_HOPS}.test.")));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            shape_of("h0.test.", TA, NXDomain, chain(MAX_ALIAS_HOPS + 1)),
+            Shape::Unfollowed(_)
+        ));
+        for answers in [
+            vec![cname("a.test.", "a.test.")],
+            vec![cname("a.test.", "b.test."), cname("b.test.", "a.test.")],
+        ] {
+            assert!(matches!(
+                shape_of("a.test.", TA, NoError, answers),
+                Shape::Unfollowed(_)
+            ));
+        }
+    }
+
+    /// Issue #138: a part's authority records are its own zone's: the deepest zone among the
+    /// section's signers and SOA owners that encloses the name.
+    #[test]
+    fn parts_take_their_own_zones_authority_records() {
+        let (_, mut m) = msg(
+            "x.wild.test.",
+            RecordType::A,
+            ResponseCode::NXDomain,
+            vec![
+                cname("x.wild.test.", "gone.other.test."),
+                sig("x.wild.test.", RecordType::CNAME, "test.", 2),
+            ],
+        );
+        m.authorities = vec![
+            nsec("*.wild.test.", "www.test."),
+            sig("*.wild.test.", RecordType::NSEC, "test.", 3),
+            soa("other.test."),
+            sig("other.test.", RecordType::SOA, "other.test.", 2),
+            nsec("ab.other.test.", "www.other.test."),
+            sig("ab.other.test.", RecordType::NSEC, "other.test.", 3),
+        ];
+        let owners = |rs: &[Record]| {
+            rs.iter()
+                .map(|r| (r.name.to_string(), r.record_type()))
+                .collect::<Vec<_>>()
+        };
+        // The target's denial: other.test.'s SOA and NSEC with their signatures.
+        let d = denial_part(&m, &n("gone.other.test."), RecordType::A, DNSClass::IN);
+        assert_eq!(d.metadata.response_code, ResponseCode::NXDomain);
+        assert!(d.answers.is_empty());
+        assert_eq!(owners(&d.authorities), owners(&m.authorities[2..]));
+        // The wildcard-expanded CNAME: NOERROR, its RRset, and test.'s NSEC (no SOA).
+        let p = cname_part(&m, &n("x.wild.test."), DNSClass::IN);
+        assert_eq!(p.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(owners(&p.answers), owners(&m.answers));
+        assert_eq!(owners(&p.authorities), owners(&m.authorities[..2]));
+        // A CNAME not expanded from a wildcard carries no proof.
+        m.answers[1] = sig("x.wild.test.", RecordType::CNAME, "test.", 3);
+        assert!(
+            cname_part(&m, &n("x.wild.test."), DNSClass::IN)
+                .authorities
+                .is_empty()
+        );
+        // An unsigned zone's SOA speaks for its names; a zone with nothing in the section, none.
+        m.authorities = vec![soa("unsigned.test.")];
+        assert_eq!(authority_for(&m, &n("gone.unsigned.test."), true).len(), 1);
+        assert!(authority_for(&m, &n("gone.test."), true).is_empty());
+    }
+
+    fn judged(proofs: &[Proof]) -> Result<DnsResponse, NetError> {
+        let mut m = Message::new(1, MessageType::Response, OpCode::Query);
+        for p in proofs {
+            let mut rec = a("a.test.");
+            rec.proof = *p;
+            m.answers.push(rec);
+        }
+        DnsResponse::from_message(m).map_err(|e| NetError::from(e.to_string()))
+    }
+
+    /// Issue #138: a CNAME chain's verdict is its worst part, read from (and diagnosed by) the
+    /// first part that has it; a part without a verdict leaves none; a contradicted or
+    /// ambiguous answer is never Secure.
+    #[test]
+    fn aliased_verdicts_take_the_worst_part() {
+        let (o, _, r, i) = Looked::Aliased(vec![
+            judged(&[Proof::Secure]),
+            judged(&[Proof::Bogus]),
+            judged(&[Proof::Insecure]),
+            judged(&[Proof::Bogus, Proof::Bogus]),
+        ])
+        .verdict();
+        assert_eq!(
+            (o, i),
+            (Some(Outcome::Bogus), Some(1)),
+            "the first Bogus part decides"
+        );
+        assert_eq!(r.unwrap().answers.len(), 1);
+        let (o, _, _, i) =
+            Looked::Aliased(vec![judged(&[Proof::Secure]), judged(&[Proof::Insecure])]).verdict();
+        assert_eq!((o, i), (Some(Outcome::Insecure), Some(1)));
+        let (o, e, _, i) =
+            Looked::Aliased(vec![judged(&[Proof::Bogus]), Err(NetError::from("timed out"))]).verdict();
+        assert_eq!((o, e.as_deref(), i), (None, Some("timed out"), Some(1)));
+        let (o, _, _, i) = Looked::Contradicts(judged(&[Proof::Secure]), "x").verdict();
+        assert_eq!((o, i), (Some(Outcome::Bogus), Some(0)));
+        let (o, _, _, _) = Looked::Contradicts(judged(&[Proof::Insecure]), "x").verdict();
+        assert_eq!(o, Some(Outcome::Insecure));
+        let (o, _, _, i) = Looked::Unfollowed("x").verdict();
+        assert_eq!((o, i), (Some(Outcome::Indeterminate), None));
+    }
+
+    /// Issue #138: at a delegation point the parent's NSEC (no SOA) and the child's apex NSEC
+    /// (with SOA) share owner and type; each goes with its own zone in either order.
+    #[test]
+    fn nsec_records_at_a_delegation_stay_with_their_zones() {
+        let parent = r(
+            "c.p.test.",
+            RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(
+                n("p.test."),
+                [RecordType::NS, RecordType::DS],
+            ))),
+        );
+        let child = r(
+            "c.p.test.",
+            RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(
+                n("www.c.p.test."),
+                [RecordType::SOA, RecordType::NS, RecordType::DNSKEY],
+            ))),
+        );
+        let records = vec![
+            parent.clone(),
+            sig("c.p.test.", RecordType::NSEC, "p.test.", 3),
+            soa("c.p.test."),
+            sig("c.p.test.", RecordType::SOA, "c.p.test.", 3),
+            child.clone(),
+            sig("c.p.test.", RecordType::NSEC, "c.p.test.", 3),
+        ];
+        // The child's apex NSEC without its own signature stays with the child (unsigned there),
+        // even beside the parent's signature at that owner.
+        let (_, mut m) = msg("a.d.p.test.", RecordType::A, ResponseCode::NXDomain, vec![]);
+        m.authorities = records[..4].to_vec();
+        m.authorities.push(child.clone());
+        let nsecs = |rs: Vec<Record>| {
+            rs.into_iter()
+                .filter(|r| r.record_type() == RecordType::NSEC)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            nsecs(authority_for(&m, &n("gone.c.p.test."), true)),
+            vec![child.clone()]
+        );
+        assert_eq!(
+            nsecs(authority_for(&m, &n("a.d.p.test."), false)),
+            vec![parent.clone()]
+        );
+        for reversed in [false, true] {
+            let (_, mut m) = msg("a.d.p.test.", RecordType::A, ResponseCode::NXDomain, vec![]);
+            m.authorities = records.clone();
+            if reversed {
+                m.authorities.reverse();
+            }
+            assert_eq!(
+                nsecs(authority_for(&m, &n("gone.c.p.test."), true)),
+                vec![child.clone()],
+                "{reversed}"
+            );
+            assert_eq!(
+                nsecs(authority_for(&m, &n("a.d.p.test."), false)),
+                vec![parent.clone()],
+                "{reversed}"
+            );
+        }
+    }
+
+    /// Issue #138: a DS denial at a chain's end keeps the parent's NSEC and SOA (the zone above
+    /// the target holds the DS RRset), even beside child-signed records.
+    #[test]
+    fn a_ds_denial_keeps_the_parents_proof() {
+        let (_, mut m) = msg("alias.test.", RecordType::DS, ResponseCode::NoError, vec![]);
+        let parent_nsec = r(
+            "c.p.test.",
+            RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(n("p.test."), [RecordType::NS]))),
+        );
+        m.authorities = vec![
+            soa("p.test."),
+            sig("p.test.", RecordType::SOA, "p.test.", 2),
+            parent_nsec.clone(),
+            sig("c.p.test.", RecordType::NSEC, "p.test.", 3),
+            nsec("x.c.p.test.", "z.c.p.test."),
+            sig("x.c.p.test.", RecordType::NSEC, "c.p.test.", 4),
+        ];
+        let d = denial_part(&m, &n("c.p.test."), RecordType::DS, DNSClass::IN);
+        let kept: Vec<(String, RecordType)> = d
+            .authorities
+            .iter()
+            .filter(|r| r.record_type() != RecordType::RRSIG)
+            .map(|r| (r.name.to_string(), r.record_type()))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                ("p.test.".to_string(), RecordType::SOA),
+                ("c.p.test.".to_string(), RecordType::NSEC)
+            ]
+        );
+        // Any other type's denial at that name is the child's.
+        let d = denial_part(&m, &n("c.p.test."), RecordType::A, DNSClass::IN);
+        assert!(d.authorities.iter().all(|r| r.name != n("p.test.")));
+    }
 
     #[test]
     fn worse_outcomes_win() {
@@ -1544,7 +2376,9 @@ mod tests {
         assert_eq!(parse_name("www.example.com.").unwrap().num_labels(), 3);
         assert!(parse_name("a..b").is_none());
         assert!(parse_name("a\\9").is_none());
-        assert!(parse_name("").is_none());
+        assert_eq!(parse_name(""), Some(Name::root()));
+        assert_eq!(parse_name("."), Some(Name::root()));
+        assert!(parse_name("..").is_none());
         assert_eq!(parse_qtype("AAAA"), Some(RecordType::AAAA));
         assert_eq!(parse_qtype("TYPE65"), Some(RecordType::HTTPS));
         assert_eq!(parse_qtype("nope"), None);
