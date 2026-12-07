@@ -220,6 +220,7 @@ pub async fn guard(State(state): State<SharedState>, mut req: Request, next: Nex
             }
             Auth::Missing => return session::unauthenticated(tls, false),
             Auth::Ended => return session::unauthenticated(tls, true),
+            Auth::Inconclusive => return session::policy_unavailable(),
         }
     }
 
