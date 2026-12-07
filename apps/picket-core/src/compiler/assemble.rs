@@ -185,7 +185,8 @@ pub struct Assembly {
     /// The IP shards' refs as the IP steps leave them (from the previous head's).
     pub ip_refs: BTreeMap<IpShardId, IpShardRef>,
     /// The IP shards to write, one per step: changed ones (their new runs kept by the IP pass)
-    /// and unchanged ones whose base is rebuilt (the overlay budget, a compaction request).
+    /// and unchanged ones whose base is rebuilt (a backstop, the overlay budget or a compaction
+    /// request).
     pub ip_work: Vec<(IpShardId, bool)>,
     /// `rich.json`'s id and size.
     pub rich_blob: Option<(String, u64)>,
@@ -767,7 +768,7 @@ async fn plan_parts(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
         .as_ref()
         .map_or(1, |p| max_seq(&p.head).saturating_add(1));
     let ip = ctx.ips.clone().unwrap_or_default();
-    plan_ip_bases(&mut a, &ip, prev_head.as_ref(), &prev_ip_rows);
+    plan_ip_bases(&mut a, &ip, prev_head.as_ref(), &prev_ip_rows, &old_cutoff);
     plan_requested_compaction(&mut a, &ctx.request.compact, &ip, prev_head.as_ref());
     a.prev_rows = prev_rows;
     a.prev_ip_rows = prev_ip_rows;
@@ -1040,6 +1041,11 @@ fn has_ref(head: Option<&Head>, part: Part, s: u32) -> bool {
     })
 }
 
+/// Whether a stored base creation timestamp is non-empty and older than the age-backstop cutoff.
+fn is_old_base(created_at: &str, old_cutoff: &str) -> bool {
+    !created_at.is_empty() && created_at < old_cutoff
+}
+
 /// Each shard of `dir` without a base yet: nothing when untouched and no backstop applies
 /// (bundles.md §5), else a base when its chain or overlay would pass a bound, else a delta.
 fn shard_actions(pp: &mut PartPlan, dir: &ShardDir, seen: &Seen<'_>) {
@@ -1050,7 +1056,7 @@ fn shard_actions(pp: &mut PartPlan, dir: &ShardDir, seen: &Seen<'_>) {
         }
         let row = seen.prev_rows.get(&(seen.part, *s)).cloned().unwrap_or_default();
         let ops = seen.counted.ops.get(s).copied().unwrap_or(0);
-        let old_base = !row.created_at.is_empty() && row.created_at.as_str() < seen.old_cutoff;
+        let old_base = is_old_base(&row.created_at, seen.old_cutoff);
         if !seen.counted.touched.contains(s) && !old_base && row.deltas < MAX_CHAIN_DELTAS {
             continue;
         }
@@ -1077,12 +1083,23 @@ fn new_cold_bases(pp: &mut PartPlan, dir: &ShardDir, part: Part, prev_head: Opti
     }
 }
 
-/// IP shards: a changed shard without a previous chain, or past a backstop, gets a base.
+/// Whether a changed IP shard needs a fresh base instead of a delta (bundles.md §5).
+fn ip_change_needs_base(has_prev: bool, row: &IpShardRow, ops: u64, old_cutoff: &str) -> bool {
+    !has_prev
+        || row.deltas.saturating_add(1) > MAX_CHAIN_DELTAS
+        || ops > picket_bundle::delta::MAX_OPS as u64
+        || row.overlay_entries.saturating_add(ops) > picket_bundle::overlay::MAX_OVERLAY_ENTRIES as u64
+        || is_old_base(&row.created_at, old_cutoff)
+}
+
+/// IP shards: a changed shard without a previous chain or past a backstop, and any untouched live
+/// shard past the base-age or chain-length backstop, gets a base (bundles.md §5).
 fn plan_ip_bases(
     a: &mut Assembly,
     ip: &IpOutcome,
     prev_head: Option<&Head>,
     prev_ip_rows: &BTreeMap<IpShardId, IpShardRow>,
+    old_cutoff: &str,
 ) {
     for (id, runs) in &ip.changed {
         if *runs == 0 {
@@ -1091,12 +1108,21 @@ fn plan_ip_bases(
         let has_prev = prev_head.is_some_and(|h| h.ip_shards.iter().any(|r| r.ip_shard == *id));
         let row = prev_ip_rows.get(id).cloned().unwrap_or_default();
         let ops = ip.ops.get(id).copied().unwrap_or(0);
-        if !has_prev
-            || row.deltas.saturating_add(1) > MAX_CHAIN_DELTAS
-            || ops > picket_bundle::delta::MAX_OPS as u64
-            || row.overlay_entries.saturating_add(ops) > picket_bundle::overlay::MAX_OVERLAY_ENTRIES as u64
-        {
+        if ip_change_needs_base(has_prev, &row, ops, old_cutoff) {
             a.ip_bases.insert(*id);
+        }
+    }
+    let Some(head) = prev_head else {
+        return;
+    };
+    for r in &head.ip_shards {
+        let id = r.ip_shard;
+        if ip.changed.contains_key(&id) {
+            continue;
+        }
+        let row = prev_ip_rows.get(&id).cloned().unwrap_or_default();
+        if is_old_base(&row.created_at, old_cutoff) || row.deltas >= MAX_CHAIN_DELTAS {
+            a.ip_bases.insert(id);
         }
     }
 }
@@ -2160,4 +2186,134 @@ async fn live_sets(
         .await?;
     live.extend(pats.inputs.iter().filter_map(|p| p.rich_set));
     Ok(live)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prev_head_with(shards: &[IpShardId]) -> Head {
+        Head {
+            bundle: "b".into(),
+            format: FORMAT,
+            hash_seed: 0,
+            shard_dir: Vec::new(),
+            shards: Vec::new(),
+            cold_shard_dir: Vec::new(),
+            cold_shards: Vec::new(),
+            ip_shards: shards
+                .iter()
+                .map(|&ip_shard| IpShardRef {
+                    ip_shard,
+                    base: format!("base-{ip_shard}"),
+                    seq: 2,
+                    checksum: SetChecksum::ZERO,
+                    deltas: Vec::new(),
+                    base_seq: 1,
+                    ram: 0,
+                    scratch: 0,
+                })
+                .collect(),
+            segments: BTreeMap::new(),
+            segment_hints: BTreeMap::new(),
+            ip_pattern_classes: Vec::new(),
+            feed_runs: BTreeMap::new(),
+            issued_at: "2026-11-21T00:00:00.000000Z".into(),
+            purpose: picket_rules::BundlePurpose::Block,
+            max_shard_keys: 0,
+            next_shard: 1,
+            next_cold_shard: 1,
+            overrides: None,
+            answers_digest: String::new(),
+            has_answers: false,
+        }
+    }
+
+    fn ip_row(created_at: &str, deltas: u64) -> IpShardRow {
+        IpShardRow {
+            runs: 1,
+            mem_bytes: 0,
+            overlay_entries: deltas,
+            deltas,
+            created_at: created_at.into(),
+        }
+    }
+
+    #[test]
+    fn plan_ip_bases_checks_age_for_changed_and_untouched_shards() {
+        let cutoff = "2026-10-22T00:00:00.000000Z";
+        let old = "2026-10-21T23:59:59.999999Z";
+        let exact = cutoff;
+        let young = "2026-11-01T00:00:00.000000Z";
+
+        let changed_old = IpShardId::V4(10);
+        let changed_exact = IpShardId::V4(11);
+        let changed_empty_ts = IpShardId::V4(12);
+        let changed_young = IpShardId::V4(13);
+        let removed_old = IpShardId::V4(14);
+        let untouched_old = IpShardId::V4(20);
+        let untouched_exact = IpShardId::V4(21);
+        let untouched_empty_ts = IpShardId::V4(22);
+        let untouched_young = IpShardId::V4(23);
+        let untouched_long_chain = IpShardId::V4(24);
+        let untouched_old_v6 = IpShardId::V6;
+        let brand_new = IpShardId::V4(30);
+
+        let head = prev_head_with(&[
+            changed_old,
+            changed_exact,
+            changed_empty_ts,
+            changed_young,
+            removed_old,
+            untouched_old,
+            untouched_exact,
+            untouched_empty_ts,
+            untouched_young,
+            untouched_long_chain,
+            untouched_old_v6,
+        ]);
+        let prev_rows = BTreeMap::from([
+            (changed_old, ip_row(old, 1)),
+            (changed_exact, ip_row(exact, 1)),
+            (changed_empty_ts, ip_row("", 1)),
+            (changed_young, ip_row(young, 1)),
+            (removed_old, ip_row(old, 1)),
+            (untouched_old, ip_row(old, 1)),
+            (untouched_exact, ip_row(exact, 1)),
+            (untouched_empty_ts, ip_row("", 1)),
+            (untouched_young, ip_row(young, 1)),
+            (untouched_long_chain, ip_row(young, MAX_CHAIN_DELTAS)),
+            (untouched_old_v6, ip_row(old, 2)),
+        ]);
+        let ip = IpOutcome {
+            changed: BTreeMap::from([
+                (changed_old, 2),
+                (changed_exact, 2),
+                (changed_empty_ts, 2),
+                (changed_young, 2),
+                (removed_old, 0),
+                (brand_new, 1),
+            ]),
+            ops: BTreeMap::from([
+                (changed_old, 1),
+                (changed_exact, 1),
+                (changed_empty_ts, 1),
+                (changed_young, 1),
+            ]),
+            rules: 10,
+            recomputed: true,
+        };
+
+        let mut a = Assembly::default();
+        plan_ip_bases(&mut a, &ip, Some(&head), &prev_rows, cutoff);
+
+        let expected = BTreeSet::from([
+            changed_old,
+            brand_new,
+            untouched_old,
+            untouched_long_chain,
+            untouched_old_v6,
+        ]);
+        assert_eq!(a.ip_bases, expected);
+    }
 }
