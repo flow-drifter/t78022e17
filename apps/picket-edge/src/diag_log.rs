@@ -28,9 +28,8 @@ use std::io::{self, IsTerminal as _, Write};
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::{DirBuilderExt as _, FileExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use picket_api::time::{SignedDuration, Timestamp};
@@ -39,6 +38,8 @@ use crate::fsutil;
 
 /// The file lines are appended to, inside the log directory.
 pub const FILE: &str = "edge.log";
+/// The allocation unit [`FileLog::keep_floor`] reserves in (the usual filesystem block).
+const BLOCK: u64 = 4096;
 /// Lines the writer thread's queue holds before they go to stderr instead.
 const QUEUE: usize = 4096;
 
@@ -134,8 +135,10 @@ struct Global {
 }
 
 static GLOBAL: OnceLock<Option<Global>> = OnceLock::new();
-/// Set once [`route_to`] has a writer thread: lines go through it from then on.
-static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Set once [`route_to`] has a writer thread: lines go through it from then on, until [`flush`].
+/// A line is admitted to the queue under the read lock; `flush` closes admission under the write
+/// lock, so no line can be queued behind its barrier.
+static ADMIT: RwLock<bool> = RwLock::new(false);
 
 /// Sends the service's lines to `target`'s directory from now on (module docs). Holds `target`
 /// weakly: once it's gone, lines go to stderr again.
@@ -147,19 +150,18 @@ pub fn route_to(target: Weak<dyn Target>) {
         return;
     };
     g.router.set_target(target);
-    ACTIVE.store(true, Ordering::Release);
+    *ADMIT.write().unwrap_or_else(PoisonError::into_inner) = true;
 }
 
 /// Waits up to `timeout` for the lines queued so far to be written (before the process exits).
 pub fn flush(timeout: Duration) {
-    if !ACTIVE.load(Ordering::Acquire) {
-        return;
-    }
     let Some(Some(g)) = GLOBAL.get() else {
         return;
     };
     // Lines from now on go straight to stderr, so none can land behind the barrier unwritten.
-    ACTIVE.store(false, Ordering::Release);
+    if !std::mem::replace(&mut *ADMIT.write().unwrap_or_else(PoisonError::into_inner), false) {
+        return;
+    }
     let deadline = Instant::now() + timeout;
     let (tx, rx) = mpsc::channel();
     // A full queue is waited on within the budget: the lines in it are still to be written.
@@ -200,20 +202,21 @@ fn start() -> Option<Global> {
 }
 
 fn dispatch(line: Vec<u8>) {
-    if ACTIVE.load(Ordering::Acquire)
-        && let Some(Some(g)) = GLOBAL.get()
-    {
-        match g.tx.try_send(Msg::Line(line)) {
-            Ok(()) => {}
-            Err(TrySendError::Full(m) | TrySendError::Disconnected(m)) => {
-                if let Msg::Line(l) = m {
-                    to_stderr(&l);
-                }
-            }
+    let refused = {
+        let admit = ADMIT.read().unwrap_or_else(PoisonError::into_inner);
+        match GLOBAL.get() {
+            Some(Some(g)) if *admit => match g.tx.try_send(Msg::Line(line)) {
+                Ok(()) => None,
+                Err(TrySendError::Full(Msg::Line(l)) | TrySendError::Disconnected(Msg::Line(l))) => Some(l),
+                Err(_) => None,
+            },
+            _ => Some(line),
         }
-        return;
+    };
+    // Outside the lock: stderr may block.
+    if let Some(l) = refused {
+        to_stderr(&l);
     }
-    to_stderr(&line);
 }
 
 fn to_stderr(line: &[u8]) {
@@ -336,6 +339,12 @@ pub struct FileLog {
     pruned: bool,
     /// The last write failed, and why ([`off_reason`]).
     failing: Option<&'static str>,
+    /// `edge.log`'s last line was appended before the clock could be trusted, so its mtime
+    /// can't date it.
+    last_unsynced: bool,
+    /// Rotated files whose mtime came from an untrusted clock: given the trusted time once there
+    /// is one, before any age decision, so a clock that was days behind can't age them out.
+    untrusted: Vec<PathBuf>,
 }
 
 impl FileLog {
@@ -350,6 +359,8 @@ impl FileLog {
             current: None,
             pruned: false,
             failing: None,
+            last_unsynced: false,
+            untrusted: Vec::new(),
         }
     }
 
@@ -382,7 +393,11 @@ impl FileLog {
             let too_old = synced && now.duration_since(started) >= self.limits.rotate_age;
             if too_big || too_old {
                 drop(f);
-                rotate(dir, &path)?;
+                let to = rotate(dir, &path)?;
+                if std::mem::take(&mut self.last_unsynced) {
+                    self.untrusted.push(to);
+                }
+                self.retrust(now, synced);
                 self.prune(dir, now, synced);
                 self.pruned = true;
                 f = open_append(dir, &path)?;
@@ -393,8 +408,38 @@ impl FileLog {
             self.pruned = true;
             self.prune(dir, now, synced);
         }
-        self.keep_floor(dir, u64::try_from(rec.len()).unwrap_or(u64::MAX))?;
-        f.write_all(&rec)
+        // What the append can allocate: its bytes in whole blocks, plus the block it may start in.
+        let need = u64::try_from(rec.len())
+            .unwrap_or(u64::MAX)
+            .div_ceil(BLOCK)
+            .saturating_add(1)
+            .saturating_mul(BLOCK);
+        self.keep_floor(dir, need)?;
+        f.write_all(&rec)?;
+        self.last_unsynced = !synced;
+        Ok(())
+    }
+
+    /// Once the clock is trusted, dates the rotated files written without it as of `now`: they
+    /// are kept a full [`Limits::keep_age`] from here (sizes still prune them meanwhile).
+    fn retrust(&mut self, now: Timestamp, synced: bool) {
+        if !synced {
+            return;
+        }
+        let Ok(at) = std::time::SystemTime::try_from(now) else {
+            return;
+        };
+        for p in self.untrusted.drain(..) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "a file gone or refused is pruned by size, or not ours to date"
+            )]
+            let _ = OpenOptions::new()
+                .read(true)
+                .custom_flags(fsutil::o_nofollow())
+                .open(&p)
+                .and_then(|f| f.set_modified(at));
+        }
     }
 
     /// Leaves the SSD's free-space floor free (the spool's rule, so diagnostics never push it
@@ -530,13 +575,13 @@ fn first_stamp(f: &File) -> Option<Timestamp> {
 
 /// Renames `edge.log` to `edge.log.<n>`, `n` one past the highest there. A listing that fails
 /// fails the rotation, and an existing target is never replaced: either would lose a file.
-fn rotate(dir: &Path, path: &Path) -> io::Result<()> {
+fn rotate(dir: &Path, path: &Path) -> io::Result<PathBuf> {
     let next = numbered(dir, false)?
         .last()
         .map_or(1, |(n, _, _)| n.saturating_add(1));
     let to = dir.join(format!("{FILE}.{next}"));
     match fs::symlink_metadata(&to) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::rename(path, to),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::rename(path, &to).map(|()| to),
         Err(e) => Err(e),
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -565,7 +610,8 @@ fn numbered(dir: &Path, own_only: bool) -> io::Result<Vec<(u64, PathBuf, fs::Met
         };
         let m = fs::symlink_metadata(e.path())?;
         // Only the service's own files: the directory's approval says nothing about its contents.
-        if m.is_file() && (!own_only || m.uid() == rustix::process::geteuid().as_raw()) {
+        // Any entry takes its number; only the service's own regular files may be deleted.
+        if !own_only || (m.is_file() && m.uid() == rustix::process::geteuid().as_raw()) {
             out.push((n, e.path(), m));
         }
     }
@@ -576,6 +622,7 @@ fn numbered(dir: &Path, own_only: bool) -> io::Result<Vec<(u64, PathBuf, fs::Met
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn ts(s: &str) -> Timestamp {
         picket_api::time::parse(s).unwrap()
@@ -630,7 +677,10 @@ mod tests {
             "2026-12-07T05:00:00.000000Z  WARN one\n2026-12-07T05:00:00.000000Z  WARN two\n"
         );
         use std::os::unix::fs::PermissionsExt as _;
-        assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o750);
+        // A restrictive umask may take more away; nothing beyond 0750, and the owner's access.
+        let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode & !0o750, 0, "{mode:o}");
+        assert_eq!(mode & 0o700, 0o700, "{mode:o}");
     }
 
     #[test]
@@ -655,6 +705,40 @@ mod tests {
             fs::read_to_string(dir.join(FILE)).unwrap(),
             "2026-12-08T00:00:01.000000Z b\n"
         );
+    }
+
+    #[test]
+    fn dates_files_written_before_the_clock_synced_from_the_sync() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = &logs_in(&d);
+        let mut log = log_with(small());
+        // A clock four days behind: lines stamped (and files dated) now, the real time later.
+        let behind = Timestamp::now();
+        log.write(dir, b"a", behind, false).unwrap();
+        let real = behind + SignedDuration::from_hours(96);
+        // The first synced line rotates the file by its first stamp's age; its mtime is four
+        // days old by the real clock, but it was written just now.
+        log.write(dir, b"b", real, true).unwrap();
+        assert_eq!(names(dir), ["edge.log", "edge.log.1"]);
+        log.prune(dir, real, true);
+        assert_eq!(names(dir), ["edge.log", "edge.log.1"]);
+        // A full keep_age from the sync, it goes.
+        log.prune(dir, real + SignedDuration::from_hours(73), true);
+        assert_eq!(names(dir), ["edge.log"]);
+    }
+
+    #[test]
+    fn numbers_past_any_taken_name() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = &logs_in(&d);
+        fs::create_dir(dir.join("edge.log.1")).unwrap();
+        let mut log = log_with(small());
+        let t0 = ts("2026-12-07T00:00:00Z");
+        for _ in 0..3 {
+            log.write(dir, &[b'x'; 60], t0, true).unwrap();
+        }
+        assert_eq!(names(dir), ["edge.log", "edge.log.1", "edge.log.2"]);
+        assert!(dir.join("edge.log.1").is_dir(), "not ours to delete");
     }
 
     #[test]
@@ -704,20 +788,24 @@ mod tests {
 
     #[test]
     fn frees_rotated_files_until_the_floor_is_kept() {
-        // 10 bytes free above nothing plus whatever deleting the 200 rotated bytes gives back,
-        // a floor of 100: the line needs ~30 more.
+        // 10 bytes free above nothing plus whatever deleting the 4 rotated blocks gives back, a
+        // floor of 100: the line reserves two blocks (its own, and the one it may start in).
         fn freed(dir: &Path) -> Option<(u64, u64)> {
             let left: u64 = rotated(dir).unwrap().iter().map(|(_, _, m)| m.len()).sum();
-            Some((210 - left, 100))
+            Some((10 + 4 * BLOCK - left, 100))
         }
         let d = tempfile::tempdir().unwrap();
         let dir = &logs_in(&d);
         let now = ts("2026-12-07T05:00:00Z");
         for n in 1..=4 {
-            fs::write(dir.join(format!("edge.log.{n}")), [b'x'; 50]).unwrap();
+            fs::write(dir.join(format!("edge.log.{n}")), vec![b'x'; 4096]).unwrap();
         }
         // Rotated files go, oldest first, until the line fits above the floor.
-        FileLog::with_space(small(), freed)
+        let roomy_total = Limits {
+            max_total: 1 << 20,
+            ..small()
+        };
+        FileLog::with_space(roomy_total, freed)
             .write(dir, b"a", now, true)
             .unwrap();
         assert_eq!(names(dir), ["edge.log", "edge.log.4"]);

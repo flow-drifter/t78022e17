@@ -249,7 +249,8 @@ pub async fn start(opts: Options, tuning: Tuning, install: impl FnOnce(&Hooks)) 
         Arc::clone(&clock),
     );
     storage.tune(&tuning.storage);
-    if tuning.diag_on_ssd {
+    // Without an `ssd_dir` there's nowhere to route to: lines stay on stderr, unqueued.
+    if tuning.diag_on_ssd && local.ssd_dir.is_some() {
         let target: std::sync::Weak<dyn crate::diag_log::Target> =
             Arc::downgrade(&storage) as std::sync::Weak<dyn crate::diag_log::Target>;
         crate::diag_log::route_to(target);
