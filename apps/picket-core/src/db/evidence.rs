@@ -295,6 +295,13 @@ impl Scratch {
     }
 }
 
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        #[expect(clippy::let_underscore_must_use, reason = "best-effort scratch cleanup")]
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 /// Fails the preparation of stand-ins in one workspace, after its directory is made (tests).
 #[cfg(test)]
 pub(crate) mod fail_hook {
@@ -315,12 +322,5 @@ pub(crate) mod fail_hook {
     /// Stand-ins made in `base` fail on this thread, until `None`.
     pub(crate) fn fail_in(base: Option<PathBuf>) {
         FAIL_IN.with(|f| *f.borrow_mut() = base);
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        #[expect(clippy::let_underscore_must_use, reason = "best-effort scratch cleanup")]
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
