@@ -112,7 +112,8 @@ function mergeHeadCore<P extends ListPage>(
     headTail !== undefined &&
     prevMeta?.revisit?.afterKey === rowKey(headTail) &&
     prevMeta.revisit.cursor === head.next_cursor;
-  const next = rest.length > 0 ? page.next_cursor : sameRevisitTail ? null : head.next_cursor;
+  const fallbackNext = sameRevisitTail ? null : head.next_cursor;
+  const next = rest.length > 0 ? page.next_cursor : fallbackNext;
   const mergedItems = rest.length > 0 ? [...head.items, ...rest] : head.items;
   const mergedPage0: P = { ...head, items: mergedItems, next_cursor: next };
   const view: MergedView<P> = {
