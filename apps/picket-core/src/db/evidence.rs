@@ -195,30 +195,8 @@ pub fn is_corruption(e: &rusqlite::Error) -> bool {
 /// page. Costs, all explicit and only after a crash: 64 KiB written; the journal read and
 /// written; the WAL read once by SQLite's recovery (as `Db::open` reads it again afterwards).
 fn recovered(path: &Path, main_len: u64, wal: Option<&Path>, journal: Option<&Path>) -> Result<Committed> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let scratch = Scratch::new(path)?;
+    let scratch = Scratch::prepare(path, main_len, wal, journal)?;
     let stand_in = scratch.dir.join("db");
-    {
-        let mut src = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
-        let mut dst = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&stand_in)
-            .with_context(|| format!("create {}", stand_in.display()))?;
-        std::io::copy(&mut (&mut src).take(main_len.min(MAX_PAGE)), &mut dst)?;
-        dst.set_len(main_len)?;
-    }
-    let [s_wal, _, s_journal] = side_files(&stand_in);
-    if let Some(j) = journal {
-        std::fs::copy(j, &s_journal).with_context(|| format!("copy {}", j.display()))?;
-    }
-    if let Some(w) = wal {
-        let linked = journal.is_none() && std::fs::hard_link(w, &s_wal).is_ok();
-        if !linked {
-            std::fs::copy(w, &s_wal).with_context(|| format!("copy {}", w.display()))?;
-        }
-    }
     use rusqlite::OpenFlags;
     let mode = if journal.is_some() {
         OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -242,30 +220,101 @@ fn recovered(path: &Path, main_len: u64, wal: Option<&Path>, journal: Option<&Pa
     })
 }
 
-/// A private directory (0700) for [`recovered`]'s stand-ins, removed with what it holds when
-/// dropped: in `tmp/` beside the database when there is one (the data directory's, emptied at
-/// every start, on the same filesystem so the WAL can be linked), else, or when one can't be
-/// made there (a read-only or full `tmp/`), in the system's.
+/// A private directory (0700) holding [`recovered`]'s stand-ins, removed with what it holds
+/// when dropped: in `tmp/` beside the database when there is one (the data directory's, emptied
+/// at every start, on the same filesystem so the WAL can be linked), else, or when the
+/// stand-ins can't all be made there (a read-only `tmp/`, a full disk, a quota), in the
+/// system's.
 struct Scratch {
     dir: PathBuf,
 }
 
 impl Scratch {
-    fn new(db: &Path) -> Result<Self> {
-        use std::os::unix::fs::DirBuilderExt;
+    /// Makes the stand-ins of the database at `db` in the first workspace where all of them can
+    /// be made; a workspace that fails part way is removed before the next is tried.
+    fn prepare(db: &Path, main_len: u64, wal: Option<&Path>, journal: Option<&Path>) -> Result<Self> {
         let beside = db
             .parent()
             .map(|p| p.join("tmp"))
             .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_dir()));
         let mut last = None;
         for base in beside.into_iter().chain([std::env::temp_dir()]) {
-            let dir = base.join(format!(".db-check-{}", crate::util::random_hex(8)));
-            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-                Ok(()) => return Ok(Self { dir }),
-                Err(e) => last = Some(anyhow::Error::from(e).context(format!("create {}", dir.display()))),
+            match Self::prepare_in(&base, db, main_len, wal, journal) {
+                Ok(scratch) => return Ok(scratch),
+                Err(e) => last = Some(e),
             }
         }
-        Err(last.unwrap_or_else(|| anyhow::anyhow!("no scratch directory")))
+        Err(last.unwrap_or_else(|| anyhow::anyhow!("no workspace for the stand-ins")))
+    }
+
+    /// [`Self::prepare`] in the workspace `base`: the main file's stand-in (a sparse file of its
+    /// length holding its first 64 KiB), the journal copied, the WAL hard-linked when there is
+    /// no journal and a link can be made, else copied.
+    fn prepare_in(
+        base: &Path,
+        db: &Path,
+        main_len: u64,
+        wal: Option<&Path>,
+        journal: Option<&Path>,
+    ) -> Result<Self> {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        let dir = base.join(format!(".db-check-{}", crate::util::random_hex(8)));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .with_context(|| format!("create {}", dir.display()))?;
+        // Removed on any failure below.
+        let scratch = Self { dir };
+        #[cfg(test)]
+        fail_hook::check(base)?;
+        let stand_in = scratch.dir.join("db");
+        {
+            let mut src = std::fs::File::open(db).with_context(|| format!("open {}", db.display()))?;
+            let mut dst = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&stand_in)
+                .with_context(|| format!("create {}", stand_in.display()))?;
+            std::io::copy(&mut (&mut src).take(main_len.min(MAX_PAGE)), &mut dst)
+                .with_context(|| format!("write {}", stand_in.display()))?;
+            dst.set_len(main_len)
+                .with_context(|| format!("size {}", stand_in.display()))?;
+        }
+        let [s_wal, _, s_journal] = side_files(&stand_in);
+        if let Some(j) = journal {
+            std::fs::copy(j, &s_journal).with_context(|| format!("copy {}", j.display()))?;
+        }
+        if let Some(w) = wal {
+            let linked = journal.is_none() && std::fs::hard_link(w, &s_wal).is_ok();
+            if !linked {
+                std::fs::copy(w, &s_wal).with_context(|| format!("copy {}", w.display()))?;
+            }
+        }
+        Ok(scratch)
+    }
+}
+
+/// Fails the preparation of stand-ins in one workspace, after its directory is made (tests).
+#[cfg(test)]
+pub(crate) mod fail_hook {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static FAIL_IN: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn check(base: &Path) -> anyhow::Result<()> {
+        if FAIL_IN.with(|f| f.borrow().as_deref() == Some(base)) {
+            anyhow::bail!("injected failure making stand-ins in {}", base.display());
+        }
+        Ok(())
+    }
+
+    /// Stand-ins made in `base` fail on this thread, until `None`.
+    pub(crate) fn fail_in(base: Option<PathBuf>) {
+        FAIL_IN.with(|f| *f.borrow_mut() = base);
     }
 }
 

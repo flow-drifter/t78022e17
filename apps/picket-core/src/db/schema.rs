@@ -3420,4 +3420,28 @@ mod tests {
         assert_eq!(got.unwrap(), evidence::Committed::Version(METRICS.version));
         assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
     }
+
+    /// CodeRabbit review: a workspace where the directory is made but the stand-ins can't all be
+    /// (a full disk, a quota) is removed, and the system's temporary directory is used.
+    #[test]
+    fn a_workspace_that_fails_part_way_falls_back_to_the_systems() {
+        let d = tempfile::tempdir().unwrap();
+        let (_, metrics) = fresh(d.path());
+        let tmp = d.path().join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let (main, wal) = wal_fixture(
+            &metrics,
+            &format!("{METRICS_SQL}; PRAGMA user_version = {};", METRICS.version),
+        );
+        lay_files(&metrics, &main, Some(&wal), None);
+        evidence::fail_hook::fail_in(Some(tmp.clone()));
+        let got = evidence::committed(&metrics.path);
+        evidence::fail_hook::fail_in(None);
+        assert_eq!(got.unwrap(), evidence::Committed::Version(METRICS.version));
+        assert_eq!(
+            std::fs::read_dir(&tmp).unwrap().count(),
+            0,
+            "the failed workspace is removed"
+        );
+    }
 }
