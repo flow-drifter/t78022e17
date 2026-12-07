@@ -16,6 +16,7 @@
 #   --bins DIR      reuse binaries from DIR/<short-commit>/picket-{core,edge} when present
 #   --harness BIN   reuse a prebuilt picket-workload binary instead of building the harness
 #   --harness-rev R immutable harness revision passed to picket-workload (default: HEAD full SHA)
+#   --compare-base C commit to use as the comparison baseline (default: first COMMIT argument)
 #   --settle-s S    fixed post-drain settled window in seconds (default 0: disabled)
 #   --keep          keep the scratch directory
 #
@@ -32,6 +33,7 @@ scratch=""
 bins=""
 harness_bin=""
 harness_rev=""
+compare_base=""
 settle_s=""
 keep=0
 commits=()
@@ -44,6 +46,7 @@ while [[ $# -gt 0 ]]; do
     --bins) bins="$2"; shift 2 ;;
     --harness) harness_bin="$2"; shift 2 ;;
     --harness-rev) harness_rev="$2"; shift 2 ;;
+    --compare-base) compare_base="$2"; shift 2 ;;
     --settle-s) settle_s="$2"; shift 2 ;;
     --keep) keep=1; shift ;;
     -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
@@ -186,7 +189,12 @@ for ((i = 1; i <= repeat; i++)); do
 done
 
 base=${labels[0]}
-for short in "${labels[@]:1}"; do
+if [[ -n "$compare_base" ]]; then
+  base_sha_cmp=$(git -C "$repo" rev-parse --verify "$compare_base^{commit}")
+  base=${base_sha_cmp:0:7}
+fi
+for short in "${labels[@]}"; do
+  [[ "$short" == "$base" ]] && continue
   run_child "$harness" compare "$out/$base" "$out/$short" --out "$out/compare-$base-$short.md" > /dev/null
   echo "== wrote compare-$base-$short.md"
 done

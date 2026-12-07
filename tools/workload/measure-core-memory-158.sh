@@ -189,8 +189,10 @@ base_short=${base_sha:0:7}
 target_short=${target_sha:0:7}
 
 commits=("$base_sha")
+run_commits=("$target_sha")
 if [[ "$target_sha" != "$base_sha" ]]; then
   commits+=("$target_sha")
+  run_commits+=("$base_sha")
 fi
 
 # Record strict allowlisted machine, cgroup, and immutable SHA context (no private paths).
@@ -267,8 +269,8 @@ for sha in "${commits[@]}"; do
 done
 (cd "$bins_dir" && size "${size_bins[@]}") > "$out_dir/elf-sizes.txt"
 
-# Standard profile ABBA campaign with fixed settled window + smaps (reusing single harness build).
-echo "== running standard profile ($std_repeats ABBA repeats, settle_s=$settle_s)"
+# Standard profile ABBA campaign (target/base/base/target order, base->target comparison).
+echo "== running standard profile ($std_repeats ABBA repeats, settle_s=$settle_s, order=${run_commits[*]})"
 if ! run_logged "$diag_dir/standard.log" \
   env TMPDIR="$rt_scratch" "$tool/baseline.sh" \
     --profile standard \
@@ -277,16 +279,17 @@ if ! run_logged "$diag_dir/standard.log" \
     --bins "$bins_dir" \
     --harness "$harness_bin" \
     --harness-rev "$harness_sha" \
+    --compare-base "$base_sha" \
     --out "$out_dir/standard" \
     --scratch "$run_scratch/scratch-standard" \
-    "${commits[@]}"; then
+    "${run_commits[@]}"; then
   echo "error: standard profile campaign failed" >&2
   exit 1
 fi
 
-# Fanout profile ABBA campaign (no restart) for cross-check (reusing single harness build).
+# Fanout profile ABBA campaign (no restart, target/base/base/target order, base->target comparison).
 if (( fanout_repeats > 0 )); then
-  echo "== running fanout profile ($fanout_repeats ABBA repeats, settle_s=$settle_s)"
+  echo "== running fanout profile ($fanout_repeats ABBA repeats, settle_s=$settle_s, order=${run_commits[*]})"
   if ! run_logged "$diag_dir/fanout.log" \
     env TMPDIR="$rt_scratch" "$tool/baseline.sh" \
       --profile fanout \
@@ -295,9 +298,10 @@ if (( fanout_repeats > 0 )); then
       --bins "$bins_dir" \
       --harness "$harness_bin" \
       --harness-rev "$harness_sha" \
+      --compare-base "$base_sha" \
       --out "$out_dir/fanout" \
       --scratch "$run_scratch/scratch-fanout" \
-      "${commits[@]}"; then
+      "${run_commits[@]}"; then
     echo "error: fanout profile campaign failed" >&2
     exit 1
   fi
