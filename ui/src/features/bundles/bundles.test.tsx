@@ -2353,108 +2353,141 @@ describe("adding feeds to a bundle", () => {
     expect(within(chain()).getByText("Applied").closest("li")).toHaveAttribute("data-state", "done");
   });
 
+  const adsDeliveryBundle = (overrides: Rec = {}): Rec => ({
+    id: "b-ads",
+    name: "Ads",
+    purpose: "block",
+    feeds: [{ feed: "manual-block", rule_types: null, tier: null }],
+    max_shard_keys: 1_000_000,
+    hot_max_mib: null,
+    ...overrides,
+  });
+
+  const bundleEdgeItem = (head: string, overrides: Rec = {}): Rec => ({
+    published: head,
+    published_at: "2026-11-23T10:15:01Z",
+    applied: head,
+    applied_at: "2026-11-23T10:15:02Z",
+    state: "applied",
+    reason: null,
+    detail: null,
+    mixed: false,
+    ...overrides,
+  });
+
+  const edge1ConfigStatus = (opts: {
+    gen: number;
+    published: string;
+    epoch?: string;
+    applied?: string | null;
+    state?: string;
+    reason?: string | null;
+    detail?: string | null;
+    held?: Rec;
+    heldGen?: number;
+    publishedAt?: string;
+    appliedAt?: string | null;
+    lastSeen?: string;
+  }): Rec => {
+    const state = opts.state ?? "applied";
+    return {
+      edge: "edge-1",
+      name: "edge-1",
+      online: true,
+      last_seen: opts.lastSeen ?? "2026-11-23T10:15:06Z",
+      ...(opts.epoch ? { config_epoch: opts.epoch } : {}),
+      config_generation: opts.gen,
+      ...(opts.held ? { config_held: opts.held, config_held_generation: opts.heldGen } : {}),
+      activation: null,
+      rollout: {
+        config: {
+          kind: "config",
+          target: "",
+          published: opts.published,
+          published_at: opts.publishedAt ?? "2026-11-23T10:15:05Z",
+          applied: opts.applied === undefined ? opts.published : opts.applied,
+          applied_at: opts.appliedAt === undefined ? (state === "applied" ? "2026-11-23T10:15:06Z" : null) : opts.appliedAt,
+          state,
+          reason: opts.reason ?? null,
+          detail: opts.detail ?? null,
+          mixed: false,
+        },
+        bundles: [],
+        verdict_sets: [],
+        secrets: null,
+      },
+    };
+  };
+
+  const adsStatusFixture = (overrides: Rec = {}): Rec => {
+    const baseStatus = mockApi().fixtures["/bundles/block-common/status"] as Rec;
+    return {
+      ...baseStatus,
+      bundle: "b-ads",
+      status: "ok",
+      building: false,
+      feed_runs: { "manual-block": 1 },
+      ...overrides,
+    };
+  };
+
+  const trackFollowPolls = () => {
+    const activePolls = new Set<unknown>();
+    const realSetInterval = window.setInterval.bind(window);
+    const realClearInterval = window.clearInterval.bind(window);
+    const setSpy = vi.spyOn(window, "setInterval").mockImplementation(((fn: TimerHandler, ms?: number, ...args: unknown[]) => {
+      const handle = realSetInterval(fn, ms, ...args);
+      if (ms === FOLLOW_POLL_MS) activePolls.add(handle);
+      return handle;
+    }) as typeof window.setInterval);
+    const clearSpy = vi.spyOn(window, "clearInterval").mockImplementation(((handle?: number) => {
+      activePolls.delete(handle);
+      realClearInterval(handle);
+    }) as typeof window.clearInterval);
+    return {
+      activePolls,
+      restore: () => {
+        clearSpy.mockRestore();
+        setSpy.mockRestore();
+      },
+    };
+  };
+
   it("does not settle a build-and-edge save before its edge configuration applies", async () => {
     const inc = "9007199254740996";
-    const base = mockApi().fixtures;
-    const baseStatus = base["/bundles/block-common/status"] as Record<string, unknown>;
     let cfgPublished = "cfg-old";
     let cfgApplied = "cfg-old";
     let cfgGen = 9;
     let cfgState = "applied";
     let statusReads = 0;
     let edgeStatusReads = 0;
-    const bundleDef = {
-      id: "b-ads",
-      name: "Ads",
-      purpose: "block",
-      feeds: [{ feed: "manual-block", rule_types: null, tier: null }],
-      max_shard_keys: 1_000_000,
-      hot_max_mib: null,
-    };
+    const statusBody = adsStatusFixture({
+      incarnation: inc,
+      attempt: 2,
+      attempt_config_seq: 2,
+      built_config_seq: 2,
+      head: "h-new",
+      built_at: "2026-11-23T10:15:00Z",
+      built_definition_hash: "def-2",
+      attempt_definition_hash: "def-2",
+      attempt_saved_definition_hash: "def-2",
+      edges: { "edge-1": bundleEdgeItem("h-new") },
+    });
     mockApi([
       { method: "GET", path: "/edges", pure: true, body: { items: [{ id: "edge-1", name: "edge-1" }], next_cursor: null } },
-      { method: "GET", path: "/bundles/b-ads", pure: true, body: bundleDef },
-      {
-        method: "GET",
-        path: "/bundles/b-ads/status",
-        body: () => {
-          statusReads += 1;
-          return {
-            ...baseStatus,
-            bundle: "b-ads",
-            incarnation: inc,
-            status: "ok",
-            building: false,
-            attempt: 2,
-            attempt_config_seq: 2,
-            built_config_seq: 2,
-            head: "h-new",
-            built_at: "2026-11-23T10:15:00Z",
-            built_definition_hash: "def-2",
-            attempt_definition_hash: "def-2",
-            attempt_saved_definition_hash: "def-2",
-            feed_runs: { "manual-block": 1 },
-            edges: {
-              "edge-1": {
-                published: "h-new",
-                published_at: "2026-11-23T10:15:01Z",
-                applied: "h-new",
-                applied_at: "2026-11-23T10:15:02Z",
-                state: "applied",
-                reason: null,
-                detail: null,
-                mixed: false,
-              },
-            },
-          };
-        },
-      },
+      { method: "GET", path: "/bundles/b-ads", pure: true, body: adsDeliveryBundle() },
+      { method: "GET", path: "/bundles/b-ads/status", body: () => ((statusReads += 1), statusBody) },
       {
         method: "GET",
         path: "/edges/edge-1/status",
         body: () => {
           edgeStatusReads += 1;
-          return {
-            edge: "edge-1",
-            name: "edge-1",
-            online: true,
-            last_seen: "2026-11-23T10:15:06Z",
-            config_generation: cfgGen,
-            activation: null,
-            rollout: {
-              config: {
-                kind: "config",
-                target: "",
-                published: cfgPublished,
-                published_at: "2026-11-23T10:15:05Z",
-                applied: cfgApplied,
-                applied_at: cfgState === "applied" ? "2026-11-23T10:15:06Z" : null,
-                state: cfgState,
-                reason: null,
-                detail: null,
-                mixed: false,
-              },
-              bundles: [],
-              verdict_sets: [],
-              secrets: null,
-            },
-          };
+          return edge1ConfigStatus({ gen: cfgGen, published: cfgPublished, applied: cfgApplied, state: cfgState });
         },
       },
     ]);
 
-    const activePolls = new Set<unknown>();
-    const origSetInterval = window.setInterval.bind(window);
-    const origClearInterval = window.clearInterval.bind(window);
-    const spy = vi.spyOn(window, "setInterval").mockImplementation(((fn: TimerHandler, ms?: number, ...args: unknown[]) => {
-      const id = origSetInterval(fn, ms, ...args);
-      if (ms === FOLLOW_POLL_MS) activePolls.add(id);
-      return id;
-    }) as typeof window.setInterval);
-    const clearSpy = vi.spyOn(window, "clearInterval").mockImplementation(((id?: number) => {
-      activePolls.delete(id);
-      origClearInterval(id);
-    }) as typeof window.clearInterval);
+    const polls = trackFollowPolls();
     try {
       clearFollows();
       startFollow("bundle:b-ads", {
@@ -2472,19 +2505,14 @@ describe("adding feeds to a bundle", () => {
       });
       const { unmount, queryClient } = renderApp("/bundles/b-ads");
       const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
-      // Bundle head reached edge-1, but edge-1's config is still on `cfg-old` (`edgeConfigSettled === false`),
-      // so `Built` is done while `Published`/`Applied` wait and the follow poll interval stays active.
       await waitFor(() => {
         expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done");
         expect(within(chain()).getByText("Applied").closest("li")).toHaveAttribute("data-state", "waiting");
       }, T);
       await waitFor(() => expect(statusReads).toBeGreaterThanOrEqual(1), T);
       await waitFor(() => expect(edgeStatusReads).toBeGreaterThanOrEqual(1), T);
-      expect(activePolls.size).toBeGreaterThanOrEqual(1);
+      expect(polls.activePolls.size).toBeGreaterThanOrEqual(1);
 
-      // Even if an earlier config `cfg-other` (different from baseline `cfg-old`, generation 9 < 10)
-      // is observed by the page, `edge_configs` binds confirmation to exact `cfg-new` (or gen >= 10)
-      // so follow polling MUST stay active.
       cfgPublished = "cfg-other";
       cfgApplied = "cfg-other";
       cfgGen = 9;
@@ -2495,13 +2523,10 @@ describe("adding feeds to a bundle", () => {
       });
       await waitFor(() => {
         expect(edgeStatusReads).toBeGreaterThan(readsBeforeOther);
-        expect(queryClient.getQueryData(["edges", "edge-1", "status"])).toMatchObject({
-          rollout: { config: { published: "cfg-other" } },
-        });
+        expect(queryClient.getQueryData(["edges", "edge-1", "status"])).toMatchObject({ rollout: { config: { published: "cfg-other" } } });
       }, T);
-      expect(activePolls.size).toBeGreaterThanOrEqual(1);
+      expect(polls.activePolls.size).toBeGreaterThanOrEqual(1);
 
-      // Once edge-1 applies exact `cfg-new` (gen 10), the follow settles cleanly and clears all follow poll timers.
       cfgPublished = "cfg-new";
       cfgApplied = "cfg-new";
       cfgGen = 10;
@@ -2512,106 +2537,59 @@ describe("adding feeds to a bundle", () => {
       await waitFor(() => {
         expect(within(chain()).getByText("Published").closest("li")).toHaveAttribute("data-state", "done");
         expect(within(chain()).getByText("Applied").closest("li")).toHaveAttribute("data-state", "done");
-        expect(activePolls.size).toBe(0);
+        expect(polls.activePolls.size).toBe(0);
       }, T);
       unmount();
     } finally {
-      clearSpy.mockRestore();
-      spy.mockRestore();
+      polls.restore();
     }
   });
 
   it("settles a bundle-only save once the new bundle head applies even when edge config_id is unchanged", async () => {
     const inc = "9007199254740997";
-    const base = mockApi().fixtures;
-    const baseStatus = base["/bundles/block-common/status"] as Record<string, unknown>;
     let bundleApplied = false;
-    const bundleDef = {
-      id: "b-ads",
-      name: "Ads",
-      purpose: "block",
-      feeds: [{ feed: "manual-block", rule_types: null, tier: null }],
-      max_shard_keys: 500_000,
-      hot_max_mib: null,
-    };
+    const baseBody = adsStatusFixture({
+      incarnation: inc,
+      attempt: 2,
+      attempt_config_seq: 2,
+      built_config_seq: 2,
+      head: "h-new",
+      built_at: "2026-11-23T10:15:00Z",
+      built_definition_hash: "def-2",
+      attempt_definition_hash: "def-2",
+      attempt_saved_definition_hash: "def-2",
+    });
     mockApi([
       { method: "GET", path: "/edges", pure: true, body: { items: [{ id: "edge-1", name: "edge-1" }], next_cursor: null } },
-      { method: "GET", path: "/bundles/b-ads", pure: true, body: bundleDef },
+      { method: "GET", path: "/bundles/b-ads", pure: true, body: adsDeliveryBundle({ max_shard_keys: 500_000 }) },
       {
         method: "GET",
         path: "/bundles/b-ads/status",
         body: () => ({
-          ...baseStatus,
-          bundle: "b-ads",
-          incarnation: inc,
-          status: "ok",
-          building: false,
-          attempt: 2,
-          attempt_config_seq: 2,
-          built_config_seq: 2,
-          head: "h-new",
-          built_at: "2026-11-23T10:15:00Z",
-          built_definition_hash: "def-2",
-          attempt_definition_hash: "def-2",
-          attempt_saved_definition_hash: "def-2",
-          feed_runs: { "manual-block": 1 },
+          ...baseBody,
           edges: {
-            "edge-1": {
-              published: "h-new",
-              published_at: "2026-11-23T10:15:01Z",
+            "edge-1": bundleEdgeItem("h-new", {
               applied: bundleApplied ? "h-new" : "h-old",
               applied_at: bundleApplied ? "2026-11-23T10:15:02Z" : null,
               state: bundleApplied ? "applied" : "pending",
               reason: bundleApplied ? null : "activating",
-              detail: null,
-              mixed: false,
-            },
+            }),
           },
         }),
       },
       {
         method: "GET",
         path: "/edges/edge-1/status",
-        body: {
-          edge: "edge-1",
-          name: "edge-1",
-          online: true,
-          last_seen: "2026-11-23T10:15:06Z",
-          config_generation: 5,
-          activation: null,
-          rollout: {
-            config: {
-              kind: "config",
-              target: "",
-              published: "cfg-same",
-              published_at: "2026-11-23T10:10:00Z",
-              applied: "cfg-same",
-              applied_at: "2026-11-23T10:10:01Z",
-              state: "applied",
-              reason: null,
-              detail: null,
-              mixed: false,
-            },
-            bundles: [],
-            verdict_sets: [],
-            secrets: null,
-          },
-        },
+        body: edge1ConfigStatus({
+          gen: 5,
+          published: "cfg-same",
+          publishedAt: "2026-11-23T10:10:00Z",
+          appliedAt: "2026-11-23T10:10:01Z",
+        }),
       },
     ]);
 
-    const activePolls = new Set<unknown>();
-    const origSetInterval = window.setInterval.bind(window);
-    const origClearInterval = window.clearInterval.bind(window);
-    const spy = vi.spyOn(window, "setInterval").mockImplementation(((fn: TimerHandler, ms?: number, ...args: unknown[]) => {
-      const id = origSetInterval(fn, ms, ...args);
-      if (ms === FOLLOW_POLL_MS) activePolls.add(id);
-      return id;
-    }) as typeof window.setInterval);
-    const clearSpy = vi.spyOn(window, "clearInterval").mockImplementation(((id?: number) => {
-      activePolls.delete(id);
-      origClearInterval(id);
-    }) as typeof window.clearInterval);
+    const polls = trackFollowPolls();
     try {
       clearFollows();
       startFollow("bundle:b-ads", {
@@ -2628,129 +2606,56 @@ describe("adding feeds to a bundle", () => {
       });
       const { unmount, queryClient } = renderApp("/bundles/b-ads");
       const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
-      // Wait until the pending `h-new` status has actually rendered (`Published` done, `Applied`
-      // active), then verify follow polling remains live while delivery is still in flight.
       await waitFor(() => {
         expect(within(chain()).getByText("Published").closest("li")).toHaveAttribute("data-state", "done");
         expect(within(chain()).getByText("Applied").closest("li")).toHaveAttribute("data-state", "active");
-        expect(activePolls.size).toBeGreaterThanOrEqual(1);
+        expect(polls.activePolls.size).toBeGreaterThanOrEqual(1);
       }, T);
 
-      // Once edge-1 applies the new bundle head, `isBundleDeliveryDone` reaches done and clears
-      // all follow poll timers even though edge-1's `config_id` stayed `cfg-same` (bundle-only
-      // saves omit `edge_configs`, so `edgeConfigSettled` does not require a new `config_id`).
       bundleApplied = true;
       await act(async () => {
         await queryClient.invalidateQueries({ queryKey: ["bundles"] });
       });
       await waitFor(() => {
         expect(within(chain()).getByText("Applied").closest("li")).toHaveAttribute("data-state", "done");
-        expect(activePolls.size).toBe(0);
+        expect(polls.activePolls.size).toBe(0);
       }, T);
       unmount();
     } finally {
-      clearSpy.mockRestore();
-      spy.mockRestore();
+      polls.restore();
     }
   });
 
   it("confirms exact edge_configs target on an edge-only bundle save instead of accepting an intermediate config", async () => {
-    const base = mockApi().fixtures;
-    const baseStatus = base["/bundles/block-common/status"] as Record<string, unknown>;
     let cfgPublished = "cfg-b";
     let cfgApplied = "cfg-b";
     let cfgGen = 9;
     let edgeStatusReads = 0;
-    const bundleDef = {
-      id: "b-ads",
-      name: "Ads",
-      purpose: "block",
-      feeds: [{ feed: "manual-block", rule_types: null, tier: null }],
-      max_shard_keys: 1_000_000,
-      hot_max_mib: null,
-    };
     mockApi([
       { method: "GET", path: "/edges", pure: true, body: { items: [{ id: "edge-1", name: "edge-1" }], next_cursor: null } },
-      { method: "GET", path: "/bundles/b-ads", pure: true, body: bundleDef },
-      {
-        method: "GET",
-        path: "/bundles/b-ads/status",
-        body: {
-          ...baseStatus,
-          bundle: "b-ads",
-          status: "ok",
-          building: false,
-          head: "h-1",
-          edges: {
-            "edge-1": {
-              published: "h-1",
-              published_at: "2026-11-23T10:15:01Z",
-              applied: "h-1",
-              applied_at: "2026-11-23T10:15:02Z",
-              state: "applied",
-              reason: null,
-              detail: null,
-              mixed: false,
-            },
-          },
-        },
-      },
+      { method: "GET", path: "/bundles/b-ads", pure: true, body: adsDeliveryBundle() },
+      { method: "GET", path: "/bundles/b-ads/status", body: adsStatusFixture({ head: "h-1", edges: { "edge-1": bundleEdgeItem("h-1") } }) },
       {
         method: "GET",
         path: "/edges/edge-1/status",
         body: () => {
           edgeStatusReads += 1;
-          return {
-            edge: "edge-1",
-            name: "edge-1",
-            online: true,
-            last_seen: "2026-11-23T10:15:06Z",
-            config_generation: cfgGen,
-            activation: null,
-            rollout: {
-              config: {
-                kind: "config",
-                target: "",
-                published: cfgPublished,
-                published_at: "2026-11-23T10:15:05Z",
-                applied: cfgApplied,
-                applied_at: "2026-11-23T10:15:06Z",
-                state: "applied",
-                reason: null,
-                detail: null,
-                mixed: false,
-              },
-              bundles: [],
-              verdict_sets: [],
-              secrets: null,
-            },
-          };
+          return edge1ConfigStatus({ gen: cfgGen, published: cfgPublished, applied: cfgApplied });
         },
       },
     ]);
 
     clearFollows();
-    // Baseline cached in browser is `cfg-a`, edge already runs `cfg-b` (gen 9), operator saved `cfg-c` (gen 10).
     startFollow("bundle:b-ads", {
       what: "Bundle saved",
       baseline: new Map([["edge-1", "cfg-a"]]),
-      effects: {
-        builds: [],
-        config_generation: 10,
-        edge_configs: { "edge-1": "cfg-c" },
-        edges: ["edge-1"],
-        none: false,
-      },
+      effects: { builds: [], config_generation: 10, edge_configs: { "edge-1": "cfg-c" }, edges: ["edge-1"], none: false },
     });
     const { unmount, queryClient } = renderApp("/bundles/b-ads");
     const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
-    // Wait until the `cfg-b` edge status response has actually arrived and rendered its mismatch
-    // reason (not the initial "Reading its status..." placeholder) before checking waiting stages.
     await waitFor(() => {
       expect(edgeStatusReads).toBeGreaterThanOrEqual(1);
-      expect(queryClient.getQueryData(["edges", "edge-1", "status"])).toMatchObject({
-        rollout: { config: { published: "cfg-b" } },
-      });
+      expect(queryClient.getQueryData(["edges", "edge-1", "status"])).toMatchObject({ rollout: { config: { published: "cfg-b" } } });
       expect(screen.getByText(/Waiting for core to publish the new configuration to this edge/i)).toBeInTheDocument();
       expect(within(chain()).getByText("Published").closest("li")).toHaveAttribute("data-state", "waiting");
       expect(within(chain()).getByText("Applied").closest("li")).toHaveAttribute("data-state", "waiting");
@@ -2770,130 +2675,43 @@ describe("adding feeds to a bundle", () => {
   });
 
   it("does not count a Core-held edge configuration as Published on an edge-only bundle save", async () => {
-    const base = mockApi().fixtures;
-    const baseStatus = base["/bundles/block-common/status"] as Record<string, unknown>;
     let isHeld = true;
-    const bundleDef = {
-      id: "b-ads",
-      name: "Ads",
-      purpose: "block",
-      feeds: [{ feed: "manual-block", rule_types: null, tier: null }],
-      max_shard_keys: 1_000_000,
-      hot_max_mib: null,
-    };
     mockApi([
       { method: "GET", path: "/edges", pure: true, body: { items: [{ id: "edge-1", name: "edge-1" }], next_cursor: null } },
-      { method: "GET", path: "/bundles/b-ads", pure: true, body: bundleDef },
-      {
-        method: "GET",
-        path: "/bundles/b-ads/status",
-        body: {
-          ...baseStatus,
-          bundle: "b-ads",
-          status: "ok",
-          building: false,
-          head: "h-1",
-          edges: {
-            "edge-1": {
-              published: "h-1",
-              published_at: "2026-11-23T10:15:01Z",
-              applied: "h-1",
-              applied_at: "2026-11-23T10:15:02Z",
-              state: "applied",
-              reason: null,
-              detail: null,
-              mixed: false,
-            },
-          },
-        },
-      },
+      { method: "GET", path: "/bundles/b-ads", pure: true, body: adsDeliveryBundle() },
+      { method: "GET", path: "/bundles/b-ads/status", body: adsStatusFixture({ head: "h-1", edges: { "edge-1": bundleEdgeItem("h-1") } }) },
       {
         method: "GET",
         path: "/edges/edge-1/status",
         body: () =>
           isHeld
-            ? {
-                edge: "edge-1",
-                name: "edge-1",
-                online: true,
-                last_seen: "2026-11-23T10:15:06Z",
-                config_epoch: "epoch-1",
-                config_generation: 9,
-                config_held: { reason: "over_budget", message: "Bundle b-ads doesn't fit the edge's memory budgets." },
-                config_held_generation: 10,
-                activation: null,
-                rollout: {
-                  config: {
-                    kind: "config",
-                    target: "",
-                    published: "cfg-old",
-                    published_at: "2026-11-23T10:15:00Z",
-                    applied: "cfg-old",
-                    applied_at: "2026-11-23T10:15:01Z",
-                    state: "applied",
-                    reason: null,
-                    detail: null,
-                    mixed: false,
-                  },
-                  bundles: [],
-                  verdict_sets: [],
-                  secrets: null,
-                },
-              }
-            : {
-                edge: "edge-1",
-                name: "edge-1",
-                online: true,
-                last_seen: "2026-11-23T10:15:10Z",
-                config_epoch: "epoch-1",
-                config_generation: 10,
-                activation: null,
-                rollout: {
-                  config: {
-                    kind: "config",
-                    target: "",
-                    published: "cfg-new",
-                    published_at: "2026-11-23T10:15:09Z",
-                    applied: "cfg-new",
-                    applied_at: "2026-11-23T10:15:10Z",
-                    state: "applied",
-                    reason: null,
-                    detail: null,
-                    mixed: false,
-                  },
-                  bundles: [],
-                  verdict_sets: [],
-                  secrets: null,
-                },
-              },
+            ? edge1ConfigStatus({
+                epoch: "epoch-1",
+                gen: 9,
+                published: "cfg-old",
+                publishedAt: "2026-11-23T10:15:00Z",
+                appliedAt: "2026-11-23T10:15:01Z",
+                held: { reason: "over_budget", message: "Bundle b-ads doesn't fit the edge's memory budgets." },
+                heldGen: 10,
+              })
+            : edge1ConfigStatus({
+                epoch: "epoch-1",
+                gen: 10,
+                published: "cfg-new",
+                publishedAt: "2026-11-23T10:15:09Z",
+                appliedAt: "2026-11-23T10:15:10Z",
+                lastSeen: "2026-11-23T10:15:10Z",
+              }),
       },
     ]);
 
     clearFollows();
-    const activePolls = new Set<unknown>();
-    const realSetInterval = window.setInterval.bind(window);
-    const realClearInterval = window.clearInterval.bind(window);
-    const setSpy = vi.spyOn(window, "setInterval").mockImplementation(((fn: TimerHandler, ms?: number, ...args: unknown[]) => {
-      const handle = realSetInterval(fn, ms, ...args);
-      if (ms === FOLLOW_POLL_MS) activePolls.add(handle);
-      return handle;
-    }) as typeof window.setInterval);
-    const clearSpy = vi.spyOn(window, "clearInterval").mockImplementation(((handle?: number) => {
-      activePolls.delete(handle);
-      realClearInterval(handle);
-    }) as typeof window.clearInterval);
+    const polls = trackFollowPolls();
     try {
       startFollow("bundle:b-ads", {
         what: "Bundle saved",
         baseline: new Map([["edge-1", "cfg-old"]]),
-        effects: {
-          builds: [],
-          config_epoch: "epoch-1",
-          config_generation: 10,
-          edge_configs: { "edge-1": "cfg-new" },
-          edges: ["edge-1"],
-          none: false,
-        },
+        effects: { builds: [], config_epoch: "epoch-1", config_generation: 10, edge_configs: { "edge-1": "cfg-new" }, edges: ["edge-1"], none: false },
       });
       const { unmount, queryClient } = renderApp("/bundles/b-ads");
       const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
@@ -2905,11 +2723,9 @@ describe("adding feeds to a bundle", () => {
         expect(publishedLi).toHaveAttribute("data-state", "failed");
         expect(publishedLi).toHaveTextContent("To 0 of 1 edge");
         expect(within(chain()).getByText("Applied").closest("li")).toHaveAttribute("data-state", "waiting");
-        // Recoverable Core hold keeps follow polling active to observe recovery.
-        expect(activePolls.size).toBeGreaterThanOrEqual(1);
+        expect(polls.activePolls.size).toBeGreaterThanOrEqual(1);
       }, T);
 
-      // Once Core clears the hold and publishes `cfg-new`, polling confirms recovery and stops.
       isHeld = false;
       await act(async () => {
         await queryClient.invalidateQueries({ queryKey: ["edges"] });
@@ -2917,37 +2733,22 @@ describe("adding feeds to a bundle", () => {
       await waitFor(() => {
         expect(within(chain()).getByText("Published").closest("li")).toHaveAttribute("data-state", "done");
         expect(within(chain()).getByText("Applied").closest("li")).toHaveAttribute("data-state", "done");
-        expect(activePolls.size).toBe(0);
+        expect(polls.activePolls.size).toBe(0);
       }, T);
       unmount();
     } finally {
-      clearSpy.mockRestore();
-      setSpy.mockRestore();
+      polls.restore();
     }
   });
 
   it("reports an edge configuration rejection on a mixed bundle+config save instead of marking every stage done", async () => {
-    const base = mockApi().fixtures;
-    const baseStatus = base["/bundles/block-common/status"] as Record<string, unknown>;
-    const bundleDef = {
-      id: "b-ads",
-      name: "Ads",
-      purpose: "block",
-      feeds: [{ feed: "manual-block", rule_types: null, tier: null }],
-      max_shard_keys: 1_000_000,
-      hot_max_mib: null,
-    };
     mockApi([
       { method: "GET", path: "/edges", pure: true, body: { items: [{ id: "edge-1", name: "edge-1" }], next_cursor: null } },
-      { method: "GET", path: "/bundles/b-ads", pure: true, body: bundleDef },
+      { method: "GET", path: "/bundles/b-ads", pure: true, body: adsDeliveryBundle() },
       {
         method: "GET",
         path: "/bundles/b-ads/status",
-        body: {
-          ...baseStatus,
-          bundle: "b-ads",
-          status: "ok",
-          building: false,
+        body: adsStatusFixture({
           incarnation: "1",
           attempt: 2,
           built_config_seq: 2,
@@ -2957,50 +2758,21 @@ describe("adding feeds to a bundle", () => {
           attempt_saved_definition_hash: "def-2",
           head: "h-2",
           built_at: "2026-11-23T10:15:01Z",
-          feed_runs: { "manual-block": 1 },
-          edges: {
-            "edge-1": {
-              published: "h-2",
-              published_at: "2026-11-23T10:15:01Z",
-              applied: "h-2",
-              applied_at: "2026-11-23T10:15:02Z",
-              state: "applied",
-              reason: null,
-              detail: null,
-              mixed: false,
-            },
-          },
-        },
+          edges: { "edge-1": bundleEdgeItem("h-2") },
+        }),
       },
       {
         method: "GET",
         path: "/edges/edge-1/status",
-        body: {
-          edge: "edge-1",
-          name: "edge-1",
-          online: true,
-          last_seen: "2026-11-23T10:15:06Z",
-          config_epoch: "epoch-1",
-          config_generation: 10,
-          activation: null,
-          rollout: {
-            config: {
-              kind: "config",
-              target: "",
-              published: "cfg-new",
-              published_at: "2026-11-23T10:15:05Z",
-              applied: null,
-              applied_at: null,
-              state: "failed",
-              reason: "rejected",
-              detail: "config validation failed",
-              mixed: false,
-            },
-            bundles: [],
-            verdict_sets: [],
-            secrets: null,
-          },
-        },
+        body: edge1ConfigStatus({
+          epoch: "epoch-1",
+          gen: 10,
+          published: "cfg-new",
+          applied: null,
+          state: "failed",
+          reason: "rejected",
+          detail: "config validation failed",
+        }),
       },
     ]);
 
@@ -3032,71 +2804,21 @@ describe("adding feeds to a bundle", () => {
   });
 
   it("marks Published done and Applied not confirmed when Core publishes exact target to an online unconfirmed edge", async () => {
-    const base = mockApi().fixtures;
-    const baseStatus = base["/bundles/block-common/status"] as Record<string, unknown>;
-    const bundleDef = {
-      id: "b-ads",
-      name: "Ads",
-      purpose: "block",
-      feeds: [{ feed: "manual-block", rule_types: null, tier: null }],
-      max_shard_keys: 1_000_000,
-      hot_max_mib: null,
-    };
     mockApi([
       { method: "GET", path: "/edges", pure: true, body: { items: [{ id: "edge-1", name: "edge-1" }], next_cursor: null } },
-      { method: "GET", path: "/bundles/b-ads", pure: true, body: bundleDef },
-      {
-        method: "GET",
-        path: "/bundles/b-ads/status",
-        body: {
-          ...baseStatus,
-          bundle: "b-ads",
-          status: "ok",
-          building: false,
-          head: "h-1",
-          edges: {
-            "edge-1": {
-              published: "h-1",
-              published_at: "2026-11-23T10:15:01Z",
-              applied: "h-1",
-              applied_at: "2026-11-23T10:15:02Z",
-              state: "applied",
-              reason: null,
-              detail: null,
-              mixed: false,
-            },
-          },
-        },
-      },
+      { method: "GET", path: "/bundles/b-ads", pure: true, body: adsDeliveryBundle() },
+      { method: "GET", path: "/bundles/b-ads/status", body: adsStatusFixture({ head: "h-1", edges: { "edge-1": bundleEdgeItem("h-1") } }) },
       {
         method: "GET",
         path: "/edges/edge-1/status",
-        body: {
-          edge: "edge-1",
-          name: "edge-1",
-          online: true,
-          last_seen: "2026-11-23T10:15:06Z",
-          config_epoch: "epoch-1",
-          config_generation: 10,
-          activation: null,
-          rollout: {
-            config: {
-              kind: "config",
-              target: "",
-              published: "cfg-new",
-              published_at: "2026-11-23T10:15:05Z",
-              applied: null,
-              applied_at: null,
-              state: "unconfirmed",
-              reason: "unknown",
-              detail: null,
-              mixed: false,
-            },
-            bundles: [],
-            verdict_sets: [],
-            secrets: null,
-          },
-        },
+        body: edge1ConfigStatus({
+          epoch: "epoch-1",
+          gen: 10,
+          published: "cfg-new",
+          applied: null,
+          state: "unconfirmed",
+          reason: "unknown",
+        }),
       },
     ]);
 
@@ -3104,14 +2826,7 @@ describe("adding feeds to a bundle", () => {
     startFollow("bundle:b-ads", {
       what: "Bundle saved",
       baseline: new Map([["edge-1", "cfg-old"]]),
-      effects: {
-        builds: [],
-        config_epoch: "epoch-1",
-        config_generation: 10,
-        edge_configs: { "edge-1": "cfg-new" },
-        edges: ["edge-1"],
-        none: false,
-      },
+      effects: { builds: [], config_epoch: "epoch-1", config_generation: 10, edge_configs: { "edge-1": "cfg-new" }, edges: ["edge-1"], none: false },
     });
     const { unmount } = renderApp("/bundles/b-ads");
     const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
@@ -3127,30 +2842,17 @@ describe("adding feeds to a bundle", () => {
   });
 
   it("keeps polling edge configuration on a mixed save when the build fails before the edge confirms config", async () => {
-    const base = mockApi().fixtures;
-    const baseStatus = base["/bundles/block-common/status"] as Record<string, unknown>;
     let configRejected = false;
-    const bundleDef = {
-      id: "b-ads",
-      name: "Ads",
-      purpose: "block",
-      feeds: [{ feed: "manual-block", rule_types: null, tier: null }],
-      max_shard_keys: 1_000_000,
-      hot_max_mib: null,
-    };
     mockApi([
       { method: "GET", path: "/edges", pure: true, body: { items: [{ id: "edge-1", name: "edge-1" }], next_cursor: null } },
-      { method: "GET", path: "/bundles/b-ads", pure: true, body: bundleDef },
+      { method: "GET", path: "/bundles/b-ads", pure: true, body: adsDeliveryBundle() },
       {
         method: "GET",
         path: "/bundles/b-ads/status",
-        body: {
-          ...baseStatus,
-          bundle: "b-ads",
+        body: adsStatusFixture({
           status: "failed",
           error: "build failed",
           failed_at: "2026-11-23T10:15:01Z",
-          building: false,
           incarnation: "1",
           attempt: 2,
           attempt_config_seq: 2,
@@ -3160,94 +2862,38 @@ describe("adding feeds to a bundle", () => {
           attempt_saved_definition_hash: "def-2",
           head: "h-1",
           built_at: "2026-11-23T10:10:00Z",
-          feed_runs: { "manual-block": 1 },
-          edges: {
-            "edge-1": {
-              published: "h-1",
-              published_at: "2026-11-23T10:10:01Z",
-              applied: "h-1",
-              applied_at: "2026-11-23T10:10:02Z",
-              state: "applied",
-              reason: null,
-              detail: null,
-              mixed: false,
-            },
-          },
-        },
+          edges: { "edge-1": bundleEdgeItem("h-1", { published_at: "2026-11-23T10:10:01Z", applied_at: "2026-11-23T10:10:02Z" }) },
+        }),
       },
       {
         method: "GET",
         path: "/edges/edge-1/status",
         body: () =>
           configRejected
-            ? {
-                edge: "edge-1",
-                name: "edge-1",
-                online: true,
-                last_seen: "2026-11-23T10:15:08Z",
-                config_epoch: "epoch-1",
-                config_generation: 10,
-                activation: null,
-                rollout: {
-                  config: {
-                    kind: "config",
-                    target: "",
-                    published: "cfg-new",
-                    published_at: "2026-11-23T10:15:06Z",
-                    applied: null,
-                    applied_at: null,
-                    state: "failed",
-                    reason: "rejected",
-                    detail: "edge rejected config",
-                    mixed: false,
-                  },
-                  bundles: [],
-                  verdict_sets: [],
-                  secrets: null,
-                },
-              }
-            : {
-                edge: "edge-1",
-                name: "edge-1",
-                online: true,
-                last_seen: "2026-11-23T10:15:03Z",
-                config_epoch: "epoch-1",
-                config_generation: 9,
-                activation: null,
-                rollout: {
-                  config: {
-                    kind: "config",
-                    target: "",
-                    published: "cfg-old",
-                    published_at: "2026-11-23T10:10:00Z",
-                    applied: "cfg-old",
-                    applied_at: "2026-11-23T10:10:01Z",
-                    state: "applied",
-                    reason: null,
-                    detail: null,
-                    mixed: false,
-                  },
-                  bundles: [],
-                  verdict_sets: [],
-                  secrets: null,
-                },
-              },
+            ? edge1ConfigStatus({
+                epoch: "epoch-1",
+                gen: 10,
+                published: "cfg-new",
+                applied: null,
+                state: "failed",
+                reason: "rejected",
+                detail: "edge rejected config",
+                publishedAt: "2026-11-23T10:15:06Z",
+                lastSeen: "2026-11-23T10:15:08Z",
+              })
+            : edge1ConfigStatus({
+                epoch: "epoch-1",
+                gen: 9,
+                published: "cfg-old",
+                publishedAt: "2026-11-23T10:10:00Z",
+                appliedAt: "2026-11-23T10:10:01Z",
+                lastSeen: "2026-11-23T10:15:03Z",
+              }),
       },
     ]);
 
     clearFollows();
-    const activePolls = new Set<unknown>();
-    const realSetInterval = window.setInterval.bind(window);
-    const realClearInterval = window.clearInterval.bind(window);
-    const setSpy = vi.spyOn(window, "setInterval").mockImplementation(((fn: TimerHandler, ms?: number, ...args: unknown[]) => {
-      const handle = realSetInterval(fn, ms, ...args);
-      if (ms === FOLLOW_POLL_MS) activePolls.add(handle);
-      return handle;
-    }) as typeof window.setInterval);
-    const clearSpy = vi.spyOn(window, "clearInterval").mockImplementation(((handle?: number) => {
-      activePolls.delete(handle);
-      realClearInterval(handle);
-    }) as typeof window.clearInterval);
+    const polls = trackFollowPolls();
     try {
       startFollow("bundle:b-ads", {
         what: "Bundle saved",
@@ -3267,7 +2913,7 @@ describe("adding feeds to a bundle", () => {
       const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
       await waitFor(() => {
         expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "failed");
-        expect(activePolls.size).toBeGreaterThanOrEqual(1);
+        expect(polls.activePolls.size).toBeGreaterThanOrEqual(1);
       }, T);
 
       configRejected = true;
@@ -3278,27 +2924,16 @@ describe("adding feeds to a bundle", () => {
         expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "failed");
         expect(screen.getByText("Failed to apply")).toBeInTheDocument();
         expect(screen.getByText(/edge rejected config/i)).toBeInTheDocument();
-        expect(activePolls.size).toBe(0);
+        expect(polls.activePolls.size).toBe(0);
       }, T);
       unmount();
     } finally {
-      clearSpy.mockRestore();
-      setSpy.mockRestore();
+      polls.restore();
     }
   });
 
   it("keeps Applied waiting and polling active when an edge in d.edges is missing from the edge list", async () => {
-    const base = mockApi().fixtures;
-    const baseStatus = base["/bundles/block-common/status"] as Record<string, unknown>;
     let includeEdge2 = false;
-    const bundleDef = {
-      id: "b-ads",
-      name: "Ads",
-      purpose: "block",
-      feeds: [{ feed: "manual-block", rule_types: null, tier: null }],
-      max_shard_keys: 1_000_000,
-      hot_max_mib: null,
-    };
     mockApi([
       {
         method: "GET",
@@ -3313,15 +2948,11 @@ describe("adding feeds to a bundle", () => {
           next_cursor: null,
         }),
       },
-      { method: "GET", path: "/bundles/b-ads", pure: true, body: bundleDef },
+      { method: "GET", path: "/bundles/b-ads", pure: true, body: adsDeliveryBundle() },
       {
         method: "GET",
         path: "/bundles/b-ads/status",
-        body: {
-          ...baseStatus,
-          bundle: "b-ads",
-          status: "ok",
-          building: false,
+        body: adsStatusFixture({
           incarnation: "1",
           attempt: 2,
           attempt_config_seq: 2,
@@ -3331,56 +2962,17 @@ describe("adding feeds to a bundle", () => {
           attempt_saved_definition_hash: "def-2",
           head: "h-2",
           built_at: "2026-11-23T10:15:01Z",
-          feed_runs: { "manual-block": 1 },
-          edges: {
-            "edge-1": {
-              published: "h-2",
-              published_at: "2026-11-23T10:15:01Z",
-              applied: "h-2",
-              applied_at: "2026-11-23T10:15:02Z",
-              state: "applied",
-              reason: null,
-              detail: null,
-              mixed: false,
-            },
-            "edge-2": {
-              published: "h-2",
-              published_at: "2026-11-23T10:15:01Z",
-              applied: "h-2",
-              applied_at: "2026-11-23T10:15:02Z",
-              state: "applied",
-              reason: null,
-              detail: null,
-              mixed: false,
-            },
-          },
-        },
+          edges: { "edge-1": bundleEdgeItem("h-2"), "edge-2": bundleEdgeItem("h-2") },
+        }),
       },
     ]);
 
     clearFollows();
-    const activePolls = new Set<unknown>();
-    const realSetInterval = window.setInterval.bind(window);
-    const realClearInterval = window.clearInterval.bind(window);
-    const setSpy = vi.spyOn(window, "setInterval").mockImplementation(((fn: TimerHandler, ms?: number, ...args: unknown[]) => {
-      const handle = realSetInterval(fn, ms, ...args);
-      if (ms === FOLLOW_POLL_MS) activePolls.add(handle);
-      return handle;
-    }) as typeof window.setInterval);
-    const clearSpy = vi.spyOn(window, "clearInterval").mockImplementation(((handle?: number) => {
-      activePolls.delete(handle);
-      realClearInterval(handle);
-    }) as typeof window.clearInterval);
+    const polls = trackFollowPolls();
     try {
       startFollow("bundle:b-ads", {
         what: "Bundle saved",
-        effects: {
-          builds: ["b-ads"],
-          build_definitions: { "b-ads": "def-2" },
-          build_revisions: { "b-ads": "1:2" },
-          edges: ["edge-1", "edge-2"],
-          none: false,
-        },
+        effects: { builds: ["b-ads"], build_definitions: { "b-ads": "def-2" }, build_revisions: { "b-ads": "1:2" }, edges: ["edge-1", "edge-2"], none: false },
       });
       const { unmount, queryClient } = renderApp("/bundles/b-ads");
       const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
@@ -3390,7 +2982,7 @@ describe("adding feeds to a bundle", () => {
         const appliedLi = within(chain()).getByText("Applied").closest("li");
         expect(appliedLi).not.toHaveAttribute("data-state", "done");
         expect(appliedLi).toHaveTextContent("On 1 of 2 edges");
-        expect(activePolls.size).toBeGreaterThanOrEqual(1);
+        expect(polls.activePolls.size).toBeGreaterThanOrEqual(1);
       }, T);
 
       includeEdge2 = true;
@@ -3399,37 +2991,22 @@ describe("adding feeds to a bundle", () => {
       });
       await waitFor(() => {
         expect(within(chain()).getByText("Applied").closest("li")).toHaveAttribute("data-state", "done");
-        expect(activePolls.size).toBe(0);
+        expect(polls.activePolls.size).toBe(0);
       }, T);
       unmount();
     } finally {
-      clearSpy.mockRestore();
-      setSpy.mockRestore();
+      polls.restore();
     }
   });
 
   it("clears obsolete follows on incarnation reuse and does not restore earlier rollouts after a no-delivery save", async () => {
-    const base = mockApi().fixtures;
-    const baseStatus = base["/bundles/block-common/status"] as Record<string, unknown>;
-    const bundleDef = {
-      id: "b-ads",
-      name: "Ads",
-      purpose: "block",
-      feeds: [{ feed: "manual-block", rule_types: null, tier: null }],
-      max_shard_keys: 1_000_000,
-      hot_max_mib: null,
-    };
     mockApi([
       { method: "GET", path: "/edges", pure: true, body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/bundles/b-ads", pure: true, body: bundleDef },
+      { method: "GET", path: "/bundles/b-ads", pure: true, body: adsDeliveryBundle() },
       {
         method: "GET",
         path: "/bundles/b-ads/status",
-        body: {
-          ...baseStatus,
-          bundle: "b-ads",
-          status: "ok",
-          building: false,
+        body: adsStatusFixture({
           incarnation: "200",
           attempt: 1,
           attempt_config_seq: 1,
@@ -3439,9 +3016,8 @@ describe("adding feeds to a bundle", () => {
           attempt_saved_definition_hash: "def-new-inc",
           head: "h-new-inc",
           built_at: "2026-11-23T10:20:00Z",
-          feed_runs: { "manual-block": 1 },
           edges: {},
-        },
+        }),
       },
     ]);
 
@@ -3449,16 +3025,9 @@ describe("adding feeds to a bundle", () => {
     const followKey = "bundle:b-ads";
     const { result: followSnap, unmount: unmountSnap } = renderHook(() => useFollow(followKey));
     try {
-      // 1. Reused bundle ID (incarnation 200 replaces 100): obsolete follow clears and replacement's Built shows done.
       const oldId = startFollow(followKey, {
         what: "Old incarnation save",
-        effects: {
-          builds: ["b-ads"],
-          build_definitions: { "b-ads": "def-old-inc" },
-          build_revisions: { "b-ads": "100:4" },
-          edges: [],
-          none: false,
-        },
+        effects: { builds: ["b-ads"], build_definitions: { "b-ads": "def-old-inc" }, build_revisions: { "b-ads": "100:4" }, edges: [], none: false },
       });
       expect(oldId).toBeGreaterThan(0);
       const { unmount } = renderApp("/bundles/b-ads");
@@ -3468,8 +3037,6 @@ describe("adding feeds to a bundle", () => {
         expect(followSnap.current).toBeNull();
       }, T);
 
-      // 2. Confirmed delivery follow superseded by a no-delivery save: dismissing the no-delivery
-      //    follow must NOT restore the earlier delivery follow.
       act(() => {
         const earlierId = startFollow(followKey, { what: "Earlier delivery save", pendingWrite: true });
         followEffects(
