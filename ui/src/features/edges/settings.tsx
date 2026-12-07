@@ -279,6 +279,18 @@ export function withFirewallLists(stored: unknown): Record<string, unknown> {
   return { ...intent, firewall: { interfaces: [], always_reachable: [], exempt_sources: [], ...fw } };
 }
 
+/**
+ * The draft's ancestor and its body without `unifi` where the stored intent it was edited from
+ * has none and the draft left it as it was: an absent `unifi` is then not a change elsewhere.
+ */
+export function withoutUnchangedUnifi(ancestor: EdgeDef, mine: EdgeDef, stored: unknown): [EdgeDef, EdgeDef] {
+  const hasUnifi = stored !== null && typeof stored === "object" && Object.hasOwn(stored, "unifi");
+  if (hasUnifi || JSON.stringify(ancestor.unifi) !== JSON.stringify(mine.unifi)) return [ancestor, mine];
+  const { unifi: _a, ...a } = ancestor;
+  const { unifi: _m, ...m } = mine;
+  return [a, m];
+}
+
 /** An edge's intent as "Save mine over it" merges it (features/lists/inherit.ts `mergeIntents`). */
 export const EDGE_LAYERS = {
   managed: ["id", "name", "key", "platform", "created_at", "unifi"],
@@ -558,16 +570,17 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
         // "Save mine over it", path by path: what this draft did not change is taken as core has
         // it now (a value set or reset elsewhere stays so); where both changed a setting, it is
         // said first, and asked again if either side's value there moved since.
-        const ancestor = bodyOf(valuesOf(from.edge, edgeOverridesOf(from.view.stored), from.view.stored));
         // A firewall list the stored intent leaves out is empty, as a save sends it: only a list
-        // changed there is a change made elsewhere.
+        // changed there is a change made elsewhere. An edge stored without `unifi` keeps it out
+        // of the comparison while the draft did not change it.
         const theirs = withFirewallLists(now.stored);
-        const overlap = overlapsOf(ancestor, mine, theirs, EDGE_LAYERS);
-        const signature = overlap.map((p): [string, string] => [p, JSON.stringify({ theirs: at(theirs, p), mine: at(mine, p) })]);
+        const [ancestor, mineBody] = withoutUnchangedUnifi(bodyOf(valuesOf(from.edge, edgeOverridesOf(from.view.stored), from.view.stored)), mine, from.view.stored);
+        const overlap = overlapsOf(ancestor, mineBody, theirs, EDGE_LAYERS);
+        const signature = overlap.map((p): [string, string] => [p, JSON.stringify({ theirs: at(theirs, p), mine: at(mineBody, p) })]);
         if (signature.some(([p, sig]) => confirmed.get(p) !== sig)) {
           throw new NeedsConfirmation(overlap.map((p) => `${Object.hasOwn(LABELS, p) ? LABELS[p] : p}: yours replaces what was set elsewhere.`), signature);
         }
-        return sending({ body: mergeIntents(ancestor, mine, theirs, EDGE_LAYERS), revision: now.revision });
+        return sending({ body: mergeIntents(ancestor, mineBody, theirs, EDGE_LAYERS), revision: now.revision });
       };
       const attempt = async (): Promise<void> => {
         try {

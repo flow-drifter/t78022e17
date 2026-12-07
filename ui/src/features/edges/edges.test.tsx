@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { qk } from "@/api/queries";
-import type { ChartLine, EdgeStatusView, EdgeView, ListenerDef } from "@/api/types";
+import type { ChartLine, EdgeDef, EdgeStatusView, EdgeView, ListenerDef } from "@/api/types";
 import { mutations, reply, type Call, type Route } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { clearFollows } from "@/features/rollout/follow";
@@ -16,7 +16,7 @@ import { inventoryWords } from "@/features/network/interface-inventory";
 import { cpuPercent, firewallFill, spoolAge } from "./charts";
 import { KEY_RE, conditionTone, conditionWords, conditionsOf, connectionWords, detailText, eventWords, overlayDefault, verdictTotal } from "./facts";
 import { parseEdgeSearch, parseEdgesSearch, parseNewEdgeSearch } from "./search";
-import { EDGE_LAYERS, edgeProvenance, redirectCovered, validateEdge, withFirewallLists } from "./settings";
+import { EDGE_LAYERS, edgeProvenance, redirectCovered, validateEdge, withFirewallLists, withoutUnchangedUnifi } from "./settings";
 import { mergeIntents, overlapsOf } from "@/features/lists/inherit";
 
 const T = { timeout: 8000 };
@@ -1249,6 +1249,15 @@ describe("an edge's settings", () => {
     const renamed = withFirewallLists({ name: "f", platform: "unifi" });
     expect(overlapsOf(sent, acked, renamed, EDGE_LAYERS)).toEqual([]);
     expect(mergeIntents(sent, acked, renamed, EDGE_LAYERS)).toEqual({ ...acked, name: "f" });
+    // An edge stored without `unifi`: the form's `redirect: null` is not a change elsewhere.
+    const stored = { name: "e", platform: "unifi" };
+    const def = (x: object) => x as EdgeDef;
+    const [ancestorU, mineU] = withoutUnchangedUnifi(def({ ...sent, unifi: { redirect: null } }), def({ ...acked, unifi: { redirect: null } }), stored);
+    expect(overlapsOf(ancestorU, mineU, renamed, EDGE_LAYERS)).toEqual([]);
+    expect(mergeIntents(ancestorU, mineU, renamed, EDGE_LAYERS)).not.toHaveProperty("unifi");
+    // Turned on in the draft, it is the draft's change.
+    const [, on] = withoutUnchangedUnifi(def({ ...sent, unifi: { redirect: null } }), def({ ...acked, unifi: { redirect: { interfaces: ["br0"] } } }), stored);
+    expect(on.unifi).toEqual({ redirect: { interfaces: ["br0"] } });
   });
 
   /** Core's view of the edge with a revision that moves on every write, and a PUT refused on an older one, as core refuses it (#71). */

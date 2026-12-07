@@ -47,10 +47,11 @@ describe("core's profiles and edges for the tests (#71)", () => {
     expect((e.effective.logging as Record<string, unknown>).retention_h).toBe(48);
     expect(e.provenance["cache.size_mib"]?.source).toBe("override");
     expect(e.effective.cache).toMatchObject({ size_mib: 8, stale_ttl_s: 30 });
-    // An overlay budget set to null is the platform's: stored null, run with the platform's number.
+    // An overlay budget set to null stays null in the view, as core's `EdgeDef` keeps it; only
+    // the rendered configuration turns it into the platform's number.
     const debian = edgeIntentView({ id: "d", platform: "debian", overlay_budget_mib: null });
     expect(debian.stored.overlay_budget_mib).toBeNull();
-    expect(debian.effective.overlay_budget_mib).toBe(4);
+    expect(debian.effective.overlay_budget_mib).toBeNull();
     expect(edgeIntentView({ id: "d", platform: "debian", overlay_budget_mib: 12 }).effective.overlay_budget_mib).toBe(12);
   });
 });
