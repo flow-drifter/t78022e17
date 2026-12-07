@@ -1243,7 +1243,7 @@ export function DevicePage() {
               {!profiles.error && !profilesLoaded && <LoadingState rows={2} />}
               {profiles.data !== undefined && (
                 <ChangeProfile
-                  key={`${device.key}:${p.entry?.name ?? ""}`}
+                  key={device.key}
                   device={device}
                   p={p}
                   clients={clients.data ?? []}

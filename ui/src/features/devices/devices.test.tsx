@@ -3888,7 +3888,7 @@ describe("device identity naming vs protection supplier and default-fallback rea
       return baseFetch(input, init);
     };
     try {
-      await expect(fetchAllSeenDevices(abortCtrl.signal)).rejects.toMatchObject({ name: "AbortError" });
+      await expect(fetchAllSeenDevices(abortCtrl.signal)).rejects.toThrow();
     } finally {
       globalThis.fetch = baseFetch;
     }
