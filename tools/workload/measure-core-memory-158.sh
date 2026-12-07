@@ -35,6 +35,7 @@ if [[ -e "$raw_out" ]]; then
   fi
 fi
 mkdir -p "$raw_out"
+chmod 700 "$raw_out"
 out_dir=$(cd "$raw_out" && pwd)
 
 scratch_parent="${2:-${TMPDIR:-/tmp}}"
@@ -51,6 +52,7 @@ chmod 700 "$diag_dir"
 # Each spawned stage runs in its own session/process group via `setsid` so TERM/INT cleans up
 # the entire owned subtree without ever signaling the caller's process group.
 active_child_pgid=""
+launching_child=0
 cancel_requested=0
 cancel_sig=15
 terminate_child_pgid() {
@@ -81,6 +83,9 @@ on_signal() {
   local sig="$1"
   cancel_requested=1
   cancel_sig="$sig"
+  if (( launching_child )); then
+    return 0
+  fi
   if [[ -n "$active_child_pgid" ]]; then
     terminate_child_pgid "$active_child_pgid" 150
     active_child_pgid=""
@@ -96,8 +101,10 @@ run_logged() {
   if (( cancel_requested )); then
     exit $((128 + cancel_sig))
   fi
+  launching_child=1
   setsid "$@" >"$log_file" 2>&1 &
   active_child_pgid=$!
+  launching_child=0
   if (( cancel_requested )); then
     terminate_child_pgid "$active_child_pgid" 150
     active_child_pgid=""
@@ -116,8 +123,10 @@ run_isolated() {
   if (( cancel_requested )); then
     exit $((128 + cancel_sig))
   fi
+  launching_child=1
   setsid "$@" &
   active_child_pgid=$!
+  launching_child=0
   if (( cancel_requested )); then
     terminate_child_pgid "$active_child_pgid" 150
     active_child_pgid=""
@@ -201,11 +210,12 @@ try:
     v = float(sys.argv[1])
 except Exception:
     sys.exit(1)
-# Harness samples every 250 ms; summarizer requires dur >= 0.8*settle_s >= 0.25 s and >= 2 samples.
-sys.exit(0 if math.isfinite(v) and v >= 0.5 else 1)
+# Harness samples every 250 ms; worst-case phase alignment drops up to 0.5 s across both endpoints,
+# so SETTLE_S >= 2.5 guarantees observed span >= 0.8 * SETTLE_S and meets minimum sample counts.
+sys.exit(0 if math.isfinite(v) and v >= 2.5 else 1)
 PYCHK
 then
-  echo "error: SETTLE_S must be a finite number >= 0.5 (for 250 ms sampling and summarizer validation)" >&2
+  echo "error: SETTLE_S must be a finite number >= 2.5 (for 250 ms sampling phase margin and summarizer validation)" >&2
   exit 2
 fi
 

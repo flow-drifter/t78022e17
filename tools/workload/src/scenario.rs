@@ -44,7 +44,7 @@ use crate::tls;
 
 /// The harness's own version, recorded with every result (bump with any change to what a
 /// scenario does or how a figure is computed).
-pub const HARNESS: &str = "picket-workload/4";
+pub const HARNESS: &str = "picket-workload/5";
 
 /// How long the drain waits for the edge's next heartbeat (sent every 30 s).
 const HEARTBEAT_WAIT_S: f64 = 40.0;
@@ -958,20 +958,17 @@ impl Instance {
             })
     }
 
-    /// Stops `core`, signaling the resolved child PID when under a launcher, keeping the process
-    /// group guard armed throughout the awaited shutdown, and guaranteeing cleanup on every path.
+    /// Stops `core`, signaling the live resolved child PID when under a launcher, keeping the
+    /// process group guard armed throughout the awaited shutdown, and guaranteeing cleanup on every
+    /// path. Never signals a stale cached numeric PID if no live descendant is found; falls back
+    /// to launcher/process-group cleanup so a reused PID cannot be signaled.
     async fn stop_core(&mut self, wait: Duration) -> Option<StopOutcome> {
         let mut child = self.core.take()?;
         let mut guard = std::mem::replace(&mut self.core_guard, ProcessGroupGuard::new(None));
         let launcher_pid = child.id();
-        let cached_pid = self
-            .core_target_pid
-            .take()
-            .filter(|(pid, ticks)| procstat::pid_matches_instance(*pid, *ticks, "picket-core"))
-            .map(|(pid, _)| pid);
+        self.core_target_pid = None;
         let target_pid = launcher_pid
             .and_then(|root| procstat::resolve_descendant_pid(root, "picket-core"))
-            .or(cached_pid)
             .or(launcher_pid);
         let effective_wait = if target_pid != launcher_pid {
             wait.max(Duration::from_secs(120))
@@ -3198,8 +3195,7 @@ fn summary_of(meta: Meta, runs: &[RunResult]) -> Summary {
     }
 }
 
-fn write_summary(dir: &Path, s: &Summary, runs: &[RunResult]) -> Result<()> {
-    std::fs::write(dir.join("summary.json"), serde_json::to_vec_pretty(s)?)?;
+fn render_summary_md(s: &Summary, runs: &[RunResult]) -> String {
     let m = &s.meta;
     let mut md = format!("# Workload baseline: {}\n\n", m.label);
     md.push_str(&format!(
@@ -3274,7 +3270,18 @@ fn write_summary(dir: &Path, s: &Summary, runs: &[RunResult]) -> Result<()> {
         md.push('\n');
     }
     md.push_str(&report::markdown_table(&s.metrics));
-    std::fs::write(dir.join("summary.md"), md)?;
+    md
+}
+
+fn write_summary(dir: &Path, s: &Summary, runs: &[RunResult]) -> Result<()> {
+    std::fs::write(dir.join("summary.json"), serde_json::to_vec_pretty(s)?)?;
+    std::fs::write(dir.join("summary.md"), render_summary_md(s, runs))?;
+    Ok(())
+}
+
+async fn write_summary_async(dir: &Path, s: &Summary, runs: &[RunResult]) -> Result<()> {
+    tokio::fs::write(dir.join("summary.json"), serde_json::to_vec_pretty(s)?).await?;
+    tokio::fs::write(dir.join("summary.md"), render_summary_md(s, runs)).await?;
     Ok(())
 }
 
@@ -3348,6 +3355,83 @@ impl Drop for RemoveDirOnDrop {
     }
 }
 
+struct OutDirLock(PathBuf);
+impl Drop for OutDirLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+async fn acquire_out_dir_lock(dir: &Path) -> Result<OutDirLock> {
+    let lock_path = dir.join(".run.lock");
+    let mut f = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+        .await
+        .with_context(|| {
+            format!(
+                "another picket-workload writer holds {} (concurrent runs into the same --out are not allowed)",
+                lock_path.display()
+            )
+        })?;
+    let _ = tokio::io::AsyncWriteExt::write_all(&mut f, format!("{}\n", std::process::id()).as_bytes()).await;
+    Ok(OutDirLock(lock_path))
+}
+
+async fn rollback_staged_publish(
+    out_dir: &Path,
+    backup_dir: &Path,
+    installed: &[String],
+    backed_up: &[String],
+) {
+    for fname in installed.iter().rev() {
+        let _ = tokio::fs::remove_file(out_dir.join(fname)).await;
+    }
+    for fname in backed_up.iter().rev() {
+        let _ = tokio::fs::rename(backup_dir.join(fname), out_dir.join(fname)).await;
+    }
+}
+
+/// Atomically installs a staged generation (`run-*.json`, `summary.json`, `summary.md`) into
+/// `out_dir`, backing up any replaced files first and rolling back completely on any failure so
+/// the previous campaign remains intact and readable.
+async fn publish_staged_generation(out_dir: &Path, stage_dir: &Path, filenames: &[String]) -> Result<()> {
+    let mut existing: Vec<String> = Vec::new();
+    for fname in filenames {
+        let dst = out_dir.join(fname);
+        match tokio::fs::symlink_metadata(&dst).await {
+            Ok(meta) => {
+                if meta.is_dir() {
+                    bail!("refusing to publish over directory {}", dst.display());
+                }
+                existing.push(fname.clone());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("inspecting {}", dst.display())),
+        }
+    }
+    let backup_dir = stage_dir.join("backup");
+    tokio::fs::create_dir_all(&backup_dir).await?;
+    let mut backed_up: Vec<String> = Vec::new();
+    for fname in &existing {
+        if let Err(e) = tokio::fs::rename(out_dir.join(fname), backup_dir.join(fname)).await {
+            rollback_staged_publish(out_dir, &backup_dir, &[], &backed_up).await;
+            return Err(e).with_context(|| format!("backing up {fname}"));
+        }
+        backed_up.push(fname.clone());
+    }
+    let mut installed: Vec<String> = Vec::new();
+    for fname in filenames {
+        if let Err(e) = tokio::fs::rename(stage_dir.join(fname), out_dir.join(fname)).await {
+            rollback_staged_publish(out_dir, &backup_dir, &installed, &backed_up).await;
+            return Err(e).with_context(|| format!("publishing {fname}"));
+        }
+        installed.push(fname.clone());
+    }
+    Ok(())
+}
+
 pub fn summarize_dir(dir: &Path) -> Result<()> {
     let s: Summary = serde_json::from_str(&std::fs::read_to_string(dir.join("summary.json"))?)?;
     let runs = read_runs(dir)?;
@@ -3361,7 +3445,8 @@ pub async fn run(args: RunArgs) -> Result<()> {
     if let Some(rate) = args.rate {
         p.rate_qps = rate;
     }
-    std::fs::create_dir_all(&args.out)?;
+    tokio::fs::create_dir_all(&args.out).await?;
+    let _out_lock = acquire_out_dir_lock(&args.out).await?;
     let work_root = args.work_dir.clone().unwrap_or_else(|| args.out.join("work"));
     let mix = Mix::default();
     let churn = p.churn_changes * p.churn_rules;
@@ -3457,17 +3542,21 @@ pub async fn run(args: RunArgs) -> Result<()> {
     if !args.keep_work {
         let _ = std::fs::remove_dir(&work_root);
     }
-    // Validate the complete combined set (retained + newly staged) before committing any file.
+    // Validate the complete combined set (retained + newly staged) and write the staged summary
+    // before publishing the entire generation transactionally with rollback on any error.
     let mut combined = retained;
     combined.extend(staged_runs.iter().map(|(_, r)| r.clone()));
     combined.sort_by_key(|r| r.repeat);
     verify_run_binding(&meta, &combined, false)?;
-    for (rep, _) in &staged_runs {
-        let fname = format!("run-{rep}.json");
-        tokio::fs::rename(stage_dir.join(&fname), args.out.join(&fname)).await?;
-    }
     let s = summary_of(meta, &combined);
-    write_summary(&args.out, &s, &combined)?;
+    write_summary_async(&stage_dir, &s, &combined).await?;
+    let mut publish_names: Vec<String> = staged_runs
+        .iter()
+        .map(|(rep, _)| format!("run-{rep}.json"))
+        .collect();
+    publish_names.push("summary.json".into());
+    publish_names.push("summary.md".into());
+    publish_staged_generation(&args.out, &stage_dir, &publish_names).await?;
     eprintln!("wrote summary.md ({} runs)", combined.len());
     Ok(())
 }
@@ -4860,6 +4949,104 @@ mod tests {
             assert!(
                 wait_pgid_gone(pg4, Duration::from_secs(2)).await,
                 "cancelling stop_core mid-await must still clean up the entire process group"
+            );
+        });
+    }
+
+    #[test]
+    fn out_dir_lock_and_staged_publish_rollback_preserve_previous_generation() {
+        let dir = exclusive_runtime_dir().unwrap();
+        let out_dir = dir.0.join("out");
+        let stage_dir = out_dir.join(".staging-test");
+        std::fs::create_dir_all(&stage_dir).unwrap();
+        std::fs::write(out_dir.join("run-1.json"), "old-run-1").unwrap();
+        std::fs::write(out_dir.join("summary.json"), "old-summary").unwrap();
+
+        let rt = test_runtime();
+        rt.block_on(async {
+            // Concurrent lock acquisition fails while first lock is held, then succeeds after drop.
+            let lock = acquire_out_dir_lock(&out_dir).await.unwrap();
+            assert!(acquire_out_dir_lock(&out_dir).await.is_err());
+            drop(lock);
+            let _lock2 = acquire_out_dir_lock(&out_dir).await.unwrap();
+
+            // Mid-commit failure (missing 2nd staged file) rolls back already-renamed run-1.json.
+            tokio::fs::write(stage_dir.join("run-1.json"), "new-run-1")
+                .await
+                .unwrap();
+            let names = vec!["run-1.json".into(), "summary.json".into()];
+            assert!(
+                publish_staged_generation(&out_dir, &stage_dir, &names)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                tokio::fs::read_to_string(out_dir.join("run-1.json"))
+                    .await
+                    .unwrap(),
+                "old-run-1"
+            );
+            assert_eq!(
+                tokio::fs::read_to_string(out_dir.join("summary.json"))
+                    .await
+                    .unwrap(),
+                "old-summary"
+            );
+
+            // Destination directory causes pre-flight rejection without altering existing files.
+            tokio::fs::create_dir_all(out_dir.join("run-2.json"))
+                .await
+                .unwrap();
+            tokio::fs::write(stage_dir.join("run-1.json"), "new-run-1")
+                .await
+                .unwrap();
+            tokio::fs::write(stage_dir.join("run-2.json"), "new-run-2")
+                .await
+                .unwrap();
+            tokio::fs::write(stage_dir.join("summary.json"), "new-summary")
+                .await
+                .unwrap();
+            let names2 = vec!["run-1.json".into(), "run-2.json".into(), "summary.json".into()];
+            assert!(
+                publish_staged_generation(&out_dir, &stage_dir, &names2)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                tokio::fs::read_to_string(out_dir.join("run-1.json"))
+                    .await
+                    .unwrap(),
+                "old-run-1"
+            );
+            assert_eq!(
+                tokio::fs::read_to_string(out_dir.join("summary.json"))
+                    .await
+                    .unwrap(),
+                "old-summary"
+            );
+
+            // Clean generation publish succeeds atomically.
+            tokio::fs::remove_dir(out_dir.join("run-2.json")).await.unwrap();
+            publish_staged_generation(&out_dir, &stage_dir, &names2)
+                .await
+                .unwrap();
+            assert_eq!(
+                tokio::fs::read_to_string(out_dir.join("run-1.json"))
+                    .await
+                    .unwrap(),
+                "new-run-1"
+            );
+            assert_eq!(
+                tokio::fs::read_to_string(out_dir.join("run-2.json"))
+                    .await
+                    .unwrap(),
+                "new-run-2"
+            );
+            assert_eq!(
+                tokio::fs::read_to_string(out_dir.join("summary.json"))
+                    .await
+                    .unwrap(),
+                "new-summary"
             );
         });
     }

@@ -117,13 +117,14 @@ fn run_compare(base: &std::path::Path, new: &std::path::Path, out: Option<&std::
         n.runs,
         n.meta.profile.name
     );
+    let profiles_differ = serde_json::to_value(&b.meta.profile)? != serde_json::to_value(&n.meta.profile)?;
     if b.meta.harness != n.meta.harness
-        || b.meta.profile.name != n.meta.profile.name
+        || profiles_differ
         || b.meta.inputs != n.meta.inputs
         || (b.meta.settle_s - n.meta.settle_s).abs() > 1e-6
     {
         md.push_str(&format!(
-            "**Warning:** the two summaries used different harness versions ({} and {}), profiles, inputs, or settle durations ({:.3}s and {:.3}s); differences may not be the build's.\n\n",
+            "**Warning:** the two summaries used different harness versions ({} and {}), effective profiles, inputs, or settle durations ({:.3}s and {:.3}s); differences may not be the build's.\n\n",
             b.meta.harness, n.meta.harness, b.meta.settle_s, n.meta.settle_s
         ));
     }

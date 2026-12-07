@@ -68,6 +68,7 @@ fi
 # Each long-running child runs in its own session/process group via `setsid` so TERM/INT cleans
 # up the child and ALL descendants without ever signaling the caller's process group.
 active_child_pgid=""
+launching_child=0
 cancel_requested=0
 cancel_sig=15
 terminate_child_pgid() {
@@ -100,6 +101,9 @@ on_signal_baseline() {
   local sig="$1"
   cancel_requested=1
   cancel_sig="$sig"
+  if (( launching_child )); then
+    return 0
+  fi
   if [[ -n "$active_child_pgid" ]]; then
     terminate_child_pgid "$active_child_pgid" 100
     active_child_pgid=""
@@ -114,8 +118,10 @@ run_child() {
   if (( cancel_requested )); then
     exit $((128 + cancel_sig))
   fi
+  launching_child=1
   setsid "$@" &
   active_child_pgid=$!
+  launching_child=0
   if (( cancel_requested )); then
     terminate_child_pgid "$active_child_pgid" 100
     active_child_pgid=""

@@ -1036,7 +1036,14 @@ def supervise_heaptrack(
     return _HeaptrackSupervisor(prof_dir, preload_lib, raw_comp_bin, core_cmd, comp_flush_timeout_s).run()
 
 
-def _resolve_under_campaign(raw: str, campaign_root: Path | None, *, fallback_safe: bool = False) -> Path:
+def _resolve_under_campaign(
+    raw: str,
+    campaign_root: Path | None,
+    *,
+    fallback_safe: bool = False,
+    allow_system: bool = False,
+    allow_tmp_parent: bool = False,
+) -> Path:
     if not raw or "\x00" in raw:
         raise ValueError("invalid path argument")
     if campaign_root is not None:
@@ -1045,7 +1052,7 @@ def _resolve_under_campaign(raw: str, campaign_root: Path | None, *, fallback_sa
             return cand
         if not fallback_safe:
             raise ValueError("refusing path outside campaign root")
-    return _resolve_safe_path(raw)
+    return _resolve_safe_path(raw, allow_system=allow_system, allow_tmp_parent=allow_tmp_parent)
 
 
 def cmd_supervise_heaptrack(args: argparse.Namespace) -> int:
@@ -2424,9 +2431,16 @@ def _ht_run_trace_stages(
 
 def cmd_finalize_heaptrack(args: argparse.Namespace) -> int:
     """Verify raw recorder/compressor, lowercase `x` exe digest, interpret+compress, and print."""
-    ht_work = _resolve_safe_path(args.ht_work)
-    ht_dir = _resolve_safe_path(args.ht_dir)
-    core_bin = _resolve_safe_path(args.core_bin, allow_system=True) if args.core_bin else None
+    scratch_root = _resolve_safe_path(args.scratch_root, allow_tmp_parent=True) if args.scratch_root else None
+    ht_work = _resolve_under_campaign(args.ht_work, scratch_root, fallback_safe=True, allow_tmp_parent=True)
+    ht_dir = _resolve_safe_path(args.ht_dir, allow_tmp_parent=True)
+    core_bin = (
+        _resolve_under_campaign(
+            args.core_bin, scratch_root, fallback_safe=True, allow_system=True, allow_tmp_parent=True
+        )
+        if args.core_bin
+        else None
+    )
     settle_s = float(args.settle_s)
     doc: dict[str, Any] = {
         "requested": True,
