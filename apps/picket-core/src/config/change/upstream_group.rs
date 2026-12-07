@@ -23,6 +23,8 @@ pub(crate) struct UpstreamGroup;
 
 impl Handler for UpstreamGroup {
     const KIND: EntityKind = EntityKind::UpstreamGroup;
+    // A group's route, or a zone selecting a routed group, needs edges that run routes (#66).
+    const EDGE_MODULES: bool = true;
     type Def = UpstreamGroupDef;
     const PRESETS: bool = true;
 

@@ -204,8 +204,8 @@ pub(crate) trait Handler {
     const KIND: EntityKind;
     /// The definition a save decodes to and the model holds.
     type Def;
-    /// Saves and deletes are checked against the edges' reported lookup modules
-    /// ([`edge_module_issues`]).
+    /// Saves and deletes are checked against what the edges reported: their lookup modules and
+    /// whether they run proxy routes ([`edge_module_issues`]).
     const EDGE_MODULES: bool = false;
     /// Saves are checked against the preset they name ([`validate::preset_issues`]).
     const PRESETS: bool = false;

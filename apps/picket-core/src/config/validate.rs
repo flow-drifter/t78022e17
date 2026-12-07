@@ -2230,7 +2230,12 @@ fn group_route_rules(m: &Model, o: &mut Out) {
 /// A lookup provider's own routes: its `dns_group` and its `proxy`, an HTTP module's only.
 fn provider_route_rules(m: &Model, o: &mut Out) {
     for (id, p) in &m.lookup_providers {
+        let dns = p.module == picket_lookup::modules::dns::ID;
+        // A `dns` provider's own `dns_group` and `proxy` route nothing (#66): only that it has
+        // them is reported, never what they name, so a field kept from an earlier release
+        // doesn't stop the group or the proxy it names from being edited or deleted.
         if let Some(g) = &p.dns_group
+            && !dns
             && !m.upstream_groups.contains_key(g)
         {
             o.err(
@@ -2243,7 +2248,7 @@ fn provider_route_rules(m: &Model, o: &mut Out) {
         }
         // A `dns` provider asks its servers' group: a DNS group for HTTP host names is for an
         // HTTP module only, as its own proxy is.
-        if p.module == picket_lookup::modules::dns::ID && p.dns_group.is_some() {
+        if dns && p.dns_group.is_some() {
             o.err(
                 "lookup_provider",
                 id,
@@ -2256,9 +2261,7 @@ fn provider_route_rules(m: &Model, o: &mut Out) {
             dns_group_rules(m, o, id, g);
         }
         let Some(pid) = &p.proxy else { continue };
-        if !m.proxies.contains_key(pid) {
-            unknown_proxy(o, "lookup_provider", id);
-        } else if p.module == picket_lookup::modules::dns::ID {
+        if dns {
             o.err(
                 "lookup_provider",
                 id,
@@ -2266,6 +2269,8 @@ fn provider_route_rules(m: &Model, o: &mut Out) {
                 "proxy_not_http",
                 "a `dns` provider's queries follow its upstream group's route; only an HTTP module takes a proxy".into(),
             );
+        } else if !m.proxies.contains_key(pid) {
+            unknown_proxy(o, "lookup_provider", id);
         }
     }
 }
@@ -2384,7 +2389,7 @@ fn core_route_rules(m: &Model, o: &mut Out) {
         )
     };
     for (id, p) in &m.lookup_providers {
-        if let Some(pid) = p.proxy.as_deref().filter(|pid| !from_core(pid)) {
+        if let Some(pid) = super::shared::provider_proxy(p).filter(|pid| !from_core(pid)) {
             o.err(
                 "lookup_provider",
                 id,

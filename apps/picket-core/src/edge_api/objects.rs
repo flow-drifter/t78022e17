@@ -244,6 +244,21 @@ async fn resolve(state: &SharedState, peer: &EdgePeer, key: &str) -> Result<Obje
                     (Bytes::from(b), at)
                 }
             };
+            // A routed config is never served by name to an edge whose report lacks
+            // `proxy_routes`, as its manifest isn't (#66): it would connect directly.
+            if config {
+                let parsed: picket_api::EdgeConfig =
+                    serde_json::from_slice(&bytes).map_err(|_| Miss::Internal)?;
+                let refused = state
+                    .edges
+                    .publisher
+                    .config_refusal(state, &peer.edge_id, &parsed)
+                    .await
+                    .map_err(|_| Miss::Internal)?;
+                if refused.is_some() {
+                    return Err(Miss::Incompatible);
+                }
+            }
             Ok(Object {
                 source: Source::Memory(bytes),
                 etag: id.to_string(),

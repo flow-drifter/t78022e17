@@ -909,6 +909,26 @@ impl Publisher {
         Ok(())
     }
 
+    /// Why `edge` isn't served `config` by name (`objects/configs/<fp>/<id>.json`): a routed
+    /// config to an edge whose report lacks `proxy_routes`, as [`Self::current_or_render`]
+    /// refuses it (#66). `None`: it may be served.
+    pub async fn config_refusal(
+        &self,
+        state: &SharedState,
+        edge: &str,
+        config: &EdgeConfig,
+    ) -> CoreResult<Option<String>> {
+        if super::render::route_need(config).is_none() {
+            return Ok(None);
+        }
+        let id = edge.to_owned();
+        let hello = state
+            .db
+            .read(move |c| crate::config::store::lookup_report(c, &id, None))
+            .await?;
+        Ok(route_refusal(edge, config, hello.as_ref()))
+    }
+
     /// What core serves `edge`, rendering it first if core holds none yet.
     pub async fn current_or_render(&self, state: &SharedState, edge: &str) -> CoreResult<Arc<Published>> {
         if self.current(edge).is_none() {
@@ -927,15 +947,8 @@ impl Publisher {
             .db
             .read(move |c| crate::config::store::lookup_report(c, &id, None))
             .await?;
-        if let Some(needs) = super::render::route_need(&published.config)
-            && !super::render::supports_feature(
-                hello.as_ref().map(|h| h.features.as_slice()),
-                picket_api::session::feature::PROXY_ROUTES,
-            )
-        {
-            return Err(CoreError::Conflict(format!(
-                "edge {edge:?} doesn't run proxy routes, which {needs} needs"
-            )));
+        if let Some(why) = route_refusal(edge, &published.config, hello.as_ref()) {
+            return Err(CoreError::Conflict(why));
         }
         let reported = hello.as_ref().map(|h| h.lookup_modules.as_slice());
         for (id, provider) in &published.config.lookup_providers {
@@ -1234,6 +1247,21 @@ pub struct SharedInputs {
     pub release: Option<crate::edges::render::ReleaseInput>,
     /// The LAN CA's current root (`EdgeConfig.lanca_root`, core.md §11).
     pub lanca_root: String,
+}
+
+/// Why `config` isn't served to `edge` whose key-matched report is `hello`: it needs
+/// `proxy_routes` (a proxy, or a provider's chosen DNS group) and the edge doesn't report it.
+fn route_refusal(
+    edge: &str,
+    config: &EdgeConfig,
+    hello: Option<&crate::edges::hub::HelloInfo>,
+) -> Option<String> {
+    let needs = super::render::route_need(config)?;
+    (!super::render::supports_feature(
+        hello.map(|h| h.features.as_slice()),
+        picket_api::session::feature::PROXY_ROUTES,
+    ))
+    .then(|| format!("edge {edge:?} doesn't run proxy routes, which {needs} needs"))
 }
 
 impl SharedInputs {

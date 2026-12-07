@@ -314,7 +314,23 @@ pub fn edge_dns_group(provider: &crate::config::model::LookupProviderDef) -> Opt
 /// provider's explicit DNS group. A release without the feature would ignore either and connect
 /// directly, or resolve through its default group. `None`: every release runs `cfg` as meant.
 pub fn route_need(cfg: &EdgeConfig) -> Option<String> {
-    if let Some(proxy) = cfg.proxies.keys().next() {
+    // The route references themselves, not only the proxies sent with them: one naming a proxy
+    // the config lacks (an unreadable stored route, say) must fail closed on such an edge too.
+    let referenced = cfg
+        .proxies
+        .keys()
+        .map(String::as_str)
+        .chain(cfg.upstream_groups.values().filter_map(|g| g.proxy.as_deref()))
+        .chain(cfg.lookup_providers.values().filter_map(|p| p.proxy.as_deref()))
+        .chain(cfg.lookup_providers.values().filter_map(|p| {
+            p.config
+                .get("servers")?
+                .as_array()?
+                .iter()
+                .find_map(|s| s.get("proxy")?.as_str())
+        }))
+        .next();
+    if let Some(proxy) = referenced {
         return Some(format!("proxy {proxy:?}"));
     }
     cfg.lookup_providers.iter().find_map(|(id, p)| {

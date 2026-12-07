@@ -60,10 +60,12 @@ impl Handler for Proxy {
             ),
             named(
                 "lookup providers",
+                // A `dns` provider's `proxy` kept from an earlier release routes nothing
+                // (#66): it doesn't hold the proxy.
                 before
                     .lookup_providers
                     .values()
-                    .filter(|p| uses(&p.proxy))
+                    .filter(|p| crate::config::shared::provider_proxy(p) == Some(id))
                     .map(|p| p.id.as_str())
                     .collect(),
             ),

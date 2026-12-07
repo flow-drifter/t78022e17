@@ -339,10 +339,16 @@ pub fn edges(m: &Model) -> Vec<Edge> {
         if let Some(t) = &p.trust_store {
             push(K::LookupProvider, id, "trust_store", "trust", K::TrustStore, t);
         }
-        if let Some(proxy) = &p.proxy {
+        // A `dns` provider's `proxy` and `dns_group` kept from an earlier release route
+        // nothing (#66): neither holds the proxy or the group.
+        if let Some(proxy) = super::shared::provider_proxy(p) {
             push(K::LookupProvider, id, "proxy", "proxy", K::Proxy, proxy);
         }
-        if let Some(g) = &p.dns_group {
+        if let Some(g) = p
+            .dns_group
+            .as_ref()
+            .filter(|_| p.module != picket_lookup::modules::dns::ID)
+        {
             push(
                 K::LookupProvider,
                 id,

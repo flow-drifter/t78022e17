@@ -18,6 +18,8 @@ pub(crate) struct ForwardZone;
 
 impl Handler for ForwardZone {
     const KIND: EntityKind = EntityKind::ForwardZone;
+    // A group's route, or a zone selecting a routed group, needs edges that run routes (#66).
+    const EDGE_MODULES: bool = true;
     type Def = ForwardZoneDef;
 
     fn decode(_m: &Model, body: Value, _cx: &mut Decode) -> CoreResult<ForwardZoneDef> {
