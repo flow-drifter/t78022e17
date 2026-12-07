@@ -1,0 +1,105 @@
+//! Lookup providers (providers.md): services asked about names. Live defaults (#12): the body
+//! is the provider's intent ([`live`]). What it sends is stored as overrides (a field it leaves
+//! out inherits; a full object overrides every field); the definition is resolved from the code
+//! defaults, the preset it names and those overrides.
+//!
+//! - **Validation.** The intent resolves against its module and preset. Saves are checked
+//!   against that preset ([`Handler::PRESETS`]); saves and deletes against the lookup modules
+//!   the edges report ([`Handler::EDGE_MODULES`]). The cache generation and the last self-test
+//!   are core's.
+//! - **Storage.** The `lookup_providers` row. A delete takes its queue items, verdicts and
+//!   blocks (providers.md §4).
+//! - **Sets off.** A save with **Clear cached verdicts** (`clear_cached_verdicts=true`) moves
+//!   the cache generation on and deletes the provider's verdicts and blocks ([`SetOff::VerdictsCleared`]).
+//!   The publisher rebuilds the set if a profile attaches this provider `before_answer`.
+//!   The configuration objects of the edges that run it
+//!   follow from the model ([`crate::edges::effects`]).
+
+use anyhow::Result;
+use rusqlite::Transaction;
+use serde_json::Value;
+
+use super::{Cascade, Decode, Handler, SetOff, object, unresolved};
+use crate::config::live;
+use crate::config::model::{EntityKind, LookupProviderDef, Model};
+use crate::config::store::write_provider;
+use crate::error::CoreResult;
+
+pub(crate) struct LookupProvider;
+
+impl Handler for LookupProvider {
+    const KIND: EntityKind = EntityKind::LookupProvider;
+    type Def = LookupProviderDef;
+    const EDGE_MODULES: bool = true;
+    const PRESETS: bool = true;
+
+    fn decode(m: &Model, body: Value, _cx: &mut Decode) -> CoreResult<LookupProviderDef> {
+        let (managed, stored) = live::split(&body);
+        object(Self::KIND, &body)?;
+        Ok(live::resolve(&m.modules, &managed, &stored)
+            .map_err(|e| unresolved(&e))?
+            .0)
+    }
+
+    fn id(def: &mut LookupProviderDef) -> &mut String {
+        &mut def.id
+    }
+
+    fn store(m: &mut Model, id: &str, mut p: LookupProviderDef, cx: &mut Decode) -> CoreResult<()> {
+        match m.lookup_providers.get(id) {
+            None => p.cache_generation = picket_api::ids::new_id64(),
+            Some(old) => {
+                // providers.md §4: **Clear cached verdicts on save**. Only an explicit `true`
+                // clears (#189): a save that doesn't ask keeps the verdicts, a config change
+                // included, so what the form shows (unticked, its option left out) is what
+                // the save does. Proposing the tick when the config changed is the form's.
+                p.cache_generation = if cx.opts.clear_cached_verdicts == Some(true) {
+                    picket_api::ids::new_id64()
+                } else {
+                    old.cache_generation.clone()
+                };
+                p.last_self_test = old.last_self_test.clone();
+            }
+        }
+        m.lookup_providers.insert(id.into(), p);
+        Ok(())
+    }
+
+    fn remove(m: &mut Model, id: &str, _cascade: &mut Cascade) {
+        m.lookup_providers.remove(id);
+    }
+
+    fn write(tx: &Transaction<'_>, m: &Model, id: &str) -> Result<()> {
+        write_provider(tx, &m.lookup_providers[id])
+    }
+
+    fn persist(
+        tx: &Transaction<'_>,
+        before: &Model,
+        after: &Model,
+        id: &str,
+        set_off: &mut Vec<SetOff>,
+    ) -> Result<()> {
+        let p = &after.lookup_providers[id];
+        write_provider(tx, p)?;
+        if let Some(old) = before.lookup_providers.get(id)
+            && old.cache_generation != p.cache_generation
+        {
+            // A generation change deletes verdicts and tombstones alike (core.md §7), and the
+            // Blocks kept for alerts (providers.md §4: an old generation is never used).
+            tx.execute("DELETE FROM lookup_verdicts WHERE provider_id = ?1", [id])?;
+            tx.execute("DELETE FROM lookup_blocks WHERE provider_id = ?1", [id])?;
+            set_off.push(SetOff::VerdictsCleared(id.into()));
+        }
+        Ok(())
+    }
+
+    fn delete_rows(tx: &Transaction<'_>, id: &str) -> Result<()> {
+        // providers.md §4: deleting a provider deletes its queue items and verdicts.
+        tx.execute("DELETE FROM lookup_providers WHERE id = ?1", [id])?;
+        tx.execute("DELETE FROM lookup_queue WHERE provider_id = ?1", [id])?;
+        tx.execute("DELETE FROM lookup_verdicts WHERE provider_id = ?1", [id])?;
+        tx.execute("DELETE FROM lookup_blocks WHERE provider_id = ?1", [id])?;
+        Ok(())
+    }
+}
