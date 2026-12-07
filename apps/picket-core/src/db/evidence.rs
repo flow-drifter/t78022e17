@@ -68,6 +68,10 @@ pub fn committed(path: &Path) -> Result<Committed> {
 /// [`committed`], with `extra` workspaces for recovery stand-ins tried after the usual ones (an
 /// offline backup offers the directory it writes to).
 pub fn committed_using(path: &Path, extra: &[PathBuf]) -> Result<Committed> {
+    // Scratch names are keyed on what the data directory's lock covers, before the file is
+    // resolved: two data directories, each locked by its own check, never share a key even when
+    // their databases link to one file.
+    let prefix = scratch_prefix(&lock_key(path));
     let resolved = match std::fs::canonicalize(path) {
         Ok(p) => p,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
@@ -75,7 +79,7 @@ pub fn committed_using(path: &Path, extra: &[PathBuf]) -> Result<Committed> {
     };
     let path = resolved.as_path();
     // What a check of this database left when it was stopped part way goes first.
-    Scratch::sweep(path, extra);
+    Scratch::sweep(&prefix, path, extra);
     let [wal, _shm, journal] = side_files(path);
     let (wal_len, journal_len) = (side_len(&wal)?, side_len(&journal)?);
     if wal_len == Some(u64::MAX) || journal_len == Some(u64::MAX) {
@@ -108,7 +112,14 @@ pub fn committed_using(path: &Path, extra: &[PathBuf]) -> Result<Committed> {
         });
     }
     if evidence {
-        return recovered(path, meta.len(), wal.as_deref(), journal.as_deref(), extra);
+        return recovered(
+            &prefix,
+            path,
+            meta.len(),
+            wal.as_deref(),
+            journal.as_deref(),
+            extra,
+        );
     }
     if meta.len() < HEADER_LEN {
         return Ok(Committed::NotDatabase("is too short to be a database".into()));
@@ -209,6 +220,7 @@ pub fn is_corruption(e: &rusqlite::Error) -> bool {
 /// page. Costs, all explicit and only after a crash: 64 KiB written; the journal read and
 /// written; the WAL read once by SQLite's recovery (as `Db::open` reads it again afterwards).
 fn recovered(
+    prefix: &str,
     path: &Path,
     main_len: u64,
     wal: Option<&Path>,
@@ -220,7 +232,7 @@ fn recovered(
     // than SQLite takes) removes it and the next is tried.
     let mut last = None;
     for base in Scratch::workspaces(path, extra) {
-        let scratch = match Scratch::prepare_in(&base, path, main_len, wal, journal) {
+        let scratch = match Scratch::prepare_in(&base, prefix, path, main_len, wal, journal) {
             Ok(scratch) => scratch,
             Err(e) => {
                 last = Some(e);
@@ -281,19 +293,18 @@ struct Scratch {
 }
 
 impl Scratch {
-    /// Removes the private directories a check of the database at `db` left in its workspaces
-    /// when the process was stopped part way (a crash, a kill): `Drop` never ran, and the system's
-    /// temporary directory or a backup's output directory is not cleaned at start. Only this
-    /// database's ([`scratch_prefix`]), and safely: every check runs under the data directory's
-    /// lock, so no other check of it can be using them.
-    fn sweep(db: &Path, extra: &[PathBuf]) {
-        let prefix = scratch_prefix(db);
+    /// Removes the private directories named `prefix` ([`scratch_prefix`]) that a check of the
+    /// database at `db` left in its workspaces when the process was stopped part way (a crash, a
+    /// kill): `Drop` never ran, and the system's temporary directory or a backup's output
+    /// directory is not cleaned at start. Safely: the prefix belongs to one data directory, and
+    /// every check runs under that directory's lock, so no other check can be using them.
+    fn sweep(prefix: &str, db: &Path, extra: &[PathBuf]) {
         for base in Self::workspaces(db, extra) {
             let Ok(entries) = std::fs::read_dir(&base) else {
                 continue;
             };
             for e in entries.flatten() {
-                if e.file_name().to_str().is_some_and(|n| n.starts_with(&prefix))
+                if e.file_name().to_str().is_some_and(|n| n.starts_with(prefix))
                     && e.file_type().is_ok_and(|t| t.is_dir())
                 {
                     #[expect(clippy::let_underscore_must_use, reason = "best-effort scratch cleanup")]
@@ -322,13 +333,14 @@ impl Scratch {
     /// no journal and a link can be made, else copied.
     fn prepare_in(
         base: &Path,
+        prefix: &str,
         db: &Path,
         main_len: u64,
         wal: Option<&Path>,
         journal: Option<&Path>,
     ) -> Result<Self> {
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-        let dir = base.join(format!("{}{}", scratch_prefix(db), crate::util::random_hex(8)));
+        let dir = base.join(format!("{prefix}{}", crate::util::random_hex(8)));
         std::fs::DirBuilder::new()
             .mode(0o700)
             .create(&dir)
@@ -372,13 +384,28 @@ impl Drop for Scratch {
     }
 }
 
-/// The name every private directory of a check of the database at `db` starts with: a hash of
-/// its (resolved) path, so a check removes what an interrupted check of the same database left
+/// The name every private directory of a check keyed `key` ([`lock_key`]) starts with: a hash of
+/// it, so a check removes what an interrupted check under the same lock left
 /// ([`Scratch::sweep`]) and never another's.
-pub(crate) fn scratch_prefix(db: &Path) -> String {
+pub(crate) fn scratch_prefix(key: &Path) -> String {
     use std::os::unix::ffi::OsStrExt;
-    let hash = blake3::hash(db.as_os_str().as_bytes());
+    let hash = blake3::hash(key.as_os_str().as_bytes());
     format!(".db-check-{}-", &hash.to_hex()[..16])
+}
+
+/// What the data directory's lock covers for the database at `path`: its directory resolved (a
+/// symlinked data directory is the directory it links to, the one the lock is taken on) with
+/// the file's own name, not the file it may link to. Two separately locked data directories
+/// whose databases link to one file get different keys.
+pub(crate) fn lock_key(path: &Path) -> PathBuf {
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    match (std::fs::canonicalize(dir), path.file_name()) {
+        (Ok(dir), Some(name)) => dir.join(name),
+        _ => path.to_path_buf(),
+    }
 }
 
 /// Fails the preparation of stand-ins in one workspace, after its directory is made (tests).

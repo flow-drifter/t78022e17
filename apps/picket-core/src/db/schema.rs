@@ -3587,8 +3587,7 @@ mod tests {
         let tmp = d.path().join("tmp");
         std::fs::create_dir(&tmp).unwrap();
         let out = tempfile::tempdir().unwrap();
-        let resolved = std::fs::canonicalize(&core.path).unwrap();
-        let prefix = evidence::scratch_prefix(&resolved);
+        let prefix = evidence::scratch_prefix(&evidence::lock_key(&core.path));
         let mut left = Vec::new();
         for base in [tmp.clone(), std::env::temp_dir(), out.path().to_path_buf()] {
             let stale = base.join(format!("{prefix}0123456789abcdef"));
@@ -3606,5 +3605,54 @@ mod tests {
             assert!(!stale.try_exists().unwrap(), "{} removed", stale.display());
         }
         assert!(other.try_exists().unwrap(), "another database's is left alone");
+    }
+
+    /// CodeRabbit review: two separately locked data directories whose `core.db` link to one
+    /// file don't share scratch names. A check under one directory's lock leaves the other's
+    /// private directory (possibly in use by that directory's check) alone, and still removes
+    /// what an interrupted check under its own lock left; the other's check removes its own.
+    #[test]
+    fn linked_databases_in_separately_locked_directories_keep_their_scratch() {
+        let target_dir = tempfile::tempdir().unwrap();
+        let (core, _) = fresh(target_dir.path());
+        let (main, wal) = wal_fixture(
+            &core,
+            &format!("{CORE_SQL}; PRAGMA user_version = {};", CORE.version),
+        );
+        std::fs::write(&core.path, main).unwrap();
+        std::fs::write(&side_files(&core.path)[0], wal).unwrap();
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a_db, b_db) = (a.path().join("core.db"), b.path().join("core.db"));
+        for link in [&a_db, &b_db] {
+            std::os::unix::fs::symlink(&core.path, link).unwrap();
+        }
+        let shared = tempfile::tempdir().unwrap();
+        let (a_prefix, b_prefix) = (
+            evidence::scratch_prefix(&evidence::lock_key(&a_db)),
+            evidence::scratch_prefix(&evidence::lock_key(&b_db)),
+        );
+        assert_ne!(a_prefix, b_prefix, "separate locks, separate names");
+        let a_live = shared.path().join(format!("{a_prefix}0123456789abcdef"));
+        let b_left = shared.path().join(format!("{b_prefix}0123456789abcdef"));
+        for dir in [&a_live, &b_left] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::write(dir.join("db"), b"private pages").unwrap();
+        }
+        // B's check, which recovers the shared WAL in a stand-in, under B's lock only.
+        assert_eq!(
+            evidence::committed_using(&b_db, &[shared.path().to_path_buf()]).unwrap(),
+            evidence::Committed::Version(CORE.version)
+        );
+        assert!(
+            a_live.join("db").try_exists().unwrap(),
+            "A's workspace is left alone"
+        );
+        assert!(
+            !b_left.try_exists().unwrap(),
+            "B's abandoned workspace is removed"
+        );
+        // A's next check removes A's own, once A's lock is its own again.
+        evidence::committed_using(&a_db, &[shared.path().to_path_buf()]).unwrap();
+        assert!(!a_live.try_exists().unwrap());
     }
 }
