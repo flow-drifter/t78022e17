@@ -287,6 +287,8 @@ pub struct FakeState {
     pub list_header_override: BTreeMap<String, SetHeader>,
     /// Sets whose control-path adds and deletes fail with a netlink timeout.
     pub ctl_write_fail: Vec<String>,
+    /// Sets whose control-path adds (only) fail with a netlink timeout.
+    pub ctl_add_fail: Vec<String>,
 }
 
 pub struct FakeBackend {
@@ -338,6 +340,7 @@ impl FakeBackend {
                 list_fail: Vec::new(),
                 list_header_override: BTreeMap::new(),
                 ctl_write_fail: Vec::new(),
+                ctl_add_fail: Vec::new(),
             }),
             gate: Arc::new((Mutex::new(None), Condvar::new())),
             probe_hang: AtomicBool::new(false),
@@ -510,11 +513,15 @@ impl FakeBackend {
             .collect()
     }
 
-    /// The timeouts a control-path write to a set in `ctl_write_fail` ends in; nothing is changed.
-    fn ctl_write_refused(&self, ops: &[SetOp]) -> Option<Vec<Result<(), IpsetError>>> {
+    /// The timeouts a control-path write to a set in `ctl_write_fail` (or, for adds,
+    /// `ctl_add_fail`) ends in; nothing is changed.
+    fn ctl_write_refused(&self, ops: &[SetOp], add: bool) -> Option<Vec<Result<(), IpsetError>>> {
         let st = self.st();
+        let refused = |set: &str| {
+            st.ctl_write_fail.iter().any(|s| s == set) || add && st.ctl_add_fail.iter().any(|s| s == set)
+        };
         ops.iter()
-            .any(|op| st.ctl_write_fail.iter().any(|s| s == op.set))
+            .any(|op| refused(op.set))
             .then(|| ops.iter().map(|_| Err(IpsetError::Timeout)).collect())
     }
 
@@ -681,7 +688,7 @@ impl Backend for FakeBackend {
     }
 
     fn ipset_add_ctl(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>> {
-        if let Some(r) = self.ctl_write_refused(ops) {
+        if let Some(r) = self.ctl_write_refused(ops, true) {
             return r;
         }
         let r = self.do_add(ops);
@@ -692,7 +699,7 @@ impl Backend for FakeBackend {
         r
     }
     fn ipset_del_ctl(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>> {
-        if let Some(r) = self.ctl_write_refused(ops) {
+        if let Some(r) = self.ctl_write_refused(ops, false) {
             return r;
         }
         self.do_del(ops)

@@ -410,6 +410,25 @@ fn a_failed_write_keeps_a_replaced_static_entry_pending_until_it_lands() {
     assert_eq!(nets(&g.b, sets::STATIC4), ["172.16.0.0/12"]);
 }
 
+/// #153: a transport failure stops the add batch with later adds unsent. The deletes wait too,
+/// so a replaced entry isn't removed before its replacement is in.
+#[test]
+fn a_failed_add_holds_back_the_deletes_until_the_replacement_lands() {
+    let mut g = unifi("filter-block-all-reject.rules");
+    let mut r = lan();
+    r.always_reachable = vec!["10.0.0.0/8".into()];
+    assert!(g.apply(&r).rules_ok);
+    g.b.st().ctl_add_fail.push(sets::STATIC4.into());
+    r.always_reachable = vec!["172.16.0.0/12".into()];
+    let resp = g.apply(&r);
+    assert!(!resp.rules_ok, "{resp:?}");
+    assert_eq!(nets(&g.b, sets::STATIC4), ["10.0.0.0/8"], "the old one is kept");
+    g.b.st().ctl_add_fail.clear();
+    g.b.advance(Duration::from_secs(2));
+    assert!(g.e.pass(Mode::Reassert).rules_ok);
+    assert_eq!(nets(&g.b, sets::STATIC4), ["172.16.0.0/12"]);
+}
+
 /// The count shortcut still saves the listing once the members were compared: between full
 /// checks a set whose count matches isn't listed, and the full check comes a minute after the
 /// last comparison that succeeded.

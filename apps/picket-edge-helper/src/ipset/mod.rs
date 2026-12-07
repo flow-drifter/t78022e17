@@ -34,6 +34,13 @@ impl IpsetError {
             IpsetError::Protocol(_) => "ipset_protocol".into(),
         }
     }
+    /// The socket failed (not the kernel refusing one request): the batch stopped there.
+    pub fn is_transport(&self) -> bool {
+        matches!(
+            self,
+            IpsetError::Io(_) | IpsetError::Timeout | IpsetError::Decode(_)
+        )
+    }
     pub fn is_set_full(&self) -> bool {
         matches!(self, IpsetError::Kernel(proto::IPSET_ERR_HASH_FULL))
     }

@@ -575,21 +575,29 @@ impl<B: Backend> Engine<B> {
                 .collect();
             // Adds go first, so a replaced entry stays covered until its replacement is in. In a
             // full set they are refused until the deletes free room, so those are retried after.
+            // A transport failure left later adds unsent: nothing is deleted then, and the set
+            // stays pending for the next pass.
             let mut failed = None;
+            let mut broken = false;
             let mut full = Vec::new();
             for (op, r) in adds.iter().zip(self.b.ipset_add_ctl(&adds)) {
                 match r {
                     Err(e) if e.is_set_full() && !dels.is_empty() => full.push(*op),
-                    Err(e) => failed = Some(e.reason()),
+                    Err(e) => {
+                        broken |= e.is_transport();
+                        failed = Some(e.reason());
+                    }
                     Ok(()) => {}
                 }
             }
-            let mut rest = self.b.ipset_del_ctl(&dels);
-            if !full.is_empty() {
-                rest.extend(self.b.ipset_add_ctl(&full));
-            }
-            for e in rest.into_iter().filter_map(Result::err) {
-                failed = Some(e.reason());
+            if !broken {
+                let mut rest = self.b.ipset_del_ctl(&dels);
+                if !full.is_empty() {
+                    rest.extend(self.b.ipset_add_ctl(&full));
+                }
+                for e in rest.into_iter().filter_map(Result::err) {
+                    failed = Some(e.reason());
+                }
             }
             if let Some(r) = failed {
                 pending.push(format!("entries:{set}:{r}"));
