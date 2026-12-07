@@ -843,7 +843,6 @@ struct DryRunSummary {
     proposed: String,
     status: String,
     detail: Option<String>,
-    released: Option<String>,
 }
 
 async fn dry_runs_due_with_incarnation(cx: &BuildCx) -> Result<Vec<(Spec, TargetProposal)>> {
@@ -852,9 +851,8 @@ async fn dry_runs_due_with_incarnation(cx: &BuildCx) -> Result<Vec<(Spec, Target
             let tx = c.unchecked_transaction()?;
             let model = crate::config::store::load_model(&tx)?;
             let incs = super::store::incarnations(&tx)?;
-            let mut st = tx.prepare(
-                "SELECT bundle_id, proposed_json, status, detail_json, released_json FROM tier_dry_runs",
-            )?;
+            let mut st =
+                tx.prepare("SELECT bundle_id, proposed_json, status, detail_json FROM tier_dry_runs")?;
             let last: HashMap<String, DryRunSummary> = st
                 .query_map([], |r| {
                     Ok((
@@ -863,7 +861,6 @@ async fn dry_runs_due_with_incarnation(cx: &BuildCx) -> Result<Vec<(Spec, Target
                             proposed: r.get(1)?,
                             status: r.get(2)?,
                             detail: r.get(3)?,
-                            released: r.get(4)?,
                         },
                     ))
                 })?
