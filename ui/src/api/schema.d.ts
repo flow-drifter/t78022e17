@@ -16733,6 +16733,15 @@ export interface operations {
                     "application/json": components["schemas"]["SessionView"];
                 };
             };
+            /** @description `bad_request`: the request carried more than 32 matching session cookies; nothing changed. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             /** @description `invalid_credentials`: wrong user or password, counted toward the failed-sign-in limit (5 in a minute from one address block it for a minute). */
             401: {
                 headers: {
@@ -16798,7 +16807,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description `bad_request`: the request carried more than 32 matching session cookies; nothing ended. */
+            /** @description `bad_request`: the request carried more than 32 matching session cookies; sessions within the first 32 were ended, but complete sign-out could not be confirmed. */
             400: {
                 headers: {
                     [name: string]: unknown;

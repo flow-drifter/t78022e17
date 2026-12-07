@@ -157,6 +157,19 @@ function setUnverifiedReplacedEpoch(track: JobsTrack, epoch: string | null) {
   notifyConfirmationIfChanged(track, wasPending);
 }
 
+function resetToUnordered(track: JobsTrack) {
+  const wasPending = isPendingConfirmationState(track);
+  track.epoch = null;
+  track.seq = 0;
+  track.epochObservedAt = 0;
+  track.httpConfirmedAt = 0;
+  track.unverifiedReplacedEpoch = null;
+  track.pendingReplacedLatest = null;
+  track.pendingForeign.clear();
+  track.retiredEpochs.clear();
+  notifyConfirmationIfChanged(track, wasPending);
+}
+
 function hasCoveringInFlightRead(track: JobsTrack, sinceOrder: number, excludeReadAt?: number): boolean {
   const minOrder = Math.max(sinceOrder, track.resyncFence);
   for (const r of track.inFlightReads) {
@@ -388,14 +401,18 @@ export function acceptJobsHttpRead(qc: QueryClient, readAt: number, next: JobsVi
   const q = qc.getQueryCache().find<JobsView>({ queryKey: qk.jobs, exact: true });
   const cur = isJobsView(q?.state.data) ? q.state.data : undefined;
 
-  if (!hasJobsSnapshotOrder(next)) {
-    return next;
-  }
-
   // 0. Pre-resync HTTP response sent before a reconnect/`lagged`/replacement fence: ignore so a
-  //    late or non-aborting pre-resync read never mutates tracking state or rolls back cache.
+  //    late or non-aborting pre-resync read (stamped or unstamped) never mutates tracking state
+  //    or rolls back cache.
   if (readAt < track.resyncFence) {
     return cur ?? next;
+  }
+
+  // Post-fence legacy/unstamped response (e.g. rollback to an unstamped Core): explicitly settle
+  // into unordered mode so pending confirmation state clears without requiring a page reload.
+  if (!hasJobsSnapshotOrder(next)) {
+    resetToUnordered(track);
+    return next;
   }
 
   // 1. Late HTTP response from an epoch already proven stale before this read was sent.
@@ -477,13 +494,14 @@ function seedTrackFromCache(track: JobsTrack, cur: JobsView | undefined) {
 
 function applyUnorderedJobsEvent(
   qc: QueryClient,
+  track: JobsTrack,
   next: JobsView,
   cur: JobsView | undefined,
   isInvalidated: boolean,
 ): "applied" | "reconcile" {
   // Defensive fallback for legacy/partial frames lacking snapshot order: never overwrite an
-  // ordered snapshot or clear an invalidated cache.
-  if (cur && (isInvalidated || hasJobsSnapshotOrder(cur))) {
+  // ordered snapshot, clear an invalidated cache, or settle pending confirmation before HTTP.
+  if (isPendingConfirmationState(track) || (cur && (isInvalidated || hasJobsSnapshotOrder(cur)))) {
     return "reconcile";
   }
   qc.setQueryData<JobsView>(qk.jobs, next);
@@ -605,7 +623,7 @@ export function applyJobsEvent(qc: QueryClient, next: JobsView): "applied" | "sk
   seedTrackFromCache(track, cur);
 
   if (!hasJobsSnapshotOrder(next)) {
-    return applyUnorderedJobsEvent(qc, next, cur, isInvalidated);
+    return applyUnorderedJobsEvent(qc, track, next, cur, isInvalidated);
   }
   if (isStaleOrRetiredFrame(track, next)) {
     return "skipped";

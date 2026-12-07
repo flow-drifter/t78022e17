@@ -1650,4 +1650,85 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
       vi.stubGlobal("fetch", fetchMock);
     }
   });
+
+  it("settles into unordered mode on a post-fence unstamped GET /jobs so rollback clears pending confirmation without reload", async () => {
+    const legacyView = (over: Partial<JobsView> = {}): JobsView =>
+      ({
+        light_depth: 0,
+        light_dropped: 0,
+        heavy_depth: 0,
+        heavy_dropped: 0,
+        heavy_completed: 4,
+        heavy_failed: 0,
+        heavy_running: null,
+        ...over,
+      }) as JobsView;
+
+    let jobsReply: JobsView = view("epoch-a", 10, { heavy_completed: 10, heavy_running: "bundle_build:old" });
+    let holdJobs = false;
+    const jobsGates: Array<() => void> = [];
+    const { fetchMock } = mockApi([{ method: "GET", path: "/jobs", body: () => jobsReply }]);
+    vi.stubGlobal("fetch", async (req: Request) => {
+      if (req.method === "GET" && new URL(req.url).pathname.endsWith("/jobs") && holdJobs) {
+        const snapshot = jobsReply;
+        await new Promise<void>((r) => jobsGates.push(r));
+        return new Response(JSON.stringify(snapshot), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return fetchMock(req);
+    });
+    try {
+      const user = userEvent.setup();
+      const { queryClient } = renderApp("/system");
+      const figures = await screen.findByRole("group", { name: "Job queues now" }, T);
+      await waitFor(() => expect(queryClient.getQueryData<JobsView>(qk.jobs)?.snapshot_epoch).toBe("epoch-a"), T);
+      openSocket();
+      await waitFor(() => expect(queryClient.isFetching()).toBe(0), T);
+
+      // Trigger dataset replacement while Core is rolled back to an unstamped producer and the
+      // initial replacement GET stalls.
+      holdJobs = true;
+      jobsReply = legacyView({ heavy_completed: 3, heavy_running: "bundle_build:stale-pre-fence" });
+      act(() => resync(queryClient, true));
+      await waitFor(() => expect(jobsGates).toHaveLength(1), T);
+
+      const banner = (await screen.findByText(/Confirming job queues with core/i, undefined, T)).closest<HTMLElement>(
+        '[data-slot="jobs-confirming"]',
+      )!;
+      expect(banner.tagName).toBe("OUTPUT");
+
+      // Retry fences off the stalled pre-fence unstamped read and gets a fresh post-fence legacy
+      // unstamped response: figures update AND pending confirmation clears into unordered mode.
+      holdJobs = false;
+      jobsReply = legacyView({ heavy_completed: 4, heavy_running: "bundle_build:legacy-after-rollback" });
+      await user.click(within(banner).getByRole("button", { name: "Retry" }));
+
+      await waitFor(
+        () => expect(within(figures).getByText("bundle_build:legacy-after-rollback")).toBeInTheDocument(),
+        T,
+      );
+      await waitFor(() => expect(document.querySelector('[data-slot="jobs-confirming"]')).toBeNull(), T);
+
+      // Releasing the pre-fence unstamped read afterward must NOT overwrite the post-fence read.
+      await act(async () => {
+        jobsGates.shift()?.();
+      });
+      expect(within(figures).getByText("bundle_build:legacy-after-rollback")).toBeInTheDocument();
+
+      // Subsequent unstamped legacy job frames now apply directly without getting stuck.
+      act(() => {
+        expect(
+          applyJobsEvent(
+            queryClient,
+            legacyView({ heavy_completed: 5, heavy_running: "bundle_build:legacy-live" }),
+          ),
+        ).toBe("applied");
+      });
+      await waitFor(() => expect(within(figures).getByText("bundle_build:legacy-live")).toBeInTheDocument(), T);
+    } finally {
+      vi.stubGlobal("fetch", fetchMock);
+    }
+  });
 });

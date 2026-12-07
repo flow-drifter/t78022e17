@@ -294,6 +294,8 @@ struct Inner {
     waiting: Mutex<Waiting>,
     /// Raises `ui_auth_failures` (None in tests that don't need it).
     alerts: Option<crate::alerts::Alerts>,
+    #[cfg(test)]
+    on_verify: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// Shared auth state: the verifier and the session store.
@@ -390,6 +392,8 @@ impl AuthState {
                 permits: Arc::new(Semaphore::new(ARGON2_SLOTS)),
                 waiting: Mutex::new(Waiting::default()),
                 alerts,
+                #[cfg(test)]
+                on_verify: Mutex::new(None),
             }),
             sessions: Sessions::new(clock),
         }
@@ -429,6 +433,16 @@ impl AuthState {
         let joined = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _ticket = ticket;
+            #[cfg(test)]
+            let hook = inner
+                .on_verify
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            #[cfg(test)]
+            if let Some(hook) = hook {
+                hook();
+            }
             if verify_password(&pw, &hash) {
                 Ok(hash)
             } else {
@@ -1024,7 +1038,7 @@ mod tests {
 
         let manual = crate::clock::ManualTime::new();
         let clock = Arc::new(crate::clock::Clock::with_time(Some(manual.clone())));
-        let auth = AuthState::new(db, None, clock);
+        let auth = Arc::new(AuthState::new(db, None, clock));
         let ip: IpAddr = "192.0.2.21".parse().unwrap();
 
         let make_settings = |idle_mins: u64| {
@@ -1054,21 +1068,68 @@ mod tests {
             .create(Identity::local_admin(), auth.sessions.generation(), five_min)
             .unwrap();
 
-        // Advance to minute 6 and extend policy 5m -> 30m before create/prune runs after Argon2.
+        // Pause password verification at a deterministic gate while policy is still 5m; publish
+        // the 30m extension during verification, then release the gate.
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(0);
+        let entered_tx = Mutex::new(Some(entered_tx));
+        let release_rx = Mutex::new(release_rx);
+        *auth
+            .inner
+            .on_verify
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(move || {
+            if let Some(tx) = entered_tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                let _ = tx.send(());
+            }
+            let _ = release_rx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .recv();
+        }));
+
+        let policy_extended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let auth_ref = Arc::clone(&auth);
+        let snap_ref = Arc::clone(&published);
+        let extended_ref = Arc::clone(&policy_extended);
+        let login_task = tokio::spawn(async move {
+            auth_ref
+                .login_with(
+                    ip,
+                    ADMIN,
+                    "the right password",
+                    move || {
+                        assert!(
+                            extended_ref.load(std::sync::atomic::Ordering::Acquire),
+                            "login_with must read policy only after password verification finishes"
+                        );
+                        PolicySnapshot::from_settings(snap_ref.load_full())
+                    },
+                    &[],
+                )
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("password verification did not reach deterministic gate")
+            .unwrap();
+        assert_eq!(Limits::of(&published.load_full()), five_min);
         manual.advance(Duration::from_secs(6 * 60));
         published.store(make_settings(30));
+        policy_extended.store(true, std::sync::atomic::Ordering::Release);
+        release_tx.send(()).unwrap();
 
-        let snap_ref = Arc::clone(&published);
-        let (new_tok, _, used_limits) = auth
-            .login_with(
-                ip,
-                ADMIN,
-                "the right password",
-                move || PolicySnapshot::from_settings(snap_ref.load_full()),
-                &[],
-            )
-            .await
-            .unwrap();
+        let (new_tok, _, used_limits) = login_task.await.unwrap().unwrap();
+        *auth
+            .inner
+            .on_verify
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         assert_eq!(used_limits, thirty_min);
         assert!(
             matches!(

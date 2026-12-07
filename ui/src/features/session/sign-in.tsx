@@ -156,7 +156,7 @@ export function useSignOut() {
     setBusy(true);
     try {
       await request("DELETE", "/session");
-      if (lifecycle.current !== attemptLifecycle) return;
+      if (lifecycle.current !== attemptLifecycle && session.get() === "ok") return;
       setError(null);
       // What was read belongs to the session that ended.
       queryClient.clear();

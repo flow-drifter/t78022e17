@@ -30260,7 +30260,7 @@
                 }
               }
             },
-            "description": "`bad_request`: the request carried more than 32 matching session cookies; nothing ended."
+            "description": "`bad_request`: the request carried more than 32 matching session cookies; sessions within the first 32 were ended, but complete sign-out could not be confirmed."
           },
           "default": {
             "content": {
@@ -30342,6 +30342,16 @@
               }
             },
             "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`bad_request`: the request carried more than 32 matching session cookies; nothing changed."
           },
           "401": {
             "content": {

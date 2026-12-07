@@ -701,8 +701,8 @@ enum PresentedTokens {
     /// Complete set of matching session cookies (at most [`MAX_PRESENTED`]).
     Complete(Vec<String>),
     /// More than [`MAX_PRESENTED`] matching session cookies were sent (detected after inspecting
-    /// at most `MAX_PRESENTED + 1` matching entries).
-    Overflow,
+    /// at most `MAX_PRESENTED + 1` matching entries); holds the first [`MAX_PRESENTED`] tokens.
+    Overflow(Vec<String>),
 }
 
 fn collect_tokens(headers: &HeaderMap, tls: bool) -> PresentedTokens {
@@ -712,7 +712,7 @@ fn collect_tokens(headers: &HeaderMap, tls: bool) -> PresentedTokens {
         out.push(tok);
     }
     if it.next().is_some() {
-        PresentedTokens::Overflow
+        PresentedTokens::Overflow(out)
     } else {
         PresentedTokens::Complete(out)
     }
@@ -846,11 +846,22 @@ pub fn policy_unavailable() -> Response {
 }
 
 /// Refusal (`400 bad_request`) when `DELETE session` carries more than [`MAX_PRESENTED`] matching
-/// session cookies, so core cannot inspect every presented session and confirm sign-out (`204`)
-/// without risking leaving an uninspected session active. Never ends any session or clears cookies.
+/// session cookies. Any known sessions within the first [`MAX_PRESENTED`] matching cookies have
+/// been revoked, but core cannot inspect beyond the bound to confirm complete sign-out (`204`)
+/// and does not clear cookies.
 pub fn too_many_session_cookies() -> Response {
     ApiError::bad_request(format!(
-        "too many session cookies (at most {MAX_PRESENTED} matching cookies may be presented to sign out); nothing ended"
+        "too many session cookies (more than {MAX_PRESENTED} matching cookies were presented); any sessions within the first {MAX_PRESENTED} were ended, but complete sign-out could not be confirmed"
+    ))
+    .into_response()
+}
+
+/// Refusal (`400 bad_request`) when `POST session` carries more than [`MAX_PRESENTED`] matching
+/// session cookies, so core cannot guarantee replacing every presented session. Never verifies
+/// credentials, creates/ends a session, or sets cookies.
+pub fn too_many_session_cookies_for_login() -> Response {
+    ApiError::bad_request(format!(
+        "too many session cookies (at most {MAX_PRESENTED} matching cookies may be presented to sign in); nothing changed"
     ))
     .into_response()
 }
@@ -959,38 +970,44 @@ fn dedup_token_keys(presented: impl IntoIterator<Item = String>) -> Vec<Key> {
     keys
 }
 
-/// Collects every presented session key (bounded by [`MAX_PRESENTED`]) for `POST session` so
+/// Result of collecting the session keys presented to `POST session` or `DELETE session`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PresentedKeys {
+    /// Complete deduplicated set of presented session keys (at most [`MAX_PRESENTED`] matching
+    /// cookies).
+    Complete(Vec<Key>),
+    /// More than [`MAX_PRESENTED`] matching session cookies were sent; carries the deduplicated
+    /// keys found within the first [`MAX_PRESENTED`] matching cookies.
+    TooManyCookies(Vec<Key>),
+}
+
+fn collect_presented_keys(headers: &HeaderMap, tls: bool) -> PresentedKeys {
+    match collect_tokens(headers, tls) {
+        PresentedTokens::Complete(presented) => PresentedKeys::Complete(dedup_token_keys(presented)),
+        PresentedTokens::Overflow(bounded) => PresentedKeys::TooManyCookies(dedup_token_keys(bounded)),
+    }
+}
+
+/// Collects every presented session key for `POST session`, enforcing [`MAX_PRESENTED`] so
 /// successful sign-in ends every session the request carried — including keys that appeared
 /// expired before a concurrent idle-limit extension during password verification. Does not
 /// mutate the store; removal happens inside [`Sessions::create_replacing_with`] only after
 /// credential, generation, and coherent policy checks succeed.
-fn presented_for_login(headers: &HeaderMap, tls: bool) -> Vec<Key> {
-    dedup_token_keys(tokens(headers, tls))
+fn presented_for_login(headers: &HeaderMap, tls: bool) -> PresentedKeys {
+    collect_presented_keys(headers, tls)
 }
 
-/// Result of collecting the session keys presented to `DELETE session`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum LogoutKeys {
-    /// Complete deduplicated set of presented session keys (at most [`MAX_PRESENTED`] matching
-    /// cookies).
-    Complete(Vec<Key>),
-    /// More than [`MAX_PRESENTED`] matching session cookies were sent, so logout cannot verify
-    /// that every presented session would be ended; refuse with `400 bad_request` before mutating.
-    TooManyCookies,
-}
-
-/// Collects the complete set of session keys presented to `DELETE session`, enforcing
-/// [`MAX_PRESENTED`] BEFORE any revocation or policy read.
-fn presented_for_logout(headers: &HeaderMap, tls: bool) -> LogoutKeys {
-    let PresentedTokens::Complete(presented) = collect_tokens(headers, tls) else {
-        return LogoutKeys::TooManyCookies;
-    };
-    LogoutKeys::Complete(dedup_token_keys(presented))
+/// Collects presented session keys for `DELETE session`, enforcing [`MAX_PRESENTED`] while
+/// preserving the deduplicated keys within the first [`MAX_PRESENTED`] matching cookies for
+/// bounded revocation on overflow.
+fn presented_for_logout(headers: &HeaderMap, tls: bool) -> PresentedKeys {
+    collect_presented_keys(headers, tls)
 }
 
 /// `POST session`: signs in. Every session the request presented ends once the password is
 /// accepted, before the new one is created (so at [`MAX_SESSIONS`] it makes room), and the
-/// browser holds only the new one.
+/// browser holds only the new one. Refuses with `400 bad_request` before mutating anything if
+/// more than [`MAX_PRESENTED`] matching session cookies were presented.
 pub async fn login(
     State(s): State<SharedState>,
     peer: Option<axum::Extension<PeerAddr>>,
@@ -999,8 +1016,11 @@ pub async fn login(
     ApiJson(body): ApiJson<Login>,
 ) -> Response {
     let tls = conn_tls(&s, conn.as_ref().map(|c| &c.0));
+    let presented = match presented_for_login(&headers, tls) {
+        PresentedKeys::Complete(keys) => keys,
+        PresentedKeys::TooManyCookies(_) => return too_many_session_cookies_for_login(),
+    };
     let ip = peer_ip(peer);
-    let presented = presented_for_login(&headers, tls);
     match s
         .auth
         .login_with(
@@ -1036,7 +1056,10 @@ pub async fn current(
 
 /// `DELETE session`: signs out. Ends every session the request presents (when at most
 /// [`MAX_PRESENTED`] matching cookies were sent), regardless of concurrent settings updates, and
-/// clears the cookie.
+/// clears the cookie. When more than [`MAX_PRESENTED`] matching cookies are sent, revokes all
+/// known keys within the first [`MAX_PRESENTED`] cookies (covering every session authentication
+/// inspects) and refuses with `400 bad_request` without clearing cookies or confirming complete
+/// sign-out.
 pub async fn logout(
     State(s): State<SharedState>,
     peer: Option<axum::Extension<PeerAddr>>,
@@ -1044,9 +1067,9 @@ pub async fn logout(
     headers: HeaderMap,
 ) -> Response {
     let tls = conn_tls(&s, conn.as_ref().map(|c| &c.0));
-    let keys = match presented_for_logout(&headers, tls) {
-        LogoutKeys::Complete(keys) => keys,
-        LogoutKeys::TooManyCookies => return too_many_session_cookies(),
+    let (keys, complete) = match presented_for_logout(&headers, tls) {
+        PresentedKeys::Complete(keys) => (keys, true),
+        PresentedKeys::TooManyCookies(bounded) => (bounded, false),
     };
     let ip = peer_ip(peer);
     let audited = s
@@ -1055,6 +1078,9 @@ pub async fn logout(
         .revoke_for_logout(&keys, || PolicySnapshot::from_settings(s.settings()));
     for a in audited {
         tracing::info!(peer = %ip, user = %a.identity.subject, "signed out of the UI");
+    }
+    if !complete {
+        return too_many_session_cookies();
     }
     let mut r = StatusCode::NO_CONTENT.into_response();
     r.headers_mut().insert(header::SET_COOKIE, clear_cookie(tls));
@@ -1633,10 +1659,13 @@ mod tests {
         // 3. `presented_for_login`: collects every presented deduplicated key without reading
         //    policy or mutating the store (removal happens inside `create_replacing_with` only
         //    after credential, generation, and coherent policy validation succeed).
-        assert_eq!(presented_for_login(&HeaderMap::new(), false), Vec::<Key>::new());
+        assert_eq!(
+            presented_for_login(&HeaderMap::new(), false),
+            PresentedKeys::Complete(Vec::new())
+        );
         assert_eq!(
             presented_for_login(&cookies(&["bogus", &tok_a, &tok_a, &tok_b]), false),
-            vec![auth_a.key, auth_b.key]
+            PresentedKeys::Complete(vec![auth_a.key, auth_b.key])
         );
         // Both live sessions are still intact in memory after every inconclusive auth check above.
         assert_eq!(s.count(), 2);
@@ -1646,7 +1675,8 @@ mod tests {
         //    no-op and never bump `ended`.
         let mut ended_rx = s.ended();
         ended_rx.borrow_and_update();
-        let LogoutKeys::Complete(bogus_keys) = presented_for_logout(&cookies(&["bogus", &tok_ended]), false)
+        let PresentedKeys::Complete(bogus_keys) =
+            presented_for_logout(&cookies(&["bogus", &tok_ended]), false)
         else {
             panic!("expected complete keys");
         };
@@ -1654,7 +1684,7 @@ mod tests {
         assert!(!ended_rx.has_changed().unwrap());
         assert_eq!(s.count(), 2);
 
-        let LogoutKeys::Complete(logout_keys) =
+        let PresentedKeys::Complete(logout_keys) =
             presented_for_logout(&cookies(&[&tok_a, &tok_a, &tok_b]), false)
         else {
             panic!("expected complete keys");
@@ -1673,14 +1703,18 @@ mod tests {
         let (tok_first, auth_first) = s.create(admin(), s.generation(), LIMITS).unwrap();
         let (tok_last, auth_last) = s.create(admin(), s.generation(), LIMITS).unwrap();
 
-        // 1. `too_many_session_cookies` is 400 bad_request with no Set-Cookie.
+        // 1. Both overflow refusals are 400 bad_request with no Set-Cookie.
         let resp = too_many_session_cookies();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         assert!(resp.headers().get(header::SET_COOKIE).is_none());
+        let login_resp = too_many_session_cookies_for_login();
+        assert_eq!(login_resp.status(), StatusCode::BAD_REQUEST);
+        assert!(login_resp.headers().get(header::SET_COOKIE).is_none());
 
         // 2. At the bound (`MAX_PRESENTED == 32`) split across multiple Cookie headers alongside
         //    unrelated cookies (and the opposite scheme's cookie name + a non-ASCII sibling
-        //    cookie): collection is complete, both live sessions are found, and auth works.
+        //    cookie): collection is complete for both login and logout, both live sessions are
+        //    found, and auth works.
         let mut at_bound = HeaderMap::new();
         // 40 unrelated cookies + opposite-scheme cookies do NOT count toward MAX_PRESENTED.
         let unrelated = (0..20)
@@ -1711,19 +1745,32 @@ mod tests {
             Auth::Ok(auth_first.clone())
         );
         assert_eq!(
+            presented_for_login(&at_bound, false),
+            PresentedKeys::Complete(vec![auth_first.key, auth_last.key])
+        );
+        assert_eq!(
             presented_for_logout(&at_bound, false),
-            LogoutKeys::Complete(vec![auth_first.key, auth_last.key])
+            PresentedKeys::Complete(vec![auth_first.key, auth_last.key])
         );
 
-        // 3. Beyond the bound (`MAX_PRESENTED + 1 == 33`) across multiple Cookie headers (with
-        //    live session #1 at index 0 and live session #2 at index 32): overflow is detected
-        //    BEFORE any revocation or policy read, refusing with TooManyCookies and leaving BOTH
-        //    live sessions intact (no partial sign-out), while ordinary authentication still finds
-        //    session #1 within the first 32.
+        // 3. Beyond the bound (`MAX_PRESENTED + 1 == 33`) across multiple Cookie headers:
+        //    - `presented_for_login` returns TooManyCookies so `POST /session` refuses 400 without
+        //      leaving an uninspected 33rd session active;
+        //    - `presented_for_logout` returns TooManyCookies carrying the bounded first-32 keys so
+        //      `DELETE /session` revokes every session within the auth inspection bound while
+        //      still refusing 400 rather than claiming complete sign-out.
         let mut beyond = at_bound.clone();
         beyond.append(header::COOKIE, format!("{PLAIN_COOKIE}=extra33").parse().unwrap());
-        assert_eq!(presented_for_logout(&beyond, false), LogoutKeys::TooManyCookies);
-        // Also when the 33rd matching cookie itself is the live session: still TooManyCookies.
+        assert_eq!(
+            presented_for_login(&beyond, false),
+            PresentedKeys::TooManyCookies(vec![auth_first.key, auth_last.key])
+        );
+        assert_eq!(
+            presented_for_logout(&beyond, false),
+            PresentedKeys::TooManyCookies(vec![auth_first.key, auth_last.key])
+        );
+        // When the 33rd matching cookie itself is the live session (after 32 bogus cookies):
+        // overflow is still reported, with no known keys in the first 32.
         let mut beyond_live_33rd = HeaderMap::new();
         for i in 0..MAX_PRESENTED {
             beyond_live_33rd.append(
@@ -1738,10 +1785,14 @@ mod tests {
             format!("{PLAIN_COOKIE}={tok_last}").parse().unwrap(),
         );
         assert_eq!(
-            presented_for_logout(&beyond_live_33rd, false),
-            LogoutKeys::TooManyCookies
+            presented_for_login(&beyond_live_33rd, false),
+            PresentedKeys::TooManyCookies(vec![])
         );
-        // Neither session was ended (no partial sign-out), and ordinary auth still works.
+        assert_eq!(
+            presented_for_logout(&beyond_live_33rd, false),
+            PresentedKeys::TooManyCookies(vec![])
+        );
+        // Collection itself never mutates the store, and ordinary auth still finds session #1.
         assert_eq!(s.count(), 2);
         assert_eq!(
             authenticate_with(&s, || PolicySnapshot::fixed(LIMITS), &beyond, false, false),
@@ -1967,7 +2018,9 @@ mod tests {
                 .parse()
                 .unwrap(),
         );
-        let replacing = presented_for_login(&headers, false);
+        let PresentedKeys::Complete(replacing) = presented_for_login(&headers, false) else {
+            panic!("expected complete keys");
+        };
         assert_eq!(replacing, vec![auth_a.key, auth_b.key]);
 
         // Inconclusive sign-in leaves A, B, and U untouched.
@@ -2012,7 +2065,7 @@ mod tests {
                 .parse()
                 .unwrap(),
         );
-        let LogoutKeys::Complete(keys) = presented_for_logout(&logout_headers, false) else {
+        let PresentedKeys::Complete(keys) = presented_for_logout(&logout_headers, false) else {
             panic!("expected complete keys");
         };
         assert_eq!(keys, vec![auth_exp.key, auth_live.key]);

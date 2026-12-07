@@ -255,4 +255,102 @@ describe("sign-in", () => {
       vi.stubGlobal("fetch", fetchMock);
     }
   });
+
+  it("completes cache cleanup and signed-out transition when DELETE /session succeeds after a 4401 expiry notice, unless replaced by a new sign-in", async () => {
+    let cookieState: "ok" | "expired_cookie" | "cleared" = "ok";
+    let releaseDelete!: () => void;
+    let deleteCount = 0;
+    const { fetchMock } = mockApi([
+      {
+        method: "GET",
+        path: "/session",
+        refuses: true,
+        body: () => {
+          if (cookieState === "ok") return SESSION;
+          if (cookieState === "expired_cookie") {
+            // Core clears the ended cookie on its first 401; later reads see no cookie.
+            cookieState = "cleared";
+            return reply(401, { error: { code: "session_expired", message: "the session ended" } });
+          }
+          return reply(401, { error: { code: "unauthenticated", message: "sign in first" } });
+        },
+      },
+      {
+        method: "POST",
+        path: "/session",
+        body: () => {
+          cookieState = "ok";
+          return SESSION;
+        },
+      },
+      {
+        method: "DELETE",
+        path: "/session",
+        body: () => {
+          cookieState = "cleared";
+          return reply(204, undefined);
+        },
+      },
+    ]);
+    vi.stubGlobal("fetch", async (req: Request) => {
+      if (req.method === "DELETE" && new URL(req.url).pathname.endsWith("/session")) {
+        deleteCount += 1;
+        await new Promise<void>((r) => {
+          releaseDelete = r;
+        });
+      }
+      return fetchMock(req);
+    });
+    try {
+      const user = userEvent.setup();
+      const { queryClient } = renderApp("/system");
+      const clearSpy = vi.spyOn(queryClient, "clear");
+      const signOutBtn = await screen.findByRole("button", { name: "Sign out" }, T);
+      await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThan(0), T);
+      act(() => socket().open());
+
+      // 1. Hold DELETE /session 204 while 4401 + GET /session 401 session_expired moves state to
+      //    "expired": once DELETE resolves, cache must still clear and UI must switch to "Sign in".
+      await user.click(signOutBtn);
+      await waitFor(() => expect(deleteCount).toBe(1), T);
+      cookieState = "expired_cookie";
+      act(() => socket().onclose?.({ code: 4401 }));
+      expect(await screen.findByRole("dialog", ended, T)).toBeInTheDocument();
+      expect(clearSpy).not.toHaveBeenCalled();
+
+      await act(async () => {
+        releaseDelete();
+      });
+      const signInDialog = await screen.findByRole("dialog", { name: "Sign in to Picket" }, T);
+      expect(clearSpy).toHaveBeenCalledTimes(1);
+      expect(queryClient.getQueryData(["session"])).toBeUndefined();
+
+      // 2. Sign back in, hold a second DELETE /session 204, expire via 4401 AND sign in again to a
+      //    brand-new active session before the stale 204 settles: the new session must NOT be cleared.
+      await user.type(within(signInDialog).getByLabelText("Admin password"), "the admin password");
+      await user.click(within(signInDialog).getByRole("button", { name: "Sign in" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), T);
+      const signOutBtn2 = await screen.findByRole("button", { name: "Sign out" }, T);
+      await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThan(1), T);
+      act(() => socket().open());
+
+      await user.click(signOutBtn2);
+      await waitFor(() => expect(deleteCount).toBe(2), T);
+      cookieState = "expired_cookie";
+      act(() => socket().onclose?.({ code: 4401 }));
+      const expiredAgain = await screen.findByRole("dialog", ended, T);
+      await user.type(within(expiredAgain).getByLabelText("Admin password"), "the admin password");
+      await user.click(within(expiredAgain).getByRole("button", { name: "Sign in" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), T);
+
+      await act(async () => {
+        releaseDelete();
+      });
+      expect(clearSpy).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(screen.getByRole("button", { name: "Sign out" })).toBeEnabled();
+    } finally {
+      vi.stubGlobal("fetch", fetchMock);
+    }
+  });
 });
