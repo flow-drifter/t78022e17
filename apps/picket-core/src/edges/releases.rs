@@ -93,6 +93,8 @@ pub struct Releases {
     /// [`Self::retry_while_storage_fails`] registers again. Set while a registration runs, and
     /// cleared only by one that commits a publication or a check's refusal.
     storage_failed: std::sync::atomic::AtomicBool,
+    /// Registrations [`Self::retry_while_storage_fails`] has made.
+    retries: std::sync::atomic::AtomicU32,
 }
 
 impl Releases {
@@ -105,6 +107,7 @@ impl Releases {
             files: ArcSwap::from_pointee(BTreeMap::new()),
             registered: tokio::sync::Mutex::new(None),
             storage_failed: std::sync::atomic::AtomicBool::new(false),
+            retries: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -134,7 +137,24 @@ impl Releases {
     /// withdraws the offer, as any failure does, but must not keep it withdrawn once storage
     /// recovers.
     pub async fn retry_while_storage_fails(self: std::sync::Arc<Self>, state: crate::state::SharedState) {
-        let mut wait = std::time::Duration::from_secs(30);
+        self.retry_with_pauses(
+            state,
+            std::time::Duration::from_secs(30),
+            std::time::Duration::from_secs(15 * 60),
+        )
+        .await;
+    }
+
+    /// [`Self::retry_while_storage_fails`] with the first pause and the longest one given
+    /// (tests).
+    #[doc(hidden)]
+    pub async fn retry_with_pauses(
+        self: std::sync::Arc<Self>,
+        state: crate::state::SharedState,
+        first: std::time::Duration,
+        longest: std::time::Duration,
+    ) {
+        let mut wait = first;
         while self.storage_failed() {
             tokio::select! {
                 () = state.shutdown.cancelled() => return,
@@ -143,8 +163,15 @@ impl Releases {
             if let Err(e) = self.register(&state).await {
                 tracing::warn!(error = %format!("{e:#}"), "cannot register the bundled edge release");
             }
-            wait = (wait * 2).min(std::time::Duration::from_secs(15 * 60));
+            self.retries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            wait = (wait * 2).min(longest);
         }
+    }
+
+    /// How many registrations the retry has made (tests).
+    #[doc(hidden)]
+    pub fn retries(&self) -> u32 {
+        self.retries.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Verifies and registers core's own release from the release directory; raises or

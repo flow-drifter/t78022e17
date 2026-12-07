@@ -852,13 +852,18 @@ async fn a_damaged_cached_release_blob_is_repaired_from_the_verified_tarball() {
 }
 
 /// #140 review: a release that fails only to be stored (a directory of the store that can't be
-/// written or synced) is withdrawn like any failure, but marked for another registration, which
-/// offers it again once storage recovers; a registration whose transaction fails keeps it
-/// marked. A failure a check decides is not retried. Skipped when
-/// the process can open a directory it made unreadable (root).
+/// written) is withdrawn like any failure, but marked for another registration. The background
+/// retry registers again: once storage recovers, an attempt whose transaction fails (another
+/// connection holds the write lock) keeps it marked, and the next one offers the release again
+/// and ends the retry. A failure a check decides is not retried. Root, which can write a
+/// directory it made unwritable, skips it; any other user runs it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_storage_failure_is_retried_until_the_release_is_offered_again() {
     use std::os::unix::fs::PermissionsExt;
+    if rustix::process::geteuid().is_root() {
+        eprintln!("skipped: root bypasses directory permissions");
+        return;
+    }
     let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
     let rel = tempfile::tempdir().unwrap();
     let tar = write_release(rel.path(), "x86_64", &kp.sk, &kp.pk, &format!("picket-edge {VERSION} x86_64"));
@@ -878,25 +883,39 @@ async fn a_storage_failure_is_retried_until_the_release_is_offered_again() {
     let prefix = picket_core::blobs::path(&c.state.data_dir, &b3).unwrap();
     let prefix = prefix.parent().unwrap().to_path_buf();
     std::fs::set_permissions(&prefix, std::fs::Permissions::from_mode(0o000)).unwrap();
-    if std::fs::read_dir(&prefix).is_ok() {
-        std::fs::set_permissions(&prefix, std::fs::Permissions::from_mode(0o750)).unwrap();
-        eprintln!("skipped: an unreadable directory is readable here");
-        return;
-    }
+    assert!(std::fs::read_dir(&prefix).is_err(), "not root: the directory is closed to us");
     assert!(releases.register(&c.state).await.unwrap().is_none(), "withdrawn, fail closed");
     assert!(releases.storage_failed(), "marked for another registration");
+
+    // Storage recovers while another connection holds the write lock: the background retry's
+    // attempts fail to commit and keep it marked.
     std::fs::set_permissions(&prefix, std::fs::Permissions::from_mode(0o750)).unwrap();
-    // Storage recovered, but the registration's transaction fails (another connection holds
-    // the write lock): recovery stays pending, so the retry runs again.
-    {
-        let blocker = rusqlite::Connection::open(c.state.data_dir.join("core.db")).unwrap();
-        blocker.execute_batch("BEGIN EXCLUSIVE").unwrap();
-        assert!(releases.register(&c.state).await.is_err(), "the transaction can't commit");
-        assert!(releases.storage_failed(), "still pending");
-        blocker.execute_batch("ROLLBACK").unwrap();
+    let blocker = rusqlite::Connection::open(c.state.data_dir.join("core.db")).unwrap();
+    blocker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let retry = tokio::spawn(releases.clone().retry_with_pauses(
+        c.state.clone(),
+        std::time::Duration::from_millis(10),
+        std::time::Duration::from_millis(50),
+    ));
+    let t0 = std::time::Instant::now();
+    while releases.retries() < 1 {
+        assert!(t0.elapsed() < std::time::Duration::from_secs(60), "no retry");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    assert!(releases.register(&c.state).await.unwrap().is_some(), "offered again");
+    assert!(releases.storage_failed(), "an attempt that didn't commit keeps it marked");
+    assert!(releases.offer().is_none());
+    assert!(!retry.is_finished(), "the retry goes on");
+
+    // The lock goes: the next attempt offers the release and the retry ends.
+    blocker.execute_batch("ROLLBACK").unwrap();
+    drop(blocker);
+    tokio::time::timeout(std::time::Duration::from_secs(60), retry)
+        .await
+        .expect("the retry ended")
+        .unwrap();
+    assert!(releases.offer().is_some(), "offered again");
     assert!(!releases.storage_failed());
+    assert!(releases.retries() >= 2);
 
     // A check's failure (another key's signature) is not a storage failure.
     let other = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
