@@ -11,12 +11,18 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
-base64 = { workspace = true, optional = true }
-rustls-pki-types = { workspace = true, optional = true }
+base64.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
 url = { workspace = true, optional = true }
 percent-encoding = { workspace = true, optional = true }
 reqwest = { workspace = true, features = ["socks"], optional = true }
-tokio.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
 
 [features]
-http-client = ["dep:base64", "dep:percent-encoding", "dep:reqwest", "dep:rustls-pki-types", "dep:url"]
+http-client = ["dep:percent-encoding", "dep:reqwest", "dep:url"]
