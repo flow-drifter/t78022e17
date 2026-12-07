@@ -225,24 +225,32 @@ export function hasAnyPinnedRecovery(feedId: string): boolean {
  *   their stale recovery pin,
  * - other open pages learn of changed saves via `recordSave`.
  */
-export function notifyFeedRepaired(feedId: string, origin: Line, ev: FeedRepairNotice): { handledByMounted: boolean } {
+export function notifyFeedRepaired(
+  feedId: string,
+  origin: Line,
+  ev: FeedRepairNotice,
+  opts?: { skipOrigin?: boolean },
+): { handledByMounted: boolean } {
   const subs = [...(mountedRecoverySubscribers.get(feedId) ?? [])];
   const handledLines = new Set<Line>();
+  let handledCount = 0;
   for (const sub of subs) {
+    if (opts?.skipOrigin && sub.line === origin) continue;
     handledLines.add(sub.line);
+    handledCount++;
     sub.fn(ev);
   }
   const lines = new Set<Line>(activeFeedLines.get(feedId) ?? []);
   lines.add(origin);
   for (const l of lines) {
-    if (!handledLines.has(l) && getRecoveryBase(l) !== null) {
+    if (!(opts?.skipOrigin && l === origin) && !handledLines.has(l) && getRecoveryBase(l) !== null) {
       replaceRecoveryBase(l, null);
     }
     if (l !== origin && ev.changed) {
       recordSave(l, { version: ev.version, at: ev.savedAt, content: null });
     }
   }
-  return { handledByMounted: subs.length > 0 };
+  return { handledByMounted: handledCount > 0 };
 }
 
 /** Stable per-page identifier for a feed page's `Line` (distinct across full page departures/returns, stable across tab switches). */

@@ -655,28 +655,10 @@ pub async fn install(state: &SharedState, id: &str, actor: Actor) -> CoreResult<
             out.created = true;
         }
         if let Some(text) = &p.file {
-            let info = super::manual::file_info(state, &feed_id).await?;
-            let readable = match &info {
-                None => false,
-                Some(info) => {
-                    let data_dir = state.data_dir.clone();
-                    let blob = info.blake3.clone();
-                    let max = super::manual::caps(state).0.max(info.size);
-                    tokio::task::spawn_blocking(move || crate::blobs::is_verified_text(&data_dir, &blob, max))
-                        .await
-                        .map_err(|e| {
-                            CoreError::Other(anyhow::anyhow!("checking preset feed file stopped: {e}"))
-                        })?
-                        .map_err(CoreError::Other)?
-                }
-            };
-            if !readable {
-                // The runtime learns of the new feed from the config watcher; make sure it has.
-                state.feeds.reload(state).await;
-                let base_version = info.map(|i| i.version);
-                if write_text(state, &feed_id, base_version, text, actor.clone()).await? {
-                    out.file_restored = true;
-                }
+            // The runtime learns of the new feed from the config watcher; make sure it has.
+            state.feeds.reload(state).await;
+            if restore_preset_text(state, &feed_id, text, actor.clone()).await? {
+                out.file_restored = true;
             }
         }
         out.feeds = vec![feed_id];
@@ -719,19 +701,18 @@ async fn bundle_feeds(
     Ok(out)
 }
 
-/// Saves a small text as a manual feed's file through the normal save path.
-/// Returns `true` when the save wrote the file and `false` when a concurrent save won.
-async fn write_text(
-    state: &SharedState,
-    feed: &str,
-    base_version: Option<String>,
-    text: &str,
-    actor: Actor,
-) -> CoreResult<bool> {
-    let body = axum::body::Body::from(text.to_string());
-    match super::manual::save(state, feed, base_version, body, None, actor).await {
-        Ok(_) => Ok(true),
-        Err(super::manual::SaveError::Conflict { .. }) => Ok(false), // saved meanwhile
+/// Saves a preset's bundled text only when the feed has no verified readable file under the
+/// feed's save lock, returning `true` when it wrote and propagating conflicts unless a fresh
+/// check confirms a readable file now exists.
+async fn restore_preset_text(state: &SharedState, feed: &str, text: &str, actor: Actor) -> CoreResult<bool> {
+    match super::manual::restore_preset_if_unreadable(state, feed, text, actor).await {
+        Ok(wrote) => Ok(wrote),
+        Err(super::manual::SaveError::NotFound(m)) => Err(CoreError::NotFound(m)),
+        Err(
+            e @ (super::manual::SaveError::Conflict { .. }
+            | super::manual::SaveError::Replaced
+            | super::manual::SaveError::Edited(_)),
+        ) => Err(CoreError::Conflict(e.to_string())),
         Err(e) => Err(CoreError::Other(anyhow::anyhow!("{e}"))),
     }
 }

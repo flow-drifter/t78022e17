@@ -957,6 +957,10 @@ impl Listing {
 /// True when the feed's rule policy now drops a stored rule (it then goes whatever its mode).
 pub type PolicyDrops = Box<dyn Fn(&Rec) -> bool + Send>;
 
+/// Historical default `first_seen` timestamp for an omitted aggregate blob being re-ingested:
+/// returns the earliest historical run time at which a staged entry was eligible, if any.
+pub type HistoricalFirstSeen = Box<dyn Fn(&Staged) -> Option<i64> + Send>;
+
 /// What a join needs to decide.
 pub struct Plan {
     /// This run, with its time.
@@ -970,6 +974,7 @@ pub struct Plan {
     /// aggregate entries added or refreshed after that run are not marked dropped by it.
     pub replayed_listing: Option<u64>,
     pub policy_drops: PolicyDrops,
+    pub historical_first_seen: Option<HistoricalFirstSeen>,
 }
 
 /// What a run changes, counted.
@@ -1291,6 +1296,7 @@ impl Join {
                 self.samples.truncate(SAMPLES);
             }
         }
+        let first_seen = self.staged_first_seen(&s, mode);
         let run = self.plan.run;
         let rec = Rec {
             id: 0,
@@ -1302,13 +1308,22 @@ impl Join {
             raw: s.raw,
             line_no: s.line_no,
             first_run: run,
-            first_seen: (s.first_seen != run.at).then_some(s.first_seen),
+            first_seen: (first_seen != run.at).then_some(first_seen),
             removed: None,
             seen,
             dropped: None,
             addr: s.addr,
         };
         self.write(&rec, Some(s.seq))
+    }
+
+    fn staged_first_seen(&self, s: &Staged, mode: Mode) -> i64 {
+        if mode == Mode::Aggregate
+            && let Some(hist) = self.plan.historical_first_seen.as_ref().and_then(|f| f(s))
+        {
+            return s.first_seen.min(hist);
+        }
+        s.first_seen
     }
 
     /// An open entry the stage holds too.
@@ -1351,9 +1366,10 @@ impl Join {
         let touches = !matches!(self.plan.listing, Listing::Expire { .. } | Listing::Recover)
             && !(matches!(self.plan.listing, Listing::Import | Listing::RecoverImport { .. })
                 && mode != Mode::Aggregate);
+        let staged_first_seen = self.staged_first_seen(s, mode);
         // The earliest first-seen time wins, in every mode that takes the entry.
-        if touches && s.first_seen < next.first_seen_us() {
-            next.first_seen = (s.first_seen != next.first_run.at).then_some(s.first_seen);
+        if touches && staged_first_seen < next.first_seen_us() {
+            next.first_seen = (staged_first_seen != next.first_run.at).then_some(staged_first_seen);
         }
         self.stays(&next);
         if next != rec {
@@ -1884,6 +1900,7 @@ mod tests {
                 replayed_replacement: None,
                 replayed_listing: None,
                 policy_drops: Box::new(move |r: &Rec| policy_drops(&r.key, policy)),
+                historical_first_seen: None,
             };
             let mut join = Join::start(&self.fs, Path::new(STAGING), self.view.clone(), set, plan).unwrap();
             loop {
@@ -2441,6 +2458,7 @@ mod tests {
             replayed_replacement: None,
             replayed_listing: Some(2),
             policy_drops: Box::new(|_| false),
+            historical_first_seen: None,
         };
         let mut join = Join::start(
             &store.fs,
@@ -2668,6 +2686,7 @@ mod tests {
                 replayed_replacement: None,
                 replayed_listing: None,
                 policy_drops: Box::new(|_| false),
+                historical_first_seen: None,
             };
             // Materialized path
             let set_a = staged_set(
@@ -2767,6 +2786,7 @@ mod tests {
                 replayed_replacement: None,
                 replayed_listing: None,
                 policy_drops: Box::new(|_| false),
+                historical_first_seen: None,
             },
         )
         .unwrap();
@@ -2869,6 +2889,7 @@ mod tests {
                 replayed_replacement: None,
                 replayed_listing: None,
                 policy_drops: Box::new(|_| false),
+                historical_first_seen: None,
             },
         )
         .unwrap();
@@ -2916,6 +2937,7 @@ mod tests {
                 replayed_replacement: None,
                 replayed_listing: None,
                 policy_drops: Box::new(|_| false),
+                historical_first_seen: None,
             },
         )
         .unwrap();
@@ -3033,6 +3055,7 @@ mod tests {
             replayed_replacement: None,
             replayed_listing: None,
             policy_drops: Box::new(|_| false),
+            historical_first_seen: None,
         }
     }
 

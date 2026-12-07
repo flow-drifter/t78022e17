@@ -326,6 +326,8 @@ pub(crate) enum RepState {
 pub(crate) struct TextPlan {
     pub gz: RepState,
     pub plain: RepState,
+    /// Verified decoded byte count from an intact representation on disk, if any.
+    pub verified_size: Option<u64>,
 }
 
 impl TextPlan {
@@ -565,24 +567,29 @@ fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
-fn inspect_one_rep(path: &Path, gzip: bool, b3: &str, max_decoded: Option<u64>) -> Result<RepState> {
+fn inspect_one_rep(
+    path: &Path,
+    gzip: bool,
+    b3: &str,
+    max_decoded: Option<u64>,
+) -> Result<(RepState, Option<u64>)> {
     for _ in 0..3 {
         let mut f = match open_regular_file(path) {
             Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(RepState::Missing),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((RepState::Missing, None)),
             Err(e) => return Err(e.into()),
         };
         let id_before = FileIdentity::from_metadata(&f.metadata()?);
         match verify_text_file(&mut f, gzip, b3, max_decoded) {
-            Ok(_) => {
+            Ok(size) => {
                 let id_after = FileIdentity::from_metadata(&f.metadata()?);
                 if id_after == id_before {
-                    return Ok(RepState::Valid(id_after));
+                    return Ok((RepState::Valid(id_after), Some(size)));
                 }
             }
             Err(VerifyError::Digest(_) | VerifyError::Corrupt(_)) => {
                 let id_after = FileIdentity::from_metadata(&f.metadata()?);
-                return Ok(RepState::Corrupt(id_after));
+                return Ok((RepState::Corrupt(id_after), None));
             }
             Err(VerifyError::Io(e)) => return Err(e.into()),
         }
@@ -596,9 +603,13 @@ fn inspect_one_rep(path: &Path, gzip: bool, b3: &str, max_decoded: Option<u64>) 
 /// Independently inspects both `<b3>.gz` and `<b3>` on disk, bounding both raw and decoded work
 /// and propagating actual filesystem I/O errors distinctly from invalid gzip or digest mismatch.
 pub(crate) fn inspect_text_plan(data_dir: &Path, b3: &str, max_decoded: Option<u64>) -> Result<TextPlan> {
-    let gz = inspect_one_rep(&gz_path(data_dir, b3)?, true, b3, max_decoded)?;
-    let plain = inspect_one_rep(&path(data_dir, b3)?, false, b3, max_decoded)?;
-    Ok(TextPlan { gz, plain })
+    let (gz, gz_size) = inspect_one_rep(&gz_path(data_dir, b3)?, true, b3, max_decoded)?;
+    let (plain, plain_size) = inspect_one_rep(&path(data_dir, b3)?, false, b3, max_decoded)?;
+    Ok(TextPlan {
+        gz,
+        plain,
+        verified_size: gz_size.or(plain_size),
+    })
 }
 
 /// Prepares `file` off the SQLite writer thread: inspects both `<b3>.gz` and `<b3>` and

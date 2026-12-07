@@ -1179,7 +1179,11 @@ async fn a_write_across_a_deletion_or_re_creation_publishes_nothing() {
                 Arc::strong_count(l) == 3
             })
             .await;
-            let r = ui(&c, Method::DELETE, "/feeds/g").json(&json!({})).send().await.unwrap();
+            let r = ui(&c, Method::DELETE, "/feeds/g")
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap();
             assert!(r.status().is_success(), "{case}: {}", r.text().await.unwrap());
             if again {
                 create_feed(&c, feed.clone()).await;
@@ -1189,7 +1193,11 @@ async fn a_write_across_a_deletion_or_re_creation_publishes_nothing() {
         let (r, ()) = tokio::join!(write, race);
         let st = r.status();
         let body = r.text().await.unwrap();
-        let want = if again { StatusCode::CONFLICT } else { StatusCode::NOT_FOUND };
+        let want = if again {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::NOT_FOUND
+        };
         assert_eq!(st, want, "{case}: {body}");
         assert_eq!(
             count(&c, "SELECT count(*) FROM manual_files WHERE feed_id = ?1", "g").await,
@@ -1204,8 +1212,16 @@ async fn a_write_across_a_deletion_or_re_creation_publishes_nothing() {
         wait_until("staging/ empty", || async { staged(&c) == 0 }).await;
         if again {
             let r = ui(&c, Method::GET, "/feeds/g/file").send().await.unwrap();
-            assert_eq!(r.status(), StatusCode::NOT_FOUND, "{case}: the new feed has no file");
-            let r = ui(&c, Method::DELETE, "/feeds/g").json(&json!({})).send().await.unwrap();
+            assert_eq!(
+                r.status(),
+                StatusCode::NOT_FOUND,
+                "{case}: the new feed has no file"
+            );
+            let r = ui(&c, Method::DELETE, "/feeds/g")
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap();
             assert!(r.status().is_success(), "{case}: {}", r.text().await.unwrap());
         }
     }
@@ -1273,7 +1289,10 @@ async fn write_while(
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
             let parts = futures_util::stream::unfold(rx, |mut rx| async move {
                 let part = rx.recv().await?;
-                Some((Ok::<_, std::io::Error>(bytes::Bytes::from_static(part.as_bytes())), rx))
+                Some((
+                    Ok::<_, std::io::Error>(bytes::Bytes::from_static(part.as_bytes())),
+                    rx,
+                ))
             });
             tx.send(a).unwrap();
             let send = req.body(reqwest::Body::wrap_stream(parts)).send();
@@ -1312,7 +1331,11 @@ async fn a_write_that_changes_nothing_is_still_bound_to_its_feed() {
         delete_feed(&c, "stale").await;
     })
     .await;
-    assert_eq!((st, &v["error"]["code"]), (StatusCode::NOT_FOUND, &json!("not_found")), "{v}");
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::NOT_FOUND, &json!("not_found")),
+        "{v}"
+    );
 
     create_feed(&c, feed("none")).await;
     save_ok(&c, "none", text, None).await;
@@ -1321,7 +1344,11 @@ async fn a_write_that_changes_nothing_is_still_bound_to_its_feed() {
         delete_feed(&c, "none").await;
     })
     .await;
-    assert_eq!((st, &v["error"]["code"]), (StatusCode::NOT_FOUND, &json!("not_found")), "{v}");
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::NOT_FOUND, &json!("not_found")),
+        "{v}"
+    );
     for id in ["stale", "none"] {
         assert_eq!(
             count(&c, "SELECT count(*) FROM manual_files WHERE feed_id = ?1", id).await,
@@ -1344,7 +1371,11 @@ async fn a_write_that_changes_nothing_is_still_bound_to_its_feed() {
         *saved.lock().unwrap() = Some(at);
     })
     .await;
-    assert_eq!((st, &v["error"]["code"]), (StatusCode::CONFLICT, &json!("conflict")), "{v}");
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("conflict")),
+        "{v}"
+    );
     let file = get_json(&c, "/feeds/again/file").await;
     assert_eq!(file["version"], v1.as_str());
     assert_eq!(
@@ -1363,7 +1394,12 @@ async fn a_write_that_changes_nothing_is_still_bound_to_its_feed() {
 async fn a_write_is_published_only_while_its_feed_takes_it() {
     let c = core_with(None, None).await;
     for during in [During::Body, During::Lock] {
-        for (append, edit) in [(true, "misp-warninglist"), (true, "plain"), (false, "hosts"), (false, "plain")] {
+        for (append, edit) in [
+            (true, "misp-warninglist"),
+            (true, "plain"),
+            (false, "hosts"),
+            (false, "plain"),
+        ] {
             let ok = edit == "plain";
             let id = format!("{}-{edit}-{during:?}", if append { "lines" } else { "import" }).to_lowercase();
             create_feed(
@@ -1395,17 +1431,30 @@ async fn a_write_is_published_only_while_its_feed_takes_it() {
             if ok {
                 assert_eq!(st, StatusCode::OK, "{id}: {v}");
                 assert_ne!(file["version"], v1.as_str(), "{id}");
-                assert!(file["content"].as_str().unwrap().contains("b.example"), "{id}: {file}");
+                assert!(
+                    file["content"].as_str().unwrap().contains("b.example"),
+                    "{id}: {file}"
+                );
             } else {
-                assert_eq!((st, &v["error"]["code"]), (StatusCode::CONFLICT, &json!("conflict")), "{id}: {v}");
-                assert!(v["error"]["message"].as_str().unwrap().contains("edited"), "{id}: {v}");
-                assert_eq!((&file["version"], &file["content"]), (&json!(v1), &json!("a.example\n")), "{id}");
+                assert_eq!(
+                    (st, &v["error"]["code"]),
+                    (StatusCode::CONFLICT, &json!("conflict")),
+                    "{id}: {v}"
+                );
+                assert!(
+                    v["error"]["message"].as_str().unwrap().contains("edited"),
+                    "{id}: {v}"
+                );
+                assert_eq!(
+                    (&file["version"], &file["content"]),
+                    (&json!(v1), &json!("a.example\n")),
+                    "{id}"
+                );
             }
             wait_until("staging/ empty", || async { staged(&c) == 0 }).await;
         }
     }
 }
-
 
 #[tokio::test(flavor = "multi_thread")]
 async fn manual_feed_saves_appends_and_limits() {
@@ -1539,7 +1588,10 @@ async fn manual_misp_file_writes_do_not_need_the_applied_import_type() {
         .await
         .unwrap();
 
-    for path in ["/feeds/provider-wl/import?mode=replace", "/feeds/wl/import?format=hosts"] {
+    for path in [
+        "/feeds/provider-wl/import?mode=replace",
+        "/feeds/wl/import?format=hosts",
+    ] {
         let refused = ui(&c, Method::POST, path)
             .header("content-type", "text/plain")
             .body("entry.example")
@@ -1560,7 +1612,10 @@ async fn manual_misp_file_writes_do_not_need_the_applied_import_type() {
     c.state
         .db
         .write(|db| {
-            db.execute("UPDATE manual_files SET version = CAST(x'80' AS TEXT) WHERE feed_id = 'wl'", [])?;
+            db.execute(
+                "UPDATE manual_files SET version = CAST(x'80' AS TEXT) WHERE feed_id = 'wl'",
+                [],
+            )?;
             Ok::<_, anyhow::Error>(())
         })
         .await
@@ -4563,11 +4618,16 @@ async fn provider_omitted_replays_recover_after_checks_and_zero_rule_head_stays_
         pz_third.0, "accepted",
         "comment-only third pz run must be accepted"
     );
-    let pz_parse: serde_json::Value = serde_json::from_str(pz_third.1.as_deref().unwrap_or("{}")).unwrap();
+    let pz_parse: picket_core::feeds::types::ParseSummary =
+        serde_json::from_str(pz_third.1.as_deref().unwrap_or("{}")).unwrap();
     assert_eq!(
-        pz_parse.get("rules").and_then(serde_json::Value::as_u64),
-        Some(0),
-        "comment-only third pz run must parse zero rules: {pz_parse}"
+        pz_parse.rule_lines, 0,
+        "comment-only third pz run must parse zero rule lines: {pz_parse:?}"
+    );
+    assert_eq!(
+        pz_parse.entries.total(),
+        0,
+        "comment-only third pz run must emit zero entries: {pz_parse:?}"
     );
     let all_three = [
         "dns:example.prov-one",

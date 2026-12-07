@@ -136,6 +136,17 @@ async fn persist_closed_damage(
     }
 }
 
+#[cfg(test)]
+static WATCHER_TEST_PAUSE: std::sync::LazyLock<Arc<tokio::sync::Mutex<()>>> =
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Mutex::new(())));
+
+/// Pauses the background damage watcher's `request()` calls for controlled unit tests, waiting
+/// for any in-flight pass to finish before returning the guard.
+#[cfg(test)]
+pub(crate) async fn pause_watcher_for_test() -> tokio::sync::OwnedMutexGuard<()> {
+    WATCHER_TEST_PAUSE.clone().lock_owned().await
+}
+
 async fn run_watch_with<F: std::future::Future<Output = ()>>(
     reg: Arc<crate::store::feed::Registry>,
     db: crate::db::Db,
@@ -147,6 +158,12 @@ async fn run_watch_with<F: std::future::Future<Output = ()>>(
     let mut persisted = HashMap::new();
     loop {
         let retry_closed = persist_closed_damage(&reg, &db, &mut persisted).await;
+        #[cfg(test)]
+        let waiting = {
+            let _pause = WATCHER_TEST_PAUSE.lock().await;
+            request_live() || retry_closed
+        };
+        #[cfg(not(test))]
         let waiting = request_live() || retry_closed;
         tokio::select! {
             () = shutdown.cancelled() => return,
@@ -568,6 +585,49 @@ fn kept_replays(
         .collect())
 }
 
+/// Historical eligibility of an omitted blob that is about to be ingested again under `current`.
+pub(super) struct OmittedBlobHistory {
+    /// Matching `(parse_at, modes, policy)` entries from `kept_replays` whose format and format
+    /// options match `current`, so the new run stages the same rules and can carry their
+    /// historical `first_seen` directly.
+    pub same_parse: Vec<(i64, [Mode; 3], picket_rules::policy::RulePolicy)>,
+    /// True when `kept_replays` also needs this blob under a different format/options parse key
+    /// that the new listing will not cover on its own.
+    pub needs_other_parse_replay: bool,
+}
+
+pub(super) fn omitted_blob_history(
+    c: &rusqlite::Connection,
+    feed: &str,
+    from: Option<u64>,
+    current: &IngestParams,
+    blob: &str,
+    fallback_at: i64,
+) -> rusqlite::Result<OmittedBlobHistory> {
+    let replays = kept_replays(c, feed, from, current, fallback_at)?;
+    let current_parse = ParseKey::for_row(current, current, true, true);
+    let mut same_parse = Vec::new();
+    let mut needs_other_parse_replay = false;
+    for replay in replays {
+        if replay.blob != blob {
+            continue;
+        }
+        let same_shape = replay.parse.format == current_parse.format
+            && replay.parse.domains_as == current_parse.domains_as
+            && replay.parse.strict_hostnames == current_parse.strict_hostnames;
+        if same_shape {
+            let policy = replay.parse.apply_to(current).policy();
+            same_parse.push((replay.parse_at, replay.parse.modes, policy));
+        } else {
+            needs_other_parse_replay = true;
+        }
+    }
+    Ok(OmittedBlobHistory {
+        same_parse,
+        needs_other_parse_replay,
+    })
+}
+
 /// A segment under `staging/`: the salvaged entries, or what one replay changed.
 struct Piece {
     seg: Arc<Segment>,
@@ -655,6 +715,35 @@ fn file_name(seg: &Segment) -> String {
 }
 
 impl RebuildJob {
+    async fn note_digest_mismatch_repair(&self, blob: &str) {
+        let feed = self.feed.clone();
+        let b3 = blob.to_string();
+        let Ok(Some(sgen)) = self
+            .state
+            .db
+            .read(move |c| {
+                let exists: bool =
+                    c.query_row("SELECT exists(SELECT 1 FROM feeds WHERE id = ?1)", [&feed], |r| {
+                        r.get(0)
+                    })?;
+                if !exists || store::purge_pending(c, &feed)? {
+                    return Ok::<_, anyhow::Error>(None);
+                }
+                if !super::check::has_live_retained_blob(c, &feed, &b3)? {
+                    return Ok(None);
+                }
+                Ok(Some(store::source_gen(c, &feed)?))
+            })
+            .await
+        else {
+            return;
+        };
+        self.state
+            .feeds
+            .repair_tracker()
+            .note_pending_blob_repair(&self.feed, sgen, blob);
+    }
+
     /// False when there is nothing to rebuild (the feed or its store is gone, or whole).
     async fn setup(&mut self) -> Result<bool> {
         let model = self
@@ -846,6 +935,7 @@ impl RebuildJob {
             replayed_replacement: run.params.replay_from.filter(|&id| id == replay.source_run),
             replayed_listing: replay.listing.then_some(replay.source_run),
             policy_drops: policy_drops_of(&run.params),
+            historical_first_seen: None,
         };
         let (fs, staging, view) = (reg.fs().clone(), reg.staging(), run.view(&self.feed));
         let (set, join) = blocking(move || {
@@ -1144,9 +1234,23 @@ impl RebuildJob {
                         }
                         self.phase = Phase::Next;
                     }
-                    // A digest mismatch or a failure of the moment fails the rebuild without
-                    // publishing: neither tampered rules nor a partial recovery is accepted, and
-                    // the feed stays visibly damaged.
+                    // A digest mismatch fails the rebuild without publishing and records a pending
+                    // repair obligation under the live-source guard so the next provider check
+                    // bypasses conditional 304 validators and downloads fresh bytes to repair it.
+                    Err(e) if e.downcast_ref::<ingest::DigestMismatchError>().is_some() => {
+                        if let Some(blob) = self
+                            .run
+                            .as_ref()
+                            .and_then(|r| r.replaying.as_ref())
+                            .map(|r| r.blob.clone())
+                        {
+                            self.note_digest_mismatch_repair(&blob).await;
+                        }
+                        return Err(e.context("the replay of a kept download failed"));
+                    }
+                    // A failure of the moment fails the rebuild without publishing: neither
+                    // tampered rules nor a partial recovery is accepted, and the feed stays
+                    // visibly damaged.
                     Err(e) => return Err(e.context("the replay of a kept download failed")),
                 }
                 Ok(Step::More)

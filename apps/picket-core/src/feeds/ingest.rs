@@ -361,6 +361,18 @@ impl std::fmt::Display for Unreadable {
 
 impl std::error::Error for Unreadable {}
 
+/// The error of a parse whose retained blob failed BLAKE3 digest verification ([`parse_step`]).
+#[derive(Debug)]
+pub(super) struct DigestMismatchError(String);
+
+impl std::fmt::Display for DigestMismatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DigestMismatchError {}
+
 /// The transaction that would publish an import's run found that its feed no longer reads files
 /// as the import was checked against ([`import_binding_refusal`]): it published nothing, and the
 /// run is stored rejected instead (gate `import_stale`, [`IngestJob::finalize`]).
@@ -950,6 +962,94 @@ pub(super) fn policy_drops_of(params: &IngestParams) -> run::PolicyDrops {
     })
 }
 
+fn historical_first_seen_of(
+    history: &super::rebuild::OmittedBlobHistory,
+    current: &IngestParams,
+) -> Option<run::HistoricalFirstSeen> {
+    if history.same_parse.is_empty() {
+        return None;
+    }
+    let current_policy = current.policy();
+    let entries: Vec<_> = history
+        .same_parse
+        .iter()
+        .map(|&(at, modes, policy)| (at, modes, policy == current_policy, policy))
+        .collect();
+    Some(Box::new(move |s: &run::Staged| {
+        let t = type_index(s.rule_type);
+        let mut parsed = None;
+        let mut earliest: Option<i64> = None;
+        for &(at, modes, same_policy, policy) in &entries {
+            if modes[t] != Mode::Aggregate {
+                continue;
+            }
+            if !same_policy {
+                let rule = parsed.get_or_insert_with(|| {
+                    crate::compiler::source::stored_rule(
+                        s.rule_type.as_str(),
+                        s.kind.as_str(),
+                        &s.key,
+                        i64::from(s.flags),
+                        &s.value_json,
+                    )
+                    .map(|(_, r)| r)
+                });
+                if !rule.as_ref().is_some_and(|r| policy.dropping(r).is_empty()) {
+                    continue;
+                }
+            }
+            earliest = Some(earliest.map_or(at, |cur| cur.min(at)));
+        }
+        earliest
+    }))
+}
+
+async fn maybe_wake_omitted_replay_after_ingest(
+    state: &SharedState,
+    feed: &str,
+    known_readable_omitted: Option<&str>,
+) {
+    let feed_q = feed.to_string();
+    match state
+        .db
+        .read(move |c| Ok::<_, anyhow::Error>(store::active_omitted_replays(c, &feed_q)?))
+        .await
+    {
+        Ok(active) if !active.is_empty() => {
+            match super::any_omitted_blob_readable(state, &active, known_readable_omitted).await {
+                Ok(Some(verified)) => {
+                    let _ = state
+                        .feeds
+                        .wake_omitted_replay_rebuild(state, feed, &verified)
+                        .await;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        feed = %feed,
+                        error = %e,
+                        "failed checking omitted replay blobs after ingest; will retry"
+                    );
+                    state
+                        .feeds
+                        .retry_omitted_replay(feed, state.clock.now() + super::OMITTED_REPLAY_RETRY);
+                }
+            }
+        }
+        Ok(_) => {}
+        Err(e) => {
+            tracing::warn!(
+                feed = %feed,
+                error = %e,
+                "failed reading omitted replay markers after ingest; will retry"
+            );
+            state
+                .feeds
+                .retry_omitted_replay(feed, state.clock.now() + super::OMITTED_REPLAY_RETRY);
+        }
+    }
+}
+
 /// A full listing replaces the open entries in every mode when the format, format options,
 /// or MISP list type changed, or when imports retained entries from other parse settings.
 fn replaces(prev: Option<&store::AppliedListing>, params: &IngestParams, misp_type: Option<&str>) -> bool {
@@ -1496,7 +1596,7 @@ impl IngestJob {
             None => Arc::new(FeedView::empty(run.dir, &self.feed)),
         };
         let live_open: u64 = view.open.iter().fold(0u64, |n, o| n.saturating_add(*o));
-        let listing = self.listing(run, live_open).await?;
+        let (listing, historical_first_seen) = self.listing(run, live_open).await?;
         let plan = Plan {
             run: RunRef {
                 id: u64::try_from(run.run_id)?,
@@ -1507,6 +1607,7 @@ impl IngestJob {
             replayed_replacement: None,
             replayed_listing: None,
             policy_drops: policy_drops_of(&run.params),
+            historical_first_seen,
         };
         let staged = run.staged.take();
         let (fs, staging, v) = (reg.fs().clone(), reg.staging(), view.clone());
@@ -1746,11 +1847,59 @@ impl IngestJob {
 
     /// Only a full listing can replace the old set. An import keeps the parse settings of the
     /// surviving entries alongside its own, including across later imports and restarts.
-    async fn listing(&mut self, run: &mut Run, live_open: u64) -> Result<Listing> {
+    /// When this run ingests a blob that an earlier rebuild omitted, carry the blob's eligible
+    /// historical `first_seen` into the join (and, for a full listing whose parse shape covers
+    /// every omitted historical replay of that blob, clear its omitted marker).
+    async fn omitted_blob_first_seen(
+        &self,
+        run: &mut Run,
+        clear_if_covered: bool,
+    ) -> Result<Option<run::HistoricalFirstSeen>> {
+        let Some(blob) = run
+            .blob
+            .as_ref()
+            .filter(|b| run.params.omitted_replays.contains(*b))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let feed = self.feed.clone();
+        let replay_from = run.params.replay_from;
+        let params = run.params.clone();
+        let blob_q = blob.clone();
+        let fallback_at = run.run_time.as_microsecond();
+        let history = self
+            .state
+            .db
+            .read(move |c| {
+                Ok::<_, anyhow::Error>(super::rebuild::omitted_blob_history(
+                    c,
+                    &feed,
+                    replay_from,
+                    &params,
+                    &blob_q,
+                    fallback_at,
+                )?)
+            })
+            .await?;
+        if clear_if_covered && !history.needs_other_parse_replay {
+            run.params.omitted_replays.remove(&blob);
+        }
+        Ok(historical_first_seen_of(&history, &run.params))
+    }
+
+    async fn listing(
+        &mut self,
+        run: &mut Run,
+        live_open: u64,
+    ) -> Result<(Listing, Option<run::HistoricalFirstSeen>)> {
         if matches!(self.work, Work::Expire) {
-            return Ok(Listing::Expire {
-                cutoffs: expiry_cutoffs(&run.params, crate::util::now()),
-            });
+            return Ok((
+                Listing::Expire {
+                    cutoffs: expiry_cutoffs(&run.params, crate::util::now()),
+                },
+                None,
+            ));
         }
         let feed = self.feed.clone();
         let latest = self
@@ -1779,21 +1928,23 @@ impl IngestJob {
                     .as_ref()
                     .is_some_and(|r| r.retains_other_format_settings(&run.params));
             }
-            return Ok(Listing::Import);
-        }
-        if let Some(blob) = &run.blob {
-            run.params.omitted_replays.remove(blob);
+            let historical = self.omitted_blob_first_seen(run, false).await?;
+            return Ok((Listing::Import, historical));
         }
         let replace_all = replaces(latest.as_ref(), &run.params, run.parse.misp_type.as_deref());
-        if replace_all {
+        let historical = if replace_all {
             run.params.replay_from = Some(u64::try_from(run.run_id)?);
             run.params.omitted_replays.clear();
+            None
         } else if !run.params.has_aggregate_mode() {
             // A full listing where every rule type is in Replace mode supersedes all prior
             // listings, so previously omitted earlier sources no longer affect effective rules.
             run.params.omitted_replays.clear();
-        }
-        Ok(Listing::Full { replace_all })
+            None
+        } else {
+            self.omitted_blob_first_seen(run, true).await?
+        };
+        Ok((Listing::Full { replace_all }, historical))
     }
 
     /// The final transaction, then the announcements (feeds.md §3 step 4).
@@ -2304,17 +2455,8 @@ impl IngestJob {
         };
         self.guard.finished();
         if !applied || !remaining_omitted.is_empty() {
-            let feed_q = self.feed.clone();
-            if let Ok(active) = state
-                .db
-                .read(move |c| Ok::<_, anyhow::Error>(store::active_omitted_replays(c, &feed_q)?))
-                .await
-                && super::any_omitted_blob_readable(&state, &active, known_readable_omitted.as_deref())
-                    .await
-                    .unwrap_or(false)
-            {
-                state.feeds.wake_omitted_replay_rebuild(&state, &self.feed);
-            }
+            maybe_wake_omitted_replay_after_ingest(&state, &self.feed, known_readable_omitted.as_deref())
+                .await;
         }
         if let Some(v) = state.entries.registry().view(dir).filter(|_| applied) {
             super::maintain::after_publish(&state, &v);
@@ -2386,7 +2528,8 @@ pub(super) async fn parse_step(parser: &mut Parser) -> Result<Option<Parsed>> {
             Some(Msg::Done(r)) => {
                 return (*r).map(Some).map_err(|e| match e {
                     ParseFailed::File(msg) => anyhow::Error::new(Unreadable(msg)),
-                    ParseFailed::DigestMismatch(msg) | ParseFailed::Other(msg) => anyhow!(msg),
+                    ParseFailed::DigestMismatch(msg) => anyhow::Error::new(DigestMismatchError(msg)),
+                    ParseFailed::Other(msg) => anyhow!(msg),
                 });
             }
             None => return Err(anyhow!("the parser stopped")),

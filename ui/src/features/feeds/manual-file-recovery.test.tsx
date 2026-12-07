@@ -12,6 +12,7 @@ import { renderApp } from "@/test/render";
 import { feedRunFrame } from "@/test/events";
 import { resync } from "@/api/events";
 import { qk } from "@/api/queries";
+import type { FeedFile } from "@/api/types";
 import { socket } from "@/test/sockets";
 import captured from "@/test/fixtures/core.json";
 import { fetchManualFile } from "./data";
@@ -64,21 +65,21 @@ interface RecoveryMockOptions {
   withImport?: boolean;
   withStatus?: boolean;
   checkImportBase?: boolean;
-  beforeFile?: () => Promise<void> | void;
-  beforePut?: () => Promise<void> | void;
+  beforeFile?: (c: Call) => Promise<void> | void;
+  beforePut?: (c: Call) => Promise<void> | void;
   beforePost?: () => Promise<void> | void;
   beforeStatus?: () => Promise<void> | void;
   onPost?: () => void;
 }
 
-function fileRoute(core: ManualCore, state: RecoveryState, beforeFile?: () => Promise<void> | void): Route {
+function fileRoute(core: ManualCore, state: RecoveryState, beforeFile?: (c: Call) => Promise<void> | void): Route {
   return {
     method: "GET",
     path: FILE_PATH,
     refuses: true,
-    body: async () => {
+    body: async (c: Call) => {
       core.st.fileReads++;
-      if (beforeFile) await beforeFile();
+      if (beforeFile) await beforeFile(c);
       if (state.damaged) return unreadableReply(core.st.version, core.st.savedAt, core.st.content.length);
       if (state.partial) return { version: core.st.version, saved_at: core.st.savedAt, size: core.st.content.length };
       return { version: core.st.version, content: core.st.content, saved_at: core.st.savedAt, size: core.st.content.length };
@@ -86,19 +87,21 @@ function fileRoute(core: ManualCore, state: RecoveryState, beforeFile?: () => Pr
   };
 }
 
-function putRoute(core: ManualCore, state: RecoveryState, beforePut?: () => Promise<void> | void): Route {
+function putRoute(core: ManualCore, state: RecoveryState, beforePut?: (c: Call) => Promise<void> | void): Route {
   return {
     method: "PUT",
     path: FILE_PATH,
     refuses: true,
     body: async (c: Call) => {
-      if (beforePut) await beforePut();
+      if (beforePut) await beforePut(c);
       if ((c.query.get("base_version") ?? null) !== core.st.version) {
         return reply(409, { error: { code: "conflict", message: `the file changed since it was read (version ${core.st.version})` } });
       }
       state.damaged = false;
       state.partial = false;
-      const text = typeof c.body === "string" ? c.body : "";
+      const raw = typeof c.body === "string" ? c.body : "";
+      // Match core `body::copy_text`, which strips at most one leading UTF-8 BOM.
+      const text = raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
       const changed = text !== core.st.content;
       if (changed) core.save(text);
       return { version: core.st.version, saved_at: core.st.savedAt, changed };
@@ -1233,13 +1236,14 @@ describe("manual file recovery on GET /file failure", () => {
       expect(await screen.findByText("The file changed elsewhere", undefined, T)).toBeInTheDocument();
 
       await user.click(screen.getByRole("button", { name: "Discard" }));
-      // Even if a read fails with file_unreadable for A, Restore file must NOT be offered on a metadata-only base.
+      // Even when a reload reports file_unreadable for A, Restore file must NOT be offered on a
+      // metadata-only base (instead recovery opens pinned to unreadable A).
       core.st.version = vA;
       state.damaged = true;
       await user.click(screen.getByRole("button", { name: "Reload the file" }));
-      await screen.findByText(/The file was not reloaded/, undefined, T);
+      expect(await screen.findByTestId("file-recovery-alert", undefined, T)).toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "Restore file" })).toBeNull();
-      expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Replace file" })).toBeDisabled();
       unmount();
     }
 
@@ -1380,6 +1384,231 @@ describe("manual file recovery on GET /file failure", () => {
       expect(await within(dialog3).findByText(/The file changed since this page read it/, undefined, T)).toBeInTheDocument();
       expect(sentVersions).toEqual([vA]);
       unmount();
+    }
+  });
+
+  it("preserves leading BOM on Restore, handles different unreadable versions (clean & dirty), reconciles reopened recovery PUTs, cancels Retry reads, and guards post-replacement import bases/409s", async () => {
+    const user = userEvent.setup();
+
+    // 1. [43] Restoring a verified file beginning with U+FEFF prepends one leading BOM so server
+    //    normalization (`body::copy_text` stripping one BOM) preserves the exact stored bytes.
+    {
+      const storedWithBom = "\uFEFF||bom-kept.example^\r\n||second.example^\r\n";
+      const putBodies: string[] = [];
+      const { core, state } = setupRecoveryMock({
+        content: storedWithBom,
+        withPut: true,
+        beforePut: (c) => {
+          putBodies.push(typeof c.body === "string" ? c.body : "");
+        },
+      });
+      const vA = core.st.version;
+      const { queryClient, unmount } = renderApp("/feeds/manual-block");
+      await screen.findByTestId("code-editor", undefined, T);
+      state.damaged = true;
+      await act(async () => {
+        await queryClient.refetchQueries({ queryKey: qk.manualFile("manual-block"), exact: true });
+      });
+      const restoreBtn = await screen.findByRole("button", { name: "Restore file" }, T);
+      state.damaged = false;
+      await user.click(restoreBtn);
+      await waitFor(() => expect(putBodies).toHaveLength(1), T);
+      expect(putBodies[0]).toBe(`\uFEFF${storedWithBom}`);
+      expect(core.st.version).toBe(vA);
+      unmount();
+    }
+
+    // 2. [40] Cached verified A followed by file_unreadable for different version B:
+    //    clean editor opens recovery pinned to B; dirty editor preserves draft and offers recovery for B.
+    {
+      const { core, state, calls } = setupRecoveryMock({ content: "||a.example^\n", withPut: true });
+      const { queryClient, unmount } = renderApp("/feeds/manual-block");
+      await screen.findByTestId("code-editor", undefined, T);
+      const vB = core.save("||b-corrupt.example^\n");
+      state.damaged = true;
+      await act(async () => {
+        await queryClient.refetchQueries({ queryKey: qk.manualFile("manual-block"), exact: true });
+      });
+      const alertEl = await screen.findByTestId("file-recovery-alert", undefined, T);
+      expect(within(alertEl).getByText(new RegExp(vB.slice(0, 16)))).toBeInTheDocument();
+      await setEditorText("||replaced-b.example^\n");
+      state.damaged = false;
+      await user.click(screen.getByRole("button", { name: "Replace file" }));
+      const puts = () => mutations(calls).filter((c) => c.method === "PUT" && c.path === FILE_PATH);
+      await waitFor(() => expect(puts()).toHaveLength(1), T);
+      expect(puts()[0]?.query.get("base_version")).toBe(vB);
+      unmount();
+    }
+    {
+      const { core, state, calls } = setupRecoveryMock({ content: "||a.example^\n", withPut: true });
+      const { unmount } = renderApp("/feeds/manual-block");
+      await screen.findByTestId("code-editor", undefined, T);
+      await setEditorText("||my-dirty-draft.example^\n");
+      const vB = core.save("||b-corrupt.example^\n");
+      state.damaged = true;
+      await user.click(screen.getByRole("button", { name: "Save" }));
+      expect(await screen.findByRole("button", { name: "Reload the file" }, T)).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "Reload the file" }));
+      expect(await screen.findByTestId("dirty-unreadable-alert", undefined, T)).toBeInTheDocument();
+      expect(screen.getByTestId("code-editor").textContent).toContain("my-dirty-draft.example");
+      await user.click(screen.getByRole("button", { name: "Replace unreadable file" }));
+      expect(await screen.findByTestId("file-recovery-alert", undefined, T)).toBeInTheDocument();
+      expect(screen.getByTestId("code-editor").textContent).toContain("my-dirty-draft.example");
+      state.damaged = false;
+      await user.click(screen.getByRole("button", { name: "Replace file" }));
+      const puts = () => mutations(calls).filter((c) => c.method === "PUT" && c.path === FILE_PATH);
+      await waitFor(() => expect(puts()).toHaveLength(2), T);
+      expect(puts()[1]?.query.get("base_version")).toBe(vB);
+      unmount();
+    }
+
+    // 3. [42] Recovery PUT cancels an in-flight Retry read (without stale A overwriting replaced B).
+    {
+      const putGate = deferred();
+      const retryGate = deferred();
+      let holdPut = true;
+      let holdNextGet = false;
+      const { state } = setupRecoveryMock({
+        damaged: true,
+        content: "||old-a.example^\n",
+        withPut: true,
+        beforeFile: async (c) => {
+          if (!holdNextGet) return;
+          holdNextGet = false;
+          await new Promise<void>((resolve, reject) => {
+            if (c.signal?.aborted) {
+              reject(new DOMException("Aborted", "AbortError"));
+              return;
+            }
+            c.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
+            void retryGate.promise.then(resolve);
+          });
+        },
+        beforePut: async () => {
+          if (holdPut) await putGate.promise;
+        },
+      });
+      const { unmount, queryClient } = renderApp("/feeds/manual-block");
+      expect(await screen.findByTestId("file-recovery-alert", undefined, T)).toBeInTheDocument();
+      await setEditorText("||new-b.example^\n");
+      state.damaged = false;
+      holdNextGet = true;
+      await user.click(screen.getByRole("button", { name: /Retry reading/ }));
+      await user.click(screen.getByRole("button", { name: "Replace file" }));
+      holdPut = false;
+      await act(async () => putGate.resolve());
+      await act(async () => retryGate.resolve());
+      await waitFor(() => expect(queryClient.getQueryData<FeedFile>(qk.manualFile("manual-block"))?.content).toBe("||new-b.example^\n"), T);
+      unmount();
+    }
+
+    // 4. [41] Recovery PUT started before leaving and reopening the feed reconciles with the new
+    //    page's pinned recovery editor while preserving a draft typed on the reopened page.
+    {
+      const putGate = deferred();
+      let holdPut = true;
+      setupRecoveryMock({
+        damaged: true,
+        content: "||old-a.example^\n",
+        withPut: true,
+        beforePut: async () => {
+          if (holdPut) await putGate.promise;
+        },
+      });
+      const { unmount } = renderApp("/feeds/manual-block");
+      expect(await screen.findByTestId("file-recovery-alert", undefined, T)).toBeInTheDocument();
+      await setEditorText("||first-page-replace.example^\n");
+      await user.click(screen.getByRole("button", { name: "Replace file" }));
+      await user.click(screen.getByRole("button", { name: "Clear" }));
+      // Leave the feed page and reopen it on a new Line while the PUT is still pending.
+      await user.click(screen.getAllByRole("link", { name: /^Feeds$/ })[0]!);
+      await screen.findByText("Manual block", undefined, T);
+      await user.click(screen.getAllByRole("link", { name: "Manual block" })[0]!);
+      expect(await screen.findByTestId("file-recovery-alert", undefined, T)).toBeInTheDocument();
+      await setEditorText("||reopened-draft.example^\n");
+      holdPut = false;
+      await act(async () => putGate.resolve());
+      await waitFor(() => expect(screen.queryByTestId("file-recovery-alert")).toBeNull(), T);
+      expect(screen.getByTestId("code-editor").textContent).toContain("reopened-draft.example");
+      unmount();
+    }
+
+    // 5. [38] & [39] Reject base first bound after instance replacement and do not enable fresh
+    //    retry from a delayed pre-replacement 409.
+    {
+      const statusGate = deferred();
+      const postGate = deferred();
+      let holdStatus = true;
+      let holdPost = false;
+      let statusReads = 0;
+      const sent: (string | null)[] = [];
+      const core = manualCore("manual-block");
+      mockApi([
+        {
+          method: "GET",
+          path: FILE_PATH,
+          body: () => ({ version: core.st.version, saved_at: core.st.savedAt, size: core.st.content.length, content: core.st.content }),
+        },
+        {
+          method: "GET",
+          path: STATUS_PATH,
+          body: async () => {
+            statusReads++;
+            if (holdStatus) {
+              holdStatus = false;
+              await statusGate.promise;
+            }
+            return { ...captured["/feeds/manual-block/status"], version: core.st.version, saved_at: core.st.savedAt };
+          },
+        },
+        {
+          method: "POST",
+          path: IMPORT_PATH,
+          refuses: true,
+          body: async (c: Call) => {
+            sent.push(c.query.get("base_version"));
+            if (holdPost) {
+              holdPost = false;
+              await postGate.promise;
+              return reply(409, { error: { code: "conflict", message: "stale" } });
+            }
+            return { feed: "manual-block", created: false, version: core.st.version, saved_at: core.st.savedAt, changed: true, run_queued: false, entries: 1 };
+          },
+        },
+        ...core.routes.filter((r) => r.path !== FILE_PATH && r.path !== STATUS_PATH && r.path !== IMPORT_PATH),
+      ]);
+
+      // [38] Start import before File editor loads; instance replacement lands while /status is pending.
+      const app1 = renderApp("/feeds/manual-block?tab=settings");
+      await screen.findByRole("button", { name: /Import…/ }, T);
+      const dialog1 = await openImportWithFile(user, "||post-replace.example^\n", "r.txt");
+      await user.click(within(dialog1).getByRole("button", { name: "Import" }));
+      await waitFor(() => expect(statusReads).toBe(1), T);
+      core.replace("||backup-b.example^\n", "2026-11-19T08:00:00.000000Z");
+      act(() => resync(app1.queryClient, true));
+      await act(async () => statusGate.resolve());
+      expect(await within(dialog1).findByText(/An instance recovery replaced the file while preparing/, undefined, T)).toBeInTheDocument();
+      expect(sent).toHaveLength(0);
+      app1.unmount();
+
+      // [39] Dialog bound to pinned version A sends POST; instance replacement arrives before the
+      //      delayed 409 returns -> next click must stay pinned to A (NOT fresh-read backup C).
+      const vPinned = core.st.version;
+      const app2 = renderApp("/feeds/manual-block");
+      await screen.findByTestId("code-editor", undefined, T);
+      const dialog2 = await openImportWithFile(user, "||delayed-409.example^\n", "d.txt");
+      holdPost = true;
+      await user.click(within(dialog2).getByRole("button", { name: "Import" }));
+      await waitFor(() => expect(sent).toHaveLength(1), T);
+      expect(sent[0]).toBe(vPinned);
+      core.replace("||backup-c.example^\n", "2026-11-18T08:00:00.000000Z");
+      act(() => resync(app2.queryClient, true));
+      await act(async () => postGate.resolve());
+      expect(await within(dialog2).findByText(/The file changed since this page read it/, undefined, T)).toBeInTheDocument();
+      await user.click(within(dialog2).getByRole("button", { name: "Import" }));
+      await waitFor(() => expect(sent).toHaveLength(2), T);
+      expect(sent[1]).toBe(vPinned);
+      app2.unmount();
     }
   });
 });

@@ -105,7 +105,8 @@ pub struct SaveResult {
     /// carries it as `updated_at` (feeds.md §1), so a save is matched to its run. An unchanged
     /// write gives the current file's; null only when the feed still has no file.
     pub saved_at: Option<String>,
-    /// False when the content equals the feed's file (no run).
+    /// False when the logical file content equals the feed's stored file (an identical save that
+    /// repairs a damaged blob or restores an omitted replay source may still schedule a rebuild).
     pub changed: bool,
 }
 
@@ -704,7 +705,8 @@ pub async fn append(
             Ok(last)
         };
         if let Some(c) = &cur {
-            let mut text = crate::blobs::open_text(&data_dir, &c.blake3).map_err(anyhow::Error::from)?;
+            let mut text =
+                crate::blobs::open_bounded_text(&data_dir, &c.blake3, max).map_err(anyhow::Error::from)?;
             let last = copy(&mut text, &mut out)?;
             if last.is_some_and(|b| b != b'\n') {
                 out.write(b"\n").map_err(|e| body_err(BodyError::from(e), max))?;
@@ -1077,31 +1079,126 @@ async fn finish_identical_manual_save(
     let (result, repaired_blob) =
         repair_identical_manual_blob(&state.db, &state.data_dir, &repairs, feed, file, current, base).await?;
     let f = feed.to_string();
-    let active_omitted = state
+    let omitted_probe = match state
         .db
         .read(move |conn| Ok::<_, anyhow::Error>(super::store::active_omitted_replays(conn, &f)?))
-        .await?;
-    let woke_omitted = super::any_omitted_blob_readable(state, &active_omitted, Some(&b3)).await?;
+        .await
+    {
+        Ok(active_omitted) => super::any_omitted_blob_readable(state, &active_omitted, Some(&b3)).await,
+        Err(e) => Err(e),
+    };
     // Hand off any owed rebuild wake and clear the pending obligation synchronously with no
-    // suspension in between so cancellation or errors during the reads above never lose the wake.
-    if woke_omitted {
-        tracing::warn!(
-            feed = %feed,
-            version = %result.version,
-            "restored an omitted manual replay source; scheduling rebuild"
-        );
-        state.feeds.wake_omitted_replay_rebuild(state, feed);
-        let _ = repairs.take_pending_blob_repair(feed, base.source_gen, &b3);
-    } else if repaired_blob {
-        tracing::warn!(
-            feed = %feed,
-            version = %result.version,
-            "repaired a damaged or unregistered manual feed file from an identical replacement"
-        );
-        state.feeds.wake_after_blob_repair(state, feed, true, Some(&b3));
-        let _ = repairs.take_pending_blob_repair(feed, base.source_gen, &b3);
+    // suspension in between. If reading or probing omissions fails after a durable repair, still
+    // hand off the repair wake, clear its obligation, and schedule an omitted-replay retry.
+    match omitted_probe {
+        Ok(Some(verified_b3)) => {
+            let woke = state
+                .feeds
+                .wake_omitted_replay_rebuild(state, feed, &verified_b3)
+                .await;
+            if woke {
+                tracing::warn!(
+                    feed = %feed,
+                    version = %result.version,
+                    "restored an omitted manual replay source; scheduling rebuild"
+                );
+                let _ = repairs.take_pending_blob_repair(feed, base.source_gen, &b3);
+            } else if repaired_blob {
+                tracing::warn!(
+                    feed = %feed,
+                    version = %result.version,
+                    "repaired a damaged or unregistered manual feed file from an identical replacement"
+                );
+                state.feeds.wake_after_blob_repair(state, feed, true, Some(&b3));
+                let _ = repairs.take_pending_blob_repair(feed, base.source_gen, &b3);
+            }
+        }
+        Ok(None) => {
+            if repaired_blob {
+                tracing::warn!(
+                    feed = %feed,
+                    version = %result.version,
+                    "repaired a damaged or unregistered manual feed file from an identical replacement"
+                );
+                state.feeds.wake_after_blob_repair(state, feed, true, Some(&b3));
+                let _ = repairs.take_pending_blob_repair(feed, base.source_gen, &b3);
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                feed = %feed,
+                version = %result.version,
+                error = %format!("{e:#}"),
+                "cannot verify omitted manual replay blobs after identical save; scheduling retry"
+            );
+            state
+                .feeds
+                .retry_omitted_replay(feed, state.clock.now() + super::OMITTED_REPLAY_RETRY);
+            if repaired_blob {
+                state.feeds.wake_after_blob_repair(state, feed, true, Some(&b3));
+                let _ = repairs.take_pending_blob_repair(feed, base.source_gen, &b3);
+            }
+        }
     }
     Ok(result)
+}
+
+async fn is_file_readable(state: &SharedState, info: Option<&FileInfo>) -> Result<bool, SaveError> {
+    let Some(info) = info else {
+        return Ok(false);
+    };
+    let data_dir = state.data_dir.clone();
+    let blob = info.blake3.clone();
+    let cap = caps(state).0;
+    let max = if info.blob_registered {
+        cap.max(info.size)
+    } else {
+        cap.max(super::HISTORICAL_REPLAY_FALLBACK_BYTES)
+    };
+    tokio::task::spawn_blocking(move || crate::blobs::is_verified_text(&data_dir, &blob, max))
+        .await
+        .map_err(|e| SaveError::Other(anyhow::anyhow!("checking preset feed file stopped: {e}")))?
+        .map_err(SaveError::Other)
+}
+
+/// Restores a manual preset's bundled file if the feed currently has no verified readable file
+/// on disk. Checks readability and publishes under the feed's save lock so a concurrent identical
+/// repair cannot be overwritten by bundled text, and propagates conflicts unless a fresh check
+/// confirms a readable file now exists.
+pub(super) async fn restore_preset_if_unreadable(
+    state: &SharedState,
+    feed: &str,
+    text: &str,
+    actor: Actor,
+) -> Result<bool, SaveError> {
+    let accepted = accept(state, feed, Operation::Save).await?;
+    let lock = state.feeds.save_lock(feed);
+    let _g = lock.lock().await;
+    let (current, base) = observe(state, feed, accepted.source_gen, Needs::File).await?;
+    if is_file_readable(state, current.as_ref()).await? {
+        return Ok(false);
+    }
+    let (max, _) = caps(state);
+    let staging = state.data_dir.join("staging");
+    let f = feed.to_string();
+    let bytes = text.as_bytes().to_vec();
+    let file = tokio::task::spawn_blocking(move || {
+        stage_text(Box::new(std::io::Cursor::new(bytes)), &staging, &f, max)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("staging preset feed file stopped: {e}"))??;
+    match store_and_check(state, feed, file, current, base, actor).await {
+        Ok(_) => Ok(true),
+        Err(e @ SaveError::Conflict { .. }) => {
+            let fresh = file_info(state, feed).await?;
+            if is_file_readable(state, fresh.as_ref()).await? {
+                Ok(false)
+            } else {
+                Err(e)
+            }
+        }
+        Err(e) => Err(e),
+    }
 }
 
 async fn save_new_manual_file(
@@ -2803,7 +2900,10 @@ mod saved_at_tests {
         //     (c) Failed rebuild on the SAME damage mark (never called `install_repaired`): even
         //         if the watcher re-observes the same damage during the rebuild, `release()` must
         //         NOT spin in a tight rebuild loop — it frees the feed for `RETRY` backoff.
+        //         Pause the background damage watcher here so a queued notification from
+        //         `mark_damaged` cannot race after `release()` and start a separate watcher pass.
         {
+            let _pause_watcher = crate::feeds::rebuild::pause_watcher_for_test().await;
             let live_dir = testkit::view(&state, "m-race").unwrap().dir;
             assert!(state.feeds.begin_test_rebuild_on_damage(
                 &state,
@@ -2823,7 +2923,8 @@ mod saved_at_tests {
                 state.scheduler.heavy.stats().completed,
                 heavy_before_fail.completed
             );
-            // Restore healthy view before continuing to concurrent race rounds.
+            // Restore healthy view before releasing the watcher pause and continuing to
+            // concurrent race rounds.
             let repaired_view = (*state.entries.registry().live("m-race").unwrap()).clone();
             state.entries.registry().install_repaired(repaired_view);
             assert!(!state.entries.registry().live_is_damaged("m-race"));

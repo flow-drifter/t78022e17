@@ -242,25 +242,46 @@ pub struct AcceptReq {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct PendingBlobRepairs {
     source_gen: Option<i64>,
+    /// Retained digests whose bytes or missing `blobs` row need repair and a post-repair wake.
     digests: std::collections::HashSet<String>,
+    /// Retained digests whose `blobs.size` metadata write failed and must bypass 304 validators
+    /// until the metadata update commits (without waking a rebuild on metadata-only correction).
+    metadata_digests: std::collections::HashSet<String>,
 }
 
 impl PendingBlobRepairs {
     fn clear(&mut self) {
         self.source_gen = None;
         self.digests.clear();
+        self.metadata_digests.clear();
     }
 
     fn is_empty(&self) -> bool {
-        self.digests.is_empty()
+        self.digests.is_empty() && self.metadata_digests.is_empty()
+    }
+
+    fn contains_any(&self, blake3: &str) -> bool {
+        self.digests.contains(blake3) || self.metadata_digests.contains(blake3)
     }
 
     fn has_for_gen(&self, source_gen: Option<i64>) -> bool {
-        !self.digests.is_empty() && self.source_gen == source_gen
+        !self.is_empty() && self.source_gen == source_gen
+    }
+
+    fn advance_gen_for_note(&mut self, source_gen: Option<i64>) -> bool {
+        if !self.is_empty() && self.source_gen != source_gen {
+            if source_gen < self.source_gen {
+                return false;
+            }
+            self.digests.clear();
+            self.metadata_digests.clear();
+        }
+        self.source_gen = source_gen;
+        true
     }
 
     fn peek(&mut self, source_gen: Option<i64>, blake3: &str) -> bool {
-        if self.digests.is_empty() {
+        if self.is_empty() {
             return false;
         }
         if self.source_gen == source_gen {
@@ -275,23 +296,37 @@ impl PendingBlobRepairs {
     }
 
     fn note(&mut self, source_gen: Option<i64>, blake3: &str) {
-        if !self.digests.is_empty() && self.source_gen != source_gen {
-            if source_gen < self.source_gen {
-                return;
-            }
-            self.digests.clear();
+        if self.advance_gen_for_note(source_gen) {
+            self.digests.insert(blake3.to_string());
         }
-        self.source_gen = source_gen;
-        self.digests.insert(blake3.to_string());
+    }
+
+    fn note_metadata(&mut self, source_gen: Option<i64>, blake3: &str) {
+        if self.advance_gen_for_note(source_gen) {
+            self.metadata_digests.insert(blake3.to_string());
+        }
+    }
+
+    fn clear_metadata(&mut self, source_gen: Option<i64>, blake3: &str) {
+        if self.is_empty() {
+            return;
+        }
+        if self.source_gen == source_gen {
+            if self.metadata_digests.remove(blake3) && self.is_empty() {
+                self.source_gen = None;
+            }
+        } else if self.source_gen < source_gen {
+            self.clear();
+        }
     }
 
     fn take(&mut self, source_gen: Option<i64>, blake3: &str) -> bool {
-        if self.digests.is_empty() {
+        if self.is_empty() {
             return false;
         }
         if self.source_gen == source_gen {
             if self.digests.remove(blake3) {
-                if self.digests.is_empty() {
+                if self.is_empty() {
                     self.source_gen = None;
                 }
                 return true;
@@ -305,11 +340,12 @@ impl PendingBlobRepairs {
     }
 
     fn prune(&mut self, source_gen: Option<i64>, blake3: &str) {
-        if self.digests.is_empty() {
+        if self.is_empty() {
             return;
         }
         if self.source_gen == source_gen {
-            if self.digests.remove(blake3) && self.digests.is_empty() {
+            let removed = self.digests.remove(blake3) | self.metadata_digests.remove(blake3);
+            if removed && self.is_empty() {
                 self.source_gen = None;
             }
         } else if self.source_gen < source_gen {
@@ -338,6 +374,28 @@ impl RepairTracker {
         }
     }
 
+    /// Records that `feed` needs a `blobs.size` metadata correction for `(source_gen, blake3)`
+    /// so conditional 304 validators are bypassed if the metadata update fails, without triggering
+    /// a rebuild once a metadata-only update commits.
+    pub(crate) fn note_pending_metadata_repair(&self, feed: &str, source_gen: Option<i64>, blake3: &str) {
+        if let Ok(mut i) = self.0.lock()
+            && let Some(f) = i.feeds.get_mut(feed)
+            && f.def.is_some()
+            && f.purging.is_none()
+        {
+            f.pending_blob_repairs.note_metadata(source_gen, blake3);
+        }
+    }
+
+    /// Clears a pending `blobs.size` metadata repair after the update commits.
+    pub(crate) fn clear_pending_metadata_repair(&self, feed: &str, source_gen: Option<i64>, blake3: &str) {
+        if let Ok(mut i) = self.0.lock()
+            && let Some(f) = i.feeds.get_mut(feed)
+        {
+            f.pending_blob_repairs.clear_metadata(source_gen, blake3);
+        }
+    }
+
     /// Non-destructive check whether `feed` holds any pending repair obligation for `source_gen`.
     pub(crate) fn has_pending_for_gen(&self, feed: &str, source_gen: Option<i64>) -> bool {
         self.0
@@ -347,6 +405,26 @@ impl RepairTracker {
                 i.feeds
                     .get(feed)
                     .map(|f| f.pending_blob_repairs.has_for_gen(source_gen))
+            })
+            .unwrap_or(false)
+    }
+
+    /// Non-destructive check whether `feed` holds a pending byte or metadata repair obligation
+    /// specifically for `(source_gen, blake3)`.
+    pub(crate) fn has_pending_for_gen_digest(
+        &self,
+        feed: &str,
+        source_gen: Option<i64>,
+        blake3: &str,
+    ) -> bool {
+        self.0
+            .lock()
+            .ok()
+            .and_then(|i| {
+                i.feeds.get(feed).map(|f| {
+                    f.pending_blob_repairs.has_for_gen(source_gen)
+                        && f.pending_blob_repairs.contains_any(blake3)
+                })
             })
             .unwrap_or(false)
     }
@@ -407,8 +485,7 @@ impl RepairTracker {
         let i = self.0.lock().ok()?;
         let f = i.feeds.get(feed)?;
         f.pending_blob_repairs
-            .digests
-            .contains(blake3)
+            .contains_any(blake3)
             .then_some(f.pending_blob_repairs.source_gen)
     }
 
@@ -419,10 +496,9 @@ impl RepairTracker {
         if f.pending_blob_repairs.is_empty() {
             return None;
         }
-        Some((
-            f.pending_blob_repairs.source_gen,
-            f.pending_blob_repairs.digests.iter().cloned().collect(),
-        ))
+        let mut digests: std::collections::HashSet<String> = f.pending_blob_repairs.digests.clone();
+        digests.extend(f.pending_blob_repairs.metadata_digests.iter().cloned());
+        Some((f.pending_blob_repairs.source_gen, digests.into_iter().collect()))
     }
 
     /// Prunes `(feed_id, source_gen, blake3)` tuples that retention confirmed are no longer
@@ -466,7 +542,7 @@ impl RepairTracker {
             .and_then(|i| {
                 i.feeds
                     .get(feed)
-                    .map(|f| f.pending_blob_repairs.digests.contains(blake3))
+                    .map(|f| f.pending_blob_repairs.contains_any(blake3))
             })
             .unwrap_or(false)
     }
@@ -479,7 +555,9 @@ impl RepairTracker {
             .map(|i| {
                 i.feeds
                     .values()
-                    .map(|f| f.pending_blob_repairs.digests.len())
+                    .map(|f| {
+                        f.pending_blob_repairs.digests.len() + f.pending_blob_repairs.metadata_digests.len()
+                    })
                     .sum()
             })
             .unwrap_or(0)
@@ -737,6 +815,7 @@ struct DueWork {
     manual: Vec<String>,
     imports: Vec<String>,
     omitted_replays: Vec<String>,
+    omitted_replay_scan: bool,
     schedule_retries: Vec<(String, u64)>,
     next: Option<Timestamp>,
 }
@@ -771,6 +850,8 @@ struct Inner {
     /// Process-wide monotonic counter for in-flight schedule retry claims, so a failed attempt's
     /// fallback can never release or advance a newer attempt's claim.
     next_retry_claim: u64,
+    /// When to retry the startup omitted-replay marker enumeration after a transient read failure.
+    omitted_replay_scan_retry: Option<Timestamp>,
 }
 
 /// The feeds runtime, one per running core.
@@ -793,6 +874,8 @@ pub struct Feeds {
     uploads: Arc<tokio::sync::Semaphore>,
     /// Request-body bytes spooled now, across uploads ([`manual`]).
     spooled: Arc<std::sync::atomic::AtomicU64>,
+    /// Verified manual-file snapshot bytes reserved across in-flight `GET feeds/{id}/file` responses.
+    file_read_snapshots: Arc<std::sync::atomic::AtomicU64>,
     /// The SQS long-poll tasks ([`sqs`]).
     pub(crate) sqs: sqs::Tasks,
     /// The merge or fold of a feed's store in progress ([`maintain`]).
@@ -856,6 +939,7 @@ impl Feeds {
             learners: Mutex::new(HashMap::new()),
             uploads: Arc::new(tokio::sync::Semaphore::new(manual::MAX_UPLOADS)),
             spooled: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            file_read_snapshots: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             sqs: sqs::Tasks::default(),
             maintain: Arc::default(),
             reloading: Arc::default(),
@@ -917,6 +1001,11 @@ impl Feeds {
     /// The shared count of spooled request-body bytes.
     pub(crate) fn spooled(&self) -> Arc<std::sync::atomic::AtomicU64> {
         self.spooled.clone()
+    }
+
+    /// The shared count of bytes reserved for verified manual-file read snapshots.
+    pub(crate) fn file_read_snapshots(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        self.file_read_snapshots.clone()
     }
 
     pub fn registry(&self) -> &Registry {
@@ -1743,21 +1832,62 @@ impl Feeds {
         }
     }
 
-    /// Marks `feed`'s live store for rebuild and wakes the rebuild scheduler so previously
-    /// omitted replay sources whose verified bytes are now back on disk replay into the live
-    /// store (even if an earlier rebuild or job is still finishing).
-    pub(crate) fn wake_omitted_replay_rebuild(&self, state: &SharedState, feed: &str) {
-        self.with(|i| {
-            if let Some(f) = i.feeds.get_mut(feed) {
-                f.omitted_replay_retry = None;
+    /// Marks `feed`'s live store for rebuild and wakes the rebuild scheduler ONLY after confirming
+    /// inside SQLite that `verified_digest` is still an active omission of `feed`. Returns `true`
+    /// when the live store was marked and a rebuild was queued.
+    pub(crate) async fn wake_omitted_replay_rebuild(
+        &self,
+        state: &SharedState,
+        feed: &str,
+        verified_digest: &str,
+    ) -> bool {
+        let f = feed.to_string();
+        let b3 = verified_digest.to_string();
+        let reg = state.entries.registry().clone();
+        let marked = match state
+            .db
+            .write(move |c| {
+                let active = store::active_omitted_replays(c, &f)?;
+                if !active.contains(&b3) {
+                    return Ok::<_, anyhow::Error>(false);
+                }
+                if let Some(view) = reg.live(&f) {
+                    reg.mark_damaged(view.dir, "replaying restored download");
+                    return Ok(true);
+                }
+                Ok(false)
+            })
+            .await
+        {
+            Ok(marked) => marked,
+            Err(e) => {
+                tracing::warn!(
+                    feed = %feed,
+                    error = %format!("{e:#}"),
+                    "cannot confirm omitted replay marker before waking rebuild; scheduling retry"
+                );
+                self.retry_omitted_replay(feed, state.clock.now() + OMITTED_REPLAY_RETRY);
+                false
             }
-        });
-        let reg = state.entries.registry();
-        if let Some(view) = reg.live(feed) {
-            reg.mark_damaged(view.dir, "replaying restored download");
+        };
+        if marked {
+            self.with(|i| {
+                if let Some(f) = i.feeds.get_mut(feed) {
+                    f.omitted_replay_retry = None;
+                }
+            });
             self.want_rebuild_inner(state, feed, Some(None));
-            reg.notify_damage();
+            state.entries.registry().notify_damage();
         }
+        marked
+    }
+
+    /// Schedules a retry of the startup omitted-replay marker enumeration after a DB failure.
+    pub(crate) fn retry_omitted_replay_scan(&self, at: Timestamp) {
+        self.with(|i| {
+            i.omitted_replay_scan_retry = Some(i.omitted_replay_scan_retry.map_or(at, |r| r.min(at)));
+        });
+        self.claims.wake.notify_one();
     }
 
     /// Schedules a follow-up probe for a feed whose omitted-replay scan hit an inconclusive I/O
@@ -2189,8 +2319,17 @@ impl Feeds {
             let mut manual = Vec::new();
             let mut imports = Vec::new();
             let mut omitted_replays = Vec::new();
+            let mut omitted_replay_scan = false;
             let mut schedule_retries = Vec::new();
             let mut next: Option<Timestamp> = None;
+            match i.omitted_replay_scan_retry {
+                Some(r) if r <= now => {
+                    i.omitted_replay_scan_retry = None;
+                    omitted_replay_scan = true;
+                }
+                Some(r) => next = Some(r),
+                None => {}
+            }
             let next_claim = &mut i.next_retry_claim;
             for (id, p) in i.providers.iter_mut() {
                 let Some(def) = &p.def else { continue };
@@ -2282,6 +2421,7 @@ impl Feeds {
                 manual,
                 imports,
                 omitted_replays,
+                omitted_replay_scan,
                 schedule_retries,
                 next,
             }
@@ -3341,14 +3481,22 @@ async fn check_post_release_repair_wake(state: SharedState, feed: String, wake: 
     if active.is_empty() {
         return;
     }
-    if wake.digests.iter().any(|b| active.contains(b)) {
-        state.feeds.wake_omitted_replay_rebuild(&state, &feed);
+    if let Some(matched) = wake.digests.iter().find(|b| active.contains(*b)) {
+        let _ = state
+            .feeds
+            .wake_omitted_replay_rebuild(&state, &feed, matched)
+            .await;
         return;
     }
     if wake.any_omitted {
         match any_omitted_blob_readable(&state, &active, None).await {
-            Ok(true) => state.feeds.wake_omitted_replay_rebuild(&state, &feed),
-            Ok(false) => {}
+            Ok(Some(verified)) => {
+                let _ = state
+                    .feeds
+                    .wake_omitted_replay_rebuild(&state, &feed, &verified)
+                    .await;
+            }
+            Ok(None) => {}
             Err(e) => {
                 tracing::warn!(feed = %feed, error = %format!("{e:#}"), "cannot verify omitted replays after rebuild release");
                 state
@@ -3601,26 +3749,27 @@ pub async fn resume_imports_now(state: &SharedState) {
 /// Bounded fallback decode cap for historical replay eligibility when a retained blob's `blobs`
 /// metadata row is absent (preserves replayability after `max_download_mib` is lowered while still
 /// bounding corrupt-stream work).
-const HISTORICAL_REPLAY_FALLBACK_BYTES: u64 = 256 * 1024 * 1024;
+pub(super) const HISTORICAL_REPLAY_FALLBACK_BYTES: u64 = 256 * 1024 * 1024;
 const OMITTED_REPLAY_RETRY: jiff::SignedDuration = jiff::SignedDuration::from_secs(60);
 
-/// True when `omitted` is non-empty and either `known_readable` is among `omitted` or at least
-/// one omitted digest now has verified readable bytes on disk. Uses each retained blob's recorded
-/// decoded size (or a bounded fallback when metadata is absent) rather than failing historical
-/// blobs under a lowered `max_download_mib` cap, and continues checking remaining digests past an
-/// unrelated I/O error so one inaccessible file never hides a readable replay source.
+/// Returns a verified readable digest from `omitted` (preferring `known_readable` if present) so
+/// callers can confirm the same digest is still an active omission before marking the live store
+/// damaged. Uses each retained blob's recorded decoded size (or a bounded fallback when metadata
+/// is absent) rather than failing historical blobs under a lowered `max_download_mib` cap, and
+/// continues checking remaining digests past an unrelated I/O error so one inaccessible file never
+/// hides a readable replay source.
 pub(crate) async fn any_omitted_blob_readable(
     state: &SharedState,
     omitted: &std::collections::BTreeSet<String>,
     known_readable: Option<&str>,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Option<String>> {
     if omitted.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     if let Some(b3) = known_readable
         && omitted.contains(b3)
     {
-        return Ok(true);
+        return Ok(Some(b3.to_string()));
     }
     let current_cap = u64::from(state.settings().feeds.max_download_mib) * 1024 * 1024;
     let fallback_cap = HISTORICAL_REPLAY_FALLBACK_BYTES.max(current_cap);
@@ -3644,7 +3793,7 @@ pub(crate) async fn any_omitted_blob_readable(
         let mut first_err: Option<anyhow::Error> = None;
         for (b3, cap) in &targets {
             match crate::blobs::is_verified_text(&data_dir, b3, *cap) {
-                Ok(true) => return Ok(true),
+                Ok(true) => return Ok(Some(b3.clone())),
                 Ok(false) => {}
                 Err(e) => {
                     if first_err.is_none() {
@@ -3655,7 +3804,7 @@ pub(crate) async fn any_omitted_blob_readable(
         }
         match first_err {
             Some(e) => Err(e),
-            None => Ok(false),
+            None => Ok(None),
         }
     })
     .await
@@ -3682,8 +3831,13 @@ async fn retry_omitted_replay_one(state: SharedState, feed: String) {
         return;
     }
     match any_omitted_blob_readable(&state, &omitted, None).await {
-        Ok(true) => state.feeds.wake_omitted_replay_rebuild(&state, &feed),
-        Ok(false) => {}
+        Ok(Some(verified)) => {
+            let _ = state
+                .feeds
+                .wake_omitted_replay_rebuild(&state, &feed, &verified)
+                .await;
+        }
+        Ok(None) => {}
         Err(e) => {
             tracing::warn!(
                 feed = %feed,
@@ -3700,18 +3854,37 @@ async fn retry_omitted_replay_one(state: SharedState, feed: String) {
 /// Startup recovery for feeds whose previous rebuild omitted retained source blobs that have
 /// since become readable on disk (for example after a crash between blob repair and rebuild).
 async fn resume_omitted_replays(state: &SharedState) {
-    let feeds = state
+    let (feeds, failed_feeds) = match state
         .db
         .read(|c| Ok::<_, anyhow::Error>(store::feeds_with_active_omitted_replays(c)?))
         .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(error = %format!("{e:#}"), "cannot read omitted replay markers on startup");
-            vec![]
-        });
+    {
+        Ok(found) => found,
+        Err(e) => {
+            tracing::warn!(
+                error = %format!("{e:#}"),
+                "cannot read omitted replay markers on startup; scheduling retry"
+            );
+            state
+                .feeds
+                .retry_omitted_replay_scan(state.clock.now() + OMITTED_REPLAY_RETRY);
+            return;
+        }
+    };
+    for feed in failed_feeds {
+        state
+            .feeds
+            .retry_omitted_replay(&feed, state.clock.now() + OMITTED_REPLAY_RETRY);
+    }
     for (feed, omitted) in feeds {
         match any_omitted_blob_readable(state, &omitted, None).await {
-            Ok(true) => state.feeds.wake_omitted_replay_rebuild(state, &feed),
-            Ok(false) => {}
+            Ok(Some(verified)) => {
+                let _ = state
+                    .feeds
+                    .wake_omitted_replay_rebuild(state, &feed, &verified)
+                    .await;
+            }
+            Ok(None) => {}
             Err(e) => {
                 tracing::warn!(
                     feed = %feed,
@@ -3752,6 +3925,10 @@ pub fn check_turn(state: &SharedState) -> Duration {
     for feed in work.imports {
         let s = state.clone();
         tokio::spawn(async move { s.feeds.resume_import(&s, &feed, true).await });
+    }
+    if work.omitted_replay_scan {
+        let s = state.clone();
+        tokio::spawn(async move { resume_omitted_replays(&s).await });
     }
     for feed in work.omitted_replays {
         let s = state.clone();

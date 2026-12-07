@@ -580,19 +580,33 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
         }
     };
     let repairs = state.feeds.repair_tracker();
+    for f in &feeds {
+        let sgen = befores
+            .get(&f.id)
+            .and_then(|b| b.source.as_ref())
+            .and_then(|s| s.source_gen);
+        if repairs.has_pending_for_gen(&f.id, sgen) {
+            retry_local_pending_repairs(state, &f.id, sgen).await;
+        }
+    }
     let checks: Vec<FileCheck> = feeds
         .iter()
         .map(|f| {
-            let sgen = befores
-                .get(&f.id)
-                .and_then(|b| b.source.as_ref())
-                .and_then(|s| s.source_gen);
-            // Bypass conditional 304 validators while this feed owes a pending blob repair so an
-            // archive or HTTP check downloads fresh bytes to finish repairing and syncing.
-            let last = if repairs.has_pending_for_gen(&f.id, sgen) {
+            let before = befores.get(&f.id);
+            let sgen = before.and_then(|b| b.source.as_ref()).and_then(|s| s.source_gen);
+            let current_blob = before.and_then(|b| b.newest_blob.as_deref());
+            // Bypass conditional 304 validators only when the feed's current origin blob still
+            // owes a pending repair (or before any blob is known); an older digest whose local
+            // bytes are still missing/corrupt must not force full downloads of a newer origin
+            // digest indefinitely.
+            let bypass_validator = match current_blob {
+                Some(b3) => repairs.has_pending_for_gen_digest(&f.id, sgen, b3),
+                None => repairs.has_pending_for_gen(&f.id, sgen),
+            };
+            let last = if bypass_validator {
                 None
             } else {
-                befores.get(&f.id).and_then(|b| b.st.last.clone())
+                before.and_then(|b| b.st.last.clone())
             };
             FileCheck {
                 file: f.file.clone().unwrap_or_default(),
@@ -1456,7 +1470,11 @@ fn change_times_of(b: &FeedBefore, c: &ChangedFile, now: Timestamp) -> Vec<Chang
 /// Checking `feed_runs` (rather than `feed_state.seen_blake3`, which retention does not clear when
 /// releasing old download blobs) ensures a full identical download can restore a missing or
 /// wrong-sized `blobs` row for a live retained run without reviving a truly unreferenced blob.
-fn has_live_retained_blob(c: &rusqlite::Connection, feed: &str, b3: &str) -> rusqlite::Result<bool> {
+pub(super) fn has_live_retained_blob(
+    c: &rusqlite::Connection,
+    feed: &str,
+    b3: &str,
+) -> rusqlite::Result<bool> {
     c.query_row(
         "SELECT EXISTS (SELECT 1 FROM feeds WHERE id = ?1 AND provider_id IS NOT NULL)
             AND EXISTS (SELECT 1 FROM feed_runs WHERE feed_id = ?1 AND blob = ?2)",
@@ -1598,6 +1616,10 @@ fn write_retained_blob_repair_tx(
         target
             .repairs
             .note_pending_blob_repair(target.feed, target.sgen, target.b3);
+    } else if wrong_size {
+        target
+            .repairs
+            .note_pending_metadata_repair(target.feed, target.sgen, target.b3);
     }
     match crate::blobs::adopt_prepared_staged(target.data_dir, &mut file, plan) {
         Ok(()) => {}
@@ -1613,6 +1635,11 @@ fn write_retained_blob_repair_tx(
         )?;
     }
     tx.commit()?;
+    if wrong_size {
+        target
+            .repairs
+            .clear_pending_metadata_repair(target.feed, target.sgen, target.b3);
+    }
     Ok(if damaged_bytes || missing_row {
         RetainedRepairStep::Repaired
     } else {
@@ -1729,6 +1756,109 @@ async fn repair_retained_blob_inner(
 /// Rechecks live `source_gen` and retained `active_omitted_replays` before waking a rebuild on a
 /// 304/conditional check (preventing stale pre-check snapshots from marking a healthy store
 /// damaged after retention released the omitted replay).
+/// Retries directory durability and missing/wrong-size `blobs` metadata repair from verified
+/// local bytes for any pending repair digests on `(feed, sgen)`, so an older digest whose bytes
+/// were already repaired on disk before an fsync or SQLite failure can finish without waiting for
+/// the origin to serve that digest again.
+async fn retry_local_pending_repairs(state: &SharedState, feed: &str, sgen: Option<i64>) {
+    let repairs = state.feeds.repair_tracker();
+    let Some((tracked_sgen, digests)) = repairs.tracked_for_feed(feed) else {
+        return;
+    };
+    if tracked_sgen != sgen {
+        return;
+    }
+    let cap = u64::from(state.settings().feeds.max_download_mib) * 1024 * 1024;
+    let fallback_cap = super::HISTORICAL_REPLAY_FALLBACK_BYTES.max(cap);
+    for b3 in digests {
+        if let Err(e) = retry_one_local_pending_repair(state, &repairs, feed, sgen, &b3, fallback_cap).await {
+            tracing::warn!(
+                feed = %feed,
+                blob = %b3,
+                error = %format!("{e:#}"),
+                "local durability/metadata retry for pending blob repair failed"
+            );
+        }
+    }
+}
+
+async fn retry_one_local_pending_repair(
+    state: &SharedState,
+    repairs: &super::RepairTracker,
+    feed: &str,
+    sgen: Option<i64>,
+    b3: &str,
+    fallback_cap: u64,
+) -> Result<()> {
+    let dir = state.data_dir.clone();
+    let b3_i = b3.to_string();
+    let plan =
+        tokio::task::spawn_blocking(move || crate::blobs::inspect_text_plan(&dir, &b3_i, Some(fallback_cap)))
+            .await
+            .context("inspecting pending repair blob stopped")??;
+    if plan.needs_write() {
+        return Ok(());
+    }
+    let Some(size) = plan.verified_size else {
+        return Ok(());
+    };
+    let dir = state.data_dir.clone();
+    let b3_d = b3.to_string();
+    match tokio::task::spawn_blocking(move || crate::blobs::ensure_durable_unchanged(&dir, &b3_d, plan))
+        .await
+        .context("syncing pending repair blob stopped")?
+    {
+        Ok(()) => {}
+        Err(crate::blobs::AdoptError::Changed) => return Ok(()),
+        Err(crate::blobs::AdoptError::Other(e)) => return Err(e),
+    }
+    let f = feed.to_string();
+    let b3_w = b3.to_string();
+    enum LocalStatus {
+        Stale,
+        Unretained,
+        Ready,
+    }
+    let status = state
+        .db
+        .write(move |conn| {
+            let tx = conn.transaction()?;
+            if !store::source_current(&tx, &f, sgen)? {
+                return Ok::<_, anyhow::Error>(LocalStatus::Stale);
+            }
+            if !has_live_retained_blob(&tx, &f, &b3_w)? {
+                return Ok(LocalStatus::Unretained);
+            }
+            match crate::blobs::registered_size_matches(&tx, &b3_w, size)? {
+                None => crate::blobs::register(&tx, &b3_w, crate::blobs::kind::DOWNLOAD, size)?,
+                Some(false) => {
+                    tx.execute(
+                        "UPDATE blobs SET size = ?2 WHERE blake3 = ?1 AND size <> ?2",
+                        rusqlite::params![b3_w, size],
+                    )?;
+                }
+                Some(true) => {}
+            }
+            tx.commit()?;
+            Ok(LocalStatus::Ready)
+        })
+        .await?;
+    match status {
+        LocalStatus::Stale => return Ok(()),
+        LocalStatus::Unretained => {
+            repairs.prune_blob_repair(feed, sgen, b3);
+            return Ok(());
+        }
+        LocalStatus::Ready => {}
+    }
+    repairs.clear_pending_metadata_repair(feed, sgen, b3);
+    if repairs.has_pending_blob_repair_for_gen(feed, sgen, b3) {
+        state.feeds.wake_after_blob_repair(state, feed, false, Some(b3));
+        let _ = repairs.take_pending_blob_repair(feed, sgen, b3);
+    }
+    Ok(())
+}
+
 async fn recheck_unchanged_omitted_replays(fc: &FeedCtx<'_>) -> Result<()> {
     let state = fc.state;
     let f = fc.feed().to_string();
@@ -1745,19 +1875,17 @@ async fn recheck_unchanged_omitted_replays(fc: &FeedCtx<'_>) -> Result<()> {
     let Some(omitted) = live_omitted.filter(|s| !s.is_empty()) else {
         return Ok(());
     };
-    if super::any_omitted_blob_readable(state, &omitted, None).await? {
+    if let Some(verified) = super::any_omitted_blob_readable(state, &omitted, None).await? {
         let f2 = fc.feed().to_string();
-        let still_needed = state
+        let still_same_source = state
             .db
-            .read(move |c| {
-                Ok::<_, anyhow::Error>(
-                    store::source_current(c, &f2, sgen)?
-                        && !store::active_omitted_replays(c, &f2)?.is_empty(),
-                )
-            })
+            .read(move |c| Ok::<_, anyhow::Error>(store::source_current(c, &f2, sgen)?))
             .await?;
-        if still_needed {
-            state.feeds.wake_omitted_replay_rebuild(state, fc.feed());
+        if still_same_source {
+            let _ = state
+                .feeds
+                .wake_omitted_replay_rebuild(state, fc.feed(), &verified)
+                .await;
         }
     }
     Ok(())
@@ -1799,17 +1927,22 @@ async fn repair_retained_blob(fc: &FeedCtx<'_>, file: StagedFile) -> Result<bool
         }
         .await;
         match probe {
-            Ok(true) => {
-                tracing::warn!(
-                    feed = %fc.feed(),
-                    blob = %b3,
-                    "restored an omitted retained replay source; scheduling rebuild"
-                );
-                state.feeds.wake_omitted_replay_rebuild(state, fc.feed());
-                let _ = repairs.take_pending_blob_repair(fc.feed(), fc.source_gen, &b3);
-                woke_omitted = true;
+            Ok(Some(verified)) => {
+                if state
+                    .feeds
+                    .wake_omitted_replay_rebuild(state, fc.feed(), &verified)
+                    .await
+                {
+                    tracing::warn!(
+                        feed = %fc.feed(),
+                        blob = %b3,
+                        "restored an omitted retained replay source; scheduling rebuild"
+                    );
+                    let _ = repairs.take_pending_blob_repair(fc.feed(), fc.source_gen, &b3);
+                    woke_omitted = true;
+                }
             }
-            Ok(false) => {}
+            Ok(None) => {}
             Err(e) => {
                 if repaired {
                     tracing::warn!(

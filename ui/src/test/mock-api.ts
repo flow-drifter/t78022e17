@@ -92,8 +92,13 @@ export function mockApi(routes: Route[] = []) {
     const url = new URL(req.url, window.location.origin);
     const path = url.pathname.startsWith(PREFIX) ? url.pathname.slice(PREFIX.length) || "/" : url.pathname;
     // A JSON body (by its Content-Type) is parsed; any other (a file sent as it is) stays text.
+    // Decode raw bytes with `ignoreBOM: true` so tests observe the exact wire bytes sent to core
+    // (Node/undici's `Request.text()` strips leading UTF-8 BOMs).
     let body: unknown = undefined;
-    const text = req.method === "GET" || req.method === "HEAD" ? "" : await req.text();
+    const text =
+      req.method === "GET" || req.method === "HEAD"
+        ? ""
+        : new TextDecoder("utf-8", { ignoreBOM: true }).decode(await req.arrayBuffer());
     const type = req.headers.get("content-type");
     if (text) {
       try {

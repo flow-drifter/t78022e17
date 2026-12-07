@@ -935,10 +935,13 @@ pub fn newest_with_blob(c: &Connection, feed: &str) -> rusqlite::Result<Option<R
 
 /// Omitted replay digests recorded on `feed`'s latest accepted run that are still referenced by
 /// an accepted `feed_runs` row of `feed` (so retention-released blobs never trigger spurious
-/// rebuilds even if another feed later stores identical bytes).
+/// rebuilds even if another feed later stores identical bytes). Reads only `params_json` so
+/// unrelated malformed run columns never block omitted-replay recovery.
 pub fn active_omitted_replays(c: &Connection, feed: &str) -> rusqlite::Result<BTreeSet<String>> {
-    let Some(omitted) = latest_applied(c, feed)?
-        .and_then(|r| r.params)
+    let raw_params: Option<String> = accepted_run_with(c, feed, "params_json", |r| r.get(0))?.flatten();
+    let Some(omitted) = raw_params
+        .as_deref()
+        .and_then(|j| serde_json::from_str::<IngestParams>(j).ok())
         .map(|p| p.omitted_replays)
         .filter(|s| !s.is_empty())
     else {
@@ -959,20 +962,30 @@ pub fn active_omitted_replays(c: &Connection, feed: &str) -> rusqlite::Result<BT
 }
 
 /// Live feeds whose latest accepted run still records omitted replay digests that remain
-/// referenced by accepted `feed_runs` rows.
+/// referenced by accepted `feed_runs` rows, paired with any feed ids whose per-feed marker lookup
+/// failed so callers can retry those feeds independently without blocking healthy feeds.
 pub fn feeds_with_active_omitted_replays(
     c: &Connection,
-) -> rusqlite::Result<Vec<(String, BTreeSet<String>)>> {
+) -> rusqlite::Result<(Vec<(String, BTreeSet<String>)>, Vec<String>)> {
     let mut st = c.prepare("SELECT id FROM feeds ORDER BY id")?;
     let ids: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     let mut out = Vec::new();
+    let mut failed = Vec::new();
     for id in ids {
-        let omitted = active_omitted_replays(c, &id)?;
-        if !omitted.is_empty() {
-            out.push((id, omitted));
+        match active_omitted_replays(c, &id) {
+            Ok(omitted) if !omitted.is_empty() => out.push((id, omitted)),
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(
+                    feed = %id,
+                    error = %e,
+                    "cannot read omitted replay markers for feed; continuing other feeds"
+                );
+                failed.push(id);
+            }
         }
     }
-    Ok(out)
+    Ok((out, failed))
 }
 
 /// The latest applied source run with a blob (what a re-ingest reads: a download's or a save's

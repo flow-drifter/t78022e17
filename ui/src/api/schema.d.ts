@@ -8715,7 +8715,7 @@ export interface components {
         };
         /** @description What a write returns: the file's version afterwards, and when it was saved. */
         SaveResult: {
-            /** @description False when the content equals the feed's file (no run). */
+            /** @description False when the logical file content equals the feed's stored file (an identical save that repairs a damaged blob or restores an omitted replay source may still schedule a rebuild). */
             changed: boolean;
             /**
              * @description When the file was saved, as `GET feeds/{id}/file` gives it: the run that reads this file

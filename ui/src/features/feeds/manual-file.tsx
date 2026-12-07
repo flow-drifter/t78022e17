@@ -21,7 +21,7 @@ import { formatBytes, formatTime } from "@/lib/format";
 import { utf8Length } from "@/lib/text";
 import { feedRuns, fetchManualFile, rereadFileOut } from "./data";
 import { DISABLED_NOTICE } from "./import";
-import { clearEditorBase, getRecoveryBase, learn, lineId, movedPast, pageWrite, pinRecoveryBase, placeable, recordSave, replaceRecoveryBase, setEditorBase, subscribeFeedRepaired, subscribeRecoveryBase, timeOrder, type Line, type RecoveryBase, type Save, type SaveNotice } from "./manual-line";
+import { clearEditorBase, getRecoveryBase, learn, lineId, movedPast, notifyFeedRepaired, pageWrite, pinRecoveryBase, placeable, recordSave, replaceRecoveryBase, setEditorBase, subscribeFeedRepaired, subscribeRecoveryBase, timeOrder, type Line, type RecoveryBase, type Save, type SaveNotice } from "./manual-line";
 import { UpdateResult } from "./updates";
 
 type NoteTone = "info" | "ok" | "failed";
@@ -121,10 +121,27 @@ async function retryManualRecoveryRead(
   return { loaded: false, file: null, meta: null, error: r.error };
 }
 
+function resolveFallbackRecovery(
+  needsFallback: boolean,
+  fileError: unknown,
+  fallbackStatus: { isFetching: boolean; error: unknown; data?: FeedStatus },
+): RecoveryBase | null {
+  if (!needsFallback || fallbackStatus.isFetching || fallbackStatus.error || !fallbackStatus.data?.version) {
+    return null;
+  }
+  return {
+    version: fallbackStatus.data.version,
+    saved_at: fallbackStatus.data.saved_at ?? null,
+    size: null,
+    message: errorMessage(fileError),
+  };
+}
+
 export function ManualFileEditor({ feed, line }: Readonly<{ feed: FeedDef; line: Line }>) {
   const id = feed.id ?? "";
   const page = lineId(line);
   const [afterRecovery, setAfterRecovery] = React.useState<RecoveryCarry | null>(null);
+  const [recoveryDraft, setRecoveryDraft] = React.useState<{ feedId: string; doc: Text } | null>(null);
   const [normalDirty, setNormalDirty] = React.useState(false);
   const pinnedRecovery = React.useSyncExternalStore(
     React.useCallback((cb) => subscribeRecoveryBase(line, cb), [line]),
@@ -142,10 +159,13 @@ export function ManualFileEditor({ feed, line }: Readonly<{ feed: FeedDef; line:
     refetchOnReconnect: false,
   });
   const directRecovery = file.error ? unreadableMetaOf(file.error) : null;
-  // Treat cached `null` ("No file yet") differently from a verified FeedFile: if a subsequent read
-  // reports an unreadable file (and no dirty normal draft is open), recovery must still open.
-  const blocksRecovery = file.data != null || (file.data === null && normalDirty);
-  const needsFallback = pinnedRecovery === null && !file.isFetching && !blocksRecovery && !!file.error && !directRecovery && isRecoverableReadError(file.error);
+  const needsFallback =
+    pinnedRecovery === null &&
+    !file.isFetching &&
+    file.data == null &&
+    !!file.error &&
+    !directRecovery &&
+    isRecoverableReadError(file.error);
   const fallbackStatus = useQuery<FeedStatus>({
     queryKey: [...qk.manualFileRecovery(id), page],
     queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/feeds/{id}/status", { params: { path: { id } }, signal })),
@@ -156,19 +176,20 @@ export function ManualFileEditor({ feed, line }: Readonly<{ feed: FeedDef; line:
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   });
-  const observedRecovery = React.useMemo<RecoveryBase | null>(() => {
-    if (blocksRecovery || !file.error || file.isFetching) return null;
+  const fallbackFetching = fallbackStatus.isFetching;
+  const fallbackError = fallbackStatus.error;
+  const fallbackData = fallbackStatus.data;
+  const candidateRecovery = React.useMemo<RecoveryBase | null>(() => {
+    if (!file.error || file.isFetching) return null;
     if (directRecovery) return directRecovery;
-    if (needsFallback && !fallbackStatus.isFetching && !fallbackStatus.error && fallbackStatus.data?.version) {
-      return {
-        version: fallbackStatus.data.version,
-        saved_at: fallbackStatus.data.saved_at ?? null,
-        size: null,
-        message: errorMessage(file.error),
-      };
-    }
-    return null;
-  }, [blocksRecovery, file.error, file.isFetching, directRecovery, needsFallback, fallbackStatus.isFetching, fallbackStatus.error, fallbackStatus.data]);
+    return resolveFallbackRecovery(needsFallback, file.error, { isFetching: fallbackFetching, error: fallbackError, data: fallbackData });
+  }, [file.error, file.isFetching, directRecovery, needsFallback, fallbackFetching, fallbackError, fallbackData]);
+  // A cached verified file blocks recovery only when it matches the unreadable version (offering
+  // same-version Restore). A different unreadable version opens recovery immediately when clean,
+  // or surfaces an explicit recovery action while preserving any dirty draft.
+  const sameCachedVersion = file.data != null && candidateRecovery !== null && file.data.version === candidateRecovery.version;
+  const observedRecovery = !sameCachedVersion && !normalDirty ? candidateRecovery : null;
+  const dirtyUnreadable = !sameCachedVersion && normalDirty ? candidateRecovery : null;
 
   React.useEffect(() => {
     if (pinnedRecovery === null && observedRecovery !== null) {
@@ -184,7 +205,11 @@ export function ManualFileEditor({ feed, line }: Readonly<{ feed: FeedDef; line:
         feed={feed}
         line={line}
         meta={activeRecovery}
-        onRecovered={setAfterRecovery}
+        initialDraft={recoveryDraft?.feedId === id ? recoveryDraft.doc : null}
+        onRecovered={(carry) => {
+          setRecoveryDraft(null);
+          setAfterRecovery(carry);
+        }}
         onRetry={(join) => retryManualRecoveryRead(file.refetch, fallbackStatus.refetch, join)}
       />
     );
@@ -205,7 +230,7 @@ export function ManualFileEditor({ feed, line }: Readonly<{ feed: FeedDef; line:
   // Once open, a failed read never closes the editor (its text may be a draft): it says so above it.
   return (
     <div className="space-y-4">
-      {file.error && <RefetchError error={file.error} onRetry={() => void file.refetch()} />}
+      {file.error && !dirtyUnreadable && <RefetchError error={file.error} onRetry={() => void file.refetch()} />}
       <ManualFileEditorInner
         key={id}
         feed={feed}
@@ -213,6 +238,11 @@ export function ManualFileEditor({ feed, line }: Readonly<{ feed: FeedDef; line:
         latest={file.data}
         initialRecovery={afterRecovery?.feedId === id ? afterRecovery : null}
         unreadableVersion={directRecovery?.version ?? null}
+        dirtyUnreadable={dirtyUnreadable}
+        onOpenRecovery={(meta, draftDoc) => {
+          setRecoveryDraft({ feedId: id, doc: draftDoc });
+          pinRecoveryBase(line, meta);
+        }}
         onDirtyReport={setNormalDirty}
         reload={async (join) => {
           const r = await file.refetch({ cancelRefetch: !join });
@@ -306,19 +336,23 @@ function ManualFileRecovery({
   feed,
   line,
   meta,
+  initialDraft,
   onRecovered,
   onRetry,
 }: Readonly<{
   feed: FeedDef;
   line: Line;
   meta: RecoveryBase;
+  initialDraft: Text | null;
   onRecovered: (carry: RecoveryCarry | null) => void;
   onRetry: (join?: boolean) => Promise<RecoveryRetryResult>;
 }>) {
   const id = feed.id ?? "";
   const qc = useQueryClient();
   const editor = React.useRef<CodeEditorHandle>(null);
-  const [dirty, setDirty] = React.useState(false);
+  const [initial] = React.useState<string | Text>(() => initialDraft ?? "");
+  const [cleanInitial] = React.useState<Text | undefined>(() => (initialDraft ? Text.of([""]) : undefined));
+  const [dirty, setDirty] = React.useState(() => (initialDraft ? initialDraft.length > 0 : false));
   const [confirmEmptyFor, setConfirmEmptyFor] = React.useState<string | null>(null);
   const confirmEmpty = !dirty && confirmEmptyFor === meta.version;
   useDraft(dirty);
@@ -424,11 +458,16 @@ function ManualFileRecovery({
       const sent = metaRef.current.version;
       return pageWrite(
         line,
-        () =>
-          request<SaveResult>("PUT", `/feeds/${encodeURIComponent(id)}/file`, {
+        async () => {
+          const r = await request<SaveResult>("PUT", `/feeds/${encodeURIComponent(id)}/file`, {
             query: { base_version: sent },
             body: new Blob([content], { type: "text/plain;charset=utf-8" }),
-          }),
+          });
+          // Cancel any in-flight Retry read without reverting data so an earlier response cannot
+          // overwrite the replaced file after it is published to the File query cache.
+          await qc.cancelQueries({ queryKey: qk.manualFile(id), exact: true }, { revert: false, silent: true });
+          return r;
+        },
         (r) => {
           const currentDoc = editor.current?.doc() ?? snapshot;
           const savedFile: FeedFile = {
@@ -449,9 +488,14 @@ function ManualFileRecovery({
             baseVerified: true,
           };
           qc.removeQueries({ queryKey: qk.manualFileRecovery(id) });
-          onRecovered(carry);
-          replaceRecoveryBase(line, null);
           qc.setQueryData<FeedFile>(qk.manualFile(id), savedFile);
+          if (mountedRef.current) {
+            onRecovered(carry);
+            replaceRecoveryBase(line, null);
+          }
+          // Reconcile with any reopened page or other mounted recovery editor without discarding
+          // drafts typed there, matching the import path.
+          notifyFeedRepaired(id, line, { version: r.version, savedAt: r.saved_at ?? null, changed: r.changed }, { skipOrigin: mountedRef.current });
           if (r.changed) recordSave(line, { version: r.version, at: r.saved_at ?? null, content });
           return r;
         },
@@ -516,7 +560,8 @@ function ManualFileRecovery({
       >
         <CodeEditor
           ref={editor}
-          initial=""
+          initial={initial}
+          cleanInitial={cleanInitial}
           onDirtyChange={(d) => {
             dirtyRef.current = d;
             setDirty(d);
@@ -572,6 +617,8 @@ function ManualFileEditorInner({
   latest,
   initialRecovery,
   unreadableVersion,
+  dirtyUnreadable,
+  onOpenRecovery,
   onDirtyReport,
   reload,
 }: Readonly<{
@@ -580,6 +627,8 @@ function ManualFileEditorInner({
   latest: FeedFile | null;
   initialRecovery: RecoveryCarry | null;
   unreadableVersion: string | null;
+  dirtyUnreadable: RecoveryBase | null;
+  onOpenRecovery: (meta: RecoveryBase, draftDoc: Text) => void;
   onDirtyReport: (dirty: boolean) => void;
   reload: (join?: boolean) => Promise<FeedFile | null>;
 }>) {
@@ -1013,15 +1062,19 @@ function ManualFileEditorInner({
       const original = baseRef.current;
       const sent = original?.version ?? null;
       const wasUnreadable = baseVerifiedRef.current && unreadableVersion !== null && unreadableVersion === sent;
-      // CodeMirror normalizes line endings. A clean restore can reuse the verified response.
-      const content = wasUnreadable && !dirtyRef.current && original ? original.content : snapshot.toString();
+      // CodeMirror normalizes line endings, and core strips one leading UTF-8 BOM (`body::copy_text`).
+      // A clean restore reuses the verified response and prepends a BOM if the stored text begins
+      // with U+FEFF so server normalization reproduces the exact stored bytes and digest.
+      const restoreContent = wasUnreadable && !dirtyRef.current && original ? original.content : null;
+      const content = restoreContent ?? snapshot.toString();
+      const bodyText = restoreContent?.startsWith("\uFEFF") ? `\uFEFF${restoreContent}` : content;
       return pageWrite(
         line,
         // The file as it is (api.md §7); base_version left out only for the first save.
         () =>
           request<SaveResult>("PUT", `/feeds/${encodeURIComponent(id)}/file`, {
             query: { base_version: sent ?? undefined },
-            body: new Blob([content], { type: "text/plain;charset=utf-8" }),
+            body: new Blob([bodyText], { type: "text/plain;charset=utf-8" }),
           }),
         (r) => {
           // As it lands, whether or not this editor is still open (a tab switch closes it): the
@@ -1050,6 +1103,23 @@ function ManualFileEditorInner({
   });
   return (
     <div className="space-y-4">
+      {dirtyUnreadable && (
+        <div role="alert" data-testid="dirty-unreadable-alert" className="space-y-2 rounded-lg border border-critical/40 bg-critical-surface p-3 text-body">
+          <p className="flex items-center gap-2 font-medium text-critical-foreground">
+            <AlertTriangleIcon className="size-4 shrink-0" aria-hidden /> The stored file changed to an unreadable version
+          </p>
+          <p>
+            The server now holds unreadable version <Mono>{dirtyUnreadable.version.slice(0, 16)}</Mono> ({dirtyUnreadable.message}). Your unsaved edits were kept. Copy what you want to keep, or open recovery to replace version <Mono>{dirtyUnreadable.version.slice(0, 16)}</Mono> with your draft.
+          </p>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => onOpenRecovery(dirtyUnreadable, editor.current?.doc() ?? Text.of([""]))}
+          >
+            Replace unreadable file
+          </Button>
+        </div>
+      )}
       {conflict && (
         <div role="alert" className="space-y-2 rounded-lg border border-critical/40 bg-critical-surface p-3 text-body">
           <p className="font-medium text-critical-foreground">The file changed since you opened it</p>

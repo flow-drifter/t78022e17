@@ -207,6 +207,20 @@ function reconcileManualImport(qc: ReturnType<typeof useQueryClient>, id: string
   return { result: r, repaired: hadError && !r.changed };
 }
 
+const INSTANCE_REPLACED_IMPORT_ERROR =
+  "An instance recovery replaced the file while preparing this import. Check the current file before importing again.";
+
+function assertImportNotReplaced(
+  manual: boolean,
+  useFresh: boolean,
+  replaced: boolean,
+  boundBeforeReplace: boolean,
+): void {
+  if (manual && replaced && (useFresh || !boundBeforeReplace)) {
+    throw new Error(INSTANCE_REPLACED_IMPORT_ERROR);
+  }
+}
+
 /** Imports a file into a feed that exists: replace or merge for a manual list, merge only for a provider's feed. */
 export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDef; line: Line; onClose: () => void; onDone: (said: string) => void }) {
   const qc = useQueryClient();
@@ -225,21 +239,31 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
     preparation.current?.abort();
     onClose();
   };
-  // Keep the first base shown to this dialog, including recovery or editor data that arrives
-  // after opening or choosing a source. An explicit retry after a 409 can read the current version.
-  const boundBase = React.useRef(manual ? displayedBaseVersion(qc, id, line) : null);
+  const [retryFresh, setRetryFresh] = React.useState(false);
+  const freshRetryAllowed = React.useRef(false);
+  const replaceCount = React.useRef(0);
+  const lastAttempt = React.useRef({ replace: 0, era: line.era });
+  // Keep the first base shown to this dialog and the instance era when it was bound, so a base
+  // first bound after an instance replacement during preparation is rejected while a pre-existing
+  // base stays pinned. An explicit retry after a 409 can read the current version.
+  const initialBound = manual ? displayedBaseVersion(qc, id, line) : null;
+  const boundBase = React.useRef(initialBound);
+  const boundEra = React.useRef<number | null>(initialBound ? line.era : null);
+  const boundReplace = React.useRef<number | null>(initialBound ? 0 : null);
   React.useLayoutEffect(() => {
     if (!manual || boundBase.current) return;
     const bindDisplayed = () => {
-      boundBase.current ??= getDisplayedBase(line);
+      if (boundBase.current) return;
+      const next = getDisplayedBase(line);
+      if (!next) return;
+      boundBase.current = next;
+      boundEra.current = line.era;
+      boundReplace.current = replaceCount.current;
     };
     const unsubscribe = subscribeDisplayedBase(line, bindDisplayed);
     bindDisplayed();
     return unsubscribe;
   }, [manual, line]);
-  const [retryFresh, setRetryFresh] = React.useState(false);
-  const freshRetryAllowed = React.useRef(false);
-  const replaceCount = React.useRef(0);
   const kind = src.info?.kind ?? "list";
   useUiEvent((ev) => {
     if (isReplaced(ev)) {
@@ -256,22 +280,32 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
       if (!signal) throw new DOMException("Import cancelled", "AbortError");
       const startReplace = replaceCount.current;
       const startEra = line.era;
+      lastAttempt.current = { replace: startReplace, era: startEra };
       const useFresh = retryFresh && freshRetryAllowed.current;
       const cap = await downloadCap(qc);
       signal.throwIfAborted();
       const tooLarge = await importSizeProblem(src, cap);
       signal.throwIfAborted();
       if (tooLarge) throw new Error(tooLarge);
+      const checkReplacement = () => {
+        const replaced = replaceCount.current !== startReplace || line.era !== startEra;
+        const boundBeforeReplace =
+          boundBase.current !== null &&
+          boundEra.current === startEra &&
+          boundReplace.current === startReplace;
+        assertImportNotReplaced(manual, useFresh, replaced, boundBeforeReplace);
+      };
       const post = async (observed?: string | null) => {
         signal.throwIfAborted();
         const { body, kind: sent } = await importBody(src, signal);
         signal.throwIfAborted();
-        const instanceReplaced = replaceCount.current !== startReplace || line.era !== startEra;
-        if (manual && instanceReplaced && (useFresh || !boundBase.current)) {
-          throw new Error("An instance recovery replaced the file while preparing this import. Check the current file before importing again.");
-        }
+        checkReplacement();
         // The first displayed version can arrive while status or the upload body is being read.
         const base = manual && !useFresh && boundBase.current ? boundBase.current.version : observed;
+        // Record the instance era when the POST is actually dispatched so a 409 from an attempt
+        // sent after replacement can authorize a fresh retry, while a delayed pre-replacement 409
+        // arriving after replacement cannot.
+        lastAttempt.current = { replace: replaceCount.current, era: line.era };
         return request<Imported>("POST", `/feeds/${encodeURIComponent(id)}/import`, { query: { mode, base_version: base ?? undefined, ...importIntoQuery(sent, feed) }, body });
       };
       if (!manual) return { result: await post(), repaired: false };
@@ -283,9 +317,7 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
         async () => {
           const observed = await importBaseVersion(qc, id, line, useFresh, boundBase.current, signal);
           signal.throwIfAborted();
-          if ((useFresh || !boundBase.current) && (replaceCount.current !== startReplace || line.era !== startEra)) {
-            throw new Error("An instance recovery replaced the file while preparing this import. Check the current file before importing again.");
-          }
+          checkReplacement();
           return post(observed);
         },
         (r) => reconcileManualImport(qc, id, line, r),
@@ -302,10 +334,14 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
     onError: (e) => {
       if (preparation.current?.signal.aborted) return;
       if (manual && e instanceof ApiError && e.status === 409) {
-        // A stale base_version (api.md §7): the next try inside this dialog reads core's current
-        // version without unpinning or disturbing a recovery screen behind the dialog.
-        freshRetryAllowed.current = true;
-        setRetryFresh(true);
+        // A stale base_version (api.md §7): enable fresh retry only when the 409 came from an
+        // attempt started in the current instance era, not a delayed pre-replacement response.
+        const replacedDuringAttempt =
+          replaceCount.current !== lastAttempt.current.replace || line.era !== lastAttempt.current.era;
+        if (!replacedDuringAttempt) {
+          freshRetryAllowed.current = true;
+          setRetryFresh(true);
+        }
         if (getDisplayedBase(line) === null) {
           void qc.invalidateQueries({ queryKey: qk.manualFile(id), refetchType: "none" });
         }

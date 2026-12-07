@@ -873,6 +873,44 @@ fn file_read_error(info: &manual::FileInfo, e: &crate::blobs::OpenTextError) -> 
     )
 }
 
+/// Shared bounded disk reservation for unlinked verified-file snapshots held while streaming
+/// `GET feeds/{id}/file`. Released automatically when the snapshot reader drops.
+struct FileSnapshotBudget {
+    used: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    mine: u64,
+}
+
+impl FileSnapshotBudget {
+    fn reserve(used: std::sync::Arc<std::sync::atomic::AtomicU64>, bytes: u64, limit: u64) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        used.try_update(Ordering::AcqRel, Ordering::Acquire, |u| {
+            u.checked_add(bytes).filter(|total| *total <= limit)
+        })
+        .ok()?;
+        Some(Self { used, mine: bytes })
+    }
+
+    /// Shrinks the reservation to `actual` bytes after verification finishes so only the actual
+    /// snapshot size remains reserved while the response streams.
+    fn shrink(&mut self, actual: u64) {
+        use std::sync::atomic::Ordering;
+        if actual < self.mine {
+            let release = self.mine - actual;
+            self.mine = actual;
+            self.used.fetch_sub(release, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for FileSnapshotBudget {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        if self.mine > 0 {
+            self.used.fetch_sub(self.mine, Ordering::AcqRel);
+        }
+    }
+}
+
 /// `GET feeds/{id}/file`: `{version, saved_at, size, content}`, verified before streaming.
 async fn get_file(State(s): State<SharedState>, ApiPath(id): ApiPath<String>) -> ApiResult<Response> {
     let def = def_of(&s, &id).await?;
@@ -884,11 +922,34 @@ async fn get_file(State(s): State<SharedState>, ApiPath(id): ApiPath<String>) ->
     let info = manual::file_info(&s, &id)
         .await?
         .ok_or_else(|| ApiError::not_found("the feed has no file yet"))?;
-    let (data_dir, blob, max) = (
-        s.data_dir.clone(),
-        info.blake3.clone(),
-        manual::caps(&s).0.max(info.size),
-    );
+    let cap = manual::caps(&s).0;
+    let fallback_cap = cap.max(super::HISTORICAL_REPLAY_FALLBACK_BYTES);
+    let max = if info.blob_registered {
+        cap.max(info.size)
+    } else {
+        // When the `blobs` registry row is absent, keep retained files readable even after
+        // `feeds.max_download_mib` was lowered (checking plain file length if present, otherwise
+        // falling back to the bounded historical cap).
+        let plain_len = match crate::blobs::path(&s.data_dir, &info.blake3) {
+            Ok(p) => tokio::fs::metadata(p)
+                .await
+                .ok()
+                .filter(std::fs::Metadata::is_file)
+                .map_or(0, |m| m.len()),
+            Err(_) => 0,
+        };
+        fallback_cap.max(plain_len)
+    };
+    let snapshot_limit = cap.saturating_mul(manual::SPOOL_TOTAL_SPOOLS).max(max);
+    let mut snapshot_budget = FileSnapshotBudget::reserve(s.feeds.file_read_snapshots(), max, snapshot_limit)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "busy",
+                "manual feed file reads in progress use the snapshot space; try again later",
+            )
+        })?;
+    let (data_dir, blob) = (s.data_dir.clone(), info.blake3.clone());
     let crate::blobs::VerifiedText {
         reader: mut verified,
         size: verified_size,
@@ -907,6 +968,7 @@ async fn get_file(State(s): State<SharedState>, ApiPath(id): ApiPath<String>) ->
             return Err(file_read_error(&info, &e));
         }
     };
+    snapshot_budget.shrink(verified_size);
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
     let prefix = format!(
         "{{\"version\":{},\"saved_at\":{},\"size\":{},\"content\":\"",
@@ -916,6 +978,9 @@ async fn get_file(State(s): State<SharedState>, ApiPath(id): ApiPath<String>) ->
     );
     tokio::task::spawn_blocking(move || {
         use std::io::Read;
+        // Declare budget guard before reader so the snapshot fd closes before budget bytes free.
+        let _snapshot_budget = snapshot_budget;
+        let mut verified = verified;
         if tx.blocking_send(Ok(Bytes::from(prefix))).is_err() {
             return;
         }
