@@ -627,6 +627,20 @@ pub(crate) fn inspect_text_plan(data_dir: &Path, b3: &str, max_decoded: Option<u
     })
 }
 
+/// Inspects both `<b3>.gz` and `<b3>` when the exact decoded size of `b3` is known (so any
+/// representation exceeding `exact_decoded` or `raw_gzip_cap(exact_decoded)` is proven `Corrupt`
+/// and eligible for repair).
+fn inspect_text_plan_exact(data_dir: &Path, b3: &str, exact_decoded: u64) -> Result<TextPlan> {
+    let exact = Some(exact_decoded);
+    let (gz, gz_size) = inspect_one_rep(&gz_path(data_dir, b3)?, true, b3, exact, true)?;
+    let (plain, plain_size) = inspect_one_rep(&path(data_dir, b3)?, false, b3, exact, true)?;
+    Ok(TextPlan {
+        gz,
+        plain,
+        verified_size: gz_size.or(plain_size),
+    })
+}
+
 /// Prepares `file` off the SQLite writer thread: inspects both `<b3>.gz` and `<b3>` (using the
 /// known exact decoded size of `file`) and pre-compresses `file` only when the gzip representation
 /// must be written or repaired.
@@ -634,15 +648,7 @@ pub(crate) fn prepare_staged_text(
     data_dir: &Path,
     file: &mut picket_download::StagedFile,
 ) -> Result<TextPlan> {
-    let b3 = file.blake3();
-    let exact = Some(file.size());
-    let (gz, gz_size) = inspect_one_rep(&gz_path(data_dir, b3)?, true, b3, exact, true)?;
-    let (plain, plain_size) = inspect_one_rep(&path(data_dir, b3)?, false, b3, exact, true)?;
-    let plan = TextPlan {
-        gz,
-        plain,
-        verified_size: gz_size.or(plain_size),
-    };
+    let plan = inspect_text_plan_exact(data_dir, file.blake3(), file.size())?;
     if plan.needs_gz() {
         file.compress()?;
     }
@@ -1058,7 +1064,7 @@ fn write_staged_bytes(data_dir: &Path, b3: &str, gzip: bool, bytes: &[u8], dst: 
 /// reference. Returns its BLAKE3.
 pub fn put(tx: &Transaction<'_>, data_dir: &Path, kind: &str, bytes: &[u8]) -> Result<String> {
     let b3 = picket_api::ids::object_id(bytes);
-    let plan = inspect_text_plan(data_dir, &b3, Some(bytes.len() as u64))?;
+    let plan = inspect_text_plan_exact(data_dir, &b3, bytes.len() as u64)?;
     let (write_gz, write_plain) = if is_text_kind(kind) {
         (plan.needs_gz(), plan.needs_plain())
     } else {
@@ -1279,7 +1285,7 @@ fn copy_in_text_inner(
 /// already exist (corrupted gzip and/or legacy plain blobs are atomically replaced in place).
 /// Returns the text's size.
 pub fn copy_in_text(data_dir: &Path, src: &Path, expected: &str, max: u64) -> Result<u64> {
-    let plan = inspect_text_plan(data_dir, expected, Some(max))?;
+    let plan = inspect_text_plan_exact(data_dir, expected, max)?;
     let staging = data_dir.join("staging");
     let mut tmp_gz = None;
     let mut tmp_plain = None;
@@ -1830,7 +1836,7 @@ pub fn store_staged(data_dir: &Path, file: &mut picket_download::StagedFile) -> 
         return Ok(());
     }
     for _ in 0..MAX_ADOPT_RETRIES {
-        let plan = inspect_text_plan(data_dir, file.blake3(), Some(file.size()))?;
+        let plan = inspect_text_plan_exact(data_dir, file.blake3(), file.size())?;
         match adopt_prepared_staged(data_dir, file, plan) {
             Ok(()) => return Ok(()),
             Err(AdoptError::Changed) => continue,
