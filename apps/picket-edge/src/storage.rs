@@ -1,6 +1,7 @@
 //! Storage locations and the SSD (edge-unifi.md §1).
 //!
-//! The SSD is checked before anything is written there: at start, every minute, and within a
+//! The SSD is checked before anything is written there (bundles, verdict sets, the log spool and
+//! the service's diagnostics, [`crate::diag_log`]): at start, every minute, and within a
 //! second of any mount change (`/proc/self/mountinfo`, polled each second). All must hold:
 //! 1. the host's mount table (`/proc/1/mountinfo`) and the edge's own show the same non-root
 //!    filesystem (major:minor) containing `ssd_dir`'s resolved parent (supporting direct mount
@@ -690,7 +691,13 @@ impl Storage {
     /// Recounts Picket's files on the SSD.
     fn recount_ssd(&self) {
         if let Some(s) = &self.ssd {
-            let ssd = count_bytes(&[s.bundles_dir(), s.spool_dir(), s.verdicts_dir(), s.marker()]);
+            let ssd = count_bytes(&[
+                s.bundles_dir(),
+                s.spool_dir(),
+                s.verdicts_dir(),
+                s.logs_dir(),
+                s.marker(),
+            ]);
             self.disk.ssd_dir.store(ssd, Relaxed);
         }
     }
@@ -777,6 +784,24 @@ impl Storage {
 
 fn mount_digest(p: &Path) -> Option<blake3::Hash> {
     fsutil::read_bounded(p, 4 << 20).ok().map(|b| blake3::hash(&b))
+}
+
+/// The service's diagnostics go to `<ssd_dir>/logs` while the SSD passes, else to stderr.
+impl crate::diag_log::Target for Storage {
+    fn log_dir(&self) -> Option<PathBuf> {
+        match (&self.ssd, self.ssd_passing()) {
+            (Some(s), true) => Some(s.logs_dir()),
+            _ => None,
+        }
+    }
+
+    fn clock_synced(&self) -> bool {
+        self.clock.synced()
+    }
+
+    fn write_failed(&self) {
+        self.recheck();
+    }
 }
 
 impl SpoolEnv for Storage {

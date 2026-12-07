@@ -596,7 +596,7 @@ mod ssd {
             std::fs::read_to_string(w.real("/data/picket/var/ssd-id")).unwrap(),
             id
         );
-        for sub in ["bundles", "spool", "verdicts"] {
+        for sub in ["bundles", "spool", "verdicts", "logs"] {
             assert!(w.exists(format!("/volume1/.picket/{sub}")), "{sub}");
         }
         assert!(mutating(&w.sys.calls()).is_empty(), "{:?}", w.sys.calls());
@@ -1345,7 +1345,7 @@ fn an_existing_ssd_folder_of_someone_else_is_left_alone() {
         0o755,
         "an existing folder keeps its mode"
     );
-    for sub in ["spool", "verdicts"] {
+    for sub in ["spool", "verdicts", "logs"] {
         assert_eq!(w.sys.owner_of(&format!("/volume1/.picket/{sub}")), (880, 880));
     }
     assert!(w.exists("/volume1/.picket/.picket-ssd"));

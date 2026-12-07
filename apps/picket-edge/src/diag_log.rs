@@ -1,0 +1,571 @@
+//! Diagnostics on the SSD (edge-unifi.md §1). While the SSD passes its checks, the service's
+//! `tracing` lines ([`crate::diag`]) go to `<ssd_dir>/logs/edge.log` instead of stderr: under
+//! systemd stderr is journald, which on UniFi keeps them on the eMMC (`/var/log`, and syslog's
+//! copy). Otherwise (no `ssd_dir`, before the first check passes, the drive failing) they go to
+//! stderr as before: eMMC writes are accepted while the SSD is unavailable.
+//!
+//! - The thread that logs never touches the SSD: lines go through a bounded queue to one writer
+//!   thread, so a stalled drive never blocks the data path. A line the queue can't take goes to
+//!   stderr, never dropped.
+//! - Each write opens `edge.log` (`O_APPEND | O_NOFOLLOW`), appends and closes: no file stays open
+//!   on the SSD, so UniFi can unmount it. A write that fails goes to stderr, says once why, and asks
+//!   for an SSD re-check; the file is tried again with the next line.
+//! - Each line starts with its UTC time, which journald used to stamp.
+//! - `edge.log` is renamed `edge.log.<n>` (`n` grows) at [`Limits::rotate_bytes`] or once its first
+//!   line is [`Limits::rotate_age`] old. Rotated files whose last line is older than
+//!   [`Limits::keep_age`] are deleted, then the oldest while all of them, `edge.log` included, are
+//!   over [`Limits::max_total`]. Ages need a synchronised clock (README §2 Clocks): until then only
+//!   sizes count. Files are pruned at rotation and at the first write of each run.
+//! - Only the service routes here ([`route_to`]), and not when stderr is a terminal (an interactive
+//!   run keeps its lines there). Other subcommands, the helper and the updater use stderr.
+
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, IsTerminal as _, Write};
+use std::os::unix::fs::{DirBuilderExt as _, FileExt as _, OpenOptionsExt as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::time::Duration;
+
+use picket_api::time::{SignedDuration, Timestamp};
+
+use crate::fsutil;
+
+/// The file lines are appended to, inside the log directory.
+pub const FILE: &str = "edge.log";
+/// Lines the writer thread's queue holds before they go to stderr instead.
+const QUEUE: usize = 4096;
+
+/// Where lines go, asked for each line: [`crate::storage::Storage`] in the service.
+pub trait Target: Send + Sync {
+    /// The directory to write to now, or `None` for stderr.
+    fn log_dir(&self) -> Option<PathBuf>;
+    /// Whether wall-clock ages can be trusted.
+    fn clock_synced(&self) -> bool;
+    /// A write to [`Target::log_dir`] failed (the drive may be going).
+    fn write_failed(&self);
+}
+
+/// Rotation and retention.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub rotate_bytes: u64,
+    pub rotate_age: SignedDuration,
+    pub keep_age: SignedDuration,
+    pub max_total: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            rotate_bytes: 64 << 20,
+            rotate_age: SignedDuration::from_hours(24),
+            keep_age: SignedDuration::from_hours(72),
+            max_total: 1 << 30,
+        }
+    }
+}
+
+/// The `tracing` writer: each event is formatted into one [`LineWriter`], sent on when dropped.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DiagWriter;
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for DiagWriter {
+    type Writer = LineWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        LineWriter { buf: Vec::new() }
+    }
+}
+
+/// One event's text.
+pub struct LineWriter {
+    buf: Vec<u8>,
+}
+
+impl Write for LineWriter {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.buf.extend_from_slice(b);
+        Ok(b.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for LineWriter {
+    fn drop(&mut self) {
+        if !self.buf.is_empty() {
+            dispatch(std::mem::take(&mut self.buf));
+        }
+    }
+}
+
+enum Msg {
+    Line(Vec<u8>),
+    Flush(mpsc::Sender<()>),
+}
+
+struct Global {
+    tx: SyncSender<Msg>,
+    router: Arc<Router>,
+}
+
+static GLOBAL: OnceLock<Option<Global>> = OnceLock::new();
+/// Set once [`route_to`] has a writer thread: lines go through it from then on.
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Sends the service's lines to `target`'s directory from now on (module docs). Holds `target`
+/// weakly: once it's gone, lines go to stderr again.
+pub fn route_to(target: Weak<dyn Target>) {
+    if io::stderr().is_terminal() {
+        return;
+    }
+    let Some(g) = GLOBAL.get_or_init(start) else {
+        return;
+    };
+    g.router.set_target(target);
+    ACTIVE.store(true, Ordering::Release);
+}
+
+/// Waits up to `timeout` for the lines queued so far to be written (before the process exits).
+pub fn flush(timeout: Duration) {
+    if !ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(Some(g)) = GLOBAL.get() else {
+        return;
+    };
+    let (tx, rx) = mpsc::channel();
+    if g.tx.try_send(Msg::Flush(tx)).is_ok() {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "a writer stuck past the timeout can't be helped at exit"
+        )]
+        let _ = rx.recv_timeout(timeout);
+    }
+}
+
+fn start() -> Option<Global> {
+    let (tx, rx) = mpsc::sync_channel(QUEUE);
+    let router = Arc::new(Router::new(Limits::default()));
+    let r = Arc::clone(&router);
+    std::thread::Builder::new()
+        .name("diag-log".into())
+        .spawn(move || r.run(&rx))
+        .ok()?;
+    Some(Global { tx, router })
+}
+
+fn dispatch(line: Vec<u8>) {
+    if ACTIVE.load(Ordering::Acquire)
+        && let Some(Some(g)) = GLOBAL.get()
+    {
+        match g.tx.try_send(Msg::Line(line)) {
+            Ok(()) => {}
+            Err(TrySendError::Full(m) | TrySendError::Disconnected(m)) => {
+                if let Msg::Line(l) = m {
+                    to_stderr(&l);
+                }
+            }
+        }
+        return;
+    }
+    to_stderr(&line);
+}
+
+fn to_stderr(line: &[u8]) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "nowhere left to report a failed stderr write"
+    )]
+    let _ = io::stderr().lock().write_all(line);
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Picks each line's destination and writes it there.
+pub struct Router {
+    target: Mutex<Option<Weak<dyn Target>>>,
+    file: Mutex<FileLog>,
+}
+
+impl Router {
+    pub fn new(limits: Limits) -> Self {
+        Self {
+            target: Mutex::new(None),
+            file: Mutex::new(FileLog::new(limits)),
+        }
+    }
+
+    pub fn set_target(&self, target: Weak<dyn Target>) {
+        *lock(&self.target) = Some(target);
+    }
+
+    fn run(&self, rx: &Receiver<Msg>) {
+        for msg in rx {
+            match msg {
+                Msg::Line(l) => self.write_line(&l, &mut io::stderr().lock()),
+                Msg::Flush(done) => {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "the flusher may have stopped waiting"
+                    )]
+                    let _ = done.send(());
+                }
+            }
+        }
+    }
+
+    /// Writes `line` to the target's directory if it has one now, else (or if that fails) to
+    /// `fallback`.
+    pub fn write_line(&self, line: &[u8], fallback: &mut dyn Write) {
+        let target = lock(&self.target).as_ref().and_then(Weak::upgrade);
+        if let Some(t) = target
+            && let Some(dir) = t.log_dir()
+        {
+            let mut file = lock(&self.file);
+            match file.write(&dir, line, Timestamp::now(), t.clock_synced()) {
+                Ok(()) => {
+                    file.failing = false;
+                    return;
+                }
+                Err(e) => {
+                    let first = !std::mem::replace(&mut file.failing, true);
+                    drop(file);
+                    if first {
+                        let note = format!(
+                            " WARN can't write diagnostics to {}: {}; they go to stderr until it works again\n",
+                            dir.display(),
+                            crate::diag::cap(&e)
+                        );
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "nowhere left to report a failed fallback write"
+                        )]
+                        let _ = fallback.write_all(note.as_bytes());
+                        t.write_failed();
+                    }
+                }
+            }
+        }
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "nowhere left to report a failed fallback write"
+        )]
+        let _ = fallback.write_all(line);
+    }
+}
+
+/// The rotating file in a log directory.
+pub struct FileLog {
+    limits: Limits,
+    /// The directory and the time of its `edge.log`'s first line, once known.
+    current: Option<(PathBuf, Timestamp)>,
+    /// The first write of this run has pruned.
+    pruned: bool,
+    /// The last write failed.
+    failing: bool,
+}
+
+impl FileLog {
+    pub fn new(limits: Limits) -> Self {
+        Self {
+            limits,
+            current: None,
+            pruned: false,
+            failing: false,
+        }
+    }
+
+    /// Appends `line`, stamped with `now`, to `<dir>/edge.log`, rotating and pruning first when
+    /// due (module docs).
+    pub fn write(&mut self, dir: &Path, line: &[u8], now: Timestamp, synced: bool) -> io::Result<()> {
+        let mut rec = Vec::with_capacity(line.len().saturating_add(28));
+        rec.extend_from_slice(picket_api::time::format_micros(&now).as_bytes());
+        rec.push(b' ');
+        rec.extend_from_slice(line);
+        if !rec.ends_with(b"\n") {
+            rec.push(b'\n');
+        }
+        let path = dir.join(FILE);
+        let mut f = open_append(dir, &path)?;
+        let len = f.metadata()?.len();
+        if len == 0 {
+            self.current = Some((dir.to_path_buf(), now));
+        } else {
+            let started = match &self.current {
+                Some((d, t)) if d == dir => *t,
+                _ => {
+                    let t = first_stamp(&f).unwrap_or(now);
+                    self.current = Some((dir.to_path_buf(), t));
+                    t
+                }
+            };
+            let rec_len = u64::try_from(rec.len()).unwrap_or(u64::MAX);
+            let too_big = len.saturating_add(rec_len) > self.limits.rotate_bytes;
+            let too_old = synced && now.duration_since(started) >= self.limits.rotate_age;
+            if too_big || too_old {
+                drop(f);
+                rotate(dir, &path)?;
+                self.prune(dir, now, synced);
+                self.pruned = true;
+                f = open_append(dir, &path)?;
+                self.current = Some((dir.to_path_buf(), now));
+            }
+        }
+        if !self.pruned {
+            self.pruned = true;
+            self.prune(dir, now, synced);
+        }
+        f.write_all(&rec)
+    }
+
+    /// Deletes rotated files past the age, then the oldest past the total.
+    fn prune(&self, dir: &Path, now: Timestamp, synced: bool) {
+        let mut files = rotated(dir);
+        if synced {
+            files.retain(|(_, p, m)| {
+                let old = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| Timestamp::try_from(t).ok())
+                    .is_some_and(|t| now.duration_since(t) >= self.limits.keep_age);
+                !(old && fs::remove_file(p).is_ok())
+            });
+        }
+        let current = fs::symlink_metadata(dir.join(FILE)).map_or(0, |m| m.len());
+        let mut total = files
+            .iter()
+            .fold(current, |acc, (_, _, m)| acc.saturating_add(m.len()));
+        for (_, p, m) in &files {
+            if total <= self.limits.max_total {
+                break;
+            }
+            if fs::remove_file(p).is_ok() {
+                total = total.saturating_sub(m.len());
+            }
+        }
+    }
+}
+
+fn open_append(dir: &Path, path: &Path) -> io::Result<File> {
+    let open = || {
+        OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create(true)
+            .mode(0o640)
+            .custom_flags(fsutil::o_nofollow())
+            .open(path)
+    };
+    match open() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            match DirBuilder::new().mode(0o750).create(dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+            open()
+        }
+        r => r,
+    }
+}
+
+/// The time stamped on the file's first line.
+fn first_stamp(f: &File) -> Option<Timestamp> {
+    let mut b = [0u8; 40];
+    let n = f.read_at(&mut b, 0).ok()?;
+    let head = b.get(..n)?;
+    let end = head.iter().position(|&c| c == b' ')?;
+    let s = std::str::from_utf8(head.get(..end)?).ok()?;
+    picket_api::time::parse(s).ok()
+}
+
+/// Renames `edge.log` to `edge.log.<n>`, `n` one past the highest there.
+fn rotate(dir: &Path, path: &Path) -> io::Result<()> {
+    let next = rotated(dir).last().map_or(1, |(n, _, _)| n.saturating_add(1));
+    fs::rename(path, dir.join(format!("{FILE}.{next}")))
+}
+
+/// The rotated files, oldest (lowest number) first.
+fn rotated(dir: &Path) -> Vec<(u64, PathBuf, fs::Metadata)> {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<_> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name();
+            let n = name
+                .to_str()?
+                .strip_prefix(FILE)?
+                .strip_prefix('.')?
+                .parse::<u64>()
+                .ok()?;
+            let m = fs::symlink_metadata(e.path())
+                .ok()
+                .filter(fs::Metadata::is_file)?;
+            Some((n, e.path(), m))
+        })
+        .collect();
+    out.sort_by_key(|(n, _, _)| *n);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ts(s: &str) -> Timestamp {
+        picket_api::time::parse(s).unwrap()
+    }
+
+    fn small() -> Limits {
+        Limits {
+            rotate_bytes: 200,
+            rotate_age: SignedDuration::from_hours(24),
+            keep_age: SignedDuration::from_hours(72),
+            max_total: 1000,
+        }
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn stamps_lines_and_creates_the_directory() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("logs");
+        let mut log = FileLog::new(small());
+        let now = ts("2026-12-07T05:00:00Z");
+        log.write(&dir, b" WARN one\n", now, true).unwrap();
+        log.write(&dir, b" WARN two", now, true).unwrap();
+        let text = fs::read_to_string(dir.join(FILE)).unwrap();
+        assert_eq!(
+            text,
+            "2026-12-07T05:00:00.000000Z  WARN one\n2026-12-07T05:00:00.000000Z  WARN two\n"
+        );
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o750);
+    }
+
+    #[test]
+    fn rotates_by_size_and_age() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let mut log = FileLog::new(small());
+        let t0 = ts("2026-12-07T00:00:00Z");
+        let line = [b'x'; 60];
+        for _ in 0..3 {
+            log.write(dir, &line, t0, true).unwrap();
+        }
+        assert_eq!(names(dir), ["edge.log", "edge.log.1"]);
+        // Age: only once the clock is synchronised. A new run reads the first line's time.
+        let mut log = FileLog::new(small());
+        let late = ts("2026-12-08T00:00:01Z");
+        log.write(dir, b"a", late, false).unwrap();
+        assert_eq!(names(dir), ["edge.log", "edge.log.1"]);
+        log.write(dir, b"b", late, true).unwrap();
+        assert_eq!(names(dir), ["edge.log", "edge.log.1", "edge.log.2"]);
+        assert_eq!(
+            fs::read_to_string(dir.join(FILE)).unwrap(),
+            "2026-12-08T00:00:01.000000Z b\n"
+        );
+    }
+
+    #[test]
+    fn prunes_by_age_and_total() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        for n in 1..=4 {
+            fs::write(dir.join(format!("edge.log.{n}")), [b'x'; 300]).unwrap();
+        }
+        // Total: 4 × 300 + the line > 1000, so the oldest goes; nothing is old by mtime yet.
+        let mut log = FileLog::new(small());
+        let now = Timestamp::now();
+        log.write(dir, b"a", now, true).unwrap();
+        assert_eq!(names(dir), ["edge.log", "edge.log.2", "edge.log.3", "edge.log.4"]);
+        // Age: three days on, every rotated file is past the window, but not while unsynced.
+        let later = now + SignedDuration::from_hours(73);
+        FileLog::new(small()).prune(dir, later, false);
+        assert_eq!(names(dir).len(), 4);
+        FileLog::new(small()).prune(dir, later, true);
+        assert_eq!(names(dir), ["edge.log"]);
+    }
+
+    struct Fake {
+        dir: Option<PathBuf>,
+        failed: AtomicBool,
+    }
+
+    impl Target for Fake {
+        fn log_dir(&self) -> Option<PathBuf> {
+            self.dir.clone()
+        }
+        fn clock_synced(&self) -> bool {
+            true
+        }
+        fn write_failed(&self) {
+            self.failed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn routes_to_the_file_or_falls_back() {
+        let d = tempfile::tempdir().unwrap();
+        let router = Router::new(small());
+        let mut out = Vec::new();
+        // No target: the fallback.
+        router.write_line(b"one\n", &mut out);
+        assert_eq!(out, b"one\n");
+
+        // A directory: the file, nothing on the fallback.
+        let ok = Arc::new(Fake {
+            dir: Some(d.path().join("logs")),
+            failed: AtomicBool::new(false),
+        });
+        let weak: Weak<dyn Target> = Arc::downgrade(&ok) as Weak<dyn Target>;
+        router.set_target(weak);
+        out.clear();
+        router.write_line(b"two\n", &mut out);
+        assert!(out.is_empty());
+        assert!(
+            fs::read_to_string(d.path().join("logs").join(FILE))
+                .unwrap()
+                .ends_with(" two\n")
+        );
+
+        // A write that fails: the fallback, one note, one re-check request.
+        let blocked = d.path().join("blocked");
+        fs::write(&blocked, b"").unwrap();
+        let bad = Arc::new(Fake {
+            dir: Some(blocked.join("logs")),
+            failed: AtomicBool::new(false),
+        });
+        router.set_target(Arc::downgrade(&bad) as Weak<dyn Target>);
+        out.clear();
+        router.write_line(b"three\n", &mut out);
+        router.write_line(b"four\n", &mut out);
+        let text = String::from_utf8(out.clone()).unwrap();
+        assert_eq!(text.matches("can't write diagnostics").count(), 1, "{text}");
+        assert!(text.ends_with("three\nfour\n"), "{text}");
+        assert!(bad.failed.load(Ordering::SeqCst));
+
+        // The target gone: the fallback.
+        drop(bad);
+        out.clear();
+        router.write_line(b"five\n", &mut out);
+        assert_eq!(out, b"five\n");
+    }
+}

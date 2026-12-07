@@ -967,7 +967,7 @@ fn ssd(
         }
     }
     let prepared_mount = SsdMount::Resolved(ssd_mount.mount_point.clone());
-    for sub in ["bundles", "spool", "verdicts"] {
+    for sub in ["bundles", "spool", "verdicts", "logs"] {
         if let Err(e) = ensure_own_dir(&ssd_dir, sys, sub, picket, 0o750) {
             rep.warnings.push(format!("SSD: {e}"));
         }
