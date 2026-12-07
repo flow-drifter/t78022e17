@@ -1,6 +1,8 @@
 name: measure-core-memory-158
 
-# Temporary hosted measurement workflow for issue #158 (remove before merging final results to main).
+# Temporary hosted measurement workflow for issue #158 (remove once the #158 campaign completes).
+# It builds and runs the measured commits under the same runner account that validates and uploads
+# the results, so it only measures commits already on main (#213).
 # Runs on a dedicated GitHub-hosted ubuntu-latest runner, isolated from shared host workloads and
 # distinct from #118 and #119. Always resolves and builds actual origin/main (and the base commit)
 # as immutable SHAs while executing the measurement harness from this branch.
@@ -67,12 +69,29 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Refresh origin/main and pin immutable SHAs
+      # Only approved revisions are built and run: each measured commit must already be on the
+      # protected main branch. The checked SHAs replace the operator-supplied refs, so the
+      # campaign script builds exactly what was checked.
+      - name: Refresh origin/main, pin immutable SHAs and require approved revisions
         run: |
+          set -euo pipefail
           git fetch --no-tags origin main
-          echo "base_sha=$(git rev-parse --verify "${BASE_COMMIT}^{commit}")"
-          echo "target_sha=$(git rev-parse --verify "${TARGET_COMMIT}^{commit}")"
-          echo "harness_sha=$(git rev-parse --verify HEAD^{commit})"
+          base_sha=$(git rev-parse --verify "${BASE_COMMIT}^{commit}")
+          target_sha=$(git rev-parse --verify "${TARGET_COMMIT}^{commit}")
+          for pair in "base:$base_sha" "target:$target_sha"; do
+            sha=${pair#*:}
+            if ! git merge-base --is-ancestor "$sha" refs/remotes/origin/main; then
+              echo "::error::${pair%%:*} commit $sha is not on main; only approved revisions are measured" >&2
+              exit 1
+            fi
+          done
+          echo "base_sha=$base_sha"
+          echo "target_sha=$target_sha"
+          echo "harness_sha=$(git rev-parse --verify 'HEAD^{commit}')"
+          {
+            echo "BASE_COMMIT=$base_sha"
+            echo "TARGET_COMMIT=$target_sha"
+          } >> "$GITHUB_ENV"
 
       - name: Install the pinned Rust toolchain
         run: |
