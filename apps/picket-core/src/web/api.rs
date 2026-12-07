@@ -1469,7 +1469,7 @@ fn enrich_bundle_build_failed_purpose(model: &crate::config::Model, alert: &mut 
     let Some(def) = model.bundles.get(bundle_id) else {
         return;
     };
-    let Some(obj) = alert.details.as_mut().and_then(serde_json::Value::as_object_mut) else {
+    let Some(obj) = alert.details.as_object_mut() else {
         return;
     };
     if !obj.contains_key("purpose") {
@@ -1510,9 +1510,10 @@ async fn list_alerts(
     } else {
         None
     };
-    if items.iter().any(|a| {
-        a.kind == "bundle_build_failed" && a.details.as_ref().and_then(|d| d.get("purpose")).is_none()
-    }) && let Ok(model) = s.config.model().await
+    if items
+        .iter()
+        .any(|a| a.kind == "bundle_build_failed" && a.details.get("purpose").is_none())
+        && let Ok(model) = s.config.model().await
     {
         for alert in &mut items {
             enrich_bundle_build_failed_purpose(&model, alert);
@@ -1539,7 +1540,7 @@ pub struct AlertDetail {
 async fn get_alert(State(s): State<SharedState>, ApiPath(id): ApiPath<i64>) -> ApiResult<Json<AlertDetail>> {
     let (mut alert, history, history_dropped) = s.alerts.get(id).await?;
     if alert.kind == "bundle_build_failed"
-        && alert.details.as_ref().and_then(|d| d.get("purpose")).is_none()
+        && alert.details.get("purpose").is_none()
         && let Ok(model) = s.config.model().await
     {
         enrich_bundle_build_failed_purpose(&model, &mut alert);

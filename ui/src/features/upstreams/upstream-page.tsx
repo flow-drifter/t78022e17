@@ -474,7 +474,7 @@ function UpstreamForm({ saved, view, onSaved, onDeleted }: { saved?: UpstreamDef
       const followId = followConfigChange(key, saved ? "Upstream saved" : "Upstream created", edges);
       try {
         const outcome = saved ? await updateUpstream(save.mutateAsync, v.id, body, base ?? view, overwrite) : await save.mutateAsync({ body });
-        followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects, followId);
+        followEffects(key, extractEffects(outcome), followId);
       } catch (e) {
         endFollow(key, followId);
         throw e;

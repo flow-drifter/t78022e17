@@ -18,7 +18,7 @@ import { edgeDef, saveEdge, useEdgeInterfaceCheck, useEdgeMutation, useEntities,
 import type { EdgeDef, EdgeStatusView, EdgeView, ListenerDef, NetworkRef } from "@/api/types";
 import { schemaDefault } from "@/lib/provenance";
 import { FW_MODE, PLATFORM, label, options } from "@/lib/terms";
-import { endFollow, followEffects } from "@/features/rollout/follow";
+import { endFollow, extractEffects, followEffects } from "@/features/rollout/follow";
 import { followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { Choice } from "@/features/network/choice";
 import { inventorySignature } from "@/features/network/freshness";
@@ -303,7 +303,7 @@ export function EdgeSettings({ edge, status, statusLoading, active, guard, onDel
       const followId = followConfigChange(key, "Edge settings saved", statuses);
       try {
         const outcome = await save.mutateAsync({ body: bodyOf(v, edge), base: overwrite ? undefined : base });
-        followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects, followId);
+        followEffects(key, extractEffects(outcome), followId);
       } catch (e) {
         endFollow(key, followId);
         throw e;

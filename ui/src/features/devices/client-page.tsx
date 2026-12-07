@@ -155,7 +155,7 @@ function ClientForm({ saved, initial, onSaved, onDeleted }: { saved?: ClientDef;
       const followId = followConfigChange(key, saved ? "Client entry saved" : "Client entry created", edges);
       try {
         const outcome = await save.mutateAsync(saved ? { id: saved.name ?? "", body, base: overwrite ? undefined : base } : { body });
-        followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects, followId);
+        followEffects(key, extractEffects(outcome), followId);
       } catch (e) {
         endFollow(key, followId);
         throw e;

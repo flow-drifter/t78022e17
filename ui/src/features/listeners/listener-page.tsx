@@ -332,7 +332,7 @@ function ListenerForm({ saved, startEdge, onSaved, onDeleted }: { saved?: Listen
       const followId = followConfigChange(key, saved ? "Listener saved" : "Listener created", statuses);
       try {
         const outcome = await save.mutateAsync(saved ? { id: saved.id ?? "", body, base: overwrite ? undefined : base } : { body });
-        followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects, followId);
+        followEffects(key, extractEffects(outcome), followId);
       } catch (e) {
         endFollow(key, followId);
         throw e;
