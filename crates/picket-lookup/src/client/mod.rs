@@ -609,7 +609,13 @@ impl LookupClient {
             connections,
         );
         let gen_key = built.gen_key;
-        self.inner.spec.store(Arc::new(built));
+        {
+            // Published under the activation lock: a call's completion checks its eligibility
+            // and fills the RAM tier under it, so it sees either this spec or the one before
+            // it, never a spec published between its check and its insert (#66).
+            let _completions = lock(&self.inner.activation);
+            self.inner.spec.store(Arc::new(built));
+        }
         if generation_changed {
             // Waiters on calls of the old generation start again under this one.
             self.inner.gen_tx.send_replace(gen_key);
@@ -1000,7 +1006,10 @@ impl LookupClient {
             } => SyncResult::Verdict {
                 verdict: verdict.clone(),
                 source: if joined { Source::Joined } else { Source::Call },
-                obtained_at: Some(*obtained_at),
+                // An answer not to be stored (its call ran on connections since replaced, #66,
+                // or the cache was flushed meanwhile) decides this query but carries no time:
+                // its log record isn't stored as a verdict by core either.
+                obtained_at: done.storable.then_some(*obtained_at),
                 detail: detail.clone(),
             },
             CallResult::Error { .. } if done.timed_out => {
@@ -1619,14 +1628,16 @@ impl CallGuard {
         // from connections since replaced (a new config, roots or route revision, #66): its
         // waiters use it, but it never overwrites, in either tier, an answer made through the
         // provider as it runs now.
+        // Nor does a call that spans a verdict-set activation fill the RAM tier (edge.md §10):
+        // the check and the insert hold the activation lock, so an activation either sees the
+        // entry when it checks the tier or keeps it out. A new spec is published under the same
+        // lock, so the spec checked is the one in force at the insert.
+        let activation = lock(&inner.activation);
+        let current = inner.spec.load_full();
         let gen_current = self.flight.gen_key == current.gen_key;
         let conn_current = self.flight.connections == current.connections;
         let storable =
             gen_current && conn_current && self.flight.epoch == inner.epoch.load(Ordering::Acquire);
-        // Nor does a call that spans a verdict-set activation fill the RAM tier (edge.md §10):
-        // the check and the insert hold the activation lock, so an activation either sees the
-        // entry when it checks the tier or keeps it out.
-        let activation = lock(&inner.activation);
         if store
             && storable
             && *activation == self.flight.activation

@@ -112,7 +112,9 @@ pub enum SyncResult {
     Verdict {
         verdict: StoredVerdict,
         source: Source,
-        /// When the provider answered; `None` only for [`Source::NameCheck`].
+        /// When the provider answered; `None` for [`Source::NameCheck`], and for an answer not
+        /// to be stored (a call on connections since replaced, or across a flush): its log
+        /// record then isn't stored as a verdict.
         obtained_at: Option<Timestamp>,
         /// The answer's detail, only on an answer the provider gave for this query.
         detail: Option<Arc<Value>>,

@@ -1629,6 +1629,16 @@ async fn process_snapshot(
                         "a lookup result on an unsynchronised clock is discarded"
                     );
                 }
+            } else {
+                // Not to be stored (its call ran on connections since replaced, #66, or across a
+                // flush): no usable verdict was committed, so the work stays due and the next
+                // attempt calls under what runs now. No attempt is used.
+                discarded = true;
+                o = Outcome {
+                    observed: o.observed.take(),
+                    retry_at: Some(Some(crate::util::ts(&(now + jiff::SignedDuration::from_secs(1))))),
+                    ..Outcome::default()
+                };
             }
             if !discarded {
                 keep_reservation = true;
