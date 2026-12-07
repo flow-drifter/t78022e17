@@ -131,7 +131,13 @@ const MAX_SHOWN_ALTERNATIVES = 4;
 type MacOverride = { profile: string; entry: string; macClient: string };
 
 function samePathOutcome(a: PathOutcome, b: PathOutcome): boolean {
-  if (a.profile !== b.profile || Boolean(a.byUnconfiguredMac) !== Boolean(b.byUnconfiguredMac)) return false;
+  if (
+    a.profile !== b.profile ||
+    Boolean(a.byUnconfiguredMac) !== Boolean(b.byUnconfiguredMac) ||
+    Boolean(a.afterUnknown) !== Boolean(b.afterUnknown)
+  ) {
+    return false;
+  }
   if (a.through.kind !== b.through.kind) return false;
   if (a.through.kind === "mac_entry" && b.through.kind === "mac_entry") return a.through.entry === b.through.entry;
   if (a.through.kind === "range_entry" && b.through.kind === "range_entry") {
@@ -160,7 +166,7 @@ function singleThroughKey(through: SingleThrough): string {
 }
 
 function pathOutcomeKey(outcome: PathOutcome): string {
-  return `${outcome.profile ?? "none"}:${outcome.byUnconfiguredMac ? "u" : "c"}:${singleThroughKey(outcome.through)}`;
+  return `${outcome.profile ?? "none"}:${outcome.byUnconfiguredMac ? "u" : "c"}:${outcome.afterUnknown ? "a" : "d"}:${singleThroughKey(outcome.through)}`;
 }
 
 function uniqueKeyed<T>(items: readonly T[], baseKey: (item: T) => string, render: (item: T, key: string) => React.ReactNode): KeyedNode[] {
@@ -278,19 +284,29 @@ function DescribeRangeOutcomesClause({
   if (outcomes.length === 0) return null;
   const unconf = outcomes.filter((o) => o.byUnconfiguredMac);
   const nonUnconf = outcomes.filter((o) => !o.byUnconfiguredMac);
+  const nonUnconfFallback = nonUnconf.some((o) => o.afterUnknown);
+  const nonUnconfVerb = nonUnconfFallback
+    ? "if earlier candidates with unread network admission do not admit it, it falls back to"
+    : "it gets";
   if (unconf.length === 0) {
     return (
       <>
-        {prefix} it gets <DescribePathOutcomeList outcomes={nonUnconf} appliedProfile={appliedProfile} />.
+        {prefix} {nonUnconfVerb} <DescribePathOutcomeList outcomes={nonUnconf} appliedProfile={appliedProfile} />.
       </>
     );
   }
+  const unconfVerb = unconf.some((o) => o.afterUnknown)
+    ? "if earlier candidates with unread network admission do not admit it, an admitted unconfigured MAC falls back to"
+    : "an admitted unconfigured MAC gets";
+  const otherwiseVerb = nonUnconfFallback
+    ? "; otherwise, if earlier candidates with unread network admission do not admit it, it falls back to"
+    : "; otherwise it gets";
   return (
     <>
-      {prefix} an admitted unconfigured MAC gets <DescribePathOutcomeList outcomes={unconf} appliedProfile={appliedProfile} />
+      {prefix} {unconfVerb} <DescribePathOutcomeList outcomes={unconf} appliedProfile={appliedProfile} />
       {nonUnconf.length > 0 && (
         <>
-          ; otherwise it gets <DescribePathOutcomeList outcomes={nonUnconf} appliedProfile={appliedProfile} />
+          {otherwiseVerb} <DescribePathOutcomeList outcomes={nonUnconf} appliedProfile={appliedProfile} />
         </>
       )}
       .
@@ -798,6 +814,12 @@ function defaultPassedOverReason(reason: ChosenNow["defaultPassedOver"], inline:
     : "No matching client entry supplies a profile, and no default profile is set.";
 }
 
+function hasDecidedRangeFallback(now: ChosenNow | null): boolean {
+  const fb = now?.possibleRangeFallback;
+  if (!now || !fb) return false;
+  return Boolean(fb.profile || fb.dependsOnMac || (now.macPathUnknown && !fb.hasUnknown));
+}
+
 function NoProfileWithOverridesFact({
   now,
   appliedProfile,
@@ -818,13 +840,24 @@ function NoProfileWithOverridesFact({
     return (
       <span>
         {macLead}
-        {(fb.dependsOnMac || fb.profile) && (
+        {hasDecidedRangeFallback(now) && (
           <>
             {" "}— or, if the record was historically named by a source range without that MAC,{" "}
             <PossibleRangeFallbackOutcome fallback={fb} appliedProfile={appliedProfile} withSubject={false} />
           </>
         )}
         {overrideJoin}
+        <DescribeMacOverrides overrides={allMacOverrides} appliedProfile={appliedProfile} />.
+      </span>
+    );
+  }
+  if (now?.macPathUnknown || now?.rangePathUnknown) {
+    const lead = now.macPathUnknown
+      ? "Profile by MAC entry or source range is not known yet (admission depends on unread network definitions)"
+      : "Profile by source range is not known yet (admission depends on unread network definitions)";
+    return (
+      <span>
+        {lead}, though if the device&apos;s MAC (not held by the record) is now{" "}
         <DescribeMacOverrides overrides={allMacOverrides} appliedProfile={appliedProfile} />.
       </span>
     );
@@ -851,7 +884,7 @@ function NoProfileClientListFact({
   if (allMacOverrides.length > 0) {
     return <NoProfileWithOverridesFact now={now} appliedProfile={appliedProfile} allMacOverrides={allMacOverrides} />;
   }
-  if (now?.possibleRangeFallback && (now.possibleRangeFallback.profile || now.possibleRangeFallback.dependsOnMac)) {
+  if (now?.possibleRangeFallback && hasDecidedRangeFallback(now)) {
     return (
       <span>
         {now.macPathUnknown
@@ -1021,10 +1054,11 @@ function resolveWhyProfileState(
     networksData,
   );
   const fullyDecided = !now.hasUnknownFeasibleProfile;
-  const hasKnownRangeFallback = Boolean(
-    now.possibleRangeFallback && (now.possibleRangeFallback.profile || now.possibleRangeFallback.dependsOnMac),
-  );
-  const hasKnownPath = now.profileId !== null || now.dependsOnMac !== undefined || hasKnownRangeFallback;
+  const hasKnownPath =
+    now.profileId !== null ||
+    now.dependsOnMac !== undefined ||
+    hasDecidedRangeFallback(now) ||
+    resolveMacOverrides(now).length > 0;
   return {
     now,
     ready: networksData !== undefined || fullyDecided || hasKnownPath,

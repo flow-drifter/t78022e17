@@ -3,7 +3,7 @@
 // Core serves neither (API-NEEDS A-17), so the panels say what they compare with and never that
 // the decision would differ.
 import { describe, expect, it } from "vitest";
-import { screen, within } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import { mockApi } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { recordDetail, recordId } from "@/test/core-w5";
@@ -2440,7 +2440,7 @@ describe("the record's page", () => {
     const vEveryone = renderApp(`/queries/${recordId(2)}`);
     const whyEveryone = await panel("Why this profile");
     const nowEveryone = (await within(whyEveryone).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowEveryone).toHaveTextContent(`${record.profile}, through the client entry ${record.device}`);
+    await waitFor(() => expect(nowEveryone).toHaveTextContent(`${record.profile}, through the client entry ${record.device}`), T);
     vEveryone.unmount();
 
     mockApi([
@@ -2452,7 +2452,7 @@ describe("the record's page", () => {
     const vRefused = renderApp(`/queries/${recordId(2)}`);
     const whyRefused = await panel("Why this profile");
     const nowRefused = (await within(whyRefused).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowRefused).toHaveTextContent("No profile: the edge refuses queries from this source.");
+    await waitFor(() => expect(nowRefused).toHaveTextContent("No profile: the edge refuses queries from this source."), T);
     vRefused.unmount();
 
     mockApi([
@@ -2479,10 +2479,17 @@ describe("the record's page", () => {
     const vShadowed = renderApp(`/queries/${recordId(2)}`);
     const whyShadowed = await panel("Why this profile");
     const nowShadowed = (await within(whyShadowed).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowShadowed).toHaveTextContent("give profile q-all while a range match would now not be known yet (admission depends on unread network definitions)");
+    await waitFor(
+      () =>
+        expect(nowShadowed).toHaveTextContent(
+          "give profile q-all while a range match would now not be known yet (admission depends on unread network definitions)",
+        ),
+      T,
+    );
     expect(whyShadowed.textContent).not.toContain("This differs from the profile applied then.");
     vShadowed.unmount();
 
+    // Unread MAC path with confirmed range-fallback refusal keeps the confirmed fallback refusal visible alongside the unread MAC path.
     mockApi([
       {
         method: "GET",
@@ -2497,10 +2504,38 @@ describe("the record's page", () => {
         body: page([{ name: record.device, position: 0, macs: [macA], source_ips: [], tags: [], profile: record.profile }]),
       },
     ]);
+    const vMacUnreadRefusal = renderApp(`/queries/${recordId(2)}`);
+    const whyMacUnreadRefusal = await panel("Why this profile");
+    const nowMacUnreadRefusal = (await within(whyMacUnreadRefusal).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    await waitFor(
+      () =>
+        expect(nowMacUnreadRefusal).toHaveTextContent(
+          "Profile by MAC entry is not known yet (admission depends on unread network definitions); if the record was historically named by a source range without that MAC, it now gets no profile (refused).",
+        ),
+      T,
+    );
+    expect(whyMacUnreadRefusal.textContent).not.toContain("This differs from the profile applied then.");
+    vMacUnreadRefusal.unmount();
+
+    // When both the MAC path and range path depend on unread networks (and no known override exists), show "could not be read".
+    mockApi([
+      {
+        method: "GET",
+        path: "/profiles",
+        body: page([stock, { ...stock, id: record.profile, name: "Custom", admitted_sources: [{ network: "corp-net" }] }]),
+      },
+      { method: "GET", path: "/settings", body: { ...fixtures["/settings"], settings: { ...fixtures["/settings"].settings, default_profile: record.profile } } },
+      { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
+      {
+        method: "GET",
+        path: "/clients",
+        body: page([{ name: record.device, position: 0, macs: [macA], source_ips: [], tags: [], profile: record.profile }]),
+      },
+    ]);
     const vCustom = renderApp(`/queries/${recordId(2)}`);
     const whyCustom = await panel("Why this profile");
     const nowCustom = (await within(whyCustom).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowCustom).toHaveTextContent("could not be read");
+    await waitFor(() => expect(nowCustom).toHaveTextContent("could not be read"), T);
     vCustom.unmount();
 
     // 4) Known historical range fallback stays visible when /networks fails, while the unread MAC path stays unknown (not refused).
@@ -2528,14 +2563,19 @@ describe("the record's page", () => {
     const vRangeFb = renderApp(`/queries/${recordId(2)}`);
     const whyRangeFb = await panel("Why this profile");
     const nowRangeFb = (await within(whyRangeFb).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowRangeFb).toHaveTextContent(
-      "Profile by MAC entry is not known yet (admission depends on unread network definitions); if the record was historically named by a source range without that MAC, it now gets profile q-all through client entry lan",
+    await waitFor(
+      () =>
+        expect(nowRangeFb).toHaveTextContent(
+          "Profile by MAC entry is not known yet (admission depends on unread network definitions); if the record was historically named by a source range without that MAC, it now gets profile q-all through client entry lan",
+        ),
+      T,
     );
     expect(nowRangeFb.textContent).not.toContain("No profile by MAC entry");
     expect(whyRangeFb.textContent).not.toContain("This differs from the profile applied then.");
     vRangeFb.unmount();
 
-    // 5) Partial MAC admission with an unread network keeps the admitted MAC visible and marks other MACs unknown rather than "not all".
+    // 5) Partial MAC admission with an unread network keeps the admitted MAC visible, marks other MACs unknown (not "not all"),
+    //    and qualifies broader range outcomes that follow an unread /32 candidate as fallbacks only.
     const macB = "02:aa:bb:cc:dd:99";
     mockApi([
       {
@@ -2544,6 +2584,8 @@ describe("the record's page", () => {
         body: page([
           stock,
           { ...stock, id: "p-partial", name: "Partial", admitted_sources: [{ client: "a-group" }, { network: "corp-net" }] },
+          { ...stock, id: "p-unread", name: "Unread", admitted_sources: [{ network: "corp-net" }] },
+          { ...stock, id: "p-broad", name: "Broad", admitted_sources: [{ network: "everyone" }] },
         ]),
       },
       { method: "GET", path: "/settings", body: { ...fixtures["/settings"], settings: { ...fixtures["/settings"].settings, default_profile: null } } },
@@ -2552,19 +2594,103 @@ describe("the record's page", () => {
         method: "GET",
         path: "/clients",
         body: page([
-          { name: record.device, position: 0, macs: [macA, macB], source_ips: [], tags: [], profile: "p-partial" },
+          { name: record.device, position: 0, macs: [macA, macB], source_ips: [`${record.source_addr}/24`], tags: [], profile: "p-partial" },
           { name: "a-group", position: 1, macs: [macA], source_ips: [], tags: [], profile: null },
+          { name: "narrow-u", position: 2, macs: [], source_ips: [`${record.source_addr}/32`], tags: [], profile: "p-unread" },
+          { name: "broad-all", position: 3, macs: [], source_ips: [`${record.source_addr}/16`], tags: [], profile: "p-broad" },
         ]),
       },
     ]);
     const vPartialUnk = renderApp(`/queries/${recordId(2)}`);
     const whyPartialUnk = await panel("Why this profile");
     const nowPartialUnk = (await within(whyPartialUnk).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    await waitFor(
+      () =>
+        expect(nowPartialUnk).toHaveTextContent(
+          `the profile p-partial admits at least one MAC of the client entry ${record.device}, while admission for other MACs of ${record.device} is not known yet (admission depends on unread network definitions).`,
+        ),
+      T,
+    );
     expect(nowPartialUnk).toHaveTextContent(
-      `the profile p-partial admits at least one MAC of the client entry ${record.device}, while admission for other MACs of ${record.device} is not known yet (admission depends on unread network definitions).`,
+      "if earlier candidates with unread network admission do not admit it, it falls back to profile p-broad through client entry broad-all",
     );
     expect(nowPartialUnk.textContent).not.toContain("not all");
     expect(whyPartialUnk.textContent).not.toContain("This differs from the profile applied then.");
     vPartialUnk.unmount();
+
+    // 6) Known configured-MAC overrides stay visible when primary MAC and range paths are unread (without claiming "No profile by source range").
+    const macOther = "02:aa:bb:cc:dd:88";
+    mockApi([
+      {
+        method: "GET",
+        path: "/profiles",
+        body: page([
+          stock,
+          { ...stock, id: "p-unread", name: "Unread", admitted_sources: [{ network: "corp-net" }] },
+          { ...stock, id: "p-other", name: "OtherAll", admitted_sources: [{ network: "everyone" }] },
+        ]),
+      },
+      { method: "GET", path: "/settings", body: { ...fixtures["/settings"], settings: { ...fixtures["/settings"].settings, default_profile: null } } },
+      { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
+      {
+        method: "GET",
+        path: "/clients",
+        body: page([
+          { name: record.device, position: 0, macs: [macA], source_ips: [], tags: [], profile: "p-unread" },
+          { name: "lan-u", position: 1, macs: [], source_ips: [`${record.source_addr}/24`], tags: [], profile: "p-unread" },
+          { name: "other-mac", position: 2, macs: [macOther], source_ips: [], tags: [], profile: "p-other" },
+        ]),
+      },
+    ]);
+    const vMacOvr = renderApp(`/queries/${recordId(2)}`);
+    const whyMacOvr = await panel("Why this profile");
+    const nowMacOvr = (await within(whyMacOvr).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    await waitFor(
+      () =>
+        expect(nowMacOvr).toHaveTextContent(
+          "Profile by MAC entry or source range is not known yet (admission depends on unread network definitions), though if the device's MAC (not held by the record) is now listed on another client entry such as other-mac (profile p-other).",
+        ),
+      T,
+    );
+    expect(nowMacOvr.textContent).not.toContain("No profile by source range");
+    expect(nowMacOvr.textContent).not.toContain("No profile by MAC entry");
+    expect(whyMacOvr.textContent).not.toContain("This differs from the profile applied then.");
+    vMacOvr.unmount();
+
+    // Range-only unread path with known configured-MAC override does not claim "No profile by source range".
+    mockApi([
+      {
+        method: "GET",
+        path: "/profiles",
+        body: page([
+          stock,
+          { ...stock, id: "p-unread", name: "Unread", admitted_sources: [{ network: "corp-net" }] },
+          { ...stock, id: "p-other", name: "OtherAll", admitted_sources: [{ network: "everyone" }] },
+        ]),
+      },
+      { method: "GET", path: "/settings", body: { ...fixtures["/settings"], settings: { ...fixtures["/settings"].settings, default_profile: null } } },
+      { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
+      {
+        method: "GET",
+        path: "/clients",
+        body: page([
+          { name: record.device, position: 0, macs: [], source_ips: [`${record.source_addr}/24`], tags: [], profile: "p-unread" },
+          { name: "other-mac", position: 1, macs: [macOther], source_ips: [], tags: [], profile: "p-other" },
+        ]),
+      },
+    ]);
+    const vRangeOvr = renderApp(`/queries/${recordId(2)}`);
+    const whyRangeOvr = await panel("Why this profile");
+    const nowRangeOvr = (await within(whyRangeOvr).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    await waitFor(
+      () =>
+        expect(nowRangeOvr).toHaveTextContent(
+          "Profile by source range is not known yet (admission depends on unread network definitions), though if the device's MAC (not held by the record) is now listed on another client entry such as other-mac (profile p-other).",
+        ),
+      T,
+    );
+    expect(nowRangeOvr.textContent).not.toContain("No profile by source range");
+    expect(whyRangeOvr.textContent).not.toContain("This differs from the profile applied then.");
+    vRangeOvr.unmount();
   });
 });

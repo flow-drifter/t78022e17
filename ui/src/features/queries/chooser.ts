@@ -56,6 +56,8 @@ export interface PathOutcome {
   through: SingleThrough;
   /** True when this outcome only triggers for an unconfigured MAC admitted by `profile`. */
   byUnconfiguredMac?: boolean;
+  /** True when this range outcome is only reached if an earlier candidate with unread admission denies the query. */
+  afterUnknown?: boolean;
 }
 
 export interface ProfileChoice {
@@ -138,6 +140,8 @@ export interface ProfileChoice {
   hasUnknownFeasibleProfile?: boolean;
   /** True when the primary MAC path stopped on an unread admission rather than confirming refusal. */
   macPathUnknown?: boolean;
+  /** True when the primary source-range path stopped on an unread admission rather than confirming refusal. */
+  rangePathUnknown?: boolean;
 }
 
 type CandidateCheckResult =
@@ -1016,8 +1020,9 @@ function collectRangeReachableProfiles(env: ChooserEnv): { profiles: string[]; o
   const out = new Set<string>();
   const outcomes: PathOutcome[] = [];
   const seenOutcomeKeys = new Set<string>();
-  const push = (o: PathOutcome) => pushUniqueOutcome(o, seenOutcomeKeys, outcomes, out, true);
   let hasUnknown = false;
+  const push = (o: PathOutcome) =>
+    pushUniqueOutcome(hasUnknown ? { ...o, afterUnknown: true } : o, seenOutcomeKeys, outcomes, out, true);
   const tracker = new UnconfCoverageTracker(env.admissions);
 
   for (const { index, range } of env.byRangeAll) {
@@ -1145,6 +1150,7 @@ function filterRedundantRangeOverrides(
         rangeOutcomes.some(
           (ro) =>
             !ro.byUnconfiguredMac &&
+            !ro.afterUnknown &&
             ro.profile === o.profile &&
             ((ro.through.kind === "range_entry" && ro.through.entry === o.entry) ||
               (ro.through.kind === "default" && o.entry === "")),
@@ -1230,6 +1236,9 @@ function finishChoiceWithHiddenMacs(
   }
   const out: ProfileChoice = { ...choice, passedOver: hidden.annotatedPassedOver, feasibleProfiles };
   if (hasUnknownFeasible) out.hasUnknownFeasibleProfile = true;
+  if (choice.profileId === null && Boolean(choice.hasUnknownFeasibleProfile)) {
+    out.rangePathUnknown = true;
+  }
   if (!env.historicalClientName && hidden.conflict) {
     out.possibleMacOverride = { profile: hidden.conflict.profile, entry: hidden.conflict.entry, macClient: hidden.conflict.macClient };
     out.possibleMacOverrides = hidden.possibleMacOverrides;
@@ -1410,6 +1419,9 @@ function doesRangeFallbackDiffer(
   if (choice.dependsOnMac) {
     return fallback.profile !== null || !ownMacOutcomes.some((o) => o.profile === null);
   }
+  const choiceUnknown = choice.profileId === null && Boolean(choice.hasUnknownFeasibleProfile);
+  const fallbackUnknown = fallback.profile === null && Boolean(fallback.hasUnknown);
+  if (choiceUnknown !== fallbackUnknown) return true;
   if (fallback.profile !== choice.profileId) return true;
   return choice.through.kind !== "mac_or_shadowed_range_entry" && !sameSingleThrough(choice.through, fallback.through);
 }
