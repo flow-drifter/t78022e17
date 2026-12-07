@@ -1759,7 +1759,9 @@ mod tests {
             ..Default::default()
         };
         for has_current in [false, true] {
-            let held = Decision::of_budget(has_current, &resolved).held.unwrap();
+            let decision = Decision::of_budget(has_current, &resolved, 7);
+            assert_eq!(decision.held_generation, Some(7));
+            let held = decision.held.unwrap();
             assert_eq!(held.reason, HeldReason::OverBudget);
             assert!(
                 held.message.contains("9 MiB") && held.message.contains("budget of 8 MiB"),
