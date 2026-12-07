@@ -407,6 +407,90 @@ export function prepareJobsReplacement(qc: QueryClient) {
   }
 }
 
+function acceptUnorderedHttpRead(
+  qc: QueryClient,
+  track: JobsTrack,
+  readAt: number,
+  cur: JobsView | undefined,
+  next: JobsView,
+): JobsView {
+  // Post-fence legacy/unstamped response (e.g. rollback to an unstamped Core): if this read
+  // started BEFORE the current ordered epoch was observed, do not replace the newer ordered view;
+  // schedule a confirming GET instead. Once a post-observation GET returns unstamped, retire the
+  // prior epoch and settle into unordered mode without requiring a page reload.
+  if (track.epoch !== null && readAt < track.epochObservedAt) {
+    notePendingUnordered(track);
+    if (!hasCoveringInFlightRead(track, track.epochObservedAt, readAt)) {
+      scheduleAuthoritativeRead(qc, track);
+    }
+    return cur ?? next;
+  }
+  resetToUnordered(track, readAt);
+  return next;
+}
+
+function adoptConfirmedEpoch(
+  track: JobsTrack,
+  readAt: number,
+  next: OrderedJobsView,
+  retirePriorEpoch: string | null,
+): OrderedJobsView {
+  const chosen = takeNewestForConfirmedEpoch(track, next);
+  const nowOrder = nextOrder();
+  if (retirePriorEpoch !== null) {
+    retireEpoch(track, retirePriorEpoch, nowOrder);
+  }
+  track.retiredEpochs.delete(chosen.snapshot_epoch);
+  setUnverifiedReplacedEpoch(track, null);
+  clearPendingUnorderedIfCovered(track, readAt);
+  track.epoch = chosen.snapshot_epoch;
+  track.seq = chosen.snapshot_seq;
+  track.epochObservedAt = nowOrder;
+  track.httpConfirmedAt =
+    retirePriorEpoch === null ? Math.max(track.httpConfirmedAt, readAt) : readAt;
+  resolvePendingForeign(track, readAt, chosen.snapshot_epoch);
+  return chosen;
+}
+
+function acceptSameEpochHttpRead(
+  track: JobsTrack,
+  readAt: number,
+  cur: JobsView | undefined,
+  next: OrderedJobsView,
+): JobsView {
+  const chosen = takeNewestForConfirmedEpoch(track, next);
+  track.retiredEpochs.delete(chosen.snapshot_epoch);
+  setUnverifiedReplacedEpoch(track, null);
+  clearPendingUnorderedIfCovered(track, readAt);
+  track.httpConfirmedAt = Math.max(track.httpConfirmedAt, readAt);
+  resolvePendingForeign(track, readAt, chosen.snapshot_epoch);
+  if (
+    chosen.snapshot_seq < track.seq &&
+    cur &&
+    hasJobsSnapshotOrder(cur) &&
+    cur.snapshot_epoch === track.epoch
+  ) {
+    return cur;
+  }
+  track.seq = Math.max(track.seq, chosen.snapshot_seq);
+  return chosen;
+}
+
+function deferConcurrentCrossEpochHttpRead(
+  qc: QueryClient,
+  track: JobsTrack,
+  readAt: number,
+  cur: JobsView | undefined,
+  next: OrderedJobsView,
+): JobsView {
+  const foreignObservedAt = notePendingForeign(track, next);
+  const neededOrder = Math.max(track.epochObservedAt, foreignObservedAt);
+  if (!hasCoveringInFlightRead(track, neededOrder, readAt)) {
+    scheduleAuthoritativeRead(qc, track);
+  }
+  return cur ?? next;
+}
+
 /**
  * Reconciles a `GET /api/ui/v1/jobs` HTTP response sent at `readAt = nextOrder()` against the
  * cache's tracked `(snapshot_epoch, snapshot_seq)`.
@@ -434,20 +518,8 @@ export function acceptJobsHttpRead(qc: QueryClient, readAt: number, next: JobsVi
     return cur ?? next;
   }
 
-  // Post-fence legacy/unstamped response (e.g. rollback to an unstamped Core): if this read
-  // started BEFORE the current ordered epoch was observed, do not replace the newer ordered view;
-  // schedule a confirming GET instead. Once a post-observation GET returns unstamped, retire the
-  // prior epoch and settle into unordered mode without requiring a page reload.
   if (!hasJobsSnapshotOrder(next)) {
-    if (track.epoch !== null && readAt < track.epochObservedAt) {
-      notePendingUnordered(track);
-      if (!hasCoveringInFlightRead(track, track.epochObservedAt, readAt)) {
-        scheduleAuthoritativeRead(qc, track);
-      }
-      return cur ?? next;
-    }
-    resetToUnordered(track, readAt);
-    return next;
+    return acceptUnorderedHttpRead(qc, track, readAt, cur, next);
   }
 
   // 1. Late HTTP response from an epoch already proven stale before this read was sent.
@@ -458,67 +530,26 @@ export function acceptJobsHttpRead(qc: QueryClient, readAt: number, next: JobsVi
 
   // 2. First epoch tracked (empty cache).
   if (track.epoch === null) {
-    const chosen = takeNewestForConfirmedEpoch(track, next);
-    const observedAt = nextOrder();
-    track.retiredEpochs.delete(chosen.snapshot_epoch);
-    setUnverifiedReplacedEpoch(track, null);
-    clearPendingUnorderedIfCovered(track, readAt);
-    track.epoch = chosen.snapshot_epoch;
-    track.seq = chosen.snapshot_seq;
-    track.epochObservedAt = observedAt;
-    track.httpConfirmedAt = Math.max(track.httpConfirmedAt, readAt);
-    resolvePendingForeign(track, readAt, chosen.snapshot_epoch);
-    return chosen;
+    return adoptConfirmedEpoch(track, readAt, next, null);
   }
 
   // 3. Same epoch as tracked state (including confirming `unverifiedReplacedEpoch` as still live).
   if (track.epoch === next.snapshot_epoch) {
-    const chosen = takeNewestForConfirmedEpoch(track, next);
-    track.retiredEpochs.delete(chosen.snapshot_epoch);
-    setUnverifiedReplacedEpoch(track, null);
-    clearPendingUnorderedIfCovered(track, readAt);
-    track.httpConfirmedAt = Math.max(track.httpConfirmedAt, readAt);
-    resolvePendingForeign(track, readAt, chosen.snapshot_epoch);
-    if (
-      chosen.snapshot_seq < track.seq &&
-      cur &&
-      hasJobsSnapshotOrder(cur) &&
-      cur.snapshot_epoch === track.epoch
-    ) {
-      return cur;
-    }
-    track.seq = Math.max(track.seq, chosen.snapshot_seq);
-    return chosen;
+    return acceptSameEpochHttpRead(track, readAt, cur, next);
   }
 
   // 4. Different epoch sent before `track.epoch` was observed (`readAt < track.epochObservedAt`):
   //    concurrent/ambiguous. Neither epoch can safely retire the other; preserve `cur`, retain
   //    `next` as pending, and ensure one properly timed authoritative read settles the live epoch.
   if (readAt < track.epochObservedAt) {
-    const foreignObservedAt = notePendingForeign(track, next);
-    const neededOrder = Math.max(track.epochObservedAt, foreignObservedAt);
-    if (!hasCoveringInFlightRead(track, neededOrder, readAt)) {
-      scheduleAuthoritativeRead(qc, track);
-    }
-    return cur ?? next;
+    return deferConcurrentCrossEpochHttpRead(qc, track, readAt, cur, next);
   }
 
   // 5. Happens-after epoch transition (`readAt >= track.epochObservedAt`): `readAt` was sent
   //    strictly after `track.epoch` existed on core, so `track.epoch` is definitively stale.
   //    Reconcile `next` against any buffered frames for `next.snapshot_epoch` before retiring the
   //    superseded epoch and adopting the newest snapshot of the confirmed epoch.
-  const chosen = takeNewestForConfirmedEpoch(track, next);
-  const nowOrder = nextOrder();
-  retireEpoch(track, track.epoch, nowOrder);
-  track.retiredEpochs.delete(chosen.snapshot_epoch);
-  setUnverifiedReplacedEpoch(track, null);
-  clearPendingUnorderedIfCovered(track, readAt);
-  track.epoch = chosen.snapshot_epoch;
-  track.seq = chosen.snapshot_seq;
-  track.epochObservedAt = nowOrder;
-  track.httpConfirmedAt = readAt;
-  resolvePendingForeign(track, readAt, chosen.snapshot_epoch);
-  return chosen;
+  return adoptConfirmedEpoch(track, readAt, next, track.epoch);
 }
 
 function seedTrackFromCache(track: JobsTrack, cur: JobsView | undefined) {

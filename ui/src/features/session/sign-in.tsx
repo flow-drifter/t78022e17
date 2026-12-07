@@ -40,10 +40,10 @@ function abortPendingSignOut() {
 function SignOutWarningBanner({
   warning,
   onDismiss,
-}: {
+}: Readonly<{
   warning: string;
   onDismiss?: () => void;
-}) {
+}>) {
   return (
     <div
       role="alert"
@@ -71,10 +71,10 @@ function SignOutWarningBanner({
 export function SignInDialog({
   signOutWarning,
   onDismissSignOutWarning,
-}: {
+}: Readonly<{
   signOutWarning?: string | null;
   onDismissSignOutWarning?: () => void;
-} = {}) {
+}> = {}) {
   const state = useSessionState();
   const queryClient = useQueryClient();
   const [password, setPassword] = React.useState("");
@@ -282,10 +282,10 @@ export function useSignOut() {
 export function SignOutButton({
   busy,
   onSignOut,
-}: {
+}: Readonly<{
   busy?: boolean;
   onSignOut?: () => void | Promise<void>;
-} = {}) {
+}> = {}) {
   const state = useSessionState();
   const current = useSession();
   const fallback = useSignOut();
