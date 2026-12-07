@@ -291,7 +291,7 @@ Off stores null, which over a preset's block is a value set here, with its prove
 for the whole block. A choice of a few values is `Choice` (radio rows, as a protocol or a
 strategy), a preset's two-value parameter included.
 
-**Live defaults (A-11: lookup providers, upstreams, upstream groups, feed providers, feeds)**
+**Live defaults (A-11: lookup providers, upstreams, upstream groups, feed providers, feeds, profiles, edge settings)**
 (`features/lists/inherit.ts`, `features/lists/live.tsx`; `useListsForm`'s `inherit` for lookup
 providers, feed providers and feeds, `liveFields` for the upstream and group forms). An entity that adopts live defaults stores its intent (#12, decision
 record 0220): its managed fields (identity and the preset reference `{id, params}`) and the fields
@@ -386,7 +386,12 @@ a profile ID is typed; a lookup preset's settings from `POST lookup-modules/{mod
 feed preset's provider and feeds) and **Used by** (from the entity lists' `preset` fields).
 Read-only; an object chooses a preset on its own page.
 
-**Elsewhere, until A-11 covers the kind** (`lib/provenance.ts`: profiles, edge settings). The other kinds store a default
+Profiles and edge settings (#71) keep their own forms: `$overrides` in the form's values holds the
+paths set here (`features/profiles/model.ts`, `features/edges/settings.tsx`), a change sets its
+path, Reset takes it out and writes back what core says is inherited, and a save sends the
+managed fields and those paths only.
+
+**Elsewhere, until A-11 covers the kind** (`lib/provenance.ts`: listeners, bundle sizing). The other kinds store a default
 the same way as a value typed in and core does not say which fields the admin set.
 `schemaProvenance(component, path, value)` therefore answers only what the document can tell:
 **Default** when the value equals the default the OpenAPI document states, **Set here** when it

@@ -82,9 +82,12 @@ pub struct Schema {
 /// Version 28: instance backups and restart-based recovery replace the live config restore
 /// (decision record 0240), so `dataset` names the dataset the file holds, and `restore_holds`,
 /// `restore_pending` and `restore_applied` are gone.
+/// Version 29 stores a profile's and an edge's intent (`profiles.intent_json`,
+/// `edges.intent_json`): `body_json` and `settings_json` hold the effective definition, refreshed
+/// at each start (#71, decision record 0220).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 28,
+    version: 29,
     sql: CORE_SQL,
 };
 
@@ -205,7 +208,8 @@ CREATE TABLE edges (
     key_sha256 TEXT NOT NULL UNIQUE,
     platform TEXT NOT NULL,
     settings_json TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    intent_json TEXT
 ) STRICT;
 
 -- claimed_name: the CN of the unknown key's certificate (core.md §4: "claimed name").
@@ -252,7 +256,8 @@ CREATE TABLE profiles (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     system INTEGER NOT NULL DEFAULT 0,
-    body_json TEXT NOT NULL
+    body_json TEXT NOT NULL,
+    intent_json TEXT
 ) STRICT;
 
 CREATE TABLE upstreams (

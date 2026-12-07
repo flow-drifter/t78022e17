@@ -712,6 +712,17 @@ fn settings_patch_schema(schemas: &Map<String, Value>) -> Value {
             node = next;
         }
     }
+    // A section `null` resets whole (`settings::NULL_RESETS`): its object of fields, or null.
+    for section in crate::settings::NULL_RESETS {
+        if let Some(group) = root["properties"].get(*section).cloned() {
+            let description = group.get("description").cloned();
+            let mut either = json!({"anyOf": [group, {"type": "null"}]});
+            if let Some(d) = description {
+                either["description"] = d;
+            }
+            root["properties"][*section] = either;
+        }
+    }
     root["properties"]["lanca"]["properties"]["rotate_from"] = json!({
         "type": ["string", "null"],
         "description": "With other lanca.zones: the current LAN CA root's fingerprint (lanca.fingerprint in GET settings), confirming a rotation to a new root that every device must trust again. Other zones without it, or with null (the same as leaving it out), are refused (422); a root that is no longer the current one is refused (409, error.code lanca_root_changed). Ignored when lanca.zones doesn't change."
@@ -1763,7 +1774,16 @@ mod settings_patch_tests {
                 assert!(node.is_object(), "{key}: no {p} in SettingsPatch");
                 assert!(full.is_object(), "{key}: no {p} in Settings");
                 if i + 1 < parts.len() {
-                    assert!(!admits_null(node), "{key}: the group {p} isn't nullable");
+                    // #71: only a section `null` resets whole (`settings::NULL_RESETS`) is nullable.
+                    if crate::settings::NULL_RESETS.contains(p) && i == 0 {
+                        assert!(admits_null(node), "{key}: the section {p} takes a null reset");
+                        node = node["anyOf"]
+                            .as_array()
+                            .and_then(|a| a.iter().find(|b| b["type"] == "object"))
+                            .unwrap_or_else(|| panic!("{key}: {node}"));
+                    } else {
+                        assert!(!admits_null(node), "{key}: the group {p} isn't nullable");
+                    }
                 }
             }
             assert!(admits_null(node), "{key} takes null (a reset)");

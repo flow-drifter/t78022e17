@@ -455,3 +455,201 @@ fn secrets_and_settings_have_their_own_endpoints() {
         );
     }
 }
+
+/// #71 review: a profile's or an edge's intent as core keeps it. A partial leaf is stored whole
+/// (a read and the resolved view agree); an empty object sets nothing and keeps inheriting through
+/// a rename; a start writes only the rows whose definition or intent changed; a row with no
+/// recorded intent adopts what its stored JSON holds; an edge's log retention is core's.
+#[test]
+fn profiles_and_edges_keep_their_intent_as_core_reads_it() {
+    let (_dir, mut c) = db();
+    let key = format!("SHA256:{}", "A".repeat(43));
+    ok(
+        &mut c,
+        EntityKind::Profile,
+        Op::Create(json!({"id": "kids", "name": "Kids", "ttl": {"max": 60}, "firewall": {}})),
+    );
+    let m = crate::config::store::load_model(&c).unwrap();
+    let kids = &m.profiles["kids"];
+    assert_eq!(
+        kids.stored,
+        Some(json!({"ttl": {"min": 0, "max": 60}})),
+        "a leaf is stored whole"
+    );
+    let view = crate::config::profile_live::view(
+        &crate::config::profile_live::managed_of(kids),
+        &crate::config::profile_live::stored_of(kids),
+    );
+    assert_eq!(
+        view.effective,
+        serde_json::to_value(kids).unwrap(),
+        "the read and the view agree"
+    );
+    assert_eq!(
+        view.provenance["firewall.grace_s"].source,
+        crate::config::layers::Source::Default
+    );
+    // A rename that sends `firewall: {}` again leaves the firewall inherited.
+    ok(
+        &mut c,
+        EntityKind::Profile,
+        Op::Update(
+            "kids".into(),
+            json!({"name": "Kids two", "firewall": {}, "ttl": {"min": 0, "max": 60}}),
+        ),
+    );
+    let m = crate::config::store::load_model(&c).unwrap();
+    assert!(
+        m.profiles["kids"]
+            .stored
+            .as_ref()
+            .unwrap()
+            .get("firewall")
+            .is_none()
+    );
+
+    let created = ok(
+        &mut c,
+        EntityKind::Edge,
+        Op::Create(json!({"name": "e1", "key": key, "platform": "debian", "logging": {"retention_h": 5}})),
+    );
+    let e1 = created.id.clone();
+    // Core's retention, whatever the body said: 48 h here.
+    let tx = c.transaction().unwrap();
+    crate::config::store::apply_settings(
+        &tx,
+        &json!({"retention": {"query_logs": "2d"}}),
+        &Actor::cli(),
+        false,
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    let m = crate::config::store::load_model(&c).unwrap();
+    assert_eq!(m.edges[&e1].settings.logging.retention_h, 48);
+    let view = crate::config::edge_live::view(
+        &crate::config::edge_live::managed_of(&m.edges[&e1]),
+        &crate::config::edge_live::stored_of(&m.edges[&e1]),
+    );
+    assert_eq!(view.effective["logging"]["retention_h"], 48);
+    assert_eq!(view.effective["overlay_budget_mib"], 4);
+
+    // A start writes the profile and edge rows that differ only: once to bring this edge's
+    // retention in line, then nothing. Counted by temporary triggers on the two tables.
+    c.execute_batch(
+        "CREATE TEMP TABLE row_writes(t TEXT);
+         CREATE TEMP TRIGGER pw AFTER UPDATE ON profiles BEGIN INSERT INTO row_writes VALUES ('profile'); END;
+         CREATE TEMP TRIGGER ew AFTER UPDATE ON edges BEGIN INSERT INTO row_writes VALUES ('edge'); END;",
+    )
+    .unwrap();
+    let refresh = |c: &mut Connection| {
+        c.execute("DELETE FROM row_writes", []).unwrap();
+        let tx = c.transaction().unwrap();
+        crate::config::store::refresh_effective(&tx, &Default::default()).unwrap();
+        tx.commit().unwrap();
+        c.query_row("SELECT count(*) FROM row_writes", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    refresh(&mut c);
+    assert_eq!(refresh(&mut c), 0, "a start with nothing new writes no row");
+
+    // A row with no recorded intent adopts what its JSON holds, an explicit false included.
+    c.execute(
+        "UPDATE edges SET intent_json = NULL,
+            settings_json = json_set(settings_json, '$.logging.query_waterfall', json('false'))",
+        [],
+    )
+    .unwrap();
+    c.execute("UPDATE profiles SET intent_json = NULL WHERE id = 'kids'", [])
+        .unwrap();
+    let m = crate::config::store::load_model(&c).unwrap();
+    let stored = m.edges[&e1].stored.clone().unwrap();
+    assert_eq!(stored["logging"]["query_waterfall"], json!(false), "{stored}");
+    assert!(crate::config::layers::at(&stored, "logging.retention_h").is_none());
+    assert_eq!(
+        m.profiles["kids"].stored.as_ref().unwrap()["query_log"],
+        json!("all")
+    );
+    assert!(refresh(&mut c) > 0, "the adopted intents are recorded");
+    assert_eq!(refresh(&mut c), 0);
+}
+
+/// #71 review: an `intent_json` that isn't an object (JSON `null`, an array, a scalar, text that
+/// doesn't parse) is unreadable, for profiles and edges alike: the entity keeps its last
+/// definition, a start rewrites neither row, and a save of a whole intent repairs it. SQL NULL is
+/// a row with no recorded intent, adopted from what it holds.
+#[test]
+fn a_profile_or_edge_intent_that_isn_t_an_object_keeps_the_last_definition() {
+    let (_dir, mut c) = db();
+    let key = format!("SHA256:{}A", "B".repeat(42));
+    ok(
+        &mut c,
+        EntityKind::Profile,
+        Op::Create(json!({"id": "kids", "name": "Kids", "query_log": "none"})),
+    );
+    let e1 = ok(
+        &mut c,
+        EntityKind::Edge,
+        Op::Create(json!({"name": "e1", "key": key, "platform": "debian", "cache": {"size_mib": 32}})),
+    )
+    .id;
+    let rows = |c: &Connection| -> (String, String, String, String) {
+        c.query_row(
+            "SELECT p.body_json, p.intent_json, e.settings_json, e.intent_json FROM profiles p, edges e WHERE p.id = 'kids'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap()
+    };
+    for raw in ["[]", "null", "3", "\"x\"", "{broken"] {
+        c.execute("UPDATE profiles SET intent_json = ?1 WHERE id = 'kids'", [raw])
+            .unwrap();
+        c.execute("UPDATE edges SET intent_json = ?1", [raw]).unwrap();
+        let m = crate::config::store::load_model(&c).unwrap();
+        let kids = &m.profiles["kids"];
+        assert_eq!(kids.stored, Some(Value::String(raw.into())), "{raw}");
+        assert_eq!(
+            kids.edge.query_log,
+            picket_api::edge_config::QueryLog::None,
+            "{raw}: last definition"
+        );
+        let edge = &m.edges[&e1];
+        assert_eq!(edge.stored, Some(Value::String(raw.into())), "{raw}");
+        assert_eq!(edge.settings.cache.size_mib, 32, "{raw}: last definition");
+        assert!(crate::config::profile_live::resolve_definition(kids).is_err());
+        assert!(crate::config::edge_live::resolve_definition(edge).is_err());
+        // A start leaves both rows as they are.
+        let before = rows(&c);
+        let tx = c.transaction().unwrap();
+        crate::config::store::refresh_effective(&tx, &Default::default()).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(rows(&c), before, "{raw}");
+    }
+    // A save of a whole intent repairs each.
+    ok(
+        &mut c,
+        EntityKind::Profile,
+        Op::Update(
+            "kids".into(),
+            json!({"id": "kids", "name": "Kids", "query_log": "none"}),
+        ),
+    );
+    ok(
+        &mut c,
+        EntityKind::Edge,
+        Op::Update(
+            e1.clone(),
+            json!({"name": "e1", "key": key, "platform": "debian", "cache": {"size_mib": 32}}),
+        ),
+    );
+    let m = crate::config::store::load_model(&c).unwrap();
+    assert_eq!(m.profiles["kids"].stored, Some(json!({"query_log": "none"})));
+    assert_eq!(m.edges[&e1].stored, Some(json!({"cache": {"size_mib": 32}})));
+    // SQL NULL: adopted from what the rows hold.
+    c.execute("UPDATE profiles SET intent_json = NULL WHERE id = 'kids'", [])
+        .unwrap();
+    let m = crate::config::store::load_model(&c).unwrap();
+    assert_eq!(
+        m.profiles["kids"].stored.as_ref().unwrap()["query_log"],
+        json!("none")
+    );
+}

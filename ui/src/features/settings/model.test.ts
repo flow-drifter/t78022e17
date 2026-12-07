@@ -7,13 +7,16 @@ import { componentSchema, fieldDescription, openapiRoot, queryEnum } from "@/lib
 import { deref } from "@/lib/schema";
 import type { JSONSchema } from "@/lib/schema";
 import { delayRows, statedDelays, statedMinutes } from "./alert-delays";
-import { MANAGED_KEYS, RESET, SETTING, SETTINGS, changesOf, defaultOf, isDefault, patchOf, sameValue, settingsRefusal, validate, valuesOf } from "./model";
+import { FIELD_KEYS, MANAGED_KEYS, RESET, SETTING, SETTINGS, changesOf, defaultOf, isDefault, patchOf, sameValue, settingsRefusal, validate, valuesOf } from "./model";
 
 /** The keys core stores, read off `SettingsPatch`: the nodes a patch may send as `null` (settings.rs KEYS). */
 function storedKeys(schema: JSONSchema | undefined, path: string[] = []): string[] {
   const s = deref(schema, openapiRoot);
   const variants = s.anyOf ?? [];
   const nullable = variants.some((v) => typeof v === "object" && v.type === "null");
+  // A section `null` resets whole (#71: the cross-check), stored per field: its fields are the keys.
+  const section = path.length === 1 && FIELD_KEYS.includes(path[0] ?? "") ? variants.find((v) => typeof v === "object" && v.type === "object") : undefined;
+  if (section && typeof section === "object") return Object.entries(section.properties ?? {}).flatMap(([k, v]) => storedKeys(v, [...path, k]));
   if (nullable) return [path.join(".")];
   return Object.entries(s.properties ?? {}).flatMap(([k, v]) => storedKeys(v, [...path, k]));
 }
@@ -22,7 +25,10 @@ describe("the settings registry", () => {
   it("has an entry for every key core stores, and no other", () => {
     const stored = storedKeys(componentSchema("SettingsPatch")).filter((k) => k !== "lanca.rotate_from");
     expect(stored.length).toBeGreaterThan(40);
-    expect([...SETTINGS.map((s) => s.key), ...MANAGED_KEYS].sort()).toEqual([...stored].sort());
+    // A setting shown whole but stored per field (#71: the cross-check) stands for its fields.
+    const shown = [...SETTINGS.map((s) => s.key), ...MANAGED_KEYS].flatMap((k) => (FIELD_KEYS.includes(k) ? stored.filter((x) => x.startsWith(`${k}.`)) : [k]));
+    expect(stored.filter((x) => x.startsWith("crosscheck."))).toHaveLength(6);
+    expect(shown.sort()).toEqual([...stored].sort());
   });
 
   it("knows a default for every setting, from core's document", () => {
@@ -53,7 +59,8 @@ describe("what a save sends", () => {
     const next = { ...base, "retention.metrics": "1d", crosscheck: { ...(base.crosscheck as object), max_per_minute: 30 } };
     const changes = changesOf(base, next);
     expect(Object.keys(changes).sort()).toEqual(["crosscheck", "retention.metrics"]);
-    expect(patchOf(changes)).toEqual({ retention: { metrics: "1d" }, crosscheck: { ...(defaultOf("crosscheck") as object), max_per_minute: 30 } });
+    // #71: the cross-check's fields are stored one by one; only the one that changed is sent.
+    expect(patchOf(changes)).toEqual({ retention: { metrics: "1d" }, crosscheck: { max_per_minute: 30 } });
   });
 
   it("sends a value typed in that equals the default as typed; only Reset sends null", () => {
@@ -63,6 +70,18 @@ describe("what a save sends", () => {
     expect(changesOf(base, { ...base, "web.port": 7000, [RESET]: ["web.port"] })).toEqual({ "web.port": 7000 });
   });
 
+  it("resets one cross-check field as null, and a whole Reset as the setting's null alone (#71)", () => {
+    const cc = { ...(base.crosscheck as object), max_per_minute: 120 };
+    const from = { ...base, crosscheck: cc };
+    const field = { ...from, crosscheck: { ...cc, max_per_minute: 60 }, [RESET]: ["crosscheck.max_per_minute"] };
+    expect(patchOf(changesOf(from, field, ["crosscheck.max_per_minute"]))).toEqual({ crosscheck: { max_per_minute: null } });
+    // Another writer reset it too and the latest read no longer stores it: the reset still goes.
+    expect(patchOf(changesOf(from, field, []))).toEqual({ crosscheck: { max_per_minute: null } });
+    // The field, then the whole cross-check: every stored field goes back to its default.
+    const whole = { ...field, crosscheck: defaultOf("crosscheck"), [RESET]: ["crosscheck.max_per_minute", "crosscheck"] };
+    expect(patchOf(changesOf(from, whole, ["crosscheck.max_per_minute", "crosscheck.enabled"]))).toEqual({ crosscheck: null });
+  });
+
   it("removing one alert delay sends the whole map without that kind", () => {
     const next = { ...base, "alerts.delays": { feed_down: "2h" } };
     expect(patchOf(changesOf(base, next))).toEqual({ alerts: { delays: { feed_down: "2h" } } });
@@ -70,8 +89,8 @@ describe("what a save sends", () => {
 
   it("gives core's refusals to the settings they name", () => {
     const issue = (id: string, message: string) => ({ severity: "error" as const, entity: "settings", id, field: null, code: "bad_setting", message });
-    const e = settingsRefusal(new ApiError(422, "validation", "invalid", [issue("web.port", "must not be 0"), issue("crosscheck", "the cross-check needs a resolver"), issue("crosscheck", "max_per_minute must be between 1 and 100000"), issue("lanca.zones", "not here")])) as ApiError;
-    expect(e.fieldErrors()).toEqual({ "web.port": "must not be 0", crosscheck: "the cross-check needs a resolver; max_per_minute must be between 1 and 100000" });
+    const e = settingsRefusal(new ApiError(422, "validation", "invalid", [issue("web.port", "must not be 0"), issue("crosscheck.group", "the cross-check needs a resolver"), issue("crosscheck.max_per_minute", "must be between 1 and 100000"), issue("lanca.zones", "not here")])) as ApiError;
+    expect(e.fieldErrors()).toEqual({ "web.port": "must not be 0", crosscheck: "the cross-check needs a resolver; must be between 1 and 100000" });
     expect(e.issues.filter((i) => !i.field).map((i) => i.message)).toEqual(["lanca.zones: not here"]);
   });
 });

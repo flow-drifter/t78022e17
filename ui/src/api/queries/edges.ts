@@ -5,7 +5,7 @@ import { client, request, unwrap } from "../http";
 import { fetchAllPages } from "../entities";
 import { StaleEntity } from "../errors";
 import type { EdgeDef, EdgeView, PendingEdge } from "../types";
-import { serialised } from "./entities";
+import { composedWrite, serialised, type Composed } from "./entities";
 import { qk } from "./keys";
 
 export function useEdges(refetchInterval?: number) {
@@ -108,6 +108,16 @@ export function saveEdge(id: string, body: EdgeDef, base?: EdgeView): Promise<un
     }
     return unwrap(client.PUT("/api/ui/v1/edges/{id}", { params: { path: { id } }, body }));
   });
+}
+
+/**
+ * Saves an edge with a body worked out in its turn of the write queue (#71): `compose` reads what
+ * core has now, throws `StaleEntity` itself where the edge changed, and answers the body to send.
+ */
+export function saveEdgeComposed(id: string, compose: () => Promise<Composed<EdgeDef>>): Promise<unknown> {
+  return serialised(`edges/${id}`, () =>
+    composedWrite(compose, (c) => unwrap(client.PUT("/api/ui/v1/edges/{id}", { params: { path: { id }, query: c.revision ? { base_revision: c.revision } : {} }, body: c.body }))),
+  );
 }
 
 /** Revokes a temporary allow on an edge. The revoke waits until the edge reports it done. */

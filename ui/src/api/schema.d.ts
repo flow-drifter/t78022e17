@@ -641,6 +641,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ui/v1/edge-drafts/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** The view of a draft edge (its identity, platform, host fields and the settings it sets only); changes nothing */
+        post: operations["resolveEdgeDraft"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ui/v1/edges": {
         parameters: {
             query?: never;
@@ -808,6 +825,23 @@ export interface paths {
         put?: never;
         /** Check the firewall and redirect interface names in saved or draft settings against this edge's report */
         post: operations["checkEdgeInterfaces"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ui/v1/edges/{id}/resolved": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The edge's stored intent, what it inherits from the code defaults and its platform, the settings it runs with, each setting's source, and the layers (#71) */
+        get: operations["getEdgeResolved"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1990,6 +2024,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ui/v1/profile-drafts/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** The view of a draft profile (its identity, relationships and the behaviour it sets only); changes nothing */
+        post: operations["resolveProfileDraft"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ui/v1/profiles": {
         parameters: {
             query?: never;
@@ -2053,6 +2104,23 @@ export interface paths {
         };
         /** The devices whose records name the profile in the range, by how the edge chose it (A-4), with the client entries and default that give it now */
         get: operations["getProfileReach"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ui/v1/profiles/{id}/resolved": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The profile's stored intent, what it inherits from the code defaults, the definition it runs with, each field's source, and the layers (#71) */
+        get: operations["getProfileResolved"];
         put?: never;
         post?: never;
         delete?: never;
@@ -4240,6 +4308,10 @@ export interface components {
              * @default 16
              */
             verdict_budget_mib?: number;
+        };
+        /** @description An edge as a save would send it: its identity, platform and host fields, and the settings it sets only. */
+        EdgeDraft: {
+            [key: string]: unknown;
         };
         /**
          * @description An edge's firewall settings: the edge's `FirewallConfig`, with its address lists as references
@@ -7622,6 +7694,10 @@ export interface components {
             /** @description Pass as `cursor` for the next page; null on the last page. */
             next_cursor: string | null;
         };
+        /** @description A profile as a save would send it: its identity and relationships, and the behaviour it sets only. */
+        ProfileDraft: {
+            [key: string]: unknown;
+        };
         ProfileFirewall: {
             /** @default true */
             add_entries?: boolean;
@@ -9054,7 +9130,21 @@ export interface components {
              * @description The cross-check of unsigned answers (core.md §8). Off by default: the resolver sees every
              *     name checked.
              */
-            crosscheck?: components["schemas"]["Crosscheck"] | null;
+            crosscheck?: {
+                /** @description A duration such as 30s, 2m, 24h, 7d or 1w */
+                dedupe_window?: components["schemas"]["Duration"] | null;
+                enabled?: boolean | null;
+                /**
+                 * @description The upstream group that answers the cross-check: all DoT or DoH members, asked in the
+                 *     group's order. Each member must be independent of every upstream that forwards queries
+                 *     (a profile's or a forward zone's group): another operator, IP and registrable TLS domain,
+                 *     and not one of them (core.md §8).
+                 */
+                group?: (string | null) | null;
+                max_per_minute?: number | null;
+                negative?: boolean | null;
+                sinkhole?: boolean | null;
+            } | null;
             /** @description The profile for clients no DoH path, DoT name or client entry assigns (edge.md §5). */
             default_profile?: (string | null) | null;
             dnssec?: {
@@ -10129,6 +10219,12 @@ export interface components {
             provenance: {
                 [key: string]: components["schemas"]["Provenance"];
             };
+            /**
+             * @description Profiles and edges (#71): the revision of what this view was read from, its stored intent
+             *     and its definition together. A save sent with it (`base_revision`) is refused with
+             *     `409 intent_changed` if the entity changed since, so nothing written in between is lost.
+             */
+            revision?: string | null;
             /**
              * @description What the provider stores: its managed fields (`id`, `name`, `module`, `preset`, …) and
              *     its overrides. A save sends this form: a field it leaves out inherits; a field it holds
@@ -11988,6 +12084,42 @@ export interface operations {
             };
         };
     };
+    resolveEdgeDraft: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EdgeDraft"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["View"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
     listEdges: {
         parameters: {
             query?: {
@@ -12198,7 +12330,14 @@ export interface operations {
     };
     putEdge: {
         parameters: {
-            query?: never;
+            query?: {
+                /**
+                 * @description The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from: the
+                 *     save is refused with `409 intent_changed` unless the entity still has it, so nothing
+                 *     written since that read is lost. Left out, the save is unconditional.
+                 */
+                base_revision?: string;
+            };
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
             };
@@ -12223,6 +12362,15 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            /** @description `intent_changed`: base_revision no longer matches the edge; read its resolved view again. Nothing changed. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             /** @description Error */
             default: {
                 headers: {
@@ -12480,6 +12628,47 @@ export interface operations {
             401: components["responses"]["Unauthenticated"];
             /** @description No edge with this id */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    getEdgeResolved: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["View"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description `intent_unreadable`: the stored settings can't be read, so no view is given; `GET` still serves the definition it runs with. */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -16000,6 +16189,42 @@ export interface operations {
             };
         };
     };
+    resolveProfileDraft: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProfileDraft"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["View"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
     listProfiles: {
         parameters: {
             query?: {
@@ -16105,7 +16330,14 @@ export interface operations {
     };
     putProfiles: {
         parameters: {
-            query?: never;
+            query?: {
+                /**
+                 * @description The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from: the
+                 *     save is refused with `409 intent_changed` unless the entity still has it, so nothing
+                 *     written since that read is lost. Left out, the save is unconditional.
+                 */
+                base_revision?: string;
+            };
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
             };
@@ -16130,6 +16362,15 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            /** @description `intent_changed`: base_revision no longer matches the profile; read its resolved view again. Nothing changed. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             /** @description Error */
             default: {
                 headers: {
@@ -16243,6 +16484,47 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    getProfileResolved: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["View"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description `intent_unreadable`: the stored settings can't be read, so no view is given; `GET` still serves the definition it runs with. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             /** @description Error */
             default: {
                 headers: {

@@ -39,6 +39,8 @@ export interface FormOptions<T, S = undefined> {
 export interface FormApi<T> {
   values: T;
   set: <K extends keyof T>(field: K, value: T[K]) => void;
+  /** Changes the values from what they are now, after any change made before in the same event (a form's own bookkeeping, such as the paths set here, #71). */
+  update: (change: (values: T) => T) => void;
   /** True while the form holds changes that are not saved. */
   dirty: boolean;
   /** Field path → message, from the form's checks (after the first save attempt) and from core. */
@@ -115,6 +117,8 @@ export function useFormState<T extends object, S = undefined>({ initial, source,
     });
   }, []);
 
+  const update = React.useCallback((change: (values: T) => T) => setValues(change), []);
+
   const submit = async (opts: { overwrite?: boolean } = {}): Promise<boolean> => {
     setTried(true);
     setFailure(null);
@@ -158,6 +162,7 @@ export function useFormState<T extends object, S = undefined>({ initial, source,
   return {
     values,
     set,
+    update,
     dirty,
     errors,
     // Core names a problem inside a list by its path (`macs.0`, `macs[0]`): it belongs to the list's field.
