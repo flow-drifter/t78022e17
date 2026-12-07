@@ -1,14 +1,48 @@
-//! Resolved SOCKS5 CONNECT settings, shared by HTTP and DNS stream transports.
+//! Resolved proxy routes, shared by HTTP and DNS stream transports (decision record 0210).
 //! The proxy has a numeric address so reaching it never requires the consumer's resolver.
+//! [`stream`] opens tunnels (SOCKS5 and HTTP(S) CONNECT); [`http`] configures reqwest clients.
 
 #[cfg(feature = "http-client")]
 pub mod http;
+pub mod stream;
 
-use std::{fmt, net::SocketAddr};
+use std::{
+    fmt,
+    net::{IpAddr, SocketAddr},
+};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+
+pub use stream::{Destination, HttpConnect, ProxyError, ProxyTls, StreamRoute, Tunnel};
+
+fn socks_len(field: &str) -> Result<u8, ProxyError> {
+    u8::try_from(field.len())
+        .map_err(|_| ProxyError::Authentication("a SOCKS5 credential exceeds 255 bytes".into()))
+}
+
+/// RFC 1928 §6 reply codes: the proxy's ruleset or an unsupported command or address type
+/// refuses the destination; the others are the proxy failing to reach it.
+fn socks_reply(code: u8, port: u16) -> Result<(), ProxyError> {
+    let detail = match code {
+        0 => return Ok(()),
+        1 => "general SOCKS server failure",
+        2 => "connection not allowed by ruleset",
+        3 => "network unreachable",
+        4 => "host unreachable",
+        5 => "connection refused",
+        6 => "TTL expired",
+        7 => "command not supported",
+        8 => "address type not supported",
+        _ => return Err(ProxyError::Protocol(format!("unknown SOCKS5 reply code {code}"))),
+    };
+    let detail = format!("SOCKS5 reply {code}: {detail}");
+    Err(match code {
+        2 | 7 | 8 => ProxyError::DestinationRefused { port, detail },
+        _ => ProxyError::DestinationFailed(detail),
+    })
+}
 
 /// Resolved credentials live only in memory. Configuration and edge snapshots carry references.
 #[derive(Clone, PartialEq, Eq)]
@@ -36,54 +70,93 @@ impl Socks5 {
         Ok(Self { address, credentials })
     }
 
-    /// Open a tunnel to a DNS upstream's configured IP. The caller applies its normal
-    /// exchange deadline to the handshake and verifies the original TLS name inside the tunnel.
-    pub async fn connect(&self, destination: SocketAddr) -> Result<TcpStream> {
-        let mut stream = TcpStream::connect(self.address)
-            .await
-            .context("connecting to SOCKS5 proxy")?;
-        let method = if self.credentials.is_some() { 2 } else { 0 };
-        stream.write_all(&[5, 1, method]).await?;
-        let mut reply = [0; 2];
-        stream.read_exact(&mut reply).await?;
-        ensure!(
-            reply == [5, method],
-            "SOCKS5 proxy refused the configured authentication method"
-        );
-        if let Some((user, password)) = &self.credentials {
-            let mut auth = vec![1, u8::try_from(user.len())?];
-            auth.extend_from_slice(user.as_bytes());
-            auth.push(u8::try_from(password.len())?);
-            auth.extend_from_slice(password.as_bytes());
-            stream.write_all(&auth).await?;
-            stream.read_exact(&mut reply).await?;
-            ensure!(reply == [1, 0], "SOCKS5 authentication failed");
-        }
+    /// The proxy's own address.
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// Open a tunnel to `destination`, the whole handshake bounded by `deadline`: a DNS
+    /// upstream's configured IP, or a name the proxy resolves (address type 3). The caller
+    /// verifies the destination's own TLS name inside the tunnel.
+    pub async fn connect(
+        &self,
+        destination: Destination<'_>,
+        deadline: impl Into<tokio::time::Instant>,
+    ) -> Result<TcpStream, ProxyError> {
+        let deadline = deadline.into();
+        // Encode the request first: a destination that can't be sent never dials.
         let mut request = vec![5, 1, 0];
-        match destination.ip() {
-            std::net::IpAddr::V4(ip) => {
-                request.push(1);
-                request.extend_from_slice(&ip.octets());
-            }
-            std::net::IpAddr::V6(ip) => {
-                request.push(4);
-                request.extend_from_slice(&ip.octets());
+        match destination {
+            Destination::Address(a) => match a.ip() {
+                IpAddr::V4(ip) => {
+                    request.push(1);
+                    request.extend_from_slice(&ip.octets());
+                }
+                IpAddr::V6(ip) => {
+                    request.push(4);
+                    request.extend_from_slice(&ip.octets());
+                }
+            },
+            Destination::Name { host, .. } => {
+                stream::check_name(host)?;
+                request.push(3);
+                request.push(u8::try_from(host.len()).map_err(|_| {
+                    ProxyError::Destination("the destination name is too long for SOCKS5".into())
+                })?);
+                request.extend_from_slice(host.as_bytes());
             }
         }
         request.extend_from_slice(&destination.port().to_be_bytes());
-        stream.write_all(&request).await?;
-        let mut head = [0; 4];
-        stream.read_exact(&mut head).await?;
-        ensure!(head[0] == 5 && head[2] == 0, "invalid SOCKS5 CONNECT reply");
-        ensure!(head[1] == 0, "SOCKS5 CONNECT refused with status {}", head[1]);
-        let bound_length = match head[3] {
-            1 => 4,
-            4 => 16,
-            3 => usize::from(stream.read_u8().await?),
-            _ => anyhow::bail!("invalid SOCKS5 bound address type"),
+        let mut stream = stream::dial(self.address, deadline).await?;
+        let handshake = async {
+            let method = if self.credentials.is_some() { 2 } else { 0 };
+            stream.write_all(&[5, 1, method]).await.map_err(ProxyError::io)?;
+            let mut reply = [0; 2];
+            stream.read_exact(&mut reply).await.map_err(ProxyError::io)?;
+            if reply[0] != 5 {
+                return Err(ProxyError::Protocol("the proxy doesn't speak SOCKS5".into()));
+            }
+            if reply[1] != method {
+                return Err(ProxyError::Authentication(
+                    "the SOCKS5 proxy refused the configured authentication method".into(),
+                ));
+            }
+            if let Some((user, password)) = &self.credentials {
+                let mut auth = vec![1, socks_len(user)?];
+                auth.extend_from_slice(user.as_bytes());
+                auth.push(socks_len(password)?);
+                auth.extend_from_slice(password.as_bytes());
+                stream.write_all(&auth).await.map_err(ProxyError::io)?;
+                stream.read_exact(&mut reply).await.map_err(ProxyError::io)?;
+                if reply != [1, 0] {
+                    return Err(ProxyError::Authentication(
+                        "the SOCKS5 proxy refused the configured credentials".into(),
+                    ));
+                }
+            }
+            stream.write_all(&request).await.map_err(ProxyError::io)?;
+            let mut head = [0; 4];
+            stream.read_exact(&mut head).await.map_err(ProxyError::io)?;
+            if head[0] != 5 || head[2] != 0 {
+                return Err(ProxyError::Protocol("invalid SOCKS5 CONNECT reply".into()));
+            }
+            socks_reply(head[1], destination.port())?;
+            let bound_length = match head[3] {
+                1 => 4,
+                4 => 16,
+                3 => usize::from(stream.read_u8().await.map_err(ProxyError::io)?),
+                _ => return Err(ProxyError::Protocol("invalid SOCKS5 bound address type".into())),
+            };
+            let mut bound = [0; 257];
+            stream
+                .read_exact(&mut bound[..bound_length + 2])
+                .await
+                .map_err(ProxyError::io)?;
+            Ok(())
         };
-        let mut bound = [0; 257];
-        stream.read_exact(&mut bound[..bound_length + 2]).await?;
+        tokio::time::timeout_at(deadline, handshake)
+            .await
+            .map_err(|_| ProxyError::Timeout)??;
         Ok(stream)
     }
 
@@ -91,7 +164,7 @@ impl Socks5 {
     /// frames into a single 262-byte buffer. Report that limit before opening a connection.
     #[cfg(feature = "http-client")]
     pub fn validate_http_destination(&self, url: &reqwest::Url) -> Result<()> {
-        let host = url.host_str().context("missing SOCKS5 HTTP destination")?;
+        let host = anyhow::Context::context(url.host_str(), "missing SOCKS5 HTTP destination")?;
         let address_bytes = match host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
             Ok(std::net::IpAddr::V4(_)) => 4,
             Ok(std::net::IpAddr::V6(_)) => 16,
@@ -131,6 +204,10 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    fn soon() -> tokio::time::Instant {
+        tokio::time::Instant::now() + std::time::Duration::from_secs(5)
+    }
 
     #[test]
     fn credentials_are_bounded_by_wire_bytes_and_omitted_from_debug() {
@@ -182,9 +259,9 @@ mod tests {
                 conn.write_all(&[5, 0, 0, 3, 1, b'x', 0, 0]).await.unwrap();
             }
         });
-        let target = "[::1]:853".parse().unwrap();
-        route.connect(target).await.unwrap();
-        assert!(route.connect(target).await.is_err());
+        let target: SocketAddr = "[::1]:853".parse().unwrap();
+        route.connect(target.into(), soon()).await.unwrap();
+        assert!(route.connect(target.into(), soon()).await.is_err());
         server.await.unwrap();
     }
 
@@ -214,10 +291,16 @@ mod tests {
                 }
             }
         });
-        route.connect(upstream).await.unwrap().write_u8(42).await.unwrap();
-        assert!(route.connect(upstream).await.is_err());
+        route
+            .connect(upstream.into(), soon())
+            .await
+            .unwrap()
+            .write_u8(42)
+            .await
+            .unwrap();
+        assert!(route.connect(upstream.into(), soon()).await.is_err());
         server.await.unwrap();
-        assert!(route.connect(upstream).await.is_err());
+        assert!(route.connect(upstream.into(), soon()).await.is_err());
         assert_eq!(
             direct.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock

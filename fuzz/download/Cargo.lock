@@ -1285,8 +1285,11 @@ dependencies = [
  "base64",
  "percent-encoding",
  "reqwest",
+ "rustls",
  "rustls-pki-types",
+ "thiserror",
  "tokio",
+ "tokio-rustls",
  "url",
 ]
 
