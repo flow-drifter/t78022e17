@@ -108,6 +108,26 @@ describe("Build now follows a build whose events come before its request's answe
     expect(await within(screen.getByLabelText("Build progress")).findByText("Finished in 2 s", undefined, T)).toBeInTheDocument();
   }, 20000);
 
+  it("keeps how the build asked for ended when a later build of the bundle starts or fails", async () => {
+    const { user, b, buildNow } = await buildPage();
+    openSocket();
+    await user.click(buildNow);
+    b.finish();
+    act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 1500 })));
+    const progress = await screen.findByLabelText("Build progress", undefined, T);
+    expect(await within(progress).findByText("Finished in 2 s", undefined, T)).toBeInTheDocument();
+    // A later build, not asked for here, starts and fails.
+    b.st.building = true;
+    act(() => socket().emit(job("bundle_build", "block-common", "start")));
+    await sleep(300);
+    b.st.building = false;
+    b.st.status = "failed";
+    b.st.attempt += 1;
+    act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 1500 })));
+    await sleep(500);
+    expect(within(screen.getByLabelText("Build progress")).getByText("Finished in 2 s")).toBeInTheDocument();
+  }, 20000);
+
   it("stops polling once a status read showed the build's end", async () => {
     const { user, b, calls, buildNow } = await buildPage();
     // The event socket isn't open: the page polls the status until it shows the build's end.

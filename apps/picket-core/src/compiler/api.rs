@@ -275,9 +275,9 @@ pub struct ExplainMatch {
 pub struct BuildQueued {
     pub bundle: String,
     pub queued: bool,
-    /// The bundle's `attempt` (`BundleStatus.attempt`) once the build was asked for: the build
-    /// asked for has ended once a status read after this answer shows a greater `attempt` and no
-    /// build running or waiting, and that status is its outcome.
+    /// The bundle's `attempt` (`BundleStatus.attempt`) just before the build was asked for: the
+    /// build asked for has ended once a status read after this answer shows a greater `attempt`
+    /// and no build running or waiting, and that status is its outcome.
     pub attempt: i64,
 }
 
@@ -691,6 +691,13 @@ async fn build_now(
     if !model.bundles.contains_key(&id) {
         return Err(ApiError::not_found("no such bundle"));
     }
+    // Read before the request is in, so the build that takes it can't have ended yet: it ends with
+    // a later attempt, and the bundle reads as building from the request until it does.
+    let b = id.clone();
+    let attempt = s
+        .db
+        .read(move |c| Ok::<_, anyhow::Error>(super::store::live_build_row(c, &b)?.map_or(0, |r| r.attempt)))
+        .await?;
     s.compiler.request(
         &super::BuildCx::of(&s),
         &id,
@@ -701,13 +708,6 @@ async fn build_now(
         },
         Priority::P0,
     );
-    // Read after the request is in: the build that takes it ends with a later attempt, and the
-    // bundle reads as building from the request until that build ends.
-    let b = id.clone();
-    let attempt = s
-        .db
-        .read(move |c| Ok::<_, anyhow::Error>(super::store::live_build_row(c, &b)?.map_or(0, |r| r.attempt)))
-        .await?;
     Ok((
         StatusCode::ACCEPTED,
         Json(BuildQueued {

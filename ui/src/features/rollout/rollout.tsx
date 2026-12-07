@@ -88,7 +88,7 @@ export function configBaseline(s: EdgeStatuses): Map<string, string | null> {
 }
 
 /** Starts following a configuration change saved now, from what the edges were served before it. */
-export function followConfigChange(key: string, what: string, before: EdgeStatuses, from?: Pick<Follow, "attempt">) {
+export function followConfigChange(key: string, what: string, before: EdgeStatuses, from?: Partial<Pick<Follow, "attempt" | "since">>) {
   startFollow(key, { what, baseline: configBaseline(before), ...from });
 }
 

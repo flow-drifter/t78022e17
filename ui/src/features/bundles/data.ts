@@ -34,6 +34,8 @@ export interface BuildAsk {
   at: number;
   answered: number | null;
   attempt: number | null;
+  /** How the build asked for ended, kept once seen: a later build of the bundle doesn't change it. */
+  ended?: Extract<BuildProgress, { state: "done" | "failed" }>;
 }
 
 /**
@@ -51,6 +53,7 @@ export function buildOver(ask: BuildAsk, status: BundleDetail | undefined): bool
 export type BuildProgress = { state: "queued" } | { state: "running" } | { state: "done"; ms: number | null } | { state: "failed" };
 
 export function buildProgress(ask: BuildAsk, report: JobReport | undefined, status: BundleDetail | undefined): BuildProgress {
+  if (ask.ended) return ask.ended;
   if (status && buildOver(ask, status)) return status.status === "failed" ? { state: "failed" } : { state: "done", ms: stat(status.stats, "duration_ms") };
   return report?.phase === "start" ? { state: "running" } : { state: "queued" };
 }
@@ -70,7 +73,7 @@ export function useBundleBuild(bundleId: string) {
     queryKey: qk.bundle(bundleId, "status"),
     queryFn: ordered((signal) => unwrap(client.GET("/api/ui/v1/bundles/{id}/status", { params: { path: { id: bundleId } }, signal }))),
     structuralSharing: false,
-    refetchInterval: (q) => (ask !== null && !live && !buildOver(ask, q.state.data) ? 3000 : false),
+    refetchInterval: (q) => (ask !== null && !ask.ended && !live && !buildOver(ask, q.state.data) ? 3000 : false),
   });
   const qc = useQueryClient();
   const build = useMutation({
@@ -87,6 +90,9 @@ export function useBundleBuild(bundleId: string) {
       setRefusal(e);
     },
   });
+  const progress = ask ? buildProgress(ask, report, detail.data) : null;
+  // The first outcome seen is the build's: kept until dismissed or asked again.
+  if (ask && !ask.ended && (progress?.state === "done" || progress?.state === "failed")) setAsk({ ...ask, ended: progress });
   return {
     detail,
     ask,
@@ -94,7 +100,7 @@ export function useBundleBuild(bundleId: string) {
     refusal,
     /** A build was already waiting when this one was asked for. */
     already,
-    progress: ask ? buildProgress(ask, report, detail.data) : null,
+    progress,
     asking: build.isPending,
     start: () => {
       // Followed from before the request: a fast build's start and end may come before its answer.

@@ -185,16 +185,21 @@ pub enum Previous {
 
 /// Records a failed build of the bundle defined as `bundle` now, one more attempt: the previous
 /// version stays (bundles.md §2; core.md §9 `bundle_build_failed`). `None`, with nothing written,
-/// when the bundle is gone.
+/// when the bundle is gone, or is no longer the incarnation the build set up for (`built`;
+/// `None`: it failed before it read one).
 pub fn record_failure(
     tx: &Transaction<'_>,
     bundle: &str,
+    built: Option<i64>,
     error: &str,
     now: &str,
 ) -> rusqlite::Result<Option<Previous>> {
     let Some(inc) = incarnation(tx, bundle)? else {
         return Ok(None);
     };
+    if built.is_some_and(|b| b != inc) {
+        return Ok(None);
+    }
     claim_row(tx, bundle, inc)?;
     let previous = match build_row(tx, bundle)? {
         Some(r) if r.head_id.is_some() => Previous::Version,

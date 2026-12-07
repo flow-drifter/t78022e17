@@ -635,7 +635,7 @@ impl Drop for RunGuard {
 
 /// Records a failed build: the previous version stays, `bundle_build_failed` is raised, the work
 /// rows go, and a retry is scheduled (bundles.md §2; core.md §9).
-pub async fn fail(cx: &BuildCx, bundle: &str, error: &str) {
+pub async fn fail(cx: &BuildCx, bundle: &str, error: &str, incarnation: Option<i64>) {
     let b = bundle.to_string();
     let msg = crate::util::sanitize_for_message(error, 1000);
     let alerts = cx.alerts.clone();
@@ -649,7 +649,7 @@ pub async fn fail(cx: &BuildCx, bundle: &str, error: &str) {
             // Stamped inside the write, as the failure is recorded, not when it was queued.
             let now = clock.now_ts();
             let tx = c.transaction()?;
-            let previous = store::record_failure(&tx, &b, &msg, &now)?;
+            let previous = store::record_failure(&tx, &b, incarnation, &msg, &now)?;
             store::clear_work(&tx, &b)?;
             let mut ch = Changes::default();
             // A bundle deleted meanwhile raises nothing: its retirement follows.

@@ -511,25 +511,27 @@ pub fn effective_in(c: &Connection, spec: &Spec, now: jiff::Timestamp) -> Result
     }
 }
 
-/// [`effective_in`] for a build that starts now; records a proposal it applies, on the row that
-/// released it only (a row replaced since, by a newer run or another incarnation, keeps its own).
+/// [`effective_in`] for a build that starts now; records a proposal it applies, in the same
+/// writer transaction as the read that released it, on the row that released it.
 pub async fn effective_spec(cx: &BuildCx, spec: Spec) -> Result<Spec> {
     let s = spec.clone();
     let now = cx.clock.now();
-    let (eff, release) = cx.db.read(move |c| effective_in(c, &s, now)).await?;
-    if let Some(key) = release {
-        let (b, p) = (spec.id.clone(), proposed(&spec).to_string());
-        cx.db
-            .write(move |c| {
-                c.execute(
+    let eff = cx
+        .db
+        .write(move |c| {
+            let tx = c.transaction()?;
+            let (eff, release) = effective_in(&tx, &s, now)?;
+            if let Some(key) = release {
+                tx.execute(
                     "UPDATE tier_dry_runs SET released_json = ?2
                      WHERE bundle_id = ?1 AND incarnation = ?3 AND run_id = ?4",
-                    params![b, p, key.incarnation, key.run_id],
+                    params![s.id, proposed(&s).to_string(), key.incarnation, key.run_id],
                 )?;
-                Ok::<_, anyhow::Error>(())
-            })
-            .await?;
-    }
+            }
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(eff)
+        })
+        .await?;
     if eff.def_hash != spec.def_hash {
         tracing::info!(bundle = %spec.id, "a proposed split waits for its tiering dry run");
     }

@@ -1950,7 +1950,8 @@ impl HeavyJob for BuildJob {
                 Err(e) => {
                     let msg = format!("{e:#}");
                     tracing::warn!(bundle = %self.bundle, error = %msg, "bundle build failed; the previous version stays");
-                    super::fail(&self.cx, &self.bundle, &msg).await;
+                    let incarnation = self.ctx.as_deref().map(|c| c.incarnation);
+                    super::fail(&self.cx, &self.bundle, &msg, incarnation).await;
                     self.ctx = None;
                     self.phase = Phase::Done;
                     Ok(Step::Done)
