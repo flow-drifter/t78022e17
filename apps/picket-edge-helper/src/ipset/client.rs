@@ -1647,15 +1647,15 @@ mod tests {
         use std::cell::Cell;
         use std::rc::Rc;
 
-        // Entry 0 has 1.1 s left at `t = 0.0 s` (TTL 1 s), entry 1 has 5.5 s left (TTL 5 s).
+        // Entry 0 has 1.1 s left at `t = 0.0 s` (TTL 1 s), entry 1 has 5.1 s left (TTL 5 s).
         // Encoding advances the clock by 200 ms so entry 0 now has 0.9 s (< 1 s -> skipped)
-        // and entry 1 refreshes cleanly before submission.
+        // and entry 1 refreshes from 5 s to 4 s before submission.
         let clock = Rc::new(Cell::new(Duration::ZERO));
         let entries = [
             ("picket-g4", Elem::ip(Ipv4Addr::new(10, 1, 0, 1).into())),
             ("picket-g4", Elem::ip(Ipv4Addr::new(10, 1, 0, 2).into())),
         ];
-        let deadlines_ms = [1100u64, 5500u64];
+        let deadlines_ms = [1100u64, 5100u64];
         let mut io = FakeTransport::new();
         io.recv_results.push_back(Ok(vec![Reply::Ack { seq: 1 }]));
         let mut seq = 0u32;
@@ -1680,5 +1680,10 @@ mod tests {
         );
         assert_eq!(out, vec![AgedAddResult::Skipped, AgedAddResult::Added]);
         assert_eq!(io.sent.len(), 1);
+        assert_eq!(
+            io.sent[0],
+            proto::req_add(proto::IPSET_PROTOCOL, "picket-g4", &entries[1].1, Some(4)).encode(1),
+            "re-aged submission must encode the refreshed 4 s timeout rather than the stale 5 s value"
+        );
     }
 }

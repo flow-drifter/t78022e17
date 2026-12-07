@@ -2752,8 +2752,8 @@ fn full_set_prefers_disjoint_deletes_recomputes_refill_deps_and_single_swaps_whe
         "full set with only overlapping replacements must single-swap 1-for-1"
     );
 
-    // 4. Single swap stops immediately if the first refill fails on transport, preserving the
-    //    second overlapping entry intact.
+    // 4. Single swap stops immediately if the first refill fails persistently on transport (both
+    //    initial attempt and retry time out), preserving the second overlapping entry intact.
     let mut want4 = want3;
     want4[0] = "10.1.0.0/22".into();
     want4[1] = "10.2.0.0/22".into();
@@ -2761,7 +2761,8 @@ fn full_set_prefers_disjoint_deletes_recomputes_refill_deps_and_single_swaps_whe
         let mut st = g.b.st();
         st.ctl_log = Some(Vec::new());
         st.add_ctl_faults.push_back((2, IpsetError::Timeout)); // initial add hits real set_full
-        st.add_ctl_faults.push_back((0, IpsetError::Timeout)); // first swap refill hits Timeout
+        st.add_ctl_faults.push_back((0, IpsetError::Timeout)); // first swap refill attempt 1 hits Timeout
+        st.add_ctl_faults.push_back((0, IpsetError::Timeout)); // first swap refill retry hits Timeout
     }
     r.always_reachable = want4;
     let resp = g.apply(&r);
@@ -3927,42 +3928,49 @@ fn static_sync_single_swap_retries_transient_transport_error_on_final_replacemen
     use picket_edge_helper::ipset::IpsetError;
 
     let mut g = unifi("filter-block-all-reject.rules");
-    // Full STATIC4 (`STATIC_MAX`) with 1 overlapping prefix to replace (`10.0.0.0/24` -> `10.0.0.1/32`).
-    let filler = fill_static4(1);
+    // Full STATIC4 (`STATIC_MAX`) with 2 overlapping prefixes to replace
+    // (`10.0.0.0/24` -> `10.0.0.1/32` and `10.1.0.0/24` -> `10.1.0.1/32`).
+    // When swap 1's first replacement add hits a transient Timeout and its retry succeeds,
+    // `refill_transport_error` must clear so swap 2 also completes in the same pass!
+    let filler = fill_static4(2);
     let mut r = lan();
     r.always_reachable = filler.clone();
-    r.always_reachable.push("10.0.0.0/24".into());
+    r.always_reachable
+        .extend(["10.0.0.0/24".into(), "10.1.0.0/24".into()]);
     assert!(g.apply(&r).rules_ok);
     assert_eq!(g.b.members(sets::STATIC4).len(), STATIC_MAX as usize);
 
     {
         let mut st = g.b.st();
-        // Call 0 (initial add on full set): real set_full; call 1 (swap add): transient Timeout;
-        // call 2 (retry of same replacement add): succeeds!
+        // Call 0 (initial add on full set): real set_full; call 1 (swap 1 add): transient Timeout;
+        // call 2 (retry of swap 1 add): succeeds; call 3 (swap 2 add): succeeds!
         st.add_ctl_faults.push_back((
-            0,
+            2,
             IpsetError::Kernel(picket_edge_helper::ipset::proto::IPSET_ERR_HASH_FULL),
         ));
         st.add_ctl_faults.push_back((0, IpsetError::Timeout));
         st.ctl_del_calls = 0;
     }
     r.always_reachable = filler;
-    r.always_reachable.push("10.0.0.1/32".into());
+    r.always_reachable
+        .extend(["10.0.0.1/32".into(), "10.1.0.1/32".into()]);
     let rep = g.apply(&r);
     assert!(
         rep.rules_ok && rep.pending.is_empty(),
-        "transient timeout on final swap replacement must retry and succeed: {rep:?}"
+        "transient timeout on swap 1 replacement must recover and let swap 2 complete in the same pass: {rep:?}"
     );
     assert_eq!(
         g.b.st().ctl_del_calls,
-        1,
-        "must retry only the replacement add without repeating the delete"
+        2,
+        "must execute one delete per swap without repeating swap 1's delete"
     );
     let members: std::collections::HashSet<_> =
         g.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
     assert_eq!(members.len(), STATIC_MAX as usize);
     assert!(members.contains(&net("10.0.0.1/32")));
+    assert!(members.contains(&net("10.1.0.1/32")));
     assert!(!members.contains(&net("10.0.0.0/24")));
+    assert!(!members.contains(&net("10.1.0.0/24")));
 }
 
 #[test]
@@ -3970,7 +3978,7 @@ fn static_sync_initial_and_refill_prefer_completable_ancestor_only_group_over_pa
     use picket_edge_helper::fake::CtlLog;
 
     let mut g = unifi("filter-block-all-reject.rules");
-    // Reserve 2 free slots (`STATIC_MAX - 2` occupied):
+    // Part 1 (initial spare slots = 2, `STATIC_MAX - 2` occupied):
     // - Group A (`10.0.0.0/24`, sorts earlier): needs 3 hosts (`10.0.0.1..=3/32`), does NOT fit in 2 slots.
     // - Group B (`10.1.0.0/26`, `/27`, `/28`): needs 2 wider ancestor adds (`10.1.0.0/24`, `/25`),
     //   which DO fit in 2 slots and unlock 3 deletions so Group A completes with zero coverage gap!
@@ -3987,7 +3995,7 @@ fn static_sync_initial_and_refill_prefer_completable_ancestor_only_group_over_pa
     assert_eq!(g.b.members(sets::STATIC4).len(), STATIC_MAX as usize - 2);
 
     g.b.st().ctl_log = Some(Vec::new());
-    r.always_reachable = filler;
+    r.always_reachable = filler.clone();
     r.always_reachable.extend([
         "10.0.0.1/32".into(),
         "10.0.0.2/32".into(),
@@ -3999,23 +4007,56 @@ fn static_sync_initial_and_refill_prefer_completable_ancestor_only_group_over_pa
     assert!(rep.rules_ok && rep.pending.is_empty(), "{rep:?}");
 
     let log = g.b.st().ctl_log.take().unwrap();
-    let del_before = |cidr: &str| {
-        log.iter()
-            .find_map(|c| match c {
-                CtlLog::Del { elems, before, .. } if elems.contains(&net(cidr)) => Some(before),
-                _ => None,
-            })
-            .unwrap()
+    let check_coverage = |log: &[CtlLog]| {
+        let del_before = |cidr: &str| {
+            log.iter()
+                .find_map(|c| match c {
+                    CtlLog::Del { elems, before, .. } if elems.contains(&net(cidr)) => Some(before),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        for old_b in ["10.1.0.0/26", "10.1.0.0/27", "10.1.0.0/28"] {
+            let before = del_before(old_b);
+            assert!(before.contains(&net("10.1.0.0/24")));
+            assert!(before.contains(&net("10.1.0.0/25")));
+        }
+        let before_a = del_before("10.0.0.0/24");
+        assert!(before_a.contains(&net("10.0.0.1/32")));
+        assert!(before_a.contains(&net("10.0.0.2/32")));
+        assert!(before_a.contains(&net("10.0.0.3/32")));
     };
-    for old_b in ["10.1.0.0/26", "10.1.0.0/27", "10.1.0.0/28"] {
-        let before = del_before(old_b);
-        assert!(before.contains(&net("10.1.0.0/24")));
-        assert!(before.contains(&net("10.1.0.0/25")));
-    }
-    let before_a = del_before("10.0.0.0/24");
-    assert!(before_a.contains(&net("10.0.0.1/32")));
-    assert!(before_a.contains(&net("10.0.0.2/32")));
-    assert!(before_a.contains(&net("10.0.0.3/32")));
+    check_coverage(&log);
+
+    // Part 2 (refill path on a completely full `STATIC_MAX` set):
+    // 2 disjoint deletions (`198.19.0.1/32`, `198.19.0.2/32`) free 2 slots during refill; the
+    // refill planner MUST pick Group B's 2 ancestor adds over partially filling Group A's 3 host
+    // adds, unlocking Group B's 3 dels so Group A also completes with zero coverage gap!
+    r.always_reachable = filler.clone();
+    r.always_reachable.extend([
+        "10.0.0.0/24".into(),
+        "10.1.0.0/26".into(),
+        "10.1.0.0/27".into(),
+        "10.1.0.0/28".into(),
+        "198.19.0.1/32".into(),
+        "198.19.0.2/32".into(),
+    ]);
+    assert!(g.apply(&r).rules_ok);
+    assert_eq!(g.b.members(sets::STATIC4).len(), STATIC_MAX as usize);
+
+    g.b.st().ctl_log = Some(Vec::new());
+    r.always_reachable = filler;
+    r.always_reachable.extend([
+        "10.0.0.1/32".into(),
+        "10.0.0.2/32".into(),
+        "10.0.0.3/32".into(),
+        "10.1.0.0/24".into(),
+        "10.1.0.0/25".into(),
+    ]);
+    let rep2 = g.apply(&r);
+    assert!(rep2.rules_ok && rep2.pending.is_empty(), "{rep2:?}");
+    let log2 = g.b.st().ctl_log.take().unwrap();
+    check_coverage(&log2);
 }
 
 #[test]
@@ -4023,7 +4064,7 @@ fn static_sync_shares_pass_wide_delete_retry_budget_across_all_sets() {
     use picket_edge_helper::ipset::IpsetError;
 
     let mut g = unifi("filter-block-all-reject.rules");
-    // Fill STATIC4 AND EXEMPT4 completely, each with 5 overlapping single swaps.
+    // 1. Overlapping swaps across STATIC4 and EXEMPT4 share the single 6-retry / 30 s budget.
     let n = 5usize;
     let filler = fill_static4(n);
     let mut r = lan();
@@ -4046,7 +4087,7 @@ fn static_sync_shares_pass_wide_delete_retry_budget_across_all_sets() {
     r.always_reachable = filler.clone();
     r.always_reachable
         .extend((0..n).map(|i| format!("10.40.{i}.0/25")));
-    r.exempt = filler;
+    r.exempt = filler.clone();
     r.exempt.extend((0..n).map(|i| format!("10.41.{i}.0/25")));
     let bounded = g.apply(&r);
     assert!(!bounded.rules_ok, "{bounded:?}");
@@ -4056,5 +4097,49 @@ fn static_sync_shares_pass_wide_delete_retry_budget_across_all_sets() {
         g.b.st().ctl_del_calls,
         11,
         "retry budget must be shared across all static/exempt sets in a pass"
+    );
+
+    // 2. When STATIC4 exhausts the pass-wide delete budget (6 failures / 30 s), EXEMPT4 MUST NOT
+    //    start a new ready-delete round at all (0 delete calls on EXEMPT4) and must report pending!
+    let mut g2 = unifi("filter-block-all-reject.rules");
+    let filler6 = fill_static4(6);
+    let mut r2 = lan();
+    r2.always_reachable = filler6.clone();
+    r2.always_reachable
+        .extend((0..6usize).map(|i| format!("10.42.{i}.0/24")));
+    r2.exempt = vec!["10.43.0.1/32".into(), "10.43.0.2/32".into()];
+    assert!(g2.apply(&r2).rules_ok);
+    {
+        let mut st = g2.b.st();
+        st.ctl_del_calls = 0;
+        st.del_ctl_delay = Duration::from_secs(5);
+        for _ in 0..6 {
+            st.del_ctl_faults.push_back((0, IpsetError::Timeout));
+            st.del_ctl_faults.push_back((1, IpsetError::Timeout));
+        }
+    }
+    r2.always_reachable = filler6;
+    r2.always_reachable
+        .extend((0..6usize).map(|i| format!("10.42.{i}.0/25")));
+    r2.exempt = vec!["10.43.0.1/32".into()]; // 1 ready (disjoint) deletion on EXEMPT4
+    let bounded2 = g2.apply(&r2);
+    assert!(!bounded2.rules_ok, "{bounded2:?}");
+    assert_eq!(
+        g2.b.st().ctl_del_calls,
+        11,
+        "EXEMPT4 must not start a ready-delete round once STATIC4 already exhausted the pass-wide budget"
+    );
+    assert!(
+        bounded2
+            .pending
+            .iter()
+            .any(|p| p.starts_with(&format!("entries:{}:", sets::EXEMPT4))),
+        "skipped EXEMPT4 ready deletions must remain reported in pending: {:?}",
+        bounded2.pending
+    );
+    let exempt_members: Vec<_> = g2.b.members(sets::EXEMPT4).into_iter().map(|(e, _)| e).collect();
+    assert!(
+        exempt_members.contains(&net("10.43.0.2/32")),
+        "EXEMPT4 ready deletion must be deferred to the next pass rather than exceeding budget"
     );
 }

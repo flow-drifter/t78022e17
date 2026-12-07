@@ -609,8 +609,12 @@ struct StaticSyncPlanner {
     /// Active overlapping deletions with `dep >= 2` and `sub_adds >= 1`, keyed by `(sub_adds, del_id)`
     /// so `take_progress_batch` can locate a completable replacement group in `O(1)` amortized time.
     dels_by_sub_adds: BTreeSet<(u32, u32)>,
-    /// Active overlapping deletions with `dep >= 2` blocked solely by ancestor additions (`sub_adds == 0`).
-    anc_only_dels: BTreeSet<u32>,
+    /// Per active `Add` node `u`, exact count of active `sub_adds == 0` deletions whose lowest
+    /// active `Add` ancestor is `u`. Maintained incrementally in `O(height)` so ancestor-only
+    /// groups are indexed directly by distinct blocker group with exact unlocked-deletion counts.
+    anc_group_dels: Vec<u32>,
+    /// Distinct active `Add` node indices `u` with `anc_group_dels[u] > 0`.
+    active_anc_groups: BTreeSet<u32>,
     add_unlock_count: Vec<u32>,
     add_has_overlap: Vec<bool>,
     /// Tier 1: installing this add immediately makes at least one overlapping old member safe to delete.
@@ -631,15 +635,22 @@ struct ForestAncestors {
     adds: Vec<u32>,
     adds_xor: Vec<u32>,
     dels: Vec<u32>,
+    lowest_add: Vec<u32>,
 }
 
 struct InitialDeps {
     ready_dels: BTreeSet<u32>,
     overlapping_dels: BTreeSet<u32>,
     dels_by_sub_adds: BTreeSet<(u32, u32)>,
-    anc_only_dels: BTreeSet<u32>,
+    anc_group_dels: Vec<u32>,
+    active_anc_groups: BTreeSet<u32>,
     add_unlock_count: Vec<u32>,
     add_has_overlap: Vec<bool>,
+}
+
+enum CompletableTarget {
+    Del(usize),
+    AncAdd(usize),
 }
 
 fn filter_unblocked_dels(
@@ -661,6 +672,7 @@ fn compute_forest_ancestors(forest: &PrefixForest) -> ForestAncestors {
     let mut adds = vec![0u32; k];
     let mut adds_xor = vec![0u32; k];
     let mut dels = vec![0u32; k];
+    let mut lowest_add = vec![NO_NODE; k];
     for u in 0..k {
         let p = forest.parent[u];
         if p == NO_NODE {
@@ -672,15 +684,26 @@ fn compute_forest_ancestors(forest: &PrefixForest) -> ForestAncestors {
         adds[u] = adds[pi] + p_add;
         adds_xor[u] = adds_xor[pi] ^ (p_add * forest.item_id[pi]);
         dels[u] = dels[pi] + p_del;
+        lowest_add[u] = if forest.kind[pi] == NodeKind::Add {
+            p
+        } else {
+            lowest_add[pi]
+        };
     }
-    ForestAncestors { adds, adds_xor, dels }
+    ForestAncestors {
+        adds,
+        adds_xor,
+        dels,
+        lowest_add,
+    }
 }
 
 fn init_planner_deps(forest: &PrefixForest, anc: &ForestAncestors, n_a: usize) -> InitialDeps {
     let mut ready_dels = BTreeSet::new();
     let mut overlapping_dels = BTreeSet::new();
     let mut dels_by_sub_adds = BTreeSet::new();
-    let mut anc_only_dels = BTreeSet::new();
+    let mut anc_group_dels = vec![0u32; forest.kind.len()];
+    let mut active_anc_groups = BTreeSet::new();
     let mut add_unlock_count = vec![0u32; n_a];
     let mut add_has_overlap = vec![false; n_a];
     for u in 0..forest.kind.len() {
@@ -699,8 +722,11 @@ fn init_planner_deps(forest: &PrefixForest, anc: &ForestAncestors, n_a: usize) -
                 add_unlock_count[sole] += 1;
             } else if forest.sub_adds[u] >= 1 {
                 dels_by_sub_adds.insert((forest.sub_adds[u], id));
-            } else {
-                anc_only_dels.insert(id);
+            }
+            if forest.sub_adds[u] == 0 && anc.lowest_add[u] != NO_NODE {
+                let la = anc.lowest_add[u];
+                anc_group_dels[la as usize] += 1;
+                active_anc_groups.insert(la);
             }
         }
     }
@@ -708,7 +734,8 @@ fn init_planner_deps(forest: &PrefixForest, anc: &ForestAncestors, n_a: usize) -
         ready_dels,
         overlapping_dels,
         dels_by_sub_adds,
-        anc_only_dels,
+        anc_group_dels,
+        active_anc_groups,
         add_unlock_count,
         add_has_overlap,
     }
@@ -769,7 +796,8 @@ impl StaticSyncPlanner {
             ready_dels: deps.ready_dels,
             overlapping_dels: deps.overlapping_dels,
             dels_by_sub_adds: deps.dels_by_sub_adds,
-            anc_only_dels: deps.anc_only_dels,
+            anc_group_dels: deps.anc_group_dels,
+            active_anc_groups: deps.active_anc_groups,
             add_unlock_count: deps.add_unlock_count,
             add_has_overlap: deps.add_has_overlap,
             direct_unlock_adds,
@@ -1024,8 +1052,47 @@ impl StaticSyncPlanner {
         None
     }
 
-    fn best_completable_del_node(&self, limit: usize) -> Option<usize> {
-        let mut best: Option<((i64, i64), usize)> = None;
+    fn adjust_anc_group_dels(&mut self, add_u: usize, delta: i32) {
+        let old = self.anc_group_dels[add_u];
+        let new = old.saturating_add_signed(delta);
+        self.anc_group_dels[add_u] = new;
+        if old == 0 && new > 0 {
+            self.active_anc_groups.insert(to_u32(add_u));
+        } else if old > 0 && new == 0 {
+            self.active_anc_groups.remove(&to_u32(add_u));
+        }
+    }
+
+    fn anc_add_group_stats(&self, a_u: usize) -> (u32, u32) {
+        let mut total_adds = 1u32;
+        let mut unlocked = self.anc_group_dels[a_u];
+        let mut p = self.forest.parent[a_u];
+        while p != NO_NODE {
+            let pi = p as usize;
+            if self.forest.is_active_add(pi) {
+                total_adds += 1;
+                unlocked += self.anc_group_dels[pi];
+            }
+            p = self.forest.parent[pi];
+        }
+        (total_adds, unlocked)
+    }
+
+    fn collect_anc_add_blockers(&self, a_u: usize, limit: usize) -> Vec<usize> {
+        let mut ids = Vec::with_capacity(limit);
+        let mut cur = to_u32(a_u);
+        while cur != NO_NODE && ids.len() < limit {
+            let ci = cur as usize;
+            if self.forest.is_active_add(ci) {
+                ids.push(self.forest.item_id[ci] as usize);
+            }
+            cur = self.forest.parent[ci];
+        }
+        ids
+    }
+
+    fn best_sub_add_target(&self, limit: usize) -> Option<((i64, i64), CompletableTarget)> {
+        let mut best: Option<((i64, i64), CompletableTarget)> = None;
         for (checked, &(sub, d)) in self.dels_by_sub_adds.iter().enumerate() {
             if checked >= 64 || (sub as usize) > limit {
                 break;
@@ -1040,43 +1107,54 @@ impl StaticSyncPlanner {
             let total_i64 = i64::from(total_u32);
             let score = (i64::from(self.forest.sub_dels[del_u]) - total_i64, -total_i64);
             if best.is_none_or(|(b_score, _)| score > b_score) {
-                best = Some((score, del_u));
+                best = Some((score, CompletableTarget::Del(del_u)));
             }
         }
-        let mut seen_parents: Vec<usize> = Vec::new();
-        for (visited, &d) in self.anc_only_dels.iter().enumerate() {
-            if visited >= 256 || seen_parents.len() >= 64 {
+        best
+    }
+
+    fn best_anc_add_target(&self, limit: usize) -> Option<((i64, i64), CompletableTarget)> {
+        let mut best: Option<((i64, i64), CompletableTarget)> = None;
+        let mut fitting = 0usize;
+        for (scanned, &a_u32) in self.active_anc_groups.iter().enumerate() {
+            if scanned >= 4096 || fitting >= 64 {
                 break;
             }
-            let del_u = self.forest.del_node[d as usize] as usize;
-            let Some(lowest_add) = self.lowest_active_add_ancestor(del_u) else {
-                continue;
-            };
-            if seen_parents.contains(&lowest_add) {
-                continue;
-            }
-            seen_parents.push(lowest_add);
-            let (anc_adds, _, _) = self.forest.ancestor_summary(del_u);
-            let total = anc_adds as usize;
-            if total == 0 || total > limit {
+            let a_u = a_u32 as usize;
+            let (total_u32, unlocked) = self.anc_add_group_stats(a_u);
+            let total = total_u32 as usize;
+            if total < 2 || total > limit {
                 continue;
             }
-            let total_i64 = i64::from(anc_adds);
-            let unlocked = self.forest.sub_dels[lowest_add];
+            fitting += 1;
+            let total_i64 = i64::from(total_u32);
             let score = (i64::from(unlocked) - total_i64, -total_i64);
             if best.is_none_or(|(b_score, _)| score > b_score) {
-                best = Some((score, del_u));
+                best = Some((score, CompletableTarget::AncAdd(a_u)));
             }
         }
-        best.map(|(_, del_u)| del_u)
+        best
+    }
+
+    fn best_completable_target(&self, limit: usize) -> Option<CompletableTarget> {
+        let sub_best = self.best_sub_add_target(limit);
+        let anc_best = self.best_anc_add_target(limit);
+        match (sub_best, anc_best) {
+            (Some((s1, t1)), Some((s2, t2))) => Some(if s2 > s1 { t2 } else { t1 }),
+            (Some((_, t)), None) | (None, Some((_, t))) => Some(t),
+            (None, None) => None,
+        }
     }
 
     fn take_completable_del_blockers(&self, limit: usize, keep_all: bool) -> Option<Vec<usize>> {
         if limit < 2 {
             return None;
         }
-        let del_u = self.best_completable_del_node(limit)?;
-        let mut ids = self.collect_del_blockers(del_u, limit);
+        let target = self.best_completable_target(limit)?;
+        let mut ids = match target {
+            CompletableTarget::Del(del_u) => self.collect_del_blockers(del_u, limit),
+            CompletableTarget::AncAdd(a_u) => self.collect_anc_add_blockers(a_u, limit),
+        };
         if !keep_all && ids.len() > 1 {
             // Stop at the 2->1 promotion boundary so the final blocker re-evaluates in
             // `DirectUnlock` after ACK before spending the last spare slot.
@@ -1198,7 +1276,6 @@ impl StaticSyncPlanner {
             }
             let self_del = u32::from(self.forest.is_active_del(ci));
             if self_del == 1 && self.forest.sub_adds[ci] == 0 {
-                self.anc_only_dels.remove(&self.forest.item_id[ci]);
                 self.adjust_add_unlock(sole_anc, 1);
             }
             if self.forest.sub_dels[ci] > self_del {
@@ -1230,7 +1307,6 @@ impl StaticSyncPlanner {
                 match self.forest.sub_adds[ci] {
                     0 => {
                         self.overlapping_dels.remove(&d);
-                        self.anc_only_dels.remove(&d);
                         self.ready_dels.insert(d);
                     }
                     1 => {
@@ -1247,6 +1323,30 @@ impl StaticSyncPlanner {
         }
     }
 
+    fn transition_del_ancestor(&mut self, pi: usize, old_sub: u32, cur_anc_cnt: u32, cur_anc_xor: u32) {
+        let d = self.forest.item_id[pi];
+        let new_sub = self.forest.sub_adds[pi];
+        if old_sub >= 1 && cur_anc_cnt + old_sub >= 2 {
+            self.dels_by_sub_adds.remove(&(old_sub, d));
+        }
+        let dep = cur_anc_cnt + new_sub;
+        if dep == 0 {
+            self.overlapping_dels.remove(&d);
+            self.ready_dels.insert(d);
+        } else if dep == 1 {
+            let sole = (cur_anc_xor ^ self.forest.sub_adds_xor[pi]) as usize;
+            self.adjust_add_unlock(sole, 1);
+        } else if new_sub >= 1 {
+            self.dels_by_sub_adds.insert((new_sub, d));
+        }
+        if new_sub == 0
+            && cur_anc_cnt >= 1
+            && let Some(la) = self.lowest_active_add_ancestor(pi)
+        {
+            self.adjust_anc_group_dels(la, 1);
+        }
+    }
+
     /// Marks `a` installed and immediately unlocks any overlapping deletions whose last blocker
     /// just landed, or promotes newly single-blocked deletions into `DirectUnlock`.
     fn on_add_installed(&mut self, a: usize) {
@@ -1254,6 +1354,13 @@ impl StaticSyncPlanner {
         let (above_cnt, above_xor, _) = self.forest.ancestor_summary(u);
         if !self.remove_add(a) {
             return;
+        }
+        let moved_anc = std::mem::take(&mut self.anc_group_dels[u]);
+        self.active_anc_groups.remove(&to_u32(u));
+        if moved_anc > 0
+            && let Some(pa) = self.lowest_active_add_ancestor(u)
+        {
+            self.adjust_anc_group_dels(pa, i32::try_from(moved_anc).unwrap_or(i32::MAX));
         }
         let a_u32 = to_u32(a);
         self.forest.sub_adds[u] -= 1;
@@ -1271,23 +1378,7 @@ impl StaticSyncPlanner {
                 cur_anc_cnt -= 1;
                 cur_anc_xor ^= self.forest.item_id[pi];
             } else if self.forest.is_active_del(pi) {
-                let d = self.forest.item_id[pi];
-                let new_sub = self.forest.sub_adds[pi];
-                if old_sub >= 1 && cur_anc_cnt + old_sub >= 2 {
-                    self.dels_by_sub_adds.remove(&(old_sub, d));
-                }
-                let dep = cur_anc_cnt + new_sub;
-                if dep == 0 {
-                    self.overlapping_dels.remove(&d);
-                    self.ready_dels.insert(d);
-                } else if dep == 1 {
-                    let sole = (cur_anc_xor ^ self.forest.sub_adds_xor[pi]) as usize;
-                    self.adjust_add_unlock(sole, 1);
-                } else if new_sub >= 1 {
-                    self.dels_by_sub_adds.insert((new_sub, d));
-                } else {
-                    self.anc_only_dels.insert(d);
-                }
+                self.transition_del_ancestor(pi, old_sub, cur_anc_cnt, cur_anc_xor);
             }
             p = self.forest.parent[pi];
         }
@@ -1345,12 +1436,14 @@ impl StaticSyncPlanner {
             self.ready_dels.remove(&d_u32);
         } else {
             self.overlapping_dels.remove(&d_u32);
-            if dep >= 2 {
-                if self.forest.sub_adds[u] >= 1 {
-                    self.dels_by_sub_adds.remove(&(self.forest.sub_adds[u], d_u32));
-                } else {
-                    self.anc_only_dels.remove(&d_u32);
-                }
+            if dep >= 2 && self.forest.sub_adds[u] >= 1 {
+                self.dels_by_sub_adds.remove(&(self.forest.sub_adds[u], d_u32));
+            }
+            if anc_add_cnt >= 1
+                && self.forest.sub_adds[u] == 0
+                && let Some(la) = self.lowest_active_add_ancestor(u)
+            {
+                self.adjust_anc_group_dels(la, -1);
             }
             if dep == 1 {
                 let sole = (anc_add_xor ^ self.forest.sub_adds_xor[u]) as usize;
@@ -1428,6 +1521,7 @@ impl StaticSyncPlanner {
         self.forest.heap_bytes()
             + self.adds.capacity() * std::mem::size_of::<Option<(IpAddr, u8)>>()
             + self.dels.capacity() * std::mem::size_of::<Option<(IpAddr, u8)>>()
+            + self.anc_group_dels.capacity() * std::mem::size_of::<u32>()
             + self.add_unlock_count.capacity() * std::mem::size_of::<u32>()
             + self.add_has_overlap.capacity() * std::mem::size_of::<bool>()
             + self.walk_stack.capacity() * std::mem::size_of::<u32>()
@@ -1440,6 +1534,7 @@ struct StaticPassBudget {
     /// across all static/exempt sets in one pass (clean swaps never charge these budgets).
     del_transport_retries: usize,
     del_retry_spent: Duration,
+    last_del_error: Option<String>,
 }
 
 impl StaticPassBudget {
@@ -1448,9 +1543,12 @@ impl StaticPassBudget {
             || self.del_retry_spent >= STATIC_DEL_RETRY_BUDGET
     }
 
-    fn note_del_transport_failure(&mut self, elapsed: Duration) {
+    fn note_del_transport_failure(&mut self, elapsed: Duration, reason: Option<&str>) {
         self.del_transport_retries += 1;
         self.del_retry_spent = self.del_retry_spent.saturating_add(elapsed);
+        if let Some(r) = reason {
+            self.last_del_error = Some(r.to_owned());
+        }
     }
 }
 
@@ -1477,8 +1575,8 @@ impl StaticSyncState<'_> {
         self.budget.del_retries_exhausted()
     }
 
-    fn note_del_transport_failure(&mut self, elapsed: Duration) {
-        self.budget.note_del_transport_failure(elapsed);
+    fn note_del_transport_failure(&mut self, elapsed: Duration, reason: Option<&str>) {
+        self.budget.note_del_transport_failure(elapsed, reason);
     }
 }
 
@@ -1509,19 +1607,18 @@ fn pick_initial_spare_adds(
     picked: &mut [bool],
     ordered: &mut Vec<NetCidr>,
 ) {
-    let direct: Vec<usize> = planner
-        .direct_unlock_adds
-        .iter()
-        .take(rem)
-        .map(|&a| a as usize)
-        .collect();
-    for a in direct {
-        picked[a] = true;
-        ordered.push(add_cidrs[a]);
-        planner.on_add_installed(a);
-        rem -= 1;
-    }
-    while rem >= 2 {
+    while rem > 0 {
+        if let Some(&a_u32) = planner.direct_unlock_adds.first() {
+            let a = a_u32 as usize;
+            picked[a] = true;
+            ordered.push(add_cidrs[a]);
+            planner.on_add_installed(a);
+            rem -= 1;
+            continue;
+        }
+        if rem < 2 {
+            break;
+        }
         let Some(group) = planner.take_completable_del_blockers(rem, true) else {
             break;
         };
@@ -2158,6 +2255,18 @@ impl<B: Backend> Engine<B> {
         available_slots: &mut usize,
         del_retries: &mut usize,
     ) -> bool {
+        if st.del_retries_exhausted() {
+            if *available_slots > 0 && planner.has_pending_adds() {
+                self.refill_static_adds(planner, st, available_slots, None);
+            }
+            st.failed.get_or_insert_with(|| {
+                st.budget
+                    .last_del_error
+                    .clone()
+                    .unwrap_or_else(|| "del_retry_budget_exhausted".into())
+            });
+            return false;
+        }
         let t0 = self.b.mono();
         let (round_freed, resolved, unresolved_transport) = self.run_ready_del_round(planner, &mut st.failed);
         let elapsed = self.b.mono().saturating_sub(t0);
@@ -2172,7 +2281,7 @@ impl<B: Backend> Engine<B> {
             *del_retries = 0;
             return true;
         };
-        st.note_del_transport_failure(elapsed);
+        st.note_del_transport_failure(elapsed, Some(&reason));
         if should_stop_static_retry(*del_retries, resolved, st.transport_failed) || st.del_retries_exhausted()
         {
             st.failed.get_or_insert(reason);
@@ -2234,10 +2343,11 @@ impl<B: Backend> Engine<B> {
                 self.restore_swapped_del(deleted_op, st, available_slots);
                 return false;
             }
-            if !planner.has_pending_adds() {
+            if outcome.installed > 0 {
                 st.refill_transport_error = None;
+                return true;
             }
-            return outcome.installed > 0;
+            return false;
         }
     }
 
@@ -2289,7 +2399,7 @@ impl<B: Backend> Engine<B> {
             if freed > 0 || single.is_empty() {
                 return freed;
             }
-            st.note_del_transport_failure(elapsed);
+            st.note_del_transport_failure(elapsed, unresolved_transport.as_deref());
             if should_stop_static_retry(retries, resolved, st.transport_failed) || st.del_retries_exhausted()
             {
                 if let Some(reason) = unresolved_transport {
@@ -3457,5 +3567,70 @@ mod tests {
         p2.on_add_installed(LEAVES_ALL - 1);
         assert_eq!(p2.ready_dels.len(), NESTED_ALL);
         assert_eq!(p2.prop_visits, 0);
+    }
+
+    #[test]
+    fn static_sync_planner_ancestor_groups_ignore_leaf_fanout_and_score_only_unlocked_dels() {
+        let mut adds: Vec<(IpAddr, u8)> = Vec::new();
+        let mut dels: Vec<(IpAddr, u8)> = Vec::new();
+
+        // 1. Earlier over-budget group (needs 3 ancestor adds, limit = 2) with 300 leaf `/32`
+        //    deletions must NOT hide a later fitting 2-add ancestor group.
+        adds.push(("10.0.0.0".parse().unwrap(), 16));
+        adds.push(("10.0.0.0".parse().unwrap(), 17));
+        adds.push(("10.0.0.0".parse().unwrap(), 18));
+        for i in 0..300u32 {
+            dels.push((
+                IpAddr::V4(std::net::Ipv4Addr::new(
+                    10,
+                    0,
+                    ((i >> 8) & 0x3f) as u8,
+                    (i & 0xff) as u8,
+                )),
+                32,
+            ));
+        }
+
+        // 2. Earlier 2-add group (`10.2.0.0/16`, `/17`) has 1 actually-unlocked deletion
+        //    (`10.2.0.1/32`) plus 5 deletions still blocked by descendant adds (`10.2.1.0/24`..
+        //    `10.2.5.0/24` each containing a `/32` add). Its subtree has 6 dels total, but
+        //    installing the 2 ancestor adds only unlocks 1 deletion!
+        adds.push(("10.2.0.0".parse().unwrap(), 16));
+        adds.push(("10.2.0.0".parse().unwrap(), 17));
+        dels.push(("10.2.0.1".parse().unwrap(), 32));
+        for j in 1..=5u8 {
+            dels.push((IpAddr::V4(std::net::Ipv4Addr::new(10, 2, j, 0)), 24));
+            adds.push((IpAddr::V4(std::net::Ipv4Addr::new(10, 2, j, 1)), 32));
+        }
+
+        // 3. Later 2-add group (`10.3.0.0/24`, `/25`) actually unlocks 3 deletions (`10.3.0.1..=3/32`).
+        let win_a = adds.len();
+        adds.push(("10.3.0.0".parse().unwrap(), 24));
+        let win_b = adds.len();
+        adds.push(("10.3.0.0".parse().unwrap(), 25));
+        for k in 1..=3u8 {
+            dels.push((IpAddr::V4(std::net::Ipv4Addr::new(10, 3, 0, k)), 32));
+        }
+
+        let mut p = StaticSyncPlanner::build(sets::STATIC4, adds, dels, &[]);
+        // Full selection (`keep_all = true`, initial spare slots = 2) picks `{win_b, win_a}`.
+        let mut initial = p
+            .take_completable_del_blockers(2, true)
+            .expect("fitting ancestor-only group must be found past 300 over-budget leaves");
+        initial.sort_unstable();
+        assert_eq!(
+            initial,
+            vec![win_a, win_b],
+            "must select the group with 3 actually unlocked dels over the partial group with 1 unlocked + 5 still-blocked dels"
+        );
+
+        // Refill selection (`keep_all = false`, spare slots = 2) stops at the 2->1 boundary.
+        let batch = p.take_progress_batch(2);
+        assert_eq!(batch, vec![win_b]);
+        p.on_add_installed(win_b);
+        assert!(p.direct_unlock_adds.contains(&to_u32(win_a)));
+        assert_eq!(p.add_unlock_count[win_a], 3);
+        p.on_add_installed(win_a);
+        assert_eq!(p.ready_dels.len(), 3);
     }
 }

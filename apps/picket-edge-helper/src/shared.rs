@@ -174,6 +174,9 @@ pub struct Shared {
     /// Single ordering point between timed-set incarnation bumps / `rules_repaired` publication
     /// and each nonblocking dump socket write step. Lock order: `write_order -> Mailbox::pending`.
     write_order: Mutex<()>,
+    /// Monotonic count of `rules_repaired` publications pushed to subscriber mailboxes under
+    /// `write_order`.
+    repaired_seq: AtomicU64,
 }
 
 /// RAII guard marking a timed set as transitioning across destroy/create. Bumps the set's
@@ -206,6 +209,7 @@ impl Default for Shared {
             set_replacing: std::array::from_fn(|_| AtomicU32::new(0)),
             incarnation_notify: Notify::new(),
             write_order: Mutex::new(()),
+            repaired_seq: AtomicU64::new(0),
         }
     }
 }
@@ -293,10 +297,16 @@ impl Shared {
             for m in &subs {
                 m.push_repaired_pending(r);
             }
+            self.repaired_seq.fetch_add(1, Ordering::SeqCst);
         }
         for m in &subs {
             m.notify_repaired();
         }
+    }
+
+    /// Monotonic count of `rules_repaired` publications pushed to subscriber mailboxes.
+    pub fn repaired_seq(&self) -> u64 {
+        self.repaired_seq.load(Ordering::SeqCst)
     }
 
     pub fn publish_set_full(&self, set: &str) {

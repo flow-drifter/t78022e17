@@ -683,7 +683,7 @@ impl Drop for Outbox<'_> {
         // their keys): a reconcile compares the two once the queue has drained.
         self.c.dropped.store(true, Relaxed);
         for op in std::mem::take(&mut self.failed) {
-            self.c.complete(op, &OpResult::Unreachable);
+            self.c.fail_unsent_op(op);
         }
     }
 }
@@ -745,10 +745,14 @@ pub struct FwClient {
     /// unrelated rows.
     unseeded_revoked_srcs: [Mutex<std::collections::HashSet<IpAddr>>; 4],
     /// Keys written by `replay_allows` while their timed set was still unseeded (capped at
-    /// [`MAX_UNSEEDED_REVOKED_SRCS`] per set before overflowing to `SEED_REVOKED_UNSEEDED`), so
-    /// delayed seeding never adopts a residual kernel row from a pruned expired allow as a DNS
-    /// grant while still adopting unrelated cached DNS grants.
-    unseeded_replayed_keys: [Mutex<std::collections::HashSet<FwKey>>; 4],
+    /// [`MAX_UNSEEDED_REVOKED_SRCS`] per set; excess replays are deferred until the set leaves
+    /// `SEED_UNSEEDED`), tracking in-flight replay count and whether any attempt may have modified
+    /// the kernel so delayed seeding skips potentially residual rows while definite refusals and
+    /// local skips never pollute provenance or revoke adoption of unrelated cached DNS grants.
+    unseeded_replayed_keys: [Mutex<HashMap<FwKey, ReplayProvenance>>; 4],
+    /// Per-set latch set when `replay_allows` defers excess replays on an unseeded set past
+    /// [`MAX_UNSEEDED_REVOKED_SRCS`]; flushed as soon as the set leaves `SEED_UNSEEDED`.
+    replay_deferred: [AtomicBool; 4],
     /// Per-set bounded O(1) fast-path activity counters (`pending` ops and monotonic generation).
     set_activity: [Arc<SetActivity>; 4],
     /// Per-set single-flight guard ensuring at most one reconcile correction plan (`send_bulk`)
@@ -902,6 +906,7 @@ impl FwClient {
             seeded_sets: Default::default(),
             unseeded_revoked_srcs: Default::default(),
             unseeded_replayed_keys: Default::default(),
+            replay_deferred: Default::default(),
             set_activity: std::array::from_fn(|_| Arc::new(SetActivity::default())),
             reconcile_bulk_active: Default::default(),
             reconcile_deferred: Default::default(),
@@ -1559,6 +1564,10 @@ impl FwClient {
         Self::settle_ensure_confirm(&mut sh, &mut follow, op.key, now, confirmed, repaired);
         drop(sh);
         follow.finish();
+        if op.abs_exp.take().is_some() {
+            let definite_refusal = matches!(res, OpResult::Failed(r) if is_definite_ensure_refusal(r));
+            self.finish_unseeded_replay_key(op.key, !definite_refusal);
+        }
         let had_flight = flight.is_some();
         self.finish_op_tracking(op.key.set, op.pending.take(), had_flight);
         if let Some(f) = flight {
@@ -1599,6 +1608,29 @@ impl FwClient {
                 reason = "best-effort channel send; receiver may have dropped"
             )]
             let _ = r.send(result);
+        }
+    }
+
+    /// Completes a queued op that was never transmitted to the helper (queue full, helper
+    /// disconnected before send, or firewall turned off), releasing any unseeded replay provenance
+    /// before running standard failure completion.
+    fn fail_unsent_op(&self, mut op: Op) {
+        if op.kind == OpKind::Ensure && op.abs_exp.take().is_some() {
+            self.finish_unseeded_replay_key(op.key, false);
+        }
+        self.complete(op, &OpResult::Unreachable);
+    }
+
+    /// Completes an already-expired replay `Ensure` dropped locally before submission: releases
+    /// pending fast-op tracking and its unseeded replay-provenance reservation without touching
+    /// `shadow` (never confirming or settling a newer entry that may have replaced it).
+    fn complete_skipped_replay(&self, mut op: Op) {
+        if op.abs_exp.take().is_some() {
+            self.finish_unseeded_replay_key(op.key, false);
+        }
+        self.finish_op_tracking(op.key.set, op.pending.take(), false);
+        if let Some(r) = op.reply {
+            drop(r.send(OpResult::Ok));
         }
     }
 
@@ -2763,10 +2795,12 @@ impl FwClient {
                         continue;
                     }
                     let cur = sh.live(&k, now).map(|e| e.exp()).unwrap_or(0);
+                    if cur < allow_exp && !self.try_begin_unseeded_replay_key(k) {
+                        continue;
+                    }
                     sh.upsert(k, 0, Some(allow_exp), owner, now);
                     self.bump_set_gen(k.set);
                     if cur < allow_exp {
-                        self.note_unseeded_replayed_key(k);
                         sh.unconfirm(&k);
                         out.ensure_replay(&mut sh, k, allow_exp, allow_exp.saturating_sub(now));
                     }
@@ -3401,20 +3435,65 @@ impl FwClient {
             .contains(&ip)
     }
 
-    fn note_unseeded_replayed_key(&self, key: FwKey) {
+    /// Reserves bounded replay provenance for `key` while its timed set is still `SEED_UNSEEDED`.
+    /// When the cap ([`MAX_UNSEEDED_REVOKED_SRCS`]) is full for a new key, returns `false` and
+    /// sets `replay_deferred[set]` so the excess allow is replayed after the set leaves
+    /// `SEED_UNSEEDED` instead of revoking set-wide adoption and deleting unrelated cached DNS rows.
+    fn try_begin_unseeded_replay_key(&self, key: FwKey) -> bool {
         if self.set_seed_state(key.set) != SEED_UNSEEDED {
-            return;
+            return true;
         }
         let mut keys = self.unseeded_replayed_keys[key.set.index()]
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if keys.len() >= MAX_UNSEEDED_REVOKED_SRCS && !keys.contains(&key) {
-            keys.clear();
-            drop(keys);
-            self.note_unseeded_revocation(key.set);
-            return;
+        if let Some(prov) = keys.get_mut(&key) {
+            prov.pending = prov.pending.saturating_add(1);
+            return true;
         }
-        keys.insert(key);
+        if keys.len() >= MAX_UNSEEDED_REVOKED_SRCS {
+            self.replay_deferred[key.set.index()].store(true, SeqCst);
+            return false;
+        }
+        keys.insert(
+            key,
+            ReplayProvenance {
+                pending: 1,
+                may_have_applied: false,
+            },
+        );
+        true
+    }
+
+    /// Settles one in-flight unseeded replay `Ensure` op. Definite pre-dispatch/kernel refusals,
+    /// local expiry skips, and unsent queue drops pass `may_have_applied = false` and clear the
+    /// key from `unseeded_replayed_keys` once no other replay is pending and none may have applied.
+    fn finish_unseeded_replay_key(&self, key: FwKey, may_have_applied: bool) {
+        let mut keys = self.unseeded_replayed_keys[key.set.index()]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(prov) = keys.get_mut(&key) else {
+            return;
+        };
+        prov.pending = prov.pending.saturating_sub(1);
+        prov.may_have_applied |= may_have_applied;
+        if prov.pending == 0 && !prov.may_have_applied {
+            keys.remove(&key);
+        }
+    }
+
+    /// Replays allows that were deferred at the unseeded provenance cap once their set leaves
+    /// `SEED_UNSEEDED`. Must only be called with `shadow` and `inflight` locks released.
+    fn flush_deferred_replays(&self) {
+        let mut any = false;
+        for s in SetId::ALL {
+            if self.set_seed_state(s) != SEED_UNSEEDED && self.replay_deferred[s.index()].swap(false, SeqCst)
+            {
+                any = true;
+            }
+        }
+        if any {
+            self.replay_allows();
+        }
     }
 
     fn mark_set_seeded(&self, set: SetId) {
@@ -3576,7 +3655,7 @@ impl FwClient {
         }
         // Residual kernel row from a replayed allow whose shadow entry already expired and was
         // pruned: never adopt it as a confirmed DNS grant; defer so reconcile deletes it.
-        if ctx.replayed_keys.contains(&k) {
+        if ctx.replayed_keys.contains_key(&k) {
             return true;
         }
         let Some(rem_s) = KernelExpiry::remaining_s(exp_ms, ctx.now_ms) else {
@@ -3625,6 +3704,19 @@ impl FwClient {
         } else {
             HashMap::new()
         };
+        let ready = self.seed_entries_locked(set, dump, repairs_before, cap, &stored_owners);
+        self.flush_deferred_replays();
+        ready
+    }
+
+    fn seed_entries_locked(
+        &self,
+        set: SetId,
+        dump: &SetDump,
+        repairs_before: u32,
+        cap: u64,
+        stored_owners: &HashMap<IpAddr, Vec<u64>>,
+    ) -> bool {
         let mut sh = self.shadow();
         let mut inf = self.inflight();
         if self.set_seed_state(set) != SEED_UNSEEDED {
@@ -3665,7 +3757,7 @@ impl FwClient {
             pending_keys: &pending_keys,
             revoked_srcs: &revoked_srcs,
             replayed_keys: &replayed_keys,
-            stored_owners: &stored_owners,
+            stored_owners,
             resolved_srcs: &mut resolved_srcs,
             now,
             now_ms,
@@ -3941,6 +4033,7 @@ impl FwClient {
             let readiness = self.settle_revoked_sets(&dumps.awaiting_clean, &gen_before, &d);
             (d, stale_sets, readiness)
         };
+        self.flush_deferred_replays();
         // With backpressure, off the control connection (at most one active plan per set).
         self.spawn_reconcile_bulk(&d, verify_clean_after);
         let full_clean_pass = full_pass && dumps.busy_sets.is_empty() && !stale_sets.iter().any(|&x| x);
@@ -4173,7 +4266,7 @@ impl FwClient {
                     _ = self.wait_needed() => {}
                     op = rx.recv() => {
                         if let Some(op) = op {
-                            self.complete(op, &OpResult::Unreachable);
+                            self.fail_unsent_op(op);
                         }
                         continue;
                     }
@@ -4348,7 +4441,7 @@ impl FwClient {
                 && let Some(abs_exp) = op.abs_exp
             {
                 if abs_exp <= now {
-                    self.complete(op, &OpResult::Ok);
+                    self.complete_skipped_replay(op);
                     continue;
                 }
                 op.timeout_s = timeout_s((abs_exp - now).max(1));
@@ -4363,11 +4456,11 @@ impl FwClient {
     fn fail_ops(&self, held: &mut VecDeque<Op>, rx: &mut mpsc::Receiver<Op>) -> usize {
         let mut n = 0usize;
         for op in held.drain(..) {
-            self.complete(op, &OpResult::Unreachable);
+            self.fail_unsent_op(op);
             n += 1;
         }
         while let Ok(op) = rx.try_recv() {
-            self.complete(op, &OpResult::Unreachable);
+            self.fail_unsent_op(op);
             n += 1;
         }
         n
@@ -4478,13 +4571,19 @@ impl Drop for ReconcileBulkGuard {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ReplayProvenance {
+    pending: u32,
+    may_have_applied: bool,
+}
+
 /// Scratch state held under `(shadow, inflight)` across a single `seed_entries` pass.
 struct SeedCtx<'a> {
     sh: &'a mut Shadow,
     inf: &'a mut Flights,
     pending_keys: &'a HashMap<FwKey, u32>,
     revoked_srcs: &'a std::collections::HashSet<IpAddr>,
-    replayed_keys: &'a std::collections::HashSet<FwKey>,
+    replayed_keys: &'a HashMap<FwKey, ReplayProvenance>,
     stored_owners: &'a HashMap<IpAddr, Vec<u64>>,
     resolved_srcs: &'a mut HashMap<IpAddr, Result<Option<Mac>, ()>>,
     now: u64,
@@ -11974,26 +12073,66 @@ mod tests {
         });
         assert_eq!(c.set_seed_state(SetId::P4), SEED_UNSEEDED);
 
-        // 1. An already-expired replay Op is filtered out at fast-path dispatch (never sent).
+        // 1. An already-expired replay Op is filtered out at fast-path dispatch (never sent),
+        //    must NOT confirm a newer unconfirmed entry for the same key, and clears its own
+        //    unseeded replay provenance.
         let now = c.now_s();
+        {
+            let mut sh = c.shadow();
+            sh.upsert(k_allow, 0, Some(now + 120), owner_of("192.168.1.190"), now);
+            sh.unconfirm(&k_allow);
+        }
+        assert!(c.try_begin_unseeded_replay_key(k_allow));
         let mut expired_op = FwClient::op(OpKind::Ensure, k_allow, 60, None);
         expired_op.abs_exp = Some(now);
+        expired_op.pending = Some(c.track_fast_op(k_allow));
         let mut live_op = FwClient::op(OpKind::Ensure, k_dns, 60, None);
         live_op.abs_exp = Some(now + 12);
         let filtered = c.filter_expired_batch(vec![expired_op, live_op]);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].key, k_dns);
         assert!(filtered[0].timeout_s <= 12);
+        assert_eq!(
+            c.unconfirmed_count(),
+            1,
+            "skipping an expired replay op must NOT confirm a newer unconfirmed allow in shadow"
+        );
+        assert_eq!(c.pending_fast_count(SetId::P4), 0);
+        assert!(
+            !c.unseeded_replayed_keys[SetId::P4.index()]
+                .lock()
+                .unwrap()
+                .contains_key(&k_allow),
+            "locally skipped replay op must clear its unseeded provenance"
+        );
+        c.shadow().remove(&k_allow);
 
-        // 2. If a replayed allow wrote to an unseeded set and its shadow entry later expired and
-        //    was pruned, delayed seeding must NOT adopt its residual kernel row as a confirmed DNS
-        //    grant, while an unrelated cached DNS row in the same dump IS adopted.
-        c.note_unseeded_replayed_key(k_allow);
+        // 2. Definite refusal (`busy`) clears replay provenance so a cached DNS row for the key
+        //    can still be adopted; an acked replay (`Ok`) retains provenance so a residual kernel
+        //    row after shadow pruning is NEVER adopted as a confirmed DNS grant.
+        let k_refused = pkey("192.168.1.192", "4.4.19.3");
+        assert!(c.try_begin_unseeded_replay_key(k_refused));
+        let mut refused_op = FwClient::op(OpKind::Ensure, k_refused, 60, None);
+        refused_op.abs_exp = Some(now + 60);
+        c.complete(refused_op, &OpResult::Failed(error_code::BUSY.into()));
+        assert!(
+            !c.unseeded_replayed_keys[SetId::P4.index()]
+                .lock()
+                .unwrap()
+                .contains_key(&k_refused),
+            "definite helper refusal must clear unseeded replay provenance"
+        );
+
+        assert!(c.try_begin_unseeded_replay_key(k_allow));
+        let mut acked_op = FwClient::op(OpKind::Ensure, k_allow, 60, None);
+        acked_op.abs_exp = Some(now + 60);
+        c.complete(acked_op, &OpResult::Ok);
         let now_ms = c.now_ms();
         let dump = SetDump {
             incarnation: Some(1),
             entries: vec![
                 (k_allow, KernelExpiry::FiniteMs(now_ms + 30_000)),
+                (k_refused, KernelExpiry::FiniteMs(now_ms + 90_000)),
                 (k_dns, KernelExpiry::FiniteMs(now_ms + 120_000)),
             ],
         };
@@ -12007,9 +12146,84 @@ mod tests {
             "expired replayed allow must NEVER be adopted as a confirmed DNS grant"
         );
         assert!(
+            c.live_exp(&k_refused).is_some(),
+            "definitely-refused replay key must still allow adopting an existing cached DNS row"
+        );
+        assert!(
             c.live_exp(&k_dns).is_some(),
             "unrelated cached DNS row must still be adopted"
         );
+    }
+
+    #[tokio::test]
+    async fn unseeded_replay_provenance_cap_defers_excess_and_preserves_unrelated_dns_rows() {
+        let f = fake(Duration::ZERO);
+        let (c, _ctl) = client_t(&f.path, |t| {
+            t.seed_wait = Duration::from_secs(2);
+            t.reconnect = (Duration::from_millis(40), Duration::from_millis(80));
+        });
+        assert_eq!(c.set_seed_state(SetId::P4), SEED_UNSEEDED);
+
+        // Fill `unseeded_replayed_keys[P4]` to its cap (`MAX_UNSEEDED_REVOKED_SRCS`), then
+        // store an extra active IP allow that crosses the cap while `P4` is unseeded.
+        let src_ip: IpAddr = "192.168.1.195".parse().unwrap();
+        let mac = [0x02, 0, 0, 0, 19, 5];
+        c.neighbours.replace(&[(src_ip, mac)]);
+        for i in 0..MAX_UNSEEDED_REVOKED_SRCS {
+            let k = FwKey {
+                set: SetId::P4,
+                src: Some(src_ip),
+                dst: IpAddr::V4(std::net::Ipv4Addr::new(
+                    198,
+                    18,
+                    ((i >> 8) & 0xff) as u8,
+                    (i & 0xff) as u8,
+                )),
+            };
+            assert!(c.try_begin_unseeded_replay_key(k));
+        }
+        let k_excess = pkey("192.168.1.195", "198.19.1.1");
+        let k_dns = pkey("192.168.1.196", "8.8.4.4");
+        let mut stored = crate::allows::tests::allow("cap-excess", picket_api::logs::AllowKind::Ip, 300);
+        stored.device = crate::neighbours::format_mac(&mac);
+        stored.target = "198.19.1.1".into();
+        stored.source_addr = src_ip.to_string();
+        stored.addresses = vec![src_ip.to_string()];
+        c.allows.upsert(stored).unwrap();
+
+        c.replay_allows();
+        assert_eq!(
+            c.set_seed_state(SetId::P4),
+            SEED_UNSEEDED,
+            "reaching the unseeded replay provenance cap must NOT revoke set-wide adoption"
+        );
+        assert!(
+            c.replay_deferred[SetId::P4.index()].load(SeqCst),
+            "excess replay past cap must latch replay_deferred for post-seed flush"
+        );
+        assert!(
+            c.live_exp(&k_excess).is_none(),
+            "excess allow stays deferred until P4 leaves SEED_UNSEEDED"
+        );
+
+        // Seeding P4 still adopts the unrelated cached DNS row, then immediately flushes the
+        // deferred excess allow once `shadow` drops!
+        let now_ms = c.now_ms();
+        let dump = SetDump {
+            incarnation: Some(1),
+            entries: vec![(k_dns, KernelExpiry::FiniteMs(now_ms + 120_000))],
+        };
+        assert!(c.seed_entries(SetId::P4, &dump, c.repairs(SetId::P4)));
+        assert_eq!(c.set_seed_state(SetId::P4), SEED_READY);
+        assert!(
+            c.live_exp(&k_dns).is_some(),
+            "unrelated cached DNS row must survive replay provenance cap and be adopted"
+        );
+        assert!(
+            c.live_exp(&k_excess).is_some(),
+            "deferred excess allow must be replayed automatically right after seeding"
+        );
+        assert!(!c.replay_deferred[SetId::P4.index()].load(SeqCst));
     }
 
     #[tokio::test]
@@ -12021,25 +12235,45 @@ mod tests {
             src: None,
             dst: "8.8.20.1".parse().unwrap(),
         };
-        {
-            let mut st = f.st();
-            st.dump.insert(sets::PICKET4.into(), vec![k_p4.entry(240)]);
-            st.dump.insert(sets::PICKET_G4.into(), vec![k_g4.entry(240)]);
-        }
         let (c, _ctl) = client_t(&f.path, |t| {
             t.seed_wait = Duration::from_secs(2);
             t.reconnect = (Duration::from_millis(40), Duration::from_millis(80));
         });
         c.prepare(&cfg(1000)).await.unwrap();
-        assert!(until(Duration::from_secs(3), || c.seeded.load(Relaxed)).await);
+        assert!(
+            until(Duration::from_secs(3), || {
+                c.seeded.load(Relaxed) && c.fast_up.load(Relaxed)
+            })
+            .await
+        );
 
-        // Hold all fast-queue permits so `P4`'s correction plan blocks waiting in `reserve_many`.
-        let held = c.fast_tx.reserve_many(c.fast_tx.max_capacity()).await.unwrap();
-        c.reconcile_bulk_active[SetId::P4.index()].store(true, SeqCst);
+        // Create real drift on `P4` (live seeded shadow entry missing from kernel dump) and pause
+        // the fake helper's `ensure` ack so pass 1 spawns a real `send_bulk` holding `ReconcileBulkGuard`.
+        let now = c.now_s();
+        {
+            let mut sh = c.shadow();
+            sh.upsert_dns(k_p4, now + 240, owner_of("192.168.1.200"), None, now);
+            sh.mark_seeded(&k_p4);
+        }
+        let pause = Arc::new(Notify::new());
+        f.st().pause_ensure = Some(Arc::clone(&pause));
 
-        // Reconcile pass over `[P4, G4]` must skip `P4` (busy) without spawning a second plan,
-        // while `G4` still dumps normally and stays completely independent.
         let mut conn = Conn::connect(&f.path, Duration::from_secs(2)).await.unwrap();
+        let retry1 = c.reconcile_sets(&mut conn, &[SetId::P4], false).await.unwrap();
+        assert!(retry1.is_empty(), "{retry1:?}");
+        assert!(
+            until(Duration::from_secs(3), || {
+                f.st().ensured.iter().any(|e| e.dst == k_p4.dst)
+                    && c.reconcile_bulk_active[SetId::P4.index()].load(SeqCst)
+            })
+            .await,
+            "pass 1 must start a real paused correction plan for P4"
+        );
+
+        // Add real unknown drift on sibling `G4`: pass 2 over `[P4, G4]` must skip busy `P4`
+        // without spawning a second correction plan, while `G4` dumps and queues its own real
+        // `Delete(k_g4)` independently!
+        f.st().dump.insert(sets::PICKET_G4.into(), vec![k_g4.entry(240)]);
         let before_p4 = f
             .st()
             .dump_sets
@@ -12052,7 +12286,7 @@ mod tests {
             .iter()
             .filter(|s| s.as_str() == sets::PICKET_G4)
             .count();
-        let retry = c
+        let retry2 = c
             .reconcile_sets(&mut conn, &[SetId::P4, SetId::G4], false)
             .await
             .unwrap();
@@ -12078,11 +12312,45 @@ mod tests {
             "healthy sibling set must reconcile independently"
         );
         assert!(
-            retry.contains(&SetId::P4),
+            retry2.contains(&SetId::P4),
             "busy set stays scheduled for bounded retry"
         );
+        assert!(
+            until(Duration::from_secs(3), || c.pending_fast_count(SetId::G4) > 0).await,
+            "sibling G4 must enqueue its own correction delete while P4 is busy"
+        );
 
-        c.reconcile_bulk_active[SetId::P4.index()].store(false, SeqCst);
-        drop(held);
+        // Release P4's paused ensure: both plans finish, guards clear, no duplicate P4 ensure was
+        // sent, G4's unknown entry is deleted, and pass 3 dumps P4 again cleanly!
+        pause.notify_waiters();
+        assert!(
+            until(Duration::from_secs(3), || {
+                !c.reconcile_bulk_active[SetId::P4.index()].load(SeqCst)
+                    && !c.reconcile_bulk_active[SetId::G4.index()].load(SeqCst)
+                    && f.st().deleted.iter().any(|e| e.dst == k_g4.dst)
+            })
+            .await,
+            "both correction plans must finish and clear their single-flight guards"
+        );
+        assert_eq!(
+            f.st().ensured.iter().filter(|e| e.dst == k_p4.dst).count(),
+            1,
+            "busy P4 must never receive a duplicate overlapping correction ensure"
+        );
+
+        f.st().dump.insert(sets::PICKET4.into(), vec![k_p4.entry(240)]);
+        let retry3 = c.reconcile_sets(&mut conn, &[SetId::P4], false).await.unwrap();
+        assert!(retry3.is_empty(), "{retry3:?}");
+        let final_p4 = f
+            .st()
+            .dump_sets
+            .iter()
+            .filter(|s| s.as_str() == sets::PICKET4)
+            .count();
+        assert_eq!(
+            final_p4,
+            before_p4 + 1,
+            "P4 must dump again normally once its correction plan finishes"
+        );
     }
 }

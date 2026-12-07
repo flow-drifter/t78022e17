@@ -103,6 +103,20 @@ async fn wait_stable_incarnation(h: &H, set: &str, prev: u64) -> u64 {
     panic!("timed out waiting for stable replacement of {set}: prev={prev}, cur={cur}");
 }
 
+async fn wait_repaired_published(h: &H, prev_seq: u64) {
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < dl {
+        if h.shared.repaired_seq() > prev_seq {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!(
+        "timed out waiting for rules_repaired publication: prev={prev_seq}, cur={}",
+        h.shared.repaired_seq()
+    );
+}
+
 async fn wait_unread_bytes(stream: &UnixStream, min_bytes: u64) {
     let dl = tokio::time::Instant::now() + Duration::from_secs(3);
     while tokio::time::Instant::now() < dl {
@@ -1350,11 +1364,11 @@ async fn dump_recreation_during_capture_flushes_rules_repaired_and_rejects_stale
         .unwrap();
 
     // Destroy `picket4` and trigger the engine to recreate it and publish `rules_repaired`.
+    let rep0 = h.shared.repaired_seq();
     h.b.destroy_behind_back(sets::PICKET4);
     h.engine.send(Cmd::Trigger).unwrap();
     let inc1 = wait_stable_incarnation(&h, sets::PICKET4, inc0).await;
-    // Give engine a beat to finish publishing `rules_repaired` to subscriber mailboxes.
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    wait_repaired_published(&h, rep0).await;
 
     gate.release();
 
@@ -1394,10 +1408,11 @@ async fn dump_recreation_during_capture_flushes_rules_repaired_and_rejects_stale
     assert!(p1["data"]["sampled_at_ms"].as_u64().is_some());
     let cur = p1["data"]["next_cursor"].as_str().unwrap().to_string();
 
+    let rep1 = h.shared.repaired_seq();
     h.b.destroy_behind_back(sets::PICKET4);
     h.engine.send(Cmd::Trigger).unwrap();
     let inc2 = wait_stable_incarnation(&h, sets::PICKET4, inc1).await;
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    wait_repaired_published(&h, rep1).await;
 
     let p2_id = edge
         .send("dump", json!({"set": sets::PICKET4, "limit": 2, "cursor": cur}))
@@ -1960,9 +1975,10 @@ async fn dump_no_set_preserves_incarnation_and_intervening_recreation_returns_cu
         .await
         .unwrap();
 
+    let rep0 = h.shared.repaired_seq();
     h.engine.send(Cmd::Trigger).unwrap();
     let inc1 = wait_stable_incarnation(&h, sets::PICKET4, inc0).await;
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    wait_repaired_published(&h, rep0).await;
 
     gate.release();
     let f1 = c.recv().await.expect("rules_repaired before cursor_expired");
