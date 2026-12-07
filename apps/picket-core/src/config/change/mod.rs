@@ -134,6 +134,10 @@ pub struct Outcome {
     #[serde(skip)]
     #[schemars(skip)]
     pub build_delta: Option<BuildDelta>,
+    /// Monotonic configuration generation published by this write for [`crate::edges::effects::fill`].
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub config_generation: Option<u64>,
 }
 
 /// Changed bundles and their new compiler definition hashes computed once from a configuration
@@ -160,6 +164,11 @@ pub struct Effects {
     /// observed this save rather than a prior attempt of a reusable definition hash.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub build_revisions: BTreeMap<String, String>,
+    /// Monotonic configuration generation committed by this write when known, allowing rollout
+    /// tracking to accept a causally newer edge configuration that incorporates this save if a
+    /// later write supersedes `edge_configs` before publication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_generation: Option<u64>,
     /// For each edge whose rendered configuration object (`config_id`) changes in this write, the
     /// target `config_id` produced by this write so callers can wait for this exact configuration
     /// rather than any configuration newer than a cached baseline (empty on bundle-only saves).
@@ -752,6 +761,7 @@ fn apply_kind<H: Handler>(
         set_off,
         build_revisions,
         build_delta,
+        config_generation: None,
     })
 }
 

@@ -1763,6 +1763,15 @@ pub struct EdgeStatusView {
     pub conditions: Vec<Value>,
     /// The config core serves the edge now (its id: what the edge reports running).
     pub config: Option<String>,
+    /// Highest configuration generation incorporated in `config` (null before first render).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_generation: Option<u64>,
+    /// Why core's latest render held a newer configuration back for this edge, if held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_held: Option<crate::edges::publish::Held>,
+    /// Configuration generation at which `config_held` was evaluated (when `config_held` is set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_held_generation: Option<u64>,
     /// When core first published that config.
     pub config_published_at: Option<String>,
     /// The manifest core serves the edge now: the config, envelope, targets and requests it
@@ -1815,7 +1824,7 @@ pub async fn view(state: &SharedState, edge: &str) -> CoreResult<EdgeStatusView>
     let live = state.edges.hub.live(edge);
     let now = Timestamp::now();
     let current = crate::edges::interfaces::current(&live);
-    let published = state.edges.publisher.current(edge);
+    let (published, decision) = state.edges.publisher.served(edge);
     let (e1, applied) = (edge.to_string(), live.applied.clone());
     let offered = state.edges.releases.offer().map(|o| o.version);
     let (named, requests, events) = state
@@ -1947,6 +1956,9 @@ pub async fn view(state: &SharedState, edge: &str) -> CoreResult<EdgeStatusView>
             .filter_map(|c| serde_json::to_value(c).ok())
             .collect(),
         config: published.as_ref().map(|p| p.config_id.clone()),
+        config_generation: published.as_ref().and_then(|p| p.config_generation),
+        config_held: decision.held.clone(),
+        config_held_generation: decision.held.as_ref().and(decision.held_generation),
         config_published_at: published.as_ref().map(|p| p.config_published_at.clone()),
         manifest: published.as_ref().map(|p| p.id.clone()),
         manifest_published_at: published.as_ref().map(|p| p.published_at.clone()),

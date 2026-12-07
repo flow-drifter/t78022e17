@@ -4105,6 +4105,9 @@ async fn review_regressions_upgrade_continuity_dropped_build_now_and_retry_owner
     let target_cfg_id = edge_cfg_body["effects"]["edge_configs"][&e1_id]
         .as_str()
         .expect("edge-config save must report exact target config_id for e1");
+    let target_cfg_gen = edge_cfg_body["effects"]["config_generation"]
+        .as_u64()
+        .expect("edge-config save must report monotonic config_generation");
     c.state.edges.publisher.render(&c.state, None).await.unwrap();
     assert_eq!(
         c.state
@@ -4117,6 +4120,14 @@ async fn review_regressions_upgrade_continuity_dropped_build_now_and_retry_owner
             .as_str(),
         target_cfg_id,
         "effects.edge_configs[e1] must match the exact rendered config_id"
+    );
+    let (edge_st_code, edge_st_body) = get(&c, &format!("/edges/{e1_id}/status")).await;
+    assert_eq!(edge_st_code, reqwest::StatusCode::OK, "{edge_st_body}");
+    assert!(
+        edge_st_body["config_generation"]
+            .as_u64()
+            .is_some_and(|g| g >= target_cfg_gen),
+        "edge status must expose published config_generation >= {target_cfg_gen}: {edge_st_body}"
     );
 
     // 2. Dropped HTTP `POST /bundles/b-ref/build` on a non-edge bundle still dispatches once its
@@ -4509,7 +4520,8 @@ async fn review_regressions_all_hot_dry_run_preset_attach_and_legacy_alert_purpo
         !due_after_bounce.iter().any(|id| id == "b-always-hot"),
         "always-hot bundle with no dry-run row must stay skipped: {due_after_bounce:?}"
     );
-    let (_, st_hidden) = get(&c, "/bundles/b-pending-cold/status").await;
+    let (st_hidden_code, st_hidden) = get(&c, "/bundles/b-pending-cold/status").await;
+    assert_eq!(st_hidden_code, reqwest::StatusCode::OK, "{st_hidden}");
     assert!(
         st_hidden["dry_run"].is_null(),
         "stale older-sequence dry run stays hidden until replaced: {st_hidden}"
@@ -4518,7 +4530,8 @@ async fn review_regressions_all_hot_dry_run_preset_attach_and_legacy_alert_purpo
         .await
         .unwrap();
     assert_eq!(refreshed_run.status, "done");
-    let (_, st_refreshed) = get(&c, "/bundles/b-pending-cold/status").await;
+    let (st_refreshed_code, st_refreshed) = get(&c, "/bundles/b-pending-cold/status").await;
+    assert_eq!(st_refreshed_code, reqwest::StatusCode::OK, "{st_refreshed}");
     assert_eq!(
         st_refreshed["dry_run"]["status"], "done",
         "fresh dry run restores visible report after A -> B -> A bounce: {st_refreshed}"

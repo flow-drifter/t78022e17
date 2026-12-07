@@ -2307,6 +2307,7 @@ fn unchanged_provider(p: &FeedProviderDef) -> crate::config::Outcome {
         set_off: vec![],
         build_revisions: Default::default(),
         build_delta: None,
+        config_generation: None,
     }
 }
 

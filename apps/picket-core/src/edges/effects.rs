@@ -107,6 +107,7 @@ pub async fn of_with_builds(
         builds,
         build_definitions,
         build_revisions: BTreeMap::new(),
+        config_generation: None,
         edge_configs,
         edges,
         none,
@@ -118,6 +119,7 @@ pub async fn of_with_builds(
 pub async fn fill(state: &SharedState, mut out: Outcome) -> Outcome {
     let delta = out.build_delta.take();
     let build_revisions = std::mem::take(&mut out.build_revisions);
+    let config_generation = out.config_generation.take();
     if let Some(m) = out.models.take() {
         match of_with_builds(state, &m.0, &m.1, delta).await {
             Ok(mut e) => {
@@ -126,6 +128,7 @@ pub async fn fill(state: &SharedState, mut out: Outcome) -> Outcome {
                         e.build_revisions.insert(id.clone(), rev.clone());
                     }
                 }
+                e.config_generation = config_generation;
                 out.effects = Some(e);
             }
             Err(e) => {

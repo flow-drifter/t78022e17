@@ -4461,6 +4461,18 @@ export interface components {
             conditions: unknown[];
             /** @description The config core serves the edge now (its id: what the edge reports running). */
             config?: string | null;
+            /**
+             * Format: uint64
+             * @description Highest configuration generation incorporated in `config` (null before first render).
+             */
+            config_generation?: number | null;
+            /** @description Why core's latest render held a newer configuration back for this edge, if held. */
+            config_held?: components["schemas"]["EdgeConfigHeld"] | null;
+            /**
+             * Format: uint64
+             * @description Configuration generation at which `config_held` was evaluated (when `config_held` is set).
+             */
+            config_held_generation?: number | null;
             /** @description When core first published that config. */
             config_published_at?: string | null;
             edge: string;
@@ -4690,6 +4702,13 @@ export interface components {
              *     and tiers, the action, the limits): each is built again before its edges get it.
              */
             builds: string[];
+            /**
+             * Format: uint64
+             * @description Monotonic configuration generation committed by this write when known, allowing rollout
+             *     tracking to accept a causally newer edge configuration that incorporates this save if a
+             *     later write supersedes `edge_configs` before publication.
+             */
+            config_generation?: number | null;
             /**
              * @description For each edge whose rendered configuration object (`config_id`) changes in this write, the
              *     target `config_id` produced by this write so callers can wait for this exact configuration

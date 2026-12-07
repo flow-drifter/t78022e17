@@ -624,6 +624,81 @@ describe("following a change", () => {
     expect(renderHook(() => useFollowClock(null, false)).result.current).toEqual({ interval: undefined, late: false, stopped: false });
     expect(renderHook(() => useFollowClock(follow(), true)).result.current).toEqual({ interval: undefined, late: false, stopped: false });
   });
+
+  it("handles superseded configurations via config_generation and surfaces Core hold dispositions", () => {
+    const f: Follow = {
+      ...follow({ e1: "cfg-a" }),
+      effects: {
+        builds: [],
+        config_generation: 10,
+        edge_configs: { e1: "cfg-c" },
+        edges: ["e1"],
+        none: false,
+      },
+    };
+    const edgeStatuses = (
+      cfg: Named,
+      extra: Pick<EdgeStatusView, "config_generation" | "config_held" | "config_held_generation">,
+    ): EdgeStatuses => ({
+      edges: [edge("e1")],
+      statuses: new Map([["e1", { ...status({ config: cfg }), ...extra }]]),
+      loading: false,
+      unread: [],
+      error: null,
+    });
+
+    // Pre-save config B (gen 9 < 10) is rejected as still waiting.
+    const preSave = configRollout(edgeStatuses({ id: "cfg-b", named_at: before, active_at: before }, { config_generation: 9 }), f);
+    expect(preSave[0]).toMatchObject({ state: "unconfirmed" });
+    expect(rolloutSettled(preSave)).toBe(false);
+
+    // A stale hold from gen 9 (< 10) must NOT fail a newer save (e.g. raising budgets to clear the hold).
+    const staleHold = configRollout(
+      edgeStatuses(
+        { id: "cfg-b", named_at: before, active_at: before },
+        {
+          config_generation: 9,
+          config_held: { reason: "over_budget", message: "Bundle b doesn't fit." },
+          config_held_generation: 9,
+        },
+      ),
+      f,
+    );
+    expect(staleHold[0]).toMatchObject({ state: "unconfirmed" });
+
+    // A hold evaluated at gen 10 (>= 10) surfaces Core's exact hold message and settles the wait as failed.
+    const activeHold = configRollout(
+      edgeStatuses(
+        { id: "cfg-b", named_at: before, active_at: before },
+        {
+          config_generation: 9,
+          config_held: { reason: "over_budget", message: "Bundle b doesn't fit." },
+          config_held_generation: 10,
+        },
+      ),
+      f,
+    );
+    expect(activeHold[0]).toMatchObject({ state: "failed", reason: "Bundle b doesn't fit." });
+    expect(rolloutSettled(activeHold)).toBe(true);
+
+    // Later save D (gen 11 >= 10) supersedes C: pending while activating, then settles applied once D applies.
+    const supersededPending = configRollout(
+      edgeStatuses({ id: "cfg-d", named_at: after, active_at: null, state: "pending", reason: "activating" }, { config_generation: 11 }),
+      f,
+    );
+    expect(supersededPending[0]).toMatchObject({ state: "pending" });
+    expect(rolloutSettled(supersededPending)).toBe(false);
+
+    const supersededApplied = configRollout(
+      edgeStatuses({ id: "cfg-d", named_at: after, active_at: after }, { config_generation: 11 }),
+      f,
+    );
+    expect(supersededApplied[0]).toMatchObject({
+      state: "applied",
+      reason: "Superseded by a newer configuration that includes this change.",
+    });
+    expect(rolloutSettled(supersededApplied)).toBe(true);
+  });
 });
 
 describe("what one edge was served and what it runs", () => {

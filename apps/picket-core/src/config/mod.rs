@@ -298,6 +298,19 @@ impl ConfigStore {
         self.generation.subscribe()
     }
 
+    /// Current monotonic configuration generation published by this store.
+    pub fn generation(&self) -> u64 {
+        *self.generation.borrow()
+    }
+
+    /// Loads the whole model paired with a lower-bound configuration generation that the model
+    /// snapshot is guaranteed to include (read before the SQLite snapshot starts).
+    pub async fn model_with_generation(&self) -> CoreResult<(Model, u64)> {
+        let generation = self.generation();
+        let model = self.model().await?;
+        Ok((model, generation))
+    }
+
     /// What the writer publishes after a commit (it outlives the caller's future).
     fn publisher(&self) -> Publisher {
         Publisher {
@@ -429,7 +442,8 @@ impl ConfigStore {
                 let after = store::load_selected(&tx, None, &modules).map_err(CoreError::Other)?;
                 let read = read(&tx, &out)?;
                 tx.commit()?;
-                p.publish(c, None);
+                let config_gen = p.publish(c, None);
+                out.config_generation = Some(config_gen);
                 out.models = Some(std::sync::Arc::new((before, after)));
                 Ok::<_, CoreError>((out, read))
             })
@@ -667,16 +681,16 @@ impl Publisher {
     /// Publishes a commit: the new settings (when they changed), the shared references read
     /// again from `c` (an edit to an upstream or a group changes what a reference resolves to,
     /// whatever entity the commit touched), then the next generation.
-    fn publish(&self, c: &rusqlite::Connection, settings: Option<Settings>) {
-        self.publish_read(c, settings.map(Ok));
+    fn publish(&self, c: &rusqlite::Connection, settings: Option<Settings>) -> u64 {
+        self.publish_read(c, settings.map(Ok))
     }
 
     /// [`Publisher::publish`] with the settings as read after the commit: one that can't be read
     /// fails closed with the references, so the runtime never pairs the commit's references with
     /// the settings from before it; both are read again in the background ([`RefsRetry`]).
-    fn publish_read(&self, c: &rusqlite::Connection, settings: Option<anyhow::Result<Settings>>) {
+    fn publish_read(&self, c: &rusqlite::Connection, settings: Option<anyhow::Result<Settings>>) -> u64 {
         self.run_hook(c);
-        self.publish_after_hook(c, settings);
+        self.publish_after_hook(c, settings)
     }
 
     /// The commit hook ([`ConfigStore::on_commit`]), once per publication and first: ahead of
@@ -689,7 +703,11 @@ impl Publisher {
     }
 
     /// [`Publisher::publish_read`] once [`Publisher::run_hook`] has run.
-    fn publish_after_hook(&self, c: &rusqlite::Connection, settings: Option<anyhow::Result<Settings>>) {
+    fn publish_after_hook(
+        &self,
+        c: &rusqlite::Connection,
+        settings: Option<anyhow::Result<Settings>>,
+    ) -> u64 {
         // Unread references mean an earlier publication failed to read them or its settings: the
         // settings running may be older than what is committed, so this one reads them too
         // rather than pairing the committed references with them.
@@ -721,7 +739,12 @@ impl Publisher {
                     .start(self.db.clone(), self.refs.clone(), self.generation.clone());
             }
         }
-        self.generation.send_modify(|g| *g = g.wrapping_add(1));
+        let mut next = 0;
+        self.generation.send_modify(|g| {
+            *g = g.wrapping_add(1);
+            next = *g;
+        });
+        next
     }
 }
 

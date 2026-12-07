@@ -106,6 +106,9 @@ pub struct Published {
     pub config_bytes: Bytes,
     /// When core first published the config (`edge_configs.published_at`).
     pub config_published_at: String,
+    /// Highest configuration generation incorporated in `config_id` (`None` before first render
+    /// after startup, and never advanced while a newer configuration is held back).
+    pub config_generation: Option<u64>,
     pub config: Arc<EdgeConfig>,
     /// The envelope the manifest names: `None` when the config needs no secret, or the edge
     /// hasn't reported its key yet.
@@ -212,6 +215,8 @@ struct Candidate {
     manifest_id: String,
     envelope: Option<Arc<Sealed>>,
     waiting_for_key: bool,
+    /// Configuration generation incorporated in `r.config_id` (`None` if held on an older restored config).
+    config_generation: Option<u64>,
     /// Swapped in with the manifest, after the commit ([`Served`]).
     decision: Decision,
 }
@@ -259,6 +264,8 @@ pub struct KeptBundle {
 pub struct Decision {
     /// Set while core keeps serving the edge an older config.
     pub held: Option<Held>,
+    /// Configuration generation at which `held` was evaluated (when `held` is set).
+    pub held_generation: Option<u64>,
     /// Bundles its budgets keep on an older version or out (bundles.md §2 Budget).
     pub kept: Vec<KeptBundle>,
 }
@@ -297,7 +304,7 @@ impl Decision {
     /// The budgets' decision for an edge. While it holds, an edge core serves keeps its config
     /// and targets, and its secrets, release offer and requests still go out (decision record
     /// 0131); an edge core serves nothing yet waits for its first manifest.
-    fn of_budget(has_current: bool, r: &crate::compiler::budget::Resolved) -> Self {
+    fn of_budget(has_current: bool, r: &crate::compiler::budget::Resolved, model_gen: u64) -> Self {
         let still = if has_current {
             " Secrets and requests still go out."
         } else {
@@ -338,7 +345,12 @@ impl Decision {
                 wanted: wanted.clone(),
             })
             .collect();
-        Decision { held, kept }
+        let held_generation = held.as_ref().map(|_| model_gen);
+        Decision {
+            held,
+            held_generation,
+            kept,
+        }
     }
 }
 
@@ -619,7 +631,7 @@ impl Publisher {
     /// failures loading shared inputs or committing the publication still fail the whole pass.
     pub async fn render(&self, state: &SharedState, only: Option<BTreeSet<String>>) -> CoreResult<()> {
         let _serial = self.render_lock.lock().await;
-        let model = state.config.model().await?;
+        let (model, model_gen) = state.config.model_with_generation().await?;
         let shared = SharedInputs::load(state, &model).await?;
         let mut failed = None;
         let mut changed: Vec<Candidate> = Vec::new();
@@ -673,7 +685,7 @@ impl Publisher {
             }
             rebase_sets.extend(resolved.rebase_sets.iter().cloned());
             es.bundle_heads = resolved.heads.clone();
-            let decision = Decision::of_budget(current.is_some(), &resolved);
+            let decision = Decision::of_budget(current.is_some(), &resolved, model_gen);
             budgets.push((edge.clone(), resolved));
             let rendered = match (&decision.held, current.as_ref()) {
                 // Over its budgets (a bundle new to the edge, or the verdict directories): its
@@ -689,11 +701,23 @@ impl Publisher {
             };
             // A request is retired only with a candidate that is served: one held back keeps the
             // manifest that still carries it.
+            let cand_config_gen = if decision.held.is_some() {
+                current.as_deref().and_then(|p| p.config_generation)
+            } else {
+                Some(model_gen)
+            };
             let built = match rendered {
                 Ok(r) => {
                     let retiring: Vec<_> = r.retire.iter().map(|x| (edge.clone(), x.clone())).collect();
-                    candidate(edge, r, &shared, current.as_deref(), decision.clone())
-                        .inspect(|_| retire.extend(retiring))
+                    candidate(
+                        edge,
+                        r,
+                        &shared,
+                        current.as_deref(),
+                        cand_config_gen,
+                        decision.clone(),
+                    )
+                    .inspect(|_| retire.extend(retiring))
                 }
                 Err(e) => Err(e),
             };
@@ -707,6 +731,7 @@ impl Publisher {
                             edge,
                             Decision {
                                 held: Some(held),
+                                held_generation: Some(model_gen),
                                 ..decision
                             },
                         );
@@ -720,8 +745,12 @@ impl Publisher {
                 },
             };
             if let Some(p) = current.filter(|p| p.id == cand.manifest_id) {
-                // The same manifest; what it lacks may be known better now (one read back at start).
+                // The same manifest; what it lacks may be known better now (one read back at start),
+                // and a non-held render confirms the served config already incorporates `model_gen`.
                 let r = &cand.r;
+                let next_gen = cand.config_generation.map_or(p.config_generation, |g| {
+                    Some(p.config_generation.map_or(g, |cur| cur.max(g)))
+                });
                 let now = (
                     &r.missing_heads,
                     &r.missing_verdict_sets,
@@ -729,6 +758,7 @@ impl Publisher {
                     &r.unavailable_secrets,
                     &r.secrets,
                     cand.waiting_for_key,
+                    next_gen,
                 );
                 let was = (
                     &p.missing_heads,
@@ -737,6 +767,7 @@ impl Publisher {
                     &p.unavailable_secrets,
                     &p.wanted_secrets,
                     p.waiting_for_key,
+                    p.config_generation,
                 );
                 if let Ok(mut cur) = self.current.lock() {
                     if now != was {
@@ -747,6 +778,7 @@ impl Publisher {
                         q.unavailable_secrets.clone_from(&r.unavailable_secrets);
                         q.wanted_secrets.clone_from(&r.secrets);
                         q.waiting_for_key = cand.waiting_for_key;
+                        q.config_generation = next_gen;
                         cur.objects.insert(edge.clone(), Arc::new(q));
                     }
                     cur.decisions.insert(edge.clone(), cand.decision);
@@ -819,6 +851,7 @@ impl Publisher {
                         manifest_id,
                         envelope,
                         waiting_for_key,
+                        config_generation,
                         decision,
                     } = cand;
                     let body = String::from_utf8(r.config_bytes.clone())
@@ -859,6 +892,7 @@ impl Publisher {
                         config_id: r.config_id,
                         config_bytes: Bytes::from(r.config_bytes),
                         config_published_at,
+                        config_generation,
                         config: Arc::new(r.config),
                         envelope,
                         wanted_secrets: r.secrets,
@@ -989,6 +1023,7 @@ fn candidate(
     mut r: Rendered,
     shared: &SharedInputs,
     current: Option<&Published>,
+    config_generation: Option<u64>,
     decision: Decision,
 ) -> Result<Candidate, RenderError> {
     let too_large = |reason: String| RenderError::TooLarge {
@@ -1029,6 +1064,7 @@ fn candidate(
         manifest_id,
         envelope,
         waiting_for_key,
+        config_generation,
         decision,
     })
 }
@@ -1142,6 +1178,7 @@ fn load_published(c: &Connection, edge: &str) -> Result<Option<Published>, Strin
         config_id: picket_api::ids::object_id(config_body.as_bytes()),
         config_bytes: Bytes::from(config_body.into_bytes()),
         config_published_at,
+        config_generation: None,
         config: Arc::new(config),
         wanted_secrets: envelope.as_ref().map(|e| e.revisions.clone()).unwrap_or_default(),
         envelope,

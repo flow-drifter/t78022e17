@@ -4379,6 +4379,35 @@
               "null"
             ]
           },
+          "config_generation": {
+            "description": "Highest configuration generation incorporated in `config` (null before first render).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "config_held": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EdgeConfigHeld"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why core's latest render held a newer configuration back for this edge, if held."
+          },
+          "config_held_generation": {
+            "description": "Configuration generation at which `config_held` was evaluated (when `config_held` is set).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "config_published_at": {
             "description": "When core first published that config.",
             "type": [
@@ -4796,6 +4825,15 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "config_generation": {
+            "description": "Monotonic configuration generation committed by this write when known, allowing rollout\ntracking to accept a causally newer edge configuration that incorporates this save if a\nlater write supersedes `edge_configs` before publication.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "edge_configs": {
             "additionalProperties": {

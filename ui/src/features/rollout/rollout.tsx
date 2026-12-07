@@ -112,17 +112,46 @@ export function followConfigChange(key: string, what: string, before: EdgeStatus
   return startFollow(key, { what, baseline: configBaseline(before), pendingWrite: true, ...extra });
 }
 
-/** Whether the configuration core names for an edge now matches or supersedes the followed save. */
-function isNewConfig(follow: Follow, edge: string, item: RolloutItem): boolean {
+/** How the configuration core names for an edge relates to the followed save. */
+function configRelation(follow: Follow, edge: string, item: RolloutItem, status: EdgeStatusView): "exact" | "superseded" | "waiting" {
   // When core reported the exact configuration id produced by this save, confirm that exact id
-  // so a pre-existing newer config (e.g. baseline A, live B, saved C) is never accepted for C.
+  // OR a causally newer published configuration whose generation incorporates this save (so a
+  // later save D that supersedes C before publication settles when D applies, while an older
+  // pre-save configuration B is still rejected).
   const targetConfig = follow.effects?.edge_configs?.[edge];
-  if (targetConfig) return item.published === targetConfig;
+  if (targetConfig) {
+    if (item.published === targetConfig) return "exact";
+    const targetGen = follow.effects?.config_generation;
+    const publishedGen = status.config_generation;
+    if (
+      typeof targetGen === "number" &&
+      typeof publishedGen === "number" &&
+      publishedGen >= targetGen &&
+      !status.config_held
+    ) {
+      return "superseded";
+    }
+    return "waiting";
+  }
   // Known before the save: any other configuration is the new one. Not read by then (the save
   // came before the rollout did): a configuration published after the save is.
-  if (follow.baseline?.has(edge)) return follow.baseline.get(edge) !== item.published;
+  if (follow.baseline?.has(edge)) {
+    return follow.baseline.get(edge) !== item.published ? "exact" : "waiting";
+  }
   const at = Date.parse(item.published_at);
-  return Number.isFinite(at) && at >= follow.since - 2_000;
+  return Number.isFinite(at) && at >= follow.since - 2_000 ? "exact" : "waiting";
+}
+
+/** Core's hold reason for `edge` when evaluated at or after `follow`'s configuration generation. */
+function heldForFollow(follow: Follow, status: EdgeStatusView) {
+  const held = status.config_held;
+  if (!held) return null;
+  const targetGen = follow.effects?.config_generation;
+  const heldGen = status.config_held_generation;
+  if (typeof targetGen === "number" && typeof heldGen === "number" && heldGen < targetGen) {
+    return null;
+  }
+  return held;
 }
 
 /**
@@ -140,9 +169,15 @@ export function configRollout(s: EdgeStatuses, follow?: Follow | null, late = fa
     if (!status) return { ...base, state: "unconfirmed", reason: s.unread.includes(id) ? "Its status could not be read." : "Reading its status…" };
     const st = rolloutOfStatus(status);
     if (follow?.effects && !follow.effects.edges.includes(id)) return { ...base, state: "applied", reason: "Not affected: this change leaves its configuration as it is." };
+    const held = follow ? heldForFollow(follow, status) : null;
     const c = st.config;
-    if (!c?.published) return { ...base, state: "unconfirmed", offline: !st.online, reason: "Core has not published a configuration to this edge." };
-    if (follow && !isNewConfig(follow, id, c)) {
+    if (!c?.published) {
+      if (held) return { ...base, state: "failed", offline: !st.online, reason: held.message };
+      return { ...base, state: "unconfirmed", offline: !st.online, reason: "Core has not published a configuration to this edge." };
+    }
+    const relation = follow ? configRelation(follow, id, c, status) : "exact";
+    if (follow && relation === "waiting") {
+      if (held) return { ...base, state: "failed", offline: !st.online, reason: held.message };
       return {
         ...base,
         state: "unconfirmed",
@@ -155,7 +190,11 @@ export function configRollout(s: EdgeStatuses, follow?: Follow | null, late = fa
               : "Waiting for core to publish the new configuration to this edge…",
       };
     }
-    return { ...base, ...itemRollout(c, st) };
+    const out = itemRollout(c, st);
+    if (relation === "superseded" && out.state === "applied") {
+      return { ...base, ...out, reason: "Superseded by a newer configuration that includes this change." };
+    }
+    return { ...base, ...out };
   });
 }
 
