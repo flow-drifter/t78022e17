@@ -2986,6 +2986,61 @@ pub fn trial_results(
     trial_results_capped(store, profile, bundle, scope, device, log, TRIAL_CAPS)
 }
 
+fn trial_partition_rows(
+    store: &LogStore,
+    hour: Timestamp,
+    p: &Partition,
+    scope: &Scope,
+    target: (&str, &str, Option<&str>),
+    row_limit: i64,
+) -> Result<(i64, Vec<TrialMatchRow>)> {
+    let (profile, bundle, device) = target;
+    let dev_key = device.map(str::to_string);
+    if super::record::prev_pre_epoch_hour(hour).is_some() {
+        return trial_partition_dedup_rows(
+            store,
+            hour,
+            p,
+            scope,
+            profile,
+            bundle,
+            dev_key.as_deref(),
+            row_limit,
+        );
+    }
+    let from = crate::util::ts(&scope.from);
+    let to = crate::util::ts(&scope.to);
+    let mut args: Vec<&dyn rusqlite::ToSql> = vec![&from, &to, &profile, &bundle];
+    let mut filter = String::from(
+        " FROM would_blocks w
+         JOIN events e ON e.edge_id = w.edge_id AND e.boot = w.boot AND e.seq = w.seq
+         WHERE e.ts >= ?1 AND e.ts <= ?2 AND e.profile = ?3 AND w.bundle_id = ?4",
+    );
+    if let Some(e) = &scope.edge {
+        args.push(e);
+        filter.push_str(&format!(" AND e.edge_id = ?{}", args.len()));
+    }
+    // A-19: one device's share, by the key `/devices` lists it under.
+    if let Some(d) = &dev_key {
+        args.push(d);
+        filter.push_str(&format!(" AND coalesce(e.device, e.client_ip) = ?{}", args.len()));
+    }
+    // The whole hour's count, then a bounded pass for the names and devices.
+    let in_hour: i64 = p
+        .conn
+        .query_row(&format!("SELECT count(*){filter}"), args.as_slice(), |r| r.get(0))?;
+    let sql = format!(
+        "SELECT e.qname, coalesce(e.device, e.client_ip), w.stage, w.matches_json{filter} LIMIT {row_limit}"
+    );
+    let mut st = p.conn.prepare(&sql)?;
+    let mut rows = st.query(args.as_slice())?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        out.push((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?));
+    }
+    Ok((in_hour, out))
+}
+
 fn trial_results_capped(
     store: &LogStore,
     profile: &str,
@@ -3008,54 +3063,8 @@ fn trial_results_capped(
         if !p.has_table("would_blocks") {
             continue;
         }
-        let from = crate::util::ts(&scope.from);
-        let to = crate::util::ts(&scope.to);
-        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&from, &to, &profile, &bundle];
-        let mut filter = String::from(
-            " FROM would_blocks w
-             JOIN events e ON e.edge_id = w.edge_id AND e.boot = w.boot AND e.seq = w.seq
-             WHERE e.ts >= ?1 AND e.ts <= ?2 AND e.profile = ?3 AND w.bundle_id = ?4",
-        );
-        if let Some(e) = &scope.edge {
-            args.push(e);
-            filter.push_str(&format!(" AND e.edge_id = ?{}", args.len()));
-        }
-        // A-19: one device's share, by the key `/devices` lists it under.
-        let dev_key = device.map(str::to_string);
-        if let Some(d) = &dev_key {
-            args.push(d);
-            filter.push_str(&format!(" AND coalesce(e.device, e.client_ip) = ?{}", args.len()));
-        }
-        // The whole hour's count, then a bounded pass for the names and devices.
-        let (in_hour, hour_rows): (i64, Vec<TrialMatchRow>) = if super::record::prev_pre_epoch_hour(hour)
-            .is_some()
-        {
-            trial_partition_dedup_rows(
-                store,
-                hour,
-                &p,
-                scope,
-                profile,
-                bundle,
-                dev_key.as_deref(),
-                caps.rows,
-            )?
-        } else {
-            let in_hour: i64 =
-                p.conn
-                    .query_row(&format!("SELECT count(*){filter}"), args.as_slice(), |r| r.get(0))?;
-            let sql = format!(
-                "SELECT e.qname, coalesce(e.device, e.client_ip), w.stage, w.matches_json{filter} LIMIT {}",
-                caps.rows
-            );
-            let mut st = p.conn.prepare(&sql)?;
-            let mut rows = st.query(args.as_slice())?;
-            let mut out = Vec::new();
-            while let Some(r) = rows.next()? {
-                out.push((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?));
-            }
-            (in_hour, out)
-        };
+        let (in_hour, hour_rows) =
+            trial_partition_rows(store, hour, &p, scope, (profile, bundle, device), caps.rows)?;
         total += in_hour;
         row_cap |= in_hour > caps.rows;
         for (name, dev, stage, mj) in hour_rows {
