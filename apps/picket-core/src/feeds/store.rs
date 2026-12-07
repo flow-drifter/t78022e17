@@ -615,11 +615,6 @@ pub fn import_attempt(
     .optional()
 }
 
-/// The list `type` of the feed's latest applied run (feeds.md §3, §4).
-pub fn applied_misp_type(c: &Connection, feed: &str) -> rusqlite::Result<Option<String>> {
-    Ok(one_run(c, "status = 'accepted'", feed)?.and_then(|r| r.parse.and_then(|p| p.misp_type)))
-}
-
 /// Deletes the pending import `id` of `feed` accepted at `source_gen`, and nothing else: a job
 /// that outlived its feed never removes another feed's import (ids are never reused either).
 pub fn delete_import(c: &Connection, id: i64, feed: &str, source_gen: Option<i64>) -> rusqlite::Result<()> {
@@ -757,11 +752,22 @@ pub struct RunRow {
 /// expiry sweeps, and rebuilds).
 pub(super) const SOURCE_KINDS_SQL: &str = "coalesce(kind, 'download') IN ('download', 'save', 'reingest')";
 
+pub(super) const DOWNLOAD_KINDS_SQL: &str = "coalesce(kind, 'download') IN ('download', 'save')";
+
 impl RunRow {
     pub(super) fn replay_from(&self) -> Option<u64> {
         self.params.as_ref()?.replay_from
     }
+}
 
+/// Parse settings and counts of the accepted entries, without download version or delivery metadata.
+pub(super) struct AppliedListing {
+    pub params: Option<IngestParams>,
+    pub misp_type: Option<String>,
+    total: TypeCounts,
+}
+
+impl AppliedListing {
     pub(super) fn retains_other_hostname_policy(&self, strict: bool) -> bool {
         self.total.total() > 0
             && self.params.as_ref().map_or(strict, |p| {
@@ -830,11 +836,13 @@ pub const RUN_COLUMNS: &str =
     "id, feed_id, version, updated_at, downloaded_at, confirmed_at, blob, status, added_json, removed_json,
      total_json, policy_dropped_json, error, kind, params_json, parse_json, gate, source_run, resolution_json";
 
-fn json_or_default<T: serde::de::DeserializeOwned + Default>(s: Option<String>) -> T {
+pub(super) fn json_or_default<T: serde::de::DeserializeOwned + Default>(s: Option<String>) -> T {
     s.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
 pub fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunRow> {
+    let summary: Option<String> = r.get("parse_json")?;
+    let parse = summary.and_then(|s| serde_json::from_str(&s).ok());
     Ok(RunRow {
         id: r.get(0)?,
         feed_id: r.get(1)?,
@@ -853,9 +861,7 @@ pub fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunRow> {
         params: r
             .get::<_, Option<String>>(14)?
             .and_then(|s| serde_json::from_str(&s).ok()),
-        parse: r
-            .get::<_, Option<String>>(15)?
-            .and_then(|s| serde_json::from_str(&s).ok()),
+        parse,
         gate_kind: r.get::<_, Option<String>>(16)?.map(|g| gate_kind(&g).to_string()),
         gate: r.get(16)?,
         source_run: r.get(17)?,
@@ -888,7 +894,7 @@ pub fn run_by_id(c: &Connection, id: i64) -> rusqlite::Result<Option<RunRow>> {
 /// The newest downloaded run (never a sweep or a re-ingest): the run a held or rejected state
 /// belongs to (feeds.md §3 step 2, §5; a download supersedes a waiting held run).
 pub fn newest_download(c: &Connection, feed: &str) -> rusqlite::Result<Option<RunRow>> {
-    one_run(c, "coalesce(kind, 'download') IN ('download', 'save')", feed)
+    one_run(c, DOWNLOAD_KINDS_SQL, feed)
 }
 
 /// The newest run (a download or a re-ingest, never a sweep) that read what a check observed:
@@ -995,7 +1001,8 @@ pub(super) fn blob_to_reingest(
     }
     let changed = source.params.as_ref().is_none_or(|p| p.reads_differently(want));
     let has_open = open_totals(c, feed)?.total() > 0;
-    if changed || (has_open && latest_applied(c, feed)?.is_some_and(|r| r.retains_other_parse_settings(want)))
+    if changed
+        || (has_open && applied_listing(c, feed)?.is_some_and(|r| r.retains_other_parse_settings(want)))
     {
         Ok(source.blob)
     } else {
@@ -1044,11 +1051,62 @@ pub fn confirm_run(c: &Connection, run: i64, at: Timestamp) -> rusqlite::Result<
 /// expiry run), and none while a purge of a deleted feed with the id waits for one of the deleted
 /// feed's.
 pub fn accepted_run(c: &Connection, feed: &str) -> rusqlite::Result<Option<RunRow>> {
-    one_run(
-        c,
-        "status = 'accepted' AND id > coalesce((SELECT p.run_id FROM feed_purges p WHERE p.feed_id = ?1), 0)",
-        feed,
+    accepted_run_with(c, feed, RUN_COLUMNS, row_to_run)
+}
+
+/// The type evidence in the applied parse summary. Older counters and unrelated run columns
+/// have no bearing on the list type. Malformed evidence must still refuse the import.
+pub fn applied_misp_type(c: &Connection, feed: &str) -> rusqlite::Result<Option<String>> {
+    let raw: Option<String> = accepted_run_with(c, feed, "parse_json", |r| r.get(0))?.flatten();
+    decode_misp_type(raw.as_deref())
+}
+
+fn decode_misp_type(raw: Option<&str>) -> rusqlite::Result<Option<String>> {
+    #[derive(serde::Deserialize)]
+    struct Summary {
+        misp_type: Option<String>,
+    }
+    let Some(raw) = raw else { return Ok(None) };
+    let parsed = if raw.trim_start().starts_with('{') {
+        serde_json::from_str::<Summary>(raw)
+    } else {
+        Err(serde::de::Error::custom("expected a MISP parse summary object"))
+    };
+    parsed.map(|summary| summary.misp_type).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
+    })
+}
+
+/// Only the persisted columns used to plan a listing against entries that are already open.
+pub(super) fn applied_listing(c: &Connection, feed: &str) -> rusqlite::Result<Option<AppliedListing>> {
+    accepted_run_with(c, feed, "params_json, total_json, parse_json", |r| {
+        let params: Option<String> = r.get(0)?;
+        Ok(AppliedListing {
+            params: params.and_then(|s| serde_json::from_str(&s).ok()),
+            total: json_or_default(r.get(1)?),
+            // Ordinary source runs can repair earlier summaries. Import compatibility has
+            // already required readable evidence at admission and job setup.
+            misp_type: decode_misp_type(r.get_ref(2)?.as_str().ok()).ok().flatten(),
+        })
+    })
+}
+
+fn accepted_run_with<T>(
+    c: &Connection,
+    feed: &str,
+    columns: &'static str,
+    read: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> rusqlite::Result<Option<T>> {
+    c.query_row(
+        &format!(
+            "SELECT {columns} FROM feed_runs WHERE feed_id = ?1 AND status = 'accepted'
+             AND id > coalesce((SELECT p.run_id FROM feed_purges p WHERE p.feed_id = ?1), 0)
+             ORDER BY id DESC LIMIT 1"
+        ),
+        [feed],
+        read,
     )
+    .optional()
 }
 
 /// [`accepted_run`] for the entries of a view whose newest run is `head`: the run whose

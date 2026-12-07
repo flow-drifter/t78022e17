@@ -1704,16 +1704,17 @@ pub(crate) fn adopt_prepared_staged(
     }
 }
 
-/// Adopt a verified feed file synchronously (inspecting, pre-compressing, and retrying if a
-/// concurrent actor changes a representation). Async callers on the SQLite writer must use
-/// [`prepare_staged_text`] off the writer paired with [`adopt_prepared_staged`] inside the
-/// transaction.
+/// Adopt a verified feed file synchronously (inspecting and retrying if a concurrent actor changes
+/// a representation). A staged file whose gzip form must be written must already be compressed
+/// ([`picket_download::StagedFile::compressed`]); the writer never compresses. Async callers on
+/// the SQLite writer must use [`prepare_staged_text`] off the writer paired with
+/// [`adopt_prepared_staged`] inside the transaction.
 pub fn store_staged(data_dir: &Path, file: &mut picket_download::StagedFile) -> Result<()> {
     if !file.is_staged() {
         return Ok(());
     }
     for _ in 0..MAX_ADOPT_RETRIES {
-        let plan = prepare_staged_text(data_dir, file)?;
+        let plan = inspect_text_plan(data_dir, file.blake3(), Some(file.size()))?;
         match adopt_prepared_staged(data_dir, file, plan) {
             Ok(()) => return Ok(()),
             Err(AdoptError::Changed) => continue,
@@ -1729,8 +1730,9 @@ pub fn store_staged(data_dir: &Path, file: &mut picket_download::StagedFile) -> 
 #[cfg(test)]
 mod staging_tests {
     use picket_download::ctx::stage_sync_in;
-    /// A staged feed file becomes the store's gzip form, compressed ahead or not, and leaves
-    /// nothing in `staging/`; one that is dropped takes its gzip form along.
+    /// A staged feed file, compressed ahead, becomes the store's gzip form and leaves nothing
+    /// in `staging/`; one that is dropped takes its gzip form along. One not compressed ahead is
+    /// refused (the writer never compresses, #136): nothing is placed.
     #[tokio::test]
     async fn a_staged_file_is_stored_gzip() {
         use std::io::Read;
@@ -1764,10 +1766,12 @@ mod staging_tests {
         super::store_staged(d.path(), &mut again).unwrap();
         assert_eq!(left(), 0);
 
-        // Not compressed ahead: the store does it.
+        // Not compressed ahead: refused, and nothing reaches the store.
         let mut g = stage("||b.example^\n");
-        super::store_staged(d.path(), &mut g).unwrap();
-        assert_eq!(read(g.blake3()), "||b.example^\n");
+        assert!(super::store_staged(d.path(), &mut g).is_err());
+        assert!(!crate::blobs::try_has_text(d.path(), g.blake3()).unwrap());
+        assert_eq!(left(), 1, "only the staged file, never its gzip form");
+        drop(g);
         assert_eq!(left(), 0);
 
         let h = stage("||c.example^\n").compressed().await.unwrap();
@@ -2281,6 +2285,7 @@ mod staging_tests {
             match mode {
                 "store_staged" => {
                     let mut f = stage(text);
+                    f.compress().unwrap();
                     super::store_staged(d.path(), &mut f).unwrap();
                 }
                 "put" => {

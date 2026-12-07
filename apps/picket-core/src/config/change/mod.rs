@@ -121,10 +121,6 @@ pub struct Outcome {
     #[serde(skip)]
     #[schemars(skip)]
     pub set_off: Vec<SetOff>,
-    /// The feed's source generation from this transaction, when a feed was created or saved.
-    #[serde(skip)]
-    #[schemars(skip)]
-    pub(crate) feed_source_gen: Option<i64>,
 }
 
 /// What a configuration change sets in motion (UI need A-3), so a page can follow exactly this
@@ -675,11 +671,6 @@ fn apply_kind<H: Handler>(
             ),
         });
     }
-    let feed_source_gen = if kind == EntityKind::Feed && saves {
-        crate::feeds::store::source_gen(tx, &id).map_err(|e| CoreError::Other(e.into()))?
-    } else {
-        None
-    };
     Ok(Outcome {
         warnings,
         entity: entity.map(|v| for_ui(kind, v)),
@@ -689,7 +680,6 @@ fn apply_kind<H: Handler>(
         effects: None,
         models: None,
         set_off,
-        feed_source_gen,
     })
 }
 
