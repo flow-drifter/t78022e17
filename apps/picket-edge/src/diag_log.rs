@@ -31,6 +31,7 @@ use std::io::{self, IsTerminal as _, Write};
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::{DirBuilderExt as _, FileExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -56,14 +57,15 @@ pub trait Target: Send + Sync {
     fn clock_synced(&self) -> bool;
     /// A write to [`Target::log_dir`] failed (the drive may be going).
     fn write_failed(&self);
-    /// Lines meant for [`Target::log_dir`] go to stderr now, and why ([`off_reason`]), or no
-    /// longer do (`None`: they reach it again, or there's no directory to reach). Said on change.
+    /// Lines meant for [`Target::log_dir`] go to stderr now, and why ([`off_reason`] or
+    /// [`BACKLOG`]), or no longer do (`None`: they reach it again, or there's no directory to reach). Said on change.
     fn off_ssd(&self, reason: Option<&'static str>);
 }
 
 /// Why a line didn't reach the log directory, `diag_off_ssd`'s detail: `floor` (the SSD is down
 /// to its free-space floor), `dir_refused` (`logs/` or `edge.log` is a symlink, someone else's,
-/// or open to others) or `write_error` (anything else).
+/// or open to others) or `write_error` (anything else). A full queue holds `backlog` instead
+/// ([`BACKLOG`]).
 pub fn off_reason(e: &io::Error) -> &'static str {
     match e.kind() {
         io::ErrorKind::StorageFull => "floor",
@@ -144,6 +146,15 @@ static GLOBAL: OnceLock<Option<Global>> = OnceLock::new();
 /// A line is admitted to the queue under the read lock; `flush` closes admission under the write
 /// lock, so no line can be queued behind its barrier.
 static ADMIT: RwLock<bool> = RwLock::new(false);
+/// Lines admitted to the queue and not yet taken by the writer.
+static QUEUED: AtomicUsize = AtomicUsize::new(0);
+/// The queue turned a line away (to stderr) since the writer last looked.
+static OVERFLOWED: AtomicBool = AtomicBool::new(false);
+
+/// `diag_off_ssd`'s reason while the full queue sends lines to stderr (the writer can't keep up,
+/// e.g. a stalled SSD write). Held from the first line turned away until the writer has caught
+/// up with the queue, so a slow drive holds it steadily rather than line by line.
+pub const BACKLOG: &str = "backlog";
 
 /// Sends the service's lines to `target`'s directory from now on (module docs). Holds `target`
 /// weakly: once it's gone, lines go to stderr again.
@@ -210,11 +221,25 @@ fn dispatch(line: Vec<u8>) {
     let refused = {
         let admit = ADMIT.read().unwrap_or_else(PoisonError::into_inner);
         match GLOBAL.get() {
-            Some(Some(g)) if *admit => match g.tx.try_send(Msg::Line(line)) {
-                Ok(()) => None,
-                Err(TrySendError::Full(Msg::Line(l)) | TrySendError::Disconnected(Msg::Line(l))) => Some(l),
-                Err(_) => None,
-            },
+            Some(Some(g)) if *admit => {
+                // Counted before the send, so the writer never takes one it hasn't counted.
+                QUEUED.fetch_add(1, Ordering::AcqRel);
+                match g.tx.try_send(Msg::Line(line)) {
+                    Ok(()) => None,
+                    Err(e) => {
+                        QUEUED.fetch_sub(1, Ordering::AcqRel);
+                        if matches!(e, TrySendError::Full(_)) {
+                            OVERFLOWED.store(true, Ordering::Release);
+                        }
+                        match e {
+                            TrySendError::Full(Msg::Line(l)) | TrySendError::Disconnected(Msg::Line(l)) => {
+                                Some(l)
+                            }
+                            _ => None,
+                        }
+                    }
+                }
+            }
             _ => Some(line),
         }
     };
@@ -259,7 +284,11 @@ impl Router {
             match msg {
                 // Unlocked: stderr is locked per write, never across the SSD's I/O, which a
                 // producer the full queue turned away may be waiting to use.
-                Msg::Line(l) => self.write_line(&l, &mut io::stderr()),
+                Msg::Line(l) => {
+                    let caught_up = QUEUED.fetch_sub(1, Ordering::AcqRel) <= 1;
+                    self.note_backlog(OVERFLOWED.swap(false, Ordering::AcqRel), caught_up);
+                    self.write_line(&l, &mut io::stderr());
+                }
                 Msg::Flush(done) => {
                     #[expect(
                         clippy::let_underscore_must_use,
@@ -268,6 +297,18 @@ impl Router {
                     let _ = done.send(());
                 }
             }
+        }
+    }
+
+    /// Before the writer takes a line: whether the queue turned lines away since the last one
+    /// (`overflowed`), and whether this line empties it (`caught_up`). Starts or ends [`BACKLOG`],
+    /// said with the next line ([`Router::write_line`]).
+    pub fn note_backlog(&self, overflowed: bool, caught_up: bool) {
+        let mut file = lock(&self.file);
+        if overflowed {
+            file.backlog = true;
+        } else if caught_up {
+            file.backlog = false;
         }
     }
 
@@ -280,28 +321,25 @@ impl Router {
         };
         let Some(dir) = t.log_dir() else {
             // No directory to reach (the SSD is down, which says so itself): nothing held.
-            if lock(&self.file).failing.take().is_some() {
-                t.off_ssd(None);
-            }
+            let mut file = lock(&self.file);
+            file.failing = None;
+            file.backlog = false;
+            report(&mut file, &*t);
+            drop(file);
             return to(fallback, line);
         };
         {
             let mut file = lock(&self.file);
             match file.write(&dir, line, Timestamp::now(), t.clock_synced()) {
                 Ok(()) => {
-                    if file.failing.take().is_some() {
-                        drop(file);
-                        t.off_ssd(None);
-                    }
+                    file.failing = None;
+                    report(&mut file, &*t);
                     return;
                 }
                 Err(e) => {
-                    let reason = off_reason(&e);
-                    let prev = file.failing.replace(reason);
+                    let prev = file.failing.replace(off_reason(&e));
+                    report(&mut file, &*t);
                     drop(file);
-                    if prev != Some(reason) {
-                        t.off_ssd(Some(reason));
-                    }
                     if prev.is_none() {
                         let note = format!(
                             " WARN can't write diagnostics to {}: {}; they go to stderr until it works again\n",
@@ -319,6 +357,16 @@ impl Router {
             }
         }
         to(fallback, line);
+    }
+}
+
+/// Tells the target what `diag_off_ssd` should hold now, if that changed: a failed write's
+/// reason first, else [`BACKLOG`].
+fn report(file: &mut FileLog, t: &dyn Target) {
+    let now = file.failing.or(file.backlog.then_some(BACKLOG));
+    if now != file.reported {
+        file.reported = now;
+        t.off_ssd(now);
     }
 }
 
@@ -344,6 +392,10 @@ pub struct FileLog {
     pruned: bool,
     /// The last write failed, and why ([`off_reason`]).
     failing: Option<&'static str>,
+    /// The queue turned lines away and the writer hasn't caught up since ([`BACKLOG`]).
+    backlog: bool,
+    /// What `diag_off_ssd` was last said to hold.
+    reported: Option<&'static str>,
 }
 
 impl FileLog {
@@ -358,6 +410,8 @@ impl FileLog {
             current: None,
             pruned: false,
             failing: None,
+            backlog: false,
+            reported: None,
         }
     }
 
@@ -545,9 +599,10 @@ pub(crate) fn own_bytes(dir: &Path) -> u64 {
     }
     let euid = rustix::process::geteuid().as_raw();
     let current = [FILE, UNDATED].into_iter().filter_map(|n| {
-        fs::symlink_metadata(dir.join(n))
-            .ok()
-            .filter(|m| m.is_file() && m.uid() == euid)
+        fs::symlink_metadata(dir.join(n)).ok().filter(|m| {
+            // An `edge.log` the writer refuses (open to others) is never rotated, so never freed.
+            m.is_file() && m.uid() == euid && (n != FILE || check_owner_mode(m, FILE).is_ok())
+        })
     });
     let rotated = rotated(dir).unwrap_or_default().into_iter().map(|(_, _, m)| m);
     current
@@ -643,7 +698,6 @@ fn numbered(dir: &Path, own_only: bool) -> io::Result<Vec<(u64, PathBuf, fs::Met
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn ts(s: &str) -> Timestamp {
         picket_api::time::parse(s).unwrap()
@@ -891,6 +945,12 @@ mod tests {
         fs::write(dir.join("other"), vec![b'x'; 64 << 10]).unwrap();
         fs::create_dir(dir.join("edge.log.7")).unwrap();
         assert_eq!(own_bytes(dir), own);
+        // Nor an edge.log the writer refuses (never rotated, so never freed).
+        let file = dir.join(FILE);
+        let file_bytes = fsutil::allocated_bytes(&fs::metadata(&file).unwrap());
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(own_bytes(dir), own - file_bytes);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
         // Nor anything in a directory the logger refuses.
         fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(own_bytes(dir), 0);
@@ -1009,6 +1069,27 @@ mod tests {
         router.write_line(b"six\n", &mut out);
         assert!(out.is_empty());
         assert_eq!(*lock(&ok.off), [None]);
+    }
+
+    #[test]
+    fn holds_backlog_until_the_writer_catches_up() {
+        let d = tempfile::tempdir().unwrap();
+        let router = Router::new(log_with(small()));
+        let t = fake(Some(logs_in(&d)));
+        router.set_target(Arc::downgrade(&t) as Weak<dyn Target>);
+        let mut out = Vec::new();
+        // Lines turned away: held from the next line the writer takes.
+        router.note_backlog(true, false);
+        router.write_line(b"a\n", &mut out);
+        // Still behind (more queued): held, not said again.
+        router.note_backlog(false, false);
+        router.write_line(b"b\n", &mut out);
+        assert_eq!(*lock(&t.off), [Some(BACKLOG)]);
+        // Caught up: cleared.
+        router.note_backlog(false, true);
+        router.write_line(b"c\n", &mut out);
+        assert_eq!(*lock(&t.off), [Some(BACKLOG), None]);
+        assert!(out.is_empty(), "the lines it took reached the file");
     }
 
     #[test]
