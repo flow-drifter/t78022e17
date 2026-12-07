@@ -191,100 +191,118 @@ struct Open {
     version_sets: HashMap<String, i64>,
 }
 
+fn handle_store_job(
+    store: &LogStore,
+    open: &mut VecDeque<Open>,
+    hour_transition_gen: &mut HashMap<Timestamp, u64>,
+    j: StoreJob,
+) -> Result<StoreOutcome, StoreError> {
+    let h = j.hour;
+    let has_t_only = j.rows.iter().any(|r| r.transition_only);
+    let r = std::panic::catch_unwind(AssertUnwindSafe(|| store_job(store, open, j)))
+        .unwrap_or_else(|_| Err(StoreError::System("the log writer panicked".into())));
+    if has_t_only {
+        let g = hour_transition_gen.entry(h).or_insert(0);
+        *g = g.wrapping_add(1);
+    }
+    r
+}
+
+fn handle_delete_job(
+    store: &LogStore,
+    open: &mut VecDeque<Open>,
+    hour_transition_gen: &mut HashMap<Timestamp, u64>,
+    hour: Timestamp,
+    expected_gen: Option<u64>,
+) -> anyhow::Result<()> {
+    let cur_gen = hour_transition_gen.get(&hour).copied().unwrap_or(0);
+    if expected_gen.is_some_and(|g| g != cur_gen) {
+        return Err(anyhow::anyhow!(
+            "partition received a transition-only write after pre-delete reconciliation"
+        ));
+    }
+    match persist_overlap_before_delete(store, open, hour) {
+        Ok(()) => {
+            open.retain(|o| o.hour != hour);
+            let del = store.delete(&hour);
+            if del.is_ok() {
+                hour_transition_gen.remove(&hour);
+            }
+            del
+        }
+        Err(e) => {
+            tracing::warn!(
+                hour = %hour,
+                error = %format!("{e:#}"),
+                "cannot persist pre-epoch overlap deductions; deferring partition delete"
+            );
+            Err(e)
+        }
+    }
+}
+
+fn run_writer_loop(store: LogStore, mut rx: mpsc::Receiver<Job>) {
+    let mut open: VecDeque<Open> = VecDeque::new();
+    let mut deferred = None;
+    let mut hour_transition_gen: HashMap<Timestamp, u64> = HashMap::new();
+    loop {
+        // Only one optional chunk can be in flight. Service normal work
+        // first, including jobs that arrived after the optional chunk.
+        let job = if deferred.is_some() {
+            rx.try_recv().ok().or_else(|| deferred.take())
+        } else {
+            rx.blocking_recv()
+        };
+        let Some(job) = job else { break };
+        if matches!(job, Job::Delivery(..)) && deferred.is_none() && !rx.is_empty() {
+            deferred = Some(job);
+            continue;
+        }
+        match job {
+            Job::Store(j, reply) => {
+                let r = handle_store_job(&store, &mut open, &mut hour_transition_gen, j);
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort channel send; receiver may have dropped"
+                )]
+                let _ = reply.send(r);
+            }
+            Job::Delete(hour, expected_gen, reply) => {
+                let res = handle_delete_job(&store, &mut open, &mut hour_transition_gen, hour, expected_gen);
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort channel send; receiver may have dropped"
+                )]
+                let _ = reply.send(res);
+            }
+            Job::Exec(hour, f) | Job::Delivery(hour, f) => {
+                run_partition_job(&store, &mut open, hour, f);
+            }
+            Job::Barrier(hour, reply) => {
+                if let Some(Job::Delivery(dh, df)) = deferred.take() {
+                    run_partition_job(&store, &mut open, dh, df);
+                }
+                let cur_gen = hour
+                    .and_then(|h| hour_transition_gen.get(&h).copied())
+                    .unwrap_or(0);
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort barrier reply; caller may have dropped"
+                )]
+                let _ = reply.send(cur_gen);
+            }
+        }
+    }
+}
+
 impl LogWriter {
     /// Starts the writer thread for the partitions under `store`.
     pub fn start(store: LogStore) -> anyhow::Result<Self> {
-        let (tx, mut rx) = mpsc::channel::<Job>(QUEUE);
+        let (tx, rx) = mpsc::channel::<Job>(QUEUE);
         let s2 = store.clone();
         std::thread::Builder::new()
             .name("log-writer".into())
-            .spawn(move || {
-                let mut open: VecDeque<Open> = VecDeque::new();
-                let mut deferred = None;
-                let mut hour_transition_gen: HashMap<Timestamp, u64> = HashMap::new();
-                loop {
-                    // Only one optional chunk can be in flight. Service normal work
-                    // first, including jobs that arrived after the optional chunk.
-                    let job = if deferred.is_some() {
-                        rx.try_recv().ok().or_else(|| deferred.take())
-                    } else {
-                        rx.blocking_recv()
-                    };
-                    let Some(job) = job else { break };
-                    if matches!(job, Job::Delivery(..)) && deferred.is_none() && !rx.is_empty() {
-                        deferred = Some(job);
-                        continue;
-                    }
-                    match job {
-                        Job::Store(j, reply) => {
-                            let h = j.hour;
-                            let has_t_only = j.rows.iter().any(|r| r.transition_only);
-                            let r =
-                                std::panic::catch_unwind(AssertUnwindSafe(|| store_job(&s2, &mut open, j)))
-                                    .unwrap_or_else(|_| {
-                                        Err(StoreError::System("the log writer panicked".into()))
-                                    });
-                            if has_t_only {
-                                let g = hour_transition_gen.entry(h).or_insert(0);
-                                *g = g.wrapping_add(1);
-                            }
-                            #[expect(
-                                clippy::let_underscore_must_use,
-                                reason = "best-effort channel send; receiver may have dropped"
-                            )]
-                            let _ = reply.send(r);
-                        }
-                        Job::Delete(hour, expected_gen, reply) => {
-                            let cur_gen = hour_transition_gen.get(&hour).copied().unwrap_or(0);
-                            let res = if expected_gen.is_some_and(|g| g != cur_gen) {
-                                Err(anyhow::anyhow!(
-                                    "partition received a transition-only write after pre-delete reconciliation"
-                                ))
-                            } else {
-                                match persist_overlap_before_delete(&s2, &mut open, hour) {
-                                    Ok(()) => {
-                                        open.retain(|o| o.hour != hour);
-                                        let del = s2.delete(&hour);
-                                        if del.is_ok() {
-                                            hour_transition_gen.remove(&hour);
-                                        }
-                                        del
-                                    }
-                                    Err(e) => {
-                                        tracing::warn!(
-                                            hour = %hour,
-                                            error = %format!("{e:#}"),
-                                            "cannot persist pre-epoch overlap deductions; deferring partition delete"
-                                        );
-                                        Err(e)
-                                    }
-                                }
-                            };
-                            #[expect(
-                                clippy::let_underscore_must_use,
-                                reason = "best-effort channel send; receiver may have dropped"
-                            )]
-                            let _ = reply.send(res);
-                        }
-                        Job::Exec(hour, f) | Job::Delivery(hour, f) => {
-                            run_partition_job(&s2, &mut open, hour, f);
-                        }
-                        Job::Barrier(hour, reply) => {
-                            if let Some(Job::Delivery(dh, df)) = deferred.take() {
-                                run_partition_job(&s2, &mut open, dh, df);
-                            }
-                            let cur_gen = hour
-                                .and_then(|h| hour_transition_gen.get(&h).copied())
-                                .unwrap_or(0);
-                            #[expect(
-                                clippy::let_underscore_must_use,
-                                reason = "best-effort barrier reply; caller may have dropped"
-                            )]
-                            let _ = reply.send(cur_gen);
-                        }
-                    }
-                }
-            })?;
+            .spawn(move || run_writer_loop(s2, rx))?;
         Ok(Self { tx, store })
     }
 
