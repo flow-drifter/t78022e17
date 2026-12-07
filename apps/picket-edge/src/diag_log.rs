@@ -155,15 +155,22 @@ pub fn flush(timeout: Duration) {
                 msg = m;
                 std::thread::sleep(Duration::from_millis(10));
             }
-            Err(_) => return,
+            Err(_) => {
+                to_stderr(INCOMPLETE);
+                return;
+            }
         }
     }
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "a writer stuck past the timeout can't be helped at exit"
-    )]
-    let _ = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    if rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .is_err()
+    {
+        to_stderr(INCOMPLETE);
+    }
 }
+
+/// Said at exit when queued lines may not have reached the SSD in time.
+const INCOMPLETE: &[u8] = b"picket-edge: diagnostic lines still queued for the SSD at exit may be lost\n";
 
 fn start() -> Option<Global> {
     let (tx, rx) = mpsc::sync_channel(QUEUE);
@@ -480,7 +487,9 @@ fn first_stamp(f: &File) -> Option<Timestamp> {
 /// Renames `edge.log` to `edge.log.<n>`, `n` one past the highest there. A listing that fails
 /// fails the rotation, and an existing target is never replaced: either would lose a file.
 fn rotate(dir: &Path, path: &Path) -> io::Result<()> {
-    let next = rotated(dir)?.last().map_or(1, |(n, _, _)| n.saturating_add(1));
+    let next = numbered(dir, false)?
+        .last()
+        .map_or(1, |(n, _, _)| n.saturating_add(1));
     let to = dir.join(format!("{FILE}.{next}"));
     match fs::symlink_metadata(&to) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => fs::rename(path, to),
@@ -492,9 +501,14 @@ fn rotate(dir: &Path, path: &Path) -> io::Result<()> {
     }
 }
 
-/// The rotated files, oldest (lowest number) first. Any listing error fails it: a partial list
-/// could pick a rotation number that's taken.
+/// The service's own rotated files (the ones it may delete), oldest (lowest number) first.
 fn rotated(dir: &Path) -> io::Result<Vec<(u64, PathBuf, fs::Metadata)>> {
+    numbered(dir, true)
+}
+
+/// The `edge.log.<n>` files, lowest first; with `own_only`, just the service's own. Any listing
+/// error fails it: a partial list could pick a rotation number that's taken.
+fn numbered(dir: &Path, own_only: bool) -> io::Result<Vec<(u64, PathBuf, fs::Metadata)>> {
     let mut out = Vec::new();
     for e in fs::read_dir(dir)? {
         let e = e?;
@@ -506,7 +520,8 @@ fn rotated(dir: &Path) -> io::Result<Vec<(u64, PathBuf, fs::Metadata)>> {
             continue;
         };
         let m = fs::symlink_metadata(e.path())?;
-        if m.is_file() {
+        // Only the service's own files: the directory's approval says nothing about its contents.
+        if m.is_file() && (!own_only || m.uid() == rustix::process::geteuid().as_raw()) {
             out.push((n, e.path(), m));
         }
     }
