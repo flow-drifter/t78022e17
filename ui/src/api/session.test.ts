@@ -6,8 +6,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { noteSessionView, noteUnauthenticated, OutcomeUnknown, session, SKIPPED, withDeadline, type Confirmation } from "./session";
 
-const A = { user: "admin", provider: "local", created_at: "2026-11-24T01:00:00.000000Z", expires_at: "x", idle_timeout_s: 3600 };
-const B = { ...A, created_at: "2026-11-24T02:30:00.000000Z" };
+const A = { user: "admin", provider: "local", created_at: "2026-11-24T01:00:00.000000Z", expires_at: "x", idle_timeout_s: 3600, id: "c2Vzc2lvbi1BLWlkLTAwMQ" };
+const B = { ...A, created_at: "2026-11-24T02:30:00.000000Z", id: "c2Vzc2lvbi1CLWlkLTAwMg" };
 
 /** What core answers the page's check: set per test; each check is counted. */
 let core: () => Confirmation;
@@ -233,6 +233,16 @@ describe("cookie changes", () => {
 });
 
 describe("what core tells of the session", () => {
+  it("a view without its session id is not one: it changes nothing, and signs no page in", () => {
+    const { id: _id, ...withoutId } = A;
+    expect(noteSessionView(withoutId, session.mark())).toBe(false);
+    expect(noteSessionView({ ...A, id: "" }, session.mark())).toBe(false);
+    expect(session.view()).toBeNull();
+    noteUnauthenticated("session_expired", session.mark());
+    expect(noteSessionView(withoutId, session.mark())).toBe(false);
+    expect(session.get()).toBe("expired");
+  });
+
   it("preserves the known session after an unreadable reconnect answer", async () => {
     noteSessionView(A, session.mark());
     const before = session.mark();

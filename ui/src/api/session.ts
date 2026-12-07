@@ -287,7 +287,8 @@ export function isSessionView(value: unknown): value is SessionView {
   const view = value as Partial<SessionView>;
   return typeof view.user === "string" && typeof view.provider === "string" &&
     typeof view.created_at === "string" && typeof view.expires_at === "string" &&
-    typeof view.idle_timeout_s === "number" && Number.isInteger(view.idle_timeout_s) && view.idle_timeout_s >= 0;
+    typeof view.idle_timeout_s === "number" && Number.isInteger(view.idle_timeout_s) && view.idle_timeout_s >= 0 &&
+    typeof view.id === "string" && view.id !== "";
 }
 
 const sameSession = (a: Partial<SessionView>, b: Partial<SessionView>) => a.user === b.user && a.provider === b.provider && a.created_at === b.created_at;

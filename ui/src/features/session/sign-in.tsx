@@ -40,6 +40,17 @@ export function SignInDialog() {
   const [password, setPassword] = React.useState("");
   const [error, setError] = React.useState<string | null>(null);
   const [busy, setBusy] = React.useState(false);
+  // Signed in again, however (here, or by a check after a sign-in whose answer didn't come): the
+  // typed password and the last error go, so the next time the dialog opens it starts empty. An
+  // attempt that fails while the dialog stays open keeps them.
+  const [shownFor, setShownFor] = React.useState(state);
+  if (state !== shownFor) {
+    setShownFor(state);
+    if (state === "ok") {
+      setPassword("");
+      setError(null);
+    }
+  }
   // Signed out: what no open page shows leaves the cache. What the page shows stays (hidden by
   // the shell): dropping it would unmount forms behind their loading states, drafts and all.
   // Signed in again (here, or because a later read showed another tab's replacement session):
@@ -71,14 +82,22 @@ export function SignInDialog() {
         async () => {
           // The whole answer within the deadline (`signInDeadline`): a sign-in that stalls has an
           // unknown outcome, and the changes and checks queued after it go on.
+          // A lost or unreadable answer is the same: core may have signed the browser in. A refusal
+          // (a wrong password: 401 invalid_credentials) is core's answer, and stays one.
           const abort = new AbortController();
-          const view = await withDeadline(
-            request("POST", "/session", { body: { user: "admin", password }, signal: abort.signal }),
-            signInDeadline.timeoutMs,
-            () => new OutcomeUnknown("Core did not answer the sign-in in time, so this browser may or may not be signed in. Try again."),
-            () => abort.abort(),
-          );
-          if (!isSessionView(view)) throw new Error("Core returned an unreadable session. Try signing in again.");
+          let view: unknown;
+          try {
+            view = await withDeadline(
+              request("POST", "/session", { body: { user: "admin", password }, signal: abort.signal }),
+              signInDeadline.timeoutMs,
+              () => new OutcomeUnknown(SIGN_IN_UNKNOWN),
+              () => abort.abort(),
+            );
+          } catch (e) {
+            if (e instanceof ApiError && e.status === 0) throw new OutcomeUnknown(SIGN_IN_UNKNOWN);
+            throw e;
+          }
+          if (!isSessionView(view)) throw new OutcomeUnknown(SIGN_IN_UNKNOWN);
           return view;
         },
         (view) => {
@@ -201,6 +220,10 @@ export async function signOutConfirmed(sessionId?: string): Promise<void> {
   throw new Error(`The answer to the sign-out was not core's confirmation (HTTP ${r.status}).`);
 }
 
+/** What a sign-in whose answer didn't come in time, was lost, or couldn't be read says. */
+const SIGN_IN_UNKNOWN =
+  "Core's answer to the sign-in didn't come in time or couldn't be read, so this browser may or may not be signed in. If it isn't, sign in again.";
+
 /** How long a sign-in waits for core's whole answer before its outcome counts as unknown (policy). */
 export const signInDeadline = { timeoutMs: 30_000 };
 
@@ -251,29 +274,33 @@ export function SignOutButton() {
    * does nothing, and a retry queued behind a change that replaced it is skipped when its turn
    * comes. When another tab replaced the cookie unseen, core refuses it and ends nothing.
    */
-  const send = (retryOf?: { mark: SessionMark; sessionId: string }) => {
-    if (retryOf !== undefined && !session.isCurrent(retryOf.mark)) return;
+  const send = (retryOf?: SessionMark) => {
+    // A retry needs the cookie its DELETE carried to be the one the page knows now (`isCurrent`),
+    // and a view of it: the session it names is that view's, as the page knows it when it is sent.
+    const named = () => (retryOf !== undefined && session.isCurrent(retryOf) ? (session.view()?.id ?? null) : null);
+    if (retryOf !== undefined && named() === null) return;
     const attempt = ++attempts.current;
     const latest = () => attempt === attempts.current;
     // What the DELETE goes with: marked again as it is sent, after any change queued before it,
     // with the session the page knows then.
-    let sentWith = retryOf?.mark ?? session.mark();
-    let sentFor: string | null = retryOf?.sessionId ?? null;
+    let sentWith = retryOf ?? session.mark();
+    let sentFor: string | null = null;
     setSignOut({ state: "pending", mark: sentWith });
     session
       .changeCookie(
         () => {
+          const id = retryOf === undefined ? undefined : (named() ?? undefined);
           sentWith = session.mark();
-          sentFor = retryOf?.sessionId ?? session.view()?.id ?? null;
+          sentFor = session.view()?.id ?? null;
           if (latest()) setSignOut({ state: "pending", mark: sentWith });
-          return signOutConfirmed(retryOf?.sessionId);
+          return signOutConfirmed(id);
         },
         () => {
           // What was read belongs to the session that ended.
           queryClient.clear();
           session.set("signed_out");
         },
-        retryOf === undefined ? undefined : () => session.isCurrent(retryOf.mark),
+        retryOf === undefined ? undefined : () => named() !== null,
       )
       .then(
         (out) => {
@@ -287,7 +314,8 @@ export function SignOutButton() {
       );
   };
   const pending = signOut.state === "pending";
-  const retryable = stored.state === "unconfirmed" && stored.sessionId !== null ? { mark: stored.mark, sessionId: stored.sessionId } : null;
+  // Offered while the page knows the session the failed DELETE's cookie names.
+  const retryable = stored.state === "unconfirmed" && stored.sessionId !== null ? stored.mark : null;
   return (
     <>
       {current.data.provider === "local" && (

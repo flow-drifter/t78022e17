@@ -61,7 +61,7 @@ const expired = () => reply(401, { error: { code: "session_expired", message: "t
 const socket = () => FakeWebSocket.instances.at(-1)!;
 const gets = (calls: Call[], path: string) => calls.filter((c) => c.method === "GET" && c.path === path);
 
-it("keeps the shell locked when sign-in returns an HTML success page", async () => {
+it("keeps the shell locked when sign-in returns an HTML success page: its outcome is unknown, and the check after it finds no session", async () => {
   const user = userEvent.setup();
   const { calls } = mockApi([
     { method: "GET", path: "/session", refuses: true, body: () => expired() },
@@ -69,12 +69,13 @@ it("keeps the shell locked when sign-in returns an HTML success page", async () 
   ]);
   const { queryClient } = renderApp("/system");
   const dialog = await screen.findByRole("dialog", { name: "Your session ended" }, T);
-  const before = session.mark();
   await user.type(within(dialog).getByLabelText("Admin password"), "admin password");
   await user.click(within(dialog).getByRole("button", { name: "Sign in" }));
-  expect(await within(dialog).findByRole("alert")).toHaveTextContent(/session/i);
+  expect(await within(dialog).findByRole("alert")).toHaveTextContent(/may or may not be signed in/);
+  // Core may have signed the browser in: the page asks, and core finds no session.
+  await waitFor(() => expect(gets(calls, "/session").some((c) => c.query.get("activity") === "false")).toBe(true), T);
+  await act(async () => session.idle());
   expect(document.querySelector("[inert]")).toBeTruthy();
-  expect(session.isCurrent(before)).toBe(true);
   expect(session.view()).toBeNull();
   expect(queryClient.getQueryData(qk.session)).toBeUndefined();
   expect(calls.filter((c) => c.method === "POST" && c.path === "/session")).toHaveLength(1);
@@ -102,7 +103,7 @@ it("signs in after an unreadable sign-in answer once a valid one comes", async (
   const dialog = await screen.findByRole("dialog", { name: "Your session ended" }, T);
   await user.type(within(dialog).getByLabelText("Admin password"), "admin password");
   await user.click(within(dialog).getByRole("button", { name: "Sign in" }));
-  expect(await within(dialog).findByRole("alert")).toHaveTextContent(/session/i);
+  expect(await within(dialog).findByRole("alert")).toHaveTextContent(/may or may not be signed in/);
   await user.click(within(dialog).getByRole("button", { name: "Sign in" }));
   await waitFor(() => expect(screen.queryByRole("dialog", { name: /Sign in to Picket|Your session ended/ })).toBeNull(), T);
   expect(session.view()).toEqual(SESSION);
@@ -841,7 +842,7 @@ describe("an unclear 401 is checked with core", () => {
 });
 
 describe("a warning about the session held now stays", () => {
-  const SESSION_B = { ...SESSION, created_at: "2026-11-24T02:30:00.000000Z", expires_at: "2026-11-24T14:30:00.000000Z" };
+  const SESSION_B = { ...SESSION, created_at: "2026-11-24T02:30:00.000000Z", expires_at: "2026-11-24T14:30:00.000000Z", id: "c2Vzc2lvbi1CLWlkLTAwMg" };
   const unconfirmed = () => document.querySelector<HTMLElement>("[data-slot=sign-out-unconfirmed]");
 
   it("a fresh sign-out sent with B fails; the check sent before it then shows B: its warning and Try again stand", async () => {
@@ -857,7 +858,18 @@ describe("a warning about the session held now stays", () => {
         body: (c: Call) =>
           c.query.get("activity") === "false" ? new Promise((resolve) => (answerCheck = () => resolve(jar.cookie === "A" ? SESSION : SESSION_B))) : jar.cookie === "A" ? SESSION : SESSION_B,
       },
-      { method: "DELETE", path: "/session", refuses: true, body: () => deletes.shift()!() },
+      {
+        method: "DELETE",
+        path: "/session",
+        refuses: true,
+        // Core's precondition: a DELETE naming a session other than the cookie's ends nothing.
+        body: (c: Call) => {
+          const named = c.query.get("session");
+          const held = jar.cookie === "A" ? SESSION : SESSION_B;
+          if (named !== null && named !== held.id) return reply(409, { error: { code: "session_mismatch", message: "nothing was signed out" } });
+          return deletes.shift()!();
+        },
+      },
     ]);
     renderApp("/system");
     await screen.findByRole("button", { name: "Sign out" }, T);
@@ -874,6 +886,8 @@ describe("a warning about the session held now stays", () => {
     await user.click(within(unconfirmed()!).getByRole("button", { name: "Try again" }));
     expect(await screen.findByRole("dialog", { name: "Sign in to Picket" }, T)).toBeInTheDocument();
     expect(mutations(calls).map((c) => `${c.method} ${c.path}`)).toEqual(["DELETE /session", "DELETE /session"]);
+    // The retry names the session the failed DELETE's cookie held, as the check showed it: B.
+    expect(mutations(calls).map((c) => c.query.get("session"))).toEqual([null, SESSION_B.id]);
     deletes = [];
   });
 });
@@ -1735,8 +1749,6 @@ describe("Try again names the session it is for", () => {
 describe("a sign-out whose answer stalls", () => {
   it("is unconfirmed at its deadline, with page and session as they were; what was queued after it goes; a late 204 claims nothing", async () => {
     const user = userEvent.setup();
-    const before = signOutDeadline.timeoutMs;
-    signOutDeadline.timeoutMs = 300;
     let late!: () => void;
     let changed: (() => void) | null = null;
     try {
@@ -1746,12 +1758,27 @@ describe("a sign-out whose answer stalls", () => {
       ]);
       renderApp("/settings?tab=password");
       const form = await screen.findByRole("form", { name: "Change the administrator password" }, T);
-      await user.click(await screen.findByRole("button", { name: "Sign out" }, T));
-      // A password change asked for meanwhile waits behind the sign-out, then goes.
+      const signOut = await screen.findByRole("button", { name: "Sign out" }, T);
       await user.type(within(form).getByLabelText("Current password"), "the old password");
       await user.type(within(form).getByLabelText("New password"), "a new long password");
       await user.type(within(form).getByLabelText("Repeat the new password"), "a new long password");
-      fireEvent.submit(form);
+      // On a controlled clock: the sign-out goes, and the password change asked for while it is
+      // out waits behind it until the sign-out's deadline, then goes.
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      await act(async () => {
+        fireEvent.click(signOut);
+      });
+      await act(async () => {
+        fireEvent.submit(form);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(signOutDeadline.timeoutMs - 1);
+      });
+      expect(mutations(calls).map((c) => `${c.method} ${c.path}`)).toEqual(["DELETE /session"]);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      vi.useRealTimers();
       await waitFor(() => expect(document.querySelector("[data-slot=sign-out-unconfirmed]")).toHaveTextContent("did not answer the sign-out in time"), T);
       expect(session.view()).toEqual(SESSION);
       expect(screen.queryByRole("dialog", { name: /Sign in to Picket|Your session ended/ })).toBeNull();
@@ -1764,7 +1791,7 @@ describe("a sign-out whose answer stalls", () => {
       await act(async () => changed!());
       expect(await within(form).findByText(/Password changed\./, undefined, T)).toBeInTheDocument();
     } finally {
-      signOutDeadline.timeoutMs = before;
+      vi.useRealTimers();
     }
   });
 
@@ -1816,13 +1843,23 @@ describe("a sign-in whose answer stalls", () => {
               signedIn = true;
               return SESSION;
             }
-            // The first: core makes the session (or not), and its answer never comes.
-            if (made) signedIn = true;
+            // The first: core doesn't make the session, and its answer never comes.
             return new Promise(() => undefined);
           },
         },
       ]);
-      renderApp("/system");
+      if (made) {
+        // Core makes the session: its answer's headers arrive (the browser takes the cookie), and
+        // the body never ends.
+        const mocked = globalThis.fetch;
+        vi.stubGlobal("fetch", (req: Request) => {
+          if (req.method !== "POST" || !req.url.endsWith("/api/ui/v1/session") || posts > 0) return mocked(req);
+          posts++;
+          signedIn = true;
+          return Promise.resolve(new Response(new ReadableStream<Uint8Array>({ start: () => undefined }), { status: 200, headers: { "content-type": "application/json" } }));
+        });
+      }
+      const { queryClient } = renderApp("/system");
       const dialog = await screen.findByRole("dialog", { name: "Your session ended" }, T);
       await user.type(within(dialog).getByLabelText("Admin password"), "the admin password");
       await user.click(within(dialog).getByRole("button", { name: "Sign in" }));
@@ -1831,14 +1868,23 @@ describe("a sign-in whose answer stalls", () => {
       if (made) {
         await waitFor(() => expect(screen.queryByRole("dialog", { name: /Sign in to Picket|Your session ended/ })).toBeNull(), T);
         expect(session.view()).toEqual(SESSION);
+        // The session ends later: the dialog opens again with no password typed in it.
+        signedIn = false;
+        await act(async () => {
+          await queryClient.invalidateQueries({ queryKey: qk.session }).catch(() => undefined);
+        });
+        const again = await screen.findByRole("dialog", { name: "Your session ended" }, T);
+        expect(within(again).getByLabelText("Admin password")).toHaveValue("");
+        expect(within(again).queryByRole("alert")).toBeNull();
       } else {
-        expect(await within(dialog).findByRole("alert")).toHaveTextContent("did not answer the sign-in in time");
+        expect(await within(dialog).findByRole("alert")).toHaveTextContent("didn't come in time or couldn't be read");
         await user.click(within(dialog).getByRole("button", { name: "Sign in" }));
         await waitFor(() => expect(screen.queryByRole("dialog", { name: /Sign in to Picket|Your session ended/ })).toBeNull(), T);
         expect(calls.filter((c) => c.method === "POST" && c.path === "/session")).toHaveLength(2);
       }
     } finally {
       signInDeadline.timeoutMs = before;
+      vi.unstubAllGlobals();
     }
   });
 });

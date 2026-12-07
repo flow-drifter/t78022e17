@@ -739,7 +739,9 @@ async fn a_status_check_is_not_activity() {
     assert!(r.headers().get("set-cookie").is_none());
     assert_eq!(code(r).await, "session_expired");
     assert_eq!(get_session(&base, &used).await.status(), StatusCode::OK);
-    // `activity=true` (or left out) is an ordinary read; a value it can't read is refused.
+    // `activity=true` (or left out) is an ordinary read, which renews the idle time: read 30 min
+    // after the plain read just above, it carries the session past that read's own deadline.
+    time.advance(Duration::from_secs(30 * 60));
     let r = client()
         .get(format!("{base}/api/ui/v1/session?activity=true"))
         .header("cookie", &used)
@@ -748,6 +750,7 @@ async fn a_status_check_is_not_activity() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     time.advance(Duration::from_secs(59 * 60));
+    // 89 min after the plain read, 59 after the `activity=true` one: current only if the latter renewed.
     assert_eq!(check(used.clone()).await.unwrap().status(), StatusCode::OK);
     let r = client()
         .get(format!("{base}/api/ui/v1/session?activity=maybe"))

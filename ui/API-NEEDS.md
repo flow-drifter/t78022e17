@@ -1169,9 +1169,11 @@ end.
   by a sign-in between the timeout and the commit. Until the page receives its first session view
   after a local cookie change, it cannot identify the session a sign-out used. It retires that
   sign-out's Try again button. Sign out sends a new request. A sign-in waits up to 30 s for core's
-  whole answer. Past that its outcome is unknown: the dialog stays and says so, the queue goes on,
-  and while a 401 still holds the page out one check of the session follows, so a sign-in core did
-  make signs the page in.
+  whole answer. Past that, or when its answer is lost or can't be read, its outcome is unknown:
+  the dialog stays and says so, the queue goes on, and while a 401 still holds the page out one
+  check of the session follows. That check finds a session core made only if the browser received
+  its cookie (the headers arrived, the body didn't); if the cookie never arrived, the dialog stays
+  and signing in again works.
 - While signed out the page stays mounted (drafts kept) but hidden and inert, and cached
   answers no open page shows are dropped.
 - The event socket closes with 4401 when its session ends. The shell then asks `GET /session`
