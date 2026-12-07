@@ -353,11 +353,12 @@ impl Lookups {
         }
     }
 
-    /// The revision of the route a provider's own proxy is now (0: direct, or not in the
-    /// config): part of its spec, so a new one gives it new connections (#66).
+    /// The revision of the route a provider's calls go through now (#66): an HTTP provider's
+    /// own proxy, a `dns` provider's servers' group's ([`ProviderSpec::route_proxy`]); 0 when
+    /// direct or not in the config. Part of its spec, so a new one gives it new connections and
+    /// a call through the old route is neither joined nor cached.
     fn route_revision(&self, spec: &ProviderSpec) -> u64 {
-        spec.proxy
-            .as_deref()
+        spec.route_proxy()
             .and_then(|p| self.connections.names.routes()?.slot(p))
             .map_or(0, |s| s.revision())
     }

@@ -624,12 +624,11 @@ pub async fn proxy_watch_pass(state: &SharedState) {
     let routes = state.config.routes();
     // A credential a source outside core rotated: clients that cache one (a lookup provider's
     // connections) take the new revision (#66).
-    let cached: Vec<String> = state
-        .lookups
-        .model()
+    let model = state.lookups.model();
+    let cached: Vec<String> = model
         .lookup_providers
         .values()
-        .filter_map(|p| p.proxy.clone())
+        .filter_map(|p| crate::config::shared::provider_route(&model, p).map(str::to_owned))
         .collect();
     if routes.refresh(cached).await
         && let Err(e) = state.lookups.reload(state).await

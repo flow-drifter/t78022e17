@@ -128,6 +128,21 @@ pub struct ProviderSpec {
 }
 
 impl ProviderSpec {
+    /// The proxy its calls go through (#66): an HTTP provider's own, or for a `dns` provider
+    /// the route of the group its servers come from (each server carries it); `None` for direct.
+    /// Its revision is the provider's [`ProviderSpec::route_revision`].
+    pub fn route_proxy(&self) -> Option<&str> {
+        if self.module == crate::modules::dns::ID {
+            return self
+                .config
+                .get("servers")?
+                .as_array()?
+                .iter()
+                .find_map(|s| s.get("proxy")?.as_str());
+        }
+        self.proxy.as_deref()
+    }
+
     /// From an `EdgeConfig.lookup_providers` entry (api.md §4).
     pub fn from_edge(id: &str, c: &LookupProviderConfig) -> Self {
         Self {
@@ -538,6 +553,12 @@ impl LookupClient {
     /// The module id.
     pub fn module_id(&self) -> String {
         self.inner.spec.load().module_id.clone()
+    }
+
+    /// The revision of the route its connections were built on ([`ProviderSpec::route_revision`],
+    /// #66): a call through an older one is neither joined nor cached.
+    pub fn route_revision(&self) -> u64 {
+        self.inner.spec.load().route_revision
     }
 
     /// The reply's deadline for a query that started at `query_start` (edge.md §10
@@ -1594,9 +1615,14 @@ impl CallGuard {
         inner.adm_notify.notify_waiters();
 
         // A verdict carries the generation current when its call started, and isn't stored if
-        // the generation moved on or the cache was emptied after the call started.
+        // the generation moved on or the cache was emptied after the call started. Nor is one
+        // from connections since replaced (a new config, roots or route revision, #66): its
+        // waiters use it, but it never overwrites, in either tier, an answer made through the
+        // provider as it runs now.
         let gen_current = self.flight.gen_key == current.gen_key;
-        let storable = gen_current && self.flight.epoch == inner.epoch.load(Ordering::Acquire);
+        let conn_current = self.flight.connections == current.connections;
+        let storable =
+            gen_current && conn_current && self.flight.epoch == inner.epoch.load(Ordering::Acquire);
         // Nor does a call that spans a verdict-set activation fill the RAM tier (edge.md §10):
         // the check and the insert hold the activation lock, so an activation either sees the
         // entry when it checks the tier or keeps it out.
@@ -1645,8 +1671,8 @@ impl CallGuard {
         self.leave_map();
 
         // Late answers (edge.md §10): logged so core's retry finds them; never from an old
-        // generation.
-        if let (Some(tags), true) = (late_tags, gen_current)
+        // generation, nor from replaced connections (#66).
+        if let (Some(tags), true) = (late_tags, gen_current && conn_current)
             && let CallResult::Answer {
                 verdict,
                 detail,

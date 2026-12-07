@@ -1770,7 +1770,8 @@ async fn auth_proxy(
 /// its route rebuilt from the stored config and its credentials from the stored envelope, and
 /// still resolves through the proxy; a credential rotated in a new envelope reaches the running
 /// route through the manifest, the connection opened with the old one isn't reused, and nothing
-/// connects to the upstream directly when the proxy refuses.
+/// connects to the upstream directly when the proxy refuses. A `dns` lookup provider asking the
+/// group's members takes the group's route revision with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_routed_group_restarts_offline_and_follows_a_credential_rotation() {
     let (dot, dot_pem, dot_accepts) = dot_fixture().await;
@@ -1781,7 +1782,17 @@ async fn a_routed_group_restarts_offline_and_follows_a_credential_rotation() {
     write_edge_json(&d.config, Some(&core), json!({}));
     let routed = |secrets: Option<&str>| {
         let mut extra = json!({
-            "profiles": {"default": {"upstream_group": "g"}},
+            "profiles": {"default": {"upstream_group": "g",
+                "lookup_providers": [{"provider": "d1", "timing": "before_answer"}]}},
+            // A `dns` provider whose servers are the routed group's members, as core renders
+            // them: its route is the group's (#66).
+            "lookup_providers": {"d1": {"module": "dns", "cache_generation": "0123456789abcdef",
+                "config": {"transport": "dot", "qtype": "A", "group": "g",
+                    "servers": [{"upstream": "dot", "transport": "dot", "ip": "127.0.0.1", "port": dot.port(),
+                                 "tls_host": "upstream.test", "trust_store": dot_pem, "proxy": "relay"}],
+                    "rules": [{"id": "b", "when": {"ede": [15]}, "verdict": "block"}]},
+                "before_answer_timeout_ms": 300, "after_answer_timeout_ms": 600, "fail_mode": "open",
+                "scope": {"exclude_bundles": [], "qtypes": ["A"]}}},
             "upstreams": {"dot": {"protocol": "dot", "ip": "127.0.0.1", "port": dot.port(),
                                   "tls_host": "upstream.test", "trust_store": dot_pem}},
             "upstream_groups": {"g": {"upstreams": ["dot"], "strategy": "failover", "proxy": "relay"}},
@@ -1859,6 +1870,13 @@ async fn a_routed_group_restarts_offline_and_follows_a_credential_rotation() {
     assert!(wait_until(T, || edge.dns.pool.group("g").is_some()).await);
     assert!(ask(&edge).await);
     let revision = edge.dns.pool.routes.slot("relay").unwrap().revision();
+    let provider_revision = edge
+        .dns
+        .lookups
+        .get("d1")
+        .expect("the dns provider runs")
+        .route_revision();
+    assert_eq!(provider_revision, revision, "its route is the group's");
     *require.lock().unwrap() = "Basic ZWRnZTp0d28=".to_owned(); // edge:two
     let key = core.edge_secrets_key().unwrap();
     let env2 = core.seal_secrets(&key, &[("relay_pw", "r2", "two")]);
@@ -1868,6 +1886,11 @@ async fn a_routed_group_restarts_offline_and_follows_a_credential_rotation() {
     assert!(
         edge.dns.pool.routes.slot("relay").unwrap().revision() > revision,
         "a new route revision"
+    );
+    assert!(
+        edge.dns.lookups.get("d1").unwrap().route_revision() > provider_revision,
+        "the dns provider's revision moves with its group's route: new connections, and a call \
+         through the old route is neither joined nor cached"
     );
     assert!(ask(&edge).await, "resolved with the rotated credential");
     assert_eq!(

@@ -495,3 +495,67 @@ async fn the_dnssec_audit_asks_through_its_groups_proxy_and_follows_a_rotation()
     assert_eq!(relay.auths()[2..], [basic("audit-user", "pw-2"), basic("audit-user", "pw-2")]);
     assert_eq!(asked(&member, "six.example"), 1);
 }
+
+/// #66: a `dns` lookup provider's route is its group's. A credential of the group's proxy
+/// rotated in its secret is a new route revision for the provider on core (new connections, so
+/// a call through the old route is neither joined nor stored), and its next lookup goes through
+/// the proxy with the new credential.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dns_providers_group_route_rotation_is_a_new_provider_revision() {
+    let (member, member_ca) = doh("verdicts.example").await;
+    let relay = Proxy::start(Kind::Http).await;
+    relay.require_basic("filter-user", "pw-1");
+    let c = common::start_core_with(
+        Some(json!({"web": {"tls": "off"}})),
+        picket_core::run::StartOptions {
+            release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+            ..Default::default()
+        },
+    )
+    .await;
+    c.state.clock.pin(true);
+    send(&c, Method::PUT, "/secrets/filter_pw", json!({"value": "pw-1"})).await;
+    send(&c, Method::POST, "/trust-stores", json!({"id": "member-ca", "name": "member-ca", "pem": member_ca,
+        "mozilla_roots": false}))
+    .await;
+    send(&c, Method::POST, "/proxies", json!({"id": "relay", "name": "Relay", "protocol": "http",
+        "address": relay.addr.to_string(),
+        "authentication": {"username": "filter-user", "password_secret": "${secret:filter_pw}"}}))
+    .await;
+    put_entity(&c, "upstreams", "v1", json!({"id": "v1", "name": "v1", "protocol": "doh", "ip": member.addr.ip(),
+        "port": member.addr.port(), "tls_host": "verdicts.example", "path": "/dns-query", "trust_store": "member-ca",
+        "operator": "verdicts"}))
+    .await;
+    put_entity(&c, "upstream-groups", "verdicts", json!({"id": "verdicts", "name": "Verdicts", "upstreams": ["v1"],
+        "proxy": "relay"}))
+    .await;
+    c.state
+        .config
+        .apply(
+            EntityKind::LookupProvider,
+            Op::Create(json!({"id": "filter", "name": "Filter", "module": "dns",
+                "config": {"servers": {"group": "verdicts"}}, "recheck": {"enabled": false}})),
+            Actor::cli(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(c.state.lookups.reloaded(&c.state, std::time::Duration::from_secs(10)).await);
+    let filter = c.state.lookups.client("filter").expect("core runs the provider");
+    let before = filter.route_revision();
+    assert_ne!(before, 0, "its route is the group's proxy");
+    let a = filter.lookup_async("one.example", AsyncOptions::default()).await;
+    assert!(matches!(a.result, AsyncResult::Answer { storable: true, .. }), "{a:?}");
+    assert_eq!(relay.auths(), [basic("filter-user", "pw-1")]);
+
+    // The proxy's password rotates in its secret: the reach watch reads it, and the provider
+    // gets the new revision.
+    relay.require_basic("filter-user", "pw-2");
+    send(&c, Method::PUT, "/secrets/filter_pw", json!({"value": "pw-2"})).await;
+    picket_core::run::proxy_watch_pass(&c.state).await;
+    assert!(eventually(|| async { filter.route_revision() != before }).await, "a new provider revision");
+    let a = filter.lookup_async("two.example", AsyncOptions::default()).await;
+    assert!(matches!(a.result, AsyncResult::Answer { storable: true, .. }), "{a:?}");
+    assert_eq!(relay.auths().last(), Some(&basic("filter-user", "pw-2")));
+    assert_eq!(asked(&member, "two.example"), 1);
+}

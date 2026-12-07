@@ -318,12 +318,17 @@ impl Lookups {
             tracing::info!("lookup providers' connections follow core's new connection options");
         }
         let model = state.config.model().await?;
-        // The providers' own proxies as they are now: a rotated credential is a new route
-        // revision (#66).
+        // The proxies the providers' calls go through as they are now: a rotated credential is
+        // a new route revision (#66).
         state
             .config
             .routes()
-            .refresh(model.lookup_providers.values().filter_map(|p| p.proxy.clone()))
+            .refresh(
+                model
+                    .lookup_providers
+                    .values()
+                    .filter_map(|p| crate::config::shared::provider_route(&model, p).map(str::to_owned)),
+            )
             .await;
         let names: Vec<String> = model
             .lookup_providers
@@ -374,12 +379,12 @@ impl Lookups {
                     // connections.
                     trust_store: trust.pem,
                     mozilla_roots: trust.mozilla_roots,
-                    proxy: p.proxy.clone(),
-                    dns_group: p.dns_group.clone(),
-                    // Its own proxy's revision on core: a rotation is new connections (#66).
-                    route_revision: p
-                        .proxy
-                        .as_deref()
+                    // Its routes as they run (#66): a `dns` provider's are its servers'.
+                    proxy: crate::config::shared::provider_proxy(p).map(str::to_owned),
+                    dns_group: crate::config::shared::provider_dns_group(p).map(str::to_owned),
+                    // The revision of the route its calls go through on core: its own proxy's,
+                    // or its servers' group's. A rotation or an edit is new connections (#66).
+                    route_revision: crate::config::shared::provider_route(&model, p)
                         .map_or(0, |x| state.config.routes().revision(x)),
                 };
                 let mine: BTreeMap<String, String> = p

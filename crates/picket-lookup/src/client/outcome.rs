@@ -226,7 +226,7 @@ pub enum AsyncResult {
     /// generation moved on is never returned: the lookup calls again, or ends with
     /// [`AsyncResult::GenerationMoved`]). Store it only when
     /// `storable`: false when the cache was emptied (flushed) after the call started
-    /// (providers.md §4).
+    /// (providers.md §4), or the call ran on connections since replaced (#66).
     Answer {
         verdict: StoredVerdict,
         obtained_at: Timestamp,

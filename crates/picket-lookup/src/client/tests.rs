@@ -586,6 +586,201 @@ async fn a_new_route_revision_is_new_connections_and_never_joins_an_older_call()
     assert_eq!(f.module.calls(), 2);
 }
 
+/// Even calls: a slow Clean (a call through the route as it was); odd calls: a quick Block (a
+/// call through the route as it is after a rotation).
+fn old_route_clean_new_route_block() -> Arc<ScriptedModule> {
+    ScriptedModule::new("scripted", |_cfg: Value, _name, n| -> ScriptFuture {
+        Box::pin(async move {
+            if n % 2 == 0 {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                answer(Verdict::Clean)
+            } else {
+                answer(block("through the new route"))
+            }
+        })
+    })
+}
+
+/// The client's spec after its route's `revision`-th rotation.
+fn rotated(revision: u64) -> ProviderSpec {
+    let mut s = spec("p1", json!({}), LookupSettings::default());
+    s.proxy = Some("relay".into());
+    s.route_revision = revision;
+    s
+}
+
+/// #66, the edge: a call made through a route since rotated still ends its own lookups, but its
+/// answer is cached nowhere and never logged as a late answer, so a slow Clean through the old
+/// route never overwrites the Block a call through the new one cached. Through repeated
+/// rotations nothing piles up: every call leaves the single-flight map, and the RAM tier holds
+/// one entry per name.
+#[tokio::test(start_paused = true)]
+async fn an_answer_through_a_rotated_route_is_never_cached_over_a_newer_one() {
+    let module = old_route_clean_new_route_block();
+    let f = fixture_with(
+        Role::Edge,
+        module.clone(),
+        json!({}),
+        LookupSettings::default(),
+        &BTreeMap::new(),
+    );
+    let (tx, mut late) = mpsc::unbounded_channel();
+    f.client.set_late_sink(Some(Arc::new(move |l| {
+        #[expect(clippy::let_underscore_must_use, reason = "the test reads what arrived")]
+        let _ = tx.send(l);
+    })));
+    const ROTATIONS: u64 = 5;
+    for revision in 1..=ROTATIONS {
+        let name = format!("n{revision}.example");
+        let c = f.client.clone();
+        let n2 = name.clone();
+        // A lookup on the route as it is: its call is slow, and the lookup times out first.
+        let slow = tokio::spawn(async move {
+            c.lookup_sync(SyncRequest {
+                name: &n2,
+                deadline: Instant::now() + Duration::from_millis(100),
+                call: true,
+                tag: Some("kids".into()),
+            })
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        // The route rotates: new connections.
+        assert!(
+            f.client
+                .update(rotated(revision), &BTreeMap::new())
+                .config_changed
+        );
+        // Through the new route: a Block, cached.
+        let fresh = sync(&f.client, &name).await;
+        assert!(
+            matches!(
+                fresh.result,
+                SyncResult::Verdict {
+                    verdict: StoredVerdict::Block { .. },
+                    source: Source::Call,
+                    ..
+                }
+            ),
+            "{fresh:?}"
+        );
+        assert_eq!(slow.await.unwrap().result, SyncResult::Timeout);
+        // The old route's Clean arrives later: it changes nothing.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let cached = f
+            .client
+            .lookup_sync(SyncRequest {
+                name: &name,
+                deadline: Instant::now() + Duration::from_secs(1),
+                call: false,
+                tag: None,
+            })
+            .await;
+        assert!(
+            matches!(
+                cached.result,
+                SyncResult::Verdict {
+                    verdict: StoredVerdict::Block { .. },
+                    source: Source::Ram,
+                    ..
+                }
+            ),
+            "{cached:?}"
+        );
+    }
+    assert!(late.try_recv().is_err(), "no late answer through a rotated route");
+    assert_eq!(module.calls(), 2 * ROTATIONS);
+    assert!(
+        lock(&f.client.inner.flights).is_empty(),
+        "every call left the map"
+    );
+    assert_eq!(
+        f.client.inner.ram.as_ref().unwrap().len(),
+        ROTATIONS,
+        "one entry per name"
+    );
+}
+
+/// #66, core: an async lookup whose call went through a route since rotated gets its answer
+/// (usable, it was asked through the provider) marked not storable, so core's store never takes
+/// it over the answer a call through the new route gave; through repeated rotations each lookup
+/// is answered and the single-flight map empties.
+#[tokio::test(start_paused = true)]
+async fn an_async_answer_through_a_rotated_route_is_used_but_not_storable() {
+    let module = old_route_clean_new_route_block();
+    let f = fixture_with(
+        Role::Core,
+        module.clone(),
+        json!({}),
+        LookupSettings::default(),
+        &BTreeMap::new(),
+    );
+    for revision in 1..=4u64 {
+        let c = f.client.clone();
+        let slow =
+            tokio::spawn(async move { c.lookup_async("rotated.example", AsyncOptions::default()).await });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            f.client
+                .update(rotated(revision), &BTreeMap::new())
+                .config_changed
+        );
+        let fresh = f
+            .client
+            .lookup_async("rotated.example", AsyncOptions::default())
+            .await;
+        assert!(
+            matches!(
+                fresh.result,
+                AsyncResult::Answer {
+                    verdict: StoredVerdict::Block { .. },
+                    storable: true,
+                    ..
+                }
+            ),
+            "{fresh:?}"
+        );
+        let old = slow.await.unwrap();
+        assert!(
+            matches!(
+                old.result,
+                AsyncResult::Answer {
+                    verdict: StoredVerdict::Clean,
+                    storable: false,
+                    ..
+                }
+            ),
+            "answered, not storable: {old:?}"
+        );
+    }
+    assert_eq!(module.calls(), 8);
+    assert!(lock(&f.client.inner.flights).is_empty());
+}
+
+/// #66: a `dns` provider's route is its servers' group's (each server names the proxy); an HTTP
+/// provider's is its own proxy.
+#[test]
+fn a_dns_providers_route_is_its_servers_proxy() {
+    let mut dns = spec(
+        "d1",
+        json!({"servers": [{"ip": "192.0.2.53", "proxy": "relay"}, {"ip": "192.0.2.54", "proxy": "relay"}]}),
+        LookupSettings::default(),
+    );
+    dns.module = crate::modules::dns::ID.into();
+    dns.proxy = Some("ignored".into());
+    assert_eq!(dns.route_proxy(), Some("relay"));
+    dns.config = json!({"servers": [{"ip": "192.0.2.53"}]});
+    assert_eq!(dns.route_proxy(), None, "direct");
+    let mut http = spec(
+        "h1",
+        json!({"servers": [{"proxy": "relay"}]}),
+        LookupSettings::default(),
+    );
+    assert_eq!(http.route_proxy(), None);
+    http.proxy = Some("api".into());
+    assert_eq!(http.route_proxy(), Some("api"));
+}
+
 #[tokio::test(start_paused = true)]
 async fn timeout_then_late_answer_logged_and_stored() {
     let f = fixture(json!({"verdict": "block", "reason": "late", "delay_ms": 400}));
