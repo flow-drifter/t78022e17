@@ -215,6 +215,12 @@ pub struct Context {
     /// group is the item's own check's ([`Context::materialize_legacy`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flagged: Vec<(Check, String)>,
+    /// Who answered each check's records (issue #138): a resolver judges a check only when it is
+    /// independent of that check's answering upstreams, so a record owed one check never costs
+    /// the other its answer. Empty for an item stored before: every check is the item's own
+    /// ([`Context::materialize_legacy`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answered_by: Vec<(Check, Answered)>,
 }
 
 fn push(v: &mut Vec<String>, s: &str) {
@@ -248,6 +254,9 @@ impl Context {
     /// record's observation (issue #138), before anything joins or merges: the rcode the item
     /// was flagged with is that record's, and no other record's.
     fn materialize_legacy(&mut self, own: Check) {
+        if self.answered_by.is_empty() {
+            self.answered_by.push((own, self.answered.clone()));
+        }
         if self.flagged.is_empty() {
             for g in self.groups.clone() {
                 self.flag(own, &g);
@@ -263,10 +272,41 @@ impl Context {
         if let Some(first) = self.records.first_mut()
             && first.rcode.is_none()
         {
+            // A negative check flagged with NOERROR was flagged for NODATA (to an A query).
+            first.nodata = own == Check::Negative && rcode == "NOERROR";
             first.rcode = Some(rcode);
             let first = first.clone();
             Observed::add(&mut self.observed, &first);
         }
+    }
+
+    /// Notes who answered a record flagged for `check`.
+    fn note_answered(&mut self, check: Check, r: &RecRef) {
+        self.answered_for_mut(check).join(r);
+    }
+
+    fn answered_for_mut(&mut self, check: Check) -> &mut Answered {
+        let i = match self.answered_by.iter().position(|(c, _)| *c == check) {
+            Some(i) => i,
+            None => {
+                self.answered_by.push((check, Answered::default()));
+                self.answered_by.len() - 1
+            }
+        };
+        &mut self.answered_by[i].1
+    }
+
+    /// Who answered `check`'s records: every record's answering upstream for an item stored
+    /// before checks were told apart.
+    fn answered_for(&self, check: Check) -> Answered {
+        if self.answered_by.is_empty() {
+            return self.answered.clone();
+        }
+        self.answered_by
+            .iter()
+            .find(|(c, _)| *c == check)
+            .map(|(_, a)| a.clone())
+            .unwrap_or_default()
     }
 
     /// Notes that `group`'s records were flagged for `check`, within the bound.
@@ -342,6 +382,9 @@ impl Context {
         }
         for (c, g) in &other.flagged {
             self.flag(*c, g);
+        }
+        for (c, a) in &other.answered_by {
+            self.answered_for_mut(*c).absorb(a);
         }
     }
 
@@ -440,8 +483,10 @@ pub fn admit_in(
         c.owe(own, f.check);
         c.join(&f.rec);
         c.flag_rec(f.check, &f.rec);
+        c.note_answered(f.check, &f.rec);
         if let Some(d) = f.carried {
             c.carry(d);
+            c.answered_for_mut(f.check).absorb(&d.answered);
             for g in &d.groups {
                 c.flag(f.check, g);
             }
@@ -475,8 +520,10 @@ pub fn admit_in(
     };
     c.join(&f.rec);
     c.flag_rec(f.check, &f.rec);
+    c.note_answered(f.check, &f.rec);
     if let Some(d) = f.carried {
         c.carry(d);
+        c.answered_for_mut(f.check).absorb(&d.answered);
         for g in &d.groups {
             c.flag(f.check, g);
         }
@@ -1022,10 +1069,22 @@ async fn check_item(
         return Ok(());
     }
     let attempt = usize::try_from(it.attempts).unwrap_or(0);
-    let picked = ctx.answered.independent_of(&refs).map(|answered| {
+    // A member independent of the item's own check's answering upstreams; one independent of
+    // every owed check's too when the group has one, so the one query serves them all (issue
+    // #138).
+    let owed: Vec<Vec<crate::config::shared::Identity>> = ctx
+        .also
+        .iter()
+        .filter(|c| **c != it.check)
+        .filter_map(|c| ctx.answered_for(*c).independent_of(&refs))
+        .collect();
+    let picked = ctx.answered_for(it.check).independent_of(&refs).map(|answered| {
+        let free =
+            |m: &CoreMember, v: &[crate::config::shared::Identity]| !v.iter().any(|f| f.shares(&m.identity));
         gc.pick(&group, attempt, |m: &CoreMember| {
-            !answered.iter().any(|f| f.shares(&m.identity))
+            free(m, &answered) && owed.iter().all(|v| free(m, v))
         })
+        .or_else(|| gc.pick(&group, attempt, |m: &CoreMember| free(m, &answered)))
         .cloned()
     });
     let (asked, member) = match picked {
@@ -1156,7 +1215,7 @@ async fn apply(state: &SharedState, results: Vec<(Item, Asked, AskedBy)>) -> any
                     continue;
                 };
                 let unknown = Asked::NoAnswer(NOT_KNOWN.into(), None);
-                let asked = match next_step(by, &ctx, &refs) {
+                let asked = match next_step(by, it.check, &ctx, &refs) {
                     Next::Retry(after) => {
                         tx.execute(
                             "UPDATE crosscheck_queue SET next_at = ?3 WHERE qname = ?1 AND qtype = ?2",
@@ -1176,7 +1235,16 @@ async fn apply(state: &SharedState, results: Vec<(Item, Asked, AskedBy)>) -> any
                 if matches!(asked, Asked::Retry(..)) { counts.push(DropReason::Attempts.metric("crosscheck", now, 1.0)); }
                 // Its own check, then any other a joining record was owed: one answer judges
                 // both (issue #138).
-                for check in std::iter::once(it.check).chain(ctx.also.iter().copied().filter(|c| *c != it.check)) {
+                let own = it.check;
+                let not_independent = Asked::NoAnswer(NOT_INDEPENDENT.into(), None);
+                for check in std::iter::once(own).chain(ctx.also.iter().copied().filter(|c| *c != own)) {
+                    // An owed check takes the answer only from a member independent of its own
+                    // records' answering upstreams, as of this commit; else it has none.
+                    let asked = if check == own || independent_for(check, by, &ctx, &refs) {
+                        asked
+                    } else {
+                        &not_independent
+                    };
                     let it = &Item { check, ..it.clone() };
                     let result = judge(check, asked, &block_page);
                     counts.push(count(check.as_str(), result));
@@ -1222,7 +1290,7 @@ enum Next {
     End { unknown: bool },
 }
 
-fn next_step(by: &AskedBy, ctx: &Context, refs: &crate::config::shared::Refs) -> Next {
+fn next_step(by: &AskedBy, check: Check, ctx: &Context, refs: &crate::config::shared::Refs) -> Next {
     // Unread references (a publication that couldn't read them) can't judge who answered or
     // what a block page is: the item waits for them, unchanged.
     if !refs.loaded {
@@ -1231,7 +1299,7 @@ fn next_step(by: &AskedBy, ctx: &Context, refs: &crate::config::shared::Refs) ->
     let shares = |v: &[crate::config::shared::Identity], m: &crate::config::shared::Identity| {
         v.iter().any(|f| f.shares(m))
     };
-    match (&by.member, ctx.answered.independent_of(refs)) {
+    match (&by.member, ctx.answered_for(check).independent_of(refs)) {
         // Nobody was asked (no member was independent then), but the group as committed now has
         // one: the item is checked again rather than ended with no answer.
         (None, Some(v))
@@ -1249,6 +1317,15 @@ fn next_step(by: &AskedBy, ctx: &Context, refs: &crate::config::shared::Refs) ->
         // of every upstream that answered it now (or ends with no answer if none is).
         (Some(m), Some(v)) if shares(&v, &m.identity) => Next::Retry(jiff::SignedDuration::ZERO),
         _ => Next::End { unknown: false },
+    }
+}
+
+/// Whether the member that answered is independent of `check`'s answering upstreams (issue
+/// #138: an owed check shares the query only then).
+fn independent_for(check: Check, by: &AskedBy, ctx: &Context, refs: &crate::config::shared::Refs) -> bool {
+    match (&by.member, ctx.answered_for(check).independent_of(refs)) {
+        (Some(m), Some(v)) => !v.iter().any(|f| f.shares(&m.identity)),
+        _ => false,
     }
 }
 
@@ -1484,6 +1561,20 @@ mod tests {
         c.flag(Check::Sinkhole, "b");
         assert_eq!(c.groups_for(Check::Sinkhole), ["b"]);
         assert_eq!(c.groups_for(Check::Negative), ["a"]);
+        // A legacy negative check flagged with NOERROR was flagged for NODATA.
+        let mut nodata = Context {
+            rcode: "NOERROR".into(),
+            ..Context::default()
+        };
+        nodata.join(&rec("a", 1, None));
+        nodata.materialize_legacy(Check::Negative);
+        nodata.join(&rec("b", 2, Some("SERVFAIL")));
+        assert!(nodata.observed[0].nodata, "{:?}", nodata.observed);
+        assert!(negative_candidate(
+            &nodata.observed[0].rcode,
+            "A",
+            nodata.observed[0].nodata
+        ));
         c.owe(Check::Sinkhole, Check::Negative);
         c.owe(Check::Sinkhole, Check::Negative);
         c.owe(Check::Sinkhole, Check::Sinkhole);

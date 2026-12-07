@@ -2270,6 +2270,69 @@ async fn owed_checks_raise_only_for_their_own_groups() {
     }
 }
 
+/// Issue #138: an owed check's records never cost the item's own check its answer. A sinkhole
+/// check answered by Cloudflare, owed a negative check whose record the checker's own operator
+/// (Quad9) answered: the checker is independent of the sinkhole check's upstream only, so the
+/// sinkhole check is judged on the one query and the negative check has no answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_check_needs_its_own_independent_resolver() {
+    use picket_core::dnssec::crosscheck;
+    let (s, f) = crosscheck_setup(true).await;
+    f.answers.lock().unwrap().insert(
+        "indep.unsigned.test".into(),
+        (0, vec![Ipv4Addr::new(192, 0, 2, 77)], None, None),
+    );
+    let edge = s.edge.id.clone();
+    let admit = |check: crosscheck::Check, upstream: &'static str, operator: &'static str, seq: i64| {
+        let edge = edge.clone();
+        s.c.state.db.write(move |c| {
+            let tx = c.transaction()?;
+            let mut sizes = crosscheck::Sizes::load(&tx)?;
+            let now = picket_api::time::format_micros(&Timestamp::now());
+            let rcode = if check == crosscheck::Check::Negative { "NXDOMAIN" } else { "NOERROR" };
+            let rec = picket_core::dnssec::queue::RecRef {
+                edge,
+                boot: BOOT.into(),
+                seq,
+                client: format!("c{seq}"),
+                group: Some(format!("g-{operator}")),
+                answered: Some(picket_core::config::shared::Identity::logged(
+                    upstream,
+                    "192.0.2.53".parse().unwrap(),
+                    None,
+                    Some(operator),
+                )),
+                rcode: Some(rcode.into()),
+                ..Default::default()
+            };
+            let flag = crosscheck::Flag {
+                check,
+                qname: "indep.unsigned.test",
+                qtype: "A",
+                rcode,
+                addrs: vec!["10.0.0.1".parse().unwrap()],
+                rec,
+                carried: None,
+            };
+            crosscheck::admit_in(&tx, &flag, &now, Some(""), &mut sizes)?;
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(())
+        })
+    };
+    admit(crosscheck::Check::Sinkhole, "cf-dot-1", "cloudflare", 1).await.unwrap();
+    admit(crosscheck::Check::Negative, "q9-a", "quad9", 2).await.unwrap();
+    run_all(&s).await;
+    assert_eq!(f.asked.lock().unwrap().as_slice(), ["indep.unsigned.test"], "one query");
+    assert_eq!(
+        s.metric("crosscheck", &[("check", "sinkhole"), ("result", "disagree")]).await,
+        1.0
+    );
+    assert_eq!(
+        s.metric("crosscheck", &[("check", "negative"), ("result", "no_answer")]).await,
+        1.0
+    );
+}
+
 /// A cross-check resolver that signals when the root is asked and waits for the test before it
 /// answers as `inner` does.
 struct PauseRoot {
