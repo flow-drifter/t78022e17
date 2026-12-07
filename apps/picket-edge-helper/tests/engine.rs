@@ -4285,13 +4285,18 @@ fn static_sync_retains_swap_on_timeout_avoids_blind_restore_on_unknown_outcome_a
     );
 
     // 2. Slot reservation: when a pending swap restore holds the only free slot and fails to
-    //    restore on Pass 2, an unrelated addition MUST NOT steal that slot; on Pass 3, once the
-    //    socket recovers, the retained old CIDR restores into the preserved slot.
+    //    restore on Pass 2 while another rejected supernet protects the remaining old prefixes
+    //    from deletion, an unrelated addition MUST NOT steal that slot; on Pass 3, once the socket
+    //    recovers, the retained old CIDR restores into the preserved slot.
+    let filler3 = fill_static4(3);
     let mut g2 = unifi("filter-block-all-reject.rules");
     let mut r2 = lan();
-    r2.always_reachable = filler.clone();
+    r2.always_reachable = filler3.clone();
     r2.always_reachable.push("10.54.0.0/24".into());
+    r2.always_reachable.push("10.54.2.0/25".into());
+    r2.always_reachable.push("10.54.2.128/25".into());
     assert!(g2.apply(&r2).rules_ok);
+    assert_eq!(g2.b.members(sets::STATIC4).len(), STATIC_MAX as usize);
     {
         let mut st = g2.b.st();
         st.add_ctl_faults.push_back((
@@ -4301,20 +4306,27 @@ fn static_sync_retains_swap_on_timeout_avoids_blind_restore_on_unknown_outcome_a
         st.add_ctl_faults.push_back((0, IpsetError::Kernel(22)));
         st.add_ctl_faults.push_back((0, IpsetError::Timeout));
     }
-    r2.always_reachable = filler.clone();
+    r2.always_reachable = filler3.clone();
     r2.always_reachable.push("10.54.0.1/32".into());
+    r2.always_reachable.push("10.54.2.0/25".into());
+    r2.always_reachable.push("10.54.2.128/25".into());
     assert!(!g2.apply(&r2).rules_ok);
     assert_eq!(g2.b.members(sets::STATIC4).len(), STATIC_MAX as usize - 1);
 
-    // Pass 2: add unrelated `10.55.0.1/32` while `10.54.0.1/32` is still rejected and `10.54.0.0/24`
-    // restore times out again: `10.55.0.1/32` MUST NOT consume the 1 reserved free slot!
+    // Pass 2 (65,536 desired): `10.54.0.1/32` is still rejected and `10.54.0.0/24` restore times
+    // out again; `10.54.2.0/24` (covering both `/25`s) is definitively rejected so neither `/25`
+    // can be deleted; unrelated `10.55.0.1/32` MUST NOT consume the 1 reserved free slot!
     {
         let mut st = g2.b.st();
+        // Call 0 (`pre_settle` for 10.54.0.1/32): Kernel(22); call 1 (`pre_settle` restore of
+        // 10.54.0.0/24): Timeout; call 2 (`run_initial_static_adds` for 10.54.2.0/24): Kernel(22).
         st.add_ctl_faults.push_back((0, IpsetError::Kernel(22)));
         st.add_ctl_faults.push_back((0, IpsetError::Timeout));
+        st.add_ctl_faults.push_back((0, IpsetError::Kernel(22)));
     }
-    r2.always_reachable = filler.clone();
+    r2.always_reachable = filler3.clone();
     r2.always_reachable.push("10.54.0.1/32".into());
+    r2.always_reachable.push("10.54.2.0/24".into());
     r2.always_reachable.push("10.55.0.1/32".into());
     assert!(!g2.apply(&r2).rules_ok);
     let m_res: std::collections::HashSet<_> =
@@ -4324,9 +4336,17 @@ fn static_sync_retains_swap_on_timeout_avoids_blind_restore_on_unknown_outcome_a
         "unrelated addition must not consume the slot reserved for a pending swap restore"
     );
 
-    // Pass 3: socket recovers (`10.54.0.1/32` still rejected) -> `10.54.0.0/24` restores into the
-    // preserved slot ahead of unrelated `10.55.0.1/32`.
-    g2.b.st().add_ctl_faults.push_back((0, IpsetError::Kernel(22)));
+    // Pass 3: socket recovers (`10.54.0.1/32` and `10.54.2.0/24` still rejected) -> `10.54.0.0/24`
+    // restores into the preserved slot ahead of unrelated `10.55.0.1/32`.
+    {
+        let mut st = g2.b.st();
+        // Call 0 (`pre_settle` for 10.54.0.1/32): Kernel(22); call 1 (`pre_settle` restore of
+        // 10.54.0.0/24): Ok (consumes the reserved slot); call 2 (10.54.2.0/24 + 10.55.0.1/32):
+        // 10.54.2.0/24 Kernel(22) keeps both `/25`s protected so set stays full at 65,536.
+        st.add_ctl_faults.push_back((0, IpsetError::Kernel(22)));
+        st.add_ctl_faults.push_back((usize::MAX, IpsetError::Timeout));
+        st.add_ctl_faults.push_back((0, IpsetError::Kernel(22)));
+    }
     assert!(!g2.e.pass(Mode::Reassert).rules_ok);
     let m_restored: std::collections::HashSet<_> =
         g2.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
