@@ -4401,6 +4401,8 @@ fn static_sync_retains_swap_on_timeout_avoids_blind_restore_on_unknown_outcome_a
 
 #[test]
 fn full_set_swap_prefers_slot_freeing_consolidation_before_split() {
+    use picket_edge_helper::fake::CtlLog;
+
     let mut g = unifi("filter-block-all-reject.rules");
     // Full set: `10.0.0.0/24` (to split into 2 hosts) + `10.1.0.0/26`, `/27`, `/28` (to merge
     // into `10.1.0.0/24`) + filler = STATIC_MAX.
@@ -4477,6 +4479,7 @@ fn swap_retains_recovery_for_unknown_delete_partial_split_and_priority_refill_co
     r1.always_reachable = filler1.clone();
     r1.always_reachable.push("10.60.0.1/32".into());
     assert!(!g1.apply(&r1).rules_ok);
+    g1.b.st().del_ctl_faults.clear();
     // Simulate kernel having applied the delete despite lost ACK.
     assert!(
         g1.b.ipset_del_ctl(&[picket_edge_helper::backend::SetOp {
@@ -4489,60 +4492,57 @@ fn swap_retains_recovery_for_unknown_delete_partial_split_and_priority_refill_co
     // Pass 2: replacement `10.60.0.1/32` gets definitive Kernel(22) -> helper restores `10.60.0.0/24`.
     g1.b.st().add_ctl_faults.push_back((0, IpsetError::Kernel(22)));
     assert!(!g1.e.pass(Mode::Reassert).rules_ok);
-    let m1: std::collections::HashSet<_> =
-        g1.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
+    let m1: std::collections::HashSet<_> = g1.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
     assert!(
         m1.contains(&net("10.60.0.0/24")),
         "unknown swap-delete outcome must retain old CIDR and restore it when replacement is rejected"
     );
 
-    // 2. Partial 1-for-2 swap recovery: full set holds filler + `10.61.0.0/24` + two `/25`s
-    //    protected by a rejected `10.61.9.0/24` supernet in Pass 1. Swap deletes `10.61.0.0/24`
-    //    and installs `10.61.0.1/32`, leaving `10.61.0.2/32` pending (`set_full`). Pass 2 removes
-    //    the `/25`s to make room and definitively rejects `10.61.0.2/32` -> helper MUST restore
-    //    `10.61.0.0/24` to keep `10.61.0.2/32` covered!
-    let filler3 = fill_static4(3);
+    // 2. Partial 1-for-2 swap recovery: full set holds filler + `10.61.0.0/24` + `10.61.9.0/24`.
+    //    In Pass 1, disjoint delete of `10.61.9.0/24` fails definitively (`Kernel(1)`), keeping the
+    //    set full so the engine performs a partial 1-for-2 swap: deletes `10.61.0.0/24` and
+    //    installs `10.61.0.1/32`, leaving `10.61.0.2/32` pending (`set_full`). In Pass 2,
+    //    `10.61.0.2/32` is definitively rejected (`Kernel(22)`) and `10.61.9.0/24` deletes cleanly
+    //    -> engine MUST restore `10.61.0.0/24` into the freed slot!
+    let filler2 = fill_static4(2);
     let mut g_part = unifi("filter-block-all-reject.rules");
     let mut r_part = lan();
-    r_part.always_reachable = filler3.clone();
+    r_part.always_reachable = filler2.clone();
     r_part.always_reachable.push("10.61.0.0/24".into());
-    r_part.always_reachable.push("10.61.9.0/25".into());
-    r_part.always_reachable.push("10.61.9.128/25".into());
+    r_part.always_reachable.push("10.61.9.0/24".into());
     assert!(g_part.apply(&r_part).rules_ok);
     assert_eq!(g_part.b.members(sets::STATIC4).len(), STATIC_MAX as usize);
-    {
-        let mut st = g_part.b.st();
-        // Initial add has 3 entries (`10.61.0.1/32`, `10.61.0.2/32`, `10.61.9.0/24`).
-        // `10.61.9.0/24` is ranked FIRST (DirectUnlock for both `/25`s) -> reject index 0 with
-        // Kernel(22), leaving both `/25`s protected and indices 1..2 hitting real `set_full`!
-        st.add_ctl_faults.push_back((0, IpsetError::Kernel(22)));
-    }
-    r_part.always_reachable = filler3.clone();
+    g_part.b.st().del_ctl_faults.push_back((0, IpsetError::Kernel(1)));
+    r_part.always_reachable = filler2;
     r_part.always_reachable.push("10.61.0.1/32".into());
     r_part.always_reachable.push("10.61.0.2/32".into());
-    r_part.always_reachable.push("10.61.9.0/24".into());
     assert!(!g_part.apply(&r_part).rules_ok);
-    let m_p1: std::collections::HashSet<_> =
-        g_part.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
+    let m_p1: std::collections::HashSet<_> = g_part
+        .b
+        .members(sets::STATIC4)
+        .into_iter()
+        .map(|(e, _)| e)
+        .collect();
     assert!(!m_p1.contains(&net("10.61.0.0/24")));
     assert!(m_p1.contains(&net("10.61.0.1/32")));
     assert!(!m_p1.contains(&net("10.61.0.2/32")));
+    assert!(m_p1.contains(&net("10.61.9.0/24")));
 
-    // Pass 2: `10.61.9.0/24` succeeds (or `/25`s removed), freeing 1 slot, AND `10.61.0.2/32` is
-    // definitively rejected -> engine MUST restore `10.61.0.0/24`!
-    {
-        let mut st = g_part.b.st();
-        // Pre-settle tries `10.61.0.2/32` -> Kernel(22) (set still full before `/25`s are dropped,
-        // so immediate pre-settle restore gets set_full and stays reserved); then disjoint deletes
-        // free slots and `settle_pending_swap_restores` restores `10.61.0.0/24`!
-        st.add_ctl_faults.push_back((0, IpsetError::Kernel(22)));
-    }
-    r_part.always_reachable = filler3;
-    r_part.always_reachable.push("10.61.0.1/32".into());
-    r_part.always_reachable.push("10.61.0.2/32".into());
-    assert!(!g_part.apply(&r_part).rules_ok);
-    let m_p2: std::collections::HashSet<_> =
-        g_part.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
+    // Pass 2: `10.61.0.2/32` gets definitive `Kernel(22)` in `pre_settle` (set still full, so
+    // immediate restore hits `set_full` and reserves 1 slot); then disjoint delete removes
+    // `10.61.9.0/24` and `settle_pending_swap_restores` restores `10.61.0.0/24`!
+    g_part
+        .b
+        .st()
+        .add_ctl_faults
+        .push_back((0, IpsetError::Kernel(22)));
+    assert!(!g_part.e.pass(Mode::Reassert).rules_ok);
+    let m_p2: std::collections::HashSet<_> = g_part
+        .b
+        .members(sets::STATIC4)
+        .into_iter()
+        .map(|(e, _)| e)
+        .collect();
     assert!(
         m_p2.contains(&net("10.61.0.0/24")),
         "partial 1-for-2 swap must retain old /24 and restore it if the second host is rejected"
@@ -4593,8 +4593,7 @@ fn swap_retains_recovery_for_unknown_delete_partial_split_and_priority_refill_co
     r3.always_reachable.push("10.62.8.1/32".into());
     let p_cont = g3.apply(&r3);
     assert!(p_cont.rules_ok && p_cont.pending.is_empty(), "{p_cont:?}");
-    let m3: std::collections::HashSet<_> =
-        g3.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
+    let m3: std::collections::HashSet<_> = g3.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
     assert!(m3.contains(&net("10.62.0.1/32")));
     assert!(
         m3.contains(&net("10.62.8.1/32")),

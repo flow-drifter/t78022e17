@@ -3641,6 +3641,46 @@ impl FwClient {
         self.replay_allows_inner(false)
     }
 
+    fn replay_one_allow_key(
+        &self,
+        sh: &mut Shadow,
+        out: &mut Outbox<'_>,
+        k: FwKey,
+        (owner, now, allow_exp): (u64, u64, u64),
+        from_deferred_flush: bool,
+    ) {
+        if k.src.is_some_and(|ip| !self.holds(owner, &ip)) {
+            self.note_unseeded_revocation(k.set);
+            return;
+        }
+        if self.set_seed_state(k.set) == SEED_UNSEEDED {
+            // Defer replay for an unseeded set until its first usable dump has compared
+            // existing kernel rows (preventing a shorter allow from overwriting a longer DNS
+            // grant), while healthy sibling sets continue replaying immediately.
+            self.note_deferred_replay_waiting(k);
+            return;
+        }
+        let existing = sh.live(&k, now).copied();
+        let cur = existing.map_or(0, |e| e.exp());
+        let cur_unconfirmed = existing.is_some_and(|e| e.unconfirmed && e.ext == 0);
+        let was_waiting = self.take_deferred_replay_waiting(k);
+        let track_deferred = from_deferred_flush || was_waiting;
+        let needs_send = cur < allow_exp || (cur_unconfirmed && (cur == allow_exp || track_deferred));
+        sh.upsert(k, 0, Some(allow_exp), owner, now);
+        self.bump_set_gen(k.set);
+        if !needs_send {
+            return;
+        }
+        let send_exp = sh.live(&k, now).map(shadow::Entry::exp).unwrap_or(allow_exp);
+        sh.unconfirm(&k);
+        if self.try_begin_unseeded_replay_key(k) {
+            if track_deferred {
+                self.note_deferred_replay_pending(k);
+            }
+            out.ensure_replay(sh, k, send_exp, send_exp.saturating_sub(now), track_deferred);
+        }
+    }
+
     fn replay_one_allow(
         &self,
         sh: &mut Shadow,
@@ -3668,35 +3708,7 @@ impl FwClient {
         let allow_exp = now + left;
         let owner = owner_of(&a.device);
         for k in crate::bypass::allow_keys(a) {
-            if k.src.is_some_and(|ip| !self.holds(owner, &ip)) {
-                self.note_unseeded_revocation(k.set);
-                continue;
-            }
-            if self.set_seed_state(k.set) == SEED_UNSEEDED {
-                // Defer replay for an unseeded set until its first usable dump has compared
-                // existing kernel rows (preventing a shorter allow from overwriting a longer DNS
-                // grant), while healthy sibling sets continue replaying immediately.
-                self.note_deferred_replay_waiting(k);
-                continue;
-            }
-            let existing = sh.live(&k, now).copied();
-            let cur = existing.map(shadow::Entry::exp).unwrap_or(0);
-            let cur_unconfirmed = existing.is_some_and(|e| e.unconfirmed && e.ext == 0);
-            let was_waiting = self.take_deferred_replay_waiting(k);
-            let track_deferred = from_deferred_flush || was_waiting;
-            let needs_send = cur < allow_exp || (cur_unconfirmed && (cur == allow_exp || track_deferred));
-            sh.upsert(k, 0, Some(allow_exp), owner, now);
-            self.bump_set_gen(k.set);
-            if needs_send {
-                let send_exp = sh.live(&k, now).map(shadow::Entry::exp).unwrap_or(allow_exp);
-                sh.unconfirm(&k);
-                if self.try_begin_unseeded_replay_key(k) {
-                    if track_deferred {
-                        self.note_deferred_replay_pending(k);
-                    }
-                    out.ensure_replay(sh, k, send_exp, send_exp.saturating_sub(now), track_deferred);
-                }
-            }
+            self.replay_one_allow_key(sh, out, k, (owner, now, allow_exp), from_deferred_flush);
         }
         true
     }
@@ -4542,6 +4554,54 @@ impl FwClient {
         k_exp.saturating_add(RECONCILE_SLACK) >= exp && k_exp <= exp.saturating_add(RECONCILE_SLACK)
     }
 
+    fn prune_one_deferred_replay_set(
+        &self,
+        s: SetId,
+        sh: &mut Shadow,
+        dumps: &ReconcileDumps,
+        d: &Diff,
+        now_ms: u64,
+    ) -> bool {
+        let mut set = self.deferred_replay_pending[s.index()]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if set.is_empty() {
+            return false;
+        }
+        let now = now_ms / 1000;
+        let clean_kernel: Option<HashMap<FwKey, KernelExpiry>> = (!d.skipped_incomplete[s.index()])
+            .then(|| {
+                dumps
+                    .kernel
+                    .iter()
+                    .find(|(ks, _)| *ks == s)
+                    .map(|(_, entries)| entries.iter().copied().collect())
+            })
+            .flatten();
+        let mut confirmed = Vec::new();
+        set.retain(|k| {
+            let Some(e) = sh.live(k, now).copied() else {
+                return false;
+            };
+            if !e.unconfirmed {
+                return false;
+            }
+            if e.ext == 0
+                && clean_kernel
+                    .as_ref()
+                    .is_some_and(|km| Self::kernel_confirms_deferred_key(km, k, e.exp(), now_ms, d))
+            {
+                confirmed.push(*k);
+                return false;
+            }
+            true
+        });
+        for k in confirmed {
+            sh.confirm(&k);
+        }
+        !set.is_empty()
+    }
+
     fn prune_deferred_replay_pending(
         &self,
         sh: &mut Shadow,
@@ -4550,45 +4610,8 @@ impl FwClient {
         now_ms: u64,
         retry: &mut Vec<SetId>,
     ) {
-        let now = now_ms / 1000;
         for s in SetId::ALL {
-            let mut set = self.deferred_replay_pending[s.index()]
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if set.is_empty() {
-                continue;
-            }
-            let clean_kernel: Option<HashMap<FwKey, KernelExpiry>> = (!d.skipped_incomplete[s.index()])
-                .then(|| {
-                    dumps
-                        .kernel
-                        .iter()
-                        .find(|(ks, _)| *ks == s)
-                        .map(|(_, entries)| entries.iter().copied().collect())
-                })
-                .flatten();
-            let mut confirmed = Vec::new();
-            set.retain(|k| {
-                let Some(e) = sh.live(k, now).copied() else {
-                    return false;
-                };
-                if !e.unconfirmed {
-                    return false;
-                }
-                if e.ext == 0
-                    && clean_kernel
-                        .as_ref()
-                        .is_some_and(|km| Self::kernel_confirms_deferred_key(km, k, e.exp(), now_ms, d))
-                {
-                    confirmed.push(*k);
-                    return false;
-                }
-                true
-            });
-            for k in confirmed {
-                sh.confirm(&k);
-            }
-            if !set.is_empty() && !retry.contains(&s) {
+            if self.prune_one_deferred_replay_set(s, sh, dumps, d, now_ms) && !retry.contains(&s) {
                 retry.push(s);
             }
         }
@@ -4850,6 +4873,22 @@ impl FwClient {
         ready
     }
 
+    fn insert_unseeded_revoked_keys(
+        revoked_keys: &mut std::collections::HashSet<FwKey>,
+        row_revokes: Vec<FwKey>,
+    ) -> bool {
+        for k in row_revokes {
+            if revoked_keys.contains(&k) {
+                continue;
+            }
+            if revoked_keys.len() >= MAX_UNSEEDED_REVOKED_SRCS {
+                return true;
+            }
+            revoked_keys.insert(k);
+        }
+        false
+    }
+
     fn seed_entries_locked(
         &self,
         set: SetId,
@@ -4921,16 +4960,7 @@ impl FwClient {
                 SeedRow::DeferRevoke => row_revokes.push(k),
             }
         }
-        let mut key_cap_overflow = false;
-        for k in row_revokes {
-            if !revoked_keys.contains(&k) {
-                if revoked_keys.len() >= MAX_UNSEEDED_REVOKED_SRCS {
-                    key_cap_overflow = true;
-                    break;
-                }
-                revoked_keys.insert(k);
-            }
-        }
+        let key_cap_overflow = Self::insert_unseeded_revoked_keys(&mut revoked_keys, row_revokes);
         let has_row_revokes = !revoked_keys.is_empty() || !revoked_srcs.is_empty();
         drop(replayed_keys);
         drop(revoked_keys);
@@ -13266,6 +13296,7 @@ mod tests {
             t.seed_wait = Duration::from_secs(2);
             t.reconnect = (Duration::from_millis(40), Duration::from_millis(80));
         });
+        c.view.store(Arc::new(View::of(&cfg(1000))));
         let mut tbl = crate::dns::interfaces::Table::default();
         tbl.names.insert(2, Arc::from("br0"));
         tbl.addrs.insert("192.168.1.1".parse().unwrap(), 2);
@@ -13382,6 +13413,7 @@ mod tests {
             t.seed_wait = Duration::from_secs(2);
             t.reconnect = (Duration::from_millis(40), Duration::from_millis(80));
         });
+        c.view.store(Arc::new(View::of(&cfg(1000))));
         let mut tbl = crate::dns::interfaces::Table::default();
         tbl.names.insert(2, Arc::from("br0"));
         tbl.addrs.insert("192.168.1.1".parse().unwrap(), 2);
@@ -13477,6 +13509,7 @@ mod tests {
             t.seed_wait = Duration::from_secs(2);
             t.reconnect = (Duration::from_millis(40), Duration::from_millis(80));
         });
+        c.view.store(Arc::new(View::of(&cfg(1000))));
         let mut tbl = crate::dns::interfaces::Table::default();
         tbl.names.insert(2, Arc::from("br0"));
         tbl.addrs.insert("192.168.1.1".parse().unwrap(), 2);
@@ -13544,7 +13577,7 @@ mod tests {
         let dump = SetDump {
             incarnation: Some(1),
             entries: vec![
-                (k_overlap, KernelExpiry::FiniteMs(now_ms + 600_000)),
+                (k_overlap, KernelExpiry::FiniteMs(now_ms + 360_000)),
                 (k_dns, KernelExpiry::FiniteMs(now_ms + 120_000)),
             ],
         };
@@ -13555,8 +13588,8 @@ mod tests {
             let sh = c.shadow();
             let e_ov = sh.get(&k_overlap).expect("k_overlap adopted and kept");
             assert!(
-                e_ov.dns_exp >= c.now_s() + 550,
-                "longer pre-existing DNS grant (600 s) must NOT be shortened by 100 s allow replay: {e_ov:?}"
+                e_ov.dns_exp >= c.now_s() + 340,
+                "longer pre-existing DNS grant (360 s) must NOT be shortened by 100 s allow replay: {e_ov:?}"
             );
             assert!(e_ov.allow_exp > c.now_s());
             assert!(
@@ -13809,7 +13842,6 @@ mod tests {
     async fn neighbour_move_delete_keeps_unseeded_revocation_scoped_to_moved_source() {
         let f = fake(Duration::ZERO);
         let src_moved: IpAddr = "192.168.1.211".parse().unwrap();
-        let src_other: IpAddr = "192.168.1.212".parse().unwrap();
         let mac_old = [0x02, 0, 0, 0, 21, 1];
         let mac_new = [0x02, 0, 0, 0, 21, 2];
         let k_moved_shadow = pkey("192.168.1.211", "4.4.22.1");

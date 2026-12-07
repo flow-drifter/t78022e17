@@ -301,11 +301,7 @@ impl AgedChunkBuf {
         self.reqs.clear();
     }
 
-    fn ttls_match(
-        &self,
-        now: Duration,
-        timeout_at: &mut impl FnMut(usize, Duration) -> Option<u32>,
-    ) -> bool {
+    fn ttls_match(&self, now: Duration, timeout_at: &mut impl FnMut(usize, Duration) -> Option<u32>) -> bool {
         self.idxs
             .iter()
             .zip(self.ttls.iter())
@@ -483,22 +479,15 @@ fn add_aged_batch_before<T: Transport>(
             ChunkPrep::Done | ChunkPrep::TimedOut => break,
         }
         let mut clock = DeadlineClock { now, deadline };
-        let (seqs, dgram) = match prepare_aged_dgram(
-            io,
-            seq,
-            &mut buf,
-            entries,
-            &mut out,
-            &mut clock,
-            &mut timeout_at,
-        ) {
-            AgedDgram::Ready(seqs, dgram) => (seqs, dgram),
-            AgedDgram::SkipChunk => continue,
-            AgedDgram::Failed(e) => {
-                buf.fail_remaining(&mut out, &e);
-                break;
-            }
-        };
+        let (seqs, dgram) =
+            match prepare_aged_dgram(io, seq, &mut buf, entries, &mut out, &mut clock, &mut timeout_at) {
+                AgedDgram::Ready(seqs, dgram) => (seqs, dgram),
+                AgedDgram::SkipChunk => continue,
+                AgedDgram::Failed(e) => {
+                    buf.fail_remaining(&mut out, &e);
+                    break;
+                }
+            };
         let (res, fatal) = send_checked_chunk_before(io, &seqs, &dgram, now, deadline);
         for (&idx, r) in buf.idxs.iter().zip(res) {
             out[idx] = match r {
@@ -1276,10 +1265,7 @@ mod tests {
         let mut prompt_io = RawListTransport {
             clock: prompt_clock.clone(),
             post_send_deschedule: Duration::from_millis(5),
-            dgrams: VecDeque::from([(
-                list_dgram(2, &[(m0, 1)], true),
-                Duration::from_millis(5),
-            )]),
+            dgrams: VecDeque::from([(list_dgram(2, &[(m0, 1)], true), Duration::from_millis(5))]),
         };
         let mut prompt_obs = Vec::new();
         let prompt_now = prompt_clock.clone();
@@ -1293,10 +1279,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(prompt_obs, vec![(m0.into(), Some(1), Duration::from_secs(200))]);
-        let elapsed_ms = prompt_clock
-            .get()
-            .saturating_sub(prompt_obs[0].2)
-            .as_millis();
+        let elapsed_ms = prompt_clock.get().saturating_sub(prompt_obs[0].2).as_millis();
         let remaining_s = 1u128.saturating_sub((elapsed_ms + 500) / 1000);
         assert_eq!(remaining_s, 1, "prompt read must keep 1 s TTL row live");
     }

@@ -1485,9 +1485,7 @@ impl StaticSyncPlanner {
                 self.take_progress_batch(n)
             }
         } else {
-            let n = non_priority_slots
-                .min(self.unrelated_adds.len())
-                .min(budget_left);
+            let n = non_priority_slots.min(self.unrelated_adds.len()).min(budget_left);
             let mut ids = Vec::with_capacity(n);
             Self::extend_from_tier(&self.unrelated_adds, n, None, &mut ids);
             ids
@@ -2529,13 +2527,8 @@ impl<B: Backend> Engine<B> {
             let outcome = match attempted.get(&replacement).copied() {
                 Some(prev) => prev,
                 None => {
-                    let res = self.attempt_pre_swap_replacement(
-                        set,
-                        replacement,
-                        add_cidrs,
-                        spare_slots,
-                        pre,
-                    );
+                    let res =
+                        self.attempt_pre_swap_replacement(set, replacement, add_cidrs, spare_slots, pre);
                     attempted.insert(replacement, res);
                     res
                 }
@@ -2607,6 +2600,7 @@ impl<B: Backend> Engine<B> {
         r.replacements.retain(|c| {
             pre.blocked_adds.contains(c)
                 || outcome.blocked_adds.contains(c)
+                || outcome.definitive_rejected_adds.contains(c)
                 || outcome.pending_adds.contains(c)
         });
         if r.replacements.is_empty() {
@@ -2952,15 +2946,39 @@ impl<B: Backend> Engine<B> {
         }
     }
 
-    fn record_pending_swap_restore(
-        st: &mut StaticSyncState<'_>,
-        old: NetCidr,
-        replacements: Vec<NetCidr>,
-    ) {
+    fn record_pending_swap_restore(st: &mut StaticSyncState<'_>, old: NetCidr, replacements: Vec<NetCidr>) {
         if !replacements.is_empty() {
             st.failed_swap_restores
                 .push(PendingSwapRestore { old, replacements });
         }
+    }
+
+    fn finish_partial_swap(
+        planner: &mut StaticSyncPlanner,
+        st: &mut StaticSyncState<'_>,
+        old: NetCidr,
+        mut covered: Vec<NetCidr>,
+        installed: Option<NetCidr>,
+    ) {
+        st.refill_transport_error = None;
+        if let Some(cidr) = installed {
+            covered.retain(|c| *c != cidr);
+        }
+        if !covered.is_empty() {
+            planner.add_restore_reservation(&covered, &st.blocked_adds);
+            Self::record_pending_swap_restore(st, old, covered);
+        }
+    }
+
+    fn swap_retry_stopped(
+        planner: &StaticSyncPlanner,
+        st: &StaticSyncState<'_>,
+        available_slots: usize,
+    ) -> bool {
+        st.refill_transport_exhausted
+            || st.refill_submissions >= st.max_refill_submissions
+            || available_slots == 0
+            || !planner.has_pending_adds()
     }
 
     fn retry_swap_replacement_add(
@@ -2969,7 +2987,7 @@ impl<B: Backend> Engine<B> {
         st: &mut StaticSyncState<'_>,
         preferred_add: Option<usize>,
         deleted_op: SetOp,
-        mut covered: Vec<NetCidr>,
+        covered: Vec<NetCidr>,
         available_slots: &mut usize,
     ) -> bool {
         let old = elem_cidr(&deleted_op.elem);
@@ -2989,11 +3007,7 @@ impl<B: Backend> Engine<B> {
             if let Some(reason) = outcome.transport_error {
                 Self::record_refill_transport_error(st, reason, outcome.resolved, swap_failures);
                 swap_failures += 1;
-                let stop = st.refill_transport_exhausted
-                    || st.refill_submissions >= st.max_refill_submissions
-                    || *available_slots == 0
-                    || !planner.has_pending_adds();
-                if stop {
+                if Self::swap_retry_stopped(planner, st, *available_slots) {
                     Self::record_pending_swap_restore(st, old, covered);
                     return false;
                 }
@@ -3008,14 +3022,7 @@ impl<B: Backend> Engine<B> {
                 return false;
             }
             if outcome.installed > 0 {
-                st.refill_transport_error = None;
-                if let Some(installed) = attempted {
-                    covered.retain(|c| *c != installed);
-                }
-                if !covered.is_empty() {
-                    planner.add_restore_reservation(&covered, &st.blocked_adds);
-                    Self::record_pending_swap_restore(st, old, covered);
-                }
+                Self::finish_partial_swap(planner, st, old, covered, attempted);
                 return true;
             }
             Self::record_pending_swap_restore(st, old, covered);
@@ -3186,6 +3193,7 @@ impl<B: Backend> Engine<B> {
                 }
                 Some(Err(e)) if !e.is_transport() => {
                     if let Some(cidr) = planner.adds[a] {
+                        st.blocked_adds.push(cidr);
                         st.definitive_rejected_adds.insert(cidr);
                     }
                     st.failed.get_or_insert_with(|| e.reason());
