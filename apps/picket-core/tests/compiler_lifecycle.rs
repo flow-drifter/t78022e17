@@ -1190,11 +1190,14 @@ async fn failed_purge_bundle_lookup_preserves_retry_state_and_feed_busy() {
     // Schedule a purge for `f` while the core is completely idle, break `store::bundles_of`
     // inside `PurgeJob::finish` by hiding `bundle_feeds`, and queue the purge directly without
     // triggering a config notification or holding a competing P0 barrier on the heavy lane.
-    // Use a short retry delay for the first failure so the actual scheduled retry timer recovers
-    // the purge once `bundle_feeds` is restored.
-    c.state
-        .feeds
-        .set_purge_retry_delay(Duration::from_millis(400));
+    // Gate the scheduled retry task deterministically so the sleeping-state assertions run before
+    // `bundle_feeds` is restored and the exact original retry is released.
+    let (at_retry_tx, at_retry_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_retry_tx, release_retry_rx) = tokio::sync::oneshot::channel::<()>();
+    c.state.feeds.pause_next_purge_retry(Box::pin(async move {
+        let _ = at_retry_tx.send(());
+        let _ = release_retry_rx.await;
+    }));
     let run: i64 = c
         .state
         .db
@@ -1224,6 +1227,10 @@ async fn failed_purge_bundle_lookup_preserves_retry_state_and_feed_busy() {
     )
     .await
     .expect("PurgeJob failed on bundle_feeds lookup");
+    tokio::time::timeout(Duration::from_secs(15), at_retry_rx)
+        .await
+        .expect("purge retry task entered wait")
+        .expect("retry gate sender alive");
 
     // Failed lookup must have rolled back the transaction, preserved the durable retry record,
     // kept `f` busy, and emitted no premature dirty mark.
@@ -1260,19 +1267,19 @@ async fn failed_purge_bundle_lookup_preserves_retry_state_and_feed_busy() {
     );
     assert!(
         !c.state.feeds.submissions_idle(),
-        "failed purge 60s retry sleep must keep feed submissions non-idle"
+        "failed purge retry wait must keep feed submissions non-idle"
     );
     assert!(
         tokio::time::timeout(Duration::from_millis(120), common::wait::idle(&c))
             .await
             .is_err(),
-        "wait::idle must not return idle while a failed purge awaits its 60s retry"
+        "wait::idle must not return idle while a failed purge awaits its retry"
     );
     assert!(
         tokio::time::timeout(Duration::from_millis(120), settled(&c))
             .await
             .is_err(),
-        "wait::settled must not return idle while a failed purge awaits its 60s retry"
+        "wait::settled must not return idle while a failed purge awaits its retry"
     );
     assert!(
         c.state.feeds.dirty().pending().is_empty(),
@@ -1284,8 +1291,9 @@ async fn failed_purge_bundle_lookup_preserves_retry_state_and_feed_busy() {
         "bundle head unchanged while purge has not succeeded"
     );
 
-    // Restore `bundle_feeds` and let the scheduled retry timer requeue `PurgeJob` automatically,
-    // verifying the purge commits, frees `f`, and rebuilds `b` without `a.example`.
+    // Restore `bundle_feeds` and release the original scheduled retry task so it requeues
+    // `PurgeJob` automatically, verifying the purge commits, frees `f`, and rebuilds `b` without
+    // `a.example`.
     c.state
         .db
         .write(|db| {
@@ -1294,6 +1302,7 @@ async fn failed_purge_bundle_lookup_preserves_retry_state_and_feed_busy() {
         })
         .await
         .unwrap();
+    let _ = release_retry_tx.send(());
     tokio::time::timeout(Duration::from_secs(15), settled(&c))
         .await
         .expect("settled() finishes after scheduled purge retry succeeds and rebuilds dependent bundle");

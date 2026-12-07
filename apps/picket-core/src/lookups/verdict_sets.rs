@@ -594,10 +594,28 @@ pub async fn rebuild_base(state: &SharedState, provider: &str) -> Result<Publish
         .read(move |c| {
             // Every change numbered so far is in this snapshot (the counter only increases).
             let seq = store::last_seq(c, &pid)?;
-            let mut st = c.prepare(
+            let has_neg: bool = c
+                .prepare_cached(
+                    "SELECT 1 FROM lookup_verdicts
+                     WHERE provider_id = ?1 AND generation = ?2 AND verdict IS NOT NULL
+                       AND obtained_at LIKE '-%'
+                     LIMIT 1",
+                )?
+                .exists(params![pid, g])?;
+            let sql = if has_neg {
+                // Sort negative-year timestamps chronologically before `MAX_SET_RECORDS` while
+                // keeping the `name` tie-break and ordinary post-epoch order intact.
                 "SELECT name, verdict, score, reason, obtained_at FROM lookup_verdicts
-                 WHERE provider_id = ?1 AND generation = ?2 AND verdict IS NOT NULL ORDER BY obtained_at DESC, name",
-            )?;
+                 WHERE provider_id = ?1 AND generation = ?2 AND verdict IS NOT NULL
+                 ORDER BY CASE WHEN obtained_at LIKE '-%' THEN 0 ELSE 1 END DESC,
+                          CASE WHEN obtained_at LIKE '-%' THEN CAST(substr(obtained_at, 1, 7) AS INTEGER) ELSE 0 END DESC,
+                          CASE WHEN obtained_at LIKE '-%' THEN substr(obtained_at, 8) ELSE obtained_at END DESC,
+                          name"
+            } else {
+                "SELECT name, verdict, score, reason, obtained_at FROM lookup_verdicts
+                 WHERE provider_id = ?1 AND generation = ?2 AND verdict IS NOT NULL ORDER BY obtained_at DESC, name"
+            };
+            let mut st = c.prepare(sql)?;
             let mut rows = st.query(params![pid, g])?;
             let mut out: Vec<(String, VerdictRecord)> = Vec::new();
             let mut total = 0i64;
@@ -681,8 +699,9 @@ pub async fn rebuild_base(state: &SharedState, provider: &str) -> Result<Publish
     metric(state, "verdict_set_bases", provider).await;
     state
         .metrics
-        .gauge(
+        .gauge_at(
             &state.metrics_db,
+            state.clock.now(),
             "verdict_set_records",
             crate::metrics::labels("", &[("provider", provider)]),
             n as f64,
@@ -1258,8 +1277,9 @@ impl DeltaBuild {
         metric(state, "verdict_set_deltas", provider).await;
         state
             .metrics
-            .gauge(
+            .gauge_at(
                 &state.metrics_db,
+                state.clock.now(),
                 "verdict_set_overlay_bytes",
                 crate::metrics::labels("", &[("provider", provider)]),
                 bytes as f64,

@@ -792,10 +792,13 @@ async fn offline_schema6_legacy_neighbour_search_detail_and_grants() {
             .unwrap();
     }
 
-    // Seed post-upgrade schema-7 `1969-12-31T23.db` with corrected rows 4 and 3.
+    // Seed post-upgrade `1969-12-31T23.db` with corrected rows 4 and 3.
     {
         let p23 = store.open(&h_23, true).unwrap().unwrap();
-        assert_eq!(p23.schema_version, 7);
+        assert_eq!(
+            p23.schema_version,
+            picket_core::logs::partition::LOG_SCHEMA_VERSION
+        );
         for (seq, ts_s, qname, decision) in [
             (4i64, "1969-12-31T23:59:59.900000Z", "four.example", "block"),
             (3, "1969-12-31T23:59:59.700000Z", "three.example", "allow"),

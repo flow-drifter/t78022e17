@@ -1224,6 +1224,7 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
                 Ok::<_, anyhow::Error>(())
             })
             .await?;
+        state.analysis.progress.notify_waiters();
         return Ok((0, raw_full));
     }
     an.active_batches

@@ -481,6 +481,7 @@ struct DueWork {
     manual: Vec<(String, SubmissionGuard)>,
     imports: Vec<(String, SubmissionGuard)>,
     schedule_retries: Vec<(String, u64)>,
+    reload_retry: bool,
     next: Option<Timestamp>,
 }
 
@@ -514,6 +515,11 @@ struct Inner {
     /// Process-wide monotonic counter for in-flight schedule retry claims, so a failed attempt's
     /// fallback can never release or advance a newer attempt's claim.
     next_retry_claim: u64,
+    /// Retry time after a failed [`Feeds::apply_reload`] (e.g. transient DB read error at startup)
+    /// so durable pending imports and feed definitions recover without waiting for an unrelated
+    /// config edit.
+    reload_retry_at: Option<Timestamp>,
+    reload_retry_inflight: bool,
 }
 
 /// Tracks pending feed obligations — both deferred `FeedRt` obligations waiting for a busy feed
@@ -643,6 +649,9 @@ pub struct Feeds {
     /// dependent bundles dirty (tests).
     #[cfg(feature = "testkit")]
     purge_handoff_pause: Mutex<Option<futures_util::future::BoxFuture<'static, ()>>>,
+    /// Awaited by the next failed [`purge::PurgeJob`]'s retry task before re-queuing (tests).
+    #[cfg(feature = "testkit")]
+    purge_retry_pause: Mutex<Option<futures_util::future::BoxFuture<'static, ()>>>,
     /// Awaited by the next [`manual::run`] before reading `core.db` and submitting `feed_ingest`
     /// (tests).
     #[cfg(feature = "testkit")]
@@ -712,6 +721,8 @@ impl Feeds {
             ),
             #[cfg(feature = "testkit")]
             purge_handoff_pause: Mutex::new(None),
+            #[cfg(feature = "testkit")]
+            purge_retry_pause: Mutex::new(None),
             #[cfg(feature = "testkit")]
             manual_run_pause: Mutex::new(None),
         }
@@ -1070,6 +1081,25 @@ impl Feeds {
     #[cfg(feature = "testkit")]
     pub(crate) fn take_purge_handoff_pause(&self) -> Option<futures_util::future::BoxFuture<'static, ()>> {
         self.purge_handoff_pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// Awaits `pause` inside the next failed [`purge::PurgeJob`]'s retry task before re-queuing
+    /// (tests).
+    #[doc(hidden)]
+    #[cfg(feature = "testkit")]
+    pub fn pause_next_purge_retry(&self, pause: futures_util::future::BoxFuture<'static, ()>) {
+        *self
+            .purge_retry_pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pause);
+    }
+
+    #[cfg(feature = "testkit")]
+    pub(crate) fn take_purge_retry_pause(&self) -> Option<futures_util::future::BoxFuture<'static, ()>> {
+        self.purge_retry_pause
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
@@ -2316,6 +2346,17 @@ impl Feeds {
                     None => {}
                 }
             }
+            let mut reload_retry = false;
+            if let Some(at) = i.reload_retry_at
+                && !i.reload_retry_inflight
+            {
+                if at <= now {
+                    i.reload_retry_inflight = true;
+                    reload_retry = true;
+                } else {
+                    next = Some(next.map_or(at, |n| n.min(at)));
+                }
+            }
             due.sort_by(|a, b| a.0.cmp(&b.0));
             manual.sort_by(|a, b| a.0.cmp(&b.0));
             imports.sort_by(|a, b| a.0.cmp(&b.0));
@@ -2325,6 +2366,7 @@ impl Feeds {
                 manual,
                 imports,
                 schedule_retries,
+                reload_retry,
                 next,
             }
         })
@@ -2447,11 +2489,31 @@ impl Feeds {
         }
     }
 
+    fn mark_reload_failed(&self) {
+        let retry_at = picket_api::time::saturating_add(self.clock.now(), jiff::SignedDuration::from_secs(5));
+        self.with(|i| {
+            i.reload_retry_at = Some(retry_at);
+            i.reload_retry_inflight = false;
+        });
+        self.claims.wake.notify_one();
+    }
+
+    fn clear_reload_failed(&self) {
+        self.with(|i| {
+            i.reload_retry_at = None;
+            i.reload_retry_inflight = false;
+        });
+    }
+
     async fn apply_reload(&self, state: &SharedState) {
         let (model, gens) = match feed_config(state).await {
-            Ok(m) => m,
+            Ok(m) => {
+                self.clear_reload_failed();
+                m
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "cannot reload feeds");
+                self.mark_reload_failed();
                 return;
             }
         };
@@ -3569,6 +3631,12 @@ impl crate::queues::ItemQueue for Checks {
 pub fn check_turn(state: &SharedState) -> Duration {
     let now = state.clock.now();
     let work = state.feeds.take_due(now);
+    if work.reload_retry {
+        let s = state.clone();
+        tokio::spawn(async move {
+            s.feeds.reload(&s).await;
+        });
+    }
     for (provider, claim_id) in work.schedule_retries {
         let s = state.clone();
         tokio::spawn(async move { s.feeds.retry_schedule_persist(&s, &provider, claim_id).await });

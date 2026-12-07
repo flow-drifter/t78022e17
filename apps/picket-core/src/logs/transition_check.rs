@@ -197,8 +197,9 @@ fn query_pinned_window_rows(c: &Connection, log_cutoff: &str) -> rusqlite::Resul
         let mut st = c.prepare_cached(&format!(
             "SELECT edge_id, boot, prev_object_id, target_object_id, leftover_objects_json
              FROM activation_windows
-             WHERE status IN ('open', 'pending')
-               AND ({} OR {} OR (first_query_at IS NOT NULL AND {}) OR {})",
+             WHERE (status IN ('open', 'pending')
+                    AND ({} OR {} OR (first_query_at IS NOT NULL AND {})))
+                OR {}",
             crate::blobs::negative_year_at_or_after_sql(BOUNDARY_EXPR, "?1", "?2"),
             crate::blobs::negative_year_at_or_after_sql(QUERY_EXPR, "?1", "?2"),
             crate::blobs::negative_year_at_or_after_sql("first_query_at", "?1", "?2"),
@@ -208,15 +209,15 @@ fn query_pinned_window_rows(c: &Connection, log_cutoff: &str) -> rusqlite::Resul
             .collect::<rusqlite::Result<_>>()
     } else {
         // Protect every unresolved reversed negative-year candidate at any non-negative cutoff
-        // (including >= UNIX_EPOCH) until repair completes.
+        // (including >= UNIX_EPOCH) and regardless of replay status until repair completes.
         let mut st = c.prepare_cached(&format!(
             "SELECT edge_id, boot, prev_object_id, target_object_id, leftover_objects_json
              FROM activation_windows
-             WHERE status IN ('open', 'pending')
-               AND (coalesce(closed_at, started_at) >= ?1
-                    OR coalesce(last_query_at, started_at) >= ?1
-                    OR (first_query_at IS NOT NULL AND first_query_at >= ?1)
-                    OR {})",
+             WHERE (status IN ('open', 'pending')
+                    AND (coalesce(closed_at, started_at) >= ?1
+                         OR coalesce(last_query_at, started_at) >= ?1
+                         OR (first_query_at IS NOT NULL AND first_query_at >= ?1)))
+                OR {}",
             crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
         ))?;
         st.query_map([log_cutoff], map_row)?
@@ -559,7 +560,8 @@ async fn commit_repaired_bounds(
             format!(
                 "UPDATE activation_windows
                  SET first_query_at = {},
-                     last_query_at = {}
+                     last_query_at = {},
+                     scan_hour = NULL
                  WHERE edge_id = ?1 AND attempt_id = ?2",
                 crate::blobs::ts_bounds_min_sql("first_query_at", "last_query_at", "?3"),
                 crate::blobs::ts_bounds_max_sql("first_query_at", "last_query_at", "?4"),
@@ -579,6 +581,9 @@ async fn commit_repaired_bounds(
         {
             let mut upd_win = tx.prepare_cached(&UPDATE_WIN_SQL)?;
             let mut upd_bounds = tx.prepare_cached(&UPDATE_BOUNDS_SQL)?;
+            let mut clear_scan = tx.prepare_cached(
+                "UPDATE activation_windows SET scan_hour = NULL WHERE edge_id = ?1 AND attempt_id = ?2",
+            )?;
             for (table, edge_id, attempt_id, lo, hi) in &recovered {
                 match table {
                     LegacyBoundsTable::Windows => {
@@ -586,6 +591,7 @@ async fn commit_repaired_bounds(
                     }
                     LegacyBoundsTable::QueryBounds => {
                         upd_bounds.execute(params![edge_id, attempt_id, lo, hi])?;
+                        clear_scan.execute(params![edge_id, attempt_id])?;
                     }
                 }
             }
@@ -620,7 +626,7 @@ fn advance_repair_batch(
     batch: &mut LegacyRepairBatch,
     max_partitions: usize,
     max_rows: usize,
-) -> Result<()> {
+) -> Result<usize> {
     let mut parts_opened = 0usize;
     let mut rows_read = 0usize;
     while batch.next_hour < batch.hours.len() {
@@ -641,7 +647,12 @@ fn advance_repair_batch(
             t_totals: part.has_table("transition_only_totals"),
             t_seen: part.has_table("transition_only_seen"),
         };
+        let probe_tables = usize::from(caps.events) + usize::from(caps.t_only);
+        let probe_cost = probe_tables.max(1) * (LEGACY_REPAIR_ROWS_PER_PROBE + 1);
         while batch.next_cand < batch.candidates.len() {
+            if rows_read > 0 && rows_read.saturating_add(probe_cost) > max_rows {
+                break;
+            }
             let idx = batch.next_cand;
             let n = probe_candidate_in_partition(&part, hour, caps, batch, idx)?;
             rows_read += n;
@@ -653,9 +664,11 @@ fn advance_repair_batch(
         if batch.next_cand >= batch.candidates.len() {
             batch.next_hour += 1;
             batch.next_cand = 0;
+        } else {
+            break;
         }
     }
-    Ok(())
+    Ok(rows_read)
 }
 
 async fn repair_legacy_candidates(
@@ -667,10 +680,21 @@ async fn repair_legacy_candidates(
         return Ok(0);
     }
     let store = logs.clone();
+    // Bound foreground targeted repair to the same per-step partition and row budgets as
+    // retention; if more partitions or rows remain, leave the reversal markers intact for
+    // resumable background retention repair rather than committing partial bounds or stalling.
     let recovered = tokio::task::spawn_blocking(move || -> Result<_> {
         let hours: Vec<Timestamp> = store.list()?.into_iter().map(|(h, _)| h).collect();
         let mut batch = new_repair_batch(candidates, hours);
-        advance_repair_batch(&store, &mut batch, usize::MAX, usize::MAX)?;
+        advance_repair_batch(
+            &store,
+            &mut batch,
+            LEGACY_REPAIR_PARTITIONS_PER_STEP,
+            LEGACY_REPAIR_ROWS_PER_STEP,
+        )?;
+        if batch.next_hour < batch.hours.len() {
+            return Ok(Vec::new());
+        }
         Ok(finalize_repair_batch(batch))
     })
     .await??;
@@ -703,6 +727,7 @@ pub(crate) async fn repair_legacy_reversed_bounds_step(
                             "SELECT edge_id, attempt_id, first_query_at, last_query_at, transition_counts_json
                              FROM activation_windows
                              WHERE {}
+                             ORDER BY edge_id, attempt_id
                              LIMIT ?1",
                             crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
                         )
@@ -712,6 +737,7 @@ pub(crate) async fn repair_legacy_reversed_bounds_step(
                             "SELECT edge_id, attempt_id, first_query_at, last_query_at, transition_counts_json
                              FROM activation_query_bounds
                              WHERE {}
+                             ORDER BY edge_id, attempt_id
                              LIMIT ?1",
                             crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
                         )
@@ -871,6 +897,21 @@ pub(crate) fn event_attempt_id(e: &EventRecord) -> Option<String> {
     decode::event_str(e, "attempt_id")
         .filter(|s| decode::is_boot_id(s))
         .map(str::to_string)
+}
+
+/// Resolves the attempt ID that `record_event_in` will touch for `e` (including `start_from_disk`
+/// `ACTIVATION_UNSTAGED` events that fall back to `event_id` when `attempt_id` is absent).
+pub(crate) fn event_attempt_id_for_repair(e: &EventRecord) -> Option<String> {
+    if let Some(aid) = event_attempt_id(e) {
+        return Some(aid);
+    }
+    if e.kind == event_kind::ACTIVATION_UNSTAGED && decode::event_str(e, "reason") == Some("start_from_disk")
+    {
+        return decode::event_str(e, "event_id")
+            .filter(|s| decode::is_boot_id(s))
+            .map(str::to_string);
+    }
+    None
 }
 
 fn event_seq_field(e: &EventRecord, key: &str) -> Option<i64> {
@@ -1067,6 +1108,14 @@ fn merge_transition_counts(json: &str, add: &BTreeMap<String, (i64, i64)>) -> (S
     merge_transition_counts_with_overrides(json, add, &BTreeMap::new())
 }
 
+/// Outcome of [`reconcile_transition_only_totals`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ReconcileOutcome {
+    /// True if any partition/overlap check could not be read or any authoritative hour count
+    /// changed concurrently while scanning, so callers keep reconciliation dirty for retry.
+    pub incomplete: bool,
+}
+
 struct RecoveredAttempt {
     hours: BTreeMap<String, (i64, i64)>,
     authoritative: BTreeMap<String, (i64, i64)>,
@@ -1075,8 +1124,8 @@ struct RecoveredAttempt {
 }
 
 fn scan_partition_transition_totals(
-    part: &super::Partition,
-    prev_match: Option<(Timestamp, &super::Partition)>,
+    part: &mut super::Partition,
+    mut prev_match: Option<(Timestamp, &mut super::Partition)>,
     hour: Timestamp,
     out: &mut BTreeMap<(String, String), RecoveredAttempt>,
 ) -> Result<()> {
@@ -1084,20 +1133,25 @@ fn scan_partition_transition_totals(
         return Ok(());
     }
     let hk = super::partition::hour_key(&hour);
-    let prev_hk = prev_match.map(|(ph, _)| super::partition::hour_key(&ph));
-    let mut st = part.conn.prepare_cached(
-        "SELECT edge_id, attempt_id, kept, not_kept FROM transition_only_totals
-         WHERE kept > 0 OR not_kept > 0",
-    )?;
-    let mut rows = st.query([])?;
-    while let Some(r) = rows.next()? {
-        let edge: String = r.get(0)?;
-        let aid: String = r.get(1)?;
-        let raw = (r.get::<_, i64>(2)?, r.get::<_, i64>(3)?);
-        let (eff, prev_nk_deduct) = match prev_match {
-            Some((_, pp)) => super::writer::deduct_prev_partition_overlap_pair(part, pp, &edge, &aid, raw)?,
-            None => (raw, 0),
-        };
+    let prev_hk = prev_match.as_ref().map(|(ph, _)| super::partition::hour_key(ph));
+    let rows_vec: Vec<(String, String, (i64, i64))> = {
+        let mut st = part.conn.prepare_cached(
+            "SELECT edge_id, attempt_id, kept, not_kept FROM transition_only_totals
+             WHERE kept > 0 OR not_kept > 0",
+        )?;
+        st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                (r.get::<_, i64>(2)?, r.get::<_, i64>(3)?),
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?
+    };
+    for (edge, aid, raw) in rows_vec {
+        let prev_opt = prev_match.as_mut().map(|(_, pp)| &mut **pp);
+        let (eff, prev_override) =
+            super::writer::effective_totals_with_overlap(part, prev_opt, &edge, &aid, raw)?;
         let entry = out.entry((edge, aid)).or_insert_with(|| RecoveredAttempt {
             hours: BTreeMap::new(),
             authoritative: BTreeMap::new(),
@@ -1106,12 +1160,11 @@ fn scan_partition_transition_totals(
         });
         entry.first_hour = entry.first_hour.min(hour);
         entry.last_hour = entry.last_hour.max(hour);
-        if prev_nk_deduct > 0
+        if let Some(prev_eff) = prev_override
             && let Some(phk) = prev_hk.as_ref()
-            && let Some(prev_counts) = entry.hours.get_mut(phk)
         {
-            prev_counts.1 = prev_counts.1.saturating_sub(prev_nk_deduct).max(0);
-            entry.authoritative.insert(phk.clone(), *prev_counts);
+            entry.hours.insert(phk.clone(), prev_eff);
+            entry.authoritative.insert(phk.clone(), prev_eff);
         }
         if eff != raw {
             entry.authoritative.insert(hk.clone(), eff);
@@ -1123,12 +1176,37 @@ fn scan_partition_transition_totals(
     Ok(())
 }
 
+fn filter_stale_authoritative(
+    cur_json: &str,
+    snap_json: Option<&str>,
+    auth: &BTreeMap<String, (i64, i64)>,
+) -> (BTreeMap<String, (i64, i64)>, bool) {
+    if auth.is_empty() {
+        return (BTreeMap::new(), false);
+    }
+    let cur_map: BTreeMap<String, (i64, i64)> = serde_json::from_str(cur_json).unwrap_or_default();
+    let snap_map: BTreeMap<String, (i64, i64)> = snap_json
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    let mut kept_auth = BTreeMap::new();
+    let mut stale = false;
+    for (hk, &v) in auth {
+        if cur_map.get(hk) == snap_map.get(hk) {
+            kept_auth.insert(hk.clone(), v);
+        } else {
+            stale = true;
+        }
+    }
+    (kept_auth, stale)
+}
+
 fn apply_recovered_attempt_in(
     tx: &Transaction<'_>,
     edge: &str,
     aid: &str,
     rec: &RecoveredAttempt,
-) -> rusqlite::Result<()> {
+    snap_json: Option<&str>,
+) -> rusqlite::Result<bool> {
     if let Some(cur) = tx
         .prepare_cached(
             "SELECT transition_counts_json FROM activation_windows
@@ -1137,8 +1215,8 @@ fn apply_recovered_attempt_in(
         .query_row(params![edge, aid], |r| r.get::<_, String>(0))
         .optional()?
     {
-        let (json, kept, not_kept) =
-            merge_transition_counts_with_overrides(&cur, &rec.hours, &rec.authoritative);
+        let (auth, stale) = filter_stale_authoritative(&cur, snap_json, &rec.authoritative);
+        let (json, kept, not_kept) = merge_transition_counts_with_overrides(&cur, &rec.hours, &auth);
         tx.prepare_cached(
             "UPDATE activation_windows
              SET transition_counts_json = ?3, transition_only_count = ?4,
@@ -1146,6 +1224,7 @@ fn apply_recovered_attempt_in(
              WHERE edge_id = ?1 AND attempt_id = ?2",
         )?
         .execute(params![edge, aid, json, kept, not_kept])?;
+        Ok(stale)
     } else if let Some(cur) = tx
         .prepare_cached(
             "SELECT transition_counts_json FROM activation_query_bounds
@@ -1154,8 +1233,8 @@ fn apply_recovered_attempt_in(
         .query_row(params![edge, aid], |r| r.get::<_, String>(0))
         .optional()?
     {
-        let (json, kept, not_kept) =
-            merge_transition_counts_with_overrides(&cur, &rec.hours, &rec.authoritative);
+        let (auth, stale) = filter_stale_authoritative(&cur, snap_json, &rec.authoritative);
+        let (json, kept, not_kept) = merge_transition_counts_with_overrides(&cur, &rec.hours, &auth);
         tx.prepare_cached(
             "UPDATE activation_query_bounds
              SET transition_counts_json = ?3, transition_only_count = ?4,
@@ -1163,6 +1242,7 @@ fn apply_recovered_attempt_in(
              WHERE edge_id = ?1 AND attempt_id = ?2",
         )?
         .execute(params![edge, aid, json, kept, not_kept])?;
+        Ok(stale)
     } else {
         let (json, kept, not_kept) =
             merge_transition_counts_with_overrides("", &rec.hours, &rec.authoritative);
@@ -1180,8 +1260,23 @@ fn apply_recovered_attempt_in(
             )?
             .execute(params![edge, aid, first_ts, last_ts, json, kept, not_kept])?;
         }
+        Ok(false)
     }
-    Ok(())
+}
+
+fn snapshot_transition_counts_in(c: &Connection) -> rusqlite::Result<BTreeMap<(String, String), String>> {
+    let mut snap = BTreeMap::new();
+    for sql in [
+        "SELECT edge_id, attempt_id, transition_counts_json FROM activation_query_bounds",
+        "SELECT edge_id, attempt_id, transition_counts_json FROM activation_windows",
+    ] {
+        let mut st = c.prepare_cached(sql)?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            snap.insert((r.get(0)?, r.get(1)?), r.get(2)?);
+        }
+    }
+    Ok(snap)
 }
 
 /// Reconciles durable `transition_only_totals` across all retained partitions on disk into
@@ -1192,16 +1287,21 @@ fn apply_recovered_attempt_in(
 pub(crate) async fn reconcile_transition_only_totals(
     db: &crate::db::Db,
     logs: &super::LogStore,
-) -> Result<()> {
+) -> Result<ReconcileOutcome> {
+    let snap = db
+        .read(|c| Ok::<_, anyhow::Error>(snapshot_transition_counts_in(c)?))
+        .await?;
     let store = logs.clone();
-    let recovered: BTreeMap<(String, String), RecoveredAttempt> =
+    let (recovered, mut incomplete): (BTreeMap<(String, String), RecoveredAttempt>, bool) =
         tokio::task::spawn_blocking(move || -> Result<_> {
             let mut hours: Vec<Timestamp> = store.list()?.into_iter().map(|(h, _)| h).collect();
             hours.sort();
             let mut out: BTreeMap<(String, String), RecoveredAttempt> = BTreeMap::new();
             let mut prev: Option<(Timestamp, super::Partition)> = None;
+            let mut failed_hour: Option<Timestamp> = None;
+            let mut incomplete = false;
             for hour in hours {
-                let part = match store.open(&hour, false) {
+                let mut part = match store.open(&hour, false) {
                     Ok(Some(part)) => part,
                     Ok(None) => {
                         prev = None;
@@ -1214,39 +1314,53 @@ pub(crate) async fn reconcile_transition_only_totals(
                             "skipping unreadable partition during transition-only totals reconciliation"
                         );
                         prev = None;
+                        failed_hour = Some(hour);
+                        incomplete = true;
                         continue;
                     }
                 };
-                let prev_match = record::prev_pre_epoch_hour(hour)
-                    .and_then(|ph| prev.as_ref().and_then(|(h, p)| (*h == ph).then_some((*h, p))));
-                if let Err(e) = scan_partition_transition_totals(&part, prev_match, hour, &mut out) {
+                let prev_h = record::prev_pre_epoch_hour(hour);
+                // If this pre-epoch/epoch hour's canonical predecessor failed to open, skip
+                // committing raw counts for it so we never inflate counts without overlap dedup.
+                if prev_h.is_some() && prev_h == failed_hour {
+                    incomplete = true;
+                    prev = (hour < Timestamp::UNIX_EPOCH).then_some((hour, part));
+                    continue;
+                }
+                let prev_match =
+                    prev_h.and_then(|ph| prev.as_mut().and_then(|(h, p)| (*h == ph).then_some((*h, p))));
+                if let Err(e) = scan_partition_transition_totals(&mut part, prev_match, hour, &mut out) {
                     tracing::warn!(
                         hour = %super::partition::hour_key(&hour),
                         error = %format!("{e:#}"),
                         "failed reading transition_only_totals during reconciliation; continuing"
                     );
+                    incomplete = true;
                 }
-                prev = if hour < Timestamp::UNIX_EPOCH {
-                    Some((hour, part))
-                } else {
-                    None
-                };
+                prev = (hour < Timestamp::UNIX_EPOCH).then_some((hour, part));
             }
-            Ok(out)
+            Ok((out, incomplete))
         })
         .await??;
     if recovered.is_empty() {
-        return Ok(());
+        return Ok(ReconcileOutcome { incomplete });
     }
-    db.write(move |c| {
-        let tx = c.transaction()?;
-        for ((edge, aid), rec) in &recovered {
-            apply_recovered_attempt_in(&tx, edge, aid, rec)?;
-        }
-        tx.commit()?;
-        Ok::<_, anyhow::Error>(())
-    })
-    .await
+    let stale_any = db
+        .write(move |c| {
+            let tx = c.transaction()?;
+            let mut stale_any = false;
+            for ((edge, aid), rec) in &recovered {
+                let snap_json = snap.get(&(edge.clone(), aid.clone())).map(String::as_str);
+                if apply_recovered_attempt_in(&tx, edge, aid, rec, snap_json)? {
+                    stale_any = true;
+                }
+            }
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(stale_any)
+        })
+        .await?;
+    incomplete |= stale_any;
+    Ok(ReconcileOutcome { incomplete })
 }
 
 impl AttemptQueries {
@@ -1350,11 +1464,12 @@ pub fn mark_attempts_dirty_in(
         return Ok(0);
     }
     static MARK_WINDOW_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let rev = crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at");
         format!(
             "UPDATE activation_windows
              SET dirty = dirty + 1,
-                 first_query_at = {},
-                 last_query_at = {},
+                 first_query_at = CASE WHEN {rev} THEN first_query_at ELSE {} END,
+                 last_query_at = CASE WHEN {rev} THEN last_query_at ELSE {} END,
                  scan_hour = CASE
                      WHEN scan_hour IS NOT NULL AND (?5 IS NULL OR {}) THEN NULL
                      ELSE scan_hour
@@ -1367,6 +1482,10 @@ pub fn mark_attempts_dirty_in(
         )
     });
     static UPSERT_BOUNDS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let rev = crate::blobs::negative_year_reversed_sql(
+            "activation_query_bounds.first_query_at",
+            "activation_query_bounds.last_query_at",
+        );
         format!(
             "INSERT INTO activation_query_bounds(
                  edge_id, attempt_id, first_query_at, last_query_at,
@@ -1374,8 +1493,8 @@ pub fn mark_attempts_dirty_in(
              )
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(edge_id, attempt_id) DO UPDATE SET
-                 first_query_at = {},
-                 last_query_at = {},
+                 first_query_at = CASE WHEN {rev} THEN activation_query_bounds.first_query_at ELSE {} END,
+                 last_query_at = CASE WHEN {rev} THEN activation_query_bounds.last_query_at ELSE {} END,
                  transition_counts_json = excluded.transition_counts_json,
                  transition_only_count = excluded.transition_only_count,
                  transition_only_not_kept = excluded.transition_only_not_kept",
@@ -1456,19 +1575,10 @@ fn consume_pending_query_bounds_in(
     let Some((first_ts, last_ts, bounds_counts)) = found else {
         return Ok(());
     };
-    // Older lexical min/max ingestion can leave pre-existing negative-year bounds reversed on
-    // disk (`first_query_at > last_query_at` temporally): normalize before transferring. If a
-    // direct caller bypassed `repair_legacy_reversed_attempts`, still fold any durable hourly
-    // transition-only buckets so unstored queries cannot shorten the pin window.
-    let (first_ts, last_ts) = if crate::blobs::cmp_ts(&first_ts, &last_ts).is_le() {
-        (first_ts, last_ts)
-    } else {
-        let mut pair = (last_ts, first_ts);
-        for hour in parse_transition_counts_hours(&bounds_counts).keys() {
-            fold_hour_bucket(&mut pair, hour);
-        }
-        pair
-    };
+    // If preflight targeted repair could not finish (e.g. unreadable partition or per-step
+    // budget), preserve the reversed negative-year pair verbatim onto `activation_windows` so
+    // `pinned_revisions` and background `EdgesRetention` keep protecting and repairing it.
+    let still_reversed = crate::blobs::is_reversed_negative_pair(&first_ts, &last_ts);
     let window_counts: String = tx
         .prepare_cached(
             "SELECT transition_counts_json FROM activation_windows WHERE edge_id = ?1 AND attempt_id = ?2",
@@ -1480,11 +1590,34 @@ fn consume_pending_query_bounds_in(
     let (counts, transition_only, not_kept) = merge_transition_counts(&window_counts, &add);
     tx.prepare_cached("DELETE FROM activation_query_bounds WHERE edge_id = ?1 AND attempt_id = ?2")?
         .execute(params![edge, attempt_id])?;
+    if still_reversed {
+        tx.prepare_cached(
+            "UPDATE activation_windows
+             SET first_query_at = ?3,
+                 last_query_at = ?4,
+                 scan_hour = NULL,
+                 transition_counts_json = ?5,
+                 transition_only_count = ?6,
+                 transition_only_not_kept = ?7
+             WHERE edge_id = ?1 AND attempt_id = ?2",
+        )?
+        .execute(params![
+            edge,
+            attempt_id,
+            first_ts,
+            last_ts,
+            counts,
+            transition_only,
+            not_kept
+        ])?;
+        return Ok(());
+    }
     static CONSUME_BOUNDS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let rev = crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at");
         format!(
             "UPDATE activation_windows
-             SET first_query_at = {},
-                 last_query_at = {},
+             SET first_query_at = CASE WHEN {rev} THEN first_query_at ELSE {} END,
+                 last_query_at = CASE WHEN {rev} THEN last_query_at ELSE {} END,
                  scan_hour = NULL,
                  transition_counts_json = ?5,
                  transition_only_count = ?6,
@@ -2582,6 +2715,10 @@ impl PartitionCache {
     }
 
     fn open(&mut self, hour: Timestamp) -> Result<Option<&super::partition::Partition>> {
+        Ok(self.open_mut(hour)?.map(|p| &*p))
+    }
+
+    fn open_mut(&mut self, hour: Timestamp) -> Result<Option<&mut super::partition::Partition>> {
         if self.missing.contains(&hour) {
             return Ok(None);
         }
@@ -2590,7 +2727,7 @@ impl PartitionCache {
                 self.lru.remove(pos);
             }
             self.lru.push_back(hour);
-            return Ok(self.opened.get(&hour));
+            return Ok(self.opened.get_mut(&hour));
         }
         let Some(part) = self.store.open(&hour, false)? else {
             self.missing.insert(hour);
@@ -2604,7 +2741,7 @@ impl PartitionCache {
         }
         self.opened.insert(hour, part);
         self.lru.push_back(hour);
-        Ok(self.opened.get(&hour))
+        Ok(self.opened.get_mut(&hour))
     }
 }
 
@@ -4158,7 +4295,7 @@ fn window_hour_bounds(w: &WindowRow) -> (Option<Timestamp>, Option<Timestamp>) {
 }
 
 fn record_partition_transition_totals(
-    part: &super::Partition,
+    part: &mut super::Partition,
     store: &super::LogStore,
     hour: Timestamp,
     hour_key: &str,
@@ -4181,13 +4318,25 @@ fn record_partition_transition_totals(
     else {
         return Ok(());
     };
-    let eff = if let Some(prev_h) = record::prev_pre_epoch_hour(hour)
-        && let Some(prev_part) = store.open(&prev_h, false)?
-    {
-        super::writer::deduct_prev_partition_overlap(part, &prev_part, &w.edge_id, &w.attempt_id, raw)?
-    } else {
-        raw
+    let prev_h = record::prev_pre_epoch_hour(hour);
+    let mut prev_part = match prev_h {
+        Some(ph) => store.open(&ph, false)?,
+        None => None,
     };
+    let (eff, prev_override) = super::writer::effective_totals_with_overlap(
+        part,
+        prev_part.as_mut(),
+        &w.edge_id,
+        &w.attempt_id,
+        raw,
+    )?;
+    if let Some(prev_eff) = prev_override
+        && let Some(ph) = prev_h
+    {
+        let phk = super::partition::hour_key(&ph);
+        authoritative_totals.insert(phk.clone(), prev_eff);
+        totals.insert(phk, prev_eff);
+    }
     if eff != raw {
         authoritative_totals.insert(hour_key.to_string(), eff);
     }
@@ -4290,7 +4439,7 @@ fn load_window_page(
             break;
         }
         visited += 1;
-        let Some(part) = cache.open(hour)? else {
+        let Some(part) = cache.open_mut(hour)? else {
             last_completed_hour = Some(hour_key);
             continue;
         };
@@ -6427,6 +6576,131 @@ mod tests {
             (neg1.to_string(), neg2.to_string()),
             "mark_unavailable must preserve reversed negative-year bounds intact"
         );
+        // 3. Even after `mark_unavailable` sets `status = 'unavailable'`, the still-reversed
+        // negative-year window must stay pinned until repair finishes.
+        let pins_unavail = pinned_revisions(&tx, "1970-01-01T01:00:00.000000Z").unwrap();
+        assert!(
+            pins_unavail.manifests.contains(mid),
+            "unresolved reversed window must remain pinned even when marked unavailable"
+        );
+        // 4. Repairing bounds must clear `scan_hour` on `activation_windows` while preserving
+        // `cursor_json` (both for direct window repair and `activation_query_bounds` repair).
+        tx.execute(
+            "UPDATE activation_windows
+             SET scan_hour = ?1, cursor_json = '{\"b1\":5}'
+             WHERE edge_id = 'e1' AND attempt_id = 'a-rev'",
+            [neg1],
+        )
+        .unwrap();
         tx.commit().unwrap();
+        let db2 = crate::db::Db::open(opts).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(commit_repaired_bounds(
+            &db2,
+            vec![(
+                LegacyBoundsTable::Windows,
+                "e1".into(),
+                "a-rev".into(),
+                neg2.into(),
+                "0000-01-01T01:20:00.000000Z".into(),
+            )],
+        ))
+        .unwrap();
+        let (repaired_scan_hour, repaired_cursor): (Option<String>, String) = conn
+            .query_row(
+                "SELECT scan_hour, cursor_json FROM activation_windows
+                 WHERE edge_id = 'e1' AND attempt_id = 'a-rev'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            repaired_scan_hour, None,
+            "commit_repaired_bounds must clear scan_hour so replay visits newly uncovered earlier hours"
+        );
+        assert_eq!(
+            repaired_cursor, "{\"b1\":5}",
+            "commit_repaired_bounds must preserve cursor_json progress"
+        );
+    }
+
+    #[test]
+    fn advance_repair_batch_respects_row_budget_before_starting_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = super::super::LogStore::new(dir.path());
+        let h0: Timestamp = "-000001-12-31T22:00:00Z".parse().unwrap();
+        let h1: Timestamp = "0000-01-01T01:00:00Z".parse().unwrap();
+        {
+            let p0 = store.open(&h0, true).unwrap().unwrap();
+            let tx = p0.conn.unchecked_transaction().unwrap();
+            let mut seq = 1i64;
+            for c_idx in 1..=32u32 {
+                let aid = format!("ff0000000000{c_idx:04x}");
+                for s in 1..=65i64 {
+                    let ts = crate::util::ts(&(h0 + jiff::SignedDuration::from_secs(s)));
+                    tx.execute(
+                        "INSERT INTO events(edge_id, boot, seq, ts, qname, decision, attempt_id)
+                         VALUES ('e1', 'b1', ?1, ?2, 'cap.example', 'allow', ?3)",
+                        params![seq, ts, aid],
+                    )
+                    .unwrap();
+                    seq += 1;
+                }
+            }
+            tx.commit().unwrap();
+            let p1 = store.open(&h1, true).unwrap().unwrap();
+            p1.conn
+                .execute(
+                    "INSERT INTO events(edge_id, boot, seq, ts, qname, decision, attempt_id)
+                     VALUES ('e1', 'b1', 9999, '0000-01-01T01:20:00.000000Z', 'live.example', 'allow', 'ff00000000000020')",
+                    [],
+                )
+                .unwrap();
+        }
+        let candidates: Vec<LegacyBoundsCandidate> = (1..=32u32)
+            .map(|c_idx| LegacyBoundsCandidate {
+                table: LegacyBoundsTable::Windows,
+                edge_id: "e1".into(),
+                attempt_id: format!("ff0000000000{c_idx:04x}"),
+                stored_first: "-000001-12-31T22:00:00.000000Z".into(),
+                stored_last: "-000002-12-31T23:00:00.000000Z".into(),
+                transition_counts: BTreeMap::new(),
+            })
+            .collect();
+        let mut batch = new_repair_batch(candidates, vec![h0, h1]);
+        let step1_rows = advance_repair_batch(
+            &store,
+            &mut batch,
+            LEGACY_REPAIR_PARTITIONS_PER_STEP,
+            LEGACY_REPAIR_ROWS_PER_STEP,
+        )
+        .unwrap();
+        assert!(
+            step1_rows <= LEGACY_REPAIR_ROWS_PER_STEP && step1_rows > 0,
+            "step 1 must enforce row budget before starting a probe (read {step1_rows} > {LEGACY_REPAIR_ROWS_PER_STEP})"
+        );
+        assert_eq!(batch.next_hour, 0, "step 1 must pause within partition 0");
+        assert!(
+            batch.next_cand < 32,
+            "step 1 must leave remaining candidates for step 2"
+        );
+        let step2_rows = advance_repair_batch(
+            &store,
+            &mut batch,
+            LEGACY_REPAIR_PARTITIONS_PER_STEP,
+            LEGACY_REPAIR_ROWS_PER_STEP,
+        )
+        .unwrap();
+        assert!(step2_rows <= LEGACY_REPAIR_ROWS_PER_STEP);
+        assert_eq!(batch.next_hour, 2, "step 2 finishes both partitions");
+        let recovered = finalize_repair_batch(batch);
+        let last = recovered
+            .iter()
+            .find(|(_, _, aid, _, _)| aid == "ff00000000000020")
+            .unwrap();
+        assert_eq!(last.4, "0000-01-01T01:20:00.000000Z");
     }
 }

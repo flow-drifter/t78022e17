@@ -18,7 +18,7 @@ use rusqlite::{Connection, ToSql};
 pub const LOGS_DIR: &str = "logs";
 
 /// The log schema version of partitions this release creates (`PRAGMA user_version`).
-pub const LOG_SCHEMA_VERSION: u32 = 7;
+pub const LOG_SCHEMA_VERSION: u32 = 8;
 
 /// The table of `q` records only core's transition replay takes (decision record 0043): the
 /// profile's `query_log` doesn't keep them. Nothing but the replay reads it; its rows go once
@@ -212,11 +212,15 @@ CREATE INDEX IF NOT EXISTS transition_only_seen_attempt ON transition_only_seen(
 
 -- Per attempt, how many keys transition_only_seen holds, kept and not: kept with each new key in
 -- its transaction, so reading a window's totals costs one row, however many records it had.
+-- `kept_deduct` / `not_kept_deduct` persist cross-partition pre-epoch overlap deductions so counts
+-- stay accurate after retention deletes either adjacent partition and across Core reopen.
 CREATE TABLE IF NOT EXISTS transition_only_totals (
     edge_id TEXT NOT NULL,
     attempt_id TEXT NOT NULL,
     kept INTEGER NOT NULL,
     not_kept INTEGER NOT NULL,
+    kept_deduct INTEGER NOT NULL DEFAULT 0,
+    not_kept_deduct INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (edge_id, attempt_id)
 ) WITHOUT ROWID;
 "#;
@@ -409,6 +413,41 @@ impl Partition {
 
     pub fn has_column(&self, table: &str, column: &str) -> bool {
         self.columns.get(table).is_some_and(|c| c.contains(column))
+    }
+
+    /// Migrates an existing schema-7 `transition_only_totals` table in place to add persistent
+    /// cross-partition overlap deduction columns (`kept_deduct`, `not_kept_deduct`). No-op if the
+    /// table is absent (schema <= 6) or already migrated; safe across concurrent connections.
+    pub fn ensure_transition_deduct_columns(&mut self) -> Result<()> {
+        if !self.has_table("transition_only_totals")
+            || (self.has_column("transition_only_totals", "kept_deduct")
+                && self.has_column("transition_only_totals", "not_kept_deduct"))
+        {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let cols = table_columns(&tx, "transition_only_totals")?;
+        if !cols.contains("kept_deduct") {
+            tx.execute_batch(
+                "ALTER TABLE transition_only_totals ADD COLUMN kept_deduct INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        if !cols.contains("not_kept_deduct") {
+            tx.execute_batch(
+                "ALTER TABLE transition_only_totals ADD COLUMN not_kept_deduct INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        let cur_ver: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let cur_u32 = u32::try_from(cur_ver).unwrap_or(0);
+        if cur_u32 < LOG_SCHEMA_VERSION {
+            tx.pragma_update(None, "user_version", LOG_SCHEMA_VERSION)?;
+        }
+        tx.commit()?;
+        self.schema_version = cur_u32.max(LOG_SCHEMA_VERSION);
+        self.refresh_columns()?;
+        Ok(())
     }
 
     /// The columns of `table` this partition holds.

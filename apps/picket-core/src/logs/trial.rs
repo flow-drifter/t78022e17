@@ -71,6 +71,21 @@ pub struct CoverageRows {
 const JOURNAL_ROWS: i64 = 1_000;
 
 /// Reads [`CoverageRows`] for `profile` and `bundle` over the hours `[from, to)` cover.
+/// Upper physical-partition hour reachable by `[from, to)`: includes a pre-epoch hour's legacy
+/// neighbour (`hour_end(hour_start(to))`) only when `to` reaches past that hour's final-second
+/// boundary (`next_hi - 1s`).
+fn scan_hi_for_range(to: jiff::Timestamp) -> jiff::Timestamp {
+    let hi = super::partition::hour_start(&to);
+    let next_hi = super::partition::hour_end(&hi);
+    if to < jiff::Timestamp::UNIX_EPOCH
+        && to > picket_api::time::saturating_sub(next_hi, jiff::SignedDuration::from_secs(1))
+    {
+        next_hi
+    } else {
+        to
+    }
+}
+
 pub fn coverage_rows(
     c: &rusqlite::Connection,
     profile: &str,
@@ -78,7 +93,11 @@ pub fn coverage_rows(
     from: jiff::Timestamp,
     to: jiff::Timestamp,
 ) -> rusqlite::Result<CoverageRows> {
-    let (lo, hi) = (super::partition::hour_key(&from), super::partition::hour_key(&to));
+    let scan_hi = scan_hi_for_range(to);
+    let (lo, hi) = (
+        super::partition::hour_key(&from),
+        super::partition::hour_key(&scan_hi),
+    );
     let mut st =
         c.prepare("SELECT hour, value FROM log_progress WHERE kind = ?1 AND hour >= ?2 AND hour <= ?3")?;
     let progress = st
@@ -150,15 +169,7 @@ pub fn unanalysed(
 ) -> anyhow::Result<i64> {
     let done: std::collections::HashMap<&str, i64> = progress.iter().map(|(h, v)| (h.as_str(), *v)).collect();
     let (f, t) = (crate::util::ts(&from), crate::util::ts(&to));
-    let hi = super::partition::hour_start(&to);
-    let next_hi = super::partition::hour_end(&hi);
-    let scan_hi = if to < jiff::Timestamp::UNIX_EPOCH
-        && to > picket_api::time::saturating_sub(next_hi, jiff::SignedDuration::from_secs(1))
-    {
-        next_hi
-    } else {
-        to
-    };
+    let scan_hi = scan_hi_for_range(to);
     let mut n = 0;
     for (hour, _) in store.list()? {
         if hour < super::partition::hour_start(&from) || hour > scan_hi {

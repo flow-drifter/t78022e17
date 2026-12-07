@@ -80,6 +80,10 @@ pub trait HeavyJob: Send + 'static {
     /// Called outside the queue lock on each pending job genuinely discarded by [`HeavyLane::close`].
     /// Never called when a job is displaced by coalescing with a replacement submission.
     fn on_discard(&mut self) {}
+    /// Called when the worker pops this job from the queue, before releasing the queue lock, so
+    /// ownership transfers atomically before any concurrent [`HeavyLane::close`] can discard a
+    /// newer submission for the same target.
+    fn on_picked(&mut self) {}
 }
 
 /// A one-step heavy job from a closure.
@@ -651,6 +655,7 @@ impl HeavyLane {
         let label = format!("{}:{}", q[best].job.kind(), q[best].job.target());
         let active = self.queue_job(&q[best], now);
         let mut e = q.swap_remove(best);
+        e.job.on_picked();
         e.waited += now.saturating_duration_since(e.wait_start);
         let len = q.len();
         self.bump(|s| {

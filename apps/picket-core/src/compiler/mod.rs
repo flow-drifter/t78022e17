@@ -94,6 +94,9 @@ const DAILY: Duration = Duration::from_secs(86_400);
 #[derive(Default)]
 struct Inner {
     running: HashSet<String>,
+    /// Count of jobs popped by the heavy-lane worker that have not yet entered [`Compiler::begin`]
+    /// (or dropped). Preserves the bundle's request if a newer submission is discarded on close.
+    picked: HashMap<String, usize>,
     queued: HashSet<String>,
     requests: HashMap<String, Request>,
     priorities: HashMap<String, Priority>,
@@ -571,7 +574,10 @@ impl Compiler {
                 && let Ok(mut g) = self.inner.lock()
             {
                 g.queued.remove(bundle);
-                if (g.closed || cx.heavy.is_closed()) && !g.running.contains(bundle) {
+                if (g.closed || cx.heavy.is_closed())
+                    && !g.running.contains(bundle)
+                    && !g.picked.contains_key(bundle)
+                {
                     g.requests.remove(bundle);
                     g.priorities.remove(bundle);
                 }
@@ -580,10 +586,46 @@ impl Compiler {
         self.touch();
     }
 
+    /// Marks `bundle` as picked by the heavy-lane worker before [`Compiler::begin`] runs, so a
+    /// concurrent shutdown discard or closed submission cannot wipe the request this job owns.
+    pub(crate) fn mark_picked(&self, bundle: &str) {
+        if let Ok(mut g) = self.inner.lock() {
+            *g.picked.entry(bundle.to_string()).or_default() += 1;
+        }
+    }
+
+    /// Releases a picked-job mark when a picked [`build::BuildJob`] drops before calling
+    /// [`Compiler::begin`], clearing any undrainable request if the lane has closed.
+    pub(crate) fn release_picked(&self, cx: &BuildCx, bundle: &str) {
+        if let Ok(mut g) = self.inner.lock() {
+            if let Some(n) = g.picked.get_mut(bundle) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    g.picked.remove(bundle);
+                }
+            }
+            if (g.closed || cx.heavy.is_closed())
+                && !g.running.contains(bundle)
+                && !g.queued.contains(bundle)
+                && !g.picked.contains_key(bundle)
+            {
+                g.requests.remove(bundle);
+                g.priorities.remove(bundle);
+            }
+        }
+        self.touch();
+    }
+
     /// Starts a build of `bundle` in `cx`: `None` when one is running (its end runs the
     /// request).
-    pub(crate) fn begin(&self, cx: &BuildCx, bundle: &str) -> Option<RunGuard> {
+    pub(crate) fn begin(&self, cx: &BuildCx, bundle: &str, was_picked: bool) -> Option<RunGuard> {
         let mut g = self.inner.lock().ok()?;
+        if was_picked && let Some(n) = g.picked.get_mut(bundle) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                g.picked.remove(bundle);
+            }
+        }
         g.queued.remove(bundle);
         let started = g.running.insert(bundle.to_string());
         if started {
@@ -641,7 +683,10 @@ impl Compiler {
         self.inner
             .lock()
             .map(|g| {
-                g.running.contains(bundle) || g.queued.contains(bundle) || g.requests.contains_key(bundle)
+                g.running.contains(bundle)
+                    || g.picked.contains_key(bundle)
+                    || g.queued.contains(bundle)
+                    || g.requests.contains_key(bundle)
             })
             .unwrap_or(false)
     }
@@ -649,11 +694,12 @@ impl Compiler {
     /// Clears a bundle's queued and requested bookkeeping when its queued [`build::BuildJob`] is
     /// discarded by [`crate::scheduler::HeavyLane::close`] during shutdown, so `Compiler::idle` is
     /// not left wedged on an undrainable request. Never called for coalesced replacements, and
-    /// never clears a request while a build for `bundle` is running.
+    /// never clears a request while a build for `bundle` is running or already picked by the
+    /// worker.
     pub(crate) fn discard_on_shutdown(&self, bundle: &str) {
         if let Ok(mut g) = self.inner.lock() {
             g.queued.remove(bundle);
-            if !g.running.contains(bundle) {
+            if !g.running.contains(bundle) && !g.picked.contains_key(bundle) {
                 g.requests.remove(bundle);
                 g.priorities.remove(bundle);
             }
@@ -662,15 +708,15 @@ impl Compiler {
     }
 
     /// Marks the compiler closed for shutdown and clears every request waiting only for the sweep
-    /// (neither running nor queued), so requests refused earlier by a full heavy lane do not
-    /// strand [`Compiler::idle`] when shutdown preempts the sweep.
+    /// (neither running, picked, nor queued), so requests refused earlier by a full heavy lane do
+    /// not strand [`Compiler::idle`] when shutdown preempts the sweep.
     pub(crate) fn discard_unqueued_on_shutdown(&self) {
         if let Ok(mut g) = self.inner.lock() {
             g.closed = true;
             let unqueued: Vec<String> = g
                 .requests
                 .keys()
-                .filter(|b| !g.running.contains(*b) && !g.queued.contains(*b))
+                .filter(|b| !g.running.contains(*b) && !g.picked.contains_key(*b) && !g.queued.contains(*b))
                 .cloned()
                 .collect();
             for b in unqueued {
@@ -689,6 +735,7 @@ impl Compiler {
             .lock()
             .map(|g| {
                 g.running.is_empty()
+                    && g.picked.is_empty()
                     && g.queued.is_empty()
                     && g.requests.is_empty()
                     && self.pending_damage.load(std::sync::atomic::Ordering::SeqCst) == 0
@@ -718,7 +765,10 @@ impl Drop for RunGuard {
                 && let Ok(mut g) = cx.compiler.inner.lock()
             {
                 g.queued.remove(&self.bundle);
-                if (g.closed || cx.heavy.is_closed()) && !g.running.contains(&self.bundle) {
+                if (g.closed || cx.heavy.is_closed())
+                    && !g.running.contains(&self.bundle)
+                    && !g.picked.contains_key(&self.bundle)
+                {
                     g.requests.remove(&self.bundle);
                     g.priorities.remove(&self.bundle);
                 }

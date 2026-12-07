@@ -196,8 +196,18 @@ impl Drop for PurgeJob {
             move || tok.cancel()
         });
         let delay = state.feeds.purge_retry_delay();
+        #[cfg(feature = "testkit")]
+        let pause = state.feeds.take_purge_retry_pause();
         h.spawn(async move {
             let _guard = guard;
+            let wait = async move {
+                #[cfg(feature = "testkit")]
+                if let Some(pause) = pause {
+                    pause.await;
+                    return;
+                }
+                tokio::time::sleep(delay).await;
+            };
             // Failed (or dropped by a full queue): the feed id stays busy and the purge is tried
             // again, never skipped (a feed created again must not inherit a partial set).
             tokio::select! {
@@ -207,7 +217,7 @@ impl Drop for PurgeJob {
                         state.feeds.clear_on_shutdown(&feed);
                     }
                 }
-                _ = tokio::time::sleep(delay) => super::queue_purge(&state, &feed, run),
+                _ = wait => super::queue_purge(&state, &feed, run),
             }
         });
     }

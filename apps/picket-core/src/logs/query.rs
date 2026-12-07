@@ -526,7 +526,9 @@ pub fn totals(
             f.from < f.to
                 && ((p < f.to && super::partition::hour_end(&p) > f.from)
                     || (p <= Timestamp::UNIX_EPOCH
-                        && prev_hour(p).is_some_and(|prev| prev < f.to && p > f.from)))
+                        && prev_hour(p).is_some()
+                        && picket_api::time::saturating_sub(p, SignedDuration::from_secs(1)) < f.to
+                        && p > f.from))
         })
         .collect();
     candidate_files.reverse();
@@ -2183,21 +2185,33 @@ pub fn devices(
         let Some(p) = store.open(&hour, false)? else {
             continue;
         };
-        let mut st = p.conn.prepare(&format!(
-            "SELECT coalesce(device, client_ip), client_ip, edge_id, max(ts), count(*),
-                    sum(decision = 'block') FROM events {clause}
-             GROUP BY coalesce(device, client_ip), client_ip, edge_id"
-        ))?;
-        let params: Vec<&dyn rusqlite::ToSql> = args.iter().map(|x| x as &dyn rusqlite::ToSql).collect();
-        let mut rows = st.query(params.as_slice())?;
-        while let Some(r) = rows.next()? {
-            let key: Option<String> = r.get(0)?;
+        let grouped_rows: Vec<(Option<String>, Option<String>, String, String, i64, i64)> =
+            if super::record::prev_pre_epoch_hour(hour).is_some() {
+                devices_dedup_rows(store, hour, &p, &clause, &args, f.from, f.to)?
+            } else {
+                let mut st = p.conn.prepare(&format!(
+                    "SELECT coalesce(device, client_ip), client_ip, edge_id, max(ts), count(*),
+                            sum(decision = 'block') FROM events {clause}
+                     GROUP BY coalesce(device, client_ip), client_ip, edge_id"
+                ))?;
+                let params: Vec<&dyn rusqlite::ToSql> =
+                    args.iter().map(|x| x as &dyn rusqlite::ToSql).collect();
+                let mut rows = st.query(params.as_slice())?;
+                let mut out = Vec::new();
+                while let Some(r) = rows.next()? {
+                    out.push((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                    ));
+                }
+                out
+            };
+        for (key, addr, edge, last, n, blocked) in grouped_rows {
             let Some(key) = key else { continue };
-            let addr: Option<String> = r.get(1)?;
-            let edge: String = r.get(2)?;
-            let last: String = r.get(3)?;
-            let n: i64 = r.get(4)?;
-            let blocked: i64 = r.get::<_, Option<i64>>(5)?.unwrap_or(0);
             if profile_keys.as_ref().is_some_and(|k| !k.contains(&key)) {
                 continue;
             }
@@ -2209,7 +2223,7 @@ pub fn devices(
                     let e = addr_mac
                         .entry(at)
                         .or_insert_with(|| (key.to_ascii_lowercase(), String::new()));
-                    if last > e.1 {
+                    if crate::blobs::cmp_ts(&last, &e.1).is_gt() {
                         *e = (key.to_ascii_lowercase(), last.clone());
                     }
                 }
@@ -2228,14 +2242,14 @@ pub fn devices(
             });
             a.n += n;
             a.blocked += blocked;
-            if last > a.last {
+            if crate::blobs::cmp_ts(&last, &a.last).is_gt() {
                 a.last = last.clone();
                 a.edge = Some(edge);
                 a.last_addr = addr.clone();
             }
             if let Some(addr) = addr {
                 if let Some(e) = a.addrs.iter_mut().find(|(x, _)| *x == addr) {
-                    if last > e.1 {
+                    if crate::blobs::cmp_ts(&last, &e.1).is_gt() {
                         e.1 = last;
                     }
                 } else if a.addrs.len() < MAX_ADDRESSES {
@@ -2540,6 +2554,70 @@ impl SummaryAcc {
     }
 }
 
+fn floor_epoch_secs(t: Timestamp) -> i64 {
+    t.as_second() - i64::from(t.subsec_nanosecond() < 0)
+}
+
+type DeviceGroupRow = (Option<String>, Option<String>, String, String, i64, i64);
+
+fn devices_dedup_rows(
+    store: &LogStore,
+    hour: Timestamp,
+    p: &Partition,
+    clause: &str,
+    args: &[String],
+    from: Option<Timestamp>,
+    to: Option<Timestamp>,
+) -> Result<Vec<DeviceGroupRow>> {
+    // Drop lexical ts filters from `clause` so pre-epoch/negative-year timestamps filter temporally.
+    let mut dedup_clause = String::from("WHERE 1");
+    let mut dedup_args: Vec<&dyn rusqlite::ToSql> = Vec::new();
+    let edge_idx = usize::from(from.is_some() && to.is_some()) * 2;
+    if clause.contains("AND edge_id =")
+        && let Some(e) = args.get(edge_idx)
+    {
+        dedup_args.push(e);
+        dedup_clause.push_str(" AND edge_id = ?1");
+    }
+    let mut st = p.conn.prepare(&format!(
+        "SELECT edge_id, boot, seq, ts, coalesce(device, client_ip), client_ip, decision
+         FROM events {dedup_clause}"
+    ))?;
+    let mut rows = st.query(dedup_args.as_slice())?;
+    let mut shadow = super::record::LegacyShadowCheck::new(store, hour);
+    let mut grouped: HashMap<(Option<String>, Option<String>, String), (String, i64, i64)> = HashMap::new();
+    while let Some(r) = rows.next()? {
+        let edge: String = r.get(0)?;
+        let boot: String = r.get(1)?;
+        let seq: i64 = r.get(2)?;
+        let ts: String = r.get(3)?;
+        let Some(parsed) = crate::util::parse_stored_ts(&ts) else {
+            continue;
+        };
+        if from.is_some_and(|a| parsed < a) || to.is_some_and(|b| parsed >= b) {
+            continue;
+        }
+        if shadow.is_shadowed_event(&edge, &boot, seq, &ts)? {
+            continue;
+        }
+        let key: Option<String> = r.get(4)?;
+        let addr: Option<String> = r.get(5)?;
+        let dec: Option<String> = r.get(6)?;
+        let entry = grouped
+            .entry((key, addr, edge))
+            .or_insert_with(|| (String::new(), 0, 0));
+        if entry.0.is_empty() || crate::blobs::cmp_ts(&ts, &entry.0).is_gt() {
+            entry.0 = ts;
+        }
+        entry.1 += 1;
+        entry.2 += i64::from(dec.as_deref() == Some("block"));
+    }
+    Ok(grouped
+        .into_iter()
+        .map(|((k, a, e), (last, n, b))| (k, a, e, last, n, b))
+        .collect())
+}
+
 fn summary_scan_partition_dedup(
     store: &LogStore,
     hour: Timestamp,
@@ -2578,7 +2656,7 @@ fn summary_scan_partition_dedup(
         let d: String = r.get::<_, Option<String>>(4)?.unwrap_or_default();
         let dev: Option<String> = r.get(5)?;
         let nb = i64::from(d == "block");
-        let b = parsed.as_second().div_euclid(scope.step_s);
+        let b = floor_epoch_secs(parsed).div_euclid(scope.step_s);
         acc.add_bucket(b, d, 1, nb, dev, Some(edge));
     }
     Ok(())
@@ -2637,7 +2715,7 @@ pub fn summary(
         Subject::Profile(p) => ("AND profile = ?3", p.clone()),
     };
     let steps = (scope.secs() / scope.step_s).max(1);
-    let start = scope.from.as_second().div_euclid(scope.step_s) * scope.step_s;
+    let start = floor_epoch_secs(scope.from).div_euclid(scope.step_s) * scope.step_s;
     let mut acc = SummaryAcc {
         steps,
         start,
@@ -2839,6 +2917,63 @@ const TRIAL_CAPS: TrialCaps = TrialCaps {
     devices: MAX_DEVICES,
 };
 
+type TrialMatchRow = (String, Option<String>, Option<String>, Option<String>);
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "per-partition deduplicated trial scan parameters"
+)]
+fn trial_partition_dedup_rows(
+    store: &LogStore,
+    hour: Timestamp,
+    p: &Partition,
+    scope: &Scope,
+    profile: &str,
+    bundle: &str,
+    dev_key: Option<&str>,
+    row_limit: i64,
+) -> Result<(i64, Vec<TrialMatchRow>)> {
+    let mut args: Vec<&dyn rusqlite::ToSql> = vec![&profile, &bundle];
+    let mut filter = String::from(
+        " FROM would_blocks w
+          JOIN events e ON e.edge_id = w.edge_id AND e.boot = w.boot AND e.seq = w.seq
+          WHERE e.profile = ?1 AND w.bundle_id = ?2",
+    );
+    if let Some(e) = &scope.edge {
+        args.push(e);
+        filter.push_str(&format!(" AND e.edge_id = ?{}", args.len()));
+    }
+    if let Some(d) = &dev_key {
+        args.push(d);
+        filter.push_str(&format!(" AND coalesce(e.device, e.client_ip) = ?{}", args.len()));
+    }
+    let sql = format!(
+        "SELECT e.edge_id, e.boot, e.seq, e.ts, e.qname, coalesce(e.device, e.client_ip), w.stage, w.matches_json{filter}"
+    );
+    let mut st = p.conn.prepare(&sql)?;
+    let mut rows = st.query(args.as_slice())?;
+    let mut shadow = super::record::LegacyShadowCheck::new(store, hour);
+    let mut in_hour = 0i64;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        let edge: String = r.get(0)?;
+        let boot: String = r.get(1)?;
+        let seq: i64 = r.get(2)?;
+        let ts: String = r.get(3)?;
+        let Some(parsed) = crate::util::parse_stored_ts(&ts) else {
+            continue;
+        };
+        if parsed < scope.from || parsed > scope.to || shadow.is_shadowed_event(&edge, &boot, seq, &ts)? {
+            continue;
+        }
+        in_hour += 1;
+        if crate::util::sat_i64(out.len()) < row_limit {
+            out.push((r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?));
+        }
+    }
+    Ok((in_hour, out))
+}
+
 /// `GET trial-results?profile&bundle&window&edge`; `query_log` is the profile's query log now.
 pub fn trial_results(
     store: &LogStore,
@@ -2892,22 +3027,37 @@ fn trial_results_capped(
             filter.push_str(&format!(" AND coalesce(e.device, e.client_ip) = ?{}", args.len()));
         }
         // The whole hour's count, then a bounded pass for the names and devices.
-        let in_hour: i64 = p
-            .conn
-            .query_row(&format!("SELECT count(*){filter}"), args.as_slice(), |r| r.get(0))?;
+        let (in_hour, hour_rows): (i64, Vec<(String, Option<String>, Option<String>, Option<String>)>) =
+            if super::record::prev_pre_epoch_hour(hour).is_some() {
+                trial_partition_dedup_rows(
+                    store,
+                    hour,
+                    &p,
+                    scope,
+                    profile,
+                    bundle,
+                    dev_key.as_deref(),
+                    caps.rows,
+                )?
+            } else {
+                let in_hour: i64 =
+                    p.conn
+                        .query_row(&format!("SELECT count(*){filter}"), args.as_slice(), |r| r.get(0))?;
+                let sql = format!(
+                    "SELECT e.qname, coalesce(e.device, e.client_ip), w.stage, w.matches_json{filter} LIMIT {}",
+                    caps.rows
+                );
+                let mut st = p.conn.prepare(&sql)?;
+                let mut rows = st.query(args.as_slice())?;
+                let mut out = Vec::new();
+                while let Some(r) = rows.next()? {
+                    out.push((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?));
+                }
+                (in_hour, out)
+            };
         total += in_hour;
         row_cap |= in_hour > caps.rows;
-        let sql = format!(
-            "SELECT e.qname, coalesce(e.device, e.client_ip), w.stage, w.matches_json{filter} LIMIT {}",
-            caps.rows
-        );
-        let mut st = p.conn.prepare(&sql)?;
-        let mut rows = st.query(args.as_slice())?;
-        while let Some(r) = rows.next()? {
-            let name: String = r.get(0)?;
-            let dev: Option<String> = r.get(1)?;
-            let stage: Option<String> = r.get(2)?;
-            let mj: Option<String> = r.get(3)?;
+        for (name, dev, stage, mj) in hour_rows {
             match dev {
                 Some(d) if devices.contains_key(&d) || devices.len() < caps.devices => {
                     *devices.entry(d).or_insert(0) += 1;
@@ -4674,5 +4824,49 @@ mod legacy_overlap_tests {
                 "signed-year neighbour query with 4,096 unrelated rows must stay indexed (got {vm_steps} VM steps)"
             );
         }
+    }
+
+    #[test]
+    fn summary_floors_fractional_pre_epoch_timestamps_to_prior_bucket() {
+        let frac_pre: Timestamp = "1969-12-31T23:58:59.500000Z".parse().unwrap();
+        let exact_pre: Timestamp = "1969-12-31T23:59:00.000000Z".parse().unwrap();
+        let post: Timestamp = "1970-01-01T00:00:59.500000Z".parse().unwrap();
+        assert_eq!(floor_epoch_secs(frac_pre).div_euclid(60), -2);
+        assert_eq!(floor_epoch_secs(exact_pre).div_euclid(60), -1);
+        assert_eq!(floor_epoch_secs(post).div_euclid(60), 0);
+
+        let d = tempfile::tempdir().unwrap();
+        let store = LogStore::new(d.path());
+        let retention = std::time::Duration::from_secs(72 * 3600);
+        let now: Timestamp = "1970-01-01T00:05:00Z".parse().unwrap();
+        seed_row(
+            &store,
+            "1969-12-31T23:00:00Z",
+            ("e1", "b1", 1),
+            "1969-12-31T23:58:59.500000Z",
+            "frac.example",
+            "allow",
+        );
+        seed_row(
+            &store,
+            "1969-12-31T23:00:00Z",
+            ("e1", "b1", 2),
+            "1969-12-31T23:59:00.000000Z",
+            "exact.example",
+            "block",
+        );
+        let q = LogQuery {
+            from: Some("1969-12-31T23:58:00Z".into()),
+            to: Some("1970-01-01T00:00:00Z".into()),
+            ..LogQuery::default()
+        };
+        let sum = summary(&store, &q, retention, now, 60).unwrap();
+        assert_eq!(sum.chart.len(), 2);
+        assert_eq!(sum.chart[0].at, "1969-12-31T23:58:00.000000Z");
+        assert_eq!(sum.chart[0].total, 1);
+        assert_eq!(sum.chart[0].allowed, 1);
+        assert_eq!(sum.chart[1].at, "1969-12-31T23:59:00.000000Z");
+        assert_eq!(sum.chart[1].total, 1);
+        assert_eq!(sum.chart[1].blocked, 1);
     }
 }

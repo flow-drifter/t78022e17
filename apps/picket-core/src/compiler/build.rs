@@ -311,8 +311,19 @@ pub struct BuildJob {
     phase: Phase,
     ctx: Option<Box<Ctx>>,
     started: std::time::Instant,
+    /// True after [`HeavyJob::on_picked`] transferred ownership from the queue and before
+    /// [`Compiler::begin`] consumes it (or this job drops).
+    picked: bool,
     /// Holds the bundle's "building" mark; dropping it (end, failure, panic) clears it.
     guard: Option<super::RunGuard>,
+}
+
+impl Drop for BuildJob {
+    fn drop(&mut self) {
+        if self.picked && self.guard.is_none() {
+            self.cx.compiler.release_picked(&self.cx, &self.bundle);
+        }
+    }
 }
 
 impl BuildJob {
@@ -323,6 +334,7 @@ impl BuildJob {
             phase: Phase::Setup,
             ctx: None,
             started: std::time::Instant::now(),
+            picked: false,
             guard: None,
         }
     }
@@ -488,7 +500,8 @@ impl BuildJob {
     /// Reads the definition, snapshot and previous state; decides the mode. `None`: nothing to
     /// build (or another build of the bundle runs: it takes the request when it ends).
     async fn setup(&mut self) -> Result<Option<Phase>> {
-        let Some(guard) = self.cx.compiler.begin(&self.cx, &self.bundle) else {
+        let was_picked = std::mem::take(&mut self.picked);
+        let Some(guard) = self.cx.compiler.begin(&self.cx, &self.bundle, was_picked) else {
             // No event: the build running now announces how it ends, and its end resubmits the
             // requests made meanwhile, whose build announces its own.
             return Ok(None);
@@ -1932,6 +1945,13 @@ impl HeavyJob for BuildJob {
     fn on_discard(&mut self) {
         if self.guard.is_none() {
             self.cx.compiler.discard_on_shutdown(&self.bundle);
+        }
+    }
+
+    fn on_picked(&mut self) {
+        if !self.picked && self.guard.is_none() {
+            self.picked = true;
+            self.cx.compiler.mark_picked(&self.bundle);
         }
     }
 

@@ -429,24 +429,33 @@ impl Ingest {
         // 5. Events, conditions and allows into core.db, with their alert effects.
         // Recover any pre-upgrade reversed negative-year query bounds for touched attempts before
         // `store_others` merges or transfers them so omitted later timestamps are never lost.
+        // Bounded and non-fatal: if an unrelated historical partition is unreadable or the scan
+        // exceeds the per-turn budget, leave the reversal marker intact for background retention
+        // repair rather than blocking edge delivery with 503.
         let mut touched_attempts: BTreeSet<String> = attempts.keys().cloned().collect();
         for r in &others {
             if let Record::Event(e) = r
-                && let Some(aid) = super::transition_check::event_attempt_id(e)
+                && let Some(aid) = super::transition_check::event_attempt_id_for_repair(e)
             {
                 touched_attempts.insert(aid);
             }
         }
         if !touched_attempts.is_empty() {
             let touched: Vec<String> = touched_attempts.into_iter().collect();
-            super::transition_check::repair_legacy_reversed_attempts(
+            if let Err(e) = super::transition_check::repair_legacy_reversed_attempts(
                 &state.db,
                 self.writer.store(),
                 edge,
                 &touched,
             )
             .await
-            .map_err(|e| unavailable(&e))?;
+            {
+                tracing::warn!(
+                    edge,
+                    error = %format!("{e:#}"),
+                    "targeted legacy reversed-bounds repair failed during ingest; preserving reversal markers for background retry"
+                );
+            }
         }
         let ctx = OthersCtx::new(state, edge, key, &others, attempts, batch_boots).await;
         let mut effects = state
@@ -564,11 +573,14 @@ impl Ingest {
                 .flush()
                 .await
                 .map_err(|StoreError::System(e)| IngestError::Unavailable(e))?;
-            super::transition_check::reconcile_transition_only_totals(&state.db, self.writer.store())
-                .await
-                .map_err(|e| unavailable(&e))?;
-            self.reconcile_clean
-                .fetch_max(dirty_epoch, std::sync::atomic::Ordering::AcqRel);
+            let outcome =
+                super::transition_check::reconcile_transition_only_totals(&state.db, self.writer.store())
+                    .await
+                    .map_err(|e| unavailable(&e))?;
+            if !outcome.incomplete {
+                self.reconcile_clean
+                    .fetch_max(dirty_epoch, std::sync::atomic::Ordering::AcqRel);
+            }
         }
         Ok(())
     }
@@ -749,27 +761,30 @@ fn scan_pre_epoch_hour_totals(
     let mut out = Vec::new();
     let mut prev: Option<(Timestamp, super::Partition)> = None;
     for ch in check_hours {
-        let Some(part) = store.open(&ch, false)? else {
+        let Some(mut part) = store.open(&ch, false)? else {
             prev = None;
             continue;
         };
         let raw_map = super::writer::transition_only_totals_for_attempts(&part, edge, attempts)?;
         if !raw_map.is_empty() {
             let prev_h = super::record::prev_pre_epoch_hour(ch);
-            let prev_cached = prev_h.and_then(|ph| prev.as_ref().and_then(|(h, p)| (*h == ph).then_some(p)));
+            let prev_cached = prev_h.and_then(|ph| prev.as_mut().and_then(|(h, p)| (*h == ph).then_some(p)));
             // Also open a fringe hour's own preceding partition on disk when not already in `prev`
             // so `ch - 1h` never restores an overlap-corrected count as unchecked raw.
-            let prev_opened = match (prev_cached, prev_h) {
+            let mut prev_opened = match (&prev_cached, prev_h) {
                 (None, Some(ph)) => store.open(&ph, false)?,
                 _ => None,
             };
-            let prev_match = prev_cached.or(prev_opened.as_ref());
+            let mut prev_match = prev_cached.or(prev_opened.as_mut());
             let mut per_hour = BTreeMap::new();
             for (aid, raw) in raw_map {
-                let eff = match prev_match {
-                    Some(pp) => super::writer::deduct_prev_partition_overlap(&part, pp, edge, &aid, raw)?,
-                    None => raw,
-                };
+                let (eff, _) = super::writer::effective_totals_with_overlap(
+                    &mut part,
+                    prev_match.as_deref_mut(),
+                    edge,
+                    &aid,
+                    raw,
+                )?;
                 per_hour.insert(aid, (raw, eff));
             }
             out.push((ch, per_hour));

@@ -695,12 +695,27 @@ impl Metrics {
         self.gauges(db, vec![(name.to_string(), l, v)]).await;
     }
 
+    /// Sets a core gauge at `at` (export) and stores its sample timestamped at `at` (charts).
+    pub async fn gauge_at(&self, db: &crate::db::Db, at: jiff::Timestamp, name: &str, l: Labels, v: f64) {
+        self.gauges_at(db, at, vec![(name.to_string(), l, v)]).await;
+    }
+
     /// Sets core gauges now (export) and stores their samples in one write (charts).
     pub async fn gauges(&self, db: &crate::db::Db, items: Vec<(String, Labels, f64)>) {
+        self.gauges_at(db, jiff::Timestamp::now(), items).await;
+    }
+
+    /// Sets core gauges at `at` (export) and stores their samples in one write (charts).
+    pub async fn gauges_at(
+        &self,
+        db: &crate::db::Db,
+        at: jiff::Timestamp,
+        items: Vec<(String, Labels, f64)>,
+    ) {
         if items.is_empty() {
             return;
         }
-        let now = jiff::Timestamp::now().as_millisecond();
+        let now = at.as_millisecond();
         let mut points = Vec::with_capacity(items.len());
         for (name, l, v) in items {
             self.counters.set_gauge(&name, l.clone(), v);

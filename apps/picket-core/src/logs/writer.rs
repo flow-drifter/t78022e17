@@ -224,6 +224,13 @@ impl LogWriter {
                             let _ = reply.send(r);
                         }
                         Job::Delete(hour, reply) => {
+                            if let Err(e) = persist_overlap_before_delete(&s2, &mut open, hour) {
+                                tracing::warn!(
+                                    hour = %hour,
+                                    error = %format!("{e:#}"),
+                                    "cannot persist pre-epoch overlap deductions before partition delete"
+                                );
+                            }
                             open.retain(|o| o.hour != hour);
                             #[expect(
                                 clippy::let_underscore_must_use,
@@ -820,57 +827,199 @@ fn count_seen_overlap(
     Ok((kept_overlap, not_kept_overlap, prev_not_kept_overlap))
 }
 
-/// Like [`deduct_prev_partition_overlap`], also returning how many `not_kept` keys in `prev_part`
-/// were superseded by a kept legacy copy in `part` (`prev_kept == 0 && cur_kept != 0`) so one key
-/// is never counted as both kept and not kept across adjacent partitions.
-pub(crate) fn deduct_prev_partition_overlap_pair(
+/// Reads persisted cross-partition overlap deductions `(kept_deduct, not_kept_deduct)` from
+/// `part`'s `transition_only_totals` (returns `(0, 0)` on schema <= 7 or missing rows). Refreshes
+/// cached column metadata if another connection lazily migrated `part` since it was opened.
+pub(crate) fn read_stored_deduct(
+    part: &mut Partition,
+    edge: &str,
+    attempt_id: &str,
+) -> anyhow::Result<(i64, i64)> {
+    if !part.has_table("transition_only_totals") {
+        return Ok((0, 0));
+    }
+    if !part.has_column("transition_only_totals", "kept_deduct")
+        || !part.has_column("transition_only_totals", "not_kept_deduct")
+    {
+        let ver: i64 = part.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let ver_u32 = u32::try_from(ver).unwrap_or(0);
+        if ver_u32 >= super::partition::LOG_SCHEMA_VERSION {
+            part.schema_version = ver_u32;
+            part.refresh_columns()?;
+        }
+        if !part.has_column("transition_only_totals", "kept_deduct")
+            || !part.has_column("transition_only_totals", "not_kept_deduct")
+        {
+            return Ok((0, 0));
+        }
+    }
+    Ok(part
+        .conn
+        .prepare_cached(
+            "SELECT kept_deduct, not_kept_deduct FROM transition_only_totals
+             WHERE edge_id = ?1 AND attempt_id = ?2",
+        )?
+        .query_row(rusqlite::params![edge, attempt_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })
+        .optional()?
+        .unwrap_or((0, 0)))
+}
+
+/// Persists monotonic overlap deductions `(kept_deduct, not_kept_deduct)` on `part`'s
+/// `transition_only_totals` row (migrating schema-7 partitions lazily in place).
+pub(crate) fn persist_stored_deduct(
+    part: &mut Partition,
+    edge: &str,
+    attempt_id: &str,
+    kept_d: i64,
+    nk_d: i64,
+) -> anyhow::Result<()> {
+    if (kept_d <= 0 && nk_d <= 0) || !part.has_table("transition_only_totals") {
+        return Ok(());
+    }
+    part.ensure_transition_deduct_columns()?;
+    part.conn
+        .prepare_cached(
+            "UPDATE transition_only_totals
+             SET kept_deduct = max(kept_deduct, ?3),
+                 not_kept_deduct = max(not_kept_deduct, ?4)
+             WHERE edge_id = ?1 AND attempt_id = ?2",
+        )?
+        .execute(rusqlite::params![edge, attempt_id, kept_d, nk_d])?;
+    Ok(())
+}
+
+fn live_pair_overlap(
     part: &Partition,
-    prev_part: &Partition,
+    prev: &Partition,
     edge: &str,
     attempt_id: &str,
     raw: (i64, i64),
-) -> rusqlite::Result<((i64, i64), i64)> {
-    if (raw.0 <= 0 && raw.1 <= 0)
-        || !part.has_table("transition_only_seen")
-        || !prev_part.has_table("transition_only_seen")
-    {
-        return Ok((raw, 0));
+) -> rusqlite::Result<(i64, i64, i64, Option<(i64, i64)>)> {
+    if !part.has_table("transition_only_seen") || !prev.has_table("transition_only_seen") {
+        return Ok((0, 0, 0, None));
     }
-    let Some(prev_raw) = prev_partition_raw_total(prev_part, edge, attempt_id, raw)? else {
-        return Ok((raw, 0));
+    let Some(prev_raw) = prev_partition_raw_total(prev, edge, attempt_id, raw)? else {
+        return Ok((0, 0, 0, None));
     };
     let part_total = raw.0.saturating_add(raw.1);
     let prev_total = prev_raw.0.saturating_add(prev_raw.1);
-    let (kept_overlap, not_kept_overlap, prev_not_kept_overlap) = if part_total <= prev_total {
-        count_seen_overlap(part, prev_part, edge, attempt_id, true)?
+    let (k, nk, pnk) = if part_total <= prev_total {
+        count_seen_overlap(part, prev, edge, attempt_id, true)?
     } else {
-        count_seen_overlap(prev_part, part, edge, attempt_id, false)?
+        count_seen_overlap(prev, part, edge, attempt_id, false)?
     };
-    Ok((
-        (
-            raw.0.saturating_sub(kept_overlap).max(0),
-            raw.1.saturating_sub(not_kept_overlap).max(0),
-        ),
-        prev_not_kept_overlap,
-    ))
+    Ok((k, nk, pnk, Some(prev_raw)))
 }
 
-/// Deducts transition-only keys in `part` that are already accounted for in its canonical
-/// preceding partition `prev_part` (for pre-epoch adjacent pairs `hour <= UNIX_EPOCH`).
-///
-/// - `kept` deducts keys with `kept = 1` in both `part` and `prev_part`.
-/// - `not_kept` deducts keys with `kept = 0` in `part` that already appear in `prev_part`.
-///
-/// Summing the resulting effective `kept` across all hourly partitions equals the exact number of
-/// distinct kept keys across partitions without double-counting duplicates.
-pub(crate) fn deduct_prev_partition_overlap(
-    part: &Partition,
-    prev_part: &Partition,
+/// Computes effective `(kept, not_kept)` for `part` using both live overlap against `prev_part`
+/// (when present) and any persisted `(kept_deduct, not_kept_deduct)` surviving deletion of an
+/// adjacent partition. Persists newly discovered deductions to `part` (and reverse `not_kept`
+/// deductions to `prev_part`), returning `(effective_cur, optional_effective_prev_override)`.
+pub(crate) fn effective_totals_with_overlap(
+    part: &mut Partition,
+    prev_part: Option<&mut Partition>,
     edge: &str,
     attempt_id: &str,
     raw: (i64, i64),
-) -> rusqlite::Result<(i64, i64)> {
-    Ok(deduct_prev_partition_overlap_pair(part, prev_part, edge, attempt_id, raw)?.0)
+) -> anyhow::Result<((i64, i64), Option<(i64, i64)>)> {
+    if raw.0 <= 0 && raw.1 <= 0 {
+        return Ok((raw, None));
+    }
+    let stored = read_stored_deduct(part, edge, attempt_id)?;
+    let Some(prev) = prev_part else {
+        let eff = (
+            raw.0.saturating_sub(stored.0).max(0),
+            raw.1.saturating_sub(stored.1).max(0),
+        );
+        return Ok((eff, None));
+    };
+    let (live_k, live_nk, live_prev_nk, prev_raw) = live_pair_overlap(part, prev, edge, attempt_id, raw)?;
+    let kept_d = stored.0.max(live_k);
+    let nk_d = stored.1.max(live_nk);
+    if (kept_d, nk_d) != stored {
+        persist_stored_deduct(part, edge, attempt_id, kept_d, nk_d)?;
+    }
+    let prev_override = if live_prev_nk > 0
+        && let Some(prev_raw) = prev_raw
+    {
+        let prev_stored = read_stored_deduct(prev, edge, attempt_id)?;
+        let prev_nk_d = prev_stored.1.max(live_prev_nk);
+        if prev_nk_d != prev_stored.1 {
+            persist_stored_deduct(prev, edge, attempt_id, prev_stored.0, prev_nk_d)?;
+        }
+        Some((
+            prev_raw.0.saturating_sub(prev_stored.0).max(0),
+            prev_raw.1.saturating_sub(prev_nk_d).max(0),
+        ))
+    } else {
+        None
+    };
+    let eff = (
+        raw.0.saturating_sub(kept_d).max(0),
+        raw.1.saturating_sub(nk_d).max(0),
+    );
+    Ok((eff, prev_override))
+}
+
+fn persist_pair_overlaps(cur: &mut Partition, prev: &mut Partition) -> anyhow::Result<()> {
+    if !cur.has_table("transition_only_totals")
+        || !cur.has_table("transition_only_seen")
+        || !prev.has_table("transition_only_seen")
+    {
+        return Ok(());
+    }
+    let entries: Vec<(String, String, (i64, i64))> = {
+        let mut st = cur
+            .conn
+            .prepare_cached("SELECT edge_id, attempt_id, kept, not_kept FROM transition_only_totals")?;
+        st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                (r.get::<_, i64>(2)?, r.get::<_, i64>(3)?),
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?
+    };
+    for (edge, aid, raw) in entries {
+        let _ = effective_totals_with_overlap(cur, Some(prev), &edge, &aid, raw)?;
+    }
+    Ok(())
+}
+
+/// Before retention deletes a partition at or before the Unix epoch, persists any cross-partition
+/// overlap deductions onto its surviving pre-epoch neighbour(s) so subsequent writes, reopen
+/// reconciliation, and replay never double-count duplicates after either file is removed.
+fn persist_overlap_before_delete(
+    store: &LogStore,
+    open: &mut VecDeque<Open>,
+    hour: Timestamp,
+) -> anyhow::Result<()> {
+    if hour > Timestamp::UNIX_EPOCH {
+        return Ok(());
+    }
+    open.retain(|o| o.hour != hour);
+    let Some(mut dying) = store.open(&hour, false)? else {
+        return Ok(());
+    };
+    if hour < Timestamp::UNIX_EPOCH {
+        let next_h = super::partition::hour_end(&hour);
+        if let Some(o) = open.iter_mut().find(|o| o.hour == next_h) {
+            persist_pair_overlaps(&mut o.part, &mut dying)?;
+        } else if let Some(mut next_p) = store.open(&next_h, false)? {
+            persist_pair_overlaps(&mut next_p, &mut dying)?;
+        }
+    }
+    if let Some(prev_h) = super::record::prev_pre_epoch_hour(hour) {
+        if let Some(o) = open.iter_mut().find(|o| o.hour == prev_h) {
+            persist_pair_overlaps(&mut dying, &mut o.part)?;
+        } else if let Some(mut prev_p) = store.open(&prev_h, false)? {
+            persist_pair_overlaps(&mut dying, &mut prev_p)?;
+        }
+    }
+    Ok(())
 }
 
 /// Reads durable `transition_only_totals` for `(edge, attempts)` from `part` without creating
@@ -901,45 +1050,60 @@ pub(crate) fn transition_only_totals_for_attempts(
     Ok(totals)
 }
 
-fn open_cached_or_disk<'a>(
-    store: &LogStore,
-    open: &'a VecDeque<Open>,
-    hour: Timestamp,
-) -> Result<(Option<&'a Partition>, Option<Partition>), StoreError> {
-    if let Some(cached) = open.iter().find(|o| o.hour == hour).map(|o| &o.part) {
-        return Ok((Some(cached), None));
+fn find_two_open_mut(
+    open: &mut VecDeque<Open>,
+    h1: Timestamp,
+    h2: Timestamp,
+) -> (Option<&mut Partition>, Option<&mut Partition>) {
+    let mut p1 = None;
+    let mut p2 = None;
+    for o in open.iter_mut() {
+        if o.hour == h1 {
+            p1 = Some(&mut o.part);
+        } else if o.hour == h2 {
+            p2 = Some(&mut o.part);
+        }
     }
-    let opened = store
-        .open(&hour, false)
-        .map_err(|e| StoreError::System(e.to_string()))?;
-    Ok((None, opened))
+    (p1, p2)
 }
 
 fn deduct_store_job_prev_overlap(
     store: &LogStore,
-    open: &VecDeque<Open>,
+    open: &mut VecDeque<Open>,
     hour: Timestamp,
     prev_hour: Timestamp,
     attempts: &std::collections::BTreeSet<(&str, &str)>,
     out: &mut StoreOutcome,
 ) -> Result<(), StoreError> {
-    let Some(cur_o) = open.iter().find(|o| o.hour == hour) else {
+    let (cur_cached, prev_cached) = find_two_open_mut(open, hour, prev_hour);
+    let Some(cur_part) = cur_cached else {
         return Ok(());
     };
-    let (prev_cached, prev_opened) = open_cached_or_disk(store, open, prev_hour)?;
-    let Some(prev_part) = prev_cached.or(prev_opened.as_ref()) else {
-        return Ok(());
+    let mut prev_opened = if prev_cached.is_none() {
+        store
+            .open(&prev_hour, false)
+            .map_err(|e| StoreError::System(e.to_string()))?
+    } else {
+        None
     };
+    let mut prev_ref = prev_cached.or(prev_opened.as_mut());
     let hk = super::partition::hour_key(&hour);
+    let prev_hk = super::partition::hour_key(&prev_hour);
     for (edge, aid) in attempts {
         let Some(&raw) = out.totals.get(*aid) else {
             continue;
         };
-        let eff = deduct_prev_partition_overlap(&cur_o.part, prev_part, edge, aid, raw).map_err(sys)?;
+        let (eff, prev_override) =
+            effective_totals_with_overlap(cur_part, prev_ref.as_deref_mut(), edge, aid, raw)
+                .map_err(|e| StoreError::System(e.to_string()))?;
         if eff != raw {
             out.totals.insert((*aid).to_string(), eff);
             out.authoritative_totals
                 .insert((hk.clone(), (*aid).to_string()), eff);
+        }
+        if let Some(prev_eff) = prev_override {
+            out.authoritative_totals
+                .insert((prev_hk.clone(), (*aid).to_string()), prev_eff);
         }
     }
     Ok(())
@@ -947,31 +1111,43 @@ fn deduct_store_job_prev_overlap(
 
 fn recover_legacy_neighbour_totals(
     store: &LogStore,
-    open: &VecDeque<Open>,
+    open: &mut VecDeque<Open>,
     hour: Timestamp,
     attempts: &std::collections::BTreeSet<(&str, &str)>,
     out: &mut StoreOutcome,
 ) -> Result<(), StoreError> {
     let legacy = super::partition::hour_end(&hour);
-    let (cached, opened) = open_cached_or_disk(store, open, legacy)?;
-    let Some(part) = cached.or(opened.as_ref()) else {
+    let (legacy_cached, cur_cached) = find_two_open_mut(open, legacy, hour);
+    let mut legacy_opened = if legacy_cached.is_none() {
+        store
+            .open(&legacy, false)
+            .map_err(|e| StoreError::System(e.to_string()))?
+    } else {
+        None
+    };
+    let Some(part) = legacy_cached.or(legacy_opened.as_mut()) else {
         return Ok(());
     };
     if !part.has_table("transition_only_totals") {
         return Ok(());
     }
-    let (cur_part, cur_opened) = open_cached_or_disk(store, open, hour)?;
-    let cur_ref = cur_part.or(cur_opened.as_ref());
+    let mut cur_opened = if cur_cached.is_none() {
+        store
+            .open(&hour, false)
+            .map_err(|e| StoreError::System(e.to_string()))?
+    } else {
+        None
+    };
+    let mut cur_ref = cur_cached.or(cur_opened.as_mut());
     let cur_key = super::partition::hour_key(&hour);
     let legacy_key = super::partition::hour_key(&legacy);
-    let mut st = part
-        .conn
-        .prepare_cached(
-            "SELECT kept, not_kept FROM transition_only_totals WHERE edge_id = ?1 AND attempt_id = ?2",
-        )
-        .map_err(sys)?;
     for (edge, aid) in attempts {
-        let Some(raw) = st
+        let Some(raw) = part
+            .conn
+            .prepare_cached(
+                "SELECT kept, not_kept FROM transition_only_totals WHERE edge_id = ?1 AND attempt_id = ?2",
+            )
+            .map_err(sys)?
             .query_row(rusqlite::params![edge, aid], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
             })
@@ -981,16 +1157,14 @@ fn recover_legacy_neighbour_totals(
         else {
             continue;
         };
-        let (eff, cur_nk_deduct) = match cur_ref {
-            Some(cp) => deduct_prev_partition_overlap_pair(part, cp, edge, aid, raw).map_err(sys)?,
-            None => (raw, 0),
-        };
-        if cur_nk_deduct > 0
-            && let Some(cur_counts) = out.totals.get_mut(*aid)
-        {
-            cur_counts.1 = cur_counts.1.saturating_sub(cur_nk_deduct).max(0);
+        let (eff, cur_override) = effective_totals_with_overlap(part, cur_ref.as_deref_mut(), edge, aid, raw)
+            .map_err(|e| StoreError::System(e.to_string()))?;
+        if let Some(cur_eff) = cur_override {
+            if let Some(cur_counts) = out.totals.get_mut(*aid) {
+                *cur_counts = cur_eff;
+            }
             out.authoritative_totals
-                .insert((cur_key.clone(), (*aid).to_string()), *cur_counts);
+                .insert((cur_key.clone(), (*aid).to_string()), cur_eff);
         }
         if eff != raw {
             out.authoritative_totals
@@ -1022,13 +1196,13 @@ fn store_job(store: &LogStore, open: &mut VecDeque<Open>, job: StoreJob) -> Resu
     if attempts.is_empty() {
         return Ok(out);
     }
-    // 1. Deduct any overlap with the canonical preceding partition (`hour - 1h`) from `out.totals`
-    // so `hour` never double-counts keys already stored in `hour - 1h`.
+    // 1. Deduct any live or persisted overlap with the canonical preceding partition (`hour - 1h`)
+    // from `out.totals` so `hour` never double-counts keys already stored in `hour - 1h`.
     if let Some(prev_hour) = super::record::prev_pre_epoch_hour(hour) {
         deduct_store_job_prev_overlap(store, open, hour, prev_hour, &attempts, &mut out)?;
     }
     // 2. For `hour < UNIX_EPOCH`, also recover durable `transition_only_totals` from its legacy
-    // neighbour `hour_end(hour)`, deducting any overlap with `hour`.
+    // neighbour `hour_end(hour)`, deducting any live or persisted overlap with `hour`.
     if hour < Timestamp::UNIX_EPOCH {
         recover_legacy_neighbour_totals(store, open, hour, &attempts, &mut out)?;
     }

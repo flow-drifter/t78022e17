@@ -6105,10 +6105,11 @@ async fn pre_boundary_query_bounds_and_bounded_partition_scan_pagination() {
     assert_eq!(stale_left, 0, "stale unmatched bounds must expire on retention");
 }
 
-/// #130: With two distinct keys (one clean allow, one false allow) in canonical
-/// `1969-12-31T23.db` and a pre-upgrade duplicate copy of the false-allow key in legacy neighbour
-/// `1970-01-01T00.db`, activation replay must report `checked_count == 2` and `false_allows == 1`
-/// (never 3 checks / 2 false allows), both for `events` rows and for `transition_only` rows.
+/// #130: With a legacy-only clean row in neighbour `1970-01-01T00.db` and a duplicate key whose
+/// canonical copy in `1969-12-31T23.db` is `'allow'` (false allow) while its legacy neighbour copy
+/// in `1970-01-01T00.db` is `'block'`, activation replay must report `checked_count == 2` and
+/// `false_allows == 1` — proving both legacy-only inclusion and canonical-wins deduplication for
+/// `events` and `transition_only` rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pre_epoch_duplicate_keys_across_partitions_count_once_in_activation_replay() {
     let s = Setup::new(None).await;
@@ -6123,7 +6124,7 @@ async fn pre_epoch_duplicate_keys_across_partitions_count_once_in_activation_rep
     let h_23: jiff::Timestamp = "1969-12-31T23:00:00Z".parse().unwrap();
     let h_00: jiff::Timestamp = "1970-01-01T00:00:00Z".parse().unwrap();
     let t_start = "1969-12-31T23:59:50.000000Z";
-    let t_ok = "1969-12-31T23:59:55.000000Z";
+    let t_ok = "1969-12-31T23:59:59.400000Z";
     let t_fa = "1969-12-31T23:59:59.500000Z";
     let t_close = "1970-01-01T00:00:05.000000Z";
     let boot = "boot-pre-dup";
@@ -6133,11 +6134,12 @@ async fn pre_epoch_duplicate_keys_across_partitions_count_once_in_activation_rep
     {
         let p23 = store.open(&h_23, true).unwrap().unwrap();
         let p00 = store.open(&h_00, true).unwrap().unwrap();
-        // 1. `events` case: seq 10 (equal) + seq 11 (false allow) in `23.db`, plus duplicate seq 11 in `00.db`.
-        for (p, seq, ts_s, qname) in [
-            (&p23, 10i64, t_ok, "clean.example"),
-            (&p23, 11i64, t_fa, "both-blocked.example"),
-            (&p00, 11i64, t_fa, "both-blocked.example"),
+        // 1. `events` case: legacy-only seq 10 (equal) in `00.db`, canonical seq 11 ('allow' ->
+        // false allow) in `23.db`, and differing duplicate seq 11 ('block' -> equal) in `00.db`.
+        for (p, seq, ts_s, qname, decision) in [
+            (&p00, 10i64, t_ok, "clean.example", "allow"),
+            (&p23, 11i64, t_fa, "both-blocked.example", "allow"),
+            (&p00, 11i64, t_fa, "both-blocked.example", "block"),
         ] {
             p.conn
                 .execute(
@@ -6146,17 +6148,18 @@ async fn pre_epoch_duplicate_keys_across_partitions_count_once_in_activation_rep
                          qname, qtype, rcode, decision, answers_json, targets_json, cname_json,
                          lookups_json, selected, attempt_id
                      ) VALUES (?1, ?2, ?3, ?4, 'lan-dns', 'udp', '192.0.2.10', 'tablet', 'p1',
-                               ?5, 'A', 'NOERROR', 'allow', '[]', '[]', '[]', '[]',
-                               'listener_endpoint', ?6)",
-                    params![s.edge.id, boot, seq, ts_s, qname, aid_ev],
+                               ?5, 'A', 'NOERROR', ?6, '[]', '[]', '[]', '[]',
+                               'listener_endpoint', ?7)",
+                    params![s.edge.id, boot, seq, ts_s, qname, decision, aid_ev],
                 )
                 .unwrap();
         }
-        // 2. `transition_only` case: seq 20 (equal) + seq 21 (false allow) in `23.db`, plus duplicate seq 21 in `00.db`.
-        for (p, seq, ts_s, qname) in [
-            (&p23, 20i64, t_ok, "clean-t.example"),
-            (&p23, 21i64, t_fa, "both-blocked.example"),
-            (&p00, 21i64, t_fa, "both-blocked.example"),
+        // 2. `transition_only` case: legacy-only seq 20 (equal) in `00.db`, canonical seq 21
+        // ('allow' -> false allow) in `23.db`, and differing duplicate seq 21 ('block') in `00.db`.
+        for (p, seq, ts_s, qname, decision) in [
+            (&p00, 20i64, t_ok, "clean-t.example", "allow"),
+            (&p23, 21i64, t_fa, "both-blocked.example", "allow"),
+            (&p00, 21i64, t_fa, "both-blocked.example", "block"),
         ] {
             p.conn
                 .execute(
@@ -6165,9 +6168,9 @@ async fn pre_epoch_duplicate_keys_across_partitions_count_once_in_activation_rep
                          qname, qtype, rcode, decision, answers_json, targets_json, cname_json,
                          lookups_json, selected, attempt_id
                      ) VALUES (?1, ?2, ?3, ?4, 'lan-dns', 'udp', '192.0.2.10', 'tablet', 'p1',
-                               ?5, 'A', 'NOERROR', 'allow', '[]', '[]', '[]', '[]',
-                               'listener_endpoint', ?6)",
-                    params![s.edge.id, boot, seq, ts_s, qname, aid_tr],
+                               ?5, 'A', 'NOERROR', ?6, '[]', '[]', '[]', '[]',
+                               'listener_endpoint', ?7)",
+                    params![s.edge.id, boot, seq, ts_s, qname, decision, aid_tr],
                 )
                 .unwrap();
             p.conn
@@ -6181,14 +6184,14 @@ async fn pre_epoch_duplicate_keys_across_partitions_count_once_in_activation_rep
         p23.conn
             .execute(
                 "INSERT INTO transition_only_totals(edge_id, attempt_id, kept, not_kept)
-                 VALUES (?1, ?2, 2, 0)",
+                 VALUES (?1, ?2, 1, 0)",
                 params![s.edge.id, aid_tr],
             )
             .unwrap();
         p00.conn
             .execute(
                 "INSERT INTO transition_only_totals(edge_id, attempt_id, kept, not_kept)
-                 VALUES (?1, ?2, 1, 0)",
+                 VALUES (?1, ?2, 2, 0)",
                 params![s.edge.id, aid_tr],
             )
             .unwrap();
