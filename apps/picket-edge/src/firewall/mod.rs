@@ -1726,7 +1726,7 @@ impl FwClient {
             } else {
                 sh.unconfirm(&op.key);
             }
-            let shorten_seq = sh.shorten_seq();
+            let shorten_seq = sh.key_shorten_seq(&op.key);
             drop(sh);
             follow.finish();
             self.check_share_recovery();
@@ -1975,7 +1975,7 @@ impl FwClient {
             a.failed.push((ip, FwRefusal::AddressChanged));
             return false;
         }
-        let seq = sh.shorten_seq();
+        let seq = sh.key_shorten_seq(&k);
         sh.upsert_dns(k, r.desired, e.owner, r.dns_owner, a.now);
         if r.desired > e.exp() {
             if !matches!(a.confirm, Confirm::Off) && !e.unconfirmed && e.ext == 0 {
@@ -2243,7 +2243,7 @@ impl FwClient {
         } else {
             confirmed
                 .get(k)
-                .filter(|(_, seq)| *seq == sh.shorten_seq())
+                .filter(|(_, seq)| *seq == sh.key_shorten_seq(k))
                 .map_or(0, |(exp, _)| (*exp).min(e.exp()))
         }
     }
@@ -2265,7 +2265,6 @@ impl FwClient {
             return;
         }
         let now = self.now_s();
-        let seq = sh.shorten_seq();
         for addr in req.addrs {
             let ip = addr.ip.to_canonical();
             if picket_api::is_unspecified(ip) || ip.is_multicast() {
@@ -2277,7 +2276,7 @@ impl FwClient {
                     && !e.unconfirmed
                     && e.ext == 0
                 {
-                    a.record_confirmed(k, e.exp(), seq);
+                    a.record_confirmed(k, e.exp(), sh.key_shorten_seq(&k));
                 }
             }
         }
@@ -10326,7 +10325,7 @@ mod tests {
         let seq0 = {
             let mut sh = c.shadow();
             sh.upsert(k, newer_exp, None, owner, now);
-            sh.shorten_seq()
+            sh.key_shorten_seq(&k)
         };
         let mut a = Answer {
             req: &req,
@@ -10359,16 +10358,26 @@ mod tests {
             );
         }
 
-        // Simulate a concurrent background extension tagging `k` before final coverage check.
+        // Unrelated key activity (unconfirm, shortening, removal) must NOT invalidate `k`'s
+        // saved confirmation when a concurrent background extension tags `k`.
+        let k_other = FwKey {
+            set: SetId::P4,
+            src: Some(src),
+            dst: "100.100.100.192".parse().unwrap(),
+        };
         {
             let mut sh = c.shadow();
+            sh.upsert(k_other, now + 200, None, owner, now);
+            sh.unconfirm(&k_other);
+            sh.set_exps(&k_other, now + 5, Some(owner), 0, None, now);
+            sh.remove(&k_other);
             sh.upsert(k, now + 300, None, owner, now);
             let _ = sh.tag(&k);
         }
         c.recheck_confirmed_coverage(&mut a, &req, None);
         assert!(
             a.failed.is_empty(),
-            "final coverage check must honor retry-snapshotted expiry instead of returning AckTimeout"
+            "unrelated key invalidations must not discard `k`'s retry-snapshotted confirmation"
         );
 
         // Now simulate an acknowledged allow shortening below the required TTL followed by a
