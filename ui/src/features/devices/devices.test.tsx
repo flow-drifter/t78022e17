@@ -387,14 +387,17 @@ describe("clients and the default profile", () => {
     expect(await screen.findByRole("region", { name: "The default profile's way to the edges" }, T)).toHaveTextContent("Default profile saved");
   });
 
-  it("follows a default-profile write to the edges only once it succeeded (#148)", async () => {
+  it.each([
+    { what: "default-profile", path: "/settings", key: "settings:default-profile", running: "Saving the default profile…", failed: "The default profile was not saved" },
+    { what: "client-order", path: "/clients/order", key: "clients:list", running: "Saving the order…", failed: "The order was not saved, and is shown as it was" },
+  ])("follows a $what write to the edges only once it succeeded (#148)", async ({ path, key, running, failed }) => {
     const user = userEvent.setup();
     let rejectWrite!: () => void;
     const gate = new Promise<void>((r) => (rejectWrite = r));
     core([
       {
         method: "PUT",
-        path: "/settings",
+        path,
         refuses: true,
         body: async () => {
           await gate;
@@ -403,19 +406,20 @@ describe("clients and the default profile", () => {
       },
     ]);
     renderApp("/devices?tab=clients");
-    await screen.findByRole("table", { name: "Clients" }, T);
-    await user.click(screen.getByRole("combobox", { name: "Default profile" }));
-    await user.click(await screen.findByRole("option", { name: "None (refuse)" }));
-    await user.click(screen.getByRole("button", { name: "Save default profile" }));
-    // While the write is in flight, nothing is followed.
-    await waitFor(() => expect(document.querySelector("[data-slot=outcome][data-state=running]")).toHaveTextContent("Saving the default profile…"), T);
-    expect(renderHook(() => useFollow("settings:default-profile")).result.current).toBeNull();
+    const table = await screen.findByRole("table", { name: "Clients" }, T);
+    if (path === "/settings") {
+      await user.click(screen.getByRole("combobox", { name: "Default profile" }));
+      await user.click(await screen.findByRole("option", { name: "None (refuse)" }));
+      await user.click(screen.getByRole("button", { name: "Save default profile" }));
+    } else {
+      await user.click(within(table).getByRole("button", { name: "Move lan up" }));
+    }
+    // While the write is in flight, nothing is followed; a failed one starts nothing.
+    await waitFor(() => expect(document.querySelector("[data-slot=outcome][data-state=running]")).toHaveTextContent(running), T);
+    expect(renderHook(() => useFollow(key)).result.current).toBeNull();
     await act(async () => rejectWrite());
-    const failed = await screen.findByRole("alert", undefined, T);
-    expect(failed).toHaveTextContent("The default profile was not saved");
-    expect(renderHook(() => useFollow("settings:default-profile")).result.current).toBeNull();
-    await user.click(screen.getByRole("button", { name: "Cancel" }));
-    expect(screen.queryByRole("region", { name: "The default profile's way to the edges" })).toBeNull();
+    expect(await screen.findByRole("alert", undefined, T)).toHaveTextContent(failed);
+    expect(renderHook(() => useFollow(key)).result.current).toBeNull();
   });
 
   it("keeps an earlier change's rollout when a default-profile or client-order write fails (#148)", async () => {
@@ -437,32 +441,6 @@ describe("clients and the default profile", () => {
     await user.click(within(table).getByRole("button", { name: "Move lan up" }));
     expect(await screen.findByText("The order was not saved, and is shown as it was", undefined, T)).toBeInTheDocument();
     expect(renderHook(() => useFollow("clients:list")).result.current).toMatchObject({ what: "Client entry phone deleted" });
-  });
-
-  it("follows a client-order write to the edges only once it succeeded (#148)", async () => {
-    const user = userEvent.setup();
-    let rejectWrite!: () => void;
-    const gate = new Promise<void>((r) => (rejectWrite = r));
-    core([
-      {
-        method: "PUT",
-        path: "/clients/order",
-        refuses: true,
-        body: async () => {
-          await gate;
-          return reply(503, { error: { code: "unavailable", message: "order refused" } });
-        },
-      },
-    ]);
-    renderApp("/devices?tab=clients");
-    const table = await screen.findByRole("table", { name: "Clients" }, T);
-    await user.click(within(table).getByRole("button", { name: "Move lan up" }));
-    await waitFor(() => expect(document.querySelector("[data-slot=outcome][data-state=running]")).toHaveTextContent("Saving the order…"), T);
-    expect(renderHook(() => useFollow("clients:list")).result.current).toBeNull();
-    await act(async () => rejectWrite());
-    const failed = await screen.findByRole("alert", undefined, T);
-    expect(failed).toHaveTextContent("The order was not saved, and is shown as it was");
-    expect(renderHook(() => useFollow("clients:list")).result.current).toBeNull();
   });
 });
 

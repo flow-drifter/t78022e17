@@ -107,6 +107,14 @@ function isNewConfig(follow: Follow, edge: string, item: RolloutItem, status: Ed
   return Number.isFinite(at) && at >= follow.since - 2_000;
 }
 
+/** Why an edge's configuration says nothing about the followed save yet. */
+function waitingReason(follow: Follow, status: EdgeStatusView, late: boolean): string {
+  if (status.config_held) return `${escapeControl(status.config_held.message)}.`;
+  if (late && !follow.effects) return "Core published no new configuration to this edge after the save. Either the change does not concern this edge, or core has not published it; the edge's page shows what it runs.";
+  if (follow.effects && follow.effects.builds.length > 0) return "Waiting for the bundles this change builds again; core publishes the new configuration once they are built.";
+  return "Waiting for core to publish the new configuration to this edge…";
+}
+
 /**
  * Each edge's state for the configuration (profiles, clients, listeners, settings). With a
  * `follow` an edge counts only once core names a configuration newer than the save: the old one
@@ -129,13 +137,7 @@ export function configRollout(s: EdgeStatuses, follow?: Follow | null, late = fa
         ...base,
         state: "unconfirmed",
         offline: !st.online,
-        reason: status.config_held
-          ? `${escapeControl(status.config_held.message)}.`
-          : late && !follow.effects
-            ? "Core published no new configuration to this edge after the save. Either the change does not concern this edge, or core has not published it; the edge's page shows what it runs."
-            : follow.effects && follow.effects.builds.length > 0
-              ? "Waiting for the bundles this change builds again; core publishes the new configuration once they are built."
-              : "Waiting for core to publish the new configuration to this edge…",
+        reason: waitingReason(follow, status, late),
       };
     }
     return { ...base, ...itemRollout(c, st) };
