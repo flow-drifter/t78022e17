@@ -6,6 +6,7 @@ use picket_api::session::{CgroupMem, CpuMs, Have, Heartbeat, Hello, InProgress, 
 use picket_api::time::Timestamp;
 
 use crate::convergence::have_configs;
+use crate::dns::interfaces::ReportStamp;
 use crate::edge::Edge;
 use crate::hooks::HelperSnapshot;
 use crate::sysinfo;
@@ -51,9 +52,14 @@ pub fn have(edge: &Edge) -> Have {
 
 /// The first message of a session.
 pub fn hello(edge: &Edge) -> Hello {
+    hello_stamped(edge).0
+}
+
+pub(crate) fn hello_stamped(edge: &Edge) -> (Hello, ReportStamp) {
     let (mem_total, mem_available) = sysinfo::meminfo();
     let state = edge.state.get();
-    Hello {
+    let (interfaces, stamp) = edge.dns.interfaces.report_stamped();
+    let hello = Hello {
         edge_version: picket_api::release_version().to_owned(),
         arch: sysinfo::arch().to_owned(),
         os: sysinfo::os(),
@@ -72,9 +78,10 @@ pub fn hello(edge: &Edge) -> Hello {
         applied: state.applied.clone(),
         update: state.update.clone(),
         cert_roots: edge.dns.certs.served_roots(),
-        interfaces: edge.dns.interfaces.report(),
+        interfaces,
         features: vec![picket_api::session::feature::PROXY_ROUTES.to_owned()],
-    }
+    };
+    (hello, stamp)
 }
 
 /// The helper's CPU time as a counter across helper restarts: the growth seen per pid, added up.

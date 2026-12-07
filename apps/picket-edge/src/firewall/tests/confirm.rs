@@ -427,7 +427,8 @@ async fn an_older_ack_doesnt_vouch_for_an_extension_the_full_queue_refused() {
     for _ in 0..70_000 {
         let mut q = Outbox::new(&c);
         let mut sh = c.shadow();
-        q.ensure(&mut sh, k, 700);
+        let now = c.now_s();
+        q.ensure(&mut sh, k, now + 700, now);
     }
     assert_eq!(c.shadow().get(&k).unwrap().ext, shadow::REFUSED);
     // 3. The older op's ack confirms the key, as any ack does, but not what the map says.
@@ -510,6 +511,7 @@ async fn ops_the_queue_refused_are_failed_even_when_their_caller_panics() {
             dns_owner: None,
             owner: 1,
             sent_exp: now + 420,
+            dns_timeout_s: 420,
             reserved: true,
         });
         q.push(&mut sh, op);
@@ -945,6 +947,132 @@ async fn only_answers_on_a_path_the_rules_decide_must_be_confirmed() {
     assert!(!c.needed());
     let o = ensure_from(&c, "192.168.1.10", &strict(), "8.8.0.9", 300).await;
     assert_eq!(o, FwOutcome::default());
+}
+
+/// Issue #133 only fails closed for interface-restricted DNS listeners. Across an interface
+/// refresh failure, firewall confirmation preserves baseline known interface classification
+/// (so known monitor/off/unprotected clients are not falsely refused) and own-IP exclusions,
+/// keeps the unknown-client and link-local fallback enforced, and updates cleanly after recovery.
+#[tokio::test]
+async fn refresh_failure_preserves_known_firewall_classification_and_recovers() {
+    let f = fake(Duration::ZERO);
+    f.stop();
+    let refused = Some(FwRefusal::HelperUnreachable);
+
+    // Before the first successful interface read, unknown-client fallback applies everywhere.
+    let never_read = client(&f.path);
+    never_read.prepare(&matrix_cfg()).await.unwrap();
+    never_read.config_active(&matrix_cfg());
+    assert_eq!(
+        ensure_from(&never_read, "192.168.2.10", &strict(), "8.8.0.2", 300)
+            .await
+            .refusal,
+        refused
+    );
+
+    // After a successful read, populate local_dst for br0 and simulate a failed refresh.
+    let c = client(&f.path);
+    c.interfaces.set(table());
+    c.prepare(&matrix_cfg()).await.unwrap();
+    c.config_active(&matrix_cfg());
+    c.state.rcu(|cur| {
+        let mut st = HelperState::clone(cur);
+        st.local_dst = LocalNets::of(&[LocalDst {
+            interface: "br0".into(),
+            family: "ipv4".into(),
+            set: "UBIOS_ALL_NETv4_br0".into(),
+            nets: vec!["192.168.50.0/24".into()],
+            unavailable: None,
+        }]);
+        st
+    });
+
+    c.interfaces.mark_unavailable();
+    assert!(!c.interfaces.available());
+    assert_eq!(c.interfaces.name_of(2), None);
+    assert_eq!(c.interfaces.interface_of("192.168.1.1".parse().unwrap()), None);
+
+    // Known non-enforcing clients stay non-enforcing; known enforcing client keeps its own-IP
+    // and LAN-local exclusions; unknown and link-local clients still fall back to enforced.
+    let during_failure: &[(&str, &str, &str, Option<FwRefusal>)] = &[
+        ("enforcing br0 external", "192.168.1.10", "8.8.0.1", refused),
+        (
+            "enforcing br0 own IP excluded",
+            "192.168.1.10",
+            "192.168.1.1",
+            None,
+        ),
+        (
+            "enforcing br0 LAN-local dst",
+            "192.168.1.10",
+            "192.168.50.9",
+            None,
+        ),
+        ("monitor br1 stays non-enforcing", "192.168.2.10", "8.8.0.2", None),
+        ("off br2 stays non-enforcing", "192.168.3.10", "8.8.0.3", None),
+        (
+            "unprotected br3 stays non-enforcing",
+            "192.168.4.10",
+            "8.8.0.4",
+            None,
+        ),
+        (
+            "unknown client fallback stays enforced",
+            "10.9.9.9",
+            "8.8.0.5",
+            refused,
+        ),
+        (
+            "link-local fallback stays enforced",
+            "169.254.7.7",
+            "8.8.0.6",
+            refused,
+        ),
+    ];
+    for (what, src, dst, want) in during_failure {
+        let o = ensure_from(&c, src, &strict(), dst, 300).await;
+        assert_eq!(o.refusal, *want, "{what}");
+    }
+
+    // Recovery swaps 192.168.2.0/24 onto enforcing br0 (own IP 192.168.2.1) and 192.168.1.0/24
+    // onto monitoring br1: firewall classification and own-IP exclusion follow the fresh table.
+    let recovered = Table {
+        names: [(2, Arc::from("br0")), (3, Arc::from("br1"))]
+            .into_iter()
+            .collect(),
+        addrs: [("192.168.2.1".parse().unwrap(), 2)].into_iter().collect(),
+        nets: vec![
+            ("192.168.2.0/24".parse().unwrap(), 2),
+            ("192.168.1.0/24".parse().unwrap(), 3),
+        ],
+        ..Table::default()
+    };
+    c.interfaces.set(recovered);
+    assert!(c.interfaces.available());
+    assert_eq!(
+        ensure_from(&c, "192.168.2.10", &strict(), "8.8.0.10", 300)
+            .await
+            .refusal,
+        refused
+    );
+    assert_eq!(
+        ensure_from(&c, "192.168.2.10", &strict(), "192.168.2.1", 300)
+            .await
+            .refusal,
+        None
+    );
+    assert_eq!(
+        ensure_from(&c, "192.168.2.10", &strict(), "192.168.1.1", 300)
+            .await
+            .refusal,
+        refused
+    );
+    assert_eq!(
+        ensure_from(&c, "192.168.1.10", &strict(), "8.8.0.11", 300)
+            .await
+            .refusal,
+        None
+    );
 }
 
 // ---------------------------------------------------------------------------------------------

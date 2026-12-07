@@ -1493,7 +1493,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Discard the held or rejected update (#126): the feed keeps what it has, a gate change no longer judges it again, and feed_held is resolved; answers the run's row. 409 busy while a run of the feed is in progress, superseded when it is not the newest download, not_waiting for a run that does not wait */
+        /** Discard the held or rejected update. The feed keeps its current content and resolves feed_held. Once the discard commits, a retry returns the saved run even while the feed is busy, for as long as that discard stands: a later re-judgement of the run (an update_gates edit) or the feed's deletion ends it. An overlapping request before commit, or one whose saved run can't be confirmed, can return 409 busy. A newer download can return superseded, and a run that is no longer waiting can return not_waiting. */
         post: operations["discardFeedRun"];
         delete?: never;
         options?: never;
@@ -5775,6 +5775,17 @@ export interface components {
              *     same job another (a newer run can start before an older one ends: core.md §3).
              */
             run: number;
+            /**
+             * @description Identifies this running scheduler instance (changes on core restart or instance recovery),
+             *     scoping `snapshot_seq` so snapshots from different processes are never ordered together.
+             */
+            snapshot_epoch: string;
+            /**
+             * Format: uint64
+             * @description Monotonic snapshot sequence within `snapshot_epoch`, updated atomically with every field of
+             *     `JobsView` so `GET jobs` and `job` WebSocket frames compare cleanly.
+             */
+            snapshot_seq: number;
             target: string;
         };
         JobsView: {
@@ -5791,6 +5802,17 @@ export interface components {
             light_depth: number;
             /** Format: uint64 */
             light_dropped: number;
+            /**
+             * @description Identifies this running scheduler instance (changes on core restart or instance recovery),
+             *     scoping `snapshot_seq` so snapshots from different processes are never ordered together.
+             */
+            snapshot_epoch: string;
+            /**
+             * Format: uint64
+             * @description Monotonic snapshot sequence within `snapshot_epoch`, updated atomically with every field of
+             *     `JobsView` so `GET jobs` and `job` WebSocket frames compare cleanly.
+             */
+            snapshot_seq: number;
         };
         /** @description The weekly `k` choice of a provider with the planning budget's part in it (`provider_k`). */
         KChoice: {
@@ -10387,7 +10409,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `busy`: too many password checks at once (`Retry-After`). */
+            /** @description Too many concurrent password checks (`busy`) or a session policy update (`unavailable`). Both responses include `Retry-After`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -14434,7 +14456,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
-            /** @description busy, superseded or not_waiting */
+            /** @description busy (before the discard commits, once it no longer stands, or when it can't be confirmed), superseded or not_waiting */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -16847,6 +16869,15 @@ export interface operations {
                     "application/json": components["schemas"]["SessionView"];
                 };
             };
+            /** @description `bad_request`: the request carried more than 32 matching session cookies; nothing changed. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             /** @description `invalid_credentials`: wrong user or password, counted toward the failed-sign-in limit (5 in a minute from one address block it for a minute). */
             401: {
                 headers: {
@@ -16874,7 +16905,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `busy`: too many password checks at once (`Retry-After`). */
+            /** @description Too many concurrent password checks (`busy`) or a session policy update (`unavailable`). Both responses include `Retry-After`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -16911,6 +16942,15 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description `bad_request`: the request carried more than 32 matching session cookies; sessions within the first 32 were ended, but complete sign-out could not be confirmed. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
             };
             /** @description Error */
             default: {

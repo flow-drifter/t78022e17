@@ -45,7 +45,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use picket_api::logs::Proto;
 
 use super::{ListenerSpec, Live, SharedSpec};
-use crate::dns::interfaces::Interfaces;
+use crate::dns::interfaces::{Interfaces, Snapshot};
 use crate::dns::pipeline::{self, Inbound};
 use crate::edge::Edge;
 
@@ -98,8 +98,10 @@ pub fn bind(addr: SocketAddr, n: usize) -> Result<(Vec<std::net::UdpSocket>, Soc
 /// true for the watchdog's test query (`self_test`), or `None` when it is dropped unparsed and
 /// counted as `rejected`. First the source policy (issue #193, [`super::source`]): a source no
 /// unicast client sends from is never parsed or answered. Then `listed`, the listener's
-/// `interfaces`, which is exact for UDP (edge.md §5, §16): another interface's datagram drops,
-/// except the test query's.
+/// `interfaces`, which is exact for UDP (edge.md §5, §16): another interface's datagram drops
+/// (and when interface information is unavailable, restricted listeners fail closed), except the
+/// test query's. Both checks evaluate against one interface snapshot so a concurrent refresh
+/// cannot mix generations within a single admission decision.
 fn admit(
     src: SocketAddr,
     arrival: Option<u32>,
@@ -107,10 +109,22 @@ fn admit(
     listed: &[String],
     interfaces: &Interfaces,
 ) -> Option<bool> {
-    super::source::check(src, interfaces).ok()?;
+    let snap = interfaces.snapshot();
+    admit_in(src, arrival, self_test, listed, &snap, interfaces)
+}
+
+fn admit_in(
+    src: SocketAddr,
+    arrival: Option<u32>,
+    self_test: impl FnOnce(SocketAddr) -> bool,
+    listed: &[String],
+    snap: &Snapshot,
+    interfaces: &Interfaces,
+) -> Option<bool> {
+    super::source::check_in(src, snap).ok()?;
     let internal = self_test(src);
     if !internal && !listed.is_empty() {
-        let name = arrival.and_then(|i| interfaces.name_of(i))?;
+        let name = arrival.and_then(|i| interfaces.name_of_in(snap, i))?;
         if !listed.iter().any(|x| x.as_str() == &*name) {
             return None;
         }
@@ -482,6 +496,176 @@ mod tests {
         // The watchdog's test query is let through whatever is listed, as internal.
         let t = at("127.0.0.1:40000");
         assert_eq!(admit(t, Some(1), |a| a == t, &br0, &ifs), Some(true));
+    }
+
+    #[test]
+    fn restricted_udp_listener_fails_closed_after_refresh_failure_and_recovers() {
+        let ifs = table();
+        let br0 = vec!["br0".to_owned()];
+        let none: Vec<String> = Vec::new();
+        let client = |_: SocketAddr| false;
+        let c = at("192.168.1.20:53000");
+        let self_test_src = at("127.0.0.1:40000");
+
+        // Initially admitted on `br0` (index 2).
+        assert_eq!(admit(c, Some(2), client, &br0, &ifs), Some(false));
+
+        // After a failed refresh, restricted listeners fail closed; unrestricted listeners keep
+        // serving ordinary unicast clients while preserving last-known directed-broadcast source
+        // exclusions; the watchdog's internal self-test query remains permitted.
+        ifs.mark_unavailable();
+        assert_eq!(admit(c, Some(2), client, &br0, &ifs), None);
+        assert_eq!(admit(c, Some(2), client, &none, &ifs), Some(false));
+        for bcast in [
+            "192.168.1.255:53000",
+            "10.10.0.255:53000",
+            "[::ffff:10.10.0.255]:53000",
+        ] {
+            assert_eq!(
+                admit(at(bcast), Some(2), client, &none, &ifs),
+                None,
+                "unrestricted UDP must still drop last-known broadcast {bcast}"
+            );
+        }
+        assert_eq!(
+            admit(self_test_src, Some(1), |a| a == self_test_src, &br0, &ifs),
+            Some(true)
+        );
+
+        // Recovery with index 2 reused by `wan0` and `br0` moved to index 5 on 192.168.2.0/24.
+        let mut recovered = crate::dns::interfaces::Table::default();
+        recovered.names.insert(2, "wan0".into());
+        recovered.names.insert(5, "br0".into());
+        recovered.nets.push(("192.168.2.0/24".parse().unwrap(), 5));
+        ifs.set(recovered);
+        assert_eq!(admit(c, Some(2), client, &br0, &ifs), None);
+        assert_eq!(admit(c, Some(5), client, &br0, &ifs), Some(false));
+        // Directed broadcasts update to the fresh table on recovery.
+        assert_eq!(
+            admit(at("192.168.1.255:53000"), Some(5), client, &none, &ifs),
+            Some(false)
+        );
+        assert_eq!(
+            admit(at("192.168.2.255:53000"), Some(5), client, &none, &ifs),
+            None
+        );
+    }
+
+    /// Source validation and arrival-interface lookup evaluate against one snapshot: a datagram
+    /// from a newly added subnet's broadcast address cannot slip through by mixing the previous
+    /// generation's source check with the next generation's interface table, while refresh
+    /// notifications, self-test, and unrestricted semantics are preserved.
+    #[tokio::test]
+    async fn udp_admission_uses_one_consistent_snapshot_and_preserves_refresh_notification() {
+        use std::time::Duration;
+
+        let ifs = Interfaces::with_manual_clock();
+        let mut gen_a = crate::dns::interfaces::Table::default();
+        gen_a.names.insert(2, "br0".into());
+        gen_a.nets.push(("192.168.1.0/24".parse().unwrap(), 2));
+        ifs.set(gen_a);
+        let snap_a = ifs.snapshot();
+
+        let mut gen_b = crate::dns::interfaces::Table::default();
+        gen_b.names.insert(2, "br0".into());
+        gen_b.names.insert(4, "br1".into());
+        gen_b.nets.push(("192.168.1.0/24".parse().unwrap(), 2));
+        gen_b.nets.push(("10.50.0.0/24".parse().unwrap(), 4));
+        ifs.set(gen_b);
+        let snap_b = ifs.snapshot();
+
+        let br0 = vec!["br0".to_owned()];
+        let br1 = vec!["br1".to_owned()];
+        let none: Vec<String> = Vec::new();
+        let client = |_: SocketAddr| false;
+        let br1_bcast = at("10.50.0.255:53000");
+
+        // Mixing Gen A's source check (passes) with Gen B's name lookup (br1) would wrongly admit
+        // this packet; single-snapshot evaluation drops it under both Gen A and Gen B.
+        assert_eq!(super::super::source::check_in(br1_bcast, &snap_a), Ok(()));
+        assert_eq!(snap_b.name_of(4).as_deref(), Some("br1"));
+        assert_eq!(admit_in(br1_bcast, Some(4), client, &br1, &snap_a, &ifs), None);
+        assert_eq!(admit_in(br1_bcast, Some(4), client, &br1, &snap_b, &ifs), None);
+
+        // Snapshot coherence across a refresh failure.
+        ifs.mark_unavailable();
+        let snap_failed = ifs.snapshot();
+        let lan_client = at("192.168.1.20:53000");
+        let self_test_src = at("127.0.0.1:40000");
+        assert_eq!(
+            admit_in(lan_client, Some(2), client, &br0, &snap_a, &ifs),
+            Some(false)
+        );
+        assert_eq!(
+            admit_in(lan_client, Some(2), client, &br0, &snap_failed, &ifs),
+            None
+        );
+        assert_eq!(
+            admit_in(lan_client, Some(2), client, &none, &snap_failed, &ifs),
+            Some(false)
+        );
+        assert_eq!(
+            admit_in(
+                at("192.168.1.255:53000"),
+                Some(2),
+                client,
+                &none,
+                &snap_failed,
+                &ifs
+            ),
+            None
+        );
+        assert_eq!(
+            admit_in(
+                self_test_src,
+                Some(1),
+                |a| a == self_test_src,
+                &br0,
+                &snap_failed,
+                &ifs
+            ),
+            Some(true)
+        );
+
+        // Refresh notification is still triggered on restricted misses after the 2s cooldown,
+        // suppressed within the cooldown, and not triggered by unrestricted/self-test traffic.
+        let mut notified = std::pin::pin!(ifs.refresh_notified());
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert_eq!(admit(lan_client, Some(2), client, &br0, &ifs), None);
+        assert!(notified.as_mut().poll(&mut cx).is_pending());
+
+        ifs.advance_clock(Duration::from_secs(2));
+        // Unrestricted and self-test traffic do not spuriously wake refresh.
+        assert_eq!(admit(lan_client, Some(2), client, &none, &ifs), Some(false));
+        assert_eq!(
+            admit(self_test_src, Some(1), |a| a == self_test_src, &br0, &ifs),
+            Some(true)
+        );
+        assert!(notified.as_mut().poll(&mut cx).is_pending());
+
+        // Restricted lookup miss wakes refresh_now once the cooldown has elapsed.
+        assert_eq!(admit(lan_client, Some(2), client, &br0, &ifs), None);
+        assert!(notified.as_mut().poll(&mut cx).is_ready());
+
+        // Independent admission expiry by deadline (e.g. if an RTNL syscall blocks past timeout):
+        // restricted UDP fails closed once past 35s while unrestricted, self-test, and last-known
+        // directed broadcast exclusions remain intact.
+        let mut fresh = crate::dns::interfaces::Table::default();
+        fresh.names.insert(2, "br0".into());
+        fresh.nets.push(("192.168.1.0/24".parse().unwrap(), 2));
+        ifs.set(fresh);
+        assert_eq!(admit(lan_client, Some(2), client, &br0, &ifs), Some(false));
+        ifs.advance_clock(Duration::from_secs(35) + Duration::from_millis(1));
+        assert_eq!(admit(lan_client, Some(2), client, &br0, &ifs), None);
+        assert_eq!(admit(lan_client, Some(2), client, &none, &ifs), Some(false));
+        assert_eq!(
+            admit(at("192.168.1.255:53000"), Some(2), client, &none, &ifs),
+            None
+        );
+        assert_eq!(
+            admit(self_test_src, Some(1), |a| a == self_test_src, &br0, &ifs),
+            Some(true)
+        );
     }
 
     /// The receive loop's one poll (#155): a ready future's output, a waiting one left to move

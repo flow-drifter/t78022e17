@@ -44,7 +44,7 @@ use crate::tls;
 
 /// The harness's own version, recorded with every result (bump with any change to what a
 /// scenario does or how a figure is computed).
-pub const HARNESS: &str = "picket-workload/4";
+pub const HARNESS: &str = "picket-workload/5";
 
 /// How long the drain waits for the edge's next heartbeat (sent every 30 s).
 const HEARTBEAT_WAIT_S: f64 = 40.0;
@@ -93,6 +93,10 @@ pub struct RunArgs {
     /// Keeps each run's data directories and logs.
     #[arg(long)]
     pub keep_work: bool,
+    /// Optional fixed post-drain idle window (seconds) to sample core's settled RSS and capture
+    /// `/proc/<pid>/smaps` before stopping processes (0 disables the settled window).
+    #[arg(long, default_value_t = 0.0)]
+    pub settle_s: f64,
 }
 
 /// A profile's parameters (all recorded with the results).
@@ -222,7 +226,7 @@ pub struct InputFile {
     pub sha256: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Binary {
     /// The binary's file name (where it was built is no part of the result; `sha256` identifies
     /// it).
@@ -244,6 +248,8 @@ pub struct Meta {
     pub core: Binary,
     pub edge: Binary,
     pub profile: Profile,
+    #[serde(default)]
+    pub settle_s: f64,
     pub seed: u64,
     pub mix: Value,
     pub inputs: Vec<InputFile>,
@@ -390,10 +396,72 @@ pub struct TlsResult {
     pub doh: TlsTransport,
 }
 
+/// Core's settled resident memory over a fixed post-drain window.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SettledMemory {
+    pub condition: String,
+    pub drain_quiet_met: bool,
+    pub drain_heartbeat_seen: bool,
+    pub drain_deadline_hit: bool,
+    pub drain_quiet_samples: usize,
+    pub drain_scrape_failures: usize,
+    #[serde(default)]
+    pub drain_log_resets: usize,
+    pub restarted: bool,
+    #[serde(default)]
+    pub shutdown_graceful: bool,
+    #[serde(default)]
+    pub shutdown_forced: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shutdown_exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_core_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_exe_name: Option<String>,
+    pub pid: u32,
+    pub pids_seen: usize,
+    pub pid_matches_expected: bool,
+    #[serde(default)]
+    pub core_start_clock_verified: bool,
+    pub sample_interval_ms: u64,
+    pub target_duration_s: f64,
+    pub duration_s: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_start_since_core_start_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_end_since_core_start_s: Option<f64>,
+    pub samples: usize,
+    pub hwm_start_mib: f64,
+    pub hwm_end_mib: f64,
+    pub rss_median_mib: f64,
+    pub rss_min_mib: f64,
+    pub rss_max_mib: f64,
+    pub rss_start_mib: f64,
+    pub rss_end_mib: f64,
+    pub rss_anon_median_mib: f64,
+    pub rss_anon_min_mib: f64,
+    pub rss_anon_max_mib: f64,
+    pub rss_anon_end_mib: f64,
+    pub rss_file_median_mib: f64,
+    pub rss_file_min_mib: f64,
+    pub rss_file_max_mib: f64,
+    pub rss_file_end_mib: f64,
+    pub rss_shmem_median_mib: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smaps: Option<procstat::SmapsSummary>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RunResult {
     pub repeat: usize,
     pub started_unix_s: i64,
+    /// Provenance binding this repeat to its binaries, harness, ordered inputs, seed, and profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Meta>,
     pub phases: Vec<Phase>,
     pub import: Import,
     pub changes: Vec<Change>,
@@ -401,6 +469,8 @@ pub struct RunResult {
     #[serde(default)]
     pub tls: Option<TlsResult>,
     pub drain: Drain,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_core: Option<SettledMemory>,
     pub core_data_bytes: u64,
     pub core_data: BTreeMap<String, u64>,
     pub edge_data_bytes: u64,
@@ -437,14 +507,14 @@ fn hex(b: &[u8]) -> String {
 
 async fn binary(p: &Path) -> Result<Binary> {
     let (sha256, bytes) = sha256_file(p)?;
-    let out = Command::new(p).arg("--version").output().await?;
+    let version = run_cmd(p, &["--version"]).await?.trim().to_string();
     Ok(Binary {
         path: p
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default(),
         sha256,
-        version: String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        version,
         bytes,
     })
 }
@@ -453,19 +523,198 @@ fn free_port() -> Result<u16> {
     Ok(std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
 }
 
-/// Sends SIGTERM and waits up to `wait`; then SIGKILL. Returns how long it took to exit.
-async fn stop_child(child: &mut Child, wait: Duration) -> Duration {
+#[derive(Clone, Copy, Debug)]
+struct StopOutcome {
+    elapsed: Duration,
+    graceful: bool,
+    forced: bool,
+    exit_code: Option<i32>,
+    stranded_cleaned: bool,
+}
+
+/// Armed RAII guard for an isolated process group (`pgid`). Calls `kill -KILL -- -<pgid>` on drop
+/// unless explicitly disarmed after the group is confirmed empty, so cancellation or unwinding
+/// mid-shutdown cannot strand a child tree.
+struct ProcessGroupGuard(Option<u32>);
+
+impl ProcessGroupGuard {
+    fn new(pgid: Option<u32>) -> Self {
+        Self(pgid)
+    }
+
+    fn pgid(&self) -> Option<u32> {
+        self.0
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.0.take() {
+            kill_process_group_sync(pgid);
+        }
+    }
+}
+
+fn kill_process_group_sync(pgid: u32) {
+    if pgid == 0 || pgid == std::process::id() {
+        return;
+    }
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", "--", &format!("-{pgid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+async fn signal_process_group(sig: &str, pgid: u32) {
+    if pgid == 0 || pgid == std::process::id() {
+        return;
+    }
+    let _ = Command::new("kill")
+        .args([sig, "--", &format!("-{pgid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+}
+
+async fn wait_pgid_gone(pgid: u32, within: Duration) -> bool {
+    let end = Instant::now() + within;
+    loop {
+        if !procstat::pgid_alive(pgid) {
+            return true;
+        }
+        if Instant::now() >= end {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Sends SIGTERM to `target_pid` (when a launcher wraps the real target as a child, e.g.
+/// `heaptrack`) and waits up to `wait` for `child` (the launcher and its recorder) to flush and
+/// exit cleanly, keeping `guard` armed throughout the awaited shutdown until both `child` exits
+/// and zero members remain in the process group. Any timeout or stranded group member is
+/// forcefully cleaned up and marked `forced`.
+async fn stop_child_tree(
+    child: &mut Child,
+    target_pid: Option<u32>,
+    guard: &mut ProcessGroupGuard,
+    wait: Duration,
+) -> StopOutcome {
     let t = Instant::now();
-    if let Some(pid) = child.id() {
+    let child_pid = child.id();
+    let pgid = guard.pgid();
+    let sig_pid = target_pid.or(child_pid);
+    if let Some(pid) = sig_pid {
         let _ = Command::new("kill")
             .args(["-TERM", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status()
             .await;
     }
-    if tokio::time::timeout(wait, child.wait()).await.is_err() {
-        let _ = child.kill().await;
+
+    let mut forced = false;
+    let mut stranded_cleaned = false;
+    let mut exit_code: Option<i32> = None;
+    let mut status_ok = false;
+
+    match tokio::time::timeout(wait, child.wait()).await {
+        Ok(Ok(status)) => {
+            exit_code = status.code();
+            status_ok = status.success();
+            if let Some(pg) = pgid
+                && !wait_pgid_gone(pg, Duration::from_millis(200)).await
+            {
+                stranded_cleaned = true;
+                forced = true;
+                signal_process_group("-TERM", pg).await;
+                if !wait_pgid_gone(pg, Duration::from_secs(2)).await {
+                    signal_process_group("-KILL", pg).await;
+                    let _ = wait_pgid_gone(pg, Duration::from_secs(2)).await;
+                }
+            }
+        }
+        Ok(Err(_)) => {
+            forced = true;
+            if let Some(pg) = pgid {
+                signal_process_group("-KILL", pg).await;
+                let _ = wait_pgid_gone(pg, Duration::from_secs(2)).await;
+            }
+        }
+        Err(_) => {
+            forced = true;
+            if let Some(pg) = pgid {
+                signal_process_group("-TERM", pg).await;
+            } else if let Some(cpid) = child_pid
+                && Some(cpid) != sig_pid
+            {
+                let _ = Command::new("kill")
+                    .args(["-TERM", &cpid.to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await;
+            }
+            let term_grace = Duration::from_secs(5).min(wait.max(Duration::from_millis(300)));
+            match tokio::time::timeout(term_grace, child.wait()).await {
+                Ok(Ok(status)) => {
+                    exit_code = status.code();
+                }
+                _ => {
+                    if let Some(pg) = pgid {
+                        signal_process_group("-KILL", pg).await;
+                    } else if let Some(tpid) = target_pid
+                        && Some(tpid) != child_pid
+                    {
+                        let _ = Command::new("kill")
+                            .args(["-KILL", &tpid.to_string()])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status()
+                            .await;
+                    }
+                    let _ = child.kill().await;
+                    if let Ok(status) = child.wait().await {
+                        exit_code = status.code();
+                    }
+                }
+            }
+            if let Some(pg) = pgid
+                && !wait_pgid_gone(pg, Duration::from_millis(200)).await
+            {
+                stranded_cleaned = true;
+                signal_process_group("-KILL", pg).await;
+                let _ = wait_pgid_gone(pg, Duration::from_secs(2)).await;
+            }
+        }
     }
-    t.elapsed()
+
+    // Disarm only once the process group is confirmed empty; otherwise leave armed for Drop.
+    if pgid.is_none_or(|pg| !procstat::pgid_alive(pg)) {
+        guard.disarm();
+    } else {
+        forced = true;
+        status_ok = false;
+    }
+
+    StopOutcome {
+        elapsed: t.elapsed(),
+        graceful: !forced && status_ok,
+        forced,
+        exit_code,
+        stranded_cleaned,
+    }
 }
 
 async fn until<F, Fut>(what: &str, within: Duration, every: Duration, mut f: F) -> Result<()>
@@ -498,6 +747,37 @@ impl Drop for TempDir {
     }
 }
 
+/// Exclusively creates a short per-edge runtime directory (`create_dir` fails on collision) so
+/// concurrent runs cannot share a socket path and Unix socket paths stay well under 107 bytes.
+fn exclusive_runtime_dir() -> Result<TempDir> {
+    static NEXT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = std::env::temp_dir();
+    let base = if tmp.as_os_str().len() <= 64 {
+        tmp
+    } else {
+        PathBuf::from("/tmp")
+    };
+    let pid = std::process::id();
+    for _ in 0..1024 {
+        let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = base.join(format!("pwl-{pid}-{seq}"));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(TempDir(candidate)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(anyhow!(
+                    "creating exclusive runtime dir {}: {e}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    bail!(
+        "could not allocate an exclusive edge runtime directory under {}",
+        base.display()
+    )
+}
+
 /// One edge of the run's core.
 struct EdgeProc {
     /// Its name in the sampler, the results and its log file: `edge`, then `edge-2`, `edge-3`, …
@@ -511,6 +791,16 @@ struct EdgeProc {
     /// Its plain-DNS listener.
     dns: SocketAddr,
     child: Option<Child>,
+    pgid_guard: ProcessGroupGuard,
+}
+
+impl EdgeProc {
+    async fn stop(&mut self, wait: Duration) -> Option<StopOutcome> {
+        let mut child = self.child.take()?;
+        let cid = child.id();
+        let mut guard = std::mem::replace(&mut self.pgid_guard, ProcessGroupGuard::new(None));
+        Some(stop_child_tree(&mut child, cid, &mut guard, wait).await)
+    }
 }
 
 /// The suffix of edge `i`'s names: none for the first, then `-2`, `-3`, …
@@ -529,6 +819,13 @@ struct Instance {
     edge_bin: PathBuf,
     core_dir: PathBuf,
     core: Option<Child>,
+    /// Armed process-group guard for `core` (and any launcher/recorder descendants).
+    core_guard: ProcessGroupGuard,
+    /// Verified `picket-core` `(pid, start_ticks)` identity (differs from `core.id()` when launched
+    /// under a profiler wrapper; `start_ticks` prevents signaling or sampling a reused PID).
+    core_target_pid: Option<(u32, u64)>,
+    /// Sampler timestamp (ms) verified against the actual `picket-core` child's kernel start time.
+    core_started_at_ms: Option<u64>,
     api: Core,
     /// At least one. The loads go to the first.
     edges: Vec<EdgeProc>,
@@ -536,6 +833,44 @@ struct Instance {
     edge_id: String,
     dns: SocketAddr,
     upstream: Upstream,
+}
+
+/// Justified kernel tick and syscall quantization tolerance for child start-time alignment:
+/// `/proc/uptime` (10 ms) + `/proc/<pid>/stat` `starttime` (1 clock tick) + syscall read jitter.
+fn start_clock_tolerance_ms(tck: f64) -> u64 {
+    let tick_ms = if tck.is_finite() && tck > 0.0 {
+        Duration::try_from_secs_f64(2.0 / tck)
+            .ok()
+            .and_then(|d| u64::try_from(d.as_millis()).ok())
+            .unwrap_or(20)
+    } else {
+        20
+    };
+    tick_ms.saturating_add(80)
+}
+
+/// Aligns the verified `picket-core` child's start timestamp on the sampler clock using kernel
+/// `/proc/<pid>/stat` `starttime` within `[spawn_before_ms, spawn_healthy_ms]`.
+/// Rejects (`None`) estimates outside the justified kernel tick/measurement tolerance rather than
+/// silently clamping arbitrary or stale process ages into the spawn window.
+fn aligned_core_start_ms(
+    spawn_before_ms: u64,
+    spawn_healthy_ms: u64,
+    now_after_ms: u64,
+    proc_age_ms: Option<u64>,
+    tol_ms: u64,
+) -> Option<u64> {
+    let age_ms = proc_age_ms?;
+    let hi = spawn_healthy_ms.max(spawn_before_ms);
+    let est = i128::from(now_after_ms) - i128::from(age_ms);
+    let lo_i = i128::from(spawn_before_ms);
+    let hi_i = i128::from(hi);
+    let tol_i = i128::from(tol_ms);
+    if est < lo_i - tol_i || est > hi_i + tol_i {
+        return None;
+    }
+    let clamped = est.clamp(lo_i, hi_i);
+    u64::try_from(clamped).ok()
 }
 
 impl Instance {
@@ -554,15 +889,21 @@ impl Instance {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(log_file(&self.work.join("core.log"))?)
+            .process_group(0)
             .kill_on_drop(true);
         Ok(c)
     }
 
     async fn start_core(&mut self, sampler: &Sampler) -> Result<()> {
+        let spawn_before_ms = sampler.now_ms();
+        self.core_started_at_ms = None;
+        self.core_target_pid = None;
         let child = self.core_command()?.spawn().context("starting picket-core")?;
-        if let Some(pid) = child.id() {
+        let spawned_pid = child.id();
+        if let Some(pid) = spawned_pid {
             sampler.track("core", pid);
         }
+        self.core_guard = ProcessGroupGuard::new(spawned_pid);
         self.core = Some(child);
         let api = self.api.clone();
         until(
@@ -574,7 +915,67 @@ impl Instance {
                 async move { api.healthy().await }
             },
         )
-        .await
+        .await?;
+        let spawn_healthy_ms = sampler.now_ms();
+        // Resolve the actual `picket-core` process strictly; never fall back to the launcher PID
+        // or launcher clock if `picket-core` cannot be identified.
+        let actual_pid = spawned_pid.and_then(|root| procstat::resolve_descendant_pid(root, "picket-core"));
+        if let Some(pid) = actual_pid {
+            self.core_target_pid = procstat::proc_start_ticks(pid).map(|ticks| (pid, ticks));
+            if Some(pid) != spawned_pid {
+                sampler.track("core", pid);
+            }
+            let tck = procstat::clk_tck();
+            let age_before_ms = sampler.now_ms();
+            let proc_age_ms = procstat::proc_start_age_ms(pid, tck);
+            let now_after_ms = sampler.now_ms();
+            let tol_ms = start_clock_tolerance_ms(tck);
+            let bracket_ms = now_after_ms.saturating_sub(age_before_ms);
+            self.core_started_at_ms = if bracket_ms <= tol_ms {
+                aligned_core_start_ms(
+                    spawn_before_ms,
+                    spawn_healthy_ms,
+                    now_after_ms,
+                    proc_age_ms,
+                    tol_ms,
+                )
+            } else {
+                None
+            };
+        }
+        Ok(())
+    }
+
+    /// Resolves the live verified `picket-core` PID without falling back to a launcher PID.
+    fn resolved_core_pid(&self) -> Option<u32> {
+        let launcher = self.core.as_ref().and_then(Child::id);
+        launcher
+            .and_then(|root| procstat::resolve_descendant_pid(root, "picket-core"))
+            .or_else(|| {
+                self.core_target_pid
+                    .filter(|(pid, ticks)| procstat::pid_matches_instance(*pid, *ticks, "picket-core"))
+                    .map(|(pid, _)| pid)
+            })
+    }
+
+    /// Stops `core`, signaling the live resolved child PID when under a launcher, keeping the
+    /// process group guard armed throughout the awaited shutdown, and guaranteeing cleanup on every
+    /// path. Never signals a stale cached numeric PID if no live descendant is found; falls back
+    /// to launcher/process-group cleanup so a reused PID cannot be signaled.
+    async fn stop_core(&mut self, wait: Duration) -> Option<StopOutcome> {
+        let mut child = self.core.take()?;
+        let mut guard = std::mem::replace(&mut self.core_guard, ProcessGroupGuard::new(None));
+        let launcher_pid = child.id();
+        self.core_target_pid = None;
+        let target_pid = launcher_pid
+            .and_then(|root| procstat::resolve_descendant_pid(root, "picket-core"))
+            .or(launcher_pid);
+        let effective_wait = if target_pid != launcher_pid {
+            wait.max(Duration::from_secs(120))
+        } else {
+            wait
+        };
+        Some(stop_child_tree(&mut child, target_pid, &mut guard, effective_wait).await)
     }
 }
 
@@ -583,8 +984,30 @@ fn log_file(p: &Path) -> Result<Stdio> {
     Ok(Stdio::from(f))
 }
 
+/// Runs a one-shot setup/metadata command inside its own process group with an armed
+/// [`ProcessGroupGuard`] so cancelling the future (e.g. on harness `SIGTERM`) cleans up both
+/// the command and any child processes it spawned.
 async fn run_cmd(bin: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new(bin).args(args).stdin(Stdio::null()).output().await?;
+    let child = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("spawning {}", bin.display()))?;
+    let mut guard = ProcessGroupGuard::new(child.id());
+    let out = child.wait_with_output().await?;
+    if let Some(pg) = guard.pgid()
+        && !wait_pgid_gone(pg, Duration::from_millis(200)).await
+    {
+        signal_process_group("-KILL", pg).await;
+        let _ = wait_pgid_gone(pg, Duration::from_secs(2)).await;
+    }
+    if guard.pgid().is_none_or(|pg| !procstat::pgid_alive(pg)) {
+        guard.disarm();
+    }
     if !out.status.success() {
         bail!(
             "{} {}: {}\n{}",
@@ -645,11 +1068,9 @@ async fn setup(args: &RunArgs, p: &Profile, work: &Path, sampler: &Sampler) -> R
         let name = format!("edge{suffix}");
         let dir = work.join(&name);
         // The edge's admin socket lives in its runtime dir and a Unix socket path holds at most
-        // 107 bytes, which a results directory deep in a checkout can exceed: a short directory
-        // of its own under the system temp dir instead.
-        let run_dir =
-            TempDir(std::env::temp_dir().join(format!("pwl-{}-{}", std::process::id(), free_port()?)));
-        std::fs::create_dir_all(&run_dir.0)?;
+        // 107 bytes, which a results directory deep in a checkout can exceed: an exclusively
+        // created short directory under the temp dir instead.
+        let run_dir = exclusive_runtime_dir()?;
         let common = vec![
             "--config".to_string(),
             cfg.display().to_string(),
@@ -688,6 +1109,7 @@ async fn setup(args: &RunArgs, p: &Profile, work: &Path, sampler: &Sampler) -> R
             common,
             dns: SocketAddr::from(([127, 0, 0, 1], free_port()?)),
             child: None,
+            pgid_guard: ProcessGroupGuard::new(None),
         });
     }
     let (edge_id, dns) = edges
@@ -700,6 +1122,9 @@ async fn setup(args: &RunArgs, p: &Profile, work: &Path, sampler: &Sampler) -> R
         edge_bin: args.edge_bin.clone(),
         core_dir,
         core: None,
+        core_guard: ProcessGroupGuard::new(None),
+        core_target_pid: None,
+        core_started_at_ms: None,
         api: Core::new(web, &password)?,
         edges,
         edge_id,
@@ -717,11 +1142,13 @@ async fn setup(args: &RunArgs, p: &Profile, work: &Path, sampler: &Sampler) -> R
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(log_file(&work.join(format!("{}.log", e.name)))?)
+            .process_group(0)
             .kill_on_drop(true)
             .spawn()
             .context("starting picket-edge")?;
         if let Some(pid) = child.id() {
             sampler.track(&e.name, pid);
+            e.pgid_guard = ProcessGroupGuard::new(Some(pid));
         }
         e.child = Some(child);
     }
@@ -1301,12 +1728,82 @@ fn phase(
     }
 }
 
-async fn log_records(a: &Core) -> f64 {
-    a.metric_sum("picket_log_records_total").await.unwrap_or(0.0)
+async fn log_records(a: &Core) -> Result<f64> {
+    a.metric_counter_sum("picket_log_records_total")
+        .await?
+        .ok_or_else(|| anyhow!("picket_log_records_total missing from /metrics"))
+}
+
+/// Both counters describe the same completed metrics response.
+async fn drain_counters(core: &Core) -> (Option<f64>, Option<f64>) {
+    let Ok(body) = core.metrics_body().await else {
+        return (None, None);
+    };
+    let counter = |name| api::parse_metric_counter_sum(&body, name).ok().flatten();
+    (
+        counter("picket_log_records_total"),
+        counter("picket_queries_total"),
+    )
+}
+
+/// Scrapes both drain counters from one `/metrics` response before the absolute `deadline`.
+async fn drain_counters_before(core: &Core, deadline: Instant) -> (Option<f64>, Option<f64>) {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return (None, None);
+    }
+    tokio::time::timeout(remaining, drain_counters(core))
+        .await
+        .unwrap_or((None, None))
+}
+
+/// Observes single-response drain counters while bounding the initial scrape, every later scrape,
+/// and every inter-observation sleep by the absolute `max_s` deadline.
+async fn run_drain(
+    core: &Core,
+    quiet_s: f64,
+    heartbeat_wait_s: f64,
+    max_s: f64,
+    poll_interval: Duration,
+) -> (Instant, DrainTracker, bool, bool) {
+    let t = Instant::now();
+    let deadline = t + Duration::from_secs_f64(max_s.max(0.0));
+    let (initial_logs, initial_queries) = drain_counters_before(core, deadline).await;
+    let initial_logs_at = Instant::now();
+    let mut drain_tracker = DrainTracker::new(
+        t,
+        quiet_s,
+        heartbeat_wait_s,
+        max_s,
+        initial_queries,
+        initial_logs,
+        initial_logs_at,
+    );
+    let (drain_quiet_met, drain_deadline_hit) = loop {
+        let now = Instant::now();
+        if let Some(done) = drain_tracker.done(now) {
+            break done;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            break (drain_tracker.quiet_met(), true);
+        }
+        tokio::time::sleep(poll_interval.min(remaining)).await;
+        let before_scrape = Instant::now();
+        if let Some(done) = drain_tracker.done(before_scrape) {
+            break done;
+        }
+        let scrape_sent_at = Instant::now();
+        let (logs, queries) = drain_counters_before(core, deadline).await;
+        let logs_at = Instant::now();
+        drain_tracker.observe(scrape_sent_at, logs_at, logs, queries);
+    };
+    (t, drain_tracker, drain_quiet_met, drain_deadline_hit)
 }
 
 /// The open loop on a blocking thread of its own, so the async runtime keeps serving the API
 /// polling and the probes; `stop` ends the sending early.
+#[cfg(test)]
 fn open_loop_thread(
     target: SocketAddr,
     socks: &[Arc<ClientSock>],
@@ -1321,6 +1818,67 @@ fn open_loop_thread(
 
 async fn joined(h: tokio::task::JoinHandle<load::Recorded>, what: &str) -> Result<load::Recorded> {
     h.await.map_err(|e| anyhow!("{what} load: {e}"))
+}
+
+/// Runs a fixed-duration blocking open-loop load that aborts promptly on future cancellation.
+async fn run_open_loop_cancellable(
+    what: &str,
+    target: SocketAddr,
+    socks: &[Arc<ClientSock>],
+    qgen: QueryGen,
+    rate: f64,
+    secs: f64,
+) -> Result<load::Recorded> {
+    let abort = AbortOnDrop(Arc::new(AtomicBool::new(false)));
+    let (socks, abort_w) = (socks.to_vec(), abort.0.clone());
+    let h = tokio::task::spawn_blocking(move || {
+        load::open_loop_abortable(target, &socks, qgen, rate, secs, None, Some(&abort_w))
+    });
+    joined(h, what).await
+}
+
+/// Runs a fixed-duration blocking closed-loop load that aborts promptly on future cancellation.
+async fn run_closed_loop_cancellable(
+    what: &str,
+    target: SocketAddr,
+    socks: &[Arc<ClientSock>],
+    qgen: QueryGen,
+    seed: u64,
+    secs: f64,
+) -> Result<load::Recorded> {
+    let abort = AbortOnDrop(Arc::new(AtomicBool::new(false)));
+    let (socks, abort_w) = (socks.to_vec(), abort.0.clone());
+    let h = tokio::task::spawn_blocking(move || {
+        load::closed_loop_abortable(target, &socks, &qgen, seed, secs, Some(&abort_w))
+    });
+    joined(h, what).await
+}
+
+/// Runs `work` under a blocking open-loop load that stops promptly via [`AbortOnDrop`] if the
+/// future is cancelled (e.g. on harness `SIGTERM`/`SIGINT`), while normal completion uses `stop`
+/// and joins the worker cleanly.
+async fn run_cancellable_load<T, Fut>(
+    what: &str,
+    target: SocketAddr,
+    socks: &[Arc<ClientSock>],
+    qgen: QueryGen,
+    rate: f64,
+    secs: f64,
+    work: Fut,
+) -> Result<(T, load::Recorded)>
+where
+    Fut: std::future::Future<Output = T>,
+{
+    let stop = Arc::new(AtomicBool::new(false));
+    let abort = AbortOnDrop(Arc::new(AtomicBool::new(false)));
+    let (socks, stop_w, abort_w) = (socks.to_vec(), stop.clone(), abort.0.clone());
+    let load = tokio::task::spawn_blocking(move || {
+        load::open_loop_abortable(target, &socks, qgen, rate, secs, Some(&stop_w), Some(&abort_w))
+    });
+    let value = work.await;
+    stop.store(true, Ordering::Relaxed);
+    let rec = joined(load, what).await?;
+    Ok((value, rec))
 }
 
 /// Signals `abort` on drop so future cancellation or unwinding interrupts the restart load worker
@@ -1403,10 +1961,18 @@ async fn restart_phase(
     let ((records_before_restart, res), rec) =
         run_restart_load(inst.dns, socks, qgen, rate, timing.load_window_s, async {
             tokio::time::sleep(timing.pre_stop).await;
-            let records_before_restart = log_records(&inst.api).await;
+            let records_before_restart = log_records(&inst.api)
+                .await
+                .context("reading pre-restart picket_log_records_total")?;
             let mut res = Restart::default();
-            if let Some(mut c) = inst.core.take() {
-                res.stop_ms = stop_child(&mut c, Duration::from_secs(60)).await.as_secs_f64() * 1000.0;
+            if let Some(outcome) = inst.stop_core(Duration::from_secs(60)).await {
+                res.stop_ms = outcome.elapsed.as_secs_f64() * 1000.0;
+                if outcome.forced || !outcome.graceful {
+                    errors.push(format!(
+                        "restart: core stop exited uncleanly (graceful={}, forced={}, exit_code={:?}, stranded_cleaned={})",
+                        outcome.graceful, outcome.forced, outcome.exit_code, outcome.stranded_cleaned
+                    ));
+                }
             }
             let t = Instant::now();
             inst.start_core(sampler).await?;
@@ -1488,7 +2054,22 @@ async fn tls_phase(
         },
     )
     .await?;
-    let udp = open_loop_thread(inst.dns, socks, qgen.fork(seed, "tls-udp"), rate, p.tls_s, None);
+    let udp_abort = AbortOnDrop(Arc::new(AtomicBool::new(false)));
+    let (udp_socks, udp_abort_w) = (socks.to_vec(), udp_abort.0.clone());
+    let udp_qgen = qgen.fork(seed, "tls-udp");
+    let udp_target = inst.dns;
+    let udp_secs = p.tls_s;
+    let udp = tokio::task::spawn_blocking(move || {
+        load::open_loop_abortable(
+            udp_target,
+            &udp_socks,
+            udp_qgen,
+            rate,
+            udp_secs,
+            None,
+            Some(&udp_abort_w),
+        )
+    });
     let (d, h) = tokio::join!(
         tls::dot(
             dot,
@@ -1548,15 +2129,15 @@ async fn run_once(
     if p.control_s > 0.0 {
         let echo = load::Echo::start()?;
         let from = sampler.now_ms();
-        let h = open_loop_thread(
+        let rec = run_open_loop_cancellable(
+            "control",
             echo.addr,
             &socks,
             qgen.fork(args.seed, &format!("control-{rep}")),
             rate,
             p.control_s,
-            None,
-        );
-        let rec = joined(h, "control").await?;
+        )
+        .await?;
         marks.push((
             "control".into(),
             from,
@@ -1566,6 +2147,7 @@ async fn run_once(
     }
 
     let mut inst = setup(args, p, work, &sampler).await?;
+    let initial_core_pid = inst.resolved_core_pid();
     let mut probers = Vec::new();
     for e in &inst.edges {
         probers.push(Prober::new(e.dns).await?);
@@ -1607,30 +2189,24 @@ async fn run_once(
     marks.push(("import".into(), from, sampler.now_ms(), None));
 
     // 2. warmup, steady
-    let w = joined(
-        open_loop_thread(
-            inst.dns,
-            &socks,
-            qgen.fork(args.seed, &format!("warmup-{rep}")),
-            rate,
-            p.warmup_s,
-            None,
-        ),
+    let w = run_open_loop_cancellable(
         "warmup",
+        inst.dns,
+        &socks,
+        qgen.fork(args.seed, &format!("warmup-{rep}")),
+        rate,
+        p.warmup_s,
     )
     .await?;
     answered += served(&w);
     let from = sampler.now_ms();
-    let rec = joined(
-        open_loop_thread(
-            inst.dns,
-            &socks,
-            qgen.fork(args.seed, &format!("steady-{rep}")),
-            rate,
-            p.steady_s,
-            None,
-        ),
+    let rec = run_open_loop_cancellable(
         "steady",
+        inst.dns,
+        &socks,
+        qgen.fork(args.seed, &format!("steady-{rep}")),
+        rate,
+        p.steady_s,
     )
     .await?;
     let to = sampler.now_ms();
@@ -1662,49 +2238,52 @@ async fn run_once(
 
     // 4. churn
     let from = sampler.now_ms();
-    let stop = Arc::new(AtomicBool::new(false));
     let load_start = Instant::now();
-    let churn_load = open_loop_thread(
+    let mut hot = inputs.hot.names.clone();
+    let cold: HashSet<String> = inputs.cold.names.iter().cloned().collect();
+    let ((changes, windows, churn_errors), rec) = run_cancellable_load(
+        "churn",
         inst.dns,
         &socks,
         qgen.fork(args.seed, &format!("churn-{rep}")),
         rate,
         3600.0,
-        Some(stop.clone()),
-    );
-    let mut hot = inputs.hot.names.clone();
-    let cold: HashSet<String> = inputs.cold.names.iter().cloned().collect();
-    let mut windows = Vec::new();
-    {
-        let cx = ChangeCtx {
-            inst: &inst,
-            probers: &probers,
-            sampler: &sampler,
-            tck,
-            steady_core_cores,
-        };
-        for k in 0..p.churn_changes {
+        async {
+            let mut changes = Vec::new();
+            let mut windows = Vec::new();
+            let mut churn_errors = Vec::new();
+            let cx = ChangeCtx {
+                inst: &inst,
+                probers: &probers,
+                sampler: &sampler,
+                tck,
+                steady_core_cores,
+            };
+            for k in 0..p.churn_changes {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let n = p.churn_rules;
+                let add = &inputs.churn_pool
+                    [(k * n).min(inputs.churn_pool.len())..((k + 1) * n).min(inputs.churn_pool.len())];
+                let remove = &inputs.churn_remove
+                    [(k * n).min(inputs.churn_remove.len())..((k + 1) * n).min(inputs.churn_remove.len())];
+                let base_ms = ms_since(load_start);
+                let c = change(&cx, k, &mut hot, add, remove, &cold).await;
+                if let (Some(from_ms), Some(total)) = (c.committed_at_ms, c.total_ms) {
+                    // Load-relative window: the commit to one second after the last edge applied it.
+                    windows.push((k, base_ms + from_ms, base_ms + total + 1000.0));
+                }
+                if let Some(e) = &c.error {
+                    churn_errors.push(format!("change {k}: {e}"));
+                }
+                changes.push(c);
+            }
             tokio::time::sleep(Duration::from_secs(2)).await;
-            let n = p.churn_rules;
-            let add = &inputs.churn_pool
-                [(k * n).min(inputs.churn_pool.len())..((k + 1) * n).min(inputs.churn_pool.len())];
-            let remove = &inputs.churn_remove
-                [(k * n).min(inputs.churn_remove.len())..((k + 1) * n).min(inputs.churn_remove.len())];
-            let base_ms = ms_since(load_start);
-            let c = change(&cx, k, &mut hot, add, remove, &cold).await;
-            if let (Some(from_ms), Some(total)) = (c.committed_at_ms, c.total_ms) {
-                // Load-relative window: the commit to one second after the last edge applied it.
-                windows.push((k, base_ms + from_ms, base_ms + total + 1000.0));
-            }
-            if let Some(e) = &c.error {
-                r.errors.push(format!("change {k}: {e}"));
-            }
-            r.changes.push(c);
-        }
-    }
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    stop.store(true, Ordering::Relaxed);
-    let rec = joined(churn_load, "churn").await?;
+            (changes, windows, churn_errors)
+        },
+    )
+    .await?;
+    r.changes = changes;
+    r.errors.extend(churn_errors);
     let to = sampler.now_ms();
     answered += served(&rec);
     for (k, f, t) in windows {
@@ -1746,51 +2325,97 @@ async fn run_once(
     let csocks = load::bind_clients(p.saturate_concurrency, 100)?;
     let (target, g, secs) = (inst.dns, qgen.fork(args.seed, "saturate"), p.saturate_s);
     let seed = args.seed.wrapping_add(u64::try_from(rep).unwrap_or(0));
-    let rec = tokio::task::spawn_blocking(move || load::closed_loop(target, &csocks, &g, seed, secs))
-        .await
-        .map_err(|e| anyhow!("saturate load: {e}"))?;
+    let rec = run_closed_loop_cancellable("saturate", target, &csocks, g, seed, secs).await?;
     let to = sampler.now_ms();
     answered += served(&rec);
     marks.push(("saturate".into(), from, to, Some(report::dns_figures(&rec))));
 
     // 7. drain. The edge's own counts (queries, dropped log records) reach core only in its
     // heartbeat, every 30 s: the drain also waits for the first heartbeat sent after the load
-    // ended, seen as a change in the edge's query count, so the counts read below are final.
+    // ended, seen as a confirmed advance in the edge's query count, so the counts read below are
+    // final. Scrape failures are missing evidence, never heartbeats or quiet zeros.
     let from = sampler.now_ms();
-    let t = Instant::now();
-    let edge_queries = |a: Core| async move { a.metric_sum("picket_queries_total").await.ok() };
-    let q_at_end = edge_queries(inst.api.clone()).await;
-    let mut heartbeat = false;
-    let mut last = log_records(&inst.api).await;
-    let mut last_change = Instant::now();
-    loop {
-        let quiet = last_change.elapsed().as_secs_f64() >= p.drain_quiet_s;
-        let waited = t.elapsed().as_secs_f64();
-        if waited >= p.drain_max_s || (quiet && (heartbeat || waited >= HEARTBEAT_WAIT_S)) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        let now = log_records(&inst.api).await;
-        if now > last {
-            last = now;
-            last_change = Instant::now();
-        }
-        if !heartbeat {
-            heartbeat = edge_queries(inst.api.clone()).await != q_at_end;
-        }
+    let (t, drain_tracker, drain_quiet_met, drain_deadline_hit) = run_drain(
+        &inst.api,
+        p.drain_quiet_s,
+        HEARTBEAT_WAIT_S,
+        p.drain_max_s,
+        Duration::from_millis(250),
+    )
+    .await;
+    let heartbeat = drain_tracker.heartbeat_seen;
+    if drain_deadline_hit {
+        r.errors.push(format!(
+            "drain: hit drain_max_s ({} s) before settling (quiet_met={drain_quiet_met}, \
+             heartbeat_seen={heartbeat}, quiet_samples={}, scrape_failures={}, log_resets={})",
+            p.drain_max_s,
+            drain_tracker.quiet_ok_samples,
+            drain_tracker.scrape_failures,
+            drain_tracker.log_resets
+        ));
+    }
+    if drain_tracker.log_resets > 0 {
+        r.errors.push(format!(
+            "drain: log counter decreased {} time(s) during drain",
+            drain_tracker.log_resets
+        ));
     }
     if !heartbeat {
         r.errors.push(format!(
-            "drain: no edge heartbeat within {HEARTBEAT_WAIT_S} s of the load's end; the edge's \
-             dropped-record count may be stale"
+            "drain: no confirmed edge heartbeat within {HEARTBEAT_WAIT_S} s of the load's end; \
+             the edge's dropped-record count may be stale"
         ));
     }
     r.drain = Drain {
-        secs: last_change.duration_since(t).as_secs_f64(),
-        log_records: records_before_restart + last,
+        secs: drain_tracker
+            .last_change
+            .saturating_duration_since(t)
+            .as_secs_f64(),
+        log_records: records_before_restart + drain_tracker.last_log_records.unwrap_or(0.0),
         answered,
     };
     marks.push(("drain".into(), from, sampler.now_ms(), None));
+
+    let mut settle_window: Option<(u64, u64, SettleSpec, Option<procstat::SmapsSummary>)> = None;
+    if args.settle_s > 0.0 {
+        let settle_from = sampler.now_ms();
+        tokio::time::sleep(Duration::from_secs_f64(args.settle_s)).await;
+        let settle_to = sampler.now_ms();
+        let launcher_pid = inst.core.as_ref().and_then(Child::id);
+        let expected_pid = inst.resolved_core_pid();
+        let core_exe_name = expected_pid.and_then(procstat::proc_exe_name);
+        let smaps = expected_pid.and_then(|pid| procstat::read_smaps(pid, &inst.core_bin, &inst.work));
+        marks.push(("settle".into(), settle_from, settle_to, None));
+        let condition = format_drain_condition(
+            drain_quiet_met,
+            heartbeat,
+            drain_deadline_hit,
+            p.drain_quiet_s,
+            p.drain_max_s,
+        );
+        settle_window = Some((
+            settle_from,
+            settle_to,
+            SettleSpec {
+                condition,
+                drain_quiet_met,
+                drain_heartbeat_seen: heartbeat,
+                drain_deadline_hit,
+                drain_quiet_samples: drain_tracker.quiet_ok_samples,
+                drain_scrape_failures: drain_tracker.scrape_failures,
+                drain_log_resets: drain_tracker.log_resets,
+                restarted: p.restart,
+                initial_core_pid,
+                expected_pid,
+                launcher_pid: launcher_pid.filter(|lp| Some(*lp) != expected_pid),
+                core_exe_name,
+                core_started_at_ms: inst.core_started_at_ms,
+                sample_interval_ms: 250,
+                target_duration_s: args.settle_s,
+            },
+            smaps,
+        ));
+    }
 
     r.core_metrics = inst
         .api
@@ -1820,6 +2445,9 @@ async fn run_once(
         (r.edge_data_bytes, r.edge_data) = procstat::dir_sizes(&e.dir);
     }
     let samples = sampler.snapshot();
+    if let Some((settle_from, settle_to, spec, smaps)) = settle_window {
+        r.settled_core = summarize_settled(&samples, settle_from, settle_to, spec, smaps);
+    }
     // The processes' high-water marks at the end of the run.
     let end = sampler.now_ms();
     marks.push(("run".into(), 0, end, None));
@@ -1829,12 +2457,23 @@ async fn run_once(
         .collect();
     r.timeline = timeline(&samples, tck);
     for e in &mut inst.edges {
-        if let Some(mut c) = e.child.take() {
-            stop_child(&mut c, Duration::from_secs(30)).await;
-        }
+        let _ = e.stop(Duration::from_secs(30)).await;
     }
-    if let Some(mut c) = inst.core.take() {
-        stop_child(&mut c, Duration::from_secs(60)).await;
+    if let Some(outcome) = inst.stop_core(Duration::from_secs(60)).await {
+        if let Some(sc) = r.settled_core.as_mut() {
+            sc.shutdown_graceful = outcome.graceful;
+            sc.shutdown_forced = outcome.forced;
+            sc.shutdown_exit_code = outcome.exit_code;
+        }
+        if outcome.forced || !outcome.graceful {
+            r.errors.push(format!(
+                "shutdown: core exited uncleanly (graceful={}, forced={}, exit_code={:?}, stranded_cleaned={})",
+                outcome.graceful, outcome.forced, outcome.exit_code, outcome.stranded_cleaned
+            ));
+        }
+    } else {
+        r.errors
+            .push("shutdown: core process was missing before final stop".into());
     }
     r.upstream_answered = inst.upstream.answered.load(Ordering::Relaxed);
     Ok(r)
@@ -1903,6 +2542,279 @@ fn add(m: &mut RunMetrics, k: &str, v: f64, b: Better, unit: &str) {
     if v.is_finite() {
         m.insert(k.to_string(), (v, b, unit.to_string()));
     }
+}
+
+fn valid_counter(v: Option<f64>) -> Option<f64> {
+    v.filter(|x| x.is_finite() && *x >= 0.0)
+}
+
+/// Tracks post-load drain state using only confirmed successful metrics scrapes.
+/// Scrape failures, non-finite/negative values, and counter changes (including resets) reset
+/// the quiet interval; quiet duration is measured strictly between confirmed observations.
+struct DrainTracker {
+    quiet_s: f64,
+    heartbeat_wait_s: f64,
+    max_s: f64,
+    q_baseline: Option<f64>,
+    heartbeat_seen: bool,
+    last_log_records: Option<f64>,
+    last_change: Instant,
+    quiet_start: Option<Instant>,
+    quiet_last_ok: Option<Instant>,
+    quiet_ok_samples: usize,
+    scrape_failures: usize,
+    log_resets: usize,
+    started: Instant,
+}
+
+impl DrainTracker {
+    fn new(
+        started: Instant,
+        quiet_s: f64,
+        heartbeat_wait_s: f64,
+        max_s: f64,
+        initial_queries: Option<f64>,
+        initial_logs: Option<f64>,
+        initial_logs_at: Instant,
+    ) -> Self {
+        let initial_queries = valid_counter(initial_queries);
+        let initial_logs = valid_counter(initial_logs);
+        let mut scrape_failures = 0;
+        if initial_queries.is_none() {
+            scrape_failures += 1;
+        }
+        let (quiet_start, quiet_last_ok, quiet_ok_samples, last_change) = match initial_logs {
+            Some(_) => (Some(initial_logs_at), Some(initial_logs_at), 1, initial_logs_at),
+            None => {
+                scrape_failures += 1;
+                (None, None, 0, started)
+            }
+        };
+        Self {
+            quiet_s,
+            heartbeat_wait_s,
+            max_s,
+            q_baseline: initial_queries,
+            heartbeat_seen: false,
+            last_log_records: initial_logs,
+            last_change,
+            quiet_start,
+            quiet_last_ok,
+            quiet_ok_samples,
+            scrape_failures,
+            log_resets: 0,
+            started,
+        }
+    }
+
+    /// Records one scrape whose request was sent at `sent_at` and whose response arrived at `recv_at`.
+    /// Quiet start is anchored at `recv_at` when a value first appears; confirming unchanged samples
+    /// advance `quiet_last_ok` only to `sent_at` so a delayed HTTP response cannot inflate quiet time.
+    fn observe(
+        &mut self,
+        sent_at: Instant,
+        recv_at: Instant,
+        log_sample: Option<f64>,
+        query_sample: Option<f64>,
+    ) {
+        match valid_counter(log_sample) {
+            Some(v) => match self.last_log_records {
+                None => {
+                    self.last_log_records = Some(v);
+                    self.last_change = recv_at;
+                    self.quiet_start = Some(recv_at);
+                    self.quiet_last_ok = Some(recv_at);
+                    self.quiet_ok_samples = 1;
+                }
+                Some(prev) if v != prev => {
+                    if v < prev {
+                        self.log_resets += 1;
+                    }
+                    self.last_log_records = Some(v);
+                    self.last_change = recv_at;
+                    self.quiet_start = Some(recv_at);
+                    self.quiet_last_ok = Some(recv_at);
+                    self.quiet_ok_samples = 1;
+                }
+                Some(_) => {
+                    if self.quiet_start.is_none() {
+                        self.quiet_start = Some(recv_at);
+                        self.quiet_last_ok = Some(recv_at);
+                        self.quiet_ok_samples = 1;
+                    } else {
+                        self.quiet_last_ok = Some(sent_at);
+                        self.quiet_ok_samples += 1;
+                    }
+                }
+            },
+            None => {
+                self.scrape_failures += 1;
+                self.quiet_start = None;
+                self.quiet_last_ok = None;
+                self.quiet_ok_samples = 0;
+            }
+        }
+        if !self.heartbeat_seen {
+            match valid_counter(query_sample) {
+                Some(q) => match self.q_baseline {
+                    None => self.q_baseline = Some(q),
+                    Some(base) if q > base => self.heartbeat_seen = true,
+                    Some(base) if q < base => self.q_baseline = Some(q),
+                    Some(_) => {}
+                },
+                None => {
+                    self.scrape_failures += 1;
+                }
+            }
+        }
+    }
+
+    fn quiet_met(&self) -> bool {
+        self.quiet_ok_samples >= 2
+            && self
+                .quiet_start
+                .zip(self.quiet_last_ok)
+                .is_some_and(|(s, e)| e.saturating_duration_since(s).as_secs_f64() >= self.quiet_s)
+    }
+
+    /// Returns `Some((quiet_met, deadline_hit))` once the drain loop should stop.
+    /// Enforces `max_s` deadline BEFORE accepting quiet/heartbeat completion.
+    fn done(&self, now: Instant) -> Option<(bool, bool)> {
+        let quiet = self.quiet_met();
+        let waited = now.saturating_duration_since(self.started).as_secs_f64();
+        if waited >= self.max_s {
+            return Some((quiet, true));
+        }
+        if quiet && (self.heartbeat_seen || waited >= self.heartbeat_wait_s) {
+            return Some((true, false));
+        }
+        None
+    }
+}
+
+struct SettleSpec {
+    condition: String,
+    drain_quiet_met: bool,
+    drain_heartbeat_seen: bool,
+    drain_deadline_hit: bool,
+    drain_quiet_samples: usize,
+    drain_scrape_failures: usize,
+    drain_log_resets: usize,
+    restarted: bool,
+    initial_core_pid: Option<u32>,
+    expected_pid: Option<u32>,
+    launcher_pid: Option<u32>,
+    core_exe_name: Option<String>,
+    core_started_at_ms: Option<u64>,
+    sample_interval_ms: u64,
+    target_duration_s: f64,
+}
+
+fn format_drain_condition(
+    quiet_met: bool,
+    heartbeat_seen: bool,
+    deadline_hit: bool,
+    drain_quiet_s: f64,
+    drain_max_s: f64,
+) -> String {
+    if deadline_hit {
+        format!(
+            "drain deadline reached after {drain_max_s}s (quiet_met={quiet_met}, heartbeat_seen={heartbeat_seen})"
+        )
+    } else if heartbeat_seen {
+        format!("drained (quiet >= {drain_quiet_s}s and post-load edge heartbeat received)")
+    } else {
+        format!("drained (quiet >= {drain_quiet_s}s; heartbeat wait expired after {HEARTBEAT_WAIT_S}s)")
+    }
+}
+
+fn summarize_settled(
+    samples: &[procstat::Sample],
+    from_ms: u64,
+    to_ms: u64,
+    spec: SettleSpec,
+    smaps: Option<procstat::SmapsSummary>,
+) -> Option<SettledMemory> {
+    let core: Vec<(u64, procstat::ProcSample)> = samples
+        .iter()
+        .filter(|s| s.t_ms >= from_ms && s.t_ms <= to_ms)
+        .filter_map(|s| s.procs.get("core").map(|p| (s.t_ms, *p)))
+        .collect();
+    let (first_t, first) = *core.first()?;
+    let (last_t, last) = *core.last()?;
+    let mut pids: Vec<u32> = core.iter().map(|(_, p)| p.pid).collect();
+    pids.sort_unstable();
+    pids.dedup();
+    let single_expected_pid = pids.len() == 1 && spec.expected_pid == Some(last.pid);
+    let pid_matches_expected = if spec.restarted {
+        single_expected_pid && spec.initial_core_pid.is_some_and(|init| init != last.pid)
+    } else {
+        single_expected_pid && spec.initial_core_pid == Some(last.pid)
+    };
+    let mib = |k: u64| to_f64(k) / 1024.0;
+    let stats = |f: fn(&procstat::ProcSample) -> u64| -> (f64, f64, f64) {
+        let vals: Vec<f64> = core.iter().map(|(_, p)| mib(f(p))).collect();
+        let lo = vals.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        (med(vals), lo, hi)
+    };
+    let (rss_med, rss_min, rss_max) = stats(|p| p.rss_kib);
+    let (anon_med, anon_min, anon_max) = stats(|p| p.rss_anon_kib);
+    let (file_med, file_min, file_max) = stats(|p| p.rss_file_kib);
+    let (shmem_med, _, _) = stats(|p| p.rss_shmem_kib);
+    let (core_start_clock_verified, window_start_since_core_start_s, window_end_since_core_start_s) =
+        match spec.core_started_at_ms {
+            Some(started_ms) if first_t >= started_ms && last_t >= first_t => (
+                true,
+                Some(ms_to_s(first_t - started_ms)),
+                Some(ms_to_s(last_t - started_ms)),
+            ),
+            _ => (false, None, None),
+        };
+    Some(SettledMemory {
+        condition: spec.condition,
+        drain_quiet_met: spec.drain_quiet_met,
+        drain_heartbeat_seen: spec.drain_heartbeat_seen,
+        drain_deadline_hit: spec.drain_deadline_hit,
+        drain_quiet_samples: spec.drain_quiet_samples,
+        drain_scrape_failures: spec.drain_scrape_failures,
+        drain_log_resets: spec.drain_log_resets,
+        restarted: spec.restarted,
+        shutdown_graceful: false,
+        shutdown_forced: false,
+        shutdown_exit_code: None,
+        initial_core_pid: spec.initial_core_pid,
+        expected_pid: spec.expected_pid,
+        launcher_pid: spec.launcher_pid,
+        core_exe_name: spec.core_exe_name,
+        pid: last.pid,
+        pids_seen: pids.len(),
+        pid_matches_expected,
+        core_start_clock_verified,
+        sample_interval_ms: spec.sample_interval_ms,
+        target_duration_s: spec.target_duration_s,
+        duration_s: ms_to_s(last_t.saturating_sub(first_t)),
+        window_start_since_core_start_s,
+        window_end_since_core_start_s,
+        samples: core.len(),
+        hwm_start_mib: mib(first.hwm_kib),
+        hwm_end_mib: mib(last.hwm_kib),
+        rss_median_mib: rss_med,
+        rss_min_mib: rss_min,
+        rss_max_mib: rss_max,
+        rss_start_mib: mib(first.rss_kib),
+        rss_end_mib: mib(last.rss_kib),
+        rss_anon_median_mib: anon_med,
+        rss_anon_min_mib: anon_min,
+        rss_anon_max_mib: anon_max,
+        rss_anon_end_mib: mib(last.rss_anon_kib),
+        rss_file_median_mib: file_med,
+        rss_file_min_mib: file_min,
+        rss_file_max_mib: file_max,
+        rss_file_end_mib: mib(last.rss_file_kib),
+        rss_shmem_median_mib: shmem_med,
+        smaps,
+    })
 }
 
 fn med(mut v: Vec<f64>) -> f64 {
@@ -2008,7 +2920,13 @@ pub fn metrics(r: &RunResult) -> RunMetrics {
             "queries",
         );
     }
-    for name in ["import", "steady", "tls", "churn", "restart", "saturate", "drain"] {
+    let settled_valid = r.settled_core.as_ref().is_some_and(settled_core_is_valid);
+    for name in [
+        "import", "steady", "tls", "churn", "restart", "saturate", "drain", "settle",
+    ] {
+        if name == "settle" && !settled_valid {
+            continue;
+        }
         let Some(p) = ph(name) else { continue };
         // Core and every edge (`edge`, `edge-2`, …).
         for (proc, w) in p
@@ -2099,6 +3017,26 @@ pub fn metrics(r: &RunResult) -> RunMetrics {
                 "connections",
             );
         }
+    }
+    if let Some(s) = r.settled_core.as_ref().filter(|s| settled_core_is_valid(s)) {
+        add(&mut m, "settle.core.rss_median", s.rss_median_mib, Lower, "MiB");
+        add(&mut m, "settle.core.rss_min", s.rss_min_mib, Info, "MiB");
+        add(&mut m, "settle.core.rss_max", s.rss_max_mib, Info, "MiB");
+        add(
+            &mut m,
+            "settle.core.rss_anon_median",
+            s.rss_anon_median_mib,
+            Lower,
+            "MiB",
+        );
+        add(
+            &mut m,
+            "settle.core.rss_file_median",
+            s.rss_file_median_mib,
+            Lower,
+            "MiB",
+        );
+        add(&mut m, "settle.core.hwm", s.hwm_end_mib, Lower, "MiB");
     }
     if let Some(p) = ph("run") {
         for (proc, w) in p
@@ -2257,8 +3195,7 @@ fn summary_of(meta: Meta, runs: &[RunResult]) -> Summary {
     }
 }
 
-fn write_summary(dir: &Path, s: &Summary, runs: &[RunResult]) -> Result<()> {
-    std::fs::write(dir.join("summary.json"), serde_json::to_vec_pretty(s)?)?;
+fn render_summary_md(s: &Summary, runs: &[RunResult]) -> String {
     let m = &s.meta;
     let mut md = format!("# Workload baseline: {}\n\n", m.label);
     md.push_str(&format!(
@@ -2333,15 +3270,26 @@ fn write_summary(dir: &Path, s: &Summary, runs: &[RunResult]) -> Result<()> {
         md.push('\n');
     }
     md.push_str(&report::markdown_table(&s.metrics));
-    std::fs::write(dir.join("summary.md"), md)?;
+    md
+}
+
+fn write_summary(dir: &Path, s: &Summary, runs: &[RunResult]) -> Result<()> {
+    std::fs::write(dir.join("summary.json"), serde_json::to_vec_pretty(s)?)?;
+    std::fs::write(dir.join("summary.md"), render_summary_md(s, runs))?;
     Ok(())
 }
 
-fn read_runs(dir: &Path) -> Result<Vec<RunResult>> {
+async fn write_summary_async(dir: &Path, s: &Summary, runs: &[RunResult]) -> Result<()> {
+    tokio::fs::write(dir.join("summary.json"), serde_json::to_vec_pretty(s)?).await?;
+    tokio::fs::write(dir.join("summary.md"), render_summary_md(s, runs)).await?;
+    Ok(())
+}
+
+fn read_runs_excluding(dir: &Path, exclude: &std::collections::HashSet<String>) -> Result<Vec<RunResult>> {
     let mut runs = Vec::new();
     for e in std::fs::read_dir(dir)?.filter_map(Result::ok) {
         let n = e.file_name().to_string_lossy().into_owned();
-        if n.starts_with("run-") && n.ends_with(".json") {
+        if n.starts_with("run-") && n.ends_with(".json") && !exclude.contains(&n) {
             runs.push(serde_json::from_str::<RunResult>(&std::fs::read_to_string(
                 e.path(),
             )?)?);
@@ -2351,16 +3299,245 @@ fn read_runs(dir: &Path) -> Result<Vec<RunResult>> {
     Ok(runs)
 }
 
+fn read_runs(dir: &Path) -> Result<Vec<RunResult>> {
+    read_runs_excluding(dir, &std::collections::HashSet::new())
+}
+
+fn settled_core_is_valid(s: &SettledMemory) -> bool {
+    !s.drain_deadline_hit
+        && s.drain_quiet_met
+        && s.drain_heartbeat_seen
+        && s.drain_log_resets == 0
+        && s.pid_matches_expected
+}
+
+/// Verifies that every repeat matches the expected provenance metadata before aggregating.
+/// Rejects mixing unbound legacy repeats (`meta == None`) with verified repeats (`meta == Some`).
+/// When `allow_all_legacy` is true (read-only summarization of legacy directories), a wholly
+/// unbound dataset is still permitted.
+fn verify_run_binding(expected: &Meta, runs: &[RunResult], allow_all_legacy: bool) -> Result<()> {
+    let expected_profile = serde_json::to_value(&expected.profile)?;
+    let any_bound = runs.iter().any(|r| r.meta.is_some());
+    let any_unbound = runs.iter().any(|r| r.meta.is_none());
+    if any_unbound && (any_bound || !allow_all_legacy) {
+        bail!("cannot mix unbound legacy repeats with verified repeats");
+    }
+    for r in runs {
+        let Some(rm) = &r.meta else {
+            continue;
+        };
+        if rm.harness != expected.harness || rm.harness_rev != expected.harness_rev {
+            bail!("run-{}: harness provenance mismatch", r.repeat);
+        }
+        if rm.generator != expected.generator || rm.label != expected.label || rm.commit != expected.commit {
+            bail!("run-{}: commit or label provenance mismatch", r.repeat);
+        }
+        if rm.core != expected.core || rm.edge != expected.edge {
+            bail!("run-{}: binary provenance mismatch", r.repeat);
+        }
+        if rm.seed != expected.seed || rm.inputs != expected.inputs || rm.mix != expected.mix {
+            bail!("run-{}: inputs or seed provenance mismatch", r.repeat);
+        }
+        if serde_json::to_value(&rm.profile)? != expected_profile {
+            bail!("run-{}: profile provenance mismatch", r.repeat);
+        }
+        if (rm.settle_s - expected.settle_s).abs() > 1e-6 {
+            bail!("run-{}: settle_s provenance mismatch", r.repeat);
+        }
+    }
+    Ok(())
+}
+
+struct StageDirGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl StageDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for StageDirGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+/// Exclusive advisory OS lock (`flock`) on `<out_dir>/.run.lock`.
+/// Acquired synchronously with no `.await` points so future cancellation cannot leak ownership,
+/// and released automatically by the kernel when the file descriptor closes or the process exits.
+struct OutDirLock {
+    _file: std::fs::File,
+}
+
+fn acquire_out_dir_lock(dir: &Path) -> Result<OutDirLock> {
+    let lock_path = dir.join(".run.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("opening lock file {}", lock_path.display()))?;
+    file.try_lock().with_context(|| {
+        format!(
+            "another picket-workload writer holds {} (concurrent operations on the same --out are not allowed)",
+            lock_path.display()
+        )
+    })?;
+    Ok(OutDirLock { _file: file })
+}
+
+fn rollback_staged_publish(
+    out_dir: &Path,
+    backup_dir: &Path,
+    installed: &[String],
+    backed_up: &[String],
+) -> Result<(), Vec<String>> {
+    for fname in installed.iter().rev() {
+        let _ = std::fs::remove_file(out_dir.join(fname));
+    }
+    let mut failed_restores = Vec::new();
+    for fname in backed_up.iter().rev() {
+        if std::fs::rename(backup_dir.join(fname), out_dir.join(fname)).is_err() {
+            failed_restores.push(fname.clone());
+        }
+    }
+    if failed_restores.is_empty() {
+        Ok(())
+    } else {
+        Err(failed_restores)
+    }
+}
+
+/// Synchronously installs a staged generation (`run-*.json`, `summary.json`, `summary.md`) into
+/// `out_dir` with no `.await` points so async cancellation (`SIGINT`/`SIGTERM`) cannot drop the
+/// future mid-commit. If rollback itself cannot restore any backed-up file, `stage_guard` is
+/// disarmed so the backup directory is preserved for manual recovery and its path is reported.
+fn publish_staged_generation(
+    out_dir: &Path,
+    stage_dir: &Path,
+    filenames: &[String],
+    stage_guard: &mut StageDirGuard,
+) -> Result<()> {
+    let mut existing: Vec<String> = Vec::new();
+    for fname in filenames {
+        let dst = out_dir.join(fname);
+        match std::fs::symlink_metadata(&dst) {
+            Ok(meta) => {
+                if meta.is_dir() {
+                    bail!("refusing to publish over directory {}", dst.display());
+                }
+                existing.push(fname.clone());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("inspecting {}", dst.display())),
+        }
+    }
+    let backup_dir = stage_dir.join("backup");
+    std::fs::create_dir_all(&backup_dir)?;
+    let mut backed_up: Vec<String> = Vec::new();
+    for fname in &existing {
+        if let Err(e) = std::fs::rename(out_dir.join(fname), backup_dir.join(fname)) {
+            if let Err(failed) = rollback_staged_publish(out_dir, &backup_dir, &[], &backed_up) {
+                stage_guard.disarm();
+                bail!(
+                    "backing up {fname} failed ({e}); rollback also failed for {} — backups preserved in {}",
+                    failed.join(", "),
+                    backup_dir.display()
+                );
+            }
+            return Err(e).with_context(|| format!("backing up {fname}"));
+        }
+        backed_up.push(fname.clone());
+    }
+    let mut installed: Vec<String> = Vec::new();
+    for fname in filenames {
+        if let Err(e) = std::fs::rename(stage_dir.join(fname), out_dir.join(fname)) {
+            if let Err(failed) = rollback_staged_publish(out_dir, &backup_dir, &installed, &backed_up) {
+                stage_guard.disarm();
+                bail!(
+                    "publishing {fname} failed ({e}); rollback also failed for {} — backups preserved in {}",
+                    failed.join(", "),
+                    backup_dir.display()
+                );
+            }
+            return Err(e).with_context(|| format!("publishing {fname}"));
+        }
+        installed.push(fname.clone());
+    }
+    Ok(())
+}
+
+/// Allocates a fresh staging directory inside `out_dir` via exclusive `create_dir`, choosing a
+/// new suffix on collision so an existing `.staging-*` directory (which may hold recovery backups)
+/// is never deleted or reused.
+fn create_exclusive_stage_dir(out_dir: &Path) -> Result<PathBuf> {
+    let pid = std::process::id();
+    for attempt in 0u64..10_000 {
+        let candidate = out_dir.join(format!(".staging-{pid}-{attempt}"));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("creating staging dir {}", candidate.display())),
+        }
+    }
+    bail!(
+        "exhausted staging directory names under {} for pid {pid}",
+        out_dir.display()
+    );
+}
+
+/// Rejects proceeding when a prior interrupted publication left displaced files inside any
+/// `.staging-*/backup` directory under `out_dir`, forcing explicit inspection/recovery before
+/// another writer or summarizer can omit those repeats.
+fn ensure_no_pending_staging_backups(out_dir: &Path) -> Result<()> {
+    let Ok(rd) = std::fs::read_dir(out_dir) else {
+        return Ok(());
+    };
+    for entry in rd.filter_map(Result::ok) {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with(".staging-") {
+            continue;
+        }
+        let backup = entry.path().join("backup");
+        if let Ok(mut b_rd) = std::fs::read_dir(&backup)
+            && b_rd.next().is_some()
+        {
+            bail!(
+                "refusing to proceed: prior interrupted publication left recovery backups in {}; inspect and restore or remove before retrying",
+                backup.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn summarize_dir(dir: &Path) -> Result<()> {
+    let _out_lock = acquire_out_dir_lock(dir)?;
+    ensure_no_pending_staging_backups(dir)?;
     let s: Summary = serde_json::from_str(&std::fs::read_to_string(dir.join("summary.json"))?)?;
     let runs = read_runs(dir)?;
+    verify_run_binding(&s.meta, &runs, true)?;
     let s = summary_of(s.meta, &runs);
     write_summary(dir, &s, &runs)
 }
 
 pub async fn run(args: RunArgs) -> Result<()> {
-    let p = profile(&args.profile)?;
-    std::fs::create_dir_all(&args.out)?;
+    let mut p = profile(&args.profile)?;
+    if let Some(rate) = args.rate {
+        p.rate_qps = rate;
+    }
+    tokio::fs::create_dir_all(&args.out).await?;
+    let _out_lock = acquire_out_dir_lock(&args.out)?;
+    ensure_no_pending_staging_backups(&args.out)?;
     let work_root = args.work_dir.clone().unwrap_or_else(|| args.out.join("work"));
     let mix = Mix::default();
     let churn = p.churn_changes * p.churn_rules;
@@ -2396,21 +3573,35 @@ pub async fn run(args: RunArgs) -> Result<()> {
         core: binary(&args.core_bin).await?,
         edge: binary(&args.edge_bin).await?,
         profile: p.clone(),
+        settle_s: args.settle_s,
         seed: args.seed,
         mix: serde_json::to_value(&mix)?,
         inputs: input_files,
         machine: procstat::machine(),
     };
-    for rep in args.repeat_start..args.repeat_start + args.repeat {
+    let replace_range = args.repeat_start..args.repeat_start + args.repeat;
+    let replace_files: std::collections::HashSet<String> = replace_range
+        .clone()
+        .map(|rep| format!("run-{rep}.json"))
+        .collect();
+    let retained = read_runs_excluding(&args.out, &replace_files)?;
+    verify_run_binding(&meta, &retained, false)?;
+
+    let stage_dir = create_exclusive_stage_dir(&args.out)?;
+    let mut stage_guard = StageDirGuard::new(stage_dir.clone());
+    let mut staged_runs: Vec<(usize, RunResult)> = Vec::new();
+
+    for rep in replace_range {
         let work = work_root.join(format!("run-{rep}"));
         let _ = std::fs::remove_dir_all(&work);
         std::fs::create_dir_all(&work)?;
-        eprintln!("run {rep}: {}", work.display());
+        eprintln!("run {rep}: starting");
         let (l1, _, _) = procstat::loadavg();
         let r = run_once(&args, &p, &inputs, &mix, rep, &work).await;
         let (l2, _, _) = procstat::loadavg();
         match r {
-            Ok(r) => {
+            Ok(mut r) => {
+                r.meta = Some(meta.clone());
                 eprintln!(
                     "run {rep}: import {:.1}s, steady p99 {} µs, load average {l1:.2}→{l2:.2}{}",
                     r.import.effective_ms / 1000.0,
@@ -2425,10 +3616,11 @@ pub async fn run(args: RunArgs) -> Result<()> {
                         format!(", {} error(s)", r.errors.len())
                     }
                 );
-                std::fs::write(args.out.join(format!("run-{rep}.json")), serde_json::to_vec(&r)?)?;
+                tokio::fs::write(stage_dir.join(format!("run-{rep}.json")), serde_json::to_vec(&r)?).await?;
+                staged_runs.push((rep, r));
             }
             Err(e) => {
-                eprintln!("run {rep} failed: {e:#} (data kept in {})", work.display());
+                eprintln!("run {rep} failed: {e:#}");
                 return Err(e);
             }
         }
@@ -2439,15 +3631,22 @@ pub async fn run(args: RunArgs) -> Result<()> {
     if !args.keep_work {
         let _ = std::fs::remove_dir(&work_root);
     }
-    // Every run in the directory, earlier invocations' included.
-    let all = read_runs(&args.out)?;
-    let s = summary_of(meta, &all);
-    write_summary(&args.out, &s, &all)?;
-    eprintln!(
-        "wrote {} ({} runs)",
-        args.out.join("summary.md").display(),
-        all.len()
-    );
+    // Validate the complete combined set (retained + newly staged) and write the staged summary
+    // before publishing the entire generation transactionally with rollback on any error.
+    let mut combined = retained;
+    combined.extend(staged_runs.iter().map(|(_, r)| r.clone()));
+    combined.sort_by_key(|r| r.repeat);
+    verify_run_binding(&meta, &combined, false)?;
+    let s = summary_of(meta, &combined);
+    write_summary_async(&stage_dir, &s, &combined).await?;
+    let mut publish_names: Vec<String> = staged_runs
+        .iter()
+        .map(|(rep, _)| format!("run-{rep}.json"))
+        .collect();
+    publish_names.push("summary.json".into());
+    publish_names.push("summary.md".into());
+    publish_staged_generation(&args.out, &stage_dir, &publish_names, &mut stage_guard)?;
+    eprintln!("wrote summary.md ({} runs)", combined.len());
     Ok(())
 }
 
@@ -2827,6 +4026,142 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 
+    fn spawn_mock_metrics_server(body: &'static str) -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn drain_reads_logs_and_queries_from_one_response() {
+        // This server closes after serving exactly one request.
+        let port = spawn_mock_metrics_server("picket_log_records_total 12\npicket_queries_total 37\n");
+        let api = Core::new_http_for_test(port).unwrap();
+        assert_eq!(drain_counters(&api).await, (Some(12.0), Some(37.0)));
+    }
+
+    #[tokio::test]
+    async fn drain_bounds_initial_scrape_later_scrape_and_sleep_by_deadline() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        fn spawn_scripted_metrics(
+            steps: Vec<(Duration, Option<&'static str>)>,
+        ) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let hits_w = hits.clone();
+            std::thread::spawn(move || {
+                for (delay, body) in steps {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    hits_w.fetch_add(1, Ordering::Relaxed);
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf);
+                    if !delay.is_zero() {
+                        std::thread::sleep(delay);
+                    }
+                    if let Some(b) = body {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            b.len(),
+                            b
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                }
+            });
+            (port, hits)
+        }
+
+        // 1. Initial scrape hangs far past drain_max_s: must stop at the absolute deadline.
+        let (p1, _) = spawn_scripted_metrics(vec![(Duration::from_secs(5), None)]);
+        let api1 = Core::new_http_for_test(p1).unwrap();
+        let t1 = Instant::now();
+        let (_, tr1, q1, d1) = run_drain(&api1, 0.05, 5.0, 0.2, Duration::from_millis(50)).await;
+        assert!(
+            t1.elapsed() < Duration::from_secs(1),
+            "initial scrape overshot deadline: {:?}",
+            t1.elapsed()
+        );
+        assert!(d1 && !q1 && tr1.scrape_failures >= 1);
+
+        // 2. Initial scrape succeeds, second scrape hangs: must stop at the absolute deadline.
+        let (p2, _) = spawn_scripted_metrics(vec![
+            (
+                Duration::ZERO,
+                Some("picket_log_records_total 10\npicket_queries_total 50\n"),
+            ),
+            (Duration::from_secs(5), None),
+        ]);
+        let api2 = Core::new_http_for_test(p2).unwrap();
+        let t2 = Instant::now();
+        let (_, tr2, q2, d2) = run_drain(&api2, 0.05, 5.0, 0.25, Duration::from_millis(30)).await;
+        assert!(
+            t2.elapsed() < Duration::from_secs(1),
+            "later scrape overshot deadline: {:?}",
+            t2.elapsed()
+        );
+        assert!(d2 && !q2 && tr2.scrape_failures >= 1);
+
+        // 3. Inter-observation sleep larger than remaining time: capped to deadline, no extra scrape.
+        let (p3, hits3) = spawn_scripted_metrics(vec![
+            (
+                Duration::ZERO,
+                Some("picket_log_records_total 10\npicket_queries_total 50\n"),
+            ),
+            (
+                Duration::ZERO,
+                Some("picket_log_records_total 10\npicket_queries_total 50\n"),
+            ),
+        ]);
+        let api3 = Core::new_http_for_test(p3).unwrap();
+        let t3 = Instant::now();
+        let (_, _, _, d3) = run_drain(&api3, 0.05, 5.0, 0.18, Duration::from_secs(3)).await;
+        assert!(
+            t3.elapsed() < Duration::from_secs(1),
+            "sleep overshot deadline: {:?}",
+            t3.elapsed()
+        );
+        assert!(d3);
+        assert_eq!(
+            hits3.load(Ordering::Relaxed),
+            1,
+            "must not launch a scrape past deadline"
+        );
+
+        // 4. Healthy single-response quiet + heartbeat completes before deadline with 2 responses total.
+        let (p4, hits4) = spawn_scripted_metrics(vec![
+            (
+                Duration::ZERO,
+                Some("picket_log_records_total 12\npicket_queries_total 100\n"),
+            ),
+            (
+                Duration::ZERO,
+                Some("picket_log_records_total 12\npicket_queries_total 105\n"),
+            ),
+        ]);
+        let api4 = Core::new_http_for_test(p4).unwrap();
+        let (_, tr4, q4, d4) = run_drain(&api4, 0.03, 5.0, 2.0, Duration::from_millis(40)).await;
+        assert!(q4 && !d4 && tr4.heartbeat_seen && tr4.scrape_failures == 0);
+        assert_eq!(hits4.load(Ordering::Relaxed), 2);
+    }
+
     #[test]
     fn restart_phase_stops_and_joins_worker_when_core_restart_fails() {
         let echo = load::Echo::start().unwrap();
@@ -2838,13 +4173,17 @@ mod tests {
         )));
         std::fs::create_dir_all(&work.0).unwrap();
         let sampler = Sampler::start(Duration::from_millis(50));
+        let metrics_port = spawn_mock_metrics_server("picket_log_records_total 10\n");
         let mut inst = Instance {
             work: work.0.clone(),
             core_bin: work.0.join("missing-picket-core"),
             edge_bin: work.0.join("missing-picket-edge"),
             core_dir: work.0.join("core"),
             core: None,
-            api: Core::new(free_port().unwrap(), "test").unwrap(),
+            core_guard: ProcessGroupGuard::new(None),
+            core_target_pid: None,
+            core_started_at_ms: None,
+            api: Core::new_http_for_test(metrics_port).unwrap(),
             edges: Vec::new(),
             edge_id: "edge-1".into(),
             dns: echo.addr,
@@ -2879,6 +4218,960 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(2),
             "expected failed restart_phase to return promptly, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn restart_phase_fails_visibly_when_pre_restart_metrics_missing() {
+        let echo = load::Echo::start().unwrap();
+        let socks = load::bind_clients(1, 50).unwrap();
+        let work = TempDir(std::env::temp_dir().join(format!(
+            "pwl-test-158-pre-{}-{}",
+            std::process::id(),
+            free_port().unwrap()
+        )));
+        std::fs::create_dir_all(&work.0).unwrap();
+        let sampler = Sampler::start(Duration::from_millis(50));
+        let metrics_port = spawn_mock_metrics_server("# empty metrics\n");
+        let mut inst = Instance {
+            work: work.0.clone(),
+            core_bin: work.0.join("missing-picket-core"),
+            edge_bin: work.0.join("missing-picket-edge"),
+            core_dir: work.0.join("core"),
+            core: None,
+            core_guard: ProcessGroupGuard::new(None),
+            core_target_pid: None,
+            core_started_at_ms: None,
+            api: Core::new_http_for_test(metrics_port).unwrap(),
+            edges: Vec::new(),
+            edge_id: "edge-1".into(),
+            dns: echo.addr,
+            upstream: Upstream::start(60).unwrap(),
+        };
+        let mut errors = Vec::new();
+        let timing = RestartTiming {
+            load_window_s: 8.0,
+            pre_stop: Duration::ZERO,
+            post_online: Duration::ZERO,
+        };
+        let rt = test_runtime();
+        let outcome = rt.block_on(restart_phase(
+            &mut inst,
+            &sampler,
+            &socks,
+            test_qgen(),
+            0.5,
+            &mut errors,
+            timing,
+        ));
+        let err = outcome
+            .err()
+            .expect("missing pre-restart metrics must fail visibly");
+        assert!(
+            format!("{err:#}").contains("picket_log_records_total missing from /metrics"),
+            "{err:#}"
+        );
+        assert_eq!(Arc::strong_count(&socks[0]), 1);
+    }
+
+    #[test]
+    fn settled_memory_summarizes_window_and_verifies_pid_and_drain_condition() {
+        let mk = |t_ms: u64, pid: u32, rss: u64, anon: u64, file: u64, hwm: u64| procstat::Sample {
+            t_ms,
+            procs: BTreeMap::from([(
+                "core".to_string(),
+                procstat::ProcSample {
+                    pid,
+                    rss_kib: rss * 1024,
+                    rss_anon_kib: anon * 1024,
+                    rss_file_kib: file * 1024,
+                    hwm_kib: hwm * 1024,
+                    ..procstat::ProcSample::default()
+                },
+            )]),
+            busy_ticks: 0,
+            total_ticks: 0,
+            load1: 0.0,
+        };
+        let samples = vec![
+            mk(500, 10, 120, 80, 40, 120),
+            mk(1000, 42, 88, 50, 38, 90),
+            mk(1250, 42, 86, 48, 38, 90),
+            mk(1500, 42, 87, 49, 38, 91),
+            mk(2000, 42, 99, 60, 39, 99),
+        ];
+        let cond = format_drain_condition(true, true, false, 5.0, 180.0);
+        assert!(
+            cond.contains("quiet >= 5s") && cond.contains("heartbeat received"),
+            "{cond}"
+        );
+        let settled = summarize_settled(
+            &samples,
+            1000,
+            1500,
+            SettleSpec {
+                condition: cond,
+                drain_quiet_met: true,
+                drain_heartbeat_seen: true,
+                drain_deadline_hit: false,
+                drain_quiet_samples: 10,
+                drain_scrape_failures: 0,
+                drain_log_resets: 0,
+                restarted: true,
+                initial_core_pid: Some(10),
+                expected_pid: Some(42),
+                launcher_pid: Some(40),
+                core_exe_name: Some("picket-core".into()),
+                core_started_at_ms: Some(600),
+                sample_interval_ms: 250,
+                target_duration_s: 0.5,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(settled.samples, 3);
+        assert_eq!(settled.pid, 42);
+        assert_eq!(settled.pids_seen, 1);
+        assert!(settled.pid_matches_expected);
+        assert!(settled.core_start_clock_verified);
+        assert!(!settled.drain_deadline_hit);
+        assert!((settled.duration_s - 0.5).abs() < 1e-9);
+        assert!((settled.window_start_since_core_start_s.unwrap() - 0.4).abs() < 1e-9);
+        assert!((settled.window_end_since_core_start_s.unwrap() - 0.9).abs() < 1e-9);
+        assert!((settled.rss_median_mib - 87.0).abs() < 1e-9);
+        assert!((settled.rss_min_mib - 86.0).abs() < 1e-9);
+        assert!((settled.rss_max_mib - 88.0).abs() < 1e-9);
+        assert!((settled.rss_anon_median_mib - 49.0).abs() < 1e-9);
+        assert!((settled.rss_file_median_mib - 38.0).abs() < 1e-9);
+        assert!((settled.hwm_start_mib - 90.0).abs() < 1e-9);
+        assert!((settled.hwm_end_mib - 91.0).abs() < 1e-9);
+
+        // Deadline hit must never falsely claim quiet >= threshold when quiet_met is false.
+        let deadline_cond = format_drain_condition(false, true, true, 5.0, 180.0);
+        assert!(deadline_cond.contains("deadline reached") && deadline_cond.contains("quiet_met=false"));
+
+        // Unrestarted PID (same as initial_core_pid when restarted=true) must fail PID verification.
+        let bad_pid = summarize_settled(
+            &samples,
+            1000,
+            1500,
+            SettleSpec {
+                condition: deadline_cond,
+                drain_quiet_met: false,
+                drain_heartbeat_seen: true,
+                drain_deadline_hit: true,
+                drain_quiet_samples: 0,
+                drain_scrape_failures: 3,
+                drain_log_resets: 0,
+                restarted: true,
+                initial_core_pid: Some(42),
+                expected_pid: Some(42),
+                launcher_pid: None,
+                core_exe_name: Some("picket-core".into()),
+                core_started_at_ms: None,
+                sample_interval_ms: 250,
+                target_duration_s: 0.5,
+            },
+            None,
+        )
+        .unwrap();
+        assert!(!bad_pid.pid_matches_expected);
+        assert!(!bad_pid.core_start_clock_verified);
+        assert!(bad_pid.window_start_since_core_start_s.is_none());
+        assert!(bad_pid.window_end_since_core_start_s.is_none());
+        assert!(bad_pid.drain_deadline_hit);
+        assert!(!bad_pid.drain_quiet_met);
+
+        let mut run = RunResult::default();
+        run.phases.push(Phase {
+            name: "settle".into(),
+            resources: procstat::Window {
+                procs: BTreeMap::from([(
+                    "core".into(),
+                    procstat::ProcWindow {
+                        rss_peak_mib: 88.0,
+                        ..procstat::ProcWindow::default()
+                    },
+                )]),
+                ..procstat::Window::default()
+            },
+            ..Phase::default()
+        });
+        assert!(!metrics(&run).contains_key("settle.core.rss_median"));
+        assert!(!metrics(&run).contains_key("settle.core.rss_peak"));
+        // Unverified drain (missing heartbeat or deadline hit) must suppress ALL graded settle metrics.
+        run.settled_core = Some(bad_pid);
+        assert!(!metrics(&run).contains_key("settle.core.rss_median"));
+        assert!(!metrics(&run).contains_key("settle.core.rss_peak"));
+        let mut no_hb = settled.clone();
+        no_hb.drain_heartbeat_seen = false;
+        run.settled_core = Some(no_hb);
+        assert!(!metrics(&run).contains_key("settle.core.rss_median"));
+        assert!(!metrics(&run).contains_key("settle.core.rss_peak"));
+
+        run.settled_core = Some(settled);
+        let m = metrics(&run);
+        assert!((m["settle.core.rss_median"].0 - 87.0).abs() < 1e-9);
+        assert!((m["settle.core.rss_peak"].0 - 88.0).abs() < 1e-9);
+        assert!((m["settle.core.hwm"].0 - 91.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn drain_tracker_rejects_scrape_failures_resets_and_stale_observations() {
+        let t0 = Instant::now();
+        let mut tr = DrainTracker::new(t0, 5.0, 40.0, 60.0, Some(100.0), Some(50.0), t0);
+        // Scrape failures must never count as a heartbeat or allow quiet_met to become true.
+        tr.observe(
+            t0 + Duration::from_secs(3),
+            t0 + Duration::from_secs(3),
+            None,
+            None,
+        );
+        assert!(!tr.heartbeat_seen);
+        assert_eq!(tr.quiet_ok_samples, 0);
+        tr.observe(
+            t0 + Duration::from_secs(6),
+            t0 + Duration::from_secs(6),
+            None,
+            None,
+        );
+        assert!(!tr.heartbeat_seen);
+        assert!(!tr.quiet_met());
+        assert_eq!(tr.done(t0 + Duration::from_secs(6)), None);
+
+        // Initial log sample must be timestamped at its own scrape completion (t0 + 2s), not t0.
+        let mut tr_init = DrainTracker::new(
+            t0,
+            5.0,
+            40.0,
+            60.0,
+            Some(100.0),
+            Some(50.0),
+            t0 + Duration::from_secs(2),
+        );
+        tr_init.observe(
+            t0 + Duration::from_secs(6),
+            t0 + Duration::from_secs(6),
+            Some(50.0),
+            Some(125.0),
+        );
+        assert!(!tr_init.quiet_met(), "6s - 2s = 4s < 5s must not satisfy quiet");
+        // Delayed response sent at t0 + 2.25s and received at t0 + 8s must NOT complete quiet.
+        tr_init.observe(
+            t0 + Duration::from_millis(2250),
+            t0 + Duration::from_secs(8),
+            Some(50.0),
+            Some(125.0),
+        );
+        assert!(
+            !tr_init.quiet_met(),
+            "late-received response sent only 0.25s after quiet_start must not complete drain"
+        );
+        tr_init.observe(
+            t0 + Duration::from_secs(7),
+            t0 + Duration::from_secs(7),
+            Some(50.0),
+            None,
+        );
+        assert!(tr_init.quiet_met(), "7s - 2s = 5s satisfies quiet");
+
+        // Deadline must be enforced BEFORE accepting quiet/heartbeat success.
+        assert_eq!(
+            tr_init.done(t0 + Duration::from_secs(60)),
+            Some((true, true)),
+            "deadline breach must not be masked by quiet+heartbeat"
+        );
+
+        // Non-finite and negative counter values are rejected as scrape failures.
+        let mut tr_bad = DrainTracker::new(t0, 5.0, 40.0, 60.0, Some(f64::NAN), Some(-1.0), t0);
+        assert_eq!(tr_bad.quiet_ok_samples, 0);
+        assert_eq!(tr_bad.scrape_failures, 2);
+        tr_bad.observe(
+            t0 + Duration::from_secs(1),
+            t0 + Duration::from_secs(1),
+            Some(f64::INFINITY),
+            Some(-5.0),
+        );
+        assert!(!tr_bad.quiet_met());
+        assert!(!tr_bad.heartbeat_seen);
+        assert_eq!(tr_bad.scrape_failures, 4);
+
+        // If baseline was initially missing, first successful query scrape only sets baseline.
+        let mut tr2 = DrainTracker::new(t0, 5.0, 40.0, 60.0, None, None, t0);
+        tr2.observe(
+            t0 + Duration::from_secs(1),
+            t0 + Duration::from_secs(1),
+            Some(50.0),
+            Some(100.0),
+        );
+        assert!(!tr2.heartbeat_seen);
+        assert!(!tr2.quiet_met());
+        // Two samples only 1 s apart must NOT become quiet merely because wall time later advances.
+        tr2.observe(
+            t0 + Duration::from_secs(2),
+            t0 + Duration::from_secs(2),
+            Some(50.0),
+            Some(100.0),
+        );
+        assert_eq!(tr2.quiet_ok_samples, 2);
+        assert!(!tr2.quiet_met());
+        assert_eq!(tr2.done(t0 + Duration::from_secs(10)), None);
+        // A confirmed observation at >= 5 s after quiet_start confirms quiet; > baseline confirms heartbeat.
+        tr2.observe(
+            t0 + Duration::from_secs(6),
+            t0 + Duration::from_secs(6),
+            Some(50.0),
+            Some(100.0),
+        );
+        assert!(tr2.quiet_met());
+        assert!(!tr2.heartbeat_seen);
+        tr2.observe(
+            t0 + Duration::from_secs(7),
+            t0 + Duration::from_secs(7),
+            Some(50.0),
+            Some(125.0),
+        );
+        assert!(tr2.heartbeat_seen);
+        assert_eq!(tr2.done(t0 + Duration::from_secs(7)), Some((true, false)));
+
+        // Counter reset (100 -> 5 -> 9) must reset quiet at every change and record log_resets.
+        let mut tr_reset = DrainTracker::new(t0, 5.0, 40.0, 60.0, Some(100.0), Some(100.0), t0);
+        tr_reset.observe(
+            t0 + Duration::from_secs(2),
+            t0 + Duration::from_secs(2),
+            Some(5.0),
+            Some(20.0),
+        );
+        assert_eq!(tr_reset.log_resets, 1);
+        assert_eq!(tr_reset.quiet_ok_samples, 1);
+        assert!(!tr_reset.quiet_met());
+        tr_reset.observe(
+            t0 + Duration::from_secs(6),
+            t0 + Duration::from_secs(6),
+            Some(9.0),
+            Some(25.0),
+        );
+        assert_eq!(tr_reset.log_resets, 1);
+        assert_eq!(tr_reset.quiet_ok_samples, 1);
+        assert!(!tr_reset.quiet_met());
+        // Query counter drop rebased q_baseline to 20, so 25 confirms a new heartbeat.
+        assert!(tr_reset.heartbeat_seen);
+        // Only an unbroken unchanged span from t=6 -> t=11 satisfies quiet.
+        tr_reset.observe(
+            t0 + Duration::from_secs(11),
+            t0 + Duration::from_secs(11),
+            Some(9.0),
+            None,
+        );
+        assert!(tr_reset.quiet_met());
+    }
+
+    #[test]
+    fn aligned_core_start_rejects_out_of_tolerance_estimates() {
+        let tol = start_clock_tolerance_ms(100.0);
+        assert!((80..=150).contains(&tol), "unexpected tolerance {tol}");
+        // Exact child start inside [1000, 1600]: now=1700, age=400 -> 1300.
+        assert_eq!(
+            aligned_core_start_ms(1000, 1600, 1700, Some(400), tol),
+            Some(1300)
+        );
+        // Small kernel tick quantization overshoot within tolerance clamps cleanly to boundary.
+        assert_eq!(
+            aligned_core_start_ms(1000, 1600, 1700, Some(740), tol),
+            Some(1000)
+        );
+        assert_eq!(aligned_core_start_ms(1000, 1600, 1700, Some(60), tol), Some(1600));
+        // Estimates outside tolerance (stale process or mismatched clock) MUST be rejected!
+        assert_eq!(aligned_core_start_ms(1000, 1600, 1700, Some(1200), tol), None);
+        assert_eq!(aligned_core_start_ms(1000, 1600, 1700, Some(50_000), tol), None);
+        assert_eq!(aligned_core_start_ms(1000, 1600, 2500, Some(100), tol), None);
+        // Missing child clock must return None rather than falling back to launcher spawn time.
+        assert_eq!(aligned_core_start_ms(1000, 1600, 1700, None, tol), None);
+    }
+
+    #[test]
+    fn churn_load_stops_promptly_on_future_cancellation() {
+        let echo = ObservingEcho::start();
+        let socks = load::bind_clients(1, 60).unwrap();
+        let rt = test_runtime();
+        let started = std::time::Instant::now();
+        rt.block_on(async {
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let churn_fut =
+                run_cancellable_load("churn", echo.addr, &socks, test_qgen(), 0.5, 3600.0, async {
+                    echo.wait_first_sent_and_second_scheduled(&socks[0]).await;
+                    let _ = ready_tx.send(());
+                    std::future::pending::<()>().await
+                });
+            tokio::select! {
+                _ = churn_fut => panic!("pending churn should not finish"),
+                res = ready_rx => res.unwrap(),
+            }
+            until(
+                "cancelled churn load worker exit",
+                Duration::from_secs(2),
+                Duration::from_millis(10),
+                || async { Arc::strong_count(&socks[0]) == 1 },
+            )
+            .await
+            .unwrap();
+        });
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(echo.count(), 1, "cancelled churn must abort before query 2");
+    }
+
+    #[test]
+    fn verify_run_binding_rejects_mismatched_provenance() {
+        let base_meta = Meta {
+            harness: HARNESS.into(),
+            harness_rev: Some("3fd66eb".into()),
+            generator: feedgen::GENERATOR.into(),
+            label: "abcdef0".into(),
+            commit: Some("abcdef0222222222222222222222222222222222".into()),
+            build: String::new(),
+            core: Binary {
+                path: "picket-core".into(),
+                sha256: "a".repeat(64),
+                version: "0.1.0".into(),
+                bytes: 1000,
+            },
+            edge: Binary {
+                path: "picket-edge".into(),
+                sha256: "b".repeat(64),
+                version: "0.1.0".into(),
+                bytes: 900,
+            },
+            profile: profile("standard").unwrap(),
+            settle_s: 30.0,
+            seed: 1,
+            mix: json!({"popular": 0.5}),
+            inputs: vec![
+                InputFile {
+                    feed: "bench-hot".into(),
+                    format: "adblock".into(),
+                    rules: 10,
+                    bytes: 100,
+                    sha256: "c".repeat(64),
+                },
+                InputFile {
+                    feed: "bench-cold".into(),
+                    format: "plain".into(),
+                    rules: 20,
+                    bytes: 200,
+                    sha256: "d".repeat(64),
+                },
+            ],
+            machine: procstat::machine(),
+        };
+        let ok_run = RunResult {
+            repeat: 1,
+            meta: Some(base_meta.clone()),
+            ..RunResult::default()
+        };
+        assert!(verify_run_binding(&base_meta, std::slice::from_ref(&ok_run), false).is_ok());
+
+        // Mismatched binary hash fails.
+        let mut bad_bin = ok_run.clone();
+        bad_bin.meta.as_mut().unwrap().core.sha256 = "f".repeat(64);
+        assert!(verify_run_binding(&base_meta, &[bad_bin], false).is_err());
+
+        // Swapped input order fails.
+        let mut bad_order = ok_run.clone();
+        bad_order.meta.as_mut().unwrap().inputs.reverse();
+        assert!(verify_run_binding(&base_meta, &[bad_order], false).is_err());
+
+        // Changed seed fails.
+        let mut bad_seed = ok_run.clone();
+        bad_seed.meta.as_mut().unwrap().seed = 2;
+        assert!(verify_run_binding(&base_meta, &[bad_seed], false).is_err());
+
+        // Changed effective rate_qps fails.
+        let mut bad_rate = ok_run.clone();
+        bad_rate.meta.as_mut().unwrap().profile.rate_qps += 100.0;
+        assert!(verify_run_binding(&base_meta, &[bad_rate], false).is_err());
+
+        // Changed settle_s fails.
+        let mut bad_settle = ok_run.clone();
+        bad_settle.meta.as_mut().unwrap().settle_s = 10.0;
+        assert!(verify_run_binding(&base_meta, &[bad_settle], false).is_err());
+
+        // Mixing unbound legacy repeats with verified repeats fails; wholly legacy is allowed only
+        // for read-only summarization.
+        let legacy_run = RunResult {
+            repeat: 2,
+            meta: None,
+            ..RunResult::default()
+        };
+        assert!(verify_run_binding(&base_meta, &[ok_run.clone(), legacy_run.clone()], true).is_err());
+        assert!(verify_run_binding(&base_meta, std::slice::from_ref(&legacy_run), false).is_err());
+        assert!(verify_run_binding(&base_meta, &[legacy_run], true).is_ok());
+
+        // Changed profile fails.
+        let mut bad_prof = ok_run;
+        bad_prof.meta.as_mut().unwrap().profile = profile("fanout").unwrap();
+        assert!(verify_run_binding(&base_meta, &[bad_prof], false).is_err());
+    }
+
+    #[test]
+    fn run_cmd_cleans_up_process_group_on_cancellation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = exclusive_runtime_dir().unwrap();
+        let script = dir.0.join("slow-setup.sh");
+        let pgid_file = dir.0.join("child.pgid");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$$\" > \"{}\"\nsleep 60 &\nwait\n",
+                pgid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let rt = test_runtime();
+        rt.block_on(async {
+            let cmd_fut = run_cmd(&script, &[]);
+            tokio::select! {
+                _ = cmd_fut => panic!("slow setup command should not finish"),
+                _ = async {
+                    until(
+                        "setup pgid file",
+                        Duration::from_secs(3),
+                        Duration::from_millis(20),
+                        || async { std::fs::metadata(&pgid_file).is_ok_and(|m| m.is_file()) },
+                    )
+                    .await
+                    .unwrap();
+                } => {}
+            }
+            let pgid: u32 = std::fs::read_to_string(&pgid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert!(
+                wait_pgid_gone(pgid, Duration::from_secs(2)).await,
+                "cancelling run_cmd must clean up its entire process group"
+            );
+        });
+    }
+
+    #[test]
+    fn steady_and_saturate_loads_stop_promptly_on_cancellation() {
+        let echo = load::Echo::start().unwrap();
+        let socks_open = load::bind_clients(1, 70).unwrap();
+        let socks_closed = load::bind_clients(2, 80).unwrap();
+        let rt = test_runtime();
+        let started = std::time::Instant::now();
+        rt.block_on(async {
+            let open_fut =
+                run_open_loop_cancellable("steady", echo.addr, &socks_open, test_qgen(), 0.5, 60.0);
+            tokio::select! {
+                _ = open_fut => panic!("steady load should not finish early"),
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+            until(
+                "cancelled steady worker exit",
+                Duration::from_secs(2),
+                Duration::from_millis(10),
+                || async { Arc::strong_count(&socks_open[0]) == 1 },
+            )
+            .await
+            .unwrap();
+
+            let closed_fut =
+                run_closed_loop_cancellable("saturate", echo.addr, &socks_closed, test_qgen(), 1, 60.0);
+            tokio::select! {
+                _ = closed_fut => panic!("saturate load should not finish early"),
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+            until(
+                "cancelled saturate workers exit",
+                Duration::from_secs(2),
+                Duration::from_millis(10),
+                || async { socks_closed.iter().all(|s| Arc::strong_count(s) == 1) },
+            )
+            .await
+            .unwrap();
+        });
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn launcher_process_tree_resolves_samples_stops_and_flushes_recorder() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = exclusive_runtime_dir().unwrap();
+        let fifo = dir.0.join("trace.fifo");
+        let ready = dir.0.join("core.ready");
+        let trace_out = dir.0.join("flushed.trace");
+        let fake_core = dir.0.join("picket-core");
+        let core_body = dir.0.join("core-body.sh");
+        let launcher = dir.0.join("launcher.sh");
+
+        // Native executable named `picket-core` (real binary copy of `/bin/sh`) so `/proc/<pid>/exe`
+        // genuinely resolves to `picket-core` rather than relying on a `comm` fallback.
+        let real_sh = std::fs::canonicalize("/bin/sh").unwrap();
+        std::fs::copy(&real_sh, &fake_core).unwrap();
+        std::fs::set_permissions(&fake_core, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            &core_body,
+            format!(
+                "exec 3>\"{fifo}\"\n\
+                 echo \"started $$\" >&3\n\
+                 sp=\"\"\n\
+                 trap 'echo \"clean-shutdown $$\" >&3; exec 3>&-; [ -n \"$sp\" ] && kill \"$sp\" 2>/dev/null; exit 0' TERM\n\
+                 echo \"$$\" > \"{ready}\"\n\
+                 while :; do sleep 60 3>&- & sp=$!; wait \"$sp\"; done\n",
+                fifo = fifo.display(),
+                ready = ready.display(),
+            ),
+        )
+        .unwrap();
+
+        // Fake heaptrack-like launcher: creates FIFO, spawns background recorder reading FIFO and
+        // flushing after EOF, spawns fake picket-core as child, and waits for BOTH child and
+        // recorder before exiting. Uses a no-op handler (not SIG_IGN) so exec resets SIGTERM to
+        // SIG_DFL in the child while the launcher itself stays alive waiting for the recorder.
+        std::fs::write(
+            &launcher,
+            format!(
+                "#!/bin/sh\n\
+                 trap ':' TERM\n\
+                 mkfifo \"{fifo}\"\n\
+                 ( cat \"{fifo}\" > \"{out}.tmp\"; sleep 0.2; echo \"recorder-flushed\" >> \"{out}.tmp\"; mv \"{out}.tmp\" \"{out}\" ) &\n\
+                 rec_pid=$!\n\
+                 \"{core}\" \"{body}\" &\n\
+                 core_pid=$!\n\
+                 wait \"$core_pid\"\n\
+                 wait \"$rec_pid\"\n",
+                fifo = fifo.display(),
+                out = trace_out.display(),
+                core = fake_core.display(),
+                body = core_body.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let rt = test_runtime();
+        rt.block_on(async {
+            let mut child = Command::new(&launcher)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let launcher_pid = child.id().unwrap();
+            let mut resolved = None;
+            until(
+                "descendant picket-core pid and TERM handler readiness",
+                Duration::from_secs(5),
+                Duration::from_millis(25),
+                || {
+                    resolved = procstat::resolve_descendant_pid(launcher_pid, "picket-core");
+                    let handler_ready = std::fs::metadata(&ready).is_ok_and(|m| m.is_file());
+                    async move { resolved.is_some() && handler_ready }
+                },
+            )
+            .await
+            .unwrap();
+            let target_pid = resolved.unwrap();
+            assert_ne!(
+                target_pid, launcher_pid,
+                "must resolve child picket-core, not launcher"
+            );
+            assert!(procstat::read_proc(target_pid).is_some());
+            assert!(procstat::proc_start_age_ms(target_pid, procstat::clk_tck()).is_some());
+
+            // Stopping via stop_child_tree must SIGTERM target_pid (not launcher), wait for the
+            // recorder to flush, exit 0 cleanly, and leave zero members in the process group.
+            let mut guard = ProcessGroupGuard::new(Some(launcher_pid));
+            let outcome =
+                stop_child_tree(&mut child, Some(target_pid), &mut guard, Duration::from_secs(10)).await;
+            assert!(
+                outcome.elapsed < Duration::from_secs(5),
+                "took {:?}",
+                outcome.elapsed
+            );
+            assert!(outcome.graceful, "expected graceful shutdown: {outcome:?}");
+            assert!(!outcome.forced, "unexpected forced shutdown: {outcome:?}");
+            assert!(
+                !outcome.stranded_cleaned,
+                "unexpected stranded cleanup: {outcome:?}"
+            );
+            assert_eq!(outcome.exit_code, Some(0));
+            assert!(!procstat::pgid_alive(launcher_pid), "process group must be empty");
+
+            let flushed = std::fs::read_to_string(&trace_out).expect("recorder trace not flushed");
+            assert!(flushed.contains(&format!("started {target_pid}")), "{flushed}");
+            assert!(
+                flushed.contains(&format!("clean-shutdown {target_pid}")),
+                "{flushed}"
+            );
+            assert!(flushed.contains("recorder-flushed"), "{flushed}");
+        });
+    }
+
+    #[test]
+    fn stop_child_tree_force_cleans_stubborn_and_stranded_process_group() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = exclusive_runtime_dir().unwrap();
+        let stubborn = dir.0.join("stubborn.sh");
+        let early_exit = dir.0.join("early-exit.sh");
+
+        // Case 1: stubborn process tree ignoring SIGTERM must be marked forced and killed cleanly.
+        std::fs::write(&stubborn, "#!/bin/sh\ntrap '' TERM\nsleep 60 &\nwait\n").unwrap();
+        std::fs::set_permissions(&stubborn, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Case 2: launcher exits 0 immediately after spawning a background sleeper (stranded group).
+        std::fs::write(&early_exit, "#!/bin/sh\nsleep 60 &\nexit 0\n").unwrap();
+        std::fs::set_permissions(&early_exit, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let rt = test_runtime();
+        rt.block_on(async {
+            let mut c1 = Command::new(&stubborn)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let pg1 = c1.id().unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut g1 = ProcessGroupGuard::new(Some(pg1));
+            let o1 = stop_child_tree(&mut c1, Some(pg1), &mut g1, Duration::from_millis(300)).await;
+            assert!(o1.forced, "stubborn tree must be marked forced: {o1:?}");
+            assert!(!o1.graceful, "stubborn tree must not be graceful: {o1:?}");
+            assert!(!procstat::pgid_alive(pg1), "stubborn process group must be dead");
+
+            let mut c2 = Command::new(&early_exit)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let pg2 = c2.id().unwrap();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let mut g2 = ProcessGroupGuard::new(Some(pg2));
+            let o2 = stop_child_tree(&mut c2, Some(pg2), &mut g2, Duration::from_secs(2)).await;
+            assert!(
+                o2.stranded_cleaned,
+                "stranded descendant must be detected: {o2:?}"
+            );
+            assert!(o2.forced, "stranded cleanup must mark forced: {o2:?}");
+            assert!(!o2.graceful, "stranded cleanup must not be graceful: {o2:?}");
+            assert!(!procstat::pgid_alive(pg2), "stranded process group must be dead");
+
+            // Case 3: dropping an Instance holding a live process tree cleans up the entire group.
+            let c3 = Command::new(&stubborn)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let pg3 = c3.id().unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(procstat::pgid_alive(pg3));
+            {
+                let _inst = Instance {
+                    work: dir.0.clone(),
+                    core_bin: dir.0.join("missing-core"),
+                    edge_bin: dir.0.join("missing-edge"),
+                    core_dir: dir.0.join("core"),
+                    core: Some(c3),
+                    core_guard: ProcessGroupGuard::new(Some(pg3)),
+                    core_target_pid: procstat::proc_start_ticks(pg3).map(|t| (pg3, t)),
+                    core_started_at_ms: None,
+                    api: Core::new(free_port().unwrap(), "test").unwrap(),
+                    edges: Vec::new(),
+                    edge_id: "edge-1".into(),
+                    dns: SocketAddr::from(([127, 0, 0, 1], free_port().unwrap())),
+                    upstream: Upstream::start(60).unwrap(),
+                };
+            }
+            assert!(
+                wait_pgid_gone(pg3, Duration::from_secs(2)).await,
+                "Instance::drop must clean up the entire core process group"
+            );
+
+            // Case 4: cancelling stop_core mid-await must keep ProcessGroupGuard armed and kill group.
+            let c4 = Command::new(&stubborn)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let pg4 = c4.id().unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(procstat::pgid_alive(pg4));
+            let mut inst4 = Instance {
+                work: dir.0.clone(),
+                core_bin: dir.0.join("missing-core"),
+                edge_bin: dir.0.join("missing-edge"),
+                core_dir: dir.0.join("core"),
+                core: Some(c4),
+                core_guard: ProcessGroupGuard::new(Some(pg4)),
+                core_target_pid: procstat::proc_start_ticks(pg4).map(|t| (pg4, t)),
+                core_started_at_ms: None,
+                api: Core::new(free_port().unwrap(), "test").unwrap(),
+                edges: Vec::new(),
+                edge_id: "edge-1".into(),
+                dns: SocketAddr::from(([127, 0, 0, 1], free_port().unwrap())),
+                upstream: Upstream::start(60).unwrap(),
+            };
+            tokio::select! {
+                _ = inst4.stop_core(Duration::from_secs(30)) => panic!("stubborn child should not stop early"),
+                _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+            }
+            assert!(
+                wait_pgid_gone(pg4, Duration::from_secs(2)).await,
+                "cancelling stop_core mid-await must still clean up the entire process group"
+            );
+        });
+    }
+
+    #[test]
+    fn out_dir_lock_and_staged_publish_rollback_preserve_previous_generation() {
+        let dir = exclusive_runtime_dir().unwrap();
+        let out_dir = dir.0.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        // Write a valid summary + repeat fixture so lock contention cannot be masked by JSON errors.
+        let valid_meta = Meta {
+            harness: HARNESS.into(),
+            harness_rev: Some("abcdef0".into()),
+            generator: feedgen::GENERATOR.into(),
+            label: "test".into(),
+            commit: Some("a".repeat(40)),
+            build: String::new(),
+            core: Binary {
+                path: "picket-core".into(),
+                sha256: "a".repeat(64),
+                version: "0.1.0".into(),
+                bytes: 1000,
+            },
+            edge: Binary {
+                path: "picket-edge".into(),
+                sha256: "b".repeat(64),
+                version: "0.1.0".into(),
+                bytes: 900,
+            },
+            profile: profile("standard").unwrap(),
+            settle_s: 30.0,
+            seed: 1,
+            mix: json!({"popular": 0.5}),
+            inputs: Vec::new(),
+            machine: procstat::machine(),
+        };
+        let valid_run = RunResult {
+            repeat: 1,
+            meta: Some(valid_meta.clone()),
+            ..RunResult::default()
+        };
+        let valid_summary = summary_of(valid_meta, std::slice::from_ref(&valid_run));
+        let old_run_json = serde_json::to_string(&valid_run).unwrap();
+        let old_summary_json = serde_json::to_string_pretty(&valid_summary).unwrap();
+        std::fs::write(out_dir.join("run-1.json"), &old_run_json).unwrap();
+        std::fs::write(out_dir.join("summary.json"), &old_summary_json).unwrap();
+
+        // Concurrent lock acquisition fails with lock-contention error while lock is held,
+        // and summarize_dir succeeds cleanly once the lock is dropped.
+        let lock = acquire_out_dir_lock(&out_dir).unwrap();
+        assert!(acquire_out_dir_lock(&out_dir).is_err());
+        let lock_err = summarize_dir(&out_dir).unwrap_err();
+        assert!(
+            format!("{lock_err:#}").contains(".run.lock"),
+            "expected lock contention error, got: {lock_err:#}"
+        );
+        drop(lock);
+        summarize_dir(&out_dir).unwrap();
+
+        // Exclusive staging allocation never deletes or reuses an existing .staging-* directory,
+        // and pending recovery backups block subsequent runs/summarization.
+        let existing_stage = create_exclusive_stage_dir(&out_dir).unwrap();
+        let existing_backup = existing_stage.join("backup");
+        std::fs::create_dir_all(&existing_backup).unwrap();
+        std::fs::write(existing_backup.join("run-1.json"), "preserved-backup").unwrap();
+        let fresh_stage = create_exclusive_stage_dir(&out_dir).unwrap();
+        assert_ne!(fresh_stage, existing_stage);
+        assert_eq!(
+            std::fs::read_to_string(existing_backup.join("run-1.json")).unwrap(),
+            "preserved-backup"
+        );
+        let backup_err = ensure_no_pending_staging_backups(&out_dir).unwrap_err();
+        assert!(format!("{backup_err:#}").contains("recovery backups"));
+        assert!(summarize_dir(&out_dir).is_err());
+        std::fs::remove_dir_all(&existing_stage).unwrap();
+        std::fs::remove_dir_all(&fresh_stage).unwrap();
+
+        let _lock2 = acquire_out_dir_lock(&out_dir).unwrap();
+        let stage_dir = create_exclusive_stage_dir(&out_dir).unwrap();
+        let prev_summary = std::fs::read_to_string(out_dir.join("summary.json")).unwrap();
+
+        // Mid-commit failure (missing 2nd staged file) rolls back already-renamed run-1.json
+        // and keeps stage_guard armed because restoration succeeded.
+        std::fs::write(stage_dir.join("run-1.json"), "new-run-1").unwrap();
+        let names = vec!["run-1.json".into(), "summary.json".into()];
+        let mut guard1 = StageDirGuard::new(stage_dir.clone());
+        assert!(publish_staged_generation(&out_dir, &stage_dir, &names, &mut guard1).is_err());
+        assert!(guard1.active);
+        guard1.disarm();
+        assert_eq!(
+            std::fs::read_to_string(out_dir.join("run-1.json")).unwrap(),
+            old_run_json
+        );
+        assert_eq!(
+            std::fs::read_to_string(out_dir.join("summary.json")).unwrap(),
+            prev_summary
+        );
+
+        // Destination directory causes pre-flight rejection without altering existing files.
+        std::fs::create_dir_all(out_dir.join("run-2.json")).unwrap();
+        std::fs::write(stage_dir.join("run-1.json"), "new-run-1").unwrap();
+        std::fs::write(stage_dir.join("run-2.json"), "new-run-2").unwrap();
+        std::fs::write(stage_dir.join("summary.json"), "new-summary").unwrap();
+        let names2 = vec!["run-1.json".into(), "run-2.json".into(), "summary.json".into()];
+        let mut guard2 = StageDirGuard::new(stage_dir.clone());
+        assert!(publish_staged_generation(&out_dir, &stage_dir, &names2, &mut guard2).is_err());
+        assert!(guard2.active);
+        guard2.disarm();
+        assert_eq!(
+            std::fs::read_to_string(out_dir.join("run-1.json")).unwrap(),
+            old_run_json
+        );
+        assert_eq!(
+            std::fs::read_to_string(out_dir.join("summary.json")).unwrap(),
+            prev_summary
+        );
+
+        // Clean generation publish succeeds and replaces all files.
+        std::fs::remove_dir(out_dir.join("run-2.json")).unwrap();
+        let mut guard3 = StageDirGuard::new(stage_dir.clone());
+        publish_staged_generation(&out_dir, &stage_dir, &names2, &mut guard3).unwrap();
+        assert!(guard3.active);
+        assert_eq!(
+            std::fs::read_to_string(out_dir.join("run-1.json")).unwrap(),
+            "new-run-1"
+        );
+        assert_eq!(
+            std::fs::read_to_string(out_dir.join("run-2.json")).unwrap(),
+            "new-run-2"
+        );
+        assert_eq!(
+            std::fs::read_to_string(out_dir.join("summary.json")).unwrap(),
+            "new-summary"
         );
     }
 }
