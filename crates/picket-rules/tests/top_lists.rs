@@ -12658,6 +12658,15 @@ fi
                 "      : > \"$FINAL_SWAP_HIT\"\n",
                 "      /usr/bin/mv -- \"$LIVE_SNAPS\" \"$ORIG_SNAPS_DST\"\n",
                 "      /usr/bin/mv -- \"$REPL_SNAPS_SRC\" \"$LIVE_SNAPS\"\n",
+                "      if [ -n \"${BAD_HOLD_KIND:-}\" ]; then\n",
+                "        hold_dst=\"$LIVE_SNAPS/${cur_now#snapshots/}\"\n",
+                "        if [ \"$BAD_HOLD_KIND\" = \"damaged\" ]; then\n",
+                "          /usr/bin/cp -R -- \"$LIVE_SNAPS/$BAD_HOLD_ID\" \"$hold_dst\"\n",
+                "          printf 'corrupted-hold\\n' > \"$hold_dst/easylist.txt\"\n",
+                "        elif [ \"$BAD_HOLD_KIND\" = \"symlink\" ]; then\n",
+                "          /usr/bin/ln -s -- \"$LIVE_SNAPS/$BAD_HOLD_ID\" \"$hold_dst\"\n",
+                "        fi\n",
+                "      fi\n",
                 "      /usr/bin/mv \"$@\"\n",
                 "      if [ -n \"${NEWER_CURRENT_TARGET:-}\" ]; then\n",
                 "        /usr/bin/ln -sfn -- \"$NEWER_CURRENT_TARGET\" \"./.ext.newer\"\n",
@@ -12896,6 +12905,148 @@ fi
             "[{label}] newer current was overwritten after final .hold->named swap"
         );
         assert_rust_and_shell_verify_ok(rig, shell_bin, label, &c_newer.join("current"), &ids[2]);
+
+        // E) Replacement has BOTH valid `snapshots/A` AND a damaged directory (or symlink) at the
+        //    old `.hold.<id_A>.*` path: must keep verified `snapshots/A`, never restore the
+        //    damaged or symlink `.hold.*`.
+        for bad_kind in ["damaged", "symlink"] {
+            let c_badh = seed_damaged_a(&format!("badhold-{bad_kind}"));
+            let r_badh = rig.tmp.path().join(format!("fh-badhold-{bad_kind}-repl-{label}"));
+            assert!(
+                rig.run_with_shell(
+                    shell_bin,
+                    &r_badh,
+                    Some(&rig.bin),
+                    &[],
+                    &["reproduce", manifests[0].to_str().unwrap()]
+                )
+                .status
+                .success()
+            );
+            let hit_badh = rig.tmp.path().join(format!("fh-badhold-{bad_kind}-hit-{label}"));
+            let out_badh = rig.run_with_shell(
+                shell_bin,
+                &c_badh,
+                Some(&final_mv_bin),
+                &[
+                    ("FINAL_SWAP_HIT", hit_badh.to_str().unwrap()),
+                    ("LIVE_SNAPS", c_badh.join("snapshots").to_str().unwrap()),
+                    ("ORIG_SNAPS_DST", c_badh.join("snapshots.orig").to_str().unwrap()),
+                    ("REPL_SNAPS_SRC", r_badh.join("snapshots").to_str().unwrap()),
+                    ("BAD_HOLD_KIND", bad_kind),
+                    ("BAD_HOLD_ID", &ids[0]),
+                ],
+                &["reproduce", manifests[0].to_str().unwrap()],
+            );
+            assert!(hit_badh.exists(), "[{label}/{bad_kind}] swap hook did not fire");
+            assert!(!out_badh.status.success());
+            assert!(
+                String::from_utf8_lossy(&out_badh.stderr)
+                    .contains("snapshots directory detached from original cache root")
+            );
+            assert_eq!(
+                std::fs::read_link(c_badh.join("current")).unwrap(),
+                PathBuf::from(format!("snapshots/{}", ids[0])),
+                "[{label}/{bad_kind}] restored damaged/symlink .hold over valid snapshots/A"
+            );
+            assert_rust_and_shell_verify_ok(rig, shell_bin, label, &c_badh.join("current"), &ids[0]);
+            let retry_badh = rig.run_with_shell(
+                shell_bin,
+                &c_badh,
+                Some(&rig.bin),
+                &[],
+                &[
+                    "reproduce",
+                    c_badh.join("current").join(MANIFEST_NAME).to_str().unwrap(),
+                ],
+            );
+            assert!(
+                retry_badh.status.success(),
+                "[{label}/{bad_kind}] retry after keeping valid snapshots/A failed: {}",
+                String::from_utf8_lossy(&retry_badh.stderr)
+            );
+        }
+
+        // F) Second non-locking `snapshots/` swap mid-`verify_dir`: `verify_dir` finishes inside
+        //    the first replacement's valid `A`, while live `snapshots/A` is swapped to an
+        //    unverified wrong-ID directory. Post-verification inode checks must fail closed and
+        //    roll back rather than keeping the unverified target.
+        let midver_bin = rig.tmp.path().join(format!("fh-midver-bin-{label}"));
+        std::fs::create_dir_all(&midver_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), midver_bin.join("curl")).unwrap();
+        std::fs::copy(final_mv_bin.join("mv"), midver_bin.join("mv")).unwrap();
+        ShellRig::write_exec(
+            &midver_bin.join("sha256sum"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "if [ -f \"$FINAL_SWAP_HIT\" ] && [ ! -f \"$SECOND_SWAP_HIT\" ]; then\n",
+                "  if [ \"$(basename \"$PWD\")\" = \"$SWAP_TARGET_ID\" ]; then\n",
+                "    : > \"$SECOND_SWAP_HIT\"\n",
+                "    /usr/bin/mv -- \"$LIVE_SNAPS\" \"$REPL1_SNAPS_DST\"\n",
+                "    /usr/bin/mv -- \"$REPL2_SNAPS_SRC\" \"$LIVE_SNAPS\"\n",
+                "  fi\n",
+                "fi\n",
+                "exec /usr/bin/sha256sum \"$@\"\n",
+            ),
+        );
+        let c_mid = seed_damaged_a("midver");
+        let r_mid1 = rig.tmp.path().join(format!("fh-midver-r1-{label}"));
+        let r_mid2 = rig.tmp.path().join(format!("fh-midver-r2-{label}"));
+        for (dst, manifest) in [(&r_mid1, &manifests[0]), (&r_mid2, &manifests[1])] {
+            assert!(
+                rig.run_with_shell(
+                    shell_bin,
+                    dst,
+                    Some(&rig.bin),
+                    &[],
+                    &["reproduce", manifest.to_str().unwrap()]
+                )
+                .status
+                .success()
+            );
+        }
+        std::fs::rename(
+            r_mid2.join("snapshots").join(&ids[1]),
+            r_mid2.join("snapshots").join(&ids[0]),
+        )
+        .unwrap();
+        let hit_mid1 = rig.tmp.path().join(format!("fh-midver-hit1-{label}"));
+        let hit_mid2 = rig.tmp.path().join(format!("fh-midver-hit2-{label}"));
+        let out_mid = rig.run_with_shell(
+            shell_bin,
+            &c_mid,
+            Some(&midver_bin),
+            &[
+                ("FINAL_SWAP_HIT", hit_mid1.to_str().unwrap()),
+                ("SECOND_SWAP_HIT", hit_mid2.to_str().unwrap()),
+                ("SWAP_TARGET_ID", &ids[0]),
+                ("LIVE_SNAPS", c_mid.join("snapshots").to_str().unwrap()),
+                ("ORIG_SNAPS_DST", c_mid.join("snapshots.orig").to_str().unwrap()),
+                ("REPL_SNAPS_SRC", r_mid1.join("snapshots").to_str().unwrap()),
+                ("REPL1_SNAPS_DST", c_mid.join("snapshots.repl1").to_str().unwrap()),
+                ("REPL2_SNAPS_SRC", r_mid2.join("snapshots").to_str().unwrap()),
+            ],
+            &["reproduce", manifests[0].to_str().unwrap()],
+        );
+        assert!(hit_mid1.exists(), "[{label}] first swap hook did not fire");
+        assert!(
+            hit_mid2.exists(),
+            "[{label}] mid-verify_dir second swap hook did not fire"
+        );
+        assert!(!out_mid.status.success());
+        let mid_link = std::fs::read_link(c_mid.join("current")).unwrap();
+        assert!(
+            mid_link
+                .to_string_lossy()
+                .starts_with(&format!("snapshots/.hold.{}.", ids[0])),
+            "[{label}] mid-verify_dir swap kept unverified snapshots/A instead of rolling back: {}",
+            mid_link.display()
+        );
+        assert!(
+            !rig.run_with_shell(shell_bin, &c_mid, None, &[], &["verify"])
+                .status
+                .success()
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -12907,6 +13058,7 @@ fi
         manifests: &[PathBuf],
     ) {
         use std::os::unix::fs::symlink;
+        use std::os::unix::process::ExitStatusExt;
 
         let https_manifest = std::fs::read_to_string(&manifests[0]).unwrap();
         let http_manifest = https_manifest.replacen("https://", "http://", 1);
@@ -12927,25 +13079,46 @@ fi
         );
         let seed_a_dir = seed_a.join("snapshots").join(&ids[0]);
 
-        // 1) SIGKILL during outside-cache HTTPS manifest validation of an HTTP-only backup (for
-        //    BOTH `current/MANIFEST.tsv` AND `snapshots/<id_A>/MANIFEST.tsv`): leaves ZERO
-        //    `.staging.recover.*` directories in the cache, zero mutations, zero downloads.
+        // 1) SIGKILL the entire recovery shell tree (including the `pvb_staged` subshell that owns
+        //    the EXIT trap and the parent `fetch-top-lists.sh` process) during outside-cache HTTPS
+        //    manifest validation of an HTTP-only backup (for BOTH `current/MANIFEST.tsv` AND
+        //    `snapshots/<id_A>/MANIFEST.tsv`). Confirming the outside-cache manifest temp files
+        //    survive in isolated `TMPDIR` proves no EXIT trap ran, while zero `.staging.recover.*`
+        //    directories exist in the cache.
         let kill_iconv_bin = rig.tmp.path().join(format!("prestage-kill-iconv-{label}"));
         std::fs::create_dir_all(&kill_iconv_bin).unwrap();
         std::fs::copy(rig.bin.join("curl"), kill_iconv_bin.join("curl")).unwrap();
+        let script_arg =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/urlfilter-oracle/fetch-top-lists.sh");
         ShellRig::write_exec(
             &kill_iconv_bin.join("iconv"),
             concat!(
                 "#!/bin/sh\nset -eu\n",
                 "if [ ! -f \"$KILL_HIT\" ]; then\n",
                 "  : > \"$KILL_HIT\"\n",
-                "  kill -KILL \"$PPID\"\n",
+                "  pids=\"\"\n",
+                "  p=\"$PPID\"\n",
+                "  while [ \"$p\" -gt 1 ] && [ -r \"/proc/$p/cmdline\" ] && [ -r \"/proc/$p/stat\" ]; do\n",
+                "    if tr '\\0' '\\n' < \"/proc/$p/cmdline\" | grep -Fqx \"$KILL_SCRIPT\"; then\n",
+                "      pids=\"$p $pids\"\n",
+                "      rest=$(sed 's/^.*) //' \"/proc/$p/stat\")\n",
+                "      set -- $rest\n",
+                "      p=\"$2\"\n",
+                "    else\n",
+                "      break\n",
+                "    fi\n",
+                "  done\n",
+                "  [ -n \"$pids\" ] || exit 99\n",
+                "  kill -KILL $pids\n",
+                "  exit 137\n",
                 "fi\n",
                 "exec /usr/bin/iconv \"$@\"\n",
             ),
         );
         for (tag, via_current) in [("kill-current", true), ("kill-named", false)] {
             let c_kill = rig.tmp.path().join(format!("prestage-{tag}-{label}"));
+            let kill_tmpdir = rig.tmp.path().join(format!("prestage-tmpdir-{tag}-{label}"));
+            std::fs::create_dir_all(&kill_tmpdir).unwrap();
             let snaps_k = c_kill.join("snapshots");
             let bk_old = snaps_k
                 .join(format!(".replacing.{}.httpkill", ids[0]))
@@ -12969,11 +13142,29 @@ fi
                 shell_bin,
                 &c_kill,
                 Some(&kill_iconv_bin),
-                &[("KILL_HIT", kill_hit.to_str().unwrap())],
+                &[
+                    ("KILL_HIT", kill_hit.to_str().unwrap()),
+                    ("KILL_SCRIPT", script_arg.to_str().unwrap()),
+                    ("TMPDIR", kill_tmpdir.to_str().unwrap()),
+                ],
                 &["reproduce", arg.to_str().unwrap()],
             );
             assert!(kill_hit.exists(), "[{label}/{tag}] iconv kill hook did not fire");
-            assert!(!out_k.status.success());
+            assert_eq!(
+                out_k.status.signal(),
+                Some(9),
+                "[{label}/{tag}] expected SIGKILL of recovery shell process tree, got {:?}",
+                out_k.status
+            );
+            // Both `current/MANIFEST.tsv` and `snapshots/<dangling-id>/MANIFEST.tsv` allocate
+            // `captured_manifest` (outer trap) and `pvb_manifest_copy` (`pvb_staged` trap).
+            let remaining_tmp = matching_entries(&kill_tmpdir, "fetch-top-lists-manifest.");
+            assert_eq!(
+                remaining_tmp.len(),
+                2,
+                "[{label}/{tag}] expected both manifest temp files to survive to prove EXIT traps did not run, got {:?}",
+                remaining_tmp
+            );
             assert!(
                 matching_entries(&snaps_k, ".staging.recover.").is_empty(),
                 "[{label}/{tag}] SIGKILL during manifest validation left .staging.recover.* in cache"
@@ -13099,6 +13290,314 @@ fi
     }
 
     #[cfg(target_os = "linux")]
+    fn run_recovery_acknowledgement_and_publish_inconclusive_regressions(
+        rig: &ShellRig,
+        shell_bin: &str,
+        label: &str,
+        ids: &[String],
+        manifests: &[PathBuf],
+    ) {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+        let seed_a = rig.tmp.path().join(format!("ack-seed-a-{label}"));
+        assert!(
+            rig.run_with_shell(
+                shell_bin,
+                &seed_a,
+                Some(&rig.bin),
+                &[],
+                &["reproduce", manifests[0].to_str().unwrap()]
+            )
+            .status
+            .success()
+        );
+        let seed_a_dir = seed_a.join("snapshots").join(&ids[0]);
+
+        let seed_dangling_backup = |tag: &str| {
+            let c = rig.tmp.path().join(format!("ack-{tag}-{label}"));
+            let snaps = c.join("snapshots");
+            let bk_name = format!(".replacing.{}.{tag}", ids[0]);
+            let bk_old = snaps.join(&bk_name).join("old");
+            std::fs::create_dir_all(&bk_old).unwrap();
+            for entry in std::fs::read_dir(&seed_a_dir).unwrap() {
+                let entry = entry.unwrap();
+                std::fs::copy(entry.path(), bk_old.join(entry.file_name())).unwrap();
+            }
+            symlink(format!("snapshots/{}", ids[0]), c.join("current")).unwrap();
+            (c, snaps, bk_name)
+        };
+
+        // 1) Recovery acknowledgement when backup cleanup fails right after promotion commits.
+        let fail_clean_bin = rig.tmp.path().join(format!("ack-failclean-bin-{label}"));
+        std::fs::create_dir_all(&fail_clean_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), fail_clean_bin.join("curl")).unwrap();
+        ShellRig::write_exec(
+            &fail_clean_bin.join("mv"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "for a in \"$@\"; do\n",
+                "  case \"$a\" in\n",
+                "    *\"$FAIL_BK_NAME\") exit 1 ;;\n",
+                "  esac\n",
+                "done\n",
+                "exec /usr/bin/mv \"$@\"\n",
+            ),
+        );
+        let (c_fc, snaps_fc, bk_fc) = seed_dangling_backup("failclean");
+        let out_fc = rig.run_with_shell(
+            shell_bin,
+            &c_fc,
+            Some(&fail_clean_bin),
+            &[("FAIL_BK_NAME", &bk_fc)],
+            &[
+                "reproduce",
+                c_fc.join("current").join(MANIFEST_NAME).to_str().unwrap(),
+            ],
+        );
+        assert!(!out_fc.status.success());
+        let fc_stderr = String::from_utf8_lossy(&out_fc.stderr);
+        assert!(
+            fc_stderr.contains(&format!("recovered dangling snapshot {}", ids[0])),
+            "[{label}] missing immediate recovery acknowledgement before cleanup failure: {fc_stderr}"
+        );
+        assert!(
+            fc_stderr.contains(&format!(
+                "recovered snapshot {} before backup cleanup failed",
+                ids[0]
+            )),
+            "[{label}] missing post-recovery cleanup failure message: {fc_stderr}"
+        );
+        assert!(snaps_fc.join(&ids[0]).is_dir());
+        assert_rust_and_shell_verify_ok(rig, shell_bin, label, &c_fc.join("current"), &ids[0]);
+
+        // 2) Recovery acknowledgement when a subsequent `reproduce` download fails (curl error).
+        let fail_curl_bin = rig.tmp.path().join(format!("ack-failcurl-bin-{label}"));
+        std::fs::create_dir_all(&fail_curl_bin).unwrap();
+        ShellRig::write_exec(&fail_curl_bin.join("curl"), "#!/bin/sh\nexit 22\n");
+        let (c_dl, snaps_dl, bk_dl) = seed_dangling_backup("failcurl");
+        let out_dl = rig.run_with_shell(
+            shell_bin,
+            &c_dl,
+            Some(&fail_curl_bin),
+            &[],
+            &[
+                "reproduce",
+                c_dl.join("current").join(MANIFEST_NAME).to_str().unwrap(),
+            ],
+        );
+        assert!(!out_dl.status.success());
+        let dl_stderr = String::from_utf8_lossy(&out_dl.stderr);
+        assert!(
+            dl_stderr.contains(&format!("recovered dangling snapshot {}", ids[0])),
+            "[{label}] missing recovery acknowledgement before curl failure: {dl_stderr}"
+        );
+        assert!(
+            dl_stderr.contains(&format!("after recovering dangling snapshot {}", ids[0])),
+            "[{label}] missing download failure recovery note: {dl_stderr}"
+        );
+        assert!(!snaps_dl.join(&bk_dl).exists());
+        assert_rust_and_shell_verify_ok(rig, shell_bin, label, &c_dl.join("current"), &ids[0]);
+
+        // 3) Recovery acknowledgement when a subsequent `reproduce` detects upstream drift
+        //    (must not falsely report "(the previous snapshot stays current)").
+        let drifted = rig.tmp.path().join(format!("ack-drifted-{label}"));
+        std::fs::create_dir_all(drifted.join("s1")).unwrap();
+        for &name in LISTS {
+            std::fs::copy(rig.upstream.join("s1").join(name), drifted.join("s1").join(name)).unwrap();
+        }
+        std::fs::write(drifted.join("s1").join("easylist.txt"), b"! drifted\n").unwrap();
+        let (c_dr, snaps_dr, bk_dr) = seed_dangling_backup("drift");
+        let out_dr = rig.run_with_shell(
+            shell_bin,
+            &c_dr,
+            Some(&rig.bin),
+            &[("STUB_CURL_SRC", drifted.to_str().unwrap())],
+            &[
+                "reproduce",
+                c_dr.join("current").join(MANIFEST_NAME).to_str().unwrap(),
+            ],
+        );
+        assert!(!out_dr.status.success());
+        let dr_stderr = String::from_utf8_lossy(&out_dr.stderr);
+        assert!(
+            dr_stderr.contains(&format!("recovered dangling snapshot {}", ids[0])),
+            "[{label}] missing recovery acknowledgement on upstream drift: {dr_stderr}"
+        );
+        assert!(
+            !dr_stderr.contains("(the previous snapshot stays current)"),
+            "[{label}] drift error hid dangling snapshot recovery: {dr_stderr}"
+        );
+        assert!(!snaps_dr.join(&bk_dr).exists());
+        assert_rust_and_shell_verify_ok(rig, shell_bin, label, &c_dr.join("current"), &ids[0]);
+
+        // 4) `publish()` preserves an intact existing destination snapshot on inconclusive
+        //    verification (both transient `sha256sum` tool failure and `0000` unreadable file),
+        //    never replacing the existing directory or losing its original manifest metadata.
+        let orig_manifest_text = std::fs::read_to_string(&manifests[0]).unwrap();
+        let alt_manifest_text = orig_manifest_text
+            .lines()
+            .map(|l| {
+                if l.starts_with("# fetched ") {
+                    "# fetched 2099-01-01T00:00:00Z"
+                } else {
+                    l
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        assert_ne!(orig_manifest_text, alt_manifest_text);
+        let alt_manifest = rig.tmp.path().join(format!("pub-inc-alt-{label}.tsv"));
+        std::fs::write(&alt_manifest, &alt_manifest_text).unwrap();
+
+        // 4a) Transient `sha256sum` failure inside existing destination `snapshots/<id_A>`.
+        let fail_sha_bin = rig.tmp.path().join(format!("pub-inc-sha-bin-{label}"));
+        std::fs::create_dir_all(&fail_sha_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), fail_sha_bin.join("curl")).unwrap();
+        ShellRig::write_exec(
+            &fail_sha_bin.join("sha256sum"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "if [ \"$(basename \"$PWD\")\" = \"$FAIL_SHA_ID\" ]; then\n",
+                "  : > \"$FAIL_SHA_HIT\"\n",
+                "  exit 2\n",
+                "fi\n",
+                "exec /usr/bin/sha256sum \"$@\"\n",
+            ),
+        );
+        let c_sha = rig.tmp.path().join(format!("pub-inc-sha-{label}"));
+        assert!(
+            rig.run_with_shell(
+                shell_bin,
+                &c_sha,
+                Some(&rig.bin),
+                &[],
+                &["reproduce", manifests[0].to_str().unwrap()]
+            )
+            .status
+            .success()
+        );
+        let snap_sha = c_sha.join("snapshots").join(&ids[0]);
+        let orig_sha_meta = std::fs::symlink_metadata(&snap_sha).unwrap();
+        let orig_sha_id = (orig_sha_meta.dev(), orig_sha_meta.ino());
+        let orig_sha_manifest = std::fs::read_to_string(snap_sha.join(MANIFEST_NAME)).unwrap();
+        let sha_hit = rig.tmp.path().join(format!("pub-inc-sha-hit-{label}"));
+        let out_sha = rig.run_with_shell(
+            shell_bin,
+            &c_sha,
+            Some(&fail_sha_bin),
+            &[
+                ("FAIL_SHA_ID", &ids[0]),
+                ("FAIL_SHA_HIT", sha_hit.to_str().unwrap()),
+            ],
+            &["reproduce", alt_manifest.to_str().unwrap()],
+        );
+        assert!(
+            sha_hit.exists(),
+            "[{label}] sha256sum inconclusive hook did not fire"
+        );
+        assert!(!out_sha.status.success());
+        assert!(
+            String::from_utf8_lossy(&out_sha.stderr)
+                .contains(&format!("could not verify existing snapshot {}", ids[0])),
+            "[{label}] unexpected stderr on inconclusive sha256sum: {}",
+            String::from_utf8_lossy(&out_sha.stderr)
+        );
+        let after_sha_meta = std::fs::symlink_metadata(&snap_sha).unwrap();
+        assert_eq!(
+            (after_sha_meta.dev(), after_sha_meta.ino()),
+            orig_sha_id,
+            "[{label}] existing snapshot directory was replaced despite inconclusive sha256sum"
+        );
+        assert_eq!(
+            std::fs::read_to_string(snap_sha.join(MANIFEST_NAME)).unwrap(),
+            orig_sha_manifest,
+            "[{label}] original manifest metadata was overwritten on inconclusive sha256sum"
+        );
+        assert!(matching_entries(&c_sha.join("snapshots"), ".hold.").is_empty());
+        assert!(matching_entries(&c_sha.join("snapshots"), ".replacing.").is_empty());
+        assert!(matching_entries(&c_sha.join("snapshots"), ".staging.").is_empty());
+        assert_rust_and_shell_verify_ok(rig, shell_bin, label, &c_sha.join("current"), &ids[0]);
+
+        // 4b) Unreadable `0000` list file inside existing destination `snapshots/<id_A>`.
+        let c_perm = rig.tmp.path().join(format!("pub-inc-perm-{label}"));
+        assert!(
+            rig.run_with_shell(
+                shell_bin,
+                &c_perm,
+                Some(&rig.bin),
+                &[],
+                &["reproduce", manifests[0].to_str().unwrap()]
+            )
+            .status
+            .success()
+        );
+        let snap_perm = c_perm.join("snapshots").join(&ids[0]);
+        let perm_list = snap_perm.join("easylist.txt");
+        let orig_perm_meta = std::fs::symlink_metadata(&snap_perm).unwrap();
+        let orig_perm_id = (orig_perm_meta.dev(), orig_perm_meta.ino());
+        let orig_perm_manifest = std::fs::read_to_string(snap_perm.join(MANIFEST_NAME)).unwrap();
+        std::fs::set_permissions(&perm_list, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let _perm_guard = ModeGuard(vec![perm_list.clone()]);
+        if std::fs::File::open(&perm_list).is_err() {
+            let out_perm = rig.run_with_shell(
+                shell_bin,
+                &c_perm,
+                Some(&rig.bin),
+                &[],
+                &["reproduce", alt_manifest.to_str().unwrap()],
+            );
+            std::fs::set_permissions(&perm_list, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(!out_perm.status.success());
+            assert!(
+                String::from_utf8_lossy(&out_perm.stderr)
+                    .contains(&format!("could not verify existing snapshot {}", ids[0])),
+                "[{label}] unexpected stderr on unreadable existing list: {}",
+                String::from_utf8_lossy(&out_perm.stderr)
+            );
+            let after_perm_meta = std::fs::symlink_metadata(&snap_perm).unwrap();
+            assert_eq!(
+                (after_perm_meta.dev(), after_perm_meta.ino()),
+                orig_perm_id,
+                "[{label}] existing snapshot directory was replaced despite EACCES"
+            );
+            assert_eq!(
+                std::fs::read_to_string(snap_perm.join(MANIFEST_NAME)).unwrap(),
+                orig_perm_manifest,
+                "[{label}] original manifest metadata was overwritten despite EACCES"
+            );
+            assert!(matching_entries(&c_perm.join("snapshots"), ".hold.").is_empty());
+            assert!(matching_entries(&c_perm.join("snapshots"), ".replacing.").is_empty());
+            assert!(matching_entries(&c_perm.join("snapshots"), ".staging.").is_empty());
+
+            // Once readable again, publishing succeeds as `same bytes` keeping original metadata.
+            let retry_perm = rig.run_with_shell(
+                shell_bin,
+                &c_perm,
+                Some(&rig.bin),
+                &[],
+                &["reproduce", alt_manifest.to_str().unwrap()],
+            );
+            assert!(
+                retry_perm.status.success(),
+                "[{label}] retry after restoring permissions failed: {}",
+                String::from_utf8_lossy(&retry_perm.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&retry_perm.stdout)
+                    .contains(&format!("same bytes as snapshot {}", ids[0]))
+            );
+            assert_eq!(
+                std::fs::read_to_string(snap_perm.join(MANIFEST_NAME)).unwrap(),
+                orig_perm_manifest
+            );
+            assert_rust_and_shell_verify_ok(rig, shell_bin, label, &c_perm.join("current"), &ids[0]);
+        } else {
+            std::fs::set_permissions(&perm_list, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn publication_selection_protocol_inconclusive_backup_and_https_precheck() {
         let rig = ShellRig::new("pub-protocol-inconclusive-https");
@@ -13114,6 +13613,9 @@ fi
                 &rig, shell_bin, label, &ids, &manifests,
             );
             run_pre_staging_manifest_capture_interruption_and_source_change(
+                &rig, shell_bin, label, &ids, &manifests,
+            );
+            run_recovery_acknowledgement_and_publish_inconclusive_regressions(
                 &rig, shell_bin, label, &ids, &manifests,
             );
         }

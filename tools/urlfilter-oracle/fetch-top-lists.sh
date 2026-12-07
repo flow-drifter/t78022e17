@@ -894,8 +894,12 @@ acquire_publish_locks() { # display-snaps
 
 # Restores `./current` to `prev-target` (or unlinks only `expected-id` if none existed) only
 # when `./current` still holds our exact symlink inode `expected-id`. Used when an external
-# uncooperative actor replaces `./snapshots` in the window between pre-`mv` coherence and `mv -T`,
-# so a newer `./current` installed by another actor is never overwritten.
+# uncooperative actor replaces `./snapshots` in the window between pre-`mv` coherence and `mv -T`.
+# Cooperative publishers serialize on `flock -x 7`; against a simultaneous non-locking writer
+# mutating `./current` directly, POSIX offers no atomic compare-and-swap `rename(2)` or
+# `unlink(2)` conditioned on the destination symlink's inode, so the pre-operation inode checks
+# avoid overwriting an already-observed newer `./current` rather than making rollback atomic
+# against uncooperative `./current` writers.
 rollback_detached_current_switch() { # expected-inode prev-kind prev-target tmp-link new-target
 	rdcs_new_id="$1"; rdcs_prev_kind="$2"; rdcs_prev_target="$3"; rdcs_tmp="$4"
 	rdcs_new_target="$5"
@@ -906,19 +910,50 @@ rollback_detached_current_switch() { # expected-inode prev-kind prev-target tmp-
 		return 0
 		;;
 	link)
-		# Avoid downgrading a verified repair target back to an absent old `.hold.*` from the
-		# detached `snapshots/` inode.
+		# Avoid downgrading a verified repair target back to an absent or damaged `.hold.*`
+		# in the replacement `snapshots/` directory, and bind the keep decision to the exact
+		# verified directory inode after `verify_dir` finishes.
 		case "$rdcs_prev_target" in
 		"$SNAPSHOTS_DIR"/.hold.*)
 			rdcs_named_id=${rdcs_new_target#"$SNAPSHOTS_DIR"/}
-			if [ ! -e "./$rdcs_prev_target" ] && [ "$rdcs_new_target" = "$SNAPSHOTS_DIR/$rdcs_named_id" ] &&
-				is_hex_len "$rdcs_named_id" 16 && [ ! -L "./$SNAPSHOTS_DIR" ] &&
-				( verify_dir "./$rdcs_new_target" "$rdcs_named_id" ) >/dev/null 2>&1; then
-				return 1
+			rdcs_hold_rest=${rdcs_prev_target#"$SNAPSHOTS_DIR"/.hold.}
+			rdcs_hold_id=${rdcs_hold_rest%%.*}
+			rdcs_hold_valid=0
+			case "$rdcs_hold_rest" in
+			*/*) ;;
+			*.*)
+				if is_hex_len "$rdcs_hold_id" 16 && [ ! -L "./$SNAPSHOTS_DIR" ]; then
+					rdcs_h_snaps_id=$(stat_id "./$SNAPSHOTS_DIR" || true)
+					rdcs_h_dir_id=$(stat_id "./$rdcs_prev_target" || true)
+					if [ -n "$rdcs_h_snaps_id" ] && [ -n "$rdcs_h_dir_id" ] &&
+						( verify_dir "./$rdcs_prev_target" "$rdcs_hold_id" "" "$rdcs_h_dir_id" ) >/dev/null 2>&1 &&
+						[ ! -L "./$SNAPSHOTS_DIR" ] &&
+						[ "$(stat_id "./$SNAPSHOTS_DIR" || true)" = "$rdcs_h_snaps_id" ] &&
+						[ "$(stat_id "./$rdcs_prev_target" || true)" = "$rdcs_h_dir_id" ]; then
+						rdcs_hold_valid=1
+					fi
+				fi
+				;;
+			*) ;;
+			esac
+			if [ "$rdcs_hold_valid" -eq 0 ] && [ "$rdcs_new_target" = "$SNAPSHOTS_DIR/$rdcs_named_id" ] &&
+				is_hex_len "$rdcs_named_id" 16 && [ ! -L "./$SNAPSHOTS_DIR" ]; then
+				rdcs_snaps_id=$(stat_id "./$SNAPSHOTS_DIR" || true)
+				rdcs_target_id=$(stat_id "./$rdcs_new_target" || true)
+				if [ -n "$rdcs_snaps_id" ] && [ -n "$rdcs_target_id" ] &&
+					( verify_dir "./$rdcs_new_target" "$rdcs_named_id" "" "$rdcs_target_id" ) >/dev/null 2>&1 &&
+					[ ! -L "./$SNAPSHOTS_DIR" ] &&
+					[ "$(stat_id "./$SNAPSHOTS_DIR" || true)" = "$rdcs_snaps_id" ] &&
+					[ "$(stat_id "./$rdcs_new_target" || true)" = "$rdcs_target_id" ] &&
+					[ "$(stat_id "./$CURRENT_LINK" || true)" = "$rdcs_new_id" ] &&
+					[ "$(stat -L -c "$STAT_ID_FMT" -- "./$CURRENT_LINK" 2>/dev/null || true)" = "$rdcs_target_id" ]; then
+					return 1
+				fi
 			fi
 			;;
 		*) ;;
 		esac
+		[ "$(stat_id "./$CURRENT_LINK" || true)" = "$rdcs_new_id" ] || return 0
 		if [ -L "$rdcs_tmp" ]; then
 			rm -f -- "$rdcs_tmp" || return 1
 		elif [ -e "$rdcs_tmp" ]; then
@@ -945,12 +980,13 @@ rollback_detached_current_switch() { # expected-inode prev-kind prev-target tmp-
 # Atomically updates `./current` inside the pinned original cache root (CWD = FD 7, holding
 # exclusive FD 7 + FD 9 locks). Cooperative competing publishers sharing FD 7 are strictly
 # serialized by `flock -x 7`, so a replaced publisher fails closed before touching `./current`.
-# Because POSIX provides no cross-entry atomic rename coupling `./snapshots` and `./current`
-# against external non-locking actors, we verify root-to-snapshots coherence both before and
+# Because POSIX provides neither a cross-entry atomic rename coupling `./snapshots` and `./current`
+# nor a compare-and-swap `rename(2)`/`unlink(2)` conditioned on `./current`'s inode against
+# simultaneous non-locking actors, we verify root-to-snapshots coherence both before and
 # immediately after `mv -T`: if an external rename detached `./snapshots` in that window, we
-# leave any newer `./current` untouched and otherwise roll back our exact symlink inode to the
-# prior selection before failing closed. Sets `current_switch_committed=1` iff `./current`
-# remains at our exact symlink inode.
+# avoid overwriting any already-observed newer `./current` and otherwise roll back our exact
+# symlink inode to the prior selection before failing closed. Sets `current_switch_committed=1`
+# iff `./current` remains at our exact symlink inode.
 switch_current_coherent() { # rel-target display-snaps
 	scc_rel="$1"; scc_display="$2"
 	current_switch_committed=0
@@ -1285,8 +1321,9 @@ recover_dangling_current_locked() { # [out-manifest] [required-id] [display-snap
 		fi
 		rdcl_pvb_rc=0
 		promote_verified_backup_locked "$rdcl_src_rel" "$rdcl_target_id" "$rdcl_out_manifest" "$rdcl_display" "$rdcl_name" "$rdcl_require_https" || rdcl_pvb_rc=$?
-		check_root_snapshots_coherent "$rdcl_display" || return 1
 		if [ "$rdcl_pvb_rc" -eq 0 ]; then
+			err "recovered dangling snapshot $rdcl_target_id from backup $rdcl_name in $rdcl_display"
+			check_root_snapshots_coherent "$rdcl_display" || return 1
 			(
 				clear_staging_vars
 				clear_recovery_staging_vars
@@ -1299,11 +1336,16 @@ recover_dangling_current_locked() { # [out-manifest] [required-id] [display-snap
 				detach_and_remove_snapshot_dir "." "$rdcl_name" || exit 1
 				reclaim_interrupted_recovery_staging_locked "$rdcl_display" || exit 1
 				trap - EXIT
-			) || return 1
+			) || {
+				err "recovered snapshot $rdcl_target_id before backup cleanup failed; retry to finish cleanup"
+				return 1
+			}
 			check_root_snapshots_coherent "$rdcl_display" || return 1
 			recovered_snapshot_id="$rdcl_target_id"
 			return 0
-		elif [ "$rdcl_pvb_rc" -eq 2 ]; then
+		fi
+		check_root_snapshots_coherent "$rdcl_display" || return 1
+		if [ "$rdcl_pvb_rc" -eq 2 ]; then
 			return 1
 		fi
 	done <<-EOF
@@ -2183,10 +2225,19 @@ publish() { # staging-dir [expected-id] [required-id]
 
 	pub_install_res=$(
 		enter_locked_snapshots_fd9 "$pub_snaps_display" || exit 1
-		if [ -d "./$pub_id" ] && [ ! -L "./$pub_id" ] && ( verify_dir "./$pub_id" "$pub_id" ) >/dev/null 2>&1; then
-			touch -- "./$pub_id" || exit 1
-			rm -rf -- "./$pub_staging_name" || exit 1
-			printf 'same\n'
+		if [ -d "./$pub_id" ] && [ ! -L "./$pub_id" ]; then
+			pub_vd_rc=0
+			( verify_dir "./$pub_id" "$pub_id" ) >/dev/null 2>&1 || pub_vd_rc=$?
+			if [ "$pub_vd_rc" -eq 0 ]; then
+				touch -- "./$pub_id" || exit 1
+				rm -rf -- "./$pub_staging_name" || exit 1
+				printf 'same\n'
+			elif [ "$pub_vd_rc" -eq 1 ]; then
+				pub_d_id=$(stat -L -c "$STAT_ID_FMT" -- "./$pub_id" 2>/dev/null || true)
+				printf 'damaged\t%s\n' "$pub_d_id"
+			else
+				die "could not verify existing snapshot $pub_id; preserving existing directory"
+			fi
 		elif [ -e "./$pub_id" ] || [ -L "./$pub_id" ]; then
 			pub_d_id=$(stat -L -c "$STAT_ID_FMT" -- "./$pub_id" 2>/dev/null || true)
 			printf 'damaged\t%s\n' "$pub_d_id"
@@ -3015,6 +3066,7 @@ reproduce() { # manifest
 	absolutize_path_to "$rep_dir_arg" || exit 1
 	rep_dir_abs="$abs_path"
 	rep_promoted_id=""
+	rep_recovered_id=""
 	rep_required_id=""
 	rep_recover_lock=""
 	if [ ! -e "$rep_arg" ]; then
@@ -3029,6 +3081,9 @@ reproduce() { # manifest
 				captured_manifest_id=$(stat_id "$captured_manifest" || true)
 				trap cleanup_work EXIT
 				recover_dangling_current "$rep_recover_root" "$captured_manifest" "$rep_required_id" 1 || exit 1
+				if [ -n "$recovered_snapshot_id" ]; then
+					rep_recovered_id="$recovered_snapshot_id"
+				fi
 				if [ "$recovered_snapshot_id" = "$rep_required_id" ]; then
 					rep_promoted_id="$recovered_snapshot_id"
 				else
@@ -3039,6 +3094,9 @@ reproduce() { # manifest
 			elif explicit_missing_snapshot_id "$rep_arg" "$rep_recover_lock"; then
 				rep_required_id="$requested_dangling_id"
 				recover_dangling_current "$rep_recover_root" "" "$rep_required_id" 1 || exit 1
+				if [ -n "$recovered_snapshot_id" ]; then
+					rep_recovered_id="$recovered_snapshot_id"
+				fi
 			fi
 		fi
 	fi
@@ -3124,7 +3182,12 @@ reproduce() { # manifest
 		while IFS= read -r rep_line || [ -n "$rep_line" ]; do
 			[ -n "$rep_line" ] || continue
 			split_manifest_row "$rep_line" || die "bad manifest row in $rep_arg: $rep_line"
-			get "$row_url" "./$row_name" || exit 1
+			if ! get "$row_url" "./$row_name"; then
+				if [ -n "$rep_recovered_id" ]; then
+					err "download failed for $row_name after recovering dangling snapshot $rep_recovered_id"
+				fi
+				exit 1
+			fi
 			stream_sha_and_bytes "./$row_name" || die "could not hash $row_name"
 			rep_actual_sum="$stream_sha"
 			rep_actual_bytes="$stream_bytes"
@@ -3138,7 +3201,12 @@ reproduce() { # manifest
 		done <<-EOF
 			$rep_manifest_rows
 		EOF
-		[ "$rep_moved" -eq 0 ] || die "not reproducible: a list changed upstream or did not match the manifest (the previous snapshot stays current)"
+		if [ "$rep_moved" -ne 0 ]; then
+			if [ -n "$rep_recovered_id" ]; then
+				die "not reproducible: a list changed upstream or did not match the manifest (recovered dangling snapshot $rep_recovered_id before download; no new snapshot was selected)"
+			fi
+			die "not reproducible: a list changed upstream or did not match the manifest (the previous snapshot stays current)"
+		fi
 		cat < "$captured_manifest" > "./$MANIFEST_NAME"
 	) || exit 1
 	remove_owned_file "$captured_manifest" "$captured_manifest_id"
