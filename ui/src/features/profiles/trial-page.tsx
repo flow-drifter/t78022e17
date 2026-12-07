@@ -209,29 +209,33 @@ function ConflictBanners({
   );
 }
 
-/** The decision (journey 5): keep observing, stop, or enforce for the whole profile. */
-function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId: string; onTrial: boolean }) {
-  const id = profile.id ?? "";
+function computeConflictFlags(
+  pendingConflict: PendingProfileConflict | null,
+  lastReadOrder: number,
+  reloadingNow: boolean,
+  fetching: boolean,
+) {
+  const unresolvedConflict = pendingConflict !== null && lastReadOrder <= pendingConflict.conflictAt;
+  const reloading = reloadingNow || (unresolvedConflict && fetching);
+  const conflictFailed = unresolvedConflict && !reloading;
+  return { unresolvedConflict, reloading, conflictFailed };
+}
+
+function useProfileConflictGuard(id: string, fresh: ReturnType<typeof useEntity<"profiles">>) {
   const qc = useQueryClient();
-  const save = useSaveEntity("profiles");
-  const fresh = useEntity("profiles", id);
-  const edges = useEdgeStatuses();
-  // The edges' statuses as last read, for a write that runs after the page read them.
-  const latestEdges = React.useRef(edges);
-  React.useEffect(() => {
-    latestEdges.current = edges;
-  });
-  const { reach, failed } = useReach(id);
-  const action = useOutcome();
-  const [asking, setAsking] = React.useState<"enforce" | "stop" | null>(null);
   // The profile changed between this page's read and the confirmation: a per-profile guard waits
   // across remounts, cached navigation, and cache GC until a GET of this profile that STARTED
   // strictly after the conflict succeeds.
   const pendingConflict = useProfileConflict(id);
   const lastReadOrder = latestEntityReadOrder(qc, "profiles", id);
-  const unresolvedConflict = pendingConflict !== null && lastReadOrder <= pendingConflict.conflictAt;
   const [reloadingNow, setReloadingNow] = React.useState(false);
   const [reloaded, setReloaded] = React.useState(false);
+  const { unresolvedConflict, reloading, conflictFailed } = computeConflictFlags(
+    pendingConflict,
+    lastReadOrder,
+    reloadingNow,
+    fresh.isFetching,
+  );
   const [sawUnresolved, setSawUnresolved] = React.useState(unresolvedConflict);
   if (unresolvedConflict && !sawUnresolved) setSawUnresolved(true);
   if (!unresolvedConflict && sawUnresolved) {
@@ -244,87 +248,116 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
     }
   }, [pendingConflict, unresolvedConflict, qc, id]);
 
-  const reload = async () => {
-    const conflictAt = pendingConflict?.conflictAt ?? nextOrder();
+  const recover = async (conflictAt: number): Promise<ProfileDef | null> => {
     setReloadingNow(true);
     try {
-      if (await rereadProfileAfterConflict({ qc, id, conflictAt, refetch: fresh.refetch })) setReloaded(true);
+      const freshProfile = await rereadProfileAfterConflict({ qc, id, conflictAt, refetch: fresh.refetch });
+      if (freshProfile) setReloaded(true);
+      return freshProfile;
     } finally {
       setReloadingNow(false);
     }
   };
+
+  const reload = () => recover(pendingConflict?.conflictAt ?? nextOrder());
+  const conflictError = fresh.error ?? pendingConflict?.error ?? new Error("The profile could not be read again.");
+  return { unresolvedConflict, reloadingNow, reloading, reloaded, setReloaded, conflictFailed, conflictError, recover, reload };
+}
+
+function trialActionCopy(what: "enforce" | "stop", bundleId: string) {
+  if (what === "enforce") {
+    return {
+      outcome: { doing: "Enforcing…", done: `${bundleId} now blocks for this profile`, failed: "Not enforced" },
+      followWhat: `${bundleId} enforced`,
+    };
+  }
+  return {
+    outcome: { doing: "Stopping the trial…", done: `The trial of ${bundleId} is stopped`, failed: "The trial was not stopped" },
+    followWhat: `Trial of ${bundleId} stopped`,
+  };
+}
+
+function reachSummary(reach: ReturnType<typeof useReach>["reach"], failed: boolean): string[] {
+  if (reach) return reachLines(reach);
+  return [failed ? "Who gets this profile could not be read." : "Who gets this profile is still being read."];
+}
+
+function offTrialNote(profile: ProfileDef, bundleId: string): string {
+  return (profile.block ?? []).includes(bundleId)
+    ? "This bundle is enforced in this profile now: it blocks. What is shown above is what its trial counted while it ran."
+    : "This bundle is not on trial in this profile now. What is shown above is what an earlier trial counted, while the query log still holds it.";
+}
+
+/** The decision (journey 5): keep observing, stop, or enforce for the whole profile. */
+function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId: string; onTrial: boolean }) {
+  const id = profile.id ?? "";
+  const save = useSaveEntity("profiles");
+  const fresh = useEntity("profiles", id);
+  const edges = useEdgeStatuses();
+  // The edges' statuses as last read, for a write that runs after the page read them.
+  const latestEdges = React.useRef(edges);
+  React.useEffect(() => {
+    latestEdges.current = edges;
+  });
+  const { reach, failed } = useReach(id);
+  const action = useOutcome();
+  const [asking, setAsking] = React.useState<"enforce" | "stop" | null>(null);
+  const guard = useProfileConflictGuard(id, fresh);
+
   const run = async (what: "enforce" | "stop") => {
     const next = what === "enforce" ? enforceTrial(profile, bundleId) : stopTrial(profile, bundleId);
     if (!next) return;
+    const copy = trialActionCopy(what, bundleId);
     const key = profileFollowKey(id);
     const followId = reserveFollow(key);
     let baseline = configBaseline(latestEdges.current);
     let since = Date.now();
-    setReloaded(false);
-    const conflictAt = await action.run(
-      what === "enforce"
-        ? { doing: "Enforcing…", done: `${bundleId} now blocks for this profile`, failed: "Not enforced" }
-        : { doing: "Stopping the trial…", done: `The trial of ${bundleId} is stopped`, failed: "The trial was not stopped" },
-      async () => {
-        try {
-          // Sent only while the profile is still the one this page showed: never merged here.
-          // Read in the profile's turn of the write queue, with its intent (#71): the bundles
-          // moved, its behaviour as it sets it now, nothing it inherits.
-          const compose = async () => {
-            const now = await getProfileResolved(id);
-            if (!deepEqual(now.effective, profile)) throw new StaleEntity(now.effective);
-            // Capture the edge baseline as each write goes, a retried one included.
-            baseline = configBaseline(latestEdges.current);
-            since = Date.now();
-            return { body: intentOf(next, now.stored), revision: now.revision };
-          };
-          const outcome = await save.mutateAsync({ id, body: next, compose });
-          const effects = extractEffects(outcome);
-          startFollow(
-            key,
-            { what: what === "enforce" ? `${bundleId} enforced` : `Trial of ${bundleId} stopped`, since, acceptedAt: Date.now(), baseline, effects },
-            followId,
-          );
-          return null;
-        } catch (e) {
-          endFollow(key, followId);
-          const at = conflictOrderOf(e);
-          if (at !== null) return at;
-          throw e;
-        }
-      },
-    );
+    guard.setReloaded(false);
+    const conflictAt = await action.run(copy.outcome, async () => {
+      try {
+        // Sent only while the profile is still the one this page showed: never merged here.
+        // Read in the profile's turn of the write queue, with its intent (#71): the bundles
+        // moved, its behaviour as it sets it now, nothing it inherits.
+        const compose = async () => {
+          const now = await getProfileResolved(id);
+          if (!deepEqual(now.effective, profile)) throw new StaleEntity(now.effective);
+          // Capture the edge baseline as each write goes, a retried one included.
+          baseline = configBaseline(latestEdges.current);
+          since = Date.now();
+          return { body: intentOf(next, now.stored), revision: now.revision };
+        };
+        const outcome = await save.mutateAsync({ id, body: next, compose });
+        const effects = extractEffects(outcome);
+        startFollow(key, { what: copy.followWhat, since, acceptedAt: Date.now(), baseline, effects }, followId);
+        return null;
+      } catch (e) {
+        endFollow(key, followId);
+        const at = conflictOrderOf(e);
+        if (at !== null) return at;
+        throw e;
+      }
+    });
     if (typeof conflictAt !== "number") return;
     // Changed elsewhere since this page read it: nothing was saved. Require a successful fresh read
     // started strictly after `conflictAt` before asking again.
     action.clear();
-    setReloadingNow(true);
-    try {
-      const freshProfile = await rereadProfileAfterConflict({ qc, id, conflictAt, refetch: fresh.refetch });
-      if (freshProfile) {
-        setReloaded(true);
-        if ((freshProfile.trial_bundles ?? []).includes(bundleId)) setAsking(what);
-      }
-    } finally {
-      setReloadingNow(false);
-    }
+    const freshProfile = await guard.recover(conflictAt);
+    if (freshProfile && (freshProfile.trial_bundles ?? []).includes(bundleId)) setAsking(what);
   };
-  const reloading = reloadingNow || (unresolvedConflict && fresh.isFetching);
-  const conflictFailed = unresolvedConflict && !reloading;
-  const conflictError = fresh.error ?? pendingConflict?.error ?? new Error("The profile could not be read again.");
-  const blocked = action.busy || unresolvedConflict || reloadingNow;
-  if (asking !== null && (blocked || !onTrial)) setAsking(null);
-  const changedNote = reloaded ? "The profile was changed elsewhere after this page read it, so nothing was saved. It has been read again, and this asks again for the profile as it is now. " : "";
-  const who = reach ? reachLines(reach) : [failed ? "Who gets this profile could not be read." : "Who gets this profile is still being read."];
+  const blocked = action.busy || guard.unresolvedConflict || guard.reloadingNow;
+  const canAsk = onTrial && !blocked;
+  if (asking !== null && !canAsk) setAsking(null);
+  const changedNote = guard.reloaded ? "The profile was changed elsewhere after this page read it, so nothing was saved. It has been read again, and this asks again for the profile as it is now. " : "";
+  const who = reachSummary(reach, failed);
+  const profileLabel = profile.name || id;
+  const handleOpenChange = (open: boolean) => {
+    if (!open) setAsking(null);
+  };
   return (
     <Panel title="Decide" description="A trial runs until you stop it or enforce the bundle. Nothing here changes a reply until you confirm.">
       <div className="space-y-3">
         {!onTrial ? (
-          <Explain>
-            {(profile.block ?? []).includes(bundleId)
-              ? "This bundle is enforced in this profile now: it blocks. What is shown above is what its trial counted while it ran."
-              : "This bundle is not on trial in this profile now. What is shown above is what an earlier trial counted, while the query log still holds it."}
-          </Explain>
+          <Explain>{offTrialNote(profile, bundleId)}</Explain>
         ) : (
           <>
             <ul className="list-disc space-y-1 pl-5 text-body">
@@ -340,13 +373,13 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
             </ul>
             <p className="text-small text-muted-foreground">{who.join(" ")}</p>
             <ConflictBanners
-              reloading={reloading}
-              reloaded={reloaded}
-              unresolvedConflict={unresolvedConflict}
-              conflictFailed={conflictFailed}
-              conflictError={conflictError}
+              reloading={guard.reloading}
+              reloaded={guard.reloaded}
+              unresolvedConflict={guard.unresolvedConflict}
+              conflictFailed={guard.conflictFailed}
+              conflictError={guard.conflictError}
               fetching={fresh.isFetching}
-              onReload={() => void reload()}
+              onReload={() => void guard.reload()}
             />
             <div className="flex flex-wrap gap-2">
               <Button type="button" onClick={() => setAsking("enforce")} disabled={blocked}>
@@ -372,9 +405,9 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
         </p>
       </div>
       <ConfirmImpact
-        open={asking === "enforce" && onTrial && !blocked}
-        onOpenChange={(o) => !o && setAsking(null)}
-        title={`Enforce ${bundleId} for the whole profile ${profile.name || id}?`}
+        open={canAsk && asking === "enforce"}
+        onOpenChange={handleOpenChange}
+        title={`Enforce ${bundleId} for the whole profile ${profileLabel}?`}
         effect={`${changedNote}The bundle leaves the trial list and joins the end of the block list. Names it matches are blocked for every device that gets this profile, once the edges apply the change. ${endpointLine(reach?.endpoint)}`}
         consumers={reachConsumers(reach, failed, "names the bundle matches are blocked")}
         none="No client entry assigns this profile and no seen device gets it by the default."
@@ -385,9 +418,9 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
         }}
       />
       <ConfirmImpact
-        open={asking === "stop" && onTrial && !blocked}
-        onOpenChange={(o) => !o && setAsking(null)}
-        title={`Stop the trial of ${bundleId} in ${profile.name || id}?`}
+        open={canAsk && asking === "stop"}
+        onOpenChange={handleOpenChange}
+        title={`Stop the trial of ${bundleId} in ${profileLabel}?`}
         effect={`${changedNote}Core stops checking this profile's queries against the bundle. The results counted so far stay until the query log's retention removes them. A trial started again later counts from then; it does not look back.`}
         consumers={{ state: "known", items: [] }}
         none="No device is affected: a trial changes no reply, and neither does stopping it."
