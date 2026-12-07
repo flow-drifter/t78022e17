@@ -3134,4 +3134,46 @@ describe("client draft impact preview (edge selection rules)", () => {
     expect(sameSlots.filter((s) => s.rangeOnly)).toHaveLength(1);
     expect(sameSlots).toHaveLength(2);
   });
+
+  it("includes added after-side known-MAC slots in collectTransitionEvalSlots, evaluateClientDraft, and evaluateEntryChangeWithSubject", () => {
+    const macA = "02:aa:bb:cc:dd:d5";
+    const macB = "02:aa:bb:cc:dd:d6";
+    const netList: NetworkDef[] = [{ id: "only-b", name: "OnlyB", entries: [macB], system: false }];
+    const profList: ProfileDef[] = [{ id: "p-b", admitted_sources: [{ network: "only-b" }] }];
+    const savedRadio = client("radio", { macs: [macA], source_ips: [], profile: "p-b", position: 0 });
+    const draftRadio = { ...savedRadio, macs: [macB] };
+    const radioDev = device("radio", {
+      mac: macA,
+      macs: [macA],
+      addresses: ["10.21.0.5"],
+      configured: { profile: null, reason: "none", client: null },
+    });
+
+    const slots = collectTransitionEvalSlots(radioDev, compileClients([savedRadio]), compileClients([draftRadio]));
+    expect(slots.map((s) => s.slotLabel)).toEqual([macA, macB]);
+
+    const impact = evaluateClientDraft(draftRadio, savedRadio, [savedRadio], [radioDev], null, {
+      profiles: profList,
+      networks: netList,
+    });
+    expect(impact.lost.map((x) => x.addresses.map((a) => a.address))).toEqual([[macA]]);
+    expect(impact.named.map((x) => x.addresses.map((a) => [a.address, a.outcome.source, a.outcome.profileId]))).toEqual([
+      [[macB, "client", "p-b"]],
+    ]);
+
+    const entryEval = evaluateEntryChangeWithSubject(
+      savedRadio,
+      draftRadio,
+      [savedRadio],
+      [radioDev],
+      null,
+      { profiles: profList, networks: netList },
+      radioDev,
+    );
+    expect(entryEval.changes).toHaveLength(1);
+    expect(entryEval.changes[0]?.addresses.map((a) => [a.address, a.before.source, a.after.source, a.after.profileId])).toEqual([
+      [macA, "none", "none", null],
+      [macB, "none", "client", "p-b"],
+    ]);
+  });
 });

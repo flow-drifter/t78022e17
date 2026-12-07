@@ -92,6 +92,8 @@ export interface ProfileChoice {
     macUnknown?: boolean;
     /** For `mac_or_shadowed_range`: true when the range path stopped at an unread admission rather than refusing. */
     altUnknown?: boolean;
+    /** For `partial_macs`: true when non-matched owned MACs depend on unread networks rather than being definitely denied. */
+    otherMacsUnknown?: boolean;
   };
   /**
    * Set when a hidden MAC from this historical query could now be listed on another client entry
@@ -134,6 +136,8 @@ export interface ProfileChoice {
   feasibleProfiles?: string[];
   /** True when an admission check on a feasible path returned `unknown`, preventing a definite difference claim. */
   hasUnknownFeasibleProfile?: boolean;
+  /** True when the primary MAC path stopped on an unread admission rather than confirming refusal. */
+  macPathUnknown?: boolean;
 }
 
 type CandidateCheckResult =
@@ -1198,6 +1202,7 @@ function finishDependsOnMacHiddenChoice(
     out.possibleMacOverrides = filteredOverrides;
   }
   if (hasUnknownFeasible) out.hasUnknownFeasibleProfile = true;
+  if (choice.profileId === null && !choice.dependsOnMac && ownMacReach.hasUnknown) out.macPathUnknown = true;
   return out;
 }
 
@@ -1438,6 +1443,7 @@ function buildHistoricalFallbackResult(
     out.alternateMacAttribution = otherMacs.altMacAttr;
   }
   if (hasUnknownFeasible) out.hasUnknownFeasibleProfile = true;
+  if (choice.profileId === null && !choice.dependsOnMac && ownMacReach.hasUnknown) out.macPathUnknown = true;
   return out;
 }
 
@@ -1511,7 +1517,12 @@ function evalShadowedPathDefault(
       profileId: null,
       through: { kind: "none" },
       passedOver: pathPassed,
-      dependsOnMac: { profile: env.defaultProfile, entry: dependsEntry, reason: a.reason },
+      dependsOnMac: {
+        profile: env.defaultProfile,
+        entry: dependsEntry,
+        reason: a.reason,
+        ...(a.hasUnknownNetworks && a.reason === "partial_macs" ? { otherMacsUnknown: true } : {}),
+      },
       ...(a.hasUnknownNetworks ? { hasUnknownFeasibleProfile: true } : {}),
     };
   }
@@ -1530,7 +1541,12 @@ function outcomeFromTryResult(
     profileId: null,
     through: { kind: "none" },
     passedOver: pathPassed,
-    dependsOnMac: { profile: t.dependsOnMac, entry: dependsEntry, reason: t.reason },
+    dependsOnMac: {
+      profile: t.dependsOnMac,
+      entry: dependsEntry,
+      reason: t.reason,
+      ...(t.hasUnknownNetworks && t.reason === "partial_macs" ? { otherMacsUnknown: true } : {}),
+    },
     ...(t.hasUnknownNetworks ? { hasUnknownFeasibleProfile: true } : {}),
   };
 }
@@ -1784,7 +1800,12 @@ function chooseDefaultChoice(env: ChooserEnv, passedOver: PassedOver[]): Profile
       profileId: null,
       through: { kind: "none" },
       passedOver,
-      dependsOnMac: { profile: env.defaultProfile, entry: env.dependsEntryName, reason: a.reason },
+      dependsOnMac: {
+        profile: env.defaultProfile,
+        entry: env.dependsEntryName,
+        reason: a.reason,
+        ...(a.hasUnknownNetworks && a.reason === "partial_macs" ? { otherMacsUnknown: true } : {}),
+      },
       ...(a.hasUnknownNetworks ? { hasUnknownFeasibleProfile: true } : {}),
     });
   }

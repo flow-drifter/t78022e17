@@ -152,10 +152,15 @@ function IdentityClientEntry({
 }
 
 function describeVariationSlotOutcome(o: SelectionOutcome): React.ReactNode {
-  if (o.source === "client" && o.profileId && o.profileClient) {
+  if (o.source === "client" && o.profileId) {
     return (
       <>
-        profile <ProfileLink id={o.profileId} /> (from <ClientLink name={o.profileClient.entry.name ?? ""} />)
+        profile <ProfileLink id={o.profileId} />
+        {o.profileClient && (
+          <>
+            {" "}(from <ClientLink name={o.profileClient.entry.name ?? ""} />)
+          </>
+        )}
       </>
     );
   }

@@ -4517,5 +4517,52 @@ describe("device identity naming vs protection supplier and default-fallback rea
     );
     expect(unresProtPanel.textContent).not.toContain("No client entry names this device");
     vUnres.unmount();
+
+    // 5) Multi-slot variation renders core's verified client profile even when its supplier is missing from /clients.
+    const macV1 = "02:aa:bb:cc:dd:e4";
+    const macV2 = "02:aa:bb:cc:dd:e5";
+    const multiUnresDev = mkSeen("radio-v", {
+      name: "radio-v",
+      client: "radio-v",
+      mac: macV1,
+      macs: [macV1, macV2],
+      addresses: ["10.18.0.5"],
+      configured: { profile: "p1", reason: "client_range", client: "missing-sup" },
+    });
+    core([
+      { method: "GET", path: "/settings", body: noDefSettings },
+      { method: "GET", path: "/devices", body: { items: [multiUnresDev], next_cursor: null, total: 1, complete: true } },
+      {
+        method: "GET",
+        path: "/clients",
+        pure: true,
+        body: { items: [{ name: "radio-v", macs: [macV1, macV2], source_ips: [], profile: "p-unread", tags: [], position: 0 }], next_cursor: null },
+      },
+      { method: "GET", path: "/profiles", body: { items: [defaultProf, P1, pUnread], next_cursor: null } },
+      { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
+      {
+        method: "GET",
+        path: "/devices/radio-v/protection",
+        body: {
+          device: "radio-v",
+          client: "radio-v",
+          configured: { profile: "p1", reason: "client_range", client: "missing-sup" },
+          observed: [],
+          complete: true,
+          range: protRange,
+        },
+      },
+    ]);
+    const vMultiUnres = renderApp("/devices/radio-v");
+    const multiUnresPanel = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+    await waitFor(
+      () =>
+        expect(multiUnresPanel).toHaveTextContent(
+          `Selection varies by MAC address: ${macV1} gets profile p1; ${macV2} gets not known yet (networks unread).`,
+        ),
+      T,
+    );
+    expect(multiUnresPanel.textContent).not.toContain(`${macV1} gets no profile (refused)`);
+    vMultiUnres.unmount();
   });
 });

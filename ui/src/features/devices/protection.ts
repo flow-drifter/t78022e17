@@ -5167,6 +5167,39 @@ function rangeOnlySlotKey(slot: DeviceEvalSlot): string {
   return slot.ipLabel !== null ? `ip:${slot.ipLabel}` : `ranges:${uncoveredRangesKey(slot.uncoveredRanges)}`;
 }
 
+function knownMacSlotKey(slot: DeviceEvalSlot): string {
+  return `${slot.mac ?? ""}\0${slot.ipLabel ?? ""}`;
+}
+
+function transitionSlotLabel(slot: DeviceEvalSlot, multiMacAxis: boolean, multiIp: boolean): string | null {
+  if (slot.rangeOnly || (slot.mac === null && multiMacAxis)) {
+    return multiIp && slot.ipLabel !== null ? `without MAC at ${slot.ipLabel}` : "without MAC";
+  }
+  if (!multiMacAxis) return slot.ipLabel;
+  if (multiIp && slot.ipLabel !== null) return `${slot.mac} at ${slot.ipLabel}`;
+  return slot.mac;
+}
+
+function isKnownMacSlot(slot: DeviceEvalSlot): boolean {
+  return !slot.rangeOnly && slot.mac !== null;
+}
+
+function isMacLessRangeSlot(slot: DeviceEvalSlot): boolean {
+  return Boolean(slot.rangeOnly) || (slot.mac === null && slot.allowUnconfiguredMac && slot.ipLabel !== null);
+}
+
+function relabelTransitionSlots(combined: readonly DeviceEvalSlot[]): DeviceEvalSlot[] {
+  const distinctMacs = new Set(combined.filter(isKnownMacSlot).map((s) => s.mac));
+  const hasRangeOnly = combined.some((s) => Boolean(s.rangeOnly) || s.mac === null);
+  const multiMacAxis = distinctMacs.size > 1 || (distinctMacs.size > 0 && hasRangeOnly);
+  const distinctIps = new Set(combined.map((s) => s.ipLabel).filter((l): l is string => l !== null));
+  const multiIp = distinctIps.size > 1;
+  return combined.map((s) => {
+    const label = transitionSlotLabel(s, multiMacAxis, multiIp);
+    return label === s.slotLabel ? s : { ...s, slotLabel: label };
+  });
+}
+
 export function collectTransitionEvalSlots(
   device: SeenDevice,
   beforeCompiled: CompiledClients,
@@ -5174,18 +5207,12 @@ export function collectTransitionEvalSlots(
 ): DeviceEvalSlot[] {
   const beforeRes = deviceEvalSlots(device, beforeCompiled);
   const afterRes = deviceEvalSlots(device, afterCompiled);
-  const existingRangeOnlyKeys = new Set(
-    beforeRes.slots.filter((s) => s.rangeOnly).map(rangeOnlySlotKey),
-  );
-  const addedRangeOnly = afterRes.slots.filter((s) => s.rangeOnly && !existingRangeOnlyKeys.has(rangeOnlySlotKey(s)));
-  if (addedRangeOnly.length === 0) return beforeRes.slots;
-  const multiIp = beforeRes.slots.some((s) => s.ipLabel !== null) && new Set(beforeRes.slots.map((s) => s.ipLabel)).size > 1;
-  const relabeledBefore = beforeRes.slots.map((s) => {
-    if (s.rangeOnly || !s.mac) return s;
-    const label = multiIp && s.ipLabel ? `${s.mac} at ${s.ipLabel}` : s.mac;
-    return label === s.slotLabel ? s : { ...s, slotLabel: label };
-  });
-  return [...relabeledBefore, ...addedRangeOnly];
+  const existingRangeOnlyKeys = new Set(beforeRes.slots.filter(isMacLessRangeSlot).map(rangeOnlySlotKey));
+  const existingMacKeys = new Set(beforeRes.slots.filter(isKnownMacSlot).map(knownMacSlotKey));
+  const addedMacSlots = afterRes.slots.filter((s) => isKnownMacSlot(s) && !existingMacKeys.has(knownMacSlotKey(s)));
+  const addedRangeOnly = afterRes.slots.filter((s) => Boolean(s.rangeOnly) && !existingRangeOnlyKeys.has(rangeOnlySlotKey(s)));
+  if (addedMacSlots.length === 0 && addedRangeOnly.length === 0) return beforeRes.slots;
+  return relabelTransitionSlots([...beforeRes.slots, ...addedMacSlots, ...addedRangeOnly]);
 }
 
 export interface EntryAddressChange {

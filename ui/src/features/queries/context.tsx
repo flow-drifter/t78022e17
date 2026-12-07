@@ -574,6 +574,48 @@ function PartialMacOtherOutcomes({
   );
 }
 
+function PartialMacDependsBody({
+  dep,
+  now,
+  appliedProfile,
+  admittedNonMacOwnedOutcomes,
+  otherOwnedMacOutcomes,
+}: {
+  readonly dep: NonNullable<ChosenNow["dependsOnMac"]>;
+  readonly now: ChosenNow;
+  readonly appliedProfile: string;
+  readonly admittedNonMacOwnedOutcomes: readonly PathOutcome[];
+  readonly otherOwnedMacOutcomes: readonly PathOutcome[];
+}) {
+  return (
+    <>
+      {dep.otherMacsUnknown ? (
+        <>
+          Depends on the device&apos;s MAC, which the record does not hold: the profile <SafeText mono>{dep.profile}</SafeText> admits at least one MAC of the client entry{" "}
+          <SafeText mono>{dep.entry}</SafeText>, while admission for other MACs of <SafeText mono>{dep.entry}</SafeText> is not known yet (admission depends on unread network definitions).
+        </>
+      ) : (
+        <>
+          Depends on the device&apos;s MAC, which the record does not hold: the profile <SafeText mono>{dep.profile}</SafeText> admits some of the MACs of the client entry{" "}
+          <SafeText mono>{dep.entry}</SafeText>, not all.
+        </>
+      )}
+      {admittedNonMacOwnedOutcomes.length > 0 && (
+        <>
+          {" "}An admitted MAC of <SafeText mono>{dep.entry}</SafeText> gets{" "}
+          <DescribePathOutcomeList outcomes={admittedNonMacOwnedOutcomes} appliedProfile={appliedProfile} />.
+        </>
+      )}
+      <PartialMacOtherOutcomes
+        entry={dep.entry}
+        otherOwnedMacOutcomes={otherOwnedMacOutcomes}
+        rangeOutcomes={now.rangeOutcomes}
+        appliedProfile={appliedProfile}
+      />
+    </>
+  );
+}
+
 function DependsOnMacBody({
   now,
   appliedProfile,
@@ -646,22 +688,13 @@ function DependsOnMacBody({
     );
   }
   return (
-    <>
-      Depends on the device&apos;s MAC, which the record does not hold: the profile <SafeText mono>{dep.profile}</SafeText> admits some of the MACs of the client entry{" "}
-      <SafeText mono>{dep.entry}</SafeText>, not all.
-      {admittedNonMacOwnedOutcomes.length > 0 && (
-        <>
-          {" "}An admitted MAC of <SafeText mono>{dep.entry}</SafeText> gets{" "}
-          <DescribePathOutcomeList outcomes={admittedNonMacOwnedOutcomes} appliedProfile={appliedProfile} />.
-        </>
-      )}
-      <PartialMacOtherOutcomes
-        entry={dep.entry}
-        otherOwnedMacOutcomes={otherOwnedMacOutcomes}
-        rangeOutcomes={now.rangeOutcomes}
-        appliedProfile={appliedProfile}
-      />
-    </>
+    <PartialMacDependsBody
+      dep={dep}
+      now={now}
+      appliedProfile={appliedProfile}
+      admittedNonMacOwnedOutcomes={admittedNonMacOwnedOutcomes}
+      otherOwnedMacOutcomes={otherOwnedMacOutcomes}
+    />
   );
 }
 
@@ -776,16 +809,23 @@ function NoProfileWithOverridesFact({
 }) {
   if (now?.possibleRangeFallback) {
     const fb = now.possibleRangeFallback;
+    const macLead = now.macPathUnknown
+      ? "Profile by MAC entry is not known yet (admission depends on unread network definitions)"
+      : "No profile by MAC entry";
+    const overrideJoin = now.macPathUnknown
+      ? ", or if the device's MAC (not held by the record) is now "
+      : ", unless the device's MAC (not held by the record) is now ";
     return (
       <span>
-        No profile by MAC entry
+        {macLead}
         {(fb.dependsOnMac || fb.profile) && (
           <>
             {" "}— or, if the record was historically named by a source range without that MAC,{" "}
             <PossibleRangeFallbackOutcome fallback={fb} appliedProfile={appliedProfile} withSubject={false} />
           </>
         )}
-        , unless the device&apos;s MAC (not held by the record) is now <DescribeMacOverrides overrides={allMacOverrides} appliedProfile={appliedProfile} />.
+        {overrideJoin}
+        <DescribeMacOverrides overrides={allMacOverrides} appliedProfile={appliedProfile} />.
       </span>
     );
   }
@@ -814,7 +854,9 @@ function NoProfileClientListFact({
   if (now?.possibleRangeFallback && (now.possibleRangeFallback.profile || now.possibleRangeFallback.dependsOnMac)) {
     return (
       <span>
-        No profile by MAC entry, unless the record was historically named by a source range without that MAC, in which case{" "}
+        {now.macPathUnknown
+          ? "Profile by MAC entry is not known yet (admission depends on unread network definitions); if the record was historically named by a source range without that MAC, "
+          : "No profile by MAC entry, unless the record was historically named by a source range without that MAC, in which case "}
         <PossibleRangeFallbackOutcome fallback={now.possibleRangeFallback} appliedProfile={appliedProfile} withSubject />.
       </span>
     );
@@ -979,7 +1021,10 @@ function resolveWhyProfileState(
     networksData,
   );
   const fullyDecided = !now.hasUnknownFeasibleProfile;
-  const hasKnownPath = now.profileId !== null || now.dependsOnMac !== undefined;
+  const hasKnownRangeFallback = Boolean(
+    now.possibleRangeFallback && (now.possibleRangeFallback.profile || now.possibleRangeFallback.dependsOnMac),
+  );
+  const hasKnownPath = now.profileId !== null || now.dependsOnMac !== undefined || hasKnownRangeFallback;
   return {
     now,
     ready: networksData !== undefined || fullyDecided || hasKnownPath,
