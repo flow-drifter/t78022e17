@@ -1471,13 +1471,13 @@ mod tests {
         );
         // Earlier confirmed 64-entry chunks in the retry survive (`BATCH - 64` restored); only
         // the final timed-out 64-entry chunk and unsent batch 2 fail (`64 + BATCH`).
-        let chunk = crate::ipset::BATCH;
+        const CHUNK: usize = 64;
         assert_eq!(
             rep,
             RestoreReport {
-                restored: BATCH - chunk,
+                restored: BATCH - CHUNK,
                 skipped: 0,
-                failed: chunk + BATCH,
+                failed: CHUNK + BATCH,
                 clock_earlier: false,
             }
         );
