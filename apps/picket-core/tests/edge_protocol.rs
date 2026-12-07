@@ -4152,10 +4152,12 @@ async fn a_csr_whose_row_is_missing_while_its_id_cant_be_read_is_asked_to_retry_
     asked_to_retry(&r);
 
     // A row missing while the registrations haven't followed the commit yet (they still have the
-    // edge; held open here: the id changed in core.db without the commit's hook): uncertain too.
+    // edge; held open here: the id changed in core.db without the commit's hook, and the stale
+    // registry's retry held until the row is restored and followed): uncertain too.
     let mut s = connect_tls(&a).await;
     let r = exchange(&mut s, "POST", "/v1/csr", &body).await;
     assert!(r.starts_with("HTTP/1.1 200"), "{r:?}");
+    c.state.edges.hub.hold_registry_retry(true);
     let (sql, hub) = (id_unreadable.clone(), c.state.edges.hub.clone());
     c.state
         .db
@@ -4169,6 +4171,7 @@ async fn a_csr_whose_row_is_missing_while_its_id_cant_be_read_is_asked_to_retry_
     assert!(c.state.edges.hub.incarnations().of(&a.id, &a.fingerprint).is_some());
     asked_to_retry(&exchange(&mut s, "POST", "/v1/csr", &body).await);
     assert!(as_a_commit(&c, id_readable.clone()).await);
+    c.state.edges.hub.hold_registry_retry(false);
 
     // At release: uncertain while the id can't be read, its unit given back.
     let ia = incarnation(&c, &a.id, &a.fingerprint);
