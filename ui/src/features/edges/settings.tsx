@@ -14,7 +14,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { client, unwrap } from "@/api/http";
-import { saveEdgeComposed, useEdgeInterfaceCheck, useEdgeMutation, useEntities } from "@/api/queries";
+import { qk, saveEdgeComposed, useEdgeInterfaceCheck, useEdgeMutation, useEntities } from "@/api/queries";
 import { StaleEntity } from "@/api/errors";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { deepEqual } from "@/lib/merge";
@@ -23,7 +23,6 @@ import { usableIntent } from "@/features/profiles/data";
 import type { EdgeDef, EdgeStatusView, EdgeView, ListenerDef, NetworkRef, ResolvedView } from "@/api/types";
 import { QueryView } from "@/components/patterns/states";
 import { useQuery } from "@tanstack/react-query";
-import { qk } from "@/api/queries";
 import { schemaDefault } from "@/lib/provenance";
 import { FW_MODE, PLATFORM, label, options } from "@/lib/terms";
 import { endFollow, followEffects } from "@/features/rollout/follow";
@@ -234,19 +233,21 @@ function bodyOf(v: EdgeValues): EdgeDef {
     // The redirect check exists on UniFi only; on another platform it is not sent.
     unifi: { redirect: v.platform === "unifi" && v.redirect ? { interfaces: v["unifi.redirect.interfaces"], ipv6: v.redirect_ipv6 } : null },
   };
-  for (const f of v.$overrides) {
-    if (!isInherited(f)) continue;
-    let value: unknown;
-    if (f === "auto_update" || f === "logging.query_waterfall") value = v[f];
-    // Set here but empty: an explicit null, the platform's budget (it round-trips as stored).
-    else if (f === "overlay_budget_mib") value = v[f].trim() === "" ? null : wholeNumber(v[f], 1, 4096);
-    else if (f === "logging.ssd_spool_max_mib") value = v[f].trim() === "" ? null : wholeNumber(v[f], 1, 1_048_576);
-    else value = wholeNumber(v[f], NUMBERS[f].min, NUMBERS[f].max) ?? 0;
+  for (const f of v.$overrides.filter(isInherited)) {
     const [top, sub] = f.split(".") as [string, string | undefined];
-    if (sub === undefined) body[top] = value;
-    else body[top] = { ...((body[top]) ?? {}), [sub]: value };
+    if (sub === undefined) body[top] = overrideValue(v, f);
+    else body[top] = { ...(body[top] as Record<string, unknown> | undefined), [sub]: overrideValue(v, f) };
   }
   return body;
+}
+
+/** The value a save sends for a setting set here. */
+function overrideValue(v: EdgeValues, f: InheritedField): unknown {
+  if (f === "auto_update" || f === "logging.query_waterfall") return v[f];
+  // Set here but empty: an explicit null, the platform's budget (it round-trips as stored).
+  if (f === "overlay_budget_mib") return v[f].trim() === "" ? null : wholeNumber(v[f], 1, 4096);
+  if (f === "logging.ssd_spool_max_mib") return v[f].trim() === "" ? null : wholeNumber(v[f], 1, 1_048_576);
+  return wholeNumber(v[f], NUMBERS[f].min, NUMBERS[f].max) ?? 0;
 }
 
 const withUnit = (n: number, unit: string) => `${n.toLocaleString("en-US")} ${unit}`;
@@ -314,7 +315,7 @@ interface EdgeLive {
   reset: (path: InheritedField) => void;
 }
 
-function NumberSetting({ form, name, help, live }: { form: FormApi<EdgeValues>; name: NumberField; help: React.ReactNode; live: EdgeLive }) {
+function NumberSetting({ form, name, help, live }: Readonly<{ form: FormApi<EdgeValues>; name: NumberField; help: React.ReactNode; live: EdgeLive }>) {
   return (
     <SettingField label={LABELS[name] ?? name} help={help} provenance={edgeProvenance(name, form.values, live.view)} onReset={() => live.reset(name)} {...form.field(name)}>
       {(control) => <UnitInput {...control} value={form.values[name]} onChange={(x) => form.set(name, x)} unit={NUMBERS[name].unit} />}
@@ -333,14 +334,16 @@ function GroupError({ form, name }: { form: FormApi<EdgeValues>; name: string })
   );
 }
 
-/** The settings of a section set here (#71), for its collapsed summary. */
+/** A setting a closed section can name. */
+type NoteField = NumberField | "overlay_budget_mib" | "logging.ssd_spool_max_mib" | "logging.query_waterfall";
+
 /**
  * The settings of a section set here (#71), for its collapsed summary ("Set here: …"): each with
  * its value, and said to be the same as what it would inherit where it is, so a value pinned at
  * its default reads apart from one changed.
  */
-function changed(v: EdgeValues, fields: (NumberField | "overlay_budget_mib" | "logging.ssd_spool_max_mib" | "logging.query_waterfall")[], view: Pick<ResolvedView, "inherited"> | undefined): SectionNote[] {
-  const words = (f: NumberField | "overlay_budget_mib" | "logging.ssd_spool_max_mib" | "logging.query_waterfall") => {
+function changed(v: EdgeValues, fields: NoteField[], view: Pick<ResolvedView, "inherited"> | undefined): SectionNote[] {
+  const words = (f: NoteField) => {
     if (f === "logging.query_waterfall") return v[f] ? "On" : "Off";
     if (Object.hasOwn(NUMBERS, f)) return withUnit(Number(v[f]) || 0, NUMBERS[f as NumberField].unit);
     if (v[f] !== "") return `${v[f]} MiB`;
@@ -348,7 +351,7 @@ function changed(v: EdgeValues, fields: (NumberField | "overlay_budget_mib" | "l
     // spool has no limit of its own.
     return f === "overlay_budget_mib" ? `${String(inheritedAt(view, "overlay_budget_mib", v.platform))} MiB, the default on ${label(PLATFORM, v.platform)}` : "no limit";
   };
-  const asInherited = (f: NumberField | "overlay_budget_mib" | "logging.ssd_spool_max_mib" | "logging.query_waterfall") => {
+  const asInherited = (f: NoteField) => {
     const x = inheritedAt(view, f, v.platform);
     if (f === "logging.query_waterfall") return v[f] === (x === true);
     if (f === "overlay_budget_mib" || f === "logging.ssd_spool_max_mib") return v[f] !== "" && Number(v[f]) === x;
@@ -475,12 +478,11 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
         }
         return mergeIntents(ancestor, mine, now.stored, EDGE_LAYERS);
       };
-      for (;;) {
+      const attempt = async (): Promise<void> => {
         followConfigChange(key, "Edge settings saved", statuses);
         try {
           const outcome = await save.mutateAsync({ compose });
           followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects);
-          return;
         } catch (e) {
           endFollow(key);
           if (!(e instanceof NeedsConfirmation)) throw e;
@@ -488,8 +490,10 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
           // reads the edge again and saves on what it holds then.
           if (!(await ask(e.lines))) throw new KeptOpen();
           for (const [p, sig] of e.signature) confirmed.set(p, sig);
+          await attempt();
         }
-      }
+      };
+      await attempt();
     },
   });
   // A setting changed here is set here (#71), even to the value it inherits.

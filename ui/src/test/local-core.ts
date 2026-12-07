@@ -129,7 +129,7 @@ function edgeOwn(entity: Rec): [Rec, Rec] {
   for (const [top, sub] of EDGE_MANAGED_PATHS) {
     const t = rest[top!];
     if (isPlain(t) && Object.hasOwn(t, sub!)) {
-      own[top!] = { ...((own[top!]) ?? {}), [sub!]: t[sub!] };
+      own[top!] = { ...(own[top!] as Rec | undefined), [sub!]: t[sub!] };
       rest[top!] = without(t, [sub!]);
     }
   }
@@ -140,7 +140,7 @@ function edgeOwn(entity: Rec): [Rec, Rec] {
 export function edgeIntentView(stored: Rec, retentionH: number = edgeRetentionH()) {
   const [own, rest] = edgeOwn(pruned(stored) as Rec);
   // The log retention is core's, whatever the intent says.
-  own.logging = { ...((own.logging) ?? {}), retention_h: retentionH };
+  own.logging = { ...(own.logging as Rec | undefined), retention_h: retentionH };
   const v = view({ ...rest, id: own.id }, ["id"], [], edgeDefaults(), platformLayer(own.platform), "edge");
   const merge = (x: Rec) => {
     const out: Rec = { ...x };
@@ -163,7 +163,7 @@ export function edgeView(entity: Rec) {
   // An older capture's null overlay budget meant the platform's.
   if (served.overlay_budget_mib === null) delete served.overlay_budget_mib;
   const overrides = (difference(inherited, served, []) as Rec | undefined) ?? {};
-  const v = edgeIntentView({ ...own, ...overrides, ...(isPlain(own.firewall) || isPlain(overrides.firewall) ? { firewall: { ...((overrides.firewall) ?? {}), ...((own.firewall) ?? {}) } } : {}) });
+  const v = edgeIntentView({ ...own, ...overrides, ...(isPlain(own.firewall) || isPlain(overrides.firewall) ? { firewall: { ...(overrides.firewall as Rec | undefined), ...(own.firewall as Rec | undefined) } } : {}) });
   // What it runs with is what a read of it answers, less what the list adds for display.
   const { status: _status, listeners: _listeners, ...def } = entity;
   return { ...v, effective: def };

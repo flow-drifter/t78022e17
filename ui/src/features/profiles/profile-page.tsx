@@ -227,7 +227,7 @@ export function ProfilePage() {
   );
 }
 
-function NewProfileForm({ initial, initialOverrides }: { initial?: Partial<ProfileDef>; initialOverrides?: string[] }) {
+function NewProfileForm({ initial, initialOverrides }: Readonly<{ initial?: Partial<ProfileDef>; initialOverrides?: string[] }>) {
   const navigate = useNavigate();
   const api = useProfileForm({ initial, initialOverrides, onSaved: (id) => void navigate({ to: "/profiles/$profileId", params: { profileId: id } }) });
   return (

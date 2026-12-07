@@ -370,8 +370,10 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
     if (seg[0] === "profiles" && seg[2] === "resolved") {
       const p = s.profiles.find((x) => x.id === seg[1]);
       const intent = intents(s, "profiles").get(seg[1]);
+      if (!p) return notFound("profile");
       // What it runs with is what a read of it answers (its `system` included).
-      return p ? ok(intent ? { ...profileIntentView({ ...intent, system: p.system }), effective: p } : profileView(p as Record<string, unknown>)) : notFound("profile");
+      if (intent) return ok({ ...profileIntentView({ ...intent, system: p.system }), effective: p });
+      return ok(profileView(p as Record<string, unknown>));
     }
     if (seg[0] === "edges" && seg[2] === "resolved") {
       const e = s.edges.find((x) => x.def.id === seg[1]);

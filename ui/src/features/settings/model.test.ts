@@ -27,7 +27,7 @@ describe("the settings registry", () => {
     expect(stored.length).toBeGreaterThan(40);
     // A setting shown whole but stored per field (#71: the cross-check) stands for its fields.
     const shown = [...SETTINGS.map((s) => s.key), ...MANAGED_KEYS].flatMap((k) => (FIELD_KEYS.includes(k) ? stored.filter((x) => x.startsWith(`${k}.`)) : [k]));
-    expect(stored.filter((x) => x.startsWith("crosscheck.")).length).toBe(6);
+    expect(stored.filter((x) => x.startsWith("crosscheck."))).toHaveLength(6);
     expect(shown.sort()).toEqual([...stored].sort());
   });
 

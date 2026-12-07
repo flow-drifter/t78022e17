@@ -58,6 +58,8 @@ describe("the demo's profiles and edges (#71)", () => {
     expect(cc.settings.crosscheck).toMatchObject({ max_per_minute: 30, negative: true, sinkhole: true });
     expect(cc.stored).toContain("crosscheck.max_per_minute");
     expect(request("PUT", "/settings", { crosscheck: null }).status).toBe(200);
+    // The reset takes every stored field of the cross-check with it.
+    expect((request("GET", "/settings").body as { stored: string[] }).stored.filter((k) => k.startsWith("crosscheck"))).toEqual([]);
   });
 
   it("give an edge draft and an edge's save the installation's log retention, and answer a save without runtime status", () => {

@@ -144,20 +144,29 @@ const WHOLE = new Set(["resolver", "default_profile"]);
 /** Applies a nested partial settings object the way core does: each named key replaced, `null` back to the default (`{"crosscheck": null}`: each of its fields). */
 function applyPatch(st: SystemState, patch: Rec) {
   for (const [section, v] of Object.entries(patch)) {
-    if (WHOLE.has(section) || v === null || typeof v !== "object" || Array.isArray(v)) {
-      st.settings[section] = v === null ? structuredClone(st.fresh[section]) : v;
-      for (const k of [...st.stored]) if (k === section || k.startsWith(`${section}.`)) st.stored.delete(k);
-      if (v !== null) st.stored.add(section);
-      continue;
-    }
-    const now = { ...((st.settings[section] as Rec | undefined) ?? {}) };
-    for (const [field, value] of Object.entries(v as Rec)) {
-      now[field] = value === null ? structuredClone((st.fresh[section] as Rec | undefined)?.[field]) : value;
-      if (value === null) st.stored.delete(`${section}.${field}`);
-      else st.stored.add(`${section}.${field}`);
-    }
-    st.settings[section] = now;
+    if (WHOLE.has(section) || v === null || typeof v !== "object" || Array.isArray(v)) replaceSection(st, section, v);
+    else patchSection(st, section, v as Rec);
   }
+}
+
+/** A key stored whole, or a section reset (`null`): its value replaced, its stored keys with it. */
+function replaceSection(st: SystemState, section: string, v: unknown) {
+  st.settings[section] = v === null ? structuredClone(st.fresh[section]) : v;
+  for (const k of st.stored) if (k === section || k.startsWith(`${section}.`)) st.stored.delete(k);
+  if (v !== null) st.stored.add(section);
+}
+
+/** A section's fields, each stored or (`null`) back to its default. */
+function patchSection(st: SystemState, section: string, fields: Rec) {
+  const fresh = st.fresh[section] as Rec | undefined;
+  const now = { ...(st.settings[section] as Rec | undefined) };
+  for (const [field, value] of Object.entries(fields)) {
+    const key = `${section}.${field}`;
+    now[field] = value === null ? structuredClone(fresh?.[field]) : value;
+    if (value === null) st.stored.delete(key);
+    else st.stored.add(key);
+  }
+  st.settings[section] = now;
 }
 
 /** What core refuses of a settings patch, as far as the demo checks: a port out of range. */
@@ -279,7 +288,7 @@ export function withSystem(inner: Inner): Inner {
       const a = inner(s, "GET", "/settings", new URLSearchParams(), undefined, now);
       if (a.status !== 200) return a;
       const v = a.body as { settings: Rec };
-      return ok({ ...v, settings: { ...st.settings, default_profile: v.settings.default_profile, lanca: v.settings.lanca }, stored: [...st.stored].sort() });
+      return ok({ ...v, settings: { ...st.settings, default_profile: v.settings.default_profile, lanca: v.settings.lanca }, stored: [...st.stored].sort((a, b) => a.localeCompare(b)) });
     };
 
     if (method === "GET") {

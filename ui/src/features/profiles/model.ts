@@ -210,7 +210,7 @@ export function bodyOf(v: ProfileValues, saved?: ProfileDef): ProfileDef {
       if (!isPlainObject(cur[k])) cur[k] = {};
       cur = cur[k] as Record<string, unknown>;
     }
-    const last = keys[keys.length - 1] ?? path;
+    const last = keys.at(-1) ?? path;
     cur[last] = path === "block_response" ? blockResponseOf(sent.block_response) : value;
   }
   return body;

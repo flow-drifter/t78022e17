@@ -203,18 +203,19 @@ export function useProfileForm({
         }
         return mergeIntents(ancestor, mine, now.stored, PROFILE_LAYERS);
       };
-      for (;;) {
+      const attempt = async (): Promise<void> => {
         try {
           await write({ id, body: mine, compose }, "Profile saved");
-          break;
         } catch (e) {
           if (!(e instanceof NeedsConfirmation)) throw e;
           // Nothing is written and the profile's write queue is free while the reader decides;
           // a yes reads the profile again and saves on what it holds then.
           if (!(await ask(e.lines, e.coupled))) throw new KeptOpen();
           for (const [p, sig] of e.signature) confirmed.set(p, sig);
+          await attempt();
         }
-      }
+      };
+      await attempt();
       // The page reads the profile again before another save can start from it.
       await qc.invalidateQueries({ queryKey: qk.entity("profiles", id) });
       onSaved(id);
