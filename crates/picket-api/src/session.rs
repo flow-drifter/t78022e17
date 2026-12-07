@@ -585,9 +585,11 @@ pub mod condition_kind {
     /// The SSD passes its checks but the edge's diagnostics can't be written to
     /// `<ssd_dir>/logs`, so they go to stderr (journald, the eMMC on UniFi) instead. Detail
     /// `{"reason": …}`: `dir_refused` (`logs/` or `edge.log` is a symlink, someone else's, or
-    /// open to others), `floor` (the SSD is down to its free-space floor) or `write_error`.
-    /// Cleared once a line reaches the SSD again, or when the SSD stops passing
-    /// (`ssd_unavailable` says so).
+    /// open to others), `floor` (the SSD is down to its free-space floor), `write_error`, or
+    /// `backlog` (lines come faster than the SSD takes them, e.g. a stalled write, and the
+    /// overflow goes to stderr; seen by the edge's once-a-minute SSD check). Cleared once lines
+    /// reach the SSD again (for `backlog`, after a check interval with no line turned away),
+    /// or when the SSD stops passing (`ssd_unavailable` says so).
     pub const DIAG_OFF_SSD: &str = "diag_off_ssd";
 }
 

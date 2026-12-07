@@ -168,6 +168,7 @@ fn condition_title(c: &Condition, name: &str) -> String {
             match c.detail.as_ref().and_then(|d| d["reason"].as_str()) {
                 Some("dir_refused") => "the logs directory or file has the wrong owner or permissions",
                 Some("floor") => "the SSD is down to its free-space floor",
+                Some("backlog") => "the SSD takes them more slowly than they come",
                 _ => "writes to the SSD fail",
             }
         ),

@@ -553,7 +553,7 @@ pub const KINDS: &[KindDef] = &[
         O,
         H,
         "Edge diagnostics off its SSD",
-        "An edge's SSD passes its checks, but the edge can't write its diagnostics there, so they go to the gateway's own storage (the eMMC on UniFi) instead. The detail says why: the logs directory or file has the wrong owner or permissions, the SSD is down to its free-space floor, or writes fail.",
+        "An edge's SSD passes its checks, but the edge can't write its diagnostics there, so they go to the gateway's own storage (the eMMC on UniFi) instead. The detail says why: the logs directory or file has the wrong owner or permissions, the SSD is down to its free-space floor, writes fail, or the SSD takes them more slowly than they come.",
         Waits(delayed::EDGE_DIAG_OFF_SSD),
         edge("diag_off_ssd"),
         NotRaised,

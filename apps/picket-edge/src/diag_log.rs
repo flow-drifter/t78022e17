@@ -31,6 +31,7 @@ use std::io::{self, IsTerminal as _, Write};
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::{DirBuilderExt as _, FileExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -144,6 +145,18 @@ static GLOBAL: OnceLock<Option<Global>> = OnceLock::new();
 /// A line is admitted to the queue under the read lock; `flush` closes admission under the write
 /// lock, so no line can be queued behind its barrier.
 static ADMIT: RwLock<bool> = RwLock::new(false);
+/// The full queue sent a line to stderr since [`take_overflowed`] last looked.
+static OVERFLOWED: AtomicBool = AtomicBool::new(false);
+
+/// `diag_off_ssd`'s reason while the full queue sends lines to stderr (the writer can't keep up,
+/// e.g. a stalled SSD write). Read by [`crate::storage::Storage`]'s periodic check, not the
+/// writer, which may be the thing stalled.
+pub const BACKLOG: &str = "backlog";
+
+/// Whether the full queue sent any line to stderr since the last call.
+pub fn take_overflowed() -> bool {
+    OVERFLOWED.swap(false, Ordering::AcqRel)
+}
 
 /// Sends the service's lines to `target`'s directory from now on (module docs). Holds `target`
 /// weakly: once it's gone, lines go to stderr again.
@@ -212,7 +225,11 @@ fn dispatch(line: Vec<u8>) {
         match GLOBAL.get() {
             Some(Some(g)) if *admit => match g.tx.try_send(Msg::Line(line)) {
                 Ok(()) => None,
-                Err(TrySendError::Full(Msg::Line(l)) | TrySendError::Disconnected(Msg::Line(l))) => Some(l),
+                Err(TrySendError::Full(Msg::Line(l))) => {
+                    OVERFLOWED.store(true, Ordering::Release);
+                    Some(l)
+                }
+                Err(TrySendError::Disconnected(Msg::Line(l))) => Some(l),
                 Err(_) => None,
             },
             _ => Some(line),
@@ -545,9 +562,10 @@ pub(crate) fn own_bytes(dir: &Path) -> u64 {
     }
     let euid = rustix::process::geteuid().as_raw();
     let current = [FILE, UNDATED].into_iter().filter_map(|n| {
-        fs::symlink_metadata(dir.join(n))
-            .ok()
-            .filter(|m| m.is_file() && m.uid() == euid)
+        fs::symlink_metadata(dir.join(n)).ok().filter(|m| {
+            // An `edge.log` the writer refuses (open to others) is never rotated, so never freed.
+            m.is_file() && m.uid() == euid && (n != FILE || check_owner_mode(m, FILE).is_ok())
+        })
     });
     let rotated = rotated(dir).unwrap_or_default().into_iter().map(|(_, _, m)| m);
     current
@@ -643,7 +661,6 @@ fn numbered(dir: &Path, own_only: bool) -> io::Result<Vec<(u64, PathBuf, fs::Met
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn ts(s: &str) -> Timestamp {
         picket_api::time::parse(s).unwrap()
@@ -891,6 +908,12 @@ mod tests {
         fs::write(dir.join("other"), vec![b'x'; 64 << 10]).unwrap();
         fs::create_dir(dir.join("edge.log.7")).unwrap();
         assert_eq!(own_bytes(dir), own);
+        // Nor an edge.log the writer refuses (never rotated, so never freed).
+        let file = dir.join(FILE);
+        let file_bytes = fsutil::allocated_bytes(&fs::metadata(&file).unwrap());
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(own_bytes(dir), own - file_bytes);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
         // Nor anything in a directory the logger refuses.
         fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(own_bytes(dir), 0);
