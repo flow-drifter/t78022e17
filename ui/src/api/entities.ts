@@ -122,6 +122,8 @@ export interface SaveFlags {
   for_device?: string;
   for_mac?: string;
   for_ip?: string;
+  /** Profiles and edges (#71): the resolved view's `revision` the body was composed from; core refuses the save (`409 intent_changed`) once the entity changed since. */
+  base_revision?: string;
 }
 
 export async function updateEntity<K extends EntityKind>(

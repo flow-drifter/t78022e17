@@ -204,6 +204,78 @@ fn leaves(v: &Value, prefix: &str, declared: &[&str], out: &mut Vec<String>) {
     }
 }
 
+/// A revision of an object's stored intent and effective definition together (#71): any change to
+/// either, one that only sets a value equal to its default included, gives another.
+pub fn revision(stored: &Value, effective: &Value) -> [u8; 16] {
+    let bytes = serde_json::to_vec(&serde_json::json!([stored, effective])).unwrap_or_default();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&blake3::hash(&bytes).as_bytes()[..16]);
+    out
+}
+
+/// A revision as the API carries it: 32 lowercase hex digits.
+pub fn revision_hex(r: [u8; 16]) -> String {
+    r.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A revision the API sent back; `None` when it isn't one.
+pub fn parse_revision(s: &str) -> Option<[u8; 16]> {
+    if s.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// `v` without the empty objects it holds at any depth: an empty object sets nothing (#71), so an
+/// intent that carries one (`"firewall": {}`) inherits the whole object, as one that leaves it out.
+pub fn prune_empty(v: &mut Value) {
+    if let Value::Object(o) = v {
+        for x in o.values_mut() {
+            prune_empty(x);
+        }
+        o.retain(|_, x| !x.as_object().is_some_and(Map::is_empty));
+    }
+}
+
+/// A stored intent's first path outside `known`, at any depth down to a declared leaf (`leaves`:
+/// its path and the keys it may hold), by dotted path: a field no release reads is refused
+/// rather than stored.
+pub fn unknown_path(
+    stored: &Value,
+    known: &Value,
+    leaves: &[(&str, &[&str])],
+    prefix: &str,
+) -> Option<String> {
+    let (Some(s), Some(k)) = (stored.as_object(), known.as_object()) else {
+        return None;
+    };
+    for (key, v) in s {
+        let path = join(prefix, key);
+        if let Some((_, keys)) = leaves.iter().find(|(p, _)| *p == path) {
+            if let Some(o) = v.as_object()
+                && let Some(x) = o.keys().find(|x| !keys.contains(&x.as_str()))
+            {
+                return Some(join(&path, x));
+            }
+            continue;
+        }
+        match k.get(key) {
+            None => return Some(path),
+            Some(kv) if kv.is_object() => {
+                if let Some(p) = unknown_path(v, kv, leaves, &path) {
+                    return Some(p);
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    None
+}
+
 /// An object resolved from its layers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Resolved {

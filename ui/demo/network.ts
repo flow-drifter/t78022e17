@@ -3,6 +3,9 @@
 // offline edge), a key waiting for approval, edge conditions and history, and a LAN CA whose
 // zones can be changed. It wraps the rest of the demo's API (`inner`): what it does not answer
 // itself it passes on, and it adds what the edges report to the edge reads.
+import { intents } from "./intents";
+import { edgeIntentView } from "../src/test/local-core";
+import { demoRetentionH } from "./system";
 import { createHash, X509Certificate } from "node:crypto";
 import type { EdgeDef, ListenerDef } from "../src/api/types";
 import { hex, iso, type DemoState } from "./seed";
@@ -578,9 +581,13 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
       if (method === "DELETE") return ok({});
       if (method === "POST" && seg[3] === "approve") {
         const def = body as { name?: string; platform?: EdgeDef["platform"] };
-        const template = s.edges[0].def;
         const id = `e-${hex(p.key, 8)}`;
-        s.edges.push({ def: { ...template, id, name: def.name ?? "", platform: def.platform ?? "unifi", key: p.key, listeners: [], status: { conditions: [], edge: id, last_seen: null, online: false, alert_after_s: 300, offline_since: null } } as typeof template, online: false, lastSeen: 0 });
+        // Core stores what the approval names and nothing else (#71): every setting inherits, from
+        // the defaults and the platform (Debian's overlay budget), and no interface is covered yet.
+        const intent = { id, name: def.name ?? "", platform: def.platform ?? "unifi", key: p.key };
+        intents(s, "edges").set(id, intent);
+        const runs = edgeIntentView(intent, demoRetentionH(s)).effective as Record<string, unknown>;
+        s.edges.push({ def: { ...runs, created_at: iso(now), listeners: [], status: { conditions: [], edge: id, last_seen: null, online: false, alert_after_s: 300, offline_since: null } } as (typeof s.edges)[number]["def"], online: false, lastSeen: 0 });
         s.config[id] = { id: hex(`config:${id}`), namedAt: now, activeAt: null };
         for (const b of s.bundles) b.named[id] = b.head;
         return { status: 201, body: { id, warnings: [] } };
@@ -635,9 +642,17 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
     if (method === "PUT" && seg[0] === "edges" && seg.length === 2) {
       const e = s.edges.find((x) => x.def.id === seg[1]);
       if (!e) return refuse(404, "not_found", "no such edge");
-      e.def = { ...e.def, ...(body as EdgeDef), id: e.def.id, status: e.def.status } as typeof e.def;
+      // The body is the edge's intent (#71): it is kept, and the edge runs with what it resolves to,
+      // its settings' objects whole (an edit of one field keeps the others). The log retention is core's.
+      const intent = { ...(body as Record<string, unknown>), id: e.def.id };
+      intents(s, "edges").set(e.def.id ?? seg[1], intent);
+      const runs = edgeIntentView(intent, demoRetentionH(s)).effective as Record<string, unknown>;
+      e.def = { ...e.def, ...runs, id: e.def.id, status: e.def.status } as typeof e.def;
       republish();
-      return ok({ id: seg[1], entity: e.def, warnings: [] });
+      // Core answers the edge as stored: its settings, not the runtime status or the listeners a
+      // list read adds.
+      const { status: _status, listeners: _listeners, ...entity } = e.def as typeof e.def & { status?: unknown; listeners?: unknown };
+      return ok({ id: seg[1], entity, warnings: [] });
     }
 
     return inner(s, method, rawPath, q, body, now);

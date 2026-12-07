@@ -241,6 +241,30 @@ pub struct LookupSaveQuery {
     pub clear_cached_verdicts: Option<bool>,
 }
 
+/// `PUT profiles/{id}`'s and `PUT edges/{id}`'s query string (#71).
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+pub struct IntentSaveQuery {
+    /// The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from: the
+    /// save is refused with `409 intent_changed` unless the entity still has it, so nothing
+    /// written since that read is lost. Left out, the save is unconditional.
+    pub base_revision: Option<String>,
+}
+
+impl IntentSaveQuery {
+    fn opts(&self) -> ApiResult<crate::config::SaveOpts> {
+        let base_revision = match &self.base_revision {
+            None => None,
+            Some(r) => Some(crate::config::layers::parse_revision(r).ok_or_else(|| {
+                ApiError::bad_request("base_revision: 32 hex digits, a resolved view's revision")
+            })?),
+        };
+        Ok(crate::config::SaveOpts {
+            base_revision,
+            ..Default::default()
+        })
+    }
+}
+
 /// `PUT feed-providers/{id}`'s query string (feeds.md §1: asked first, then deleted).
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct FeedProviderSaveQuery {
@@ -435,6 +459,20 @@ fn entity_routes(r: EntityRoute) -> Routes {
                     ..Default::default()
                 };
                 update_entity(s, kind, actor(peer), id, opts, body)
+            },
+        ),
+        EntityKind::Profile => routes.route(
+            put.query::<IntentSaveQuery>().err(
+                "409",
+                "`intent_changed`: base_revision no longer matches the profile; read its resolved view again. Nothing changed.",
+            ),
+            move |State(s): State<SharedState>,
+                  peer: Option<axum::Extension<PeerAddr>>,
+                  ApiPath(id): ApiPath<String>,
+                  ApiQuery(q): ApiQuery<IntentSaveQuery>,
+                  ApiJson(body): ApiJson<Value>| async move {
+                let opts = q.opts()?;
+                update_entity(s, kind, actor(peer), id, opts, body).await
             },
         ),
         EntityKind::FeedProvider => routes.route(
@@ -655,9 +693,11 @@ async fn add_edge(
     peer: Option<axum::Extension<PeerAddr>>,
     ApiJson(body): ApiJson<Value>,
 ) -> ApiResult<Response> {
-    let edge: EdgeDef =
-        serde_json::from_value(body).map_err(|e| ApiError::unprocessable(format!("invalid edge: {e}")))?;
-    let out = crate::edges::add(&s.config, edge, actor(peer)).await?;
+    // The body is the edge's intent (#71): a setting it leaves out inherits.
+    if !body.is_object() {
+        return Err(ApiError::unprocessable("invalid edge: a JSON object"));
+    }
+    let out = crate::edges::add_intent(&s.config, body, actor(peer)).await?;
     Ok((StatusCode::CREATED, Json(out)).into_response())
 }
 
@@ -665,6 +705,7 @@ async fn update_edge(
     State(s): State<SharedState>,
     peer: Option<axum::Extension<PeerAddr>>,
     ApiPath(id): ApiPath<String>,
+    ApiQuery(q): ApiQuery<IntentSaveQuery>,
     ApiJson(mut body): ApiJson<Value>,
 ) -> ApiResult<Json<Outcome>> {
     // Keys can be replaced in the UI (core.md §4); keep them canonical.
@@ -672,9 +713,10 @@ async fn update_edge(
         let k = crate::edges::normalize_key(k)?;
         body["key"] = Value::String(k);
     }
+    let opts = q.opts()?;
     let out = s
         .config
-        .apply(EntityKind::Edge, Change::Update(id, body), actor(peer), None)
+        .apply_with(EntityKind::Edge, Change::Update(id, body), actor(peer), opts)
         .await?;
     Ok(Json(crate::edges::effects::fill(&s, out).await))
 }
@@ -1092,12 +1134,9 @@ async fn approve_pending(
     ApiJson(body): ApiJson<ApproveEdge>,
 ) -> ApiResult<Response> {
     let key = fp_from_path(&fp)?;
-    let edge = EdgeDef {
-        name: body.name,
-        platform: body.platform.unwrap_or_default(),
-        ..Default::default()
-    };
-    let out = crate::edges::approve_pending(&s.config, &key, edge, actor(peer)).await?;
+    // The edge's intent (#71): its name and platform; every setting inherits.
+    let edge = serde_json::json!({"name": body.name, "platform": body.platform.unwrap_or_default()});
+    let out = crate::edges::approve_pending_intent(&s.config, &key, edge, actor(peer)).await?;
     Ok((StatusCode::CREATED, Json(out)).into_response())
 }
 
@@ -1990,6 +2029,8 @@ pub fn routes() -> Routes {
         )
         .route(
             Op::put("/edges/{id}", "putEdge", "Replace an edge's settings (or key)", "edges")
+                .query::<IntentSaveQuery>()
+                .err("409", "`intent_changed`: base_revision no longer matches the edge; read its resolved view again. Nothing changed.")
                 .body::<EdgeDef>()
                 .ok::<Outcome>(),
             update_edge,
@@ -2238,6 +2279,7 @@ pub fn routes() -> Routes {
         .merge(crate::logs::api::routes())
         .merge(crate::lookups::api::routes())
         .merge(crate::web::net_live::routes())
+        .merge(crate::web::local_live::routes())
         .merge(crate::dnssec::api::routes())
         .merge(crate::alerts::kinds::routes())
 }

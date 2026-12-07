@@ -25,7 +25,8 @@ function settingsCore() {
   let n = 0;
   const put = (patch: Record<string, unknown>) => {
     const settings = { ...view.settings } as Record<string, unknown>;
-    for (const [k, v] of Object.entries(patch)) settings[k] = v !== null && typeof v === "object" && !Array.isArray(v) ? { ...(settings[k] as object), ...v } : v;
+    // A section's fields merge into it; `null` at the cross-check resets each of its fields (#71).
+    for (const [k, v] of Object.entries(patch)) settings[k] = v === null ? structuredClone((VIEW.settings as Record<string, unknown>)[k]) : typeof v === "object" && !Array.isArray(v) ? { ...(settings[k] as object), ...v } : v;
     view = { ...view, settings: settings as View["settings"], version: (++n).toString(16).padStart(16, "0") };
   };
   const routes: Route[] = [
@@ -143,6 +144,40 @@ describe("the settings draft", () => {
     await save(user, true);
     await waitFor(() => expect(puts(calls)).toHaveLength(1), T);
     expect(puts(calls)[0]!.body).toEqual({ web: { port: null } });
+  });
+
+  it("marks a setting core stores Set here even at its default, and its Reset sends null (#71)", async () => {
+    const user = userEvent.setup();
+    // The cross-check is stored per field: here `enabled`, explicitly false, which is its default.
+    const stored = { ...VIEW, stored: ["crosscheck.enabled"] };
+    const { calls } = mockApi([{ method: "GET", path: "/settings", body: stored }, { method: "PUT", path: "/settings", body: VIEW }, ...NET]);
+    renderApp("/settings?tab=dnssec");
+    const field = (await screen.findByLabelText("Cross-check", undefined, T)).closest("[data-slot=field]") as HTMLElement;
+    expect(within(field).getByText("Set here")).toBeInTheDocument();
+    await user.click(within(field).getByRole("button", { name: /^Reset/ }));
+    expect(within(field).getByText("Default")).toBeInTheDocument();
+    await save(user);
+    await waitFor(() => expect(puts(calls)).toHaveLength(1), T);
+    expect(puts(calls)[0]!.body).toEqual({ crosscheck: null });
+  });
+
+  it("resets one cross-check field alone, and keeps a field edited to its default set here (#71)", async () => {
+    const user = userEvent.setup();
+    const cc = { ...VIEW.settings.crosscheck, enabled: true, group: "quad9", max_per_minute: 120, negative: false };
+    const view = { ...VIEW, settings: { ...VIEW.settings, crosscheck: cc }, stored: ["crosscheck.enabled", "crosscheck.group", "crosscheck.max_per_minute", "crosscheck.negative"] };
+    const { calls } = mockApi([{ method: "GET", path: "/settings", body: view }, { method: "PUT", path: "/settings", body: view }, ...NET]);
+    renderApp("/settings?tab=dnssec");
+    const field = (label: string) => screen.getByLabelText(label).closest("[data-slot=field]") as HTMLElement;
+    await screen.findByLabelText("Cross-check lookup limit", undefined, T);
+    await user.click(within(field("Cross-check lookup limit")).getByRole("button", { name: /^Reset/ }));
+    expect(within(field("Cross-check lookup limit")).getByText("Default")).toBeInTheDocument();
+    // The other field set here stays so; edited to what it inherits, it is still set here.
+    const negative = "Check answers that say a name does not exist";
+    await user.click(screen.getByLabelText(negative));
+    expect(within(field(negative)).getByText("Set here")).toBeInTheDocument();
+    await save(user);
+    await waitFor(() => expect(puts(calls)).toHaveLength(1), T);
+    expect(puts(calls)[0]!.body).toEqual({ crosscheck: { max_per_minute: null, negative: true } });
   });
 
   it("sends the version the draft was edited from; when the settings moved, reads them again, keeps the draft and says what changed", async () => {
@@ -509,7 +544,8 @@ describe("the tabs", () => {
     expect(screen.queryByText("Core refuses this group for the cross-check")).toBeNull();
     await save(user);
     await waitFor(() => expect(puts(calls)).toHaveLength(1), T);
-    expect(puts(calls)[0]!.body).toEqual({ crosscheck: { ...VIEW.settings.crosscheck, enabled: true, group: "quad9" } });
+    // #71: the cross-check's fields are stored one by one; the ones that changed are sent.
+    expect(puts(calls)[0]!.body).toEqual({ crosscheck: { enabled: true, group: "quad9" } });
   });
 
   it("Audits names the DNSSEC audit's upstream group: Cloudflare's by default, any encrypted group, with no listener or source addresses (#72)", async () => {

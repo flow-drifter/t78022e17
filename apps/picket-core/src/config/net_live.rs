@@ -419,6 +419,7 @@ pub fn view(kind: Kind, managed: &Map<String, Value>, stored: &Value) -> View {
         provenance: r.provenance,
         chain,
         preset_problem,
+        revision: None,
     }
 }
 

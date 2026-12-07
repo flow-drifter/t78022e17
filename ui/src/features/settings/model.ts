@@ -3,10 +3,12 @@
 // change takes effect and what core accepts. The page is built from these entries and no schema
 // form: a setting core adds fails `model.test.ts` until it is given words here.
 //
-// Core stores one row per key and a save replaces a key's value whole (`crosscheck`, `resolver`
-// and `alerts.delays` are one key each): the page sends each changed key whole. Core answers
-// the value in effect, a default the same as a value typed in (API-NEEDS A-11), so "Default" here
-// means "equal to the default core's OpenAPI document states". Reset is the one way to remove a
+// Core stores one row per key and a save replaces a key's value whole (`resolver` and
+// `alerts.delays` are one key each): the page sends each changed key whole. The cross-check is
+// shown as one setting but stored per field (`crosscheck.enabled`, …; #71): the page sends the
+// fields that changed only, so the others keep following core's defaults. Core answers
+// the value in effect and which keys it stores (`SettingsView.stored`, API-NEEDS A-11): a stored
+// key, or one the draft changes, is "Set here", even at its default (#71). Reset is the one way to remove a
 // stored value: it sends `null` for the key, and the setting then follows core's default, also
 // when a later version changes it. A value typed in that happens to equal the default is sent as
 // typed.
@@ -240,12 +242,38 @@ export function changedKeys(base: Values, values: Values): string[] {
  * What a save sends for each changed key: its whole value, or `null` (remove the stored row) for
  * a key that was Reset and still holds the default.
  */
-export function changesOf(base: Values, values: Values): Record<string, unknown> {
+export function changesOf(base: Values, values: Values, stored: readonly string[] = []): Record<string, unknown> {
   const reset = resetKeys(values);
-  return Object.fromEntries(changedKeys(base, values).map((k) => [k, reset.includes(k) && isDefault(k, values[k]) ? null : values[k]]));
+  // A Reset key core stores is sent as null even where its value already is the default (an
+  // explicit `false` set here, #71): the save removes the row, so it follows the default again.
+  const isStored = (k: string) => stored.some((x) => x === k || x.startsWith(`${k}.`));
+  // A field of a setting stored per field (`crosscheck.max_per_minute`) Reset on its own: sent as
+  // null for that field, the setting's other fields as they changed. It is sent whether or not
+  // core's latest read still stores the field (another writer may have reset it too): null
+  // removes nothing there. A Reset of the whole setting covers its fields: its null alone is sent.
+  const fieldResets = (k: string) => (reset.includes(k) ? [] : reset.filter((r) => r.startsWith(`${k}.`)).map((r) => r.slice(k.length + 1)));
+  const isField = (k: string) => FIELD_KEYS.some((f) => k.startsWith(`${f}.`));
+  const keys = [...new Set([...changedKeys(base, values), ...reset.filter((k) => !isField(k) && isStored(k) && isDefault(k, values[k])), ...FIELD_KEYS.filter((k) => fieldResets(k).length > 0)])];
+  return Object.fromEntries(
+    keys.map((k) => {
+      if (reset.includes(k) && isDefault(k, values[k])) return [k, null];
+      if (FIELD_KEYS.includes(k)) return [k, { ...changedFieldsOf(base[k], values[k]), ...Object.fromEntries(fieldResets(k).map((f) => [f, null])) }];
+      return [k, values[k]];
+    }),
+  );
 }
 
-/** `PUT settings` takes a nested object: `{"web.port": 1}` goes as `{web: {port: 1}}`; a key core stores whole (`crosscheck`) stays one value. */
+/** Settings the page shows as one but core stores per field (#71): a save sends the fields that changed. */
+export const FIELD_KEYS = ["crosscheck"];
+
+/** The fields of an object setting whose values differ. */
+function changedFieldsOf(base: unknown, value: unknown): Record<string, unknown> {
+  const b = (base ?? {}) as Record<string, unknown>;
+  const v = (value ?? {}) as Record<string, unknown>;
+  return Object.fromEntries(Object.entries(v).filter(([f, x]) => !deepEqual(b[f], x)));
+}
+
+/** `PUT settings` takes a nested object: `{"web.port": 1}` goes as `{web: {port: 1}}`; a key core stores whole (`resolver`) stays one value, and `null` for the cross-check resets all its fields. */
 export function patchOf(changes: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(changes)) {
@@ -273,8 +301,10 @@ export function settingsRefusal(e: unknown): unknown {
       rest.push(i);
       continue;
     }
-    // A key this page has no control for (`lanca.zones`) stays a problem of the whole save.
-    const key = SETTING[i.id] ? i.id : null;
+    // A key this page has no control for (`lanca.zones`) stays a problem of the whole save. A
+    // field of a setting the page shows whole (`crosscheck.group`) is that setting's.
+    const id = FIELD_KEYS.find((f) => i.id.startsWith(`${f}.`)) ?? i.id;
+    const key = SETTING[id] ? id : null;
     if (!key) {
       rest.push({ ...i, field: null, message: `${i.id}: ${i.message}` });
       continue;
