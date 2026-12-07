@@ -287,11 +287,14 @@ pub fn page<B: Backend + ?Sized>(
     let limit = req.limit.min(MAX_DUMP_LIMIT) as usize;
     let now = b.mono();
 
-    let (id, offset) = match &req.cursor {
+    let (mut st, now, id, offset) = match &req.cursor {
         None => {
             // The slot is taken before the listing, so copies being built count too.
             let slot = reserve(store, now)?;
             let rows = take(b, set)?;
+            // Used as of the end of the listing, and kept under the lock until its first page
+            // is cut, so no other first page can evict it in between.
+            let used = b.mono();
             let mut st = lock(store);
             slot.into_kept(&mut st);
             st.next_id = st.next_id.wrapping_add(1);
@@ -300,20 +303,18 @@ pub fn page<B: Backend + ?Sized>(
                 id,
                 set,
                 taken: now,
-                used: now,
+                used,
                 rows,
             });
-            (id, 0)
+            (st, used, id, 0)
         }
         Some(c) => {
             let (id, off) = parse_cursor(c).ok_or_else(|| invalid("malformed cursor"))?;
-            (id, off)
+            (lock(store), now, id, off)
         }
     };
 
-    let mut st = lock(store);
-    st.snaps
-        .retain(|s| now.saturating_sub(s.used) < CURSOR_TTL || s.id == id && req.cursor.is_none());
+    st.snaps.retain(|s| now.saturating_sub(s.used) < CURSOR_TTL);
     let Some(pos) = st.snaps.iter().position(|s| s.id == id && s.set == set) else {
         return Err(HelperError {
             code: error_code::CURSOR_EXPIRED.into(),
@@ -548,6 +549,23 @@ mod tests {
             page(&store, &b, &req(None, 2)).unwrap();
         }
         assert_eq!(store.lock().unwrap().snaps.len(), MAX_SNAPSHOTS);
+    }
+
+    #[test]
+    fn a_slow_listing_is_used_as_of_its_end() {
+        // #153: the copy counts as used when its listing ends, not when it began, and its pages
+        // age the entries from the listing's start.
+        let b = setup(100);
+        let store = Mutex::new(DumpStore::default());
+        b.st().list_delay = Duration::from_secs(100);
+        let p1 = page(&store, &b, &req(None, 2)).unwrap();
+        b.st().list_delay = Duration::ZERO;
+        // Entry i had 10 + i seconds left at the listing: those with i < 91 are gone.
+        let left: Vec<u32> = p1.entries.iter().map(|e| e.timeout_s).collect();
+        assert_eq!(left, [1, 2]);
+        // Within CURSOR_TTL of the listing's end (not of its start) the cursor still works.
+        b.advance(CURSOR_TTL - Duration::from_secs(1));
+        assert!(page(&store, &b, &req(p1.next_cursor, 2)).is_ok());
     }
 
     #[test]

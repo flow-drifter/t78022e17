@@ -276,6 +276,8 @@ pub struct FakeState {
     /// Time each control-path add batch takes: the clocks move on by this after it is applied
     /// (a slow restore).
     pub add_ctl_delay: Duration,
+    /// Time each listing of a set's members takes: the clocks move on by this after it.
+    pub list_delay: Duration,
     /// Sets whose creation fails with a netlink timeout.
     pub create_fail: Vec<String>,
     /// Sets whose listing fails with a netlink timeout.
@@ -331,6 +333,7 @@ impl FakeBackend {
                 write_fail: false,
                 addr_reads: 0,
                 add_ctl_delay: Duration::ZERO,
+                list_delay: Duration::ZERO,
                 create_fail: Vec::new(),
                 list_fail: Vec::new(),
                 list_header_override: BTreeMap::new(),
@@ -639,6 +642,8 @@ impl Backend for FakeBackend {
                 nomatch,
             });
         }
+        let delay = self.st().list_delay;
+        self.advance(delay);
         Ok(h)
     }
 
