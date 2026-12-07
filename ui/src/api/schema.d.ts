@@ -1252,7 +1252,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Import a feed export (application/json) or a file as it is (text/plain or application/octet-stream: a file export, a MISP list or a plain list) into a new manual feed; its settings come from the export (a query setting that differs is 422 naming the field), the query's for a plain list file; 409 when the id is taken, 413 past the bounds, 415 for another media type, 422 on a bad body (a JSON body that isn't an export, a file that isn't UTF-8 or is an export) */
+        /** Import a feed export (application/json) or a file as it is (text/plain or application/octet-stream: a file export, a MISP list or a plain list) into a new manual feed; its settings come from the export (a query setting that differs is 422 naming the field), the query's for a plain list file; 409 when the id is taken, 404 or 409 when the new feed is deleted or created again before its file is stored, 413 past the bounds, 415 for another media type, 422 on a bad body (a JSON body that isn't an export, a file that isn't UTF-8 or is an export) */
         post: operations["importNewFeed"];
         delete?: never;
         options?: never;
@@ -1356,7 +1356,7 @@ export interface paths {
         };
         /** A manual feed's file: {version, saved_at, size, content} */
         get: operations["getFeedFile"];
-        /** Save a manual feed's file (editor and upload), sent as it is (text/plain or application/octet-stream; gzip allowed) with base_version from GET file (left out only for the first save); 409 on a stale base_version, 413 past the size cap, 415 for another media type, 422 for a file that isn't UTF-8 or is a feed export, 408 when the body stalls (30 s idle, 10 min in all) */
+        /** Save a manual feed's file (editor and upload), sent as it is (text/plain or application/octet-stream; gzip allowed) with base_version from GET file (left out only for the first save); 409 on a stale base_version, 404 or 409 when the feed is deleted or created again before the file is stored, 413 past the size cap, 415 for another media type, 422 for a file that isn't UTF-8 or is a feed export, 408 when the body stalls (30 s idle, 10 min in all) */
         put: operations["putFeedFile"];
         post?: never;
         delete?: never;
@@ -1374,7 +1374,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Append lines to a manual feed's file; 422 for a line break in a line, 413 past the size cap, 408 when the body stalls (30 s idle, 10 min in all) */
+        /** Append lines to a manual feed's file; 404 or 409 when the feed is deleted or created again before the lines are stored, 422 for a line break in a line, 413 past the size cap, 408 when the body stalls (30 s idle, 10 min in all) */
         post: operations["appendFeedLines"];
         delete?: never;
         options?: never;
@@ -1391,7 +1391,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Import a feed export (application/json) or a file as it is (text/plain or application/octet-stream) into a manual feed (replace or merge, with base_version) or a provider feed (merge only, an import run); 415 for another media type; 422 for another format, format_options or MISP type (a MISP export included), a feed setting in the query, or replace on a provider feed */
+        /** Import a feed export (application/json) or a file as it is (text/plain or application/octet-stream) into a manual feed (replace or merge, with base_version) or a provider feed (merge only, an import run); 404 or 409 when the feed is deleted or created again before the import is stored, 409 on a stale base_version, 415 for another media type; 422 for another format, format_options or MISP type (a MISP export included), a feed setting in the query, or replace on a provider feed */
         post: operations["importIntoFeed"];
         delete?: never;
         options?: never;
@@ -1493,7 +1493,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Discard the held or rejected update (#126): the feed keeps what it has, a gate change no longer judges it again, and feed_held is resolved; answers the run's row. 409 busy while a run of the feed is in progress, superseded when it is not the newest download, not_waiting for a run that does not wait */
+        /** Discard the held or rejected update. The feed keeps its current content and resolves feed_held. Once the discard commits, a retry returns the saved run even while the feed is busy, for as long as that discard stands: a later re-judgement of the run (an update_gates edit) or the feed's deletion ends it. An overlapping request before commit, or one whose saved run can't be confirmed, can return 409 busy. A newer download can return superseded, and a run that is no longer waiting can return not_waiting. */
         post: operations["discardFeedRun"];
         delete?: never;
         options?: never;
@@ -13632,6 +13632,24 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            /** @description `not_found`: the feed the import created was deleted before its file was stored. Nothing is stored. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `conflict`: the id is taken, or the feed the import created was deleted and created again with its id, given a file, or edited to read files otherwise (format, format_options) before the import's file was stored. The imported file is refused. If the import already created the feed, that creation remains committed. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             /** @description Error */
             default: {
                 headers: {
@@ -13958,6 +13976,24 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            /** @description `not_found`: no such feed, or it was deleted before the file was stored (even with the same text or a stale base_version). Nothing is stored. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `conflict`: the feed was deleted and created again with its id before the file was stored (even with the same text), else base_version isn't the file's current version (checked again when the file is stored). Nothing is stored. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             /** @description Error */
             default: {
                 headers: {
@@ -13996,6 +14032,24 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            /** @description `not_found`: no such feed, or it was deleted before the lines were stored. Nothing is stored. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `conflict`: the feed was deleted and created again with its id, or edited into a misp-warninglist feed, else its file changed, before the lines were stored. Nothing is stored. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             /** @description Error */
             default: {
                 headers: {
@@ -14079,6 +14133,24 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            /** @description `not_found`: no such feed, or a manual feed deleted before the import was stored. Nothing is stored. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `conflict`: the manual feed was deleted and created again with its id, or edited to read files otherwise (format, format_options or MISP type), then base_version isn't its current file version (checked again when the import is stored); or the provider feed was deleted, created again or edited (its source, format, format_options or MISP type) before the import was stored. Nothing is stored. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             /** @description Error */
             default: {
                 headers: {
@@ -14320,7 +14392,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
-            /** @description busy, superseded or not_waiting */
+            /** @description busy (before the discard commits, once it no longer stands, or when it can't be confirmed), superseded or not_waiting */
             409: {
                 headers: {
                     [name: string]: unknown;

@@ -3,6 +3,37 @@
 // queries, a held feed update, new feeds to review and open alerts. Times are relative to the
 // moment the demo starts, so ranges and "last seen" read naturally.
 import type { Alert, BundleDef, ClientDef, EdgeView, FeedDef, LogRecord, NetworkDef, NetworkRef, ProfileDef, SeenDevice } from "../src/api/types";
+import { initInvestigate } from "./investigate";
+
+/** Deterministic descending comparison for keyset pagination in the demo adapter. */
+export function compareKeyDesc(a: string, b: string): number {
+  if (a === b) return 0;
+  return a < b ? 1 : -1;
+}
+
+/** Core orders log rows by timestamp, edge, boot, and unsigned sequence within that boot. */
+export const logCursorKey = (r: LogRecord): string =>
+  [r.ts, r.edge, r.boot, String(r.seq).padStart(20, "0")].join("\u001f");
+
+/** Keyset pagination over a demo list sorted newest-first by `keyOf`. */
+export function pageByKey<T>(
+  items: readonly T[],
+  q: URLSearchParams,
+  keyOf: (item: T) => string,
+  most = 500,
+  usual = 100,
+): { items: T[]; next_cursor: string | null } {
+  const limit = Math.max(1, Math.min(Number(q.get("limit") ?? usual) || usual, most));
+  const cursor = q.get("cursor");
+  const sorted = [...items].sort((a, b) => compareKeyDesc(keyOf(a), keyOf(b)));
+  const eligible = cursor ? sorted.filter((item) => keyOf(item) < cursor) : sorted;
+  const pageItems = eligible.slice(0, limit);
+  const last = pageItems.at(-1);
+  return {
+    items: pageItems,
+    next_cursor: eligible.length > limit && last !== undefined ? keyOf(last) : null,
+  };
+}
 
 /** What core's captured answers give (src/test/fixtures/core.json): the demo starts from them. */
 export type Fixtures = Record<string, unknown>;
@@ -47,6 +78,92 @@ export interface DemoState {
   /** The configuration each edge is served: its id, when core named it and when the edge applied it. */
   config: Record<string, { id: string; namedAt: number; activeAt: number | null }>;
   configSeq: number;
+}
+
+type LogInsertListener = (added: readonly LogRecord[]) => void;
+
+interface LogWatcher {
+  logs: LogRecord[];
+  listener?: LogInsertListener;
+}
+
+const logWatchers = new WeakMap<DemoState, LogWatcher>();
+
+function wrapLogsArray(arr: LogRecord[], watcher: LogWatcher): LogRecord[] {
+  const notifyAdded = (items: readonly LogRecord[]) => {
+    if (items.length === 0 || arr !== watcher.logs) return;
+    watcher.listener?.(items);
+  };
+  Object.defineProperties(arr, {
+    push: {
+      configurable: true,
+      writable: true,
+      value(...items: LogRecord[]) {
+        const res = Array.prototype.push.apply(arr, items);
+        notifyAdded(items);
+        return res;
+      },
+    },
+    unshift: {
+      configurable: true,
+      writable: true,
+      value(...items: LogRecord[]) {
+        const res = Array.prototype.unshift.apply(arr, items);
+        notifyAdded(items);
+        return res;
+      },
+    },
+    splice: {
+      configurable: true,
+      writable: true,
+      value(...args: unknown[]) {
+        const res = Array.prototype.splice.apply(arr, args as [number, number, ...LogRecord[]]);
+        if (args.length > 2) notifyAdded(args.slice(2) as LogRecord[]);
+        return res;
+      },
+    },
+  });
+  return arr;
+}
+
+function collectNewlyAssignedLogs(prev: readonly LogRecord[], next: readonly LogRecord[]): LogRecord[] {
+  if (next.length === 0) return [];
+  const prevIds = new Set<string>();
+  for (const r of prev) prevIds.add(r.id);
+  const seen = new Set<string>();
+  const added: LogRecord[] = [];
+  for (const r of next) {
+    if (prevIds.has(r.id) || seen.has(r.id)) continue;
+    seen.add(r.id);
+    added.push(r);
+  }
+  return added;
+}
+
+function attachLogWatcher(state: DemoState): LogWatcher {
+  const existing = logWatchers.get(state);
+  if (existing) return existing;
+  const watcher: LogWatcher = {
+    logs: state.logs,
+  };
+  wrapLogsArray(watcher.logs, watcher);
+  Object.defineProperty(state, "logs", {
+    enumerable: true,
+    configurable: true,
+    get: () => watcher.logs,
+    set: (next: LogRecord[]) => {
+      const added = collectNewlyAssignedLogs(watcher.logs, next);
+      watcher.logs = wrapLogsArray(next, watcher);
+      if (added.length > 0) watcher.listener?.(added);
+    },
+  });
+  logWatchers.set(state, watcher);
+  return watcher;
+}
+
+/** Registers an insertion-time listener for records added to `state.logs`. */
+export function observeDemoLogs(state: DemoState, listener: LogInsertListener): void {
+  attachLogWatcher(state).listener = listener;
 }
 
 export const iso = (ms: number) => new Date(ms).toISOString().replace("Z", "000Z");
@@ -271,7 +388,7 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
       incomplete: false,
     } as LogRecord);
   }
-  logs.sort((a, b) => (a.ts < b.ts ? 1 : -1));
+  logs.sort((a, b) => compareKeyDesc(logCursorKey(a), logCursorKey(b)));
   for (const d of devices) d.queries = logs.filter((r) => r.device === d.key).length;
 
   let alertId = 100;
@@ -320,5 +437,8 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
   // The offline edge missed the last change: core names it, the edge has not applied it.
   config["e-cabin"] = { id: hex("config:1"), namedAt: now - 2 * HOUR, activeAt: null };
 
-  return { startedAt: now, fixtures, edges, profiles, networks, clients, bundles, feeds, devices, logs, alerts, defaultProfile: "default", config, configSeq: 1 };
+  const state: DemoState = { startedAt: now, fixtures, edges, profiles, networks, clients, bundles, feeds, devices, logs, alerts, defaultProfile: "default", config, configSeq: 1 };
+  attachLogWatcher(state);
+  initInvestigate(state, now);
+  return state;
 }

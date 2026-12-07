@@ -59,8 +59,6 @@ skip = [
     { crate = "block-buffer@0.10.4", reason = "digest 0.10" },
     { crate = "crypto-common@0.1.7", reason = "digest 0.10 and cipher 0.4 (scrypt, dev)" },
     { crate = "cpufeatures@0.2.17", reason = "sha1 0.10 and sha2 0.10 (scrypt, dev)" },
-    # hickory-proto 0.26 uses prefix-trie 0.8; picket-edge uses 0.10.
-    { crate = "prefix-trie@0.8.4", reason = "hickory-proto 0.26" },
     # Proc-macro crates are moving from syn 2 to syn 3 (build time only).
     { crate = "syn@2.0.119", reason = "proc-macros not yet on syn 3 (build time only)" },
     { crate = "synstructure@0.13.2", reason = "asn1-rs-derive, on syn 2 (build time only)" },
