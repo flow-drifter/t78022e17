@@ -21,7 +21,7 @@ use picket_api::logs::{EdnsInfo, Proto};
 
 use crate::MAX_MESSAGE;
 use crate::ede::{EdeOption, EdePlan};
-use crate::name::NameRef;
+use crate::name::{NameRef, WireName};
 use crate::types::{class, edns_code, rcode, rtype};
 use crate::wire::{Out, TtlSlot, WriteError};
 
@@ -377,50 +377,130 @@ impl TtlRule {
 /// of its answer and authority records, each authority SOA counting at most its MINIMUM (the
 /// negative-caching bound, RFC 2308 §5). DoH's `Cache-Control: max-age` (RFC 8484 §5.1) is this,
 /// so an HTTP cache never keeps a reply longer than a DNS cache would, whatever path made it.
-/// `None` for a reply without records (an rcode-only reply, the TC form), for a negative reply
-/// (NXDOMAIN, or NOERROR without a record of the asked type) without an authority SOA, which
-/// RFC 2308 §5 says not to cache, and for one that doesn't walk. Top-bit TTLs count as 0
-/// (RFC 2181 §8).
+///
+/// The reply is judged as the answer scrub judges an upstream answer (`crate::answer`, edge.md
+/// §7, §8), so the HTTP lifetime and the response cache's agree on what is cacheable. `None` for:
+/// - a reply with TC set: its records may be partial (RFC 1035 §4.1.1, RFC 2181 §9);
+/// - a full response code (the header's four bits and an OPT's upper eight, RFC 6891 §6.1.3)
+///   other than NOERROR and NXDOMAIN: an error is never cached, whatever records it carries;
+/// - a reply without records (an rcode-only reply, the TC form);
+/// - a negative reply without a usable SOA, which RFC 2308 §5 says not to cache. A reply is
+///   negative when it is NXDOMAIN, or NOERROR without data: for an ANY question, no record at
+///   the terminal name of the answer's CNAME chain; for any other question, no record of the
+///   asked type. A usable SOA is an authority SOA at or above that terminal name, the SOA the
+///   scrub keeps for negative caching;
+/// - a reply that doesn't walk.
+///
+/// Top-bit TTLs count as 0 (RFC 2181 §8).
 pub fn freshness(msg: &[u8]) -> Option<u32> {
-    use crate::wire::{get_u16, get_u32, skip_encoded_name};
-    let rc = msg.get(3).map(|b| u16::from(b & 0x0F))?;
+    use crate::wire::{get_u16, get_u32, read_encoded_name, skip_encoded_name};
+    if msg.get(2)? & 0x02 != 0 {
+        return None;
+    }
+    let low_rcode = u16::from(msg.get(3)? & 0x0F);
     let an = usize::from(get_u16(msg, 6)?);
     let ns = usize::from(get_u16(msg, 8)?);
+    let ar = usize::from(get_u16(msg, 10)?);
     let mut at = 12usize;
-    let mut qtype = None;
+    let mut question: Option<(usize, u16)> = None;
     for _ in 0..get_u16(msg, 4)? {
         let fields = skip_encoded_name(msg, at)?;
-        qtype = qtype.or(get_u16(msg, fields));
+        question = question.or(Some((at, get_u16(msg, fields)?)));
         at = fields.checked_add(4)?;
     }
+    let (qname_at, qtype) = question?;
     let mut min: Option<u32> = None;
-    let mut answered = false;
-    let mut soa = false;
-    for i in 0..an.saturating_add(ns) {
+    let mut typed_answer = false;
+    // Where each answer record's owner and data are, and the authority SOA owners: their names
+    // are read only when the reply turns out to need its terminal name.
+    let mut answers: Vec<(usize, u16, usize)> = Vec::new();
+    let mut soa_owners: Vec<usize> = Vec::new();
+    let mut ext_rcode = 0u16;
+    for i in 0..an.saturating_add(ns).saturating_add(ar) {
         let fields = skip_encoded_name(msg, at)?;
         let rt = get_u16(msg, fields)?;
-        let ttl = normalize_ttl(get_u32(msg, fields.checked_add(4)?)?);
+        let ttl_at = fields.checked_add(4)?;
         let len = usize::from(get_u16(msg, fields.checked_add(8)?)?);
-        let end = fields.checked_add(10)?.checked_add(len)?;
+        let data_at = fields.checked_add(10)?;
+        let end = data_at.checked_add(len)?;
         if end > msg.len() {
             return None;
         }
+        if i >= an.saturating_add(ns) {
+            // The additional section: only the OPT matters, for the rcode's upper bits (its
+            // "TTL" holds them, the version and flags, RFC 6891 §6.1.3).
+            if rt == rtype::OPT {
+                ext_rcode = u16::from(*msg.get(ttl_at)?);
+            }
+            at = end;
+            continue;
+        }
+        let ttl = normalize_ttl(get_u32(msg, ttl_at)?);
         if i < an {
-            answered |= qtype.is_some_and(|q| rt == q || q == rtype::ANY);
+            typed_answer |= rt == qtype;
+            answers.push((at, rt, data_at));
         }
         let negative_bound = (i >= an && rt == rtype::SOA && len >= 20)
             .then(|| get_u32(msg, end.checked_sub(4)?).map(normalize_ttl))
             .flatten();
-        soa |= negative_bound.is_some();
+        if negative_bound.is_some() {
+            soa_owners.push(at);
+        }
         let t = negative_bound.map_or(ttl, |m| ttl.min(m));
         min = Some(min.map_or(t, |m| m.min(t)));
         at = end;
     }
-    let negative = rc == rcode::NXDOMAIN || (rc == rcode::NOERROR && !answered);
-    if negative && !soa {
+    let rc = (ext_rcode << 4) | low_rcode;
+    if !matches!(rc, rcode::NOERROR | rcode::NXDOMAIN) {
         return None;
     }
-    min
+    let min = min?;
+    // A positive answer of a typed question needs no names.
+    if rc == rcode::NOERROR && qtype != rtype::ANY && typed_answer {
+        return Some(min);
+    }
+    let terminal = terminal_name(msg, qname_at, &answers)?;
+    if rc == rcode::NOERROR && qtype == rtype::ANY {
+        for (owner, _, _) in &answers {
+            if read_encoded_name(msg, *owner)? == terminal {
+                return Some(min);
+            }
+        }
+    }
+    // Negative: cacheable only with an SOA the terminal name is at or below.
+    for owner in soa_owners {
+        if terminal
+            .as_name()
+            .is_at_or_below(read_encoded_name(msg, owner)?.as_name())
+        {
+            return Some(min);
+        }
+    }
+    None
+}
+
+/// The end of the CNAME chain from the question's name over a reply's answer records (owner,
+/// type, data offsets), as the answer scrub builds it. A DNAME needs no following here: every
+/// copy carries the CNAME synthesised from a DNAME it applied (`crate::answer`, RFC 6672 §3.1).
+fn terminal_name(msg: &[u8], qname_at: usize, answers: &[(usize, u16, usize)]) -> Option<WireName> {
+    use crate::wire::read_encoded_name;
+    let mut cnames: Vec<(WireName, WireName)> = Vec::new();
+    for (owner, rt, data) in answers {
+        if *rt == rtype::CNAME {
+            cnames.push((read_encoded_name(msg, *owner)?, read_encoded_name(msg, *data)?));
+        }
+    }
+    let question = read_encoded_name(msg, qname_at)?;
+    let mut name = &question;
+    // An acyclic chain reaches a terminal name within this many hops. A local rewrite can
+    // close a cycle even when the target's upstream answer was acyclic.
+    for _ in 0..=cnames.len() {
+        match cnames.iter().find(|(owner, _)| owner == name) {
+            Some((_, target)) => name = target,
+            None => return Some(name.clone()),
+        }
+    }
+    None
 }
 
 /// Addresses for an answer to an A or AAAA question: each written as the record of its family.

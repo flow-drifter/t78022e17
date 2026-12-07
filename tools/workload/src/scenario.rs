@@ -1323,6 +1323,120 @@ async fn joined(h: tokio::task::JoinHandle<load::Recorded>, what: &str) -> Resul
     h.await.map_err(|e| anyhow!("{what} load: {e}"))
 }
 
+/// Signals `abort` on drop so future cancellation or unwinding interrupts the restart load worker
+/// promptly. Because `Drop` cannot await the blocking `JoinHandle`, guaranteed join applies to
+/// normal (`Ok`) and error (`Err`) returns from [`run_restart_load`], while cancellation detaches
+/// the worker after signaling abort.
+struct AbortOnDrop(Arc<AtomicBool>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Runs `work` under an open-loop load with separate normal-stop and abort flags.
+///
+/// - `Ok`: sets `stop` (preserving any already-scheduled send and the [`load::TIMEOUT`] reply
+///   drain) and joins the worker before returning.
+/// - `Err`: sets `abort` (interrupting long pacing waits and skipping the reply drain) and joins
+///   the worker before returning `work`'s error.
+/// - Cancellation / unwind: drops [`AbortOnDrop`], signaling `abort` so the detached worker exits
+///   promptly.
+async fn run_restart_load<T, Fut>(
+    target: SocketAddr,
+    socks: &[Arc<ClientSock>],
+    qgen: QueryGen,
+    rate: f64,
+    secs: f64,
+    work: Fut,
+) -> Result<(T, load::Recorded)>
+where
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let stop = Arc::new(AtomicBool::new(false));
+    let abort = AbortOnDrop(Arc::new(AtomicBool::new(false)));
+    let (socks, stop_w, abort_w) = (socks.to_vec(), stop.clone(), abort.0.clone());
+    let load = tokio::task::spawn_blocking(move || {
+        load::open_loop_abortable(target, &socks, qgen, rate, secs, Some(&stop_w), Some(&abort_w))
+    });
+    let outcome = work.await;
+    if outcome.is_ok() {
+        stop.store(true, Ordering::Relaxed);
+    } else {
+        abort.0.store(true, Ordering::Relaxed);
+    }
+    let rec = joined(load, "restart").await;
+    match outcome {
+        Ok(value) => Ok((value, rec?)),
+        Err(err) => Err(err),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RestartTiming {
+    load_window_s: f64,
+    pre_stop: Duration,
+    post_online: Duration,
+}
+
+impl RestartTiming {
+    const DEFAULT: Self = Self {
+        load_window_s: 3600.0,
+        pre_stop: Duration::from_secs(3),
+        post_online: Duration::from_secs(5),
+    };
+}
+
+/// The restart phase: stops and starts core under open-loop load, waiting for the edge to come
+/// back online. Normal and error returns stop and join the worker before returning; cancellation
+/// signals abort via [`AbortOnDrop`] so the detached worker exits promptly.
+async fn restart_phase(
+    inst: &mut Instance,
+    sampler: &Sampler,
+    socks: &[Arc<ClientSock>],
+    qgen: QueryGen,
+    rate: f64,
+    errors: &mut Vec<String>,
+    timing: RestartTiming,
+) -> Result<(f64, Restart, load::Recorded)> {
+    let ((records_before_restart, res), rec) =
+        run_restart_load(inst.dns, socks, qgen, rate, timing.load_window_s, async {
+            tokio::time::sleep(timing.pre_stop).await;
+            let records_before_restart = log_records(&inst.api).await;
+            let mut res = Restart::default();
+            if let Some(mut c) = inst.core.take() {
+                res.stop_ms = stop_child(&mut c, Duration::from_secs(60)).await.as_secs_f64() * 1000.0;
+            }
+            let t = Instant::now();
+            inst.start_core(sampler).await?;
+            res.start_ms = ms_since(t);
+            let (api, id) = (inst.api.clone(), inst.edge_id.clone());
+            let online = until(
+                "the edge back online",
+                Duration::from_secs(120),
+                Duration::from_millis(50),
+                || {
+                    let (api, id) = (api.clone(), id.clone());
+                    async move {
+                        api.get(&format!("/edges/{id}/status"))
+                            .await
+                            .is_ok_and(|v| v["online"].as_bool() == Some(true))
+                    }
+                },
+            )
+            .await;
+            match online {
+                Ok(()) => res.edge_online_ms = Some(ms_since(t)),
+                Err(e) => errors.push(format!("restart: {e:#}")),
+            }
+            tokio::time::sleep(timing.post_online).await;
+            Ok((records_before_restart, res))
+        })
+        .await?;
+    Ok((records_before_restart, res, rec))
+}
+
 fn transport(l: &tls::TlsLoad) -> TlsTransport {
     let mut c = l.connects_us.clone();
     c.sort_unstable();
@@ -1610,47 +1724,18 @@ async fn run_once(
     let mut records_before_restart = 0.0;
     if p.restart {
         let from = sampler.now_ms();
-        let stop = Arc::new(AtomicBool::new(false));
-        let restart_load = open_loop_thread(
-            inst.dns,
+        let (before, res, rec) = restart_phase(
+            &mut inst,
+            &sampler,
             &socks,
             qgen.fork(args.seed, &format!("restart-{rep}")),
             rate,
-            3600.0,
-            Some(stop.clone()),
-        );
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        records_before_restart = log_records(&inst.api).await;
-        let mut res = Restart::default();
-        if let Some(mut c) = inst.core.take() {
-            res.stop_ms = stop_child(&mut c, Duration::from_secs(60)).await.as_secs_f64() * 1000.0;
-        }
-        let t = Instant::now();
-        inst.start_core(&sampler).await?;
-        res.start_ms = ms_since(t);
-        let (api, id) = (inst.api.clone(), inst.edge_id.clone());
-        let online = until(
-            "the edge back online",
-            Duration::from_secs(120),
-            Duration::from_millis(50),
-            || {
-                let (api, id) = (api.clone(), id.clone());
-                async move {
-                    api.get(&format!("/edges/{id}/status"))
-                        .await
-                        .is_ok_and(|v| v["online"].as_bool() == Some(true))
-                }
-            },
+            &mut r.errors,
+            RestartTiming::DEFAULT,
         )
-        .await;
-        match online {
-            Ok(()) => res.edge_online_ms = Some(ms_since(t)),
-            Err(e) => r.errors.push(format!("restart: {e:#}")),
-        }
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        stop.store(true, Ordering::Relaxed);
-        let rec = joined(restart_load, "restart").await?;
+        .await?;
         let to = sampler.now_ms();
+        records_before_restart = before;
         answered += served(&rec);
         marks.push(("restart".into(), from, to, Some(report::dns_figures(&rec))));
         r.restart = Some(res);
@@ -2552,5 +2637,248 @@ mod tests {
         assert_eq!(profile("fanout").unwrap().edges, 3);
         assert!(profile("tls").unwrap().tls_s > 0.0);
         assert!(profile("nope").is_err());
+    }
+
+    struct ObservingEcho {
+        addr: SocketAddr,
+        received: Arc<std::sync::atomic::AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl ObservingEcho {
+        fn start() -> Self {
+            let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            sock.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+            let addr = sock.local_addr().unwrap();
+            let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (rx_count, stop_w) = (received.clone(), stop.clone());
+            let thread = std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while !stop_w.load(Ordering::Relaxed) {
+                    if let Ok((n, from)) = sock.recv_from(&mut buf)
+                        && n >= 12
+                    {
+                        buf[2] |= 0x80;
+                        buf[3] &= 0xf0;
+                        let _ = sock.send_to(&buf[..n], from);
+                        rx_count.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+            Self {
+                addr,
+                received,
+                stop,
+                thread: Some(thread),
+            }
+        }
+
+        fn count(&self) -> usize {
+            self.received.load(Ordering::Relaxed)
+        }
+
+        async fn wait_first_sent_and_second_scheduled(&self, sock: &ClientSock) {
+            until(
+                "query 1 received and query 2 scheduled",
+                Duration::from_secs(5),
+                Duration::from_millis(5),
+                || async { self.count() >= 1 && sock.ids_allocated() >= 2 },
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    impl Drop for ObservingEcho {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+
+    fn test_qgen() -> QueryGen {
+        let inputs = feedgen::generate(1, 50, 50, 10, 20, 10);
+        QueryGen::new(&inputs, &Mix::default(), 1, "test-restart")
+    }
+
+    fn test_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn restart_load_preserves_scheduled_send_on_success_and_aborts_on_error_or_cancel() {
+        // Bounded pacing fixture: 0.5 q/s (2 s between query 1 and query 2) over an 8 s window.
+        let rt = test_runtime();
+
+        // 1. Baseline open_loop: normal stop while query 2 is scheduled still sends query 2
+        // at its scheduled time and drains replies.
+        let base_echo = ObservingEcho::start();
+        let base_socks = load::bind_clients(1, 0).unwrap();
+        let base_stop = Arc::new(AtomicBool::new(false));
+        let base_rec = rt.block_on(async {
+            let h = open_loop_thread(
+                base_echo.addr,
+                &base_socks,
+                test_qgen(),
+                0.5,
+                8.0,
+                Some(base_stop.clone()),
+            );
+            base_echo
+                .wait_first_sent_and_second_scheduled(&base_socks[0])
+                .await;
+            base_stop.store(true, Ordering::Relaxed);
+            joined(h, "baseline").await.unwrap()
+        });
+        assert_eq!(base_rec.sent, 2);
+        assert_eq!(base_rec.samples.len(), 2);
+        assert!(base_rec.samples.iter().all(|s| s.outcome == Outcome::NoError));
+
+        // 2. Success path matches baseline count and reply drain exactly.
+        let ok_echo = ObservingEcho::start();
+        let ok_socks = load::bind_clients(1, 10).unwrap();
+        let (value, ok_rec) = rt
+            .block_on(run_restart_load(
+                ok_echo.addr,
+                &ok_socks,
+                test_qgen(),
+                0.5,
+                8.0,
+                async {
+                    ok_echo.wait_first_sent_and_second_scheduled(&ok_socks[0]).await;
+                    Ok(7usize)
+                },
+            ))
+            .unwrap();
+        assert_eq!(Arc::strong_count(&ok_socks[0]), 1, "worker not joined on Ok");
+        assert_eq!(value, 7);
+        assert_eq!(ok_rec.sent, base_rec.sent);
+        assert_eq!(ok_rec.samples.len(), base_rec.samples.len());
+        assert!(ok_rec.samples.iter().all(|s| s.outcome == Outcome::NoError));
+
+        // 3. Error path aborts before query 2 is sent and joins before returning the error.
+        let err_echo = ObservingEcho::start();
+        let err_socks = load::bind_clients(1, 20).unwrap();
+        let started = std::time::Instant::now();
+        let outcome: Result<((), load::Recorded)> = rt.block_on(run_restart_load(
+            err_echo.addr,
+            &err_socks,
+            test_qgen(),
+            0.5,
+            8.0,
+            async {
+                err_echo.wait_first_sent_and_second_scheduled(&err_socks[0]).await;
+                bail!("simulated core restart failure")
+            },
+        ));
+        let err_elapsed = started.elapsed();
+        let err = outcome.err().expect("expected simulated restart error");
+        assert!(
+            format!("{err:#}").contains("simulated core restart failure"),
+            "{err:#}"
+        );
+        assert_eq!(Arc::strong_count(&err_socks[0]), 1, "worker not joined on Err");
+        assert_eq!(
+            err_echo.count(),
+            1,
+            "error path must abort before scheduled query 2"
+        );
+        assert!(err_elapsed < Duration::from_secs(2), "took {err_elapsed:?}");
+
+        // 4. Cancellation drops AbortOnDrop, aborting the detached worker before query 2.
+        let cancel_echo = ObservingEcho::start();
+        let cancel_socks = load::bind_clients(1, 30).unwrap();
+        let started = std::time::Instant::now();
+        rt.block_on(async {
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let run_fut = run_restart_load(cancel_echo.addr, &cancel_socks, test_qgen(), 0.5, 8.0, async {
+                cancel_echo
+                    .wait_first_sent_and_second_scheduled(&cancel_socks[0])
+                    .await;
+                let _ = ready_tx.send(());
+                std::future::pending::<Result<()>>().await
+            });
+            tokio::select! {
+                _ = run_fut => panic!("pending work should not finish"),
+                res = ready_rx => res.unwrap(),
+            }
+            until(
+                "cancelled worker exit",
+                Duration::from_secs(2),
+                Duration::from_millis(10),
+                || async { Arc::strong_count(&cancel_socks[0]) == 1 },
+            )
+            .await
+            .unwrap();
+        });
+        assert_eq!(
+            cancel_echo.count(),
+            1,
+            "cancellation must abort before scheduled query 2"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn restart_phase_stops_and_joins_worker_when_core_restart_fails() {
+        let echo = load::Echo::start().unwrap();
+        let socks = load::bind_clients(1, 40).unwrap();
+        let work = TempDir(std::env::temp_dir().join(format!(
+            "pwl-test-157-{}-{}",
+            std::process::id(),
+            free_port().unwrap()
+        )));
+        std::fs::create_dir_all(&work.0).unwrap();
+        let sampler = Sampler::start(Duration::from_millis(50));
+        let mut inst = Instance {
+            work: work.0.clone(),
+            core_bin: work.0.join("missing-picket-core"),
+            edge_bin: work.0.join("missing-picket-edge"),
+            core_dir: work.0.join("core"),
+            core: None,
+            api: Core::new(free_port().unwrap(), "test").unwrap(),
+            edges: Vec::new(),
+            edge_id: "edge-1".into(),
+            dns: echo.addr,
+            upstream: Upstream::start(60).unwrap(),
+        };
+        let mut errors = Vec::new();
+        let timing = RestartTiming {
+            load_window_s: 8.0,
+            pre_stop: Duration::ZERO,
+            post_online: Duration::ZERO,
+        };
+        let rt = test_runtime();
+        let started = std::time::Instant::now();
+        let outcome = rt.block_on(restart_phase(
+            &mut inst,
+            &sampler,
+            &socks,
+            test_qgen(),
+            0.5,
+            &mut errors,
+            timing,
+        ));
+        let elapsed = started.elapsed();
+        let err = outcome.err().expect("expected core restart to fail");
+        assert!(format!("{err:#}").contains("starting picket-core"), "{err:#}");
+        assert!(errors.is_empty(), "unexpected recorded errors: {errors:?}");
+        assert_eq!(
+            Arc::strong_count(&socks[0]),
+            1,
+            "expected restart_phase to join the load worker before returning"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected failed restart_phase to return promptly, took {elapsed:?}"
+        );
     }
 }
