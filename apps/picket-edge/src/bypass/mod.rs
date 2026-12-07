@@ -8134,9 +8134,9 @@ pub(crate) mod tests {
     /// inventory.
     #[tokio::test]
     async fn shortening_exemption_uses_pre_grant_live_allow_not_dns_only_coverage() {
+        use crate::dns::{FwAddr, FwRequest};
         use crate::edge::ActiveState;
-        use crate::firewall::{FwAddr, FwRequest};
-        use picket_api::config::ProfileFirewall;
+        use picket_api::edge_config::ProfileFirewall;
 
         let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:77").unwrap();
         let dev = "aa:bb:cc:dd:ee:77";
