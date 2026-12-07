@@ -1524,7 +1524,13 @@ impl FwClient {
             }
             let mut confirmed = *res == OpResult::Ok;
             if confirmed && let Some(r) = op.record {
-                let want = flight.as_ref().map_or(r.dns_exp, |f| f.want.max(r.dns_exp));
+                let want = flight.as_ref().map_or(r.dns_exp, |f| {
+                    if f.generation == 0 && f.dns_owner == r.dns_owner {
+                        f.want.max(r.dns_exp)
+                    } else {
+                        f.want
+                    }
+                });
                 let mut dns_owner = flight.as_ref().map_or(r.dns_owner, |f| f.dns_owner);
                 let revoked = flight.as_ref().is_some_and(|f| f.revoked);
                 let seen = flight.as_ref().and_then(|f| f.seen);
@@ -9794,7 +9800,7 @@ mod tests {
     /// Barrier test: `grant_allow_checked_with_undo` registers its share refusal in
     /// `share_blocked` BEFORE releasing the shadow lock, so a concurrent pending DNS reservation
     /// release + `check_share_recovery` cannot interleave in the gap and miss the wakeup.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn share_refusal_registration_has_no_gap_before_concurrent_release() {
         let f = fake(Duration::ZERO);
         let c = client(&f.path);
@@ -9840,10 +9846,10 @@ mod tests {
         });
         locked_rx.await.unwrap();
 
-        let grant_task = tokio::task::spawn_blocking({
+        let grant_task = tokio::spawn({
             let c = Arc::clone(&c);
             let dev = dev.clone();
-            move || tokio::runtime::Handle::current().block_on(c.grant_allow_checked(&dev, &[src], dst, 600))
+            async move { c.grant_allow_checked(&dev, &[src], dst, 600).await }
         });
         assert!(
             until(Duration::from_secs(2), || c.shadow.try_lock().is_err()).await,
