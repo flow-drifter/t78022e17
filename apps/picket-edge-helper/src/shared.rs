@@ -8,7 +8,7 @@
 //! KiB whatever happens.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use picket_api::helper::{ApplyResponse, Conditions, InterfaceMode, RulesRepaired, SetStatus, sets};
@@ -165,12 +165,33 @@ pub struct Shared {
     /// every kernel set creation/recreation so dump captures, cursor pages, responses, and
     /// `rules_repaired` notifications stay strictly ordered.
     set_incarnations: [AtomicU64; 4],
+    /// Active replacement depth per timed set (`> 0` while `Engine` is destroying/recreating the
+    /// set). Dumps and ordered writes reject any incarnation observed during an active replacement.
+    set_replacing: [AtomicU32; 4],
     /// Wakes dump writers blocked on a nonwritable socket as soon as any timed-set incarnation
     /// advances so zero-byte and partial stale dump frames fail closed immediately.
     incarnation_notify: Notify,
     /// Single ordering point between timed-set incarnation bumps / `rules_repaired` publication
     /// and each nonblocking dump socket write step. Lock order: `write_order -> Mailbox::pending`.
     write_order: Mutex<()>,
+}
+
+/// RAII guard marking a timed set as transitioning across destroy/create. Bumps the set's
+/// incarnation on entry and again on drop (whether replacement succeeds or is abandoned).
+pub struct SetReplacementGuard<'a> {
+    shared: &'a Shared,
+    idx: usize,
+}
+
+impl Drop for SetReplacementGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let _order = self.shared.lock_write_order();
+            self.shared.set_incarnations[self.idx].fetch_add(1, Ordering::SeqCst);
+            self.shared.set_replacing[self.idx].fetch_sub(1, Ordering::SeqCst);
+        }
+        self.shared.incarnation_notify.notify_waiters();
+    }
 }
 
 impl Default for Shared {
@@ -182,6 +203,7 @@ impl Default for Shared {
             engine_beat: AtomicU64::new(0),
             pending_apply: Mutex::default(),
             set_incarnations: std::array::from_fn(|_| AtomicU64::new(1)),
+            set_replacing: std::array::from_fn(|_| AtomicU32::new(0)),
             incarnation_notify: Notify::new(),
             write_order: Mutex::new(()),
         }
@@ -297,6 +319,28 @@ impl Shared {
     /// Current monotonic incarnation for timed set `set` (`>= 1`; `0` for non-timed sets).
     pub fn set_incarnation(&self, set: &str) -> u64 {
         timed_index(set).map_or(0, |i| self.set_incarnations[i].load(Ordering::SeqCst))
+    }
+
+    /// Returns `true` only when `set` is still at `expected` AND no destroy/create replacement is
+    /// currently in flight for `set`.
+    pub fn set_incarnation_stable(&self, set: &str, expected: u64) -> bool {
+        timed_index(set).is_some_and(|i| {
+            self.set_incarnations[i].load(Ordering::SeqCst) == expected
+                && self.set_replacing[i].load(Ordering::SeqCst) == 0
+        })
+    }
+
+    /// Marks timed set `set` as transitioning across destroy/create and bumps its incarnation.
+    /// Dropping the returned guard bumps the incarnation again and clears the transition mark.
+    pub fn begin_set_replacement(&self, set: &str) -> Option<SetReplacementGuard<'_>> {
+        let idx = timed_index(set)?;
+        {
+            let _order = self.lock_write_order();
+            self.set_replacing[idx].fetch_add(1, Ordering::SeqCst);
+            self.set_incarnations[idx].fetch_add(1, Ordering::SeqCst);
+        }
+        self.incarnation_notify.notify_waiters();
+        Some(SetReplacementGuard { shared: self, idx })
     }
 
     /// Advances and returns the monotonic incarnation for timed set `set`.

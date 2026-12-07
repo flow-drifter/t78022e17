@@ -606,6 +606,9 @@ struct StaticSyncPlanner {
     forest: PrefixForest,
     ready_dels: BTreeSet<u32>,
     overlapping_dels: BTreeSet<u32>,
+    /// Active overlapping deletions with `sub_adds >= 2`, keyed by `(sub_adds, del_id)` so
+    /// `take_progress_batch` can locate a completable replacement group in `O(1)` amortized time.
+    dels_by_sub_adds: BTreeSet<(u32, u32)>,
     add_unlock_count: Vec<u32>,
     add_has_overlap: Vec<bool>,
     /// Tier 1: installing this add immediately makes at least one overlapping old member safe to delete.
@@ -631,6 +634,7 @@ struct ForestAncestors {
 struct InitialDeps {
     ready_dels: BTreeSet<u32>,
     overlapping_dels: BTreeSet<u32>,
+    dels_by_sub_adds: BTreeSet<(u32, u32)>,
     add_unlock_count: Vec<u32>,
     add_has_overlap: Vec<bool>,
 }
@@ -672,6 +676,7 @@ fn compute_forest_ancestors(forest: &PrefixForest) -> ForestAncestors {
 fn init_planner_deps(forest: &PrefixForest, anc: &ForestAncestors, n_a: usize) -> InitialDeps {
     let mut ready_dels = BTreeSet::new();
     let mut overlapping_dels = BTreeSet::new();
+    let mut dels_by_sub_adds = BTreeSet::new();
     let mut add_unlock_count = vec![0u32; n_a];
     let mut add_has_overlap = vec![false; n_a];
     for u in 0..forest.kind.len() {
@@ -688,12 +693,15 @@ fn init_planner_deps(forest: &PrefixForest, anc: &ForestAncestors, n_a: usize) -
             if dep == 1 {
                 let sole = (anc.adds_xor[u] ^ forest.sub_adds_xor[u]) as usize;
                 add_unlock_count[sole] += 1;
+            } else if forest.sub_adds[u] >= 1 {
+                dels_by_sub_adds.insert((forest.sub_adds[u], id));
             }
         }
     }
     InitialDeps {
         ready_dels,
         overlapping_dels,
+        dels_by_sub_adds,
         add_unlock_count,
         add_has_overlap,
     }
@@ -753,6 +761,7 @@ impl StaticSyncPlanner {
             forest,
             ready_dels: deps.ready_dels,
             overlapping_dels: deps.overlapping_dels,
+            dels_by_sub_adds: deps.dels_by_sub_adds,
             add_unlock_count: deps.add_unlock_count,
             add_has_overlap: deps.add_has_overlap,
             direct_unlock_adds,
@@ -957,10 +966,86 @@ impl StaticSyncPlanner {
         promotes
     }
 
+    fn push_add_children_to(&self, parent_u: usize, stack: &mut Vec<u32>) {
+        let start = self.forest.child_offsets[parent_u] as usize;
+        let end = self.forest.child_offsets[parent_u + 1] as usize;
+        for idx in (start..end).rev() {
+            let c = self.forest.child_nodes[idx];
+            if self.forest.sub_adds[c as usize] > 0 {
+                stack.push(c);
+            }
+        }
+    }
+
+    /// Collects all active `Add` blockers (ancestors and descendants) of deletion node `del_u`.
+    fn collect_del_blockers(&self, del_u: usize, limit: usize) -> Vec<usize> {
+        let mut ids = Vec::with_capacity(limit);
+        let mut p = self.forest.parent[del_u];
+        while p != NO_NODE && ids.len() < limit {
+            let pi = p as usize;
+            if self.forest.is_active_add(pi) {
+                ids.push(self.forest.item_id[pi] as usize);
+            }
+            p = self.forest.parent[pi];
+        }
+        let mut stack = Vec::new();
+        self.push_add_children_to(del_u, &mut stack);
+        while let Some(c) = stack.pop() {
+            if ids.len() >= limit {
+                break;
+            }
+            let ci = c as usize;
+            if self.forest.is_active_add(ci) {
+                ids.push(self.forest.item_id[ci] as usize);
+            }
+            self.push_add_children_to(ci, &mut stack);
+        }
+        ids
+    }
+
+    /// Prefers an overlapping deletion group whose full set of remaining replacements fits within
+    /// `limit` spare slots (maximizing net freed slots, then smallest blocker count) so spare
+    /// capacity unlocks ready deletions instead of spreading thinly across larger groups.
+    fn take_completable_del_batch(&self, limit: usize) -> Option<Vec<usize>> {
+        if limit < 2 {
+            return None;
+        }
+        let mut best: Option<((i64, i64), usize)> = None;
+        for (checked, &(sub, d)) in self.dels_by_sub_adds.iter().enumerate() {
+            if checked >= 64 || (sub as usize) > limit {
+                break;
+            }
+            let del_u = self.forest.del_node[d as usize] as usize;
+            let (anc_adds, _, _) = self.forest.ancestor_summary(del_u);
+            let total_u32 = anc_adds + sub;
+            let total = total_u32 as usize;
+            if total == 0 || total > limit {
+                continue;
+            }
+            let total_i64 = i64::from(total_u32);
+            let score = (i64::from(self.forest.sub_dels[del_u]) - total_i64, -total_i64);
+            if best.is_none_or(|(b_score, _)| score > b_score) {
+                best = Some((score, del_u));
+            }
+        }
+        let (_, del_u) = best?;
+        let mut ids = self.collect_del_blockers(del_u, limit);
+        if ids.len() > 1 {
+            // Stop at the 2->1 promotion boundary so the final blocker re-evaluates in
+            // `DirectUnlock` after ACK before spending the last spare slot.
+            ids.pop();
+        }
+        (!ids.is_empty()).then_some(ids)
+    }
+
     /// Batches independent `Progress` adds while every overlapping `Del` keeps `dep >= 2`,
+    /// preferring any replacement group that can complete within `limit` spare slots and otherwise
     /// stopping immediately after any add that drops a `Del` to `dep == 1` (promoting its sole
     /// remaining blocker to `DirectUnlock`) or that covers descendant `Del`s (`sub_dels > 0`).
     fn take_progress_batch(&self, limit: usize) -> Vec<usize> {
+        if let Some(batch) = self.take_completable_del_batch(limit) {
+            return batch;
+        }
         let mut ids = Vec::new();
         let mut path = Vec::with_capacity(128);
         let mut rem_dep: HashMap<u32, u32> = HashMap::new();
@@ -1093,6 +1178,7 @@ impl StaticSyncPlanner {
                         self.ready_dels.insert(d);
                     }
                     1 => {
+                        self.dels_by_sub_adds.remove(&(1, d));
                         let sole = self.forest.sub_adds_xor[ci] as usize;
                         self.adjust_add_unlock(sole, 1);
                     }
@@ -1122,20 +1208,27 @@ impl StaticSyncPlanner {
         let mut p = self.forest.parent[u];
         while p != NO_NODE {
             let pi = p as usize;
-            self.forest.sub_adds[pi] -= 1;
+            let old_sub = self.forest.sub_adds[pi];
+            self.forest.sub_adds[pi] = old_sub - 1;
             self.forest.sub_adds_xor[pi] ^= a_u32;
             if self.forest.is_active_add(pi) {
                 cur_anc_cnt -= 1;
                 cur_anc_xor ^= self.forest.item_id[pi];
             } else if self.forest.is_active_del(pi) {
                 let d = self.forest.item_id[pi];
-                let dep = cur_anc_cnt + self.forest.sub_adds[pi];
+                let new_sub = self.forest.sub_adds[pi];
+                if old_sub >= 1 && cur_anc_cnt + old_sub >= 2 {
+                    self.dels_by_sub_adds.remove(&(old_sub, d));
+                }
+                let dep = cur_anc_cnt + new_sub;
                 if dep == 0 {
                     self.overlapping_dels.remove(&d);
                     self.ready_dels.insert(d);
                 } else if dep == 1 {
                     let sole = (cur_anc_xor ^ self.forest.sub_adds_xor[pi]) as usize;
                     self.adjust_add_unlock(sole, 1);
+                } else if new_sub >= 1 {
+                    self.dels_by_sub_adds.insert((new_sub, d));
                 }
             }
             p = self.forest.parent[pi];
@@ -1194,6 +1287,9 @@ impl StaticSyncPlanner {
             self.ready_dels.remove(&d_u32);
         } else {
             self.overlapping_dels.remove(&d_u32);
+            if dep >= 2 && self.forest.sub_adds[u] >= 1 {
+                self.dels_by_sub_adds.remove(&(self.forest.sub_adds[u], d_u32));
+            }
             if dep == 1 {
                 let sole = (anc_add_xor ^ self.forest.sub_adds_xor[u]) as usize;
                 self.adjust_add_unlock(sole, -1);
@@ -1291,13 +1387,60 @@ struct StaticSyncState {
     /// Total refill ops submitted in this pass, capped linearly by `max_refill_submissions`.
     refill_submissions: usize,
     max_refill_submissions: usize,
+    /// Pass-wide count and elapsed monotonic duration of transport-interrupted delete rounds
+    /// (clean swaps never charge these budgets).
+    del_transport_retries: usize,
+    del_retry_spent: Duration,
+}
+
+impl StaticSyncState {
+    fn del_retries_exhausted(&self) -> bool {
+        self.del_transport_retries >= MAX_STATIC_PASS_DEL_RETRIES
+            || self.del_retry_spent >= STATIC_DEL_RETRY_BUDGET
+    }
+
+    fn note_del_transport_failure(&mut self, elapsed: Duration) {
+        self.del_transport_retries += 1;
+        self.del_retry_spent = self.del_retry_spent.saturating_add(elapsed);
+    }
+}
+
+struct RefillRoundOutcome {
+    resolved: usize,
+    installed: usize,
+    definitive_rejected: bool,
+    hit_full: bool,
+    transport_error: Option<String>,
 }
 
 /// Maximum bounded fresh-socket retries for transport-interrupted static/exempt batches.
 const MAX_STATIC_DEL_RETRIES: usize = 3;
+/// Pass-wide cap on transport-interrupted static deletion retries across disjoint and swap rounds.
+const MAX_STATIC_PASS_DEL_RETRIES: usize = 6;
+/// Pass-wide monotonic time budget spent on static deletion transport retries (keeps engine passes
+/// bounded well below `engine_timeout` even across repeated single swaps).
+const STATIC_DEL_RETRY_BUDGET: Duration = Duration::from_secs(30);
 
 fn should_stop_static_retry(retries: usize, resolved: usize, prior_transport_failure: bool) -> bool {
     ((retries > 0 || prior_transport_failure) && resolved == 0) || retries >= MAX_STATIC_DEL_RETRIES
+}
+
+fn order_initial_static_adds(add_cidrs: Vec<NetCidr>, del_cidrs: &[NetCidr]) -> Vec<NetCidr> {
+    if add_cidrs.len() <= 1 || del_cidrs.is_empty() {
+        return add_cidrs;
+    }
+    let forest = PrefixForest::build(&add_cidrs, del_cidrs);
+    let anc = compute_forest_ancestors(&forest);
+    let deps = init_planner_deps(&forest, &anc, add_cidrs.len());
+    let mut ordered = Vec::with_capacity(add_cidrs.len());
+    for tier in [AddTier::DirectUnlock, AddTier::Progress, AddTier::Unrelated] {
+        for (a, &cidr) in add_cidrs.iter().enumerate() {
+            if add_tier(deps.add_unlock_count[a], deps.add_has_overlap[a]) == tier {
+                ordered.push(cidr);
+            }
+        }
+    }
+    ordered
 }
 
 type NetCidr = (IpAddr, u8);
@@ -1601,21 +1744,16 @@ impl<B: Backend> Engine<B> {
         self.last_ok.retain(|k, _| keep.contains(k));
     }
 
-    fn create_set(&mut self, d: &SetDef) -> SetCheck {
-        if d.timed() {
-            // Bump before AND after creation so any dump started before or straddling
-            // `ipset_create` cannot match the post-recreation incarnation.
-            self.shared.bump_set_incarnation(d.name);
-        }
+    fn create_set_raw(&self, d: &SetDef) -> SetCheck {
         match self.b.ipset_create(&d.spec()) {
-            Ok(()) => {
-                if d.timed() {
-                    self.shared.bump_set_incarnation(d.name);
-                }
-                SetCheck::Created
-            }
+            Ok(()) => SetCheck::Created,
             Err(e) => SetCheck::Failed(e.reason()),
         }
+    }
+
+    fn create_set(&self, d: &SetDef) -> SetCheck {
+        let _guard = d.timed().then(|| self.shared.begin_set_replacement(d.name));
+        self.create_set_raw(d)
     }
 
     fn check_set(&mut self, d: &SetDef) -> SetCheck {
@@ -1625,13 +1763,11 @@ impl<B: Backend> Engine<B> {
                 // Ours by name but created differently (an older helper, or by hand). It can be
                 // replaced only while no rule references it.
                 if h.references == Some(0) {
-                    if d.timed() {
-                        self.shared.bump_set_incarnation(d.name);
-                    }
+                    let _guard = d.timed().then(|| self.shared.begin_set_replacement(d.name));
                     if let Err(e) = self.b.ipset_destroy(d.name) {
                         return SetCheck::Failed(format!("incompatible:{}", e.reason()));
                     }
-                    self.create_set(d)
+                    self.create_set_raw(d)
                 } else {
                     SetCheck::Failed("incompatible".into())
                 }
@@ -1737,11 +1873,20 @@ impl<B: Backend> Engine<B> {
         let reserve = usize::try_from(fill).unwrap_or(cap).min(cap);
         let mut have: Vec<IpNet> = Vec::with_capacity(reserve);
         let mut cut = false;
-        let listed = self.b.ipset_list(set, &mut |m| {
+        let header = match self.b.ipset_list(set, &mut |m| {
             push_bounded_net(&mut have, cap, &m, &mut cut);
-        });
-        if let Err(e) = listed {
-            pending.push(format!("entries:{set}:{}", e.reason()));
+        }) {
+            Ok(h) => h,
+            Err(e) => {
+                pending.push(format!("entries:{set}:{}", e.reason()));
+                return;
+            }
+        };
+        if header.undecoded > 0 {
+            // Refuse to diff, delete, or cache against a partially decoded listing so unreadable
+            // kernel members cannot remain silently behind `rules_ok`.
+            drop(have);
+            pending.push(format!("entries:{set}:undecoded"));
             return;
         }
         if cut {
@@ -1774,6 +1919,7 @@ impl<B: Backend> Engine<B> {
         add_cidrs: Vec<(IpAddr, u8)>,
         del_cidrs: Vec<(IpAddr, u8)>,
     ) -> Option<String> {
+        let add_cidrs = order_initial_static_adds(add_cidrs, &del_cidrs);
         let mut st = self.run_initial_static_adds(set, &add_cidrs);
         drop(add_cidrs);
 
@@ -1807,6 +1953,8 @@ impl<B: Backend> Engine<B> {
             refill_transport_exhausted: false,
             refill_submissions: 0,
             max_refill_submissions: 0,
+            del_transport_retries: 0,
+            del_retry_spent: Duration::ZERO,
         };
         if add_cidrs.is_empty() {
             return st;
@@ -1878,7 +2026,9 @@ impl<B: Backend> Engine<B> {
         available_slots: &mut usize,
         del_retries: &mut usize,
     ) -> bool {
+        let t0 = self.b.mono();
         let (round_freed, resolved, unresolved_transport) = self.run_ready_del_round(planner, &mut st.failed);
+        let elapsed = self.b.mono().saturating_sub(t0);
         *available_slots += round_freed;
 
         let all_dels_empty = planner.all_dels_empty();
@@ -1890,7 +2040,9 @@ impl<B: Backend> Engine<B> {
             *del_retries = 0;
             return true;
         };
-        if should_stop_static_retry(*del_retries, resolved, st.transport_failed) {
+        st.note_del_transport_failure(elapsed);
+        if should_stop_static_retry(*del_retries, resolved, st.transport_failed) || st.del_retries_exhausted()
+        {
             st.failed.get_or_insert(reason);
             return false;
         }
@@ -1898,9 +2050,24 @@ impl<B: Backend> Engine<B> {
         true
     }
 
-    /// Performs at most one unavoidable overlapping deletion + immediate refill when the set is
-    /// genuinely full (`available_slots == 0`) with no disjoint deletions left; installing the
-    /// replacement incrementally unlocks any newly safe overlapping deletions right away.
+    fn restore_swapped_del(&self, deleted_op: SetOp, st: &mut StaticSyncState, available_slots: &mut usize) {
+        match self.b.ipset_add_ctl(&[deleted_op]).pop() {
+            Some(Ok(())) => {
+                *available_slots = available_slots.saturating_sub(1);
+            }
+            Some(Err(e)) => {
+                st.failed = Some(format!("swap_restore:{}", e.reason()));
+            }
+            None => {
+                st.failed = Some("swap_restore:short_batch".into());
+            }
+        }
+    }
+
+    /// Performs at most one unavoidable overlapping deletion + immediate single replacement refill
+    /// when the set is genuinely full (`available_slots == 0`) with no disjoint deletions left;
+    /// restores the deleted CIDR immediately if its replacement receives a definitive kernel
+    /// rejection before spending the slot elsewhere.
     fn run_single_swap_step(
         &self,
         planner: &mut StaticSyncPlanner,
@@ -1913,12 +2080,14 @@ impl<B: Backend> Engine<B> {
             || st.refill_transport_exhausted
             || st.refill_submissions >= st.max_refill_submissions
             || st.capacity_error.is_none()
+            || st.del_retries_exhausted()
         {
             return false;
         }
         let Some((target_d, target_op)) = planner.first_overlapping_del() else {
             return false;
         };
+        let deleted_op = target_op;
         let mut single = vec![target_op];
         let freed = self.delete_single_with_retry(&mut single, st);
         if freed == 0 {
@@ -1931,19 +2100,41 @@ impl<B: Backend> Engine<B> {
         let preferred_add = planner.preferred_add_for_del(target_d);
         planner.on_del_resolved(target_d);
         *available_slots += freed;
-        let before = planner.pending_adds_len();
-        self.refill_static_adds(planner, st, available_slots, preferred_add);
-        planner.pending_adds_len() < before
+        let budget_left = st.max_refill_submissions.saturating_sub(st.refill_submissions);
+        let (ids, ops) = planner.take_next_refill_batch(1, preferred_add, false, budget_left);
+        if ops.is_empty() {
+            return false;
+        }
+        let outcome = self.run_static_refill_round(planner, st, ids, &ops, available_slots);
+        if outcome.hit_full {
+            *available_slots = 0;
+        }
+        if let Some(reason) = outcome.transport_error {
+            Self::record_refill_transport_error(st, reason, outcome.resolved);
+            return false;
+        }
+        if outcome.definitive_rejected && *available_slots > 0 {
+            self.restore_swapped_del(deleted_op, st, available_slots);
+            return false;
+        }
+        if !planner.has_pending_adds() {
+            st.refill_transport_error = None;
+        }
+        outcome.installed > 0
     }
 
     fn delete_single_with_retry(&self, single: &mut Vec<SetOp>, st: &mut StaticSyncState) -> usize {
         let mut retries = 0usize;
         while !single.is_empty() {
+            let t0 = self.b.mono();
             let (freed, resolved, unresolved_transport) = self.run_static_del_round(single, &mut st.failed);
+            let elapsed = self.b.mono().saturating_sub(t0);
             if freed > 0 || single.is_empty() {
                 return freed;
             }
-            if should_stop_static_retry(retries, resolved, st.transport_failed) {
+            st.note_del_transport_failure(elapsed);
+            if should_stop_static_retry(retries, resolved, st.transport_failed) || st.del_retries_exhausted()
+            {
                 if let Some(reason) = unresolved_transport {
                     st.failed.get_or_insert(reason);
                 }
@@ -2026,39 +2217,47 @@ impl<B: Backend> Engine<B> {
         ids: Vec<usize>,
         ops: &[SetOp],
         available_slots: &mut usize,
-    ) -> (usize, bool, Option<String>) {
+    ) -> RefillRoundOutcome {
         st.refill_submissions = st.refill_submissions.saturating_add(ops.len());
         let mut results = self.b.ipset_add_ctl(ops).into_iter();
-        let mut resolved = 0usize;
-        let mut hit_full = false;
-        let mut round_transport: Option<String> = None;
+        let mut outcome = RefillRoundOutcome {
+            resolved: 0,
+            installed: 0,
+            definitive_rejected: false,
+            hit_full: false,
+            transport_error: None,
+        };
         for a in ids {
             match results.next() {
                 Some(Ok(())) => {
                     planner.on_add_installed(a);
                     *available_slots = available_slots.saturating_sub(1);
-                    resolved += 1;
+                    outcome.resolved += 1;
+                    outcome.installed += 1;
                 }
                 Some(Err(e)) if e.is_set_full() => {
                     // Entry remains pending in `planner`; do not count `set_full` as resolved
                     // progress for transport retry accounting.
                     st.capacity_error = Some(e.reason());
-                    hit_full = true;
+                    outcome.hit_full = true;
                 }
                 Some(Err(e)) if !e.is_transport() => {
                     st.failed.get_or_insert_with(|| e.reason());
                     planner.on_add_blocked(a);
-                    resolved += 1;
+                    outcome.resolved += 1;
+                    outcome.definitive_rejected = true;
                 }
                 Some(Err(e)) => {
-                    round_transport.get_or_insert_with(|| e.reason());
+                    outcome.transport_error.get_or_insert_with(|| e.reason());
                 }
                 None => {
-                    round_transport.get_or_insert_with(|| "short_batch".into());
+                    outcome
+                        .transport_error
+                        .get_or_insert_with(|| "short_batch".into());
                 }
             }
         }
-        (resolved, hit_full, round_transport)
+        outcome
     }
 
     fn record_refill_transport_error(st: &mut StaticSyncState, reason: String, resolved: usize) -> bool {
@@ -2088,18 +2287,17 @@ impl<B: Backend> Engine<B> {
         if ops.is_empty() {
             return false;
         }
-        let (resolved, hit_full, round_transport) =
-            self.run_static_refill_round(planner, st, ids, &ops, available_slots);
-        if hit_full {
+        let outcome = self.run_static_refill_round(planner, st, ids, &ops, available_slots);
+        if outcome.hit_full {
             *available_slots = 0;
         }
-        if let Some(reason) = round_transport {
+        if let Some(reason) = outcome.transport_error {
             // Account for simultaneous `hit_full` and transport failure before returning so
             // neither the ambiguous transport error nor the persistent retry budget is dropped.
-            let exhausted = Self::record_refill_transport_error(st, reason, resolved);
-            return !hit_full && !exhausted && dels_empty;
+            let exhausted = Self::record_refill_transport_error(st, reason, outcome.resolved);
+            return !outcome.hit_full && !exhausted && dels_empty;
         }
-        if hit_full {
+        if outcome.hit_full {
             return false;
         }
         if !planner.has_pending_adds() {

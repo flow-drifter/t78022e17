@@ -764,12 +764,12 @@ impl<B: Backend> Server<B> {
         deadline: Instant,
         state: &mut DumpWriteState,
     ) -> Result<DumpWriteStep, String> {
+        let _order = self.shared.lock_write_order();
         let expired = deadline
             .checked_duration_since(Instant::now())
             .is_none_or(|d| d.is_zero());
-        let _order = self.shared.lock_write_order();
         if let Some((set, inc)) = state.set_inc
-            && self.shared.set_incarnation(set) != inc
+            && !self.shared.set_incarnation_stable(set, inc)
         {
             return Ok(DumpWriteStep::Recreated);
         }
@@ -871,7 +871,7 @@ impl<B: Backend> Server<B> {
             return;
         }
         if let Some((set, inc)) = state.set_inc
-            && self.shared.set_incarnation(set) != inc
+            && !self.shared.set_incarnation_stable(set, inc)
         {
             drop(state.dump_guard.take());
         } else if let Some(g) = state.dump_guard.take() {
@@ -1168,7 +1168,7 @@ impl<B: Backend> Server<B> {
             .shared
             .counters
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take_growth(uid);
         let Some(fresh) = self.status_fresh_sets(peer).await else {
             return Reply::closed();

@@ -89,6 +89,18 @@ pub trait Backend: Send + Sync + 'static {
         ops: &[AgedAddOp],
         timeout_at: &mut dyn FnMut(usize, Duration) -> Option<u32>,
     ) -> Vec<AgedAddResult>;
+    /// Adds timed entries on the control socket within an optional absolute monotonic `deadline`.
+    fn ipset_add_ctl_aged_before(
+        &self,
+        ops: &[AgedAddOp],
+        deadline: Option<Duration>,
+        timeout_at: &mut dyn FnMut(usize, Duration) -> Option<u32>,
+    ) -> Vec<AgedAddResult> {
+        if deadline.is_some_and(|d| self.mono() >= d) {
+            return vec![AgedAddResult::Err(IpsetError::Timeout); ops.len()];
+        }
+        self.ipset_add_ctl_aged(ops, timeout_at)
+    }
     fn ipset_del_ctl(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>>;
     /// Deletes entries on the control socket within an optional absolute monotonic `deadline` and
     /// cancellation flag.
@@ -493,22 +505,35 @@ impl Backend for RealBackend {
         ops: &[AgedAddOp],
         timeout_at: &mut dyn FnMut(usize, Duration) -> Option<u32>,
     ) -> Vec<AgedAddResult> {
+        self.ipset_add_ctl_aged_before(ops, None, timeout_at)
+    }
+    fn ipset_add_ctl_aged_before(
+        &self,
+        ops: &[AgedAddOp],
+        deadline: Option<Duration>,
+        timeout_at: &mut dyn FnMut(usize, Duration) -> Option<u32>,
+    ) -> Vec<AgedAddResult> {
         if ops.is_empty() {
             return Vec::new();
         }
-        let mut g = self.ctl.acquire();
+        let mut g = match self.ctl.acquire_before(system_mono, deadline, None) {
+            Ok(g) => g,
+            Err(e) => return vec![AgedAddResult::Err(e); ops.len()],
+        };
         let sock = match g.sock.take() {
             Some(s) => s,
-            None => match NetlinkIpset::open() {
+            None => match NetlinkIpset::open_before(&mut system_mono, deadline) {
                 Ok(s) => s,
                 Err(e) => return vec![AgedAddResult::Err(e); ops.len()],
             },
         };
         let sock = g.sock.insert(sock);
         let v: Vec<(&str, Elem)> = ops.iter().map(|o| (o.set, o.elem)).collect();
-        let r = sock.add_aged(&v, &mut system_mono, timeout_at);
-        if r.iter()
-            .any(|x| matches!(x, AgedAddResult::Err(e) if e.is_transport()))
+        let r = sock.add_aged_before(&v, &mut system_mono, deadline, timeout_at);
+        let reset_err = deadline.is_some() && sock.reset_timeout().is_err();
+        if reset_err
+            || r.iter()
+                .any(|x| matches!(x, AgedAddResult::Err(e) if e.is_transport()))
         {
             g.sock = None;
         }
@@ -752,8 +777,8 @@ mod tests {
 
     #[test]
     fn ctl_slot_serializes_guarded_del_behind_set_creation_incarnation_bump() {
-        use std::sync::Arc;
         use std::sync::atomic::AtomicU64;
+        use std::sync::{Arc, mpsc};
 
         let slot = Arc::new(CtlSlot::new());
         let incarnation = Arc::new(AtomicU64::new(1));
@@ -763,24 +788,38 @@ mod tests {
         incarnation.fetch_add(1, Ordering::SeqCst);
         let create_guard = slot.acquire();
 
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (acq_tx, acq_rx) = mpsc::channel();
         let del_slot = Arc::clone(&slot);
         let del_inc = Arc::clone(&incarnation);
         let deleter = std::thread::spawn(move || {
+            entered_tx.send(()).unwrap();
             let deadline = origin.elapsed() + Duration::from_secs(2);
             let _g = del_slot
                 .acquire_before(|| origin.elapsed(), Some(deadline), None)
                 .unwrap();
             // Checked while holding the same `CtlSlot` as `ipset_create`.
-            del_inc.load(Ordering::SeqCst) == 1
+            let observed = del_inc.load(Ordering::SeqCst);
+            acq_tx.send(observed).unwrap();
         });
 
-        std::thread::sleep(Duration::from_millis(20));
+        entered_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("waiter thread entered");
+        assert!(
+            acq_rx.recv_timeout(Duration::from_millis(30)).is_err(),
+            "guarded delete must stay blocked while creator holds CtlSlot"
+        );
         incarnation.fetch_add(1, Ordering::SeqCst);
         drop(create_guard);
 
-        assert!(
-            !deleter.join().unwrap(),
-            "guarded delete acquiring CtlSlot after creator must observe bumped incarnation"
+        let observed = acq_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("waiter must acquire CtlSlot after creator releases it");
+        deleter.join().unwrap();
+        assert_eq!(
+            observed, 3,
+            "guarded delete acquiring CtlSlot after creator release must observe post-create incarnation 3"
         );
     }
 }

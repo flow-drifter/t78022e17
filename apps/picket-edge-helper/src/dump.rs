@@ -797,7 +797,8 @@ impl<'a> DumpCtl<'a> {
     }
 
     fn recreated(&self, set: &'static str, expected: u64) -> bool {
-        self.incarnation(set) != expected
+        self.shared
+            .is_some_and(|s| !s.set_incarnation_stable(set, expected))
     }
 
     fn check_page<B: Backend + ?Sized>(
@@ -2485,8 +2486,10 @@ mod tests {
         assert_eq!(b.members("picket4").len(), 3);
 
         // 2. Multi-chunk cleanup datagrams hitting absolute deadline mid-cleanup (5.5 s list +
-        //    1 s per 64-entry cleanup chunk across 200 entries -> 2 chunks succeed by 7.5 s,
-        //    chunk 2 hits 8.0 s deadline, chunk 3 never sent; fails closed with clean slot).
+        //    1 s per 64-entry cleanup chunk ACK wait across 200 entries -> chunks 0 and 1 ack by
+        //    7.5 s, chunk 2 is sent at 7.5 s and its ACK wait hits the 8.0 s deadline so chunk 2
+        //    may have applied in the kernel while chunk 3 (the remaining 8 entries) is never sent;
+        //    fails closed with no published cursor).
         let b = setup(3);
         add_foreign(&b, 200);
         {
@@ -2501,7 +2504,11 @@ mod tests {
         assert_eq!(err.code, error_code::INTERNAL);
         assert_eq!(b.mono() - t0, DUMP_REQUEST_BUDGET);
         assert_eq!(b.st().ctl_log.as_ref().unwrap().len(), 1);
-        assert_eq!(b.members("picket4").len(), 3 + (200 - 128));
+        assert_eq!(
+            b.members("picket4").len(),
+            3 + (200 - 192),
+            "chunk 2 sent at 7.5 s may apply before ACK timeout at 8 s, while chunk 3 (8 entries) must never be sent"
+        );
         {
             let st = store.lock().unwrap();
             assert_eq!(st.listing, 0);
@@ -3202,5 +3209,60 @@ mod tests {
         .unwrap_err();
         assert_eq!(err_hdr_rec.code, error_code::CURSOR_EXPIRED);
         assert_eq!(err_hdr_rec.set_incarnation, None);
+    }
+
+    #[test]
+    fn in_progress_set_replacement_invalidates_dump_even_before_guard_drops() {
+        let b = setup(3);
+        let shared = Shared::new();
+        let store = Mutex::new(DumpStore::default());
+        let gate = DumpGate::new();
+        let req = req(None, 2);
+
+        // Start a set replacement (`inc 0 -> 1`, `set_replacing == 1`). A dump observing `inc == 1`
+        // while replacement is still active MUST fail with `cursor_expired` instead of publishing
+        // a pre-destroy snapshot, even before the replacement finishes or aborts.
+        let guard = shared.begin_set_replacement(sets::PICKET4);
+        let inc_during = shared.set_incarnation(sets::PICKET4);
+        b.st().on_list_after = Some(Box::new(|backend| {
+            backend.destroy_behind_back(sets::PICKET4);
+        }));
+        let err = page_before_gated_shared(
+            &store,
+            &b,
+            &shared,
+            &req,
+            Some(b.mono() + DUMP_REQUEST_BUDGET),
+            &gate,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, error_code::CURSOR_EXPIRED);
+        assert!(store.lock().unwrap().snaps.is_empty());
+
+        // Dropping the replacement guard (completion or abort) advances the incarnation again
+        // and clears `set_replacing`; recreating the set lets subsequent dumps succeed cleanly.
+        drop(guard);
+        let inc_after = shared.set_incarnation(sets::PICKET4);
+        assert!(inc_after > inc_during);
+        b.ipset_create(&CreateSpec {
+            name: sets::PICKET4.into(),
+            set_type: SetType::HashNetNet,
+            family: SetFamily::Inet,
+            revision: 0,
+            timeout: Some(300),
+            maxelem: 262_144,
+        })
+        .unwrap();
+        let ok = page_before_gated_shared(
+            &store,
+            &b,
+            &shared,
+            &req,
+            Some(b.mono() + DUMP_REQUEST_BUDGET),
+            &gate,
+        )
+        .unwrap();
+        assert_eq!(ok.set_incarnation, Some(inc_after));
+        assert!(ok.entries.is_empty());
     }
 }

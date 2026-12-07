@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{self, Cursor, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use crate::backend::{AgedAddOp, Backend, SetOp};
@@ -358,6 +358,9 @@ pub struct FakeState {
     /// Optional header override returned by `ipset_list_sets` (simulates a set changing between
     /// `ipset_header` and `ipset_list_sets`).
     pub list_header_override: BTreeMap<String, SetHeader>,
+    /// Optional `elements` count override returned by `ipset_header` (simulates a set growing
+    /// between `ipset_header` and `ipset_list`).
+    pub header_elements_override: BTreeMap<String, u32>,
     /// Sets whose control-path adds and deletes fail with a netlink timeout.
     pub ctl_write_fail: Vec<String>,
     /// Optional per-call stateful faults on `ipset_add_ctl`: `(completed, err)` applies the first
@@ -462,6 +465,7 @@ impl FakeBackend {
                 create_fail: Vec::new(),
                 list_fail: Vec::new(),
                 list_header_override: BTreeMap::new(),
+                header_elements_override: BTreeMap::new(),
                 ctl_write_fail: Vec::new(),
                 add_ctl_faults: VecDeque::new(),
                 del_ctl_faults: VecDeque::new(),
@@ -687,7 +691,12 @@ impl FakeBackend {
                 family: Some(s.family),
                 revision: 0,
                 maxelem: Some(s.maxelem),
-                elements: Some(s.members.len() as u32),
+                elements: Some(
+                    st.header_elements_override
+                        .get(name)
+                        .copied()
+                        .unwrap_or(s.members.len() as u32),
+                ),
                 references: Some(refs),
                 timeout: s.timeout,
                 undecoded: 0,
@@ -824,20 +833,13 @@ impl FakeBackend {
         let mut out = Vec::with_capacity(ops.len());
         let mut offset = 0usize;
         for (chunk_idx, chunk) in ops.chunks(CHUNK).enumerate() {
-            let timed_out = self.advance_before(chunk_delay, deadline, cancelled).is_err();
-            if timed_out {
-                out.extend(std::iter::repeat_n(
-                    Err(IpsetError::Timeout),
-                    ops.len() - out.len(),
-                ));
-                break;
-            }
             let end = offset + chunk.len();
             let hit = fault
                 .as_ref()
                 .and_then(|(at, err)| (*at < end).then(|| (at.saturating_sub(offset), err.clone())));
+            let chunk_start = out.len();
             let aborted = {
-                let _ctl = self.ctl_op_lock.lock().unwrap_or_else(|p| p.into_inner());
+                let _ctl = self.ctl_op_lock.lock().unwrap_or_else(PoisonError::into_inner);
                 if !allow_send()
                     || cancelled.is_some_and(|c| c.load(Ordering::Acquire))
                     || deadline.is_some_and(|d| self.mono() >= d)
@@ -848,11 +850,23 @@ impl FakeBackend {
                     out.extend(std::iter::repeat_n(Err(err), ops.len() - out.len()));
                     return out;
                 } else {
+                    // Model real netlink chunk semantics: send & apply the datagram first,
+                    // then wait for its ACKs up to `deadline`.
                     out.extend(self.do_del(chunk));
                     false
                 }
             };
             if aborted {
+                out.extend(std::iter::repeat_n(
+                    Err(IpsetError::Timeout),
+                    ops.len() - out.len(),
+                ));
+                break;
+            }
+            if self.advance_before(chunk_delay, deadline, cancelled).is_err() {
+                for r in &mut out[chunk_start..] {
+                    *r = Err(IpsetError::Timeout);
+                }
                 out.extend(std::iter::repeat_n(
                     Err(IpsetError::Timeout),
                     ops.len() - out.len(),
@@ -881,7 +895,7 @@ impl FakeBackend {
             Some((at, err)) => {
                 let split = at.min(ops.len());
                 let mut r = {
-                    let _ctl = self.ctl_op_lock.lock().unwrap_or_else(|p| p.into_inner());
+                    let _ctl = self.ctl_op_lock.lock().unwrap_or_else(PoisonError::into_inner);
                     if !allow_send() {
                         return vec![Err(IpsetError::Timeout); ops.len()];
                     }
@@ -896,7 +910,7 @@ impl FakeBackend {
                 if let Err(e) = self.advance_before(delay, deadline, cancelled) {
                     return vec![Err(e); ops.len()];
                 }
-                let _ctl = self.ctl_op_lock.lock().unwrap_or_else(|p| p.into_inner());
+                let _ctl = self.ctl_op_lock.lock().unwrap_or_else(PoisonError::into_inner);
                 if !allow_send() {
                     return vec![Err(IpsetError::Timeout); ops.len()];
                 }
@@ -986,7 +1000,14 @@ impl FakeBackend {
         Ok(())
     }
 
-    fn open_aged_ctl(&self, ops: &[AgedAddOp]) -> Result<AgedCtlConfig, Vec<AgedAddResult>> {
+    fn open_aged_ctl(
+        &self,
+        ops: &[AgedAddOp],
+        deadline: Option<Duration>,
+    ) -> Result<AgedCtlConfig, Vec<AgedAddResult>> {
+        if let Err(e) = self.acquire_ctl_before(deadline, None) {
+            return Err(vec![AgedAddResult::Err(e); ops.len()]);
+        }
         // Mirror RealBackend: open/negotiate the control socket BEFORE chunk 0 samples mono().
         let (need_open, open_delay, cfg, write_refused) = {
             let st = self.st();
@@ -1002,7 +1023,9 @@ impl FakeBackend {
             )
         };
         if need_open {
-            self.advance_if_nonzero(open_delay);
+            if let Err(e) = self.advance_before(open_delay, deadline, None) {
+                return Err(vec![AgedAddResult::Err(e); ops.len()]);
+            }
             let mut st = self.st();
             st.ctl_socket_open = true;
             st.ctl_socket_opens += 1;
@@ -1095,25 +1118,29 @@ impl FakeBackend {
 
     fn finish_aged_ctl(
         &self,
-        logged_set: Option<&'static str>,
-        logged_elems: Vec<Elem>,
+        logged: Option<(&'static str, Vec<Elem>)>,
         saw_transport: bool,
         sent_total: usize,
         batch_delay: Duration,
+        deadline: Option<Duration>,
+        out: &mut [AgedAddResult],
     ) {
-        if let Some(set) = logged_set
+        if let Some((set, elems)) = logged
             && let Some(log) = self.st().ctl_log.as_mut()
         {
-            log.push(CtlLog::Add {
-                set,
-                elems: logged_elems,
-            });
+            log.push(CtlLog::Add { set, elems });
         }
-        if saw_transport {
+        let mut transport_err = saw_transport;
+        if sent_total > 0 && self.advance_before(batch_delay, deadline, None).is_err() && !saw_transport {
+            transport_err = true;
+            for r in out {
+                if matches!(r, AgedAddResult::Added) {
+                    *r = AgedAddResult::Err(IpsetError::Timeout);
+                }
+            }
+        }
+        if transport_err {
             self.st().ctl_socket_open = false;
-        }
-        if sent_total > 0 {
-            self.advance_if_nonzero(batch_delay);
         }
     }
 }
@@ -1172,7 +1199,7 @@ impl Backend for FakeBackend {
     }
 
     fn ipset_create(&self, spec: &CreateSpec) -> Result<(), IpsetError> {
-        let _ctl = self.ctl_op_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _ctl = self.ctl_op_lock.lock().unwrap_or_else(PoisonError::into_inner);
         let mut st = self.st();
         if st.create_fail.contains(&spec.name) {
             return Err(IpsetError::Timeout);
@@ -1196,7 +1223,7 @@ impl Backend for FakeBackend {
     }
 
     fn ipset_destroy(&self, name: &str) -> Result<(), IpsetError> {
-        let _ctl = self.ctl_op_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _ctl = self.ctl_op_lock.lock().unwrap_or_else(PoisonError::into_inner);
         let mut st = self.st();
         if !st.sets.contains_key(name) && !st.list_sets.contains_key(name) {
             return Err(IpsetError::Kernel(2));
@@ -1344,10 +1371,19 @@ impl Backend for FakeBackend {
         ops: &[AgedAddOp],
         timeout_at: &mut dyn FnMut(usize, Duration) -> Option<u32>,
     ) -> Vec<AgedAddResult> {
+        self.ipset_add_ctl_aged_before(ops, None, timeout_at)
+    }
+
+    fn ipset_add_ctl_aged_before(
+        &self,
+        ops: &[AgedAddOp],
+        deadline: Option<Duration>,
+        timeout_at: &mut dyn FnMut(usize, Duration) -> Option<u32>,
+    ) -> Vec<AgedAddResult> {
         if ops.is_empty() {
             return Vec::new();
         }
-        let cfg = match self.open_aged_ctl(ops) {
+        let cfg = match self.open_aged_ctl(ops, deadline) {
             Ok(cfg) => cfg,
             Err(early) => return early,
         };
@@ -1363,6 +1399,11 @@ impl Backend for FakeBackend {
 
         while cursor < ops.len() {
             let send_at = self.mono();
+            if deadline.is_some_and(|limit| send_at >= limit) {
+                saw_transport = true;
+                out[cursor..].fill(AgedAddResult::Err(IpsetError::Timeout));
+                break;
+            }
             let (chunk_ops, chunk_idxs) = Self::collect_aged_chunk(
                 ops,
                 &mut cursor,
@@ -1383,20 +1424,29 @@ impl Backend for FakeBackend {
             let chunk_res = self.apply_aged_chunk(&chunk_ops, fault.as_ref(), sent_total);
             sent_total += chunk_ops.len();
             let fatal = Self::record_aged_results(&chunk_idxs, chunk_res, &mut out);
-            self.advance_if_nonzero(cfg.chunk_delay);
+            let chunk_timed_out = self.advance_before(cfg.chunk_delay, deadline, None).is_err();
             if let Some(e) = fatal {
                 saw_transport = true;
                 out[cursor..].fill(AgedAddResult::Err(e));
                 break;
             }
+            if chunk_timed_out {
+                saw_transport = true;
+                for &idx in &chunk_idxs {
+                    out[idx] = AgedAddResult::Err(IpsetError::Timeout);
+                }
+                out[cursor..].fill(AgedAddResult::Err(IpsetError::Timeout));
+                break;
+            }
         }
 
         self.finish_aged_ctl(
-            logged_set,
-            logged_elems,
+            logged_set.map(|set| (set, logged_elems)),
             saw_transport,
             sent_total,
             cfg.batch_delay,
+            deadline,
+            &mut out,
         );
         out
     }
@@ -1435,7 +1485,7 @@ impl Backend for FakeBackend {
             return vec![Err(e); ops.len()];
         }
         {
-            let _ctl = self.ctl_op_lock.lock().unwrap_or_else(|p| p.into_inner());
+            let _ctl = self.ctl_op_lock.lock().unwrap_or_else(PoisonError::into_inner);
             if !allow_send() {
                 return vec![Err(IpsetError::Timeout); ops.len()];
             }

@@ -37,6 +37,56 @@ fn me() -> u32 {
     rustix::process::getuid().as_raw()
 }
 
+#[derive(Clone)]
+struct TestGate {
+    inner: Arc<(std::sync::Mutex<(bool, bool)>, std::sync::Condvar)>,
+}
+
+struct TestGateGuard(TestGate);
+
+impl Drop for TestGateGuard {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+impl TestGate {
+    fn new() -> (Self, TestGateGuard) {
+        let g = Self {
+            inner: Arc::new((std::sync::Mutex::new((false, false)), std::sync::Condvar::new())),
+        };
+        let guard = TestGateGuard(g.clone());
+        (g, guard)
+    }
+
+    fn enter_and_wait(&self, timeout: Duration) -> bool {
+        let (m, cv) = &*self.inner;
+        let mut g = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.0 = true;
+        cv.notify_all();
+        let (_g, wait) = cv
+            .wait_timeout_while(g, timeout, |s| !s.1)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !wait.timed_out()
+    }
+
+    fn wait_entered(&self, timeout: Duration) {
+        let (m, cv) = &*self.inner;
+        let g = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_g, wait) = cv
+            .wait_timeout_while(g, timeout, |s| !s.0)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(!wait.timed_out(), "timed out waiting for test gate entry");
+    }
+
+    fn release(&self) {
+        let (m, cv) = &*self.inner;
+        let mut g = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.1 = true;
+        cv.notify_all();
+    }
+}
+
 struct H {
     path: PathBuf,
     b: Arc<FakeBackend>,
@@ -570,7 +620,6 @@ async fn dump_pages_a_large_set_within_the_frame_limit() {
 #[test]
 fn dump_enforces_end_to_end_deadline_across_blocking_queue_and_cancels_queued_cleanup() {
     use std::net::Ipv4Addr;
-    use std::sync::{Condvar, Mutex};
 
     use picket_edge_helper::backend::{Backend, SetOp};
     use picket_edge_helper::ipset::Elem;
@@ -631,25 +680,16 @@ fn dump_enforces_end_to_end_deadline_across_blocking_queue_and_cancels_queued_cl
             .all(|r| r.is_ok())
         );
 
-        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
-        let gate_blocker = Arc::clone(&gate);
+        let (gate, _gate_guard) = TestGate::new();
+        let gate_blocker = gate.clone();
         let blocker = tokio::task::spawn_blocking(move || {
-            let (m, cv) = &*gate_blocker;
-            let mut g = m.lock().unwrap();
-            g.0 = true;
-            cv.notify_all();
-            while !g.1 {
-                g = cv.wait(g).unwrap();
-            }
+            assert!(
+                gate_blocker.enter_and_wait(Duration::from_secs(5)),
+                "blocking queue gate released in time"
+            );
         });
         // Wait until the single blocking thread is actively occupied.
-        {
-            let (m, cv) = &*gate;
-            let mut g = m.lock().unwrap();
-            while !g.0 {
-                g = cv.wait(g).unwrap();
-            }
-        }
+        gate.wait_entered(Duration::from_secs(5));
 
         h.b.st().ctl_deadline_calls = 0;
         let mut c = Client::connect(&h).await;
@@ -658,12 +698,7 @@ fn dump_enforces_end_to_end_deadline_across_blocking_queue_and_cancels_queued_cl
         assert_eq!(r["data"]["code"], "internal", "{r}");
 
         // Release the blocking thread and drain the cancelled dump closure.
-        {
-            let (m, cv) = &*gate;
-            let mut g = m.lock().unwrap();
-            g.1 = true;
-            cv.notify_all();
-        }
+        gate.release();
         blocker.await.unwrap();
         tokio::task::spawn_blocking(|| ()).await.unwrap();
 
@@ -891,7 +926,6 @@ async fn dump_pinned_cursor_survives_two_later_first_pages_until_response_guard_
 #[tokio::test]
 async fn dump_peer_disconnect_during_capture_cancels_foreign_cleanup_and_releases_slot() {
     use std::net::Ipv4Addr;
-    use std::sync::{Condvar, Mutex};
 
     use picket_edge_helper::backend::{Backend, SetOp};
     use picket_edge_helper::ipset::Elem;
@@ -926,20 +960,16 @@ async fn dump_peer_disconnect_during_capture_cancels_foreign_cleanup_and_release
 
     // Pause capture right after listing (before `cleanup_foreign` runs) so we can disconnect the
     // peer deterministically mid-capture.
-    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
-    let gate_hook = Arc::clone(&gate);
+    let (gate, _gate_guard) = TestGate::new();
+    let gate_hook = gate.clone();
     {
         let mut st = h.b.st();
         st.ctl_del_calls = 0;
         st.on_list_after = Some(Box::new(move |_| {
-            let (m, cv) = &*gate_hook;
-            let mut g = m.lock().unwrap();
-            g.0 = true;
-            cv.notify_all();
-            let (_g, wait) = cv
-                .wait_timeout_while(g, Duration::from_secs(2), |s| !s.1)
-                .unwrap();
-            assert!(!wait.timed_out(), "test gate released in time");
+            assert!(
+                gate_hook.enter_and_wait(Duration::from_secs(2)),
+                "test gate released in time"
+            );
         }));
     }
 
@@ -947,26 +977,15 @@ async fn dump_peer_disconnect_during_capture_cancels_foreign_cleanup_and_release
     dc.send("dump", json!({"set": "picket4", "limit": 10})).await;
 
     // Wait for capture to reach `on_list_after`, then close the peer socket immediately.
-    let gate_wait = Arc::clone(&gate);
-    tokio::task::spawn_blocking(move || {
-        let (m, cv) = &*gate_wait;
-        let mut g = m.lock().unwrap();
-        while !g.0 {
-            g = cv.wait(g).unwrap();
-        }
-    })
-    .await
-    .unwrap();
+    let gate_wait = gate.clone();
+    tokio::task::spawn_blocking(move || gate_wait.wait_entered(Duration::from_secs(5)))
+        .await
+        .unwrap();
     drop(dc);
     tokio::time::sleep(Duration::from_millis(80)).await;
 
     // Release capture hook and drain blocking worker.
-    {
-        let (m, cv) = &*gate;
-        let mut g = m.lock().unwrap();
-        g.1 = true;
-        cv.notify_all();
-    }
+    gate.release();
     tokio::task::spawn_blocking(|| ()).await.unwrap();
     tokio::time::sleep(Duration::from_millis(40)).await;
 
@@ -992,7 +1011,6 @@ async fn dump_peer_disconnect_during_capture_cancels_foreign_cleanup_and_release
 #[tokio::test]
 async fn dump_write_half_close_and_pipelining_deliver_replies_while_full_hangup_cancels() {
     use std::net::Ipv4Addr;
-    use std::sync::{Condvar, Mutex};
 
     use picket_edge_helper::backend::{Backend, SetOp};
     use picket_edge_helper::ipset::Elem;
@@ -1024,17 +1042,13 @@ async fn dump_write_half_close_and_pipelining_deliver_replies_while_full_hangup_
 
     // Part A: one-shot `dump` followed immediately by write-half close (`SHUT_WR`) while capture
     // is in flight still delivers the full dump reply to the open read half.
-    let gate_a = Arc::new((Mutex::new((false, false)), Condvar::new()));
-    let gate_a_hook = Arc::clone(&gate_a);
+    let (gate_a, _gate_a_guard) = TestGate::new();
+    let gate_a_hook = gate_a.clone();
     h.b.st().on_list_after = Some(Box::new(move |_| {
-        let (m, cv) = &*gate_a_hook;
-        let mut g = m.lock().unwrap();
-        g.0 = true;
-        cv.notify_all();
-        let (_g, wait) = cv
-            .wait_timeout_while(g, Duration::from_secs(2), |s| !s.1)
-            .unwrap();
-        assert!(!wait.timed_out(), "part A gate released in time");
+        assert!(
+            gate_a_hook.enter_and_wait(Duration::from_secs(2)),
+            "part A gate released in time"
+        );
     }));
 
     let mut half = Client::connect(&h).await;
@@ -1042,23 +1056,12 @@ async fn dump_write_half_close_and_pipelining_deliver_replies_while_full_hangup_
     // Half-close write side immediately (valid one-shot client still reading its reply).
     half.s.shutdown().await.unwrap();
 
-    let wait_a = Arc::clone(&gate_a);
-    tokio::task::spawn_blocking(move || {
-        let (m, cv) = &*wait_a;
-        let mut g = m.lock().unwrap();
-        while !g.0 {
-            g = cv.wait(g).unwrap();
-        }
-    })
-    .await
-    .unwrap();
+    let wait_a = gate_a.clone();
+    tokio::task::spawn_blocking(move || wait_a.wait_entered(Duration::from_secs(5)))
+        .await
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(40)).await;
-    {
-        let (m, cv) = &*gate_a;
-        let mut g = m.lock().unwrap();
-        g.1 = true;
-        cv.notify_all();
-    }
+    gate_a.release();
     let reply = half.recv().await.expect("half-closed client must receive reply");
     assert_eq!(
         reply["type"], "dump",
@@ -1082,47 +1085,32 @@ async fn dump_write_half_close_and_pipelining_deliver_replies_while_full_hangup_
         .iter()
         .all(Result::is_ok)
     );
-    let gate_b = Arc::new((Mutex::new((false, false)), Condvar::new()));
-    let gate_b_hook = Arc::clone(&gate_b);
+    let (gate_b, _gate_b_guard) = TestGate::new();
+    let gate_b_hook = gate_b.clone();
     {
         let mut st = h.b.st();
         st.ctl_del_calls = 0;
         st.on_list_after = Some(Box::new(move |_| {
-            let (m, cv) = &*gate_b_hook;
-            let mut g = m.lock().unwrap();
-            g.0 = true;
-            cv.notify_all();
-            let (_g, wait) = cv
-                .wait_timeout_while(g, Duration::from_secs(2), |s| !s.1)
-                .unwrap();
-            assert!(!wait.timed_out(), "part B gate released in time");
+            assert!(
+                gate_b_hook.enter_and_wait(Duration::from_secs(2)),
+                "part B gate released in time"
+            );
         }));
     }
     let mut half_then_drop = Client::connect(&h).await;
     half_then_drop
         .send("dump", json!({"set": "picket4", "limit": 10}))
         .await;
-    let wait_b = Arc::clone(&gate_b);
-    tokio::task::spawn_blocking(move || {
-        let (m, cv) = &*wait_b;
-        let mut g = m.lock().unwrap();
-        while !g.0 {
-            g = cv.wait(g).unwrap();
-        }
-    })
-    .await
-    .unwrap();
+    let wait_b = gate_b.clone();
+    tokio::task::spawn_blocking(move || wait_b.wait_entered(Duration::from_secs(5)))
+        .await
+        .unwrap();
     // First half-close, then fully drop the client socket.
     half_then_drop.s.shutdown().await.unwrap();
     tokio::time::sleep(Duration::from_millis(30)).await;
     drop(half_then_drop);
     tokio::time::sleep(Duration::from_millis(60)).await;
-    {
-        let (m, cv) = &*gate_b;
-        let mut g = m.lock().unwrap();
-        g.1 = true;
-        cv.notify_all();
-    }
+    gate_b.release();
     tokio::task::spawn_blocking(|| ()).await.unwrap();
     tokio::time::sleep(Duration::from_millis(40)).await;
     assert_eq!(
@@ -1148,7 +1136,6 @@ async fn dump_write_half_close_and_pipelining_deliver_replies_while_full_hangup_
 #[tokio::test]
 async fn dump_full_pipelined_buffer_still_detects_full_hangup_and_server_shutdown_cancels() {
     use std::net::Ipv4Addr;
-    use std::sync::{Condvar, Mutex};
 
     use picket_edge_helper::backend::{Backend, SetOp};
     use picket_edge_helper::ipset::Elem;
@@ -1187,20 +1174,16 @@ async fn dump_full_pipelined_buffer_still_detects_full_hangup_and_server_shutdow
 
     // Part A: fill the peer's pipelined socket buffer until `WouldBlock`, then drop the socket
     // mid-capture. Full hangup (`EPOLLHUP`/`EPIPE`) must still fire without reading pipelined bytes.
-    let gate_a = Arc::new((Mutex::new((false, false)), Condvar::new()));
-    let gate_a_hook = Arc::clone(&gate_a);
+    let (gate_a, _gate_a_guard) = TestGate::new();
+    let gate_a_hook = gate_a.clone();
     {
         let mut st = h.b.st();
         st.ctl_del_calls = 0;
         st.on_list_after = Some(Box::new(move |_| {
-            let (m, cv) = &*gate_a_hook;
-            let mut g = m.lock().unwrap();
-            g.0 = true;
-            cv.notify_all();
-            let (_g, wait) = cv
-                .wait_timeout_while(g, Duration::from_secs(2), |s| !s.1)
-                .unwrap();
-            assert!(!wait.timed_out(), "pipelined-buffer gate released in time");
+            assert!(
+                gate_a_hook.enter_and_wait(Duration::from_secs(2)),
+                "pipelined-buffer gate released in time"
+            );
         }));
     }
 
@@ -1208,16 +1191,10 @@ async fn dump_full_pipelined_buffer_still_detects_full_hangup_and_server_shutdow
     full_pipe
         .send("dump", json!({"set": "picket4", "limit": 10}))
         .await;
-    let wait_a = Arc::clone(&gate_a);
-    tokio::task::spawn_blocking(move || {
-        let (m, cv) = &*wait_a;
-        let mut g = m.lock().unwrap();
-        while !g.0 {
-            g = cv.wait(g).unwrap();
-        }
-    })
-    .await
-    .unwrap();
+    let wait_a = gate_a.clone();
+    tokio::task::spawn_blocking(move || wait_a.wait_entered(Duration::from_secs(5)))
+        .await
+        .unwrap();
 
     // Saturate the kernel Unix-socket buffer with valid pipelined `status` frames (bounded!).
     let mut one_status = BytesMut::new();
@@ -1242,12 +1219,7 @@ async fn dump_full_pipelined_buffer_still_detects_full_hangup_and_server_shutdow
     // Full drop with saturated pipelined buffer still cancels foreign cleanup immediately.
     drop(full_pipe);
     tokio::time::sleep(Duration::from_millis(80)).await;
-    {
-        let (m, cv) = &*gate_a;
-        let mut g = m.lock().unwrap();
-        g.1 = true;
-        cv.notify_all();
-    }
+    gate_a.release();
     tokio::task::spawn_blocking(|| ()).await.unwrap();
     tokio::time::sleep(Duration::from_millis(40)).await;
     assert_eq!(
@@ -1263,38 +1235,23 @@ async fn dump_full_pipelined_buffer_still_detects_full_hangup_and_server_shutdow
     assert_eq!(r["type"], "dump", "dump slot must be free after full hangup: {r}");
 
     // Part B: server shutdown during capture cancels foreign cleanup immediately and frees slot.
-    let gate_b = Arc::new((Mutex::new((false, false)), Condvar::new()));
-    let gate_b_hook = Arc::clone(&gate_b);
+    let (gate_b, _gate_b_guard) = TestGate::new();
+    let gate_b_hook = gate_b.clone();
     h.b.st().on_list_after = Some(Box::new(move |_| {
-        let (m, cv) = &*gate_b_hook;
-        let mut g = m.lock().unwrap();
-        g.0 = true;
-        cv.notify_all();
-        let (_g, wait) = cv
-            .wait_timeout_while(g, Duration::from_secs(2), |s| !s.1)
-            .unwrap();
-        assert!(!wait.timed_out(), "shutdown gate released in time");
+        assert!(
+            gate_b_hook.enter_and_wait(Duration::from_secs(2)),
+            "shutdown gate released in time"
+        );
     }));
     let mut alive = Client::connect(&h).await;
     alive.send("dump", json!({"set": "picket4", "limit": 10})).await;
-    let wait_b = Arc::clone(&gate_b);
-    tokio::task::spawn_blocking(move || {
-        let (m, cv) = &*wait_b;
-        let mut g = m.lock().unwrap();
-        while !g.0 {
-            g = cv.wait(g).unwrap();
-        }
-    })
-    .await
-    .unwrap();
+    let wait_b = gate_b.clone();
+    tokio::task::spawn_blocking(move || wait_b.wait_entered(Duration::from_secs(5)))
+        .await
+        .unwrap();
     h._stop.send(true).unwrap();
     tokio::time::sleep(Duration::from_millis(80)).await;
-    {
-        let (m, cv) = &*gate_b;
-        let mut g = m.lock().unwrap();
-        g.1 = true;
-        cv.notify_all();
-    }
+    gate_b.release();
     tokio::task::spawn_blocking(|| ()).await.unwrap();
     tokio::time::sleep(Duration::from_millis(40)).await;
     assert_eq!(
@@ -1308,7 +1265,6 @@ async fn dump_full_pipelined_buffer_still_detects_full_hangup_and_server_shutdow
 #[tokio::test]
 async fn dump_recreation_during_capture_flushes_rules_repaired_and_rejects_stale_page_and_cursor() {
     use std::net::Ipv4Addr;
-    use std::sync::{Condvar, Mutex};
 
     use picket_api::helper::{error_code, sets};
     use picket_edge_helper::backend::{Backend, SetOp};
@@ -1348,32 +1304,22 @@ async fn dump_recreation_during_capture_flushes_rules_repaired_and_rejects_stale
     // recreates `picket4` (bumping incarnation and queueing `rules_repaired`), then capture
     // finishes. Server MUST flush `rules_repaired` first and replace the stale dump reply with
     // `cursor_expired` rather than sending pre-recreation rows.
-    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
-    let gate_hook = Arc::clone(&gate);
+    let (gate, _gate_guard) = TestGate::new();
+    let gate_hook = gate.clone();
     h.b.st().on_list_after = Some(Box::new(move |_| {
-        let (m, cv) = &*gate_hook;
-        let mut g = m.lock().unwrap();
-        g.0 = true;
-        cv.notify_all();
-        let (_g, wait) = cv
-            .wait_timeout_while(g, Duration::from_secs(2), |s| !s.1)
-            .unwrap();
-        assert!(!wait.timed_out(), "recreation gate released in time");
+        assert!(
+            gate_hook.enter_and_wait(Duration::from_secs(2)),
+            "recreation gate released in time"
+        );
     }));
 
     let req_id = edge
         .send("dump", json!({"set": sets::PICKET4, "limit": 10}))
         .await;
-    let gate_wait = Arc::clone(&gate);
-    tokio::task::spawn_blocking(move || {
-        let (m, cv) = &*gate_wait;
-        let mut g = m.lock().unwrap();
-        while !g.0 {
-            g = cv.wait(g).unwrap();
-        }
-    })
-    .await
-    .unwrap();
+    let gate_wait = gate.clone();
+    tokio::task::spawn_blocking(move || gate_wait.wait_entered(Duration::from_secs(5)))
+        .await
+        .unwrap();
 
     // Destroy `picket4` and trigger the engine to recreate it and publish `rules_repaired`.
     h.b.destroy_behind_back(sets::PICKET4);
@@ -1392,12 +1338,7 @@ async fn dump_recreation_during_capture_flushes_rules_repaired_and_rejects_stale
     // Give engine a beat to finish publishing `rules_repaired` to subscriber mailboxes.
     tokio::time::sleep(Duration::from_millis(30)).await;
 
-    {
-        let (m, cv) = &*gate;
-        let mut g = m.lock().unwrap();
-        g.1 = true;
-        cv.notify_all();
-    }
+    gate.release();
 
     let first = edge.recv().await.expect("first frame after recreation");
     let second = edge.recv().await.expect("second frame after recreation");
@@ -1473,7 +1414,6 @@ async fn dump_recreation_during_capture_flushes_rules_repaired_and_rejects_stale
 #[tokio::test]
 async fn dump_read_half_close_under_reply_backpressure_cancels_cleanup_while_write_half_close_delivers() {
     use std::net::{Ipv4Addr, Ipv6Addr};
-    use std::sync::{Condvar, Mutex};
 
     use picket_api::helper::sets;
     use picket_edge_helper::backend::{Backend, SetOp};
@@ -1557,47 +1497,32 @@ async fn dump_read_half_close_under_reply_backpressure_cancels_cleanup_while_wri
         "unread picket6 reply must exceed sk_sndbuf / 2 to establish reply backpressure"
     );
 
-    let gate_a = Arc::new((Mutex::new((false, false)), Condvar::new()));
-    let gate_a_hook = Arc::clone(&gate_a);
+    let (gate_a, _gate_a_guard) = TestGate::new();
+    let gate_a_hook = gate_a.clone();
     {
         let mut st = h.b.st();
         st.ctl_del_calls = 0;
         st.on_list_after = Some(Box::new(move |_| {
-            let (m, cv) = &*gate_a_hook;
-            let mut g = m.lock().unwrap();
-            g.0 = true;
-            cv.notify_all();
-            let (_g, wait) = cv
-                .wait_timeout_while(g, Duration::from_secs(2), |s| !s.1)
-                .unwrap();
-            assert!(!wait.timed_out(), "backpressure SHUT_RD gate released in time");
+            assert!(
+                gate_a_hook.enter_and_wait(Duration::from_secs(2)),
+                "backpressure SHUT_RD gate released in time"
+            );
         }));
     }
     rd_closed
         .send("dump", json!({"set": sets::PICKET4, "limit": 10}))
         .await;
 
-    let wait_a = Arc::clone(&gate_a);
-    tokio::task::spawn_blocking(move || {
-        let (m, cv) = &*wait_a;
-        let mut g = m.lock().unwrap();
-        while !g.0 {
-            g = cv.wait(g).unwrap();
-        }
-    })
-    .await
-    .unwrap();
+    let wait_a = gate_a.clone();
+    tokio::task::spawn_blocking(move || wait_a.wait_entered(Duration::from_secs(5)))
+        .await
+        .unwrap();
 
     // Close ONLY the read half (write half stays open!) while unread `picket6` reply backpressures
     // the server's socket send buffer.
     rustix::net::shutdown(&rd_closed.s, rustix::net::Shutdown::Read).unwrap();
     tokio::time::sleep(Duration::from_millis(80)).await;
-    {
-        let (m, cv) = &*gate_a;
-        let mut g = m.lock().unwrap();
-        g.1 = true;
-        cv.notify_all();
-    }
+    gate_a.release();
     tokio::task::spawn_blocking(|| ()).await.unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -1628,41 +1553,26 @@ async fn dump_read_half_close_under_reply_backpressure_cancels_cleanup_while_wri
     }
     assert!(rustix::io::ioctl_fionread(&wr_closed.s).unwrap() > (sndbuf / 2) as u64);
 
-    let gate_b = Arc::new((Mutex::new((false, false)), Condvar::new()));
-    let gate_b_hook = Arc::clone(&gate_b);
+    let (gate_b, _gate_b_guard) = TestGate::new();
+    let gate_b_hook = gate_b.clone();
     h.b.st().on_list_after = Some(Box::new(move |_| {
-        let (m, cv) = &*gate_b_hook;
-        let mut g = m.lock().unwrap();
-        g.0 = true;
-        cv.notify_all();
-        let (_g, wait) = cv
-            .wait_timeout_while(g, Duration::from_secs(2), |s| !s.1)
-            .unwrap();
-        assert!(!wait.timed_out(), "backpressure SHUT_WR gate released in time");
+        assert!(
+            gate_b_hook.enter_and_wait(Duration::from_secs(2)),
+            "backpressure SHUT_WR gate released in time"
+        );
     }));
     let id_v4 = wr_closed
         .send("dump", json!({"set": sets::PICKET4, "limit": 10}))
         .await;
-    let wait_b = Arc::clone(&gate_b);
-    tokio::task::spawn_blocking(move || {
-        let (m, cv) = &*wait_b;
-        let mut g = m.lock().unwrap();
-        while !g.0 {
-            g = cv.wait(g).unwrap();
-        }
-    })
-    .await
-    .unwrap();
+    let wait_b = gate_b.clone();
+    tokio::task::spawn_blocking(move || wait_b.wait_entered(Duration::from_secs(5)))
+        .await
+        .unwrap();
 
     // Healthy write-half close (`SHUT_WR`) while unread `picket6` reply sits in socket buffer.
     rustix::net::shutdown(&wr_closed.s, rustix::net::Shutdown::Write).unwrap();
     tokio::time::sleep(Duration::from_millis(80)).await;
-    {
-        let (m, cv) = &*gate_b;
-        let mut g = m.lock().unwrap();
-        g.1 = true;
-        cv.notify_all();
-    }
+    gate_b.release();
 
     let r_v6 = wr_closed.recv().await.expect("buffered picket6 reply");
     let r_v4 = wr_closed.recv().await.expect("picket4 reply after SHUT_WR");
@@ -1787,7 +1697,6 @@ async fn dump_partial_write_recreation_aborts_stale_stream_while_sibling_recreat
 #[test]
 fn blocking_job_cap_bounds_cancelled_peers_reclaims_queued_work_and_preserves_readiness() {
     use std::net::{Ipv4Addr, Ipv6Addr};
-    use std::sync::{Condvar, Mutex};
 
     use picket_api::helper::{error_code, sets};
     use picket_edge_helper::backend::{Backend, SetOp};
@@ -1842,32 +1751,24 @@ fn blocking_job_cap_bounds_cancelled_peers_reclaims_queued_work_and_preserves_re
             .all(Result::is_ok)
         );
 
-        let gate1 = Arc::new((Mutex::new((false, false)), Condvar::new()));
-        let gate2 = Arc::new((Mutex::new((false, false)), Condvar::new()));
-        let g1_hook = Arc::clone(&gate1);
-        let g2_hook = Arc::clone(&gate2);
+        let (gate1, _gate1_guard) = TestGate::new();
+        let (gate2, _gate2_guard) = TestGate::new();
+        let g1_hook = gate1.clone();
+        let g2_hook = gate2.clone();
         {
             let mut st = h.b.st();
             st.ctl_del_calls = 0;
             st.del_ctl_before_acquire_hooks.push_back(Box::new(move |_| {
-                let (m, cv) = &*g1_hook;
-                let mut g = m.lock().unwrap();
-                g.0 = true;
-                cv.notify_all();
-                let (_g, wait) = cv
-                    .wait_timeout_while(g, Duration::from_secs(3), |s| !s.1)
-                    .unwrap();
-                assert!(!wait.timed_out(), "blocking cap gate 1 released");
+                assert!(
+                    g1_hook.enter_and_wait(Duration::from_secs(3)),
+                    "blocking cap gate 1 released"
+                );
             }));
             st.del_ctl_before_acquire_hooks.push_back(Box::new(move |_| {
-                let (m, cv) = &*g2_hook;
-                let mut g = m.lock().unwrap();
-                g.0 = true;
-                cv.notify_all();
-                let (_g, wait) = cv
-                    .wait_timeout_while(g, Duration::from_secs(3), |s| !s.1)
-                    .unwrap();
-                assert!(!wait.timed_out(), "blocking cap gate 2 released");
+                assert!(
+                    g2_hook.enter_and_wait(Duration::from_secs(3)),
+                    "blocking cap gate 2 released"
+                );
             }));
         }
 
@@ -1876,16 +1777,11 @@ fn blocking_job_cap_bounds_cancelled_peers_reclaims_queued_work_and_preserves_re
         c1.send("dump", json!({"set": sets::PICKET4, "limit": 10})).await;
         c2.send("dump", json!({"set": sets::PICKET6, "limit": 10})).await;
 
-        let w1 = Arc::clone(&gate1);
-        let w2 = Arc::clone(&gate2);
+        let w1 = gate1.clone();
+        let w2 = gate2.clone();
         tokio::task::spawn_blocking(move || {
-            for gate in [w1, w2] {
-                let (m, cv) = &*gate;
-                let mut g = m.lock().unwrap();
-                while !g.0 {
-                    g = cv.wait(g).unwrap();
-                }
-            }
+            w1.wait_entered(Duration::from_secs(5));
+            w2.wait_entered(Duration::from_secs(5));
         })
         .await
         .unwrap();
@@ -1924,12 +1820,8 @@ fn blocking_job_cap_bounds_cancelled_peers_reclaims_queued_work_and_preserves_re
         assert_eq!(h.srv.available_blocking_permits(), 0);
 
         // Release both cancelled workers: they skip cleanup, exit, and reclaim both permits.
-        for gate in [&gate1, &gate2] {
-            let (m, cv) = &**gate;
-            let mut g = m.lock().unwrap();
-            g.1 = true;
-            cv.notify_all();
-        }
+        gate1.release();
+        gate2.release();
         let reclaim_dl = tokio::time::Instant::now() + Duration::from_secs(3);
         while tokio::time::Instant::now() < reclaim_dl && h.srv.available_blocking_permits() < 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1975,24 +1867,15 @@ fn blocking_job_cap_bounds_cancelled_peers_reclaims_queued_work_and_preserves_re
             .all(Result::is_ok)
         );
 
-        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
-        let gate_bg = Arc::clone(&gate);
+        let (gate, _gate_guard) = TestGate::new();
+        let gate_bg = gate.clone();
         let blocker = tokio::task::spawn_blocking(move || {
-            let (m, cv) = &*gate_bg;
-            let mut g = m.lock().unwrap();
-            g.0 = true;
-            cv.notify_all();
-            while !g.1 {
-                g = cv.wait(g).unwrap();
-            }
+            assert!(
+                gate_bg.enter_and_wait(Duration::from_secs(5)),
+                "blocking pool gate released in time"
+            );
         });
-        {
-            let (m, cv) = &*gate;
-            let mut g = m.lock().unwrap();
-            while !g.0 {
-                g = cv.wait(g).unwrap();
-            }
-        }
+        gate.wait_entered(Duration::from_secs(5));
 
         h.b.st().ctl_deadline_calls = 0;
         let mut c1 = Client::connect(&h).await;
@@ -2020,12 +1903,7 @@ fn blocking_job_cap_bounds_cancelled_peers_reclaims_queued_work_and_preserves_re
         assert_eq!(r1["data"]["code"], error_code::INTERNAL, "{r1}");
 
         // Release blocker: aborted queued task drops without executing and reclaims permit 1/1.
-        {
-            let (m, cv) = &*gate;
-            let mut g = m.lock().unwrap();
-            g.1 = true;
-            cv.notify_all();
-        }
+        gate.release();
         blocker.await.unwrap();
         let dl_rec = tokio::time::Instant::now() + Duration::from_secs(2);
         while tokio::time::Instant::now() < dl_rec && h.srv.available_blocking_permits() < 1 {
@@ -2048,8 +1926,6 @@ fn blocking_job_cap_bounds_cancelled_peers_reclaims_queued_work_and_preserves_re
 
 #[tokio::test]
 async fn dump_no_set_preserves_incarnation_and_intervening_recreation_returns_cursor_expired() {
-    use std::sync::{Condvar, Mutex};
-
     use picket_api::helper::{error_code, sets};
     use picket_edge_helper::backend::Backend;
 
@@ -2071,30 +1947,20 @@ async fn dump_no_set_preserves_incarnation_and_intervening_recreation_returns_cu
 
     // 2. Intervening recreation while `dump` observed `no_set` at `inc0`: helper must flush
     //    `rules_repaired(inc1)` FIRST and answer `cursor_expired` instead of stale `no_set`.
-    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
-    let gate_hook = Arc::clone(&gate);
+    let (gate, _gate_guard) = TestGate::new();
+    let gate_hook = gate.clone();
     h.b.st().on_list_no_set = Some(Box::new(move |_| {
-        let (m, cv) = &*gate_hook;
-        let mut g = m.lock().unwrap();
-        g.0 = true;
-        cv.notify_all();
-        let (_g, wait) = cv
-            .wait_timeout_while(g, Duration::from_secs(3), |s| !s.1)
-            .unwrap();
-        assert!(!wait.timed_out(), "no_set pause gate released in time");
+        assert!(
+            gate_hook.enter_and_wait(Duration::from_secs(3)),
+            "no_set pause gate released in time"
+        );
     }));
 
     let req_id = c.send("dump", json!({"set": sets::PICKET4, "limit": 10})).await;
-    let wait_gate = Arc::clone(&gate);
-    tokio::task::spawn_blocking(move || {
-        let (m, cv) = &*wait_gate;
-        let mut g = m.lock().unwrap();
-        while !g.0 {
-            g = cv.wait(g).unwrap();
-        }
-    })
-    .await
-    .unwrap();
+    let wait_gate = gate.clone();
+    tokio::task::spawn_blocking(move || wait_gate.wait_entered(Duration::from_secs(5)))
+        .await
+        .unwrap();
 
     h.engine.send(Cmd::Trigger).unwrap();
     let dl = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -2110,12 +1976,7 @@ async fn dump_no_set_preserves_incarnation_and_intervening_recreation_returns_cu
     assert!(inc1 > inc0, "engine must recreate picket4");
     tokio::time::sleep(Duration::from_millis(20)).await;
 
-    {
-        let (m, cv) = &*gate;
-        let mut g = m.lock().unwrap();
-        g.1 = true;
-        cv.notify_all();
-    }
+    gate.release();
     let f1 = c.recv().await.expect("rules_repaired before cursor_expired");
     let f2 = c.recv().await.expect("cursor_expired reply");
     assert_eq!(f1["type"], "rules_repaired", "{f1}");

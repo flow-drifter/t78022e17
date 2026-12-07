@@ -303,11 +303,16 @@ impl<B: Backend + ?Sized> Ctx<'_, B> {
 
             let mono_start = self.mono_start;
             let attempt_start = self.b.mono();
-            let mut last_chunk_start: Option<Duration> = None;
-            let results = self.b.ipset_add_ctl_aged(&ops, &mut |idx, chunk_now| {
-                last_chunk_start = Some(chunk_now);
-                Self::remaining_secs(mono_start, start, live[idx].2, chunk_now)
+            let retry_deadline = (attempts > 0).then(|| {
+                attempt_start.saturating_add(self.recovery_budget.saturating_sub(self.recovery_spent))
             });
+            let mut last_chunk_start: Option<Duration> = None;
+            let results = self
+                .b
+                .ipset_add_ctl_aged_before(&ops, retry_deadline, &mut |idx, chunk_now| {
+                    last_chunk_start = Some(chunk_now);
+                    Self::remaining_secs(mono_start, start, live[idx].2, chunk_now)
+                });
             let attempt_end = self.b.mono();
             let socket_resolved = self.apply_aged_results(&mut live, results, &mut pending);
             self.charge_recovery(
@@ -1425,5 +1430,76 @@ mod tests {
             }
         );
         assert_eq!(b.st().ctl_log.as_ref().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn restore_clamps_retry_ack_wait_to_remaining_recovery_budget_while_initial_stays_uncapped() {
+        let rows = BATCH as u32;
+        let b = FakeBackend::new();
+        make_timed_set(
+            &b,
+            sets::PICKET_G4,
+            SetType::HashIp,
+            SetFamily::Inet,
+            sets::MAXELEM,
+        );
+        // 2 batches: batch 1 fails attempt 0 (taking 29 s), leaving 1 s of recovery budget;
+        // attempt 1's 5 s ACK wait must clamp to that remaining 1 s (total 30 s, never 34 s).
+        let body = format!(
+            r#"{{"set":"picket-g4","entries":[{}]}}"#,
+            g4_entries_json(0, 2 * rows, 600).join(",")
+        );
+        write_snap_json(&b, b.wall_ms(), &body);
+        {
+            let mut st = b.st();
+            st.uptime = Some(Duration::ZERO);
+            st.add_ctl_delay = Duration::from_secs(29);
+            st.add_ctl_faults.push_back((0, IpsetError::Timeout));
+            st.ctl_log = Some(Vec::new());
+        }
+        let t0 = b.mono();
+        let rep = restore_with_recovery_budget(&b, &[sets::PICKET_G4], Duration::from_secs(30)).unwrap();
+        assert_eq!(
+            b.mono() - t0,
+            Duration::from_secs(30),
+            "retry attempt must clamp its I/O wait to the remaining 1 s recovery budget"
+        );
+        assert_eq!(
+            b.st().ctl_log.as_ref().unwrap().len(),
+            2,
+            "must stop after clamped retry exhausts budget without sending batch 2"
+        );
+        assert_eq!(
+            rep,
+            RestoreReport {
+                restored: 0,
+                skipped: 0,
+                failed: 2 * BATCH,
+                clock_earlier: false,
+            }
+        );
+
+        // Healthy initial batch (`attempts == 0`) stays uncapped even with a 35 s slow write.
+        let b2 = FakeBackend::new();
+        make_timed_set(
+            &b2,
+            sets::PICKET_G4,
+            SetType::HashIp,
+            SetFamily::Inet,
+            sets::MAXELEM,
+        );
+        let body2 = format!(
+            r#"{{"set":"picket-g4","entries":[{}]}}"#,
+            g4_entries_json(0, rows, 600).join(",")
+        );
+        write_snap_json(&b2, b2.wall_ms(), &body2);
+        {
+            let mut st = b2.st();
+            st.uptime = Some(Duration::ZERO);
+            st.add_ctl_delay = Duration::from_secs(35);
+        }
+        let rep2 = restore_with_recovery_budget(&b2, &[sets::PICKET_G4], Duration::from_secs(30)).unwrap();
+        assert_eq!(rep2.restored, BATCH);
+        assert_eq!(rep2.failed, 0);
     }
 }
