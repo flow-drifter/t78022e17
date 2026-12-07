@@ -1348,9 +1348,13 @@ objects differ and those figures are history, not a current reading. The cases:
   it first (no allow bundle of the running list that can allow it, no earlier block bundle that
   blocks, rewrites or maps it in either revision or can mix beyond them), and then a split bundle
   that decides nothing of the name in the running version and blocks it in the target's
-  (`objects::shield_of`); and only at a publication serving that bundle at its target head in every
-  part, where its layer holds no allow item of the running version for the name. Fixtures pin the
-  two exceptions the first version of the counter missed
+  (`objects::shield_of`); and only at a publication serving that bundle at the transition's
+  destination head (T, T2 when T was superseded or skipped, O on the way back) in exactly the parts
+  that head names, each at it, with no cold shard mid-move and nothing retained, where its layer
+  holds no allow item of the running version for the name. A version missing a part the head names,
+  such as a cold part not loaded yet, doesn't count
+  (`a_destination_head_is_served_only_in_exactly_its_parts`). Fixtures pin the two exceptions the
+  first version of the counter missed
   (`transitional_candidates_follow_the_naming_client_and_the_ladders_first_decision`): a target
   `$client` exception for a client entry with no profile of its own, a `$ctag` block for a more
   specific entry with none inside a range that has one, and an earlier rewrite in the running

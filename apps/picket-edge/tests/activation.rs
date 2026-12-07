@@ -7936,8 +7936,8 @@ impl ObjectCoverage {
     /// are what keeps those queries unblocked. `transitional_covered` counts the ones held there
     /// only because the lists allow them (#120), and `transitional_shielded` those of them the
     /// rules say the publication would block without the lists: the ladder's first terminal
-    /// decision is a split bundle's target block, and the publication serves that bundle at its
-    /// target head. That is the rules' account; that the edge blocks them without the lists is
+    /// decision is a split bundle's target block, and the publication serves that bundle at the
+    /// destination head in exactly the parts that head names ([`at_head`]). That is the rules' account; that the edge blocks them without the lists is
     /// what a mutation removing the runtime shows (record 0180).
     fn note(
         &mut self,
@@ -7982,24 +7982,175 @@ impl ObjectCoverage {
     }
 }
 
-/// True when version `v` of a bundle serves head `head` in every part (a layer aside): every
-/// hot, cold and IP shard and every segment is that head's, nothing mid-move, nothing retained.
-fn at_head(v: &BundleVersion, head: &str) -> bool {
-    let short = picket_api::ids::short_id(head);
+/// A transition destination's head of one bundle, as a publication reports a bundle serving it:
+/// the head's id and the parts it names (hot, cold and IP shard numbers), from the head itself.
+#[derive(Clone, Debug)]
+struct TargetParts {
+    id: String,
+    hot: std::collections::BTreeSet<String>,
+    cold: std::collections::BTreeSet<String>,
+    ip: std::collections::BTreeSet<String>,
+}
+
+/// The destination parts of every bundle of a transition whose destination heads are `heads`.
+fn target_parts(
+    heads: &[(picket_bundle::head::Head, Store)],
+) -> std::collections::BTreeMap<String, TargetParts> {
+    heads
+        .iter()
+        .map(|(h, _)| {
+            let parts = TargetParts {
+                id: h.to_blob().1,
+                hot: h.shards.iter().map(|s| s.shard.to_string()).collect(),
+                cold: h.cold_shards.iter().map(|s| s.shard.to_string()).collect(),
+                ip: h.ip_shards.iter().map(|s| s.ip_shard.to_string()).collect(),
+            };
+            (h.bundle.clone(), parts)
+        })
+        .collect()
+}
+
+/// True when version `v` of a bundle serves the destination head `t` in every part, a layer
+/// aside: a plain entry naming it, or parts naming exactly the head's hot, cold and IP shards
+/// and the two segments a version reports (`patterns.bin`, `rich.json`), each at that head, no
+/// cold shard mid-move and no retained version. A part the head names that isn't reported (a
+/// cold part not loaded yet), one it doesn't name, or one at another head is not at the head.
+fn at_head(v: &BundleVersion, t: &TargetParts) -> bool {
+    use picket_api::logs::ColdShardVersion;
+    let short = picket_api::ids::short_id(&t.id);
+    let exact = |m: &std::collections::BTreeMap<String, String>,
+                 keys: &std::collections::BTreeSet<String>| {
+        m.len() == keys.len() && m.iter().all(|(k, h)| keys.contains(k) && h == short)
+    };
+    let segments: std::collections::BTreeSet<String> =
+        [picket_bundle::head::PATTERNS, picket_bundle::head::RICH]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
     match v {
         BundleVersion::Plain(h) => h == short,
         BundleVersion::Parts(p) => {
-            p.shards
-                .values()
-                .chain(p.ip_shards.values())
-                .chain(p.segments.values())
-                .all(|h| h == short)
+            exact(&p.shards, &t.hot)
+                && exact(&p.ip_shards, &t.ip)
+                && exact(&p.segments, &segments)
+                && p.cold_shards.len() == t.cold.len()
                 && p.cold_shards
-                    .values()
-                    .all(|c| matches!(c, picket_api::logs::ColdShardVersion::One(h) if h == short))
+                    .iter()
+                    .all(|(k, c)| t.cold.contains(k) && matches!(c, ColdShardVersion::One(h) if h == short))
                 && p.previous.is_none()
         }
     }
+}
+
+/// Ordinary fixtures for [`at_head`] against heads built as the gate builds them: the running
+/// version O of `a`, a target T adding `track.demo` only in a cold part (its first cold shard;
+/// O has none), and T2 adding another hot name besides. Before T's cold part loads, a version
+/// reports T's hot shards and segments and no cold shard, which T's head names: not at T. After,
+/// it is. A plain entry, a missing, extra or stale part, a cold shard mid-move or a retained
+/// version decide as the head says; a category the head names none of (O's cold part) needs
+/// none. The destination is the one the transition goes to: forward T, superseded T2, and O on
+/// the way back.
+#[test]
+fn a_destination_head_is_served_only_in_exactly_its_parts() {
+    use picket_api::logs::{BundleParts, ColdShardVersion};
+    use picket_rules::matcher::BundlePurpose;
+    use picket_rules::name::reverse_dotted;
+    let head = |rules: &[&str], cold: &[&str]| {
+        let spec = objects::BundleSpec {
+            purpose: BundlePurpose::Block,
+            rules: rules.iter().map(|r| (*r).to_owned()).collect(),
+            cold: cold.iter().map(|n| reverse_dotted(n)).collect(),
+            cap: 4,
+            decides: Default::default(),
+        };
+        let rev = objects::ObjectRevision {
+            bundles: [("a".to_owned(), spec)].into(),
+            profiles: Default::default(),
+            clients: vec![None; objects::CLIENTS.len()],
+            provider: None,
+        };
+        let b = rev.build("a");
+        let parts = target_parts(&[(b.head, b.blobs)]);
+        parts["a"].clone()
+    };
+    let o = head(&["||filler-a.demo^", "||ads.demo^"], &[]);
+    let t = head(
+        &["||filler-a.demo^", "||ads.demo^", "||track.demo^"],
+        &["track.demo"],
+    );
+    let t2 = head(
+        &["||filler-a.demo^", "||ads.demo^", "||track.demo^", "||game.demo^"],
+        &["track.demo"],
+    );
+    assert!(
+        o.cold.is_empty() && !t.cold.is_empty() && o.hot == t.hot,
+        "{o:?} {t:?}"
+    );
+    let short = |p: &TargetParts| picket_api::ids::short_id(&p.id).to_owned();
+    // Every part `p` names, at `at`'s head, its cold part loaded or not.
+    let parts = |p: &TargetParts, at: &TargetParts, cold: bool| {
+        let h = short(at);
+        let all =
+            |keys: &std::collections::BTreeSet<String>| keys.iter().map(|k| (k.clone(), h.clone())).collect();
+        BundleParts {
+            head: h.clone(),
+            shards: all(&p.hot),
+            cold_shards: if cold {
+                p.cold
+                    .iter()
+                    .map(|k| (k.clone(), ColdShardVersion::One(h.clone())))
+                    .collect()
+            } else {
+                Default::default()
+            },
+            ip_shards: all(&p.ip),
+            segments: [picket_bundle::head::PATTERNS, picket_bundle::head::RICH]
+                .iter()
+                .map(|s| ((*s).to_owned(), h.clone()))
+                .collect(),
+            ..BundleParts::default()
+        }
+    };
+    let v = |p: BundleParts| BundleVersion::Parts(p);
+    // Plain entries.
+    assert!(at_head(&BundleVersion::Plain(short(&t)), &t));
+    assert!(!at_head(&BundleVersion::Plain(short(&o)), &t));
+    // Forward to T: before its cold part loads (no decision for the name), and after (a block).
+    assert!(
+        !at_head(&v(parts(&t, &t, false)), &t),
+        "cold part not reported yet"
+    );
+    assert!(at_head(&v(parts(&t, &t, true)), &t));
+    // Missing, extra and stale parts, a cold shard mid-move, a retained version.
+    let mut missing = parts(&t, &t, true);
+    let first = missing.shards.keys().next().unwrap().clone();
+    missing.shards.remove(&first);
+    assert!(!at_head(&v(missing), &t));
+    let mut extra = parts(&t, &t, true);
+    extra.shards.insert("99".to_owned(), short(&t));
+    assert!(!at_head(&v(extra), &t));
+    let mut stale = parts(&t, &t, true);
+    stale.shards.insert(first.clone(), short(&o));
+    assert!(!at_head(&v(stale), &t));
+    let mut moving = parts(&t, &t, true);
+    for c in moving.cold_shards.values_mut() {
+        *c = ColdShardVersion::Moving([short(&o), short(&t)]);
+    }
+    assert!(!at_head(&v(moving), &t));
+    let mut retained = parts(&t, &t, true);
+    retained.previous = Some(Box::new(BundleVersion::Plain(short(&o))));
+    assert!(!at_head(&v(retained), &t));
+    let mut stray_cold = parts(&o, &o, false);
+    stray_cold
+        .cold_shards
+        .insert("0".to_owned(), ColdShardVersion::One(short(&o)));
+    assert!(!at_head(&v(stray_cold), &o), "a cold shard O's head doesn't name");
+    // Superseded: the destination is T2, so T's parts are not at it, and T2's are.
+    assert!(!at_head(&v(parts(&t, &t, true)), &t2));
+    assert!(at_head(&v(parts(&t2, &t2, true)), &t2));
+    // The way back to O, whose head names no cold part: none needed, and T's parts are not O's.
+    assert!(at_head(&v(parts(&o, &o, false)), &o));
+    assert!(!at_head(&v(parts(&t, &t, true)), &o));
 }
 
 /// The object gate's variants.
@@ -8269,8 +8420,8 @@ struct Held {
     /// ([`objects::Untouched`]).
     transitional: Vec<bool>,
     shielded: Vec<Option<String>>,
-    /// The target's head id of each bundle, for what a publication serves of it.
-    target: std::collections::BTreeMap<String, String>,
+    /// Each bundle's head at the transition's destination, for what a publication serves of it.
+    target: std::collections::BTreeMap<String, TargetParts>,
     /// The attempt ran as a degraded transition, so a publication whose allow lists differ from
     /// O's is serving the transitional runtime's and not just a changed config's.
     degraded: bool,
@@ -8280,7 +8431,7 @@ fn held_queries(
     x: &Executed,
     old: &objects::ObjectRevision,
     new: &objects::ObjectRevision,
-    target: &std::collections::BTreeMap<String, String>,
+    target: &std::collections::BTreeMap<String, TargetParts>,
     queries: &[objects::ObjectQuery],
     cov: &mut ObjectCoverage,
 ) -> Held {
@@ -8799,7 +8950,7 @@ async fn check_object_transition(
     let mut t2 = t2.map(|(rev, heads, reference, resident)| {
         let ids = publish_heads(&core, &heads);
         let cfg = rev.config(&up, &ids, &publish_sets(&core, &rev));
-        (rev, reference, resident, cfg, ids)
+        (rev, reference, resident, cfg, target_parts(&heads))
     });
     // The way back: O again, under its own budget with random headroom.
     let mut back_cfg = old_cfg.clone();
@@ -8953,7 +9104,7 @@ async fn check_object_transition(
                     .map(|p| p.executed.clone())
                     .unwrap_or_default();
                 cov.merged += usize::from(merged_undo(&x));
-                let held = held_queries(&x, &old, &new, &new_ids, &queries, cov);
+                let held = held_queries(&x, &old, &new, &target_parts(&new_heads), &queries, cov);
 
                 // Another publisher's under O before the attempt's first.
                 for p in &all[..start] {
@@ -8987,17 +9138,18 @@ async fn check_object_transition(
 
     // Core skipped T, which never went live, or superseded it before its attempt started: T2 is
     // the target from here on, the way there and back held to O's and T2's answers.
-    let (new, ref_new, new_cfg, new_ids, (to, from)) = match t2 {
-        Some((rev, reference, _, cfg, ids)) if t_failed => {
+    // Each bundle's head where the forward transition ends: T's, or T2's.
+    let (new, ref_new, new_cfg, new_parts, (to, from)) = match t2 {
+        Some((rev, reference, _, cfg, parts)) if t_failed => {
             cov.skipped += 1;
-            (rev, reference, cfg, ids, (" to T2", " from T2"))
+            (rev, reference, cfg, parts, (" to T2", " from T2"))
         }
-        Some((rev, reference, _, cfg, ids)) if supersede => {
-            (rev, reference, cfg, ids, (" to T2", " from T2"))
+        Some((rev, reference, _, cfg, parts)) if supersede => {
+            (rev, reference, cfg, parts, (" to T2", " from T2"))
         }
         _ => {
             cov.retried += usize::from(t_failed);
-            (new, ref_new, new_cfg, new_ids, ("", ""))
+            (new, ref_new, new_cfg, target_parts(&new_heads), ("", ""))
         }
     };
     // The target the transition runs to, drawn or substituted: what it exercises counts here,
@@ -9081,7 +9233,7 @@ async fn check_object_transition(
         .map_or_else(|| r.edge.bundles.executed(), |p| p.executed.clone());
     xs.extend(fwd.as_ref().map(|p| p.executed.clone()));
     records(&forward, &xs.iter().collect::<Vec<_>>(), v);
-    let held = held_queries(&x, &old, &new, &new_ids, &queries, cov);
+    let held = held_queries(&x, &old, &new, &new_parts, &queries, cov);
     for p in &seen {
         cov.note(p, &held, served_transitional(p, &at_old, &held), &revisions);
         v.intermediate(&forward, &queries, &revisions, &p.seen, &upstream, &held.all);
@@ -9117,7 +9269,7 @@ async fn check_object_transition(
         .map_or_else(|| r.edge.bundles.executed(), |p| p.executed.clone());
     xs.extend(back.as_ref().map(|p| p.executed.clone()));
     records(&back_phase, &xs.iter().collect::<Vec<_>>(), v);
-    let held = held_queries(&x, &new, &old, &old_ids, &queries, cov);
+    let held = held_queries(&x, &new, &old, &target_parts(&old_heads), &queries, cov);
     let start = at_target.as_ref().unwrap_or(&at_old);
     for p in &seen {
         cov.note(p, &held, served_transitional(p, start, &held), &back_revisions);
