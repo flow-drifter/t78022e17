@@ -1926,7 +1926,6 @@ fn blocking_job_cap_bounds_cancelled_peers_reclaims_queued_work_and_preserves_re
 #[tokio::test]
 async fn dump_no_set_preserves_incarnation_and_intervening_recreation_returns_cursor_expired() {
     use picket_api::helper::{error_code, sets};
-    use picket_edge_helper::backend::Backend;
 
     let h = harness(admin_cfg());
     h.b.destroy_behind_back(sets::PICKET4);
