@@ -475,12 +475,6 @@ fn wall_now(skew_s: i64) -> Timestamp {
     picket_api::time::saturating_add(Timestamp::now(), SignedDuration::from_secs(skew_s))
 }
 
-/// The whole seconds from `now` to `end` (an allow's firewall timeout, never past its end), or
-/// `None` when less than one is left: an entry for it would outlive the allow.
-fn secs_left(end: Timestamp, now: Timestamp) -> Option<u64> {
-    u64::try_from((end - now).as_secs()).ok().filter(|&s| s >= 1)
-}
-
 /// The time from `now` to `end`, to the millisecond, or `None` when less than a second is left: a
 /// grant's precise lifetime, rounded down to whole seconds only when its `ensure` goes out
 /// ([`FwClient::grant_staged_for`]).
@@ -520,7 +514,7 @@ pub(crate) fn settle_allow_keys(
             .map(|(end, _)| *end)
             .max();
         match end {
-            Some(end) => fw.settle_allow_key(device, *k, Some(&|| secs_left(end, now()))),
+            Some(end) => fw.settle_allow_key(device, *k, Some(&|| left_of(end, now()))),
             None => fw.settle_allow_key(device, *k, None),
         }
     }
@@ -1242,10 +1236,11 @@ impl Bypass {
             addrs,
         } in grants
         {
-            let result = match left_of(a.expires_at, self.now()) {
-                Some(left) => edge.fw.grant_staged_for(&text, &addrs, ip, left).await,
-                None => Err("its end came before the firewall could take it".to_owned()),
-            };
+            let end = a.expires_at;
+            let result = edge
+                .fw
+                .grant_staged_for(&text, &addrs, ip, &|| left_of(end, self.now()))
+                .await;
             match result {
                 Ok(g) => granted.push(g),
                 Err(reason) => {
@@ -1700,10 +1695,10 @@ impl Bypass {
         // and none is made for an allow that has ended meanwhile.
         let (device, expires_at) = (n.device.as_str(), n.expires_at);
         let results = futures_util::future::join_all(added.iter().map(|&x| async move {
-            let grant = match left_of(expires_at, self.now()) {
-                Some(left) => edge.fw.grant_staged_for(device, &[x], ip, left).await,
-                None => Err("its end came before the firewall could take it".to_owned()),
-            };
+            let grant = edge
+                .fw
+                .grant_staged_for(device, &[x], ip, &|| left_of(expires_at, self.now()))
+                .await;
             (x, grant)
         }))
         .await;
