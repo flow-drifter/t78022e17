@@ -851,6 +851,50 @@ async fn a_damaged_cached_release_blob_is_repaired_from_the_verified_tarball() {
     assert_eq!(std::fs::read(&blob).unwrap(), tar, "repaired from the verified tarball");
 }
 
+/// #140 review: a release that fails only to be stored (a directory of the store that can't be
+/// written or synced) is withdrawn like any failure, but marked for another registration, which
+/// offers it again once storage recovers. A failure a check decides is not retried. Skipped when
+/// the process can open a directory it made unreadable (root).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_storage_failure_is_retried_until_the_release_is_offered_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    let rel = tempfile::tempdir().unwrap();
+    let tar = write_release(rel.path(), "x86_64", &kp.sk, &kp.pk, &format!("picket-edge {VERSION} x86_64"));
+    let c = common::start_core_with(
+        Some(json!({"web": {"tls": "off"}})),
+        picket_core::run::StartOptions {
+            release_dir: rel.path().to_path_buf(),
+            release_keys: vec![kp.pk.to_base64()],
+            ..Default::default()
+        },
+    )
+    .await;
+    let releases = &c.state.edges.releases;
+    assert!(releases.register(&c.state).await.unwrap().is_some());
+    assert!(!releases.storage_failed());
+    let b3 = picket_api::ids::object_id(&tar);
+    let prefix = picket_core::blobs::path(&c.state.data_dir, &b3).unwrap();
+    let prefix = prefix.parent().unwrap().to_path_buf();
+    std::fs::set_permissions(&prefix, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&prefix).is_ok() {
+        std::fs::set_permissions(&prefix, std::fs::Permissions::from_mode(0o750)).unwrap();
+        eprintln!("skipped: an unreadable directory is readable here");
+        return;
+    }
+    assert!(releases.register(&c.state).await.unwrap().is_none(), "withdrawn, fail closed");
+    assert!(releases.storage_failed(), "marked for another registration");
+    std::fs::set_permissions(&prefix, std::fs::Permissions::from_mode(0o750)).unwrap();
+    assert!(releases.register(&c.state).await.unwrap().is_some(), "offered again");
+    assert!(!releases.storage_failed());
+
+    // A check's failure (another key's signature) is not a storage failure.
+    let other = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    write_release(rel.path(), "x86_64", &other.sk, &other.pk, &format!("picket-edge {VERSION} x86_64"));
+    assert!(releases.register(&c.state).await.unwrap().is_none());
+    assert!(!releases.storage_failed());
+}
+
 /// #197, failure cleanup: a failed candidate's files no blob row names (one an interrupted
 /// registration copied in before its commit, and an interrupted copy's staging file) are removed;
 /// one another object registered stays. Retention removes a release blob's file before its row,

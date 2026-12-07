@@ -130,6 +130,14 @@ pub fn committed(path: &Path) -> Result<Committed> {
             "does not contain a complete first database page".into(),
         ));
     }
+    // The header's page count, when valid (its change counter matches the version-valid-for
+    // number), must fit the file: SQLite refuses one that is shorter as corrupt (truncated).
+    let declared = u64::from(be32(&head, 28));
+    if declared != 0 && be32(&head, 24) == be32(&head, 92) && declared > meta.len() / page_size {
+        return Ok(Committed::NotDatabase(
+            "is shorter than its header says (truncated)".into(),
+        ));
+    }
     Ok(Committed::Version(header_version(&head)))
 }
 
@@ -155,7 +163,21 @@ pub fn page_size(field: u16) -> Option<u64> {
 
 /// The schema version (`user_version`) a first page's header holds.
 pub fn header_version(page1: &[u8]) -> u32 {
-    u32::from_be_bytes([page1[60], page1[61], page1[62], page1[63]])
+    be32(page1, 60)
+}
+
+fn be32(b: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+}
+
+/// Whether SQLite judged the files themselves bad (corrupt, or not a database): a refusal. Any
+/// other SQLite failure (an I/O error, a full disk, a file it can't open) is operational, and
+/// is returned as an error so the start is retried.
+pub fn is_corruption(e: &rusqlite::Error) -> bool {
+    matches!(
+        e.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+    )
 }
 
 /// The version bundled SQLite reads from the files a crash left, recovered on stand-ins in a
@@ -215,7 +237,8 @@ fn recovered(path: &Path, main_len: u64, wal: Option<&Path>, journal: Option<&Pa
             Ok(v) => Committed::Version(v),
             Err(_) => Committed::NotDatabase(format!("has an invalid schema version {v}")),
         },
-        Err(e) => Committed::NotDatabase(format!("cannot be recovered by SQLite: {e}")),
+        Err(e) if is_corruption(&e) => Committed::NotDatabase(format!("cannot be recovered by SQLite: {e}")),
+        Err(e) => return Err(e).with_context(|| format!("recover a copy of {}", path.display())),
     })
 }
 

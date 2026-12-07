@@ -303,8 +303,19 @@ fn classify_metrics(path: &Path) -> Result<MetricsFile> {
     };
     let empty = inspect();
     conn.close().map_err(|(_, e)| e)?;
-    // A file SQLite can't read as one empty page is left to the version check, which refuses it.
-    Ok(if empty.unwrap_or(false) {
+    // A file SQLite judges corrupt is left to the version check, which refuses it; any other
+    // SQLite failure (an I/O error) is returned, so the start is retried.
+    let empty = match empty {
+        Ok(empty) => empty,
+        Err(e)
+            if e.downcast_ref::<rusqlite::Error>()
+                .is_some_and(evidence::is_corruption) =>
+        {
+            false
+        }
+        Err(e) => return Err(e).with_context(|| format!("inspect {}", path.display())),
+    };
+    Ok(if empty {
         MetricsFile::Replace("holds no schema")
     } else {
         MetricsFile::Database
@@ -397,7 +408,15 @@ fn barrier(path: &Path) -> Result<()> {
     std::fs::File::open(path)
         .and_then(|f| f.sync_all())
         .with_context(|| format!("fsync {}", path.display()))?;
-    sync_dir(path.parent().context("metrics.db has no directory")?)
+    let dir = path.parent().context("metrics.db has no directory")?;
+    sync_dir(dir)?;
+    // A symlinked file: the directory that names the file it links to, too.
+    let target = std::fs::canonicalize(path).with_context(|| format!("resolve {}", path.display()))?;
+    let target_dir = target.parent().context("metrics.db has no directory")?;
+    if std::fs::canonicalize(dir).ok().as_deref() != Some(target_dir) {
+        sync_dir(target_dir)?;
+    }
+    Ok(())
 }
 
 fn sync_dir(dir: &Path) -> Result<()> {
@@ -3156,6 +3175,12 @@ mod tests {
     #[ignore = "a measurement, run by hand"]
     fn measure_the_check() {
         let measure = |what: &str, db: &Path, runs: u32| {
+            // A refusal is not a measured check.
+            assert_eq!(
+                evidence::committed(db).unwrap(),
+                evidence::Committed::Version(METRICS.version),
+                "{what}"
+            );
             let (r0, w0) = process_io();
             let t0 = std::time::Instant::now();
             for _ in 0..runs {
@@ -3298,5 +3323,68 @@ mod tests {
             );
             assert_eq!(std::fs::read(&core.path).unwrap(), bytes);
         }
+    }
+
+    /// CodeRabbit review: a database whose valid header declares more pages than the file holds
+    /// (truncated) is refused, as SQLite refuses it, before startup publishes `metrics.db`; left
+    /// as it was.
+    #[test]
+    fn a_truncated_database_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let (core, _) = fresh(d.path());
+        let bytes = std::fs::read(&core.path).unwrap();
+        let page = u64::from(u16::from_be_bytes([bytes[16], bytes[17]]));
+        let len = bytes.len() as u64;
+        assert!(len >= 3 * page);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&core.path)
+            .unwrap()
+            .set_len(len - page)
+            .unwrap();
+        let before = files_of(d.path(), "");
+        let e = check_databases(d.path()).unwrap_err();
+        assert_eq!(e.code, 78);
+        assert!(e.message.contains("truncated"), "{}", e.message);
+        assert_eq!(files_of(d.path(), ""), before);
+    }
+
+    /// CodeRabbit review: only SQLite's verdicts on the files (corrupt, not a database) are
+    /// refusals; an I/O failure, a full disk or a file it can't open is retried.
+    #[test]
+    fn only_sqlite_corruption_is_a_refusal() {
+        use rusqlite::ffi;
+        let err = |code| rusqlite::Error::SqliteFailure(ffi::Error::new(code), None);
+        assert!(evidence::is_corruption(&err(ffi::SQLITE_CORRUPT)));
+        assert!(evidence::is_corruption(&err(ffi::SQLITE_NOTADB)));
+        for code in [
+            ffi::SQLITE_IOERR,
+            ffi::SQLITE_FULL,
+            ffi::SQLITE_CANTOPEN,
+            ffi::SQLITE_NOMEM,
+        ] {
+            assert!(!evidence::is_corruption(&err(code)), "{code}");
+        }
+    }
+
+    /// CodeRabbit review: the barrier of a symlinked `metrics.db` also syncs the directory that
+    /// names the file it links to.
+    #[test]
+    fn the_barrier_syncs_a_symlinked_files_directory() {
+        let d = tempfile::tempdir().unwrap();
+        let (_, metrics) = fresh(d.path());
+        let elsewhere = tempfile::tempdir().unwrap();
+        let target = elsewhere.path().join("metrics.db");
+        std::fs::rename(&metrics.path, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &metrics.path).unwrap();
+        sync_hook::take();
+        check_databases(d.path()).unwrap();
+        assert_eq!(
+            sync_hook::take(),
+            vec![
+                d.path().to_path_buf(),
+                std::fs::canonicalize(elsewhere.path()).unwrap()
+            ]
+        );
     }
 }

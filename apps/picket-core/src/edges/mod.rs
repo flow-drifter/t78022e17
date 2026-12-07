@@ -137,6 +137,9 @@ pub async fn start(state: &crate::state::SharedState) -> anyhow::Result<()> {
     if let Err(e) = rt.releases.register(state).await {
         tracing::warn!(error = %format!("{e:#}"), "cannot register the bundled edge release");
     }
+    if rt.releases.storage_failed() {
+        tokio::spawn(rt.releases.clone().retry_while_storage_fails(state.clone()));
+    }
     // What each edge was last given, before the first render: budgets resolve against it
     // (README §2 Restarts; bundles.md §2 Budget).
     let restored = rt.publisher.restore(state).await?;
