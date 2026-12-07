@@ -4189,7 +4189,7 @@ describe("device identity naming vs protection supplier and default-fallback rea
         ),
       T,
     );
-    expect(within(protPanel).getByRole("button", { name: "Try again" })).toBeInTheDocument();
+    expect(within(protPanel).getByRole("button", { name: "Retry" })).toBeInTheDocument();
     vProfFail.unmount();
 
     // 4) DevicesPage profile column shows "Not known yet" when /profiles fails (never "No profile: queries refused").

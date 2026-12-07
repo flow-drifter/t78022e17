@@ -117,10 +117,14 @@ export function parseIpExact(address: string): ParsedIp | null {
 }
 
 /** Matches Rust `str::trim()` (`char::is_whitespace`, i.e. Unicode `White_Space`, including U+0085 and excluding U+FEFF). */
-const RUST_WHITE_SPACE_TRIM = /^\p{White_Space}+|\p{White_Space}+$/gu;
+const RUST_WHITE_SPACE_CHAR = /^\p{White_Space}$/u;
 
 function trimRustWhitespace(s: string): string {
-  return s.replace(RUST_WHITE_SPACE_TRIM, "");
+  let start = 0;
+  let end = s.length;
+  while (start < end && RUST_WHITE_SPACE_CHAR.test(s.charAt(start))) start += 1;
+  while (end > start && RUST_WHITE_SPACE_CHAR.test(s.charAt(end - 1))) end -= 1;
+  return start === 0 && end === s.length ? s : s.slice(start, end);
 }
 
 /** Parses an IPv4 or IPv6 address (trimmed), folding IPv4-mapped IPv6 (`::ffff:a.b.c.d`) to IPv4. */
