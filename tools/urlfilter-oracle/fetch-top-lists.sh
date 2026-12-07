@@ -1322,8 +1322,8 @@ recover_dangling_current_locked() { # [out-manifest] [required-id] [display-snap
 		rdcl_pvb_rc=0
 		promote_verified_backup_locked "$rdcl_src_rel" "$rdcl_target_id" "$rdcl_out_manifest" "$rdcl_display" "$rdcl_name" "$rdcl_require_https" || rdcl_pvb_rc=$?
 		if [ "$rdcl_pvb_rc" -eq 0 ]; then
-			err "recovered dangling snapshot $rdcl_target_id from backup $rdcl_name in $rdcl_display"
 			check_root_snapshots_coherent "$rdcl_display" || return 1
+			err "recovered dangling snapshot $rdcl_target_id from backup $rdcl_name in $rdcl_display"
 			(
 				clear_staging_vars
 				clear_recovery_staging_vars
@@ -1337,7 +1337,7 @@ recover_dangling_current_locked() { # [out-manifest] [required-id] [display-snap
 				reclaim_interrupted_recovery_staging_locked "$rdcl_display" || exit 1
 				trap - EXIT
 			) || {
-				err "recovered snapshot $rdcl_target_id before backup cleanup failed; retry to finish cleanup"
+				err "recovered snapshot $rdcl_target_id before backup cleanup failed; the next publish will remove leftover backup $rdcl_name"
 				return 1
 			}
 			check_root_snapshots_coherent "$rdcl_display" || return 1

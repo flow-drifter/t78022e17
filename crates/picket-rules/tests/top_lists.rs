@@ -13362,13 +13362,88 @@ fi
         );
         assert!(
             fc_stderr.contains(&format!(
-                "recovered snapshot {} before backup cleanup failed",
-                ids[0]
+                "recovered snapshot {} before backup cleanup failed; the next publish will remove leftover backup {}",
+                ids[0], bk_fc
             )),
             "[{label}] missing post-recovery cleanup failure message: {fc_stderr}"
         );
         assert!(snaps_fc.join(&ids[0]).is_dir());
         assert_rust_and_shell_verify_ok(rig, shell_bin, label, &c_fc.join("current"), &ids[0]);
+        // Retrying reproduce once `mv` succeeds reaches publication and removes leftover `bk_fc`.
+        let retry_fc = rig.run_with_shell(
+            shell_bin,
+            &c_fc,
+            Some(&rig.bin),
+            &[],
+            &[
+                "reproduce",
+                c_fc.join("current").join(MANIFEST_NAME).to_str().unwrap(),
+            ],
+        );
+        assert!(
+            retry_fc.status.success(),
+            "[{label}] retry after backup cleanup failure did not succeed: {}",
+            String::from_utf8_lossy(&retry_fc.stderr)
+        );
+        assert!(
+            !snaps_fc.join(&bk_fc).exists(),
+            "[{label}] leftover backup was not cleaned up by subsequent publish"
+        );
+        assert_rust_and_shell_verify_ok(rig, shell_bin, label, &c_fc.join("current"), &ids[0]);
+
+        // 1b) If `snapshots/` detaches right after recovery promotion renames inside FD 9, the
+        //     coherence check must fail BEFORE announcing recovery (since live `current` still
+        //     dangles in the replacement).
+        let detach_promo_bin = rig.tmp.path().join(format!("ack-detachpromo-bin-{label}"));
+        std::fs::create_dir_all(&detach_promo_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), detach_promo_bin.join("curl")).unwrap();
+        ShellRig::write_exec(
+            &detach_promo_bin.join("mv"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "for last in \"$@\"; do :; done\n",
+                "if [ \"$last\" = \"./$DETACH_PROMO_ID\" ] && [ ! -f \"$DETACH_PROMO_HIT\" ]; then\n",
+                "  /usr/bin/mv \"$@\"\n",
+                "  : > \"$DETACH_PROMO_HIT\"\n",
+                "  /usr/bin/mv -- \"$LIVE_SNAPS\" \"$ORIG_SNAPS_DST\"\n",
+                "  /usr/bin/mkdir -p -- \"$LIVE_SNAPS\"\n",
+                "  exit 0\n",
+                "fi\n",
+                "exec /usr/bin/mv \"$@\"\n",
+            ),
+        );
+        let (c_dp, snaps_dp, _) = seed_dangling_backup("detachpromo");
+        let dp_hit = rig.tmp.path().join(format!("ack-detachpromo-hit-{label}"));
+        let out_dp = rig.run_with_shell(
+            shell_bin,
+            &c_dp,
+            Some(&detach_promo_bin),
+            &[
+                ("DETACH_PROMO_ID", &ids[0]),
+                ("DETACH_PROMO_HIT", dp_hit.to_str().unwrap()),
+                ("LIVE_SNAPS", snaps_dp.to_str().unwrap()),
+                ("ORIG_SNAPS_DST", c_dp.join("snapshots.orig").to_str().unwrap()),
+            ],
+            &[
+                "reproduce",
+                c_dp.join("current").join(MANIFEST_NAME).to_str().unwrap(),
+            ],
+        );
+        assert!(
+            dp_hit.exists(),
+            "[{label}] post-promotion detach hook did not fire"
+        );
+        assert!(!out_dp.status.success());
+        let dp_stderr = String::from_utf8_lossy(&out_dp.stderr);
+        assert!(
+            dp_stderr.contains("snapshots directory detached from original cache root"),
+            "[{label}] missing detachment diagnostic on post-promotion detach: {dp_stderr}"
+        );
+        assert!(
+            !dp_stderr.contains("recovered dangling snapshot"),
+            "[{label}] falsely announced recovery despite post-promotion detachment: {dp_stderr}"
+        );
+        assert!(!c_dp.join("current").exists());
 
         // 2) Recovery acknowledgement when a subsequent `reproduce` download fails (curl error).
         let fail_curl_bin = rig.tmp.path().join(format!("ack-failcurl-bin-{label}"));
@@ -13450,7 +13525,9 @@ fi
         let alt_manifest = rig.tmp.path().join(format!("pub-inc-alt-{label}.tsv"));
         std::fs::write(&alt_manifest, &alt_manifest_text).unwrap();
 
-        // 4a) Transient `sha256sum` failure inside existing destination `snapshots/<id_A>`.
+        // 4a) Transient `sha256sum` failure inside existing destination `snapshots/<id_A>`
+        //     (first on the manifest-ID hash check, then separately on a list-file hash after
+        //     the manifest-ID check succeeds).
         let fail_sha_bin = rig.tmp.path().join(format!("pub-inc-sha-bin-{label}"));
         std::fs::create_dir_all(&fail_sha_bin).unwrap();
         std::fs::copy(rig.bin.join("curl"), fail_sha_bin.join("curl")).unwrap();
@@ -13459,65 +13536,82 @@ fi
             concat!(
                 "#!/bin/sh\nset -eu\n",
                 "if [ \"$(basename \"$PWD\")\" = \"$FAIL_SHA_ID\" ]; then\n",
+                "  if [ -n \"${FAIL_SHA_SKIP_FIRST:-}\" ] && [ ! -f \"$FAIL_SHA_SKIP_FIRST\" ]; then\n",
+                "    : > \"$FAIL_SHA_SKIP_FIRST\"\n",
+                "    exec /usr/bin/sha256sum \"$@\"\n",
+                "  fi\n",
                 "  : > \"$FAIL_SHA_HIT\"\n",
                 "  exit 2\n",
                 "fi\n",
                 "exec /usr/bin/sha256sum \"$@\"\n",
             ),
         );
-        let c_sha = rig.tmp.path().join(format!("pub-inc-sha-{label}"));
-        assert!(
-            rig.run_with_shell(
-                shell_bin,
-                &c_sha,
-                Some(&rig.bin),
-                &[],
-                &["reproduce", manifests[0].to_str().unwrap()]
-            )
-            .status
-            .success()
-        );
-        let snap_sha = c_sha.join("snapshots").join(&ids[0]);
-        let orig_sha_meta = std::fs::symlink_metadata(&snap_sha).unwrap();
-        let orig_sha_id = (orig_sha_meta.dev(), orig_sha_meta.ino());
-        let orig_sha_manifest = std::fs::read_to_string(snap_sha.join(MANIFEST_NAME)).unwrap();
-        let sha_hit = rig.tmp.path().join(format!("pub-inc-sha-hit-{label}"));
-        let out_sha = rig.run_with_shell(
-            shell_bin,
-            &c_sha,
-            Some(&fail_sha_bin),
-            &[
+        for (sha_tag, fail_on_list) in [("manifest", false), ("list", true)] {
+            let c_sha = rig.tmp.path().join(format!("pub-inc-sha-{sha_tag}-{label}"));
+            assert!(
+                rig.run_with_shell(
+                    shell_bin,
+                    &c_sha,
+                    Some(&rig.bin),
+                    &[],
+                    &["reproduce", manifests[0].to_str().unwrap()]
+                )
+                .status
+                .success()
+            );
+            let snap_sha = c_sha.join("snapshots").join(&ids[0]);
+            let orig_sha_meta = std::fs::symlink_metadata(&snap_sha).unwrap();
+            let orig_sha_id = (orig_sha_meta.dev(), orig_sha_meta.ino());
+            let orig_sha_manifest = std::fs::read_to_string(snap_sha.join(MANIFEST_NAME)).unwrap();
+            let sha_hit = rig.tmp.path().join(format!("pub-inc-sha-{sha_tag}-hit-{label}"));
+            let sha_skip = rig.tmp.path().join(format!("pub-inc-sha-{sha_tag}-skip-{label}"));
+            let mut env_pairs: Vec<(&str, &str)> = vec![
                 ("FAIL_SHA_ID", &ids[0]),
                 ("FAIL_SHA_HIT", sha_hit.to_str().unwrap()),
-            ],
-            &["reproduce", alt_manifest.to_str().unwrap()],
-        );
-        assert!(
-            sha_hit.exists(),
-            "[{label}] sha256sum inconclusive hook did not fire"
-        );
-        assert!(!out_sha.status.success());
-        assert!(
-            String::from_utf8_lossy(&out_sha.stderr)
-                .contains(&format!("could not verify existing snapshot {}", ids[0])),
-            "[{label}] unexpected stderr on inconclusive sha256sum: {}",
-            String::from_utf8_lossy(&out_sha.stderr)
-        );
-        let after_sha_meta = std::fs::symlink_metadata(&snap_sha).unwrap();
-        assert_eq!(
-            (after_sha_meta.dev(), after_sha_meta.ino()),
-            orig_sha_id,
-            "[{label}] existing snapshot directory was replaced despite inconclusive sha256sum"
-        );
-        assert_eq!(
-            std::fs::read_to_string(snap_sha.join(MANIFEST_NAME)).unwrap(),
-            orig_sha_manifest,
-            "[{label}] original manifest metadata was overwritten on inconclusive sha256sum"
-        );
-        assert!(matching_entries(&c_sha.join("snapshots"), ".hold.").is_empty());
-        assert!(matching_entries(&c_sha.join("snapshots"), ".replacing.").is_empty());
-        assert!(matching_entries(&c_sha.join("snapshots"), ".staging.").is_empty());
-        assert_rust_and_shell_verify_ok(rig, shell_bin, label, &c_sha.join("current"), &ids[0]);
+            ];
+            if fail_on_list {
+                env_pairs.push(("FAIL_SHA_SKIP_FIRST", sha_skip.to_str().unwrap()));
+            }
+            let out_sha = rig.run_with_shell(
+                shell_bin,
+                &c_sha,
+                Some(&fail_sha_bin),
+                &env_pairs,
+                &["reproduce", alt_manifest.to_str().unwrap()],
+            );
+            if fail_on_list {
+                assert!(
+                    sha_skip.exists(),
+                    "[{label}/{sha_tag}] manifest-ID hash did not pass before list-file hash failure"
+                );
+            }
+            assert!(
+                sha_hit.exists(),
+                "[{label}/{sha_tag}] sha256sum inconclusive hook did not fire"
+            );
+            assert!(!out_sha.status.success());
+            assert!(
+                String::from_utf8_lossy(&out_sha.stderr)
+                    .contains(&format!("could not verify existing snapshot {}", ids[0])),
+                "[{label}/{sha_tag}] unexpected stderr on inconclusive sha256sum: {}",
+                String::from_utf8_lossy(&out_sha.stderr)
+            );
+            let after_sha_meta = std::fs::symlink_metadata(&snap_sha).unwrap();
+            assert_eq!(
+                (after_sha_meta.dev(), after_sha_meta.ino()),
+                orig_sha_id,
+                "[{label}/{sha_tag}] existing snapshot directory was replaced despite inconclusive sha256sum"
+            );
+            assert_eq!(
+                std::fs::read_to_string(snap_sha.join(MANIFEST_NAME)).unwrap(),
+                orig_sha_manifest,
+                "[{label}/{sha_tag}] original manifest metadata was overwritten on inconclusive sha256sum"
+            );
+            assert!(matching_entries(&c_sha.join("snapshots"), ".hold.").is_empty());
+            assert!(matching_entries(&c_sha.join("snapshots"), ".replacing.").is_empty());
+            assert!(matching_entries(&c_sha.join("snapshots"), ".staging.").is_empty());
+            assert_rust_and_shell_verify_ok(rig, shell_bin, label, &c_sha.join("current"), &ids[0]);
+        }
 
         // 4b) Unreadable `0000` list file inside existing destination `snapshots/<id_A>`.
         let c_perm = rig.tmp.path().join(format!("pub-inc-perm-{label}"));
