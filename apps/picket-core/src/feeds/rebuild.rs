@@ -15,7 +15,8 @@
 //!    remains authoritative. Accepted imports with no newer source run replay as
 //!    `Listing::RecoverImport` with their original run reference and timestamp. Other retained
 //!    files replay as `Listing::Recover` and only give back lost entries of `aggregate` types.
-//!    No gate judges any replay.
+//!    No gate judges any replay. A kept file that is gone, or cannot be read (damaged, or its
+//!    text fails its hash check), is left out and counted in the run's summary.
 //! 4. **The base**: the open entries, as one segment.
 //! 5. **Publish** (one transaction): the base replaces every segment and the floor moves to the
 //!    rebuild's run (`store::control::publish_rebuild`); the run is recorded with kind
@@ -510,6 +511,8 @@ struct Run {
     replays: VecDeque<Replay>,
     replaying: Option<Replay>,
     replayed: u64,
+    /// Kept downloads left out: gone, or unreadable (damaged, or failing their hash check).
+    skipped: u64,
     salvaged: Option<Salvaged>,
     pieces: Vec<Piece>,
     open: PerType<u64>,
@@ -667,6 +670,7 @@ impl RebuildJob {
             replays,
             replaying: None,
             replayed: 0,
+            skipped: 0,
             salvaged: None,
             pieces: Vec::new(),
             open: [0; 3],
@@ -704,6 +708,7 @@ impl RebuildJob {
         while let Some(replay) = run.replays.pop_front() {
             if !crate::blobs::try_has_text(&self.state.data_dir, &replay.blob)? {
                 tracing::warn!(feed = %self.feed, blob = %replay.blob, "a kept download is gone; the rebuild goes on without it");
+                run.skipped += 1;
                 continue;
             }
             let parser = ingest::spawn_parser(
@@ -860,6 +865,7 @@ impl RebuildJob {
             entries_before: run.entries_before,
             entries_read: salvaged.open.iter().fold(0u64, |n, o| n.saturating_add(*o)),
             downloads: run.replayed,
+            downloads_skipped: run.skipped,
         };
         parse.rebuild = Some(summary.clone());
         let parse_errors = parse.errors;
@@ -902,6 +908,7 @@ impl RebuildJob {
                 "entries_removed": removed.total(),
                 "entries": totals.total(),
                 "downloads": summary.downloads,
+                "downloads_skipped": summary.downloads_skipped,
             }),
         )
         .feed(feed.clone());
@@ -967,8 +974,7 @@ impl RebuildJob {
                         .view(dir)
                         .map(|v| v.segs.iter().map(|s| file_name(s)).collect())
                         .unwrap_or_default();
-                    reg.install(row.view(seg.into_iter().collect()));
-                    reg.clear_damaged(dir);
+                    reg.install_repaired(row.view(seg.into_iter().collect()));
                     for file in old.iter().filter(|f| !had_open.contains(f)) {
                         #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
                         let _ = reg.fs().unlink(&reg.feed_dir(dir).join(file));
@@ -1051,6 +1057,7 @@ impl RebuildJob {
                         // A download that cannot be read gives nothing back; the rest still does.
                         tracing::warn!(feed = %self.feed, error = %format!("{e:#}"),
                             "a kept download cannot be read; the rebuild goes on without it");
+                        self.run.as_mut().context("no rebuild")?.skipped += 1;
                         self.phase = Phase::Next;
                     }
                     // A failure of the moment says nothing about the download: a rebuild that

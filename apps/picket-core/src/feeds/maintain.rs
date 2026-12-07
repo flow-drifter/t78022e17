@@ -456,7 +456,14 @@ async fn scrub_step(cx: &MaintainCx) -> Result<bool> {
         Some(w) => w,
         None => {
             let before = now.saturating_sub(crate::util::sat_i64(SCRUB_EVERY.as_secs()));
-            let Some((dir, row)) = cx.db.write(move |c| control::scrub_next(c, now, before)).await? else {
+            // A store marked damaged waits for its rebuild, or, closed, is never rebuilt and
+            // its row never says so: the scrub does not stop at it.
+            let skip = reg.damaged();
+            let Some((dir, row)) = cx
+                .db
+                .write(move |c| control::scrub_next(c, now, before, &skip))
+                .await?
+            else {
                 return Ok(false);
             };
             // The file as the store's view holds it; a store that changed since the row was

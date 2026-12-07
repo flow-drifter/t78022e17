@@ -23,9 +23,10 @@
 //! 4. **Gates** (feeds.md §5): parse errors and entry counts before the join; then the change
 //!    ratio per type against the applied entries, from the join's counts, and for a feed with a
 //!    held run, against the held run's entries (its blob parsed and staged again with the current
-//!    parameters, and compared with this run's staged entries). A confirmation skips only the
-//!    change-ratio gate, the one confirmation is for; the parse-error and entry-count gates
-//!    judge it again with the current parameters. A run that is held or rejected ends here: it
+//!    parameters, and compared with this run's staged entries; a held blob that cannot be read
+//!    or fails its hash check gives no comparison, and this run holds afresh in its place). A
+//!    confirmation skips only the change-ratio gate, the one confirmation is for; the
+//!    parse-error and entry-count gates judge it again with the current parameters. A run that is held or rejected ends here: it
 //!    has written temporary files, nothing else.
 //! 5. **Write** (bounded steps): the new entries get their ids from a range reserved now that
 //!    their number is known, by rule type and then by first occurrence, and the changed records
@@ -384,15 +385,34 @@ pub(super) struct Parsed {
 /// The file as the parser reads it, reporting the bytes read to the job ([`Msg::Progress`]),
 /// which ends a parse step after [`STEP_BYTES`]. The bounded channel makes the parser wait
 /// while the job is between steps.
+///
+/// The file's text is checked against its hash at its end ([`crate::blobs::Text`]), so a pass
+/// the parser ends early is read through when it is dropped, and the first failure of the
+/// file's own reads is kept in `failed`: it says what is wrong with the file, whatever the
+/// parser made of the bytes before it.
 struct Progress {
     inner: crate::blobs::Text,
     tx: tokio::sync::mpsc::Sender<Msg>,
     unreported: u64,
+    failed: std::rc::Rc<std::cell::RefCell<Option<ParseFailed>>>,
+    ended: bool,
 }
 
 impl std::io::Read for Progress {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = std::io::Read::read(&mut self.inner, buf)?;
+        let n = match std::io::Read::read(&mut self.inner, buf) {
+            Ok(n) => n,
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::Interrupted {
+                    self.ended = true;
+                    self.failed
+                        .borrow_mut()
+                        .get_or_insert_with(|| ParseFailed::read(&e));
+                }
+                return Err(e);
+            }
+        };
+        self.ended |= n == 0 && !buf.is_empty();
         self.unreported += n as u64;
         if self.unreported >= PROGRESS_BYTES || (n == 0 && self.unreported > 0) {
             let bytes = std::mem::take(&mut self.unreported);
@@ -401,6 +421,19 @@ impl std::io::Read for Progress {
                 .map_err(|_| std::io::Error::other("the ingest stopped"))?;
         }
         Ok(n)
+    }
+}
+
+impl Drop for Progress {
+    fn drop(&mut self) {
+        let mut buf = vec![0u8; 64 * 1024];
+        while !self.ended && !self.tx.is_closed() {
+            match std::io::Read::read(self, &mut buf) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
     }
 }
 
@@ -453,6 +486,8 @@ fn parse_thread(
     let mut counts: PolicyCounts = BTreeMap::new();
     let mut drops_seen = 0usize;
     let mut failed: Option<String> = None;
+    let unreadable = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let file_failed = || unreadable.borrow_mut().take().map_or(Ok(()), Err);
     // Every pass over the file goes through `Progress`, so each parse step stays bounded by the
     // bytes it reads (core.md §3 preemption by splitting), the MISP metadata passes included.
     let open = || -> std::io::Result<std::io::BufReader<Progress>> {
@@ -462,12 +497,14 @@ fn parse_thread(
                 inner: crate::blobs::open_text(data_dir, blob)?,
                 tx: tx.clone(),
                 unreported: 0,
+                failed: unreadable.clone(),
+                ended: false,
             },
         ))
     };
     // Notices are about rules kept: counted here, past the mode and the rule policy.
     let mut kept = picket_rules::formats::ParseStats::default();
-    let mut stats = picket_rules::formats::parse_feed(&open, &cfg, |e: picket_rules::Entry| {
+    let stats = picket_rules::formats::parse_feed(&open, &cfg, |e: picket_rules::Entry| {
         if failed.is_some() {
             return;
         }
@@ -514,8 +551,9 @@ fn parse_thread(
         if let Err(err) = stage.push(&staged) {
             failed = Some(format!("cannot stage the file's rules: {err}"));
         }
-    })
-    .map_err(|e| ParseFailed::read(&e))?;
+    });
+    file_failed()?;
+    let mut stats = stats.map_err(|e| ParseFailed::read(&e))?;
     stats.notices = kept.notices;
     stats.notice_samples = kept.notice_samples;
     if let Some(e) = failed {
@@ -527,6 +565,7 @@ fn parse_thread(
         // staged entries written as its value, the earliest winning. A document the rule parser
         // couldn't read has no rows to date.
         misp_type = open().and_then(super::misp::list_type).ok().flatten();
+        file_failed()?;
         let mut stage_err: Option<String> = None;
         #[expect(
             clippy::let_underscore_must_use,
@@ -542,6 +581,7 @@ fn parse_thread(
                 })
             })
         });
+        file_failed()?;
         if let Some(e) = stage_err {
             return Err(format!("cannot stage the file's dates: {e}").into());
         }
@@ -1289,11 +1329,14 @@ impl IngestJob {
         Ok(Phase::DiffHeld(Box::new(diff)))
     }
 
-    /// The count against the held run's entries is done: decide.
-    async fn after_count_held(&mut self, ch: Changes) -> Result<Phase> {
+    /// The count against the held run's entries is done, or cannot be made (`None`: the held
+    /// download cannot be read): decide.
+    async fn after_count_held(&mut self, ch: Option<Changes>) -> Result<Phase> {
         let mut run = self.run.take().context("no run")?;
-        let within_held = gates::change_gate(&run.params.update_gates, &ch, &run.held_totals).is_none();
-        run.vs_held = Some(ch);
+        let within_held = ch
+            .as_ref()
+            .is_some_and(|ch| gates::change_gate(&run.params.update_gates, ch, &run.held_totals).is_none());
+        run.vs_held = ch;
         let reason = run.ratio_reason.take().unwrap_or_default();
         let o = self.hold_outcome(&mut run, reason, within_held);
         self.decided(&mut run, o);
@@ -2223,9 +2266,17 @@ impl IngestJob {
             }
             Phase::ParseHeld(mut p) => {
                 // Only its entries count: its parse summary and drops are the held run's own.
-                self.phase = match parse_step(&mut p).await? {
-                    None => Phase::ParseHeld(p),
-                    Some(parsed) => Phase::CollapseHeld(Box::new(parsed.collapse)),
+                self.phase = match parse_step(&mut p).await {
+                    Ok(None) => Phase::ParseHeld(p),
+                    Ok(Some(parsed)) => Phase::CollapseHeld(Box::new(parsed.collapse)),
+                    // A held download that cannot be read can never be compared with: this run
+                    // holds afresh, as one beyond the held run's limit does, and supersedes it.
+                    Err(e) if e.downcast_ref::<Unreadable>().is_some() => {
+                        tracing::warn!(feed = %self.feed, error = %format!("{e:#}"),
+                            "the held download cannot be read; the new download is held in its place");
+                        self.after_count_held(None).await?
+                    }
+                    Err(e) => return Err(e),
                 };
                 Ok(Step::More)
             }
@@ -2244,7 +2295,7 @@ impl IngestJob {
                         added: counts_of(d.added),
                         removed: counts_of(d.removed),
                     };
-                    self.after_count_held(ch).await?
+                    self.after_count_held(Some(ch)).await?
                 } else {
                     Phase::DiffHeld(d)
                 };
@@ -2267,5 +2318,41 @@ impl IngestJob {
             }
             Phase::Done => Ok(Step::Done),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #135 item 59: a pass the parser ends early is read through when it is dropped, so the
+    /// hash check at the end of the text still fails a changed file, and passes a whole one.
+    #[test]
+    fn a_pass_ended_early_still_checks_the_hash() {
+        let d = tempfile::tempdir().unwrap();
+        let check = |text: &str| {
+            let b3 = blake3::hash("genuine\n".repeat(1000).as_bytes())
+                .to_hex()
+                .to_string();
+            let p = crate::blobs::path(d.path(), &b3).unwrap();
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, text.repeat(1000)).unwrap();
+            let (tx, _rx) = tokio::sync::mpsc::channel(8);
+            let failed = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let mut r = Progress {
+                inner: crate::blobs::open_text(d.path(), &b3).unwrap(),
+                tx,
+                unreported: 0,
+                failed: failed.clone(),
+                ended: false,
+            };
+            let mut buf = [0u8; 16];
+            assert_eq!(std::io::Read::read(&mut r, &mut buf).unwrap(), 16);
+            assert!(failed.borrow().is_none());
+            drop(r);
+            failed.borrow_mut().take()
+        };
+        assert!(matches!(check("tampered\n"), Some(ParseFailed::File(_))));
+        assert!(check("genuine\n").is_none());
     }
 }

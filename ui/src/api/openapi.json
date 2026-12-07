@@ -14337,6 +14337,13 @@
             "minimum": 0,
             "type": "integer"
           },
+          "downloads_skipped": {
+            "default": 0,
+            "description": "Kept downloads left out because they are gone or cannot be read (damaged, or their text\nfails its hash check).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "entries_before": {
             "default": 0,
             "description": "The feed's entries before the damage, and how many of them were read back.",

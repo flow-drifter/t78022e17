@@ -338,13 +338,14 @@ describe("a held update (journey 4)", () => {
 
 describe("a rebuild of a feed's stored entries", () => {
   it("says what the damaged files still gave and how many downloads were read again", async () => {
-    const parse = { ...run({}).parse, rebuild: { why: "segment 3: a block's checksum differs", records_expected: 1500, records_read: 1380, entries_before: 1400, entries_read: 1290, downloads: 2 } };
+    const parse = { ...run({}).parse, rebuild: { why: "segment 3: a block's checksum differs", records_expected: 1500, records_read: 1380, entries_before: 1400, entries_read: 1290, downloads: 2, downloads_skipped: 1 } };
     core({ runs: [run({ id: 14, status: "accepted", kind: "rebuild", parse })] });
     renderApp("/feeds/pro?tab=updates&update=14");
     const detail = await sheet();
     await within(detail).findByText("What the rebuild read back", undefined, T);
     expect(detail).toHaveTextContent("Rebuild: The stored entries were damaged on disk");
     expect(detail).toHaveTextContent("1,290 of the feed's 1,400 entries were read back from the damaged files (1,380 of 1,500 stored records), and 2 kept downloads were read again.");
+    expect(detail).toHaveTextContent("1 kept download was left out: gone, damaged, or failing a hash check.");
     expect(detail).toHaveTextContent("What was wrong: segment 3: a block's checksum differs");
   });
 });

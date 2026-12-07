@@ -238,6 +238,18 @@ impl Registry {
     /// Makes `view` the store's current view. Segments the new view no longer names are
     /// unlinked once their last reader is gone.
     pub fn install(&self, view: FeedView) -> Arc<FeedView> {
+        self.install_as(view, false)
+    }
+
+    /// [`Self::install`] for the view a rebuild made of store `view.dir`, which is whole again
+    /// in the same step: a reader of the files it replaces that finds damage in them
+    /// ([`Self::found_damage_in`]) does so before, and its mark is cleared, or after, and the
+    /// files are no longer the store's.
+    pub fn install_repaired(&self, view: FeedView) -> Arc<FeedView> {
+        self.install_as(view, true)
+    }
+
+    fn install_as(&self, view: FeedView, repaired: bool) -> Arc<FeedView> {
         let view = Arc::new(view);
         let mut inner = lock(&self.inner);
         inner
@@ -251,6 +263,9 @@ impl Registry {
                     seg.doom();
                 }
             }
+        }
+        if repaired && inner.damaged.remove(&view.dir).is_some() {
+            self.damage_gen.fetch_add(1, Ordering::Release);
         }
         view
     }
@@ -389,8 +404,17 @@ impl Registry {
     /// Marks store `dir` damaged by `why`: it waits for a rebuild. True when it was whole
     /// until now.
     pub fn mark_damaged(&self, dir: u64, why: &str) -> bool {
+        self.mark_if(dir, why, |_| true)
+    }
+
+    /// [`Self::mark_damaged`] when `current` holds of the registry as it is, judged under the
+    /// same lock as the mark.
+    fn mark_if(&self, dir: u64, why: &str, current: impl FnOnce(&Inner) -> bool) -> bool {
         let new = {
             let mut inner = lock(&self.inner);
+            if !current(&inner) {
+                return false;
+            }
             match inner.damaged.entry(dir) {
                 std::collections::btree_map::Entry::Occupied(_) => false,
                 std::collections::btree_map::Entry::Vacant(v) => {
@@ -419,12 +443,15 @@ impl Registry {
     /// rebuild, a fold or a merge replaced files (a long export, a build, a merge, a scrub) may
     /// have met the damage in a file that is gone, and a rebuild over whole files would move
     /// the store's floor for nothing. Damage that is still there is met again by whoever reads
-    /// the store's files as they are now.
+    /// the store's files as they are now. The files are judged and the store marked in one step,
+    /// so a rebuild's view ([`Self::install_repaired`]) cannot come between them.
     pub fn found_damage_in(&self, dir: u64, segs: &[Arc<Segment>], why: &str) -> bool {
-        let current = self
-            .view(dir)
-            .is_some_and(|cur| segs.iter().all(|s| cur.segs.iter().any(|c| Arc::ptr_eq(c, s))));
-        current && self.mark_damaged(dir, why)
+        self.mark_if(dir, why, |inner| {
+            inner
+                .views
+                .get(&dir)
+                .is_some_and(|cur| segs.iter().all(|s| cur.segs.iter().any(|c| Arc::ptr_eq(c, s))))
+        })
     }
 
     /// Why store `dir` waits for a rebuild, when it does.
@@ -576,6 +603,44 @@ mod tests {
         assert!(!reg.found_damage_in(2, std::slice::from_ref(&rebuilt), "no such store"));
         assert!(reg.found_damage(&now, "a block of the new base"));
         assert!(reg.is_damaged(1));
+    }
+
+    /// #135 item 62: a reader of the files a rebuild replaces, slow to report the damage it met,
+    /// leaves the rebuilt store whole, whether it reports before the rebuild's view goes in or
+    /// after, and however the two interleave.
+    #[test]
+    fn a_late_reader_leaves_a_repaired_store_whole() {
+        let (fs, _m) = mem();
+        let reg = Registry::new(fs, Path::new("/d"));
+        let view = |file: &str| {
+            let mut v = FeedView::empty(1, "f");
+            v.segs = vec![seg(&reg, 1, file, vec![name(1, "a.example", 4)])];
+            v
+        };
+        let old = reg.install(view("1-b.seg"));
+        assert!(reg.mark_damaged(1, "a block"));
+        // Before: the mark is the store's, and the rebuild clears it.
+        assert!(!reg.found_damage(&old, "the same block"));
+        let repaired = reg.install_repaired(view("2-b.seg"));
+        assert!(!reg.is_damaged(1));
+        // After: the files are gone from the store.
+        assert!(!reg.found_damage(&old, "the same block, late"));
+        assert!(!reg.is_damaged(1));
+        // Damage in the rebuilt files counts.
+        assert!(reg.found_damage(&repaired, "a block of the new base"));
+
+        for round in 0..200u64 {
+            let old = reg.install(view(&format!("{}-b.seg", 10 + 2 * round)));
+            reg.mark_damaged(1, "a block");
+            let next = view(&format!("{}-b.seg", 11 + 2 * round));
+            let reader = {
+                let reg = reg.clone();
+                std::thread::spawn(move || reg.found_damage(&old, "a late reader"))
+            };
+            reg.install_repaired(next);
+            assert!(!reader.join().unwrap(), "round {round}");
+            assert!(!reg.is_damaged(1), "round {round}");
+        }
     }
 
     #[test]
