@@ -4,7 +4,7 @@ on:
     branches:
       - main
   schedule:
-    # Weekly: every job, including the fuzz workspaces, arm64 and CodeQL.
+    # Weekly: every job, including the fuzz workspaces and arm64.
     - cron: 23 4 * * 1
   # By hand (Actions → ci → Run workflow): every job, or one group of them.
   workflow_dispatch:
@@ -23,8 +23,6 @@ on:
           - ui
           - browser-extension
           - container
-          - codeql
-          - codeql-fuzz
 permissions:
   contents: read
 concurrency:
@@ -66,9 +64,6 @@ jobs:
       browser_extension: ${{ steps.select.outputs.browser_extension }}
       container: ${{ steps.select.outputs.container }}
       deps: ${{ steps.select.outputs.deps }}
-      codeql_rust: ${{ steps.select.outputs.codeql_rust }}
-      codeql_js: ${{ steps.select.outputs.codeql_js }}
-      codeql_fuzz: ${{ steps.select.outputs.codeql_fuzz }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -227,24 +222,6 @@ jobs:
               - .github/zizmor.yml
               # It installs zizmor.
               - scripts/install-ci-tool.sh
-            codeql_rust:
-              - '**/*.rs'
-              - '**/Cargo.toml'
-              - Cargo.lock
-              - rust-toolchain.toml
-              - .github/codeql/codeql-config.yml
-              - .github/workflows/ci.yml
-              - '!fuzz/**'
-            codeql_js:
-              - '**/*.{js,jsx,mjs,cjs,ts,tsx,mts,cts}'
-              - '**/package.json'
-              - '**/package-lock.json'
-              - .node-version
-              - .github/codeql/codeql-config.yml
-              - .github/workflows/ci.yml
-            codeql_fuzz:
-              - .github/codeql/codeql-fuzz-config.yml
-              - .github/workflows/ci.yml
 
       - name: Selected jobs
         id: select
@@ -263,9 +240,6 @@ jobs:
           BROWSER_EXTENSION: ${{ steps.filter.outputs.browser_extension }}
           CONTAINER: ${{ steps.filter.outputs.container }}
           DEPS: ${{ steps.filter.outputs.deps }}
-          CODEQL_RUST: ${{ steps.filter.outputs.codeql_rust }}
-          CODEQL_JS: ${{ steps.filter.outputs.codeql_js }}
-          CODEQL_FUZZ: ${{ steps.filter.outputs.codeql_fuzz }}
         run: |
           # Pushes to main and weekly runs select every group.
           case "$EVENT" in
@@ -276,8 +250,7 @@ jobs:
           if [ "$mode" = draft ]; then echo full=false; else echo full=true; fi >> "$GITHUB_OUTPUT"
           for pair in rust:"$RUST":rust edge:"$EDGE":edge oracle:"$ORACLE":edge deny:"$DENY":deny fuzz:"$FUZZ":fuzz \
             workload:"$WORKLOAD":workload workload_smoke:"$WORKLOAD_SMOKE":workload ui:"$UI":ui \
-            browser_extension:"$BROWSER_EXTENSION":browser-extension container:"$CONTAINER":container deps:"$DEPS":- \
-            codeql_rust:"$CODEQL_RUST":codeql codeql_js:"$CODEQL_JS":codeql codeql_fuzz:"$CODEQL_FUZZ":codeql-fuzz; do
+            browser_extension:"$BROWSER_EXTENSION":browser-extension container:"$CONTAINER":container deps:"$DEPS":-; do
             name=${pair%%:*}
             rest=${pair#*:}
             changed=${rest%%:*}
@@ -373,7 +346,7 @@ jobs:
       # Last, so this job's own failure steps run first. On a PR, a failed job cancels the rest of
       # the run so its queued and running jobs free their runners for other runs; the `ci` gate
       # still runs, fails and names the failed job, which GitHub shows as cancelled too. Pushes to
-      # main and the weekly run finish every job (CodeQL included).
+      # main and the weekly run finish every job.
       - &cancel-run
         name: Cancel the rest of the run (PR fail-fast)
         if: failure() && github.event_name == 'pull_request'
@@ -1345,99 +1318,9 @@ jobs:
 
       - *cancel-run
 
-  # CodeQL publishes from main. Push and weekly runs scan every scope.
-  # An explicit status check lets CodeQL run after a lint failure. CI still reports the failure.
-  codeql-rust:
-    name: CodeQL (rust)
-    needs: changes
-    if: >-
-      ${{ !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
-          (github.event_name == 'schedule' || needs.changes.outputs.codeql_rust == 'true') }}
-    runs-on: ubuntu-26.04
-    timeout-minutes: 60
-    permissions:
-      contents: read
-      actions: read  # CodeQL reads the workflow run's details
-      security-events: write  # uploads the analysis to code scanning
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - name: Initialize CodeQL
-        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
-        with:
-          languages: rust
-          build-mode: none
-          config-file: ./.github/codeql/codeql-config.yml
-
-      - name: Analyze and upload results
-        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
-        with:
-          category: /language:rust
-
-  codeql-js:
-    name: CodeQL (javascript-typescript)
-    needs: changes
-    if: >-
-      ${{ !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
-          (github.event_name == 'schedule' || needs.changes.outputs.codeql_js == 'true') }}
-    runs-on: ubuntu-26.04
-    timeout-minutes: 60
-    permissions:
-      contents: read
-      actions: read  # CodeQL reads the workflow run's details
-      security-events: write  # uploads the analysis to code scanning
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - name: Initialize CodeQL
-        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
-        with:
-          languages: javascript-typescript
-          build-mode: none
-          config-file: ./.github/codeql/codeql-config.yml
-
-      - name: Analyze and upload results
-        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
-        with:
-          category: /language:javascript-typescript
-
-  # Scan the harnesses on main pushes, weekly, and on demand.
-  codeql-fuzz:
-    name: CodeQL (rust, fuzz workspaces)
-    needs: changes
-    if: >-
-      ${{ !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
-          (github.event_name == 'schedule' || needs.changes.outputs.codeql_fuzz == 'true') }}
-    runs-on: ubuntu-26.04
-    timeout-minutes: 60
-    permissions:
-      contents: read
-      actions: read  # CodeQL reads the workflow run's details
-      security-events: write  # uploads the analysis to code scanning
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - name: Initialize CodeQL
-        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
-        with:
-          languages: rust
-          build-mode: none
-          config-file: ./.github/codeql/codeql-fuzz-config.yml
-
-      - name: Analyze and upload results
-        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
-        with:
-          category: /language:rust/fuzz
-
   # The one check to require in branch protection. It fails if change selection failed or a
   # selected job didn't pass (failed, or was cancelled by a matrix's or a PR's fail-fast);
-  # unselected jobs skip, which passes. CodeQL isn't part of it. `always()`, not `!cancelled()`:
+  # unselected jobs skip, which passes. `always()`, not `!cancelled()`:
   # it must still run, and fail, after a failed job cancels the run.
   ci:
     # Draft PRs and scoped dispatches publish their own check names.

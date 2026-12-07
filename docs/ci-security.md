@@ -2,7 +2,7 @@
 
 ## Code scanning
 
-CodeQL runs as two jobs in `.github/workflows/ci.yml`, `CodeQL (rust)` and `CodeQL
+CodeQL runs as two jobs in `.github/workflows/codeql.yml`, `CodeQL (rust)` and `CodeQL
 (javascript-typescript)`, with the `security-and-quality` queries
 (`.github/codeql/codeql-config.yml`). Both languages are scanned on pushes to `main`, weekly,
 and on manual runs that select application CodeQL. They don't run on PRs: across the
@@ -13,12 +13,14 @@ Rust scan. A third job, `CodeQL (rust, fuzz workspaces)`, runs the same suite on
 (`/language:rust/fuzz`), reporting only alerts in `fuzz/` (`.github/codeql/codeql-fuzz-config.yml`)
 so the crates they call aren't reported twice. Results appear under **Security → Code scanning**.
 
-If a weekly run is canceled before CodeQL uploads finish, check which scans completed. On
-`main`, run the command for each group with a missing upload. Run both if all three are missing.
+The workflow is separate from `ci.yml` so the Rust scan, the slowest job, doesn't hold the slot
+that `main` pushes share in `ci`. If a weekly run is canceled before CodeQL uploads finish,
+check which scans completed. On `main`, run the command for each group with a missing upload.
+Run both if all three are missing.
 
 ```sh
-gh workflow run ci.yml --ref main -f jobs=codeql       # application Rust and JavaScript/TypeScript
-gh workflow run ci.yml --ref main -f jobs=codeql-fuzz  # fuzz Rust
+gh workflow run codeql.yml --ref main -f jobs=codeql       # application Rust and JavaScript/TypeScript
+gh workflow run codeql.yml --ref main -f jobs=codeql-fuzz  # fuzz Rust
 ```
 
 After merging the combined query suite, verify a successful upload from the merge commit or a
@@ -46,7 +48,7 @@ lockfile.
 Every workflow sets a top-level default of `contents: read`, and job-level `permissions` grant
 elevated access only where needed (unselected jobs skip before allocating a runner):
 
-- `security-events: write`: only the SARIF-uploading jobs — the three CodeQL jobs in `ci.yml`
+- `security-events: write`: only the SARIF-uploading jobs — the three CodeQL jobs in `codeql.yml`
   (`contents: read`, `actions: read`, `security-events: write`) and `sonar-sarif.yml` `sync`
   (`contents: read`, `security-events: write`).
 - `issues: write`: only the failure-reporting jobs — `rustsec-advisories.yml` `advisories`
@@ -143,9 +145,9 @@ administrator should verify these under **Settings → Security → Advanced Sec
 1. Enable the dependency graph, Dependabot alerts and Dependabot security updates. The graph
    also supplies the dependency review check. Dependabot version updates activate when this
    configuration is merged into the default branch.
-2. Use CodeQL **advanced setup** with `ci.yml`. If default setup is already enabled, disable
-   it to avoid conflicting analysis uploads. The Actions configuration that `codeql.yml` used to
-   upload (`/language:actions`) is no longer uploaded; delete it under **Security → Code
+2. Use CodeQL **advanced setup** with `codeql.yml`. If default setup is already enabled, disable
+   it to avoid conflicting analysis uploads. The Actions configuration that an earlier `codeql.yml`
+   uploaded (`/language:actions`) is no longer uploaded; delete it under **Security → Code
    scanning → Tool status** if GitHub reports it as stale.
 3. Require the `CI` check in the `main` branch protection or ruleset. It covers every job a PR
    runs (dependency review included) and passes only if change selection succeeded and each

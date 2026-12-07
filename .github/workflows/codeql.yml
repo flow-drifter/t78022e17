@@ -1,0 +1,106 @@
+name: codeql
+# CodeQL scans main: every push, weekly, and on demand. It runs apart from `ci` so the slot main
+# pushes share in `ci` frees when its checks finish, not when the slower Rust scan does.
+on:
+  push:
+    branches:
+      - main
+  schedule:
+    - cron: 23 4 * * 1
+  # By hand (Actions → codeql → Run workflow): every scan, or one group of them.
+  workflow_dispatch:
+    inputs:
+      jobs:
+        description: Scans to run
+        type: choice
+        default: all
+        options:
+          - all
+          - codeql
+          - codeql-fuzz
+permissions:
+  contents: read
+concurrency:
+  # Main pushes share one running slot and one replaceable pending slot: a newer push supersedes
+  # a scan still waiting to start.
+  group: codeql-${{ github.event_name }}-${{ github.event_name == 'push' && github.ref || github.sha }}-${{ inputs.jobs || github.event.schedule }}
+  cancel-in-progress: false
+jobs:
+  # `codeql` scans the application code outside `fuzz/`; `codeql-fuzz` scans the fuzz harnesses.
+  codeql-rust:
+    name: CodeQL (rust)
+    if: github.ref == 'refs/heads/main' && (github.event_name != 'workflow_dispatch' || inputs.jobs == 'all' || inputs.jobs == 'codeql')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read  # CodeQL reads the workflow run's details
+      security-events: write  # uploads the analysis to code scanning
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: rust
+          build-mode: none
+          config-file: ./.github/codeql/codeql-config.yml
+
+      - name: Analyze and upload results
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: /language:rust
+
+  codeql-js:
+    name: CodeQL (javascript-typescript)
+    if: github.ref == 'refs/heads/main' && (github.event_name != 'workflow_dispatch' || inputs.jobs == 'all' || inputs.jobs == 'codeql')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read  # CodeQL reads the workflow run's details
+      security-events: write  # uploads the analysis to code scanning
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: javascript-typescript
+          build-mode: none
+          config-file: ./.github/codeql/codeql-config.yml
+
+      - name: Analyze and upload results
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: /language:javascript-typescript
+
+  codeql-fuzz:
+    name: CodeQL (rust, fuzz workspaces)
+    if: github.ref == 'refs/heads/main' && (github.event_name != 'workflow_dispatch' || inputs.jobs == 'all' || inputs.jobs == 'codeql-fuzz')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read  # CodeQL reads the workflow run's details
+      security-events: write  # uploads the analysis to code scanning
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: rust
+          build-mode: none
+          config-file: ./.github/codeql/codeql-fuzz-config.yml
+
+      - name: Analyze and upload results
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: /language:rust/fuzz
