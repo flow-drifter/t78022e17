@@ -230,6 +230,7 @@ function demoProtectionAnswer(s: DemoState, path: string, q: URLSearchParams, no
   return ok({
     device: key,
     client,
+    ...(mac ? { last_mac: mac } : {}),
     ...(addresses[0] ? { last_ip: addresses[0] } : {}),
     configured,
     observed,

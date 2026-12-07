@@ -7753,6 +7753,11 @@ export interface components {
              *     the newest retained address in `range`), if any.
              */
             last_ip?: string | null;
+            /**
+             * @description The normalized MAC address evaluated for `configured` (from `device` when it is a MAC, else
+             *     the named client entry's first MAC at evaluation time), if any.
+             */
+            last_mac?: string | null;
             /** @description Newest first. */
             observed: components["schemas"]["Observed"][];
             range: components["schemas"]["RangeUsed"];

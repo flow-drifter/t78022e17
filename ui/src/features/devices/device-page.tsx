@@ -739,6 +739,7 @@ function buildOwnChangeLine(
   next: string | null,
   entryName: string | undefined,
   subjectAffectedCount: number,
+  subjectAffected?: ReturnType<typeof evaluateEntryChangeWithSubject>["subjectAffected"],
 ): string {
   if (!ownSlots || ownSlots.length === 0) return "";
   const changedSlots = ownSlots.filter((s) => outcomeChanged(s.before, s.after));
@@ -759,8 +760,9 @@ function buildOwnChangeLine(
     return `This device's protection does not change: it stays on ${afterSummary}.`;
   }
   const beforeSummary = formatOwnSlots(ownSlots.map((s) => ({ address: s.address, text: describeDeviceOutcome(s.before, entryName, true) })));
+  const affectedSlots = subjectAffected ?? changedSlots;
   const hasConfirmedChange = changedSlots.some((s) => !isUnknownSlotTransition(s.before, s.after));
-  const hasPossibleChange = changedSlots.some((s) => isUnknownSlotTransition(s.before, s.after));
+  const hasPossibleChange = affectedSlots.some((s) => isUnknownSlotTransition(s.before, s.after));
   if (!hasConfirmedChange) {
     return `This device may change from ${beforeSummary} to ${afterSummary}.`;
   }
@@ -947,7 +949,13 @@ function ChangeProfileImpactSection({
   const otherChanges = (evaluation?.changes ?? []).filter((c) => c.device.key !== device.key);
   const subjectAffectedCount = evaluation?.subjectAffectedCount ?? 0;
   const otherNamedCount = evaluation?.otherNamedCount ?? 0;
-  const ownLine = buildOwnChangeLine(evaluation?.subject ?? [], next, entry.name, subjectAffectedCount);
+  const ownLine = buildOwnChangeLine(
+    evaluation?.subject ?? [],
+    next,
+    entry.name,
+    subjectAffectedCount,
+    evaluation?.subjectAffected,
+  );
   const otherLabels = otherChanges.map((c) => formatOtherChangeLabel(c, compiledClientsForSlots));
   const otherLine = buildOtherDevicesImpactLine(entry.name, otherChanges, otherNamedCount, devicesCount, partial, otherLabels);
   return (
@@ -1020,7 +1028,7 @@ function clientOwnerSaveFlags(
 ): SaveFlags {
   const keyMac = normalizeMacKey(device.key);
   const keyIp = parseIpExact(device.key);
-  const resolvedIp = lastIpOf(device) ?? (evaluatedIp ? parseIp(evaluatedIp) : null);
+  const resolvedIp = keyIp ?? (evaluatedIp ? parseIp(evaluatedIp) : null) ?? lastIpOf(device);
   const ip = resolvedIp ? formatIp(resolvedIp) : null;
   const flags: SaveFlags = { profile_only: true };
   if (!isSeen || (keyMac === null && keyIp === null)) {
@@ -1238,6 +1246,53 @@ function ChangeProfile({
   );
 }
 
+function resolveUnseenVariationOverride(
+  protData: components["schemas"]["Protection"],
+  compiledClients: ReturnType<typeof compileClients>,
+  deviceKey: string,
+): { configured: SeenDevice["configured"] | undefined; inputs: ConfiguredSlotInputs | null } {
+  const keyMac = normalizeMacKey(deviceKey);
+  const evalMac = keyMac ?? (protData.last_mac ? normalizeMac(protData.last_mac) : null);
+  const evalIp = protData.last_ip ? parseIp(protData.last_ip) : null;
+  if (evalMac === null && evalIp === null) {
+    return { configured: undefined, inputs: null };
+  }
+  if (evalMac === null && keyMac === null) {
+    const namedIdx = compiledClients.indexByName.get(deviceKey);
+    if (namedIdx !== undefined && (compiledClients.clients[namedIdx]?.macs?.length ?? 0) > 0) {
+      return { configured: undefined, inputs: null };
+    }
+  }
+  return {
+    configured: protData.configured,
+    inputs: { mac: evalMac, ip: evalIp },
+  };
+}
+
+function resolveVariationOverride(
+  protData: components["schemas"]["Protection"] | undefined,
+  compiledClients: ReturnType<typeof compileClients> | null,
+  deviceKey: string,
+  seen: SeenDevice | undefined,
+): { configured: SeenDevice["configured"] | undefined; inputs: ConfiguredSlotInputs | null } {
+  if (!protData || !compiledClients) return { configured: undefined, inputs: null };
+  const keyIp = parseIpExact(deviceKey);
+  if (keyIp !== null) return { configured: protData.configured, inputs: { mac: null, ip: keyIp } };
+  if (!seen && (protData.observed.length === 0 || protData.last_ip || protData.last_mac)) {
+    return resolveUnseenVariationOverride(protData, compiledClients, deviceKey);
+  }
+  if (
+    seen?.configured &&
+    seen.addresses.length < 32 &&
+    (seen.configured.profile ?? null) === (protData.configured.profile ?? null) &&
+    seen.configured.reason === protData.configured.reason &&
+    (seen.configured.client ?? null) === (protData.configured.client ?? null)
+  ) {
+    return { configured: seen.configured, inputs: { mac: deviceMac(seen), ip: lastIpOf(seen) } };
+  }
+  return { configured: undefined, inputs: null };
+}
+
 export function DevicePage() {
   const { deviceKey = "" } = useParams({ strict: false });
   const devices = useSeenDevices();
@@ -1313,33 +1368,10 @@ export function DevicePage() {
       allowUnconfiguredMac,
     });
   }, [compiledClients, compiledAdmissions, primaryMac, lastIp, defaultProfile, allowUnconfiguredMac]);
-  const variationOverride = React.useMemo((): { configured: SeenDevice["configured"] | undefined; inputs: ConfiguredSlotInputs | null } => {
-    if (!prot.data || !compiledClients) return { configured: undefined, inputs: null };
-    const keyIp = parseIpExact(device.key);
-    if (keyIp !== null) return { configured: prot.data.configured, inputs: { mac: null, ip: keyIp } };
-    if (!seen && (prot.data.observed.length === 0 || prot.data.last_ip)) {
-      const keyMac = normalizeMacKey(device.key);
-      const namedIdx = keyMac === null ? compiledClients.indexByName.get(device.key) : undefined;
-      const firstNamedMac = namedIdx !== undefined ? compiledClients.clients[namedIdx]?.macs?.[0] : undefined;
-      return {
-        configured: prot.data.configured,
-        inputs: {
-          mac: keyMac ?? (firstNamedMac ? normalizeMac(firstNamedMac) : null),
-          ip: prot.data.last_ip ? parseIp(prot.data.last_ip) : null,
-        },
-      };
-    }
-    if (
-      seen?.configured &&
-      seen.addresses.length < 32 &&
-      (seen.configured.profile ?? null) === (prot.data.configured.profile ?? null) &&
-      seen.configured.reason === prot.data.configured.reason &&
-      (seen.configured.client ?? null) === (prot.data.configured.client ?? null)
-    ) {
-      return { configured: seen.configured, inputs: { mac: deviceMac(seen), ip: lastIpOf(seen) } };
-    }
-    return { configured: undefined, inputs: null };
-  }, [prot.data, compiledClients, device.key, seen]);
+  const variationOverride = React.useMemo(
+    () => resolveVariationOverride(prot.data, compiledClients, device.key, seen),
+    [prot.data, compiledClients, device.key, seen],
+  );
   const variation = React.useMemo(
     () =>
       compiledClients && compiledAdmissions

@@ -64,6 +64,10 @@ pub struct Protection {
     pub device: String,
     /// The client entry naming the device, if any.
     pub client: Option<String>,
+    /// The normalized MAC address evaluated for `configured` (from `device` when it is a MAC, else
+    /// the named client entry's first MAC at evaluation time), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_mac: Option<String>,
     /// The canonical source IP evaluated for `configured` (from `device` when it is an IP, else
     /// the newest retained address in `range`), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]

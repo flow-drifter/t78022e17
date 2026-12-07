@@ -2221,8 +2221,8 @@ describe("the record's page", () => {
     }, T);
     vMacRange.unmount();
 
-    // 2) Definite-MAC control (explicit logged MAC `mac1`, `source_ips: []`): resolves concretely to
-    //    `macs-only` on the MAC path without claiming refusal via range.
+    // 2) Definite-MAC control (explicit logged MAC `mac1`, same covering `source_ips: [cidr24]`):
+    //    resolves concretely to `macs-only` on the MAC path without claiming refusal via range.
     mockApi([
       { method: "GET", path: `/logs/${recordId(2)}`, body: { ...recordDetail(2), device: mac1 } },
       { method: "GET", path: "/settings", body: noDefault },
@@ -2231,7 +2231,7 @@ describe("the record's page", () => {
       {
         method: "GET",
         path: "/clients",
-        body: page([{ name: record.device, position: 0, macs: [mac1, mac2], source_ips: [], tags: [], profile: "macs-only" }]),
+        body: page([{ name: record.device, position: 0, macs: [mac1, mac2], source_ips: [cidr24], tags: [], profile: "macs-only" }]),
       },
     ]);
     const vMacOnly = renderApp(`/queries/${recordId(2)}`);
@@ -2386,7 +2386,10 @@ describe("the record's page", () => {
       mkClient("broad", [], ["10.0.0.0/24"], "closed", 2),
     ];
     const unconditionalRes = chooseProfile({ device: "room", address: "10.0.0.5" }, unconditionalClients, bypassProfs, null, bypassNets);
+    const narrowDenial = unconditionalRes.passedOver.find((p) => p.entry === "narrow");
     const broadDenial = unconditionalRes.passedOver.find((p) => p.entry === "broad");
+    expect(narrowDenial).toMatchObject({ entry: "narrow", profile: "closed", why: "not_admitted" });
+    expect(narrowDenial?.conditionalOnMac).toBeFalsy();
     expect(broadDenial).toMatchObject({ entry: "broad", profile: "closed", why: "not_admitted" });
     expect(broadDenial?.conditionalOnMac).toBeFalsy();
 

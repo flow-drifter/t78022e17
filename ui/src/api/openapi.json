@@ -13202,6 +13202,13 @@
               "null"
             ]
           },
+          "last_mac": {
+            "description": "The normalized MAC address evaluated for `configured` (from `device` when it is a MAC, else\nthe named client entry's first MAC at evaluation time), if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "observed": {
             "description": "Newest first.",
             "items": {

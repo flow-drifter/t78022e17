@@ -5237,6 +5237,8 @@ export interface EntryChangeEvaluation {
   changes: EntryDeviceChange[];
   /** Every canonical address transition for the focus device (including unchanged addresses). */
   subject?: EntryAddressChange[];
+  /** Focus-device slots affected by the edit (including hidden-under-unknown fallthrough). */
+  subjectAffected?: EntryAddressChange[];
   /** Number of focus-device slots affected (including hidden-under-unknown fallthrough), even when outside `devices`. */
   subjectAffectedCount?: number;
   /** Seen devices (excluding `subjectDevice`) currently named by `saved`, whether or not their profile changes. */
@@ -5369,6 +5371,7 @@ export function evaluateEntryChangeWithSubject(
 
   const changes: EntryDeviceChange[] = [];
   let subject: EntryAddressChange[] | undefined;
+  let subjectAffected: EntryAddressChange[] | undefined;
   let subjectAffectedCount: number | undefined;
   let otherNamedCount = 0;
 
@@ -5378,6 +5381,7 @@ export function evaluateEntryChangeWithSubject(
     const addrChanges = evaluated.filter((s) => isSlotAffectedByEntryChange(s, transitionCtx)).map((s) => s.entry);
     if (subjectDevice && device.key === subjectDevice.key) {
       subject = allSlots;
+      subjectAffected = addrChanges;
       subjectAffectedCount = addrChanges.length;
     } else if (allSlots.some((s) => s.before.naming?.entry.name === saved.name)) {
       otherNamedCount += 1;
@@ -5386,10 +5390,18 @@ export function evaluateEntryChangeWithSubject(
   }
   if (subjectDevice && subject === undefined) {
     const evaluated = evaluateDeviceSlotTransitions(subjectDevice, transitionCtx);
+    const addrChanges = evaluated.filter((s) => isSlotAffectedByEntryChange(s, transitionCtx)).map((s) => s.entry);
     subject = evaluated.map((s) => s.entry);
-    subjectAffectedCount = evaluated.filter((s) => isSlotAffectedByEntryChange(s, transitionCtx)).length;
+    subjectAffected = addrChanges;
+    subjectAffectedCount = addrChanges.length;
   }
-  return { changes, subject, ...(subjectAffectedCount !== undefined ? { subjectAffectedCount } : {}), otherNamedCount };
+  return {
+    changes,
+    subject,
+    ...(subjectAffected !== undefined ? { subjectAffected } : {}),
+    ...(subjectAffectedCount !== undefined ? { subjectAffectedCount } : {}),
+    otherNamedCount,
+  };
 }
 
 /**

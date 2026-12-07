@@ -1180,8 +1180,12 @@ async fn conditional_client_put_enforces_device_ownership_atomically() {
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND, "{v}");
 
-    // Protection response exposes the evaluated canonical IP (`last_ip`).
+    // Protection response exposes the evaluated canonical IP (`last_ip`) and evaluated MAC (`last_mac`).
     let (st, prot) = get(&c, "/devices/192.168.1.9/protection").await;
     assert_eq!(st, StatusCode::OK, "{prot}");
     assert_eq!(prot["last_ip"], json!("192.168.1.9"), "{prot}");
+    assert!(prot.get("last_mac").is_none(), "{prot}");
+    let (st, prot_mac) = get(&c, &format!("/devices/{enc86}/protection")).await;
+    assert_eq!(st, StatusCode::OK, "{prot_mac}");
+    assert_eq!(prot_mac["last_mac"], json!("02:00:00:00:00:86"), "{prot_mac}");
 }

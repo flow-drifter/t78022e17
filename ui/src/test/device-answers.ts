@@ -88,10 +88,14 @@ export function deviceAnswers(entryFor: EntryFor, matchConfigured?: ConfiguredMa
     const { clients } = readAnswerConfig(lookup);
     const to = new Date().toISOString();
     const from = new Date(Date.now() - 86_400_000).toISOString();
+    const byName = clients.find((c) => c.name === key);
+    const firstNamedMac = byName?.macs?.[0];
+    const evalMac = normalizeMacKey(key) ?? (d?.mac ? normalizeMac(d.mac) : null) ?? (firstNamedMac ? normalizeMac(firstNamedMac) : null);
     const evalIp = parseIpExact(key) ? key : (subject.addresses[0] ?? null);
     return {
       device: key,
       client: resolveIdentityClientName(key, clients),
+      ...(evalMac ? { last_mac: evalMac } : {}),
       ...(evalIp ? { last_ip: evalIp } : {}),
       configured,
       observed: buildObservedProtectionRows(d, configured, to),

@@ -252,10 +252,12 @@ async fn device_protection(
     if !complete {
         used.cut("row_cap");
     }
+    let configured = super::protection::configured(&model, mac.as_deref(), ip);
     Ok(Json(super::protection::Protection {
-        configured: super::protection::configured(&model, mac.as_deref(), ip),
+        configured,
         device: key,
         client,
+        last_mac: mac,
         last_ip: ip.map(|a| a.to_string()),
         observed,
         complete,

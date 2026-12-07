@@ -4882,10 +4882,14 @@ describe("device identity naming vs protection supplier and default-fallback rea
     expect(probe2.getByTestId("follow-probe")).toHaveTextContent("Prior lan16 rollout");
     probe2.unmount();
 
-    // 10) Retained range-named device missing from a partial `/devices` list passes `last_ip` from `/protection`
-    //     as `for_ip` alongside `for_device` and `profile_only=true`; exact-IP unseen key stays key-only.
+    // 10) Retained device missing from a partial `/devices` list with observed queries uses `/protection`'s
+    //     `last_mac` (even if `/clients` reordered MACs) for Core-verified variation attribution alongside an
+    //     unresolved sibling slot, and passes `last_ip` as `for_ip` with `for_device` and `profile_only=true`.
+    const macPrinter1 = "02:aa:bb:cc:dd:98";
+    const macPrinter2 = "02:aa:bb:cc:dd:99";
     let partialRangeClients: Rec[] = [
-      { name: "office-printer", macs: [], source_ips: ["192.168.50.0/24"], profile: "default", tags: [], position: 0 },
+      // `/clients` lists `macPrinter2` first, while `/protection` evaluated `macPrinter1` (`last_mac`).
+      { name: "office-printer", macs: [macPrinter2, macPrinter1], source_ips: ["192.168.50.0/24"], profile: "p-unread", tags: [], position: 0 },
     ];
     const partialRangeApi = core([
       { method: "GET", path: "/settings", body: noDefSettings },
@@ -4900,23 +4904,43 @@ describe("device identity naming vs protection supplier and default-fallback rea
           return { id: "office-printer", entity: c.body, warnings: [] };
         },
       },
-      { method: "GET", path: "/profiles", body: { items: [defaultProf, P1], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [defaultProf, P1, pUnread], next_cursor: null } },
+      { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
       {
         method: "GET",
         path: "/devices/office-printer/protection",
         body: () => ({
           device: "office-printer",
           client: "office-printer",
+          last_mac: macPrinter1,
           last_ip: "192.168.50.12",
-          configured: { profile: partialRangeClients[0]?.profile ?? null, reason: "client_range", client: "office-printer" },
-          observed: [],
+          configured: { profile: "default", reason: "client_range", client: "office-printer" },
+          observed: [
+            {
+              profile: "default",
+              selected: "client_range",
+              edge: EDGE,
+              listener: "plain-53",
+              queries: 4,
+              last_seen: "2026-11-25T01:18:20Z",
+            },
+          ],
           complete: true,
           range: protRange,
         }),
       },
     ]);
     const vPartialRange = renderApp("/devices/office-printer");
-    await screen.findByRole("heading", { name: "Protection" }, T);
+    const partialProtPanel = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+    await waitFor(
+      () => {
+        expect(partialProtPanel).toHaveTextContent(`${macPrinter1} gets profile default`);
+        expect(partialProtPanel).toHaveTextContent(macPrinter2);
+        expect(partialProtPanel).toHaveTextContent("not known yet (networks unread)");
+      },
+      T,
+    );
+    expect(partialProtPanel.textContent).not.toContain(`${macPrinter2} gets profile default`);
     await user.click(await screen.findByRole("combobox", { name: "Profile assigned by the client entry office-printer" }, T));
     await user.click(await screen.findByRole("option", { name: "Kids (p1)" }, T));
     await user.click(await screen.findByRole("button", { name: "Save change" }, T));
@@ -5077,5 +5101,118 @@ describe("device identity naming vs protection supplier and default-fallback rea
     );
     expect(document.body.textContent).not.toContain(bidiBroadName);
     vMixedSib.unmount();
+
+    // 14) For a seen non-IP device whose `/devices` addresses[0] lags `/protection.last_ip`, Save prefers
+    //     `/protection.last_ip`; and a 2-address focus device with a confirmed /16 transition on address 1
+    //     plus an affected unknown /24 fallthrough on address 2 qualifies the uncertain slot without
+    //     qualifying an unaffected unknown slot.
+    let newerIpClients: Rec[] = [
+      { name: "narrow-u", macs: [], source_ips: ["10.90.2.0/24"], profile: "unread-custom", tags: [], position: 0 },
+      { name: "broad-16", macs: [], source_ips: ["10.90.0.0/16"], profile: "default", tags: [], position: 1 },
+    ];
+    const dualFocusDev = mkSeen("dual-focus", {
+      name: "dual-focus",
+      client: "dual-focus",
+      mac: null,
+      macs: [],
+      addresses: ["10.90.1.1", "10.90.2.2"],
+      configured: { profile: "default", reason: "client_range", client: "broad-16" },
+    });
+    const newerIpApi = core([
+      { method: "GET", path: "/settings", body: noDefSettings },
+      { method: "GET", path: "/devices", body: { items: [dualFocusDev], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: () => ({ items: newerIpClients, next_cursor: null }) },
+      { method: "GET", path: "/clients/broad-16", body: () => newerIpClients[1] },
+      {
+        method: "PUT",
+        path: "/clients/broad-16",
+        body: (c: Call) => {
+          newerIpClients = [newerIpClients[0]!, c.body as Rec];
+          return { id: "broad-16", entity: c.body, warnings: [] };
+        },
+      },
+      { method: "GET", path: "/profiles", body: { items: [defaultProf, P1, unreadCustomProf], next_cursor: null } },
+      { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
+      {
+        method: "GET",
+        path: "/devices/dual-focus/protection",
+        body: {
+          device: "dual-focus",
+          client: null,
+          last_ip: "10.90.1.99",
+          configured: { profile: "default", reason: "client_range", client: "broad-16" },
+          observed: [],
+          complete: true,
+          range: protRange,
+        },
+      },
+    ]);
+    const vDualFocus = renderApp("/devices/dual-focus");
+    await user.click(await screen.findByRole("combobox", { name: "Profile assigned by the client entry broad-16" }, T));
+    await user.click(await screen.findByRole("option", { name: "Kids (p1)" }, T));
+    await waitFor(
+      () =>
+        expect(document.querySelector("[data-slot=impact]")).toHaveTextContent(
+          "(changes on slots with unknown admission are not confirmed yet).",
+        ),
+      T,
+    );
+    await user.click(await screen.findByRole("button", { name: "Save change" }, T));
+    await waitFor(
+      () => expect(newerIpApi.calls.some((c) => c.method === "PUT" && c.path === "/clients/broad-16")).toBe(true),
+      T,
+    );
+    const newerIpPut = newerIpApi.calls.find((c) => c.method === "PUT" && c.path === "/clients/broad-16")!;
+    expect(newerIpPut.query.get("for_device")).toBe("dual-focus");
+    expect(newerIpPut.query.get("for_ip")).toBe("10.90.1.99");
+    expect(newerIpPut.query.get("profile_only")).toBe("true");
+    vDualFocus.unmount();
+
+    // Control: when an intervening admitted /20 stops fallthrough to the edited /16 on address 2,
+    // address 2 is an unaffected unknown slot and must NOT trigger the uncertainty qualifier.
+    const shieldedClients: Rec[] = [
+      { name: "narrow-u", macs: [], source_ips: ["10.90.2.0/24"], profile: "unread-custom", tags: [], position: 0 },
+      { name: "mid-stop", macs: [], source_ips: ["10.90.0.0/20"], profile: "default", tags: [], position: 1 },
+      { name: "broad-16", macs: [], source_ips: ["10.90.0.0/16"], profile: "default", tags: [], position: 2 },
+    ];
+    const shieldedFocusDev = mkSeen("shielded-focus", {
+      name: "shielded-focus",
+      client: "shielded-focus",
+      mac: null,
+      macs: [],
+      addresses: ["10.90.20.1", "10.90.2.2"],
+      configured: { profile: "default", reason: "client_range", client: "broad-16" },
+    });
+    core([
+      { method: "GET", path: "/settings", body: noDefSettings },
+      { method: "GET", path: "/devices", body: { items: [shieldedFocusDev], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: shieldedClients, next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [defaultProf, P1, unreadCustomProf], next_cursor: null } },
+      { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
+      {
+        method: "GET",
+        path: "/devices/shielded-focus/protection",
+        body: {
+          device: "shielded-focus",
+          client: null,
+          last_ip: "10.90.20.1",
+          configured: { profile: "default", reason: "client_range", client: "broad-16" },
+          observed: [],
+          complete: true,
+          range: protRange,
+        },
+      },
+    ]);
+    const vShielded = renderApp("/devices/shielded-focus");
+    await user.click(await screen.findByRole("combobox", { name: "Profile assigned by the client entry broad-16" }, T));
+    await user.click(await screen.findByRole("option", { name: "Kids (p1)" }, T));
+    await waitFor(
+      () => expect(document.querySelector("[data-slot=impact]")).toHaveTextContent("10.90.20.1 → profile p1"),
+      T,
+    );
+    expect(document.querySelector("[data-slot=impact]")?.textContent).not.toContain(
+      "changes on slots with unknown admission are not confirmed yet",
+    );
+    vShielded.unmount();
   });
 });
