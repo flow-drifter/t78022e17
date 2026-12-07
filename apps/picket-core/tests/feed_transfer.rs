@@ -1718,6 +1718,14 @@ async fn a_merge_accepted_before_the_feeds_first_run_still_takes_its_list() {
             runs(&c, "bare").await >= 1 && !c.state.feeds.is_busy("bare")
         })
         .await;
+        // The run gave the feed its list type: without one the merge is taken either way.
+        let applied = c
+            .state
+            .db
+            .read(|db| Ok::<_, anyhow::Error>(picket_core::feeds::store::applied_misp_type(db, "bare")?))
+            .await
+            .unwrap();
+        assert_eq!(applied.as_deref(), Some("string"), "the first run applied the list type");
         tx.send(r#""list": ["y.example"]}"#).unwrap();
         drop(tx);
     };
