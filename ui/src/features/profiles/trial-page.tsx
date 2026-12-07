@@ -137,6 +137,78 @@ function useProfileConflict(id: string): PendingProfileConflict | null {
   );
 }
 
+function conflictOrderOf(e: unknown): number | null {
+  if (e instanceof StaleEntity) return e.at;
+  if (e instanceof ApiError && e.status === 409 && e.code === "intent_changed") return nextOrder();
+  return null;
+}
+
+async function rereadProfileAfterConflict(opts: {
+  qc: QueryClient;
+  id: string;
+  conflictAt: number;
+  refetch: () => Promise<{ status: string; data?: ProfileDef; error?: unknown }>;
+}): Promise<ProfileDef | null> {
+  const { qc, id, conflictAt, refetch } = opts;
+  setProfileConflict(qc, id, { conflictAt, error: null });
+  const again = await refetch();
+  const readOrder = latestEntityReadOrder(qc, "profiles", id);
+  if (again.status === "success" && clearProfileConflictIfSatisfied(qc, id, readOrder)) {
+    return again.data ?? null;
+  }
+  if (again.status !== "success" || readOrder <= conflictAt) {
+    setProfileConflict(qc, id, {
+      conflictAt,
+      error: again.error ?? new Error("The profile could not be read again."),
+    });
+  }
+  return null;
+}
+
+function ConflictBanners({
+  reloading,
+  reloaded,
+  unresolvedConflict,
+  conflictFailed,
+  conflictError,
+  fetching,
+  onReload,
+}: Readonly<{
+  reloading: boolean;
+  reloaded: boolean;
+  unresolvedConflict: boolean;
+  conflictFailed: boolean;
+  conflictError: unknown;
+  fetching: boolean;
+  onReload: () => void;
+}>) {
+  return (
+    <>
+      {reloading && (
+        <output className="block rounded-md border border-attention/50 bg-attention-surface p-2 text-body text-attention-foreground">
+          The profile was changed elsewhere after this page read it, so nothing was saved. Reading it again…
+        </output>
+      )}
+      {!unresolvedConflict && !reloading && reloaded && (
+        <p role="alert" className="rounded-md border border-attention/50 bg-attention-surface p-2 text-body text-attention-foreground">
+          The profile was changed elsewhere after this page read it, so nothing was saved. It has been read again: check the page, then decide again.
+        </p>
+      )}
+      {conflictFailed && (
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-critical/40 bg-critical-surface p-2 text-body text-critical-foreground">
+          <p className="min-w-0 flex-1">
+            The profile was changed elsewhere after this page read it, so nothing was saved. It could not be read again, so this decision waits until a fresh read succeeds.{" "}
+            <SafeText>{errorMessage(conflictError)}</SafeText>
+          </p>
+          <Button type="button" variant="outline" size="sm" onClick={onReload} disabled={fetching}>
+            Read profile again
+          </Button>
+        </div>
+      )}
+    </>
+  );
+}
+
 /** The decision (journey 5): keep observing, stop, or enforce for the whole profile. */
 function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId: string; onTrial: boolean }) {
   const id = profile.id ?? "";
@@ -175,18 +247,8 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
   const reload = async () => {
     const conflictAt = pendingConflict?.conflictAt ?? nextOrder();
     setReloadingNow(true);
-    setProfileConflict(qc, id, { conflictAt, error: null });
     try {
-      const again = await fresh.refetch();
-      const readOrder = latestEntityReadOrder(qc, "profiles", id);
-      if (again.status === "success" && clearProfileConflictIfSatisfied(qc, id, readOrder)) {
-        setReloaded(true);
-      } else if (again.status !== "success" || readOrder <= conflictAt) {
-        setProfileConflict(qc, id, {
-          conflictAt,
-          error: again.error ?? new Error("The profile could not be read again."),
-        });
-      }
+      if (await rereadProfileAfterConflict({ qc, id, conflictAt, refetch: fresh.refetch })) setReloaded(true);
     } finally {
       setReloadingNow(false);
     }
@@ -226,30 +288,22 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
           return null;
         } catch (e) {
           endFollow(key, followId);
-          if (e instanceof StaleEntity) return e.at;
-          if (e instanceof ApiError && e.status === 409 && e.code === "intent_changed") return nextOrder();
+          const at = conflictOrderOf(e);
+          if (at !== null) return at;
           throw e;
         }
       },
     );
     if (typeof conflictAt !== "number") return;
-    const at = conflictAt;
     // Changed elsewhere since this page read it: nothing was saved. Require a successful fresh read
-    // started strictly after `at` before asking again.
+    // started strictly after `conflictAt` before asking again.
     action.clear();
     setReloadingNow(true);
-    setProfileConflict(qc, id, { conflictAt: at, error: null });
     try {
-      const again = await fresh.refetch();
-      const readOrder = latestEntityReadOrder(qc, "profiles", id);
-      if (again.status === "success" && clearProfileConflictIfSatisfied(qc, id, readOrder)) {
+      const freshProfile = await rereadProfileAfterConflict({ qc, id, conflictAt, refetch: fresh.refetch });
+      if (freshProfile) {
         setReloaded(true);
-        if ((again.data.trial_bundles ?? []).includes(bundleId)) setAsking(what);
-      } else if (again.status !== "success" || readOrder <= at) {
-        setProfileConflict(qc, id, {
-          conflictAt: at,
-          error: again.error ?? new Error("The profile could not be read again."),
-        });
+        if ((freshProfile.trial_bundles ?? []).includes(bundleId)) setAsking(what);
       }
     } finally {
       setReloadingNow(false);
@@ -285,27 +339,15 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
               </li>
             </ul>
             <p className="text-small text-muted-foreground">{who.join(" ")}</p>
-            {reloading && (
-              <output className="block rounded-md border border-attention/50 bg-attention-surface p-2 text-body text-attention-foreground">
-                The profile was changed elsewhere after this page read it, so nothing was saved. Reading it again…
-              </output>
-            )}
-            {!unresolvedConflict && !reloading && reloaded && (
-              <p role="alert" className="rounded-md border border-attention/50 bg-attention-surface p-2 text-body text-attention-foreground">
-                The profile was changed elsewhere after this page read it, so nothing was saved. It has been read again: check the page, then decide again.
-              </p>
-            )}
-            {conflictFailed && (
-              <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-critical/40 bg-critical-surface p-2 text-body text-critical-foreground">
-                <p className="min-w-0 flex-1">
-                  The profile was changed elsewhere after this page read it, so nothing was saved. It could not be read again, so this decision waits until a fresh read succeeds.{" "}
-                  <SafeText>{errorMessage(conflictError)}</SafeText>
-                </p>
-                <Button type="button" variant="outline" size="sm" onClick={() => void reload()} disabled={fresh.isFetching}>
-                  Read profile again
-                </Button>
-              </div>
-            )}
+            <ConflictBanners
+              reloading={reloading}
+              reloaded={reloaded}
+              unresolvedConflict={unresolvedConflict}
+              conflictFailed={conflictFailed}
+              conflictError={conflictError}
+              fetching={fresh.isFetching}
+              onReload={() => void reload()}
+            />
             <div className="flex flex-wrap gap-2">
               <Button type="button" onClick={() => setAsking("enforce")} disabled={blocked}>
                 Enforce…

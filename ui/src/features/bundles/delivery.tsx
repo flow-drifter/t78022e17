@@ -330,6 +330,20 @@ function postReportFollowState(
   return samePreviousOk ? { waiting: true } : { waiting: false };
 }
 
+function satisfiedFollowState(
+  d: BundleDetail,
+  build: { ask: BuildAsk | null; progress: BuildProgress | null } | undefined,
+): BuildFollowState {
+  const keepDone =
+    d.status === "failed" || d.building || build?.progress?.state === "running" || build?.progress?.state === "queued";
+  return keepDone ? { waiting: false, done: true } : { waiting: false };
+}
+
+function preSaveWaitingState(report: JobReport | undefined, read: number, building: boolean): BuildFollowState {
+  const running = report?.phase === "start" && !reportOver(report, read, building);
+  return running ? { waiting: true, running: true } : { waiting: true };
+}
+
 /**
  * Distinguishes the build outcome of a followed change or Build now request from an earlier
  * build's status (especially a prior failed build whose status stays "failed" until the
@@ -352,16 +366,15 @@ export function followBuildState(opts: {
   const target = buildTargetCheck(id, d, follow);
   const unbuilt = feedsUnbuilt(bundle, d);
   const waitingWrite = hasPendingWrite ?? follow?.pendingWrite;
-  const followsThisBuild = follow !== null && !waitingWrite && (!follow.effects || follow.effects.builds.includes(id));
-  if (followsThisBuild && hasSatisfiedBuiltRevision(d, unbuilt, target)) {
-    const keepDone = d.status === "failed" || d.building || build?.progress?.state === "running" || build?.progress?.state === "queued";
-    return keepDone ? { waiting: false, done: true } : { waiting: false };
+  const tracksThisBuild = follow !== null && (!follow.effects || follow.effects.builds.includes(id));
+  if (tracksThisBuild && !waitingWrite && hasSatisfiedBuiltRevision(d, unbuilt, target)) {
+    return satisfiedFollowState(d, build);
   }
   const fromAsk = followStateFromBuildAsk(build, follow, d, unbuilt, target);
   if (fromAsk) return fromAsk;
   if (!follow) return undefined;
   if (waitingWrite) return { waiting: true };
-  if (follow.effects && !follow.effects.builds.includes(id)) return undefined;
+  if (!tracksThisBuild) return undefined;
   if (d.building) return { waiting: true, running: true };
 
   const read = readOrder(d);
@@ -369,8 +382,7 @@ export function followBuildState(opts: {
   // the pre-save baseline cannot report the new build's outcome. With `build_revisions`, any
   // pre-save read already fails the `attempt_config_seq` / `built_config_seq` floor.
   if (isPreSaveStatusRead(target, baseline, read)) {
-    const running = report?.phase === "start" && !reportOver(report, read, d.building);
-    return running ? { waiting: true, running: true } : { waiting: true };
+    return preSaveWaitingState(report, read, d.building);
   }
 
   const fromReport = followStateFromReport(report, read, d, unbuilt, target, baseline, fromPreSave);
