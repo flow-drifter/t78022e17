@@ -44,6 +44,9 @@ use super::sources::Sources;
 const REACH_TIMEOUT: Duration = Duration::from_secs(5);
 /// A proxy is checked at most this often after an HTTP client's failed connect.
 const REACH_EVERY: Duration = Duration::from_secs(10);
+/// How often a proxy's definition and credentials are read before an edit meanwhile fails the
+/// operation ([`ProxyRoutes::current`]).
+const CURRENT_READS: usize = 3;
 
 /// Whether core reaches a proxy now.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -187,35 +190,63 @@ impl ProxyRoutes {
     }
 
     /// Proxy `id` as an operation reads it now: its definition, credentials and revision.
+    ///
+    /// Credentials are only ever paired with the definition they were read for: one edited
+    /// while they were read (another address, another reference) is read again, so a moved
+    /// proxy never receives the credentials meant for its new endpoint through its old one. A
+    /// credential that can't be read moves the revision on too (and fails the operation), so
+    /// clients built on the credential as it was are replaced as for a rotation.
     pub async fn current(&self, id: &str) -> Result<Current, String> {
-        let proxy = self.proxy(id)?;
-        let credentials = self.credentials(&proxy).await?;
-        // A hash, never a value: what moves the revision on.
+        for _ in 0..CURRENT_READS {
+            let proxy = self.proxy(id)?;
+            let credentials = self.credentials(&proxy).await;
+            if !self.proxy(id).is_ok_and(|now| now.identity == proxy.identity) {
+                continue;
+            }
+            let revision = self.revision_for(id, &proxy, credentials.as_ref());
+            return Ok(Current {
+                revision,
+                proxy,
+                credentials: credentials?,
+            });
+        }
+        Err(format!(
+            "proxy {id}: its definition changed while its credentials were read; try again"
+        ))
+    }
+
+    /// The revision of proxy `id` with definition `proxy` and `credentials` as read (a hash,
+    /// never a value, is what moves it on).
+    fn revision_for(
+        &self,
+        id: &str,
+        proxy: &ProxyRef,
+        credentials: Result<&Option<(String, String)>, &String>,
+    ) -> u64 {
         let mut h = blake3::Hasher::new();
         h.update(proxy.identity.as_bytes());
-        if let Some((u, p)) = &credentials {
-            h.update(&[1]);
-            h.update(&u64::try_from(u.len()).unwrap_or(u64::MAX).to_be_bytes());
-            h.update(u.as_bytes());
-            h.update(p.as_bytes());
+        match credentials {
+            Ok(Some((u, p))) => {
+                h.update(&[1]);
+                h.update(&u64::try_from(u.len()).unwrap_or(u64::MAX).to_be_bytes());
+                h.update(u.as_bytes());
+                h.update(p.as_bytes());
+            }
+            Ok(None) => {}
+            Err(_) => {
+                h.update(&[2]);
+            }
         }
         let hash = h.finalize();
-        let revision = {
-            let mut g = self.revisions.lock().unwrap_or_else(PoisonError::into_inner);
-            match g.get(id) {
-                Some((seen, r)) if *seen == hash => *r,
-                _ => {
-                    let r = self.next_revision.fetch_add(1, Relaxed);
-                    g.insert(id.to_owned(), (hash, r));
-                    r
-                }
+        let mut g = self.revisions.lock().unwrap_or_else(PoisonError::into_inner);
+        match g.get(id) {
+            Some((seen, r)) if *seen == hash => *r,
+            _ => {
+                let r = self.next_revision.fetch_add(1, Relaxed);
+                g.insert(id.to_owned(), (hash, r));
+                r
             }
-        };
-        Ok(Current {
-            revision,
-            proxy,
-            credentials,
-        })
+        }
     }
 
     fn proxy_tls(&self, p: &ProxyRef) -> Result<ProxyTls, String> {
@@ -235,12 +266,12 @@ impl ProxyRoutes {
             .map_err(|e| format!("proxy {}: {e:#}", p.def.id))
     }
 
-    /// Proxy `id` as a stream route, read now.
-    pub async fn stream_route(&self, id: &str) -> Result<StreamRoute, String> {
+    /// Proxy `id` as a stream route, read now, with its revision.
+    pub async fn stream_route(&self, id: &str) -> Result<(StreamRoute, u64), String> {
         let c = self.current(id).await?;
         let msg = |e: anyhow::Error| format!("proxy {id}: {e:#}");
         let (p, credentials) = (&c.proxy, c.credentials);
-        Ok(match p.def.protocol {
+        let route = match p.def.protocol {
             ProxyProtocol::Socks5 => {
                 StreamRoute::Socks5(Socks5::new(p.def.address, credentials).map_err(msg)?)
             }
@@ -250,7 +281,8 @@ impl ProxyRoutes {
             ProxyProtocol::Https => StreamRoute::Connect(
                 HttpConnect::new(p.def.address, Some(self.proxy_tls(p)?), credentials).map_err(msg)?,
             ),
-        })
+        };
+        Ok((route, c.revision))
     }
 
     /// Opens a tunnel through proxy `id` to `destination` by `deadline`, noting whether the
@@ -261,10 +293,10 @@ impl ProxyRoutes {
         destination: Destination<'_>,
         deadline: Instant,
     ) -> io::Result<Tunnel> {
-        let route = self.stream_route(id).await.map_err(io::Error::other)?;
+        let (route, revision) = self.stream_route(id).await.map_err(io::Error::other)?;
         match route.connect(destination, deadline).await {
             Ok(t) => {
-                self.observe(id, Ok(()));
+                self.observe(id, revision, Ok(()));
                 Ok(t)
             }
             Err(e) => {
@@ -272,6 +304,7 @@ impl ProxyRoutes {
                 // destination, is the consumer's failure: the proxy answered.
                 self.observe(
                     id,
+                    revision,
                     if e.proxy_unreachable() {
                         Err(e.to_string())
                     } else {
@@ -283,9 +316,14 @@ impl ProxyRoutes {
         }
     }
 
-    /// Notes what an operation through proxy `id` found out about the proxy itself.
-    pub fn observe(&self, id: &str, outcome: Result<(), String>) {
+    /// Notes what an operation through proxy `id` at `revision` found out about the proxy
+    /// itself; nothing when the proxy moved on since (another endpoint, other credentials):
+    /// that says nothing about it as it is now.
+    pub fn observe(&self, id: &str, revision: u64, outcome: Result<(), String>) {
         let mut g = self.reach.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.revision(id) != revision {
+            return;
+        }
         let r = g.entry(id.to_owned()).or_default();
         r.observed = true;
         match outcome {
@@ -302,15 +340,14 @@ impl ProxyRoutes {
 
     /// Checks proxy `id` itself (TCP and its TLS, no tunnel) and notes the result.
     pub async fn check(&self, id: &str) {
-        let route = match self.stream_route(id).await {
-            Ok(r) => r,
-            Err(_) => return,
+        let Ok((route, revision)) = self.stream_route(id).await else {
+            return;
         };
         let outcome = route
             .reach(Instant::now() + REACH_TIMEOUT)
             .await
             .map_err(|e| e.to_string());
-        self.observe(id, outcome);
+        self.observe(id, revision, outcome);
     }
 }
 
@@ -404,7 +441,23 @@ impl RouteBook for ProxyRoutes {
     }
 
     fn reached(&self, proxy: &str) {
-        self.observe(proxy, Ok(()));
+        // An HTTP client's answer doesn't say which endpoint it came through: one core can't
+        // reach now is checked itself (its current endpoint) rather than cleared by it.
+        let failing = self
+            .reach
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(proxy)
+            .is_some_and(|r| r.failing_since.is_some());
+        if failing {
+            self.connect_failed(proxy);
+        } else {
+            self.observe(proxy, self.revision(proxy), Ok(()));
+        }
+    }
+
+    fn revision_now(&self, proxy: &str) -> u64 {
+        self.revision(proxy)
     }
 
     fn resolver_group(&self, group: &str) -> Option<ResolverGroup> {

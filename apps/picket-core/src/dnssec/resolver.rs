@@ -82,6 +82,26 @@ fn replies_to(answer: &[u8], query: &[u8]) -> bool {
 }
 
 #[async_trait]
+/// Whether no member of `group` can be reached now. Before saying so, the proxies its members
+/// are reached through are read again: an edit or a rotation since they failed asks them again
+/// at once (#66).
+async fn unreachable(state: &crate::state::AppState, group: &CoreGroup) -> bool {
+    let gc = &state.dnssec.group;
+    if !gc.all_unreachable(group) {
+        return false;
+    }
+    let proxies: Vec<String> = group
+        .members
+        .iter()
+        .filter_map(|m| m.server.proxy.clone())
+        .collect();
+    if proxies.is_empty() {
+        return true;
+    }
+    state.config.routes().refresh(proxies).await;
+    gc.all_unreachable(group)
+}
+
 impl ChainResolver for GroupResolver {
     async fn available(&self) -> bool {
         let Some(state) = self.state.upgrade() else {
@@ -91,7 +111,7 @@ impl ChainResolver for GroupResolver {
         let Some(group) = refs.dnssec.as_ref() else {
             return false;
         };
-        state.dnssec.group.client().is_some() && !state.dnssec.group.all_unreachable(group)
+        state.dnssec.group.client().is_some() && !unreachable(&state, group).await
     }
 
     async fn query(&self, qname: &Name, qtype: RecordType) -> Result<Vec<u8>, ResolveError> {
@@ -128,7 +148,7 @@ impl ChainResolver for GroupResolver {
                 group.id
             )));
         }
-        if gc.all_unreachable(&group) {
+        if unreachable(&state, &group).await {
             return Err(ResolveError::Unreachable(format!(
                 "no member of upstream group {:?} could be reached in the last {} s",
                 group.id,

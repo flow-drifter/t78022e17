@@ -53,6 +53,14 @@ pub enum Failure {
 /// A member as it is reached: its group, upstream id and server.
 type Key = (String, String, DnsServer);
 
+/// A proxy's revision as core last read it (`config::routes`): a failure through a proxy is
+/// noted against its revision then, and a member whose proxy moved on since (an edit, a
+/// rotation) is asked again at once (#66).
+pub type RouteRevisions = Arc<dyn Fn(&str) -> u64 + Send + Sync>;
+
+/// Until when a failed member is passed over, how it failed, and its route's revision then.
+type Failed = (Instant, Failure, u64);
+
 fn key(m: &CoreMember) -> Key {
     (m.group.clone(), m.upstream.clone(), m.server.clone())
 }
@@ -70,8 +78,11 @@ pub struct GroupClient {
     opts: Mutex<Option<crate::modules::download::client::HttpOptions>>,
     /// Each group's transport (module docs: connections by group).
     per_group: Mutex<HashMap<String, Arc<dyn DnsServerClient>>>,
-    /// Members that failed recently: until when they are passed over, and how they failed.
-    failed: Mutex<HashMap<Key, (Instant, Failure)>>,
+    /// A proxy's revision now ([`RouteRevisions`]); none: every route's is 0.
+    revisions: Mutex<Option<RouteRevisions>>,
+    /// Members that failed recently: until when they are passed over, how they failed, and
+    /// their route's revision then.
+    failed: Mutex<HashMap<Key, Failed>>,
     /// Moves on with every [`GroupClient::reset`] (under the `failed` lock).
     epoch: std::sync::atomic::AtomicU64,
 }
@@ -92,7 +103,28 @@ impl GroupClient {
                 .opts
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(opts.clone());
+            if let Some(book) = opts.routes.clone() {
+                self.set_route_revisions(Arc::new(move |proxy: &str| book.0.revision_now(proxy)));
+            }
         }
+    }
+
+    /// Where a proxy's revision now is read from (core's routes; tests set their own).
+    pub fn set_route_revisions(&self, revisions: RouteRevisions) {
+        *self
+            .revisions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(revisions);
+    }
+
+    /// The revision of proxy `proxy` now (0 when no routes are known).
+    fn revision_of(&self, proxy: &str) -> u64 {
+        let revisions = self
+            .revisions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        revisions.map_or(0, |r| r(proxy))
     }
 
     /// Replaces the transport (tests): it serves every group.
@@ -141,13 +173,21 @@ impl GroupClient {
     }
 
     /// The failures still in force.
-    fn current(&self) -> std::sync::MutexGuard<'_, HashMap<Key, (Instant, Failure)>> {
+    fn current(&self) -> std::sync::MutexGuard<'_, HashMap<Key, Failed>> {
         let now = Instant::now();
         let mut failed = self
             .failed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        failed.retain(|_, (until, _)| *until > now);
+        // A member whose route moved on since it failed (its proxy edited, or a credential
+        // rotated) is asked again at once (#66).
+        failed.retain(|(_, _, server), (until, _, revision)| {
+            *until > now
+                && server
+                    .proxy
+                    .as_deref()
+                    .is_none_or(|p| self.revision_of(p) == *revision)
+        });
         failed
     }
 
@@ -198,7 +238,7 @@ impl GroupClient {
         group.members.iter().all(|m| {
             failed
                 .get(&key(m))
-                .is_some_and(|(_, f)| *f == Failure::Unreachable)
+                .is_some_and(|(_, f, _)| *f == Failure::Unreachable)
         })
     }
 
@@ -206,10 +246,11 @@ impl GroupClient {
     /// [`SKIP_FAILED`] ([`Failure::Request`]): the group isn't unreachable.
     pub fn any_reached(&self, group: &CoreGroup) -> bool {
         let failed = self.current();
-        group
-            .members
-            .iter()
-            .any(|m| failed.get(&key(m)).is_some_and(|(_, f)| *f == Failure::Request))
+        group.members.iter().any(|m| {
+            failed
+                .get(&key(m))
+                .is_some_and(|(_, f, _)| *f == Failure::Request)
+        })
     }
 
     /// Taken before a request is sent: its outcome is noted against it.
@@ -225,7 +266,8 @@ impl GroupClient {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.epoch.load(std::sync::atomic::Ordering::SeqCst) == asking.0 {
-            failed.insert(key(member), (Instant::now() + SKIP_FAILED, how));
+            let revision = member.server.proxy.as_deref().map_or(0, |p| self.revision_of(p));
+            failed.insert(key(member), (Instant::now() + SKIP_FAILED, how, revision));
         }
     }
 

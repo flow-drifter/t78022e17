@@ -624,15 +624,27 @@ pub async fn proxy_watch_pass(state: &SharedState) {
     let routes = state.config.routes();
     // A credential a source outside core rotated: clients that cache one (a lookup provider's
     // connections) take the new revision (#66).
+    // Each provider's revision is compared with the one its client runs on, not with what the
+    // registry read last: a request that read the rotated credential first has moved the
+    // registry on already, and a reload that failed is tried again on the next pass.
     let model = state.lookups.model();
-    let cached: Vec<String> = model
+    let cached: Vec<(String, String)> = model
         .lookup_providers
-        .values()
-        .filter_map(|p| crate::config::shared::provider_route(&model, p).map(str::to_owned))
+        .iter()
+        .filter_map(|(id, p)| {
+            crate::config::shared::provider_route(&model, p).map(|x| (id.clone(), x.to_owned()))
+        })
         .collect();
-    if routes.refresh(cached).await
-        && let Err(e) = state.lookups.reload(state).await
-    {
+    routes
+        .refresh(cached.iter().map(|(_, proxy)| proxy.clone()))
+        .await;
+    let behind = cached.iter().any(|(id, proxy)| {
+        state
+            .lookups
+            .client(id)
+            .is_some_and(|c| c.route_revision() != routes.revision(proxy))
+    });
+    if behind && let Err(e) = state.lookups.reload(state).await {
         tracing::warn!(error = %format!("{e:#}"), "reloading lookup providers after a proxy rotation failed");
     }
     let proxies = state.config.refs().proxies.clone();

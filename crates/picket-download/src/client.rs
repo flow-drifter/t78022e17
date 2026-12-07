@@ -909,6 +909,11 @@ pub mod resolver {
         /// Upstream group `group` as names resolve through it (a lookup provider's
         /// `dns_group`), its route attached; `None` for a group that doesn't exist.
         fn resolver_group(&self, group: &str) -> Option<ResolverGroup>;
+        /// The revision of proxy `proxy` as last read (0: none yet): what a client noted a
+        /// failure through it against, so the proxy's edit or rotation is a new chance.
+        fn revision_now(&self, _proxy: &str) -> u64 {
+            0
+        }
     }
 
     /// [`RouteBook`] in the options a client is built with.
