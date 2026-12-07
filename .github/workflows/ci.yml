@@ -1171,7 +1171,12 @@ jobs:
   workload-smoke:
     name: Workload Core API smoke
     needs: [changes, rust-test-build, workload]
-    if: ${{ !cancelled() && needs.changes.outputs.workload_smoke == 'true' }}
+    # Both builders run whenever the smoke test is selected, so one that didn't succeed failed,
+    # or was skipped after change selection failed; `ci` reports that. A missing artifact after
+    # two successful builds still fails the first step.
+    if: >-
+      !cancelled() && needs.changes.outputs.workload_smoke == 'true' &&
+      needs.rust-test-build.result == 'success' && needs.workload.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions: *cancel-run-permissions
