@@ -364,6 +364,8 @@ struct FlightResult {
     result: OpResult,
     /// The expiry the acked `ensure` carried: what the kernel holds the key until, at least.
     acked: u64,
+    /// Shadow shortening sequence observed under the shadow lock when this ack completed.
+    shorten_seq: u64,
 }
 
 /// How a profile's `confirm_before_answer` bears on one answer (#133). Worked out the first
@@ -405,12 +407,26 @@ struct Answer<'a> {
     /// The helper's own word for the first entry it refused.
     helper: Option<String>,
     added: u32,
-    /// Per-key kernel expiry vouched for by covered-entry checks or acknowledged flights for this
-    /// answer, used after all waits finish to verify response-time TTL coverage across every key.
-    confirmed: HashMap<FwKey, u64>,
+    /// Per-key `(confirmed_exp, shorten_seq)` vouched for by covered-entry checks or acknowledged
+    /// flights for this answer, used after all waits finish to verify response-time TTL coverage
+    /// across every key without surviving an intervening shortening or unconfirm.
+    confirmed: HashMap<FwKey, (u64, u64)>,
 }
 
 impl Answer<'_> {
+    fn record_confirmed(&mut self, k: FwKey, exp: u64, seq: u64) {
+        self.confirmed
+            .entry(k)
+            .and_modify(|(cur_exp, cur_seq)| {
+                if *cur_seq == seq {
+                    *cur_exp = (*cur_exp).max(exp);
+                } else if seq > *cur_seq {
+                    *cur_exp = exp;
+                    *cur_seq = seq;
+                }
+            })
+            .or_insert((exp, seq));
+    }
     /// Whether the answer must be confirmed before it leaves: the profile asks for it and
     /// Picket's rules decide what the client reaches.
     fn enforced(&mut self, c: &FwClient) -> bool {
@@ -1710,6 +1726,7 @@ impl FwClient {
             } else {
                 sh.unconfirm(&op.key);
             }
+            let shorten_seq = sh.shorten_seq();
             drop(sh);
             follow.finish();
             self.check_share_recovery();
@@ -1719,6 +1736,7 @@ impl FwClient {
                     result: result.clone(),
                     // Nothing is vouched for by an ack from before the set was recreated.
                     acked: op.record.filter(|_| !repaired).map_or(0, |r| r.sent_exp),
+                    shorten_seq,
                 }));
             }
         } else {
@@ -1957,13 +1975,11 @@ impl FwClient {
             a.failed.push((ip, FwRefusal::AddressChanged));
             return false;
         }
+        let seq = sh.shorten_seq();
         sh.upsert_dns(k, r.desired, e.owner, r.dns_owner, a.now);
         if r.desired > e.exp() {
             if !matches!(a.confirm, Confirm::Off) && !e.unconfirmed && e.ext == 0 {
-                a.confirmed
-                    .entry(k)
-                    .and_modify(|x| *x = (*x).max(e.exp()))
-                    .or_insert(e.exp());
+                a.record_confirmed(k, e.exp(), seq);
             }
             q.ensure(sh, k, r.desired, a.now);
         }
@@ -2186,10 +2202,7 @@ impl FwClient {
             }
             match r.result {
                 OpResult::Ok => {
-                    a.confirmed
-                        .entry(w.key)
-                        .and_modify(|x| *x = (*x).max(r.acked))
-                        .or_insert(r.acked);
+                    a.record_confirmed(w.key, r.acked, r.shorten_seq);
                     // Check remaining coverage at response time against the TTL about to be
                     // served to the client, not the earlier answer-start timestamp.
                     let need_until = self.now_s() + u64::from(w.ttl) + 1;
@@ -2218,7 +2231,7 @@ impl FwClient {
         }
     }
 
-    fn confirmed_held_until(sh: &Shadow, confirmed: &HashMap<FwKey, u64>, k: &FwKey, now: u64) -> u64 {
+    fn confirmed_held_until(sh: &Shadow, confirmed: &HashMap<FwKey, (u64, u64)>, k: &FwKey, now: u64) -> u64 {
         let Some(e) = sh.live(k, now) else {
             return 0;
         };
@@ -2228,7 +2241,10 @@ impl FwClient {
         if e.ext == 0 {
             e.exp()
         } else {
-            confirmed.get(k).copied().unwrap_or(0).min(e.exp())
+            confirmed
+                .get(k)
+                .filter(|(_, seq)| *seq == sh.shorten_seq())
+                .map_or(0, |(exp, _)| (*exp).min(e.exp()))
         }
     }
 
@@ -2249,6 +2265,7 @@ impl FwClient {
             return;
         }
         let now = self.now_s();
+        let seq = sh.shorten_seq();
         for addr in req.addrs {
             let ip = addr.ip.to_canonical();
             if picket_api::is_unspecified(ip) || ip.is_multicast() {
@@ -2260,10 +2277,7 @@ impl FwClient {
                     && !e.unconfirmed
                     && e.ext == 0
                 {
-                    a.confirmed
-                        .entry(k)
-                        .and_modify(|x| *x = (*x).max(e.exp()))
-                        .or_insert(e.exp());
+                    a.record_confirmed(k, e.exp(), seq);
                 }
             }
         }
@@ -10309,10 +10323,11 @@ mod tests {
         let older_exp = now + 3;
         let newer_exp = now + 120;
 
-        {
+        let seq0 = {
             let mut sh = c.shadow();
             sh.upsert(k, newer_exp, None, owner, now);
-        }
+            sh.shorten_seq()
+        };
         let mut a = Answer {
             req: &req,
             now,
@@ -10324,7 +10339,7 @@ mod tests {
             failed: Vec::new(),
             helper: None,
             added: 0,
-            confirmed: HashMap::from([(k, older_exp)]),
+            confirmed: HashMap::from([(k, (older_exp, seq0))]),
         };
 
         {
@@ -10333,13 +10348,13 @@ mod tests {
             c.snapshot_confirmed(&sh, &inf, &mut a, &req, false);
             assert_eq!(
                 a.confirmed.get(&k).copied(),
-                Some(older_exp),
+                Some((older_exp, seq0)),
                 "initial zero-wait pass must skip snapshot"
             );
             c.snapshot_confirmed(&sh, &inf, &mut a, &req, true);
             assert_eq!(
                 a.confirmed.get(&k).copied(),
-                Some(newer_exp),
+                Some((newer_exp, seq0)),
                 "retry pass must capture newly confirmed expiry even with empty waits"
             );
         }
@@ -10354,6 +10369,23 @@ mod tests {
         assert!(
             a.failed.is_empty(),
             "final coverage check must honor retry-snapshotted expiry instead of returning AckTimeout"
+        );
+
+        // Now simulate an acknowledged allow shortening below the required TTL followed by a
+        // pending background extension: the pre-shortening saved confirmation must NOT survive.
+        {
+            let mut sh = c.shadow();
+            sh.set_exps(&k, now + 10, Some(owner), 0, None, now);
+            let shorten_tag = sh.tag(&k);
+            sh.settle(&k, shorten_tag);
+            sh.upsert(k, now + 300, None, owner, now);
+            let _ = sh.tag(&k);
+        }
+        c.recheck_confirmed_coverage(&mut a, &req, None);
+        assert_eq!(
+            a.failed,
+            vec![(dst, FwRefusal::AckTimeout)],
+            "acknowledged shortening must invalidate pre-shortening saved confirmation"
         );
     }
 
