@@ -633,8 +633,9 @@ export function useEventStream(enabled = true): ConnectionState {
     };
     // Core is reachable again and took the session: when no read of it has answered (the startup
     // read and the checks got none, offline), ask once, without counting as activity; its view
-    // becomes what the page shows (the sign-out). A read still out is waited for: if it settles
-    // without an answer, that one check follows. The wait is this connection's: it ends with it.
+    // becomes what the page shows (the sign-out). A read still out is waited for, at most a check's
+    // deadline (`sessionCheck`): if it settles without an answer, or is still out then, that one
+    // check follows. The wait is this connection's: it ends with it.
     // A page that read its session asks nothing more.
     let stopFollowUp = () => {};
     const recoverSessionView = () => {
@@ -645,13 +646,20 @@ export function useEventStream(enabled = true): ConnectionState {
         void session.confirm();
         return;
       }
-      const off = qc.getQueryCache().subscribe((event) => {
-        if (event.query !== read || read.state.fetchStatus === "fetching") return;
+      const settle = () => {
         stopFollowUp();
         if (read.state.data === undefined && !stopped) void session.confirm();
+      };
+      const off = qc.getQueryCache().subscribe((event) => {
+        if (event.query !== read || read.state.fetchStatus === "fetching") return;
+        settle();
       });
+      // The startup read has no deadline of its own: one that stalls is waited for no longer than
+      // a check would be, and then the session is checked once.
+      const late = setTimeout(settle, sessionCheck.timeoutMs);
       stopFollowUp = () => {
         off();
+        clearTimeout(late);
         stopFollowUp = () => {};
       };
     };

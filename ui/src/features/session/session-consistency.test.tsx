@@ -239,6 +239,21 @@ describe("sign-out", () => {
     answers = [];
   });
 
+  it("closing the warning returns focus to Sign out", async () => {
+    const user = userEvent.setup();
+    mockApi([{ method: "DELETE", path: "/session", refuses: true, body: () => reply(503, { error: { code: "starting", message: "core is starting" } }) }]);
+    renderApp("/system");
+    await user.click(await screen.findByRole("button", { name: "Sign out" }, T));
+    const note = await screen.findByRole("alert", undefined, T);
+    await user.click(within(note.closest("[data-slot=sign-out-unconfirmed]") as HTMLElement).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Sign out" })).toHaveFocus(), T);
+    // Escape too.
+    await user.click(screen.getByRole("button", { name: "Sign out" }));
+    await screen.findByRole("alert", undefined, T);
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.getByRole("button", { name: "Sign out" })).toHaveFocus(), T);
+  });
+
   it("only core's 204 confirms it: a 200 page from something in between is unconfirmed", async () => {
     const user = userEvent.setup();
     let html = true;
@@ -1212,20 +1227,32 @@ async function replyOrder(check: typeof SESSION | "offline", later: "B" | "offli
   act(() => void queryClient.invalidateQueries({ queryKey: qk.session }));
   await waitFor(() => expect(held.read).toBeDefined(), T);
   phase = "after";
-  // Whether the sign-in dialog was showing after each reply, in order.
+  // Whether the sign-in dialog is showing, each time that changes (its mounts and unmounts as the
+  // page's DOM changes), from now on.
   const shown: boolean[] = [];
   const dialog = () => screen.queryByRole("dialog", { name: "Your session ended" });
+  const record = () => {
+    const now = document.querySelector("[role=dialog]") !== null;
+    if (shown.at(-1) !== now) shown.push(now);
+  };
+  record();
+  const watch = new MutationObserver(record);
+  watch.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["role"] });
   return {
     queryClient,
     SESSION_B,
-    shown,
+    /** The dialog's states so far, the one now last; the watch ends. */
+    trace: () => {
+      watch.disconnect();
+      record();
+      return shown;
+    },
     dialog,
     /** Whether that request was sent (and is held). */
     sent: (name: "check" | "identity" | "read" | "fresh") => held[name] !== undefined,
     answer: async (name: "check" | "identity" | "read" | "fresh") => {
       await act(async () => held[name]!());
       await new Promise((r) => setTimeout(r, 50));
-      shown.push(dialog() !== null);
     },
     /** What Settings shows as this browser's sign-in start. */
     signedIn: () => (screen.getByText("This browser's sign-in").closest("section") as HTMLElement).textContent,
@@ -1244,7 +1271,7 @@ describe("a 401 between a check and a read of the session, Settings open", () =>
     ["read", "check", "identity"],
   ] as const;
   /** Once shown, the dialog stays until the page is signed in for good: it never closes and opens again. */
-  const noFlash = (shown: boolean[]) => expect(shown.join()).not.toMatch(/true,false(,false)*,true/);
+  const noFlash = (r: { trace: () => boolean[] }) => expect(r.trace().join()).not.toMatch(/true,false,true/);
 
   it.each(orders)("the check and the read both show B: replies %s, %s, %s", async (...order) => {
     const r = await replyOrder({ ...SESSION, created_at: "2026-11-24T02:30:00.000000Z", expires_at: "2026-11-24T14:30:00.000000Z" });
@@ -1254,7 +1281,7 @@ describe("a 401 between a check and a read of the session, Settings open", () =>
     // core, which can't be reached here).
     expect(r.dialog() !== null).toBe(order.indexOf("identity") < order.indexOf("read"));
     expect(r.queryClient.getQueryData(qk.session)).toEqual(r.SESSION_B);
-    noFlash(r.shown);
+    noFlash(r);
   });
 
   it.each(orders)("the check shows C, the read B; checks after the 401 get no answer: replies %s, %s, %s", async (...order) => {
@@ -1265,7 +1292,7 @@ describe("a 401 between a check and a read of the session, Settings open", () =>
     // answer, and never signed the page out): no read sent before it arrived can sign it in.
     expect(r.dialog() !== null).toBe(order.indexOf("identity") < order.indexOf("read"));
     expect(r.queryClient.getQueryData(qk.session)).toEqual(r.SESSION_B);
-    noFlash(r.shown);
+    noFlash(r);
   });
 
   it("the read shows B before the earlier check answers; once that check gets no answer, the check after the 401 confirms B: signed in", async () => {
@@ -1308,7 +1335,7 @@ describe("a 401 between a check and a read of the session, Settings open", () =>
     await settle();
     expect(r.dialog()).toBeNull();
     expect(r.signedIn()).toContain(formatTime(r.SESSION_B.created_at));
-    noFlash(r.shown);
+    noFlash(r);
   });
 
   it("a sign-out made after a fresh read signed the page in stays one when the earlier check replies", async () => {
@@ -1394,6 +1421,43 @@ describe("a startup with core out of reach", () => {
     await new Promise((r) => setTimeout(r, 300));
     expect(gets(calls, "/session").filter((c) => !c.query.has("activity"))).toHaveLength(1);
     expect(gets(calls, "/session").filter((c) => c.query.get("activity") === "false")).toHaveLength(answers ? 1 : 2);
+  });
+
+  it("the startup read stalls with the socket connected: past a check's deadline, one check follows and offers the sign-out", async () => {
+    const before = sessionCheck.timeoutMs;
+    sessionCheck.timeoutMs = 300;
+    try {
+      let online = false;
+      const { calls } = mockApi([
+        {
+          method: "GET",
+          path: "/session",
+          refuses: true,
+          body: (c: Call) => {
+            if (c.query.get("activity") === "false") {
+              if (!online) throw new TypeError("Failed to fetch");
+              return SESSION;
+            }
+            // The startup read: never answered.
+            return new Promise(() => undefined);
+          },
+        },
+      ]);
+      renderApp("/system", { retry: true });
+      await waitFor(() => expect(gets(calls, "/session")).toHaveLength(1), T);
+      const first = FakeWebSocket.instances.length;
+      act(() => socket().onclose?.({ code: 1006 }));
+      await waitFor(() => expect(gets(calls, "/session").filter((c) => c.query.get("activity") === "false")).toHaveLength(1), T);
+      online = true;
+      await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(first + 1), T);
+      act(() => socket().open());
+      expect(await screen.findByRole("status", { name: /Connected/ }, T)).toBeInTheDocument();
+      expect(await screen.findByRole("button", { name: "Sign out" }, T)).toBeVisible();
+      expect(gets(calls, "/session").filter((c) => !c.query.has("activity"))).toHaveLength(1);
+      expect(gets(calls, "/session").filter((c) => c.query.get("activity") === "false")).toHaveLength(2);
+    } finally {
+      sessionCheck.timeoutMs = before;
+    }
   });
 
   it("a startup that read its session asks nothing more when the socket connects", async () => {
@@ -1630,7 +1694,11 @@ describe("Try again with the session known", () => {
     renderApp("/system");
     await user.click(await screen.findByRole("button", { name: "Sign out" }, T));
     // A 400 also leaves the incomplete sign-out's own warning (`signOutWarning`): the popover is the attempt's.
-    const popover = await waitFor(() => document.querySelector<HTMLElement>("[data-slot=sign-out-unconfirmed]")!, T);
+    const popover = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>("[data-slot=sign-out-unconfirmed]");
+      if (!el) throw new Error("the sign-out popover isn't shown");
+      return el;
+    }, T);
     expect(within(popover).getByRole("alert")).toHaveTextContent("Sign-out not confirmed");
     await user.click(within(popover).getByRole("button", { name: "Try again" }));
     expect(await screen.findByRole("dialog", { name: "Sign in to Picket" }, T)).toBeInTheDocument();
@@ -1729,6 +1797,47 @@ describe("Try again names the session it is for", () => {
     m.core.jar = "B";
     await tryAgain(user);
     await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("Not signed out"), T);
+    expect(m.core.ended.has("B")).toBe(false);
+  });
+
+  it("a retry keeps naming the session it is for: once a read sent before it shows another tab's B, it is offered no more and B is never named", async () => {
+    const user = userEvent.setup();
+    const m = sessionsCore(unavailable);
+    const read = m.routes[0]!;
+    const del = m.routes[1]!;
+    // A read of the session (after the first DELETE failed) held while the retry goes; the retry's answer is lost.
+    let held: (() => void) | null = null;
+    let hold = false;
+    let lose = false;
+    const { calls } = mockApi([
+      { ...read, body: () => (hold ? new Promise((resolve) => (held = () => resolve((read.body as () => unknown)()))) : (read.body as () => unknown)()) },
+      {
+        ...del,
+        body: (c: Call) => {
+          const answer = del.body(c);
+          if (lose) throw new TypeError("connection closed");
+          return answer;
+        },
+      },
+    ]);
+    const { queryClient } = renderApp("/system");
+    await user.click(await screen.findByRole("button", { name: "Sign out" }, T));
+    await screen.findByRole("alert", undefined, T);
+    m.core.jar = "B";
+    hold = true;
+    act(() => void queryClient.invalidateQueries({ queryKey: qk.session }));
+    await waitFor(() => expect(held).not.toBeNull(), T);
+    lose = true;
+    await tryAgain(user);
+    await waitFor(() => expect(calls.filter((c) => c.method === "DELETE")).toHaveLength(2), T);
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("Core can't be reached."), T);
+    // The read sent with B before the retry lands: the page's view is B now.
+    hold = false;
+    await act(async () => held!());
+    await waitFor(() => expect(session.view()).toEqual(m.views.B), T);
+    const popover = document.querySelector<HTMLElement>("[data-slot=sign-out-unconfirmed]");
+    if (popover) expect(within(popover).queryByRole("button", { name: "Try again" })).toBeNull();
+    expect(calls.filter((c) => c.method === "DELETE").map((c) => c.query.get("session"))).toEqual([null, SESSION.id]);
     expect(m.core.ended.has("B")).toBe(false);
   });
 
