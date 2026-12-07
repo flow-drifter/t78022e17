@@ -8,7 +8,7 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 
 [profile.ci]
 # Stop at the first failure and kill the tests still running: the job fails either way, and the
-# matrix's fail-fast then cancels the other shards. The weekly CI run passes `--no-fail-fast`.
+# matrix's fail-fast then cancels the other shards. CI runs on main pass `--no-fail-fast`.
 fail-fast = { max-fail = 1, terminate = "immediate" }
 slow-timeout = { period = "60s", terminate-after = 5 }
 failure-output = "immediate-final"
