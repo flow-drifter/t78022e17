@@ -348,8 +348,12 @@ def _campaign_allowed_roots():
 
 
 def _sysfs_allowed_roots():
-    """Return untainted canonical roots allowed for live sysfs or offline fixture reads."""
-    return (Path("/sys").resolve(), *_campaign_allowed_roots())
+    """Return untainted canonical roots allowed for live sysfs, fdinfo, or offline fixture reads."""
+    return (
+        Path("/sys").resolve(),
+        Path("/proc/self/fdinfo").resolve(),
+        *_campaign_allowed_roots(),
+    )
 
 
 def _dev_allowed_roots():
