@@ -154,6 +154,10 @@ impl SsdLayout {
     pub fn verdicts_dir(&self) -> PathBuf {
         self.root.join("verdicts")
     }
+    /// The service's diagnostics while the SSD passes ([`crate::diag_log`]).
+    pub fn logs_dir(&self) -> PathBuf {
+        self.root.join("logs")
+    }
 }
 
 #[cfg(test)]

@@ -103,6 +103,7 @@ pub fn condition_alert(kind: &str) -> Option<(crate::alerts::Delayed, Severity)>
         c::COLD_UNCHECKED => (delayed::EDGE_COLD_UNCHECKED, Severity::Warning),
         c::SECRETS_UNAVAILABLE => (delayed::EDGE_SECRETS_UNAVAILABLE, Severity::Warning),
         c::OOM_KILLED => (delayed::EDGE_OOM_KILLED, Severity::Warning),
+        c::DIAG_OFF_SSD => (delayed::EDGE_DIAG_OFF_SSD, Severity::Warning),
         _ => return None,
     })
 }
@@ -162,6 +163,14 @@ fn condition_title(c: &Condition, name: &str) -> String {
             ),
             None => "picket-edge was killed for want of memory".into(),
         },
+        "diag_off_ssd" => format!(
+            "diagnostics can't be written to its SSD and go to the gateway's own storage ({})",
+            match c.detail.as_ref().and_then(|d| d["reason"].as_str()) {
+                Some("dir_refused") => "the logs directory or file has the wrong owner or permissions",
+                Some("floor") => "the SSD is down to its free-space floor",
+                _ => "writes to the SSD fail",
+            }
+        ),
         other => other.to_string(),
     };
     format!("Edge {name}: {what}")
@@ -226,6 +235,7 @@ pub const CONDITION_ALERT_KINDS: &[&str] = &[
     "edge_cold_unchecked",
     "edge_secrets_unavailable",
     "edge_oom_killed",
+    "edge_diag_off_ssd",
 ];
 
 /// A held condition's alert: what to raise once it has held for `threshold` since `since`.
@@ -2061,6 +2071,7 @@ mod tests {
             "cold_unchecked",
             "secrets_unavailable",
             "oom_killed",
+            "diag_off_ssd",
         ] {
             let alert = condition_alert(k).unwrap().0.kind();
             assert!(crate::alerts::is_known_kind(alert), "{alert}");
@@ -2068,6 +2079,6 @@ mod tests {
             assert!(CONDITION_ALERT_KINDS.contains(&alert), "{alert}");
         }
         assert!(condition_alert("future_kind").is_none());
-        assert_eq!(CONDITION_ALERT_KINDS.len(), 17);
+        assert_eq!(CONDITION_ALERT_KINDS.len(), 18);
     }
 }

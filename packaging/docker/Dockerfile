@@ -15,7 +15,12 @@
 #       init --data-dir /var/lib/picket-core
 #   docker run -d --name picket-core --network host -v <dir>:/var/lib/picket-core --read-only \
 #       --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges --memory 1g \
+#       --log-driver local --log-opt max-size=50m --log-opt max-file=5 \
 #       --restart on-failure:5 picket-core:<version>
+#
+# Core logs to stderr at `info`. Docker's default json-file driver never rotates, so the run above
+# caps the container's log at 5 × 50 MiB; `--log-driver journald` hands it to the host's journal
+# instead. A daemon-wide default in /etc/docker/daemon.json ("log-driver", "log-opts") works too.
 FROM debian:13-slim
 
 ARG DEB=picket-core.deb

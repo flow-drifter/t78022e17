@@ -1,6 +1,7 @@
 //! Storage locations and the SSD (edge-unifi.md §1).
 //!
-//! The SSD is checked before anything is written there: at start, every minute, and within a
+//! The SSD is checked before anything is written there (bundles, verdict sets, the log spool and
+//! the service's diagnostics, [`crate::diag_log`]): at start, every minute, and within a
 //! second of any mount change (`/proc/self/mountinfo`, polled each second). All must hold:
 //! 1. the host's mount table (`/proc/1/mountinfo`) and the edge's own show the same non-root
 //!    filesystem (major:minor) containing `ssd_dir`'s resolved parent (supporting direct mount
@@ -690,7 +691,9 @@ impl Storage {
     /// Recounts Picket's files on the SSD.
     fn recount_ssd(&self) {
         if let Some(s) = &self.ssd {
-            let ssd = count_bytes(&[s.bundles_dir(), s.spool_dir(), s.verdicts_dir(), s.marker()]);
+            let roots = [s.bundles_dir(), s.spool_dir(), s.verdicts_dir(), s.marker()];
+            // Of `logs/`, only the service's own log files count: what its retention can free.
+            let ssd = count_bytes(&roots).saturating_add(crate::diag_log::own_bytes(&s.logs_dir()));
             self.disk.ssd_dir.store(ssd, Relaxed);
         }
     }
@@ -777,6 +780,35 @@ impl Storage {
 
 fn mount_digest(p: &Path) -> Option<blake3::Hash> {
     fsutil::read_bounded(p, 4 << 20).ok().map(|b| blake3::hash(&b))
+}
+
+/// The service's diagnostics go to `<ssd_dir>/logs` while the SSD passes, else to stderr.
+impl crate::diag_log::Target for Storage {
+    fn log_dir(&self) -> Option<PathBuf> {
+        match (&self.ssd, self.ssd_passing()) {
+            (Some(s), true) => Some(s.logs_dir()),
+            _ => None,
+        }
+    }
+
+    fn clock_synced(&self) -> bool {
+        self.clock.synced()
+    }
+
+    fn write_failed(&self) {
+        self.recheck();
+    }
+
+    fn off_ssd(&self, reason: Option<&'static str>) {
+        match reason {
+            Some(r) => self.conditions.set(
+                condition_kind::DIAG_OFF_SSD,
+                None,
+                Some(serde_json::json!({ "reason": r })),
+            ),
+            None => self.conditions.clear(condition_kind::DIAG_OFF_SSD, None),
+        }
+    }
 }
 
 impl SpoolEnv for Storage {
@@ -1183,6 +1215,31 @@ mod tests {
         let nfs = parse_mountinfo("40 22 0:90 / /mnt/share rw - nfs4 192.0.2.10:/export rw\n");
         assert!(is_usable_ssd_mount(&nfs[0], Path::new("/mnt/share")));
         assert!(!is_usable_ssd_mount(&nfs[0], Path::new("/mnt/share/sub")));
+    }
+
+    #[test]
+    fn diagnostics_off_the_ssd_hold_a_condition() {
+        use crate::diag_log::Target as _;
+        let d = tempfile::tempdir().unwrap();
+        let (p, _rx) = LogProducer::new("b".into(), Arc::default());
+        let conds = Conditions::new(p);
+        let s = Storage::new(
+            HostPlatform::Unifi,
+            DataLayout::new(d.path().join("var")),
+            Some(d.path().join("volume1/.picket")),
+            MountTables {
+                host: d.path().join("none"),
+                own: d.path().join("none"),
+            },
+            Arc::clone(&conds),
+            Clock::fixed(true),
+        );
+        s.off_ssd(Some("dir_refused"));
+        let held = conds.snapshot();
+        assert_eq!(held[0].kind, condition_kind::DIAG_OFF_SSD);
+        assert_eq!(held[0].detail, Some(serde_json::json!({"reason": "dir_refused"})));
+        s.off_ssd(None);
+        assert!(!conds.is_set(condition_kind::DIAG_OFF_SSD, None));
     }
 
     #[tokio::test]

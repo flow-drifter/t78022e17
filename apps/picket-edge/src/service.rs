@@ -89,6 +89,9 @@ pub struct Tuning {
     pub storage: crate::storage::StorageTuning,
     /// The check for UniFi features that fight Picket (edge-unifi.md §7).
     pub unifi: crate::unifi::UnifiTuning,
+    /// Send this process's diagnostics to the SSD while it passes ([`crate::diag_log`]): the
+    /// service sets it; tests leave it off, the destination being process-wide.
+    pub diag_on_ssd: bool,
 }
 
 impl Default for Tuning {
@@ -114,6 +117,7 @@ impl Default for Tuning {
             firewall: Default::default(),
             storage: Default::default(),
             unifi: Default::default(),
+            diag_on_ssd: false,
         }
     }
 }
@@ -245,6 +249,12 @@ pub async fn start(opts: Options, tuning: Tuning, install: impl FnOnce(&Hooks)) 
         Arc::clone(&clock),
     );
     storage.tune(&tuning.storage);
+    // Without an `ssd_dir` there's nowhere to route to: lines stay on stderr, unqueued.
+    if tuning.diag_on_ssd && local.ssd_dir.is_some() {
+        let target: std::sync::Weak<dyn crate::diag_log::Target> =
+            Arc::downgrade(&storage) as std::sync::Weak<dyn crate::diag_log::Target>;
+        crate::diag_log::route_to(target);
+    }
     let allows = AllowsStore::load(&layout.allows_json(), logs.clone());
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (sup, fatal_rx) = Supervisor::new(
@@ -715,9 +725,10 @@ pub async fn run(opts: Options) -> i32 {
 pub async fn run_with_modules(opts: Options, modules: picket_lookup::Registry) -> i32 {
     let tuning = Tuning {
         lookup_registry: Some(Arc::new(modules)),
+        diag_on_ssd: true,
         ..Default::default()
     };
-    match start(opts, tuning, |_| {}).await {
+    let code = match start(opts, tuning, |_| {}).await {
         Ok(r) => r.wait().await,
         Err(e) => {
             tracing::error!("can't start: {}", crate::diag::cap_chain(&e));
@@ -727,5 +738,8 @@ pub async fn run_with_modules(opts: Options, modules: picket_lookup::Registry) -
             );
             1
         }
-    }
+    };
+    // Lines still queued for the SSD, before the process exits.
+    crate::diag_log::flush(Duration::from_secs(2));
+    code
 }

@@ -1,5 +1,6 @@
-//! Diagnostics (edge.md §11): `tracing` to stderr (journald under systemd), `warn` and above by
-//! default, `RUST_LOG` overrides. Never per-query lines or client data.
+//! Diagnostics (edge.md §11): `tracing` to stderr (journald under systemd), or to the SSD while
+//! the service has one that passes its checks ([`crate::diag_log`]); `warn` and above by default,
+//! `RUST_LOG` overrides. Never per-query lines or client data.
 //!
 //! Every error text that reaches a journal line, an `event` record or an admin reply goes through
 //! [`cap`], so a huge serde or I/O error can't produce an oversized line (a line over 64 KiB is
@@ -12,7 +13,7 @@ pub const MAX_REASON: usize = 512;
 /// Longest error text in a journal line.
 pub const MAX_JOURNAL: usize = 1024;
 
-/// Installs the stderr subscriber. Safe to call more than once (later calls are ignored).
+/// Installs the subscriber (stderr until [`crate::diag_log::route_to`]). Safe to call more than once (later calls are ignored).
 pub fn init_tracing() {
     use std::io::IsTerminal;
     use tracing_subscriber::EnvFilter;
@@ -21,7 +22,7 @@ pub fn init_tracing() {
     let journald = std::env::var_os("JOURNAL_STREAM").is_some();
     let b = tracing_subscriber::fmt()
         .with_env_filter(filter)
-        .with_writer(std::io::stderr)
+        .with_writer(crate::diag_log::DiagWriter)
         .with_ansi(std::io::stderr().is_terminal())
         .with_target(false);
     #[expect(
