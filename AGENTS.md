@@ -50,8 +50,15 @@ There are no users and no deployed databases.
     `cargo nextest run --locked -p <package>` for each affected package. CI runs the whole
     workspace (`scripts/ci-rust-tests.sh`); you don't need to locally.
   - Fuzz workspaces (`fuzz/<ws>`) are separate cargo workspaces: after changing a public
-    struct, function signature or return value, run `scripts/fuzz.sh affected <changed-files>` and
-    `cargo check --manifest-path fuzz/<ws>/Cargo.toml --bins` for each one it lists.
+    struct, function signature or return value, list the changed paths in a file and pass that
+    file to `scripts/fuzz.sh affected` (a missing file selects every workspace):
+
+    ```sh
+    git diff --name-only origin/main... > "$TMPDIR/changed.txt"
+    scripts/fuzz.sh affected "$TMPDIR/changed.txt"
+    ```
+
+    Then run `cargo check --manifest-path fuzz/<ws>/Cargo.toml --bins` for each workspace it lists.
   - UI (in `ui/`): `npm run build`, `npm run lint`, `npm test`.
   - API changes: run `ui/scripts/update-openapi.sh` and commit `openapi.json` and `schema.d.ts`.
 - State in the pull request which commit the checks ran on. Do not mark a pull request ready
