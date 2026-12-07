@@ -4847,36 +4847,33 @@ mod legacy_overlap_tests {
 
         let d = tempfile::tempdir().unwrap();
         let store = LogStore::new(d.path());
-        let retention = std::time::Duration::from_secs(72 * 3600);
-        let now: Timestamp = "1970-01-01T00:05:00Z".parse().unwrap();
-        seed_row(
-            &store,
-            "1969-12-31T23:00:00Z",
-            ("e1", "b1", 1),
-            "1969-12-31T23:58:59.500000Z",
-            "frac.example",
-            "allow",
-        );
-        seed_row(
-            &store,
-            "1969-12-31T23:00:00Z",
-            ("e1", "b1", 2),
-            "1969-12-31T23:59:00.000000Z",
-            "exact.example",
-            "block",
-        );
-        let q = LogQuery {
-            from: Some("1969-12-31T23:58:00Z".into()),
-            to: Some("1970-01-01T00:00:00Z".into()),
-            ..LogQuery::default()
+        let h23: Timestamp = "1969-12-31T23:00:00Z".parse().unwrap();
+        {
+            let p = store.open(&h23, true).unwrap().unwrap();
+            for (seq, ts_s, qname, decision) in [
+                (1i64, "1969-12-31T23:58:59.500000Z", "frac.example", "allow"),
+                (2, "1969-12-31T23:59:00.000000Z", "exact.example", "block"),
+            ] {
+                p.conn
+                    .execute(
+                        "INSERT INTO events(edge_id, boot, seq, ts, profile, qname, qtype, rcode, decision)
+                         VALUES ('e1', 'b1', ?1, ?2, 'p1', ?3, 'A', 'NOERROR', ?4)",
+                        params![seq, ts_s, qname, decision],
+                    )
+                    .unwrap();
+            }
+        }
+        let scope = Scope {
+            from: "1969-12-31T23:58:00Z".parse().unwrap(),
+            to: "1970-01-01T00:00:00Z".parse().unwrap(),
+            step_s: 60,
+            edge: None,
         };
-        let sum = summary(&store, &q, retention, now, 60).unwrap();
-        assert_eq!(sum.chart.len(), 2);
-        assert_eq!(sum.chart[0].at, "1969-12-31T23:58:00.000000Z");
-        assert_eq!(sum.chart[0].total, 1);
-        assert_eq!(sum.chart[0].allowed, 1);
-        assert_eq!(sum.chart[1].at, "1969-12-31T23:59:00.000000Z");
-        assert_eq!(sum.chart[1].total, 1);
-        assert_eq!(sum.chart[1].blocked, 1);
+        let (sum, _) = summary(&store, &Subject::Profile("p1".into()), &scope, Vec::new()).unwrap();
+        assert_eq!(sum.queries, 2);
+        assert_eq!(sum.blocked, 1);
+        assert_eq!(sum.decisions.len(), 2);
+        assert_eq!(sum.decisions[0].points, vec![(-120, Some(1.0)), (-60, Some(0.0))]);
+        assert_eq!(sum.decisions[1].points, vec![(-120, Some(0.0)), (-60, Some(1.0))]);
     }
 }

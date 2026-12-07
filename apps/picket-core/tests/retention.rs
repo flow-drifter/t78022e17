@@ -4617,7 +4617,7 @@ async fn legacy_reversed_bounds_repair_bounds_partitions_and_matching_rows_per_s
         }
         tx.commit().unwrap();
     }
-    let reset_reversed = |state: picket_core::state::AppState, eid: String| {
+    let reset_reversed = |state: std::sync::Arc<picket_core::state::AppState>, eid: String| {
         let neg2_s = fmt(&t_neg2);
         let neg1_s = fmt(&t_neg1);
         let close_s = fmt(&t_close);
@@ -5261,7 +5261,7 @@ async fn pre_epoch_overlap_deduction_survives_retention_reopen_and_subsequent_wr
             .unwrap();
     }
 
-    let read_counts = |state: picket_core::state::AppState, eid: String| async move {
+    let read_counts = |state: std::sync::Arc<picket_core::state::AppState>, eid: String| async move {
         state
             .db
             .read(move |conn| {
