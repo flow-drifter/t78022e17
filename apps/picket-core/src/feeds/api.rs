@@ -951,7 +951,7 @@ async fn get_file(State(s): State<SharedState>, ApiPath(id): ApiPath<String>) ->
         })?;
     let (data_dir, blob) = (s.data_dir.clone(), info.blake3.clone());
     let crate::blobs::VerifiedText {
-        reader: mut verified,
+        reader: verified,
         size: verified_size,
     } = match tokio::task::spawn_blocking(move || crate::blobs::open_verified_text(&data_dir, &blob, max))
         .await

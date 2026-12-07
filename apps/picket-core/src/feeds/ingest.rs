@@ -1851,7 +1851,7 @@ impl IngestJob {
     /// historical `first_seen` into the join (and, for a full listing whose parse shape covers
     /// every omitted historical replay of that blob, clear its omitted marker).
     async fn omitted_blob_first_seen(
-        &self,
+        &mut self,
         run: &mut Run,
         clear_if_covered: bool,
     ) -> Result<Option<run::HistoricalFirstSeen>> {

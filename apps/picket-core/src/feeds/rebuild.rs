@@ -715,7 +715,7 @@ fn file_name(seg: &Segment) -> String {
 }
 
 impl RebuildJob {
-    async fn note_digest_mismatch_repair(&self, blob: &str) {
+    async fn note_digest_mismatch_repair(&mut self, blob: &str) {
         let feed = self.feed.clone();
         let b3 = blob.to_string();
         let Ok(Some(sgen)) = self

@@ -3854,7 +3854,10 @@ async fn retry_omitted_replay_one(state: SharedState, feed: String) {
 /// Startup recovery for feeds whose previous rebuild omitted retained source blobs that have
 /// since become readable on disk (for example after a crash between blob repair and rebuild).
 async fn resume_omitted_replays(state: &SharedState) {
-    let (feeds, failed_feeds) = match state
+    let store::ActiveOmittedReplaysScan {
+        feeds,
+        failed: failed_feeds,
+    } = match state
         .db
         .read(|c| Ok::<_, anyhow::Error>(store::feeds_with_active_omitted_replays(c)?))
         .await

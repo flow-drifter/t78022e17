@@ -961,19 +961,23 @@ pub fn active_omitted_replays(c: &Connection, feed: &str) -> rusqlite::Result<BT
     Ok(active)
 }
 
+/// Result of enumerating active omitted-replay markers across live feeds.
+pub struct ActiveOmittedReplaysScan {
+    pub feeds: Vec<(String, BTreeSet<String>)>,
+    pub failed: Vec<String>,
+}
+
 /// Live feeds whose latest accepted run still records omitted replay digests that remain
 /// referenced by accepted `feed_runs` rows, paired with any feed ids whose per-feed marker lookup
 /// failed so callers can retry those feeds independently without blocking healthy feeds.
-pub fn feeds_with_active_omitted_replays(
-    c: &Connection,
-) -> rusqlite::Result<(Vec<(String, BTreeSet<String>)>, Vec<String>)> {
+pub fn feeds_with_active_omitted_replays(c: &Connection) -> rusqlite::Result<ActiveOmittedReplaysScan> {
     let mut st = c.prepare("SELECT id FROM feeds ORDER BY id")?;
     let ids: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-    let mut out = Vec::new();
+    let mut feeds = Vec::new();
     let mut failed = Vec::new();
     for id in ids {
         match active_omitted_replays(c, &id) {
-            Ok(omitted) if !omitted.is_empty() => out.push((id, omitted)),
+            Ok(omitted) if !omitted.is_empty() => feeds.push((id, omitted)),
             Ok(_) => {}
             Err(e) => {
                 tracing::warn!(
@@ -985,7 +989,7 @@ pub fn feeds_with_active_omitted_replays(
             }
         }
     }
-    Ok((out, failed))
+    Ok(ActiveOmittedReplaysScan { feeds, failed })
 }
 
 /// The latest applied source run with a blob (what a re-ingest reads: a download's or a save's
