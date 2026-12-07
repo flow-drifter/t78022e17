@@ -152,6 +152,8 @@ export function edgeIntentView(stored: Rec, retentionH: number = edgeRetentionH(
   const ownDefaults: Rec = { platform: "unifi", unifi: { redirect: null }, firewall: { interfaces: [], always_reachable: [], exempt_sources: [] } };
   const effective = merge(v.effective);
   for (const [k, d] of Object.entries(ownDefaults)) effective[k] = isPlain(d) && isPlain(effective[k]) ? { ...d, ...effective[k] } : (effective[k] ?? d);
+  // An overlay budget set to null is the platform's: core runs it with the platform's number.
+  if (effective.overlay_budget_mib === null) effective.overlay_budget_mib = platformLayer(own.platform).layer.overlay_budget_mib;
   return { ...v, stored: merge(v.stored), effective };
 }
 

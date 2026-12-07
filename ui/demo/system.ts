@@ -469,6 +469,28 @@ export function withSystem(inner: Inner): Inner {
  * base (`?base_version=`) is refused with `409 settings_changed` and changes nothing. Wraps the
  * whole demo, so every part's settings count.
  */
+/**
+ * Profiles and edges (#71): core's view of a saved one carries the revision of what it was read
+ * from, and a save sent with an older one (`base_revision`) is refused (`409 intent_changed`),
+ * nothing changed, as core refuses it. A draft's view has none.
+ */
+export function withRevisions(inner: Inner): Inner {
+  const revisionOf = (view: { stored?: unknown; effective?: unknown }) => hex(`intent:${JSON.stringify([view.stored, view.effective])}`, 32);
+  return (s, method, rawPath, q, body, now) => {
+    const path = rawPath.replace(/\/$/, "") || "/";
+    const one = /^\/(profiles|edges)\/([^/]+)$/.exec(path);
+    const base = q.get("base_revision");
+    if (method === "PUT" && one && base !== null) {
+      const cur = inner(s, "GET", `${path}/resolved`, new URLSearchParams(), undefined, now);
+      const has = cur.status === 200 ? revisionOf(cur.body as { stored?: unknown; effective?: unknown }) : null;
+      if (has !== null && has !== base) return refuse(409, "intent_changed", `this ${one[1] === "edges" ? "edge" : "profile"} changed since its settings were read: read it again and save on what it holds now`);
+    }
+    const a = inner(s, method, rawPath, q, body, now);
+    if (method === "GET" && a.status === 200 && /^\/(profiles|edges)\/[^/]+\/resolved$/.test(path)) return ok({ ...(a.body as object), revision: revisionOf(a.body as { stored?: unknown; effective?: unknown }) });
+    return a;
+  };
+}
+
 export function withSettingsVersion(inner: Inner): Inner {
   const versionOf = (settings: unknown) => hex(`settings:${JSON.stringify(settings)}`, 16);
   return (s, method, rawPath, q, body, now) => {

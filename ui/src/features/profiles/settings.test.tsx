@@ -537,7 +537,7 @@ describe("a profile's intent changed elsewhere (#71)", () => {
     await user.click(screen.getByRole("button", { name: "Save profile" }));
     await user.click(await screen.findByRole("button", { name: "Save mine over it" }, T));
     const dialog = await screen.findByRole("alertdialog", { name: "Saving yours replaces a change made elsewhere" }, T);
-    expect(dialog).toHaveTextContent("Confirm the firewall before answering: yours, Answer without waiting, replaces Wait for the firewall, set elsewhere.");
+    expect(dialog).toHaveTextContent("Confirm the firewall before answering: yours follows the default again (Answer without waiting), replacing Wait for the firewall, set elsewhere.");
     expect(dialog).not.toHaveTextContent("Open the firewall for answers");
     expect(puts(c.calls)).toHaveLength(0);
     await user.click(within(dialog).getByRole("button", { name: "Save mine over it" }));
@@ -545,6 +545,19 @@ describe("a profile's intent changed elsewhere (#71)", () => {
     const fw = (puts(c.calls)[0]!.body as { firewall?: Record<string, unknown> }).firewall;
     expect(fw?.add_entries).toBe(false);
     expect(fw?.confirm_before_answer).not.toBe(true);
+  });
+
+  it("says when mine resets a setting the other side set: saving it follows the default again (#71)", async () => {
+    const user = userEvent.setup();
+    const c = core([DEFAULT, VALIDATOR, { ...KIDS, query_log: "none" }]);
+    renderApp("/profiles/kids?tab=settings");
+    const field = (await screen.findByText("Query log", { selector: "label" }, T)).closest("[data-slot=field]") as HTMLElement;
+    await user.click(within(field).getByRole("button", { name: /^Reset/ }));
+    c.elsewhereIntent("kids", (i) => ({ ...i, query_log: "all" }));
+    await user.click(screen.getByRole("button", { name: "Save profile" }));
+    await user.click(await screen.findByRole("button", { name: "Save mine over it" }, T));
+    const dialog = await screen.findByRole("alertdialog", { name: "Saving yours replaces a change made elsewhere" }, T);
+    expect(dialog).toHaveTextContent("Query log: yours follows the default again (All queries), replacing All queries, set elsewhere.");
   });
 
   it("says a value the other side reset is inherited, not set elsewhere (#71)", async () => {

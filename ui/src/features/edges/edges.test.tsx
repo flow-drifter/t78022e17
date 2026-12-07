@@ -16,7 +16,7 @@ import { inventoryWords } from "@/features/network/interface-inventory";
 import { cpuPercent, firewallFill, spoolAge } from "./charts";
 import { KEY_RE, conditionTone, conditionWords, conditionsOf, connectionWords, detailText, eventWords, overlayDefault, verdictTotal } from "./facts";
 import { parseEdgeSearch, parseEdgesSearch, parseNewEdgeSearch } from "./search";
-import { EDGE_LAYERS, edgeProvenance, redirectCovered, validateEdge } from "./settings";
+import { EDGE_LAYERS, edgeProvenance, redirectCovered, validateEdge, withFirewallLists } from "./settings";
 import { mergeIntents, overlapsOf } from "@/features/lists/inherit";
 
 const T = { timeout: 8000 };
@@ -1238,6 +1238,13 @@ describe("an edge's settings", () => {
     const redirected = { ...fw, unifi: { redirect: { interfaces: ["br0"] } } };
     expect(overlapsOf(fw, dropped, redirected, EDGE_LAYERS)).toEqual(["firewall.interfaces", "unifi"]);
     expect(mergeIntents(fw, dropped, redirected, EDGE_LAYERS)).toEqual(dropped);
+    // Firewall lists a stored intent leaves out are the empty lists a save sends: a rename
+    // elsewhere does not make a firewall change here an overlap.
+    const sent = { name: "e", platform: "unifi", firewall: { interfaces: [], always_reachable: [], exempt_sources: [] } };
+    const acked = { ...sent, firewall: { ...sent.firewall, ack_wait_ms: 500 } };
+    const renamed = withFirewallLists({ name: "f", platform: "unifi" });
+    expect(overlapsOf(sent, acked, renamed, EDGE_LAYERS)).toEqual([]);
+    expect(mergeIntents(sent, acked, renamed, EDGE_LAYERS)).toEqual({ ...acked, name: "f" });
   });
 
   /** Core's view of the edge with a revision that moves on every write, and a PUT refused on an older one, as core refuses it (#71). */

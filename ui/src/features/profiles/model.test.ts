@@ -291,6 +291,10 @@ describe("who a profile reaches, and what a change does", () => {
     expect(changeLines(saved, { ...saved, block: ["a"] })[0]).toMatch(/^Stops blocking with b/);
     expect(changeLines(saved, { ...saved, query_log: "none" })[0]).toMatch(/^Query log goes from All queries to No queries/);
     expect(changeLines(saved, { ...saved, ttl: { min: 0, max: 60 } })).toEqual(["Changes longest answer lifetime."]);
+    // The same lookup providers in another order: said, with the order it takes (#71).
+    const lp = (ids: string[]) => ids.map((provider) => ({ provider, timing: "after_answer" as const, include_bundles: [], exclude_bundles: [] }));
+    const asked = base({ lookup_providers: lp(["a", "b", "c"]) });
+    expect(changeLines(asked, { ...asked, lookup_providers: lp(["c", "a", "b"]) })).toEqual(["Lookup providers are asked in a new order: c, a, b."]);
   });
 
   it("keeps the same words while a list is reordered further, and says what the order decides", () => {

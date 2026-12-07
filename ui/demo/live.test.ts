@@ -107,6 +107,31 @@ describe("the demo's profiles and edges (#71)", () => {
     expect(entity).not.toHaveProperty("status");
   });
 
+  it("refuse a save composed from a read another save has since changed, as core does", () => {
+    const { state } = demo();
+    const e = state.edges[0]!.def;
+    const id = e.id ?? "";
+    const at = (rev: string) => new URLSearchParams({ base_revision: rev });
+    const read = () => (handle(state, "GET", `/edges/${id}/resolved`, new URLSearchParams(), undefined).body as View & { revision: string }).revision;
+    // Two tabs read the edge; the first saves an override on its read.
+    const [first, second] = [read(), read()];
+    expect(first).toBe(second);
+    expect(handle(state, "PUT", `/edges/${id}`, at(first), { name: e.name, key: e.key, platform: e.platform, cache: { size_mib: 8 } }).status).toBe(200);
+    // The second, on the older read, would drop it: refused, nothing changed.
+    const stale = handle(state, "PUT", `/edges/${id}`, at(second), { name: e.name, key: e.key, platform: e.platform, limits: { client_qps: 50 } });
+    expect(stale.status).toBe(409);
+    expect((stale.body as { error: { code: string } }).error.code).toBe("intent_changed");
+    expect(((handle(state, "GET", `/edges/${id}/resolved`, new URLSearchParams(), undefined).body as View).stored.cache as Rec).size_mib).toBe(8);
+    // Read again, it goes through.
+    expect(handle(state, "PUT", `/edges/${id}`, at(read()), { name: e.name, key: e.key, platform: e.platform, cache: { size_mib: 8 }, limits: { client_qps: 50 } }).status).toBe(200);
+    const p = state.profiles[0]!;
+    const pid = p.id ?? "";
+    const pread = () => (handle(state, "GET", `/profiles/${pid}/resolved`, new URLSearchParams(), undefined).body as { revision: string }).revision;
+    const old = pread();
+    expect(handle(state, "PUT", `/profiles/${pid}`, at(old), { id: pid, name: p.name, block: p.block ?? [], allow: p.allow ?? [], trial_bundles: p.trial_bundles ?? [], query_log: "none" }).status).toBe(200);
+    expect(handle(state, "PUT", `/profiles/${pid}`, at(old), { id: pid, name: p.name, block: p.block ?? [], allow: p.allow ?? [], trial_bundles: p.trial_bundles ?? [] }).status).toBe(409);
+  });
+
   it("track the stored settings by the keys core declares, when the captured settings list them", () => {
     const { request } = demo(["web.port"]);
     const stored = () => (request("GET", "/settings").body as { stored: string[] }).stored;

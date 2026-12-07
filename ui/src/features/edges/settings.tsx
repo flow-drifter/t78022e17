@@ -272,6 +272,13 @@ export function edgeProvenance(path: InheritedField, v: Pick<EdgeValues, "$overr
   return { source: "override", inherited: typeof x === "number" ? withUnit(x, NUMBERS[path].unit) : undefined };
 }
 
+/** The edge's firewall lists a stored intent leaves out, as the empty lists a save sends (`bodyOf`). */
+export function withFirewallLists(stored: unknown): Record<string, unknown> {
+  const intent = stored !== null && typeof stored === "object" && !Array.isArray(stored) ? (stored as Record<string, unknown>) : {};
+  const fw = intent.firewall !== null && typeof intent.firewall === "object" && !Array.isArray(intent.firewall) ? (intent.firewall as Record<string, unknown>) : {};
+  return { ...intent, firewall: { interfaces: [], always_reachable: [], exempt_sources: [], ...fw } };
+}
+
 /** An edge's intent as "Save mine over it" merges it (features/lists/inherit.ts `mergeIntents`). */
 export const EDGE_LAYERS = {
   managed: ["id", "name", "key", "platform", "created_at", "unifi"],
@@ -552,12 +559,15 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
         // it now (a value set or reset elsewhere stays so); where both changed a setting, it is
         // said first, and asked again if either side's value there moved since.
         const ancestor = bodyOf(valuesOf(from.edge, edgeOverridesOf(from.view.stored), from.view.stored));
-        const overlap = overlapsOf(ancestor, mine, now.stored, EDGE_LAYERS);
-        const signature = overlap.map((p): [string, string] => [p, JSON.stringify({ theirs: at(now.stored, p), mine: at(mine, p) })]);
+        // A firewall list the stored intent leaves out is empty, as a save sends it: only a list
+        // changed there is a change made elsewhere.
+        const theirs = withFirewallLists(now.stored);
+        const overlap = overlapsOf(ancestor, mine, theirs, EDGE_LAYERS);
+        const signature = overlap.map((p): [string, string] => [p, JSON.stringify({ theirs: at(theirs, p), mine: at(mine, p) })]);
         if (signature.some(([p, sig]) => confirmed.get(p) !== sig)) {
           throw new NeedsConfirmation(overlap.map((p) => `${Object.hasOwn(LABELS, p) ? LABELS[p] : p}: yours replaces what was set elsewhere.`), signature);
         }
-        return sending({ body: mergeIntents(ancestor, mine, now.stored, EDGE_LAYERS), revision: now.revision });
+        return sending({ body: mergeIntents(ancestor, mine, theirs, EDGE_LAYERS), revision: now.revision });
       };
       const attempt = async (): Promise<void> => {
         try {

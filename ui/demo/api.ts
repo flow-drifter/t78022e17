@@ -9,7 +9,7 @@ import { withNetworks } from "./networks";
 import { lists, safetyChecks } from "./lists";
 import { protect, wouldBlocks } from "./protect";
 import { withSession } from "./session";
-import { demoRetentionH, withSettingsVersion, withSystem } from "./system";
+import { demoRetentionH, withRevisions, withSettingsVersion, withSystem } from "./system";
 import { LISTED, hex, iso, logCursorKey, pageByKey, type DemoBundle, type DemoState } from "./seed";
 import { rolloutFromNamed, rolloutItem } from "../src/test/rollout";
 import { deviceAnswers, type EntryFor } from "../src/test/device-answers";
@@ -331,7 +331,7 @@ function fixture(s: DemoState, path: string, q: URLSearchParams): Answer | null 
  * area's (demo/system.ts) around everything else. Each answers what is its own and passes on the rest.
  */
 export function handle(s: DemoState, method: string, rawPath: string, q: URLSearchParams, body: unknown, now = Date.now()): Answer {
-  return withSession(withInvestigate(withSettingsVersion(withNetworks(withNetwork(withSystem(rest), publishConfig), publishConfig))))(s, method, rawPath, q, body, now);
+  return withSession(withInvestigate(withRevisions(withSettingsVersion(withNetworks(withNetwork(withSystem(rest), publishConfig), publishConfig)))))(s, method, rawPath, q, body, now);
 }
 
 function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams, body: unknown, now: number): Answer {

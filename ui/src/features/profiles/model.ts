@@ -83,7 +83,10 @@ export function replacedLine(path: string, mine: ProfileValues, theirs: ProfileV
   const label = f ? FIELDS[f].label : path;
   // Their side as core stores it: a value set there, or (a Reset made there) the value it inherits.
   const inherited = overrideKey(path) !== null && !isSet(path, theirs);
-  return `${label}: yours, ${valueWords(path, mine)}, replaces ${valueWords(path, theirs)}, ${inherited ? "which it inherits since a reset elsewhere" : "set elsewhere"}.`;
+  const there = `${valueWords(path, theirs)}, ${inherited ? "which it inherits since a reset elsewhere" : "set elsewhere"}`;
+  // Mine reset here: saving it takes away what is set there, and the profile follows the default.
+  if (overrideKey(path) !== null && !isSet(path, mine)) return `${label}: yours follows the default again (${valueWords(path, mine)}), replacing ${there}.`;
+  return `${label}: yours, ${valueWords(path, mine)}, replaces ${there}.`;
 }
 
 /** The objects a profile sets or inherits whole. */
@@ -748,6 +751,8 @@ export function changeLines(saved: ProfileValues, draft: ProfileValues): string[
     else if (!deepEqual(before, a)) out.push(`${escapeControl(id)} is asked about a different set of names.`);
   }
   for (const id of was.keys()) if (!now.has(id)) out.push(`Stops asking ${escapeControl(id)}.`);
+  const order = (v: ProfileValues) => v.lookup_providers.map((a) => a.provider);
+  if (sameSet(order(saved), order(draft)) && !deepEqual(order(saved), order(draft))) out.push(`Lookup providers are asked in a new order: ${order(draft).map((id) => escapeControl(id)).join(", ")}.`);
   if (saved.query_log !== draft.query_log) out.push(`Query log goes from ${label(QUERY_LOG, saved.query_log)} to ${label(QUERY_LOG, draft.query_log)}: this decides which of this profile's queries the query log, device views, traffic alerts and trials can see from now on. Lookups and the check of rule updates take its queries either way.`);
   if (saved.upstream_group !== draft.upstream_group) out.push(`Queries are resolved by the upstream group ${escapeControl(draft.upstream_group)} instead of ${escapeControl(saved.upstream_group)}.`);
   const covered = new Set(["name", "id", "block", "allow", "trial_bundles", "lookup_providers", "query_log", "upstream_group"]);
