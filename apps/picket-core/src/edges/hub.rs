@@ -482,6 +482,9 @@ pub struct Hub {
     /// Each edge's hello tokens and when they were last topped up.
     hellos: Mutex<HashMap<String, (tokio::time::Instant, f64)>>,
     hellos_refused: AtomicU64,
+    /// Tests: the stale registry's retry is held ([`Hub::hold_registry_retry`]).
+    #[cfg(feature = "testkit")]
+    retry_held: AtomicBool,
 }
 
 impl Default for Hub {
@@ -499,6 +502,8 @@ impl Default for Hub {
             heartbeat_every_ms: AtomicU64::new(picket_api::duration::as_millis_u64(HEARTBEAT_STORE_EVERY)),
             hellos: Default::default(),
             hellos_refused: AtomicU64::new(0),
+            #[cfg(feature = "testkit")]
+            retry_held: AtomicBool::new(false),
         }
     }
 }
@@ -735,6 +740,23 @@ impl Hub {
     /// True from a failed refresh ([`Hub::mark_registry_stale`]) until one succeeds.
     pub fn registry_stale(&self) -> bool {
         self.registry_stale.load(Ordering::Acquire)
+    }
+
+    /// Tests: while held, the retry that reads a stale registry again ([`crate::edges::start`])
+    /// waits, so only the test follows core.db, at the moment it chooses.
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub fn hold_registry_retry(&self, held: bool) {
+        self.retry_held.store(held, Ordering::Release);
+    }
+
+    /// Whether the stale registry's retry may run now ([`Hub::hold_registry_retry`]).
+    pub(crate) fn registry_retry_held(&self) -> bool {
+        #[cfg(feature = "testkit")]
+        let held = self.retry_held.load(Ordering::Acquire);
+        #[cfg(not(feature = "testkit"))]
+        let held = false;
+        held
     }
 
     /// True while the registry pins `fingerprint` to `edge`.

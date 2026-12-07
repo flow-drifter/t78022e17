@@ -177,7 +177,7 @@ pub async fn start(state: &crate::state::SharedState) -> anyhow::Result<()> {
                 _ = st.shutdown.cancelled() => return,
                 _ = tokio::time::sleep(wait) => {}
             }
-            if !st.edges.hub.registry_stale() {
+            if !st.edges.hub.registry_stale() || st.edges.hub.registry_retry_held() {
                 wait = REFRESH_RETRY_MIN;
                 continue;
             }

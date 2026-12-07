@@ -176,41 +176,76 @@ enum Release {
 /// nothing here. Unknown when this registration can't be told (its row, or the rows, can't be
 /// read; [`crate::edges::hub::Registration::Unknown`]) or core.db can't be read. Only this read
 /// runs on the writer; signing, the body and the network stay off it.
-async fn release_check(state: &SharedState, peer: &EdgePeer, incarnation: u64) -> Release {
+///
+/// Decided by `deadline` or not at all, within the edge's wait for an answer: the check waits
+/// for a place in the writer's queue and for its turn no later than `deadline` (Unknown after),
+/// and the writer itself decides Unknown once that moment has passed, so no grant decided late
+/// is released, even one this request only sees late. A check whose request has gone (timed out,
+/// or the edge closed its connection) is skipped when its turn comes: it reads nothing, and holds
+/// up nothing queued behind it (registration updates included).
+async fn release_check(
+    state: &SharedState,
+    peer: &EdgePeer,
+    incarnation: u64,
+    deadline: tokio::time::Instant,
+) -> Release {
+    // On the writer's clock (it runs off the runtime): the time left now, from now.
+    let cutoff = std::time::Instant::now() + deadline.saturating_duration_since(tokio::time::Instant::now());
+    // Held while this request waits for the answer; gone once it has stopped waiting.
+    let waiting = Arc::new(());
+    let waiter = Arc::downgrade(&waiting);
     let (st, edge, key) = (state.clone(), peer.edge_id.clone(), peer.fingerprint.clone());
-    let queued = state
-        .db
-        .enqueue_write(move |c| {
-            use crate::edges::RowCheck;
-            use crate::edges::hub::Registration;
-            let row = crate::edges::row_key(c, &edge)?;
-            let now = st.edges.hub.incarnations();
-            Ok::<_, crate::error::CoreError>(match crate::edges::check_row(&row, &edge, &key, &now) {
-                RowCheck::Gone => Release::Ended,
-                RowCheck::Unknown => Release::Unknown,
-                RowCheck::Held => match now.pinned(&edge, &key, incarnation) {
-                    Registration::Current(_) => Release::Granted,
-                    Registration::Unknown => Release::Unknown,
-                    Registration::Gone => Release::Ended,
-                },
-            })
+    let submit = state.db.enqueue_write(move |c| {
+        use crate::edges::RowCheck;
+        use crate::edges::hub::Registration;
+        if waiter.strong_count() == 0 || std::time::Instant::now() >= cutoff {
+            return Ok(Release::Unknown);
+        }
+        #[cfg(feature = "testkit")]
+        st.edges
+            .csr
+            .release_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let row = crate::edges::row_key(c, &edge)?;
+        let now = st.edges.hub.incarnations();
+        Ok::<_, crate::error::CoreError>(match crate::edges::check_row(&row, &edge, &key, &now) {
+            RowCheck::Gone => Release::Ended,
+            RowCheck::Unknown => Release::Unknown,
+            RowCheck::Held => match now.pinned(&edge, &key, incarnation) {
+                Registration::Current(_) => Release::Granted,
+                Registration::Unknown => Release::Unknown,
+                Registration::Gone => Release::Ended,
+            },
         })
-        .await;
-    let decided = match queued {
-        Ok(reply) => {
-            #[cfg(feature = "testkit")]
-            state.edges.csr.paused_at(CsrPoint::ReleaseQueued).await;
-            reply.await
-        }
-        Err(e) => Err(e),
+    });
+    #[cfg(feature = "testkit")]
+    let submit = state.edges.csr.watched_submission(submit);
+    let reply = match tokio::time::timeout_at(deadline, submit).await {
+        Ok(Ok(reply)) => reply,
+        Ok(Err(e)) => return unread(peer, &e),
+        Err(_) => return late(peer),
     };
+    #[cfg(feature = "testkit")]
+    state.edges.csr.paused_at(CsrPoint::ReleaseQueued).await;
+    let decided = tokio::time::timeout_at(deadline, reply).await;
+    drop(waiting);
     match decided {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::warn!(edge = %peer.edge_id, error = %e, "listener certificate held back: its registration can't be read");
-            Release::Unknown
-        }
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => unread(peer, &e),
+        Err(_) => late(peer),
     }
+}
+
+/// [`release_check`]'s answer when core.db can't be read.
+fn unread(peer: &EdgePeer, e: &crate::error::CoreError) -> Release {
+    tracing::warn!(edge = %peer.edge_id, error = %e, "listener certificate held back: its registration can't be read");
+    Release::Unknown
+}
+
+/// [`release_check`]'s answer when the database writer didn't decide in time.
+fn late(peer: &EdgePeer) -> Release {
+    tracing::warn!(edge = %peer.edge_id, "listener certificate held back: the database writer didn't answer in time");
+    Release::Unknown
 }
 
 /// The refusal of a CSR whose registration (`incarnation`) is no longer known to be `peer`'s
@@ -315,6 +350,12 @@ pub struct CsrLimiter {
     windows: Mutex<CsrWindows>,
     body_read: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pauses: Mutex<HashMap<CsrPoint, Arc<crate::logs::analysis::Pause>>>,
+    /// Tests: told when a release check first waits for a place in the writer's queue.
+    #[cfg(feature = "testkit")]
+    queue_wait: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// Tests: release checks that read core.db on the writer ([`release_check`]).
+    #[cfg(feature = "testkit")]
+    release_reads: std::sync::atomic::AtomicU64,
 }
 
 /// What [`CsrLimiter::admit`] says of one CSR.
@@ -340,7 +381,9 @@ pub enum CsrPoint {
     BeforeAdmission,
     /// Once signed, before the registration is read for the last time.
     AfterSigning,
-    /// Once the final registration check has been accepted by the database writer queue.
+    /// Once the final registration check has been accepted by the database writer queue, before
+    /// the CSR waits for the writer's answer (outside its deadline: a CSR held here doesn't see the
+    /// deadline pass until it goes on).
     #[cfg(feature = "testkit")]
     ReleaseQueued,
     /// Once a CSR's row has been read for its pin check (the registry not vouching), before the
@@ -447,6 +490,10 @@ impl CsrLimiter {
             windows: Default::default(),
             body_read: Default::default(),
             pauses: Default::default(),
+            #[cfg(feature = "testkit")]
+            queue_wait: Default::default(),
+            #[cfg(feature = "testkit")]
+            release_reads: Default::default(),
             release_within_ms: std::sync::atomic::AtomicU64::new(picket_api::duration::as_millis_u64(
                 CSR_RELEASE_WITHIN,
             )),
@@ -643,6 +690,44 @@ impl CsrLimiter {
             p.resume.notified().await;
         }
     }
+
+    /// Tests: the next release check notifies the returned `Notify` once it waits for a place
+    /// in the database writer's queue (its submission pending: the queue is full).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub fn notify_queue_wait(&self) -> Arc<tokio::sync::Notify> {
+        let n = Arc::new(tokio::sync::Notify::new());
+        if let Ok(mut g) = self.queue_wait.lock() {
+            *g = Some(n.clone());
+        }
+        n
+    }
+
+    /// A release check's submission to the writer's queue, telling a test waiting for it
+    /// ([`CsrLimiter::notify_queue_wait`]) when it first has to wait.
+    #[cfg(feature = "testkit")]
+    fn watched_submission<F: Future>(&self, submit: F) -> impl Future<Output = F::Output> {
+        let mut submit = Box::pin(submit);
+        let mut told = false;
+        std::future::poll_fn(move |cx| {
+            let p = submit.as_mut().poll(cx);
+            if p.is_pending() && !told {
+                told = true;
+                if let Some(n) = self.queue_wait.lock().ok().and_then(|mut g| g.take()) {
+                    n.notify_one();
+                }
+            }
+            p
+        })
+    }
+
+    /// Tests: release checks that have read core.db on the writer, those skipped (their request
+    /// gone, or their deadline passed) not counted.
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub fn release_reads(&self) -> u64 {
+        self.release_reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 /// The names and IPs a managed listener's certificate carries (edge.md §5): the name, `*.name`
@@ -691,8 +776,8 @@ pub async fn csr(
     body: Body,
 ) -> Response {
     // Leave time to send a retry response within the edge's 30-second wait for one
-    // ([`CSR_RELEASE_WITHIN`]).
-    let release_deadline = tokio::time::Instant::now() + state.edges.csr.release_within();
+    // ([`CSR_RELEASE_WITHIN`]), counted from the request's arrival, its pin check included.
+    let release_deadline = pinned.arrived() + state.edges.csr.release_within();
     state.edges.csr.paused_at(CsrPoint::Entered).await;
     // The registration this CSR is for: the one its request was pinned to, read before the pin
     // check could wait. Everything below needs it still to be the edge's, so a CSR begun under a
@@ -840,13 +925,7 @@ async fn admitted(
             // writer (for a place in its queue, or for its turn) at the deadline is answered 503,
             // and nothing is released.
             state.edges.csr.paused_at(CsrPoint::AfterSigning).await;
-            let decision = tokio::time::timeout_at(release_deadline, release_check(state, peer, incarnation))
-                .await
-                .unwrap_or_else(|_| {
-                    tracing::warn!(edge = %peer.edge_id, "listener certificate held back: the database writer didn't answer in time");
-                    Release::Unknown
-                });
-            match decision {
+            match release_check(state, peer, incarnation, release_deadline).await {
                 Release::Granted => {}
                 Release::Ended => {
                     tracing::info!(edge = %peer.edge_id, listener = %req.listener, "listener certificate dropped: its registration ended");

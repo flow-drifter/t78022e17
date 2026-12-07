@@ -283,11 +283,18 @@ async fn confirmed_install(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PinnedRegistration {
     incarnation: Option<u64>,
+    arrived: tokio::time::Instant,
 }
 
 impl PinnedRegistration {
     pub fn incarnation(&self) -> Option<u64> {
         self.incarnation
+    }
+
+    /// When the request reached the pin check, before it could wait there: what must answer
+    /// within the edge's wait counts from here (a CSR's release, [`api::csr`]).
+    pub fn arrived(&self) -> tokio::time::Instant {
+        self.arrived
     }
 }
 
@@ -306,8 +313,9 @@ async fn still_pinned(
     };
     // Read first, before the check below can wait for the database: a registration that ends
     // while it waits (a re-creation with the same id and key included) is not the one the
-    // request is bound to.
+    // request is bound to, and the wait counts against what must answer in time.
     let registration = PinnedRegistration {
+        arrived: tokio::time::Instant::now(),
         incarnation: state
             .edges
             .hub
