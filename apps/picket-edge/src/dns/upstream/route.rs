@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
@@ -127,7 +127,7 @@ impl Routes {
     pub fn slot(&self, id: &str) -> Option<Arc<RouteSlot>> {
         self.slots
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .get(id)
             .cloned()
     }
@@ -135,21 +135,21 @@ impl Routes {
     /// Applies a config's proxies: kept ids keep their slot (a changed definition moves its
     /// revision on); a proxy no longer listed drops its slot and its condition.
     pub fn configure(&self, proxies: &BTreeMap<String, Proxy>) {
-        *self.defs.lock().unwrap_or_else(|p| p.into_inner()) = proxies.clone();
+        *self.defs.lock().unwrap_or_else(PoisonError::into_inner) = proxies.clone();
         self.rebuild();
     }
 
     /// Sets the secret values credentials resolve against (the edge's envelope); a rotated
     /// credential moves its proxy's revision on.
     pub fn set_secrets(&self, values: Arc<BTreeMap<String, String>>) {
-        *self.secrets.lock().unwrap_or_else(|p| p.into_inner()) = values;
+        *self.secrets.lock().unwrap_or_else(PoisonError::into_inner) = values;
         self.rebuild();
     }
 
     fn rebuild(&self) {
-        let defs = self.defs.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        let secrets = Arc::clone(&self.secrets.lock().unwrap_or_else(|p| p.into_inner()));
-        let mut slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
+        let defs = self.defs.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let secrets = Arc::clone(&self.secrets.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
         let gone: Vec<String> = slots
             .keys()
             .filter(|id| !defs.contains_key(*id))

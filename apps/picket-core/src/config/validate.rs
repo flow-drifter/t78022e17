@@ -2162,19 +2162,41 @@ fn proxy_rules(m: &Model, o: &mut Out) {
 /// runs every profile's groups and sync lookup providers (`edges::render`), and core runs every
 /// lookup provider.
 fn route_rules(m: &Model, o: &mut Out) {
-    let unknown = |o: &mut Out, entity: &str, id: &str| {
-        o.err(
-            entity,
-            id,
-            Some("proxy"),
-            "unknown_proxy",
-            "The selected proxy does not exist.".into(),
-        );
-    };
+    group_route_rules(m, o);
+    provider_route_rules(m, o);
+    edge_route_rules(m, o);
+    core_route_rules(m, o);
+    for (id, p) in &m.proxies {
+        if let EdgeSet::Listed(edges) = &p.reachable_from.edges {
+            for e in edges.iter().filter(|e| !m.edges.contains_key(*e)) {
+                o.err(
+                    "proxy",
+                    id,
+                    Some("reachable_from.edges"),
+                    "unknown_edge",
+                    format!("reachable_from names no edge {e:?}"),
+                );
+            }
+        }
+    }
+}
+
+fn unknown_proxy(o: &mut Out, entity: &str, id: &str) {
+    o.err(
+        entity,
+        id,
+        Some("proxy"),
+        "unknown_proxy",
+        "The selected proxy does not exist.".into(),
+    );
+}
+
+/// A routed group's members: DoT and DoH only, and a warning for DoT through an HTTP(S) proxy.
+fn group_route_rules(m: &Model, o: &mut Out) {
     for (id, g) in &m.upstream_groups {
         let Some(pid) = &g.proxy else { continue };
         let Some(proxy) = m.proxies.get(pid) else {
-            unknown(o, "upstream_group", id);
+            unknown_proxy(o, "upstream_group", id);
             continue;
         };
         for u in g.upstreams.iter().filter_map(|u| m.upstreams.get(u)) {
@@ -2203,6 +2225,10 @@ fn route_rules(m: &Model, o: &mut Out) {
             }
         }
     }
+}
+
+/// A lookup provider's own routes: its `dns_group` and its `proxy`, an HTTP module's only.
+fn provider_route_rules(m: &Model, o: &mut Out) {
     for (id, p) in &m.lookup_providers {
         if let Some(g) = &p.dns_group
             && !m.upstream_groups.contains_key(g)
@@ -2226,44 +2252,12 @@ fn route_rules(m: &Model, o: &mut Out) {
                 "a `dns` provider's queries go to its servers' group; only an HTTP module resolves host names through a DNS group".into(),
             );
         }
-        // The group its names resolve through when it connects directly (its `dns_group`, #66),
-        // on core and on edges: DoT and DoH members only, and at most as many as core's
-        // resolver asks. A provider with its own proxy uses none (the proxy resolves its names).
         if let Some(g) = super::shared::provider_dns_group(p).and_then(|g| m.upstream_groups.get(g)) {
-            if g.upstreams
-                .iter()
-                .filter_map(|u| m.upstreams.get(u))
-                .any(|u| !u.protocol.is_encrypted())
-            {
-                o.err(
-                    "lookup_provider",
-                    id,
-                    Some("dns_group"),
-                    "group_not_encrypted",
-                    format!(
-                        "upstream group {:?} holds plain upstreams; a provider's names resolve through DoT and DoH upstreams only (core resolves them too)",
-                        g.id
-                    ),
-                );
-            }
-            let max = super::shared::MAX_CORE_GROUP_MEMBERS;
-            if g.upstreams.is_empty() || g.upstreams.len() > max {
-                o.err(
-                    "lookup_provider",
-                    id,
-                    Some("dns_group"),
-                    "group_size",
-                    format!(
-                        "upstream group {:?} has {} members; a provider's names resolve through a group of 1 to {max}",
-                        g.id,
-                        g.upstreams.len()
-                    ),
-                );
-            }
+            dns_group_rules(m, o, id, g);
         }
         let Some(pid) = &p.proxy else { continue };
         if !m.proxies.contains_key(pid) {
-            unknown(o, "lookup_provider", id);
+            unknown_proxy(o, "lookup_provider", id);
         } else if p.module == picket_lookup::modules::dns::ID {
             o.err(
                 "lookup_provider",
@@ -2274,49 +2268,65 @@ fn route_rules(m: &Model, o: &mut Out) {
             );
         }
     }
-    // Where each proxy's consumers run.
+}
+
+/// The group a direct HTTP provider's names resolve through (its `dns_group`, #66), on core and
+/// on edges: DoT and DoH members only, and at most as many as core's resolver asks. A provider
+/// with its own proxy uses none (the proxy resolves its names).
+fn dns_group_rules(m: &Model, o: &mut Out, id: &str, g: &UpstreamGroupDef) {
+    if g.upstreams
+        .iter()
+        .filter_map(|u| m.upstreams.get(u))
+        .any(|u| !u.protocol.is_encrypted())
+    {
+        o.err(
+            "lookup_provider",
+            id,
+            Some("dns_group"),
+            "group_not_encrypted",
+            format!(
+                "upstream group {:?} holds plain upstreams; a provider's names resolve through DoT and DoH upstreams only (core resolves them too)",
+                g.id
+            ),
+        );
+    }
+    let max = super::shared::MAX_CORE_GROUP_MEMBERS;
+    if g.upstreams.is_empty() || g.upstreams.len() > max {
+        o.err(
+            "lookup_provider",
+            id,
+            Some("dns_group"),
+            "group_size",
+            format!(
+                "upstream group {:?} has {} members; a provider's names resolve through a group of 1 to {max}",
+                g.id,
+                g.upstreams.len()
+            ),
+        );
+    }
+}
+
+/// What edges route through: each proxy reachable from every edge that runs a consumer of it,
+/// and the routed members bounded.
+fn edge_route_rules(m: &Model, o: &mut Out) {
     let edge_groups = crate::edges::render::edge_groups(m);
-    let sync = crate::edges::render::sync_providers(m);
     let mut on_edges: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
     for g in &edge_groups {
         if let Some(pid) = m.upstream_groups.get(g).and_then(|d| d.proxy.as_deref()) {
             on_edges.entry(pid).or_default().push(("upstream_group", g));
         }
     }
+    let sync = crate::edges::render::sync_providers(m);
     for pid in &sync {
-        let Some(p) = m.lookup_providers.get(pid) else {
-            continue;
-        };
-        if let Some(proxy) = super::shared::provider_route(m, p) {
+        if let Some(proxy) = m
+            .lookup_providers
+            .get(pid)
+            .and_then(|p| super::shared::provider_route(m, p))
+        {
             on_edges.entry(proxy).or_default().push(("lookup_provider", pid));
         }
     }
-    // Each routed member is an actor of its own on every edge, with its route's own counters
-    // (`<upstream>@<group>`): bounded, as the upstreams are.
-    let routed: Vec<&str> = edge_groups
-        .iter()
-        .filter(|g| m.upstream_groups.get(*g).is_some_and(|d| d.proxy.is_some()))
-        .map(String::as_str)
-        .collect();
-    let members: usize = routed
-        .iter()
-        .filter_map(|g| m.upstream_groups.get(*g))
-        .map(|g| g.upstreams.len())
-        .sum();
-    if members > edge_limits::ROUTED_MEMBERS {
-        for g in &routed {
-            o.err(
-                "upstream_group",
-                g,
-                Some("proxy"),
-                "too_many_routed_members",
-                format!(
-                    "edges would run {members} members of routed groups; at most {} (each has its route's own connections)",
-                    edge_limits::ROUTED_MEMBERS
-                ),
-            );
-        }
-    }
+    routed_member_rules(m, o, &edge_groups);
     for (pid, consumers) in &on_edges {
         let Some(proxy) = m.proxies.get(*pid) else {
             continue;
@@ -2335,30 +2345,55 @@ fn route_rules(m: &Model, o: &mut Out) {
             }
         }
     }
+}
+
+/// Each routed member is an actor of its own on every edge, with its route's own counters
+/// (`<upstream>@<group>`): bounded, as the upstreams are.
+fn routed_member_rules(m: &Model, o: &mut Out, edge_groups: &BTreeSet<String>) {
+    let routed: Vec<&UpstreamGroupDef> = edge_groups
+        .iter()
+        .filter_map(|g| m.upstream_groups.get(g))
+        .filter(|d| d.proxy.is_some())
+        .collect();
+    let members: usize = routed.iter().map(|g| g.upstreams.len()).sum();
+    if members <= edge_limits::ROUTED_MEMBERS {
+        return;
+    }
+    for g in routed {
+        o.err(
+            "upstream_group",
+            &g.id,
+            Some("proxy"),
+            "too_many_routed_members",
+            format!(
+                "edges would run {members} members of routed groups; at most {} (each has its route's own connections)",
+                edge_limits::ROUTED_MEMBERS
+            ),
+        );
+    }
+}
+
+/// What core runs: every lookup and feed provider, and the groups it asks itself (its resolver,
+/// the cross-check, the DNSSEC audit, a `dns` provider's servers, an HTTP provider's
+/// `dns_group`), each proxy reachable from core.
+fn core_route_rules(m: &Model, o: &mut Out) {
+    let from_core = |pid: &str| m.proxies.get(pid).is_none_or(|x| x.reachable_from.core);
+    let runs_it = |pid: &str| {
+        format!(
+            "core runs it, and proxy {pid:?} isn't reachable from core: add core to the proxy's reachable_from, or choose another route"
+        )
+    };
     for (id, p) in &m.lookup_providers {
-        if let Some(pid) = &p.proxy
-            && m.proxies.get(pid).is_some_and(|x| !x.reachable_from.core)
-        {
+        if let Some(pid) = p.proxy.as_deref().filter(|pid| !from_core(pid)) {
             o.err(
                 "lookup_provider",
                 id,
                 Some("proxy"),
                 "proxy_unreachable_from",
-                format!(
-                    "core runs it, and proxy {pid:?} isn't reachable from core: add core to the proxy's reachable_from, or choose another route"
-                ),
+                runs_it(pid),
             );
         }
     }
-    // The groups core asks itself: its resolver, the cross-check, the DNSSEC audit, and the
-    // groups of the lookup providers (core runs every one: a `dns` provider's servers, an HTTP
-    // provider's `dns_group`).
-    let core_unreachable = |g: &str| {
-        m.upstream_groups
-            .get(g)
-            .and_then(|d| d.proxy.as_deref())
-            .filter(|p| m.proxies.get(*p).is_some_and(|x| !x.reachable_from.core))
-    };
     let mut core_groups: Vec<(&str, &str, &str, &str)> = Vec::new();
     if let Some(g) = m.settings.resolver.group() {
         core_groups.push(("settings", "resolver", "group", g));
@@ -2376,7 +2411,8 @@ fn route_rules(m: &Model, o: &mut Out) {
         }
     }
     for (entity, id, field, g) in core_groups {
-        if let Some(pid) = core_unreachable(g) {
+        let route = m.upstream_groups.get(g).and_then(|d| d.proxy.as_deref());
+        if let Some(pid) = route.filter(|pid| !from_core(pid)) {
             o.err(
                 entity,
                 id,
@@ -2389,31 +2425,14 @@ fn route_rules(m: &Model, o: &mut Out) {
         }
     }
     for (id, p) in &m.feed_providers {
-        if let Some(pid) = &p.proxy
-            && m.proxies.get(pid).is_some_and(|x| !x.reachable_from.core)
-        {
+        if let Some(pid) = p.proxy.as_deref().filter(|pid| !from_core(pid)) {
             o.err(
                 "feed_provider",
                 id,
                 Some("proxy"),
                 "proxy_unreachable_from",
-                format!(
-                    "core runs it, and proxy {pid:?} isn't reachable from core: add core to the proxy's reachable_from, or choose another route"
-                ),
+                runs_it(pid),
             );
-        }
-    }
-    for (id, p) in &m.proxies {
-        if let EdgeSet::Listed(edges) = &p.reachable_from.edges {
-            for e in edges.iter().filter(|e| !m.edges.contains_key(*e)) {
-                o.err(
-                    "proxy",
-                    id,
-                    Some("reachable_from.edges"),
-                    "unknown_edge",
-                    format!("reachable_from names no edge {e:?}"),
-                );
-            }
         }
     }
 }

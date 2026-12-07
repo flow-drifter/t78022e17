@@ -15,7 +15,7 @@
 //!   opened on an older revision of the route is replaced before its next use.
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
@@ -233,7 +233,7 @@ impl DohTransport {
     }
 
     fn current(&self, failed: Option<u64>) -> Option<(u64, SendRequest<Full<Bytes>>)> {
-        let mut g = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         // A connection through an older revision of the route isn't reused (dropping the last
         // sender closes it once its open streams finish).
         if let (Some(c), Some(r)) = (g.1.as_ref(), &self.route)

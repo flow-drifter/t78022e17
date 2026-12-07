@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -116,14 +116,14 @@ impl ProxyRoutes {
 
     /// Whether core reaches each proxy it used (for `proxy_unreachable`).
     pub fn reach(&self) -> BTreeMap<String, Reach> {
-        self.reach.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        self.reach.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// Forgets the reachability of proxies that no longer exist.
     pub fn retain(&self, keep: impl Fn(&str) -> bool) {
         self.reach
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .retain(|id, _| keep(id));
     }
 
@@ -132,7 +132,7 @@ impl ProxyRoutes {
     pub fn revision(&self, id: &str) -> u64 {
         self.revisions
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .get(id)
             .map_or(0, |(_, r)| *r)
     }
@@ -201,7 +201,7 @@ impl ProxyRoutes {
         }
         let hash = h.finalize();
         let revision = {
-            let mut g = self.revisions.lock().unwrap_or_else(|p| p.into_inner());
+            let mut g = self.revisions.lock().unwrap_or_else(PoisonError::into_inner);
             match g.get(id) {
                 Some((seen, r)) if *seen == hash => *r,
                 _ => {
@@ -285,7 +285,7 @@ impl ProxyRoutes {
 
     /// Notes what an operation through proxy `id` found out about the proxy itself.
     pub fn observe(&self, id: &str, outcome: Result<(), String>) {
-        let mut g = self.reach.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.reach.lock().unwrap_or_else(PoisonError::into_inner);
         let r = g.entry(id.to_owned()).or_default();
         r.observed = true;
         match outcome {
@@ -348,7 +348,7 @@ impl Dial for ProxyDial {
 
 impl RouteBook for ProxyRoutes {
     fn dialer(&self, proxy: &str) -> Arc<dyn Dial> {
-        let mut g = self.dialers.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.dialers.lock().unwrap_or_else(PoisonError::into_inner);
         Arc::clone(g.entry(proxy.to_owned()).or_insert_with(|| {
             Arc::new(ProxyDial {
                 routes: self.me.clone(),
@@ -389,7 +389,7 @@ impl RouteBook for ProxyRoutes {
 
     fn connect_failed(&self, proxy: &str) {
         {
-            let mut g = self.reach.lock().unwrap_or_else(|p| p.into_inner());
+            let mut g = self.reach.lock().unwrap_or_else(PoisonError::into_inner);
             let r = g.entry(proxy.to_owned()).or_default();
             if r.checked.is_some_and(|t| t.elapsed() < REACH_EVERY) {
                 return;

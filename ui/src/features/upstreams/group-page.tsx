@@ -840,7 +840,7 @@ export function GroupForm({
  * What a group's route means for its members (#66): DoT through an HTTP or HTTPS proxy may be
  * refused (many allow CONNECT only to port 443), and nothing falls back to a direct connection.
  */
-export function RouteNotes({ proxy, ids, known }: { proxy: ProxyDef | undefined; ids: string[]; known: UpstreamDef[] | undefined }) {
+export function RouteNotes({ proxy, ids, known }: Readonly<{ proxy: ProxyDef | undefined; ids: string[]; known: UpstreamDef[] | undefined }>) {
   if (!proxy) return null;
   const dot = (known ?? []).filter((u) => ids.includes(u.id ?? "") && u.protocol === "dot");
   const httpProxy = proxy.protocol === "http" || proxy.protocol === "https";

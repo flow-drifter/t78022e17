@@ -43,7 +43,8 @@ function initialReach(saved: ProxyDef | undefined): { core: boolean; edges: Edge
 
 /** The `reachable_from` a form's choices save. */
 export function reachOf(core: boolean, edges: EdgeChoice, listed: string[]): Reach {
-  return { core, edges: edges === "all" ? "all" : edges === "listed" ? listed : [] };
+  if (edges === "all") return { core, edges: "all" };
+  return { core, edges: edges === "listed" ? listed : [] };
 }
 
 export function ProxyEditor({ saved, onSaved, onClose }: Readonly<{ saved?: ProxyDef; onSaved: (proxy: ProxyDef) => void; onClose: () => void }>) {

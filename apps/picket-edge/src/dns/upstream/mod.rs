@@ -52,7 +52,7 @@ pub mod transport;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
@@ -480,7 +480,7 @@ impl UpstreamPool {
     /// refused (a plain upstream to a public IP, a group mixing plain and encrypted upstreams or
     /// naming an unknown one).
     pub fn configure(&self, cfg: &EdgeConfig) -> Vec<String> {
-        *self.last.lock().unwrap_or_else(|p| p.into_inner()) = Some(EdgeConfig {
+        *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some(EdgeConfig {
             upstreams: cfg.upstreams.clone(),
             upstream_groups: cfg.upstream_groups.clone(),
             proxies: cfg.proxies.clone(),
@@ -491,7 +491,68 @@ impl UpstreamPool {
         let max_rrset = cfg.limits.max_rrset_records;
         self.routes.configure(&cfg.proxies);
         let old = self.upstreams.load_full();
-        let mut next: HashMap<MemberKey, Arc<Upstream>> = HashMap::new();
+        let mut next = self.direct_members(cfg, &old, &mut warnings);
+        let mut groups = HashMap::new();
+        let mut gens = self.gens.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut next_gens = HashMap::new();
+        for (gid, g) in &cfg.upstream_groups {
+            let route = match &g.proxy {
+                None => None,
+                Some(p) => match self.routes.slot(p) {
+                    Some(slot) => Some(slot),
+                    None => {
+                        warnings.push(format!("group {gid}: proxy {p} isn't in the config: refused"));
+                        continue;
+                    }
+                },
+            };
+            let Some(ups) = self.group_members(gid, g, route.as_ref(), &old, &mut next, &mut warnings) else {
+                continue;
+            };
+            let mut members: Vec<(String, UpstreamCfg)> =
+                ups.iter().map(|u| (u.id.to_string(), u.cfg.clone())).collect();
+            members.sort_by(|a, b| a.0.cmp(&b.0));
+            // The route's revision is part of the generation: answers through the route as it
+            // was are never served for it as it is (the cache and coalescing keys, #66).
+            let route_key = g
+                .proxy
+                .clone()
+                .map(|p| (p, route.as_ref().map_or(0, |r| r.revision())));
+            let generation = match gens.remove(gid) {
+                Some((m, p, r, generation)) if m == members && p == route_key && r == max_rrset => generation,
+                _ => self.next_gen.fetch_add(1, Relaxed),
+            };
+            groups.insert(
+                gid.clone(),
+                Arc::new(Group {
+                    id: gid.as_str().into(),
+                    encrypted: !ups.is_empty() && ups.iter().all(|u| u.encrypted()),
+                    upstreams: ups,
+                    strategy: g.strategy,
+                    optimistic: g.optimistic,
+                    generation,
+                    max_rrset,
+                }),
+            );
+            next_gens.insert(gid.clone(), (members, route_key, max_rrset, generation));
+        }
+        *gens = next_gens;
+        drop(gens);
+        self.upstreams.store(Arc::new(next));
+        // A snapshot holding the groups this replaces resolves with them to its end.
+        self.groups.store(Arc::new(groups));
+        self.clear_gone_groups();
+        warnings
+    }
+
+    /// The config's upstreams as they are reached directly: an unchanged one keeps its actor.
+    fn direct_members(
+        &self,
+        cfg: &EdgeConfig,
+        old: &HashMap<MemberKey, Arc<Upstream>>,
+        warnings: &mut Vec<String>,
+    ) -> HashMap<MemberKey, Arc<Upstream>> {
+        let mut next = HashMap::new();
         for (id, u) in cfg.upstreams.iter().take(MAX_UPSTREAMS) {
             if !u.protocol.is_encrypted() && !plain_allowed(u.ip) {
                 warnings.push(format!(
@@ -516,131 +577,109 @@ impl UpstreamPool {
                 Err(e) => warnings.push(format!("upstream {id}: {}", crate::diag::cap_chain(&e))),
             }
         }
-        let mut groups = HashMap::new();
-        let mut gens = self.gens.lock().unwrap_or_else(|p| p.into_inner());
-        let mut next_gens = HashMap::new();
-        for (gid, g) in &cfg.upstream_groups {
-            let route = match &g.proxy {
-                None => None,
-                Some(p) => match self.routes.slot(p) {
-                    Some(slot) => Some(slot),
-                    None => {
-                        warnings.push(format!("group {gid}: proxy {p} isn't in the config: refused"));
-                        continue;
-                    }
+        next
+    }
+
+    /// Group `gid`'s members, each through `route` when it has one (added to `next`); `None`
+    /// when the group is refused (a plain member through a route, too many routed members, or
+    /// plain and encrypted members mixed).
+    fn group_members(
+        &self,
+        gid: &str,
+        g: &picket_api::edge_config::UpstreamGroup,
+        route: Option<&Arc<route::RouteSlot>>,
+        old: &HashMap<MemberKey, Arc<Upstream>>,
+        next: &mut HashMap<MemberKey, Arc<Upstream>>,
+        warnings: &mut Vec<String>,
+    ) -> Option<Vec<Arc<Upstream>>> {
+        let mut ups: Vec<Arc<Upstream>> = vec![];
+        for uid in g.upstreams.iter().take(MAX_GROUP_SIZE) {
+            let Some(direct) = next.get(&(uid.clone(), None)).cloned() else {
+                warnings.push(format!("group {gid}: upstream {uid} isn't usable"));
+                continue;
+            };
+            let u = match route {
+                None => direct,
+                Some(slot) => match self.routed_member(gid, uid, &direct, slot, old, next, warnings)? {
+                    Some(u) => u,
+                    None => continue,
                 },
             };
-            let mut ups = vec![];
-            let mut bad = false;
-            for uid in g.upstreams.iter().take(MAX_GROUP_SIZE) {
-                let Some(direct) = next.get(&(uid.clone(), None)).cloned() else {
-                    warnings.push(format!("group {gid}: upstream {uid} isn't usable"));
-                    continue;
-                };
-                let u = match &route {
-                    None => direct,
-                    Some(slot) => {
-                        if !direct.encrypted() {
-                            // core refuses such a group on save (#66); so does the edge.
-                            warnings.push(format!(
-                                "group {gid} routes plain upstream {uid} through proxy {}: refused",
-                                slot.id()
-                            ));
-                            bad = true;
-                            break;
-                        }
-                        let routed = next.keys().filter(|(_, g)| g.is_some()).count();
-                        if routed >= picket_api::edge_limits::ROUTED_MEMBERS {
-                            warnings.push(format!(
-                                "group {gid}: more than {} members of routed groups: refused",
-                                picket_api::edge_limits::ROUTED_MEMBERS
-                            ));
-                            bad = true;
-                            break;
-                        }
-                        let key = (uid.clone(), Some(gid.clone()));
-                        // The actor of the route's revision now: one made on an older
-                        // revision (an edit, a rotation) is replaced with its connections,
-                        // breaker and statistics (#66).
-                        let kept = old.get(&key).filter(|o| {
-                            o.cfg == direct.cfg
-                                && o.proxy.as_deref() == Some(slot.id())
-                                && o.route_revision == slot.revision()
-                        });
-                        let made = match kept {
-                            Some(o) => Ok(Arc::clone(o)),
-                            None => Upstream::new(
-                                uid,
-                                &direct.cfg,
-                                &self.metrics,
-                                Some((gid.as_str(), Arc::clone(slot))),
-                            ),
-                        };
-                        match made {
-                            Ok(up) => {
-                                next.insert(key, Arc::clone(&up));
-                                up
-                            }
-                            Err(e) => {
-                                warnings.push(format!(
-                                    "group {gid}: upstream {uid}: {}",
-                                    crate::diag::cap_chain(&e)
-                                ));
-                                continue;
-                            }
-                        }
-                    }
-                };
-                if !ups.iter().any(|x: &Arc<Upstream>| x.id == u.id) {
-                    ups.push(u);
-                }
+            if !ups.iter().any(|x| x.id == u.id) {
+                ups.push(u);
             }
-            let enc = ups.iter().filter(|u| u.encrypted()).count();
-            if enc != 0 && enc != ups.len() {
-                // core refuses such a group on save (core.md §2); so does the edge.
-                warnings.push(format!(
-                    "group {gid} mixes plain and encrypted upstreams: refused"
-                ));
-                bad = true;
-            }
-            if bad {
-                continue;
-            }
-            let mut members: Vec<(String, UpstreamCfg)> =
-                ups.iter().map(|u| (u.id.to_string(), u.cfg.clone())).collect();
-            members.sort_by(|a, b| a.0.cmp(&b.0));
-            // The route's revision is part of the generation: answers through the route as it
-            // was are never served for it as it is (the cache and coalescing keys, #66).
-            let route_key = g
-                .proxy
-                .clone()
-                .map(|p| (p, route.as_ref().map_or(0, |r| r.revision())));
-            let generation = match gens.remove(gid) {
-                Some((m, p, r, generation)) if m == members && p == route_key && r == max_rrset => generation,
-                _ => self.next_gen.fetch_add(1, Relaxed),
-            };
-            groups.insert(
-                gid.clone(),
-                Arc::new(Group {
-                    id: gid.as_str().into(),
-                    encrypted: !ups.is_empty() && enc == ups.len(),
-                    upstreams: ups,
-                    strategy: g.strategy,
-                    optimistic: g.optimistic,
-                    generation,
-                    max_rrset,
-                }),
-            );
-            next_gens.insert(gid.clone(), (members, route_key, max_rrset, generation));
         }
-        *gens = next_gens;
-        drop(gens);
-        self.upstreams.store(Arc::new(next));
-        // A snapshot holding the groups this replaces resolves with them to its end.
-        self.groups.store(Arc::new(groups));
-        // Groups that are gone hold no condition.
+        let enc = ups.iter().filter(|u| u.encrypted()).count();
+        if enc != 0 && enc != ups.len() {
+            // core refuses such a group on save (core.md §2); so does the edge.
+            warnings.push(format!(
+                "group {gid} mixes plain and encrypted upstreams: refused"
+            ));
+            return None;
+        }
+        Some(ups)
+    }
+
+    /// Upstream `uid` of group `gid` through `slot` (added to `next`): `Some(None)` when it
+    /// can't be made (the group goes on without it), `None` when the group is refused.
+    #[expect(clippy::too_many_arguments, reason = "the configure pass's own state")]
+    fn routed_member(
+        &self,
+        gid: &str,
+        uid: &str,
+        direct: &Arc<Upstream>,
+        slot: &Arc<route::RouteSlot>,
+        old: &HashMap<MemberKey, Arc<Upstream>>,
+        next: &mut HashMap<MemberKey, Arc<Upstream>>,
+        warnings: &mut Vec<String>,
+    ) -> Option<Option<Arc<Upstream>>> {
+        if !direct.encrypted() {
+            // core refuses such a group on save (#66); so does the edge.
+            warnings.push(format!(
+                "group {gid} routes plain upstream {uid} through proxy {}: refused",
+                slot.id()
+            ));
+            return None;
+        }
+        let routed = next.keys().filter(|(_, g)| g.is_some()).count();
+        if routed >= picket_api::edge_limits::ROUTED_MEMBERS {
+            warnings.push(format!(
+                "group {gid}: more than {} members of routed groups: refused",
+                picket_api::edge_limits::ROUTED_MEMBERS
+            ));
+            return None;
+        }
+        let key = (uid.to_owned(), Some(gid.to_owned()));
+        // The actor of the route's revision now: one made on an older revision (an edit, a
+        // rotation) is replaced with its connections, breaker and statistics (#66).
+        let kept = old.get(&key).filter(|o| {
+            o.cfg == direct.cfg
+                && o.proxy.as_deref() == Some(slot.id())
+                && o.route_revision == slot.revision()
+        });
+        let made = match kept {
+            Some(o) => Ok(Arc::clone(o)),
+            None => Upstream::new(uid, &direct.cfg, &self.metrics, Some((gid, Arc::clone(slot)))),
+        };
+        match made {
+            Ok(up) => {
+                next.insert(key, Arc::clone(&up));
+                Some(Some(up))
+            }
+            Err(e) => {
+                warnings.push(format!(
+                    "group {gid}: upstream {uid}: {}",
+                    crate::diag::cap_chain(&e)
+                ));
+                Some(None)
+            }
+        }
+    }
+
+    /// Groups that are gone hold no condition.
+    fn clear_gone_groups(&self) {
         let gone: Vec<String> = {
-            let mut d = self.down_since.lock().unwrap_or_else(|p| p.into_inner());
+            let mut d = self.down_since.lock().unwrap_or_else(PoisonError::into_inner);
             let groups = self.groups.load();
             let gone: Vec<String> = d.keys().filter(|g| !groups.contains_key(*g)).cloned().collect();
             d.retain(|g, _| groups.contains_key(g));
@@ -649,14 +688,13 @@ impl UpstreamPool {
         for g in gone {
             self.conditions.clear(condition_kind::UPSTREAM_DOWN, Some(&g));
         }
-        warnings
     }
 
     /// Applies the config in force again after a route's revision moved on (a credential
     /// rotation through the secrets envelope, #66): its routed members get new actors and their
     /// groups new generations, so nothing made through the route as it was is reused.
     pub fn reroute(&self) -> Vec<String> {
-        let last = self.last.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let last = self.last.lock().unwrap_or_else(PoisonError::into_inner).clone();
         last.map(|cfg| self.configure(&cfg)).unwrap_or_default()
     }
 

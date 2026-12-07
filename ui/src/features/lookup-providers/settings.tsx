@@ -404,7 +404,7 @@ export function LookupConnection({ api, module }: { api: LookupForm; module?: Lo
  * its names resolve through (inherited: core's resolver on core, the default profile's group on
  * an edge), and so that group's route. The two are independent.
  */
-function LookupRoutes({ api, live }: { api: LookupForm; live: boolean }) {
+function LookupRoutes({ api, live }: Readonly<{ api: LookupForm; live: boolean }>) {
   const proxy = typeof api.v.proxy === "string" ? api.v.proxy : null;
   const group = typeof api.v.dns_group === "string" ? api.v.dns_group : null;
   return (
@@ -465,11 +465,12 @@ function routeWords(groupId: string | null, groups: { id: string; proxy?: string
   const p = typeof g.proxy === "string" ? g.proxy : null;
   if (p === null) return "directly";
   const named = proxies?.find((x) => x.id === p);
-  return `through proxy ${named ? `${named.name} (${p})` : p}`;
+  const proxy = named ? named.name + " (" + p + ")" : p;
+  return `through proxy ${proxy}`;
 }
 
 /** The chosen group's effective route (#66): what its connections go through. */
-function GroupRoute({ group, lead }: { group: string; lead: string }) {
+function GroupRoute({ group, lead }: Readonly<{ group: string; lead: string }>) {
   const groups = useEntities("upstream-groups");
   const proxies = useEntities("proxies");
   return (

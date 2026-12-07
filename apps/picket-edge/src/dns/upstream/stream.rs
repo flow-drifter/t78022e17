@@ -27,7 +27,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
@@ -165,7 +165,7 @@ impl StreamTransport {
     }
 
     fn current(&self) -> Option<Arc<Conn>> {
-        let mut g = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         // A connection through an older revision of the route isn't reused.
         if let (Some(c), Some(r)) = (g.as_ref(), &self.route)
             && c.route_revision != r.revision()

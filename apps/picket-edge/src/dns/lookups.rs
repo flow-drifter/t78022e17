@@ -21,7 +21,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -340,7 +340,7 @@ impl Lookups {
         self.secrets.store(Arc::clone(&values));
         // A rotated proxy credential is a new route revision: new connections, and calls made
         // through the route as it was are no longer joined (#66).
-        let mut specs = self.specs.lock().unwrap_or_else(|p| p.into_inner());
+        let mut specs = self.specs.lock().unwrap_or_else(PoisonError::into_inner);
         for spec in specs.values_mut() {
             spec.route_revision = self.route_revision(spec);
         }

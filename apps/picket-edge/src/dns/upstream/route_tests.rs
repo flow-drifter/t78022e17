@@ -3,18 +3,25 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use picket_api::edge_config::EdgeConfig;
+use picket_api::session::condition_kind;
+use picket_wire::WireName;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 
-use super::*;
+use super::{BREAKER_FAILURES, BREAKER_OPEN_MAX, ResolveRequest, Upstream, UpstreamPool, doh};
+use crate::conditions::Conditions;
+use crate::metrics::Metrics;
 
 const UPSTREAM: &str = "upstream.test";
 const PROXY: &str = "proxy.test";

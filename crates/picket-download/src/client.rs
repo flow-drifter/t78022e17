@@ -636,6 +636,19 @@ impl Http {
         Ok(())
     }
 
+    /// What a request says about its named proxy (#66): an answer came through it; a failed
+    /// connect may be the proxy's own, which core checks.
+    fn note_reach(&self, sent: &Result<reqwest::Response, reqwest::Error>) {
+        let (Some(id), Some(book)) = (&self.opts.proxy_id, &self.opts.routes) else {
+            return;
+        };
+        match sent {
+            Ok(_) => book.0.reached(id),
+            Err(e) if e.is_connect() => book.0.connect_failed(id),
+            Err(_) => {}
+        }
+    }
+
     /// Signed requests set a zero redirect limit so their headers and body stay at the signed origin.
     pub async fn send_with_redirect_limit(&self, req: Req, max_redirects: usize) -> Result<Resp, HttpError> {
         let mut url = req.url.clone();
@@ -666,15 +679,7 @@ impl Http {
                     guard.check().await?;
                 }
                 let sent = rb.send().await;
-                // What the request says about its proxy (#66): an answer came through it; a
-                // failed connect may be the proxy's own, which core checks.
-                if let (Some(id), Some(book)) = (&self.opts.proxy_id, &self.opts.routes) {
-                    match &sent {
-                        Ok(_) => book.0.reached(id),
-                        Err(e) if e.is_connect() => book.0.connect_failed(id),
-                        Err(_) => {}
-                    }
-                }
+                self.note_reach(&sent);
                 sent.map_err(HttpError::from_reqwest)
             };
             // Until the response head arrives, the resolver group's lookup included: its budget
@@ -688,33 +693,7 @@ impl Http {
                 if max_redirects == 0 {
                     return Err(HttpError::Refused("redirects are not allowed".into()));
                 }
-                let Some(loc) = resp
-                    .headers()
-                    .get(http::header::LOCATION)
-                    .and_then(|v| v.to_str().ok())
-                else {
-                    return Err(HttpError::Refused(format!(
-                        "a {status} redirect without a Location"
-                    )));
-                };
-                let mut next = url
-                    .join(loc)
-                    .map_err(|_| HttpError::Refused("a redirect to an unreadable Location".into()))?;
-                // No credentials across a redirect (README §2 Secrets): a Location's user info is
-                // dropped, so reqwest sends no Basic auth from it.
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "clearing redirect userinfo; non-https URLs are rejected next"
-                )]
-                let _ = next.set_username("");
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "clearing redirect userinfo; non-https URLs are rejected next"
-                )]
-                let _ = next.set_password(None);
-                if next.scheme() != "https" {
-                    return Err(HttpError::Refused("a redirect away from HTTPS".into()));
-                }
+                let next = redirect_target(&url, status, resp.headers())?;
                 redirects += 1;
                 if redirects > max_redirects {
                     return Err(HttpError::Refused(format!("more than {max_redirects} redirects")));
@@ -739,6 +718,34 @@ impl Http {
             });
         }
     }
+}
+
+/// Where a `status` redirect from `url` goes: its Location, joined to `url`, over HTTPS only and
+/// without user info (README §2 Secrets: no credentials across a redirect, so reqwest sends no
+/// Basic auth from it).
+fn redirect_target(url: &Url, status: StatusCode, headers: &http::HeaderMap) -> Result<Url, HttpError> {
+    let Some(loc) = headers.get(http::header::LOCATION).and_then(|v| v.to_str().ok()) else {
+        return Err(HttpError::Refused(format!(
+            "a {status} redirect without a Location"
+        )));
+    };
+    let mut next = url
+        .join(loc)
+        .map_err(|_| HttpError::Refused("a redirect to an unreadable Location".into()))?;
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "clearing redirect userinfo; non-https URLs are rejected next"
+    )]
+    let _ = next.set_username("");
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "clearing redirect userinfo; non-https URLs are rejected next"
+    )]
+    let _ = next.set_password(None);
+    if next.scheme() != "https" {
+        return Err(HttpError::Refused("a redirect away from HTTPS".into()));
+    }
+    Ok(next)
 }
 
 /// Core's resolver for feed and lookup-provider hosts (core.md §11 `resolver`): the members of an
@@ -1079,14 +1086,19 @@ pub mod resolver {
         members: &Mutex<(u64, Arc<Vec<Member>>)>,
     ) -> Result<Arc<Vec<Member>>, String> {
         let Some(route) = &group.route else {
-            return Ok(Arc::clone(&members.lock().unwrap_or_else(|p| p.into_inner()).1));
+            return Ok(Arc::clone(
+                &members
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .1,
+            ));
         };
         let dial = route
             .dial
             .as_ref()
             .ok_or_else(|| format!("proxy {} isn't available to core", route.proxy))?;
         let revision = dial.revision().await.map_err(|e| e.to_string())?;
-        let mut g = members.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = members.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if g.0 != revision {
             *g = (
                 revision,

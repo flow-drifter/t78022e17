@@ -20,7 +20,7 @@ export interface ProxyUser {
 
 const USER_WORD: Record<ProxyUser["kind"], string> = { feed_provider: "Feed provider", upstream_group: "Upstream group", lookup_provider: "Lookup provider" };
 
-function UserLink({ u }: { u: ProxyUser }) {
+function UserLink({ u }: Readonly<{ u: ProxyUser }>) {
   const text = <SafeText>{u.name || u.id}</SafeText>;
   const cls = "underline underline-offset-2";
   if (u.kind === "feed_provider") return <Link to="/feed-providers/$providerId" params={{ providerId: u.id }} className={cls}>{text}</Link>;
@@ -33,7 +33,10 @@ export function reachWords(p: ProxyDef): string {
   const r = p.reachable_from;
   const core = r?.core ?? true;
   const listed = Array.isArray(r?.edges) ? r.edges.length : 0;
-  const edges = r?.edges === "all" ? "every edge" : listed === 1 ? "1 edge" : listed > 1 ? `${listed} edges` : "";
+  let edges = "";
+  if (r?.edges === "all") edges = "every edge";
+  else if (listed === 1) edges = "1 edge";
+  else if (listed > 1) edges = `${listed} edges`;
   return [core ? "core" : "", edges].filter(Boolean).join(" and ") || "nowhere";
 }
 
