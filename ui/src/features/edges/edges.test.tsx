@@ -1233,11 +1233,15 @@ describe("an edge's settings", () => {
     expect(mergeIntents(base, { ...base, name: "f" }, theirs, EDGE_LAYERS)).toEqual({ name: "f", platform: "unifi", unifi: { redirect: true } });
     // One side drops the last firewall interface, the other turns the redirect on: asked about,
     // and saving mine takes the firewall and the redirect from mine, never one from each.
-    const fw = { name: "e", platform: "unifi", firewall: { interfaces: [{ name: "br0", mode: "enforce" }] }, unifi: { redirect: { interfaces: [] } } };
+    // Both edits are valid on their own: the redirect starts off (null) with one firewall interface.
+    const fw = { name: "e", platform: "unifi", firewall: { interfaces: [{ name: "br0", mode: "enforce" }] }, unifi: { redirect: null } };
     const dropped = { ...fw, firewall: { interfaces: [] } };
     const redirected = { ...fw, unifi: { redirect: { interfaces: ["br0"] } } };
+    // Either side saving over the other is asked about, and keeps its own firewall and redirect.
     expect(overlapsOf(fw, dropped, redirected, EDGE_LAYERS)).toEqual(["firewall.interfaces", "unifi"]);
     expect(mergeIntents(fw, dropped, redirected, EDGE_LAYERS)).toEqual(dropped);
+    expect(overlapsOf(fw, redirected, dropped, EDGE_LAYERS)).toEqual(["firewall.interfaces", "unifi"]);
+    expect(mergeIntents(fw, redirected, dropped, EDGE_LAYERS)).toEqual(redirected);
     // Firewall lists a stored intent leaves out are the empty lists a save sends: a rename
     // elsewhere does not make a firewall change here an overlap.
     const sent = { name: "e", platform: "unifi", firewall: { interfaces: [], always_reachable: [], exempt_sources: [] } };
