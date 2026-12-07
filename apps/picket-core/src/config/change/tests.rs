@@ -589,6 +589,103 @@ fn client_owner_precondition_rejects_intervening_owner_in_same_transaction() {
         matches!(err, CoreError::ConflictCode(code, _) if code == CLIENT_OWNER_CHANGED),
         "{err}"
     );
+
+    // profile_only preserves concurrent selector/tag edits made to the locked client.
+    ok(
+        &mut c,
+        EntityKind::Client,
+        Op::Create(json!({
+            "name": "shared",
+            "macs": ["02:00:00:00:00:10", "02:00:00:00:00:11"],
+            "source_ips": ["10.50.0.0/16"],
+            "profile": null,
+            "tags": ["initial"]
+        })),
+    );
+    // Another writer narrows selectors and updates tags before the profile-only save arrives.
+    ok(
+        &mut c,
+        EntityKind::Client,
+        Op::Update(
+            "shared".into(),
+            json!({
+                "name": "shared",
+                "macs": ["02:00:00:00:00:10"],
+                "source_ips": ["10.50.1.0/24"],
+                "profile": null,
+                "tags": ["narrowed"]
+            }),
+        ),
+    );
+    // The stale profile-only payload still sends the older selectors, yet Core preserves the
+    // locked client's narrowed selectors/tags and applies only `profile`.
+    run(
+        &mut c,
+        EntityKind::Client,
+        Op::Update(
+            "shared".into(),
+            json!({
+                "name": "shared",
+                "macs": ["02:00:00:00:00:10", "02:00:00:00:00:11"],
+                "source_ips": ["10.50.0.0/16"],
+                "profile": "kids",
+                "tags": ["initial"]
+            }),
+        ),
+        SaveOpts {
+            client_owner: Some(ClientOwnerExpect {
+                ip: Some("10.50.1.5".parse().unwrap()),
+                ..Default::default()
+            }),
+            profile_only: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let m = crate::config::store::load_model(&c).unwrap();
+    let shared = m.clients.iter().find(|x| x.name == "shared").unwrap();
+    assert_eq!(shared.profile.as_deref(), Some("kids"));
+    assert_eq!(shared.macs, vec!["02:00:00:00:00:10"]);
+    assert_eq!(shared.source_ips, vec!["10.50.1.0/24"]);
+    assert_eq!(shared.tags, vec!["narrowed"]);
+
+    // Deleting a client before a conditional update returns 409 owner_changed, while an
+    // unconditional update still returns 404 not_found.
+    ok(&mut c, EntityKind::Client, Op::Delete("shared".into()));
+    let cond_missing = run(
+        &mut c,
+        EntityKind::Client,
+        Op::Update(
+            "shared".into(),
+            json!({"name": "shared", "source_ips": ["10.50.1.0/24"], "profile": "adults"}),
+        ),
+        SaveOpts {
+            client_owner: Some(ClientOwnerExpect {
+                ip: Some("10.50.1.5".parse().unwrap()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(cond_missing, CoreError::ConflictCode(code, _) if code == CLIENT_OWNER_CHANGED),
+        "{cond_missing}"
+    );
+    let uncond_missing = run(
+        &mut c,
+        EntityKind::Client,
+        Op::Update(
+            "shared".into(),
+            json!({"name": "shared", "source_ips": ["10.50.1.0/24"], "profile": "adults"}),
+        ),
+        SaveOpts::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(uncond_missing, CoreError::NotFound(_)),
+        "{uncond_missing}"
+    );
 }
 
 /// #71 review: a profile's or an edge's intent as core keeps it. A partial leaf is stored whole

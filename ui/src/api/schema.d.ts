@@ -7748,6 +7748,11 @@ export interface components {
             complete: boolean;
             configured: components["schemas"]["Configured"];
             device: string;
+            /**
+             * @description The canonical source IP evaluated for `configured` (from `device` when it is an IP, else
+             *     the newest retained address in `range`), if any.
+             */
+            last_ip?: string | null;
             /** @description Newest first. */
             observed: components["schemas"]["Observed"][];
             range: components["schemas"]["RangeUsed"];
@@ -11598,6 +11603,11 @@ export interface operations {
                 for_ip?: string;
                 /** @description Observed MAC address of the device; takes precedence over `for_device`'s configured MAC. */
                 for_mac?: string;
+                /**
+                 * @description `true` updates only `profile` from the request body, preserving the locked client's current
+                 *     `macs`, `source_ips`, `tags`, and `position` inside the save transaction.
+                 */
+                profile_only?: boolean;
             };
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];

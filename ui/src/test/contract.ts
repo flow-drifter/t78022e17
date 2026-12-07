@@ -6,8 +6,7 @@
 import doc from "@/api/openapi.json";
 import { isNotBuiltEndpoint } from "@/api/availability";
 import { parseDuration } from "@/lib/format";
-import { parseIpExact } from "@/lib/net";
-import { normalizeMac } from "@/components/patterns/inputs";
+import { normalizeMacKey, parseIpExact, trimRustWhitespace } from "@/lib/net";
 import alertKinds from "./fixtures/alert-kinds.json";
 
 type Schema = Record<string, unknown>;
@@ -664,11 +663,11 @@ function waveFiveRefusals(method: string, template: string, query: URLSearchPara
   if (method === "POST" && template === "/lookup-modules/{module}/presets/{preset}" && JSON.stringify(body ?? null).length > 64 * 1024) bad(422, "preset parameters are limited to 64 KiB");
   if (method === "PUT" && template === "/clients/{id}") {
     const dev = q("for_device");
-    if (dev !== null && (dev.length === 0 || new TextEncoder().encode(dev).length > 256 || /\p{Cc}/u.test(dev))) {
+    if (dev !== null && (dev.length === 0 || Array.from(dev).length > 256 || /\p{Cc}/u.test(dev))) {
       bad(400, "for_device: 1 to 256 printable characters");
     }
     const mac = q("for_mac");
-    if (mac !== null && normalizeMac(mac) === null) bad(400, "for_mac: a MAC address");
+    if (mac !== null && normalizeMacKey(trimRustWhitespace(mac)) === null) bad(400, "for_mac: a MAC address");
     const ip = q("for_ip");
     if (ip !== null && parseIpExact(ip) === null) bad(400, "for_ip: an IP address");
   }

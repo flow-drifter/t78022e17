@@ -107,6 +107,9 @@ pub struct SaveOpts {
     pub delete_unselected: bool,
     /// Clients: refuse the save (`409 owner_changed`) unless this client still owns the device.
     pub client_owner: Option<ClientOwnerExpect>,
+    /// Clients: update only `profile`, keeping the locked client's current `macs`, `source_ips`,
+    /// `tags`, and `position` inside the save transaction.
+    pub profile_only: bool,
     /// Profiles and edges (#71): the intent revision a read-modify-write was composed from
     /// (`View.revision`); the save is refused (`409 intent_changed`) unless the entity still has
     /// it, so nothing written between that read and this save is lost.
@@ -620,6 +623,11 @@ fn apply_kind<H: Handler>(
         }
         Op::Create(body) => save::<H>(&mut after, body, &mut cx)?,
         Op::Update(id, body) => {
+            if kind == EntityKind::Client
+                && let Some(expect) = cx.opts.client_owner.as_ref()
+            {
+                client::check_owner(&before, &id, expect)?;
+            }
             if before.entity_value(kind, &id).is_none() {
                 return Err(CoreError::NotFound(format!("no {} {id:?}", kind.as_str())));
             }

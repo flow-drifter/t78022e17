@@ -1116,7 +1116,7 @@ describe("clients and the default profile", () => {
     await waitFor(
       () =>
         expect(document.querySelector("[data-slot=impact]")).toHaveTextContent(
-          "This device goes from profile p1 to an unknown fallback profile (the device's source address is not known yet, so a matching source range may apply).",
+          "This device may change from profile p1 to an unknown fallback profile (the device's source address is not known yet, so a matching source range may apply).",
         ),
       T,
     );
@@ -3877,18 +3877,19 @@ describe("device identity naming vs protection supplier and default-fallback rea
         return new Promise((_resolve, reject) => {
           const onAbort = () => {
             c2Aborted = true;
-            const err = new Error("aborted");
-            err.name = "AbortError";
-            reject(err);
+            reject(new DOMException("aborted", "AbortError"));
           };
           sig?.addEventListener("abort", onAbort, { once: true });
           abortCtrl.abort();
+          if (!c2Aborted) {
+            reject(new Error("second page fetch did not receive caller AbortSignal"));
+          }
         });
       }
       return baseFetch(input, init);
     };
     try {
-      await expect(fetchAllSeenDevices(abortCtrl.signal)).rejects.toThrow();
+      await expect(fetchAllSeenDevices(abortCtrl.signal)).rejects.toMatchObject({ code: "aborted" });
     } finally {
       globalThis.fetch = baseFetch;
     }
@@ -4806,7 +4807,9 @@ describe("device identity naming vs protection supplier and default-fallback rea
     clearFollows();
 
     // 9) Intervening `/24` added after preflight read triggers Core's atomic 409 owner_changed on PUT,
-    //    surfaces the escaped conflict error, and preserves any earlier rollout tracker.
+    //    surfaces the bidi-escaped conflict error, passes `profile_only=true`, and preserves any earlier rollout tracker.
+    const bidiNewOwner = "subnet\u202e24";
+    const escapedNewOwner = "subnet\\u{202e}24";
     let raceClients: Rec[] = [
       { name: "lan16", macs: [], source_ips: ["192.168.0.0/16"], profile: null, tags: [], position: 0 },
     ];
@@ -4831,13 +4834,12 @@ describe("device identity naming vs protection supplier and default-fallback rea
         body: () => {
           raceClients = [
             raceClients[0]!,
-            { name: "subnet24", macs: [], source_ips: ["192.168.1.0/24"], profile: null, tags: [], position: 1 },
+            { name: bidiNewOwner, macs: [], source_ips: ["192.168.1.0/24"], profile: null, tags: [], position: 1 },
           ];
           return reply(409, {
             error: {
               code: "owner_changed",
-              message:
-                'this device is no longer matched by client "lan16" (matched by "subnet24" now); review the updated client list before saving. Nothing changed.',
+              message: `this device is no longer matched by client "lan16" (matched by "${bidiNewOwner}" now); review the updated client list before saving. Nothing changed.`,
             },
           });
         },
@@ -4849,6 +4851,7 @@ describe("device identity naming vs protection supplier and default-fallback rea
         body: {
           device: "192.168.1.9",
           client: null,
+          last_ip: "192.168.1.9",
           configured: { profile: null, reason: "none", client: null },
           observed: [],
           complete: true,
@@ -4864,17 +4867,215 @@ describe("device identity naming vs protection supplier and default-fallback rea
     await waitFor(
       () =>
         expect(document.body).toHaveTextContent(
-          'this device is no longer matched by client "lan16" (matched by "subnet24" now); review the updated client list before saving. Nothing changed.',
+          `this device is no longer matched by client "lan16" (matched by "${escapedNewOwner}" now); review the updated client list before saving. Nothing changed.`,
         ),
       T,
     );
+    expect(document.body.textContent).not.toContain(bidiNewOwner);
     const racePut = raceApi.calls.find((c) => c.method === "PUT" && c.path === "/clients/lan16")!;
     expect(racePut.query.get("for_ip")).toBe("192.168.1.9");
     expect(racePut.query.get("for_device")).toBeNull();
+    expect(racePut.query.get("profile_only")).toBe("true");
     vRace.unmount();
 
     const probe2 = render(<FollowProbe followKey="client:lan16" />);
     expect(probe2.getByTestId("follow-probe")).toHaveTextContent("Prior lan16 rollout");
     probe2.unmount();
+
+    // 10) Retained range-named device missing from a partial `/devices` list passes `last_ip` from `/protection`
+    //     as `for_ip` alongside `for_device` and `profile_only=true`; exact-IP unseen key stays key-only.
+    let partialRangeClients: Rec[] = [
+      { name: "office-printer", macs: [], source_ips: ["192.168.50.0/24"], profile: "default", tags: [], position: 0 },
+    ];
+    const partialRangeApi = core([
+      { method: "GET", path: "/settings", body: noDefSettings },
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: "more", total: 100, complete: false } },
+      { method: "GET", path: "/clients", pure: true, body: () => ({ items: partialRangeClients, next_cursor: null }) },
+      { method: "GET", path: "/clients/office-printer", body: () => partialRangeClients[0] },
+      {
+        method: "PUT",
+        path: "/clients/office-printer",
+        body: (c: Call) => {
+          partialRangeClients = [c.body as Rec];
+          return { id: "office-printer", entity: c.body, warnings: [] };
+        },
+      },
+      { method: "GET", path: "/profiles", body: { items: [defaultProf, P1], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/devices/office-printer/protection",
+        body: () => ({
+          device: "office-printer",
+          client: "office-printer",
+          last_ip: "192.168.50.12",
+          configured: { profile: partialRangeClients[0]?.profile ?? null, reason: "client_range", client: "office-printer" },
+          observed: [],
+          complete: true,
+          range: protRange,
+        }),
+      },
+    ]);
+    const vPartialRange = renderApp("/devices/office-printer");
+    await screen.findByRole("heading", { name: "Protection" }, T);
+    await user.click(await screen.findByRole("combobox", { name: "Profile assigned by the client entry office-printer" }, T));
+    await user.click(await screen.findByRole("option", { name: "Kids (p1)" }, T));
+    await user.click(await screen.findByRole("button", { name: "Save change" }, T));
+    await waitFor(
+      () => expect(partialRangeApi.calls.some((c) => c.method === "PUT" && c.path === "/clients/office-printer")).toBe(true),
+      T,
+    );
+    const partialRangePut = partialRangeApi.calls.find((c) => c.method === "PUT" && c.path === "/clients/office-printer")!;
+    expect(partialRangePut.query.get("for_device")).toBe("office-printer");
+    expect(partialRangePut.query.get("for_ip")).toBe("192.168.50.12");
+    expect(partialRangePut.query.get("for_mac")).toBeNull();
+    expect(partialRangePut.query.get("profile_only")).toBe("true");
+    vPartialRange.unmount();
+
+    // 11) Seen client-name device does not pin its configured MAC in `for_mac` (sends `for_device` + `for_ip` + `profile_only=true`).
+    const seenNamedMac = "02:aa:bb:cc:dd:91";
+    let seenNamedClients: Rec[] = [
+      { name: "named-dev", macs: [seenNamedMac], source_ips: [], profile: "default", tags: [], position: 0 },
+    ];
+    const seenNamedDev = mkSeen("named-dev", {
+      name: "named-dev",
+      client: "named-dev",
+      mac: seenNamedMac,
+      macs: [seenNamedMac],
+      addresses: ["10.77.0.5"],
+      configured: { profile: "default", reason: "client_mac", client: "named-dev" },
+    });
+    const seenNamedApi = core([
+      { method: "GET", path: "/settings", body: noDefSettings },
+      { method: "GET", path: "/devices", body: { items: [seenNamedDev], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: () => ({ items: seenNamedClients, next_cursor: null }) },
+      { method: "GET", path: "/clients/named-dev", body: () => seenNamedClients[0] },
+      {
+        method: "PUT",
+        path: "/clients/named-dev",
+        body: (c: Call) => {
+          seenNamedClients = [c.body as Rec];
+          return { id: "named-dev", entity: c.body, warnings: [] };
+        },
+      },
+      { method: "GET", path: "/profiles", body: { items: [defaultProf, P1], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/devices/named-dev/protection",
+        body: {
+          device: "named-dev",
+          client: "named-dev",
+          last_ip: "10.77.0.5",
+          configured: { profile: "default", reason: "client_mac", client: "named-dev" },
+          observed: [],
+          complete: true,
+          range: protRange,
+        },
+      },
+    ]);
+    const vSeenNamed = renderApp("/devices/named-dev");
+    await screen.findByRole("heading", { name: "Protection" }, T);
+    await user.click(await screen.findByRole("combobox", { name: "Profile assigned by the client entry named-dev" }, T));
+    await user.click(await screen.findByRole("option", { name: "Kids (p1)" }, T));
+    await user.click(await screen.findByRole("button", { name: "Save change" }, T));
+    await waitFor(
+      () => expect(seenNamedApi.calls.some((c) => c.method === "PUT" && c.path === "/clients/named-dev")).toBe(true),
+      T,
+    );
+    const seenNamedPut = seenNamedApi.calls.find((c) => c.method === "PUT" && c.path === "/clients/named-dev")!;
+    expect(seenNamedPut.query.get("for_device")).toBe("named-dev");
+    expect(seenNamedPut.query.get("for_ip")).toBe("10.77.0.5");
+    expect(seenNamedPut.query.get("for_mac")).toBeNull();
+    expect(seenNamedPut.query.get("profile_only")).toBe("true");
+    vSeenNamed.unmount();
+
+    // 12) MAC-admitted profile with no observed IP reports a snapshot mismatch (not unknown_address),
+    //     and ChangeProfile separates confirmed vs possible sibling device counts & escapes bidi entry names in ImpactNote.
+    const macSnap = "02:aa:bb:cc:dd:92";
+    const snapEveryoneNet = { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true };
+    const macNet = { id: "mac-only-net", name: "MacOnly", entries: [macSnap], system: false };
+    const macAdmittedProf = { ...DEFAULT, id: "mac-admitted", name: "MacAdmitted", admitted_sources: [{ network: "mac-only-net" }] };
+    core([
+      { method: "GET", path: "/settings", body: { ...noDefSettings, settings: { ...noDefSettings.settings, default_profile: "default" } } },
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [{ name: "snap-mac", macs: [macSnap], source_ips: [], profile: "mac-admitted", tags: [], position: 0 }], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [defaultProf, macAdmittedProf], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: [snapEveryoneNet, macNet], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/devices/snap-mac/protection",
+        body: {
+          device: "snap-mac",
+          client: "snap-mac",
+          configured: { profile: "default", reason: "default", client: null },
+          observed: [],
+          complete: true,
+          range: protRange,
+        },
+      },
+    ]);
+    const vSnap = renderApp("/devices/snap-mac");
+    const snapPanel = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+    await waitFor(
+      () =>
+        expect(snapPanel).toHaveTextContent(
+          "admits this device by the current configuration preview, which differs from core's last protection snapshot",
+        ),
+      T,
+    );
+    expect(snapPanel.textContent).not.toContain("depends on the device's source address");
+    vSnap.unmount();
+
+    // 13) Mixed confirmed + possible sibling impacts separate the counts and escape bidi entry names in ImpactNote.
+    const bidiBroadName = "broad\u202e8";
+    const escapedBroadName = "broad\\u{202e}8";
+    const unreadCustomProf = { ...DEFAULT, id: "unread-custom", name: "UnreadCustom", admitted_sources: [{ network: "missing-net" }] };
+    const focusBroad = mkSeen("10.80.1.1", { addresses: ["10.80.1.1"], configured: { profile: "default", reason: "client_range", client: bidiBroadName } });
+    const sibConfirmed = mkSeen("10.80.1.2", { addresses: ["10.80.1.2"], configured: { profile: "default", reason: "client_range", client: bidiBroadName } });
+    const sibPossible = mkSeen("10.80.2.2", { addresses: ["10.80.2.2"], configured: { profile: "default", reason: "client_range", client: bidiBroadName } });
+    core([
+      { method: "GET", path: "/settings", body: noDefSettings },
+      { method: "GET", path: "/devices", body: { items: [focusBroad, sibConfirmed, sibPossible], next_cursor: null, total: 3, complete: true } },
+      {
+        method: "GET",
+        path: "/clients",
+        pure: true,
+        body: {
+          items: [
+            { name: "narrow-unread", macs: [], source_ips: ["10.80.2.0/24"], profile: "unread-custom", tags: [], position: 0 },
+            { name: bidiBroadName, macs: [], source_ips: ["10.80.0.0/16"], profile: "default", tags: [], position: 1 },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/profiles", body: { items: [defaultProf, P1, unreadCustomProf], next_cursor: null } },
+      { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
+      {
+        method: "GET",
+        path: "/devices/10.80.1.1/protection",
+        body: {
+          device: "10.80.1.1",
+          client: null,
+          last_ip: "10.80.1.1",
+          configured: { profile: "default", reason: "client_range", client: bidiBroadName },
+          observed: [],
+          complete: true,
+          range: protRange,
+        },
+      },
+    ]);
+    const vMixedSib = renderApp("/devices/10.80.1.1");
+    await user.click(
+      await screen.findByRole("combobox", { name: `Profile assigned by the client entry ${escapedBroadName}` }, T),
+    );
+    await user.click(await screen.findByRole("option", { name: "Kids (p1)" }, T));
+    await waitFor(
+      () =>
+        expect(document.querySelector("[data-slot=impact]")).toHaveTextContent(
+          `The entry ${escapedBroadName} also names 1 other seen device, which change with it: 10.80.1.2; and may also affect 1 other seen device (admission is not fully known yet): 10.80.2.2.`,
+        ),
+      T,
+    );
+    expect(document.body.textContent).not.toContain(bidiBroadName);
+    vMixedSib.unmount();
   });
 });

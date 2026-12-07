@@ -3138,12 +3138,19 @@ describe("client draft impact preview (edge selection rules)", () => {
     const addrlessDev = device("radio", { mac: macA, macs: [macA], addresses: [] });
 
     const movedSlots = collectTransitionEvalSlots(addrlessDev, compileClients([beforeRadio]), compileClients([movedRadio]));
-    expect(movedSlots.filter((s) => s.rangeOnly)).toHaveLength(2);
+    const movedRangeOnly = movedSlots.filter((s) => s.rangeOnly);
+    expect(movedRangeOnly).toHaveLength(2);
     expect(movedSlots).toHaveLength(3);
+    expect(movedRangeOnly.map((s) => s.uncoveredRanges?.v4 ?? [])).toEqual([
+      [{ lo: 0xc0000200, hi: 0xc00002ff }],
+      [{ lo: 0xc6336400, hi: 0xc63364ff }],
+    ]);
 
     const sameSlots = collectTransitionEvalSlots(addrlessDev, compileClients([beforeRadio]), compileClients([beforeRadio]));
-    expect(sameSlots.filter((s) => s.rangeOnly)).toHaveLength(1);
+    const sameRangeOnly = sameSlots.filter((s) => s.rangeOnly);
+    expect(sameRangeOnly).toHaveLength(1);
     expect(sameSlots).toHaveLength(2);
+    expect(sameRangeOnly[0]?.uncoveredRanges?.v4).toEqual([{ lo: 0xc0000200, hi: 0xc00002ff }]);
   });
 
   it("includes added after-side known-MAC slots in collectTransitionEvalSlots, evaluateClientDraft, and evaluateEntryChangeWithSubject", () => {

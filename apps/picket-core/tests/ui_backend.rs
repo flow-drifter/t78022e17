@@ -1114,9 +1114,74 @@ async fn conditional_client_put_enforces_device_ownership_atomically() {
     let (st, v) = send(
         &c,
         Method::PUT,
-        "/clients/subnet24?for_ip=192.168.1.9",
-        json!({"name": "subnet24", "source_ips": ["192.168.1.0/24"], "profile": "kids"}),
+        "/clients/subnet24?for_ip=192.168.1.9&profile_only=true",
+        json!({"name": "subnet24", "source_ips": ["192.168.99.0/24"], "profile": "kids", "tags": ["stale"]}),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{v}");
+    let (_, subnet24) = get(&c, "/clients/subnet24").await;
+    assert_eq!(subnet24["profile"], json!("kids"), "{subnet24}");
+    assert_eq!(
+        subnet24["source_ips"],
+        json!(["192.168.1.0/24"]),
+        "profile_only must preserve current selectors: {subnet24}"
+    );
+    assert_eq!(subnet24["tags"], json!([]), "{subnet24}");
+
+    // Multibyte client names up to 128 chars (>256 UTF-8 bytes) are accepted by for_device, while
+    // >256 characters are rejected with 400.
+    let cjk86 = "界".repeat(86);
+    assert!(cjk86.len() > 256);
+    let (st, v) = send(
+        &c,
+        Method::POST,
+        "/clients",
+        json!({"name": cjk86, "macs": ["02:00:00:00:00:86"], "profile": null}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    let enc86 = "%E7%95%8C".repeat(86);
+    let (st, v) = send(
+        &c,
+        Method::PUT,
+        &format!("/clients/{enc86}?for_device={enc86}&profile_only=true"),
+        json!({"name": cjk86, "macs": ["02:00:00:00:00:86"], "profile": "kids"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let over256 = "a".repeat(257);
+    let (st, v) = send(
+        &c,
+        Method::PUT,
+        &format!("/clients/subnet24?for_device={over256}"),
+        json!({"name": "subnet24", "source_ips": ["192.168.1.0/24"], "profile": "kids"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+
+    // Deleting a client before a conditional PUT returns 409 owner_changed; unconditional returns 404.
+    let (st, v) = send(&c, Method::DELETE, "/clients/lan16", Value::Null).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (st, v) = send(
+        &c,
+        Method::PUT,
+        "/clients/lan16?for_ip=192.168.1.9",
+        json!({"name": "lan16", "source_ips": ["192.168.0.0/16"], "profile": "kids"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"]["code"], "owner_changed", "{v}");
+    let (st, v) = send(
+        &c,
+        Method::PUT,
+        "/clients/lan16",
+        json!({"name": "lan16", "source_ips": ["192.168.0.0/16"], "profile": "kids"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{v}");
+
+    // Protection response exposes the evaluated canonical IP (`last_ip`).
+    let (st, prot) = get(&c, "/devices/192.168.1.9/protection").await;
+    assert_eq!(st, StatusCode::OK, "{prot}");
+    assert_eq!(prot["last_ip"], json!("192.168.1.9"), "{prot}");
 }

@@ -20,7 +20,7 @@ import { useEntities, useModifyEntity, useSettings } from "@/api/queries";
 import { client, unwrap } from "@/api/http";
 import type { ClientDef, ProfileDef, SeenDevice } from "@/api/types";
 import { formatNumber, formatRelative, formatSeconds } from "@/lib/format";
-import { formatIp, parseIpExact } from "@/lib/net";
+import { formatIp, parseIp, parseIpExact } from "@/lib/net";
 import { LOOKUP_TIMING, PROFILE_REASON, QUERY_LOG, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import type { components } from "@/api/schema";
@@ -240,7 +240,7 @@ function checkNonUse(profileId: string, ctx: NonUseContext): NonUseReason {
     if (res.cause === "mac") return "unknown_mac";
     return "unknown";
   }
-  return ctx.lastIp === null ? "unknown_address" : "mismatch";
+  return "mismatch";
 }
 
 function isConditionalReason(reason: NonUseReason): boolean {
@@ -716,7 +716,8 @@ function describeUnknownDeviceOutcome(cause: SelectionOutcome["unknownCause"], u
 
 function describeDeviceOutcome(o: SelectionOutcome, entryName: string | undefined, isBefore: boolean): string {
   if (o.source === "client" && o.profileClient) {
-    return o.profileClient.entry.name !== entryName ? `profile ${o.profileId} (from ${o.profileClient.entry.name})` : `profile ${o.profileId}`;
+    const ownerName = o.profileClient.entry.name ?? "";
+    return ownerName !== entryName ? `profile ${o.profileId} (from ${escapeControl(ownerName)})` : `profile ${o.profileId}`;
   }
   if (o.source === "default" && o.profileId) return `the default profile (${o.profileId})`;
   if (o.source === "unknown") return describeUnknownDeviceOutcome(o.unknownCause, o.unknownProfile);
@@ -729,6 +730,10 @@ function formatOwnSlots(slots: readonly { address: string | null; text: string }
   return slots.map((x) => (x.address ? `${x.address} → ${x.text}` : x.text)).join("; ");
 }
 
+function isUnknownSlotTransition(before: SelectionOutcome, after: SelectionOutcome): boolean {
+  return before.source === "unknown" || after.source === "unknown";
+}
+
 function buildOwnChangeLine(
   ownSlots: ReturnType<typeof evaluateEntryChangeWithSubject>["subject"],
   next: string | null,
@@ -736,7 +741,8 @@ function buildOwnChangeLine(
   subjectAffectedCount: number,
 ): string {
   if (!ownSlots || ownSlots.length === 0) return "";
-  const anyChanged = ownSlots.some((s) => outcomeChanged(s.before, s.after));
+  const changedSlots = ownSlots.filter((s) => outcomeChanged(s.before, s.after));
+  const anyChanged = changedSlots.length > 0;
   const afterSummary = formatOwnSlots(ownSlots.map((s) => ({ address: s.address, text: describeDeviceOutcome(s.after, entryName, !anyChanged) })));
   if (!anyChanged) {
     if (subjectAffectedCount > 0) {
@@ -753,6 +759,14 @@ function buildOwnChangeLine(
     return `This device's protection does not change: it stays on ${afterSummary}.`;
   }
   const beforeSummary = formatOwnSlots(ownSlots.map((s) => ({ address: s.address, text: describeDeviceOutcome(s.before, entryName, true) })));
+  const hasConfirmedChange = changedSlots.some((s) => !isUnknownSlotTransition(s.before, s.after));
+  const hasPossibleChange = changedSlots.some((s) => isUnknownSlotTransition(s.before, s.after));
+  if (!hasConfirmedChange) {
+    return `This device may change from ${beforeSummary} to ${afterSummary}.`;
+  }
+  if (hasPossibleChange) {
+    return `This device goes from ${beforeSummary} to ${afterSummary} (changes on slots with unknown admission are not confirmed yet).`;
+  }
   return `This device goes from ${beforeSummary} to ${afterSummary}.`;
 }
 
@@ -760,12 +774,13 @@ function formatOtherChangeLabel(
   c: ReturnType<typeof evaluateEntryChangeWithSubject>["changes"][number],
   compiledClientsForSlots: ReturnType<typeof compileClients>,
 ): string {
+  const safeLabel = escapeControl(deviceLabel(c.device));
   const totalSlots = deviceEvalSlots(c.device, compiledClientsForSlots).slots.length;
   if (totalSlots > 1 && c.addresses.length < totalSlots) {
     const addrs = c.addresses.map((a) => a.address).filter((a): a is string => a !== null);
-    if (addrs.length > 0) return `${deviceLabel(c.device)} (${addrs.join(", ")})`;
+    if (addrs.length > 0) return `${safeLabel} (${addrs.join(", ")})`;
   }
-  return deviceLabel(c.device);
+  return safeLabel;
 }
 
 function selectNoneProfileLabel(defaultProfile: string | null | undefined): string {
@@ -780,17 +795,58 @@ function formatOtherDeviceList(labels: readonly string[]): string {
 }
 
 function buildNoOtherChangesLine(entryName: string | undefined, otherNamedCount: number, devicesCount: number, partial: boolean): string {
+  const safeEntry = entryName ? escapeControl(entryName) : "";
   if (otherNamedCount > 0) {
     const noun = otherNamedCount === 1 ? "device" : "devices";
     if (partial) {
-      return `No other loaded device changes protection (the entry ${entryName} also names at least ${otherNamedCount} other seen ${noun} among the first ${devicesCount} loaded; more exist in the retained log).`;
+      return `No other loaded device changes protection (the entry ${safeEntry} also names at least ${otherNamedCount} other seen ${noun} among the first ${devicesCount} loaded; more exist in the retained log).`;
     }
-    return `No other seen device changes protection (the entry ${entryName} also names ${otherNamedCount} other seen ${noun}, whose protection stays the same).`;
+    return `No other seen device changes protection (the entry ${safeEntry} also names ${otherNamedCount} other seen ${noun}, whose protection stays the same).`;
   }
   if (partial) {
-    return `The entry ${entryName} names no other device among the first ${devicesCount} seen devices loaded (more exist in the retained log).`;
+    return `The entry ${safeEntry} names no other device among the first ${devicesCount} seen devices loaded (more exist in the retained log).`;
   }
-  return `The entry ${entryName} names no other seen device.`;
+  return `The entry ${safeEntry} names no other seen device.`;
+}
+
+function impactVerbForGroup(
+  group: readonly ReturnType<typeof evaluateEntryChangeWithSubject>["changes"][number][],
+  entryName: string | undefined,
+  infinitive: boolean,
+): string {
+  const allNamed = group.every((c) => c.addresses.every((a) => a.before.naming?.entry.name === entryName));
+  if (infinitive) return allNamed ? "name" : "affect";
+  return allNamed ? "names" : "affects";
+}
+
+function partitionOtherChanges(
+  otherChanges: ReturnType<typeof evaluateEntryChangeWithSubject>["changes"],
+  otherLabels: readonly string[],
+) {
+  const confirmed: typeof otherChanges = [];
+  const confirmedLabels: string[] = [];
+  const possible: typeof otherChanges = [];
+  const possibleLabels: string[] = [];
+  let confirmedHasUnknownSlots = false;
+
+  otherChanges.forEach((change, idx) => {
+    const label = otherLabels[idx] ?? escapeControl(deviceLabel(change.device));
+    const hasConfirmed = change.addresses.some((a) => !isUnknownSlotTransition(a.before, a.after));
+    const hasUnknown = change.addresses.some((a) => isUnknownSlotTransition(a.before, a.after));
+    if (hasConfirmed) {
+      confirmed.push(change);
+      confirmedLabels.push(label);
+      if (hasUnknown) confirmedHasUnknownSlots = true;
+    } else {
+      possible.push(change);
+      possibleLabels.push(label);
+    }
+  });
+  return { confirmed, confirmedLabels, possible, possibleLabels, confirmedHasUnknownSlots };
+}
+
+function deviceNoun(count: number): string {
+  return count === 1 ? "device" : "devices";
 }
 
 function buildOtherDevicesImpactLine(
@@ -804,20 +860,27 @@ function buildOtherDevicesImpactLine(
   if (otherChanges.length === 0) {
     return buildNoOtherChangesLine(entryName, otherNamedCount, devicesCount, partial);
   }
-  const allOthersNamedByEntry = otherChanges.every((c) => c.addresses.every((a) => a.before.naming?.entry.name === entryName));
-  const anyOtherUnknown = otherChanges.some((c) => c.addresses.some((a) => a.before.source === "unknown" || a.after.source === "unknown"));
-  const allOthersUnknown = otherChanges.every((c) => c.addresses.every((a) => a.before.source === "unknown" || a.after.source === "unknown"));
+  const safeEntry = entryName ? escapeControl(entryName) : "";
   const atLeast = partial ? "at least " : "";
-  const count = otherChanges.length;
-  const noun = count === 1 ? "device" : "devices";
-  const labelList = formatOtherDeviceList(otherLabels);
-  if (allOthersUnknown) {
-    const verb = allOthersNamedByEntry ? "name" : "affect";
-    return `The entry ${entryName} may also ${verb} ${atLeast}${count} other seen ${noun} (admission is not fully known yet): ${labelList}.`;
+  const { confirmed, confirmedLabels, possible, possibleLabels, confirmedHasUnknownSlots } =
+    partitionOtherChanges(otherChanges, otherLabels);
+
+  if (confirmed.length === 0) {
+    const verb = impactVerbForGroup(possible, entryName, true);
+    return `The entry ${safeEntry} may also ${verb} ${atLeast}${possible.length} other seen ${deviceNoun(possible.length)} (admission is not fully known yet): ${formatOtherDeviceList(possibleLabels)}.`;
   }
-  const verb = allOthersNamedByEntry ? "names" : "affects";
-  const detail = anyOtherUnknown ? " (admission for some is not fully known yet)" : ", which change with it";
-  return `The entry ${entryName} also ${verb} ${atLeast}${count} other seen ${noun}${detail}: ${labelList}.`;
+
+  const cVerb = impactVerbForGroup(confirmed, entryName, false);
+  const cQual = confirmedHasUnknownSlots
+    ? ", which change with it (admission on some other slots is not fully known yet)"
+    : ", which change with it";
+  const confirmedPart = `The entry ${safeEntry} also ${cVerb} ${atLeast}${confirmed.length} other seen ${deviceNoun(confirmed.length)}${cQual}: ${formatOtherDeviceList(confirmedLabels)}`;
+
+  if (possible.length === 0) {
+    return `${confirmedPart}.`;
+  }
+  const pVerb = impactVerbForGroup(possible, entryName, true);
+  return `${confirmedPart}; and may also ${pVerb} ${atLeast}${possible.length} other seen ${deviceNoun(possible.length)} (admission is not fully known yet): ${formatOtherDeviceList(possibleLabels)}.`;
 }
 
 function toProfileSelectOptions(profiles: readonly ProfileDef[]) {
@@ -915,8 +978,10 @@ function buildUnseenDeviceIdentity(
   deviceKey: string,
   clients: readonly ClientDef[] | undefined,
   configured: SeenDevice["configured"] | undefined,
+  evaluatedIp?: string | null,
 ): SeenDevice {
   const keyMac = normalizeMacKey(deviceKey);
+  const keyIp = parseIpExact(deviceKey);
   const namedClient = !keyMac && clients ? clients.find((x) => x.name === deviceKey) : undefined;
   const namedMacs: string[] = [];
   for (const raw of namedClient?.macs ?? []) {
@@ -925,9 +990,11 @@ function buildUnseenDeviceIdentity(
   }
   const macs = keyMac ? [keyMac] : namedMacs;
   const mac = macs[0] ?? null;
+  const parsedEvalIp = keyIp === null && evaluatedIp ? parseIp(evaluatedIp) : null;
+  const addresses = parsedEvalIp ? [formatIp(parsedEvalIp)] : [];
   return {
     key: deviceKey,
-    addresses: [],
+    addresses,
     macs,
     queries: 0,
     blocked: 0,
@@ -946,30 +1013,39 @@ function buildProfileSaveMessages(entryName: string, next: string | null) {
   };
 }
 
-function clientOwnerSaveFlags(device: SeenDevice, isSeen: boolean, p: Protection): SaveFlags {
-  if (!isSeen) return { for_device: device.key };
-  const mac = deviceMac(device);
-  const parsedIp = lastIpOf(device);
-  const ip = parsedIp ? formatIp(parsedIp) : null;
-  if (mac !== null || ip !== null) {
-    if (p.source === "client" && mac === null && p.matchedBy === "mac") {
-      return { for_device: device.key, ...(ip ? { for_ip: ip } : {}) };
-    }
-    return { ...(mac ? { for_mac: mac } : {}), ...(ip ? { for_ip: ip } : {}) };
+function clientOwnerSaveFlags(
+  device: SeenDevice,
+  isSeen: boolean,
+  evaluatedIp: string | null,
+): SaveFlags {
+  const keyMac = normalizeMacKey(device.key);
+  const keyIp = parseIpExact(device.key);
+  const resolvedIp = lastIpOf(device) ?? (evaluatedIp ? parseIp(evaluatedIp) : null);
+  const ip = resolvedIp ? formatIp(resolvedIp) : null;
+  const flags: SaveFlags = { profile_only: true };
+  if (!isSeen || (keyMac === null && keyIp === null)) {
+    flags.for_device = device.key;
+    if (keyIp === null && ip !== null) flags.for_ip = ip;
+    return flags;
   }
-  return { for_device: device.key };
+  const mac = deviceMac(device);
+  if (mac !== null) flags.for_mac = mac;
+  if (ip !== null) flags.for_ip = ip;
+  if (mac === null && ip === null) flags.for_device = device.key;
+  return flags;
 }
 
 async function verifyNamesOnlyOwnerBeforeSave(
   source: Protection["source"],
   device: SeenDevice,
   isSeen: boolean,
+  evaluatedIp: string | null,
   entryName: string,
   qc: ReturnType<typeof useQueryClient>,
 ): Promise<void> {
   if (source === "client") return;
   const fresh = await listEntities("clients");
-  const candidate = isSeen ? device : buildUnseenDeviceIdentity(device.key, fresh, device.configured);
+  const candidate = isSeen ? device : buildUnseenDeviceIdentity(device.key, fresh, device.configured, evaluatedIp);
   const currentOwner = namingForCompiled(candidate, compileClients(fresh))?.entry.name ?? null;
   if (currentOwner !== entryName) {
     void qc.invalidateQueries({ queryKey: ["config", "clients"] });
@@ -984,6 +1060,7 @@ async function saveDeviceProfileChange({
   source,
   device,
   isSeen,
+  evaluatedIp,
   entryName,
   next,
   ownerFlags,
@@ -995,6 +1072,7 @@ async function saveDeviceProfileChange({
   source: Protection["source"];
   device: SeenDevice;
   isSeen: boolean;
+  evaluatedIp: string | null;
   entryName: string;
   next: string | null;
   ownerFlags: SaveFlags;
@@ -1003,7 +1081,7 @@ async function saveDeviceProfileChange({
   qc: ReturnType<typeof useQueryClient>;
   mutateAsync: ReturnType<typeof useModifyEntity<"clients">>["mutateAsync"];
 }) {
-  await verifyNamesOnlyOwnerBeforeSave(source, device, isSeen, entryName, qc);
+  await verifyNamesOnlyOwnerBeforeSave(source, device, isSeen, evaluatedIp, entryName, qc);
   const baseline = configBaseline(statuses);
   const since = Date.now();
   try {
@@ -1032,6 +1110,7 @@ async function saveDeviceProfileChange({
 function ChangeProfile({
   device,
   isSeen,
+  evaluatedIp,
   p,
   clients,
   profiles,
@@ -1040,6 +1119,7 @@ function ChangeProfile({
 }: {
   device: SeenDevice;
   isSeen: boolean;
+  evaluatedIp: string | null;
   p: Protection;
   clients: ClientDef[];
   profiles: ProfileDef[];
@@ -1089,7 +1169,7 @@ function ChangeProfile({
 
   const entryName = entry.name ?? "";
   const { followMessage, doneMessage } = buildProfileSaveMessages(entryName, next);
-  const ownerFlags = clientOwnerSaveFlags(device, isSeen, p);
+  const ownerFlags = clientOwnerSaveFlags(device, isSeen, evaluatedIp);
   const submit = () => {
     void action
       .run({ doing: "Saving the profile…", done: doneMessage, failed: "The profile was not changed" }, () =>
@@ -1097,6 +1177,7 @@ function ChangeProfile({
           source: p.source,
           device,
           isSeen,
+          evaluatedIp,
           entryName,
           next,
           ownerFlags,
@@ -1166,11 +1247,12 @@ export function DevicePage() {
   const settings = useSettings();
   const seen = devices.data?.items.find((d) => d.key === deviceKey);
   const prot = useProtection(deviceKey);
+  const evaluatedIp = prot.data?.last_ip ?? null;
   // A device not in the retained log mirrors core's `identity`: a MAC key is its MAC, and a client
   // name carries every configured MAC of that entry so owner resolution, Why, and ChangeProfile see all of them.
   const device: SeenDevice = React.useMemo(
-    () => seen ?? buildUnseenDeviceIdentity(deviceKey, clients.data, prot.data?.configured),
-    [seen, deviceKey, clients.data, prot.data?.configured],
+    () => seen ?? buildUnseenDeviceIdentity(deviceKey, clients.data, prot.data?.configured, evaluatedIp),
+    [seen, deviceKey, clients.data, prot.data?.configured, evaluatedIp],
   );
   const coreReady = clients.data !== undefined && settings.data !== undefined && devices.data !== undefined;
   const coreFailed = clients.error ?? settings.error ?? devices.error ?? prot.error;
@@ -1235,13 +1317,16 @@ export function DevicePage() {
     if (!prot.data || !compiledClients) return { configured: undefined, inputs: null };
     const keyIp = parseIpExact(device.key);
     if (keyIp !== null) return { configured: prot.data.configured, inputs: { mac: null, ip: keyIp } };
-    if (!seen && prot.data.observed.length === 0) {
+    if (!seen && (prot.data.observed.length === 0 || prot.data.last_ip)) {
       const keyMac = normalizeMacKey(device.key);
       const namedIdx = keyMac === null ? compiledClients.indexByName.get(device.key) : undefined;
       const firstNamedMac = namedIdx !== undefined ? compiledClients.clients[namedIdx]?.macs?.[0] : undefined;
       return {
         configured: prot.data.configured,
-        inputs: { mac: keyMac ?? (firstNamedMac ? normalizeMac(firstNamedMac) : null), ip: null },
+        inputs: {
+          mac: keyMac ?? (firstNamedMac ? normalizeMac(firstNamedMac) : null),
+          ip: prot.data.last_ip ? parseIp(prot.data.last_ip) : null,
+        },
       };
     }
     if (
@@ -1346,6 +1431,7 @@ export function DevicePage() {
                   key={device.key}
                   device={device}
                   isSeen={Boolean(seen)}
+                  evaluatedIp={evaluatedIp}
                   p={p}
                   clients={clients.data ?? []}
                   profiles={profiles.data}

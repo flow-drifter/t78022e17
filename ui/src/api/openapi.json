@@ -13195,6 +13195,13 @@
           "device": {
             "type": "string"
           },
+          "last_ip": {
+            "description": "The canonical source IP evaluated for `configured` (from `device` when it is an IP, else\nthe newest retained address in `range`), if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "observed": {
             "description": "Newest first.",
             "items": {
@@ -21998,6 +22005,15 @@
             "required": false,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "`true` updates only `profile` from the request body, preserving the locked client's current\n`macs`, `source_ips`, `tags`, and `position` inside the save transaction.",
+            "in": "query",
+            "name": "profile_only",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           },
           {

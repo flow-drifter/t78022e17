@@ -119,7 +119,7 @@ export function parseIpExact(address: string): ParsedIp | null {
 /** Matches Rust `str::trim()` (`char::is_whitespace`, i.e. Unicode `White_Space`, including U+0085 and excluding U+FEFF). */
 const RUST_WHITE_SPACE_CHAR = /^\p{White_Space}$/u;
 
-function trimRustWhitespace(s: string): string {
+export function trimRustWhitespace(s: string): string {
   let start = 0;
   let end = s.length;
   while (start < end && RUST_WHITE_SPACE_CHAR.test(s.charAt(start))) start += 1;

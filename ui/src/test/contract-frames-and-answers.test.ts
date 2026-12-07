@@ -70,4 +70,21 @@ describe("the contract models core's events and answers (unit)", () => {
     expect(answerViolations("POST", "/instance/recovery", 202, noPhase)).toEqual([expect.stringMatching(/answer\.phase: required/)]);
     expect(answerViolations("POST", "/instance/recovery", 409, { error: { code: "busy", message: "" } })).toEqual([]);
   });
+
+  it("matches core's for_device char count, for_mac syntax, and profile_only flag on PUT /clients/{id}", () => {
+    const body = { name: "lan", macs: [], source_ips: ["192.168.1.0/24"], profile: null, tags: [] };
+    const cjk86 = "界".repeat(86);
+    expect(new TextEncoder().encode(cjk86).length).toBeGreaterThan(256);
+    expect(contractViolations("PUT", "/clients/lan", new URLSearchParams({ for_device: cjk86, profile_only: "true" }), body)).toEqual([]);
+    expect(contractViolations("PUT", "/clients/lan", new URLSearchParams({ for_device: "a".repeat(257) }), body)).toEqual([
+      expect.stringMatching(/400 for_device: 1 to 256 printable characters/),
+    ]);
+    expect(contractViolations("PUT", "/clients/lan", new URLSearchParams({ for_mac: " 02-aa:bb-cc:dd:ee " }), body)).toEqual([]);
+    expect(contractViolations("PUT", "/clients/lan", new URLSearchParams({ for_mac: "aabbccddeeff" }), body)).toEqual([
+      expect.stringMatching(/400 for_mac: a MAC address/),
+    ]);
+    expect(contractViolations("PUT", "/clients/lan", new URLSearchParams({ for_mac: "aabb.ccdd.eeff" }), body)).toEqual([
+      expect.stringMatching(/400 for_mac: a MAC address/),
+    ]);
+  });
 });

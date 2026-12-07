@@ -975,9 +975,11 @@ describe("the record's page", () => {
     const v1 = renderApp(`/queries/${recordId(2)}`);
     const why1 = await panel("Why this profile");
     const now1 = (await within(why1).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(now1).toHaveTextContent(
-      `${record.profile}, through the client entry ${record.device} (its source range ${record.source_addr}/32 holds the address) — unless the device's MAC (not held by the record) is now listed on another client entry such as other-tablet (profile default)`,
-    );
+    await waitFor(() => {
+      expect(now1).toHaveTextContent(
+        `${record.profile}, through the client entry ${record.device} (its source range ${record.source_addr}/32 holds the address) — unless the device's MAC (not held by the record) is now listed on another client entry such as other-tablet (profile default)`,
+      );
+    }, T);
     v1.unmount();
 
     // 2) Range still wins by IP as names-only with no default, while another configured MAC client assigns `record.profile`:
@@ -1001,9 +1003,11 @@ describe("the record's page", () => {
     renderApp(`/queries/${recordId(2)}`);
     const why2 = await panel("Why this profile");
     const now2 = (await within(why2).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(now2).toHaveTextContent(
-      `No profile by source range (no matching client entry supplies a profile on this path, and no default profile is set), unless the device's MAC (not held by the record) is now listed on another client entry such as other-tablet (profile ${record.profile}).`,
-    );
+    await waitFor(() => {
+      expect(now2).toHaveTextContent(
+        `No profile by source range (no matching client entry supplies a profile on this path, and no default profile is set), unless the device's MAC (not held by the record) is now listed on another client entry such as other-tablet (profile ${record.profile}).`,
+      );
+    }, T);
     expect(now2).not.toHaveTextContent("No profile: the edge refuses queries from this source.");
     expect(why2).not.toHaveTextContent("This differs from the profile applied then.");
   });
@@ -1025,9 +1029,11 @@ describe("the record's page", () => {
     renderApp(`/queries/${recordId(2)}`);
     const why = await panel("Why this profile");
     const now = (await within(why).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(now).toHaveTextContent(
-      `Depends on the device's MAC, which the record does not hold: ${record.device} lists both MACs and a source range covering this address, so a MAC match would give profile ${record.profile} while a range match would now give profile default (through newer-sub).`,
-    );
+    await waitFor(() => {
+      expect(now).toHaveTextContent(
+        `Depends on the device's MAC, which the record does not hold: ${record.device} lists both MACs and a source range covering this address, so a MAC match would give profile ${record.profile} while a range match would now give profile default (through newer-sub).`,
+      );
+    }, T);
     expect(why).not.toHaveTextContent("This differs from the profile applied then.");
   });
 
@@ -1065,17 +1071,26 @@ describe("the record's page", () => {
       const why = await panel("Why this profile");
       const now = (await within(why).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
       await within(why).findByText(/a client entry of that name exists now/, undefined, T);
-      const passedText = within(why).queryByRole("list", { name: "Client entries passed over" })?.textContent ?? "";
       if (mode === "same") {
-        expect(now).toHaveTextContent(record.profile);
-        expect(now).toHaveTextContent(`through either client entry ${record.device} (by MAC) or client entry newer`);
+        await waitFor(() => {
+          expect(now).toHaveTextContent(record.profile);
+          expect(now).toHaveTextContent(`through either client entry ${record.device} (by MAC) or client entry newer`);
+        }, T);
         expect(now.textContent).not.toContain(", through the client entry newer (");
         expect(why).not.toHaveTextContent("This differs from the profile applied then.");
       } else if (mode === "different") {
-        expect(now).toHaveTextContent(`a MAC match would give profile ${record.profile} while a range match would now give the default profile (default).`);
+        await waitFor(
+          () => expect(now).toHaveTextContent(`a MAC match would give profile ${record.profile} while a range match would now give the default profile (default).`),
+          T,
+        );
+        const passedText = within(why).queryByRole("list", { name: "Client entries passed over" })?.textContent ?? "";
         expect(passedText).not.toContain("which does not admit it");
       } else {
-        expect(now).toHaveTextContent(`admits some of the MACs of the client entry ${record.device}, not all.`);
+        await waitFor(
+          () => expect(now).toHaveTextContent(`admits some of the MACs of the client entry ${record.device}, not all.`),
+          T,
+        );
+        const passedText = within(why).queryByRole("list", { name: "Client entries passed over" })?.textContent ?? "";
         expect(now.textContent).not.toContain("some of the MACs of the client entry newer");
         expect(passedText).not.toContain("which does not admit it");
       }
@@ -1109,9 +1124,11 @@ describe("the record's page", () => {
     const vRemoved = renderApp(`/queries/${recordId(2)}`);
     const whyRemoved = await panel("Why this profile");
     const nowRemoved = (await within(whyRemoved).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowRemoved).toHaveTextContent(
-      `The record does not include the device's MAC. Its MAC could match another client entry such as mac-owner, giving profile vip through range-supplier.`,
-    );
+    await waitFor(() => {
+      expect(nowRemoved).toHaveTextContent(
+        `The record does not include the device's MAC. Its MAC could match another client entry such as mac-owner, giving profile vip through range-supplier.`,
+      );
+    }, T);
     expect(nowRemoved.textContent).not.toContain("match another client entry such as range-supplier");
     expect(within(whyRemoved).queryByRole("list", { name: "Client entries passed over" })).toBeNull();
     expect(whyRemoved.textContent).not.toContain("does not admit");
@@ -1134,7 +1151,7 @@ describe("the record's page", () => {
     const vCurrent = renderApp(`/queries/${recordId(2)}`);
     const whyCurrent = await panel("Why this profile");
     const nowCurrent = (await within(whyCurrent).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowCurrent).toHaveTextContent(`listed on another client entry such as mac-owner, giving profile vip through ${record.device}`);
+    await waitFor(() => expect(nowCurrent).toHaveTextContent(`listed on another client entry such as mac-owner, giving profile vip through ${record.device}`), T);
     const passedCurrent = within(whyCurrent).getByRole("list", { name: "Client entries passed over" });
     expect(passedCurrent).toHaveTextContent(`${record.device} sets the profile vip, which does not admit this address without a matching MAC.`);
     expect(passedCurrent.textContent).not.toContain("which does not admit it.");
@@ -1152,7 +1169,7 @@ describe("the record's page", () => {
     const vShadowed = renderApp(`/queries/${recordId(2)}`);
     const whyShadowed = await panel("Why this profile");
     const nowShadowed = (await within(whyShadowed).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowShadowed).toHaveTextContent(`through client entry ${record.device}`);
+    await waitFor(() => expect(nowShadowed).toHaveTextContent(`through client entry ${record.device}`), T);
     expect(nowShadowed).not.toHaveTextContent("no longer matches this address");
     vShadowed.unmount();
 
@@ -1173,7 +1190,7 @@ describe("the record's page", () => {
     const vSame = renderApp(`/queries/${recordId(2)}`);
     const whySame = await panel("Why this profile");
     const nowSame = (await within(whySame).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowSame).toHaveTextContent("default, the default profile");
+    await waitFor(() => expect(nowSame).toHaveTextContent("default, the default profile"), T);
     const passedSame = within(whySame).getByRole("list", { name: "Client entries passed over" });
     expect(passedSame).toHaveTextContent(`${record.device} sets the profile vip, which does not admit this address without a matching MAC.`);
     expect(passedSame.textContent).not.toContain("which does not admit it.");
@@ -1210,10 +1227,12 @@ describe("the record's page", () => {
     const vMoved = renderApp(`/queries/${recordId(2)}`);
     const whyMoved = await panel("Why this profile");
     const nowMoved = (await within(whyMoved).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowMoved).toHaveTextContent(`other-prof, through the client entry ${record.device} (it lists the device's MAC)`);
-    expect(nowMoved).toHaveTextContent(
-      `or, if the record was historically named by a source range without that MAC, profile ${record.profile} through client entry local (its source range ${cidr24} holds the address)`,
-    );
+    await waitFor(() => {
+      expect(nowMoved).toHaveTextContent(`other-prof, through the client entry ${record.device} (it lists the device's MAC)`);
+      expect(nowMoved).toHaveTextContent(
+        `or, if the record was historically named by a source range without that MAC, profile ${record.profile} through client entry local (its source range ${cidr24} holds the address)`,
+      );
+    }, T);
     expect(whyMoved).not.toHaveTextContent("This differs from the profile applied then.");
     vMoved.unmount();
 
@@ -1235,7 +1254,7 @@ describe("the record's page", () => {
     const vBypassRemoved = renderApp(`/queries/${recordId(2)}`);
     const whyBypassRemoved = await panel("Why this profile");
     const nowBypassRemoved = (await within(whyBypassRemoved).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowBypassRemoved).toHaveTextContent("match another client entry such as mac-owner, giving profile allow-a through lan.");
+    await waitFor(() => expect(nowBypassRemoved).toHaveTextContent("match another client entry such as mac-owner, giving profile allow-a through lan."), T);
     expect(within(whyBypassRemoved).queryByRole("list", { name: "Client entries passed over" })).toBeNull();
     vBypassRemoved.unmount();
 
@@ -1399,8 +1418,10 @@ describe("the record's page", () => {
     const vShadowMacB = renderApp(`/queries/${recordId(2)}`);
     const whyShadowMacB = await panel("Why this profile");
     const nowShadowMacB = (await within(whyShadowMacB).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowShadowMacB).toHaveTextContent("a MAC match would give profile other-prof while a range match would now give profile third-prof (through newer32).");
-    expect(nowShadowMacB).toHaveTextContent(`If the device's MAC is instead listed on another client entry such as other-b (profile ${record.profile}).`);
+    await waitFor(() => {
+      expect(nowShadowMacB).toHaveTextContent("a MAC match would give profile other-prof while a range match would now give profile third-prof (through newer32).");
+      expect(nowShadowMacB).toHaveTextContent(`If the device's MAC is instead listed on another client entry such as other-b (profile ${record.profile}).`);
+    }, T);
     expect(whyShadowMacB).not.toHaveTextContent("This differs from the profile applied then.");
     vShadowMacB.unmount();
 
@@ -1422,8 +1443,10 @@ describe("the record's page", () => {
     const vShadowOwnerSup = renderApp(`/queries/${recordId(2)}`);
     const whyShadowOwnerSup = await panel("Why this profile");
     const nowShadowOwnerSup = (await within(whyShadowOwnerSup).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowShadowOwnerSup).toHaveTextContent("a MAC match would give profile other-prof while a range match would now give profile third-prof (through mid24).");
-    expect(nowShadowOwnerSup).toHaveTextContent(`listed on another client entry such as mac-owner, giving profile ${record.profile} through newer32.`);
+    await waitFor(() => {
+      expect(nowShadowOwnerSup).toHaveTextContent("a MAC match would give profile other-prof while a range match would now give profile third-prof (through mid24).");
+      expect(nowShadowOwnerSup).toHaveTextContent(`listed on another client entry such as mac-owner, giving profile ${record.profile} through newer32.`);
+    }, T);
     expect(whyShadowOwnerSup).not.toHaveTextContent("This differs from the profile applied then.");
     vShadowOwnerSup.unmount();
 
@@ -1445,9 +1468,11 @@ describe("the record's page", () => {
     const vPartialB = renderApp(`/queries/${recordId(2)}`);
     const whyPartialB = await panel("Why this profile");
     const nowPartialB = (await within(whyPartialB).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowPartialB).toHaveTextContent(`admits some of the MACs of the client entry ${record.device}, not all.`);
-    expect(nowPartialB).toHaveTextContent("it now gets profile third-prof through client entry local");
-    expect(nowPartialB).toHaveTextContent(`If the device's MAC is instead listed on another client entry such as other-b (profile ${record.profile}).`);
+    await waitFor(() => {
+      expect(nowPartialB).toHaveTextContent(`admits some of the MACs of the client entry ${record.device}, not all.`);
+      expect(nowPartialB).toHaveTextContent("it now gets profile third-prof through client entry local");
+      expect(nowPartialB).toHaveTextContent(`If the device's MAC is instead listed on another client entry such as other-b (profile ${record.profile}).`);
+    }, T);
     expect(whyPartialB).not.toHaveTextContent("This differs from the profile applied then.");
     vPartialB.unmount();
 
@@ -1469,7 +1494,7 @@ describe("the record's page", () => {
     const vDefiniteDiff = renderApp(`/queries/${recordId(2)}`);
     const whyDefiniteDiff = await panel("Why this profile");
     await within(whyDefiniteDiff).findByText("By the client list now", { selector: "dt" }, T);
-    expect(whyDefiniteDiff).toHaveTextContent("This differs from the profile applied then.");
+    await waitFor(() => expect(whyDefiniteDiff).toHaveTextContent("This differs from the profile applied then."), T);
     vDefiniteDiff.unmount();
 
     //    7b) Genuine uncertainty control: the MAC-restricted fallback profile IS `record.profile`, so difference notice is suppressed.
@@ -1489,7 +1514,7 @@ describe("the record's page", () => {
     const vUncertainMatch = renderApp(`/queries/${recordId(2)}`);
     const whyUncertainMatch = await panel("Why this profile");
     const nowUncertainMatch = (await within(whyUncertainMatch).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowUncertainMatch).toHaveTextContent(`admits an unconfigured MAC`);
+    await waitFor(() => expect(nowUncertainMatch).toHaveTextContent(`admits an unconfigured MAC`), T);
     expect(whyUncertainMatch).not.toHaveTextContent("This differs from the profile applied then.");
     vUncertainMatch.unmount();
   });
@@ -1503,7 +1528,7 @@ describe("the record's page", () => {
     const vMacOnly = renderApp(`/queries/${recordId(2)}`);
     const whyMac = await panel("Why this profile");
     const nowMac = (await within(whyMac).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowMac).toHaveTextContent(/no matching client entry supplies a profile on this path/);
+    await waitFor(() => expect(nowMac).toHaveTextContent(/no matching client entry supplies a profile on this path/), T);
     expect(nowMac).not.toHaveTextContent(/otherwise no client entry names it/);
     const passedMac = within(whyMac).getByRole("list", { name: "Client entries passed over" });
     expect(passedMac).toHaveTextContent(`${record.device} matches only if the device carries its MAC, and sets no profile.`);
@@ -1515,8 +1540,10 @@ describe("the record's page", () => {
     renderApp(`/queries/${recordId(2)}`);
     const whyRange = await panel("Why this profile");
     const nowRange = (await within(whyRange).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowRange).toHaveTextContent(/no matching client entry supplies a profile on this path/);
-    expect(within(whyRange).getByRole("list", { name: "Client entries passed over" })).toHaveTextContent(`${record.device} sets no profile.`);
+    await waitFor(() => {
+      expect(nowRange).toHaveTextContent(/no matching client entry supplies a profile on this path/);
+      expect(within(whyRange).getByRole("list", { name: "Client entries passed over" })).toHaveTextContent(`${record.device} sets no profile.`);
+    }, T);
   });
 
   it("a different profile now is said as a difference with its possible causes, not as a change", async () => {
@@ -1525,9 +1552,11 @@ describe("the record's page", () => {
     renderApp(`/queries/${recordId(2)}`);
     const why = await panel("Why this profile");
     const now = (await within(why).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(now).toHaveTextContent(/the default profile, because no matching client entry supplies a profile on this path/);
-    expect(within(why).getByText(/This differs from the profile applied then\. That does not have to be a change/)).toBeInTheDocument();
-    expect(within(why).getByText(/no client entry has that name now/)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(now).toHaveTextContent(/the default profile, because no matching client entry supplies a profile on this path/);
+      expect(within(why).getByText(/This differs from the profile applied then\. That does not have to be a change/)).toBeInTheDocument();
+      expect(within(why).getByText(/no client entry has that name now/)).toBeInTheDocument();
+    }, T);
   });
 
   it.each([true, false])("allows a current MAC owner to name a source whose former client was removed (default set: %s)", async (hasDefault) => {
@@ -1540,7 +1569,7 @@ describe("the record's page", () => {
     renderApp(`/queries/${recordId(2)}`);
     const why = await panel("Why this profile");
     const now = (await within(why).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(now).toHaveTextContent(hasDefault ? "the default profile" : "the edge refuses queries");
+    await waitFor(() => expect(now).toHaveTextContent(hasDefault ? "the default profile" : "the edge refuses queries"), T);
     expect(now).not.toHaveTextContent(/no client entry names (it|this source)/i);
   });
 
@@ -1593,11 +1622,13 @@ describe("the record's page", () => {
     const vA = renderApp(`/queries/${recordId(2)}`);
     const whyA = await panel("Why this profile");
     const nowA = (await within(whyA).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowA).toHaveTextContent(`the profile allow-a admits some of the MACs of the client entry ${record.device}, not all.`);
-    expect(nowA).toHaveTextContent(
-      `Another MAC of ${record.device}, or a source-range match without ${record.device}'s MAC, gets profile ${record.profile} through client entry newer (its source range ${cidr32} holds the address).`,
-    );
-    expect(nowA).toHaveTextContent("listed on another client entry such as other1 (profile prof-r) or other2 (profile prof-s).");
+    await waitFor(() => {
+      expect(nowA).toHaveTextContent(`the profile allow-a admits some of the MACs of the client entry ${record.device}, not all.`);
+      expect(nowA).toHaveTextContent(
+        `Another MAC of ${record.device}, or a source-range match without ${record.device}'s MAC, gets profile ${record.profile} through client entry newer (its source range ${cidr32} holds the address).`,
+      );
+      expect(nowA).toHaveTextContent("listed on another client entry such as other1 (profile prof-r) or other2 (profile prof-s).");
+    }, T);
     expect(whyA).not.toHaveTextContent("This differs from the profile applied then.");
     vA.unmount();
 
@@ -1621,14 +1652,16 @@ describe("the record's page", () => {
     const vB1 = renderApp(`/queries/${recordId(2)}`);
     const whyB1 = await panel("Why this profile");
     const nowB1 = (await within(whyB1).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowB1).toHaveTextContent("the profile allow-u admits a MAC address that is not listed on another client entry.");
-    expect(nowB1).toHaveTextContent(
-      `On the source-range path, an admitted unconfigured MAC gets profile allow-u through client entry newer (its source range ${cidr32} holds the address); otherwise it gets the default profile (default).`,
-    );
-    expect(nowB1).toHaveTextContent(
-      `If the device carries ${record.device}'s MAC, it gets profile prof-q through client entry ${record.device} (by MAC).`,
-    );
-    expect(nowB1).toHaveTextContent(`other2 (profile ${record.profile}) or other1 (profile prof-r).`);
+    await waitFor(() => {
+      expect(nowB1).toHaveTextContent("the profile allow-u admits a MAC address that is not listed on another client entry.");
+      expect(nowB1).toHaveTextContent(
+        `On the source-range path, an admitted unconfigured MAC gets profile allow-u through client entry newer (its source range ${cidr32} holds the address); otherwise it gets the default profile (default).`,
+      );
+      expect(nowB1).toHaveTextContent(
+        `If the device carries ${record.device}'s MAC, it gets profile prof-q through client entry ${record.device} (by MAC).`,
+      );
+      expect(nowB1).toHaveTextContent(`other2 (profile ${record.profile}) or other1 (profile prof-r).`);
+    }, T);
     expect(whyB1).not.toHaveTextContent("This differs from the profile applied then.");
     vB1.unmount();
 
@@ -1651,13 +1684,15 @@ describe("the record's page", () => {
     const vB2 = renderApp(`/queries/${recordId(2)}`);
     const whyB2 = await panel("Why this profile");
     const nowB2 = (await within(whyB2).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowB2).toHaveTextContent(`the profile allow-a admits some of the MACs of the client entry ${record.device}, not all.`);
-    expect(nowB2).toHaveTextContent(`Another MAC of ${record.device} gets the default profile (default).`);
-    expect(nowB2).toHaveTextContent(
-      `If the record matched by source range without ${record.device}'s MAC, an admitted unconfigured MAC gets profile allow-u through client entry newer (its source range ${cidr32} holds the address); otherwise it gets the default profile (default).`,
-    );
-    expect(nowB2).toHaveTextContent("other1 (profile prof-r) or other2 (profile prof-s).");
-    expect(whyB2).toHaveTextContent("This differs from the profile applied then.");
+    await waitFor(() => {
+      expect(nowB2).toHaveTextContent(`the profile allow-a admits some of the MACs of the client entry ${record.device}, not all.`);
+      expect(nowB2).toHaveTextContent(`Another MAC of ${record.device} gets the default profile (default).`);
+      expect(nowB2).toHaveTextContent(
+        `If the record matched by source range without ${record.device}'s MAC, an admitted unconfigured MAC gets profile allow-u through client entry newer (its source range ${cidr32} holds the address); otherwise it gets the default profile (default).`,
+      );
+      expect(nowB2).toHaveTextContent("other1 (profile prof-r) or other2 (profile prof-s).");
+      expect(whyB2).toHaveTextContent("This differs from the profile applied then.");
+    }, T);
     vB2.unmount();
 
     // Large fleet bounded rendering: 10 distinct configured MAC alternatives where the last matches `record.profile`:
@@ -1687,8 +1722,10 @@ describe("the record's page", () => {
     const vFleet = renderApp(`/queries/${recordId(2)}`);
     const whyFleet = await panel("Why this profile");
     const nowFleet = (await within(whyFleet).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowFleet).toHaveTextContent(`fleet-match (profile ${record.profile})`);
-    expect(nowFleet).toHaveTextContent("or 6 more configured MAC alternatives");
+    await waitFor(() => {
+      expect(nowFleet).toHaveTextContent(`fleet-match (profile ${record.profile})`);
+      expect(nowFleet).toHaveTextContent("or 6 more configured MAC alternatives");
+    }, T);
     expect(nowFleet.textContent).not.toContain("fleet-c-8");
     expect(whyFleet).not.toHaveTextContent("This differs from the profile applied then.");
     vFleet.unmount();
@@ -1733,10 +1770,12 @@ describe("the record's page", () => {
     const vFull = renderApp(`/queries/${recordId(2)}`);
     const whyFull = await panel("Why this profile");
     const nowFull = (await within(whyFull).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowFull).toHaveTextContent(`other-prof, through the client entry ${record.device} (it lists the device's MAC)`);
-    expect(nowFull).toHaveTextContent(
-      `an admitted unconfigured MAC gets profile prof-x through client entry narrow (its source range ${cidr32} holds the address) or profile ${record.profile} through client entry broad (its source range ${cidr24} holds the address); otherwise the default profile (default)`,
-    );
+    await waitFor(() => {
+      expect(nowFull).toHaveTextContent(`other-prof, through the client entry ${record.device} (it lists the device's MAC)`);
+      expect(nowFull).toHaveTextContent(
+        `an admitted unconfigured MAC gets profile prof-x through client entry narrow (its source range ${cidr32} holds the address) or profile ${record.profile} through client entry broad (its source range ${cidr24} holds the address); otherwise the default profile (default)`,
+      );
+    }, T);
     expect(whyFull).not.toHaveTextContent("This differs from the profile applied then.");
     vFull.unmount();
 
@@ -1757,11 +1796,13 @@ describe("the record's page", () => {
     const vPartial = renderApp(`/queries/${recordId(2)}`);
     const whyPartial = await panel("Why this profile");
     const nowPartial = (await within(whyPartial).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowPartial).toHaveTextContent(`the profile allow-a admits some of the MACs of the client entry ${record.device}, not all.`);
-    expect(nowPartial).toHaveTextContent(`Another MAC of ${record.device} gets the default profile (default).`);
-    expect(nowPartial).toHaveTextContent(
-      `an admitted unconfigured MAC gets profile prof-x through client entry narrow (its source range ${cidr32} holds the address) or profile ${record.profile} through client entry broad (its source range ${cidr24} holds the address); otherwise the default profile (default)`,
-    );
+    await waitFor(() => {
+      expect(nowPartial).toHaveTextContent(`the profile allow-a admits some of the MACs of the client entry ${record.device}, not all.`);
+      expect(nowPartial).toHaveTextContent(`Another MAC of ${record.device} gets the default profile (default).`);
+      expect(nowPartial).toHaveTextContent(
+        `an admitted unconfigured MAC gets profile prof-x through client entry narrow (its source range ${cidr32} holds the address) or profile ${record.profile} through client entry broad (its source range ${cidr24} holds the address); otherwise the default profile (default)`,
+      );
+    }, T);
     expect(whyPartial).not.toHaveTextContent("This differs from the profile applied then.");
     vPartial.unmount();
 
@@ -1790,9 +1831,11 @@ describe("the record's page", () => {
       const vRef = renderApp(`/queries/${recordId(2)}`);
       const whyRef = await panel("Why this profile");
       const nowRef = (await within(whyRef).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-      expect(nowRef).toHaveTextContent(
-        `an admitted unconfigured MAC gets profile prof-x through client entry narrow (its source range ${cidr32} holds the address) or profile ${record.profile} through client entry broad (its source range ${cidr24} holds the address); otherwise no profile (refused)`,
-      );
+      await waitFor(() => {
+        expect(nowRef).toHaveTextContent(
+          `an admitted unconfigured MAC gets profile prof-x through client entry narrow (its source range ${cidr32} holds the address) or profile ${record.profile} through client entry broad (its source range ${cidr24} holds the address); otherwise no profile (refused)`,
+        );
+      }, T);
       if (withOther) {
         expect(nowRef).toHaveTextContent("listed on another client entry such as other1 (profile prof-r).");
       }
@@ -1847,8 +1890,10 @@ describe("the record's page", () => {
     const vMany = renderApp(`/queries/${recordId(2)}`);
     const whyMany = await panel("Why this profile");
     const nowMany = (await within(whyMany).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowMany).toHaveTextContent(`profile ${record.profile} through client entry rng-applied (its source range ${nestedCidr(27)} holds the address)`);
-    expect(nowMany).toHaveTextContent("or 2 more; otherwise the default profile (default)");
+    await waitFor(() => {
+      expect(nowMany).toHaveTextContent(`profile ${record.profile} through client entry rng-applied (its source range ${nestedCidr(27)} holds the address)`);
+      expect(nowMany).toHaveTextContent("or 2 more; otherwise the default profile (default)");
+    }, T);
     expect(nowMany.textContent).not.toContain("rng-4");
     expect(whyMany).not.toHaveTextContent("This differs from the profile applied then.");
     vMany.unmount();
@@ -1886,9 +1931,11 @@ describe("the record's page", () => {
     const vRefusal = renderApp(`/queries/${recordId(2)}`);
     const whyRefusal = await panel("Why this profile");
     const nowRefusal = (await within(whyRefusal).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowRefusal).toHaveTextContent(`the profile ${record.profile} admits some of the MACs of the client entry ${record.device}, not all.`);
-    expect(nowRefusal).toHaveTextContent(`Another MAC of ${record.device} gets profile prof-b through client entry range-b (its source range ${cidr24} holds the address).`);
-    expect(nowRefusal).toHaveTextContent("If the record was historically named by a source range without that MAC, it now gets no profile (refused).");
+    await waitFor(() => {
+      expect(nowRefusal).toHaveTextContent(`the profile ${record.profile} admits some of the MACs of the client entry ${record.device}, not all.`);
+      expect(nowRefusal).toHaveTextContent(`Another MAC of ${record.device} gets profile prof-b through client entry range-b (its source range ${cidr24} holds the address).`);
+      expect(nowRefusal).toHaveTextContent("If the record was historically named by a source range without that MAC, it now gets no profile (refused).");
+    }, T);
     expect(whyRefusal).not.toHaveTextContent("This differs from the profile applied then.");
     vRefusal.unmount();
 
@@ -1907,7 +1954,7 @@ describe("the record's page", () => {
     const vOverlap = renderApp(`/queries/${recordId(2)}`);
     const whyOverlap = await panel("Why this profile");
     const nowOverlap = (await within(whyOverlap).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowOverlap).toHaveTextContent(`Another MAC of ${record.device} gets no profile (refused).`);
+    await waitFor(() => expect(nowOverlap).toHaveTextContent(`Another MAC of ${record.device} gets no profile (refused).`), T);
     expect(nowOverlap.textContent).not.toContain("historically named by a source range without that MAC");
     vOverlap.unmount();
 
@@ -1953,9 +2000,11 @@ describe("the record's page", () => {
     const vBounded = renderApp(`/queries/${recordId(2)}`);
     const whyBounded = await panel("Why this profile");
     const nowBounded = (await within(whyBounded).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowBounded).toHaveTextContent(`profile ${record.profile} through client entry br-applied`);
-    expect(nowBounded).toHaveTextContent("or 2 more.");
-    expect(nowBounded).toHaveTextContent("If the record was historically named by a source range without that MAC, it now gets no profile (refused).");
+    await waitFor(() => {
+      expect(nowBounded).toHaveTextContent(`profile ${record.profile} through client entry br-applied`);
+      expect(nowBounded).toHaveTextContent("or 2 more.");
+      expect(nowBounded).toHaveTextContent("If the record was historically named by a source range without that MAC, it now gets no profile (refused).");
+    }, T);
     expect(nowBounded.textContent).not.toContain("br-4");
     expect(whyBounded).not.toHaveTextContent("This differs from the profile applied then.");
     vBounded.unmount();
@@ -1980,7 +2029,7 @@ describe("the record's page", () => {
     const vExplicit = renderApp(`/queries/${recordId(2)}`);
     const whyExplicit = await panel("Why this profile");
     const nowExplicit = (await within(whyExplicit).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowExplicit).toHaveTextContent(`prof-b, through the client entry range-b (its source range ${cidr24} holds the address)`);
+    await waitFor(() => expect(nowExplicit).toHaveTextContent(`prof-b, through the client entry range-b (its source range ${cidr24} holds the address)`), T);
     expect(nowExplicit.textContent).not.toContain("historically named");
     expect(whyExplicit).toHaveTextContent("This differs from the profile applied then.");
     expect(whyExplicit).not.toHaveTextContent(/record does not hold the device.s MAC/);
@@ -2009,7 +2058,7 @@ describe("the record's page", () => {
     const vExplicitNamesOnly = renderApp(`/queries/${recordId(2)}`);
     const whyExplicitNamesOnly = await panel("Why this profile");
     const nowExplicitNamesOnly = (await within(whyExplicitNamesOnly).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowExplicitNamesOnly).toHaveTextContent(`house-prof, through the client entry house (its source range ${cidr24} holds the address)`);
+    await waitFor(() => expect(nowExplicitNamesOnly).toHaveTextContent(`house-prof, through the client entry house (its source range ${cidr24} holds the address)`), T);
     expect(nowExplicitNamesOnly.textContent).not.toContain("historically named");
     const passedExplicitNamesOnly = await within(whyExplicitNamesOnly).findByRole("list", { name: "Client entries passed over" }, T);
     expect(passedExplicitNamesOnly).toHaveTextContent("nursery sets no profile.");
@@ -2057,8 +2106,10 @@ describe("the record's page", () => {
     const vEightOverlap = renderApp(`/queries/${recordId(2)}`);
     const whyEightOverlap = await panel("Why this profile");
     const nowEightOverlap = (await within(whyEightOverlap).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowEightOverlap).toHaveTextContent(`profile ${record.profile} through client entry er-applied`);
-    expect(nowEightOverlap).toHaveTextContent("3 more alternatives, or no profile (refused).");
+    await waitFor(() => {
+      expect(nowEightOverlap).toHaveTextContent(`profile ${record.profile} through client entry er-applied`);
+      expect(nowEightOverlap).toHaveTextContent("3 more alternatives, or no profile (refused).");
+    }, T);
     expect(nowEightOverlap.textContent).not.toContain("er-2");
     expect(nowEightOverlap.textContent).not.toContain("historically named by a source range without that MAC");
     expect(whyEightOverlap).not.toHaveTextContent("This differs from the profile applied then.");
@@ -2094,8 +2145,10 @@ describe("the record's page", () => {
     const vEightIdx3 = renderApp(`/queries/${recordId(2)}`);
     const whyEightIdx3 = await panel("Why this profile");
     const nowEightIdx3 = (await within(whyEightIdx3).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowEightIdx3).toHaveTextContent(`profile ${record.profile} through client entry er-applied-idx3`);
-    expect(nowEightIdx3).toHaveTextContent("3 more alternatives, or no profile (refused).");
+    await waitFor(() => {
+      expect(nowEightIdx3).toHaveTextContent(`profile ${record.profile} through client entry er-applied-idx3`);
+      expect(nowEightIdx3).toHaveTextContent("3 more alternatives, or no profile (refused).");
+    }, T);
     expect(whyEightIdx3).not.toHaveTextContent("This differs from the profile applied then.");
     vEightIdx3.unmount();
 
@@ -2111,10 +2164,12 @@ describe("the record's page", () => {
     const vEightNoOverlap = renderApp(`/queries/${recordId(2)}`);
     const whyEightNoOverlap = await panel("Why this profile");
     const nowEightNoOverlap = (await within(whyEightNoOverlap).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowEightNoOverlap).toHaveTextContent(`profile ${record.profile} through client entry er-applied`);
-    expect(nowEightNoOverlap).toHaveTextContent("3 more alternatives, or no profile (refused).");
-    expect(nowEightNoOverlap).toHaveTextContent("If the record was historically named by a source range without that MAC, it depends on the device's MAC");
-    expect(nowEightNoOverlap).toHaveTextContent("the default profile (unconf-def) admits an unconfigured MAC; otherwise no profile (refused)");
+    await waitFor(() => {
+      expect(nowEightNoOverlap).toHaveTextContent(`profile ${record.profile} through client entry er-applied`);
+      expect(nowEightNoOverlap).toHaveTextContent("3 more alternatives, or no profile (refused).");
+      expect(nowEightNoOverlap).toHaveTextContent("If the record was historically named by a source range without that MAC, it depends on the device's MAC");
+      expect(nowEightNoOverlap).toHaveTextContent("the default profile (unconf-def) admits an unconfigured MAC; otherwise no profile (refused)");
+    }, T);
     vEightNoOverlap.unmount();
 
     // 6d) Explicit-MAC control carrying the 8th (refusing) MAC resolves concretely to refusal.
@@ -2128,7 +2183,7 @@ describe("the record's page", () => {
     const vEightExplicitRefuse = renderApp(`/queries/${recordId(2)}`);
     const whyEightExplicitRefuse = await panel("Why this profile");
     const nowEightExplicitRefuse = (await within(whyEightExplicitRefuse).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowEightExplicitRefuse).toHaveTextContent("No profile: the edge refuses queries from this source.");
+    await waitFor(() => expect(nowEightExplicitRefuse).toHaveTextContent("No profile: the edge refuses queries from this source."), T);
     expect(nowEightExplicitRefuse.textContent).not.toContain("historically named");
     expect(whyEightExplicitRefuse).toHaveTextContent("This differs from the profile applied then.");
     vEightExplicitRefuse.unmount();
@@ -2160,12 +2215,16 @@ describe("the record's page", () => {
     const vMacRange = renderApp(`/queries/${recordId(2)}`);
     const whyMacRange = await panel("Why this profile");
     const nowMacRange = (await within(whyMacRange).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowMacRange).toHaveTextContent(`profile macs-only`);
-    expect(nowMacRange).toHaveTextContent("no profile (refused)");
+    await waitFor(() => {
+      expect(nowMacRange).toHaveTextContent(`profile macs-only`);
+      expect(nowMacRange).toHaveTextContent("no profile (refused)");
+    }, T);
     vMacRange.unmount();
 
-    // 2) MAC-only control (`source_ips: []`): resolves concretely to `macs-only` on the MAC path without claiming refusal via range.
+    // 2) Definite-MAC control (explicit logged MAC `mac1`, `source_ips: []`): resolves concretely to
+    //    `macs-only` on the MAC path without claiming refusal via range.
     mockApi([
+      { method: "GET", path: `/logs/${recordId(2)}`, body: { ...recordDetail(2), device: mac1 } },
       { method: "GET", path: "/settings", body: noDefault },
       { method: "GET", path: "/profiles", body: page([stock, { ...stock, id: record.profile, name: "Applied" }, macsOnly]) },
       { method: "GET", path: "/networks", body: page(nets) },
@@ -2178,7 +2237,12 @@ describe("the record's page", () => {
     const vMacOnly = renderApp(`/queries/${recordId(2)}`);
     const whyMacOnly = await panel("Why this profile");
     const nowMacOnly = (await within(whyMacOnly).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowMacOnly).toHaveTextContent(`macs-only, through the client entry ${record.device}`);
+    await waitFor(
+      () => expect(nowMacOnly).toHaveTextContent(`macs-only, through the client entry ${record.device}`),
+      T,
+    );
+    expect(nowMacOnly.textContent).not.toContain("no profile (refused)");
+    expect(nowMacOnly.textContent).not.toContain("historically named");
     vMacOnly.unmount();
   });
 
@@ -2322,7 +2386,9 @@ describe("the record's page", () => {
       mkClient("broad", [], ["10.0.0.0/24"], "closed", 2),
     ];
     const unconditionalRes = chooseProfile({ device: "room", address: "10.0.0.5" }, unconditionalClients, bypassProfs, null, bypassNets);
-    expect(unconditionalRes.passedOver.find((p) => p.entry === "broad")?.conditionalOnMac).toBeFalsy();
+    const broadDenial = unconditionalRes.passedOver.find((p) => p.entry === "broad");
+    expect(broadDenial).toMatchObject({ entry: "broad", profile: "closed", why: "not_admitted" });
+    expect(broadDenial?.conditionalOnMac).toBeFalsy();
 
     // 5) Client name containing a directional control character is escaped via SafeText in PartialMacOtherOutcomes.
     const bidiName = "room\u202ename";

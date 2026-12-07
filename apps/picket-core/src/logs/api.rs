@@ -256,6 +256,7 @@ async fn device_protection(
         configured: super::protection::configured(&model, mac.as_deref(), ip),
         device: key,
         client,
+        last_ip: ip.map(|a| a.to_string()),
         observed,
         complete,
         range: used,

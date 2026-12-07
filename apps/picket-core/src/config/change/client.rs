@@ -17,6 +17,25 @@ use crate::error::{CoreError, CoreResult};
 
 pub(crate) struct Client;
 
+pub(crate) fn check_owner(m: &Model, id: &str, expect: &super::ClientOwnerExpect) -> CoreResult<()> {
+    let owner =
+        crate::logs::protection::device_owner(m, expect.device.as_deref(), expect.mac.as_deref(), expect.ip);
+    if owner.as_deref() != Some(id) {
+        let safe_id = crate::util::sanitize_for_message(id, 128);
+        let msg = match owner {
+            Some(other) => format!(
+                "this device is no longer matched by client {safe_id:?} (matched by {:?} now); review the updated client list before saving. Nothing changed.",
+                crate::util::sanitize_for_message(&other, 128)
+            ),
+            None => format!(
+                "this device is no longer matched by client {safe_id:?}; review the updated client list before saving. Nothing changed."
+            ),
+        };
+        return Err(CoreError::ConflictCode(super::CLIENT_OWNER_CHANGED, msg));
+    }
+    Ok(())
+}
+
 impl Handler for Client {
     const KIND: EntityKind = EntityKind::Client;
     type Def = ClientDef;
@@ -37,27 +56,12 @@ impl Handler for Client {
 
     fn store(m: &mut Model, id: &str, mut c: ClientDef, cx: &mut Decode) -> CoreResult<()> {
         if cx.path_id().is_some()
-            && let Some(expect) = cx.opts.client_owner.as_ref()
+            && cx.opts.profile_only
+            && let Some(existing) = m.clients.iter().find(|x| x.name == id)
         {
-            let owner = crate::logs::protection::device_owner(
-                m,
-                expect.device.as_deref(),
-                expect.mac.as_deref(),
-                expect.ip,
-            );
-            if owner.as_deref() != Some(id) {
-                let safe_id = crate::util::sanitize_for_message(id, 128);
-                let msg = match owner {
-                    Some(other) => format!(
-                        "this device is no longer matched by client {safe_id:?} (matched by {:?} now); review the updated client list before saving. Nothing changed.",
-                        crate::util::sanitize_for_message(&other, 128)
-                    ),
-                    None => format!(
-                        "this device is no longer matched by client {safe_id:?}; review the updated client list before saving. Nothing changed."
-                    ),
-                };
-                return Err(CoreError::ConflictCode(super::CLIENT_OWNER_CHANGED, msg));
-            }
+            let mut updated = existing.clone();
+            updated.profile = c.profile;
+            c = updated;
         }
         let old_pos = m.clients.iter().find(|x| x.name == id).and_then(|x| x.position);
         let next = m

@@ -285,28 +285,31 @@ pub struct ClientSaveQuery {
     pub for_mac: Option<String>,
     /// Observed source IP address of the device; takes precedence over `for_device`'s IP.
     pub for_ip: Option<String>,
+    /// `true` updates only `profile` from the request body, preserving the locked client's current
+    /// `macs`, `source_ips`, `tags`, and `position` inside the save transaction.
+    pub profile_only: Option<bool>,
 }
 
-fn parse_client_owner_query(q: ClientSaveQuery) -> ApiResult<Option<crate::config::ClientOwnerExpect>> {
+fn parse_client_owner_query(q: &ClientSaveQuery) -> ApiResult<Option<crate::config::ClientOwnerExpect>> {
     if q.for_device.is_none() && q.for_mac.is_none() && q.for_ip.is_none() {
         return Ok(None);
     }
-    let device = match q.for_device {
+    let device = match &q.for_device {
         Some(d) => {
-            if d.is_empty() || d.len() > 256 || d.chars().any(char::is_control) {
+            if d.is_empty() || d.chars().count() > 256 || d.chars().any(char::is_control) {
                 return Err(ApiError::bad_request("for_device: 1 to 256 printable characters"));
             }
-            Some(d)
+            Some(d.clone())
         }
         None => None,
     };
-    let mac = match q.for_mac {
+    let mac = match &q.for_mac {
         Some(raw) => Some(
-            crate::net::normalize_mac(&raw).ok_or_else(|| ApiError::bad_request("for_mac: a MAC address"))?,
+            crate::net::normalize_mac(raw).ok_or_else(|| ApiError::bad_request("for_mac: a MAC address"))?,
         ),
         None => None,
     };
-    let ip = match q.for_ip {
+    let ip = match &q.for_ip {
         Some(raw) => Some(
             raw.parse::<std::net::IpAddr>()
                 .map(|ip| ip.to_canonical())
@@ -439,9 +442,10 @@ fn entity_routes(r: EntityRoute) -> Routes {
                   ApiPath(id): ApiPath<String>,
                   ApiQuery(q): ApiQuery<ClientSaveQuery>,
                   ApiJson(body): ApiJson<Value>| async move {
-                let client_owner = parse_client_owner_query(q)?;
+                let client_owner = parse_client_owner_query(&q)?;
                 let opts = crate::config::SaveOpts {
                     client_owner,
+                    profile_only: q.profile_only.unwrap_or(false),
                     ..Default::default()
                 };
                 update_entity(s, kind, actor(peer), id, opts, body).await
