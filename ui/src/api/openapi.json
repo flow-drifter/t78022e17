@@ -16094,7 +16094,7 @@
         "description": "What a write returns: the file's version afterwards, and when it was saved.",
         "properties": {
           "changed": {
-            "description": "False when the logical file content equals the feed's stored file (an identical save that repairs a damaged blob or restores an omitted replay source may still schedule a rebuild).",
+            "description": "False when the logical file content equals the feed's stored file (an identical save that\nrepairs a damaged blob or restores an omitted replay source may still schedule a rebuild).",
             "type": "boolean"
           },
           "saved_at": {
