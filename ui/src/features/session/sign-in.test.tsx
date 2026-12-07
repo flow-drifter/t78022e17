@@ -16,6 +16,36 @@ const SESSION = { user: "admin", provider: "local", created_at: "2026-11-24T01:0
 const ended = { name: "Your session ended" };
 const socket = () => FakeWebSocket.instances.at(-1)!;
 
+function expirableSessionRoutes(
+  state: { cookie: "ok" | "expired_cookie" | "cleared" },
+  onSignIn?: () => void,
+) {
+  return [
+    {
+      method: "GET" as const,
+      path: "/session",
+      refuses: true,
+      body: () => {
+        if (state.cookie === "ok") return SESSION;
+        if (state.cookie === "expired_cookie") {
+          state.cookie = "cleared";
+          return reply(401, { error: { code: "session_expired", message: "the session ended" } });
+        }
+        return reply(401, { error: { code: "unauthenticated", message: "sign in first" } });
+      },
+    },
+    {
+      method: "POST" as const,
+      path: "/session",
+      body: () => {
+        onSignIn?.();
+        state.cookie = "ok";
+        return SESSION;
+      },
+    },
+  ];
+}
+
 describe("sign-in", () => {
   it("a socket closed with 4401 asks for the password, keeps the page's drafts, and connects again once signed in", async () => {
     let signedIn = true;
@@ -250,40 +280,20 @@ describe("sign-in", () => {
   });
 
   it("completes cache cleanup and signed-out transition when DELETE /session succeeds after a 4401 expiry notice, and aborts the DELETE request signal before replacement sign-in so the new cookie works", async () => {
-    let cookieState: "ok" | "expired_cookie" | "cleared" = "ok";
+    const cookieState: { cookie: "ok" | "expired_cookie" | "cleared" } = { cookie: "ok" };
     let releaseDelete!: () => void;
     let deleteCount = 0;
     let activeDeleteSignal: AbortSignal | null = null;
     let abortedBeforeSignIn = false;
     const { fetchMock } = mockApi([
-      {
-        method: "GET",
-        path: "/session",
-        refuses: true,
-        body: () => {
-          if (cookieState === "ok") return SESSION;
-          if (cookieState === "expired_cookie") {
-            // Core clears the ended cookie on its first 401; later reads see no cookie.
-            cookieState = "cleared";
-            return reply(401, { error: { code: "session_expired", message: "the session ended" } });
-          }
-          return reply(401, { error: { code: "unauthenticated", message: "sign in first" } });
-        },
-      },
-      {
-        method: "POST",
-        path: "/session",
-        body: () => {
-          abortedBeforeSignIn = activeDeleteSignal?.aborted ?? false;
-          cookieState = "ok";
-          return SESSION;
-        },
-      },
+      ...expirableSessionRoutes(cookieState, () => {
+        abortedBeforeSignIn = activeDeleteSignal?.aborted ?? false;
+      }),
       {
         method: "DELETE",
         path: "/session",
         body: () => {
-          cookieState = "cleared";
+          cookieState.cookie = "cleared";
           return reply(204, undefined);
         },
       },
@@ -314,7 +324,7 @@ describe("sign-in", () => {
       //    "expired": once DELETE resolves, cache must still clear and UI must switch to "Sign in".
       await user.click(signOutBtn);
       await waitFor(() => expect(deleteCount).toBe(1), T);
-      cookieState = "expired_cookie";
+      cookieState.cookie = "expired_cookie";
       act(() => socket().onclose?.({ code: 4401 }));
       expect(await screen.findByRole("dialog", ended, T)).toBeInTheDocument();
       expect(clearSpy).not.toHaveBeenCalled();
@@ -343,7 +353,7 @@ describe("sign-in", () => {
       unrelated.abort();
       expect((activeDeleteSignal as AbortSignal | null)?.aborted).toBe(false);
 
-      cookieState = "expired_cookie";
+      cookieState.cookie = "expired_cookie";
       act(() => socket().onclose?.({ code: 4401 }));
       const expiredAgain = await screen.findByRole("dialog", ended, T);
       await user.type(within(expiredAgain).getByLabelText("Admin password"), "the admin password");
@@ -357,6 +367,12 @@ describe("sign-in", () => {
       expect(clearSpy).toHaveBeenCalledTimes(1);
       expect(screen.queryByRole("dialog")).toBeNull();
       expect(screen.getByRole("button", { name: "Sign out" })).toBeEnabled();
+      // Interrupting an unacknowledged DELETE /session with a replacement sign-in must keep an
+      // unresolved sign-out warning visible until dismissed while keeping the new session usable.
+      const interruptedAlert = await screen.findByRole("alert", {}, T);
+      expect(interruptedAlert).toHaveTextContent(/Previous sign-out was interrupted before core confirmed revocation/i);
+      await user.click(within(interruptedAlert).getByRole("button", { name: "Dismiss" }));
+      expect(document.querySelector('[data-slot="sign-out-error"]')).toBeNull();
       // Verify the replacement session cookie is still intact and accepted by GET /session.
       const verified = await request<SessionView>("GET", "/session");
       expect(verified.user).toBe("admin");
@@ -366,33 +382,13 @@ describe("sign-in", () => {
   });
 
   it("keeps the 400 incomplete-sign-out warning unresolved across failed retries, 4401 orderings, 204 retries, and re-sign-in until dismissed", async () => {
-    let cookieState: "ok" | "expired_cookie" | "cleared" = "ok";
+    const cookieState: { cookie: "ok" | "expired_cookie" | "cleared" } = { cookie: "ok" };
     let deleteMode: "400" | "503" | "204" = "400";
     let holdDelete = false;
     let releaseDelete!: () => void;
     let deleteCount = 0;
     const { fetchMock } = mockApi([
-      {
-        method: "GET",
-        path: "/session",
-        refuses: true,
-        body: () => {
-          if (cookieState === "ok") return SESSION;
-          if (cookieState === "expired_cookie") {
-            cookieState = "cleared";
-            return reply(401, { error: { code: "session_expired", message: "the session ended" } });
-          }
-          return reply(401, { error: { code: "unauthenticated", message: "sign in first" } });
-        },
-      },
-      {
-        method: "POST",
-        path: "/session",
-        body: () => {
-          cookieState = "ok";
-          return SESSION;
-        },
-      },
+      ...expirableSessionRoutes(cookieState),
       {
         method: "DELETE",
         path: "/session",
@@ -409,7 +405,7 @@ describe("sign-in", () => {
           if (deleteMode === "503") {
             return reply(503, { error: { code: "unavailable", message: "temporary outage" } });
           }
-          cookieState = "cleared";
+          cookieState.cookie = "cleared";
           return reply(204, undefined);
         },
       },
@@ -432,12 +428,15 @@ describe("sign-in", () => {
       await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThan(0), T);
       act(() => socket().open());
 
-      // Ordering 1: 400 arrives first with honest guidance (not claiming cookie clearing revokes
-      // server sessions), then a subsequent 503 retry fails while still signed in — incomplete
-      // warning MUST remain intact across the failed retry AND across 4401 -> session_expired.
+      // Ordering 1: 400 arrives first with honest guidance (cookie removal required before sign-in,
+      // and not claiming cookie clearing revokes server sessions), then a subsequent 503 retry
+      // fails while still signed in — incomplete warning MUST remain intact across the failed retry
+      // AND across 4401 -> session_expired.
       await user.click(signOutBtn);
       const alert400 = await screen.findByRole("alert", {}, T);
-      expect(alert400).toHaveTextContent(/complete sign-out could not be confirmed.*Clearing browser cookies does not revoke sessions on core/i);
+      expect(alert400).toHaveTextContent(
+        /complete sign-out could not be confirmed.*Clear excessive site cookies in your browser before signing in again; clearing browser cookies alone does not revoke sessions on core/i,
+      );
 
       deleteMode = "503";
       await user.click(within(alert400).getByRole("button", { name: "Retry sign out" }));
@@ -446,7 +445,7 @@ describe("sign-in", () => {
         T,
       );
 
-      cookieState = "expired_cookie";
+      cookieState.cookie = "expired_cookie";
       act(() => socket().onclose?.({ code: 4401 }));
       const dialog1 = await screen.findByRole("dialog", ended, T);
       const alert1 = within(dialog1).getByRole("alert");
@@ -485,7 +484,7 @@ describe("sign-in", () => {
       const beforeCount = deleteCount;
       await user.click(signOutBtn2);
       await waitFor(() => expect(deleteCount).toBe(beforeCount + 1), T);
-      cookieState = "expired_cookie";
+      cookieState.cookie = "expired_cookie";
       act(() => socket().onclose?.({ code: 4401 }));
       const dialog2 = await screen.findByRole("dialog", ended, T);
 
@@ -497,6 +496,71 @@ describe("sign-in", () => {
       expect(within(dialog2).queryByRole("button", { name: "Retry sign out" })).toBeNull();
       await user.click(within(alert2).getByRole("button", { name: "Dismiss" }));
       expect(within(dialog2).queryByRole("alert")).toBeNull();
+    } finally {
+      vi.stubGlobal("fetch", fetchMock);
+    }
+  });
+
+  it("surfaces an unresolved sign-out warning when DELETE /session loses its transport response in either ordering with 4401 expiry", async () => {
+    const cookieState: { cookie: "ok" | "expired_cookie" | "cleared" } = { cookie: "ok" };
+    let holdDelete = false;
+    let releaseDelete!: () => void;
+    let deleteCount = 0;
+    const { fetchMock } = mockApi(expirableSessionRoutes(cookieState));
+    vi.stubGlobal("fetch", async (req: Request) => {
+      if (req.method === "DELETE" && new URL(req.url).pathname.endsWith("/session")) {
+        deleteCount += 1;
+        if (holdDelete) {
+          await new Promise<void>((r) => {
+            releaseDelete = r;
+          });
+        }
+        throw new TypeError("connection dropped");
+      }
+      return fetchMock(req);
+    });
+    try {
+      const user = userEvent.setup();
+      renderApp("/system");
+      const signOutBtn = await screen.findByRole("button", { name: "Sign out" }, T);
+      await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThan(0), T);
+      act(() => socket().open());
+
+      // Ordering A: 4401 ends the session FIRST, then the pending DELETE fails with a transport drop.
+      holdDelete = true;
+      await user.click(signOutBtn);
+      await waitFor(() => expect(deleteCount).toBe(1), T);
+      cookieState.cookie = "expired_cookie";
+      act(() => socket().onclose?.({ code: 4401 }));
+      const dialogA = await screen.findByRole("dialog", ended, T);
+
+      await act(async () => {
+        releaseDelete();
+      });
+      const alertA = await within(dialogA).findByRole("alert", {}, T);
+      expect(alertA).toHaveTextContent(/Sign-out response was lost before core confirmed revocation/i);
+      await user.type(within(dialogA).getByLabelText("Admin password"), "the admin password");
+      await user.click(within(dialogA).getByRole("button", { name: "Sign in" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), T);
+      const persistedA = await screen.findByRole("alert", {}, T);
+      expect(persistedA).toHaveTextContent(/Sign-out response was lost before core confirmed revocation/i);
+      await user.click(within(persistedA).getByRole("button", { name: "Dismiss" }));
+      expect(document.querySelector('[data-slot="sign-out-error"]')).toBeNull();
+
+      // Ordering B: DELETE fails with a transport drop FIRST while signed in, then 4401 ends the session.
+      holdDelete = false;
+      await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThan(1), T);
+      act(() => socket().open());
+      await user.click(await screen.findByRole("button", { name: "Sign out" }, T));
+      await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(/Core can't be reached/i), T);
+
+      cookieState.cookie = "expired_cookie";
+      act(() => socket().onclose?.({ code: 4401 }));
+      const dialogB = await screen.findByRole("dialog", ended, T);
+      const alertB = within(dialogB).getByRole("alert");
+      expect(alertB).toHaveTextContent(/The session ended before core confirmed sign-out/i);
+      await user.click(within(alertB).getByRole("button", { name: "Dismiss" }));
+      expect(within(dialogB).queryByRole("alert")).toBeNull();
     } finally {
       vi.stubGlobal("fetch", fetchMock);
     }

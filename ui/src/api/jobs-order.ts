@@ -80,7 +80,7 @@ interface JobsTrack {
   /** `readAt` orders of currently executing `GET /jobs` HTTP requests. */
   inFlightReads: Set<number>;
   /** In-flight query promises that already have a post-settlement reconciliation queued. */
-  scheduledFollowUpFor: WeakMap<Promise<unknown>, { unordered: boolean }>;
+  scheduledFollowUpFor: WeakSet<Promise<unknown>>;
   /**
    * Observation order (`nextOrder()`) of the latest unstamped job frame or concurrent unstamped
    * GET that could not apply against an ordered cache; cleared once a read started at or after
@@ -107,7 +107,7 @@ function jobsTrack(qc: QueryClient): JobsTrack {
       retiredEpochs: new Map(),
       pendingForeign: new Map(),
       inFlightReads: new Set(),
-      scheduledFollowUpFor: new WeakMap(),
+      scheduledFollowUpFor: new WeakSet(),
       pendingUnorderedObservedAt: null,
       confirmationListeners: new Set(),
     };
@@ -246,9 +246,7 @@ function takeNewestForConfirmedEpoch(track: JobsTrack, next: OrderedJobsView): O
 function hasUnsettledReconciliation(
   q: { state: { isInvalidated: boolean; status: string } },
   track: JobsTrack,
-  unordered: boolean,
 ): boolean {
-  if (unordered) return track.pendingUnorderedObservedAt !== null || q.state.isInvalidated || q.state.status === "error";
   return isPendingConfirmationState(track) || q.state.isInvalidated || q.state.status === "error";
 }
 
@@ -257,17 +255,13 @@ function attachFollowUpRead(
   track: JobsTrack,
   q: Query<JobsView>,
   read: Promise<unknown>,
-  unordered: boolean,
 ) {
-  const existing = track.scheduledFollowUpFor.get(read);
-  if (existing) {
-    if (unordered) existing.unordered = true;
+  if (track.scheduledFollowUpFor.has(read)) {
     return;
   }
-  const entry = { unordered };
-  track.scheduledFollowUpFor.set(read, entry);
+  track.scheduledFollowUpFor.add(read);
   const after = () => {
-    if (q.state.fetchStatus === "idle" && hasUnsettledReconciliation(q, track, entry.unordered)) {
+    if (q.state.fetchStatus === "idle" && hasUnsettledReconciliation(q, track)) {
       void qc.invalidateQueries({ predicate: (x) => x === q });
     }
   };
@@ -279,12 +273,12 @@ function scheduleAuthoritativeRead(qc: QueryClient, track: JobsTrack) {
   if (!q) return;
   const read = q.promise;
   if (read) {
-    attachFollowUpRead(qc, track, q, read, false);
+    attachFollowUpRead(qc, track, q, read);
     return;
   }
   if (q.getObserversCount() > 0) {
     queueMicrotask(() => {
-      if (q.state.fetchStatus === "idle" && hasUnsettledReconciliation(q, track, false)) {
+      if (q.state.fetchStatus === "idle" && hasUnsettledReconciliation(q, track)) {
         void qc.invalidateQueries({ predicate: (x) => x === q });
       }
     });
@@ -294,15 +288,16 @@ function scheduleAuthoritativeRead(qc: QueryClient, track: JobsTrack) {
 /**
  * Schedules a `GET /jobs` reconciliation when `applyJobsEvent` returns `"reconcile"`. If a fetch
  * or retryer is already in flight (`q.promise`), defers the follow-up until it settles and skips
- * the extra GET when that settled read (e.g. a TanStack Query retry) already reconciled the epoch.
+ * the extra GET when that settled read (e.g. a TanStack Query retry) already reconciled all
+ * pending unordered, foreign-epoch, and replacement confirmations.
  */
-export function reconcileJobsQuery(qc: QueryClient, unordered = false): void {
+export function reconcileJobsQuery(qc: QueryClient): void {
   const track = jobsTrack(qc);
   const q = qc.getQueryCache().find<JobsView>({ queryKey: qk.jobs, exact: true });
   if (!q) return;
   const read = q.promise;
   if (read) {
-    attachFollowUpRead(qc, track, q, read, unordered);
+    attachFollowUpRead(qc, track, q, read);
     return;
   }
   void qc.invalidateQueries({ predicate: (x) => x === q });

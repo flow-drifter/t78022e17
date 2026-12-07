@@ -3,7 +3,7 @@ import * as React from "react";
 import { describe, expect, it, vi } from "vitest";
 import { act, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
 import { mockApi } from "@/test/mock-api";
 import { jobFrame } from "@/test/events";
 import { renderApp } from "@/test/render";
@@ -15,6 +15,8 @@ import {
   applyJobsEvent,
   beginJobsHttpRead,
   endJobsHttpRead,
+  isJobsConfirmationPending,
+  reconcileJobsQuery,
 } from "@/api/jobs-order";
 import { nextOrder } from "@/api/order";
 import type { JobsView } from "@/api/types";
@@ -1848,6 +1850,81 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
     } finally {
       vi.useRealTimers();
       vi.stubGlobal("fetch", fetchMock);
+    }
+  });
+
+  it("still runs the queued follow-up GET when a foreign epoch arrives during a retry after an unstamped frame", async () => {
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: 1, retryDelay: 0 } },
+    });
+    const gates: Array<() => void> = [];
+    let attempt = 0;
+
+    const fetchJobs = async (): Promise<JobsView> => {
+      const readAt = beginJobsHttpRead(qc);
+      attempt += 1;
+      const curAttempt = attempt;
+      try {
+        if (curAttempt === 1) {
+          await new Promise<void>((r) => gates.push(r));
+          throw new Error("attempt 1 failed");
+        }
+        if (curAttempt === 2) {
+          await new Promise<void>((r) => gates.push(r));
+          return acceptJobsHttpRead(qc, readAt, view("epoch-a", 2, { heavy_completed: 2 }));
+        }
+        return acceptJobsHttpRead(qc, readAt, view("epoch-b", 2, { heavy_completed: 5 }));
+      } finally {
+        endJobsHttpRead(qc, readAt);
+      }
+    };
+
+    const initial = acceptJobsHttpRead(qc, nextOrder(), view("epoch-a", 1, { heavy_completed: 1 }));
+    qc.setQueryData(qk.jobs, initial);
+    const observer = new QueryObserver<JobsView>(qc, {
+      queryKey: qk.jobs,
+      queryFn: fetchJobs,
+      retry: 1,
+      retryDelay: 0,
+      staleTime: Infinity,
+    });
+    const stopObserver = observer.subscribe(() => {});
+    try {
+      const fetchPromise = qc.refetchQueries({ queryKey: qk.jobs, exact: true });
+      await waitFor(() => expect(gates).toHaveLength(1), T);
+
+      // 1. Unstamped frame arrives during attempt 1 -> queues follow-up on `q.promise`.
+      const unstamped = {
+        light_depth: 0,
+        light_dropped: 0,
+        heavy_depth: 0,
+        heavy_dropped: 0,
+        heavy_completed: 2,
+        heavy_failed: 0,
+        heavy_running: null,
+      } as unknown as JobsView;
+      expect(applyJobsEvent(qc, unstamped)).toBe("reconcile");
+      reconcileJobsQuery(qc);
+
+      // 2. Attempt 1 fails; retry attempt 2 starts within the same query promise.
+      gates.shift()?.();
+      await waitFor(() => expect(attempt).toBe(2), T);
+      await waitFor(() => expect(gates).toHaveLength(1), T);
+
+      // 3. Stamped foreign epoch-b arrives during attempt 2 -> merges into the same follow-up.
+      expect(applyJobsEvent(qc, view("epoch-b", 1, { heavy_completed: 4 }))).toBe("reconcile");
+      reconcileJobsQuery(qc);
+
+      // 4. Attempt 2 succeeds with epoch-a (clearing unordered observation, leaving epoch-b pending).
+      //    Settling must still trigger attempt 3 via invalidateQueries to resolve epoch-b.
+      gates.shift()?.();
+      await fetchPromise;
+      await waitFor(() => expect(attempt).toBe(3), T);
+      await waitFor(() => expect(qc.getQueryData<JobsView>(qk.jobs)?.snapshot_epoch).toBe("epoch-b"), T);
+      expect(isJobsConfirmationPending(qc)).toBe(false);
+    } finally {
+      stopObserver();
+      qc.clear();
     }
   });
 });
