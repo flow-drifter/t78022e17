@@ -15,6 +15,7 @@ import {
   applyJobsEvent,
   beginJobsHttpRead,
   endJobsHttpRead,
+  reconcileJobsQuery,
 } from "@/api/jobs-order";
 import { nextOrder } from "@/api/order";
 import type { JobsView } from "@/api/types";
@@ -1651,7 +1652,7 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
     }
   });
 
-  it("settles into unordered mode on a post-fence unstamped GET /jobs so rollback clears pending confirmation without reload", async () => {
+  it("settles into unordered mode on a post-fence unstamped GET /jobs while preserving retiredEpochs and surfacing confirmation when unstamped frames wait on HTTP", async () => {
     const legacyView = (over: Partial<JobsView> = {}): JobsView =>
       ({
         light_depth: 0,
@@ -1687,11 +1688,28 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
       openSocket();
       await waitFor(() => expect(queryClient.isFetching()).toBe(0), T);
 
-      // Trigger dataset replacement while Core is rolled back to an unstamped producer and the
-      // initial replacement GET stalls.
+      // 1. Retire epoch-a by advancing cleanly to epoch-b via a post-observation GET /jobs.
+      jobsReply = view("epoch-b", 2, { heavy_completed: 2, heavy_running: "bundle_build:epoch-b" });
+      await act(async () => {
+        await queryClient.refetchQueries({ queryKey: qk.jobs, exact: true });
+      });
+      await waitFor(() => expect(queryClient.getQueryData<JobsView>(qk.jobs)?.snapshot_epoch).toBe("epoch-b"), T);
+      expect(document.querySelector('[data-slot="jobs-confirming"]')).toBeNull();
+
+      // 2. Roll back to an unstamped Core while GET /jobs stalls: an unstamped live frame cannot
+      //    overwrite ordered epoch-b, so the UI surfaces the visible confirmation banner + Retry
+      //    instead of silently stalling on outdated ordered counters.
       holdJobs = true;
       jobsReply = legacyView({ heavy_completed: 3, heavy_running: "bundle_build:stale-pre-fence" });
-      act(() => resync(queryClient, true));
+      act(() => {
+        expect(
+          applyJobsEvent(
+            queryClient,
+            legacyView({ heavy_completed: 3, heavy_running: "bundle_build:legacy-waiting" }),
+          ),
+        ).toBe("reconcile");
+        reconcileJobsQuery(queryClient, true);
+      });
       await waitFor(() => expect(jobsGates).toHaveLength(1), T);
 
       const banner = (await screen.findByText(/Confirming job queues with core/i, undefined, T)).closest<HTMLElement>(
@@ -1699,8 +1717,8 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
       )!;
       expect(banner.tagName).toBe("OUTPUT");
 
-      // Retry fences off the stalled pre-fence unstamped read and gets a fresh post-fence legacy
-      // unstamped response: figures update AND pending confirmation clears into unordered mode.
+      // 3. Retry fences off the stalled pre-fence unstamped read and gets a fresh post-fence legacy
+      //    unstamped response: figures update AND pending confirmation clears into unordered mode.
       holdJobs = false;
       jobsReply = legacyView({ heavy_completed: 4, heavy_running: "bundle_build:legacy-after-rollback" });
       await user.click(within(banner).getByRole("button", { name: "Retry" }));
@@ -1717,7 +1735,15 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
       });
       expect(within(figures).getByText("bundle_build:legacy-after-rollback")).toBeInTheDocument();
 
-      // Subsequent unstamped legacy job frames now apply directly without getting stuck.
+      // 4. Previously retired epoch-a MUST remain excluded even in unordered mode, while unstamped
+      //    legacy frames and genuinely new stamped epochs (epoch-c) both apply cleanly.
+      act(() => {
+        expect(
+          applyJobsEvent(queryClient, view("epoch-a", 99, { heavy_completed: 99, heavy_running: "bundle_build:zombie-a" })),
+        ).toBe("skipped");
+      });
+      expect(within(figures).getByText("bundle_build:legacy-after-rollback")).toBeInTheDocument();
+
       act(() => {
         expect(
           applyJobsEvent(
@@ -1727,6 +1753,16 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
         ).toBe("applied");
       });
       await waitFor(() => expect(within(figures).getByText("bundle_build:legacy-live")).toBeInTheDocument(), T);
+
+      act(() => {
+        expect(
+          applyJobsEvent(
+            queryClient,
+            view("epoch-c", 1, { heavy_completed: 1, heavy_running: "bundle_build:upgraded-c" }),
+          ),
+        ).toBe("applied");
+      });
+      await waitFor(() => expect(within(figures).getByText("bundle_build:upgraded-c")).toBeInTheDocument(), T);
     } finally {
       vi.stubGlobal("fetch", fetchMock);
     }

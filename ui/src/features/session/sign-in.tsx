@@ -27,13 +27,69 @@ export function signInError(e: unknown): string {
   return errorMessage(e);
 }
 
+/** Tracks the active `DELETE /session` request so a new sign-in can abort it before `POST /session` runs. */
+let activeSignOutController: AbortController | null = null;
+
+function abortPendingSignOut() {
+  const pending = activeSignOutController;
+  if (!pending) return;
+  activeSignOutController = null;
+  pending.abort();
+}
+
+function SignOutWarningBanner({
+  warning,
+  busy,
+  onRetry,
+  onDismiss,
+}: {
+  warning: string;
+  busy?: boolean;
+  onRetry?: () => void | Promise<void>;
+  onDismiss?: () => void;
+}) {
+  return (
+    <div
+      role="alert"
+      data-slot="sign-out-error"
+      className="space-y-2 rounded-md border border-critical/50 bg-critical-surface p-3 text-small"
+    >
+      <p>{warning}</p>
+      {(onRetry || onDismiss) && (
+        <div className="flex flex-wrap items-center gap-2">
+          {onRetry && (
+            <Button size="sm" variant="outline" disabled={busy} onClick={() => void onRetry()}>
+              {busy ? "Signing out…" : "Retry sign out"}
+            </Button>
+          )}
+          {onDismiss && (
+            <Button size="sm" variant="ghost" onClick={onDismiss}>
+              Dismiss
+            </Button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 /**
  * Asks for the password over the page when core says the session is missing or over
  * (DESIGN §3 "Signed out"). The page behind stays mounted, so a draft survives an expired
  * session, but hidden and inert (AppShell); after signing in, everything is read again. It
  * cannot be dismissed: nothing behind it can be read or saved until core accepts the session.
  */
-export function SignInDialog() {
+export function SignInDialog({
+  signOutWarning,
+  signOutBusy,
+  onRetrySignOut,
+  onDismissSignOutWarning,
+}: {
+  signOutWarning?: string | null;
+  signOutBusy?: boolean;
+  onRetrySignOut?: () => void | Promise<void>;
+  onDismissSignOutWarning?: () => void;
+} = {}) {
   const state = useSessionState();
   const queryClient = useQueryClient();
   const [password, setPassword] = React.useState("");
@@ -50,6 +106,9 @@ export function SignInDialog() {
     e.preventDefault();
     setBusy(true);
     setError(null);
+    // Cancel any in-flight DELETE /session before sending POST /session so a delayed
+    // Set-Cookie: Max-Age=0 response cannot clear the replacement session cookie.
+    abortPendingSignOut();
     try {
       // One account: admin (the hidden field below names it for password managers).
       await request<SessionView>("POST", "/session", { body: { user: "admin", password } });
@@ -78,6 +137,14 @@ export function SignInDialog() {
               ? "It was signed out, it expired, the admin password changed or core restarted. Sign in again to continue. This page stays as it is, with anything you have not saved. Filtering is not affected."
               : "Enter the admin password of this Picket."}
           </DialogPrimitive.Description>
+          {signOutWarning && (
+            <SignOutWarningBanner
+              warning={signOutWarning}
+              busy={signOutBusy}
+              onRetry={onRetrySignOut}
+              onDismiss={onDismissSignOutWarning}
+            />
+          )}
           <form onSubmit={(e) => void submit(e)} className="space-y-3" aria-label="Sign in">
             <input type="text" name="username" autoComplete="username" value="admin" readOnly hidden />
             <div className="space-y-1.5">
@@ -127,53 +194,97 @@ export function signOutError(e: unknown): string {
   return `${prefix} ${errorMessage(e)}`;
 }
 
+interface SignOutFailure {
+  message: string;
+  /** True for 400 cookie-overflow partial revocation where sessions beyond 32 may stay active. */
+  incomplete: boolean;
+}
+
+function classifySignOutFailure(
+  err: unknown,
+  attemptLifecycle: number,
+  currentLifecycle: number,
+  currentState: SessionState,
+): SignOutFailure | null {
+  const replacedByNewSession = currentLifecycle !== attemptLifecycle && currentState === "ok";
+  if (replacedByNewSession) return null;
+  if (err instanceof ApiError && err.status === 400) {
+    return { message: signOutError(err), incomplete: true };
+  }
+  if (currentLifecycle === attemptLifecycle && currentState === "ok") {
+    return { message: signOutError(err), incomplete: false };
+  }
+  return null;
+}
+
 /**
  * Signs out with `DELETE /session`. Clears cached data and transitions to `signed_out` ONLY after
- * core confirms revocation; on refusal (400 cookie overflow, 503 policy update) or network error,
- * retains the signed-in state and exposes the failure so the user can retry.
+ * core confirms revocation; on refusal (400 partial revocation on cookie overflow, 503 policy
+ * update) or network error, exposes the failure so the user can retry. Preserves 400
+ * incomplete-sign-out warnings across `session_expired` transitions triggered by bounded revocation
+ * until confirmed sign-out, a new sign-in, or explicit dismissal.
  */
 export function useSignOut() {
   const state = useSessionState();
   const queryClient = useQueryClient();
   const [busy, setBusy] = React.useState(false);
-  const [error, setError] = React.useState<string | null>(null);
-  const inFlight = React.useRef(false);
+  const [failure, setFailure] = React.useState<SignOutFailure | null>(null);
+  const pendingController = React.useRef<AbortController | null>(null);
   const lifecycle = React.useRef(0);
 
   React.useEffect(
     () =>
       session.subscribe(() => {
         lifecycle.current += 1;
-        setError(null);
+        if (session.get() === "ok") {
+          setFailure(null);
+          if (pendingController.current?.signal.aborted) {
+            pendingController.current = null;
+            setBusy(false);
+          }
+        } else {
+          setFailure((cur) => (cur?.incomplete ? cur : null));
+        }
       }),
     [],
   );
 
   const signOut = React.useCallback(async () => {
-    if (inFlight.current) return;
-    inFlight.current = true;
+    if (pendingController.current && !pendingController.current.signal.aborted) return;
+    const controller = new AbortController();
+    pendingController.current = controller;
+    activeSignOutController = controller;
     const attemptLifecycle = lifecycle.current;
     setBusy(true);
     try {
-      await request("DELETE", "/session");
+      await request("DELETE", "/session", { signal: controller.signal });
+      if (controller.signal.aborted) return;
       if (lifecycle.current !== attemptLifecycle && session.get() === "ok") return;
-      setError(null);
+      setFailure(null);
       // What was read belongs to the session that ended.
       queryClient.clear();
       session.set("signed_out");
     } catch (err) {
-      // Discard failures if the session lifecycle changed while DELETE /session was pending.
-      if (lifecycle.current === attemptLifecycle && session.get() === "ok") {
-        setError(signOutError(err));
-      }
+      if (controller.signal.aborted) return;
+      const next = classifySignOutFailure(err, attemptLifecycle, lifecycle.current, session.get());
+      if (next) setFailure(next);
     } finally {
-      inFlight.current = false;
-      setBusy(false);
+      if (activeSignOutController === controller) activeSignOutController = null;
+      if (pendingController.current === controller) {
+        pendingController.current = null;
+        setBusy(false);
+      }
     }
   }, [queryClient]);
 
-  const dismiss = React.useCallback(() => setError(null), []);
-  return { busy, error: state === "ok" ? error : null, signOut, dismiss };
+  const dismiss = React.useCallback(() => setFailure(null), []);
+  return {
+    busy,
+    error: state === "ok" ? (failure?.message ?? null) : null,
+    incompleteWarning: state !== "ok" && failure?.incomplete ? failure.message : null,
+    signOut,
+    dismiss,
+  };
 }
 
 /**
