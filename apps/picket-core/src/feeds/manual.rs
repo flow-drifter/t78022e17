@@ -1176,26 +1176,22 @@ async fn inspect_preset_readability(
     let max = preset_verification_cap(state, info).await;
     let data_dir = state.data_dir.clone();
     let blob = info.blake3.clone();
-    let (outcome, plan) = tokio::task::spawn_blocking(move || {
-        let outcome = crate::blobs::verify_text_outcome(&data_dir, &blob, max)?;
-        let plan = crate::blobs::inspect_text_plan(&data_dir, &blob, Some(max))?;
-        Ok::<_, anyhow::Error>((outcome, plan))
-    })
-    .await
-    .map_err(|e| SaveError::Other(anyhow::anyhow!("checking preset feed file stopped: {e}")))?
-    .map_err(SaveError::Other)?;
-    match outcome {
-        crate::blobs::VerifyTextOutcome::Verified => Ok(PresetReadability::Readable(plan, max)),
-        crate::blobs::VerifyTextOutcome::TooLarge => Ok(PresetReadability::InconclusiveTooLarge),
-        crate::blobs::VerifyTextOutcome::Unreadable => {
-            if matches!(plan.gz, crate::blobs::RepState::OverLimit(_))
-                || matches!(plan.plain, crate::blobs::RepState::OverLimit(_))
-            {
-                Ok(PresetReadability::InconclusiveTooLarge)
-            } else {
-                Ok(PresetReadability::Unreadable(Some((info.blake3.clone(), plan))))
-            }
-        }
+    // Single inspection establishes both readability and the representation identities guarded at
+    // publication, so a concurrent repair on another feed cannot be paired with a stale unreadable
+    // verdict; any surviving verified copy (plain or gzip) preserves the current digest.
+    let plan =
+        tokio::task::spawn_blocking(move || crate::blobs::inspect_text_plan(&data_dir, &blob, Some(max)))
+            .await
+            .map_err(|e| SaveError::Other(anyhow::anyhow!("checking preset feed file stopped: {e}")))?
+            .map_err(SaveError::Other)?;
+    if plan.verified_size.is_some() {
+        Ok(PresetReadability::Readable(plan, max))
+    } else if matches!(plan.gz, crate::blobs::RepState::OverLimit(_))
+        || matches!(plan.plain, crate::blobs::RepState::OverLimit(_))
+    {
+        Ok(PresetReadability::InconclusiveTooLarge)
+    } else {
+        Ok(PresetReadability::Unreadable(Some((info.blake3.clone(), plan))))
     }
 }
 
@@ -1206,7 +1202,7 @@ async fn finish_pending_preset_repair(
     base: &Base,
     plan: crate::blobs::TextPlan,
     max: u64,
-) -> Result<(), SaveError> {
+) -> Result<bool, SaveError> {
     let dir = state.data_dir.clone();
     let staging = state.data_dir.join("staging");
     let f = feed.to_string();
@@ -1218,10 +1214,11 @@ async fn finish_pending_preset_repair(
     .await
     .map_err(|e| SaveError::Other(anyhow::anyhow!("staging pending preset repair stopped: {e}")))?
     .map_err(SaveError::Other)?;
-    if let Some(file) = staged {
-        let _ = finish_identical_manual_save(state, feed, file, info, base).await?;
-    }
-    Ok(())
+    let Some(file) = staged else {
+        return Ok(false);
+    };
+    let _ = finish_identical_manual_save(state, feed, file, info, base).await?;
+    Ok(true)
 }
 
 /// Restores a manual preset's bundled file if the feed currently has no verified readable file
@@ -1244,13 +1241,15 @@ pub(super) async fn restore_preset_if_unreadable(
         let before_blob_plan = match inspect_preset_readability(state, current.as_ref()).await? {
             PresetReadability::Readable(plan, max) => {
                 if let Some(info) = current.as_ref()
-                    && state.feeds.repair_tracker().has_pending_for_gen_digest(
-                        feed,
-                        accepted.source_gen,
-                        &info.blake3,
-                    )
+                    && (plan.needs_write()
+                        || state.feeds.repair_tracker().has_pending_for_gen_digest(
+                            feed,
+                            accepted.source_gen,
+                            &info.blake3,
+                        ))
+                    && !finish_pending_preset_repair(state, feed, info, &base, plan, max).await?
                 {
-                    finish_pending_preset_repair(state, feed, info, &base, plan, max).await?;
+                    continue;
                 }
                 return Ok(false);
             }
@@ -1287,10 +1286,13 @@ pub(super) async fn restore_preset_if_unreadable(
             Ok(None) => continue,
             Err(e @ SaveError::Conflict { .. }) => {
                 let fresh = file_info(state, feed).await?;
-                return match inspect_preset_readability(state, fresh.as_ref()).await? {
-                    PresetReadability::Readable(_, _) => Ok(false),
-                    PresetReadability::Unreadable(_) | PresetReadability::InconclusiveTooLarge => Err(e),
-                };
+                match inspect_preset_readability(state, fresh.as_ref()).await? {
+                    PresetReadability::Readable(plan, _) if !plan.needs_write() => return Ok(false),
+                    PresetReadability::Readable(_, _) => continue,
+                    PresetReadability::Unreadable(_) | PresetReadability::InconclusiveTooLarge => {
+                        return Err(e);
+                    }
+                }
             }
             Err(e) => return Err(e),
         }
@@ -3066,15 +3068,19 @@ mod saved_at_tests {
             );
             let runs_before = run_count(&state, "m-race").await;
             let barrier = Arc::new(Barrier::new(2));
+            let rt = tokio::runtime::Handle::current();
             let s_rel = state.clone();
             let b_rel = barrier.clone();
+            let rt_rel = rt.clone();
             let t_rel = std::thread::spawn(move || {
+                let _enter = rt_rel.enter();
                 b_rel.wait();
                 s_rel.feeds.release(&s_rel, "m-race");
             });
             let s_dmg = state.clone();
             let b_dmg = barrier.clone();
             let t_dmg = std::thread::spawn(move || {
+                let _enter = rt.enter();
                 b_dmg.wait();
                 let _ = s_dmg
                     .entries

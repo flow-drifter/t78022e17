@@ -11,7 +11,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { ApiError, errorMessage, hasIssues } from "@/api/errors";
-import { isReplaced, useUiEvent } from "@/api/events";
+import { getDatasetGeneration, isReplaced, useUiEvent } from "@/api/events";
 import { request } from "@/api/http";
 import { downloadCap, invalidateConfig, qk } from "@/api/queries";
 import type { FeedDef, FeedFile, Imported } from "@/api/types";
@@ -309,7 +309,11 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
         lastAttempt.current = { replace: replaceCount.current, era: line.era, seq: attemptSeq };
         return request<Imported>("POST", `/feeds/${encodeURIComponent(id)}/import`, { query: { mode, base_version: base ?? undefined, ...importIntoQuery(sent, feed) }, body });
       };
-      if (!manual) return { result: await post(), repaired: false };
+      const startDatasetGen = getDatasetGeneration();
+      if (!manual) {
+        const result = await post();
+        return { result, repaired: false, staleDataset: getDatasetGeneration() !== startDatasetGen };
+      }
       // A save of the page (manual-line.ts): as it lands, the line takes it and an open editor
       // reloads (or warns while it holds edits) and shows its update; one opened later reads the
       // file again.
@@ -321,13 +325,19 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
           checkReplacement();
           return post(observed);
         },
-        (r) => reconcileManualImport(qc, id, line, r),
+        (r) => {
+          if (getDatasetGeneration() !== startDatasetGen) {
+            void qc.invalidateQueries({ queryKey: qk.manualFile(id), exact: true, refetchType: "active" });
+            return { result: r, repaired: false, staleDataset: true };
+          }
+          return { ...reconcileManualImport(qc, id, line, r), staleDataset: false };
+        },
       );
     },
-    onSuccess: ({ result: r, repaired }) => {
+    onSuccess: ({ result: r, repaired, staleDataset }) => {
       invalidateConfig(qc, "feeds");
       void qc.invalidateQueries({ queryKey: ["feeds", id] });
-      if (preparation.current?.signal.aborted) return;
+      if (staleDataset || preparation.current?.signal.aborted) return;
       // A feed that is off gets no update (feeds.md §1): its saves are read once it is on.
       onDone(importDoneMessage(manual, repaired, r.changed, feed.enabled));
       close();

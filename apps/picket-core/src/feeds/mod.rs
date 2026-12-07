@@ -622,6 +622,9 @@ struct FeedRt {
     pending_blob_repairs: PendingBlobRepairs,
     /// When an inconclusive startup/follow-up omitted-replay probe is retried.
     omitted_replay_retry: Option<Timestamp>,
+    /// Monotonic counter bumped whenever `retry_omitted_replay` arms a deadline so an earlier
+    /// wake continuation never clears a retry armed for another omitted blob while it was awaiting.
+    omitted_replay_retry_gen: u64,
     /// The earliest next full download the last list's `! Expires:` allows (its download time
     /// plus the header's interval): a `cron` provider's check leaves the feed out until then
     /// (feeds.md §5).
@@ -1855,56 +1858,75 @@ impl Feeds {
             RetryOtherOmissions,
             Inactive,
         }
-        let f = feed.to_string();
-        let b3 = verified_digest.to_string();
-        let reg = state.entries.registry().clone();
-        let outcome = match state
-            .db
-            .write(move |c| {
-                let active = store::active_omitted_replays(c, &f)?;
-                if !active.contains(&b3) {
-                    return Ok::<_, anyhow::Error>(if active.is_empty() {
-                        WakeOutcome::Inactive
-                    } else {
-                        WakeOutcome::RetryOtherOmissions
-                    });
-                }
-                if let Some(view) = reg.live(&f) {
-                    reg.mark_damaged(view.dir, "replaying restored download");
-                    return Ok(WakeOutcome::Marked);
-                }
-                Ok(WakeOutcome::Inactive)
-            })
-            .await
-        {
-            Ok(outcome) => outcome,
-            Err(e) => {
-                tracing::warn!(
-                    feed = %feed,
-                    error = %format!("{e:#}"),
-                    "cannot confirm omitted replay marker before waking rebuild; scheduling retry"
-                );
-                self.retry_omitted_replay(feed, state.clock.now() + OMITTED_REPLAY_RETRY);
-                WakeOutcome::Inactive
-            }
-        };
-        match outcome {
-            WakeOutcome::Marked => {
-                self.with(|i| {
-                    if let Some(f) = i.feeds.get_mut(feed) {
-                        f.omitted_replay_retry = None;
+        for attempt in 0..2 {
+            let before_gen = self
+                .with(|i| i.feeds.get(feed).map(|f| f.omitted_replay_retry_gen))
+                .flatten();
+            let f = feed.to_string();
+            let b3 = verified_digest.to_string();
+            let reg = state.entries.registry().clone();
+            let outcome = match state
+                .db
+                .write(move |c| {
+                    let active = store::active_omitted_replays(c, &f)?;
+                    if !active.contains(&b3) {
+                        return Ok::<_, anyhow::Error>(if active.is_empty() {
+                            WakeOutcome::Inactive
+                        } else {
+                            WakeOutcome::RetryOtherOmissions
+                        });
                     }
-                });
-                self.want_rebuild_inner(state, feed, Some(None));
-                state.entries.registry().notify_damage();
-                true
+                    if let Some(view) = reg.live(&f) {
+                        reg.mark_damaged(view.dir, "replaying restored download");
+                        return Ok(WakeOutcome::Marked);
+                    }
+                    Ok(WakeOutcome::Inactive)
+                })
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    tracing::warn!(
+                        feed = %feed,
+                        error = %format!("{e:#}"),
+                        "cannot confirm omitted replay marker before waking rebuild; scheduling retry"
+                    );
+                    self.retry_omitted_replay(feed, state.clock.now() + OMITTED_REPLAY_RETRY);
+                    return false;
+                }
+            };
+            match outcome {
+                WakeOutcome::Marked => {
+                    let handled = self.want_rebuild_inner(state, feed, Some(Some(verified_digest)));
+                    state.entries.registry().notify_damage();
+                    if handled {
+                        self.with(|i| {
+                            if let Some(f) = i.feeds.get_mut(feed)
+                                && Some(f.omitted_replay_retry_gen) == before_gen
+                            {
+                                f.omitted_replay_retry = None;
+                            }
+                        });
+                        return true;
+                    }
+                    // An in-flight rebuild may have published and released the live store as
+                    // healthy between `mark_damaged` and `want_rebuild_inner`: recheck active
+                    // omissions once rather than clearing the retry or acknowledging unassigned
+                    // work. If still unhandled on the retry, arm a follow-up probe.
+                    if attempt == 0 {
+                        continue;
+                    }
+                    self.retry_omitted_replay(feed, state.clock.now() + OMITTED_REPLAY_RETRY);
+                    return false;
+                }
+                WakeOutcome::RetryOtherOmissions => {
+                    self.retry_omitted_replay(feed, state.clock.now() + OMITTED_REPLAY_RETRY);
+                    return false;
+                }
+                WakeOutcome::Inactive => return false,
             }
-            WakeOutcome::RetryOtherOmissions => {
-                self.retry_omitted_replay(feed, state.clock.now() + OMITTED_REPLAY_RETRY);
-                false
-            }
-            WakeOutcome::Inactive => false,
         }
+        false
     }
 
     /// Schedules a retry of the startup omitted-replay marker enumeration after a DB failure.
@@ -1925,6 +1947,7 @@ impl Feeds {
                 && f.purging.is_none()
             {
                 f.omitted_replay_retry = Some(f.omitted_replay_retry.map_or(at, |r| r.min(at)));
+                f.omitted_replay_retry_gen = f.omitted_replay_retry_gen.wrapping_add(1);
             }
         });
         self.claims.wake.notify_one();
@@ -1976,10 +1999,12 @@ impl Feeds {
         let handled = self.want_rebuild_inner(state, feed, Some(repaired_blob));
         if damaged {
             reg.notify_damage();
-        } else if !handled && let Some(b3) = repaired_blob {
-            // A rebuild may have just published `b3` as omitted and released the feed before this
-            // repair wake ran: recheck active omissions so `b3` triggers a rebuild only if still
-            // omitted (without spinning if the completed rebuild already replayed it).
+        }
+        if !handled && let Some(b3) = repaired_blob {
+            // A rebuild may have just published `b3` as omitted and released the feed before
+            // `want_rebuild_inner` ran (even if `live_is_damaged` returned `true` just beforehand):
+            // recheck active omissions so `b3` triggers a rebuild only if still omitted (without
+            // spinning if the completed rebuild already replayed it).
             let mut wake = RepairWake::default();
             wake.record(Some(b3));
             let s = state.clone();
@@ -3836,9 +3861,23 @@ pub(crate) async fn any_omitted_blob_readable(
     tokio::task::spawn_blocking(move || {
         let mut first_err: Option<anyhow::Error> = first_db_err;
         for (b3, cap) in &targets {
-            match crate::blobs::is_verified_text(&data_dir, b3, *cap) {
-                Ok(true) => return Ok(Some(b3.clone())),
-                Ok(false) => {}
+            match crate::blobs::verify_text_outcome(&data_dir, b3, *cap) {
+                Ok(crate::blobs::VerifyTextOutcome::Verified) => return Ok(Some(b3.clone())),
+                Ok(crate::blobs::VerifyTextOutcome::TooLarge) if *cap < fallback_cap => {
+                    // A stale `blobs.size` below the real decoded length (under a lowered
+                    // `max_download_mib`) must not hide a valid historical blob that fits the
+                    // bounded historical fallback.
+                    match crate::blobs::verify_text_outcome(&data_dir, b3, fallback_cap) {
+                        Ok(crate::blobs::VerifyTextOutcome::Verified) => return Ok(Some(b3.clone())),
+                        Ok(_) => {}
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                    }
+                }
+                Ok(_) => {}
                 Err(e) => {
                     if first_err.is_none() {
                         first_err = Some(e);

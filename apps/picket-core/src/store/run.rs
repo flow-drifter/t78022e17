@@ -958,9 +958,11 @@ impl Listing {
 pub type PolicyDrops = Box<dyn Fn(&Rec) -> bool + Send>;
 
 /// Historical default `first_seen` timestamp for an omitted aggregate blob being re-ingested:
-/// given `(staged, is_fresh)`, returns the earliest historical run time at which the staged entry
-/// was eligible (`is_fresh` is true when inserting an entry not currently open in the store).
-pub type HistoricalFirstSeen = Box<dyn Fn(&Staged, bool) -> Option<i64> + Send>;
+/// given `(staged, existing)`, returns the earliest historical run time at which the staged entry
+/// was eligible (`existing` is `None` for a fresh entry not currently open in the store, or
+/// `Some((rec.first_run.id, rec.first_seen_us()))` for a matched open record so expired lifetimes
+/// never backdate an entry opened in a newer lifetime).
+pub type HistoricalFirstSeen = Box<dyn Fn(&Staged, Option<(u64, i64)>) -> Option<i64> + Send>;
 
 /// What a join needs to decide.
 pub struct Plan {
@@ -1297,7 +1299,7 @@ impl Join {
                 self.samples.truncate(SAMPLES);
             }
         }
-        let first_seen = self.staged_first_seen(&s, mode, true);
+        let first_seen = self.staged_first_seen(&s, mode, None);
         let run = self.plan.run;
         let rec = Rec {
             id: 0,
@@ -1318,13 +1320,13 @@ impl Join {
         self.write(&rec, Some(s.seq))
     }
 
-    fn staged_first_seen(&self, s: &Staged, mode: Mode, is_fresh: bool) -> i64 {
+    fn staged_first_seen(&self, s: &Staged, mode: Mode, existing: Option<(u64, i64)>) -> i64 {
         if mode == Mode::Aggregate
             && let Some(hist) = self
                 .plan
                 .historical_first_seen
                 .as_ref()
-                .and_then(|f| f(s, is_fresh))
+                .and_then(|f| f(s, existing))
         {
             return s.first_seen.min(hist);
         }
@@ -1371,7 +1373,8 @@ impl Join {
         let touches = !matches!(self.plan.listing, Listing::Expire { .. } | Listing::Recover)
             && !(matches!(self.plan.listing, Listing::Import | Listing::RecoverImport { .. })
                 && mode != Mode::Aggregate);
-        let staged_first_seen = self.staged_first_seen(s, mode, false);
+        let staged_first_seen =
+            self.staged_first_seen(s, mode, Some((rec.first_run.id, rec.first_seen_us())));
         // The earliest first-seen time wins, in every mode that takes the entry.
         if touches && staged_first_seen < next.first_seen_us() {
             next.first_seen = (staged_first_seen != next.first_run.at).then_some(staged_first_seen);

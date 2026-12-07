@@ -714,6 +714,12 @@ fn copy_reader(mut r: impl Read, out: &mut SyncStageWriter, max: u64) -> Result<
 /// bytes read rather than `blobs.size` metadata, so registry-less MISP files saved under a larger
 /// cap can still compact down under a lowered download cap while keeping full digest verification
 /// and bounded zip-bomb expansion (`merge_misp` still bounds scratch work and output at `max`).
+/// Maximum supported historical download cap (`feeds.max_download_mib` max is 4096 MiB in
+/// `settings.rs`), bounding zip-bomb expansion while admitting valid retained MISP files saved
+/// under larger caps (deflate's theoretical maximum compression ratio is ~1032:1).
+const MAX_HISTORICAL_MISP_BYTES: u64 = 4096 * 1024 * 1024;
+const MAX_GZIP_EXPANSION_RATIO: u64 = 1040;
+
 fn stage_current_misp_for_merge(
     data_dir: &std::path::Path,
     b3: &str,
@@ -722,13 +728,15 @@ fn stage_current_misp_for_merge(
     max: u64,
 ) -> Result<crate::modules::download::StagedFile, SaveError> {
     let gz = crate::blobs::gz_path(data_dir, b3)?;
+    let historical_ceiling = MAX_HISTORICAL_MISP_BYTES.max(max);
     let (raw_cap, decoded_cap) = match std::fs::metadata(&gz) {
         Ok(m) if m.is_file() => {
             let raw_len = m.len();
             let decoded = raw_len
-                .saturating_mul(256)
+                .saturating_mul(MAX_GZIP_EXPANSION_RATIO)
                 .max(max)
-                .max(super::HISTORICAL_REPLAY_FALLBACK_BYTES);
+                .max(super::HISTORICAL_REPLAY_FALLBACK_BYTES)
+                .min(historical_ceiling);
             (raw_len.max(crate::blobs::raw_gzip_cap(max)), decoded)
         }
         _ => {

@@ -1656,4 +1656,205 @@ describe("manual file recovery on GET /file failure", () => {
       app2.unmount();
     }
   });
+
+  it("offers Restore on matching fallback status, ignores stale-dataset Restore/Import replies, and keeps newer saves over delayed recovery PUTs", async () => {
+    const user = userEvent.setup();
+
+    // 1. [16] Verified editor A -> Retry gets incomplete /file -> fallback /status returns A ->
+    //    Restore file is offered and sends PUT pinned to A.
+    {
+      let fileMode: "ok" | "partial" = "ok";
+      const core = manualCore("manual-block", { content: "||verified-a.example^\n" });
+      const vA = core.st.version;
+      const putBases: (string | null)[] = [];
+      mockApi([
+        {
+          method: "GET",
+          path: FILE_PATH,
+          refuses: true,
+          body: () =>
+            fileMode === "ok"
+              ? { version: core.st.version, saved_at: core.st.savedAt, size: core.st.content.length, content: core.st.content }
+              : { version: core.st.version, saved_at: core.st.savedAt, size: core.st.content.length },
+        },
+        {
+          method: "GET",
+          path: STATUS_PATH,
+          body: () => ({ ...captured["/feeds/manual-block/status"], version: core.st.version, saved_at: core.st.savedAt }),
+        },
+        {
+          method: "PUT",
+          path: FILE_PATH,
+          body: (c: Call) => {
+            putBases.push(c.query.get("base_version"));
+            return { version: core.st.version, saved_at: core.st.savedAt, changed: false, run_queued: false };
+          },
+        },
+        ...core.routes.filter((r) => !(r.path === FILE_PATH || r.path === STATUS_PATH)),
+      ]);
+      const { queryClient, unmount } = renderApp("/feeds/manual-block");
+      await waitFor(() => expect(editorView().state.doc.toString()).toBe("||verified-a.example^\n"), T);
+
+      fileMode = "partial";
+      await act(async () => {
+        await queryClient.refetchQueries({ queryKey: qk.manualFile("manual-block"), exact: true });
+      });
+      // Explicit Retry triggers fallback /status -> returns A matching verified editor base -> Restore offered.
+      await user.click(await screen.findByRole("button", { name: "Retry" }, T));
+      expect(await screen.findByRole("button", { name: "Restore file" }, T)).toBeEnabled();
+      expect(screen.queryByTestId("file-recovery-alert")).toBeNull();
+      await user.click(screen.getByRole("button", { name: "Restore file" }));
+      await waitFor(() => expect(putBases).toEqual([vA]), T);
+      expect(await screen.findByText("Restored the stored file.", undefined, T)).toBeInTheDocument();
+      unmount();
+    }
+
+    // 2. [19] Delayed Restore reply arriving after user left and instance recovery installed C
+    //    must not repopulate the shared File cache with A.
+    {
+      const putGate = deferred();
+      const core = manualCore("manual-block", { content: "||restore-a.example^\n" });
+      let damaged = false;
+      mockApi([
+        {
+          method: "GET",
+          path: FILE_PATH,
+          refuses: true,
+          body: () =>
+            damaged
+              ? unreadableReply(core.st.version, core.st.savedAt, core.st.content.length)
+              : { version: core.st.version, saved_at: core.st.savedAt, size: core.st.content.length, content: core.st.content },
+        },
+        {
+          method: "PUT",
+          path: FILE_PATH,
+          body: async () => {
+            const replyBody = { version: core.st.version, saved_at: core.st.savedAt, changed: false, run_queued: false };
+            await putGate.promise;
+            return replyBody;
+          },
+        },
+        ...core.routes.filter((r) => r.path !== FILE_PATH),
+      ]);
+      const { router, queryClient, unmount } = renderApp("/feeds/manual-block");
+      await waitFor(() => expect(editorView().state.doc.toString()).toBe("||restore-a.example^\n"), T);
+
+      damaged = true;
+      await act(async () => {
+        await queryClient.refetchQueries({ queryKey: qk.manualFile("manual-block"), exact: true });
+      });
+      await user.click(await screen.findByRole("button", { name: "Restore file" }, T));
+
+      await act(async () => {
+        await router.navigate({ to: "/feeds" });
+      });
+      core.replace("||recovered-c.example^\n", "2026-11-18T09:00:00.000000Z");
+      damaged = false;
+      act(() => resync(queryClient, true));
+      await act(async () => putGate.resolve());
+      // Inactive File query must NOT have been recreated with old A.
+      expect(queryClient.getQueryData(qk.manualFile("manual-block"))).toBeUndefined();
+      unmount();
+    }
+
+    // 3. [17] Delayed recovery PUT reply for B arriving after reopened page already saved newer C
+    //    must not overwrite C in the shared File cache.
+    {
+      const putGate = deferred();
+      const core = manualCore("manual-block", { content: "||broken-a.example^\n" });
+      let damaged = true;
+      let putCount = 0;
+      mockApi([
+        {
+          method: "GET",
+          path: FILE_PATH,
+          refuses: true,
+          body: () =>
+            damaged
+              ? unreadableReply(core.st.version, core.st.savedAt, core.st.content.length)
+              : { version: core.st.version, saved_at: core.st.savedAt, size: core.st.content.length, content: core.st.content },
+        },
+        {
+          method: "PUT",
+          path: FILE_PATH,
+          body: async (c: Call) => {
+            putCount++;
+            const v = core.save(typeof c.body === "string" ? c.body : "");
+            const savedAt = core.st.savedAt;
+            damaged = false;
+            if (putCount === 1) {
+              await putGate.promise;
+            }
+            return { version: v, saved_at: savedAt, changed: true, run_queued: true };
+          },
+        },
+        ...core.routes.filter((r) => r.path !== FILE_PATH),
+      ]);
+      const { router, queryClient, unmount } = renderApp("/feeds/manual-block");
+      expect(await screen.findByTestId("file-recovery-alert", undefined, T)).toBeInTheDocument();
+      await setEditorText("||saved-b.example^\n");
+      await user.click(screen.getByRole("button", { name: "Replace file" }));
+      await waitFor(() => expect(putCount).toBe(1), T);
+      // Clear local draft so route navigation is not blocked by useDraft while the PUT is in flight.
+      await user.click(screen.getByRole("button", { name: "Clear" }));
+
+      // Leave and reopen the feed; core already committed B, then user saves newer C.
+      await act(async () => {
+        await router.navigate({ to: "/feeds" });
+      });
+      await act(async () => {
+        await router.navigate({ to: "/feeds/$feedId", params: { feedId: "manual-block" } });
+      });
+      await waitFor(() => expect(editorView().state.doc.toString()).toBe("||saved-b.example^\n"), T);
+      await setEditorText("||newer-c.example^\n");
+      await user.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(putCount).toBe(2), T);
+      const vC = core.st.version;
+
+      // Now let the earlier delayed B reply land -> C must remain in the shared File cache.
+      await act(async () => putGate.resolve());
+      const cached = queryClient.getQueryData<{ version: string; content: string }>(qk.manualFile("manual-block"));
+      expect(cached?.version).toBe(vC);
+      expect(cached?.content).toBe("||newer-c.example^\n");
+      unmount();
+    }
+
+    // 4. [15] Delayed import POST reply after instance recovery must not apply stale reconciliation
+    //    onto a reopened page in the new dataset.
+    {
+      const postGate = deferred();
+      let postDispatched = false;
+      const { core } = setupRecoveryMock({
+        damaged: false,
+        content: "||old-dataset.example^\n",
+        withImport: true,
+        checkImportBase: false,
+        onPost: () => {
+          postDispatched = true;
+        },
+        beforePost: () => postGate.promise,
+      });
+      const { router, queryClient, unmount } = renderApp("/feeds/manual-block");
+      await waitFor(() => expect(editorView().state.doc.toString()).toBe("||old-dataset.example^\n"), T);
+
+      const dialog = await openImportWithFile(user, "||old-import.example^\n", "old.txt");
+      await user.click(within(dialog).getByRole("button", { name: "Import" }));
+      await waitFor(() => expect(postDispatched).toBe(true), T);
+
+      await act(async () => {
+        await router.navigate({ to: "/feeds" });
+      });
+      core.replace("||new-dataset.example^\n", "2026-11-18T10:00:00.000000Z");
+      act(() => resync(queryClient, true));
+      await act(async () => {
+        await router.navigate({ to: "/feeds/$feedId", params: { feedId: "manual-block" } });
+      });
+      await waitFor(() => expect(editorView().state.doc.toString()).toBe("||new-dataset.example^\n"), T);
+
+      await act(async () => postGate.resolve());
+      // New page keeps new dataset's file without stale import overwriting or banners.
+      expect(editorView().state.doc.toString()).toBe("||new-dataset.example^\n");
+      unmount();
+    }
+  });
 });

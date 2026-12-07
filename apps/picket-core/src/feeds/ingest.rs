@@ -338,6 +338,9 @@ impl ParseFailed {
         } else if crate::store::io_lost(e) || matches!(e.kind(), InvalidData | InvalidInput) {
             Self::File(msg)
         } else {
+            // Transient/environment errors (`PermissionDenied`, `EMFILE`, etc.) say nothing about
+            // the blob's bytes (`store::StoreError::is_damage`) and stay `Other` so rebuilds fail
+            // visibly rather than silently omitting intact blobs.
             Self::Other(msg)
         }
     }
@@ -972,6 +975,7 @@ fn historical_first_seen_of(
         return None;
     }
     let current_policy = current.policy();
+    let rebuild_runs = history.rebuild_runs.clone();
     let entries: Vec<_> = history
         .same_parse
         .iter()
@@ -979,19 +983,32 @@ fn historical_first_seen_of(
             (
                 h.parse_at,
                 h.modes,
-                h.expired_after,
+                h.first_expiry_after,
                 h.policy == current_policy,
                 h.policy,
             )
         })
         .collect();
-    Some(Box::new(move |s: &run::Staged, is_fresh: bool| {
+    Some(Box::new(move |s: &run::Staged, existing: Option<(u64, i64)>| {
         let t = type_index(s.rule_type);
         let mut parsed = None;
         let mut earliest: Option<i64> = None;
-        for &(at, modes, expired_after, same_policy, policy) in &entries {
-            if modes[t] != Mode::Aggregate || (is_fresh && expired_after[t]) {
+        for &(at, modes, first_expiry_after, same_policy, policy) in &entries {
+            if modes[t] != Mode::Aggregate {
                 continue;
+            }
+            if let Some((expiry_id, expiry_at)) = first_expiry_after[t] {
+                let eligible = match existing {
+                    None => false,
+                    Some((first_run_id, _)) if first_run_id < expiry_id => true,
+                    Some((first_run_id, first_seen_us)) if rebuild_runs.contains(&first_run_id) => {
+                        expiry_at.is_some_and(|exp_at| first_seen_us < exp_at)
+                    }
+                    Some(_) => false,
+                };
+                if !eligible {
+                    continue;
+                }
             }
             if !same_policy {
                 let rule = parsed.get_or_insert_with(|| {

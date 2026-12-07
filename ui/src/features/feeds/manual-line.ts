@@ -208,6 +208,18 @@ export function subscribeFeedRepaired(feedId: string, line: Line, fn: (ev: FeedR
   };
 }
 
+/** True when `origin` or any mounted page of `feedId` has already observed a save strictly newer than `savedAt`. */
+export function hasNewerFeedObservation(feedId: string, origin: Line, savedAt: string | null | undefined): boolean {
+  if (!savedAt) return false;
+  if (movedPast(origin, savedAt)) return true;
+  const lines = activeFeedLines.get(feedId);
+  if (!lines) return false;
+  for (const l of lines) {
+    if (movedPast(l, savedAt)) return true;
+  }
+  return false;
+}
+
 /** True when any mounted page of `feedId` currently holds a pinned recovery base. */
 export function hasAnyPinnedRecovery(feedId: string): boolean {
   const lines = activeFeedLines.get(feedId);
@@ -246,7 +258,7 @@ export function notifyFeedRepaired(
     if (!(opts?.skipOrigin && l === origin) && !handledLines.has(l) && getRecoveryBase(l) !== null) {
       replaceRecoveryBase(l, null);
     }
-    if (l !== origin && ev.changed) {
+    if (l !== origin && ev.changed && !movedPast(l, ev.savedAt)) {
       recordSave(l, { version: ev.version, at: ev.savedAt, content: null });
     }
   }

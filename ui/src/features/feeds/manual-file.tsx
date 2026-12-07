@@ -21,7 +21,7 @@ import { formatBytes, formatTime } from "@/lib/format";
 import { utf8Length } from "@/lib/text";
 import { feedRuns, fetchManualFile, rereadFileOut } from "./data";
 import { DISABLED_NOTICE } from "./import";
-import { clearEditorBase, getRecoveryBase, learn, lineId, movedPast, notifyFeedRepaired, pageWrite, pinRecoveryBase, placeable, recordSave, replaceRecoveryBase, setEditorBase, subscribeFeedRepaired, subscribeRecoveryBase, timeOrder, type Line, type RecoveryBase, type Save, type SaveNotice } from "./manual-line";
+import { clearEditorBase, getRecoveryBase, hasNewerFeedObservation, learn, lineId, movedPast, notifyFeedRepaired, pageWrite, pinRecoveryBase, placeable, recordSave, replaceRecoveryBase, setEditorBase, subscribeFeedRepaired, subscribeRecoveryBase, timeOrder, type Line, type RecoveryBase, type Save, type SaveNotice } from "./manual-line";
 import { UpdateResult } from "./updates";
 
 type NoteTone = "info" | "ok" | "failed";
@@ -179,7 +179,7 @@ function classifyRecovery(
   const hasVerifiedMatch =
     editorBase !== null
       ? editorBase.verified && editorBase.version === candidate.version
-      : fileData != null && fileData.version === candidate.version;
+      : fileData?.version === candidate.version;
   if (hasVerifiedMatch) {
     return { observedRecovery: null, dirtyUnreadable: null };
   }
@@ -296,7 +296,7 @@ export function ManualFileEditor({ feed, line }: Readonly<{ feed: FeedDef; line:
         line={line}
         latest={file.data}
         initialRecovery={afterRecovery?.feedId === id ? afterRecovery : null}
-        unreadableVersion={directRecovery?.version ?? null}
+        unreadableVersion={candidateRecovery?.version ?? null}
         dirtyUnreadable={dirtyUnreadable}
         onOpenRecovery={(meta, draftDoc) => {
           setRecoveryDraft({ feedId: id, doc: draftDoc });
@@ -393,6 +393,52 @@ function describeFailedRecoveryReload(wasReplaced: boolean, before: RecoveryBase
   return { clearConflict: false, note: { tone: "info", text: "The stored file is still unreadable at the same version." } };
 }
 
+function isOlderThanLatestObservation(
+  qc: ReturnType<typeof useQueryClient>,
+  id: string,
+  line: Line,
+  savedAt: string | null | undefined,
+  version: string,
+): boolean {
+  const cached = qc.getQueryData<FeedFile | null>(qk.manualFile(id));
+  if (cached?.saved_at) {
+    if (savedAt) {
+      if (timeOrder(cached.saved_at, savedAt) > 0) return true;
+    } else if (cached.version !== version) {
+      return true;
+    }
+  }
+  return hasNewerFeedObservation(id, line, savedAt);
+}
+
+function applyManualSaveResult(opts: {
+  qc: ReturnType<typeof useQueryClient>;
+  id: string;
+  line: Line;
+  startDatasetGen: number;
+  r: SaveResult;
+  stored: string;
+  snapshot: Text;
+  fallbackSavedAt: string | undefined;
+  wasUnreadable: boolean;
+  onSaved: ((file: FeedFile, snapshot: Text) => void) | undefined;
+}): { result: SaveResult; restored: boolean; staleDataset: boolean } {
+  const { qc, id, line, startDatasetGen, r, stored, snapshot, fallbackSavedAt, wasUnreadable, onSaved } = opts;
+  if (getDatasetGeneration() !== startDatasetGen) {
+    void qc.invalidateQueries({ queryKey: qk.manualFile(id), exact: true, refetchType: "active" });
+    return { result: r, restored: false, staleDataset: true };
+  }
+  if (isOlderThanLatestObservation(qc, id, line, r.saved_at ?? null, r.version)) {
+    void qc.invalidateQueries({ queryKey: qk.manualFile(id), exact: true, refetchType: "active" });
+    return { result: r, restored: false, staleDataset: false };
+  }
+  const file = { version: r.version, saved_at: r.saved_at ?? fallbackSavedAt ?? "", size: utf8Length(stored), content: stored };
+  qc.setQueryData<FeedFile>(qk.manualFile(id), file);
+  onSaved?.(file, snapshot);
+  if (r.changed) recordSave(line, { version: r.version, at: r.saved_at ?? null, content: stored });
+  return { result: r, restored: !r.changed && wasUnreadable, staleDataset: false };
+}
+
 function applyRecoverySaveResult(opts: {
   qc: ReturnType<typeof useQueryClient>;
   id: string;
@@ -412,6 +458,13 @@ function applyRecoverySaveResult(opts: {
   const datasetChanged = getDatasetGeneration() !== startDatasetGen;
   if (line.era !== startEra || datasetChanged) {
     if (datasetChanged) {
+      void qc.invalidateQueries({ queryKey: qk.manualFile(id), exact: true, refetchType: "active" });
+    }
+    return r;
+  }
+  if (isOlderThanLatestObservation(qc, id, line, r.saved_at ?? null, r.version)) {
+    if (mounted) {
+      replaceRecoveryBase(line, null);
       void qc.invalidateQueries({ queryKey: qk.manualFile(id), exact: true, refetchType: "active" });
     }
     return r;
@@ -579,8 +632,15 @@ function ManualFileRecovery({
             body: new Blob([content], { type: "text/plain;charset=utf-8" }),
           });
           // Cancel any in-flight Retry read without reverting data so an earlier response cannot
-          // overwrite the replaced file after it is published to the File query cache.
-          await qc.cancelQueries({ queryKey: qk.manualFile(id), exact: true }, { revert: false, silent: true });
+          // overwrite the replaced file after it is published to the File query cache, unless a
+          // replacement or newer observation has already overtaken this write.
+          if (
+            getDatasetGeneration() === startDatasetGen &&
+            line.era === startEra &&
+            !isOlderThanLatestObservation(qc, id, line, r.saved_at ?? null, r.version)
+          ) {
+            await qc.cancelQueries({ queryKey: qk.manualFile(id), exact: true }, { revert: false, silent: true });
+          }
           return r;
         },
         (r) =>
@@ -1178,6 +1238,7 @@ function ManualFileEditorInner({
       const content = restoreContent ?? snapshot.toString();
       const bodyText = restoreContent?.startsWith("\uFEFF") ? `\uFEFF${restoreContent}` : content;
       const stored = normalizeStoredText(bodyText);
+      const startDatasetGen = getDatasetGeneration();
       return pageWrite(
         line,
         // The file as it is (api.md §7); base_version left out only for the first save.
@@ -1186,21 +1247,28 @@ function ManualFileEditorInner({
             query: { base_version: sent ?? undefined },
             body: new Blob([bodyText], { type: "text/plain;charset=utf-8" }),
           }),
-        (r) => {
-          // As it lands, whether or not this editor is still open (a tab switch closes it): the
-          // line and the cache take the save (core's save time with it), this editor marks the
-          // text it sent clean, and any other open editor of the feed takes the new file or says
-          // it changed (manual-line.ts).
-          const file = { version: r.version, saved_at: r.saved_at ?? original?.saved_at ?? "", size: utf8Length(stored), content: stored };
-          qc.setQueryData<FeedFile>(qk.manualFile(id), file);
-          handlers.current?.onSaved(file, snapshot);
-          if (r.changed) recordSave(line, { version: r.version, at: r.saved_at ?? null, content: stored });
-          return { result: r, restored: !r.changed && wasUnreadable };
-        },
+        (r) =>
+          // As it lands, whether or not this editor is still open (a tab switch closes it): if the
+          // dataset has not been replaced and no newer save was observed, the line and cache take
+          // the save (core's save time with it), this editor marks the text clean, and any other
+          // open editor of the feed hears of it (manual-line.ts).
+          applyManualSaveResult({
+            qc,
+            id,
+            line,
+            startDatasetGen,
+            r,
+            stored,
+            snapshot,
+            fallbackSavedAt: original?.saved_at,
+            wasUnreadable,
+            onSaved: handlers.current?.onSaved,
+          }),
       );
     },
-    onSuccess: ({ result: r, restored }) => {
+    onSuccess: ({ result: r, restored, staleDataset }) => {
       void qc.invalidateQueries({ queryKey: ["feeds", id] });
+      if (staleDataset) return;
       if (restored) setSaid({ tone: "ok", text: "Restored the stored file." });
       else if (!r.changed) setSaid({ tone: "info", text: "Nothing changed: the file already holds this text." });
       else setSaid({ tone: "ok", text: feed.enabled ? "Saved. The update's result follows." : "Saved." });

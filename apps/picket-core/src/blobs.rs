@@ -249,13 +249,21 @@ pub(crate) struct BoundedRaw {
     inner: std::fs::File,
     read: u64,
     limit: u64,
+    exceeded: bool,
 }
 
 impl std::io::Read for BoundedRaw {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.exceeded && !buf.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "blob exceeds compressed input bound",
+            ));
+        }
         let n = self.inner.read(buf)?;
         self.read = self.read.saturating_add(n as u64);
         if self.read > self.limit {
+            self.exceeded = true;
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "blob exceeds compressed input bound",
@@ -275,6 +283,7 @@ pub(crate) fn open_bounded_text(
         inner,
         read: 0,
         limit: raw_limit,
+        exceeded: false,
     })
 }
 
@@ -618,8 +627,22 @@ fn inspect_one_rep(
 /// and propagating actual filesystem I/O errors distinctly from invalid gzip, digest mismatch, or
 /// heuristic size-limit cutoffs.
 pub(crate) fn inspect_text_plan(data_dir: &Path, b3: &str, max_decoded: Option<u64>) -> Result<TextPlan> {
-    let (gz, gz_size) = inspect_one_rep(&gz_path(data_dir, b3)?, true, b3, max_decoded, false)?;
-    let (plain, plain_size) = inspect_one_rep(&path(data_dir, b3)?, false, b3, max_decoded, false)?;
+    let gz_p = gz_path(data_dir, b3)?;
+    let plain_p = path(data_dir, b3)?;
+    let (mut gz, mut gz_size) = inspect_one_rep(&gz_p, true, b3, max_decoded, false)?;
+    let (mut plain, mut plain_size) = inspect_one_rep(&plain_p, false, b3, max_decoded, false)?;
+    // If one representation verified against `b3`, we now know the exact decoded size of `b3`:
+    // re-inspect any heuristic `OverLimit` counterpart under the exact-size policy so a valid
+    // preferred copy is kept while an oversized corrupt copy is classified `Corrupt` for repair.
+    if let Some(size) = plain_size
+        && matches!(gz, RepState::OverLimit(_))
+    {
+        (gz, gz_size) = inspect_one_rep(&gz_p, true, b3, Some(size), true)?;
+    } else if let Some(size) = gz_size
+        && matches!(plain, RepState::OverLimit(_))
+    {
+        (plain, plain_size) = inspect_one_rep(&plain_p, false, b3, Some(size), true)?;
+    }
     Ok(TextPlan {
         gz,
         plain,
@@ -867,6 +890,7 @@ pub(crate) fn verify_text_outcome(data_dir: &Path, b3: &str, max_decoded: u64) -
 /// True when `b3` has a present, readable, BLAKE3-verified text blob on disk within
 /// `max_decoded`. Returns `Ok(false)` when missing, corrupt, digest-mismatched, or oversized;
 /// propagates underlying non-corruption I/O errors without creating a snapshot file.
+#[cfg(test)]
 pub(crate) fn is_verified_text(data_dir: &Path, b3: &str, max_decoded: u64) -> Result<bool> {
     Ok(matches!(
         verify_text_outcome(data_dir, b3, max_decoded)?,
@@ -2841,5 +2865,56 @@ mod staging_tests {
         assert!(recovery_gz.exists());
         assert!(run_recovery_gz.exists());
         assert!(import_recovery_gz.exists());
+    }
+
+    #[test]
+    fn bounded_raw_latches_limit_error_and_verifies_exact_limit() {
+        use std::io::Read;
+
+        let d = tempfile::tempdir().unwrap();
+        let b3 = blake3::hash(b"abc").to_hex().to_string();
+        let plain = super::path(d.path(), &b3).unwrap();
+        std::fs::create_dir_all(plain.parent().unwrap()).unwrap();
+
+        // Exact limit verifies cleanly.
+        std::fs::write(&plain, b"abc").unwrap();
+        let mut exact = super::open_bounded_text(d.path(), &b3, 3).unwrap();
+        let mut out = Vec::new();
+        exact.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"abc");
+
+        // One extra byte past the limit fails and stays latched across subsequent reads rather
+        // than returning EOF that would falsely verify `abc`.
+        std::fs::write(&plain, b"abcX").unwrap();
+        let mut over = super::open_bounded_text(d.path(), &b3, 3).unwrap();
+        let mut buf = [0u8; 3];
+        assert_eq!(over.read(&mut buf).unwrap(), 3);
+        assert_eq!(&buf, b"abc");
+        assert!(over.read(&mut buf).is_err());
+        assert!(
+            over.read(&mut buf).is_err(),
+            "subsequent read after raw-limit violation must stay an error, never verified EOF"
+        );
+    }
+
+    #[test]
+    fn inspect_text_plan_reclassifies_over_limit_gz_when_plain_verifies() {
+        let d = tempfile::tempdir().unwrap();
+        let body = b"valid-plain-rule.example\n";
+        let b3 = blake3::hash(body).to_hex().to_string();
+        let plain = super::path(d.path(), &b3).unwrap();
+        let gz = super::gz_path(d.path(), &b3).unwrap();
+        std::fs::create_dir_all(plain.parent().unwrap()).unwrap();
+        std::fs::write(&plain, body).unwrap();
+        // Oversized corrupt gzip exceeding raw_gzip_cap(1024) triggers heuristic OverLimit on first
+        // pass, but must be re-inspected as Corrupt once plain proves the exact decoded size.
+        let oversized = vec![0u8; usize::try_from(super::raw_gzip_cap(1024) + 16).unwrap()];
+        std::fs::write(&gz, &oversized).unwrap();
+
+        let plan = super::inspect_text_plan(d.path(), &b3, Some(1024)).unwrap();
+        assert_eq!(plan.verified_size, Some(body.len() as u64));
+        assert!(matches!(plan.plain, super::RepState::Valid(_)));
+        assert!(matches!(plan.gz, super::RepState::Corrupt(_)));
+        assert!(plan.needs_write());
     }
 }

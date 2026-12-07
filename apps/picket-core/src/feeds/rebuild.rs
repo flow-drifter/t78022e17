@@ -590,9 +590,10 @@ pub(super) struct SameParseHistory {
     pub parse_at: i64,
     pub modes: [Mode; 3],
     pub policy: picket_rules::policy::RulePolicy,
-    /// Per rule type (`[dns, ip, browser]`): true if an `entries_expired` sweep closed entries of
-    /// that type after `source_run` (so absent entries must not reuse an expired lifetime's date).
-    pub expired_after: [bool; 3],
+    /// Per rule type (`[dns, ip, browser]`): earliest `entries_expired` run `(id, at_us)` after
+    /// `source_run` that closed entries of that type (so absent entries and records opened in a
+    /// newer post-expiry lifetime must not reuse an expired lifetime's date).
+    pub first_expiry_after: [Option<(u64, Option<i64>)>; 3],
 }
 
 /// Historical eligibility of an omitted blob that is about to be ingested again under `current`.
@@ -601,6 +602,9 @@ pub(super) struct OmittedBlobHistory {
     /// `current`, so the new run stages the same rules and can carry their historical `first_seen`
     /// directly.
     pub same_parse: Vec<SameParseHistory>,
+    /// Rebuild run ids since `from` (entries recreated by a rebuild carry the rebuild's
+    /// `first_run.id` while preserving their replayed source's `first_seen` timestamp).
+    pub rebuild_runs: HashSet<u64>,
     /// True when `kept_replays` also needs this blob under a different format/options parse key
     /// that the new listing will not cover on its own.
     pub needs_other_parse_replay: bool,
@@ -610,23 +614,37 @@ fn load_expiry_runs(
     c: &rusqlite::Connection,
     feed: &str,
     from_id: u64,
-) -> rusqlite::Result<Vec<(u64, TypeCounts)>> {
+) -> rusqlite::Result<Vec<(u64, Option<i64>, TypeCounts)>> {
     let mut st = c.prepare(
-        "SELECT id, removed_json
+        "SELECT id, coalesce(confirmed_at, downloaded_at, updated_at), removed_json
          FROM feed_runs
          WHERE feed_id = ?1 AND id >= ?2 AND status = 'entries_expired'
          ORDER BY id",
     )?;
     st.query_map(params![feed, from_id], |r| {
         let id: u64 = r.get(0)?;
+        let at_text: Option<String> = r.get(1)?;
+        let at_us = at_text
+            .as_deref()
+            .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+            .map(jiff::Timestamp::as_microsecond);
         let removed: TypeCounts = r
-            .get::<_, Option<String>>(1)?
+            .get::<_, Option<String>>(2)?
             .as_deref()
             .and_then(|j| serde_json::from_str(j).ok())
             .unwrap_or_default();
-        Ok((id, removed))
+        Ok((id, at_us, removed))
     })?
     .collect()
+}
+
+fn load_rebuild_runs(c: &rusqlite::Connection, feed: &str, from_id: u64) -> rusqlite::Result<HashSet<u64>> {
+    let mut st = c.prepare(
+        "SELECT id
+         FROM feed_runs
+         WHERE feed_id = ?1 AND id >= ?2 AND kind = 'rebuild'",
+    )?;
+    st.query_map(params![feed, from_id], |r| r.get(0))?.collect()
 }
 
 pub(super) fn omitted_blob_history(
@@ -637,8 +655,10 @@ pub(super) fn omitted_blob_history(
     blob: &str,
     fallback_at: i64,
 ) -> rusqlite::Result<OmittedBlobHistory> {
+    let from_id = from.unwrap_or(0);
     let replays = kept_replays(c, feed, from, current, fallback_at)?;
-    let expiry_runs = load_expiry_runs(c, feed, from.unwrap_or(0))?;
+    let expiry_runs = load_expiry_runs(c, feed, from_id)?;
+    let rebuild_runs = load_rebuild_runs(c, feed, from_id)?;
     let current_parse = ParseKey::for_row(current, current, true, true);
     let mut same_parse = Vec::new();
     let mut needs_other_parse_replay = false;
@@ -651,7 +671,7 @@ pub(super) fn omitted_blob_history(
             && replay.parse.strict_hostnames == current_parse.strict_hostnames;
         if same_shape {
             let policy = replay.parse.apply_to(current).policy();
-            let expired_after = [
+            let first_expiry_after = [
                 picket_rules::RuleType::Dns,
                 picket_rules::RuleType::Ip,
                 picket_rules::RuleType::Browser,
@@ -659,13 +679,14 @@ pub(super) fn omitted_blob_history(
             .map(|rt| {
                 expiry_runs
                     .iter()
-                    .any(|(eid, removed)| *eid > replay.source_run && removed.get(rt) > 0)
+                    .find(|(eid, _, removed)| *eid > replay.source_run && removed.get(rt) > 0)
+                    .map(|&(eid, at_us, _)| (eid, at_us))
             });
             same_parse.push(SameParseHistory {
                 parse_at: replay.parse_at,
                 modes: replay.parse.modes,
                 policy,
-                expired_after,
+                first_expiry_after,
             });
         } else {
             needs_other_parse_replay = true;
@@ -673,6 +694,7 @@ pub(super) fn omitted_blob_history(
     }
     Ok(OmittedBlobHistory {
         same_parse,
+        rebuild_runs,
         needs_other_parse_replay,
     })
 }
@@ -1297,9 +1319,10 @@ impl RebuildJob {
                         }
                         return Err(e.context("the replay of a kept download failed"));
                     }
-                    // A failure of the moment fails the rebuild without publishing: neither
-                    // tampered rules nor a partial recovery is accepted, and the feed stays
-                    // visibly damaged.
+                    // A failure of the moment (including access/permission or resource errors per
+                    // `store::StoreError::is_damage`) fails the rebuild without publishing so
+                    // neither tampered rules nor a partial recovery omitting intact blobs is
+                    // accepted, and the feed stays visibly damaged until resolved.
                     Err(e) => return Err(e.context("the replay of a kept download failed")),
                 }
                 Ok(Step::More)

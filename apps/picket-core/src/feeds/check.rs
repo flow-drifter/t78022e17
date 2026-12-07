@@ -199,6 +199,8 @@ pub(crate) struct FeedBefore {
     pub st: FeedState,
     pub newest_download: Option<RunRow>,
     pub newest_blob: Option<String>,
+    /// Digest associated with `st.last` (the outgoing conditional validator), if any.
+    pub validator_blob: Option<String>,
     /// Omitted replay digests recorded on the latest accepted run that remain retained.
     pub omitted_replays: BTreeSet<String>,
     pub mean_unchanged_bytes: Option<f64>,
@@ -209,6 +211,19 @@ pub(crate) fn load_feed_before(c: &rusqlite::Connection, f: &str) -> Result<Feed
     let st = store::load_state(c, f)?;
     let newest_download = store::newest_download(c, f)?;
     let newest_blob = store::newest_with_blob(c, f)?.and_then(|r| r.blob);
+    let validator_blob = st
+        .last
+        .as_ref()
+        .and_then(|l| {
+            (!l.version.is_empty())
+                .then(|| store::newest_matching(c, f, None, Some(&l.version)).transpose())
+                .flatten()
+        })
+        .transpose()?
+        .and_then(|r| r.blob)
+        .or_else(|| st.seen_blake3.clone())
+        .or_else(|| newest_download.as_ref().and_then(|r| r.blob.clone()))
+        .or_else(|| newest_blob.clone());
     let omitted_replays = store::active_omitted_replays(c, f)?;
     let since = crate::util::ts(&(Timestamp::now() - jiff::SignedDuration::from_hours(24 * 7)));
     let mean_unchanged_bytes: Option<f64> = c.query_row(
@@ -221,6 +236,7 @@ pub(crate) fn load_feed_before(c: &rusqlite::Connection, f: &str) -> Result<Feed
         st,
         newest_download,
         newest_blob,
+        validator_blob,
         omitted_replays,
         mean_unchanged_bytes,
         source,
@@ -594,12 +610,12 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
         .map(|f| {
             let before = befores.get(&f.id);
             let sgen = before.and_then(|b| b.source.as_ref()).and_then(|s| s.source_gen);
-            let current_blob = before.and_then(|b| b.newest_blob.as_deref());
-            // Bypass conditional 304 validators only when the feed's current origin blob still
-            // owes a pending repair (or before any blob is known); an older digest whose local
-            // bytes are still missing/corrupt must not force full downloads of a newer origin
-            // digest indefinitely.
-            let bypass_validator = match current_blob {
+            let validator_blob = before.and_then(|b| b.validator_blob.as_deref());
+            // Bypass conditional 304 validators only when the digest behind `st.last` (the
+            // outgoing validator) still owes a pending repair (or before any digest is known);
+            // an unrelated digest must neither suppress repair of `LastRun`'s blob nor force full
+            // downloads when `LastRun`'s own digest has no pending repair.
+            let bypass_validator = match validator_blob {
                 Some(b3) => repairs.has_pending_for_gen_digest(&f.id, sgen, b3),
                 None => repairs.has_pending_for_gen(&f.id, sgen),
             };
@@ -1790,7 +1806,7 @@ async fn finish_partial_local_repair(
     b3: &str,
     plan: crate::blobs::TextPlan,
     fallback_cap: u64,
-) -> Result<()> {
+) -> Result<bool> {
     let dir = state.data_dir.clone();
     let staging = state.data_dir.join("staging");
     let f = feed.to_string();
@@ -1802,7 +1818,7 @@ async fn finish_partial_local_repair(
     .await
     .context("staging surviving verified blob representation stopped")??;
     let Some(file) = staged else {
-        return Ok(());
+        return Ok(false);
     };
     let outcome =
         repair_retained_blob_inner(&state.db, &state.data_dir, repairs, feed, sgen, file, |_| {}).await?;
@@ -1813,7 +1829,7 @@ async fn finish_partial_local_repair(
             let _ = repairs.take_pending_blob_repair(feed, sgen, b3);
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 async fn retry_one_local_pending_repair(
@@ -1842,7 +1858,12 @@ async fn retry_one_local_pending_repair(
             return Ok(());
         };
         if plan.needs_write() {
-            return finish_partial_local_repair(state, repairs, feed, sgen, b3, plan, fallback_cap).await;
+            if finish_partial_local_repair(state, repairs, feed, sgen, b3, plan, fallback_cap.max(size))
+                .await?
+            {
+                return Ok(());
+            }
+            continue;
         }
         let dir = state.data_dir.clone();
         let b3_d = b3.to_string();
