@@ -9821,11 +9821,12 @@ mod tests {
                 let k = FwKey {
                     set: SetId::P4,
                     src: Some(src),
-                    dst: IpAddr::from((0xc633_1000 | i).to_be_bytes()),
+                    dst: IpAddr::from((0xc633_0000u32 + i).to_be_bytes()),
                 };
                 sh.upsert(k, 0, Some(now + 1800), owner, now);
             }
             sh.reserve(owner, SetId::P4);
+            assert_eq!(sh.share_of(owner, SetId::P4) + sh.pending_of(owner, SetId::P4), SHARE);
         }
 
         // Hold `share_blocked` on an OS thread while starting `grant_allow_checked`: the grant
