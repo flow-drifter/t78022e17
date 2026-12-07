@@ -565,13 +565,14 @@ fn client_owner_precondition_rejects_intervening_owner_in_same_transaction() {
         "{err}"
     );
 
-    // Clearing all MACs on an unseen client-name device makes it unowned -> rejects.
+    // Switching an unseen client-name device from MAC-based to range-only leaves it without a MAC
+    // or address identity -> rejects.
     ok(
         &mut c,
         EntityKind::Client,
         Op::Update(
             "tablet".into(),
-            json!({"name": "tablet", "macs": [], "profile": null}),
+            json!({"name": "tablet", "macs": [], "source_ips": ["10.99.0.0/24"], "profile": null}),
         ),
     );
     let err = run(
@@ -579,7 +580,7 @@ fn client_owner_precondition_rejects_intervening_owner_in_same_transaction() {
         EntityKind::Client,
         Op::Update(
             "tablet".into(),
-            json!({"name": "tablet", "macs": [], "profile": "adults"}),
+            json!({"name": "tablet", "macs": [], "source_ips": ["10.99.0.0/24"], "profile": "adults"}),
         ),
         unseen_opts,
     )
