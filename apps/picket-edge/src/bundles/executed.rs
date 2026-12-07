@@ -15,6 +15,8 @@ use super::plan::{Layer, StepKind, batch::Batch};
 pub struct Executed {
     /// The object the attempt activates.
     pub object: String,
+    /// The attempt-window identifier assigned when this attempt began (if any).
+    pub attempt_id: Option<String>,
     /// How the attempt ran: `at once`, `normal` or `degraded: …`; `wait: …` or `refused: …` for
     /// one its plan didn't admit (nothing ran).
     pub outcome: String,
@@ -38,6 +40,7 @@ impl Executed {
         let approved = names(plan, &plan.batches);
         Executed {
             object: object.to_owned(),
+            attempt_id: None,
             outcome: outcome(plan),
             modes: plan
                 .modes

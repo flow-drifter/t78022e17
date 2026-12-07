@@ -319,6 +319,14 @@ struct Op {
     /// How often the key's set had been recreated when the op was queued
     /// ([`FwClient::repairs`]).
     epoch: u32,
+    /// An `ensure`'s absolute expiry ([`FwClient::now_s`] seconds; 0: none): the deadline its
+    /// timeout was computed from. Rebased to remaining whole seconds at dispatch
+    /// ([`FwClient::run_fast`]).
+    until: u64,
+    /// True when this recordless `ensure` shortens an existing kernel entry: if its deadline
+    /// passes while queued, [`FwClient::prepare_ensure_batch`] converts it to `Delete` in place
+    /// (preserving FIFO order) rather than dropping the correction.
+    shortening: bool,
 }
 
 /// What an answer's `ensure` records once acked.
@@ -329,9 +337,24 @@ struct Record {
     owner: u64,
     /// The expiry the `ensure` carries (seconds, monotonic).
     sent_exp: u64,
+    /// Minimum timeout (seconds) this DNS answer needs from dispatch time (`ttl + grace`; 0 for
+    /// non-answer ops), so queuing never shortens the confirmed entry below the served DNS TTL.
+    dns_timeout_s: u32,
     /// The key counts against `owner`'s share and the set's room until settled
     /// ([`Shadow::reserve`]).
     reserved: bool,
+}
+
+/// One queued maintenance/reconcile operation fed to [`FwClient::send_bulk`].
+#[derive(Clone, Copy, Debug)]
+enum BulkOp {
+    /// Refill a missing or short-lived key (skip if expired before send).
+    Ensure(FwKey),
+    /// Shorten an overly long kernel entry down to shadow's expiry (`<= max_exp`); if the
+    /// deadline passes before or while queued, convert to `Delete` in FIFO order.
+    Shorten { key: FwKey, max_exp: u64 },
+    /// Remove an unknown or expired kernel entry.
+    Delete(FwKey),
 }
 
 /// An answer's `ensure` on its way: later answers for the key wait on the same ack.
@@ -382,6 +405,9 @@ struct Answer<'a> {
     /// The helper's own word for the first entry it refused.
     helper: Option<String>,
     added: u32,
+    /// Per-key kernel expiry vouched for by covered-entry checks or acknowledged flights for this
+    /// answer, used after all waits finish to verify response-time TTL coverage across every key.
+    confirmed: HashMap<FwKey, u64>,
 }
 
 impl Answer<'_> {
@@ -413,13 +439,33 @@ impl Answer<'_> {
     /// UniFi's local networks keeps counting while the helper is away, so answers for the LAN
     /// aren't refused for its outage).
     fn requires(&mut self, c: &FwClient, ip: IpAddr) -> bool {
-        if !self.enforced(c) || !crate::bypass::allowable_ip(ip, &c.interfaces) {
+        if !self.enforced(c) || !crate::bypass::firewall_target_ip(ip, &c.interfaces) {
             return false;
         }
         match &self.confirm {
             Confirm::Enforced(iface) => !c.open_dst(&c.view.load(), iface, ip, true),
             _ => false,
         }
+    }
+
+    /// Whether a recorded failure for `ip` refuses this answer (verdict rule).
+    fn failure_refuses(&mut self, c: &FwClient, ip: IpAddr, why: FwRefusal) -> bool {
+        match why {
+            FwRefusal::AddressChanged => true,
+            FwRefusal::SetFull if self.req.firewall.on_full == OnFull::Servfail => true,
+            _ => self.requires(c, ip),
+        }
+    }
+
+    /// True once at least one recorded failure already refuses this answer.
+    fn has_refusing_failure(&mut self, c: &FwClient) -> bool {
+        for idx in 0..self.failed.len() {
+            let (ip, why) = self.failed[idx];
+            if self.failure_refuses(c, ip, why) {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -598,9 +644,17 @@ impl<'a> Outbox<'a> {
         }
     }
 
-    fn ensure(&mut self, sh: &mut Shadow, key: FwKey, secs: u64) {
-        let t = timeout_s(secs);
-        self.push(sh, FwClient::op(OpKind::Ensure, key, t, None));
+    fn ensure(&mut self, sh: &mut Shadow, key: FwKey, exp: u64, now: u64) {
+        let mut op = FwClient::op(OpKind::Ensure, key, timeout_s(exp.saturating_sub(now)), None);
+        op.until = exp;
+        self.push(sh, op);
+    }
+
+    fn ensure_shortening(&mut self, sh: &mut Shadow, key: FwKey, exp: u64, now: u64) {
+        let mut op = FwClient::op(OpKind::Ensure, key, timeout_s(exp.saturating_sub(now)), None);
+        op.until = exp;
+        op.shortening = true;
+        self.push(sh, op);
     }
 
     fn delete(&mut self, key: FwKey) {
@@ -634,10 +688,108 @@ struct CtlReq {
     reply: CtlReply,
 }
 
+/// Outcome error of [`FwClient::grant_allow_checked`], distinguishing permanent/non-helper
+/// refusals from transient helper/capacity failures (epoch-gated) and in-flight helper ack
+/// timeouts on a still-connected helper (bounded backoff retry).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AllowGrantError {
+    Permanent(String),
+    Retryable(String),
+    TimedOut(String),
+}
+
+impl AllowGrantError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::Permanent(m) | Self::Retryable(m) | Self::TimedOut(m) => m,
+        }
+    }
+}
+
+/// Per-key pre-grant shadow snapshot returned by [`FwClient::grant_allow_checked_with_undo`] so
+/// transactional batch rollback removes newly installed pairs and restores previously held
+/// monotonic expiries without wall-clock dependence.
+pub(crate) struct AllowGrantUndo {
+    keys: Vec<FwKey>,
+    prev: Vec<Option<shadow::Entry>>,
+    owner: u64,
+    attempted_exp: u64,
+    now_at_grant: u64,
+}
+
+impl AllowGrantUndo {
+    pub(crate) fn retain_keys(&mut self, keep: impl Fn(&FwKey) -> bool) -> Vec<FwKey> {
+        let mut kept_keys = Vec::with_capacity(self.keys.len());
+        let mut kept_prev = Vec::with_capacity(self.prev.len());
+        let mut dropped = Vec::new();
+        for (k, p) in std::mem::take(&mut self.keys)
+            .into_iter()
+            .zip(std::mem::take(&mut self.prev))
+        {
+            if keep(&k) {
+                kept_keys.push(k);
+                kept_prev.push(p);
+            } else {
+                dropped.push(k);
+            }
+        }
+        self.keys = kept_keys;
+        self.prev = kept_prev;
+        dropped
+    }
+
+    /// True when every key in this grant already held a live, confirmed temporary IP allow for
+    /// the same owner before the grant and the new target expiry (`now + new_remaining_s`) is
+    /// strictly below that pre-grant temporary allow expiry.
+    ///
+    /// Pairs that were absent, unconfirmed, held only DNS coverage (`allow_exp <= now_at_grant`
+    /// or `allow_owner != Some(self.owner)`), or held a shorter temporary allow are not
+    /// shortenings and must pass `allowable_ip`.
+    pub(crate) fn is_strict_allow_shortening(&self, now: u64, new_remaining_s: u64) -> bool {
+        if self.prev.is_empty() {
+            return false;
+        }
+        let new_exp = now.saturating_add(new_remaining_s);
+        self.prev.iter().all(|p| {
+            p.is_some_and(|e| {
+                !e.unconfirmed
+                    && e.allow_owner == Some(self.owner)
+                    && e.allow_exp > self.now_at_grant
+                    && new_exp < e.allow_exp
+            })
+        })
+    }
+}
+
+/// Maximum per-device share-blocked markers retained simultaneously (bounded O(1) memory).
+const MAX_SHARE_BLOCKED: usize = 64;
+
 /// The firewall client.
+/// Per-set capacity recovery tracker ([`FwClient::set_capacity`]): O(1) per timed set.
+#[derive(Default, Clone, Copy)]
+struct SetCapacityState {
+    /// True once this set has experienced a capacity refusal (`set_full` event/reply or shadow
+    /// room refusal) or reached `FULL_AT` fill and has not yet reported newly available capacity.
+    blocked: bool,
+    /// When capacity was exhausted while total set fill was already below `FULL_CLEAR * max`
+    /// (per-device share exhaustion, or repeated `set_full` at an unchanged low fill), recovery
+    /// requires observed usage to drop strictly below this count rather than waking on unchanged
+    /// low status reports.
+    low_blocked_used: Option<u64>,
+    /// Usage count at the most recent low-fill capacity recovery wake; cleared on a successful
+    /// allow grant for this set or on any high-fill observation. Prevents repeated `set_full` at
+    /// an unchanged low fill from busy-retrying on subsequent heartbeats.
+    recovered_at_used: Option<u64>,
+    /// Last positive `max` reported by the helper for this set (0 until reported).
+    last_max: u64,
+}
+
 pub struct FwClient {
     pub tuning: FwTuning,
     base: Instant,
+    /// Seconds added to [`Self::now_s`] (tests: a fake clock).
+    #[cfg(test)]
+    skew_s: AtomicU64,
     shadow: Mutex<Shadow>,
     /// Keys an answer's `ensure` is out for: later answers wait on the same ack. Locked after
     /// the shadow map when both are held.
@@ -662,6 +814,28 @@ pub struct FwClient {
     /// The fast queue refused ops since a reconcile was last asked for on their account.
     dropped: AtomicBool,
     seed_done: Notify,
+    /// A replay of the stored allows is due ([`Self::request_replay`]), and its wake-up.
+    replay_due: AtomicBool,
+    replay_ready: Notify,
+    /// Monotonic counter incremented on real helper readiness/recovery transitions (fast
+    /// connection `hello` up, initial seed, control reconnect, queue-drop drain, or set capacity
+    /// recovery reported by status/reconcile) so deferred bypass expansions retry once on genuine
+    /// recovery without busy retries.
+    helper_ready: tokio::sync::watch::Sender<u64>,
+    /// O(1) per-set capacity blocking/recovery tracker, updated by `set_full`, shadow room
+    /// refusals, `note_fill` (`hello`/`status`), and `reconcile`. Leaf lock (never held across
+    /// `shadow` or `inflight`).
+    set_capacity: Mutex<[SetCapacityState; 4]>,
+    /// Fast-path guard for [`Self::share_blocked`]: false unless at least one device hit its
+    /// per-device share limit on a set.
+    has_share_blocked: AtomicBool,
+    /// Bounded map `(owner, set) -> share_used_when_blocked` so share-limited allow expansions
+    /// wake as soon as that device's own share room opens even when total set fill is unchanged.
+    /// Leaf lock (never held while taking `shadow`).
+    share_blocked: Mutex<HashMap<(u64, SetId), u32>>,
+    /// Run once before [`Self::replay_allows`] takes the shadow lock (tests).
+    #[cfg(test)]
+    before_replay_lock: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     reconcile_now: Notify,
     /// Reconciles asked for ([`Self::reconcile_soon`], the periodic one too), and the count as
     /// it stood when the last finished pass began. Equal: every pass asked for has run, and
@@ -725,6 +899,79 @@ pub enum Seeding {
 #[error("{0}")]
 pub struct HelperIncompatible(pub String);
 
+/// One queued fast-path backend operation captured by [`ManualFastBackend`] in offline unit tests.
+#[cfg(test)]
+pub(crate) struct ManualFastOp {
+    op: Op,
+    client: Arc<FwClient>,
+}
+
+#[cfg(test)]
+impl ManualFastOp {
+    pub(crate) fn is_ensure(&self) -> bool {
+        self.op.kind == OpKind::Ensure
+    }
+
+    pub(crate) fn is_delete(&self) -> bool {
+        self.op.kind == OpKind::Delete
+    }
+
+    pub(crate) fn key(&self) -> FwKey {
+        self.op.key
+    }
+
+    pub(crate) fn timeout_s(&self) -> u64 {
+        u64::from(self.op.timeout_s)
+    }
+
+    pub(crate) fn ack_ok(self) {
+        self.client.complete(self.op, &OpResult::Ok);
+    }
+
+    pub(crate) fn ack_unreachable(self) {
+        self.client.complete(self.op, &OpResult::Unreachable);
+    }
+
+    pub(crate) fn ack_failed(self, reason: &str) {
+        self.client
+            .complete(self.op, &OpResult::Failed(reason.to_owned()));
+    }
+}
+
+/// Offline in-memory fast-queue backend receiver for deterministic barrier-based unit tests.
+#[cfg(test)]
+pub(crate) struct ManualFastBackend {
+    rx: mpsc::Receiver<Op>,
+    client: Arc<FwClient>,
+}
+
+#[cfg(test)]
+impl ManualFastBackend {
+    pub(crate) async fn recv(&mut self) -> Option<ManualFastOp> {
+        self.rx.recv().await.map(|op| ManualFastOp {
+            op,
+            client: Arc::clone(&self.client),
+        })
+    }
+
+    pub(crate) fn try_recv(&mut self) -> Result<ManualFastOp, mpsc::error::TryRecvError> {
+        self.rx.try_recv().map(|op| ManualFastOp {
+            op,
+            client: Arc::clone(&self.client),
+        })
+    }
+
+    /// Simulates fast-connection loss (`false`) or real reconnect/readiness (`true`).
+    pub(crate) fn set_connected(&self, connected: bool) {
+        self.client
+            .fast_up
+            .store(connected, std::sync::atomic::Ordering::Release);
+        if connected {
+            self.client.bump_helper_ready();
+        }
+    }
+}
+
 /// Holds back the running config's `apply` while a config without the helper takes over
 /// ([`FwClient::prepare`]). The control session re-sends the running rules whenever its `apply`
 /// is due again (a wake from [`FwClient::config_active`] it took late, a new connection); one
@@ -773,6 +1020,8 @@ impl FwClient {
         Arc::new(Self {
             tuning,
             base: Instant::now(),
+            #[cfg(test)]
+            skew_s: AtomicU64::new(0),
             shadow: Mutex::new(Shadow::default()),
             inflight: Mutex::new(Flights::default()),
             view: ArcSwap::from_pointee(View::default()),
@@ -790,6 +1039,14 @@ impl FwClient {
             fast_up: AtomicBool::new(false),
             dropped: AtomicBool::new(false),
             seed_done: Notify::new(),
+            replay_due: AtomicBool::new(false),
+            replay_ready: Notify::new(),
+            helper_ready: tokio::sync::watch::channel(0).0,
+            set_capacity: Mutex::new([SetCapacityState::default(); 4]),
+            has_share_blocked: AtomicBool::new(false),
+            share_blocked: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            before_replay_lock: Mutex::new(None),
             reconcile_now: Notify::new(),
             reconcile_asked: AtomicU64::new(0),
             reconcile_served: AtomicU64::new(0),
@@ -818,7 +1075,10 @@ impl FwClient {
     /// Seconds since start on the monotonic clock, from 1 (a seeded entry's `changed` of 0 is
     /// before any reconcile).
     pub fn now_s(&self) -> u64 {
-        self.base.elapsed().as_secs() + 1
+        let now = self.base.elapsed().as_secs() + 1;
+        #[cfg(test)]
+        let now = now + self.skew_s.load(Relaxed);
+        now
     }
 
     fn ms(&self) -> u64 {
@@ -888,6 +1148,179 @@ impl FwClient {
             .count()
     }
 
+    /// Enables an offline manual fast-queue backend for unit tests (no Unix sockets or helper
+    /// process): activates `cfg`'s view, marks the firewall needed and connected, and returns a
+    /// [`ManualFastBackend`] yielding queued ops so tests can deterministically barrier on helper
+    /// acks, inspect emitted backend ops, and assert shadow state.
+    #[cfg(test)]
+    pub(crate) fn enable_manual_backend_for_test(
+        self: &Arc<Self>,
+        cfg: &EdgeConfig,
+    ) -> Option<ManualFastBackend> {
+        self.set_needed(true);
+        self.view.store(Arc::new(View::of(cfg)));
+        self.fast_up.store(true, std::sync::atomic::Ordering::Release);
+        self.bump_helper_ready();
+        let rx = self
+            .fast_rx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()?;
+        Some(ManualFastBackend {
+            rx,
+            client: Arc::clone(self),
+        })
+    }
+
+    /// Registers a one-shot hook that runs immediately before [`Self::replay_allows`] takes the
+    /// shadow lock (tests).
+    #[cfg(test)]
+    pub(crate) fn set_before_replay_lock_for_test(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .before_replay_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(hook));
+    }
+
+    /// Whether the helper's fast connection is currently up to accept allow grants.
+    pub fn helper_grant_ready(&self) -> bool {
+        self.fast_up.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Monotonic helper readiness/recovery epoch, incremented on real readiness/recovery events.
+    pub fn helper_ready_epoch(&self) -> u64 {
+        *self.helper_ready.borrow()
+    }
+
+    /// Subscribes to real helper readiness/recovery transitions.
+    pub fn subscribe_helper_ready(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.helper_ready.subscribe()
+    }
+
+    fn bump_helper_ready(&self) {
+        self.helper_ready.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// Runs production [`Self::note_fill`] with synthetic `SetStatus` reports (offline tests).
+    #[cfg(test)]
+    pub(crate) fn note_fill_for_test(&self, sets_: &[picket_api::helper::SetStatus]) {
+        self.note_fill(sets_);
+    }
+
+    /// Positions the helper readiness epoch for generation-wrap unit tests without signaling a
+    /// recovery wakeup.
+    #[cfg(test)]
+    pub(crate) fn set_helper_ready_epoch_for_test(&self, epoch: u64) {
+        self.helper_ready.send_if_modified(|n| {
+            *n = epoch;
+            false
+        });
+    }
+
+    fn set_capacity(&self) -> std::sync::MutexGuard<'_, [SetCapacityState; 4]> {
+        self.set_capacity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn note_set_capacity_blocked(&self, set: SetId, low_used: Option<u64>) {
+        let mut caps = self.set_capacity();
+        let st = &mut caps[set.index()];
+        st.blocked = true;
+        let max = if st.last_max > 0 {
+            st.last_max
+        } else {
+            u64::from(sets::MAXELEM)
+        };
+        if let Some(u) = low_used {
+            if (u as f64) < FULL_CLEAR * (max as f64) && u > 0 {
+                st.low_blocked_used = Some(st.low_blocked_used.map_or(u, |prev| prev.min(u)));
+            } else {
+                st.low_blocked_used = None;
+            }
+            st.recovered_at_used = None;
+        } else if let Some(prev_low) = st.recovered_at_used.take() {
+            // Re-blocked after waking at `prev_low`: require observed usage to drop strictly
+            // below `prev_low` before waking again so unchanged low reports cannot busy-retry.
+            st.low_blocked_used = Some(prev_low);
+        }
+    }
+
+    fn note_share_capacity_blocked(&self, owner: u64, set: SetId, share_used: u32) {
+        let mut g = self
+            .share_blocked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(prev) = g.get_mut(&(owner, set)) {
+            *prev = (*prev).min(share_used);
+        } else if g.len() < MAX_SHARE_BLOCKED {
+            g.insert((owner, set), share_used);
+        }
+        self.has_share_blocked
+            .store(!g.is_empty(), std::sync::atomic::Ordering::Release);
+    }
+
+    fn check_share_recovery(&self) {
+        if !self.has_share_blocked.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let tracked: Vec<(u64, SetId, u32)> = {
+            let g = self
+                .share_blocked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if g.is_empty() {
+                self.has_share_blocked
+                    .store(false, std::sync::atomic::Ordering::Release);
+                return;
+            }
+            g.iter()
+                .map(|(&(owner, set), &used)| (owner, set, used))
+                .collect()
+        };
+        let opened: Vec<(u64, SetId)> = {
+            let sh = self.shadow();
+            tracked
+                .into_iter()
+                .filter_map(|(owner, set, blocked_used)| {
+                    let cur = sh.share_of(owner, set).saturating_add(sh.pending_of(owner, set));
+                    (cur < blocked_used).then_some((owner, set))
+                })
+                .collect()
+        };
+        if opened.is_empty() {
+            return;
+        }
+        let recovered = {
+            let mut g = self
+                .share_blocked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut any = false;
+            for key in opened {
+                any |= g.remove(&key).is_some();
+            }
+            self.has_share_blocked
+                .store(!g.is_empty(), std::sync::atomic::Ordering::Release);
+            any
+        };
+        if recovered && self.helper_grant_ready() {
+            self.bump_helper_ready();
+        }
+    }
+
+    fn note_set_grant_succeeded(&self, set: SetId) {
+        self.set_capacity()[set.index()].recovered_at_used = None;
+    }
+
+    /// Returns a live key's shadow `allow_exp` (monotonic seconds), or `None` if absent/expired
+    /// (tests).
+    #[cfg(test)]
+    pub(crate) fn shadow_allow_exp_for_test(&self, key: &FwKey) -> Option<u64> {
+        let now = self.now_s();
+        self.shadow().live(key, now).map(|e| e.allow_exp)
+    }
+
     fn set_needed(&self, on: bool) {
         if self.needed.swap(on, Relaxed) != on {
             if !on {
@@ -898,6 +1331,16 @@ impl FwClient {
                     self.conditions.clear(condition_kind::FW_SET_FULL, Some(s.name()));
                 }
                 self.conditions.clear(condition_kind::FW_DRIFT, None);
+                *self.set_capacity() = [SetCapacityState::default(); 4];
+                {
+                    let mut g = self
+                        .share_blocked
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    g.clear();
+                    self.has_share_blocked
+                        .store(false, std::sync::atomic::Ordering::Release);
+                }
             }
             self.wake.notify_waiters();
         }
@@ -1073,6 +1516,8 @@ impl FwClient {
             reply,
             tag: 0,
             epoch: 0,
+            until: 0,
+            shortening: false,
         }
     }
 
@@ -1086,6 +1531,9 @@ impl FwClient {
     /// the key stays unconfirmed and is sent again.
     /// Never call it with the shadow map's lock held.
     fn complete(&self, op: Op, res: &OpResult) {
+        if op.kind == OpKind::Ensure && matches!(res, OpResult::Failed(x) if x == "set_full") {
+            self.note_set_capacity_blocked(op.key.set, None);
+        }
         let mut result = res.clone();
         let mut follow = Outbox::new(self);
         if op.kind == OpKind::Ensure {
@@ -1113,7 +1561,13 @@ impl FwClient {
             }
             let mut confirmed = *res == OpResult::Ok;
             if confirmed && let Some(r) = op.record {
-                let want = flight.as_ref().map_or(r.dns_exp, |f| f.want);
+                let want = flight.as_ref().map_or(r.dns_exp, |f| {
+                    if f.generation == 0 && f.dns_owner == r.dns_owner {
+                        f.want.max(r.dns_exp)
+                    } else {
+                        f.want
+                    }
+                });
                 let mut dns_owner = flight.as_ref().map_or(r.dns_owner, |f| f.dns_owner);
                 let revoked = flight.as_ref().is_some_and(|f| f.revoked);
                 let seen = flight.as_ref().and_then(|f| f.seen);
@@ -1170,8 +1624,8 @@ impl FwClient {
                         {
                             sh.set_exps(&op.key, 0, None, e.allow_exp, e.allow_owner, now);
                         }
-                        if let Some(secs) = sh.live(&op.key, now).map(|e| e.exp() - now) {
-                            follow.ensure(&mut sh, op.key, secs);
+                        if let Some(exp) = sh.live(&op.key, now).map(shadow::Entry::exp) {
+                            follow.ensure_shortening(&mut sh, op.key, exp, now);
                         } else {
                             sh.remove(&op.key);
                             follow.delete(op.key);
@@ -1218,6 +1672,11 @@ impl FwClient {
                             dns_owner,
                             owner: f.owner,
                             sent_exp: exp,
+                            dns_timeout_s: if want > now {
+                                timeout_s(want.saturating_sub(now))
+                            } else {
+                                0
+                            },
                             reserved: false,
                         });
                         self.inflight().insert(op.key, f);
@@ -1227,7 +1686,11 @@ impl FwClient {
                         || r.dns_owner != dns_owner
                         || flight.as_ref().is_some_and(|f| f.correct)
                     {
-                        follow.ensure(&mut sh, op.key, secs);
+                        if exp < r.sent_exp {
+                            follow.ensure_shortening(&mut sh, op.key, exp, now);
+                        } else {
+                            follow.ensure(&mut sh, op.key, exp, now);
+                        }
                         if !follow.failed.is_empty() {
                             confirmed = false;
                             result = OpResult::Unreachable;
@@ -1238,8 +1701,8 @@ impl FwClient {
             drop(held);
             if confirmed && repaired {
                 confirmed = false;
-                if let Some(secs) = sh.live(&op.key, now).map(|e| e.exp() - now) {
-                    follow.ensure(&mut sh, op.key, secs);
+                if let Some(exp) = sh.live(&op.key, now).map(shadow::Entry::exp) {
+                    follow.ensure(&mut sh, op.key, exp, now);
                 }
             }
             if confirmed {
@@ -1249,6 +1712,7 @@ impl FwClient {
             }
             drop(sh);
             follow.finish();
+            self.check_share_recovery();
             if let Some(f) = flight {
                 f.tx.send_replace(Some(FlightResult {
                     generation: f.generation,
@@ -1293,7 +1757,54 @@ impl FwClient {
     /// lapsed since, so a later chunk never shortens what an answer extended or reopens what a
     /// revoke closed; a `delete` is skipped when the key is live again or an answer's `ensure`
     /// for it is out. Returns the ops sent that weren't acked.
-    async fn send_bulk(&self, ops: Vec<(OpKind, FwKey)>) -> usize {
+    fn build_bulk_op(
+        &self,
+        sh: &mut Shadow,
+        inf: &Flights,
+        bulk: BulkOp,
+        now: u64,
+    ) -> Option<(Op, oneshot::Receiver<OpResult>)> {
+        let (kind_, key, t, until, shortening) = match bulk {
+            BulkOp::Ensure(key) => {
+                let e = sh.live(&key, now)?;
+                (
+                    OpKind::Ensure,
+                    key,
+                    timeout_s((e.exp() - now).max(1)),
+                    e.exp(),
+                    false,
+                )
+            }
+            BulkOp::Shorten { key, max_exp } => match sh.live(&key, now) {
+                Some(e) => (
+                    OpKind::Ensure,
+                    key,
+                    timeout_s((e.exp() - now).max(1)),
+                    e.exp(),
+                    e.exp() <= max_exp,
+                ),
+                None if !inf.contains_key(&key) => (OpKind::Delete, key, 1, 0, false),
+                None => return None,
+            },
+            BulkOp::Delete(key) => {
+                if sh.live(&key, now).is_some() || inf.contains_key(&key) {
+                    return None;
+                }
+                (OpKind::Delete, key, 1, 0, false)
+            }
+        };
+        let (tx, rx) = oneshot::channel();
+        let mut op = Self::op(kind_, key, t, Some(tx));
+        if kind_ == OpKind::Ensure {
+            op.tag = sh.tag(&key);
+            op.epoch = self.repairs(key.set);
+            op.until = until;
+            op.shortening = shortening;
+        }
+        Some((op, rx))
+    }
+
+    async fn send_bulk(&self, ops: Vec<BulkOp>) -> usize {
         let mut failed = 0usize;
         for chunk in ops.chunks(RESEND_CHUNK) {
             let Ok(permits) = self.fast_tx.reserve_many(chunk.len()).await else {
@@ -1304,27 +1815,11 @@ impl FwClient {
                 let now = self.now_s();
                 let mut sh = self.shadow();
                 let inf = self.inflight();
-                for (&(kind_, key), permit) in chunk.iter().zip(permits) {
-                    let t = match kind_ {
-                        OpKind::Ensure => match sh.live(&key, now) {
-                            Some(e) => timeout_s((e.exp() - now).max(1)),
-                            None => continue,
-                        },
-                        OpKind::Delete => {
-                            if sh.live(&key, now).is_some() || inf.contains_key(&key) {
-                                continue;
-                            }
-                            1
-                        }
-                    };
-                    let (tx, rx) = oneshot::channel();
-                    let mut op = Self::op(kind_, key, t, Some(tx));
-                    if kind_ == OpKind::Ensure {
-                        op.tag = sh.tag(&key);
-                        op.epoch = self.repairs(key.set);
+                for (&bulk, permit) in chunk.iter().zip(permits) {
+                    if let Some((op, rx)) = self.build_bulk_op(&mut sh, &inf, bulk, now) {
+                        permit.send(op);
+                        rxs.push(rx);
                     }
-                    permit.send(op);
-                    rxs.push(rx);
                 }
             }
             for rx in rxs {
@@ -1464,7 +1959,7 @@ impl FwClient {
         }
         sh.upsert_dns(k, r.desired, e.owner, r.dns_owner, a.now);
         if r.desired > e.exp() {
-            q.ensure(sh, k, r.desired - a.now);
+            q.ensure(sh, k, r.desired, a.now);
         }
         true
     }
@@ -1516,7 +2011,8 @@ impl FwClient {
                     .is_none_or(|old| *old == current);
             self.reconcile_key(sh, q, k, current, adopt, false);
         }
-        let cur = sh.live(&k, now).copied();
+        let live_now = self.now_s();
+        let cur = sh.live(&k, live_now).copied();
         match cur {
             // A recordless ack (an IP allow, a re-send) can confirm the key while an
             // answer's `ensure` or a move's correction is still queued; the answer then
@@ -1532,6 +2028,12 @@ impl FwClient {
                         || e.held(a.until(ttl))
                         || !a.requires(self, ip)) =>
             {
+                if e.held(a.until(ttl)) {
+                    a.confirmed
+                        .entry(k)
+                        .and_modify(|x| *x = (*x).max(e.exp()))
+                        .or_insert(e.exp());
+                }
                 let refresh = Refresh {
                     desired,
                     hyst,
@@ -1545,7 +2047,7 @@ impl FwClient {
                     // Its ack confirms the key for this answer too; a longer expiry
                     // follows once it lands ([`Self::complete`]).
                     if f.revoked || f.dns_owner != dns_owner {
-                        if f.dns_owner != dns_owner && !Self::transfer_flight(sh, f, k, owner, now) {
+                        if f.dns_owner != dns_owner && !Self::transfer_flight(sh, f, k, owner, live_now) {
                             a.failed.push((ip, FwRefusal::SetFull));
                             return false;
                         }
@@ -1578,7 +2080,7 @@ impl FwClient {
                 // Never shorten: a live key keeps any longer expiry (an IP allow) in the
                 // timeout it is sent with.
                 let exp = desired.max(cur.map_or(0, |e| e.exp()));
-                let t = timeout_s(exp.saturating_sub(now));
+                let t = timeout_s(exp.saturating_sub(live_now));
                 let (tx, rx) = watch::channel(None);
                 let rec_owner = cur.map_or(owner, |e| e.owner);
                 inf.insert(
@@ -1599,12 +2101,16 @@ impl FwClient {
                 if fresh {
                     sh.reserve(rec_owner, k.set);
                 }
+                // No absolute `until` deadline on DNS answer ops: the client caches the served TTL
+                // starting when the confirmed answer is released, so dispatch sends full DNS
+                // coverage from send time rather than shortening it by queue delay.
                 let mut op = Self::op(OpKind::Ensure, k, t, None);
                 op.record = Some(Record {
                     dns_exp: desired,
                     dns_owner,
                     owner: rec_owner,
                     sent_exp: exp,
+                    dns_timeout_s: timeout_s(fw_timeout),
                     reserved: fresh,
                 });
                 q.push(sh, op);
@@ -1680,7 +2186,14 @@ impl FwClient {
             }
             match r.result {
                 OpResult::Ok => {
-                    if r.acked < a.until(w.ttl) && a.requires(self, w.ip) {
+                    a.confirmed
+                        .entry(w.key)
+                        .and_modify(|x| *x = (*x).max(r.acked))
+                        .or_insert(r.acked);
+                    // Check remaining coverage at response time against the TTL about to be
+                    // served to the client, not the earlier answer-start timestamp.
+                    let need_until = self.now_s() + u64::from(w.ttl) + 1;
+                    if r.acked < need_until && a.requires(self, w.ip) {
                         match again.as_deref_mut() {
                             Some(again) => again.push((w.key, w.ip, w.ttl)),
                             None => a.failed.push((w.ip, FwRefusal::AckTimeout)),
@@ -1701,6 +2214,56 @@ impl FwClient {
                     a.failed.push((w.ip, why));
                 }
                 OpResult::Unreachable => a.failed.push((w.ip, FwRefusal::HelperUnreachable)),
+            }
+        }
+    }
+
+    fn confirmed_held_until(sh: &Shadow, confirmed: &HashMap<FwKey, u64>, k: &FwKey, now: u64) -> u64 {
+        let Some(e) = sh.live(k, now) else {
+            return 0;
+        };
+        if e.unconfirmed {
+            return 0;
+        }
+        if e.ext == 0 {
+            e.exp()
+        } else {
+            confirmed.get(k).copied().unwrap_or(0).min(e.exp())
+        }
+    }
+
+    /// Verifies after waiting on flights that every required key of `req` still holds confirmed
+    /// kernel coverage through `now + client_ttl + 1` at response time. Catches both earlier keys
+    /// that acked before a delayed sibling key and keys accepted on the covered-entry fast path
+    /// whose coverage aged while another key waited.
+    fn recheck_confirmed_coverage(
+        &self,
+        a: &mut Answer<'_>,
+        req: &FwRequest<'_>,
+        mut again: Option<&mut Vec<(FwKey, IpAddr, u32)>>,
+    ) {
+        if !a.enforced(self) || a.has_refusing_failure(self) {
+            return;
+        }
+        let now = self.now_s();
+        let sh = self.shadow();
+        for addr in req.addrs {
+            let ip = addr.ip.to_canonical();
+            if picket_api::is_unspecified(ip) || ip.is_multicast() || !a.requires(self, ip) {
+                continue;
+            }
+            let need_until = now + u64::from(addr.client_ttl) + 1;
+            for k in self.keys(req, ip) {
+                if Self::confirmed_held_until(&sh, &a.confirmed, &k, now) >= need_until {
+                    continue;
+                }
+                match again.as_deref_mut() {
+                    Some(list) if !list.iter().any(|(ek, _, _)| *ek == k) => {
+                        list.push((k, ip, addr.client_ttl));
+                    }
+                    Some(_) => {}
+                    None => a.failed.push((ip, FwRefusal::AckTimeout)),
+                }
             }
         }
     }
@@ -1731,6 +2294,7 @@ impl FwClient {
             failed: Vec::new(),
             helper: None,
             added: 0,
+            confirmed: HashMap::new(),
         };
         // Each op completes in the fast task whatever happens to this answer (edge-firewall.md
         // §3): its ack records the entry, so a dropped answer leaves nothing stuck in flight.
@@ -1759,11 +2323,13 @@ impl FwClient {
             let deadline = tokio::time::Instant::now() + wait;
             let mut again = Vec::new();
             self.await_flights(&mut a, deadline, Some(&mut again)).await;
+            self.recheck_confirmed_coverage(&mut a, req, Some(&mut again));
             if !again.is_empty() {
                 // The flight these keys were on carried less than this answer needs, and the
                 // extension that follows its ack is no answer's to wait on: each key is looked
                 // at once more (held by now, or sent and awaited), within the same deadline.
                 {
+                    a.now = self.now_s();
                     let mut q = Outbox::new(self);
                     let mut sh = self.shadow();
                     let mut inf = self.inflight();
@@ -1772,6 +2338,7 @@ impl FwClient {
                     }
                 }
                 self.await_flights(&mut a, deadline, None).await;
+                self.recheck_confirmed_coverage(&mut a, req, None);
             }
         }
         out.added = a.added;
@@ -1779,12 +2346,7 @@ impl FwClient {
         // says so; an answer that must be confirmed is refused for any address the client
         // couldn't reach without the entry that failed. The most specific cause is reported.
         for (ip, why) in std::mem::take(&mut a.failed) {
-            let refused = match why {
-                FwRefusal::AddressChanged => true,
-                FwRefusal::SetFull if req.firewall.on_full == OnFull::Servfail => true,
-                _ => a.requires(self, ip),
-            };
-            if refused {
+            if a.failure_refuses(self, ip, why) {
                 out.refusal = out.refusal.max(Some(why));
             } else if matches!(why, FwRefusal::HelperUnreachable | FwRefusal::AckTimeout) {
                 // The answer leaves without the ack (`fw_ack_late`).
@@ -1875,14 +2437,77 @@ impl FwClient {
         ip: IpAddr,
         secs: u64,
     ) -> Result<Vec<FwKey>, String> {
+        self.grant_allow_checked(owner_text, addrs, ip, secs)
+            .await
+            .map_err(AllowGrantError::into_message)
+    }
+
+    pub(crate) async fn grant_allow_checked(
+        &self,
+        owner_text: &str,
+        addrs: &[IpAddr],
+        ip: IpAddr,
+        secs: u64,
+    ) -> Result<Vec<FwKey>, AllowGrantError> {
+        self.grant_allow_checked_with_undo(owner_text, addrs, ip, secs)
+            .await
+            .map(|u| u.keys)
+    }
+
+    fn record_grant_room_refusal(&self, set: SetId, share_limited: bool, fill: u64, new: u32) {
+        if !share_limited || fill.saturating_add(u64::from(new)) > u64::from(sets::MAXELEM) {
+            self.note_set_capacity_blocked(set, Some(fill));
+        }
+    }
+
+    fn classify_allow_ack_error(results: &[Option<OpResult>]) -> Option<AllowGrantError> {
+        results.iter().find_map(|r| match r {
+            Some(OpResult::Ok) => None,
+            Some(OpResult::Failed(x)) if x == "expired before it was sent" => Some(
+                AllowGrantError::Permanent(format!("the helper refused the entry ({x})")),
+            ),
+            Some(OpResult::Failed(x)) => Some(AllowGrantError::Retryable(format!(
+                "the helper refused the entry ({x})"
+            ))),
+            Some(OpResult::Unreachable) => {
+                Some(AllowGrantError::Retryable("the helper is unreachable".to_owned()))
+            }
+            None => Some(AllowGrantError::TimedOut(
+                "no ack from the helper in time".to_owned(),
+            )),
+        })
+    }
+
+    fn seed_grant_owners(&self, device_mac: Option<Mac>, keys: &[FwKey]) {
+        let Some(mac) = device_mac else {
+            return;
+        };
+        let mut owners = self
+            .addr_owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for ip in keys.iter().filter_map(|k| k.src) {
+            if self.neighbours.mac_of(&ip) == Some(mac) {
+                owners.entry(ip).or_insert(mac);
+            }
+        }
+    }
+
+    pub(crate) async fn grant_allow_checked_with_undo(
+        &self,
+        owner_text: &str,
+        addrs: &[IpAddr],
+        ip: IpAddr,
+        secs: u64,
+    ) -> Result<AllowGrantUndo, AllowGrantError> {
         if !self.needed() {
-            return Err("the firewall isn't in use".into());
+            return Err(AllowGrantError::Permanent("the firewall isn't in use".into()));
         }
         let ip = ip.to_canonical();
         let v4 = ip.is_ipv4();
         let keys: Vec<FwKey> = addrs
             .iter()
-            .map(|a| a.to_canonical())
+            .map(IpAddr::to_canonical)
             .filter(|a| a.is_ipv4() == v4)
             .map(|a| FwKey {
                 set: SetId::pair(v4),
@@ -1891,7 +2516,9 @@ impl FwClient {
             })
             .collect();
         if keys.is_empty() {
-            return Err("the device has no address in the IP's family".into());
+            return Err(AllowGrantError::Permanent(
+                "the device has no address in the IP's family".into(),
+            ));
         }
         let device_mac = crate::neighbours::parse_mac(owner_text);
         let now = self.now_s();
@@ -1909,12 +2536,26 @@ impl FwClient {
                 .iter()
                 .any(|k| k.src.is_some_and(|ip| !self.holds(owner, &ip)))
             {
-                return Err("the device's address changed owner".into());
+                return Err(AllowGrantError::Permanent(
+                    "the device's address changed owner".into(),
+                ));
             }
             let new =
                 u32::try_from(keys.iter().filter(|k| sh.live(k, now).is_none()).count()).unwrap_or(u32::MAX);
             if !sh.room(owner, keys[0].set, new) {
-                return Err("the firewall set is full".into());
+                let set = keys[0].set;
+                let share_limited = !sh.share_room(owner, set, new);
+                let share_used = sh.share_of(owner, set).saturating_add(sh.pending_of(owner, set));
+                let fill = u64::from(sh.fill(set));
+                // Record share refusal BEFORE dropping `sh` (strict lock order `shadow ->
+                // share_blocked`) so a concurrent pending-reservation release or entry removal
+                // cannot run `check_share_recovery` in the gap before registration.
+                if share_limited {
+                    self.note_share_capacity_blocked(owner, set, share_used);
+                }
+                drop(sh);
+                self.record_grant_room_refusal(set, share_limited, fill, new);
+                return Err(AllowGrantError::Retryable("the firewall set is full".into()));
             }
             // A grant can precede the maintenance subscriber's first poll. Remember its
             // known MAC so startup catch-up can recognise a later move, even if the first
@@ -1924,23 +2565,19 @@ impl FwClient {
             // the helper then refuses leaves no owner the table never showed. Under the
             // shadow lock, as a move's cleanup records owners. (The ownership check above
             // recorded the address as seen with this device: [`Self::owner_mac`].)
-            if let Some(mac) = device_mac {
-                let mut owners = self.addr_owner.lock().unwrap_or_else(|p| p.into_inner());
-                for ip in keys.iter().filter_map(|k| k.src) {
-                    if self.neighbours.mac_of(&ip) == Some(mac) {
-                        owners.entry(ip).or_insert(mac);
-                    }
-                }
-            }
+            self.seed_grant_owners(device_mac, &keys);
             keys.iter()
                 .map(|k| {
                     let old = sh.live(k, now).copied();
                     let cur = old.map(|e| e.dns_exp).unwrap_or(0);
-                    let t = timeout_s(cur.max(allow_exp).saturating_sub(now));
+                    let exp = cur.max(allow_exp);
+                    let t = timeout_s(exp.saturating_sub(now));
                     sh.upsert(*k, 0, Some(allow_exp), owner, now);
                     sh.unconfirm(k);
                     let (tx, rx) = oneshot::channel();
-                    out.push(&mut sh, Self::op(OpKind::Ensure, *k, t, Some(tx)));
+                    let mut op = Self::op(OpKind::Ensure, *k, t, Some(tx));
+                    op.until = exp;
+                    out.push(&mut sh, op);
                     rxs.push(rx);
                     old
                 })
@@ -1949,17 +2586,81 @@ impl FwClient {
         out.finish();
         let deadline = tokio::time::Instant::now() + self.tuning.allow_ack;
         let results = Self::wait_acks(rxs, deadline).await;
-        let failed = results.iter().find_map(|r| match r {
-            Some(OpResult::Ok) => None,
-            Some(OpResult::Failed(x)) => Some(format!("the helper refused the entry ({x})")),
-            Some(OpResult::Unreachable) => Some("the helper is unreachable".to_owned()),
-            None => Some("no ack from the helper in time".to_owned()),
-        });
-        if let Some(reason) = failed {
+        if let Some(reason) = Self::classify_allow_ack_error(&results) {
             self.undo_allow(&keys, &prev, owner, allow_exp);
             return Err(reason);
         }
-        Ok(keys)
+        self.note_set_grant_succeeded(keys[0].set);
+        Ok(AllowGrantUndo {
+            keys,
+            prev,
+            owner,
+            attempted_exp: allow_exp,
+            now_at_grant: now,
+        })
+    }
+
+    /// Rolls back a previously acknowledged [`Self::grant_allow_checked_with_undo`] using the
+    /// exact pre-grant shadow state and monotonic clock, without disturbing superseding revokes,
+    /// newer grants, confirmed ownership moves, or live DNS permissions.
+    pub(crate) fn undo_granted_allow(&self, undo: &AllowGrantUndo) {
+        self.undo_allow(&undo.keys, &undo.prev, undo.owner, undo.attempted_exp);
+    }
+
+    /// Lowers the allow expiry a [`Self::grant_allow_checked_with_undo`] already acknowledged to
+    /// `secs` from now (`None`: ends it), on every key the grant still holds, and waits for the
+    /// helper's ack (≤ 2 s), as the grant did: a caller about to report the shorter expiry knows
+    /// the firewall enforces no longer one. A key since taken by a revoke, a newer grant or an
+    /// address move is left as it is. A lowered `max(dns_exp, allow_exp)` is sent as a
+    /// shortening `ensure`, or a `delete` once it has passed (edge-firewall.md §3). `undo` takes
+    /// the new expiry, so a later [`Self::undo_granted_allow`] still recognises the keys as this
+    /// grant's and puts back what they had before it. Not a lowering: nothing is done.
+    pub(crate) async fn shorten_granted_allow(
+        &self,
+        undo: &mut AllowGrantUndo,
+        secs: Option<u64>,
+    ) -> Result<(), AllowGrantError> {
+        let send = self.needed();
+        let mut out = Outbox::new(self);
+        let mut rxs = Vec::new();
+        {
+            let now = self.now_s();
+            let new_allow = secs.map_or(0, |s| now + s);
+            if new_allow >= undo.attempted_exp {
+                return Ok(());
+            }
+            let mut sh = self.shadow();
+            for k in &undo.keys {
+                let Some(e) = sh.get(k).copied() else { continue };
+                if e.allow_owner != Some(undo.owner) || e.allow_exp != undo.attempted_exp {
+                    continue;
+                }
+                let old = e.exp();
+                let new = e.dns_exp.max(new_allow);
+                sh.set_exps(k, e.dns_exp, e.dns_owner, new_allow, e.allow_owner, now);
+                if !send || new >= old {
+                    continue;
+                }
+                self.undercut(k);
+                let (tx, rx) = oneshot::channel();
+                if new <= now {
+                    sh.remove(k);
+                    out.send(Self::op(OpKind::Delete, *k, 1, Some(tx)));
+                } else {
+                    let mut op = Self::op(OpKind::Ensure, *k, timeout_s(new - now), Some(tx));
+                    op.until = new;
+                    op.shortening = true;
+                    out.push(&mut sh, op);
+                }
+                rxs.push(rx);
+            }
+            undo.attempted_exp = new_allow;
+        }
+        out.finish();
+        self.check_share_recovery();
+        let deadline = tokio::time::Instant::now() + self.tuning.allow_ack;
+        let results = Self::wait_acks(rxs, deadline).await;
+        Self::classify_allow_ack_error(&results).map_or(Ok(()), Err)
     }
 
     /// The device `ip` belongs to: the neighbour table's owner, else the one it was last seen
@@ -2198,6 +2899,7 @@ impl FwClient {
     /// Whether the device with key text `device` keeps what it already has on `ip`: no other
     /// device owns the address. Unlike [`Self::holds`] (which a new grant needs), a
     /// [`DISPUTED`] address counts as kept: a dispute is no proof of a move.
+    #[cfg(test)]
     pub(crate) fn device_keeps(&self, device: &str, ip: &IpAddr) -> bool {
         let owner = owner_of(device);
         self.owner_mac(ip)
@@ -2252,11 +2954,16 @@ impl FwClient {
                         now,
                     );
                     sh.unconfirm(k);
-                    out.ensure(&mut sh, *k, exp - now);
+                    if exp < cur.exp() {
+                        out.ensure_shortening(&mut sh, *k, exp, now);
+                    } else {
+                        out.ensure(&mut sh, *k, exp, now);
+                    }
                 }
             }
         }
         out.finish();
+        self.check_share_recovery();
     }
 
     /// Marks the flight of an answer whose `ensure` for `k` awaits its ack, as a delete or a
@@ -2339,6 +3046,7 @@ impl FwClient {
             self.write_allow_in(&mut sh, &mut out, keys, secs, device, on_its_address);
         }
         out.finish();
+        self.check_share_recovery();
     }
 
     /// [`Self::write_allow`] under the shadow lock, the ops queued on `out`.
@@ -2385,44 +3093,119 @@ impl FwClient {
                     out.delete(*k);
                 }
             } else if send {
-                out.ensure(sh, *k, new - now);
+                if new < old {
+                    out.ensure_shortening(sh, *k, new, now);
+                } else {
+                    out.ensure(sh, *k, new, now);
+                }
             }
         }
     }
 
-    /// Re-sends active IP allows from `allows.json` once the clock is synchronised: an ensure for
-    /// each key the kernel lacks or holds for less (edge-firewall.md §3 "Seeding").
-    pub fn replay_allows(&self) {
-        let now_wall = Timestamp::now();
-        let now = self.now_s();
-        let allows = self.allows.list();
+    /// Asks for a replay of the stored allows ([`Self::replay_allows`]), which
+    /// [`crate::bypass::Bypass::run_rechecks`] runs in turn with allow changes once clock, policy,
+    /// and a fresh complete interface inventory are ready.
+    pub fn request_replay(&self) {
+        self.replay_due.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.replay_ready.notify_one();
+    }
+
+    /// Waits until a replay of the stored allows is asked for ([`Self::request_replay`]).
+    pub async fn wait_replay(&self) {
+        loop {
+            if self.replay_due.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            self.replay_ready.notified().await;
+        }
+    }
+
+    /// Replays stored allows and requests reconciliation. Returns false if replay must wait for readiness.
+    pub fn replay(&self) -> bool {
+        // Claim this request only once the worker can run it synchronously. A request arriving
+        // during replay stays pending for another pass, even if this pass succeeds.
+        self.replay_due.store(false, std::sync::atomic::Ordering::SeqCst);
+        if !self.replay_allows() {
+            self.request_replay();
+            return false;
+        }
+        self.reconcile_soon();
+        true
+    }
+
+    /// Re-sends active IP allows from `allows.json` once the clock is synchronised, policy is
+    /// active, and a fresh complete interface inventory is loaded: an ensure for each key the
+    /// kernel lacks or holds for less (edge-firewall.md §3 "Seeding").
+    ///
+    /// Samples the wall clock and committed allow snapshot INSIDE the shadow lock so a pre-lock
+    /// allow list can never reinstate an allow revoked or shortened concurrently, and skips any
+    /// target not verified non-local against a fresh complete interface table. Returns false when
+    /// the clock or inventory prevented a complete pass.
+    pub fn replay_allows(&self) -> bool {
+        use crate::bypass::{ExpandEligibility, expand_ip_allow_eligibility};
+
+        let mut complete = true;
         let mut out = Outbox::new(self);
+        self.before_replay_lock();
         {
             let mut sh = self.shadow();
-            for a in allows {
-                if a.kind != picket_api::logs::AllowKind::Ip || a.expires_at <= now_wall {
+            if !self.clock.synced() || !self.interfaces.has_fresh_complete_local_table() {
+                return false;
+            }
+            let now_wall = Timestamp::now();
+            let now = self.now_s();
+            let file = self.allows.snapshot();
+            for a in &file.allows {
+                if a.kind != picket_api::logs::AllowKind::Ip {
                     continue;
                 }
-                let left = u64::try_from((a.expires_at - now_wall).as_secs())
-                    .unwrap_or(0)
-                    .max(1);
+                let Some(left) = u64::try_from((a.expires_at - now_wall).as_secs())
+                    .ok()
+                    .filter(|&s| s >= 1)
+                else {
+                    continue;
+                };
+                match expand_ip_allow_eligibility(&a.target, &self.interfaces) {
+                    ExpandEligibility::Allowed(_) => {}
+                    ExpandEligibility::Disallowed => continue,
+                    ExpandEligibility::DeferredUncertain(_) => {
+                        complete = false;
+                        continue;
+                    }
+                }
                 let allow_exp = now + left;
                 let owner = owner_of(&a.device);
-                for k in crate::bypass::allow_keys(&a) {
+                for k in crate::bypass::allow_keys(a) {
                     if k.src.is_some_and(|ip| !self.holds(owner, &ip)) {
                         continue;
                     }
-                    let cur = sh.live(&k, now).map(|e| e.exp()).unwrap_or(0);
+                    let cur = sh.live(&k, now).map(shadow::Entry::exp).unwrap_or(0);
                     sh.upsert(k, 0, Some(allow_exp), owner, now);
                     if cur < allow_exp {
                         sh.unconfirm(&k);
-                        out.ensure(&mut sh, k, allow_exp.saturating_sub(now));
+                        out.ensure(&mut sh, k, allow_exp, now);
                     }
                 }
             }
         }
         out.finish();
+        complete
     }
+
+    #[cfg(test)]
+    fn before_replay_lock(&self) {
+        let hook = self
+            .before_replay_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(f) = hook {
+            f();
+        }
+    }
+
+    #[cfg(not(test))]
+    fn before_replay_lock(&self) {}
 
     // ------------------------------------------------------------------------------------------
     // Neighbour changes (edge-firewall.md §1)
@@ -2476,7 +3259,11 @@ impl FwClient {
             }
             if force || exp != e.exp() {
                 sh.unconfirm(&k);
-                out.ensure(sh, k, exp - now);
+                if exp < e.exp() {
+                    out.ensure_shortening(sh, k, exp, now);
+                } else {
+                    out.ensure(sh, k, exp, now);
+                }
             }
         }
     }
@@ -2582,11 +3369,12 @@ impl FwClient {
                 }
                 sh.upsert_dns(k, exp, owner, Some(owner), now);
                 sh.unconfirm(&k);
-                out.ensure(&mut sh, k, exp - now);
+                out.ensure(&mut sh, k, exp, now);
             }
             moved_allows
         };
         out.finish();
+        self.check_share_recovery();
         // The stored allows follow, in memory even when allows.json can't be written (retried
         // until it lands), so nothing later grants the old device's allow on this address again
         // (edge.md §12).
@@ -2695,28 +3483,67 @@ impl FwClient {
     }
 
     fn note_fill(&self, sets_: &[picket_api::helper::SetStatus]) {
-        let sh_fill: Vec<(SetId, u32)> = {
+        let sh_fill: [(SetId, u32); 4] = {
             let sh = self.shadow();
-            SetId::ALL.iter().map(|s| (*s, sh.fill(*s))).collect()
+            [
+                (SetId::P4, sh.fill(SetId::P4)),
+                (SetId::P6, sh.fill(SetId::P6)),
+                (SetId::G4, sh.fill(SetId::G4)),
+                (SetId::G6, sh.fill(SetId::G6)),
+            ]
         };
         let recent = self.full_event.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        for (s, shadow_fill) in sh_fill {
-            let kernel = sets_.iter().find(|x| x.name == s.name());
-            let max = kernel
-                .map(|k| k.max)
-                .filter(|m| *m > 0)
-                .unwrap_or(u64::from(sets::MAXELEM)) as f64;
-            let used = kernel.map(|k| k.entries).unwrap_or(0).max(u64::from(shadow_fill)) as f64;
-            let event_recent = recent
-                .get(&s)
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(60));
-            if used >= FULL_AT * max {
-                self.conditions
-                    .set(condition_kind::FW_SET_FULL, Some(s.name()), None);
-            } else if used < FULL_CLEAR * max && !event_recent {
-                self.conditions.clear(condition_kind::FW_SET_FULL, Some(s.name()));
+        let mut recovered = false;
+        {
+            let mut caps = self.set_capacity();
+            for (s, shadow_fill) in sh_fill {
+                let kernel = sets_.iter().find(|x| x.name == s.name());
+                let st = &mut caps[s.index()];
+                if let Some(k) = kernel
+                    && k.max > 0
+                {
+                    st.last_max = k.max;
+                }
+                let max_u64 = kernel
+                    .map(|k| k.max)
+                    .filter(|m| *m > 0)
+                    .or_else(|| (st.last_max > 0).then_some(st.last_max))
+                    .unwrap_or(u64::from(sets::MAXELEM));
+                let max = max_u64 as f64;
+                let used_u64 = kernel.map(|k| k.entries).unwrap_or(0).max(u64::from(shadow_fill));
+                let used = used_u64 as f64;
+                let event_recent = recent
+                    .get(&s)
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(60));
+                if used >= FULL_AT * max {
+                    st.blocked = true;
+                    st.low_blocked_used = None;
+                    st.recovered_at_used = None;
+                    self.conditions
+                        .set(condition_kind::FW_SET_FULL, Some(s.name()), None);
+                } else {
+                    if used < FULL_CLEAR * max && !event_recent {
+                        self.conditions.clear(condition_kind::FW_SET_FULL, Some(s.name()));
+                    }
+                    if st.blocked && kernel.is_some() {
+                        let now_has_room = match st.low_blocked_used {
+                            Some(prev) => used_u64 < prev,
+                            None => used < FULL_CLEAR * max,
+                        };
+                        if now_has_room {
+                            st.blocked = false;
+                            st.low_blocked_used = None;
+                            st.recovered_at_used = Some(used_u64);
+                            recovered = true;
+                        }
+                    }
+                }
             }
         }
+        if recovered && self.helper_grant_ready() {
+            self.bump_helper_ready();
+        }
+        self.check_share_recovery();
     }
 
     fn handle_event(self: &Arc<Self>, f: Frame) {
@@ -2734,6 +3561,7 @@ impl FwClient {
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .insert(id, Instant::now());
+                    self.note_set_capacity_blocked(id, None);
                     self.conditions
                         .set(condition_kind::FW_SET_FULL, Some(id.name()), None);
                 }
@@ -2770,7 +3598,7 @@ impl FwClient {
                 // Every live key of a recreated set counts as absent until its own re-send is
                 // acked (edge-firewall.md §3 "Set being refilled"); each re-send takes the key's
                 // expiry when its chunk goes out ([`Self::send_bulk`]).
-                let ops: Vec<(OpKind, FwKey)> = {
+                let ops: Vec<BulkOp> = {
                     let mut sh = self.shadow();
                     let now = self.now_s();
                     let mut v = Vec::new();
@@ -2780,11 +3608,25 @@ impl FwClient {
                         self.repairs[s.index()].fetch_add(1, Relaxed);
                         for (k, _) in sh.live_keys(*s, now) {
                             sh.unconfirm(&k);
-                            v.push((OpKind::Ensure, k));
+                            v.push(BulkOp::Ensure(k));
                         }
                     }
                     v
                 };
+                {
+                    let mut caps = self.set_capacity();
+                    for s in &recreated {
+                        caps[s.index()].blocked = false;
+                        caps[s.index()].low_blocked_used = None;
+                        caps[s.index()].recovered_at_used = None;
+                    }
+                }
+                // A connected helper that returned `no_set` and then recreated the timed set
+                // without reconnecting does not restore rolled-back deferred allow grants via
+                // `send_bulk`; wake deferred retries once here.
+                if self.helper_grant_ready() {
+                    self.bump_helper_ready();
+                }
                 let me = Arc::clone(self);
                 tokio::spawn(async move {
                     let n = ops.len();
@@ -2939,9 +3781,15 @@ impl FwClient {
             sh.prune(now.saturating_sub(RECONCILE_SLACK));
             d
         };
-        // The ops carry no expiry: each takes the key's when its chunk goes out.
-        let mut ops: Vec<(OpKind, FwKey)> = d.deletes.iter().map(|k| (OpKind::Delete, *k)).collect();
-        ops.extend(d.ensures.iter().map(|(k, _)| (OpKind::Ensure, *k)));
+        // The ops carry no expiry: each takes the key's when its chunk goes out, preserving
+        // shortening intent so expired reconcile shortenings convert to deletes.
+        let mut ops: Vec<BulkOp> = d.deletes.iter().copied().map(BulkOp::Delete).collect();
+        ops.extend(
+            d.shortenings
+                .iter()
+                .map(|&(key, max_exp)| BulkOp::Shorten { key, max_exp }),
+        );
+        ops.extend(d.short.iter().copied().map(BulkOp::Ensure));
         if !ops.is_empty() {
             // With backpressure, off the control connection (it keeps serving events).
             let me = Arc::clone(self);
@@ -2958,6 +3806,21 @@ impl FwClient {
         } else {
             self.conditions.clear(condition_kind::FW_DRIFT, None);
         }
+        let reconcile_sets: Vec<picket_api::helper::SetStatus> = {
+            let caps = self.set_capacity();
+            kernel
+                .iter()
+                .map(|(s, entries)| {
+                    let max = caps[s.index()].last_max;
+                    picket_api::helper::SetStatus {
+                        name: s.name().to_owned(),
+                        entries: entries.len() as u64,
+                        max: if max > 0 { max } else { u64::from(sets::MAXELEM) },
+                    }
+                })
+                .collect()
+        };
+        self.note_fill(&reconcile_sets);
         self.reconcile_served.fetch_max(asked, Relaxed);
         Ok(())
     }
@@ -3078,18 +3941,26 @@ impl FwClient {
             // A reconnect: ops may have failed meanwhile, and a `rules_repaired` sent while
             // disconnected is lost; the reconcile finds and fixes both.
             self.reconcile_soon();
+            if self.helper_grant_ready() {
+                self.bump_helper_ready();
+            }
         } else {
             self.seed(c).await?;
-            self.seeded.store(true, Relaxed);
+            self.seeded.store(true, std::sync::atomic::Ordering::Release);
             self.seed_done.notify_waiters();
+            // Hand startup replay to `Bypass::run_rechecks` once the clock is synchronised so it
+            // is serialized with allow changes and waits for ready policy and complete inventory.
             let me = Arc::clone(self);
             tokio::spawn(async move {
                 while !me.clock.synced() {
                     tokio::time::sleep(Duration::from_secs(5)).await;
                 }
-                me.replay_allows();
+                me.request_replay();
                 me.reconcile_soon();
             });
+            if self.helper_grant_ready() {
+                self.bump_helper_ready();
+            }
             self.reconcile_soon();
         }
         let mut applied = false;
@@ -3200,7 +4071,8 @@ impl FwClient {
                         Ok(h) if h.proto_version == PROTO_VERSION => {
                             // Up before startup is told: a config that goes live on this
                             // `hello` finds the connection its answers' ops go out on.
-                            self.fast_up.store(true, Relaxed);
+                            self.fast_up.store(true, std::sync::atomic::Ordering::Release);
+                            self.bump_helper_ready();
                             if !self.fast_hello.swap(true, Relaxed) {
                                 self.seed_done.notify_waiters();
                             }
@@ -3249,6 +4121,7 @@ impl FwClient {
                         if !wait && self.dropped.swap(false, Relaxed) {
                             drop_reconcile = Some(tokio::time::Instant::now());
                             self.reconcile_soon();
+                            self.bump_helper_ready();
                         }
                         let later = async {
                             match due {
@@ -3277,6 +4150,12 @@ impl FwClient {
                             break;
                         }
                         None => break,
+                    }
+                }
+                if k == OpKind::Ensure {
+                    batch = self.prepare_ensure_batch(batch, &mut held);
+                    if batch.is_empty() {
+                        continue;
                     }
                 }
                 let entries: Vec<_> = batch.iter().map(|o| o.key.entry(o.timeout_s)).collect();
@@ -3316,7 +4195,7 @@ impl FwClient {
                         }
                     }
                     Err(e) => {
-                        self.fast_up.store(false, Relaxed);
+                        self.fast_up.store(false, std::sync::atomic::Ordering::Release);
                         for op in batch {
                             self.complete(op, &OpResult::Unreachable);
                         }
@@ -3327,8 +4206,60 @@ impl FwClient {
                     }
                 }
             }
-            self.fast_up.store(false, Relaxed);
+            self.fast_up.store(false, std::sync::atomic::Ordering::Release);
         }
+    }
+
+    fn rebase_answer_op(op: &mut Op, now: u64) {
+        if let Some(rec) = op.record.as_mut()
+            && rec.dns_timeout_s > 0
+        {
+            let dns_send_exp = now + u64::from(rec.dns_timeout_s);
+            let new_sent_exp = rec.sent_exp.max(dns_send_exp);
+            op.timeout_s = timeout_s(new_sent_exp.saturating_sub(now));
+            rec.dns_exp = rec.dns_exp.max(dns_send_exp);
+            rec.sent_exp = new_sent_exp;
+        }
+    }
+
+    /// Rebases queued `Ensure` ops at dispatch time:
+    /// - DNS answer ops (`until == 0`) carry full DNS lifetime from dispatch time without extending
+    ///   any longer temporary allow past its deadline.
+    /// - Deadline-bound grants (`until > 0`) rebase to remaining whole seconds; expired
+    ///   non-shortening grants drop and fail without sending, whereas expired shortening
+    ///   corrections convert to `Delete` in place in FIFO order ahead of trailing ops.
+    fn prepare_ensure_batch(&self, batch: Vec<Op>, held: &mut VecDeque<Op>) -> Vec<Op> {
+        let now = self.now_s();
+        let mut sent = Vec::with_capacity(batch.len());
+        let mut iter = batch.into_iter();
+        while let Some(mut op) = iter.next() {
+            if op.until == 0 {
+                Self::rebase_answer_op(&mut op, now);
+                sent.push(op);
+                continue;
+            }
+            let left = op.until.saturating_sub(now);
+            if left >= 1 {
+                let t = u32::try_from(left).unwrap_or(MAX_TIMEOUT_S);
+                op.timeout_s = op.timeout_s.min(t).max(1);
+                sent.push(op);
+                continue;
+            }
+            if op.shortening {
+                op.kind = OpKind::Delete;
+                op.timeout_s = 1;
+                op.until = 0;
+                op.shortening = false;
+                let rest: Vec<Op> = iter.collect();
+                for r in rest.into_iter().rev() {
+                    held.push_front(r);
+                }
+                held.push_front(op);
+                break;
+            }
+            self.complete(op, &OpResult::Failed("expired before it was sent".into()));
+        }
+        sent
     }
 
     /// Fails every held and queued op (the helper isn't reachable or isn't needed); returns how
@@ -3382,6 +4313,7 @@ impl FwClient {
     fn prune(&self) {
         let now = self.now_s();
         self.shadow().prune(now.saturating_sub(RECONCILE_SLACK));
+        self.check_share_recovery();
     }
 
     /// The heartbeat's helper fields: `status` (rejects growth, set fill, conditions).
@@ -3438,6 +4370,8 @@ struct Diff {
     deletes: Vec<FwKey>,
     /// The keys counted in `missing`.
     short: Vec<FwKey>,
+    /// The keys counted in `longer`, with their shadow expiry when diffed (shortenings).
+    shortenings: Vec<(FwKey, u64)>,
 }
 
 /// Compares a dump of the timed sets (`kernel`: remaining timeouts at `now`) with the shadow map
@@ -3469,6 +4403,7 @@ fn reconcile_diff(
                     if *t != 0 && k_exp > e.exp() + RECONCILE_SLACK {
                         d.longer += 1;
                         d.ensures.push((*k, timeout_s((e.exp() - now).max(1))));
+                        d.shortenings.push((*k, e.exp()));
                     }
                 }
                 // Lapsed in the shadow map moments ago: the kernel's whole-second timeout
@@ -3650,6 +4585,8 @@ mod tests {
         closed: usize,
         /// Connections that said `hello` with events.
         events: Vec<mpsc::UnboundedSender<Frame>>,
+        /// Set fill entries reported by `hello` and `status` (empty: omit).
+        status_sets: Vec<picket_api::helper::SetStatus>,
     }
 
     /// A fake helper: answers `hello`, `dump` (the configured entries, paged), `apply` and
@@ -3757,7 +4694,12 @@ mod tests {
                                 } else {
                                     g.fast_proto.unwrap_or(proto)
                                 };
-                                serde_json::json!({"proto_version": proto, "rules_ok": true, "helper_version": "0.0.9"})
+                                serde_json::json!({
+                                    "proto_version": proto,
+                                    "rules_ok": true,
+                                    "helper_version": "0.0.9",
+                                    "sets": g.status_sets,
+                                })
                             }
                             kind::DUMP => {
                                 let pause = st.lock().unwrap().pause_dump.clone();
@@ -3787,7 +4729,10 @@ mod tests {
                                 }
                                 serde_json::json!({"ok": ok, "rules_ok": true})
                             }
-                            kind::STATUS => serde_json::json!({"rules_ok": true, "rejects": 2}),
+                            kind::STATUS => {
+                                let sets = st.lock().unwrap().status_sets.clone();
+                                serde_json::json!({"rules_ok": true, "rejects": 2, "sets": sets})
+                            }
                             kind::ENSURE | kind::DELETE => {
                                 let r: EnsureRequest = f.parse_data().unwrap();
                                 let (delay, fail_src, fail_dst, pause) = {
@@ -4168,6 +5113,7 @@ mod tests {
             dns_owner: None,
             owner: 7,
             sent_exp: exp,
+            dns_timeout_s: 600,
             reserved: true,
         });
         c.complete(op, &OpResult::Ok);
@@ -4510,6 +5456,7 @@ mod tests {
             dns_owner: Some(7),
             owner: 7,
             sent_exp: exp,
+            dns_timeout_s: 600,
             reserved: false,
         });
         c.complete(op, &OpResult::Ok);
@@ -4969,6 +5916,7 @@ mod tests {
         stored.source_addr = y.to_string();
         stored.target = dst2.to_string();
         stored.addresses = vec![x.to_string(), y.to_string()];
+        c.interfaces.set(crate::dns::interfaces::Table::default());
         c.allows.upsert(stored).unwrap();
         c.replay_allows();
         assert!(
@@ -6207,6 +7155,7 @@ mod tests {
         stored.source_addr = x.to_string();
         stored.target = dst.to_string();
         stored.addresses = vec![x.to_string()];
+        c.interfaces.set(crate::dns::interfaces::Table::default());
         c.allows.upsert(stored).unwrap();
         c.replay_allows();
         c.neighbours.replace(&[]);
@@ -6472,6 +7421,7 @@ mod tests {
                 );
                 // Neither a delayed B event nor replay of stale on-disk data can restore it.
                 c.neighbour_event(NeighbourEvent::Gained { mac: b, ip: x });
+                c.interfaces.set(crate::dns::interfaces::Table::default());
                 c.allows.upsert(stored).unwrap();
                 c.replay_allows();
                 assert!(
@@ -7186,11 +8136,14 @@ mod tests {
         let mut a = crate::allows::tests::allow("a-9", picket_api::logs::AllowKind::Ip, 600);
         a.target = "100.64.0.2".into();
         a.addresses = vec!["192.168.1.10".into()];
+        c.interfaces.set(crate::dns::interfaces::Table::default());
         c.allows.upsert(a).unwrap();
         saturate(&c, &f).await;
         let c2 = Arc::clone(&c);
         assert!(
-            returns_within(Duration::from_secs(2), move || c2.replay_allows()),
+            returns_within(Duration::from_secs(2), move || {
+                c2.replay_allows();
+            }),
             "replay_allows returns with the queue full"
         );
         let k = pkey("192.168.1.10", "100.64.0.2");
@@ -7504,5 +8457,2133 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(f.st().deleted.is_empty(), "{:?}", f.st().deleted);
         assert!(!c.conditions.is_set(condition_kind::FW_DRIFT, None));
+    }
+
+    #[tokio::test]
+    async fn startup_seed_defers_replay_and_replay_allows_reads_committed_store_under_shadow_lock_and_checks_inventory()
+     {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        let mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x11];
+        let dev = crate::neighbours::format_mac(&mac);
+        let src: IpAddr = "192.168.1.10".parse().unwrap();
+        let dst_keep: IpAddr = "93.184.216.101".parse().unwrap();
+        let dst_revoke: IpAddr = "93.184.216.102".parse().unwrap();
+        let dst_local: IpAddr = "192.168.1.1".parse().unwrap();
+        c.neighbours.replace(&[(src, mac)]);
+
+        let make = |id: &str, dst: IpAddr, dur: i64| {
+            let mut a = crate::allows::tests::allow(id, picket_api::logs::AllowKind::Ip, dur);
+            a.device = dev.clone();
+            a.source_addr = src.to_string();
+            a.target = dst.to_string();
+            a.addresses = vec![src.to_string()];
+            a
+        };
+        c.allows.upsert(make("a-keep", dst_keep, 600)).unwrap();
+        c.allows.upsert(make("a-revoke", dst_revoke, 600)).unwrap();
+        c.allows.upsert(make("a-local", dst_local, 600)).unwrap();
+
+        // Start helper connection with `Interfaces` still `NeverLoaded`: `session()` completes
+        // `seed()`, raises `request_replay()`, and MUST NOT prematurely run `replay_allows()`.
+        ready(&c).await;
+        tokio::time::timeout(Duration::from_secs(2), c.wait_replay())
+            .await
+            .expect("initial seed must request serialized replay");
+        assert!(
+            c.live_exp(&pkey("192.168.1.10", "93.184.216.101")).is_none(),
+            "startup seed must not bypass serialized replay or NeverLoaded inventory"
+        );
+
+        // `replay_allows()` fails closed under NeverLoaded, stale, and truncated inventories.
+        c.replay_allows();
+        assert!(c.live_exp(&pkey("192.168.1.10", "93.184.216.101")).is_none());
+
+        let make_tbl = || {
+            let mut tbl = crate::dns::interfaces::Table::default();
+            tbl.names.insert(2, Arc::from("br0"));
+            tbl.addrs.insert(dst_local, 2);
+            tbl
+        };
+        c.interfaces.set_with_local_uncertainty(make_tbl(), true);
+        c.replay_allows();
+        assert!(
+            c.live_exp(&pkey("192.168.1.10", "93.184.216.101")).is_none(),
+            "truncated local inventory must block replay_allows"
+        );
+
+        c.interfaces.set_with_local_uncertainty(make_tbl(), false);
+        c.interfaces.mark_unavailable();
+        c.replay_allows();
+        assert!(
+            c.live_exp(&pkey("192.168.1.10", "93.184.216.101")).is_none(),
+            "stale unavailable inventory must block replay_allows"
+        );
+
+        // A worker observing the request may retire before replay. The next worker still
+        // sees it. If readiness is then lost at the firewall lock, the request must survive.
+        tokio::time::timeout(Duration::from_secs(1), c.wait_replay())
+            .await
+            .expect("observing the request must not consume it");
+        c.interfaces.set_with_local_uncertainty(make_tbl(), false);
+        let at_lock = Arc::clone(&c);
+        c.set_before_replay_lock_for_test(move || at_lock.interfaces.mark_unavailable());
+        assert!(!c.replay());
+        tokio::time::timeout(Duration::from_secs(1), c.wait_replay())
+            .await
+            .expect("readiness lost at the lock must leave replay pending");
+
+        // Recover fresh complete inventory (`dst_local` is local!). Immediately before
+        // `replay_allows()` takes the shadow lock, revoke `a-revoke` and shorten `a-keep` to 60s:
+        // `replay_allows()` must read the committed store inside the shadow lock, never reinstate
+        // `a-revoke`, never lengthen `a-keep`, and never replay known-local `a-local`.
+        c.interfaces.set_with_local_uncertainty(make_tbl(), false);
+        let c_hook = Arc::clone(&c);
+        let shorter = make("a-keep", dst_keep, 60);
+        c.set_before_replay_lock_for_test(move || {
+            c_hook
+                .allows
+                .end(
+                    &["a-revoke".into()],
+                    picket_api::logs::AllowAction::Revoked,
+                    "test",
+                )
+                .unwrap();
+            c_hook.allows.upsert(shorter).unwrap();
+        });
+        assert!(c.replay());
+        assert!(!c.replay_due.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(
+            c.live_exp(&pkey("192.168.1.10", "93.184.216.102")).is_none(),
+            "revoked allow must never be reinstated from a pre-lock allow list"
+        );
+        assert!(
+            c.live_exp(&pkey("192.168.1.10", "192.168.1.1")).is_none(),
+            "known-local allow target must never be replayed"
+        );
+        let keep_left = c
+            .live_exp(&pkey("192.168.1.10", "93.184.216.101"))
+            .expect("surviving non-local allow replayed")
+            .saturating_sub(c.now_s());
+        assert!(
+            (1..=65).contains(&keep_left),
+            "shortened allow must replay with committed shortened lifetime, got {keep_left}s"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fake_helper_unavailable_at_startup_then_recovers_expands_unpersisted_startup_address() {
+        use crate::edge::ActiveState;
+
+        // Start a fake helper to allocate a socket path, then stop it so the helper is
+        // unavailable at edge startup.
+        let f = fake(Duration::ZERO);
+        f.stop();
+
+        let edge_cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
+            "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
+            "default_profile": "lan",
+            "profiles": {
+                "lan": {
+                    "upstream_group": "g",
+                    "temporary_allows": {
+                        "self_service": true,
+                        "ips": true,
+                        "max_duration": "1h",
+                        "max_active": 16,
+                        "rate_per_hour": 64
+                    }
+                }
+            },
+            "upstreams": {"up1": {"addr": "1.1.1.1:53", "proto": "udp"}},
+            "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
+            "firewall": {
+                "interfaces": [{"name": "br0", "mode": "enforce"}],
+                "ack_wait_ms": 500
+            }
+        }))
+        .unwrap();
+        let (_dir, edge, bypass, rt) = crate::bypass::tests::build_offline_test_edge_with_fw_tuning(
+            &edge_cfg,
+            FwTuning {
+                socket: f.path.clone(),
+                reconnect: (Duration::from_millis(25), Duration::from_millis(75)),
+                seed_wait: Duration::from_millis(200),
+                allow_ack: Duration::from_millis(300),
+                ..FwTuning::default()
+            },
+        );
+        edge.active.store(Arc::new(ActiveState::default()));
+        let fw = Arc::clone(&edge.fw);
+        let allows = Arc::clone(&edge.allows);
+        let neighbours = Arc::clone(&edge.neighbours);
+
+        // Restored allow lists only `src1`, while `neighbours` already holds `src_new` before
+        // `run_rechecks` subscribes.
+        let mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x22];
+        let dev = crate::neighbours::format_mac(&mac);
+        let src1: IpAddr = "192.168.1.10".parse().unwrap();
+        let src_new: IpAddr = "192.168.1.25".parse().unwrap();
+        let dst: IpAddr = "93.184.216.120".parse().unwrap();
+        neighbours.replace(&[(src1, mac), (src_new, mac)]);
+        let mut stored = crate::allows::tests::allow("a-fake-helper", picket_api::logs::AllowKind::Ip, 1800);
+        stored.device = dev.clone();
+        stored.source_addr = src1.to_string();
+        stored.target = dst.to_string();
+        stored.addresses = vec![src1.to_string()];
+        allows.upsert(stored).unwrap();
+
+        let ctl_task = tokio::spawn(Arc::clone(&fw).run_control());
+        let fast_task = tokio::spawn(Arc::clone(&fw).run_fast());
+        let rechecks_task = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
+
+        // Activate policy + fresh complete inventory while fake helper is still stopped.
+        let mut tbl = crate::dns::interfaces::Table::default();
+        tbl.names.insert(2, Arc::from("br0"));
+        tbl.addrs.insert("192.168.1.1".parse().unwrap(), 2);
+        edge.dns.interfaces.set_with_local_uncertainty(tbl, false);
+        edge.active.store(Arc::new(ActiveState {
+            dns: Some(rt),
+            ..Default::default()
+        }));
+        fw.config_active(&edge_cfg);
+        bypass.recheck_all(&edge).await;
+
+        assert!(
+            until(Duration::from_secs(2), || !fw.helper_grant_ready()
+                && !allows.list()[0].addresses.contains(&src_new.to_string()))
+            .await
+        );
+        // Wait briefly while helper stays down to confirm unpersisted `src_new` is NOT dropped or
+        // spuriously persisted without helper ack.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!fw.helper_grant_ready());
+        assert_eq!(allows.list()[0].addresses, vec![src1.to_string()]);
+
+        // Now start the fake helper on the socket: `run_fast` + `run_control` connect, `seed`,
+        // request serialized replay, bump `helper_ready`, and `run_rechecks` expands and persists
+        // `src_new` into both the fake helper and `allows.json`!
+        let mut helper_rx = fw.subscribe_helper_ready();
+        f.restart();
+        tokio::time::timeout(Duration::from_secs(3), helper_rx.changed())
+            .await
+            .expect("helper recovery must signal helper_ready")
+            .unwrap();
+        assert!(
+            until(Duration::from_secs(3), || {
+                allows.list()[0].addresses.contains(&src_new.to_string())
+                    && fw.holds_allow(&dev, &pkey("192.168.1.25", "93.184.216.120"))
+                    && fw.holds_allow(&dev, &pkey("192.168.1.10", "93.184.216.120"))
+            })
+            .await,
+            "helper recovery must expand unpersisted src_new and replay src1: addrs={:?}",
+            allows.list()[0].addresses
+        );
+
+        rechecks_task.abort();
+        ctl_task.abort();
+        fast_task.abort();
+    }
+
+    /// End-to-end offline `Fake` helper + `Bypass::run_rechecks` verification of stored-allow
+    /// replay durability: lock-time inventory loss and recovery, worker cancellation/replacement,
+    /// policy change while replay is held, no local-target grant or busy-loop, and duplicate
+    /// replay request coalescing during a successful pass.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stored_allow_replay_survives_lock_time_unavailability_worker_replacement_policy_change_and_duplicate_request()
+     {
+        use crate::edge::ActiveState;
+        use picket_api::duration::DurationStr;
+
+        let make_cfg = |ips: bool, max_dur_s: u64| -> EdgeConfig {
+            let mut cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
+                "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
+                "default_profile": "lan",
+                "profiles": {
+                    "lan": {
+                        "upstream_group": "g",
+                        "temporary_allows": {
+                            "self_service": true,
+                            "ips": ips,
+                            "max_duration": "1h",
+                            "max_active": 16,
+                            "rate_per_hour": 64
+                        }
+                    }
+                },
+                "upstreams": {"up1": {"addr": "1.1.1.1:53", "proto": "udp"}},
+                "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
+                "firewall": {
+                    "interfaces": [{"name": "br0", "mode": "enforce"}],
+                    "ack_wait_ms": 500
+                }
+            }))
+            .unwrap();
+            cfg.profiles.get_mut("lan").unwrap().temporary_allows.max_duration = DurationStr::secs(max_dur_s);
+            cfg
+        };
+        let mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x31];
+        let dev = crate::neighbours::format_mac(&mac);
+        let src1: IpAddr = "192.168.1.10".parse().unwrap();
+        let dst_ok: IpAddr = "93.184.216.131".parse().unwrap();
+        let dst_local: IpAddr = "192.168.1.1".parse().unwrap();
+        let make_tbl = || {
+            let mut tbl = crate::dns::interfaces::Table::default();
+            tbl.names.insert(2, Arc::from("br0"));
+            tbl.addrs.insert(dst_local, 2);
+            tbl
+        };
+        let make_allow = |id: &str, dst: IpAddr, secs: i64| {
+            let mut a = crate::allows::tests::allow(id, picket_api::logs::AllowKind::Ip, secs);
+            a.device = dev.clone();
+            a.source_addr = src1.to_string();
+            a.target = dst.to_string();
+            a.addresses = vec![src1.to_string()];
+            a
+        };
+
+        // 1. Inventory turns unavailable right at shadow lock acquisition (`before_replay_lock`),
+        //    then recovers: no local grant, zero busy-loop, replay succeeds on recovery.
+        {
+            let f = fake(Duration::ZERO);
+            let cfg = make_cfg(true, 3600);
+            let (_dir, edge, bypass, rt) = crate::bypass::tests::build_offline_test_edge_with_fw_tuning(
+                &cfg,
+                FwTuning {
+                    socket: f.path.clone(),
+                    reconnect: (Duration::from_millis(20), Duration::from_millis(50)),
+                    seed_wait: Duration::from_millis(200),
+                    allow_ack: Duration::from_millis(300),
+                    ..FwTuning::default()
+                },
+            );
+            edge.dns.interfaces.mark_unavailable();
+            edge.allows.upsert(make_allow("a-ok", dst_ok, 1800)).unwrap();
+            edge.allows
+                .upsert(make_allow("a-local", dst_local, 1800))
+                .unwrap();
+            edge.active.store(Arc::new(ActiveState {
+                dns: Some(rt),
+                ..Default::default()
+            }));
+            edge.fw.config_active(&cfg);
+
+            let ctl = tokio::spawn(Arc::clone(&edge.fw).run_control());
+            let fast = tokio::spawn(Arc::clone(&edge.fw).run_fast());
+            let rechecks = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
+
+            assert!(
+                until(Duration::from_secs(3), || {
+                    edge.fw.seeded.load(Relaxed)
+                        && edge.fw.helper_grant_ready()
+                        && edge.fw.replay_due.load(std::sync::atomic::Ordering::SeqCst)
+                })
+                .await
+            );
+            // Lose inventory exactly when `replay()` is about to take the shadow lock.
+            let hit = Arc::new(AtomicBool::new(false));
+            let hit2 = Arc::clone(&hit);
+            let edge2 = Arc::clone(&edge);
+            edge.fw.set_before_replay_lock_for_test(move || {
+                hit2.store(true, Relaxed);
+                edge2.dns.interfaces.mark_unavailable();
+            });
+            edge.dns.interfaces.set_with_local_uncertainty(make_tbl(), false);
+
+            assert!(until(Duration::from_secs(3), || hit.load(Relaxed)).await);
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            assert_eq!(bypass.replays_completed_for_test(), 0);
+            assert!(
+                edge.fw.replay_due.load(std::sync::atomic::Ordering::SeqCst),
+                "lock-time inventory loss must re-arm replay_due"
+            );
+            assert!(ops_on(&f, &pkey("192.168.1.10", "93.184.216.131")).is_empty());
+            assert!(ops_on(&f, &pkey("192.168.1.10", "192.168.1.1")).is_empty());
+            let ensures_while_unavailable = f.ensures.load(Relaxed);
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            assert_eq!(
+                f.ensures.load(Relaxed),
+                ensures_while_unavailable,
+                "no busy-loop while inventory stays unavailable"
+            );
+
+            // Inventory recovers -> replay completes once, remote replayed, local never granted.
+            edge.dns.interfaces.set_with_local_uncertainty(make_tbl(), false);
+            assert!(
+                until(Duration::from_secs(3), || {
+                    bypass.replays_completed_for_test() == 1
+                        && !ops_on(&f, &pkey("192.168.1.10", "93.184.216.131")).is_empty()
+                })
+                .await
+            );
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            assert_eq!(
+                bypass.replays_completed_for_test(),
+                1,
+                "zero busy-loop after replay"
+            );
+            assert!(!edge.fw.replay_due.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(
+                ops_on(&f, &pkey("192.168.1.10", "192.168.1.1")).is_empty(),
+                "local target must never be granted"
+            );
+            assert!(edge.fw.holds_allow(&dev, &pkey("192.168.1.10", "93.184.216.131")));
+            assert!(!edge.fw.holds_allow(&dev, &pkey("192.168.1.10", "192.168.1.1")));
+
+            rechecks.abort();
+            ctl.abort();
+            fast.abort();
+        }
+
+        // 2. Worker canceled/replaced after picking up a deferred replay request: the replacement
+        //    worker still sees `replay_due` and replays once inventory recovers.
+        {
+            let f = fake(Duration::ZERO);
+            let cfg = make_cfg(true, 3600);
+            let (_dir, edge, bypass, rt) = crate::bypass::tests::build_offline_test_edge_with_fw_tuning(
+                &cfg,
+                FwTuning {
+                    socket: f.path.clone(),
+                    reconnect: (Duration::from_millis(20), Duration::from_millis(50)),
+                    seed_wait: Duration::from_millis(200),
+                    allow_ack: Duration::from_millis(300),
+                    ..FwTuning::default()
+                },
+            );
+            edge.dns.interfaces.mark_unavailable();
+            edge.allows.upsert(make_allow("a-worker", dst_ok, 1800)).unwrap();
+            edge.active.store(Arc::new(ActiveState {
+                dns: Some(rt),
+                ..Default::default()
+            }));
+            edge.fw.config_active(&cfg);
+
+            let ctl = tokio::spawn(Arc::clone(&edge.fw).run_control());
+            let fast = tokio::spawn(Arc::clone(&edge.fw).run_fast());
+            let worker1 = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
+
+            assert!(
+                until(Duration::from_secs(3), || {
+                    edge.fw.seeded.load(Relaxed)
+                        && edge.fw.helper_grant_ready()
+                        && edge.fw.replay_due.load(std::sync::atomic::Ordering::SeqCst)
+                })
+                .await
+            );
+            // Let worker 1 observe `wait_replay()` and hold `replay_held = true` while inventory
+            // is unavailable, then abort worker 1.
+            bypass.notify_policy_ready();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(bypass.replays_completed_for_test(), 0);
+            worker1.abort();
+            assert!(worker1.await.is_err());
+            assert!(
+                edge.fw.replay_due.load(std::sync::atomic::Ordering::SeqCst),
+                "aborting worker after pickup must leave replay_due pending"
+            );
+
+            let worker2 = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
+            edge.dns.interfaces.set_with_local_uncertainty(make_tbl(), false);
+            assert!(
+                until(Duration::from_secs(3), || {
+                    bypass.replays_completed_for_test() == 1
+                        && !ops_on(&f, &pkey("192.168.1.10", "93.184.216.131")).is_empty()
+                })
+                .await
+            );
+            assert!(edge.fw.holds_allow(&dev, &pkey("192.168.1.10", "93.184.216.131")));
+
+            worker2.abort();
+            ctl.abort();
+            fast.abort();
+        }
+
+        // 3. Policy changes while replay is held: tightened `max_duration` replays with shortened
+        //    TTL, and disabled IP allows revoke without ever sending an `Ensure`.
+        for disable_ips in [false, true] {
+            let f = fake(Duration::ZERO);
+            let cfg_init = make_cfg(true, 3600);
+            let (_dir, edge, bypass, _rt_init) = crate::bypass::tests::build_offline_test_edge_with_fw_tuning(
+                &cfg_init,
+                FwTuning {
+                    socket: f.path.clone(),
+                    reconnect: (Duration::from_millis(20), Duration::from_millis(50)),
+                    seed_wait: Duration::from_millis(200),
+                    allow_ack: Duration::from_millis(300),
+                    ..FwTuning::default()
+                },
+            );
+            edge.active.store(Arc::new(ActiveState::default()));
+            edge.dns.interfaces.set_with_local_uncertainty(make_tbl(), false);
+            edge.allows.upsert(make_allow("a-pol", dst_ok, 1800)).unwrap();
+            edge.allows.upsert(make_allow("a-loc", dst_local, 1800)).unwrap();
+            edge.fw.config_active(&cfg_init);
+
+            let ctl = tokio::spawn(Arc::clone(&edge.fw).run_control());
+            let fast = tokio::spawn(Arc::clone(&edge.fw).run_fast());
+            let rechecks = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
+
+            assert!(
+                until(Duration::from_secs(3), || {
+                    edge.fw.seeded.load(Relaxed)
+                        && edge.fw.helper_grant_ready()
+                        && edge.fw.replay_due.load(std::sync::atomic::Ordering::SeqCst)
+                })
+                .await
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(bypass.replays_completed_for_test(), 0);
+            assert!(ops_on(&f, &pkey("192.168.1.10", "93.184.216.131")).is_empty());
+
+            let cfg_next = make_cfg(!disable_ips, 180);
+            let rt_next = Arc::new(crate::dns::runtime::DnsRuntime::build(Arc::new(cfg_next)).unwrap());
+            edge.active.store(Arc::new(ActiveState {
+                dns: Some(rt_next),
+                ..Default::default()
+            }));
+            bypass.notify_policy_ready();
+
+            assert!(
+                until(Duration::from_secs(3), || bypass.replays_completed_for_test()
+                    == 1)
+                .await
+            );
+            if disable_ips {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert!(
+                    ops_on(&f, &pkey("192.168.1.10", "93.184.216.131")).is_empty(),
+                    "disabled IP policy must revoke before replay and never send Ensure"
+                );
+                assert!(edge.allows.list().is_empty());
+            } else {
+                assert!(
+                    until(Duration::from_secs(3), || {
+                        !ops_on(&f, &pkey("192.168.1.10", "93.184.216.131")).is_empty()
+                    })
+                    .await
+                );
+                let ops = ops_on(&f, &pkey("192.168.1.10", "93.184.216.131"));
+                assert!(
+                    ops.iter().all(|(is_e, ttl)| *is_e && *ttl <= 185),
+                    "tightened policy must replay with <= 185s TTL: {ops:?}"
+                );
+                assert!(ops_on(&f, &pkey("192.168.1.10", "192.168.1.1")).is_empty());
+            }
+
+            rechecks.abort();
+            ctl.abort();
+            fast.abort();
+        }
+
+        // 4. Duplicate `request_replay()` arriving inside `before_replay_lock` during a successful
+        //    replay must stay pending and run a second coalesced pass, then stay idle.
+        {
+            let f = fake(Duration::ZERO);
+            let cfg = make_cfg(true, 3600);
+            let (_dir, edge, bypass, rt) = crate::bypass::tests::build_offline_test_edge_with_fw_tuning(
+                &cfg,
+                FwTuning {
+                    socket: f.path.clone(),
+                    reconnect: (Duration::from_millis(20), Duration::from_millis(50)),
+                    seed_wait: Duration::from_millis(200),
+                    allow_ack: Duration::from_millis(300),
+                    ..FwTuning::default()
+                },
+            );
+            edge.dns.interfaces.mark_unavailable();
+            edge.allows.upsert(make_allow("a-dup", dst_ok, 1800)).unwrap();
+            edge.active.store(Arc::new(ActiveState {
+                dns: Some(rt),
+                ..Default::default()
+            }));
+            edge.fw.config_active(&cfg);
+
+            let ctl = tokio::spawn(Arc::clone(&edge.fw).run_control());
+            let fast = tokio::spawn(Arc::clone(&edge.fw).run_fast());
+            let rechecks = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
+
+            assert!(
+                until(Duration::from_secs(3), || {
+                    edge.fw.seeded.load(Relaxed)
+                        && edge.fw.helper_grant_ready()
+                        && edge.fw.replay_due.load(std::sync::atomic::Ordering::SeqCst)
+                })
+                .await
+            );
+            let fw_dup = Arc::clone(&edge.fw);
+            edge.fw.set_before_replay_lock_for_test(move || {
+                fw_dup.request_replay();
+            });
+            edge.dns.interfaces.set_with_local_uncertainty(make_tbl(), false);
+
+            assert!(
+                until(Duration::from_secs(3), || bypass.replays_completed_for_test()
+                    == 2)
+                .await,
+                "concurrent duplicate request during successful replay must trigger a second pass, got {}",
+                bypass.replays_completed_for_test()
+            );
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            assert_eq!(
+                bypass.replays_completed_for_test(),
+                2,
+                "must not busy-loop after second pass"
+            );
+            assert!(!edge.fw.replay_due.load(std::sync::atomic::Ordering::SeqCst));
+
+            rechecks.abort();
+            ctl.abort();
+            fast.abort();
+        }
+    }
+
+    /// An already-connected helper reporting real capacity recovery via `status` (`note_fill`)
+    /// or `reconcile` resumes deferred IP allow expansion without reconnect, with zero retries on
+    /// unchanged high or unchanged low status reports.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connected_helper_capacity_recovery_resumes_deferred_expansion_via_status_and_reconcile_without_reconnect()
+     {
+        use crate::edge::ActiveState;
+        use picket_api::helper::{SetEntry, SetStatus};
+
+        let make_cfg = || -> EdgeConfig {
+            serde_json::from_value(serde_json::json!({
+                "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
+                "default_profile": "lan",
+                "profiles": {
+                    "lan": {
+                        "upstream_group": "g",
+                        "temporary_allows": {
+                            "self_service": true,
+                            "ips": true,
+                            "max_duration": "1h",
+                            "max_active": 16,
+                            "rate_per_hour": 64
+                        }
+                    }
+                },
+                "upstreams": {"up1": {"addr": "1.1.1.1:53", "proto": "udp"}},
+                "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
+                "firewall": {
+                    "interfaces": [{"name": "br0", "mode": "enforce"}],
+                    "ack_wait_ms": 500
+                }
+            }))
+            .unwrap()
+        };
+        let mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x32];
+        let dev = crate::neighbours::format_mac(&mac);
+        let src1: IpAddr = "192.168.1.10".parse().unwrap();
+        let src_new: IpAddr = "192.168.1.26".parse().unwrap();
+        let dst: IpAddr = "93.184.216.132".parse().unwrap();
+        let make_tbl = || {
+            let mut tbl = crate::dns::interfaces::Table::default();
+            tbl.names.insert(2, Arc::from("br0"));
+            tbl.addrs.insert("192.168.1.1".parse().unwrap(), 2);
+            tbl
+        };
+
+        // 1. Capacity recovery via real `status` (`FwClient::snapshot` -> `note_fill`) without
+        //    reconnecting; zero retries on unchanged high or unchanged low status reports.
+        {
+            let f = fake(Duration::ZERO);
+            f.st().status_sets = vec![SetStatus {
+                name: "picket4".into(),
+                entries: 95,
+                max: 100,
+            }];
+            f.st().fail_src = vec![src_new];
+            let cfg = make_cfg();
+            let (_dir, edge, bypass, rt) = crate::bypass::tests::build_offline_test_edge_with_fw_tuning(
+                &cfg,
+                FwTuning {
+                    socket: f.path.clone(),
+                    reconnect: (Duration::from_millis(20), Duration::from_millis(50)),
+                    seed_wait: Duration::from_millis(200),
+                    allow_ack: Duration::from_millis(300),
+                    reconcile_every: Duration::from_secs(600),
+                    ..FwTuning::default()
+                },
+            );
+            edge.dns.interfaces.mark_unavailable();
+            edge.neighbours.replace(&[(src1, mac), (src_new, mac)]);
+            let mut stored =
+                crate::allows::tests::allow("a-cap-status", picket_api::logs::AllowKind::Ip, 1800);
+            stored.device = dev.clone();
+            stored.source_addr = src1.to_string();
+            stored.target = dst.to_string();
+            stored.addresses = vec![src1.to_string()];
+            edge.allows.upsert(stored).unwrap();
+            edge.active.store(Arc::new(ActiveState {
+                dns: Some(rt),
+                ..Default::default()
+            }));
+            edge.fw.config_active(&cfg);
+
+            let ctl = tokio::spawn(Arc::clone(&edge.fw).run_control());
+            let fast = tokio::spawn(Arc::clone(&edge.fw).run_fast());
+            let rechecks = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
+
+            assert!(
+                until(Duration::from_secs(3), || {
+                    edge.fw.seeded.load(Relaxed) && edge.fw.helper_grant_ready()
+                })
+                .await
+            );
+            let hellos_before = f.st().hellos;
+            edge.dns.interfaces.set_with_local_uncertainty(make_tbl(), false);
+            assert!(
+                until(Duration::from_secs(3), || bypass.catchups_completed_for_test()
+                    == 1)
+                .await
+            );
+            assert!(bypass.deferred_helper_epoch_for_test().is_some());
+            assert!(!edge.allows.list()[0].addresses.contains(&src_new.to_string()));
+            f.event(kind::SET_FULL, serde_json::json!({"set": "picket4"}));
+            tokio::time::sleep(Duration::from_millis(30)).await;
+
+            // Unchanged high status reports (95/100 and 85/100 >= FULL_CLEAR=80) -> zero retries!
+            for entries in [95u64, 95, 85] {
+                f.st().status_sets = vec![SetStatus {
+                    name: "picket4".into(),
+                    entries,
+                    max: 100,
+                }];
+                let snap = edge.fw.snapshot().await;
+                assert!(snap.fw.is_some());
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                assert_eq!(
+                    bypass.catchups_completed_for_test(),
+                    1,
+                    "high/above-clear status ({entries}/100) must not trigger retry"
+                );
+            }
+
+            // Still failing `set_full` while status drops to 60/100 -> wakes ONCE; then repeated
+            // unchanged low status (60/100) MUST NOT busy-retry until fill drops further!
+            f.st().status_sets = vec![SetStatus {
+                name: "picket4".into(),
+                entries: 60,
+                max: 100,
+            }];
+            let _ = edge.fw.snapshot().await;
+            assert!(
+                until(Duration::from_secs(3), || bypass.catchups_completed_for_test()
+                    == 2)
+                .await
+            );
+            assert!(bypass.deferred_helper_epoch_for_test().is_some());
+            // Repeated unchanged low (60/100) must produce zero retries!
+            let _ = edge.fw.snapshot().await;
+            let _ = edge.fw.snapshot().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(
+                bypass.catchups_completed_for_test(),
+                2,
+                "unchanged low status after persistent set_full must not busy-retry"
+            );
+
+            // Real capacity frees (50/100 < 60, fail_src cleared) WITHOUT reconnecting -> resumes!
+            f.st().fail_src.clear();
+            f.st().status_sets = vec![SetStatus {
+                name: "picket4".into(),
+                entries: 50,
+                max: 100,
+            }];
+            let _ = edge.fw.snapshot().await;
+            assert!(
+                until(Duration::from_secs(3), || {
+                    bypass.catchups_completed_for_test() == 3
+                        && edge.allows.list()[0].addresses.contains(&src_new.to_string())
+                        && edge.fw.holds_allow(&dev, &pkey("192.168.1.26", "93.184.216.132"))
+                })
+                .await
+            );
+            assert!(bypass.deferred_helper_epoch_for_test().is_none());
+            assert_eq!(
+                f.st().hellos,
+                hellos_before,
+                "capacity recovery must resume without reconnecting"
+            );
+
+            // Subsequent unchanged low status reports after recovery produce zero retries.
+            let _ = edge.fw.snapshot().await;
+            f.st().status_sets = vec![SetStatus {
+                name: "picket4".into(),
+                entries: 40,
+                max: 100,
+            }];
+            let _ = edge.fw.snapshot().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(bypass.catchups_completed_for_test(), 3);
+
+            rechecks.abort();
+            ctl.abort();
+            fast.abort();
+        }
+
+        // 2. Capacity recovery via `reconcile` (no `status` call, no reconnect): unchanged high
+        //    dump produces zero retries; reduced dump resumes deferred expansion once.
+        {
+            let f = fake(Duration::ZERO);
+            f.st().status_sets = vec![SetStatus {
+                name: "picket4".into(),
+                entries: 95,
+                max: 100,
+            }];
+            let high_dump: Vec<SetEntry> = (0..95u32)
+                .map(|i| SetEntry {
+                    set: "picket4".into(),
+                    src: Some(IpAddr::from((0x0a50_0000 | i).to_be_bytes())),
+                    dst: "198.51.100.200".parse().unwrap(),
+                    timeout_s: 300,
+                })
+                .collect();
+            f.st().dump.insert("picket4".into(), high_dump.clone());
+            f.st().fail_src = vec![src_new];
+            let cfg = make_cfg();
+            let (_dir, edge, bypass, rt) = crate::bypass::tests::build_offline_test_edge_with_fw_tuning(
+                &cfg,
+                FwTuning {
+                    socket: f.path.clone(),
+                    reconnect: (Duration::from_millis(20), Duration::from_millis(50)),
+                    seed_wait: Duration::from_millis(200),
+                    allow_ack: Duration::from_millis(300),
+                    reconcile_every: Duration::from_secs(600),
+                    ..FwTuning::default()
+                },
+            );
+            edge.dns.interfaces.mark_unavailable();
+            edge.neighbours.replace(&[(src1, mac), (src_new, mac)]);
+            let mut stored = crate::allows::tests::allow("a-cap-rec", picket_api::logs::AllowKind::Ip, 1800);
+            stored.device = dev.clone();
+            stored.source_addr = src1.to_string();
+            stored.target = dst.to_string();
+            stored.addresses = vec![src1.to_string()];
+            edge.allows.upsert(stored).unwrap();
+            edge.active.store(Arc::new(ActiveState {
+                dns: Some(rt),
+                ..Default::default()
+            }));
+            edge.fw.config_active(&cfg);
+
+            let ctl = tokio::spawn(Arc::clone(&edge.fw).run_control());
+            let fast = tokio::spawn(Arc::clone(&edge.fw).run_fast());
+            let rechecks = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
+
+            assert!(
+                until(Duration::from_secs(3), || {
+                    edge.fw.seeded.load(Relaxed) && edge.fw.helper_grant_ready()
+                })
+                .await
+            );
+            let hellos_before = f.st().hellos;
+            edge.dns.interfaces.set_with_local_uncertainty(make_tbl(), false);
+            assert!(
+                until(Duration::from_secs(3), || bypass.catchups_completed_for_test()
+                    == 1)
+                .await
+            );
+            assert!(bypass.deferred_helper_epoch_for_test().is_some());
+
+            // Reconcile while kernel dump is still 95/100 -> zero retries.
+            let served_before = edge.fw.reconcile_served.load(Relaxed);
+            edge.fw.reconcile_soon();
+            assert!(
+                until(Duration::from_secs(3), || {
+                    edge.fw.reconcile_served.load(Relaxed) > served_before
+                })
+                .await
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert_eq!(bypass.catchups_completed_for_test(), 1);
+
+            // Kernel dump drops to 10/100 (and shadow pruned/clear of filler) -> reconcile wakes
+            // deferred expansion ONCE without any `status` call or reconnect!
+            {
+                let mut sh = edge.fw.shadow();
+                let fillers: Vec<FwKey> = sh
+                    .map
+                    .keys()
+                    .copied()
+                    .filter(|k| k.dst == "198.51.100.200".parse::<IpAddr>().unwrap())
+                    .collect();
+                for k in fillers {
+                    sh.remove(&k);
+                }
+            }
+            f.st().dump.insert("picket4".into(), high_dump[..10].to_vec());
+            f.st().fail_src.clear();
+            let served_before = edge.fw.reconcile_served.load(Relaxed);
+            edge.fw.reconcile_soon();
+            assert!(
+                until(Duration::from_secs(3), || {
+                    edge.fw.reconcile_served.load(Relaxed) > served_before
+                        && bypass.catchups_completed_for_test() == 2
+                        && edge.allows.list()[0].addresses.contains(&src_new.to_string())
+                        && edge.fw.holds_allow(&dev, &pkey("192.168.1.26", "93.184.216.132"))
+                })
+                .await
+            );
+            assert_eq!(f.st().hellos, hellos_before);
+            assert!(bypass.deferred_helper_epoch_for_test().is_none());
+
+            rechecks.abort();
+            ctl.abort();
+            fast.abort();
+        }
+    }
+
+    /// An `ensure` queued behind a slow batch rebases its TTL to send time (`run_fast`), and one
+    /// whose expiry has elapsed while queued is never sent, fails as `Permanent` (never arming
+    /// helper retry), and rolls back cleanly while preserving predecessor allow ownership and DNS
+    /// permissions.
+    #[tokio::test]
+    async fn queued_ensure_rebases_ttl_and_drops_elapsed_preserving_predecessor_and_dns() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let m = [0x02, 0, 0, 0, 0, 0x0e];
+        let dev = crate::neighbours::format_mac(&m);
+        let addrs = |base: u32| -> Vec<IpAddr> {
+            (0..65u32)
+                .map(|i| IpAddr::from((base | i).to_be_bytes()))
+                .collect()
+        };
+        let key = |x: IpAddr, dst: IpAddr| FwKey {
+            set: SetId::P4,
+            src: Some(x),
+            dst,
+        };
+        let held = |xs: Vec<IpAddr>, dst: IpAddr, secs: u64| {
+            let (c, f, dev) = (&c, &f, &dev);
+            async move {
+                let pause = Arc::new(Notify::new());
+                f.st().pause_ensure = Some(Arc::clone(&pause));
+                let (r, ()) = tokio::join!(c.grant_allow_checked(dev, &xs, dst, secs), async {
+                    assert!(
+                        until(Duration::from_secs(5), || !ops_on(f, &key(xs[63], dst))
+                            .is_empty())
+                        .await
+                    );
+                    assert!(ops_on(f, &key(xs[64], dst)).is_empty(), "the 65th waits");
+                    c.skew_s.fetch_add(30, Relaxed);
+                    pause.notify_one();
+                });
+                r
+            }
+        };
+
+        // 1. 59s queued + 30s delay on first batch -> 65th pair rebased to true remaining ~28-29s.
+        let dst1: IpAddr = "100.100.100.155".parse().unwrap();
+        let xs1 = addrs(0x0a05_0000);
+        held(xs1.clone(), dst1, 59).await.unwrap();
+        let first = ops_on(&f, &key(xs1[0], dst1));
+        let last = ops_on(&f, &key(xs1[64], dst1));
+        assert!(first[0].0 && (58..=59).contains(&first[0].1), "{first:?}");
+        assert!(last[0].0 && (28..=29).contains(&last[0].1), "rebased: {last:?}");
+
+        // 2. 20s queued + 30s delay -> 65th pair elapsed before send: never ensured, fails as
+        //    Permanent, undoes new pairs, and preserves both DNS permission (`xs[0]`) and
+        //    predecessor allow ownership (`xs[1]`).
+        let dst2: IpAddr = "100.100.100.156".parse().unwrap();
+        let xs2 = addrs(0x0a06_0000);
+        c.neighbours.replace(&[(xs2[0], m), (xs2[1], m)]);
+        assert_eq!(ensure_mac(&c, xs2[0], m, dst2, 900).await.refusal, None);
+        let cr: &FwClient = &c;
+        let k0 = key(xs2[0], dst2);
+        assert!(until(Duration::from_secs(5), move || !cr.inflight().contains_key(&k0)).await);
+        c.grant_allow(&dev, &[xs2[1]], dst2, 120).await.unwrap();
+
+        let err = held(xs2.clone(), dst2, 20)
+            .await
+            .expect_err("elapsed 65th op must fail grant");
+        assert!(
+            matches!(err, AllowGrantError::Permanent(ref msg) if msg.contains("expired before it was sent")),
+            "elapsed queued ensure must fail as Permanent, got {err:?}"
+        );
+        let k64 = key(xs2[64], dst2);
+        let k1 = key(xs2[1], dst2);
+        let k2 = key(xs2[2], dst2);
+        assert!(
+            ops_on(&f, &k64).iter().all(|(is_ensure, _)| !*is_ensure),
+            "elapsed 65th op must never be sent as Ensure: {:?}",
+            ops_on(&f, &k64)
+        );
+        assert!(c.live_exp(&k64).is_none());
+        assert!(c.live_exp(&k2).is_none(), "newly added pair must be undone");
+        let e0 = c.shadow().get(&k0).copied();
+        assert!(
+            e0.is_some_and(|e| e.allow_owner.is_none() && e.dns_owner == Some(owner_of_mac(&m))),
+            "DNS permission on xs[0] must stay: {e0:?}"
+        );
+        let e1 = c.shadow().get(&k1).copied();
+        assert!(
+            e1.is_some_and(|e| {
+                let left = e.allow_exp.saturating_sub(c.now_s());
+                e.allow_owner == Some(owner_of(&dev)) && (85..=91).contains(&left)
+            }),
+            "predecessor allow ownership and remaining TTL on xs[1] must stay: {e1:?}"
+        );
+    }
+
+    /// An expired recordless shortening `Ensure` (e.g., revoking an 1800s IP allow while a short
+    /// DNS permission remains, then delayed past the DNS TTL in the fast queue) MUST convert in
+    /// place to `Delete` in FIFO order ahead of any trailing ops rather than being dropped and
+    /// leaving the 1800s kernel entry active.
+    #[tokio::test]
+    async fn expired_shortening_ensure_converts_to_delete_preserving_fifo() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let m = [0x02, 0, 0, 0, 0, 0x21];
+        let dev = crate::neighbours::format_mac(&m);
+        let src: IpAddr = "192.168.1.41".parse().unwrap();
+        let blocker_src: IpAddr = "192.168.1.42".parse().unwrap();
+        let blocker_dst: IpAddr = "100.100.100.180".parse().unwrap();
+        let dst1: IpAddr = "100.100.100.181".parse().unwrap();
+        let dst2: IpAddr = "100.100.100.182".parse().unwrap();
+        c.neighbours.replace(&[(src, m), (blocker_src, m)]);
+        let short_fw = ProfileFirewall {
+            grace_s: 0,
+            confirm_before_answer: true,
+            ..ProfileFirewall::default()
+        };
+        let key_of = |d: IpAddr| FwKey {
+            set: SetId::P4,
+            src: Some(src),
+            dst: d,
+        };
+        let blocker_key = FwKey {
+            set: SetId::P4,
+            src: Some(blocker_src),
+            dst: blocker_dst,
+        };
+
+        // Case A: 5s DNS + 1800s allow -> revoke queues shortening Ensure(6s) -> expires before
+        // send -> converted to Delete so the 1800s kernel entry is removed.
+        let k1 = key_of(dst1);
+        let dev_key = DeviceKey::Mac(m);
+        let addrs1 = [FwAddr {
+            ip: dst1,
+            client_ttl: 5,
+        }];
+        let out = c
+            .ensure(&FwRequest {
+                client: src,
+                device: &dev_key,
+                profile: "p",
+                firewall: &short_fw,
+                addrs: &addrs1,
+            })
+            .await;
+        assert_eq!(out.refusal, None);
+        assert!(until(Duration::from_secs(3), || !c.inflight().contains_key(&k1)).await);
+        c.grant_allow(&dev, &[src], dst1, 1800).await.unwrap();
+
+        let pause1 = Arc::new(Notify::new());
+        f.st().pause_ensure = Some(Arc::clone(&pause1));
+        let blocker = tokio::spawn({
+            let c = Arc::clone(&c);
+            let dev = dev.clone();
+            async move { c.grant_allow(&dev, &[blocker_src], blocker_dst, 60).await }
+        });
+        assert!(until(Duration::from_secs(3), || !ops_on(&f, &blocker_key).is_empty()).await);
+
+        c.revoke_allow(&dev, &[k1]);
+        c.skew_s.fetch_add(15, Relaxed);
+        pause1.notify_one();
+        blocker.await.unwrap().unwrap();
+
+        assert!(
+            until(Duration::from_secs(3), || {
+                ops_on(&f, &k1).last().is_some_and(|(is_e, _)| !*is_e)
+            })
+            .await,
+            "expired shortening must send Delete: {:?}",
+            ops_on(&f, &k1)
+        );
+        assert!(c.live_exp(&k1).is_none());
+
+        // Case B: expired shortening followed by a newer Ensure(120s) for the same key ->
+        // converted Delete lands strictly BEFORE the trailing Ensure(120s).
+        let k2 = key_of(dst2);
+        let addrs2 = [FwAddr {
+            ip: dst2,
+            client_ttl: 5,
+        }];
+        let out2 = c
+            .ensure(&FwRequest {
+                client: src,
+                device: &dev_key,
+                profile: "p",
+                firewall: &short_fw,
+                addrs: &addrs2,
+            })
+            .await;
+        assert_eq!(out2.refusal, None);
+        assert!(until(Duration::from_secs(3), || !c.inflight().contains_key(&k2)).await);
+        c.grant_allow(&dev, &[src], dst2, 1800).await.unwrap();
+
+        let pause2 = Arc::new(Notify::new());
+        f.st().pause_ensure = Some(Arc::clone(&pause2));
+        let blocker_before = ops_on(&f, &blocker_key).len();
+        let blocker2 = tokio::spawn({
+            let c = Arc::clone(&c);
+            let dev = dev.clone();
+            async move { c.grant_allow(&dev, &[blocker_src], blocker_dst, 60).await }
+        });
+        assert!(
+            until(Duration::from_secs(3), || ops_on(&f, &blocker_key).len()
+                > blocker_before)
+            .await
+        );
+
+        let before_k2 = ops_on(&f, &k2).len();
+        c.revoke_allow(&dev, &[k2]);
+        c.skew_s.fetch_add(15, Relaxed);
+        let trailing = tokio::spawn({
+            let c = Arc::clone(&c);
+            let dev = dev.clone();
+            async move { c.grant_allow(&dev, &[src], dst2, 120).await }
+        });
+        assert!(until(Duration::from_secs(3), || c.holds_allow(&dev, &k2)).await);
+        pause2.notify_one();
+        blocker2.await.unwrap().unwrap();
+        trailing.await.unwrap().unwrap();
+
+        let tail = &ops_on(&f, &k2)[before_k2..];
+        assert_eq!(tail.len(), 2, "expected [Delete, Ensure(120s)], got {tail:?}");
+        assert!(
+            !tail[0].0,
+            "converted Delete must precede trailing Ensure: {tail:?}"
+        );
+        assert!(
+            tail[1].0 && (115..=120).contains(&tail[1].1),
+            "trailing Ensure must follow converted Delete with ~120s TTL: {tail:?}"
+        );
+        assert!(c.holds_allow(&dev, &k2));
+    }
+
+    /// Confirmed DNS answers keep full served-TTL coverage from response time:
+    /// 1) An answer delayed in the fast queue dispatches with its full DNS lifetime (not shortened
+    ///    by queue delay), and a longer-TTL waiter sharing that flight retries for its full TTL.
+    /// 2) An answer whose helper ack arrives after clock advance leaves insufficient remaining
+    ///    coverage retries within the ack deadline (succeeding if fresh coverage acks in time, or
+    ///    refusing with `AckTimeout` when fresh coverage also falls short).
+    #[tokio::test]
+    async fn confirmed_dns_answer_matches_served_ttl_across_queue_and_ack_delays() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let m = [0x02, 0, 0, 0, 0, 0x22];
+        let dev = crate::neighbours::format_mac(&m);
+        let src: IpAddr = "192.168.1.43".parse().unwrap();
+        let blocker_src: IpAddr = "192.168.1.44".parse().unwrap();
+        let blocker_dst: IpAddr = "100.100.100.183".parse().unwrap();
+        let dst1: IpAddr = "100.100.100.184".parse().unwrap();
+        let dst2: IpAddr = "100.100.100.185".parse().unwrap();
+        let dst3: IpAddr = "100.100.100.186".parse().unwrap();
+        c.neighbours.replace(&[(src, m), (blocker_src, m)]);
+        let fw_cfg = ProfileFirewall {
+            grace_s: 0,
+            confirm_before_answer: true,
+            ..ProfileFirewall::default()
+        };
+        let key_of = |dst: IpAddr| FwKey {
+            set: SetId::P4,
+            src: Some(src),
+            dst,
+        };
+        let blocker_key = FwKey {
+            set: SetId::P4,
+            src: Some(blocker_src),
+            dst: blocker_dst,
+        };
+
+        // 1. Queued behind paused batch (3s delay): short (5s) answer dispatches full 6s timeout
+        //    from send time and succeeds; longer (300s) shared-flight waiter retries for full 301s.
+        let k1 = key_of(dst1);
+        let pause1 = Arc::new(Notify::new());
+        f.st().pause_ensure = Some(Arc::clone(&pause1));
+        let blocker = tokio::spawn({
+            let c = Arc::clone(&c);
+            let dev = dev.clone();
+            async move { c.grant_allow(&dev, &[blocker_src], blocker_dst, 60).await }
+        });
+        assert!(until(Duration::from_secs(3), || !ops_on(&f, &blocker_key).is_empty()).await);
+
+        let short_task = tokio::spawn({
+            let c = Arc::clone(&c);
+            async move {
+                let dk = DeviceKey::Mac(m);
+                let addrs = [FwAddr {
+                    ip: dst1,
+                    client_ttl: 5,
+                }];
+                c.ensure(&FwRequest {
+                    client: src,
+                    device: &dk,
+                    profile: "p",
+                    firewall: &fw_cfg,
+                    addrs: &addrs,
+                })
+                .await
+            }
+        });
+        assert!(until(Duration::from_secs(3), || c.inflight().contains_key(&k1)).await);
+
+        let long_task = tokio::spawn({
+            let c = Arc::clone(&c);
+            async move {
+                let dk = DeviceKey::Mac(m);
+                let addrs = [FwAddr {
+                    ip: dst1,
+                    client_ttl: 300,
+                }];
+                c.ensure(&FwRequest {
+                    client: src,
+                    device: &dk,
+                    profile: "p",
+                    firewall: &fw_cfg,
+                    addrs: &addrs,
+                })
+                .await
+            }
+        });
+        assert!(
+            until(Duration::from_secs(3), || {
+                c.inflight().get(&k1).is_some_and(|fl| fl.want >= c.now_s() + 250)
+            })
+            .await
+        );
+
+        c.skew_s.fetch_add(3, Relaxed);
+        pause1.notify_one();
+        blocker.await.unwrap().unwrap();
+
+        let short_out = short_task.await.unwrap();
+        let long_out = long_task.await.unwrap();
+        assert_eq!(short_out.refusal, None, "queued 5s answer must dispatch full 6s");
+        assert_eq!(long_out.refusal, None, "longer waiter must retry for full 301s");
+        let ops1 = ops_on(&f, &k1);
+        assert!(
+            ops1[0].0 && ops1[0].1 == 6,
+            "queued answer must send full 6s timeout, got {ops1:?}"
+        );
+        assert!(c.live_exp(&k1).is_some_and(|exp| exp >= c.now_s() + 300));
+
+        // 2. Slow helper ack AFTER dispatch (3s elapsed between dispatch and ack): first ack leaves
+        //    only 3s < 6s needed -> retries via `again`, receives prompt 6s ack, and succeeds.
+        let k2 = key_of(dst2);
+        let pause2 = Arc::new(Notify::new());
+        f.st().pause_ensure = Some(Arc::clone(&pause2));
+        let retry_task = tokio::spawn({
+            let c = Arc::clone(&c);
+            async move {
+                let dk = DeviceKey::Mac(m);
+                let addrs = [FwAddr {
+                    ip: dst2,
+                    client_ttl: 5,
+                }];
+                c.ensure(&FwRequest {
+                    client: src,
+                    device: &dk,
+                    profile: "p",
+                    firewall: &fw_cfg,
+                    addrs: &addrs,
+                })
+                .await
+            }
+        });
+        assert!(until(Duration::from_secs(3), || !ops_on(&f, &k2).is_empty()).await);
+        c.skew_s.fetch_add(3, Relaxed);
+        pause2.notify_one();
+        let out2 = retry_task.await.unwrap();
+        assert_eq!(out2.refusal, None, "retry within ack deadline must succeed");
+        assert!(
+            ops_on(&f, &k2).len() >= 2,
+            "insufficient remaining TTL at ack time must trigger fresh ensure: {:?}",
+            ops_on(&f, &k2)
+        );
+        assert!(c.live_exp(&k2).is_some_and(|exp| exp >= c.now_s() + 6));
+
+        // 3. Both initial ack and retry ack lag by 3s -> refused with AckTimeout (never serves a
+        //    5s TTL with only 3s of firewall coverage remaining).
+        let k3 = key_of(dst3);
+        let pause3a = Arc::new(Notify::new());
+        let pause3b = Arc::new(Notify::new());
+        f.st().pause_ensure = Some(Arc::clone(&pause3a));
+        let refuse_task = tokio::spawn({
+            let c = Arc::clone(&c);
+            async move {
+                let dk = DeviceKey::Mac(m);
+                let addrs = [FwAddr {
+                    ip: dst3,
+                    client_ttl: 5,
+                }];
+                c.ensure(&FwRequest {
+                    client: src,
+                    device: &dk,
+                    profile: "p",
+                    firewall: &fw_cfg,
+                    addrs: &addrs,
+                })
+                .await
+            }
+        });
+        assert!(until(Duration::from_secs(3), || ops_on(&f, &k3).len() == 1).await);
+        f.st().pause_ensure = Some(Arc::clone(&pause3b));
+        c.skew_s.fetch_add(3, Relaxed);
+        pause3a.notify_one();
+        assert!(until(Duration::from_secs(3), || ops_on(&f, &k3).len() == 2).await);
+        c.skew_s.fetch_add(3, Relaxed);
+        pause3b.notify_one();
+        let out3 = refuse_task.await.unwrap();
+        assert_eq!(
+            out3.refusal,
+            Some(FwRefusal::AckTimeout),
+            "cannot serve 5s TTL when remaining acked coverage is only 3s"
+        );
+    }
+
+    /// Reconciliation shortenings (`reconcile_diff` -> `send_bulk` -> `prepare_ensure_batch`)
+    /// convert to `Delete` in FIFO order if their deadline expires while queued, whereas expired
+    /// missing-entry resends are dropped without sending.
+    #[tokio::test]
+    async fn reconcile_shortening_converts_to_delete_while_expired_resend_drops() {
+        use picket_api::helper::SetEntry;
+
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let m = [0x02, 0, 0, 0, 0, 0x25];
+        let dev = crate::neighbours::format_mac(&m);
+        let owner = owner_of(&dev);
+        let src: IpAddr = "192.168.1.71".parse().unwrap();
+        let blocker_src: IpAddr = "192.168.1.72".parse().unwrap();
+        let blocker_dst: IpAddr = "100.100.100.190".parse().unwrap();
+        let dst_shorten: IpAddr = "100.100.100.191".parse().unwrap();
+        let dst_resend: IpAddr = "100.100.100.192".parse().unwrap();
+        c.neighbours.replace(&[(src, m), (blocker_src, m)]);
+        let k_shorten = FwKey {
+            set: SetId::P4,
+            src: Some(src),
+            dst: dst_shorten,
+        };
+        let k_resend = FwKey {
+            set: SetId::P4,
+            src: Some(src),
+            dst: dst_resend,
+        };
+        let blocker_key = FwKey {
+            set: SetId::P4,
+            src: Some(blocker_src),
+            dst: blocker_dst,
+        };
+
+        // Kernel holds `k_shorten` for 90s while shadow holds only 3s (`d.longer`); `k_resend` is
+        // in shadow for 10s but missing from kernel (`d.missing`, `> RECONCILE_SLACK`).
+        let now = c.now_s();
+        {
+            let mut sh = c.shadow();
+            sh.upsert(k_shorten, 0, Some(now + 3), owner, now.saturating_sub(10));
+            sh.upsert(k_resend, 0, Some(now + 10), owner, now.saturating_sub(10));
+        }
+        f.st().dump.insert(
+            "picket4".into(),
+            vec![SetEntry {
+                set: "picket4".into(),
+                src: Some(src),
+                dst: dst_shorten,
+                timeout_s: 90,
+            }],
+        );
+        // Pause fast queue so reconcile's `send_bulk` enqueues both ops behind the paused batch.
+        let pause = Arc::new(Notify::new());
+        f.st().pause_ensure = Some(Arc::clone(&pause));
+        let blocker = tokio::spawn({
+            let c = Arc::clone(&c);
+            let dev = dev.clone();
+            async move { c.grant_allow(&dev, &[blocker_src], blocker_dst, 60).await }
+        });
+        assert!(until(Duration::from_secs(3), || !ops_on(&f, &blocker_key).is_empty()).await);
+
+        // Trigger reconcile; wait until reconcile served (send_bulk task spawned and queued ops).
+        let served_before = c.reconcile_served.load(Relaxed);
+        c.reconcile_soon();
+        assert!(
+            until(Duration::from_secs(3), || c.reconcile_served.load(Relaxed)
+                > served_before)
+            .await
+        );
+        // Allow `send_bulk` to push into `fast_tx` while still live, then expire BOTH before send.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        c.skew_s.fetch_add(15, Relaxed);
+        pause.notify_one();
+        blocker.await.unwrap().unwrap();
+
+        assert!(
+            until(Duration::from_secs(3), || {
+                ops_on(&f, &k_shorten).iter().any(|(is_e, _)| !*is_e)
+            })
+            .await,
+            "expired reconcile shortening must convert to Delete: {:?}",
+            ops_on(&f, &k_shorten)
+        );
+        assert!(
+            ops_on(&f, &k_resend).is_empty(),
+            "expired reconcile missing-entry resend must be dropped without sending: {:?}",
+            ops_on(&f, &k_resend)
+        );
+    }
+
+    /// Clearing `has_share_blocked` happens under `share_blocked`'s mutex so a concurrent share
+    /// refusal can never be hidden behind a false flag.
+    #[tokio::test]
+    async fn share_blocked_flag_stays_consistent_with_concurrent_refusal() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+
+        let owner = owner_of("aa:bb:cc:dd:ee:99");
+        // Arm the flag with an empty map (simulating an observer racing against empty map),
+        // then check recovery: clears flag atomically under lock.
+        c.has_share_blocked
+            .store(true, std::sync::atomic::Ordering::Release);
+        c.check_share_recovery();
+        assert!(!c.has_share_blocked.load(std::sync::atomic::Ordering::Acquire));
+
+        // Recording a refusal sets both the map entry and flag under lock; recovery wakes when
+        // current share (0) < blocked_used (10).
+        let ep_before = c.helper_ready_epoch();
+        c.note_share_capacity_blocked(owner, SetId::P4, 10);
+        assert!(c.has_share_blocked.load(std::sync::atomic::Ordering::Acquire));
+        c.check_share_recovery();
+        assert_ne!(c.helper_ready_epoch(), ep_before);
+        assert!(!c.has_share_blocked.load(std::sync::atomic::Ordering::Acquire));
+
+        // Concurrent `note_share_capacity_blocked` and `check_share_recovery` must never leave a
+        // non-empty `share_blocked` map behind a `false` `has_share_blocked` flag.
+        let c_ref = Arc::clone(&c);
+        let writer = std::thread::spawn(move || {
+            for i in 1..=200u64 {
+                c_ref.note_share_capacity_blocked(owner.wrapping_add(i % 4), SetId::P4, 10);
+            }
+        });
+        for _ in 0..200 {
+            c.check_share_recovery();
+        }
+        writer.join().unwrap();
+        let non_empty = !c
+            .share_blocked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty();
+        assert!(
+            !non_empty || c.has_share_blocked.load(std::sync::atomic::Ordering::Acquire),
+            "non-empty share_blocked must never have has_share_blocked == false"
+        );
+    }
+
+    /// Barrier test: `grant_allow_checked_with_undo` registers its share refusal in
+    /// `share_blocked` BEFORE releasing the shadow lock, so a concurrent pending DNS reservation
+    /// release + `check_share_recovery` cannot interleave in the gap and miss the wakeup.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn share_refusal_registration_has_no_gap_before_concurrent_release() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        assert!(
+            until(Duration::from_secs(5), || {
+                c.reconcile_asked.load(Relaxed) >= 2 && !c.reconcile_due()
+            })
+            .await,
+            "initial reconciles finished before barrier setup"
+        );
+
+        let mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x49];
+        let dev = crate::neighbours::format_mac(&mac);
+        let owner = owner_of(&dev);
+        let src: IpAddr = "192.168.1.91".parse().unwrap();
+        let dst: IpAddr = "93.184.216.191".parse().unwrap();
+        c.neighbours.replace(&[(src, mac)]);
+
+        // Fill `owner`'s share with SHARE - 1 live entries + 1 pending DNS reservation.
+        {
+            let now = c.now_s();
+            let mut sh = c.shadow();
+            for i in 0..(SHARE - 1) {
+                let k = FwKey {
+                    set: SetId::P4,
+                    src: Some(src),
+                    dst: IpAddr::from((0xc633_0000u32 + i).to_be_bytes()),
+                };
+                sh.upsert(k, 0, Some(now + 1800), owner, now);
+            }
+            sh.reserve(owner, SetId::P4);
+            assert_eq!(
+                sh.share_of(owner, SetId::P4) + sh.pending_of(owner, SetId::P4),
+                SHARE
+            );
+        }
+
+        // Hold `share_blocked` on a blocking thread and run both `grant_allow_checked` and the
+        // concurrent reservation release on blocking threads so async worker threads are never
+        // starved while synchronous mutexes are intentionally held across the barrier.
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let (unlock_tx, unlock_rx) = std::sync::mpsc::channel();
+        let holder = tokio::task::spawn_blocking({
+            let c = Arc::clone(&c);
+            move || {
+                let _sb_guard = c
+                    .share_blocked
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                locked_tx.send(()).unwrap();
+                unlock_rx.recv().unwrap();
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), locked_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let (grant_started_tx, grant_started_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::runtime::Handle::current();
+        let grant_task = tokio::task::spawn_blocking({
+            let c = Arc::clone(&c);
+            let dev = dev.clone();
+            move || {
+                grant_started_tx.send(()).unwrap();
+                handle.block_on(c.grant_allow_checked(&dev, &[src], dst, 600))
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), grant_started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let wait_end = Instant::now() + Duration::from_secs(2);
+        let mut parked = false;
+        while Instant::now() < wait_end {
+            if c.shadow.try_lock().is_ok() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                continue;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            if c.shadow.try_lock().is_err() {
+                parked = true;
+                break;
+            }
+        }
+        assert!(
+            parked,
+            "grant must hold shadow lock while registering share refusal"
+        );
+
+        let ep_before = c.helper_ready_epoch();
+        let (rel_started_tx, rel_started_rx) = tokio::sync::oneshot::channel();
+        let release_task = tokio::task::spawn_blocking({
+            let c = Arc::clone(&c);
+            move || {
+                rel_started_tx.send(()).unwrap();
+                c.shadow().release(owner, SetId::P4);
+                c.check_share_recovery();
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), rel_started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        unlock_tx.send(()).unwrap();
+        holder.await.unwrap();
+
+        let err = grant_task.await.unwrap().expect_err("share-full grant must fail");
+        assert!(matches!(err, AllowGrantError::Retryable(_)));
+        release_task.await.unwrap();
+        assert_ne!(
+            c.helper_ready_epoch(),
+            ep_before,
+            "concurrent reservation release must observe registered share refusal and wake recovery"
+        );
+    }
+
+    /// Multi-key confirmed DNS answers recheck ALL required keys against response-time TTL after
+    /// all waits finish—covering both an earlier-acked key and a covered-entry fast-path key
+    /// whose remaining coverage drops while a sibling key waits for its acknowledgement.
+    #[tokio::test]
+    async fn multi_key_confirmed_dns_answer_rechecks_earlier_and_covered_keys_at_response_time() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let m = [0x02, 0, 0, 0, 0, 0x26];
+        let src: IpAddr = "192.168.1.48".parse().unwrap();
+        let dst_early: IpAddr = "100.100.100.195".parse().unwrap();
+        let dst_slow: IpAddr = "100.100.100.196".parse().unwrap();
+        let dst_covered: IpAddr = "100.100.100.197".parse().unwrap();
+        let dst_slow2: IpAddr = "100.100.100.198".parse().unwrap();
+        c.neighbours.replace(&[(src, m)]);
+        let fw_cfg = ProfileFirewall {
+            grace_s: 0,
+            confirm_before_answer: true,
+            ..ProfileFirewall::default()
+        };
+        let key_of = |dst: IpAddr| FwKey {
+            set: SetId::P4,
+            src: Some(src),
+            dst,
+        };
+
+        // Case 1: `dst_early` already confirmed (`exp = now + 6`), `dst_slow` is new and takes 3s
+        // to ack -> after `dst_slow` acks, `dst_early` (covered-entry fast path!) only has 3s < 6s
+        // left, so post-wait coverage recheck refreshes `dst_early` within the ack deadline!
+        let k_cov = key_of(dst_covered);
+        let k_slow2 = key_of(dst_slow2);
+        let dk = DeviceKey::Mac(m);
+        let pre = c
+            .ensure(&FwRequest {
+                client: src,
+                device: &dk,
+                profile: "p",
+                firewall: &fw_cfg,
+                addrs: &[FwAddr {
+                    ip: dst_covered,
+                    client_ttl: 5,
+                }],
+            })
+            .await;
+        assert_eq!(pre.refusal, None);
+        let cov_ops_before = ops_on(&f, &k_cov).len();
+
+        let pause1 = Arc::new(Notify::new());
+        f.st().pause_ensure = Some(Arc::clone(&pause1));
+        let task1 = tokio::spawn({
+            let c = Arc::clone(&c);
+            async move {
+                let dk = DeviceKey::Mac(m);
+                let addrs = [
+                    FwAddr {
+                        ip: dst_covered,
+                        client_ttl: 5,
+                    },
+                    FwAddr {
+                        ip: dst_slow2,
+                        client_ttl: 5,
+                    },
+                ];
+                c.ensure(&FwRequest {
+                    client: src,
+                    device: &dk,
+                    profile: "p",
+                    firewall: &fw_cfg,
+                    addrs: &addrs,
+                })
+                .await
+            }
+        });
+        assert!(until(Duration::from_secs(3), || !ops_on(&f, &k_slow2).is_empty()).await);
+        c.skew_s.fetch_add(3, Relaxed);
+        pause1.notify_one();
+        let out1 = task1.await.unwrap();
+        assert_eq!(out1.refusal, None, "refreshed covered key must allow answer");
+        assert!(
+            ops_on(&f, &k_cov).len() > cov_ops_before,
+            "covered-entry key whose coverage dropped while sibling waited must be refreshed"
+        );
+        assert!(c.live_exp(&k_cov).is_some_and(|exp| exp >= c.now_s() + 6));
+        assert!(c.live_exp(&k_slow2).is_some_and(|exp| exp >= c.now_s() + 6));
+
+        // Case 2: Both keys wait (`dst_early` acks at t=0, `dst_slow` acks after +3s skew);
+        // `dst_early` is refreshed after waits finish, and if that refresh ALSO lags +3s so
+        // `dst_slow` drops below response-time coverage, the answer is refused with AckTimeout!
+        let k_early = key_of(dst_early);
+        let k_slow = key_of(dst_slow);
+        // Pre-start an unpaused flight on `dst_early` via one call, while `dst_slow` pauses!
+        let pre_early = tokio::spawn({
+            let c = Arc::clone(&c);
+            async move {
+                let dk = DeviceKey::Mac(m);
+                c.ensure(&FwRequest {
+                    client: src,
+                    device: &dk,
+                    profile: "p",
+                    firewall: &fw_cfg,
+                    addrs: &[FwAddr {
+                        ip: dst_early,
+                        client_ttl: 5,
+                    }],
+                })
+                .await
+            }
+        });
+        assert_eq!(pre_early.await.unwrap().refusal, None);
+        let pause2a = Arc::new(Notify::new());
+        let pause2b = Arc::new(Notify::new());
+        f.st().pause_ensure = Some(Arc::clone(&pause2a));
+        let task2 = tokio::spawn({
+            let c = Arc::clone(&c);
+            async move {
+                let dk = DeviceKey::Mac(m);
+                let addrs = [
+                    FwAddr {
+                        ip: dst_early,
+                        client_ttl: 5,
+                    },
+                    FwAddr {
+                        ip: dst_slow,
+                        client_ttl: 5,
+                    },
+                ];
+                c.ensure(&FwRequest {
+                    client: src,
+                    device: &dk,
+                    profile: "p",
+                    firewall: &fw_cfg,
+                    addrs: &addrs,
+                })
+                .await
+            }
+        });
+        assert!(until(Duration::from_secs(3), || !ops_on(&f, &k_slow).is_empty()).await);
+        let early_before = ops_on(&f, &k_early).len();
+        f.st().pause_ensure = Some(Arc::clone(&pause2b));
+        c.skew_s.fetch_add(3, Relaxed);
+        pause2a.notify_one();
+        // Post-wait recheck triggers refresh of `dst_early`; delay that refresh by 3s too ->
+        // now `dst_slow` has only 3s left, so final response-time check refuses with AckTimeout!
+        assert!(
+            until(Duration::from_secs(3), || ops_on(&f, &k_early).len()
+                > early_before)
+            .await
+        );
+        c.skew_s.fetch_add(3, Relaxed);
+        pause2b.notify_one();
+        let out2 = task2.await.unwrap();
+        assert_eq!(
+            out2.refusal,
+            Some(FwRefusal::AckTimeout),
+            "multi-key answer must refuse when sibling coverage lapses during refresh"
+        );
+    }
+
+    /// A non-refusing failure on a destination that does not require confirmation (e.g.
+    /// `always_reachable`) must NOT skip `recheck_confirmed_coverage` for required keys in the
+    /// same answer: a stale required key is still refreshed or refused with `AckTimeout`.
+    #[tokio::test]
+    async fn nonrefusing_sibling_failure_does_not_skip_confirmed_coverage_recheck() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        let open_cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
+            "firewall": {
+                "interfaces": [{"name": "br0", "mode": "enforce"}],
+                "always_reachable": ["203.0.113.0/24"],
+                "ack_wait_ms": 1000,
+            }
+        }))
+        .unwrap();
+        c.prepare(&open_cfg).await.unwrap();
+        c.config_active(&open_cfg);
+        assert!(
+            until(Duration::from_secs(5), || c.seeded.load(Relaxed)).await,
+            "seeded"
+        );
+
+        let m = [0x02, 0, 0, 0, 0, 0x27];
+        let src: IpAddr = "192.168.1.49".parse().unwrap();
+        let dst_req: IpAddr = "100.100.100.194".parse().unwrap();
+        let dst_open: IpAddr = "203.0.113.9".parse().unwrap();
+        c.neighbours.replace(&[(src, m)]);
+        let fw_cfg = ProfileFirewall {
+            grace_s: 0,
+            confirm_before_answer: true,
+            ..ProfileFirewall::default()
+        };
+        let k_req = FwKey {
+            set: SetId::P4,
+            src: Some(src),
+            dst: dst_req,
+        };
+        let k_open = FwKey {
+            set: SetId::P4,
+            src: Some(src),
+            dst: dst_open,
+        };
+
+        // Pre-confirm required destination (`exp = now + 6`).
+        let dk = DeviceKey::Mac(m);
+        let pre = c
+            .ensure(&FwRequest {
+                client: src,
+                device: &dk,
+                profile: "p",
+                firewall: &fw_cfg,
+                addrs: &[FwAddr {
+                    ip: dst_req,
+                    client_ttl: 5,
+                }],
+            })
+            .await;
+        assert_eq!(pre.refusal, None);
+        let req_ops_before = ops_on(&f, &k_req).len();
+
+        // Fail `dst_open` (non-refusing because it is in `always_reachable`) after a +3s skew so
+        // `dst_req` drops below response-time coverage (`3s < 6s`) while `dst_open` is awaited.
+        let pause_open = Arc::new(Notify::new());
+        {
+            let mut st = f.st();
+            st.fail_dst.push((dst_open, "backend_err".into()));
+            st.pause_ensure = Some(Arc::clone(&pause_open));
+        }
+        let task = tokio::spawn({
+            let c = Arc::clone(&c);
+            async move {
+                let dk = DeviceKey::Mac(m);
+                let addrs = [
+                    FwAddr {
+                        ip: dst_req,
+                        client_ttl: 5,
+                    },
+                    FwAddr {
+                        ip: dst_open,
+                        client_ttl: 5,
+                    },
+                ];
+                c.ensure(&FwRequest {
+                    client: src,
+                    device: &dk,
+                    profile: "p",
+                    firewall: &fw_cfg,
+                    addrs: &addrs,
+                })
+                .await
+            }
+        });
+        assert!(until(Duration::from_secs(3), || !ops_on(&f, &k_open).is_empty()).await);
+        // Pause the ensuing refresh of `dst_req` too and advance +3s so it also drops below
+        // response-time coverage, proving pass 2 refuses instead of serving a stale entry.
+        let pause_refresh = Arc::new(Notify::new());
+        f.st().pause_ensure = Some(Arc::clone(&pause_refresh));
+        c.skew_s.fetch_add(3, Relaxed);
+        pause_open.notify_one();
+
+        assert!(
+            until(Duration::from_secs(3), || ops_on(&f, &k_req).len()
+                > req_ops_before)
+            .await,
+            "non-refusing failure on always_reachable sibling must not skip coverage recheck"
+        );
+        c.skew_s.fetch_add(7, Relaxed);
+        pause_refresh.notify_one();
+
+        let out = task.await.unwrap();
+        assert_eq!(
+            out.refusal,
+            Some(FwRefusal::AckTimeout),
+            "answer must refuse when required key still lacks response-time coverage after non-refusing sibling failure"
+        );
+    }
+
+    /// Repeated `set_full` refusals / `SET_FULL` events after a low-fill recovery MUST preserve
+    /// `low_blocked_used` so unchanged fill reports never trigger a busy retry loop.
+    #[tokio::test]
+    async fn repeated_set_full_preserves_low_blocked_used_threshold() {
+        use picket_api::helper::SetStatus;
+
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+
+        let report = |entries: u64| {
+            c.note_fill_for_test(&[SetStatus {
+                name: "picket4".into(),
+                entries,
+                max: 100,
+            }]);
+        };
+        report(95);
+        let ep_before_rec = c.helper_ready_epoch();
+        report(60);
+        let ep_after_rec = c.helper_ready_epoch();
+        assert_ne!(ep_before_rec, ep_after_rec, "drop below 75% wakes once");
+
+        // First refusal captures `recovered_at_used = 60` into `low_blocked_used`; second refusal
+        // (e.g. async `SET_FULL` event) must preserve `low_blocked_used = Some(60)`.
+        c.note_set_capacity_blocked(SetId::P4, None);
+        c.note_set_capacity_blocked(SetId::P4, None);
+
+        report(60);
+        assert_eq!(
+            c.helper_ready_epoch(),
+            ep_after_rec,
+            "unchanged 60/100 must NOT wake after repeated set_full"
+        );
+        report(50);
+        assert_ne!(
+            c.helper_ready_epoch(),
+            ep_after_rec,
+            "strictly lower 50/100 must wake once"
+        );
+    }
+
+    /// When a device's allow expansion is blocked by its per-device `SHARE` cap (while total set
+    /// fill stays well below 75%), freeing a slot for that device wakes deferred expansion even
+    /// when another device fills a slot so total set fill is unchanged.
+    #[tokio::test]
+    async fn share_limited_expansion_wakes_on_device_share_drop_with_constant_set_fill() {
+        use crate::edge::ActiveState;
+
+        let f = fake(Duration::ZERO);
+        let mac_a = [0x02, 0x00, 0x00, 0x00, 0x00, 0x31];
+        let mac_b = [0x02, 0x00, 0x00, 0x00, 0x00, 0x32];
+        let dev_a = crate::neighbours::format_mac(&mac_a);
+        let dev_b = crate::neighbours::format_mac(&mac_b);
+        let owner_a = owner_of(&dev_a);
+        let owner_b = owner_of(&dev_b);
+        let src_a1: IpAddr = "192.168.1.51".parse().unwrap();
+        let src_a2: IpAddr = "192.168.1.52".parse().unwrap();
+        let src_b: IpAddr = "192.168.1.53".parse().unwrap();
+        let dst: IpAddr = "93.184.216.141".parse().unwrap();
+
+        let cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
+            "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
+            "default_profile": "lan",
+            "profiles": {
+                "lan": {
+                    "upstream_group": "g",
+                    "temporary_allows": {
+                        "self_service": true,
+                        "ips": true,
+                        "max_duration": "1h",
+                        "max_active": 16,
+                        "rate_per_hour": 64
+                    }
+                }
+            },
+            "upstreams": {"up1": {"addr": "1.1.1.1:53", "proto": "udp"}},
+            "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
+            "firewall": {
+                "interfaces": [{"name": "br0", "mode": "enforce"}],
+                "ack_wait_ms": 500
+            }
+        }))
+        .unwrap();
+        let (_dir, edge, bypass, rt) = crate::bypass::tests::build_offline_test_edge_with_fw_tuning(
+            &cfg,
+            FwTuning {
+                socket: f.path.clone(),
+                reconnect: (Duration::from_millis(20), Duration::from_millis(50)),
+                seed_wait: Duration::from_millis(200),
+                allow_ack: Duration::from_millis(300),
+                reconcile_every: Duration::from_secs(600),
+                ..FwTuning::default()
+            },
+        );
+        let mut tbl = crate::dns::interfaces::Table::default();
+        tbl.names.insert(2, Arc::from("br0"));
+        tbl.addrs.insert("192.168.1.1".parse().unwrap(), 2);
+        edge.dns.interfaces.mark_unavailable();
+        edge.neighbours
+            .replace(&[(src_a1, mac_a), (src_a2, mac_a), (src_b, mac_b)]);
+        let mut stored = crate::allows::tests::allow("a-share-rec", picket_api::logs::AllowKind::Ip, 1800);
+        stored.device = dev_a.clone();
+        stored.source_addr = src_a1.to_string();
+        stored.target = dst.to_string();
+        stored.addresses = vec![src_a1.to_string()];
+        edge.allows.upsert(stored).unwrap();
+        edge.active.store(Arc::new(ActiveState {
+            dns: Some(rt),
+            ..Default::default()
+        }));
+        edge.fw.config_active(&cfg);
+
+        // Fill device A's exact per-device share (SHARE = 4096) in shadow, including `(src_a1, dst)`
+        // so only `src_a2` is an expansion candidate; total fill = 4096 << 75%.
+        let mut filler_to_free = None;
+        {
+            let now = edge.fw.now_s();
+            let mut sh = edge.fw.shadow();
+            sh.upsert(
+                FwKey {
+                    set: SetId::P4,
+                    src: Some(src_a1),
+                    dst,
+                },
+                0,
+                Some(now + 1800),
+                owner_a,
+                now,
+            );
+            for i in 1..SHARE {
+                let k = FwKey {
+                    set: SetId::P4,
+                    src: Some(src_a1),
+                    dst: IpAddr::from((0xc633_0000 | i).to_be_bytes()),
+                };
+                if i == 1 {
+                    filler_to_free = Some(k);
+                }
+                sh.upsert(k, 0, Some(now + 1800), owner_a, now);
+            }
+        }
+        let first_filler = filler_to_free.unwrap();
+
+        let ctl = tokio::spawn(Arc::clone(&edge.fw).run_control());
+        let fast = tokio::spawn(Arc::clone(&edge.fw).run_fast());
+        let rechecks = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
+        assert!(
+            until(Duration::from_secs(3), || {
+                edge.fw.seeded.load(Relaxed) && edge.fw.helper_grant_ready()
+            })
+            .await
+        );
+        edge.dns.interfaces.set_with_local_uncertainty(tbl, false);
+        assert!(
+            until(Duration::from_secs(3), || bypass.catchups_completed_for_test()
+                == 1)
+            .await
+        );
+        assert!(bypass.deferred_helper_epoch_for_test().is_some());
+        assert!(!edge.allows.list()[0].addresses.contains(&src_a2.to_string()));
+
+        // Device B adds 1 slot while Device A revokes 1 slot -> total set fill is IDENTICAL (4096),
+        // yet Device A's share drops 4096 -> 4095, waking deferred expansion ONCE!
+        {
+            let now = edge.fw.now_s();
+            let mut sh = edge.fw.shadow();
+            let b_key = FwKey {
+                set: SetId::P4,
+                src: Some(src_b),
+                dst: "198.51.100.250".parse().unwrap(),
+            };
+            sh.upsert(b_key, 0, Some(now + 1800), owner_b, now);
+        }
+        edge.fw.revoke_allow(&dev_a, &[first_filler]);
+        assert!(
+            until(Duration::from_secs(3), || {
+                bypass.catchups_completed_for_test() == 2
+                    && edge.allows.list()[0].addresses.contains(&src_a2.to_string())
+                    && edge
+                        .fw
+                        .holds_allow(&dev_a, &pkey("192.168.1.52", "93.184.216.141"))
+            })
+            .await
+        );
+        assert!(bypass.deferred_helper_epoch_for_test().is_none());
+
+        rechecks.abort();
+        ctl.abort();
+        fast.abort();
+    }
+
+    /// A connected helper returning `no_set` and then reporting `RULES_REPAIRED` with the
+    /// recreated set wakes rolled-back deferred allow expansion without any reconnect or neighbour
+    /// event.
+    #[tokio::test]
+    async fn rules_repaired_with_recreated_set_wakes_deferred_expansion_after_no_set() {
+        use crate::edge::ActiveState;
+
+        let f = fake(Duration::ZERO);
+        let mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x33];
+        let dev = crate::neighbours::format_mac(&mac);
+        let src1: IpAddr = "192.168.1.61".parse().unwrap();
+        let src_new: IpAddr = "192.168.1.62".parse().unwrap();
+        let dst: IpAddr = "93.184.216.142".parse().unwrap();
+        f.st().fail_dst = vec![(dst, "no_set".into())];
+
+        let cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
+            "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
+            "default_profile": "lan",
+            "profiles": {
+                "lan": {
+                    "upstream_group": "g",
+                    "temporary_allows": {
+                        "self_service": true,
+                        "ips": true,
+                        "max_duration": "1h",
+                        "max_active": 16,
+                        "rate_per_hour": 64
+                    }
+                }
+            },
+            "upstreams": {"up1": {"addr": "1.1.1.1:53", "proto": "udp"}},
+            "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
+            "firewall": {
+                "interfaces": [{"name": "br0", "mode": "enforce"}],
+                "ack_wait_ms": 500
+            }
+        }))
+        .unwrap();
+        let (_dir, edge, bypass, rt) = crate::bypass::tests::build_offline_test_edge_with_fw_tuning(
+            &cfg,
+            FwTuning {
+                socket: f.path.clone(),
+                reconnect: (Duration::from_millis(20), Duration::from_millis(50)),
+                seed_wait: Duration::from_millis(200),
+                allow_ack: Duration::from_millis(300),
+                reconcile_every: Duration::from_secs(600),
+                ..FwTuning::default()
+            },
+        );
+        let mut tbl = crate::dns::interfaces::Table::default();
+        tbl.names.insert(2, Arc::from("br0"));
+        tbl.addrs.insert("192.168.1.1".parse().unwrap(), 2);
+        edge.dns.interfaces.mark_unavailable();
+        edge.neighbours.replace(&[(src1, mac), (src_new, mac)]);
+        let mut stored = crate::allows::tests::allow("a-noset-rec", picket_api::logs::AllowKind::Ip, 1800);
+        stored.device = dev.clone();
+        stored.source_addr = src1.to_string();
+        stored.target = dst.to_string();
+        stored.addresses = vec![src1.to_string()];
+        edge.allows.upsert(stored).unwrap();
+        edge.active.store(Arc::new(ActiveState {
+            dns: Some(rt),
+            ..Default::default()
+        }));
+        edge.fw.config_active(&cfg);
+
+        let ctl = tokio::spawn(Arc::clone(&edge.fw).run_control());
+        let fast = tokio::spawn(Arc::clone(&edge.fw).run_fast());
+        let rechecks = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
+        assert!(
+            until(Duration::from_secs(3), || {
+                edge.fw.seeded.load(Relaxed) && edge.fw.helper_grant_ready()
+            })
+            .await
+        );
+        let hellos_before = f.st().hellos;
+        edge.dns.interfaces.set_with_local_uncertainty(tbl, false);
+        assert!(
+            until(Duration::from_secs(3), || bypass.catchups_completed_for_test()
+                == 1)
+            .await
+        );
+        assert!(bypass.deferred_helper_epoch_for_test().is_some());
+        assert!(!edge.allows.list()[0].addresses.contains(&src_new.to_string()));
+
+        // Helper recreates `picket4` on the existing control connection (no reconnect!).
+        f.st().fail_dst.clear();
+        f.event(
+            kind::RULES_REPAIRED,
+            serde_json::json!({
+                "missing": ["set:picket4"],
+                "recreated_sets": ["picket4"],
+                "gap_ms": 5
+            }),
+        );
+        assert!(
+            until(Duration::from_secs(3), || {
+                bypass.catchups_completed_for_test() == 2
+                    && edge.allows.list()[0].addresses.contains(&src_new.to_string())
+                    && edge.fw.holds_allow(&dev, &pkey("192.168.1.62", "93.184.216.142"))
+            })
+            .await
+        );
+        assert_eq!(f.st().hellos, hellos_before, "recovered without reconnect");
+        assert!(bypass.deferred_helper_epoch_for_test().is_none());
+
+        rechecks.abort();
+        ctl.abort();
+        fast.abort();
     }
 }

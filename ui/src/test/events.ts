@@ -61,10 +61,15 @@ export const truncatedRunFrame = (runs: RunLike[] = []) => feedRunFrame([...othe
 let lastRun = 0;
 const started = new Map<string, number>();
 
+/** Default `snapshot_epoch` shared by `fixtures/core.json`'s `/jobs` and `jobFrame`. */
+export const DEFAULT_JOBS_EPOCH = "test-jobs-epoch";
+let lastJobSnapshotSeq = 1;
+
 /**
  * A `job` event as core sends it (JobEvent, web/events.rs): a heavy job's start or end, then the
  * lanes' state. A start takes the next run id and its end the same one; an end whose start wasn't
- * reported stands for it (`coalesced` 1). `extra` sets any field (e.g. `dropped`, `outcome`, `ms`).
+ * reported stands for it (`coalesced` 1). `extra` sets any field (e.g. `dropped`, `outcome`, `ms`,
+ * `snapshot_epoch`, `snapshot_seq`).
  */
 export function jobFrame(kind: string, target: string, phase: "start" | "end", extra: Partial<JobEvent> = {}) {
   const job = `${kind}:${target}`;
@@ -72,6 +77,7 @@ export function jobFrame(kind: string, target: string, phase: "start" | "end", e
   const run = phase === "start" || begun === undefined ? ++lastRun : begun;
   if (phase === "start") started.set(job, run);
   else started.delete(job);
+  const snapshot_seq = extra.snapshot_seq ?? ++lastJobSnapshotSeq;
   const data: JobEvent = {
     phase,
     run,
@@ -82,6 +88,8 @@ export function jobFrame(kind: string, target: string, phase: "start" | "end", e
     ms: phase === "end" ? 1200 : null,
     coalesced: phase === "end" && begun === undefined ? 1 : 0,
     dropped: 0,
+    snapshot_epoch: DEFAULT_JOBS_EPOCH,
+    snapshot_seq,
     light_depth: 0,
     light_dropped: 0,
     heavy_depth: 0,

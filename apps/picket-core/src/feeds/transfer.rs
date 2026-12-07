@@ -150,26 +150,6 @@ pub fn comment(format: FeedFormat) -> &'static str {
     }
 }
 
-/// The list `type` of the run behind the feed's applied entries (its latest applied run; never a
-/// held, rejected or expiry run), or of its newest run with a blob.
-pub async fn misp_type_of(state: &SharedState, feed: &str) -> Option<String> {
-    let f = feed.to_string();
-    state
-        .db
-        .read(move |c| Ok::<_, anyhow::Error>(misp_type_in(c, &f)))
-        .await
-        .ok()
-        .flatten()
-}
-
-/// [`misp_type_of`] on a connection (inside the caller's read transaction).
-fn misp_type_in(c: &rusqlite::Connection, feed: &str) -> Option<String> {
-    super::store::accepted_run(c, feed)
-        .ok()
-        .flatten()
-        .and_then(|r| r.parse.and_then(|p| p.misp_type))
-}
-
 /// What an export sends: its content type, file name and body.
 pub struct Export {
     pub content_type: &'static str,
@@ -1014,7 +994,7 @@ fn conflict(feed: &str, field: &str, message: String) -> SaveError {
 /// An import into an existing feed takes no settings of its own: each setting in the query must
 /// be the feed's (replacing and merging need the same format and `format_options`, feeds.md §4;
 /// the feed keeps its other settings), else `422` naming the field.
-fn existing_query(def: &FeedDef, q: &QuerySettings) -> Result<(), SaveError> {
+pub(super) fn existing_query(def: &FeedDef, q: &QuerySettings) -> Result<(), SaveError> {
     let refuse = |field: &str, feed: String, query: String| {
         conflict(
             &def.id,
@@ -1260,29 +1240,26 @@ pub async fn import(
         ImportBody::File => manual::file_body_cap(max),
     };
     let gzip = manual::gzip_of(encoding)?;
-    // The target, checked before the body is read, with the source generation it has now: a
-    // provider-feed merge is accepted only if the feed is still that one (feeds.md §4).
+    // The target, checked before the body is read, with the source generation and MISP list
+    // type it has in the same read (`manual::accept`): the import is stored only into that feed,
+    // while it still reads files alike (feeds.md §4).
     let mut source_gen: Option<i64> = None;
+    let mut target_type: Option<String> = None;
     let existing: Option<FeedDef> = match &target {
-        Target::Existing { feed, replace, .. } => {
-            let def = state
-                .feeds
-                .def_or_reload(state, feed)
-                .await
-                .ok_or_else(|| SaveError::NotFound(feed.clone()))?;
-            if !def.is_manual() && *replace {
-                return Err(invalid(
-                    "replacing a provider feed's entries is refused: its next download would undo it; merge instead",
-                ));
-            }
-            if let Target::Existing { settings, .. } = &target {
-                existing_query(&def, settings)?;
-            }
-            let f = feed.clone();
-            source_gen = state
-                .db
-                .read(move |c| Ok::<_, anyhow::Error>(super::store::source_gen(c, &f)?))
-                .await?;
+        Target::Existing {
+            feed,
+            replace,
+            settings,
+            ..
+        } => {
+            let operation = manual::Operation::Import {
+                replace: *replace,
+                settings: settings.clone(),
+            };
+            let accepted = manual::accept(state, feed, operation).await?;
+            let def = accepted.def;
+            source_gen = accepted.source_gen;
+            target_type = accepted.misp_type;
             Some(def)
         }
         Target::NewManual { id: Some(id), .. } => {
@@ -1340,9 +1317,34 @@ pub async fn import(
                 .ok_or_else(|| invalid("a new manual feed needs an id (?id=)"))?;
             let def = new_manual_def(&id, name, &s, made.declared.as_ref(), made.settings.is_some(), &q)?;
             let body = crate::config::feed_live::feed_body(&def);
-            state
+            // The feed this import created is the one it may store its file into, while it reads
+            // files as created: its source generation and how it reads files are read in the
+            // transaction that creates it, so a deletion, a re-creation with its id or an edit
+            // of its format before the file is stored refuses the import
+            // (`manual::still_current`).
+            let (_, (source_gen, binding)) = state
                 .config
-                .apply(EntityKind::Feed, Op::Create(body), actor.clone(), None)
+                .apply_reading(
+                    EntityKind::Feed,
+                    actor.clone(),
+                    crate::config::SaveOpts::default(),
+                    move |_| Ok(Op::Create(body)),
+                    |tx, out| {
+                        let created = crate::config::store::load_feed(tx, &out.id)
+                            .map_err(crate::error::CoreError::Other)?
+                            .ok_or_else(|| {
+                                crate::error::CoreError::Other(anyhow::anyhow!(
+                                    "the feed created isn't stored"
+                                ))
+                            })?;
+                        let binding = super::store::ImportBinding {
+                            format: created.format,
+                            format_options: created.format_options,
+                            misp_type: None,
+                        };
+                        Ok((super::store::source_gen(tx, &out.id)?, binding))
+                    },
+                )
                 .await
                 .map_err(|e| match e {
                     crate::error::CoreError::Conflict(m) => SaveError::Conflict { current: m },
@@ -1351,10 +1353,22 @@ pub async fn import(
                     crate::error::CoreError::Validation(v) => SaveError::Issues(v),
                     e => SaveError::Other(anyhow::anyhow!("{e}")),
                 })?;
+            #[cfg(feature = "testkit")]
+            state
+                .feeds
+                .sqs
+                .checkpoint(super::sqs::PausePoint::ImportCreatedFeed)
+                .await;
+            // Created without a file: one saved meanwhile refuses the import too.
+            let base = manual::Base {
+                source_gen,
+                needs: manual::Needs::Reads(binding),
+                blob: None,
+            };
             state.feeds.reload(state).await;
             let lock = state.feeds.save_lock(&id);
             let _g = lock.lock().await;
-            let r = manual::store_and_check(state, &id, made.file, None, actor).await?;
+            let r = manual::store_and_check(state, &id, made.file, None, base, actor).await?;
             Ok(Imported {
                 feed: id,
                 created: true,
@@ -1374,11 +1388,6 @@ pub async fn import(
             },
             Some(def),
         ) => {
-            let target_type = if def.format == FeedFormat::MispWarninglist {
-                misp_type_of(state, &feed).await
-            } else {
-                None
-            };
             same_format(&def, &made, target_type.as_deref())?;
             if !def.is_manual() {
                 let binding = super::store::ImportBinding {
@@ -1386,11 +1395,23 @@ pub async fn import(
                     format_options: def.format_options.clone(),
                     misp_type: target_type,
                 };
-                return merge_provider(state, &def, source_gen, binding, made).await;
+                return merge_provider(state, &def, source_gen, binding, made, upload).await;
             }
+            // What a manual feed must still read alike when the import is stored: its format and
+            // options, and the import's own MISP list type, held against the feed's applied one
+            // as at its acceptance ([`same_format`], [`reads_alike_for_import`]).
+            let binding = super::store::ImportBinding {
+                format: def.format,
+                format_options: def.format_options.clone(),
+                misp_type: made.settings.as_ref().and_then(|s| s.misp_type.clone()),
+            };
             let lock = state.feeds.save_lock(&feed);
             let _g = lock.lock().await;
-            let current = manual::file_info(state, &feed).await?;
+            // The feed the import was checked against, still reading files alike, before its
+            // base_version is: a feed deleted meanwhile is `404`, one created again or edited
+            // `409` (`manual::observe`).
+            let needs = manual::Needs::Reads(binding);
+            let (current, base) = manual::observe(state, &feed, source_gen, needs).await?;
             match (&current, &base_version) {
                 (None, None) => {}
                 (Some(c), Some(b)) if &c.version == b => {}
@@ -1446,7 +1467,7 @@ pub async fn import(
                 .await
                 .map_err(|e| anyhow::anyhow!("the merge failed: {e}"))??
             };
-            let r = manual::store_and_check(state, &feed, file, current, actor).await?;
+            let r = manual::store_and_check(state, &feed, file, current, base, actor).await?;
             Ok(Imported {
                 feed,
                 created: false,
@@ -1470,30 +1491,78 @@ pub const MAX_WAITING_IMPORTS_PER_FEED: i64 = 1;
 /// (`feeds.max_download_mib`; policy choice): four imports at the cap.
 pub const MAX_WAITING_IMPORT_CAPS: u64 = 4;
 
-/// Why an import wasn't accepted.
-enum Refused {
-    /// The feed was deleted, created again or edited while the import was read.
-    Changed,
-    /// The feed already holds [`MAX_WAITING_IMPORTS_PER_FEED`] waiting imports.
-    FeedFull,
-    /// Waiting imports hold [`MAX_WAITING_IMPORT_CAPS`] download caps of blobs.
-    BytesFull,
+/// Check the binding and waiting capacity using the caller's snapshot. Rows of this feed
+/// left behind by a source edit will be removed at publication and consume no capacity here.
+fn provider_import_refusal(
+    c: &rusqlite::Connection,
+    feed: &str,
+    source_gen: Option<i64>,
+    binding: &super::store::ImportBinding,
+    size: u64,
+) -> rusqlite::Result<Option<SaveError>> {
+    if !super::store::source_current(c, feed, source_gen)? || !reads_as(c, feed, binding)? {
+        return Ok(Some(SaveError::Conflict {
+            current:
+                "the feed was deleted, created again or edited while the import was read; import it again"
+                    .into(),
+        }));
+    }
+    let waiting: i64 = c.query_row(
+        "SELECT count(*) FROM feed_imports WHERE feed_id = ?1 AND source_gen IS ?2",
+        rusqlite::params![feed, source_gen],
+        |r| r.get(0),
+    )?;
+    if waiting >= MAX_WAITING_IMPORTS_PER_FEED {
+        return Ok(Some(SaveError::Busy(
+            "an earlier import into this feed is still waiting for its run",
+        )));
+    }
+    let held: Option<i64> = c.query_row(
+        "SELECT CASE WHEN count(*) = count(b.size) THEN coalesce(sum(b.size), 0) END
+         FROM feed_imports i LEFT JOIN blobs b ON b.blake3 = i.blob
+         WHERE i.feed_id <> ?1 OR i.source_gen IS ?2",
+        rusqlite::params![feed, source_gen],
+        |r| r.get(0),
+    )?;
+    let Some(held) = held else {
+        return Ok(Some(SaveError::Busy(
+            "the size of a waiting import could not be verified",
+        )));
+    };
+    // Read the limit in the same snapshot as the queued bytes. A settings change can
+    // commit between the admission check and publication of the compressed file.
+    let stored_limit: Option<String> = c
+        .query_row(
+            "SELECT value_json FROM settings WHERE key = 'feeds.max_download_mib'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let limit_mib = stored_limit
+        .and_then(|s| serde_json::from_str::<u32>(&s).ok())
+        .unwrap_or_else(|| crate::settings::FeedsSettings::default().max_download_mib);
+    let max_bytes = u64::from(limit_mib) * 1024 * 1024 * MAX_WAITING_IMPORT_CAPS;
+    if crate::util::nonneg(held).saturating_add(size) > max_bytes {
+        return Ok(Some(SaveError::Busy(
+            "imports waiting for their runs already hold the disk space they may use",
+        )));
+    }
+    Ok(None)
 }
 
-/// A merge into a provider feed (feeds.md §4): it waits for the feed's run in progress, then, in
-/// one transaction, checks that the feed is still the one the import was checked against (no
-/// deletion, re-creation or source edit: its source generation; the same format,
-/// `format_options` and MISP list type) and that the import fits the waiting imports' bounds
-/// (README §2 Bounded: [`MAX_WAITING_IMPORTS_PER_FEED`], [`MAX_WAITING_IMPORT_CAPS`]; else `503`,
-/// nothing stored), stores its file as a blob and records it as a pending import
-/// (`feed_imports`) — so an accepted import survives a full heavy lane and a restart — and queues
-/// its run. Its run deletes the record when stored; deleting the feed deletes it too.
+/// A merge into a provider feed (feeds.md §4) waits for the feed, checks its eligibility, then
+/// compresses the file outside the database writer. Publication rechecks its binding and waiting
+/// imports' bounds (README §2 Bounded: [`MAX_WAITING_IMPORTS_PER_FEED`],
+/// [`MAX_WAITING_IMPORT_CAPS`]; else `503`, nothing stored), stores its file as a blob and
+/// records it as a pending import (`feed_imports`) — so an accepted import survives a full heavy
+/// lane and a restart — and queues its run. Its run deletes the record when stored; deleting the feed deletes it too.
 async fn merge_provider(
     state: &SharedState,
     def: &FeedDef,
     source_gen: Option<i64>,
     binding: super::store::ImportBinding,
     made: Made,
+    upload: manual::Upload,
 ) -> Result<Imported, SaveError> {
     let deadline = tokio::time::Instant::now() + IMPORT_WAIT;
     loop {
@@ -1506,95 +1575,74 @@ async fn merge_provider(
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
     // Held: freed if anything below fails, or handed to the run.
-    let mut hold = ImportHold {
+    let hold = ImportHold {
         state: Some(state.clone()),
         feed: def.id.clone(),
     };
-    let mut file = made.file;
     let data_dir = state.data_dir.clone();
     let feed = def.id.clone();
     let b2 = binding.clone();
-    let (cap, _) = manual::caps(state);
-    let max_bytes = cap.saturating_mul(MAX_WAITING_IMPORT_CAPS);
-    let accepted = state
+    let size = made.file.size();
+    let lookup_feed = feed.clone();
+    let refused = state
         .db
-        .write(move |c| {
-            let tx = c.transaction()?;
-            let fmt: Option<(String, String)> = tx
-                .query_row(
-                    "SELECT format, format_options_json FROM feeds WHERE id = ?1",
-                    [&feed],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let same_feed = super::store::source_current(&tx, &feed, source_gen)?;
-            let same_format = fmt.is_some_and(|(f, o)| {
-                match (
-                    serde_json::from_value::<FeedFormat>(Value::String(f)).ok(),
-                    serde_json::from_str::<FormatOptions>(&o).ok(),
-                ) {
-                    (Some(f), Some(o)) => FormatOptions::reads_alike(f, &o, b2.format, &b2.format_options),
-                    _ => false,
-                }
-            });
-            let same_type =
-                b2.format != FeedFormat::MispWarninglist || misp_type_in(&tx, &feed) == b2.misp_type;
-            if !(same_feed && same_format && same_type) {
-                return Ok::<_, anyhow::Error>(Err(Refused::Changed));
-            }
-            // Imports a source edit left behind can never run (their run drops them): they hold
-            // no place.
-            tx.execute(
-                "DELETE FROM feed_imports WHERE feed_id = ?1 AND source_gen IS NOT ?2",
-                rusqlite::params![feed, source_gen],
-            )?;
-            let waiting: i64 = tx.query_row(
-                "SELECT count(*) FROM feed_imports WHERE feed_id = ?1",
-                [&feed],
-                |r| r.get(0),
-            )?;
-            if waiting >= MAX_WAITING_IMPORTS_PER_FEED {
-                return Ok(Err(Refused::FeedFull));
-            }
-            let held: i64 = tx.query_row(
-                "SELECT coalesce(sum(b.size), 0) FROM feed_imports i JOIN blobs b ON b.blake3 = i.blob",
-                [],
-                |r| r.get(0),
-            )?;
-            if crate::util::nonneg(held).saturating_add(file.size()) > max_bytes {
-                return Ok(Err(Refused::BytesFull));
-            }
-            let blob = super::check::adopt(&tx, &data_dir, &mut file, crate::blobs::kind::DOWNLOAD)?;
-            let id = super::store::add_import(&tx, &feed, &blob, source_gen, &b2)?;
-            tx.commit()?;
-            Ok(Ok(id))
+        .read(move |c| {
+            let tx = c.unchecked_transaction()?;
+            Ok::<_, anyhow::Error>(provider_import_refusal(&tx, &lookup_feed, source_gen, &b2, size)?)
         })
         .await?;
-    let import = match accepted {
-        Ok(id) => id,
-        Err(Refused::Changed) => {
-            return Err(SaveError::Conflict {
-                current:
-                    "the feed was deleted, created again or edited while the import was read; import it again"
-                        .into(),
-            });
-        }
-        Err(Refused::FeedFull) => {
-            return Err(SaveError::Busy(
-                "an earlier import into this feed is still waiting for its run",
-            ));
-        }
-        Err(Refused::BytesFull) => {
-            return Err(SaveError::Busy(
-                "imports waiting for their runs already hold the disk space they may use",
-            ));
-        }
-    };
-    hold.state = None;
-    state.feeds.import_accepted(&def.id, import);
+    if let Some(why) = refused {
+        return Err(why);
+    }
+    #[cfg(feature = "testkit")]
     state
         .feeds
-        .submit(state, &def.id, super::ingest::Work::Import { import, source_gen });
+        .sqs
+        .checkpoint(super::sqs::PausePoint::ImportBeforeCompression)
+        .await;
+    let (file, upload) = upload.compress(made.file).await?;
+    // From here publication and submission belong to the same task. Once the writer
+    // takes a job it will finish even if the HTTP caller disconnects.
+    let state = state.clone();
+    tokio::spawn(async move {
+        let mut hold = hold;
+        #[cfg(feature = "testkit")]
+        state
+            .feeds
+            .sqs
+            .checkpoint(super::sqs::PausePoint::ImportPublishing)
+            .await;
+        let import = state
+            .db
+            .write(move |c| {
+                // Drop the staging files before returning their byte reservation.
+                let _upload = upload;
+                let mut file = file;
+                let tx = c.transaction()?;
+                if let Some(why) = provider_import_refusal(&tx, &feed, source_gen, &binding, size)? {
+                    return Ok::<_, anyhow::Error>(Err(why));
+                }
+                tx.execute(
+                    "DELETE FROM feed_imports WHERE feed_id = ?1 AND source_gen IS NOT ?2",
+                    rusqlite::params![feed, source_gen],
+                )?;
+                let blob = super::check::adopt(&tx, &data_dir, &mut file, crate::blobs::kind::DOWNLOAD)?;
+                let id = super::store::add_import(&tx, &feed, &blob, source_gen, &binding)?;
+                tx.commit()?;
+                Ok(Ok(id))
+            })
+            .await??;
+        hold.state = None;
+        state.feeds.import_accepted(&hold.feed, import);
+        state.feeds.submit(
+            &state,
+            &hold.feed,
+            super::ingest::Work::Import { import, source_gen },
+        );
+        Ok::<_, SaveError>(())
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
     Ok(Imported {
         feed: def.id.clone(),
         created: false,
@@ -1604,6 +1652,67 @@ async fn merge_provider(
         run_queued: true,
         entries: made.entries,
     })
+}
+
+/// True while `feed` reads files as a provider-feed merge was checked against (`b`): the same
+/// format and effective `format_options`, and for a MISP warninglist the list type its applied
+/// run had then. In the caller's transaction (the merge's acceptance).
+pub(super) fn reads_as(
+    c: &rusqlite::Connection,
+    feed: &str,
+    b: &super::store::ImportBinding,
+) -> rusqlite::Result<bool> {
+    Ok(reads_format_as(c, feed, b)?
+        && (b.format != FeedFormat::MispWarninglist
+            || super::store::applied_misp_type(c, feed)? == b.misp_type))
+}
+
+/// True while manual feed `feed` still takes an import checked as `b` says (`manual::Needs::Reads`):
+/// the same format and effective `format_options`, and, `b.misp_type` being the import's own MISP
+/// list type, the feed's applied list type the same when both are known, as at the import's
+/// acceptance ([`same_format`]). A feed whose first run gives it its type meanwhile still takes
+/// an import of that type.
+pub(super) fn reads_alike_for_import(
+    c: &rusqlite::Connection,
+    feed: &str,
+    b: &super::store::ImportBinding,
+) -> rusqlite::Result<bool> {
+    if !reads_format_as(c, feed, b)? {
+        return Ok(false);
+    }
+    if b.format != FeedFormat::MispWarninglist {
+        return Ok(true);
+    }
+    Ok(
+        match (b.misp_type.as_deref(), super::store::applied_misp_type(c, feed)?) {
+            (Some(import), Some(applied)) => import == applied,
+            _ => true,
+        },
+    )
+}
+
+/// The format and effective `format_options` of `feed`'s stored row read files as `b`'s do.
+fn reads_format_as(
+    c: &rusqlite::Connection,
+    feed: &str,
+    b: &super::store::ImportBinding,
+) -> rusqlite::Result<bool> {
+    let fmt: Option<(String, String)> = c
+        .query_row(
+            "SELECT format, format_options_json FROM feeds WHERE id = ?1",
+            [feed],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(fmt.is_some_and(|(f, o)| {
+        match (
+            serde_json::from_value::<FeedFormat>(Value::String(f)).ok(),
+            serde_json::from_str::<FormatOptions>(&o).ok(),
+        ) {
+            (Some(f), Some(o)) => FormatOptions::reads_alike(f, &o, b.format, &b.format_options),
+            _ => false,
+        }
+    }))
 }
 
 /// Frees a feed an import took busy, unless its run took it over.
@@ -1669,6 +1778,75 @@ pub fn disposition(filename: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn misp_import_reads_only_type_evidence_from_the_applied_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = crate::db::DbOptions::core(dir.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let mut db = crate::db::open_connection(&opts, 1024).unwrap();
+        let tx = db.transaction().unwrap();
+        crate::config::system::ensure(&tx, dir.path()).unwrap();
+        let feed = "canaries";
+        tx.execute(
+            "UPDATE feeds SET format = 'misp-warninglist' WHERE id = ?1",
+            [feed],
+        )
+        .unwrap();
+        let def = crate::config::store::load_feed(&tx, feed).unwrap().unwrap();
+        let binding = super::super::store::ImportBinding {
+            format: def.format,
+            format_options: def.format_options,
+            misp_type: super::super::store::applied_misp_type(&tx, feed).unwrap(),
+        };
+        assert!(binding.misp_type.is_none());
+        assert!(reads_as(&tx, feed, &binding).unwrap());
+
+        let summary = super::super::types::ParseSummary {
+            misp_type: Some("string".into()),
+            ..Default::default()
+        };
+        tx.execute(
+            "INSERT INTO feed_runs(feed_id, status, parse_json) VALUES (?1, 'accepted', ?2)",
+            rusqlite::params![feed, serde_json::to_string(&summary).unwrap()],
+        )
+        .unwrap();
+        assert!(!reads_as(&tx, feed, &binding).unwrap());
+        tx.execute(
+            "UPDATE feed_runs SET parse_json = ?2 WHERE feed_id = ?1",
+            rusqlite::params![feed, r#"{"misp_type":"string","lines":"old-shape"}"#],
+        )
+        .unwrap();
+        assert!(!reads_as(&tx, feed, &binding).unwrap());
+        for empty in [None, Some("{}")] {
+            tx.execute(
+                "UPDATE feed_runs SET parse_json = ?2 WHERE feed_id = ?1",
+                rusqlite::params![feed, empty],
+            )
+            .unwrap();
+            assert!(reads_as(&tx, feed, &binding).unwrap());
+        }
+        tx.execute(
+            "UPDATE feed_runs SET version = CAST(x'80' AS TEXT) WHERE feed_id = ?1",
+            [feed],
+        )
+        .unwrap();
+        assert!(reads_as(&tx, feed, &binding).unwrap());
+        for bad in [
+            "invalid",
+            "[]",
+            "null",
+            r#"{"misp_type":17}"#,
+            r#"{"misp_type":null,"misp_type":"string"}"#,
+        ] {
+            tx.execute(
+                "UPDATE feed_runs SET parse_json = ?2 WHERE feed_id = ?1",
+                rusqlite::params![feed, bad],
+            )
+            .unwrap();
+            assert!(reads_as(&tx, feed, &binding).is_err(), "{bad}");
+        }
+    }
 
     /// FP4 (feeds.md §4): a MISP merge joins the lists in order (duplicates collapse) and the
     /// maps (the earlier date wins, a date that parses over one that doesn't), streamed through a
@@ -1746,5 +1924,64 @@ mod tests {
             "a plain list has no header"
         );
         assert_eq!(disposition("a b\"c.json"), "attachment; filename=\"abc.json\"");
+    }
+
+    /// #136: an import's binding against its feed as a transaction reads it. A MISP list type
+    /// that differs, or evidence of it that can't be read, refuses the import; a database
+    /// error is an error (the transaction rolls back), never a refusal.
+    #[test]
+    fn a_binding_is_refused_on_other_settings_and_fails_on_a_database_error() {
+        let d = tempfile::tempdir().unwrap();
+        let opts = crate::db::DbOptions::core(d.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let mut c = crate::db::open_connection(&opts, 1024).unwrap();
+        let tx = c.transaction().unwrap();
+        crate::config::system::ensure(&tx, d.path()).unwrap();
+        let feed = "canaries";
+        let sgen = crate::feeds::store::new_source_gen(&tx, feed).unwrap();
+        let options = FormatOptions::default();
+        let import = |misp_type: Option<&str>| crate::feeds::store::PendingImport {
+            id: 1,
+            feed: feed.into(),
+            blob: String::new(),
+            source_gen: Some(sgen),
+            binding: crate::feeds::store::ImportBinding {
+                format: FeedFormat::MispWarninglist,
+                format_options: options.clone(),
+                misp_type: misp_type.map(Into::into),
+            },
+        };
+        let check = |tx: &rusqlite::Transaction<'_>, misp_type: Option<&str>, format: FeedFormat| {
+            crate::feeds::ingest::import_binding_refusal(tx, &import(misp_type), format, &options)
+        };
+        let misp = FeedFormat::MispWarninglist;
+        let refused = |r: rusqlite::Result<Option<&'static str>>, says: &str| {
+            let why = r.unwrap().unwrap_or_else(|| panic!("refused: {says}"));
+            assert!(why.contains(says), "{why}");
+        };
+        assert_eq!(check(&tx, None, misp).unwrap(), None, "no applied run: no type");
+        tx.execute(
+            r#"INSERT INTO feed_runs(id, feed_id, status, kind, parse_json) VALUES (10, ?1, 'accepted', 'download', '{"misp_type":"string"}')"#,
+            [feed],
+        )
+        .unwrap();
+        assert_eq!(check(&tx, Some("string"), misp).unwrap(), None);
+        refused(check(&tx, None, misp), "MISP list type changed");
+        refused(check(&tx, Some("cidr"), misp), "MISP list type changed");
+        refused(check(&tx, Some("string"), FeedFormat::Plain), "format");
+        tx.execute("UPDATE feed_runs SET parse_json = NULL WHERE id = 10", [])
+            .unwrap();
+        assert_eq!(check(&tx, None, misp).unwrap(), None, "a null summary: no type");
+        for unreadable in ["CAST(x'80' AS TEXT)", "'not a summary'"] {
+            tx.execute(
+                &format!("UPDATE feed_runs SET parse_json = {unreadable} WHERE id = 10"),
+                [],
+            )
+            .unwrap();
+            refused(check(&tx, Some("string"), misp), "cannot be read");
+        }
+        tx.execute_batch("DROP TABLE feed_runs").unwrap();
+        let e = check(&tx, Some("string"), misp).unwrap_err();
+        assert!(!crate::feeds::ingest::unreadable_value(&e), "{e}");
     }
 }

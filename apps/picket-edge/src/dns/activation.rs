@@ -94,6 +94,7 @@ impl Activator for DnsActivator {
         }));
         edge.log_control.set_config(t.config.logging);
         edge.dns.listeners.wake.notify_one();
+        edge.bypass.notify_policy_ready();
         Activation::Active
     }
 }

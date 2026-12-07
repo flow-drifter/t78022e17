@@ -153,9 +153,10 @@ async fn env(bypass: Value, firewall: Value, socket: Option<PathBuf>) -> Env {
         wait_until(T, || edge.active().object_id.as_deref() == Some(id.as_str())
             && !edge.dns.listeners.local_addrs("lan-dns").is_empty()
             && edge.dns.certs.slot("lan-doh").is_some_and(|s| s.has_cert())
-            && !edge.dns.listeners.local_addrs("lan-doh").is_empty())
+            && !edge.dns.listeners.local_addrs("lan-doh").is_empty()
+            && edge.dns.interfaces.has_fresh_complete_local_table())
         .await,
-        "config live, listeners bound"
+        "config live, listeners bound, interface inventory ready"
     );
     Env {
         core,
