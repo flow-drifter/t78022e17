@@ -7907,7 +7907,6 @@ pub(crate) mod tests {
         use picket_wire::QName;
 
         let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:75").unwrap();
-        let dev = "aa:bb:cc:dd:ee:75";
         let key = DeviceKey::Mac(mac1);
         let src1: IpAddr = "192.168.1.10".parse().unwrap();
         let dst1: IpAddr = "93.184.216.185".parse().unwrap();

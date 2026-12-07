@@ -511,6 +511,7 @@ async fn ops_the_queue_refused_are_failed_even_when_their_caller_panics() {
             dns_owner: None,
             owner: 1,
             sent_exp: now + 420,
+            dns_timeout_s: 420,
             reserved: true,
         });
         q.push(&mut sh, op);

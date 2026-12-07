@@ -4957,6 +4957,7 @@ mod tests {
             dns_owner: None,
             owner: 7,
             sent_exp: exp,
+            dns_timeout_s: 600,
             reserved: true,
         });
         c.complete(op, &OpResult::Ok);
@@ -5299,6 +5300,7 @@ mod tests {
             dns_owner: Some(7),
             owner: 7,
             sent_exp: exp,
+            dns_timeout_s: 600,
             reserved: false,
         });
         c.complete(op, &OpResult::Ok);
