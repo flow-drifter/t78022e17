@@ -1951,6 +1951,16 @@ async fn unreadable_pre_epoch_predecessor_does_not_block_healthy_partition_or_ex
     .expect("unreadable predecessor T22 must not return 503 for healthy T23 delivery");
     assert_eq!(r_fault.transition_only, 0, "0 room during T22 fault");
     assert_eq!(part_rows(&s, h23, "transition_only", aid_pre), 0);
+    // T15: Confirm ingest withheld unchecked T23 totals from `core.db` while T22 is unreadable.
+    let w_pre_fault = window_row(&s, aid_pre).await;
+    assert_eq!(
+        w_pre_fault["transition_only"], 0,
+        "core.db must withhold unchecked transition_only during T22 fault: {w_pre_fault}"
+    );
+    assert_eq!(
+        w_pre_fault["not_kept"], 0,
+        "core.db must withhold unchecked not_kept during T22 fault: {w_pre_fault}"
+    );
     // Retrying the same key while T22 is still unreadable must also succeed cleanly (no 503 loop).
     let r_retry = send_pre_batch(vec![
         t_only(&s, "boot-pre", 3, t23_ts(100), "p-none", "during-t22-fault.example", "allow", Value::Null, aid_pre),

@@ -413,6 +413,7 @@ async fn trial_results(
         let extra_waiting = super::trial::extra_pending_in_range(
             &store,
             &q.profile,
+            sc.edge.as_deref(),
             rows.extra_pending.as_ref(),
             sc.from,
             sc.to,

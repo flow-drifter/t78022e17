@@ -172,6 +172,8 @@ struct ReconcileState {
     startup_unverified: bool,
     dirty_attempts: DirtyAttemptMap,
     unreadable_hours: BTreeSet<Timestamp>,
+    last_scan_epoch: u64,
+    last_stale: bool,
 }
 
 impl Default for ReconcileState {
@@ -180,6 +182,8 @@ impl Default for ReconcileState {
             startup_unverified: true,
             dirty_attempts: HashMap::new(),
             unreadable_hours: BTreeSet::new(),
+            last_scan_epoch: 0,
+            last_stale: false,
         }
     }
 }
@@ -188,6 +192,8 @@ struct ReconcileSnapshot {
     startup_unverified: bool,
     dirty_attempts: BTreeSet<String>,
     unreadable_hours: BTreeSet<Timestamp>,
+    last_scan_epoch: u64,
+    last_stale: bool,
 }
 
 /// Marks transition-only reconciliation dirty for the batch's affected attempts/hours if an ingest
@@ -204,8 +210,11 @@ struct DirtyReconcileOnDrop<'a> {
 impl Drop for DirtyReconcileOnDrop<'_> {
     fn drop(&mut self) {
         if self.armed {
-            let epoch = self.dirty.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+            // Publish attempt markers and the new dirty epoch together under `self.state` so no
+            // concurrent reconciliation pass can observe `epoch` and advance `reconcile_clean`
+            // before these attempt markers are visible.
             if let Ok(mut st) = self.state.lock() {
+                let epoch = self.dirty.load(std::sync::atomic::Ordering::Relaxed) + 1;
                 for (aid, hours) in &self.attempt_hours {
                     let entry = st
                         .dirty_attempts
@@ -215,6 +224,9 @@ impl Drop for DirtyReconcileOnDrop<'_> {
                         entry.insert(h, epoch);
                     }
                 }
+                self.dirty.store(epoch, std::sync::atomic::Ordering::Release);
+            } else {
+                self.dirty.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             }
         }
     }
@@ -494,11 +506,13 @@ impl Ingest {
         }
         if !touched_attempts.is_empty() {
             let touched: Vec<String> = touched_attempts.into_iter().collect();
+            let self_guarded = inflight_guard.attempt_ids();
             if let Err(e) = super::transition_check::repair_legacy_reversed_attempts(
                 &state.db,
                 self.writer.store(),
                 edge,
                 &touched,
+                Some(&self_guarded),
             )
             .await
             {
@@ -516,7 +530,9 @@ impl Ingest {
             .await
             .map_err(|e| unavailable(&e))?
             .ok_or(IngestError::KeyGone)?;
-        inflight_guard.mark_committed();
+        if effects.window_effects_committed {
+            inflight_guard.mark_committed();
+        }
         drop(inflight_guard);
         if effects.window_effects_committed && !transition_overlap_incomplete {
             reconcile_guard.armed = false;
@@ -618,6 +634,8 @@ impl Ingest {
                 startup_unverified: true,
                 dirty_attempts: wanted.clone(),
                 unreadable_hours: BTreeSet::new(),
+                last_scan_epoch: 0,
+                last_stale: true,
             };
         };
         let dirty_attempts = wanted
@@ -632,6 +650,8 @@ impl Ingest {
             startup_unverified: st.startup_unverified,
             dirty_attempts,
             unreadable_hours: st.unreadable_hours.clone(),
+            last_scan_epoch: st.last_scan_epoch,
+            last_stale: st.last_stale,
         }
     }
 
@@ -639,11 +659,8 @@ impl Ingest {
         if hours.is_empty() {
             return;
         }
-        let epoch = self
-            .reconcile_dirty
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-            + 1;
         if let Ok(mut st) = self.reconcile_state.lock() {
+            let epoch = self.reconcile_dirty.load(std::sync::atomic::Ordering::Relaxed) + 1;
             st.unreadable_hours.extend(hours.iter().copied());
             for aid in affected {
                 let entry = st
@@ -654,27 +671,58 @@ impl Ingest {
                     entry.insert(h, epoch);
                 }
             }
+            self.reconcile_dirty
+                .store(epoch, std::sync::atomic::Ordering::Release);
+        } else {
+            self.reconcile_dirty
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
     }
 
     /// Reconciles durable partition `transition_only_totals` into `core.db` once after startup or
-    /// any failed/cancelled `core.db` update following a transition-only partition commit. Flushes
-    /// the writer queue before scanning so any already-accepted cancelled batch has committed first.
-    /// Returns a per-edge/attempt verification snapshot so only unverified windows fail closed
-    /// while independently verifiable windows keep normal admission.
+    /// any failed/cancelled `core.db` update following a transition-only partition commit.
+    /// Independently verifiable batches bypass serialized recovery completely, and when a
+    /// persistent unreadable partition already failed scanning at `dirty_epoch`, affected batches
+    /// probe only the unreadable partition(s) before triggering a full store rescan.
     async fn ensure_transition_totals_reconciled(
         &self,
         state: &AppState,
         edge: &str,
+        attempt_hours: &BTreeMap<String, BTreeSet<Timestamp>>,
         wanted: &BTreeSet<String>,
     ) -> Result<ReconcileSnapshot, IngestError> {
         let dirty_epoch = self.reconcile_dirty.load(std::sync::atomic::Ordering::Acquire);
         if self.reconcile_clean.load(std::sync::atomic::Ordering::Acquire) >= dirty_epoch {
             return Ok(self.snapshot_reconcile_state(edge, wanted));
         }
+        let initial_snap = self.snapshot_reconcile_state(edge, wanted);
+        if !initial_snap.startup_unverified
+            && !initial_snap.last_stale
+            && initial_snap.last_scan_epoch == dirty_epoch
+            && partition_verifiable_attempts(attempt_hours, &initial_snap)
+                .1
+                .is_empty()
+        {
+            return Ok(initial_snap);
+        }
         let _lock = self.reconcile_lock.lock().await;
         let dirty_epoch = self.reconcile_dirty.load(std::sync::atomic::Ordering::Acquire);
         if self.reconcile_clean.load(std::sync::atomic::Ordering::Acquire) < dirty_epoch {
+            let locked_snap = self.snapshot_reconcile_state(edge, wanted);
+            if locked_snap.last_scan_epoch == dirty_epoch
+                && !locked_snap.last_stale
+                && !locked_snap.unreadable_hours.is_empty()
+            {
+                let store = self.writer.store().clone();
+                let to_probe = locked_snap.unreadable_hours.clone();
+                let recovered_any =
+                    tokio::task::spawn_blocking(move || probe_unreadable_hours_recovered(&store, &to_probe))
+                        .await
+                        .map_err(|e| IngestError::Unavailable(e.to_string()))?;
+                if !recovered_any {
+                    return Ok(locked_snap);
+                }
+            }
             self.writer
                 .flush()
                 .await
@@ -685,6 +733,8 @@ impl Ingest {
                     .map_err(|e| unavailable(&e))?;
             if let Ok(mut st) = self.reconcile_state.lock() {
                 st.unreadable_hours = outcome.unreadable_hours.clone();
+                st.last_scan_epoch = dirty_epoch;
+                st.last_stale = outcome.stale;
                 if !outcome.stale {
                     st.dirty_attempts.retain(|_, hours| {
                         hours.retain(|h, g| {
@@ -696,11 +746,12 @@ impl Ingest {
                         st.startup_unverified = false;
                     }
                 }
+                if !outcome.incomplete() {
+                    self.reconcile_clean
+                        .fetch_max(dirty_epoch, std::sync::atomic::Ordering::AcqRel);
+                }
             }
-            if !outcome.incomplete() {
-                self.reconcile_clean
-                    .fetch_max(dirty_epoch, std::sync::atomic::Ordering::AcqRel);
-            } else {
+            if outcome.incomplete() {
                 tracing::warn!(
                     dirty_epoch,
                     unreadable_count = outcome.unreadable_hours.len(),
@@ -836,7 +887,7 @@ impl Ingest {
         let attempt_hours = map_attempt_hours(&t_by_hour);
         let wanted: BTreeSet<String> = attempt_hours.keys().cloned().collect();
         let snap = self
-            .ensure_transition_totals_reconciled(state, edge, &wanted)
+            .ensure_transition_totals_reconciled(state, edge, &attempt_hours, &wanted)
             .await?;
         let (verifiable, unverified) = partition_verifiable_attempts(&attempt_hours, &snap);
         let has_pre_epoch_verifiable = verifiable.iter().any(|aid| {
@@ -960,20 +1011,34 @@ fn hours_touch_unreadable(hours: &BTreeSet<Timestamp>, unreadable: &BTreeSet<Tim
     hours.iter().any(|&h| hour_touches_unreadable(h, unreadable))
 }
 
+fn probe_unreadable_hours_recovered(store: &super::LogStore, unreadable: &BTreeSet<Timestamp>) -> bool {
+    for &h in unreadable {
+        // Skip hours that were only marked unreadable due to an unreadable predecessor (if their
+        // predecessor is also in `unreadable`, probing the predecessor is what determines recovery).
+        if let Some(prev) = super::record::prev_pre_epoch_hour(h)
+            && unreadable.contains(&prev)
+        {
+            continue;
+        }
+        if store.open(&h, false).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
 fn partition_verifiable_attempts(
     attempt_hours: &BTreeMap<String, BTreeSet<Timestamp>>,
     snap: &ReconcileSnapshot,
 ) -> (BTreeSet<String>, BTreeSet<String>) {
-    let startup_post_epoch_unreadable =
-        snap.startup_unverified && snap.unreadable_hours.iter().any(|h| *h > Timestamp::UNIX_EPOCH);
-    let startup_pre_epoch_unreadable =
-        snap.startup_unverified && snap.unreadable_hours.iter().any(|h| *h <= Timestamp::UNIX_EPOCH);
-    let epoch_margin = Timestamp::UNIX_EPOCH + jiff::SignedDuration::from_hours(24);
+    // On cold boot before initial reconciliation succeeds, fail closed whenever any retained
+    // partition on disk is unreadable (including pre-epoch files) so no attempt can exceed its cap
+    // from an unmerged pre-restart count. Once startup reconciliation completes cleanly, runtime
+    // outages are scoped strictly to affected attempts and unreadable hours.
+    let startup_affected = snap.startup_unverified && !snap.unreadable_hours.is_empty();
     let mut verifiable = BTreeSet::new();
     let mut unverified = BTreeSet::new();
     for (aid, hours) in attempt_hours {
-        let startup_affected = startup_post_epoch_unreadable
-            || (startup_pre_epoch_unreadable && hours.iter().any(|h| *h <= epoch_margin));
         if startup_affected
             || snap.dirty_attempts.contains(aid)
             || hours_touch_unreadable(hours, &snap.unreadable_hours)

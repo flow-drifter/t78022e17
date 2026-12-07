@@ -78,34 +78,53 @@ impl RetentionHook for LogRetention {
                 // window (ingest drops records older than the window on arrival).
                 if partition::hour_end(&hour) <= cutoff {
                     let store_for_check = writer.store().clone();
-                    let needs_handoff = tokio::task::spawn_blocking(move || {
+                    let needs_handoff = match tokio::task::spawn_blocking(move || {
                         writer::has_pre_epoch_neighbor_on_disk(&store_for_check, hour)
                     })
-                    .await??;
-                    if needs_handoff {
-                        // Persist the expiring partition's transition-only counts into `core.db`
-                        // before `writer.delete` records overlap deductions on the surviving
-                        // neighbor and unlinks the file, so unmerged kept keys stay counted.
+                    .await
+                    {
+                        Ok(Ok(v)) => v,
+                        Ok(Err(e)) => {
+                            tracing::warn!(
+                                hour = %hour,
+                                error = %format!("{e:#}"),
+                                "neighbor check failed; deferring expired log partition delete"
+                            );
+                            continue;
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                hour = %hour,
+                                error = %e,
+                                "neighbor check task failed; deferring expired log partition delete"
+                            );
+                            continue;
+                        }
+                    };
+                    let del_res = if needs_handoff {
+                        // Flush queued writes, snapshot `hour`'s transition-only write generation,
+                        // commit its effective counts (plus following-neighbor reverse deductions)
+                        // durably into `core.db`, and unlink only if no late write arrived since.
                         let pre_res = async {
-                            writer.flush().await.map_err(anyhow::Error::from)?;
+                            let expected_gen =
+                                writer.flush_hour_gen(hour).await.map_err(anyhow::Error::from)?;
                             transition_check::reconcile_partition_before_delete(
                                 &self.db,
                                 writer.store(),
                                 hour,
                             )
-                            .await
+                            .await?;
+                            Ok::<_, anyhow::Error>(expected_gen)
                         }
                         .await;
-                        if let Err(e) = pre_res {
-                            tracing::warn!(
-                                hour = %hour,
-                                error = %format!("{e:#}"),
-                                "deferring expired pre-epoch partition delete; continuing retention"
-                            );
-                            continue;
+                        match pre_res {
+                            Ok(expected_gen) => writer.delete_if_unchanged(hour, expected_gen).await,
+                            Err(e) => Err(e),
                         }
-                    }
-                    if let Err(e) = writer.delete(hour).await {
+                    } else {
+                        writer.delete(hour).await
+                    };
+                    if let Err(e) = del_res {
                         tracing::warn!(
                             hour = %hour,
                             error = %format!("{e:#}"),

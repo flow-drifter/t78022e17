@@ -193,23 +193,30 @@ fn query_pinned_window_rows(c: &Connection, log_cutoff: &str) -> rusqlite::Resul
             leftover_json: r.get(4)?,
         })
     };
+    let inflight_json = serde_json::to_string(&inflight_attempts()).unwrap_or_else(|_| "[]".into());
     if let Some((year, rest)) = crate::blobs::parse_negative_year_ts(log_cutoff) {
         let mut st = c.prepare_cached(&format!(
             "SELECT edge_id, boot, prev_object_id, target_object_id, leftover_objects_json
              FROM activation_windows
              WHERE (status IN ('open', 'pending')
                     AND ({} OR {} OR (first_query_at IS NOT NULL AND {})))
-                OR {}",
+                OR {}
+                OR EXISTS (
+                    SELECT 1 FROM json_each(?3) j
+                    WHERE json_extract(j.value, '$[0]') = edge_id
+                      AND json_extract(j.value, '$[1]') = attempt_id
+                )",
             crate::blobs::negative_year_at_or_after_sql(BOUNDARY_EXPR, "?1", "?2"),
             crate::blobs::negative_year_at_or_after_sql(QUERY_EXPR, "?1", "?2"),
             crate::blobs::negative_year_at_or_after_sql("first_query_at", "?1", "?2"),
             crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
         ))?;
-        st.query_map(params![year, rest], map_row)?
+        st.query_map(params![year, rest, inflight_json], map_row)?
             .collect::<rusqlite::Result<_>>()
     } else {
-        // Protect every unresolved reversed negative-year candidate at any non-negative cutoff
-        // (including >= UNIX_EPOCH) and regardless of replay status until repair completes.
+        // Protect every unresolved reversed negative-year candidate and every attempt with an
+        // in-flight ingest batch at any non-negative cutoff (including >= UNIX_EPOCH) regardless
+        // of replay status until repair and ingest bounds merge complete.
         let mut st = c.prepare_cached(&format!(
             "SELECT edge_id, boot, prev_object_id, target_object_id, leftover_objects_json
              FROM activation_windows
@@ -217,10 +224,15 @@ fn query_pinned_window_rows(c: &Connection, log_cutoff: &str) -> rusqlite::Resul
                     AND (coalesce(closed_at, started_at) >= ?1
                          OR coalesce(last_query_at, started_at) >= ?1
                          OR (first_query_at IS NOT NULL AND first_query_at >= ?1)))
-                OR {}",
+                OR {}
+                OR EXISTS (
+                    SELECT 1 FROM json_each(?2) j
+                    WHERE json_extract(j.value, '$[0]') = edge_id
+                      AND json_extract(j.value, '$[1]') = attempt_id
+                )",
             crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
         ))?;
-        st.query_map([log_cutoff], map_row)?
+        st.query_map(params![log_cutoff, inflight_json], map_row)?
             .collect::<rusqlite::Result<_>>()
     }
 }
@@ -557,15 +569,67 @@ fn finalize_repair_batch(
 type ReversedExtremaMap = HashMap<(String, String), (String, String)>;
 type InflightAttemptCounts = HashMap<(String, String), usize>;
 
+#[derive(Default)]
+struct InflightTracker {
+    counts: InflightAttemptCounts,
+    active_expiry_txs: usize,
+    seen_during_expiry: HashSet<(String, String)>,
+}
+
 static REVERSED_ACCEPTED_EXTREMA: std::sync::LazyLock<std::sync::Mutex<ReversedExtremaMap>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 /// Active ingest batches between starting partition writes and committing `core.db` window bounds.
-/// Background repair defers clearing reversal markers (and retention skips expiring windows) for
-/// any `(edge_id, attempt_id)` with an active guard so a query written to disk is never dropped
-/// before `core.db` records it.
-static INFLIGHT_ATTEMPTS: std::sync::LazyLock<std::sync::Mutex<InflightAttemptCounts>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+/// Background repair defers clearing reversal markers, `pinned_revisions` keeps their revisions
+/// pinned, and retention expiry rolls back if a batch registered after its snapshot touches a
+/// deleted window or unpinned revision.
+static INFLIGHT_ATTEMPTS: std::sync::LazyLock<std::sync::Mutex<InflightTracker>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(InflightTracker::default()));
+
+pub(crate) struct ExpiryTxGuard;
+
+impl Drop for ExpiryTxGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = INFLIGHT_ATTEMPTS.lock() {
+            g.active_expiry_txs = g.active_expiry_txs.saturating_sub(1);
+            if g.active_expiry_txs == 0 {
+                g.seen_during_expiry.clear();
+            }
+        }
+    }
+}
+
+pub(crate) fn begin_expiry_tx() -> ExpiryTxGuard {
+    if let Ok(mut g) = INFLIGHT_ATTEMPTS.lock() {
+        g.active_expiry_txs = g.active_expiry_txs.saturating_add(1);
+    }
+    ExpiryTxGuard
+}
+
+/// True if any attempt registered after `snapshot` (while an expiry transaction was open) collides
+/// with `deleted_attempts`, or if revisions were deleted while a new post-snapshot batch arrived.
+pub(crate) fn expiry_tx_raced(
+    deleted_attempts: &[(String, String)],
+    snapshot: &HashSet<(String, String)>,
+    deleted_revisions: bool,
+) -> bool {
+    let Ok(g) = INFLIGHT_ATTEMPTS.lock() else {
+        return true;
+    };
+    if deleted_attempts
+        .iter()
+        .any(|k| g.counts.contains_key(k) || g.seen_during_expiry.contains(k))
+    {
+        return true;
+    }
+    if deleted_revisions
+        && (g.counts.keys().any(|k| !snapshot.contains(k))
+            || g.seen_during_expiry.iter().any(|k| !snapshot.contains(k)))
+    {
+        return true;
+    }
+    false
+}
 
 pub(crate) struct InflightAttemptGuard {
     edge: String,
@@ -577,6 +641,10 @@ impl InflightAttemptGuard {
     pub(crate) fn mark_committed(&mut self) {
         self.committed = true;
     }
+
+    pub(crate) fn attempt_ids(&self) -> BTreeSet<String> {
+        self.entries.iter().map(|(aid, _, _)| aid.clone()).collect()
+    }
 }
 
 impl Drop for InflightAttemptGuard {
@@ -584,10 +652,10 @@ impl Drop for InflightAttemptGuard {
         if let Ok(mut g) = INFLIGHT_ATTEMPTS.lock() {
             for (aid, first, last) in &self.entries {
                 let key = (self.edge.clone(), aid.clone());
-                if let Some(n) = g.get_mut(&key) {
+                if let Some(n) = g.counts.get_mut(&key) {
                     *n = n.saturating_sub(1);
                     if *n == 0 {
-                        g.remove(&key);
+                        g.counts.remove(&key);
                     }
                 }
                 if !self.committed {
@@ -610,7 +678,11 @@ pub(crate) fn begin_inflight_attempts(
         && let Ok(mut g) = INFLIGHT_ATTEMPTS.lock()
     {
         for (aid, _, _) in &entries {
-            *g.entry((edge.to_string(), aid.clone())).or_insert(0) += 1;
+            let key = (edge.to_string(), aid.clone());
+            *g.counts.entry(key.clone()).or_insert(0) += 1;
+            if g.active_expiry_txs > 0 {
+                g.seen_during_expiry.insert(key);
+            }
         }
     }
     InflightAttemptGuard {
@@ -623,7 +695,7 @@ pub(crate) fn begin_inflight_attempts(
 pub(crate) fn inflight_attempts() -> Vec<(String, String)> {
     INFLIGHT_ATTEMPTS
         .lock()
-        .map(|g| g.keys().cloned().collect())
+        .map(|g| g.counts.keys().cloned().collect())
         .unwrap_or_default()
 }
 
@@ -631,7 +703,7 @@ fn inflight_count(edge: &str, attempt_id: &str) -> usize {
     INFLIGHT_ATTEMPTS
         .lock()
         .ok()
-        .and_then(|g| g.get(&(edge.to_string(), attempt_id.to_string())).copied())
+        .and_then(|g| g.counts.get(&(edge.to_string(), attempt_id.to_string())).copied())
         .unwrap_or(0)
 }
 
@@ -674,13 +746,13 @@ fn widen_with_accepted_extrema(edge: &str, attempt_id: &str, lo: &str, hi: &str)
 async fn commit_repaired_bounds(
     db: &crate::db::Db,
     recovered: Vec<(LegacyBoundsTable, String, String, String, String)>,
-    self_inflight_edge: Option<&str>,
+    exempt_inflight: Option<(&str, &BTreeSet<String>)>,
 ) -> Result<(usize, bool, bool)> {
     let count = recovered.len();
     if count == 0 {
         return Ok((0, false, false));
     }
-    let self_edge = self_inflight_edge.map(str::to_string);
+    let self_exempt = exempt_inflight.map(|(e, aids)| (e.to_string(), aids.clone()));
     let (requeued, any_deferred) = db
         .write(move |c| {
             static UPDATE_WIN_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
@@ -720,7 +792,11 @@ async fn commit_repaired_bounds(
                      WHERE edge_id = ?1 AND attempt_id = ?2",
                 )?;
                 for (table, edge_id, attempt_id, lo, hi) in &recovered {
-                    let allowed_inflight = usize::from(self_edge.as_deref() == Some(edge_id.as_str()));
+                    let allowed_inflight = usize::from(
+                        self_exempt
+                            .as_ref()
+                            .is_some_and(|(e, aids)| e == edge_id && aids.contains(attempt_id)),
+                    );
                     if inflight_count(edge_id, attempt_id) > allowed_inflight {
                         deferred = true;
                         continue;
@@ -828,7 +904,7 @@ async fn repair_legacy_candidates(
     db: &crate::db::Db,
     logs: &super::LogStore,
     candidates: Vec<LegacyBoundsCandidate>,
-    self_inflight_edge: Option<&str>,
+    exempt_inflight: Option<(&str, &BTreeSet<String>)>,
 ) -> Result<usize> {
     if candidates.is_empty() {
         return Ok(0);
@@ -852,7 +928,7 @@ async fn repair_legacy_candidates(
         Ok(finalize_repair_batch(batch))
     })
     .await??;
-    commit_repaired_bounds(db, recovered, self_inflight_edge)
+    commit_repaired_bounds(db, recovered, exempt_inflight)
         .await
         .map(|(n, _, _)| n)
 }
@@ -985,12 +1061,14 @@ pub(crate) async fn repair_legacy_reversed_bounds_step(
 
 /// Repairs any legacy reversed negative-year rows for `(edge, attempts)` before a batch mutates or
 /// transfers their bounds so an omitted later timestamp in `first_query_at`'s year is recovered
-/// before normalization removes the reversal marker.
+/// before normalization removes the reversal marker. Pass `exempt_inflight = Some(aids)` ONLY from
+/// ingest preflight after its partition writes have finished (never from background replay).
 pub(crate) async fn repair_legacy_reversed_attempts(
     db: &crate::db::Db,
     logs: &super::LogStore,
     edge: &str,
     attempts: &[String],
+    exempt_inflight: Option<&BTreeSet<String>>,
 ) -> Result<usize> {
     if attempts.is_empty() {
         return Ok(0);
@@ -1057,7 +1135,7 @@ pub(crate) async fn repair_legacy_reversed_attempts(
             Ok::<_, anyhow::Error>(out)
         })
         .await?;
-    repair_legacy_candidates(db, logs, candidates, Some(edge)).await
+    repair_legacy_candidates(db, logs, candidates, exempt_inflight.map(|aids| (edge, aids))).await
 }
 
 /// Checks if `e` carries a valid activation `attempt_id`.
@@ -1303,6 +1381,7 @@ fn scan_partition_transition_totals(
     part: &mut super::Partition,
     mut prev_match: Option<(Timestamp, &mut super::Partition)>,
     hour: Timestamp,
+    suppress_prev_override: bool,
     out: &mut BTreeMap<(String, String), RecoveredAttempt>,
 ) -> Result<()> {
     if !part.has_table("transition_only_totals") {
@@ -1336,7 +1415,8 @@ fn scan_partition_transition_totals(
         });
         entry.first_hour = entry.first_hour.min(hour);
         entry.last_hour = entry.last_hour.max(hour);
-        if let Some(prev_eff) = prev_override
+        if !suppress_prev_override
+            && let Some(prev_eff) = prev_override
             && let Some(phk) = prev_hk.as_ref()
         {
             entry.hours.insert(phk.clone(), prev_eff);
@@ -1479,10 +1559,20 @@ pub(crate) async fn reconcile_partition_before_delete(
             };
             let prev_match = prev_part.as_mut().map(|(ph, p)| (*ph, p));
             let mut out: BTreeMap<(String, String), RecoveredAttempt> = BTreeMap::new();
-            scan_partition_transition_totals(&mut part, prev_match, hour, &mut out)?;
+            scan_partition_transition_totals(&mut part, prev_match, hour, false, &mut out)?;
             if hour < Timestamp::UNIX_EPOCH {
                 let next_h = super::partition::hour_end(&hour);
-                if store.path_for(&next_h).try_exists()? {
+                if let Some(mut next_part) = store.open(&next_h, false)? {
+                    // Also reconcile the following partition against `hour` so any reverse
+                    // `not_kept` deduction on `hour` (when `next_h` holds a kept copy) is applied
+                    // in `core.db` before `hour` is unlinked.
+                    scan_partition_transition_totals(
+                        &mut next_part,
+                        Some((hour, &mut part)),
+                        next_h,
+                        false,
+                        &mut out,
+                    )?;
                     for rec in out.values_mut() {
                         rec.last_hour = rec.last_hour.max(next_h);
                     }
@@ -1555,9 +1645,12 @@ pub(crate) async fn reconcile_transition_only_totals(
                     prev = (hour < Timestamp::UNIX_EPOCH).then_some((hour, part));
                     continue;
                 }
+                let prev_skipped = prev_h.is_some_and(|ph| unreadable_hours.contains(&ph));
                 let prev_match =
                     prev_h.and_then(|ph| prev.as_mut().and_then(|(h, p)| (*h == ph).then_some((*h, p))));
-                if let Err(e) = scan_partition_transition_totals(&mut part, prev_match, hour, &mut out) {
+                if let Err(e) =
+                    scan_partition_transition_totals(&mut part, prev_match, hour, prev_skipped, &mut out)
+                {
                     tracing::warn!(
                         hour = %super::partition::hour_key(&hour),
                         error = %format!("{e:#}"),
@@ -3093,6 +3186,7 @@ pub async fn run_pending(state: &AppState) -> Result<usize> {
                 &store,
                 &w.edge_id,
                 std::slice::from_ref(&w.attempt_id),
+                None,
             )
             .await
             {
@@ -7132,6 +7226,232 @@ mod tests {
             changed,
             (false, true),
             "window_snapshot_unchanged must detect concurrent transition_counts_json changes"
+        );
+    }
+
+    #[tokio::test]
+    async fn inflight_pins_replay_exemption_and_pre_delete_reverse_and_skipped_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = crate::db::DbOptions::core(dir.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let db = crate::db::Db::open(opts).unwrap();
+        let store = super::super::LogStore::new(&dir.path().join("logs"));
+        let t_old = "1970-01-01T00:10:00.000000Z";
+        let t_cutoff = "1970-01-01T05:00:00.000000Z";
+        let neg2 = "-000002-12-31T23:00:00.000000Z";
+        let neg1 = "-000001-12-31T22:00:00.000000Z";
+        let mid = "feedface01234567";
+        let m_body = serde_json::json!({
+            "schema": 1,
+            "id": mid,
+            "published_at": t_old,
+            "pub_seq": 1,
+            "config_id": "cfg-inflight",
+            "bundles": {},
+            "verdict_sets": {},
+            "edge": {"id": "e1", "name": "e1"}
+        })
+        .to_string();
+        db.write(move |c| {
+            c.execute(
+                "INSERT INTO edges(id, name, key_sha256, platform, settings_json, created_at)
+                 VALUES ('e1', 'e1', 'fp1', 'debian', '{}', ?1)",
+                [t_old],
+            )?;
+            c.execute(
+                "INSERT INTO edge_manifests(manifest_id, edge_id, pub_seq, published_at, body_json)
+                 VALUES (?1, 'e1', 1, ?2, ?3)",
+                params![mid, t_old, m_body],
+            )?;
+            c.execute(
+                "INSERT INTO activation_windows(
+                     edge_id, attempt_id, boot, kind, target_object_id, start_seq, started_at,
+                     closed_at, first_query_at, last_query_at, status, dirty
+                 ) VALUES ('e1', 'a-pin', 'b1', 'attempt', ?1, 1, ?2, ?2, ?2, ?2, 'checked', 0)",
+                params![mid, t_old],
+            )?;
+            c.execute(
+                "INSERT INTO activation_windows(
+                     edge_id, attempt_id, boot, kind, start_seq, started_at, closed_at,
+                     first_query_at, last_query_at, status, dirty
+                 ) VALUES ('e1', 'a-rev', 'b1', 'attempt', 2, ?1, ?2, ?2, ?1, 'pending', 1)",
+                params![neg2, neg1],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
+        // T2: Without an in-flight guard, the old checked window is not pinned; with an active
+        // guard, `pinned_revisions` keeps its manifest/config pinned.
+        let unpinned = db
+            .read(move |c| Ok::<_, anyhow::Error>(pinned_revisions(c, t_cutoff)?))
+            .await
+            .unwrap();
+        assert!(!unpinned.manifests.contains(mid));
+        let guard_pin = begin_inflight_attempts(
+            "e1",
+            BTreeMap::from([("a-pin".into(), (t_old.into(), t_cutoff.into()))]),
+        );
+        let pinned = db
+            .read(move |c| Ok::<_, anyhow::Error>(pinned_revisions(c, t_cutoff)?))
+            .await
+            .unwrap();
+        assert!(pinned.manifests.contains(mid));
+        drop(guard_pin);
+
+        // T8: Replay (`exempt_inflight = None`) must NOT clear a reversed window while ingest holds
+        // an active guard; ingest (`Some(&guard.attempt_ids())`) exempts only its own guard.
+        let mut guard_rev = begin_inflight_attempts(
+            "e1",
+            BTreeMap::from([("a-rev".into(), (neg2.into(), neg1.into()))]),
+        );
+        let _ = repair_legacy_reversed_attempts(&db, &store, "e1", &["a-rev".into()], None)
+            .await
+            .unwrap();
+        let still_rev: (String, String) = db
+            .read(|c| {
+                Ok::<_, anyhow::Error>(c.query_row(
+                    "SELECT first_query_at, last_query_at FROM activation_windows
+                     WHERE edge_id = 'e1' AND attempt_id = 'a-rev'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(still_rev, (neg1.to_string(), neg2.to_string()));
+        let self_aids = guard_rev.attempt_ids();
+        let _ = repair_legacy_reversed_attempts(&db, &store, "e1", &["a-rev".into()], Some(&self_aids))
+            .await
+            .unwrap();
+        guard_rev.mark_committed();
+        drop(guard_rev);
+        let cleared: (String, String) = db
+            .read(|c| {
+                Ok::<_, anyhow::Error>(c.query_row(
+                    "SELECT first_query_at, last_query_at FROM activation_windows
+                     WHERE edge_id = 'e1' AND attempt_id = 'a-rev'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(cleared, (neg2.to_string(), neg1.to_string()));
+
+        // T9 & T10: T23 has `not_kept = 1` (seq 1) and T00 has `kept = 1` (same seq 1).
+        // First (T10): with corrupt T22 on disk, `reconcile_transition_only_totals` skips T23 and
+        // suppresses T23's reverse override during T00's scan while still publishing T00 = (1, 0).
+        let h22: Timestamp = "1969-12-31T22:00:00Z".parse().unwrap();
+        let h23: Timestamp = "1969-12-31T23:00:00Z".parse().unwrap();
+        let h00: Timestamp = "1970-01-01T00:00:00Z".parse().unwrap();
+        {
+            let p23 = store.open(&h23, true).unwrap().unwrap();
+            p23.conn
+                .execute(
+                    "INSERT INTO transition_only_seen(edge_id, boot, seq, attempt_id, kept)
+                     VALUES ('e1', 'b1', 1, 'a-rev', 0)",
+                    [],
+                )
+                .unwrap();
+            p23.conn
+                .execute(
+                    "INSERT INTO transition_only_totals(edge_id, attempt_id, kept, not_kept)
+                     VALUES ('e1', 'a-rev', 2, 1)",
+                    [],
+                )
+                .unwrap();
+            let p00 = store.open(&h00, true).unwrap().unwrap();
+            p00.conn
+                .execute(
+                    "INSERT INTO transition_only_seen(edge_id, boot, seq, attempt_id, kept)
+                     VALUES ('e1', 'b1', 1, 'a-rev', 1)",
+                    [],
+                )
+                .unwrap();
+            p00.conn
+                .execute(
+                    "INSERT INTO transition_only_totals(edge_id, attempt_id, kept, not_kept)
+                     VALUES ('e1', 'a-rev', 1, 0)",
+                    [],
+                )
+                .unwrap();
+        }
+        let p22_path = store.path_for(&h22);
+        std::fs::write(&p22_path, b"corrupt-t22").unwrap();
+        let out_t10 = reconcile_transition_only_totals(&db, &store).await.unwrap();
+        assert!(out_t10.unreadable_hours.contains(&h22));
+        assert!(out_t10.unreadable_hours.contains(&h23));
+        let (k10, nk10): (i64, i64) = db
+            .read(|c| {
+                Ok::<_, anyhow::Error>(c.query_row(
+                    "SELECT transition_only_count, transition_only_not_kept FROM activation_windows
+                     WHERE edge_id = 'e1' AND attempt_id = 'a-rev'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            (k10, nk10),
+            (1, 0),
+            "T10: skipped T23's unverified kept count must NOT be published via T00 reverse override"
+        );
+        std::fs::remove_file(&p22_path).unwrap();
+
+        // Now test T9 on a clean attempt `a-pin`: T23 has `(0, 1)` (seq 5 not_kept), T00 has
+        // `(1, 0)` (seq 5 kept). `reconcile_partition_before_delete(h23)` must apply T00's reverse
+        // deduction to T23 in `core.db` so counts are `(1, 0)`, never `(1, 1)`.
+        {
+            let p23 = store.open(&h23, false).unwrap().unwrap();
+            p23.conn
+                .execute(
+                    "INSERT INTO transition_only_seen(edge_id, boot, seq, attempt_id, kept)
+                     VALUES ('e1', 'b1', 5, 'a-pin', 0)",
+                    [],
+                )
+                .unwrap();
+            p23.conn
+                .execute(
+                    "INSERT INTO transition_only_totals(edge_id, attempt_id, kept, not_kept)
+                     VALUES ('e1', 'a-pin', 0, 1)",
+                    [],
+                )
+                .unwrap();
+            let p00 = store.open(&h00, false).unwrap().unwrap();
+            p00.conn
+                .execute(
+                    "INSERT INTO transition_only_seen(edge_id, boot, seq, attempt_id, kept)
+                     VALUES ('e1', 'b1', 5, 'a-pin', 1)",
+                    [],
+                )
+                .unwrap();
+            p00.conn
+                .execute(
+                    "INSERT INTO transition_only_totals(edge_id, attempt_id, kept, not_kept)
+                     VALUES ('e1', 'a-pin', 1, 0)",
+                    [],
+                )
+                .unwrap();
+        }
+        reconcile_partition_before_delete(&db, &store, h23).await.unwrap();
+        let (k9, nk9): (i64, i64) = db
+            .read(|c| {
+                Ok::<_, anyhow::Error>(c.query_row(
+                    "SELECT transition_only_count, transition_only_not_kept FROM activation_windows
+                     WHERE edge_id = 'e1' AND attempt_id = 'a-pin'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            (k9, nk9),
+            (1, 0),
+            "T9: reconcile_partition_before_delete must apply following T00 reverse deduction before T23 unlink"
         );
     }
 }

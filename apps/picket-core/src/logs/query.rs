@@ -1847,6 +1847,24 @@ fn agg_table() -> Result<Connection> {
     Ok(tmp)
 }
 
+/// Returns SQL comparison operators `(lo_op, hi_op)` for half-open `[from, to)` when stored `ts`
+/// strings are microsecond-formatted (`util::ts` truncates sub-microsecond nanoseconds): a non-zero
+/// sub-microsecond lower bound requires strict `>` and a non-zero sub-microsecond upper bound
+/// requires inclusive `<=`, matching [`Filter::normalize_ts_bounds`].
+fn fast_ts_bounds(from: Timestamp, to: Timestamp) -> (&'static str, &'static str) {
+    let lo_op = if from.subsec_nanosecond().rem_euclid(1_000) != 0 {
+        ">"
+    } else {
+        ">="
+    };
+    let hi_op = if to.subsec_nanosecond().rem_euclid(1_000) != 0 {
+        "<="
+    } else {
+        "<"
+    };
+    (lo_op, hi_op)
+}
+
 /// Runs the count (selecting `(key, count, bundle)`) on one partition of the scope and merges it
 /// into `tmp`'s `agg`.
 fn aggregate_into(
@@ -1857,7 +1875,8 @@ fn aggregate_into(
     key_expr: &str,
     extra: &[&dyn rusqlite::ToSql],
 ) -> Result<()> {
-    let mut clause = format!("WHERE ts >= ?1 AND ts < ?2 {sql_where}");
+    let (lo_op, hi_op) = fast_ts_bounds(scope.from, scope.to);
+    let mut clause = format!("WHERE ts {lo_op} ?1 AND ts {hi_op} ?2 {sql_where}");
     let mut args: Vec<&dyn rusqlite::ToSql> = Vec::new();
     let from = crate::util::ts(&scope.from);
     let to = crate::util::ts(&scope.to);
@@ -2143,9 +2162,10 @@ pub fn devices(
     let mut clause = String::from("WHERE 1");
     let mut args: Vec<String> = Vec::new();
     if let (Some(a), Some(b)) = (f.from, f.to) {
+        let (lo_op, hi_op) = fast_ts_bounds(a, b);
         args.push(crate::util::ts(&a));
         args.push(crate::util::ts(&b));
-        clause.push_str(" AND ts >= ?1 AND ts < ?2");
+        clause.push_str(&format!(" AND ts {lo_op} ?1 AND ts {hi_op} ?2"));
     }
     if let Some(e) = &f.edge {
         args.push(e.clone());
@@ -2740,7 +2760,8 @@ fn summary_scan_partition_fast(
     val: &str,
     acc: &mut SummaryAcc,
 ) -> Result<()> {
-    let mut clause = format!("WHERE ts >= ?1 AND ts < ?2 {cond}");
+    let (lo_op, hi_op) = fast_ts_bounds(scope.from, scope.to);
+    let mut clause = format!("WHERE ts {lo_op} ?1 AND ts {hi_op} ?2 {cond}");
     let from = crate::util::ts(&scope.from);
     let to = crate::util::ts(&scope.to);
     let mut args: Vec<&dyn rusqlite::ToSql> = vec![&from, &to, &val];
@@ -3089,13 +3110,14 @@ fn trial_partition_rows(
             row_limit,
         );
     }
+    let (lo_op, hi_op) = fast_ts_bounds(scope.from, scope.to);
     let from = crate::util::ts(&scope.from);
     let to = crate::util::ts(&scope.to);
     let mut args: Vec<&dyn rusqlite::ToSql> = vec![&from, &to, &profile, &bundle];
-    let mut filter = String::from(
+    let mut filter = format!(
         " FROM would_blocks w
          JOIN events e ON e.edge_id = w.edge_id AND e.boot = w.boot AND e.seq = w.seq
-         WHERE e.ts >= ?1 AND e.ts < ?2 AND e.profile = ?3 AND w.bundle_id = ?4",
+         WHERE e.ts {lo_op} ?1 AND e.ts {hi_op} ?2 AND e.profile = ?3 AND w.bundle_id = ?4"
     );
     if let Some(e) = &scope.edge {
         args.push(e);
@@ -5070,6 +5092,71 @@ mod legacy_overlap_tests {
         assert_eq!(tr.total, 1);
         assert_eq!(tr.names.len(), 1);
         assert_eq!(tr.names[0].name, "b.example");
+
+        // Post-epoch fast scans must preserve sub-microsecond bounds: an event at `.500000Z` is
+        // included when `to = .500000100Z` and excluded when `to = .500000Z` or `from = .500000100Z`.
+        let post_h: Timestamp = "2026-01-01T10:00:00Z".parse().unwrap();
+        let post_ts = "2026-01-01T10:00:00.500000Z";
+        {
+            let pp = store.open(&post_h, true).unwrap().unwrap();
+            pp.conn
+                .execute(
+                    "INSERT INTO events(edge_id, boot, seq, ts, profile, qname, qtype, rcode, decision, device, client_ip)
+                     VALUES ('e1', 'b1', 10, ?1, 'p1', 'subus.example', 'A', 'NOERROR', 'block', 'dev-sub', '10.0.0.9')",
+                    [post_ts],
+                )
+                .unwrap();
+            pp.conn
+                .execute(
+                    "INSERT INTO would_blocks(edge_id, boot, seq, bundle_id, head_id, stage)
+                     VALUES ('e1', 'b1', 10, 'tb', 'h1', 'query')",
+                    [],
+                )
+                .unwrap();
+        }
+        let sub_to: Timestamp = "2026-01-01T10:00:00.500000100Z".parse().unwrap();
+        let exact_to: Timestamp = post_ts.parse().unwrap();
+        let sc_inc = Scope {
+            from: post_h,
+            to: sub_to,
+            step_s: 60,
+            edge: None,
+        };
+        assert_eq!(top(&store, "blocked", &sc_inc, 10).unwrap().items.len(), 1);
+        assert_eq!(
+            summary_with_truncation(&store, &Subject::Profile("p1".into()), &sc_inc, Vec::new())
+                .unwrap()
+                .0
+                .queries,
+            1
+        );
+        assert_eq!(
+            trial_results(&store, "p1", "tb", &sc_inc, None, None)
+                .unwrap()
+                .total,
+            1
+        );
+
+        let sc_exc = Scope {
+            from: post_h,
+            to: exact_to,
+            step_s: 60,
+            edge: None,
+        };
+        assert_eq!(top(&store, "blocked", &sc_exc, 10).unwrap().items.len(), 0);
+        assert_eq!(
+            summary_with_truncation(&store, &Subject::Profile("p1".into()), &sc_exc, Vec::new())
+                .unwrap()
+                .0
+                .queries,
+            0
+        );
+        assert_eq!(
+            trial_results(&store, "p1", "tb", &sc_exc, None, None)
+                .unwrap()
+                .total,
+            0
+        );
     }
 
     #[test]

@@ -150,10 +150,10 @@ type PartitionFn = Box<dyn FnOnce(Option<&mut Partition>) + Send>;
 
 enum Job {
     Store(StoreJob, oneshot::Sender<Result<StoreOutcome, StoreError>>),
-    Delete(Timestamp, oneshot::Sender<anyhow::Result<()>>),
+    Delete(Timestamp, Option<u64>, oneshot::Sender<anyhow::Result<()>>),
     Exec(Timestamp, PartitionFn),
     Delivery(Timestamp, PartitionFn),
-    Barrier(oneshot::Sender<()>),
+    Barrier(Option<Timestamp>, oneshot::Sender<u64>),
 }
 
 /// The handle to the writer thread.
@@ -201,6 +201,7 @@ impl LogWriter {
             .spawn(move || {
                 let mut open: VecDeque<Open> = VecDeque::new();
                 let mut deferred = None;
+                let mut hour_transition_gen: HashMap<Timestamp, u64> = HashMap::new();
                 loop {
                     // Only one optional chunk can be in flight. Service normal work
                     // first, including jobs that arrived after the optional chunk.
@@ -216,30 +217,47 @@ impl LogWriter {
                     }
                     match job {
                         Job::Store(j, reply) => {
+                            let h = j.hour;
+                            let has_t_only = j.rows.iter().any(|r| r.transition_only);
                             let r =
                                 std::panic::catch_unwind(AssertUnwindSafe(|| store_job(&s2, &mut open, j)))
                                     .unwrap_or_else(|_| {
                                         Err(StoreError::System("the log writer panicked".into()))
                                     });
+                            if has_t_only {
+                                let g = hour_transition_gen.entry(h).or_insert(0);
+                                *g = g.wrapping_add(1);
+                            }
                             #[expect(
                                 clippy::let_underscore_must_use,
                                 reason = "best-effort channel send; receiver may have dropped"
                             )]
                             let _ = reply.send(r);
                         }
-                        Job::Delete(hour, reply) => {
-                            let res = match persist_overlap_before_delete(&s2, &mut open, hour) {
-                                Ok(()) => {
-                                    open.retain(|o| o.hour != hour);
-                                    s2.delete(&hour)
-                                }
-                                Err(e) => {
-                                    tracing::warn!(
-                                        hour = %hour,
-                                        error = %format!("{e:#}"),
-                                        "cannot persist pre-epoch overlap deductions; deferring partition delete"
-                                    );
-                                    Err(e)
+                        Job::Delete(hour, expected_gen, reply) => {
+                            let cur_gen = hour_transition_gen.get(&hour).copied().unwrap_or(0);
+                            let res = if expected_gen.is_some_and(|g| g != cur_gen) {
+                                Err(anyhow::anyhow!(
+                                    "partition received a transition-only write after pre-delete reconciliation"
+                                ))
+                            } else {
+                                match persist_overlap_before_delete(&s2, &mut open, hour) {
+                                    Ok(()) => {
+                                        open.retain(|o| o.hour != hour);
+                                        let del = s2.delete(&hour);
+                                        if del.is_ok() {
+                                            hour_transition_gen.remove(&hour);
+                                        }
+                                        del
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            hour = %hour,
+                                            error = %format!("{e:#}"),
+                                            "cannot persist pre-epoch overlap deductions; deferring partition delete"
+                                        );
+                                        Err(e)
+                                    }
                                 }
                             };
                             #[expect(
@@ -251,15 +269,18 @@ impl LogWriter {
                         Job::Exec(hour, f) | Job::Delivery(hour, f) => {
                             run_partition_job(&s2, &mut open, hour, f);
                         }
-                        Job::Barrier(reply) => {
+                        Job::Barrier(hour, reply) => {
                             if let Some(Job::Delivery(dh, df)) = deferred.take() {
                                 run_partition_job(&s2, &mut open, dh, df);
                             }
+                            let cur_gen = hour
+                                .and_then(|h| hour_transition_gen.get(&h).copied())
+                                .unwrap_or(0);
                             #[expect(
                                 clippy::let_underscore_must_use,
                                 reason = "best-effort barrier reply; caller may have dropped"
                             )]
-                            let _ = reply.send(());
+                            let _ = reply.send(cur_gen);
                         }
                     }
                 }
@@ -275,7 +296,20 @@ impl LogWriter {
     pub(crate) async fn flush(&self) -> Result<(), StoreError> {
         let (tx, rx) = oneshot::channel();
         self.tx
-            .send(Job::Barrier(tx))
+            .send(Job::Barrier(None, tx))
+            .await
+            .map_err(|_| StoreError::System("the log writer is stopped".into()))?;
+        rx.await
+            .map(|_| ())
+            .map_err(|_| StoreError::System("the log writer stopped before barrier".into()))
+    }
+
+    /// FIFO barrier returning `hour`'s transition-only write generation so retention can verify no
+    /// late transition-only store modified `hour` between pre-delete reconciliation and unlink.
+    pub(crate) async fn flush_hour_gen(&self, hour: Timestamp) -> Result<u64, StoreError> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(Job::Barrier(Some(hour), tx))
             .await
             .map_err(|_| StoreError::System("the log writer is stopped".into()))?;
         rx.await
@@ -347,9 +381,19 @@ impl LogWriter {
 
     /// Deletes a whole partition (retention), closing it first.
     pub async fn delete(&self, hour: Timestamp) -> anyhow::Result<()> {
+        self.delete_checked(hour, None).await
+    }
+
+    /// Deletes a partition only if its transition-only write generation still matches
+    /// `expected_gen`, preventing unlinking a late store that arrived after pre-delete reconcile.
+    pub(crate) async fn delete_if_unchanged(&self, hour: Timestamp, expected_gen: u64) -> anyhow::Result<()> {
+        self.delete_checked(hour, Some(expected_gen)).await
+    }
+
+    async fn delete_checked(&self, hour: Timestamp, expected_gen: Option<u64>) -> anyhow::Result<()> {
         let (tx, rx) = oneshot::channel();
         self.tx
-            .send(Job::Delete(hour, tx))
+            .send(Job::Delete(hour, expected_gen, tx))
             .await
             .map_err(|_| anyhow::anyhow!("the log writer stopped"))?;
         rx.await.map_err(|_| anyhow::anyhow!("the log writer stopped"))?
@@ -1271,6 +1315,10 @@ fn recover_legacy_neighbour_totals(
         None
     };
     let mut cur_ref = cur_cached.or(cur_opened.as_mut());
+    // If the preceding-neighbor overlap check already failed and withheld `hour`'s bucket, do NOT
+    // re-publish an authoritative override for `cur_key` from the following-neighbor pass while
+    // `hour`'s preceding overlap remains unverified.
+    let cur_withheld = out.overlap_incomplete;
     for (edge, aid) in attempts {
         let raw_opt = part
             .conn
@@ -1316,7 +1364,7 @@ fn recover_legacy_neighbour_totals(
                 return Ok(());
             }
         };
-        if let Some(cur_eff) = cur_override {
+        if !cur_withheld && let Some(cur_eff) = cur_override {
             if let Some(cur_counts) = out.totals.get_mut(*aid) {
                 *cur_counts = cur_eff;
             }
@@ -1412,15 +1460,40 @@ fn partition_event_dup_traced(
         .map_err(sys)
 }
 
+fn scan_canonical_dups(
+    canonical: &Partition,
+    rows: &[EventRow],
+    indices: &[usize],
+    dups: &mut HashMap<usize, bool>,
+) -> Result<Vec<usize>, StoreError> {
+    let has_trace = canonical.has_column("events", "trace_json");
+    let has_t_seen = canonical.has_table("transition_only_seen");
+    let has_t_only = canonical.has_table(super::partition::TRANSITION_ONLY);
+    let mut unresolved = Vec::new();
+    for &i in indices {
+        let row = &rows[i];
+        if row.transition_only {
+            if partition_has_transition_dup(canonical, has_t_seen, has_t_only, row)? {
+                dups.insert(i, false);
+            } else {
+                unresolved.push(i);
+            }
+        } else if let Some(traced) = partition_event_dup_traced(canonical, has_trace, row)? {
+            dups.insert(i, traced);
+        } else {
+            unresolved.push(i);
+        }
+    }
+    Ok(unresolved)
+}
+
 fn scan_legacy_partition_dups(
     p: &Partition,
-    canonical: Option<&Partition>,
     rows: &[EventRow],
     indices: &[usize],
     dups: &mut HashMap<usize, bool>,
 ) -> Result<(), StoreError> {
     let has_trace = p.has_column("events", "trace_json");
-    let canonical_has_trace = canonical.is_some_and(|cp| cp.has_column("events", "trace_json"));
     let has_t_seen = p.has_table("transition_only_seen");
     let has_t_only = p.has_table(super::partition::TRANSITION_ONLY);
     for &i in indices {
@@ -1429,11 +1502,6 @@ fn scan_legacy_partition_dups(
             if partition_has_transition_dup(p, has_t_seen, has_t_only, row)? {
                 dups.insert(i, false);
             }
-        } else if let Some(cp) = canonical
-            && let Some(traced) = partition_event_dup_traced(cp, canonical_has_trace, row)?
-        {
-            // Canonical partition already holds this key: report its trace-retention status.
-            dups.insert(i, traced);
         } else if let Some(traced) = partition_event_dup_traced(p, has_trace, row)? {
             dups.insert(i, traced);
         }
@@ -1442,9 +1510,9 @@ fn scan_legacy_partition_dups(
 }
 
 /// Checks whether a pre-epoch final-second row could already have been stored in the next hourly
-/// partition by the old writer. Look up its original primary key in
-/// that legacy neighbour partition, returning `row_index -> traced` so unpinned retries deduplicate
-/// cleanly without inserting a second copy or creating an empty partition file.
+/// partition by the old writer. Resolves canonical hits first so a retry of a key already in
+/// `job.hour` does not fail if the legacy neighbour file is unreadable, and opens the legacy
+/// neighbour only for unresolved keys without creating an empty partition file.
 fn open_cached_or_disk<'a>(
     store: &LogStore,
     open: &'a VecDeque<Open>,
@@ -1479,17 +1547,25 @@ fn legacy_neighbour_duplicates(
     if by_legacy.is_empty() {
         return Ok(HashMap::new());
     }
-    // Check an already-existing canonical partition without creating an empty file so retries
-    // report the canonical copy's trace status when both copies exist.
+    // Check an already-existing canonical partition first (without creating an empty file) so
+    // retries already durable in `job.hour` report canonical trace status and never touch a
+    // potentially unreadable legacy neighbour.
     let (canon_cached, canon_opened) = open_cached_or_disk(store, open, job.hour)?;
     let canonical = canon_cached.or(canon_opened.as_ref());
     let mut dups = HashMap::new();
     for (legacy_hour, indices) in by_legacy {
+        let remaining = match canonical {
+            Some(cp) => scan_canonical_dups(cp, &job.rows, &indices, &mut dups)?,
+            None => indices,
+        };
+        if remaining.is_empty() {
+            continue;
+        }
         let (leg_cached, leg_opened) = open_cached_or_disk(store, open, legacy_hour)?;
         let Some(part) = leg_cached.or(leg_opened.as_ref()) else {
             continue;
         };
-        scan_legacy_partition_dups(part, canonical, &job.rows, &indices, &mut dups)?;
+        scan_legacy_partition_dups(part, &job.rows, &remaining, &mut dups)?;
     }
     Ok(dups)
 }
@@ -1622,7 +1698,7 @@ mod tests {
             .await
             .unwrap();
         let (barrier_tx, mut barrier_rx) = oneshot::channel();
-        writer.tx.send(Job::Barrier(barrier_tx)).await.unwrap();
+        writer.tx.send(Job::Barrier(None, barrier_tx)).await.unwrap();
         release_exec.send(()).unwrap();
         delivery_started_rx.recv().unwrap();
         assert!(
@@ -1630,7 +1706,7 @@ mod tests {
             "FIFO flush barrier must stay pending while earlier deferred Delivery is still running"
         );
         release_delivery.send(()).unwrap();
-        barrier_rx.await.unwrap();
+        let _ = barrier_rx.await.unwrap();
     }
 
     #[tokio::test]
@@ -1752,6 +1828,141 @@ mod tests {
             Some(&(2, 0)),
             "all-duplicate retry must recover uncached T23 durable totals (2, 0): {out:?}"
         );
+
+        // T13: If T00 becomes unreadable while T23 already holds canonical key 1, retrying key 1
+        // must resolve against T23 without failing on T00!
+        let p00_path = writer.store().path_for(&h00);
+        std::fs::write(&p00_path, b"corrupt-t00-bytes").unwrap();
+        let row_ord = EventRow {
+            edge_id: "e1".into(),
+            boot: "b1".into(),
+            seq: 99,
+            ts: "1969-12-31T23:59:59.500000Z".into(),
+            versions_json: "{}".into(),
+            versions_blake3: String::new(),
+            listener: "dns".into(),
+            proto: "udp".into(),
+            client_ip: "127.0.0.1".into(),
+            device: None,
+            profile: None,
+            qname: "canon.example".into(),
+            qtype: "A".into(),
+            rcode: "NOERROR".into(),
+            decision: "allow".into(),
+            step: None,
+            bundle: None,
+            rule_key: None,
+            match_kind: None,
+            stage: None,
+            block_id: None,
+            reason_json: None,
+            answers_json: "[]".into(),
+            targets_json: "[]".into(),
+            truncated: false,
+            response: None,
+            tc: false,
+            answer_id: None,
+            received_at: None,
+            age_s: None,
+            client_do: false,
+            cname_json: "[]".into(),
+            lookups_json: "[]".into(),
+            cold_unchecked_json: None,
+            upstream_json: None,
+            fw_json: None,
+            timings_json: "{}".into(),
+            trace_json: Some("{\"steps\":[]}".into()),
+            edns_json: None,
+            selected: None,
+            attempt_id: None,
+            publication_id: None,
+            temp_allowed: false,
+            transition_only: false,
+        };
+        {
+            let p23 = writer.store().open(&h23, false).unwrap().unwrap();
+            p23.conn
+                .execute(
+                    "INSERT INTO events(edge_id, boot, seq, ts, qname, qtype, rcode, decision, trace_json)
+                     VALUES ('e1', 'b1', 99, '1969-12-31T23:59:59.500000Z', 'canon.example', 'A', 'NOERROR', 'allow', '{\"steps\":[]}')",
+                    [],
+                )
+                .unwrap();
+        }
+        let out_canon = writer
+            .write(StoreJob {
+                hour: h23,
+                rows: vec![row_ord],
+                answers: Arc::new(HashMap::new()),
+                room: HashMap::new(),
+            })
+            .await
+            .expect("canonical duplicate in T23 must resolve without failing on unreadable T00");
+        assert_eq!(out_canon.duplicates, 1);
+        assert_eq!(out_canon.retained_traces, vec![0]);
+
+        // T6: delete_if_unchanged must refuse to unlink if a late transition-only write bumped gen.
+        let gen_before = writer.flush_hour_gen(h23).await.unwrap();
+        let row_t = EventRow {
+            edge_id: "e1".into(),
+            boot: "b1".into(),
+            seq: 1,
+            ts: "1969-12-31T23:59:59.500000Z".into(),
+            versions_json: "{}".into(),
+            versions_blake3: String::new(),
+            listener: "dns".into(),
+            proto: "udp".into(),
+            client_ip: "127.0.0.1".into(),
+            device: None,
+            profile: None,
+            qname: "dup.example".into(),
+            qtype: "A".into(),
+            rcode: "NOERROR".into(),
+            decision: "allow".into(),
+            step: None,
+            bundle: None,
+            rule_key: None,
+            match_kind: None,
+            stage: None,
+            block_id: None,
+            reason_json: None,
+            answers_json: "[]".into(),
+            targets_json: "[]".into(),
+            truncated: false,
+            response: None,
+            tc: false,
+            answer_id: None,
+            received_at: None,
+            age_s: None,
+            client_do: false,
+            cname_json: "[]".into(),
+            lookups_json: "[]".into(),
+            cold_unchecked_json: None,
+            upstream_json: None,
+            fw_json: None,
+            timings_json: "{}".into(),
+            trace_json: None,
+            edns_json: None,
+            selected: None,
+            attempt_id: Some("a1".into()),
+            publication_id: None,
+            temp_allowed: false,
+            transition_only: true,
+        };
+        let _ = writer
+            .write(StoreJob {
+                hour: h23,
+                rows: vec![row_t],
+                answers: Arc::new(HashMap::new()),
+                room: HashMap::new(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            writer.delete_if_unchanged(h23, gen_before).await.is_err(),
+            "stale pre-delete write generation must defer unlink after late transition-only store"
+        );
+        assert!(writer.store().path_for(&h23).exists());
     }
 
     #[test]

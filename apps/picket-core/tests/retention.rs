@@ -5323,6 +5323,49 @@ async fn pre_epoch_overlap_deduction_survives_retention_reopen_and_subsequent_wr
             clock: picket_core::clock::Clock::with_time(Some(ManualTime::starting_at(retention_now))).into(),
             settings: c_del.state.settings(),
         };
+        // T14: Inject a `core.db` count-write failure before the first deletion-first step and
+        // verify T23 stays on disk available for retry until the fault clears.
+        c_del
+            .state
+            .db
+            .write({
+                let sql = format!(
+                    "CREATE TRIGGER refuse_del_counts_win BEFORE UPDATE ON activation_windows
+                     WHEN NEW.attempt_id = '{aid}'
+                     BEGIN SELECT RAISE(ABORT, 'inject core.db count write failure'); END;
+                     CREATE TRIGGER refuse_del_counts_bounds BEFORE INSERT ON activation_query_bounds
+                     WHEN NEW.attempt_id = '{aid}'
+                     BEGIN SELECT RAISE(ABORT, 'inject core.db bounds write failure'); END;"
+                );
+                move |c| {
+                    c.execute_batch(&sql)?;
+                    Ok::<_, anyhow::Error>(())
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            LogRetention::of(&c_del.state).step(&cx_del).await.unwrap(),
+            Step::Done
+        );
+        {
+            let store_del = c_del.state.logs.writer().store().clone();
+            assert!(
+                store_del.open(&h_23, false).unwrap().is_some(),
+                "failed pre-delete core.db count write must leave 1969-12-31T23.db on disk for retry"
+            );
+        }
+        c_del
+            .state
+            .db
+            .write(|c| {
+                c.execute_batch(
+                    "DROP TRIGGER refuse_del_counts_win; DROP TRIGGER refuse_del_counts_bounds;",
+                )?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
         assert_eq!(
             LogRetention::of(&c_del.state).step(&cx_del).await.unwrap(),
             Step::Done

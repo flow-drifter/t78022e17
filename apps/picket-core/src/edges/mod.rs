@@ -350,122 +350,9 @@ impl crate::retention::RetentionHook for EdgesRetention {
                     current.extend(p.envelope.as_ref().map(|e| e.id.clone()));
                 }
             }
-            let configs = self
+            let (configs, expiry_raced) = self
                 .db
-                .write(move |c| {
-                    let tx = c.transaction()?;
-                    // Expire activation windows once both their boundary (`closed_at`, or
-                    // `started_at` for an open window whose close event was lost) and their newest
-                    // retained query record have passed `query_logs` retention (#153 §4). Also
-                    // check `first_query_at` so unmigrated rows whose negative-year query bounds
-                    // were reversed by earlier lexical min/max keep live pins until expired, and
-                    // skip any attempt with an in-flight ingest batch not yet committed to core.db.
-                    let inflight_json = serde_json::to_string(&crate::logs::transition_check::inflight_attempts())
-                        .unwrap_or_else(|_| "[]".into());
-                    if let Some((year, rest)) = crate::blobs::parse_negative_year_ts(&cutoff) {
-                        let win_sql = format!(
-                            "DELETE FROM activation_windows
-                             WHERE {} AND {} AND (first_query_at IS NULL OR {}) AND NOT {}
-                               AND NOT EXISTS (
-                                   SELECT 1 FROM json_each(?3) j
-                                   WHERE json_extract(j.value, '$[0]') = edge_id
-                                     AND json_extract(j.value, '$[1]') = attempt_id
-                               )",
-                            crate::blobs::negative_year_before_sql("coalesce(closed_at, started_at)", "?1", "?2"),
-                            crate::blobs::negative_year_before_sql("coalesce(last_query_at, started_at)", "?1", "?2"),
-                            crate::blobs::negative_year_before_sql("first_query_at", "?1", "?2"),
-                            crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
-                        );
-                        tx.prepare_cached(&win_sql)?.execute(params![year, rest, inflight_json])?;
-                        let bounds_sql = format!(
-                            "DELETE FROM activation_query_bounds
-                             WHERE {} AND {} AND NOT {}
-                               AND NOT EXISTS (
-                                   SELECT 1 FROM json_each(?3) j
-                                   WHERE json_extract(j.value, '$[0]') = edge_id
-                                     AND json_extract(j.value, '$[1]') = attempt_id
-                               )",
-                            crate::blobs::negative_year_before_sql("last_query_at", "?1", "?2"),
-                            crate::blobs::negative_year_before_sql("first_query_at", "?1", "?2"),
-                            crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
-                        );
-                        tx.prepare_cached(&bounds_sql)?.execute(params![year, rest, inflight_json])?;
-                    } else {
-                        // Keep every unresolved reversed negative-year candidate intact at any
-                        // non-negative cutoff (including >= UNIX_EPOCH) until repair completes.
-                        let win_sql = format!(
-                            "DELETE FROM activation_windows
-                             WHERE coalesce(closed_at, started_at) < ?1
-                               AND coalesce(last_query_at, started_at) < ?1
-                               AND (first_query_at IS NULL OR first_query_at < ?1)
-                               AND NOT {}
-                               AND NOT EXISTS (
-                                   SELECT 1 FROM json_each(?2) j
-                                   WHERE json_extract(j.value, '$[0]') = edge_id
-                                     AND json_extract(j.value, '$[1]') = attempt_id
-                               )",
-                            crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
-                        );
-                        tx.prepare_cached(&win_sql)?.execute(params![cutoff, inflight_json])?;
-                        let bounds_sql = format!(
-                            "DELETE FROM activation_query_bounds
-                             WHERE last_query_at < ?1 AND first_query_at < ?1 AND NOT {}
-                               AND NOT EXISTS (
-                                   SELECT 1 FROM json_each(?2) j
-                                   WHERE json_extract(j.value, '$[0]') = edge_id
-                                     AND json_extract(j.value, '$[1]') = attempt_id
-                               )",
-                            crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
-                        );
-                        tx.prepare_cached(&bounds_sql)?.execute(params![cutoff, inflight_json])?;
-                    }
-                    // Pin manifests and configs referenced by open/pending activation windows
-                    // (pins release once a closed window reaches `checked`; a late record arriving
-                    // after an old non-current revision has aged past `cutoff` marks the window
-                    // `unavailable` rather than raising a false alert).
-                    let pinned = crate::logs::transition_check::pinned_revisions(&tx, &cutoff)?;
-                    current.extend(pinned.manifests);
-                    current.extend(pinned.configs);
-                    let current = serde_json::to_string(&current).unwrap_or_else(|_| "[]".into());
-                    let mut n = tx.execute(
-                        "DELETE FROM edge_configs WHERE config_id IN (
-                           SELECT cf.config_id FROM edge_configs cf
-                           WHERE coalesce(cf.last_used_at, cf.published_at) < ?1
-                             AND NOT EXISTS (SELECT 1 FROM edge_pins p WHERE p.kind = 'config' AND p.id = cf.config_id)
-                             AND cf.config_id NOT IN (SELECT value FROM json_each(?2))
-                           LIMIT 5000)",
-                        params![cutoff, current],
-                    )?;
-                    // An envelope holds secret values (sealed): kept no longer than an edge may
-                    // still fetch it or report it.
-                    n += tx.execute(
-                        "DELETE FROM edge_envelopes WHERE envelope_id IN (
-                           SELECT ev.envelope_id FROM edge_envelopes ev
-                           WHERE coalesce(ev.last_used_at, ev.created_at) < ?1
-                             AND NOT EXISTS (SELECT 1 FROM edge_pins p WHERE p.kind = 'secrets' AND p.id = ev.envelope_id)
-                             AND ev.envelope_id NOT IN (SELECT value FROM json_each(?2))
-                           LIMIT 5000)",
-                        params![cutoff, current],
-                    )?;
-                    // Manifests: each edge's newest (served after a restart) and last served
-                    // (what its `fetched` names), and those served while a pin of the edge is
-                    // outstanding (`releases::offered_versions` reads their offers).
-                    n += tx.execute(
-                        "DELETE FROM edge_manifests WHERE manifest_id IN (
-                           SELECT m.manifest_id FROM edge_manifests m
-                           WHERE m.published_at < ?1
-                             AND m.manifest_id NOT IN (SELECT value FROM json_each(?2))
-                             AND m.pub_seq < (SELECT max(x.pub_seq) FROM edge_manifests x WHERE x.edge_id = m.edge_id)
-                             AND coalesce(m.served_seq, -1) < coalesce(
-                               (SELECT max(x.served_seq) FROM edge_manifests x WHERE x.edge_id = m.edge_id), -1)
-                             AND coalesce(m.served_seq, -1) < coalesce(
-                               (SELECT min(p.served_seq) FROM edge_pins p WHERE p.edge_id = m.edge_id), 9223372036854775807)
-                           LIMIT 5000)",
-                        params![cutoff, current],
-                    )?;
-                    tx.commit()?;
-                    Ok::<_, anyhow::Error>(n)
-                })
+                .write(move |c| run_edges_expiry_tx(c, &cutoff, &current))
                 .await?;
             // Boots past the window and the margin that no event or kept example names, the next
             // chunk after the cursor (`edge_boots_superseded` holds the key columns too, so the
@@ -560,7 +447,7 @@ impl crate::retention::RetentionHook for EdgesRetention {
             // A full chunk may have more after it, whatever was deleted; boots kept for their
             // records are looked at again next pass (they age out with their partitions). While
             // only configs remain, the walk stays finished rather than start over.
-            let more = configs >= 5000 || full || repair_more;
+            let more = configs >= 5000 || full || repair_more || expiry_raced;
             if let Ok(mut g) = self.cursor.lock() {
                 *g = match next {
                     Some(k) => BootWalk::After(k),
@@ -575,6 +462,158 @@ impl crate::retention::RetentionHook for EdgesRetention {
             })
         })
     }
+}
+
+fn delete_expired_windows_in(
+    tx: &rusqlite::Transaction<'_>,
+    cutoff: &str,
+    inflight_json: &str,
+) -> rusqlite::Result<Vec<(String, String)>> {
+    let mut deleted = Vec::new();
+    if let Some((year, rest)) = crate::blobs::parse_negative_year_ts(cutoff) {
+        let win_sql = format!(
+            "DELETE FROM activation_windows
+             WHERE {} AND {} AND (first_query_at IS NULL OR {}) AND NOT {}
+               AND NOT EXISTS (
+                   SELECT 1 FROM json_each(?3) j
+                   WHERE json_extract(j.value, '$[0]') = edge_id
+                     AND json_extract(j.value, '$[1]') = attempt_id
+               )
+             RETURNING edge_id, attempt_id",
+            crate::blobs::negative_year_before_sql("coalesce(closed_at, started_at)", "?1", "?2"),
+            crate::blobs::negative_year_before_sql("coalesce(last_query_at, started_at)", "?1", "?2"),
+            crate::blobs::negative_year_before_sql("first_query_at", "?1", "?2"),
+            crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
+        );
+        for row in tx
+            .prepare_cached(&win_sql)?
+            .query_map(params![year, rest, inflight_json], |r| Ok((r.get(0)?, r.get(1)?)))?
+        {
+            deleted.push(row?);
+        }
+        let bounds_sql = format!(
+            "DELETE FROM activation_query_bounds
+             WHERE {} AND {} AND NOT {}
+               AND NOT EXISTS (
+                   SELECT 1 FROM json_each(?3) j
+                   WHERE json_extract(j.value, '$[0]') = edge_id
+                     AND json_extract(j.value, '$[1]') = attempt_id
+               )
+             RETURNING edge_id, attempt_id",
+            crate::blobs::negative_year_before_sql("last_query_at", "?1", "?2"),
+            crate::blobs::negative_year_before_sql("first_query_at", "?1", "?2"),
+            crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
+        );
+        for row in tx
+            .prepare_cached(&bounds_sql)?
+            .query_map(params![year, rest, inflight_json], |r| Ok((r.get(0)?, r.get(1)?)))?
+        {
+            deleted.push(row?);
+        }
+    } else {
+        // Keep every unresolved reversed negative-year candidate intact at any non-negative cutoff
+        // (including >= UNIX_EPOCH) until repair completes.
+        let win_sql = format!(
+            "DELETE FROM activation_windows
+             WHERE coalesce(closed_at, started_at) < ?1
+               AND coalesce(last_query_at, started_at) < ?1
+               AND (first_query_at IS NULL OR first_query_at < ?1)
+               AND NOT {}
+               AND NOT EXISTS (
+                   SELECT 1 FROM json_each(?2) j
+                   WHERE json_extract(j.value, '$[0]') = edge_id
+                     AND json_extract(j.value, '$[1]') = attempt_id
+               )
+             RETURNING edge_id, attempt_id",
+            crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
+        );
+        for row in tx
+            .prepare_cached(&win_sql)?
+            .query_map(params![cutoff, inflight_json], |r| Ok((r.get(0)?, r.get(1)?)))?
+        {
+            deleted.push(row?);
+        }
+        let bounds_sql = format!(
+            "DELETE FROM activation_query_bounds
+             WHERE last_query_at < ?1 AND first_query_at < ?1 AND NOT {}
+               AND NOT EXISTS (
+                   SELECT 1 FROM json_each(?2) j
+                   WHERE json_extract(j.value, '$[0]') = edge_id
+                     AND json_extract(j.value, '$[1]') = attempt_id
+               )
+             RETURNING edge_id, attempt_id",
+            crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
+        );
+        for row in tx
+            .prepare_cached(&bounds_sql)?
+            .query_map(params![cutoff, inflight_json], |r| Ok((r.get(0)?, r.get(1)?)))?
+        {
+            deleted.push(row?);
+        }
+    }
+    Ok(deleted)
+}
+
+fn run_edges_expiry_tx(
+    c: &mut rusqlite::Connection,
+    cutoff: &str,
+    base_current: &[String],
+) -> anyhow::Result<(usize, bool)> {
+    const MAX_ATTEMPTS: usize = 4;
+    for _ in 0..MAX_ATTEMPTS {
+        let _expiry_guard = crate::logs::transition_check::begin_expiry_tx();
+        let inflight = crate::logs::transition_check::inflight_attempts();
+        let inflight_set: std::collections::HashSet<(String, String)> = inflight.iter().cloned().collect();
+        let inflight_json = serde_json::to_string(&inflight).unwrap_or_else(|_| "[]".into());
+        let tx = c.transaction()?;
+        let deleted_attempts = delete_expired_windows_in(&tx, cutoff, &inflight_json)?;
+        // Pin manifests and configs referenced by open/pending/reversed/in-flight activation windows.
+        let pinned = crate::logs::transition_check::pinned_revisions(&tx, cutoff)?;
+        let mut current = base_current.to_vec();
+        current.extend(pinned.manifests);
+        current.extend(pinned.configs);
+        let current_json = serde_json::to_string(&current).unwrap_or_else(|_| "[]".into());
+        let mut n = tx.execute(
+            "DELETE FROM edge_configs WHERE config_id IN (
+               SELECT cf.config_id FROM edge_configs cf
+               WHERE coalesce(cf.last_used_at, cf.published_at) < ?1
+                 AND NOT EXISTS (SELECT 1 FROM edge_pins p WHERE p.kind = 'config' AND p.id = cf.config_id)
+                 AND cf.config_id NOT IN (SELECT value FROM json_each(?2))
+               LIMIT 5000)",
+            params![cutoff, current_json],
+        )?;
+        n += tx.execute(
+            "DELETE FROM edge_envelopes WHERE envelope_id IN (
+               SELECT ev.envelope_id FROM edge_envelopes ev
+               WHERE coalesce(ev.last_used_at, ev.created_at) < ?1
+                 AND NOT EXISTS (SELECT 1 FROM edge_pins p WHERE p.kind = 'secrets' AND p.id = ev.envelope_id)
+                 AND ev.envelope_id NOT IN (SELECT value FROM json_each(?2))
+               LIMIT 5000)",
+            params![cutoff, current_json],
+        )?;
+        n += tx.execute(
+            "DELETE FROM edge_manifests WHERE manifest_id IN (
+               SELECT m.manifest_id FROM edge_manifests m
+               WHERE m.published_at < ?1
+                 AND m.manifest_id NOT IN (SELECT value FROM json_each(?2))
+                 AND m.pub_seq < (SELECT max(x.pub_seq) FROM edge_manifests x WHERE x.edge_id = m.edge_id)
+                 AND coalesce(m.served_seq, -1) < coalesce(
+                   (SELECT max(x.served_seq) FROM edge_manifests x WHERE x.edge_id = m.edge_id), -1)
+                 AND coalesce(m.served_seq, -1) < coalesce(
+                   (SELECT min(p.served_seq) FROM edge_pins p WHERE p.edge_id = m.edge_id), 9223372036854775807)
+               LIMIT 5000)",
+            params![cutoff, current_json],
+        )?;
+        // Roll back and re-snapshot if a new ingest batch registered after `inflight` collided
+        // with any deleted window or could pin a deleted revision before `store_others` commits.
+        if crate::logs::transition_check::expiry_tx_raced(&deleted_attempts, &inflight_set, n > 0) {
+            drop(tx);
+            continue;
+        }
+        tx.commit()?;
+        return Ok((n, false));
+    }
+    Ok((0, true))
 }
 
 /// Checks and canonicalises a `SHA256:…` fingerprint.

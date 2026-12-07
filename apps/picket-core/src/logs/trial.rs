@@ -162,11 +162,12 @@ pub fn coverage_rows(
 }
 
 /// Counts `trial_pending` rows in an extended pre-epoch legacy neighbour partition whose event
-/// belongs to `profile` and has a timestamp within `[from, to)` (excluding copies shadowed by the
-/// canonical partition).
+/// belongs to `profile` (and `edge_filter`, when set) and has a timestamp within `[from, to)`
+/// (excluding copies shadowed by the canonical partition).
 pub fn extra_pending_in_range(
     store: &super::LogStore,
     profile: &str,
+    edge_filter: Option<&str>,
     extra: Option<&(jiff::Timestamp, Vec<i64>)>,
     from: jiff::Timestamp,
     to: jiff::Timestamp,
@@ -196,6 +197,9 @@ pub fn extra_pending_in_range(
         else {
             continue;
         };
+        if edge_filter.is_some_and(|e| e != edge) {
+            continue;
+        }
         if let Some(parsed) = crate::util::parse_stored_ts(&ts)
             && parsed >= from
             && parsed < to
@@ -964,15 +968,23 @@ mod tests {
         let to: jiff::Timestamp = "1969-12-31T23:59:59.900000Z".parse().unwrap();
         let extra = (h00, vec![row_a, row_b]);
         assert_eq!(
-            extra_pending_in_range(&store, "prof-a", Some(&extra), from, to).unwrap(),
+            extra_pending_in_range(&store, "prof-a", None, Some(&extra), from, to).unwrap(),
             1
         );
         assert_eq!(
-            extra_pending_in_range(&store, "prof-b", Some(&extra), from, to).unwrap(),
+            extra_pending_in_range(&store, "prof-a", Some("e1"), Some(&extra), from, to).unwrap(),
             1
         );
         assert_eq!(
-            extra_pending_in_range(&store, "prof-c", Some(&extra), from, to).unwrap(),
+            extra_pending_in_range(&store, "prof-a", Some("e2"), Some(&extra), from, to).unwrap(),
+            0
+        );
+        assert_eq!(
+            extra_pending_in_range(&store, "prof-b", None, Some(&extra), from, to).unwrap(),
+            1
+        );
+        assert_eq!(
+            extra_pending_in_range(&store, "prof-c", None, Some(&extra), from, to).unwrap(),
             0
         );
     }
