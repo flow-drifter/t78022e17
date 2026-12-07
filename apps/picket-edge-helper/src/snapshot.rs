@@ -1469,12 +1469,15 @@ mod tests {
             2,
             "must stop after clamped retry exhausts budget without sending batch 2"
         );
+        // Earlier confirmed 64-entry chunks in the retry survive (`BATCH - 64` restored); only
+        // the final timed-out 64-entry chunk and unsent batch 2 fail (`64 + BATCH`).
+        let chunk = crate::ipset::BATCH;
         assert_eq!(
             rep,
             RestoreReport {
-                restored: 0,
+                restored: BATCH - chunk,
                 skipped: 0,
-                failed: 2 * BATCH,
+                failed: chunk + BATCH,
                 clock_earlier: false,
             }
         );
