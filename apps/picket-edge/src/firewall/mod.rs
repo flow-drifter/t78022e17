@@ -9826,7 +9826,10 @@ mod tests {
                 sh.upsert(k, 0, Some(now + 1800), owner, now);
             }
             sh.reserve(owner, SetId::P4);
-            assert_eq!(sh.share_of(owner, SetId::P4) + sh.pending_of(owner, SetId::P4), SHARE);
+            assert_eq!(
+                sh.share_of(owner, SetId::P4) + sh.pending_of(owner, SetId::P4),
+                SHARE
+            );
         }
 
         // Hold `share_blocked` on an OS thread while starting `grant_allow_checked`: the grant
