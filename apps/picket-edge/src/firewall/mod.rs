@@ -607,6 +607,39 @@ pub(crate) fn is_disputed(mac: &Mac) -> bool {
 /// Room `last_seen` keeps spare for the query path's sightings ([`FwClient::observe`]).
 const SIGHTING_ROOM: usize = 256;
 
+/// The owner recorded for each address ([`FwClient::addr_owner`]), each with the order it was
+/// recorded in. Bounded as the neighbour table is: at the bound the older half of the records
+/// goes, so the newest ones (a dispute's watch side among them) stay (#129).
+#[derive(Clone, Default)]
+struct OwnerRecords {
+    map: HashMap<IpAddr, (Mac, u64)>,
+    next: u64,
+}
+
+impl OwnerRecords {
+    fn get(&self, ip: &IpAddr) -> Option<&Mac> {
+        self.map.get(ip).map(|(mac, _)| mac)
+    }
+
+    /// Records `mac` as `ip`'s owner, the newest record; returns the owner it replaces.
+    fn insert(&mut self, ip: IpAddr, mac: Mac) -> Option<Mac> {
+        if self.map.len() >= crate::neighbours::MAX_ADDRESSES && !self.map.contains_key(&ip) {
+            let mut ats: Vec<u64> = self.map.values().map(|&(_, at)| at).collect();
+            let half = ats.len() / 2;
+            let (_, floor, _) = ats.select_nth_unstable(half);
+            let floor = *floor;
+            self.map.retain(|_, &mut (_, at)| at >= floor);
+        }
+        self.next += 1;
+        self.map.insert(ip, (mac, self.next)).map(|(old, _)| old)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
 /// Ops queued while the shadow map's lock is held, so their order in the fast queue follows the
 /// map's changes (edge-firewall.md §3 "only ever extend": an older expiry never lands after a
 /// newer one), and each `ensure` the queue takes leaves its tag on the key's entry
@@ -872,8 +905,8 @@ pub struct FwClient {
     /// The owner the neighbour watch last recorded for each address: a recorded owner that
     /// differs from the table's is a move maintenance hasn't handled yet, so the new owner
     /// mustn't adopt the address's unowned entries. Locked last (after the shadow map and
-    /// `inflight`), and never with `last_seen`.
-    addr_owner: Mutex<HashMap<IpAddr, Mac>>,
+    /// `inflight`), and never with `last_seen`. Grants and accepted acks record owners too.
+    addr_owner: Mutex<OwnerRecords>,
     /// The device each address was last seen with, kept while the address is out of the
     /// neighbour table ([`Self::owner_mac`]): what the watch records, and every owner a lookup
     /// found in the table (a move the watch missed is then still known), each with the
@@ -1071,7 +1104,7 @@ impl FwClient {
             releasing: AtomicBool::new(false),
             down_since: AtomicU64::new(0),
             full_event: Mutex::new(HashMap::new()),
-            addr_owner: Mutex::new(HashMap::new()),
+            addr_owner: Mutex::new(OwnerRecords::default()),
             last_seen: Mutex::new(HashMap::with_capacity(SIGHTING_ROOM)),
             sightings: AtomicU64::new(0),
             #[cfg(test)]
@@ -2546,8 +2579,8 @@ impl FwClient {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for ip in keys.iter().filter_map(|k| k.src) {
-            if self.neighbours.mac_of(&ip) == Some(mac) {
-                owners.entry(ip).or_insert(mac);
+            if self.neighbours.mac_of(&ip) == Some(mac) && owners.get(&ip).is_none() {
+                owners.insert(ip, mac);
             }
         }
     }
@@ -3384,9 +3417,6 @@ impl FwClient {
             let owner = owner_of(&owner_text);
             let adopt = {
                 let mut g = self.addr_owner.lock().unwrap_or_else(|p| p.into_inner());
-                if g.len() > crate::neighbours::MAX_ADDRESSES && !g.contains_key(&ip) {
-                    g.clear();
-                }
                 recorded.is_none() && g.insert(ip, mac).is_none_or(|old| old == mac)
             };
             let moved_allows: Vec<crate::allows::StoredAllow> =
@@ -3456,7 +3486,7 @@ impl FwClient {
         let mut changed: HashMap<IpAddr, Mac> = map
             .by_ip
             .iter()
-            .filter(|(ip, mac)| known.get(*ip) != Some(*mac))
+            .filter(|(ip, mac)| known.get(ip) != Some(*mac))
             .map(|(ip, mac)| (*ip, *mac))
             .collect();
         let sh = self.shadow();
@@ -6838,6 +6868,53 @@ mod tests {
                 "{who} granted a disputed address"
             );
         }
+    }
+
+    /// The watch's record keeps its newer half at its bound (#129): a dispute recorded after
+    /// most of the other records stays disputed when newer records push the map past its
+    /// bound, rather than the stale last sighting being taken as the owner.
+    #[tokio::test]
+    async fn a_dispute_survives_the_watch_records_bound() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let (a, b, m) = (
+            [0x02, 0, 0, 0, 0, 1],
+            [0x02, 0, 0, 0, 0, 2],
+            [0x02, 0, 0, 0, 0, 9],
+        );
+        let x: IpAddr = "192.168.1.50".parse().unwrap();
+        let max = crate::neighbours::MAX_ADDRESSES as u32;
+        let other = |i: u32| IpAddr::from((0x0a00_0000 | i).to_be_bytes());
+        // Older records of other addresses, nearly at the bound.
+        for i in 0..max - 10 {
+            c.addr_owner.lock().unwrap().insert(other(i), m);
+        }
+        // x moves from a to b and leaves the table; the watch hears of the move only then, and
+        // x's departure is pushed out by others'.
+        c.neighbours.replace(&[(x, a)]);
+        assert_eq!(c.owner_mac(&x), Some(a));
+        c.neighbours.replace(&[(x, b)]);
+        c.neighbours.replace(&[]);
+        c.neighbour_event(NeighbourEvent::Gained { mac: b, ip: x });
+        for i in 0..=max {
+            c.neighbours.apply(&[
+                crate::neighbours::Change::Upsert { ip: other(i), mac: m },
+                crate::neighbours::Change::Remove { ip: other(i) },
+            ]);
+        }
+        assert!(c.owner_mac(&x).is_some_and(|o| is_disputed(&o)));
+        // Newer records push the map past its bound.
+        for i in max - 10..max + 10 {
+            c.addr_owner.lock().unwrap().insert(other(i), m);
+        }
+        let len = c.addr_owner.lock().unwrap().len();
+        assert!(len <= max as usize, "{len}");
+        assert_eq!(c.addr_owner.lock().unwrap().get(&x), Some(&b));
+        assert!(
+            c.owner_mac(&x).is_some_and(|o| is_disputed(&o)),
+            "x is still disputed"
+        );
     }
 
     /// An ack refused under a dispute takes only its own answer's expiry: another device's
