@@ -1486,6 +1486,7 @@ verify_list_files_against_rows() { # snapshot-dir validated-rows
 
 capture_recovery_backup_manifest_for_id() { # target-id snapshots-dir out-copy display-arg [allow-manifest-only]
 	fbi_target_id="$1"; fbi_snaps_dir="$2"; fbi_out="$3"; fbi_display="$4"; fbi_allow_manifest_only="${5:-1}"
+	backup_manifest_used_unverified=0
 	if is_hex_len "$fbi_target_id" 16 && [ ! -e "$fbi_snaps_dir/$fbi_target_id" ] && [ ! -L "$fbi_snaps_dir/$fbi_target_id" ]; then
 		if ! list_safe_dir_entries "$fbi_snaps_dir" ".hold.$fbi_target_id.*"; then
 			err "could not list $fbi_snaps_dir"
@@ -1555,7 +1556,11 @@ capture_recovery_backup_manifest_for_id() { # target-id snapshots-dir out-copy d
 			EOF
 		fi
 		rm -f -- "$fbi_try_copy"
-		if [ "$fbi_verified_found" -eq 1 ] || [ "$fbi_fallback_saved" -eq 1 ]; then
+		if [ "$fbi_verified_found" -eq 1 ]; then
+			backup_manifest_used_unverified=0
+			return 0
+		elif [ "$fbi_fallback_saved" -eq 1 ]; then
+			backup_manifest_used_unverified=1
 			return 0
 		fi
 	fi
@@ -2269,6 +2274,12 @@ clear_staging_vars() {
 	staging=""
 	staging_name=""
 	staging_dir_id=""
+}
+
+clear_pinned_stage_vars() {
+	stage_root_id=""
+	stage_snaps_id=""
+	stage_snaps_display=""
 }
 
 # Serializes destination verification, interruption-safe installation/repair, `current` selection,
@@ -3159,7 +3170,14 @@ reproduce() { # manifest
 	rep_promoted_id=""
 	rep_recovered_id=""
 	rep_required_id=""
+	rep_required_out_root_id=""
 	rep_recover_lock=""
+	rep_out_root_abs=""
+	rep_out_root_id=""
+	if [ -d "$dir" ] && canon_dir_to "$dir"; then
+		rep_out_root_abs="$canon_dir"
+		rep_out_root_id=$(stat_id "$rep_out_root_abs" || true)
+	fi
 	if [ ! -e "$rep_arg" ]; then
 		find_snapshots_lock_dir_to "$rep_dir_arg" || exit 1
 		rep_recover_lock="$found_lock_dir"
@@ -3167,9 +3185,10 @@ reproduce() { # manifest
 			dirname_to "$rep_recover_lock" || exit 1
 			rep_recover_root="$path_dir"
 			rep_same_cache=0
-			if [ -d "$dir" ] && canon_dir_to "$dir"; then
-				rep_out_canon="$canon_dir"
-				if canon_dir_to "$rep_recover_root" && [ "$canon_dir" = "$rep_out_canon" ]; then
+			if [ -n "$rep_out_root_id" ] && [ -n "$rep_out_root_abs" ] && canon_dir_to "$rep_recover_root"; then
+				rep_recover_root_id=$(stat_id "$canon_dir" || true)
+				if [ "$canon_dir" = "$rep_out_root_abs" ] && [ -n "$rep_recover_root_id" ] &&
+					[ "$rep_recover_root_id" = "$rep_out_root_id" ]; then
 					rep_same_cache=1
 				fi
 			fi
@@ -3219,8 +3238,7 @@ reproduce() { # manifest
 			clear_current_tmp_vars
 			reset_cand_lock_chain
 			reset_enclosing_lock_vars
-			stage_root_id=""
-			stage_snaps_id=""
+			clear_pinned_stage_vars
 			captured_manifest=""
 			captured_manifest_id=""
 			lock_and_resolve_dir "$rep_lookup_dir" || exit 1
@@ -3232,14 +3250,16 @@ reproduce() { # manifest
 				exit 1
 			}
 			rep_status=0
+			rep_pin_root_id=""
+			backup_manifest_used_unverified=0
 			if [ -n "$locked_snapshots_dir" ]; then
 				rep_allow_manifest_only=0
-				if [ -d "$dir" ] && canon_dir_to "$dir"; then
-					rep_sub_out_canon="$canon_dir"
-					if dirname_to "$locked_snapshots_dir" && canon_dir_to "$path_dir" &&
-						[ "$canon_dir" = "$rep_sub_out_canon" ]; then
-						rep_allow_manifest_only=1
-					fi
+				if [ -n "$rep_out_root_id" ] && [ -n "$rep_out_root_abs" ] &&
+					[ -n "${locked_snapshots_parent_id:-}" ] &&
+					[ "$rep_out_root_id" = "$locked_snapshots_parent_id" ] &&
+					[ "$(stat_id ".." || true)" = "$locked_snapshots_parent_id" ] &&
+					[ "$(stat_id "$rep_out_root_abs" || true)" = "$rep_out_root_id" ]; then
+					rep_allow_manifest_only=1
 				fi
 				if [ -n "$rep_required_id" ]; then
 					if [ -d "./$rep_required_id" ] && [ ! -L "./$rep_required_id" ]; then
@@ -3268,6 +3288,16 @@ reproduce() { # manifest
 				else
 					capture_recovery_backup_manifest_anchored "$locked_missing_kind" "$rep_arg_base" "$rep_sub_manifest" "$rep_arg" "$rep_allow_manifest_only" || rep_status=$?
 				fi
+				if [ "$rep_status" -eq 0 ] && [ "$backup_manifest_used_unverified" -eq 1 ]; then
+					if [ "$rep_allow_manifest_only" -ne 1 ] ||
+						[ "$(stat_id ".." || true)" != "$locked_snapshots_parent_id" ] ||
+						[ "$(stat_id "$rep_out_root_abs" || true)" != "$rep_out_root_id" ]; then
+						err "output cache root changed during manifest-only backup capture: $dir"
+						rep_status=1
+					else
+						rep_pin_root_id="$locked_snapshots_parent_id"
+					fi
+				fi
 				release_reader_locks
 			else
 				capture_and_validate_manifest "$locked_resolved_dir/$rep_arg_base" 1 "$rep_required_id" "$rep_sub_manifest" "$rep_arg" || rep_status=$?
@@ -3276,9 +3306,11 @@ reproduce() { # manifest
 				rm -f -- "$rep_sub_manifest"
 				exit "$rep_status"
 			fi
-			printf '%sx' "$rep_sub_manifest"
+			printf '%s\t%sx' "$rep_pin_root_id" "$rep_sub_manifest"
 		) || exit 1
-		captured_manifest="${rep_captured_path%x}"
+		rep_required_out_root_id="${rep_captured_path%%"$tab"*}"
+		rep_captured_rest="${rep_captured_path#*"$tab"}"
+		captured_manifest="${rep_captured_rest%x}"
 		captured_manifest_id=$(stat_id "$captured_manifest" || true)
 		trap cleanup_work EXIT
 		validate_manifest_snapshot "$captured_manifest" "$rep_arg" 1 "$rep_required_id" || exit 1
@@ -3286,6 +3318,9 @@ reproduce() { # manifest
 	rep_expected_id="$validated_manifest_id"
 	rep_manifest_rows="$validated_rows"
 	stage
+	if [ -n "$rep_required_out_root_id" ] && [ "${stage_root_id:-}" != "$rep_required_out_root_id" ]; then
+		die "output cache root changed after manifest-only backup capture: $dir"
+	fi
 	(
 		enter_staging_dir_pinned "$stage_snaps_display" || exit 1
 		rep_moved=0

@@ -1232,7 +1232,7 @@ fn is_managed_snapshot_target(display_dir: &Path, held_lock: Option<&SharedLockC
                 .iter()
                 .any(|snaps| display_dir.starts_with(snaps) && display_dir != snaps)
         })
-        .unwrap_or(false)
+        .unwrap_or(true)
 }
 
 fn open_snapshot_with_mode_and_hooks(
@@ -13909,8 +13909,62 @@ fi
                 snaps_src.join(&bk_src).is_dir(),
                 "[{label}/{tag}] cross-cache reproduce consumed foreign source backup"
             );
+            assert_eq!(
+                std::fs::read_link(c_src.join("current")).unwrap(),
+                PathBuf::from(format!("snapshots/{}", ids[0])),
+                "[{label}/{tag}] cross-cache reproduce modified or removed foreign current symlink"
+            );
             assert!(!c_src.join("current").exists());
         }
+
+        // Relative `PICKET_TOP_LISTS_DIR` still recognizes the same cache for manifest-only
+        // backup rebuild when B is current and missing snapshot A has only a backup manifest.
+        let c_rel_parent = rig.tmp.path().join(format!("ack-rel-parent-{label}"));
+        let c_rel = c_rel_parent.join("cache");
+        for m in [&manifests[0], &manifests[1]] {
+            assert!(
+                rig.run_with_shell(
+                    shell_bin,
+                    &c_rel,
+                    Some(&rig.bin),
+                    &[],
+                    &["reproduce", m.to_str().unwrap()]
+                )
+                .status
+                .success()
+            );
+        }
+        let rel_snaps = c_rel.join("snapshots");
+        let rel_bk_old = rel_snaps
+            .join(format!(".replacing.{}.relmonly", ids[0]))
+            .join("old");
+        std::fs::create_dir_all(&rel_bk_old).unwrap();
+        std::fs::copy(
+            rel_snaps.join(&ids[0]).join(MANIFEST_NAME),
+            rel_bk_old.join(MANIFEST_NAME),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(rel_snaps.join(&ids[0])).unwrap();
+        let rel_out = rig
+            .spawn_with_shell(
+                shell_bin,
+                Path::new("cache"),
+                &rig.bin,
+                Some(&c_rel_parent),
+                &[],
+                &[
+                    "reproduce",
+                    &format!("cache/snapshots/{}/{MANIFEST_NAME}", ids[0]),
+                ],
+            )
+            .join()
+            .unwrap();
+        assert!(
+            rel_out.status.success(),
+            "[{label}] relative PICKET_TOP_LISTS_DIR failed manifest-only same-cache rebuild: {}",
+            String::from_utf8_lossy(&rel_out.stderr)
+        );
+        assert_rust_and_shell_verify_ok(rig, shell_bin, label, &c_rel.join("current"), &ids[0]);
 
         // Cross-cache reproduce refuses a manifest-only backup lacking verified list files.
         let c_monly_src = rig.tmp.path().join(format!("ack-crossmonly-src-{label}"));
@@ -13983,40 +14037,58 @@ fi
         assert!(rig.repro(&managed, &manifests[0]).status.success());
         let managed_snap = managed.join("snapshots").join(&ids[0]);
         std::fs::remove_file(managed_snap.join(MANIFEST_NAME)).unwrap();
-        assert!(
-            open_snapshot(&managed, true).is_err(),
-            "managed cache root with missing manifest fell back to unmanifested reads"
+        let assert_missing_manifest_err = |res: Result<OpenedSnapshot, String>, ctx: &str| {
+            let err = res
+                .err()
+                .unwrap_or_else(|| panic!("{ctx}: expected missing-manifest error"));
+            assert!(
+                err.contains("is missing in managed snapshot"),
+                "{ctx}: unexpected error: {err}"
+            );
+        };
+        assert_missing_manifest_err(open_snapshot(&managed, true), "managed cache root");
+        assert_missing_manifest_err(
+            open_snapshot(&managed.join("current"), false),
+            "managed current symlink",
         );
+        assert_missing_manifest_err(open_snapshot(&managed_snap, false), "direct managed snapshot");
+        let ver_err = verify_snapshot_checked(&managed_snap)
+            .expect_err("verify_snapshot_checked returned Ok(None) for managed snapshot missing manifest");
         assert!(
-            open_snapshot(&managed.join("current"), false).is_err(),
-            "managed current symlink with missing manifest fell back to unmanifested reads"
+            ver_err.contains("is missing in managed snapshot"),
+            "verify_snapshot_checked unexpected error: {ver_err}"
         );
-        assert!(
-            open_snapshot(&managed_snap, false).is_err(),
-            "direct managed snapshot with missing manifest fell back to unmanifested reads"
-        );
-        assert!(
-            verify_snapshot_checked(&managed_snap).is_err(),
-            "verify_snapshot_checked returned Ok(None) for managed snapshot missing manifest"
-        );
-        assert!(
-            open_snapshot_with_mode_and_hooks(&managed, true, false, |_, _| {}, || {}).is_err(),
-            "non-Unix lock mode skipped manifest check for managed snapshot"
+        assert_missing_manifest_err(
+            open_snapshot_with_mode_and_hooks(&managed, true, false, |_, _| {}, || {}),
+            "non-Unix lock mode",
         );
         // Even when a managed snapshot hosts a nested inner `snapshots/` directory (so the
-        // innermost lock is below `managed_snap`), missing `MANIFEST.tsv` must still fail closed.
+        // innermost lock is below `managed_snap`), missing `MANIFEST.tsv` must still fail closed
+        // specifically for the missing manifest (not an earlier anchoring error).
         std::fs::create_dir_all(managed_snap.join("snapshots")).unwrap();
-        assert!(
-            open_snapshot(&managed, true).is_err(),
-            "managed snapshot hosting nested snapshots/ skipped manifest verification"
+        assert_missing_manifest_err(
+            open_snapshot(&managed, true),
+            "managed snapshot hosting nested snapshots/",
         );
-        assert!(
-            open_snapshot(&managed_snap, false).is_err(),
-            "direct managed snapshot hosting nested snapshots/ skipped manifest verification"
+        assert_missing_manifest_err(
+            open_snapshot(&managed_snap, false),
+            "direct managed snapshot hosting nested snapshots/",
         );
-        assert!(
-            open_snapshot_with_mode_and_hooks(&managed, true, false, |_, _| {}, || {}).is_err(),
-            "non-Unix lock mode skipped manifest verification when managed snapshot hosts nested snapshots/"
+        assert_missing_manifest_err(
+            open_snapshot_with_mode_and_hooks(&managed, true, false, |_, _| {}, || {}),
+            "non-Unix lock mode when managed snapshot hosts nested snapshots/",
+        );
+        // Deeply nested managed cache (> MAX_MANAGED_LOCK_DEPTH) also fails closed for missing
+        // manifest in no-lock mode instead of falling back to unmanifested reads.
+        let mut deep = rig.tmp.path().join("deep-nolock");
+        for i in 0..=MAX_MANAGED_LOCK_DEPTH {
+            deep = deep.join("snapshots").join(format!("{i:016x}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("easylist.txt"), b"||deep.example^\n").unwrap();
+        assert_missing_manifest_err(
+            open_snapshot_with_mode_and_hooks(&deep, false, false, |_, _| {}, || {}),
+            "deeply nested managed snapshot in no-lock mode",
         );
         let flat = rig.tmp.path().join("flat-legacy-unmanifested");
         std::fs::create_dir_all(&flat).unwrap();
