@@ -4314,15 +4314,15 @@ fn static_sync_retains_swap_on_timeout_avoids_blind_restore_on_unknown_outcome_a
     assert_eq!(g2.b.members(sets::STATIC4).len(), STATIC_MAX as usize - 1);
 
     // Pass 2 (65,536 desired): `10.54.0.1/32` is still rejected and `10.54.0.0/24` restore times
-    // out again; `10.54.2.0/24` (covering both `/25`s) is definitively rejected so neither `/25`
-    // can be deleted; unrelated `10.55.0.1/32` MUST NOT consume the 1 reserved free slot!
+    // out again; NEITHER another replacement group (`10.54.2.0/24` overlapping both `/25`s) NOR
+    // unrelated `10.55.0.1/32` may consume the 1 reserved free slot!
     {
         let mut st = g2.b.st();
         // Call 0 (`pre_settle` for 10.54.0.1/32): Kernel(22); call 1 (`pre_settle` restore of
-        // 10.54.0.0/24): Timeout; call 2 (`run_initial_static_adds` for 10.54.2.0/24): Kernel(22).
+        // 10.54.0.0/24): Timeout. Neither `10.54.2.0/24` nor `10.55.0.1/32` may be submitted
+        // into the reserved slot.
         st.add_ctl_faults.push_back((0, IpsetError::Kernel(22)));
         st.add_ctl_faults.push_back((0, IpsetError::Timeout));
-        st.add_ctl_faults.push_back((0, IpsetError::Kernel(22)));
     }
     r2.always_reachable = filler3.clone();
     r2.always_reachable.push("10.54.0.1/32".into());
@@ -4332,12 +4332,16 @@ fn static_sync_retains_swap_on_timeout_avoids_blind_restore_on_unknown_outcome_a
     let m_res: std::collections::HashSet<_> =
         g2.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
     assert!(
+        !m_res.contains(&net("10.54.2.0/24")),
+        "other replacement groups must not consume the slot reserved for a pending swap restore"
+    );
+    assert!(
         !m_res.contains(&net("10.55.0.1/32")),
         "unrelated addition must not consume the slot reserved for a pending swap restore"
     );
 
-    // Pass 3: socket recovers (`10.54.0.1/32` and `10.54.2.0/24` still rejected) -> `10.54.0.0/24`
-    // restores into the preserved slot ahead of unrelated `10.55.0.1/32`.
+    // Pass 3: socket recovers (`10.54.0.1/32` and `10.54.2.0/24` rejected) -> `10.54.0.0/24`
+    // restores into the preserved slot ahead of both `10.54.2.0/24` and `10.55.0.1/32`.
     {
         let mut st = g2.b.st();
         // Call 0 (`pre_settle` for 10.54.0.1/32): Kernel(22); call 1 (`pre_settle` restore of
@@ -4392,5 +4396,208 @@ fn static_sync_retains_swap_on_timeout_avoids_blind_restore_on_unknown_outcome_a
     assert!(
         !m_fresh.contains(&net("10.56.0.0/24")),
         "fresh listing showing replacement present must drop pending restore without re-adding old CIDR"
+    );
+}
+
+#[test]
+fn full_set_swap_prefers_slot_freeing_consolidation_before_split() {
+    let mut g = unifi("filter-block-all-reject.rules");
+    // Full set: `10.0.0.0/24` (to split into 2 hosts) + `10.1.0.0/26`, `/27`, `/28` (to merge
+    // into `10.1.0.0/24`) + filler = STATIC_MAX.
+    let filler = fill_static4(4);
+    let mut r = lan();
+    r.always_reachable = filler.clone();
+    r.always_reachable.push("10.0.0.0/24".into());
+    r.always_reachable.push("10.1.0.0/26".into());
+    r.always_reachable.push("10.1.0.64/27".into());
+    r.always_reachable.push("10.1.0.96/28".into());
+    assert!(g.apply(&r).rules_ok);
+    assert_eq!(g.b.members(sets::STATIC4).len(), STATIC_MAX as usize);
+
+    g.b.st().ctl_log = Some(Vec::new());
+    r.always_reachable = filler;
+    r.always_reachable.push("10.0.0.1/32".into());
+    r.always_reachable.push("10.0.0.2/32".into());
+    r.always_reachable.push("10.1.0.0/24".into());
+    let resp = g.apply(&r);
+    assert!(resp.rules_ok && resp.pending.is_empty(), "{resp:?}");
+
+    let log = g.b.st().ctl_log.take().unwrap();
+    let mut del_10_0_before: Option<std::collections::HashSet<_>> = None;
+    let mut first_del: Option<picket_edge_helper::ipset::Elem> = None;
+    for entry in &log {
+        if let CtlLog::Del {
+            set, elems, before, ..
+        } = entry
+            && *set == sets::STATIC4
+        {
+            if first_del.is_none() {
+                first_del = elems.first().copied();
+            }
+            if elems.contains(&net("10.0.0.0/24")) {
+                del_10_0_before = Some(before.iter().copied().collect());
+            }
+        }
+    }
+    assert_ne!(
+        first_del,
+        Some(net("10.0.0.0/24")),
+        "must swap one of the 10.1.0.0 consolidation prefixes first, not 10.0.0.0/24"
+    );
+    let before = del_10_0_before.expect("10.0.0.0/24 must be deleted once both hosts are installed");
+    assert!(
+        before.contains(&net("10.0.0.1/32")) && before.contains(&net("10.0.0.2/32")),
+        "both 10.0.0.1/32 and 10.0.0.2/32 must be installed before deleting 10.0.0.0/24"
+    );
+}
+
+#[test]
+fn swap_retains_recovery_for_unknown_delete_partial_split_and_priority_refill_continuation() {
+    use picket_edge_helper::ipset::IpsetError;
+
+    let filler1 = fill_static4(1);
+
+    // 1. Unknown swap-delete outcome: kernel actually deletes `10.60.0.0/24`, but the helper sees
+    //    transport timeouts (`freed == 0 && !single.is_empty()`). Pass 2's fresh listing sees
+    //    `10.60.0.0/24` absent; when `10.60.0.1/32` is definitively rejected, helper restores
+    //    `10.60.0.0/24`!
+    let mut g1 = unifi("filter-block-all-reject.rules");
+    let mut r1 = lan();
+    r1.always_reachable = filler1.clone();
+    r1.always_reachable.push("10.60.0.0/24".into());
+    assert!(g1.apply(&r1).rules_ok);
+    {
+        let mut st = g1.b.st();
+        // Initial add hits full; swap delete attempt 1 & retry 2 fail with Timeout!
+        st.del_ctl_faults.push_back((0, IpsetError::Timeout));
+        st.del_ctl_faults.push_back((0, IpsetError::Timeout));
+        st.del_ctl_faults.push_back((0, IpsetError::Timeout));
+        st.del_ctl_faults.push_back((0, IpsetError::Timeout));
+    }
+    r1.always_reachable = filler1.clone();
+    r1.always_reachable.push("10.60.0.1/32".into());
+    assert!(!g1.apply(&r1).rules_ok);
+    // Simulate kernel having applied the delete despite lost ACK.
+    assert!(
+        g1.b.ipset_del_ctl(&[picket_edge_helper::backend::SetOp {
+            set: sets::STATIC4,
+            elem: net("10.60.0.0/24"),
+            timeout: None,
+        }])[0]
+            .is_ok()
+    );
+    // Pass 2: replacement `10.60.0.1/32` gets definitive Kernel(22) -> helper restores `10.60.0.0/24`.
+    g1.b.st().add_ctl_faults.push_back((0, IpsetError::Kernel(22)));
+    assert!(!g1.e.pass(Mode::Reassert).rules_ok);
+    let m1: std::collections::HashSet<_> =
+        g1.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
+    assert!(
+        m1.contains(&net("10.60.0.0/24")),
+        "unknown swap-delete outcome must retain old CIDR and restore it when replacement is rejected"
+    );
+
+    // 2. Partial 1-for-2 swap recovery: full set holds filler + `10.61.0.0/24` + two `/25`s
+    //    protected by a rejected `10.61.9.0/24` supernet in Pass 1. Swap deletes `10.61.0.0/24`
+    //    and installs `10.61.0.1/32`, leaving `10.61.0.2/32` pending (`set_full`). Pass 2 removes
+    //    the `/25`s to make room and definitively rejects `10.61.0.2/32` -> helper MUST restore
+    //    `10.61.0.0/24` to keep `10.61.0.2/32` covered!
+    let filler3 = fill_static4(3);
+    let mut g_part = unifi("filter-block-all-reject.rules");
+    let mut r_part = lan();
+    r_part.always_reachable = filler3.clone();
+    r_part.always_reachable.push("10.61.0.0/24".into());
+    r_part.always_reachable.push("10.61.9.0/25".into());
+    r_part.always_reachable.push("10.61.9.128/25".into());
+    assert!(g_part.apply(&r_part).rules_ok);
+    assert_eq!(g_part.b.members(sets::STATIC4).len(), STATIC_MAX as usize);
+    {
+        let mut st = g_part.b.st();
+        // Initial add has 3 entries (`10.61.0.1/32`, `10.61.0.2/32`, `10.61.9.0/24`).
+        // `10.61.9.0/24` is ranked FIRST (DirectUnlock for both `/25`s) -> reject index 0 with
+        // Kernel(22), leaving both `/25`s protected and indices 1..2 hitting real `set_full`!
+        st.add_ctl_faults.push_back((0, IpsetError::Kernel(22)));
+    }
+    r_part.always_reachable = filler3.clone();
+    r_part.always_reachable.push("10.61.0.1/32".into());
+    r_part.always_reachable.push("10.61.0.2/32".into());
+    r_part.always_reachable.push("10.61.9.0/24".into());
+    assert!(!g_part.apply(&r_part).rules_ok);
+    let m_p1: std::collections::HashSet<_> =
+        g_part.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
+    assert!(!m_p1.contains(&net("10.61.0.0/24")));
+    assert!(m_p1.contains(&net("10.61.0.1/32")));
+    assert!(!m_p1.contains(&net("10.61.0.2/32")));
+
+    // Pass 2: `10.61.9.0/24` succeeds (or `/25`s removed), freeing 1 slot, AND `10.61.0.2/32` is
+    // definitively rejected -> engine MUST restore `10.61.0.0/24`!
+    {
+        let mut st = g_part.b.st();
+        // Pre-settle tries `10.61.0.2/32` -> Kernel(22) (set still full before `/25`s are dropped,
+        // so immediate pre-settle restore gets set_full and stays reserved); then disjoint deletes
+        // free slots and `settle_pending_swap_restores` restores `10.61.0.0/24`!
+        st.add_ctl_faults.push_back((0, IpsetError::Kernel(22)));
+    }
+    r_part.always_reachable = filler3;
+    r_part.always_reachable.push("10.61.0.1/32".into());
+    r_part.always_reachable.push("10.61.0.2/32".into());
+    assert!(!g_part.apply(&r_part).rules_ok);
+    let m_p2: std::collections::HashSet<_> =
+        g_part.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
+    assert!(
+        m_p2.contains(&net("10.61.0.0/24")),
+        "partial 1-for-2 swap must retain old /24 and restore it if the second host is rejected"
+    );
+
+    // 3. Priority refill continuation: after a retained swap replacement is pending on a full set,
+    //    2 disjoint deletes free 2 slots (`dels_empty == true`) with 1 priority replacement + 1
+    //    unrelated add pending -> BOTH must install in the same pass!
+    let filler2b = fill_static4(2);
+    let mut g3 = unifi("filter-block-all-reject.rules");
+    let mut r3 = lan();
+    r3.always_reachable = filler2b.clone();
+    r3.always_reachable.push("10.62.0.0/24".into());
+    r3.always_reachable.push("10.62.9.1/32".into());
+    assert!(g3.apply(&r3).rules_ok);
+    // Pass 1: swap `10.62.0.0/24` -> `10.62.0.1/32`, times out on replacement so it stays retained
+    // while `10.62.9.1/32` stays in the set.
+    {
+        let mut st = g3.b.st();
+        st.add_ctl_faults.push_back((
+            1,
+            IpsetError::Kernel(picket_edge_helper::ipset::proto::IPSET_ERR_HASH_FULL),
+        ));
+        st.add_ctl_faults.push_back((0, IpsetError::Timeout));
+        st.add_ctl_faults.push_back((0, IpsetError::Timeout));
+    }
+    r3.always_reachable = filler2b.clone();
+    r3.always_reachable.push("10.62.0.1/32".into());
+    r3.always_reachable.push("10.62.9.1/32".into());
+    assert!(!g3.apply(&r3).rules_ok);
+    // Fill the 1 freed slot externally with another old disjoint entry so Pass 2 starts full (0 spare
+    // slots) and must free 2 slots via 2 disjoint deletes before refilling!
+    assert!(
+        g3.b.ipset_add_ctl(&[picket_edge_helper::backend::SetOp {
+            set: sets::STATIC4,
+            elem: net("10.62.9.2/32"),
+            timeout: None,
+        }])[0]
+            .is_ok()
+    );
+    assert_eq!(g3.b.members(sets::STATIC4).len(), STATIC_MAX as usize);
+    // Pass 2: drop BOTH `10.62.9.1/32` and `10.62.9.2/32` (2 disjoint deletes) and add retained
+    // `10.62.0.1/32` + unrelated `10.62.8.1/32`. `pre_settle` hits `set_full` (0 spare slots),
+    // disjoint deletes free 2 slots (`dels_empty == true`), priority batch installs `10.62.0.1/32`
+    // (releasing its reserved slot), and refill MUST continue to install `10.62.8.1/32` in the same pass!
+    r3.always_reachable = filler2b;
+    r3.always_reachable.push("10.62.0.1/32".into());
+    r3.always_reachable.push("10.62.8.1/32".into());
+    let p_cont = g3.apply(&r3);
+    assert!(p_cont.rules_ok && p_cont.pending.is_empty(), "{p_cont:?}");
+    let m3: std::collections::HashSet<_> =
+        g3.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
+    assert!(m3.contains(&net("10.62.0.1/32")));
+    assert!(
+        m3.contains(&net("10.62.8.1/32")),
+        "refill must continue after priority batch frees remaining slot when dels_empty"
     );
 }

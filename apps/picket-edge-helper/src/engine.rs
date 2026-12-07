@@ -673,9 +673,15 @@ struct StaticSyncPlanner {
     /// Replacements associated with retained pending swap restores; always prioritized ahead of
     /// unrelated additions and exempt from `reserved_slots` gating.
     priority_adds: BTreeSet<u32>,
-    /// Free slots reserved for retained pending swap restores so unrelated additions cannot consume
-    /// capacity needed to install a pending replacement or restore its deleted predecessor.
+    /// Free slots reserved for retained pending swap restores so non-priority additions (including
+    /// other replacement groups) cannot consume capacity needed to install a pending replacement
+    /// or restore its deleted predecessor.
     reserved_slots: usize,
+    /// Remaining unresolved replacement count per retained restore group; when a group reaches 0,
+    /// its single reserved slot is released immediately for subsequent refill rounds.
+    restore_group_rem: Vec<usize>,
+    /// Maps active planner add index `a` to the restore groups it helps resolve.
+    add_restore_groups: HashMap<usize, Vec<usize>>,
     pending_adds: usize,
     /// Reusable DFS stack for downward lazy-pruned propagation (bounded by `K`, zero per-op alloc).
     walk_stack: Vec<u32>,
@@ -862,6 +868,8 @@ impl StaticSyncPlanner {
             unrelated_adds,
             priority_adds: BTreeSet::new(),
             reserved_slots: 0,
+            restore_group_rem: Vec::new(),
+            add_restore_groups: HashMap::new(),
             pending_adds: n_a,
             walk_stack: Vec::new(),
             #[cfg(test)]
@@ -920,16 +928,42 @@ impl StaticSyncPlanner {
         self.apply_tier_change(a, old, new);
     }
 
-    fn configure_restore_reservations(&mut self, reserved_slots: usize, priority: &HashSet<NetCidr>) {
-        self.reserved_slots = reserved_slots;
-        self.priority_adds.clear();
-        if priority.is_empty() {
+    fn add_restore_reservation(&mut self, replacements: &[NetCidr], blocked_adds: &[NetCidr]) {
+        let mut blocked_cnt = 0usize;
+        let mut pending_ids = Vec::new();
+        for &cidr in replacements {
+            if blocked_adds.contains(&cidr) {
+                blocked_cnt += 1;
+                continue;
+            }
+            if let Some(a) = self.adds.iter().position(|c| *c == Some(cidr)) {
+                pending_ids.push(a);
+            }
+        }
+        let rem = blocked_cnt + pending_ids.len();
+        if rem == 0 {
             return;
         }
-        for (a, cidr) in self.adds.iter().enumerate() {
-            if cidr.is_some_and(|c| priority.contains(&c)) {
-                self.priority_adds.insert(to_u32(a));
-            }
+        let group = self.restore_group_rem.len();
+        self.restore_group_rem.push(rem);
+        self.reserved_slots += 1;
+        for a in pending_ids {
+            self.priority_adds.insert(to_u32(a));
+            self.add_restore_groups.entry(a).or_default().push(group);
+        }
+    }
+
+    fn configure_restore_reservations(
+        &mut self,
+        still_pending: &[PendingSwapRestore],
+        blocked_adds: &[NetCidr],
+    ) {
+        self.reserved_slots = 0;
+        self.priority_adds.clear();
+        self.restore_group_rem.clear();
+        self.add_restore_groups.clear();
+        for r in still_pending {
+            self.add_restore_reservation(&r.replacements, blocked_adds);
         }
     }
 
@@ -983,10 +1017,104 @@ impl StaticSyncPlanner {
         (ids, ops)
     }
 
-    fn first_overlapping_del(&self) -> Option<(usize, SetOp)> {
+    fn push_del_children_to(&self, parent_u: usize, stack: &mut Vec<u32>) {
+        let start = self.forest.child_offsets[parent_u] as usize;
+        let end = self.forest.child_offsets[parent_u + 1] as usize;
+        for idx in (start..end).rev() {
+            let c = self.forest.child_nodes[idx];
+            if self.forest.sub_dels[c as usize] > 0 {
+                stack.push(c);
+            }
+        }
+    }
+
+    /// Finds a deterministic active overlapping `Del` whose sole remaining blocker is add `a`.
+    fn sole_blocked_del_for_add(&self, a: usize) -> Option<usize> {
+        let u = self.forest.add_node[a] as usize;
+        let mut anc_adds_of_u = 0u32;
+        let mut anc_dels = Vec::new();
+        let mut p = self.forest.parent[u];
+        while p != NO_NODE {
+            let pi = p as usize;
+            if self.forest.is_active_add(pi) {
+                anc_adds_of_u += 1;
+            } else if self.forest.is_active_del(pi) && self.forest.sub_adds[pi] == 1 {
+                anc_dels.push((pi, anc_adds_of_u));
+            }
+            p = self.forest.parent[pi];
+        }
+        for (pi, seen_below) in anc_dels {
+            if anc_adds_of_u == seen_below {
+                return Some(self.forest.item_id[pi] as usize);
+            }
+        }
+        if anc_adds_of_u > 0 || self.forest.sub_dels[u] == 0 {
+            return None;
+        }
+        let mut stack = Vec::new();
+        self.push_del_children_to(u, &mut stack);
+        while let Some(c) = stack.pop() {
+            let ci = c as usize;
+            if self.forest.is_active_add(ci) {
+                continue;
+            }
+            if self.forest.is_active_del(ci) && self.forest.sub_adds[ci] == 0 {
+                return Some(self.forest.item_id[ci] as usize);
+            }
+            self.push_del_children_to(ci, &mut stack);
+        }
+        None
+    }
+
+    /// Picks the best overlapping deletion for an unavoidable full-set single swap, preferring a
+    /// `DirectUnlock` replacement whose first refill unlocks the most additional deletions (freeing
+    /// slots for safe replacements), with deterministic CIDR ordering on ties.
+    fn best_swap_del(&self) -> Option<(usize, SetOp, Option<usize>)> {
+        let mut best_add: Option<(u32, usize)> = None;
+        for &a_u32 in &self.direct_unlock_adds {
+            let a = a_u32 as usize;
+            let count = self.add_unlock_count[a];
+            if best_add.is_none_or(|(best_cnt, _)| count > best_cnt) {
+                best_add = Some((count, a));
+            }
+        }
+        if let Some((_, a)) = best_add
+            && let Some(di) = self.sole_blocked_del_for_add(a)
+            && let Some(cidr) = self.dels[di]
+        {
+            return Some((di, self.make_op(cidr), Some(a)));
+        }
         let &d = self.overlapping_dels.first()?;
         let di = d as usize;
-        Some((di, self.make_op(self.dels[di]?)))
+        Some((di, self.make_op(self.dels[di]?), self.preferred_add_for_del(di)))
+    }
+
+    /// Collects all active `Add` CIDRs overlapping deletion `d` (ancestors and descendants).
+    fn overlapping_add_cidrs_for_del(&self, d: usize) -> Vec<NetCidr> {
+        let del_u = self.forest.del_node[d] as usize;
+        let mut out = Vec::new();
+        let mut p = self.forest.parent[del_u];
+        while p != NO_NODE {
+            let pi = p as usize;
+            if self.forest.is_active_add(pi)
+                && let Some(cidr) = self.adds[self.forest.item_id[pi] as usize]
+            {
+                out.push(cidr);
+            }
+            p = self.forest.parent[pi];
+        }
+        let mut stack = Vec::new();
+        self.push_add_children_to(del_u, &mut stack);
+        while let Some(c) = stack.pop() {
+            let ci = c as usize;
+            if self.forest.is_active_add(ci)
+                && let Some(cidr) = self.adds[self.forest.item_id[ci] as usize]
+            {
+                out.push(cidr);
+            }
+            self.push_add_children_to(ci, &mut stack);
+        }
+        out
     }
 
     fn consider_preferred(&self, best: &mut Option<(bool, usize)>, a: usize) {
@@ -1323,6 +1451,7 @@ impl StaticSyncPlanner {
         if budget_left == 0 || self.pending_adds == 0 {
             return (Vec::new(), Vec::new());
         }
+        let non_priority_slots = available_slots.saturating_sub(self.reserved_slots);
         let ids = if let Some(a) = preferred.filter(|&a| self.adds[a].is_some()) {
             vec![a]
         } else if !self.priority_adds.is_empty() {
@@ -1331,31 +1460,32 @@ impl StaticSyncPlanner {
             Self::extend_from_tier(&self.priority_adds, n, None, &mut ids);
             ids
         } else if dels_empty {
-            let n = self.pending_adds.min(budget_left);
-            let mut ids = Vec::with_capacity(n);
-            Self::extend_from_tier(&self.direct_unlock_adds, n, None, &mut ids);
-            Self::extend_from_tier(&self.progress_adds, n, None, &mut ids);
-            let unrelated_budget = if self.reserved_slots > 0 {
-                available_slots.saturating_sub(self.reserved_slots)
+            let limit = if self.reserved_slots > 0 {
+                non_priority_slots.min(self.pending_adds).min(budget_left)
             } else {
-                n
+                self.pending_adds.min(budget_left)
             };
-            let unrelated_limit = n.min(ids.len().saturating_add(unrelated_budget));
-            Self::extend_from_tier(&self.unrelated_adds, unrelated_limit, None, &mut ids);
+            let mut ids = Vec::with_capacity(limit);
+            Self::extend_from_tier(&self.direct_unlock_adds, limit, None, &mut ids);
+            Self::extend_from_tier(&self.progress_adds, limit, None, &mut ids);
+            Self::extend_from_tier(&self.unrelated_adds, limit, None, &mut ids);
             ids
         } else if !self.direct_unlock_adds.is_empty() {
-            let n = available_slots
+            let n = non_priority_slots
                 .min(self.direct_unlock_adds.len())
                 .min(budget_left);
             let mut ids = Vec::with_capacity(n);
             Self::extend_from_tier(&self.direct_unlock_adds, n, None, &mut ids);
             ids
         } else if !self.progress_adds.is_empty() {
-            let n = available_slots.min(self.progress_adds.len()).min(budget_left);
-            self.take_progress_batch(n)
+            let n = non_priority_slots.min(self.progress_adds.len()).min(budget_left);
+            if n == 0 {
+                Vec::new()
+            } else {
+                self.take_progress_batch(n)
+            }
         } else {
-            let n = available_slots
-                .saturating_sub(self.reserved_slots)
+            let n = non_priority_slots
                 .min(self.unrelated_adds.len())
                 .min(budget_left);
             let mut ids = Vec::with_capacity(n);
@@ -1479,12 +1609,18 @@ impl StaticSyncPlanner {
     fn on_add_installed(&mut self, a: usize) {
         let u = self.forest.add_node[a] as usize;
         let (above_cnt, above_xor, _) = self.forest.ancestor_summary(u);
-        let was_priority = self.priority_adds.contains(&to_u32(a));
         if !self.remove_add(a) {
             return;
         }
-        if was_priority {
-            self.reserved_slots = self.reserved_slots.saturating_sub(1);
+        if let Some(groups) = self.add_restore_groups.remove(&a) {
+            for g in groups {
+                if self.restore_group_rem[g] > 0 {
+                    self.restore_group_rem[g] -= 1;
+                    if self.restore_group_rem[g] == 0 {
+                        self.reserved_slots = self.reserved_slots.saturating_sub(1);
+                    }
+                }
+            }
         }
         let moved_anc = std::mem::take(&mut self.anc_group_dels[u]);
         if moved_anc > 0 {
@@ -1683,16 +1819,18 @@ impl StaticPassBudget {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct PendingSwapRestore {
     old: NetCidr,
-    replacement: NetCidr,
+    replacements: Vec<NetCidr>,
 }
 
 struct StaticUpdateOutcome {
     error: Option<String>,
     blocked_adds: Vec<NetCidr>,
     definitive_rejected_adds: HashSet<NetCidr>,
+    restore_attempted_olds: HashSet<NetCidr>,
+    transport_failed: bool,
     pending_adds: Vec<NetCidr>,
     failed_restores: Vec<PendingSwapRestore>,
 }
@@ -1701,6 +1839,7 @@ struct StaticSyncState<'a> {
     refill_adds: Vec<(IpAddr, u8)>,
     blocked_adds: Vec<(IpAddr, u8)>,
     definitive_rejected_adds: HashSet<NetCidr>,
+    restore_attempted_olds: HashSet<NetCidr>,
     failed_swap_restores: Vec<PendingSwapRestore>,
     failed: Option<String>,
     capacity_error: Option<String>,
@@ -1795,13 +1934,13 @@ enum PreReplaceOutcome {
 struct PreSwapSettle {
     still_pending: Vec<PendingSwapRestore>,
     blocked_adds: Vec<NetCidr>,
+    definitive_rejected_adds: HashSet<NetCidr>,
     error: Option<String>,
     transport_failed: bool,
 }
 
-fn split_reserved_unrelated_adds(
+fn split_reserved_non_priority_adds(
     add_cidrs: Vec<NetCidr>,
-    del_cidrs: &[NetCidr],
     priority: &HashSet<NetCidr>,
     spare_slots: usize,
     reserved_slots: usize,
@@ -1809,17 +1948,14 @@ fn split_reserved_unrelated_adds(
     if reserved_slots == 0 || add_cidrs.is_empty() {
         return (add_cidrs, Vec::new());
     }
-    let del_idx = (!del_cidrs.is_empty()).then(|| CidrIndex::build(del_cidrs.iter().copied()));
-    let mut allowed_unrelated = spare_slots.saturating_sub(reserved_slots);
+    let mut allowed_non_priority = spare_slots.saturating_sub(reserved_slots);
     let mut initial = Vec::with_capacity(add_cidrs.len());
     let mut deferred = Vec::new();
     for cidr in add_cidrs {
-        let is_priority = priority.contains(&cidr);
-        let overlaps_del = del_idx.as_ref().is_some_and(|idx| idx.overlaps(cidr));
-        if is_priority || overlaps_del {
+        if priority.contains(&cidr) {
             initial.push(cidr);
-        } else if allowed_unrelated > 0 {
-            allowed_unrelated -= 1;
+        } else if allowed_non_priority > 0 {
+            allowed_non_priority -= 1;
             initial.push(cidr);
         } else {
             deferred.push(cidr);
@@ -2276,11 +2412,13 @@ impl<B: Backend> Engine<B> {
         let Some(entries) = self.pending_swap_restores.get_mut(set) else {
             return;
         };
-        entries.retain(|r| {
-            cidr_in_sorted(want, r.replacement)
-                && !cidr_in_sorted(want, r.old)
-                && !cidr_in_sorted(have, r.replacement)
-                && !cidr_in_sorted(have, r.old)
+        entries.retain_mut(|r| {
+            if cidr_in_sorted(want, r.old) || cidr_in_sorted(have, r.old) {
+                return false;
+            }
+            r.replacements
+                .retain(|&c| cidr_in_sorted(want, c) && !cidr_in_sorted(have, c));
+            !r.replacements.is_empty()
         });
         if entries.is_empty() {
             self.pending_swap_restores.remove(set);
@@ -2355,6 +2493,7 @@ impl<B: Backend> Engine<B> {
             Some(Err(e)) if !e.is_transport() => {
                 add_cidrs.retain(|c| *c != replacement);
                 pre.blocked_adds.push(replacement);
+                pre.definitive_rejected_adds.insert(replacement);
                 pre.error.get_or_insert_with(|| e.reason());
                 PreReplaceOutcome::DefinitiveRejected
             }
@@ -2375,6 +2514,67 @@ impl<B: Backend> Engine<B> {
         }
     }
 
+    fn pre_settle_one_restore(
+        &self,
+        set: &'static str,
+        r: PendingSwapRestore,
+        add_cidrs: &mut Vec<NetCidr>,
+        spare_slots: &mut usize,
+        attempted: &mut HashMap<NetCidr, PreReplaceOutcome>,
+        pre: &mut PreSwapSettle,
+    ) {
+        let mut remaining = Vec::with_capacity(r.replacements.len());
+        let mut any_definitive_rejected = false;
+        for (idx, &replacement) in r.replacements.iter().enumerate() {
+            let outcome = match attempted.get(&replacement).copied() {
+                Some(prev) => prev,
+                None => {
+                    let res = self.attempt_pre_swap_replacement(
+                        set,
+                        replacement,
+                        add_cidrs,
+                        spare_slots,
+                        pre,
+                    );
+                    attempted.insert(replacement, res);
+                    res
+                }
+            };
+            match outcome {
+                PreReplaceOutcome::Installed => {}
+                PreReplaceOutcome::DefinitiveRejected => {
+                    any_definitive_rejected = true;
+                    remaining.extend_from_slice(&r.replacements[idx..]);
+                    break;
+                }
+                PreReplaceOutcome::Full | PreReplaceOutcome::Transport => {
+                    remaining.push(replacement);
+                }
+            }
+        }
+        if any_definitive_rejected {
+            let restored = !pre.transport_failed
+                && self.try_restore_pending_old(
+                    set,
+                    r.old,
+                    Some(spare_slots),
+                    &mut pre.error,
+                    Some(&mut pre.transport_failed),
+                );
+            if !restored {
+                pre.still_pending.push(PendingSwapRestore {
+                    old: r.old,
+                    replacements: remaining,
+                });
+            }
+        } else if !remaining.is_empty() {
+            pre.still_pending.push(PendingSwapRestore {
+                old: r.old,
+                replacements: remaining,
+            });
+        }
+    }
+
     /// Prioritizes retained swap-restore replacements and immediate rollbacks BEFORE ordinary
     /// additions can consume freed capacity; distinguishes confirmed rejections (which restore the
     /// old CIDR immediately) from unknown transport/timeout outcomes (which stay retained until
@@ -2391,41 +2591,38 @@ impl<B: Backend> Engine<B> {
         };
         let mut attempted: HashMap<NetCidr, PreReplaceOutcome> = HashMap::new();
         for r in existing {
-            let outcome = match attempted.get(&r.replacement).copied() {
-                Some(prev) => prev,
-                None => {
-                    let res = self.attempt_pre_swap_replacement(
-                        set,
-                        r.replacement,
-                        add_cidrs,
-                        spare_slots,
-                        &mut pre,
-                    );
-                    attempted.insert(r.replacement, res);
-                    res
-                }
-            };
-            match outcome {
-                PreReplaceOutcome::Installed => {}
-                PreReplaceOutcome::DefinitiveRejected => {
-                    let restored = !pre.transport_failed
-                        && self.try_restore_pending_old(
-                            set,
-                            r.old,
-                            Some(spare_slots),
-                            &mut pre.error,
-                            Some(&mut pre.transport_failed),
-                        );
-                    if !restored {
-                        pre.still_pending.push(r);
-                    }
-                }
-                PreReplaceOutcome::Full | PreReplaceOutcome::Transport => {
-                    pre.still_pending.push(r);
-                }
-            }
+            self.pre_settle_one_restore(set, r, add_cidrs, spare_slots, &mut attempted, &mut pre);
         }
         pre
+    }
+
+    fn settle_one_pending_restore(
+        &self,
+        set: &'static str,
+        mut r: PendingSwapRestore,
+        pre: &PreSwapSettle,
+        outcome: &StaticUpdateOutcome,
+        error: &mut Option<String>,
+    ) -> Option<PendingSwapRestore> {
+        r.replacements.retain(|c| {
+            pre.blocked_adds.contains(c)
+                || outcome.blocked_adds.contains(c)
+                || outcome.pending_adds.contains(c)
+        });
+        if r.replacements.is_empty() {
+            return None;
+        }
+        let definitively_rejected = r.replacements.iter().any(|c| {
+            outcome.definitive_rejected_adds.contains(c) || pre.definitive_rejected_adds.contains(c)
+        });
+        let can_restore = definitively_rejected
+            && !pre.transport_failed
+            && !outcome.transport_failed
+            && !outcome.restore_attempted_olds.contains(&r.old);
+        if can_restore && self.try_restore_pending_old(set, r.old, None, error, None) {
+            return None;
+        }
+        Some(r)
     }
 
     fn settle_pending_swap_restores(
@@ -2436,24 +2633,20 @@ impl<B: Backend> Engine<B> {
         error: &mut Option<String>,
     ) {
         let cap = STATIC_MAX as usize;
-        let mut retained = Vec::new();
-        for r in pre.still_pending {
-            let still_uninstalled = pre.blocked_adds.contains(&r.replacement)
-                || outcome.blocked_adds.contains(&r.replacement)
-                || outcome.pending_adds.contains(&r.replacement);
-            if !still_uninstalled {
+        let mut retained: Vec<PendingSwapRestore> = Vec::new();
+        let mut seen_old: HashSet<NetCidr> = HashSet::new();
+        for r in pre
+            .still_pending
+            .iter()
+            .cloned()
+            .chain(outcome.failed_restores.iter().cloned())
+        {
+            if retained.len() >= cap || seen_old.contains(&r.old) {
                 continue;
             }
-            if outcome.definitive_rejected_adds.contains(&r.replacement)
-                && self.try_restore_pending_old(set, r.old, None, error, None)
-            {
-                continue;
-            }
-            retained.push(r);
-        }
-        for r in &outcome.failed_restores {
-            if retained.len() < cap && !retained.contains(r) {
-                retained.push(*r);
+            if let Some(keep) = self.settle_one_pending_restore(set, r, &pre, outcome, error) {
+                seen_old.insert(keep.old);
+                retained.push(keep);
             }
         }
         if !retained.is_empty() {
@@ -2553,13 +2746,23 @@ impl<B: Backend> Engine<B> {
         budget: &mut StaticPassBudget,
     ) -> StaticUpdateOutcome {
         let reserved_slots = pre.still_pending.len();
-        let priority: HashSet<NetCidr> = pre.still_pending.iter().map(|r| r.replacement).collect();
-        let (initial_adds, deferred_unrelated) =
-            split_reserved_unrelated_adds(add_cidrs, &del_cidrs, &priority, spare_slots, reserved_slots);
-        let initial_adds = order_initial_static_adds(set, initial_adds, &del_cidrs, spare_slots, &priority);
+        let priority: HashSet<NetCidr> = pre
+            .still_pending
+            .iter()
+            .flat_map(|r| r.replacements.iter().copied())
+            .collect();
+        let ordered = order_initial_static_adds(
+            set,
+            add_cidrs,
+            &del_cidrs,
+            spare_slots.saturating_sub(reserved_slots),
+            &priority,
+        );
+        let (initial_adds, deferred_adds) =
+            split_reserved_non_priority_adds(ordered, &priority, spare_slots, reserved_slots);
         let mut st = self.run_initial_static_adds(set, &initial_adds, pre, budget);
         drop(initial_adds);
-        st.refill_adds.extend(deferred_unrelated);
+        st.refill_adds.extend(deferred_adds);
 
         let pending_adds = if del_cidrs.is_empty() {
             std::mem::take(&mut st.refill_adds)
@@ -2570,7 +2773,7 @@ impl<B: Backend> Engine<B> {
                 del_cidrs,
                 &st.blocked_adds,
             );
-            planner.configure_restore_reservations(reserved_slots, &priority);
+            planner.configure_restore_reservations(&pre.still_pending, &st.blocked_adds);
             self.run_static_dels_and_refill(&mut planner, &mut st);
             planner.adds.into_iter().flatten().collect()
         };
@@ -2583,6 +2786,8 @@ impl<B: Backend> Engine<B> {
             error,
             blocked_adds: st.blocked_adds,
             definitive_rejected_adds: st.definitive_rejected_adds,
+            restore_attempted_olds: st.restore_attempted_olds,
+            transport_failed: st.transport_failed,
             pending_adds,
             failed_restores: st.failed_swap_restores,
         }
@@ -2599,6 +2804,7 @@ impl<B: Backend> Engine<B> {
             refill_adds: Vec::new(),
             blocked_adds: pre.blocked_adds.clone(),
             definitive_rejected_adds: HashSet::new(),
+            restore_attempted_olds: HashSet::new(),
             failed_swap_restores: Vec::new(),
             failed: None,
             capacity_error: None,
@@ -2723,36 +2929,37 @@ impl<B: Backend> Engine<B> {
     fn restore_swapped_del(
         &self,
         deleted_op: SetOp,
-        replacement: Option<NetCidr>,
+        replacements: Vec<NetCidr>,
         st: &mut StaticSyncState<'_>,
         available_slots: &mut usize,
     ) {
         let old = elem_cidr(&deleted_op.elem);
+        st.restore_attempted_olds.insert(old);
         match self.b.ipset_add_ctl(&[deleted_op]).pop() {
             Some(Ok(())) => {
                 *available_slots = available_slots.saturating_sub(1);
             }
             Some(Err(e)) => {
+                st.transport_failed |= e.is_transport();
                 st.failed = Some(format!("swap_restore:{}", e.reason()));
-                if let Some(replacement) = replacement {
-                    st.failed_swap_restores
-                        .push(PendingSwapRestore { old, replacement });
-                }
+                Self::record_pending_swap_restore(st, old, replacements);
             }
             None => {
+                st.transport_failed = true;
                 st.failed = Some("swap_restore:short_batch".into());
-                if let Some(replacement) = replacement {
-                    st.failed_swap_restores
-                        .push(PendingSwapRestore { old, replacement });
-                }
+                Self::record_pending_swap_restore(st, old, replacements);
             }
         }
     }
 
-    fn record_pending_swap_restore(st: &mut StaticSyncState<'_>, old: NetCidr, replacement: Option<NetCidr>) {
-        if let Some(replacement) = replacement {
+    fn record_pending_swap_restore(
+        st: &mut StaticSyncState<'_>,
+        old: NetCidr,
+        replacements: Vec<NetCidr>,
+    ) {
+        if !replacements.is_empty() {
             st.failed_swap_restores
-                .push(PendingSwapRestore { old, replacement });
+                .push(PendingSwapRestore { old, replacements });
         }
     }
 
@@ -2762,20 +2969,19 @@ impl<B: Backend> Engine<B> {
         st: &mut StaticSyncState<'_>,
         preferred_add: Option<usize>,
         deleted_op: SetOp,
+        mut covered: Vec<NetCidr>,
         available_slots: &mut usize,
     ) -> bool {
         let old = elem_cidr(&deleted_op.elem);
-        let mut last_attempted: Option<NetCidr> = None;
         let mut swap_failures = 0usize;
         loop {
             let budget_left = st.max_refill_submissions.saturating_sub(st.refill_submissions);
             let (ids, ops) = planner.take_next_refill_batch(1, preferred_add, false, budget_left);
             if ops.is_empty() {
-                Self::record_pending_swap_restore(st, old, last_attempted);
+                Self::record_pending_swap_restore(st, old, covered);
                 return false;
             }
             let attempted = ids.first().and_then(|&a| planner.adds[a]);
-            last_attempted = attempted.or(last_attempted);
             let outcome = self.run_static_refill_round(planner, st, ids, &ops, available_slots);
             if outcome.hit_full {
                 *available_slots = 0;
@@ -2788,32 +2994,41 @@ impl<B: Backend> Engine<B> {
                     || *available_slots == 0
                     || !planner.has_pending_adds();
                 if stop {
-                    Self::record_pending_swap_restore(st, old, last_attempted);
+                    Self::record_pending_swap_restore(st, old, covered);
                     return false;
                 }
                 continue;
             }
             if outcome.definitive_rejected {
                 if *available_slots > 0 {
-                    self.restore_swapped_del(deleted_op, attempted, st, available_slots);
+                    self.restore_swapped_del(deleted_op, covered, st, available_slots);
                 } else {
-                    Self::record_pending_swap_restore(st, old, attempted);
+                    Self::record_pending_swap_restore(st, old, covered);
                 }
                 return false;
             }
             if outcome.installed > 0 {
                 st.refill_transport_error = None;
+                if let Some(installed) = attempted {
+                    covered.retain(|c| *c != installed);
+                }
+                if !covered.is_empty() {
+                    planner.add_restore_reservation(&covered, &st.blocked_adds);
+                    Self::record_pending_swap_restore(st, old, covered);
+                }
                 return true;
             }
-            Self::record_pending_swap_restore(st, old, last_attempted);
+            Self::record_pending_swap_restore(st, old, covered);
             return false;
         }
     }
 
     /// Performs at most one unavoidable overlapping deletion + immediate single replacement refill
     /// when the set is genuinely full (`available_slots == 0`) with no disjoint deletions left;
-    /// retries a transient transport error on that replacement within the pass's refill budget,
-    /// and restores the deleted CIDR immediately on definitive kernel rejection.
+    /// prefers candidates whose first refill unlocks the most additional deletions, retries a
+    /// transient transport error on that replacement within the pass's refill budget, retains
+    /// swap recovery on unknown delete outcomes or partial multi-replacement splits, and restores
+    /// the deleted CIDR immediately on definitive kernel rejection.
     fn run_single_swap_step(
         &self,
         planner: &mut StaticSyncPlanner,
@@ -2830,9 +3045,11 @@ impl<B: Backend> Engine<B> {
         {
             return false;
         }
-        let Some((target_d, target_op)) = planner.first_overlapping_del() else {
+        let Some((target_d, target_op, preferred_add)) = planner.best_swap_del() else {
             return false;
         };
+        let old = elem_cidr(&target_op.elem);
+        let covered = planner.overlapping_add_cidrs_for_del(target_d);
         let deleted_op = target_op;
         let mut single = vec![target_op];
         let freed = self.delete_single_with_retry(&mut single, st);
@@ -2841,12 +3058,12 @@ impl<B: Backend> Engine<B> {
                 planner.on_del_resolved(target_d);
                 return true;
             }
+            Self::record_pending_swap_restore(st, old, covered);
             return false;
         }
-        let preferred_add = planner.preferred_add_for_del(target_d);
         planner.on_del_resolved(target_d);
         *available_slots += freed;
-        self.retry_swap_replacement_add(planner, st, preferred_add, deleted_op, available_slots)
+        self.retry_swap_replacement_add(planner, st, preferred_add, deleted_op, covered, available_slots)
     }
 
     fn delete_single_with_retry(&self, single: &mut Vec<SetOp>, st: &mut StaticSyncState<'_>) -> usize {
@@ -3016,6 +3233,7 @@ impl<B: Backend> Engine<B> {
         }
         let dels_empty = planner.all_dels_empty();
         let pref = preferred_add.take();
+        let used_priority = pref.is_none() && !planner.priority_adds.is_empty();
         let budget_left = st.max_refill_submissions.saturating_sub(st.refill_submissions);
         let (ids, ops) = planner.take_next_refill_batch(*available_slots, pref, dels_empty, budget_left);
         if ops.is_empty() {
@@ -3042,7 +3260,7 @@ impl<B: Backend> Engine<B> {
         if !planner.has_pending_adds() {
             st.refill_transport_error = None;
         }
-        !(dels_empty && pref.is_none())
+        !(dels_empty && pref.is_none() && !used_priority)
     }
 
     fn refill_static_adds(

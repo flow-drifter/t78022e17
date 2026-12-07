@@ -41,15 +41,6 @@ trait Transport {
     fn set_timeout(&mut self, _timeout: Duration) -> Result<(), IpsetError> {
         Ok(())
     }
-    /// Receives one netlink datagram and stamps `now()` immediately upon receipt, before
-    /// user-space decoding or callback fan-out.
-    fn recv_observed(
-        &mut self,
-        now: &mut dyn FnMut() -> Duration,
-    ) -> Result<(Duration, Vec<Reply>), IpsetError> {
-        let replies = self.recv()?;
-        Ok((now(), replies))
-    }
 }
 
 fn apply_deadline<T: Transport>(
@@ -71,20 +62,6 @@ fn apply_deadline<T: Transport>(
             Ok(())
         }
     }
-}
-
-fn recv_and_decode_observed<'a>(
-    recv_raw: impl FnOnce() -> Result<&'a [u8], IpsetError>,
-    now: &mut dyn FnMut() -> Duration,
-    decode: impl FnOnce(&'a [u8]) -> Result<Vec<Reply>, proto::DecodeError>,
-) -> Result<(Duration, Vec<Reply>), IpsetError> {
-    let buf = recv_raw()?;
-    // Stamp receipt immediately after `recv` returns raw kernel bytes, strictly before
-    // user-space datagram decoding or callback fan-out, because the kernel already snapshotted
-    // member timeouts into this datagram.
-    let received_at = now();
-    let replies = decode(buf)?;
-    Ok((received_at, replies))
 }
 
 impl SocketIo {
@@ -123,13 +100,6 @@ impl Transport for SocketIo {
         self.timeout = clamped;
         Ok(())
     }
-
-    fn recv_observed(
-        &mut self,
-        now: &mut dyn FnMut() -> Duration,
-    ) -> Result<(Duration, Vec<Reply>), IpsetError> {
-        recv_and_decode_observed(|| self.recv_raw(), now, proto::decode_datagram)
-    }
 }
 
 pub struct NetlinkIpset {
@@ -147,21 +117,15 @@ fn next_seq(seq: &mut u32) -> u32 {
     *seq
 }
 
-/// Sends one datagram of up to [`BATCH`] requests and collects per-request outcomes.
-///
-/// On a `send` or `recv` transport error, every unresolved slot carries that error and the fatal
-/// transport error is returned so callers stop immediately without submitting further chunks on
-/// the broken socket.
-fn send_encoded_chunk_before<T: Transport>(
+/// Sends one datagram of up to [`BATCH`] requests whose send timeout and deadline have already
+/// been checked by the caller, then collects per-request outcomes.
+fn send_checked_chunk_before<T: Transport>(
     io: &mut T,
     seqs: &[u32],
     dgram: &[u8],
     now: &mut dyn FnMut() -> Duration,
     deadline: Option<Duration>,
 ) -> (Vec<Result<(), IpsetError>>, Option<IpsetError>) {
-    if let Err(e) = apply_deadline(io, now, deadline) {
-        return (vec![Err(e.clone()); seqs.len()], Some(e));
-    }
     if let Err(e) = io.send(dgram) {
         return (vec![Err(e.clone()); seqs.len()], Some(e));
     }
@@ -188,6 +152,24 @@ fn send_encoded_chunk_before<T: Transport>(
         .map(|r| r.unwrap_or(Err(IpsetError::Timeout)))
         .collect();
     (done, fatal)
+}
+
+/// Sends one datagram of up to [`BATCH`] requests and collects per-request outcomes.
+///
+/// On a `send` or `recv` transport error, every unresolved slot carries that error and the fatal
+/// transport error is returned so callers stop immediately without submitting further chunks on
+/// the broken socket.
+fn send_encoded_chunk_before<T: Transport>(
+    io: &mut T,
+    seqs: &[u32],
+    dgram: &[u8],
+    now: &mut dyn FnMut() -> Duration,
+    deadline: Option<Duration>,
+) -> (Vec<Result<(), IpsetError>>, Option<IpsetError>) {
+    if let Err(e) = apply_deadline(io, now, deadline) {
+        return (vec![Err(e.clone()); seqs.len()], Some(e));
+    }
+    send_checked_chunk_before(io, seqs, dgram, now, deadline)
 }
 
 fn send_and_recv_chunk_before<T: Transport>(
@@ -319,6 +301,17 @@ impl AgedChunkBuf {
         self.reqs.clear();
     }
 
+    fn ttls_match(
+        &self,
+        now: Duration,
+        timeout_at: &mut impl FnMut(usize, Duration) -> Option<u32>,
+    ) -> bool {
+        self.idxs
+            .iter()
+            .zip(self.ttls.iter())
+            .all(|(&idx, &old_ttl)| timeout_at(idx, now) == Some(old_ttl))
+    }
+
     fn refresh(
         &mut self,
         entries: &[(&str, Elem)],
@@ -326,12 +319,7 @@ impl AgedChunkBuf {
         now: Duration,
         timeout_at: &mut impl FnMut(usize, Duration) -> Option<u32>,
     ) {
-        let unchanged = self
-            .idxs
-            .iter()
-            .zip(self.ttls.iter())
-            .all(|(&idx, &old_ttl)| timeout_at(idx, now) == Some(old_ttl));
-        if unchanged {
+        if self.ttls_match(now, timeout_at) {
             return;
         }
         self.reqs.clear();
@@ -415,9 +403,56 @@ impl AgedChunkBuf {
     }
 }
 
+struct DeadlineClock<'a> {
+    now: &'a mut dyn FnMut() -> Duration,
+    deadline: Option<Duration>,
+}
+
+enum AgedDgram {
+    Ready(Vec<u32>, Vec<u8>),
+    SkipChunk,
+    Failed(IpsetError),
+}
+
+/// Validates socket timeout and encoded TTLs against the final pre-send time sample before
+/// submitting. Reuses the encoded datagram when every TTL still matches; rebuilds and rechecks
+/// whenever encoding or timeout setup crossed a TTL boundary.
+fn prepare_aged_dgram<T: Transport>(
+    io: &mut T,
+    seq: &mut u32,
+    buf: &mut AgedChunkBuf,
+    entries: &[(&str, Elem)],
+    out: &mut [AgedAddResult],
+    clock: &mut DeadlineClock<'_>,
+    timeout_at: &mut impl FnMut(usize, Duration) -> Option<u32>,
+) -> AgedDgram {
+    let mut encoded: Option<(Vec<u32>, Vec<u8>)> = None;
+    loop {
+        if let Err(e) = apply_deadline(io, clock.now, clock.deadline) {
+            return AgedDgram::Failed(e);
+        }
+        let sample = (clock.now)();
+        if clock.deadline.is_some_and(|limit| sample >= limit) {
+            return AgedDgram::Failed(IpsetError::Timeout);
+        }
+        if encoded.is_some() && buf.ttls_match(sample, timeout_at) {
+            return match encoded {
+                Some((seqs, dgram)) => AgedDgram::Ready(seqs, dgram),
+                None => AgedDgram::SkipChunk,
+            };
+        }
+        buf.refresh(entries, out, sample, timeout_at);
+        if buf.reqs.is_empty() {
+            return AgedDgram::SkipChunk;
+        }
+        encoded = Some(buf.encode_dgram(seq));
+    }
+}
+
 /// Adds timed entries in outgoing datagram chunks of up to [`BATCH`], sampling `now()` right
 /// before encoding each chunk (after socket setup/negotiation and after prior chunk ACK waits) and
-/// rechecking TTL eligibility again immediately after `set_timeout` and before `io.send`.
+/// rechecking TTL eligibility against the final pre-send time sample immediately after the final
+/// `set_timeout` and before `io.send`.
 /// Entries whose `timeout_at` returns `None` are skipped without being sent to the kernel.
 ///
 /// Stops immediately after any transport error (never submitting further chunks on the failed
@@ -447,21 +482,24 @@ fn add_aged_batch_before<T: Transport>(
             ChunkPrep::SkipChunk => continue,
             ChunkPrep::Done | ChunkPrep::TimedOut => break,
         }
-        if let Err(e) = apply_deadline(io, now, deadline) {
-            buf.fail_remaining(&mut out, &e);
-            break;
-        }
-        let post_timeout = now();
-        if deadline.is_some_and(|limit| post_timeout >= limit) {
-            buf.fail_remaining(&mut out, &IpsetError::Timeout);
-            break;
-        }
-        buf.refresh(entries, &mut out, post_timeout, &mut timeout_at);
-        if buf.reqs.is_empty() {
-            continue;
-        }
-        let (seqs, dgram) = buf.encode_dgram(seq);
-        let (res, fatal) = send_encoded_chunk_before(io, &seqs, &dgram, now, deadline);
+        let mut clock = DeadlineClock { now, deadline };
+        let (seqs, dgram) = match prepare_aged_dgram(
+            io,
+            seq,
+            &mut buf,
+            entries,
+            &mut out,
+            &mut clock,
+            &mut timeout_at,
+        ) {
+            AgedDgram::Ready(seqs, dgram) => (seqs, dgram),
+            AgedDgram::SkipChunk => continue,
+            AgedDgram::Failed(e) => {
+                buf.fail_remaining(&mut out, &e);
+                break;
+            }
+        };
+        let (res, fatal) = send_checked_chunk_before(io, &seqs, &dgram, now, deadline);
         for (&idx, r) in buf.idxs.iter().zip(res) {
             out[idx] = match r {
                 Ok(()) => AgedAddResult::Added,
@@ -489,8 +527,9 @@ fn add_aged_batch<T: Transport>(
 }
 
 /// A multipart dump bounded by an optional absolute monotonic `deadline`; `on_msg` gets each
-/// ipset message's attributes together with the monotonic timestamp captured when the datagram
-/// carrying that message was received (before decoding).
+/// ipset message's attributes together with a monotonic lower bound on when the kernel sampled
+/// that datagram (`before_send` for the first dump datagram, and the previous dump `recv` start
+/// for each subsequent datagram pre-encoded by Linux's `netlink_dump`).
 fn dump_observed_before<T: Transport>(
     io: &mut T,
     seq_gen: &mut u32,
@@ -505,16 +544,25 @@ fn dump_observed_before<T: Transport>(
     let seq = next_seq(seq_gen);
     let encoded = req.encode(seq);
     apply_deadline(io, now, deadline)?;
+    // Linux's `netlink_dump_start` encodes the first dump skb synchronously inside `sendmsg()`,
+    // and each subsequent skb is pre-encoded inside `netlink_recvmsg()` before the prior skb
+    // returns. Stamp each datagram with the start of the syscall that triggered the kernel to
+    // encode it so descheduling before dequeuing from the receive queue never delays TTL aging.
+    let mut sample_bound = now();
     io.send(&encoded)?;
     loop {
         apply_deadline(io, now, deadline)?;
-        let (received_at, replies) = io.recv_observed(now)?;
+        let next_bound = now();
+        let replies = io.recv()?;
+        let observed_at = sample_bound;
+        let mut saw_dump_msg = false;
         for r in replies {
             if r.seq() != seq {
                 continue;
             }
+            saw_dump_msg = true;
             match r {
-                Reply::Ipset { attrs, .. } => on_msg(&attrs, received_at)?,
+                Reply::Ipset { attrs, .. } => on_msg(&attrs, observed_at)?,
                 Reply::Done { errno: 0, .. } => {
                     if deadline.is_some_and(|limit| now() >= limit) {
                         return Err(IpsetError::Timeout);
@@ -526,6 +574,9 @@ fn dump_observed_before<T: Transport>(
                 }
                 Reply::Ack { .. } | Reply::Other { .. } => {}
             }
+        }
+        if saw_dump_msg {
+            sample_bound = next_bound;
         }
     }
 }
@@ -1138,62 +1189,48 @@ mod tests {
 
         struct RawListTransport {
             clock: Rc<Cell<Duration>>,
-            /// `(raw_bytes, net_wait_before_receipt, decode_delay_after_receipt)`
-            dgrams: VecDeque<(Vec<u8>, Duration, Duration)>,
-            last_buf: Vec<u8>,
+            /// Delay between `send` encoding the first dump datagram and userspace reading it.
+            post_send_deschedule: Duration,
+            /// `(raw_bytes, dequeue_and_decode_delay)`
+            dgrams: VecDeque<(Vec<u8>, Duration)>,
         }
 
         impl Transport for RawListTransport {
             fn send(&mut self, _bytes: &[u8]) -> Result<(), IpsetError> {
+                // Kernel encodes skb #1 during `sendmsg`, then helper is descheduled before `recv`.
+                self.clock.set(self.clock.get() + self.post_send_deschedule);
                 Ok(())
             }
             fn recv(&mut self) -> Result<Vec<Reply>, IpsetError> {
-                unreachable!("list_observed uses recv_observed")
-            }
-            fn recv_observed(
-                &mut self,
-                now: &mut dyn FnMut() -> Duration,
-            ) -> Result<(Duration, Vec<Reply>), IpsetError> {
-                let (raw, net_wait, decode_delay) = self.dgrams.pop_front().expect("dgram");
-                let clock = self.clock.clone();
-                self.last_buf = raw;
-                let buf = &self.last_buf;
-                recv_and_decode_observed(
-                    || {
-                        // Kernel/network wait happens before recv returns bytes -> NOT charged.
-                        clock.set(clock.get() + net_wait);
-                        Ok(buf.as_slice())
-                    },
-                    now,
-                    |bytes| {
-                        // User-space decode delay happens AFTER receipt stamp -> CHARGED.
-                        let replies = proto::decode_datagram(bytes)?;
-                        clock.set(clock.get() + decode_delay);
-                        Ok(replies)
-                    },
-                )
+                let (raw, delay) = self.dgrams.pop_front().expect("dgram");
+                let replies = proto::decode_datagram(&raw)?;
+                self.clock.set(self.clock.get() + delay);
+                Ok(replies)
             }
         }
 
+        // Case 1: Descheduled 2 s after kernel encodes skb #1 (1 s TTL for m0, 10 s for m1)
+        // before helper calls `recv` #1, plus 3 s decode + 2 s sink delay before `recv` #2.
+        // Datagram #1 must be bounded by pre-send (100 s), so m0's 1 s TTL has aged >= 2 s
+        // (expired!). Datagram #2 was pre-encoded during `recv` #1 (started at 102 s), so it
+        // must be bounded by 102 s even though it is dequeued at 107 s.
         let clock = Rc::new(Cell::new(Duration::from_secs(100)));
         let m0 = Ipv4Addr::new(10, 0, 0, 1);
         let m1 = Ipv4Addr::new(10, 0, 0, 2);
         let m2 = Ipv4Addr::new(10, 0, 0, 3);
         let mut io = RawListTransport {
             clock: clock.clone(),
+            post_send_deschedule: Duration::from_secs(2),
             dgrams: VecDeque::from([
                 (
-                    list_dgram(1, &[(m0, 10), (m1, 10)], false),
-                    Duration::from_secs(10), // net wait -> arrives at 110 s
-                    Duration::from_secs(3),  // decode delay -> finishes at 113 s
+                    list_dgram(1, &[(m0, 1), (m1, 10)], false),
+                    Duration::from_secs(3), // decode/dequeue finishes at 105 s
                 ),
                 (
                     list_dgram(1, &[(m2, 10)], true),
-                    Duration::from_secs(4), // net wait -> arrives at 119 s (after 2 s sink delay)
-                    Duration::from_secs(1), // decode delay -> finishes at 120 s
+                    Duration::from_secs(1), // finishes at 108 s (after 2 s sink delay)
                 ),
             ]),
-            last_buf: Vec::new(),
         };
 
         let mut seq = 0;
@@ -1209,8 +1246,8 @@ mod tests {
             &mut |m, obs| {
                 observed.push((m.elem.ip, m.timeout, obs));
                 if observed.len() == 1 {
-                    // Slow callback on member 0 advances clock by 2 s (113 s -> 115 s) before
-                    // member 1 of the SAME datagram runs.
+                    // Slow callback on member 0 advances clock by 2 s (105 s -> 107 s) before
+                    // member 1 of the SAME datagram runs and before datagram 2 is dequeued.
                     clock_sink.set(clock_sink.get() + Duration::from_secs(2));
                 }
             },
@@ -1221,12 +1258,47 @@ mod tests {
         assert_eq!(
             observed,
             vec![
-                (m0.into(), Some(10), Duration::from_secs(110)),
-                (m1.into(), Some(10), Duration::from_secs(110)),
-                (m2.into(), Some(10), Duration::from_secs(119)),
+                (m0.into(), Some(1), Duration::from_secs(100)),
+                (m1.into(), Some(10), Duration::from_secs(100)),
+                (m2.into(), Some(10), Duration::from_secs(102)),
             ]
         );
-        assert_eq!(clock.get(), Duration::from_secs(120));
+        assert_eq!(clock.get(), Duration::from_secs(108));
+        // Aging m0 (1 s TTL) at dump completion (108 s) against its 100 s observation bound
+        // sees 8 s elapsed (already expired at 102 s when dequeued), never returning it as live.
+        assert!(
+            clock.get().saturating_sub(observed[0].2) >= Duration::from_secs(2),
+            "post-encode dequeue delay must be charged against m0's 1 s TTL"
+        );
+
+        // Case 2: Prompt read (10 ms total) preserves the 1 s TTL row as live.
+        let prompt_clock = Rc::new(Cell::new(Duration::from_secs(200)));
+        let mut prompt_io = RawListTransport {
+            clock: prompt_clock.clone(),
+            post_send_deschedule: Duration::from_millis(5),
+            dgrams: VecDeque::from([(
+                list_dgram(2, &[(m0, 1)], true),
+                Duration::from_millis(5),
+            )]),
+        };
+        let mut prompt_obs = Vec::new();
+        let prompt_now = prompt_clock.clone();
+        list_observed_with(
+            &mut prompt_io,
+            &mut seq,
+            proto::IPSET_PROTOCOL,
+            "picket-g4",
+            &mut || prompt_now.get(),
+            &mut |m, obs| prompt_obs.push((m.elem.ip, m.timeout, obs)),
+        )
+        .unwrap();
+        assert_eq!(prompt_obs, vec![(m0.into(), Some(1), Duration::from_secs(200))]);
+        let elapsed_ms = prompt_clock
+            .get()
+            .saturating_sub(prompt_obs[0].2)
+            .as_millis();
+        let remaining_s = 1u128.saturating_sub((elapsed_ms + 500) / 1000);
+        assert_eq!(remaining_s, 1, "prompt read must keep 1 s TTL row live");
     }
 
     #[test]
@@ -1845,5 +1917,84 @@ mod tests {
             proto::req_add(proto::IPSET_PROTOCOL, "picket-g4", &entries[1].1, Some(4)).encode(1),
             "post-set_timeout recheck must drop newly expired entry and rebuild datagram with 4 s TTL"
         );
+
+        // Part 3: clock advances 200 ms inside the FINAL pre-send `apply_deadline` (AFTER
+        // `buf.refresh` + `buf.encode_dgram` already encoded entry 0 with TTL 1 s and entry 1
+        // with TTL 5 s). Final TTL validation must detect the change, skip entry 0 (0.9 s left),
+        // and rebuild the datagram with TTL 4 s for entry 1 before sending.
+        struct SecondTimeoutAgedTransport {
+            clock: Rc<Cell<Duration>>,
+            timeout_calls: usize,
+            sent_bytes: Vec<Vec<u8>>,
+            recv_results: VecDeque<Result<Vec<Reply>, IpsetError>>,
+        }
+
+        impl Transport for SecondTimeoutAgedTransport {
+            fn set_timeout(&mut self, _timeout: Duration) -> Result<(), IpsetError> {
+                self.timeout_calls += 1;
+                if self.timeout_calls == 2 {
+                    self.clock.set(Duration::from_millis(200));
+                }
+                Ok(())
+            }
+            fn send(&mut self, bytes: &[u8]) -> Result<(), IpsetError> {
+                self.sent_bytes.push(bytes.to_vec());
+                Ok(())
+            }
+            fn recv(&mut self) -> Result<Vec<Reply>, IpsetError> {
+                self.recv_results.pop_front().expect("unexpected extra recv")
+            }
+        }
+
+        let clock3 = Rc::new(Cell::new(Duration::ZERO));
+        // First encode uses seqs 1 & 2 (entries 0 & 1); rebuild uses seq 3 (entry 1 only).
+        let mut io3 = SecondTimeoutAgedTransport {
+            clock: clock3.clone(),
+            timeout_calls: 0,
+            sent_bytes: Vec::new(),
+            recv_results: VecDeque::from([Ok(vec![Reply::Ack { seq: 3 }])]),
+        };
+        let mut seq3 = 0u32;
+        let clock3_now = clock3.clone();
+        let out3 = add_aged_batch_before(
+            &mut io3,
+            &mut seq3,
+            proto::IPSET_PROTOCOL,
+            &entries,
+            &mut || clock3_now.get(),
+            Some(Duration::from_secs(10)),
+            |idx, at| {
+                let rem_ms = deadlines_ms[idx].saturating_sub(at.as_millis() as u64);
+                (rem_ms >= 1000).then_some((rem_ms / 1000) as u32)
+            },
+        );
+        assert_eq!(out3, vec![AgedAddResult::Skipped, AgedAddResult::Added]);
+        assert_eq!(io3.sent_bytes.len(), 1);
+        assert_eq!(
+            io3.sent_bytes[0],
+            proto::req_add(proto::IPSET_PROTOCOL, "picket-g4", &entries[1].1, Some(4)).encode(3),
+            "final pre-send validation must rebuild datagram when TTLs drift after encoding"
+        );
+
+        // Part 4: when TTLs remain unchanged across final pre-send timeout setup, reuse the
+        // existing encoded datagram without rebuilding (sequence numbers stay 1..=2).
+        let mut io4 = FakeTransport::new();
+        io4.recv_results
+            .push_back(Ok(vec![Reply::Ack { seq: 1 }, Reply::Ack { seq: 2 }]));
+        let mut seq4 = 0u32;
+        let out4 = add_aged_batch_before(
+            &mut io4,
+            &mut seq4,
+            proto::IPSET_PROTOCOL,
+            &entries,
+            &mut || Duration::ZERO,
+            Some(Duration::from_secs(10)),
+            |idx, at| {
+                let rem_ms = deadlines_ms[idx].saturating_sub(at.as_millis() as u64);
+                (rem_ms >= 1000).then_some((rem_ms / 1000) as u32)
+            },
+        );
+        assert_eq!(out4, vec![AgedAddResult::Added, AgedAddResult::Added]);
+        assert_eq!(seq4, 2, "unchanged TTLs must reuse the encoded datagram");
     }
 }

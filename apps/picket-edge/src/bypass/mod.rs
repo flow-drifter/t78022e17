@@ -7928,6 +7928,68 @@ pub(crate) mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn connected_helper_busy_expansion_retries_with_bounded_backoff_without_epoch_bump() {
+        let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:79").unwrap();
+        let dev = "aa:bb:cc:dd:ee:79";
+        let src1: IpAddr = "192.168.1.10".parse().unwrap();
+        let src_new: IpAddr = "192.168.1.20".parse().unwrap();
+        let dst1: IpAddr = "93.184.216.176".parse().unwrap();
+
+        let cfg = test_bypass_cfg(true, true);
+        let (_dir, edge, bypass, _rt_on) = build_offline_test_edge(&cfg);
+        bypass.timeout_retry_base_ms.store(20, Ordering::SeqCst);
+        let mut backend = edge
+            .fw
+            .enable_manual_backend_for_test(&cfg)
+            .expect("manual backend available");
+        edge.dns.interfaces.mark_unavailable();
+        edge.neighbours.replace(&[(src1, mac1), (src_new, mac1)]);
+        let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+        edge.allows
+            .upsert(test_ip_allow("a-busy-rec", dev, src1, dst1, now, 1800))
+            .unwrap();
+        seed_initial_grants(&edge, &mut backend, dev, src1, &[(dst1, 1800)]).await;
+
+        let rechecks = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
+        let ep_before = edge.fw.helper_ready_epoch();
+        edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+
+        // Attempt 1 receives transient helper BUSY -> rolls back and schedules bounded retry.
+        let op1 = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+            .await
+            .expect("attempt 1 Ensure")
+            .unwrap();
+        assert!(op1.is_ensure() && op1.key() == v4_pair_key(src_new, dst1));
+        op1.ack_failed(picket_api::helper::error_code::BUSY);
+        let undo1 = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+            .await
+            .expect("attempt 1 BUSY undo Delete")
+            .unwrap();
+        assert!(undo1.is_delete() && undo1.key() == v4_pair_key(src_new, dst1));
+        undo1.ack_ok();
+        assert_eq!(edge.fw.helper_ready_epoch(), ep_before);
+
+        // Bounded backoff retry arrives without any helper_ready_epoch bump -> succeeds once BUSY clears.
+        let op2 = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+            .await
+            .expect("bounded retry Ensure after BUSY")
+            .unwrap();
+        assert!(op2.is_ensure() && op2.key() == v4_pair_key(src_new, dst1));
+        assert_eq!(edge.fw.helper_ready_epoch(), ep_before);
+        op2.ack_ok();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && bypass.catchups_completed_for_test() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(bypass.catchups_completed_for_test(), 2);
+        assert!(edge.allows.list()[0].addresses.contains(&src_new.to_string()));
+        assert!(edge.fw.holds_allow(dev, &v4_pair_key(src_new, dst1)));
+        assert!(bypass.deferred_timeout_retry().is_none());
+        rechecks.abort();
+    }
+
     /// In a multi-allow re-check, an earlier allow provisionally settled into `changes` is
     /// revalidated immediately before `allows.commit_held`: if its destination becomes local or
     /// interface inventory becomes uncertain while a subsequent allow awaits its ack, the earlier
