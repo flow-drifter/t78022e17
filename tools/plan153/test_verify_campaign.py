@@ -6405,28 +6405,24 @@ fi
                         if b["is_joining_batch"]
                     )
 
-            vc.validate_heap_verify(
-                _write_heap("partial_ok", lambda o: _make_partial_hwm(o, vc.RSS_KIND_PARTIAL_HWM_500US, True)),
-                schema="current",
-                expected_arch="aarch64",
+            p_partial_ok = _write_heap(
+                "partial_ok", lambda o: _make_partial_hwm(o, vc.RSS_KIND_PARTIAL_HWM_500US, True)
+            )
+            vc.validate_heap_verify(p_partial_ok, schema="current", expected_arch="aarch64")
+            p_partial_wrong = _write_heap(
+                "partial_wrong", lambda o: _make_partial_hwm(o, vc.RSS_KIND_SAMPLED_500US, True)
             )
             with self.assertRaisesRegex(vc.ValidationError, "activation_rss_measurement_kind"):
-                vc.validate_heap_verify(
-                    _write_heap("partial_wrong", lambda o: _make_partial_hwm(o, vc.RSS_KIND_SAMPLED_500US, True)),
-                    schema="current",
-                    expected_arch="aarch64",
-                )
-            vc.validate_heap_verify(
-                _write_heap("sampled_ok", lambda o: _make_partial_hwm(o, vc.RSS_KIND_SAMPLED_500US, False)),
-                schema="current",
-                expected_arch="aarch64",
+                vc.validate_heap_verify(p_partial_wrong, schema="current", expected_arch="aarch64")
+            p_sampled_ok2 = _write_heap(
+                "sampled_ok", lambda o: _make_partial_hwm(o, vc.RSS_KIND_SAMPLED_500US, False)
+            )
+            vc.validate_heap_verify(p_sampled_ok2, schema="current", expected_arch="aarch64")
+            p_sampled_wrong = _write_heap(
+                "sampled_wrong", lambda o: _make_partial_hwm(o, vc.RSS_KIND_PARTIAL_HWM_500US, False)
             )
             with self.assertRaisesRegex(vc.ValidationError, "activation_rss_measurement_kind"):
-                vc.validate_heap_verify(
-                    _write_heap("sampled_wrong", lambda o: _make_partial_hwm(o, vc.RSS_KIND_PARTIAL_HWM_500US, False)),
-                    schema="current",
-                    expected_arch="aarch64",
-                )
+                vc.validate_heap_verify(p_sampled_wrong, schema="current", expected_arch="aarch64")
 
             # 3. `arm_cold_probe.json` min_page_spacing == max(8, read_ahead_kib // 4 + 1).
             arm_obj = json.loads((stage / "arm_cold_probe.json").read_text())
