@@ -405,6 +405,9 @@ struct Answer<'a> {
     /// The helper's own word for the first entry it refused.
     helper: Option<String>,
     added: u32,
+    /// Per-key kernel expiry vouched for by covered-entry checks or acknowledged flights for this
+    /// answer, used after all waits finish to verify response-time TTL coverage across every key.
+    confirmed: HashMap<FwKey, u64>,
 }
 
 impl Answer<'_> {
@@ -1982,6 +1985,12 @@ impl FwClient {
                         || e.held(a.until(ttl))
                         || !a.requires(self, ip)) =>
             {
+                if e.held(a.until(ttl)) {
+                    a.confirmed
+                        .entry(k)
+                        .and_modify(|x| *x = (*x).max(e.exp()))
+                        .or_insert(e.exp());
+                }
                 let refresh = Refresh {
                     desired,
                     hyst,
@@ -2134,6 +2143,10 @@ impl FwClient {
             }
             match r.result {
                 OpResult::Ok => {
+                    a.confirmed
+                        .entry(w.key)
+                        .and_modify(|x| *x = (*x).max(r.acked))
+                        .or_insert(r.acked);
                     // Check remaining coverage at response time against the TTL about to be
                     // served to the client, not the earlier answer-start timestamp.
                     let need_until = self.now_s() + u64::from(w.ttl) + 1;
@@ -2158,6 +2171,56 @@ impl FwClient {
                     a.failed.push((w.ip, why));
                 }
                 OpResult::Unreachable => a.failed.push((w.ip, FwRefusal::HelperUnreachable)),
+            }
+        }
+    }
+
+    fn confirmed_held_until(sh: &Shadow, confirmed: &HashMap<FwKey, u64>, k: &FwKey, now: u64) -> u64 {
+        let Some(e) = sh.live(k, now) else {
+            return 0;
+        };
+        if e.unconfirmed {
+            return 0;
+        }
+        if e.ext == 0 {
+            e.exp()
+        } else {
+            confirmed.get(k).copied().unwrap_or(0).min(e.exp())
+        }
+    }
+
+    /// Verifies after waiting on flights that every required key of `req` still holds confirmed
+    /// kernel coverage through `now + client_ttl + 1` at response time. Catches both earlier keys
+    /// that acked before a delayed sibling key and keys accepted on the covered-entry fast path
+    /// whose coverage aged while another key waited.
+    fn recheck_confirmed_coverage(
+        &self,
+        a: &mut Answer<'_>,
+        req: &FwRequest<'_>,
+        mut again: Option<&mut Vec<(FwKey, IpAddr, u32)>>,
+    ) {
+        if !a.enforced(self) || !a.failed.is_empty() {
+            return;
+        }
+        let now = self.now_s();
+        let sh = self.shadow();
+        for addr in req.addrs {
+            let ip = addr.ip.to_canonical();
+            if picket_api::is_unspecified(ip) || ip.is_multicast() || !a.requires(self, ip) {
+                continue;
+            }
+            let need_until = now + u64::from(addr.client_ttl) + 1;
+            for k in self.keys(req, ip) {
+                if Self::confirmed_held_until(&sh, &a.confirmed, &k, now) >= need_until {
+                    continue;
+                }
+                match again.as_deref_mut() {
+                    Some(list) if !list.iter().any(|(ek, _, _)| *ek == k) => {
+                        list.push((k, ip, addr.client_ttl));
+                    }
+                    Some(_) => {}
+                    None => a.failed.push((ip, FwRefusal::AckTimeout)),
+                }
             }
         }
     }
@@ -2188,6 +2251,7 @@ impl FwClient {
             failed: Vec::new(),
             helper: None,
             added: 0,
+            confirmed: HashMap::new(),
         };
         // Each op completes in the fast task whatever happens to this answer (edge-firewall.md
         // §3): its ack records the entry, so a dropped answer leaves nothing stuck in flight.
@@ -2216,6 +2280,7 @@ impl FwClient {
             let deadline = tokio::time::Instant::now() + wait;
             let mut again = Vec::new();
             self.await_flights(&mut a, deadline, Some(&mut again)).await;
+            self.recheck_confirmed_coverage(&mut a, req, Some(&mut again));
             if !again.is_empty() {
                 // The flight these keys were on carried less than this answer needs, and the
                 // extension that follows its ack is no answer's to wait on: each key is looked
@@ -2230,6 +2295,7 @@ impl FwClient {
                     }
                 }
                 self.await_flights(&mut a, deadline, None).await;
+                self.recheck_confirmed_coverage(&mut a, req, None);
             }
         }
         out.added = a.added;
@@ -2350,18 +2416,7 @@ impl FwClient {
             .map(|u| u.keys)
     }
 
-    fn record_grant_room_refusal(
-        &self,
-        owner: u64,
-        set: SetId,
-        share_limited: bool,
-        share_used: u32,
-        fill: u64,
-        new: u32,
-    ) {
-        if share_limited {
-            self.note_share_capacity_blocked(owner, set, share_used);
-        }
+    fn record_grant_room_refusal(&self, set: SetId, share_limited: bool, fill: u64, new: u32) {
         if !share_limited || fill.saturating_add(u64::from(new)) > u64::from(sets::MAXELEM) {
             self.note_set_capacity_blocked(set, Some(fill));
         }
@@ -2454,8 +2509,14 @@ impl FwClient {
                 let share_limited = !sh.share_room(owner, set, new);
                 let share_used = sh.share_of(owner, set).saturating_add(sh.pending_of(owner, set));
                 let fill = u64::from(sh.fill(set));
+                // Record share refusal BEFORE dropping `sh` (strict lock order `shadow ->
+                // share_blocked`) so a concurrent pending-reservation release or entry removal
+                // cannot run `check_share_recovery` in the gap before registration.
+                if share_limited {
+                    self.note_share_capacity_blocked(owner, set, share_used);
+                }
                 drop(sh);
-                self.record_grant_room_refusal(owner, set, share_limited, share_used, fill, new);
+                self.record_grant_room_refusal(set, share_limited, fill, new);
                 return Err(AllowGrantError::Retryable("the firewall set is full".into()));
             }
             // A grant can precede the maintenance subscriber's first poll. Remember its
@@ -9727,6 +9788,233 @@ mod tests {
         assert!(
             !non_empty || c.has_share_blocked.load(std::sync::atomic::Ordering::Acquire),
             "non-empty share_blocked must never have has_share_blocked == false"
+        );
+    }
+
+    /// Barrier test: `grant_allow_checked_with_undo` registers its share refusal in
+    /// `share_blocked` BEFORE releasing the shadow lock, so a concurrent pending DNS reservation
+    /// release + `check_share_recovery` cannot interleave in the gap and miss the wakeup.
+    #[tokio::test]
+    async fn share_refusal_registration_has_no_gap_before_concurrent_release() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+
+        let mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x49];
+        let dev = crate::neighbours::format_mac(&mac);
+        let owner = owner_of(&dev);
+        let src: IpAddr = "192.168.1.91".parse().unwrap();
+        let dst: IpAddr = "93.184.216.191".parse().unwrap();
+        c.neighbours.replace(&[(src, mac)]);
+
+        // Fill `owner`'s share with SHARE - 1 live entries + 1 pending DNS reservation.
+        {
+            let now = c.now_s();
+            let mut sh = c.shadow();
+            for i in 0..(SHARE - 1) {
+                let k = FwKey {
+                    set: SetId::P4,
+                    src: Some(src),
+                    dst: IpAddr::from((0xc633_1000 | i).to_be_bytes()),
+                };
+                sh.upsert(k, 0, Some(now + 1800), owner, now);
+            }
+            sh.reserve(owner, SetId::P4);
+        }
+
+        // Hold `share_blocked` mutex while starting `grant_allow_checked`: the grant must block
+        // on `share_blocked` WHILE STILL HOLDING `shadow`, preventing a concurrent reservation
+        // release from sneaking ahead of refusal registration.
+        let sb_guard = c
+            .share_blocked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let grant_task = tokio::spawn({
+            let c = Arc::clone(&c);
+            let dev = dev.clone();
+            async move { c.grant_allow_checked(&dev, &[src], dst, 600).await }
+        });
+        assert!(
+            until(Duration::from_secs(2), || c.shadow.try_lock().is_err()).await,
+            "grant must hold shadow lock while registering share refusal"
+        );
+
+        let ep_before = c.helper_ready_epoch();
+        let release_task = tokio::spawn({
+            let c = Arc::clone(&c);
+            async move {
+                c.shadow().release(owner, SetId::P4);
+                c.check_share_recovery();
+            }
+        });
+        tokio::task::yield_now().await;
+        drop(sb_guard);
+
+        let err = grant_task.await.unwrap().expect_err("share-full grant must fail");
+        assert!(matches!(err, AllowGrantError::Retryable(_)));
+        release_task.await.unwrap();
+        assert_ne!(
+            c.helper_ready_epoch(),
+            ep_before,
+            "concurrent reservation release must observe registered share refusal and wake recovery"
+        );
+    }
+
+    /// Multi-key confirmed DNS answers recheck ALL required keys against response-time TTL after
+    /// all waits finish—covering both an earlier-acked key and a covered-entry fast-path key
+    /// whose remaining coverage drops while a sibling key waits for its acknowledgement.
+    #[tokio::test]
+    async fn multi_key_confirmed_dns_answer_rechecks_earlier_and_covered_keys_at_response_time() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let m = [0x02, 0, 0, 0, 0, 0x26];
+        let src: IpAddr = "192.168.1.48".parse().unwrap();
+        let dst_early: IpAddr = "100.100.100.195".parse().unwrap();
+        let dst_slow: IpAddr = "100.100.100.196".parse().unwrap();
+        let dst_covered: IpAddr = "100.100.100.197".parse().unwrap();
+        let dst_slow2: IpAddr = "100.100.100.198".parse().unwrap();
+        c.neighbours.replace(&[(src, m)]);
+        let fw_cfg = ProfileFirewall {
+            grace_s: 0,
+            confirm_before_answer: true,
+            ..ProfileFirewall::default()
+        };
+        let key_of = |dst: IpAddr| FwKey {
+            set: SetId::P4,
+            src: Some(src),
+            dst,
+        };
+
+        // Case 1: `dst_early` already confirmed (`exp = now + 6`), `dst_slow` is new and takes 3s
+        // to ack -> after `dst_slow` acks, `dst_early` (covered-entry fast path!) only has 3s < 6s
+        // left, so post-wait coverage recheck refreshes `dst_early` within the ack deadline!
+        let k_cov = key_of(dst_covered);
+        let k_slow2 = key_of(dst_slow2);
+        let dk = DeviceKey::Mac(m);
+        let pre = c
+            .ensure(&FwRequest {
+                client: src,
+                device: &dk,
+                profile: "p",
+                firewall: &fw_cfg,
+                addrs: &[FwAddr {
+                    ip: dst_covered,
+                    client_ttl: 5,
+                }],
+            })
+            .await;
+        assert_eq!(pre.refusal, None);
+        let cov_ops_before = ops_on(&f, &k_cov).len();
+
+        let pause1 = Arc::new(Notify::new());
+        f.st().pause_ensure = Some(Arc::clone(&pause1));
+        let task1 = tokio::spawn({
+            let c = Arc::clone(&c);
+            async move {
+                let dk = DeviceKey::Mac(m);
+                let addrs = [
+                    FwAddr {
+                        ip: dst_covered,
+                        client_ttl: 5,
+                    },
+                    FwAddr {
+                        ip: dst_slow2,
+                        client_ttl: 5,
+                    },
+                ];
+                c.ensure(&FwRequest {
+                    client: src,
+                    device: &dk,
+                    profile: "p",
+                    firewall: &fw_cfg,
+                    addrs: &addrs,
+                })
+                .await
+            }
+        });
+        assert!(until(Duration::from_secs(3), || !ops_on(&f, &k_slow2).is_empty()).await);
+        c.skew_s.fetch_add(3, Relaxed);
+        pause1.notify_one();
+        let out1 = task1.await.unwrap();
+        assert_eq!(out1.refusal, None, "refreshed covered key must allow answer");
+        assert!(
+            ops_on(&f, &k_cov).len() > cov_ops_before,
+            "covered-entry key whose coverage dropped while sibling waited must be refreshed"
+        );
+        assert!(c.live_exp(&k_cov).is_some_and(|exp| exp >= c.now_s() + 6));
+        assert!(c.live_exp(&k_slow2).is_some_and(|exp| exp >= c.now_s() + 6));
+
+        // Case 2: Both keys wait (`dst_early` acks at t=0, `dst_slow` acks after +3s skew);
+        // `dst_early` is refreshed after waits finish, and if that refresh ALSO lags +3s so
+        // `dst_slow` drops below response-time coverage, the answer is refused with AckTimeout!
+        let k_early = key_of(dst_early);
+        let k_slow = key_of(dst_slow);
+        // Pre-start an unpaused flight on `dst_early` via one call, while `dst_slow` pauses!
+        let pre_early = tokio::spawn({
+            let c = Arc::clone(&c);
+            async move {
+                let dk = DeviceKey::Mac(m);
+                c.ensure(&FwRequest {
+                    client: src,
+                    device: &dk,
+                    profile: "p",
+                    firewall: &fw_cfg,
+                    addrs: &[FwAddr {
+                        ip: dst_early,
+                        client_ttl: 5,
+                    }],
+                })
+                .await
+            }
+        });
+        assert_eq!(pre_early.await.unwrap().refusal, None);
+        let pause2a = Arc::new(Notify::new());
+        let pause2b = Arc::new(Notify::new());
+        f.st().pause_ensure = Some(Arc::clone(&pause2a));
+        let task2 = tokio::spawn({
+            let c = Arc::clone(&c);
+            async move {
+                let dk = DeviceKey::Mac(m);
+                let addrs = [
+                    FwAddr {
+                        ip: dst_early,
+                        client_ttl: 5,
+                    },
+                    FwAddr {
+                        ip: dst_slow,
+                        client_ttl: 5,
+                    },
+                ];
+                c.ensure(&FwRequest {
+                    client: src,
+                    device: &dk,
+                    profile: "p",
+                    firewall: &fw_cfg,
+                    addrs: &addrs,
+                })
+                .await
+            }
+        });
+        assert!(until(Duration::from_secs(3), || !ops_on(&f, &k_slow).is_empty()).await);
+        let early_before = ops_on(&f, &k_early).len();
+        f.st().pause_ensure = Some(Arc::clone(&pause2b));
+        c.skew_s.fetch_add(3, Relaxed);
+        pause2a.notify_one();
+        // Post-wait recheck triggers refresh of `dst_early`; delay that refresh by 3s too ->
+        // now `dst_slow` has only 3s left, so final response-time check refuses with AckTimeout!
+        assert!(
+            until(Duration::from_secs(3), || ops_on(&f, &k_early).len()
+                > early_before)
+            .await
+        );
+        c.skew_s.fetch_add(3, Relaxed);
+        pause2b.notify_one();
+        let out2 = task2.await.unwrap();
+        assert_eq!(
+            out2.refusal,
+            Some(FwRefusal::AckTimeout),
+            "multi-key answer must refuse when sibling coverage lapses during refresh"
         );
     }
 
