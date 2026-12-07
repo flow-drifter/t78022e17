@@ -4374,7 +4374,7 @@ describe("device identity naming vs protection supplier and default-fallback rea
     await waitFor(
       () => {
         const impact = disjointForm.querySelector("[data-slot=impact]");
-        expect(impact).toHaveTextContent("1 seen device leaves this entry on some paths:");
+        expect(impact).toHaveTextContent("1 seen device loses a path on this entry:");
       },
       T,
     );
@@ -4508,7 +4508,7 @@ describe("device identity naming vs protection supplier and default-fallback rea
     await waitFor(
       () =>
         expect(unresProtPanel).toHaveTextContent(
-          "By the current configuration it gets the profile p1 because the client entry missing-range-b (not in the loaded client list), matched by source range, assigns it.",
+          "By the current configuration it gets the profile p1 because the client entry missing-range-b (not in the loaded client list), whose source range contains its address, assigns it.",
         ),
       T,
     );

@@ -2445,7 +2445,7 @@ describe("the record's page", () => {
 
     mockApi([
       withProfile,
-      { method: "GET", path: "/settings", body: { settings: { default_profile: null } } },
+      { method: "GET", path: "/settings", body: { ...fixtures["/settings"], settings: { ...fixtures["/settings"].settings, default_profile: null } } },
       { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
       { method: "GET", path: "/clients", body: page([]) },
     ]);
@@ -2465,7 +2465,7 @@ describe("the record's page", () => {
           { ...stock, id: "p-unread", name: "Unread", admitted_sources: [{ network: "corp-net" }] },
         ]),
       },
-      { method: "GET", path: "/settings", body: { settings: { default_profile: null } } },
+      { method: "GET", path: "/settings", body: { ...fixtures["/settings"], settings: { ...fixtures["/settings"].settings, default_profile: null } } },
       { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
       {
         method: "GET",
