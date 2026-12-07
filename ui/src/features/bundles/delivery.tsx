@@ -144,7 +144,7 @@ function followStateFromBuildAsk(
 }
 
 function isSamePreSaveOk(d: BundleDetail, baseline: BundleBuildBaseline | null, fromPreSave: boolean): boolean {
-  if (!fromPreSave || baseline === null || baseline.status !== "ok") return false;
+  if (!fromPreSave || baseline?.status !== "ok") return false;
   return (
     (d.head ?? null) === baseline.head &&
     (d.built_at ?? null) === baseline.builtAt &&

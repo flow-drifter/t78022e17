@@ -283,13 +283,17 @@ export function clearFollows() {
   emit();
 }
 
+function subscribe(fn: () => void) {
+  listeners.add(fn);
+  return () => {
+    listeners.delete(fn);
+  };
+}
+
 /** The change being followed under `key`, if any. */
 export function useFollow(key: string): Follow | null {
   return React.useSyncExternalStore(
-    (fn) => {
-      listeners.add(fn);
-      return () => void listeners.delete(fn);
-    },
+    subscribe,
     () => states.get(key)?.current ?? null,
     () => null,
   );
@@ -298,10 +302,7 @@ export function useFollow(key: string): Follow | null {
 /** True while the displayed follow or any earlier write on `key` is still in flight. */
 export function useFollowPending(key: string): boolean {
   return React.useSyncExternalStore(
-    (fn) => {
-      listeners.add(fn);
-      return () => void listeners.delete(fn);
-    },
+    subscribe,
     () => states.get(key)?.hasPending ?? false,
     () => false,
   );
