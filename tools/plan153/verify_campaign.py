@@ -1048,9 +1048,9 @@ def _is_positive_mmc_host_driver(drv):
     return drv.startswith(MMC_HOST_DRIVER_PREFIXES)
 
 
-def _validate_pci_controller_class(anc_path, context, label, required_pci_class_prefixes):
+def _validate_pci_controller_class(ancestor_path, context, label, required_pci_class_prefixes):
     pci_class_raw = _read_text_safe(
-        anc_path / "class", "PCI controller class", context
+        ancestor_path / "class", "PCI controller class", context
     ).strip().lower()
     if not PCI_CLASS_RE.match(pci_class_raw):
         raise ValidationError(
@@ -1073,9 +1073,9 @@ def _validate_pci_controller_class(anc_path, context, label, required_pci_class_
         )
 
 
-def _validate_pci_controller_vendors(anc_path, context, label):
+def _validate_pci_controller_vendors(ancestor_path, context, label):
     pci_vendor_raw = _read_text_safe(
-        anc_path / "vendor", "PCI controller vendor", context
+        ancestor_path / "vendor", "PCI controller vendor", context
     ).strip().lower()
     if not PCI_VENDOR_RE.match(pci_vendor_raw):
         raise ValidationError(
@@ -1088,7 +1088,7 @@ def _validate_pci_controller_vendors(anc_path, context, label):
             "cannot prove single physical local disk backing"
         )
     pci_subsys_vendor = _read_text_safe(
-        anc_path / "subsystem_vendor",
+        ancestor_path / "subsystem_vendor",
         "PCI controller subsystem_vendor",
         context,
         missing_ok=True,
@@ -1119,20 +1119,20 @@ def _find_nearest_host_endpoint(
         raise ValidationError(
             f"{context}: {label} lacks verified local hardware controller endpoint ancestry"
         )
-    anc_path, _anc_name, anc_sub, anc_drv, _anc_proc = endpoint
-    if anc_drv is None:
+    ancestor_path, _ancestor_name, ancestor_sub, ancestor_drv, _ancestor_proc = endpoint
+    if ancestor_drv is None:
         raise ValidationError(
             f"{context}: {label} hardware controller endpoint is unbound (no driver); "
             "upstream bridges cannot certify single physical disk backing"
         )
-    if anc_drv in PCI_BRIDGE_OR_STUB_DRIVERS:
+    if ancestor_drv in PCI_BRIDGE_OR_STUB_DRIVERS:
         raise ValidationError(
             f"{context}: {label} controller endpoint bound to bridge or stub driver "
             "cannot certify a physical storage controller"
         )
-    if anc_sub == "pci":
-        _validate_pci_controller_class(anc_path, context, label, required_pci_class_prefixes)
-        _validate_pci_controller_vendors(anc_path, context, label)
+    if ancestor_sub == "pci":
+        _validate_pci_controller_class(ancestor_path, context, label, required_pci_class_prefixes)
+        _validate_pci_controller_vendors(ancestor_path, context, label)
     return endpoint
 
 
@@ -1270,25 +1270,26 @@ def _resolve_sysfs_device_dir(dev_sys, block_dev, disk_cls, allowed_buses, conte
     return bus, real_device_dir
 
 
-def _reject_virtual_ancestor(anc_name, anc_sub, anc_drv, anc_proc, context):
-    low_name = anc_name.lower()
+def _reject_virtual_ancestor(ancestor_name, ancestor_sub, ancestor_drv, ancestor_proc, context):
+    low_name = ancestor_name.lower()
     if low_name in ("virtual", "nvme-fabrics") or low_name.startswith(VIRTUAL_ANCESTOR_PREFIXES):
         raise ValidationError(
             f"{context}: virtual or non-local controller ancestry cannot prove physical disk backing"
         )
-    if anc_sub in VIRTUAL_CONTROLLER_SUBSYSTEMS:
+    if ancestor_sub in VIRTUAL_CONTROLLER_SUBSYSTEMS:
         raise ValidationError(
             f"{context}: virtual or non-local storage transport subsystem cannot prove physical disk backing"
         )
-    if anc_drv is not None and (
-        anc_drv in VIRTUAL_STORAGE_DRIVERS or anc_drv.startswith(("virtio", "iscsi", "xen"))
+    if ancestor_drv is not None and (
+        ancestor_drv in VIRTUAL_STORAGE_DRIVERS
+        or ancestor_drv.startswith(("virtio", "iscsi", "xen"))
     ):
         raise ValidationError(
             f"{context}: virtual or simulated storage controller driver cannot prove physical disk backing"
         )
-    if anc_proc is not None and (
-        anc_proc in VIRTUAL_STORAGE_DRIVERS
-        or anc_proc.startswith(
+    if ancestor_proc is not None and (
+        ancestor_proc in VIRTUAL_STORAGE_DRIVERS
+        or ancestor_proc.startswith(
             ("iscsi", "virtio", "tcm_loop", "scsi_debug", "hv_storvsc", "vmw_pvscsi", "xen")
         )
     ):
@@ -1350,20 +1351,23 @@ def _verify_mmc_backing(real_device_dir, block_dev, ancestors, context):
     return f"mmc:{mmc_ctrl[2]}"
 
 
-def _reject_usb_or_raid_ancestor(anc_sub, anc_drv, anc_proc, context):
+def _reject_usb_or_raid_ancestor(ancestor_sub, ancestor_drv, ancestor_proc, context):
     is_usb = (
-        anc_sub == "usb"
-        or (anc_drv is not None and (anc_drv in USB_STORAGE_DRIVERS or _is_positive_usb_host_driver(anc_drv)))
-        or (anc_proc is not None and anc_proc in USB_STORAGE_DRIVERS)
+        ancestor_sub == "usb"
+        or (
+            ancestor_drv is not None
+            and (ancestor_drv in USB_STORAGE_DRIVERS or _is_positive_usb_host_driver(ancestor_drv))
+        )
+        or (ancestor_proc is not None and ancestor_proc in USB_STORAGE_DRIVERS)
     )
     if is_usb:
         raise ValidationError(
             f"{context}: USB mass-storage or USB gadget device cannot prove single physical "
             "local disk backing (may be file-backed or bridged)"
         )
-    is_raid_or_san = (anc_drv is not None and anc_drv in HARDWARE_RAID_OR_SAN_DRIVERS) or (
-        anc_proc is not None and anc_proc in HARDWARE_RAID_OR_SAN_DRIVERS
-    )
+    is_raid_or_san = (
+        ancestor_drv is not None and ancestor_drv in HARDWARE_RAID_OR_SAN_DRIVERS
+    ) or (ancestor_proc is not None and ancestor_proc in HARDWARE_RAID_OR_SAN_DRIVERS)
     if is_raid_or_san:
         raise ValidationError(
             f"{context}: hardware RAID, SAN, or indeterminate SCSI HBA topology cannot prove "
@@ -1399,8 +1403,8 @@ def _verify_sd_backing(real_device_dir, block_dev, ancestors, context):
         raise ValidationError(
             f"{context}: SCSI hardware RAID logical volume cannot prove single physical disk backing"
         )
-    for _anc_path, _anc_name, anc_sub, anc_drv, anc_proc in ancestors:
-        _reject_usb_or_raid_ancestor(anc_sub, anc_drv, anc_proc, context)
+    for _ancestor_path, _ancestor_name, ancestor_sub, ancestor_drv, ancestor_proc in ancestors:
+        _reject_usb_or_raid_ancestor(ancestor_sub, ancestor_drv, ancestor_proc, context)
 
     hw_ctrl = _find_nearest_host_endpoint(
         ancestors,
@@ -1452,8 +1456,8 @@ def _verify_physical_block_sysfs_backing(dev_sys, block_dev, context):
         dev_sys, block_dev, disk_cls, allowed_buses, context
     )
     ancestors = _collect_controller_ancestry(real_device_dir, block_dev, context)
-    for _anc_path, anc_name, anc_sub, anc_drv, anc_proc in ancestors:
-        _reject_virtual_ancestor(anc_name, anc_sub, anc_drv, anc_proc, context)
+    for _ancestor_path, ancestor_name, ancestor_sub, ancestor_drv, ancestor_proc in ancestors:
+        _reject_virtual_ancestor(ancestor_name, ancestor_sub, ancestor_drv, ancestor_proc, context)
 
     if disk_cls == "nvme":
         controller_evidence = _verify_nvme_backing(real_device_dir, block_dev, bus, ancestors, context)
