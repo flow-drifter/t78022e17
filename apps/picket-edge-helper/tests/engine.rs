@@ -3743,17 +3743,16 @@ fn static_sync_initial_adds_prioritize_replacements_before_unrelated_when_one_sl
             .any(|(e, _)| *e == net("10.0.0.0/24"))
     );
     let log = g.b.st().ctl_log.take().unwrap();
-    let del_pos = log
+    let del_before = log
         .iter()
-        .position(|c| matches!(c, CtlLog::Del { elems, .. } if elems.contains(&net("10.0.0.0/24"))))
+        .find_map(|c| match c {
+            CtlLog::Del { elems, before, .. } if elems.contains(&net("10.0.0.0/24")) => Some(before),
+            _ => None,
+        })
         .expect("old prefix deleted");
-    let repl_pos = log
-        .iter()
-        .position(|c| matches!(c, CtlLog::Add { elems, .. } if elems.contains(&net("10.0.0.1/32"))))
-        .expect("replacement prefix added");
     assert!(
-        repl_pos < del_pos,
-        "replacement add must install into the free slot before deleting old prefix"
+        del_before.contains(&net("10.0.0.1/32")),
+        "replacement add must already be installed in the set before deleting old prefix"
     );
 }
 
@@ -3795,25 +3794,26 @@ fn static_sync_refill_prefers_completable_replacement_group_over_earlier_larger_
     assert!(rep.rules_ok && rep.pending.is_empty(), "{rep:?}");
     assert_eq!(g.b.members(sets::STATIC4).len(), STATIC_MAX as usize - 1);
 
-    // Every overlapping deletion must occur AFTER all of its replacements are installed (zero swap gap!).
+    // Every overlapping deletion's `before` snapshot must already contain all of its
+    // replacements (verifies actual installation before deletion, not mere add submission!).
     let log = g.b.st().ctl_log.take().unwrap();
-    let pos_add = |cidr: &str| {
+    let del_before = |cidr: &str| {
         log.iter()
-            .position(|c| matches!(c, CtlLog::Add { elems, .. } if elems.contains(&net(cidr))))
-            .unwrap()
-    };
-    let pos_del = |cidr: &str| {
-        log.iter()
-            .position(|c| matches!(c, CtlLog::Del { elems, .. } if elems.contains(&net(cidr))))
+            .find_map(|c| match c {
+                CtlLog::Del { elems, before, .. } if elems.contains(&net(cidr)) => Some(before),
+                _ => None,
+            })
             .unwrap()
     };
     for old_b in ["10.1.0.0/24", "10.1.0.0/25", "10.1.0.0/26"] {
-        assert!(pos_add("10.1.0.1/32") < pos_del(old_b));
-        assert!(pos_add("10.1.0.2/32") < pos_del(old_b));
+        let before = del_before(old_b);
+        assert!(before.contains(&net("10.1.0.1/32")));
+        assert!(before.contains(&net("10.1.0.2/32")));
     }
-    assert!(pos_add("10.0.0.1/32") < pos_del("10.0.0.0/24"));
-    assert!(pos_add("10.0.0.2/32") < pos_del("10.0.0.0/24"));
-    assert!(pos_add("10.0.0.3/32") < pos_del("10.0.0.0/24"));
+    let before_a = del_before("10.0.0.0/24");
+    assert!(before_a.contains(&net("10.0.0.1/32")));
+    assert!(before_a.contains(&net("10.0.0.2/32")));
+    assert!(before_a.contains(&net("10.0.0.3/32")));
 }
 
 #[test]
@@ -3919,5 +3919,142 @@ fn static_sync_bounds_pass_wide_delete_transport_retries_without_bounding_clean_
         g.b.members(sets::STATIC4).len(),
         STATIC_MAX as usize,
         "every succeeded swap delete must be refilled and untouched prefixes preserved"
+    );
+}
+
+#[test]
+fn static_sync_single_swap_retries_transient_transport_error_on_final_replacement() {
+    use picket_edge_helper::ipset::IpsetError;
+
+    let mut g = unifi("filter-block-all-reject.rules");
+    // Full STATIC4 (`STATIC_MAX`) with 1 overlapping prefix to replace (`10.0.0.0/24` -> `10.0.0.1/32`).
+    let filler = fill_static4(1);
+    let mut r = lan();
+    r.always_reachable = filler.clone();
+    r.always_reachable.push("10.0.0.0/24".into());
+    assert!(g.apply(&r).rules_ok);
+    assert_eq!(g.b.members(sets::STATIC4).len(), STATIC_MAX as usize);
+
+    {
+        let mut st = g.b.st();
+        // Call 0 (initial add on full set): real set_full; call 1 (swap add): transient Timeout;
+        // call 2 (retry of same replacement add): succeeds!
+        st.add_ctl_faults.push_back((
+            0,
+            IpsetError::Kernel(picket_edge_helper::ipset::proto::IPSET_ERR_HASH_FULL),
+        ));
+        st.add_ctl_faults.push_back((0, IpsetError::Timeout));
+        st.ctl_del_calls = 0;
+    }
+    r.always_reachable = filler;
+    r.always_reachable.push("10.0.0.1/32".into());
+    let rep = g.apply(&r);
+    assert!(
+        rep.rules_ok && rep.pending.is_empty(),
+        "transient timeout on final swap replacement must retry and succeed: {rep:?}"
+    );
+    assert_eq!(
+        g.b.st().ctl_del_calls,
+        1,
+        "must retry only the replacement add without repeating the delete"
+    );
+    let members: std::collections::HashSet<_> =
+        g.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
+    assert_eq!(members.len(), STATIC_MAX as usize);
+    assert!(members.contains(&net("10.0.0.1/32")));
+    assert!(!members.contains(&net("10.0.0.0/24")));
+}
+
+#[test]
+fn static_sync_initial_and_refill_prefer_completable_ancestor_only_group_over_partial_earlier_group() {
+    use picket_edge_helper::fake::CtlLog;
+
+    let mut g = unifi("filter-block-all-reject.rules");
+    // Reserve 2 free slots (`STATIC_MAX - 2` occupied):
+    // - Group A (`10.0.0.0/24`, sorts earlier): needs 3 hosts (`10.0.0.1..=3/32`), does NOT fit in 2 slots.
+    // - Group B (`10.1.0.0/26`, `/27`, `/28`): needs 2 wider ancestor adds (`10.1.0.0/24`, `/25`),
+    //   which DO fit in 2 slots and unlock 3 deletions so Group A completes with zero coverage gap!
+    let filler = fill_static4(6);
+    let mut r = lan();
+    r.always_reachable = filler.clone();
+    r.always_reachable.extend([
+        "10.0.0.0/24".into(),
+        "10.1.0.0/26".into(),
+        "10.1.0.0/27".into(),
+        "10.1.0.0/28".into(),
+    ]);
+    assert!(g.apply(&r).rules_ok);
+    assert_eq!(g.b.members(sets::STATIC4).len(), STATIC_MAX as usize - 2);
+
+    g.b.st().ctl_log = Some(Vec::new());
+    r.always_reachable = filler;
+    r.always_reachable.extend([
+        "10.0.0.1/32".into(),
+        "10.0.0.2/32".into(),
+        "10.0.0.3/32".into(),
+        "10.1.0.0/24".into(),
+        "10.1.0.0/25".into(),
+    ]);
+    let rep = g.apply(&r);
+    assert!(rep.rules_ok && rep.pending.is_empty(), "{rep:?}");
+
+    let log = g.b.st().ctl_log.take().unwrap();
+    let del_before = |cidr: &str| {
+        log.iter()
+            .find_map(|c| match c {
+                CtlLog::Del { elems, before, .. } if elems.contains(&net(cidr)) => Some(before),
+                _ => None,
+            })
+            .unwrap()
+    };
+    for old_b in ["10.1.0.0/26", "10.1.0.0/27", "10.1.0.0/28"] {
+        let before = del_before(old_b);
+        assert!(before.contains(&net("10.1.0.0/24")));
+        assert!(before.contains(&net("10.1.0.0/25")));
+    }
+    let before_a = del_before("10.0.0.0/24");
+    assert!(before_a.contains(&net("10.0.0.1/32")));
+    assert!(before_a.contains(&net("10.0.0.2/32")));
+    assert!(before_a.contains(&net("10.0.0.3/32")));
+}
+
+#[test]
+fn static_sync_shares_pass_wide_delete_retry_budget_across_all_sets() {
+    use picket_edge_helper::ipset::IpsetError;
+
+    let mut g = unifi("filter-block-all-reject.rules");
+    // Fill STATIC4 AND EXEMPT4 completely, each with 5 overlapping single swaps.
+    let n = 5usize;
+    let filler = fill_static4(n);
+    let mut r = lan();
+    r.always_reachable = filler.clone();
+    r.always_reachable
+        .extend((0..n).map(|i| format!("10.40.{i}.0/24")));
+    r.exempt_sources = filler.clone();
+    r.exempt_sources.extend((0..n).map(|i| format!("10.41.{i}.0/24")));
+    assert!(g.apply(&r).rules_ok);
+
+    {
+        let mut st = g.b.st();
+        st.ctl_del_calls = 0;
+        st.del_ctl_delay = Duration::from_secs(5);
+        for _ in 0..(2 * n) {
+            st.del_ctl_faults.push_back((0, IpsetError::Timeout));
+            st.del_ctl_faults.push_back((1, IpsetError::Timeout));
+        }
+    }
+    r.always_reachable = filler.clone();
+    r.always_reachable
+        .extend((0..n).map(|i| format!("10.40.{i}.0/25")));
+    r.exempt_sources = filler;
+    r.exempt_sources.extend((0..n).map(|i| format!("10.41.{i}.0/25")));
+    let bounded = g.apply(&r);
+    assert!(!bounded.rules_ok, "{bounded:?}");
+    // Total failed delete attempts across BOTH sets must share the single 6-retry / 30 s budget:
+    // STATIC4 consumes 5 retries (10 calls), EXEMPT4 hits the 6th failed delete on its 1st swap (call 11) and stops!
+    assert_eq!(
+        g.b.st().ctl_del_calls,
+        11,
+        "retry budget must be shared across all static/exempt sets in a pass"
     );
 }

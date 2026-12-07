@@ -87,6 +87,34 @@ impl TestGate {
     }
 }
 
+async fn wait_stable_incarnation(h: &H, set: &str, prev: u64) -> u64 {
+    use picket_edge_helper::backend::Backend;
+
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < dl {
+        let cur = h.shared.set_incarnation(set);
+        if cur > prev && h.shared.set_incarnation_stable(set, cur) && h.b.ipset_header(set).unwrap().is_some()
+        {
+            return cur;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let cur = h.shared.set_incarnation(set);
+    panic!("timed out waiting for stable replacement of {set}: prev={prev}, cur={cur}");
+}
+
+async fn wait_unread_bytes(stream: &UnixStream, min_bytes: u64) {
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < dl {
+        if rustix::io::ioctl_fionread(stream).unwrap() >= min_bytes {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let got = rustix::io::ioctl_fionread(stream).unwrap();
+    panic!("timed out waiting for >= {min_bytes} unread bytes (got {got})");
+}
+
 struct H {
     path: PathBuf,
     b: Arc<FakeBackend>,
@@ -1324,17 +1352,7 @@ async fn dump_recreation_during_capture_flushes_rules_repaired_and_rejects_stale
     // Destroy `picket4` and trigger the engine to recreate it and publish `rules_repaired`.
     h.b.destroy_behind_back(sets::PICKET4);
     h.engine.send(Cmd::Trigger).unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while tokio::time::Instant::now() < deadline {
-        if h.shared.set_incarnation(sets::PICKET4) > inc0
-            && h.b.ipset_header(sets::PICKET4).unwrap().is_some()
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let inc1 = h.shared.set_incarnation(sets::PICKET4);
-    assert!(inc1 > inc0, "engine recreation must advance incarnation");
+    let inc1 = wait_stable_incarnation(&h, sets::PICKET4, inc0).await;
     // Give engine a beat to finish publishing `rules_repaired` to subscriber mailboxes.
     tokio::time::sleep(Duration::from_millis(30)).await;
 
@@ -1378,17 +1396,7 @@ async fn dump_recreation_during_capture_flushes_rules_repaired_and_rejects_stale
 
     h.b.destroy_behind_back(sets::PICKET4);
     h.engine.send(Cmd::Trigger).unwrap();
-    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(3);
-    while tokio::time::Instant::now() < deadline2 {
-        if h.shared.set_incarnation(sets::PICKET4) > inc1
-            && h.b.ipset_header(sets::PICKET4).unwrap().is_some()
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let inc2 = h.shared.set_incarnation(sets::PICKET4);
-    assert!(inc2 > inc1);
+    let inc2 = wait_stable_incarnation(&h, sets::PICKET4, inc1).await;
     tokio::time::sleep(Duration::from_millis(30)).await;
 
     let p2_id = edge
@@ -1639,15 +1647,11 @@ async fn dump_partial_write_recreation_aborts_stale_stream_while_sibling_recreat
     let p6_id = c_sib
         .send("dump", json!({"set": sets::PICKET6, "limit": 4096}))
         .await;
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    wait_unread_bytes(&c_sib.s, 1).await;
 
     h.b.destroy_behind_back(sets::PICKET4);
     h.engine.send(Cmd::Trigger).unwrap();
-    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
-    while tokio::time::Instant::now() < dl && h.shared.set_incarnation(sets::PICKET4) == p4_inc0 {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(h.shared.set_incarnation(sets::PICKET4) > p4_inc0);
+    let _p4_inc1 = wait_stable_incarnation(&h, sets::PICKET4, p4_inc0).await;
 
     let r1 = c_sib
         .recv()
@@ -1668,16 +1672,11 @@ async fn dump_partial_write_recreation_aborts_stale_stream_while_sibling_recreat
     c_same
         .send("dump", json!({"set": sets::PICKET6, "limit": 4096}))
         .await;
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    wait_unread_bytes(&c_same.s, 1).await;
 
     h.b.destroy_behind_back(sets::PICKET6);
     h.engine.send(Cmd::Trigger).unwrap();
-    let dl2 = tokio::time::Instant::now() + Duration::from_secs(3);
-    while tokio::time::Instant::now() < dl2 && h.shared.set_incarnation(sets::PICKET6) == p6_inc0 {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let p6_inc1 = h.shared.set_incarnation(sets::PICKET6);
-    assert!(p6_inc1 > p6_inc0);
+    let p6_inc1 = wait_stable_incarnation(&h, sets::PICKET6, p6_inc0).await;
 
     assert!(
         c_same.recv().await.is_none(),
@@ -1963,17 +1962,7 @@ async fn dump_no_set_preserves_incarnation_and_intervening_recreation_returns_cu
         .unwrap();
 
     h.engine.send(Cmd::Trigger).unwrap();
-    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
-    while tokio::time::Instant::now() < dl {
-        if h.shared.set_incarnation(sets::PICKET4) > inc0
-            && h.b.ipset_header(sets::PICKET4).unwrap().is_some()
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let inc1 = h.shared.set_incarnation(sets::PICKET4);
-    assert!(inc1 > inc0, "engine must recreate picket4");
+    let inc1 = wait_stable_incarnation(&h, sets::PICKET4, inc0).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     gate.release();

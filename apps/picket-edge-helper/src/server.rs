@@ -781,6 +781,13 @@ impl<B: Backend> Server<B> {
         {
             return Ok(DumpWriteStep::FlushRepaired(repaired));
         }
+        let expired = expired
+            || deadline
+                .checked_duration_since(Instant::now())
+                .is_none_or(|d| d.is_zero());
+        if expired && (state.written > 0 || state.dump_guard.is_some()) {
+            return Err("dump response write deadline exceeded".into());
+        }
         if expired {
             return Self::try_expired_dump_write(wr, state);
         }

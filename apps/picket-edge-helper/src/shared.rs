@@ -327,6 +327,7 @@ impl Shared {
         timed_index(set).is_some_and(|i| {
             self.set_incarnations[i].load(Ordering::SeqCst) == expected
                 && self.set_replacing[i].load(Ordering::SeqCst) == 0
+                && self.set_incarnations[i].load(Ordering::SeqCst) == expected
         })
     }
 

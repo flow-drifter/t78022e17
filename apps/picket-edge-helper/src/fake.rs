@@ -1120,7 +1120,7 @@ impl FakeBackend {
         &self,
         logged: Option<(&'static str, Vec<Elem>)>,
         saw_transport: bool,
-        sent_total: usize,
+        last_chunk_idxs: &[usize],
         batch_delay: Duration,
         deadline: Option<Duration>,
         out: &mut [AgedAddResult],
@@ -1131,11 +1131,14 @@ impl FakeBackend {
             log.push(CtlLog::Add { set, elems });
         }
         let mut transport_err = saw_transport;
-        if sent_total > 0 && self.advance_before(batch_delay, deadline, None).is_err() && !saw_transport {
+        if !last_chunk_idxs.is_empty()
+            && self.advance_before(batch_delay, deadline, None).is_err()
+            && !saw_transport
+        {
             transport_err = true;
-            for r in out {
-                if matches!(r, AgedAddResult::Added) {
-                    *r = AgedAddResult::Err(IpsetError::Timeout);
+            for &idx in last_chunk_idxs {
+                if matches!(out[idx], AgedAddResult::Added) {
+                    out[idx] = AgedAddResult::Err(IpsetError::Timeout);
                 }
             }
         }
@@ -1394,6 +1397,7 @@ impl Backend for FakeBackend {
         let mut logged_elems: Vec<Elem> = Vec::new();
         let mut logged_set: Option<&'static str> = None;
         let mut sent_total = 0usize;
+        let mut last_chunk_idxs: Vec<usize> = Vec::new();
         let mut cursor = 0usize;
         let mut saw_transport = false;
 
@@ -1428,6 +1432,7 @@ impl Backend for FakeBackend {
             if let Some(e) = fatal {
                 saw_transport = true;
                 out[cursor..].fill(AgedAddResult::Err(e));
+                last_chunk_idxs = chunk_idxs;
                 break;
             }
             if chunk_timed_out {
@@ -1436,14 +1441,16 @@ impl Backend for FakeBackend {
                     out[idx] = AgedAddResult::Err(IpsetError::Timeout);
                 }
                 out[cursor..].fill(AgedAddResult::Err(IpsetError::Timeout));
+                last_chunk_idxs = chunk_idxs;
                 break;
             }
+            last_chunk_idxs = chunk_idxs;
         }
 
         self.finish_aged_ctl(
             logged_set.map(|set| (set, logged_elems)),
             saw_transport,
-            sent_total,
+            &last_chunk_idxs,
             cfg.batch_delay,
             deadline,
             &mut out,

@@ -64,7 +64,11 @@ fn apply_deadline<T: Transport>(
             if remaining.is_zero() {
                 return Err(IpsetError::Timeout);
             }
-            io.set_timeout(remaining.clamp(MIN_SOCKET_TIMEOUT, IO_TIMEOUT))
+            io.set_timeout(remaining.clamp(MIN_SOCKET_TIMEOUT, IO_TIMEOUT))?;
+            if now() >= limit {
+                return Err(IpsetError::Timeout);
+            }
+            Ok(())
         }
     }
 }
@@ -286,6 +290,107 @@ fn acked_batch<T: Transport>(io: &mut T, seq: &mut u32, reqs: &[Request]) -> Vec
     acked_batch_before(io, seq, reqs, &mut || Duration::ZERO, None)
 }
 
+enum ChunkPrep {
+    Ready,
+    SkipChunk,
+    Done,
+    TimedOut,
+}
+
+struct AgedChunkBuf {
+    protocol: u8,
+    cursor: usize,
+    idxs: Vec<usize>,
+    ttls: Vec<u32>,
+    reqs: Vec<Request>,
+}
+
+impl AgedChunkBuf {
+    fn clear(&mut self) {
+        self.idxs.clear();
+        self.ttls.clear();
+        self.reqs.clear();
+    }
+
+    fn refresh(
+        &mut self,
+        entries: &[(&str, Elem)],
+        out: &mut [AgedAddResult],
+        now: Duration,
+        timeout_at: &mut impl FnMut(usize, Duration) -> Option<u32>,
+    ) {
+        let unchanged = self
+            .idxs
+            .iter()
+            .zip(self.ttls.iter())
+            .all(|(&idx, &old_ttl)| timeout_at(idx, now) == Some(old_ttl));
+        if unchanged {
+            return;
+        }
+        self.reqs.clear();
+        let old_idxs = std::mem::take(&mut self.idxs);
+        self.ttls.clear();
+        for idx in old_idxs {
+            if let Some(ttl) = timeout_at(idx, now) {
+                let (set, elem) = entries[idx];
+                self.reqs
+                    .push(proto::req_add(self.protocol, set, &elem, Some(ttl)));
+                self.idxs.push(idx);
+                self.ttls.push(ttl);
+            } else {
+                out[idx] = AgedAddResult::Skipped;
+            }
+        }
+    }
+
+    fn prepare(
+        &mut self,
+        entries: &[(&str, Elem)],
+        out: &mut [AgedAddResult],
+        now: &mut dyn FnMut() -> Duration,
+        deadline: Option<Duration>,
+        timeout_at: &mut impl FnMut(usize, Duration) -> Option<u32>,
+    ) -> ChunkPrep {
+        self.clear();
+        let send_at = now();
+        if deadline.is_some_and(|limit| send_at >= limit) {
+            out[self.cursor..].fill(AgedAddResult::Err(IpsetError::Timeout));
+            return ChunkPrep::TimedOut;
+        }
+        while self.cursor < entries.len() && self.reqs.len() < BATCH {
+            let idx = self.cursor;
+            if let Some(timeout_s) = timeout_at(idx, send_at) {
+                let (set, elem) = entries[idx];
+                self.reqs
+                    .push(proto::req_add(self.protocol, set, &elem, Some(timeout_s)));
+                self.idxs.push(idx);
+                self.ttls.push(timeout_s);
+            } else {
+                out[idx] = AgedAddResult::Skipped;
+            }
+            self.cursor += 1;
+        }
+        if self.reqs.is_empty() {
+            return ChunkPrep::Done;
+        }
+        let pre_send = now();
+        if deadline.is_some_and(|limit| pre_send >= limit) {
+            for &idx in &self.idxs {
+                out[idx] = AgedAddResult::Err(IpsetError::Timeout);
+            }
+            out[self.cursor..].fill(AgedAddResult::Err(IpsetError::Timeout));
+            return ChunkPrep::TimedOut;
+        }
+        if pre_send != send_at {
+            self.refresh(entries, out, pre_send, timeout_at);
+            if self.reqs.is_empty() {
+                return ChunkPrep::SkipChunk;
+            }
+        }
+        ChunkPrep::Ready
+    }
+}
+
 /// Adds timed entries in outgoing datagram chunks of up to [`BATCH`], sampling `now()` right
 /// before encoding each chunk (after socket setup/negotiation and after prior chunk ACK waits).
 /// Entries whose `timeout_at` returns `None` are skipped without being sent to the kernel.
@@ -303,44 +408,29 @@ fn add_aged_batch_before<T: Transport>(
     mut timeout_at: impl FnMut(usize, Duration) -> Option<u32>,
 ) -> Vec<AgedAddResult> {
     let mut out = vec![AgedAddResult::Skipped; entries.len()];
-    let mut reqs: Vec<Request> = Vec::with_capacity(BATCH);
-    let mut idxs: Vec<usize> = Vec::with_capacity(BATCH);
-    let mut i = 0usize;
+    let mut buf = AgedChunkBuf {
+        protocol,
+        cursor: 0,
+        idxs: Vec::with_capacity(BATCH),
+        ttls: Vec::with_capacity(BATCH),
+        reqs: Vec::with_capacity(BATCH),
+    };
 
-    while i < entries.len() {
-        reqs.clear();
-        idxs.clear();
-        let send_at = now();
-        if deadline.is_some_and(|limit| send_at >= limit) {
-            for slot in &mut out[i..] {
-                *slot = AgedAddResult::Err(IpsetError::Timeout);
-            }
-            break;
+    while buf.cursor < entries.len() {
+        match buf.prepare(entries, &mut out, now, deadline, &mut timeout_at) {
+            ChunkPrep::Ready => {}
+            ChunkPrep::SkipChunk => continue,
+            ChunkPrep::Done | ChunkPrep::TimedOut => break,
         }
-        while i < entries.len() && reqs.len() < BATCH {
-            if let Some(timeout_s) = timeout_at(i, send_at) {
-                let (set, elem) = entries[i];
-                reqs.push(proto::req_add(protocol, set, &elem, Some(timeout_s)));
-                idxs.push(i);
-            } else {
-                out[i] = AgedAddResult::Skipped;
-            }
-            i += 1;
-        }
-        if reqs.is_empty() {
-            break;
-        }
-        let (res, fatal) = send_and_recv_chunk_before(io, seq, &reqs, now, deadline);
-        for (&idx, r) in idxs.iter().zip(res) {
+        let (res, fatal) = send_and_recv_chunk_before(io, seq, &buf.reqs, now, deadline);
+        for (&idx, r) in buf.idxs.iter().zip(res) {
             out[idx] = match r {
                 Ok(()) => AgedAddResult::Added,
                 Err(e) => AgedAddResult::Err(e),
             };
         }
         if let Some(e) = fatal {
-            for slot in &mut out[i..] {
-                *slot = AgedAddResult::Err(e.clone());
-            }
+            out[buf.cursor..].fill(AgedAddResult::Err(e));
             break;
         }
     }
@@ -1497,5 +1587,98 @@ mod tests {
             |_, _| Ok(()),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn apply_deadline_rechecks_clock_after_set_timeout_before_sending() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct SlowTimeoutTransport {
+            clock: Rc<Cell<Duration>>,
+            sent: usize,
+        }
+
+        impl Transport for SlowTimeoutTransport {
+            fn set_timeout(&mut self, _timeout: Duration) -> Result<(), IpsetError> {
+                self.clock.set(Duration::from_secs(8));
+                Ok(())
+            }
+            fn send(&mut self, _bytes: &[u8]) -> Result<(), IpsetError> {
+                self.sent += 1;
+                Ok(())
+            }
+            fn recv(&mut self) -> Result<Vec<Reply>, IpsetError> {
+                unreachable!("must not recv when set_timeout crossed deadline")
+            }
+        }
+
+        let clock = Rc::new(Cell::new(Duration::from_secs(7)));
+        let deadline = Duration::from_secs(8);
+        let mut io = SlowTimeoutTransport {
+            clock: clock.clone(),
+            sent: 0,
+        };
+        let mut seq = 0u32;
+        let reqs = dummy_reqs(1);
+        let clock_now = clock.clone();
+        let out = acked_batch_before(&mut io, &mut seq, &reqs, &mut || clock_now.get(), Some(deadline));
+        assert_eq!(io.sent, 0, "must not send if set_timeout exhausted deadline");
+        assert_eq!(out, vec![Err(IpsetError::Timeout)]);
+
+        clock.set(Duration::from_secs(7));
+        let req = proto::req_list(proto::IPSET_PROTOCOL, "picket4", false);
+        let clock_now2 = clock.clone();
+        let err = dump_observed_before(
+            &mut io,
+            &mut seq,
+            &req,
+            &mut || clock_now2.get(),
+            Some(deadline),
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err, IpsetError::Timeout);
+        assert_eq!(io.sent, 0);
+    }
+
+    #[test]
+    fn add_aged_batch_before_reages_and_skips_entries_expiring_before_send() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        // Entry 0 has 1.1 s left at `t = 0.0 s` (TTL 1 s), entry 1 has 5.5 s left (TTL 5 s).
+        // Encoding advances the clock by 200 ms so entry 0 now has 0.9 s (< 1 s -> skipped)
+        // and entry 1 refreshes cleanly before submission.
+        let clock = Rc::new(Cell::new(Duration::ZERO));
+        let entries = [
+            ("picket-g4", Elem::ip(Ipv4Addr::new(10, 1, 0, 1).into())),
+            ("picket-g4", Elem::ip(Ipv4Addr::new(10, 1, 0, 2).into())),
+        ];
+        let deadlines_ms = [1100u64, 5500u64];
+        let mut io = FakeTransport::new();
+        io.recv_results.push_back(Ok(vec![Reply::Ack { seq: 1 }]));
+        let mut seq = 0u32;
+        let clock_now = clock.clone();
+        let clock_cb = clock.clone();
+        let mut first_call = true;
+        let out = add_aged_batch_before(
+            &mut io,
+            &mut seq,
+            proto::IPSET_PROTOCOL,
+            &entries,
+            &mut || clock_now.get(),
+            Some(Duration::from_secs(10)),
+            |idx, at| {
+                let rem_ms = deadlines_ms[idx].saturating_sub(at.as_millis() as u64);
+                if first_call {
+                    first_call = false;
+                    clock_cb.set(Duration::from_millis(200));
+                }
+                (rem_ms >= 1000).then(|| (rem_ms / 1000) as u32)
+            },
+        );
+        assert_eq!(out, vec![AgedAddResult::Skipped, AgedAddResult::Added]);
+        assert_eq!(io.sent.len(), 1);
     }
 }

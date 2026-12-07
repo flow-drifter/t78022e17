@@ -921,12 +921,16 @@ fn page_first_inner<B: Backend + ?Sized>(
     // set recreation, or `DumpGate::cancel_and_release` serializes with publication and slicing.
     let mut st = lock(store);
     if let Err(e) = ctl.check_page(b, set, inc_before) {
+        drop(rows);
+        drop(expiry);
         slot.release(&mut st);
         return Err(e);
     }
     let now = b.mono();
     let (entries, next_off) = slice_rows(&rows, &expiry, 0, limit, now);
     if let Err(e) = ctl.check_page(b, set, inc_before) {
+        drop(rows);
+        drop(expiry);
         slot.release(&mut st);
         return Err(e);
     }
@@ -953,6 +957,8 @@ fn page_first_inner<B: Backend + ?Sized>(
         }
         Some(format!("{id}.{next_off}"))
     } else {
+        drop(rows);
+        drop(expiry);
         slot.release(&mut st);
         None
     };
