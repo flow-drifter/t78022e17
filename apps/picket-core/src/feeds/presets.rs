@@ -655,12 +655,28 @@ pub async fn install(state: &SharedState, id: &str, actor: Actor) -> CoreResult<
             out.created = true;
         }
         if let Some(text) = &p.file {
-            let has = super::manual::file_info(state, &feed_id).await?.is_some();
-            if !has {
+            let info = super::manual::file_info(state, &feed_id).await?;
+            let readable = match &info {
+                None => false,
+                Some(info) => {
+                    let data_dir = state.data_dir.clone();
+                    let blob = info.blake3.clone();
+                    let max = super::manual::caps(state).0.max(info.size);
+                    tokio::task::spawn_blocking(move || crate::blobs::is_verified_text(&data_dir, &blob, max))
+                        .await
+                        .map_err(|e| {
+                            CoreError::Other(anyhow::anyhow!("checking preset feed file stopped: {e}"))
+                        })?
+                        .map_err(CoreError::Other)?
+                }
+            };
+            if !readable {
                 // The runtime learns of the new feed from the config watcher; make sure it has.
                 state.feeds.reload(state).await;
-                write_text(state, &feed_id, text, actor.clone()).await?;
-                out.file_restored = true;
+                let base_version = info.map(|i| i.version);
+                if write_text(state, &feed_id, base_version, text, actor.clone()).await? {
+                    out.file_restored = true;
+                }
             }
         }
         out.feeds = vec![feed_id];
@@ -704,11 +720,18 @@ async fn bundle_feeds(
 }
 
 /// Saves a small text as a manual feed's file through the normal save path.
-async fn write_text(state: &SharedState, feed: &str, text: &str, actor: Actor) -> CoreResult<()> {
+/// Returns `true` when the save wrote the file and `false` when a concurrent save won.
+async fn write_text(
+    state: &SharedState,
+    feed: &str,
+    base_version: Option<String>,
+    text: &str,
+    actor: Actor,
+) -> CoreResult<bool> {
     let body = axum::body::Body::from(text.to_string());
-    match super::manual::save(state, feed, None, body, None, actor).await {
-        Ok(_) => Ok(()),
-        Err(super::manual::SaveError::Conflict { .. }) => Ok(()), // saved meanwhile
+    match super::manual::save(state, feed, base_version, body, None, actor).await {
+        Ok(_) => Ok(true),
+        Err(super::manual::SaveError::Conflict { .. }) => Ok(false), // saved meanwhile
         Err(e) => Err(CoreError::Other(anyhow::anyhow!("{e}"))),
     }
 }

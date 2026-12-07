@@ -31,6 +31,7 @@ export interface Call {
   query: URLSearchParams;
   headers: Headers;
   body: unknown;
+  signal?: AbortSignal | null;
 }
 
 export interface Route {
@@ -101,7 +102,8 @@ export function mockApi(routes: Route[] = []) {
         body = text;
       }
     }
-    const call: Call = { method: req.method, path, query: url.searchParams, headers: req.headers, body };
+    const testSignal = (req as { testSignal?: AbortSignal }).testSignal;
+    const call: Call = { method: req.method, path, query: url.searchParams, headers: req.headers, body, signal: init?.signal ?? testSignal ?? req.signal };
     calls.push(call);
     const refused = url.pathname.startsWith(PREFIX) ? contractViolations(req.method, path, url.searchParams, body, lookup, text ? type : undefined) : [];
     const respond = (status: number, b: unknown, headers: Record<string, string> = {}) =>

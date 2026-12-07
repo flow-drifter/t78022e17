@@ -191,6 +191,206 @@ pub fn tombstone(feed: &str, purge_run: i64) -> String {
     format!("{feed}#{purge_run}")
 }
 
+type RepairCandidates = BTreeSet<(String, Option<i64>, String)>;
+
+const DELETE_OLD_RUNS_BODY: &str = "DELETE FROM feed_runs WHERE id IN (
+       SELECT r.id FROM feed_runs r
+       WHERE coalesce(r.downloaded_at, r.confirmed_at, r.updated_at, '') < ?1
+         AND r.id <> (SELECT max(id) FROM feed_runs x WHERE x.feed_id = r.feed_id)
+         AND r.id <> coalesce((SELECT max(id) FROM feed_runs x WHERE x.feed_id = r.feed_id AND x.status = 'accepted'), -1)
+         AND r.id <> coalesce((SELECT CASE WHEN json_valid(x.params_json) THEN json_extract(x.params_json, '$.replay_from') END FROM feed_runs x
+               WHERE x.feed_id = r.feed_id AND x.status = 'accepted' ORDER BY x.id DESC LIMIT 1), -1)
+         AND r.id <> coalesce((SELECT max(id) FROM feed_runs x WHERE x.feed_id = r.feed_id
+               AND x.status IN ('accepted', 'entries_expired')), -1)
+         AND r.id <> coalesce((SELECT max(id) FROM feed_runs x WHERE x.feed_id = r.feed_id
+               AND coalesce(x.kind, 'download') IN ('download', 'save')), -1)
+         AND r.id <> coalesce((SELECT max(id) FROM feed_runs x WHERE x.feed_id = r.feed_id AND x.status = 'accepted'
+               AND coalesce(x.kind, 'download') IN ('download', 'save', 'reingest')), -1)
+         AND r.status <> 'held'
+         AND NOT EXISTS (SELECT 1 FROM feed_runs_open o WHERE o.run_id = r.id)
+         AND r.id NOT IN (SELECT value FROM json_each(?3))
+         AND r.id NOT IN (SELECT a FROM (SELECT (SELECT max(x.id) FROM feed_runs x
+               WHERE x.feed_id = (SELECT y.feed_id FROM feed_runs y WHERE y.id = p.value)
+                 AND x.id <= p.value AND x.status = 'accepted') AS a
+             FROM json_each(?3) p) WHERE a IS NOT NULL)
+       LIMIT ?2)";
+
+fn delete_old_runs(
+    tx: &rusqlite::Transaction<'_>,
+    runs_cut: &str,
+    recorded_json: &str,
+    repairs: Option<&super::RepairTracker>,
+    candidates: &mut RepairCandidates,
+) -> Result<usize> {
+    let Some(repairs) = repairs.filter(|r| r.has_any()) else {
+        return Ok(tx.execute(DELETE_OLD_RUNS_BODY, params![runs_cut, CHUNK, recorded_json])?);
+    };
+    let mut st = tx.prepare(&format!("{DELETE_OLD_RUNS_BODY} RETURNING feed_id, blob"))?;
+    let rows: Vec<(String, Option<String>)> = st
+        .query_map(params![runs_cut, CHUNK, recorded_json], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for (feed, blob) in &rows {
+        if let Some(b3) = blob
+            && let Some(sgen) = repairs.tracked_gen(feed, b3)
+        {
+            candidates.insert((feed.clone(), sgen, b3.clone()));
+        }
+    }
+    Ok(rows.len())
+}
+
+fn release_old_downloads(
+    tx: &rusqlite::Transaction<'_>,
+    blobs_cut: &str,
+    recorded_json: &str,
+    blobs_previous: u32,
+    repairs: Option<&super::RepairTracker>,
+    candidates: &mut RepairCandidates,
+) -> Result<usize> {
+    let Some(repairs) = repairs.filter(|r| r.has_any()) else {
+        return Ok(tx.execute(
+            RELEASE_DOWNLOADS,
+            params![blobs_cut, recorded_json, blobs_previous, CHUNK],
+        )?);
+    };
+    let rows: Vec<(i64, String, String)> = {
+        let mut st = tx.prepare(SELECT_RELEASE_DOWNLOADS)?;
+        st.query_map(params![blobs_cut, recorded_json, blobs_previous, CHUNK], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?
+    };
+    if !rows.is_empty() {
+        let mut upd = tx.prepare_cached("UPDATE feed_runs SET blob = NULL WHERE id = ?1")?;
+        for (id, feed, b3) in &rows {
+            upd.execute([id])?;
+            if let Some(sgen) = repairs.tracked_gen(feed, b3) {
+                candidates.insert((feed.clone(), sgen, b3.clone()));
+            }
+        }
+    }
+    Ok(rows.len())
+}
+
+fn cleanup_gone_feeds(
+    tx: &rusqlite::Transaction<'_>,
+    recorded_json: &str,
+    repairs: Option<&super::RepairTracker>,
+    candidates: &mut RepairCandidates,
+) -> Result<usize> {
+    let gone: Vec<String> = {
+        let mut st = tx.prepare(
+            "SELECT feed_id FROM (
+               SELECT DISTINCT feed_id FROM feed_runs WHERE feed_id NOT IN (SELECT id FROM feeds)
+               UNION SELECT DISTINCT feed_id FROM policy_drops WHERE feed_id NOT IN (SELECT id FROM feeds))
+             WHERE feed_id NOT IN (SELECT feed_id FROM feed_purges) LIMIT 16",
+        )?;
+        st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+    };
+    let mut gone_rows = 0usize;
+    for feed in &gone {
+        gone_rows += tx.execute(
+            "DELETE FROM feed_runs WHERE feed_id = ?1
+               AND NOT EXISTS (SELECT 1 FROM feed_runs_open o WHERE o.run_id = feed_runs.id)
+               AND id NOT IN (SELECT value FROM json_each(?2))",
+            params![feed, recorded_json],
+        )?;
+        if crate::util::sat_i64(gone_rows) < CHUNK {
+            for t in ["policy_drops", "feed_state"] {
+                tx.execute(&format!("DELETE FROM {t} WHERE feed_id = ?1"), [feed])?;
+            }
+        }
+        if let Some(repairs) = repairs
+            && let Some((sgen, digests)) = repairs.tracked_for_feed(feed)
+        {
+            for b3 in digests {
+                candidates.insert((feed.clone(), sgen, b3));
+            }
+        }
+    }
+    Ok(gone_rows)
+}
+
+fn find_unretained_repairs(
+    tx: &rusqlite::Transaction<'_>,
+    candidates: RepairCandidates,
+) -> Result<Vec<(String, Option<i64>, String)>> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut still_retained = tx.prepare_cached(
+        "SELECT 1 FROM feed_runs WHERE feed_id = ?1 AND blob = ?2
+         UNION ALL
+         SELECT 1 FROM manual_files WHERE feed_id = ?1 AND blob = ?2
+         LIMIT 1",
+    )?;
+    let mut unretained = Vec::new();
+    for (feed, sgen, b3) in candidates {
+        if !still_retained.exists(params![&feed, &b3])? {
+            unretained.push((feed, sgen, b3));
+        }
+    }
+    Ok(unretained)
+}
+
+struct PruneCutoffs {
+    runs: String,
+    blobs: String,
+    drops: String,
+    blobs_previous: u32,
+}
+
+fn prune_feed_records_tx(
+    c: &mut rusqlite::Connection,
+    cut: &PruneCutoffs,
+    data_dir: &std::path::Path,
+    repairs: Option<&super::RepairTracker>,
+) -> Result<bool> {
+    let recorded_json = serde_json::to_string(&Recorded::read(c)?.ids())?;
+    let tx = c.transaction()?;
+    let mut candidates = RepairCandidates::new();
+    let runs_deleted = delete_old_runs(&tx, &cut.runs, &recorded_json, repairs, &mut candidates)?;
+    let released = release_old_downloads(
+        &tx,
+        &cut.blobs,
+        &recorded_json,
+        cut.blobs_previous,
+        repairs,
+        &mut candidates,
+    )?;
+    let blobs = crate::blobs::unreferenced(
+        &tx,
+        &[crate::blobs::kind::DOWNLOAD, crate::blobs::kind::MANUAL_FILE],
+        None,
+        CHUNK,
+    )?;
+    for b in &blobs {
+        tx.execute("DELETE FROM blobs WHERE blake3 = ?1", [b])?;
+    }
+    let drops_deleted = tx.execute(
+        "DELETE FROM policy_drops WHERE id IN (SELECT id FROM policy_drops
+           WHERE status = 'resolved' AND coalesce(resolved_at, '') < ?1 LIMIT ?2)",
+        params![&cut.drops, CHUNK],
+    )?;
+    let gone_rows = cleanup_gone_feeds(&tx, &recorded_json, repairs, &mut candidates)?;
+    let unretained = find_unretained_repairs(&tx, candidates)?;
+    tx.commit()?;
+    if let Some(repairs) = repairs {
+        repairs.prune_unretained(&unretained);
+    }
+    // The blob files go after their rows (a file without a row is harmless).
+    for b in &blobs {
+        crate::blobs::remove(data_dir, b);
+    }
+    Ok(crate::util::sat_i64(runs_deleted) >= CHUNK
+        || crate::util::sat_i64(released) >= CHUNK
+        || crate::util::sat_i64(blobs.len()) >= CHUNK
+        || crate::util::sat_i64(drops_deleted) >= CHUNK
+        || crate::util::sat_i64(gone_rows) >= CHUNK)
+}
+
 impl RetentionHook for FeedRetention {
     fn name(&self) -> &str {
         "feeds"
@@ -200,168 +400,18 @@ impl RetentionHook for FeedRetention {
         Box::pin(async move {
             let s = &cx.settings;
             let now = cx.clock.now();
-            let cut = |d: std::time::Duration| crate::util::ts(&crate::util::window_start(now, d));
-            let runs_cut = cut(s.retention.feed_runs.as_duration());
-            let blobs_cut = cut(s.retention.raw_downloads.as_duration());
-            let blobs_previous = s.retention.raw_downloads_previous;
-            let drops_cut = cut(s.retention.safety_findings.as_duration());
+            let fmt_cut = |d: std::time::Duration| crate::util::ts(&crate::util::window_start(now, d));
+            let cut = PruneCutoffs {
+                runs: fmt_cut(s.retention.feed_runs.as_duration()),
+                blobs: fmt_cut(s.retention.raw_downloads.as_duration()),
+                drops: fmt_cut(s.retention.safety_findings.as_duration()),
+                blobs_previous: s.retention.raw_downloads_previous,
+            };
             let data_dir = self.data_dir.clone();
             let repairs = self.repairs.clone();
             let more = self
                 .db
-                .write(move |c| {
-                    let recorded_json = serde_json::to_string(&Recorded::read(c)?.ids())?;
-                    let tx = c.transaction()?;
-                    let track_repairs = repairs.as_ref().is_some_and(super::RepairTracker::has_any);
-                    let mut candidates: BTreeSet<(String, Option<i64>, String)> = BTreeSet::new();
-                    // Old runs, keeping what is still needed.
-                    const DELETE_OLD_RUNS_BODY: &str = "DELETE FROM feed_runs WHERE id IN (
-                           SELECT r.id FROM feed_runs r
-                           WHERE coalesce(r.downloaded_at, r.confirmed_at, r.updated_at, '') < ?1
-                             AND r.id <> (SELECT max(id) FROM feed_runs x WHERE x.feed_id = r.feed_id)
-                             AND r.id <> coalesce((SELECT max(id) FROM feed_runs x WHERE x.feed_id = r.feed_id AND x.status = 'accepted'), -1)
-                             AND r.id <> coalesce((SELECT CASE WHEN json_valid(x.params_json) THEN json_extract(x.params_json, '$.replay_from') END FROM feed_runs x
-                                   WHERE x.feed_id = r.feed_id AND x.status = 'accepted' ORDER BY x.id DESC LIMIT 1), -1)
-                             AND r.id <> coalesce((SELECT max(id) FROM feed_runs x WHERE x.feed_id = r.feed_id
-                                   AND x.status IN ('accepted', 'entries_expired')), -1)
-                             AND r.id <> coalesce((SELECT max(id) FROM feed_runs x WHERE x.feed_id = r.feed_id
-                                   AND coalesce(x.kind, 'download') IN ('download', 'save')), -1)
-                             AND r.id <> coalesce((SELECT max(id) FROM feed_runs x WHERE x.feed_id = r.feed_id AND x.status = 'accepted'
-                                   AND coalesce(x.kind, 'download') IN ('download', 'save', 'reingest')), -1)
-                             AND r.status <> 'held'
-                             AND NOT EXISTS (SELECT 1 FROM feed_runs_open o WHERE o.run_id = r.id)
-                             AND r.id NOT IN (SELECT value FROM json_each(?3))
-                             AND r.id NOT IN (SELECT a FROM (SELECT (SELECT max(x.id) FROM feed_runs x
-                                   WHERE x.feed_id = (SELECT y.feed_id FROM feed_runs y WHERE y.id = p.value)
-                                     AND x.id <= p.value AND x.status = 'accepted') AS a
-                                 FROM json_each(?3) p) WHERE a IS NOT NULL)
-                           LIMIT ?2)";
-                    let runs_deleted = if track_repairs {
-                        let mut st = tx.prepare(&format!("{DELETE_OLD_RUNS_BODY} RETURNING feed_id, blob"))?;
-                        let rows: Vec<(String, Option<String>)> = st
-                            .query_map(params![runs_cut, CHUNK, recorded_json], |r| {
-                                Ok((r.get(0)?, r.get(1)?))
-                            })?
-                            .collect::<rusqlite::Result<_>>()?;
-                        if let Some(repairs) = &repairs {
-                            for (feed, blob) in &rows {
-                                if let Some(b3) = blob
-                                    && let Some(sgen) = repairs.tracked_gen(feed, b3)
-                                {
-                                    candidates.insert((feed.clone(), sgen, b3.clone()));
-                                }
-                            }
-                        }
-                        rows.len()
-                    } else {
-                        tx.execute(DELETE_OLD_RUNS_BODY, params![runs_cut, CHUNK, recorded_json])?
-                    };
-                    // The downloads retained runs no longer keep, then the raw downloads and
-                    // manual files nothing names: no run, manual file, import, restore or last
-                    // check, nor a row of another kind naming the same bytes (`crate::blobs`
-                    // Collection).
-                    let released = if track_repairs {
-                        let rows: Vec<(i64, String, String)> = {
-                            let mut st = tx.prepare(SELECT_RELEASE_DOWNLOADS)?;
-                            st.query_map(params![blobs_cut, recorded_json, blobs_previous, CHUNK], |r| {
-                                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                            })?
-                            .collect::<rusqlite::Result<_>>()?
-                        };
-                        if !rows.is_empty() {
-                            let mut upd =
-                                tx.prepare_cached("UPDATE feed_runs SET blob = NULL WHERE id = ?1")?;
-                            for (id, feed, b3) in &rows {
-                                upd.execute([id])?;
-                                if let Some(repairs) = &repairs
-                                    && let Some(sgen) = repairs.tracked_gen(feed, b3)
-                                {
-                                    candidates.insert((feed.clone(), sgen, b3.clone()));
-                                }
-                            }
-                        }
-                        rows.len()
-                    } else {
-                        tx.execute(
-                            RELEASE_DOWNLOADS,
-                            params![blobs_cut, recorded_json, blobs_previous, CHUNK],
-                        )?
-                    };
-                    let blobs = crate::blobs::unreferenced(
-                        &tx,
-                        &[crate::blobs::kind::DOWNLOAD, crate::blobs::kind::MANUAL_FILE],
-                        None,
-                        CHUNK,
-                    )?;
-                    for b in &blobs {
-                        tx.execute("DELETE FROM blobs WHERE blake3 = ?1", [b])?;
-                    }
-                    // Resolved policy drops past their window (README §2 Bounded).
-                    let drops_deleted = tx.execute(
-                        "DELETE FROM policy_drops WHERE id IN (SELECT id FROM policy_drops
-                           WHERE status = 'resolved' AND coalesce(resolved_at, '') < ?1 LIMIT ?2)",
-                        params![drops_cut, CHUNK],
-                    )?;
-                    // Deleted feeds' data, once their purge has run.
-                    let gone: Vec<String> = {
-                        let mut st = tx.prepare(
-                            "SELECT feed_id FROM (
-                               SELECT DISTINCT feed_id FROM feed_runs WHERE feed_id NOT IN (SELECT id FROM feeds)
-                               UNION SELECT DISTINCT feed_id FROM policy_drops WHERE feed_id NOT IN (SELECT id FROM feeds))
-                             WHERE feed_id NOT IN (SELECT feed_id FROM feed_purges) LIMIT 16",
-                        )?;
-                        st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
-                    };
-                    let mut gone_rows = 0usize;
-                    for feed in &gone {
-                        gone_rows += tx.execute(
-                            "DELETE FROM feed_runs WHERE feed_id = ?1
-                               AND NOT EXISTS (SELECT 1 FROM feed_runs_open o WHERE o.run_id = feed_runs.id)
-                               AND id NOT IN (SELECT value FROM json_each(?2))",
-                            params![feed, recorded_json],
-                        )?;
-                        if crate::util::sat_i64(gone_rows) < CHUNK {
-                            for t in ["policy_drops", "feed_state"] {
-                                tx.execute(&format!("DELETE FROM {t} WHERE feed_id = ?1"), [feed])?;
-                            }
-                        }
-                        if let Some(repairs) = &repairs
-                            && let Some((sgen, digests)) = repairs.tracked_for_feed(feed)
-                        {
-                            for b3 in digests {
-                                candidates.insert((feed.clone(), sgen, b3));
-                            }
-                        }
-                    }
-                    let mut unretained = Vec::new();
-                    if !candidates.is_empty() {
-                        let mut still_retained = tx.prepare_cached(
-                            "SELECT 1 FROM feed_runs WHERE feed_id = ?1 AND blob = ?2
-                             UNION ALL
-                             SELECT 1 FROM manual_files WHERE feed_id = ?1 AND blob = ?2
-                             LIMIT 1",
-                        )?;
-                        for (feed, sgen, b3) in candidates {
-                            if !still_retained.exists(params![&feed, &b3])? {
-                                unretained.push((feed, sgen, b3));
-                            }
-                        }
-                    }
-                    tx.commit()?;
-                    if let Some(repairs) = &repairs {
-                        repairs.prune_unretained(&unretained);
-                    }
-                    // The blob files go after their rows (a file without a row is harmless).
-                    for b in &blobs {
-                        crate::blobs::remove(&data_dir, b);
-                    }
-                    let more = crate::util::sat_i64(runs_deleted) >= CHUNK
-                        || crate::util::sat_i64(released) >= CHUNK
-                        || crate::util::sat_i64(blobs.len()) >= CHUNK
-                        || crate::util::sat_i64(drops_deleted) >= CHUNK
-                        || crate::util::sat_i64(gone_rows) >= CHUNK;
-                    Ok::<_, anyhow::Error>(more)
-                })
+                .write(move |c| prune_feed_records_tx(c, &cut, &data_dir, repairs.as_ref()))
                 .await?;
             // The stores: one step of a merge or a fold, or the next store that is due one.
             // A step that fails (a full disk, a file that cannot be read) is logged here and

@@ -20,7 +20,7 @@ import { EMPTY_SOURCE, HEAD_BYTES, KIND_LABEL, declaresSettings, hasSource, impo
 import { CATEGORY, FEED_FORMAT, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { declaredDomainsAs, displayedBaseVersion, importBaseVersion, importIntoQuery, importMismatch } from "./data";
-import { getDisplayedBase, getRecoveryBase, pageWrite, recordSave, replaceRecoveryBase, subscribeDisplayedBase, type Line } from "./manual-line";
+import { getDisplayedBase, getRecoveryBase, hasAnyPinnedRecovery, notifyFeedRepaired, pageWrite, recordSave, subscribeDisplayedBase, type Line } from "./manual-line";
 
 /** The settings an export declares, as the form shows them (feeds.md §4). */
 export function DeclaredView({ d }: { d: DeclaredSettings }) {
@@ -167,6 +167,30 @@ export function ImportIssues({ error }: { error: unknown }) {
 
 export const DISABLED_NOTICE = "The feed is off, so the file is not read into entries until it is turned on.";
 
+function importDoneMessage(manual: boolean, repaired: boolean, changed: boolean, enabled: boolean | undefined): string {
+  if (!manual) return "Import run queued.";
+  if (repaired) return "Restored the stored file.";
+  if (!changed) return "Nothing changed: the file already holds this.";
+  return enabled ? "Imported: the update's result follows." : "Imported. No update follows while the feed is off.";
+}
+
+function reconcileManualImport(qc: ReturnType<typeof useQueryClient>, id: string, line: Line, r: Imported): { result: Imported; repaired: boolean } {
+  const state = qc.getQueryState<FeedFile | null>(qk.manualFile(id));
+  const hadRecovery = getRecoveryBase(line) !== null || hasAnyPinnedRecovery(id) || (state?.data == null && !!state?.error);
+  const hadError = hadRecovery || !!state?.error;
+  qc.removeQueries({ queryKey: qk.manualFileRecovery(id) });
+  if (r.version) {
+    const { handledByMounted } = notifyFeedRepaired(id, line, { version: r.version, savedAt: r.saved_at ?? null, changed: r.changed });
+    if (r.changed) recordSave(line, { version: r.version, at: r.saved_at ?? null, content: null });
+    if (!handledByMounted) {
+      if (hadRecovery) void qc.resetQueries({ queryKey: qk.manualFile(id), exact: true });
+      else if (r.changed) void qc.invalidateQueries({ queryKey: qk.manualFile(id), refetchType: hadError ? "active" : "none" });
+      else if (hadError) void qc.invalidateQueries({ queryKey: qk.manualFile(id), refetchType: "active" });
+    }
+  }
+  return { result: r, repaired: hadError && !r.changed };
+}
+
 /** Imports a file into a feed that exists: replace or merge for a manual list, merge only for a provider's feed. */
 export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDef; line: Line; onClose: () => void; onDone: (said: string) => void }) {
   const qc = useQueryClient();
@@ -198,9 +222,15 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
     return unsubscribe;
   }, [manual, line]);
   const [retryFresh, setRetryFresh] = React.useState(false);
+  const freshRetryAllowed = React.useRef(false);
+  const replaceCount = React.useRef(0);
   const kind = src.info?.kind ?? "list";
   useUiEvent((ev) => {
-    if (isReplaced(ev)) setRetryFresh(false);
+    if (isReplaced(ev)) {
+      replaceCount.current++;
+      freshRetryAllowed.current = false;
+      setRetryFresh(false);
+    }
   });
   const m = useMutation({
     mutationFn: async () => {
@@ -208,6 +238,9 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
       // A file core could not take is refused before it is read (api.md §7).
       const signal = preparation.current?.signal;
       if (!signal) throw new DOMException("Import cancelled", "AbortError");
+      const startReplace = replaceCount.current;
+      const startEra = line.era;
+      const useFresh = retryFresh && freshRetryAllowed.current;
       const cap = await downloadCap(qc);
       signal.throwIfAborted();
       const tooLarge = await importSizeProblem(src, cap);
@@ -217,8 +250,12 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
         signal.throwIfAborted();
         const { body, kind: sent } = await importBody(src, signal);
         signal.throwIfAborted();
+        const instanceReplaced = replaceCount.current !== startReplace || line.era !== startEra;
+        if (manual && instanceReplaced && (useFresh || !boundBase.current)) {
+          throw new Error("An instance recovery replaced the file while preparing this import. Check the current file before importing again.");
+        }
         // The first displayed version can arrive while status or the upload body is being read.
-        const base = manual && !retryFresh && boundBase.current ? boundBase.current.version : observed;
+        const base = manual && !useFresh && boundBase.current ? boundBase.current.version : observed;
         return request<Imported>("POST", `/feeds/${encodeURIComponent(id)}/import`, { query: { mode, base_version: base ?? undefined, ...importIntoQuery(sent, feed) }, body });
       };
       if (!manual) return { result: await post(), repaired: false };
@@ -227,24 +264,15 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
       // file again.
       return pageWrite(
         line,
-        async () => post(await importBaseVersion(qc, id, line, retryFresh, boundBase.current)),
-        (r) => {
-          const state = qc.getQueryState<FeedFile | null>(qk.manualFile(id));
-          const hadRecovery = getRecoveryBase(line) !== null || (state?.data === undefined && !!state?.error);
-          const hadError = hadRecovery || !!state?.error;
-          if (hadRecovery && r.version) {
-            replaceRecoveryBase(line, null);
-            qc.removeQueries({ queryKey: qk.manualFileRecovery(id) });
-            void qc.resetQueries({ queryKey: qk.manualFile(id), exact: true });
-            if (r.changed) recordSave(line, { version: r.version, at: r.saved_at ?? null, content: null });
-          } else if (r.changed && r.version) {
-            void qc.invalidateQueries({ queryKey: qk.manualFile(id), refetchType: hadError ? "active" : "none" });
-            recordSave(line, { version: r.version, at: r.saved_at ?? null, content: null });
-          } else if (hadError && r.version) {
-            void qc.invalidateQueries({ queryKey: qk.manualFile(id), refetchType: "active" });
+        async () => {
+          const observed = await importBaseVersion(qc, id, line, useFresh, boundBase.current, signal);
+          signal.throwIfAborted();
+          if ((useFresh || !boundBase.current) && (replaceCount.current !== startReplace || line.era !== startEra)) {
+            throw new Error("An instance recovery replaced the file while preparing this import. Check the current file before importing again.");
           }
-          return { result: r, repaired: hadError && !r.changed };
+          return post(observed);
         },
+        (r) => reconcileManualImport(qc, id, line, r),
       );
     },
     onSuccess: ({ result: r, repaired }) => {
@@ -252,17 +280,7 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
       void qc.invalidateQueries({ queryKey: ["feeds", id] });
       if (preparation.current?.signal.aborted) return;
       // A feed that is off gets no update (feeds.md §1): its saves are read once it is on.
-      onDone(
-        !manual
-          ? "Import run queued."
-          : repaired
-            ? "Restored the stored file."
-            : !r.changed
-              ? "Nothing changed: the file already holds this."
-              : feed.enabled
-                ? "Imported: the update's result follows."
-                : "Imported. No update follows while the feed is off.",
-      );
+      onDone(importDoneMessage(manual, repaired, r.changed, feed.enabled));
       close();
     },
     onError: (e) => {
@@ -270,6 +288,7 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
       if (manual && e instanceof ApiError && e.status === 409) {
         // A stale base_version (api.md §7): the next try inside this dialog reads core's current
         // version without unpinning or disturbing a recovery screen behind the dialog.
+        freshRetryAllowed.current = true;
         setRetryFresh(true);
         if (getDisplayedBase(line) === null) {
           void qc.invalidateQueries({ queryKey: qk.manualFile(id), refetchType: "none" });

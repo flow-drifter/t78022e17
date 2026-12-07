@@ -36,7 +36,7 @@ import { FEED_STATE, bundlesOf, effectivePolicy, feedFollowKey, feedState, getFe
 import { Entries } from "./entries";
 import { ImportIntoDialog } from "./import";
 import { ManualFileEditor } from "./manual-file";
-import { createLine, replaced } from "./manual-line";
+import { createLine, registerFeedLine, replaced } from "./manual-line";
 import { FeedOverview } from "./overview";
 import { RuleHandling, type FeedForm } from "./rule-handling";
 import { FEED_LABELS, FeedBasics, SafetyCheckSetting, UpdateGates } from "./settings";
@@ -246,18 +246,19 @@ function FeedBody({ feed, view }: Readonly<{ feed: FeedDef; view: ResolvedView }
     rereadFileOut(qc, id);
     replaced(line);
   });
-  // Full page departure drops page-scoped fallback recovery metadata and any errored-without-data
-  // manual-file cache entry so returning to this feed fetches the current version fresh, while tab
-  // switches on the same feed keep FeedBody mounted and retain the pinned recovery base.
+  // Register this page's Line for cross-navigation repair reconciliation and drop stale recovery
+  // cache entries on full page departure while tab switches keep FeedBody mounted.
   React.useEffect(() => {
+    const unregister = registerFeedLine(id, line);
     return () => {
+      unregister();
       qc.removeQueries({ queryKey: qk.manualFileRecovery(id) });
       const st = qc.getQueryState(qk.manualFile(id));
-      if (st && st.data === undefined && st.error) {
+      if (st && st.data == null && st.error) {
         qc.removeQueries({ queryKey: qk.manualFile(id), exact: true });
       }
     };
-  }, [qc, id]);
+  }, [qc, id, line]);
   const [format, followFormat] = useDraftFormat(feed);
   const inherit = useFeedInherit(feed, view, format);
   const api: FeedForm = useListsForm({

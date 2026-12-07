@@ -1140,6 +1140,10 @@ pub struct Outcome {
     #[serde(skip)]
     #[schemars(skip)]
     pub models: Option<std::sync::Arc<(Model, Model)>>,
+    /// The feed's source generation from this transaction, when a feed was created or saved.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub(crate) feed_source_gen: Option<i64>,
 }
 
 /// What a configuration change sets in motion (UI need A-3), so a page can follow exactly this
@@ -1565,6 +1569,11 @@ pub fn apply_selected(
             ),
         });
     }
+    let feed_source_gen = if kind == EntityKind::Feed && saves {
+        crate::feeds::store::source_gen(tx, &id).map_err(|e| CoreError::Other(e.into()))?
+    } else {
+        None
+    };
     Ok(Outcome {
         warnings,
         entity: a.map(|v| for_ui(kind, v)),
@@ -1573,6 +1582,7 @@ pub fn apply_selected(
         feeds_deleted: unselected,
         effects: None,
         models: None,
+        feed_source_gen,
     })
 }
 

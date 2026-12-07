@@ -53,6 +53,7 @@ impl DownloadModule for Example {
                 Ok(CheckOutcome::Unchanged {
                     state: None,
                     observed: vec![],
+                    file: None,
                     bytes: 0,
                     method: "full",
                 })

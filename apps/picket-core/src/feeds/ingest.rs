@@ -649,6 +649,93 @@ fn parse_thread(
     )
 }
 
+struct EntryCollector<'a> {
+    params: &'a IngestParams,
+    policy: picket_rules::policy::RulePolicy,
+    run_time: Timestamp,
+    run_us: i64,
+    stage: Stage,
+    drops: Vec<(String, String)>,
+    dropped_lines: HashSet<String>,
+    counts: PolicyCounts,
+    drops_seen: usize,
+    failed: Option<String>,
+    kept: picket_rules::formats::ParseStats,
+}
+
+impl<'a> EntryCollector<'a> {
+    fn new(fs: &FsRef, staging: &std::path::Path, params: &'a IngestParams, run_time: Timestamp) -> Self {
+        Self {
+            params,
+            policy: params.policy(),
+            run_time,
+            run_us: run_time.as_microsecond(),
+            stage: Stage::new(fs, staging),
+            drops: Vec::new(),
+            dropped_lines: HashSet::new(),
+            counts: BTreeMap::new(),
+            drops_seen: 0,
+            failed: None,
+            kept: picket_rules::formats::ParseStats::default(),
+        }
+    }
+
+    fn record_drop(&mut self, raw: &str, dropping: &[picket_rules::policy::PolicyOption]) {
+        for o in dropping {
+            *self.counts.entry(option_name(*o).to_string()).or_insert(0) += 1;
+        }
+        if self.drops_seen < MAX_DROPS_PER_RUN {
+            self.drops_seen += 1;
+            let raw = cut(raw, 4096);
+            if self.dropped_lines.insert(raw.clone()) {
+                let opts: Vec<&str> = dropping.iter().map(|o| option_name(*o)).collect();
+                self.drops.push((raw, opts.join(",")));
+            }
+        }
+    }
+
+    fn push(&mut self, e: picket_rules::Entry) {
+        if self.failed.is_some() {
+            return;
+        }
+        let rule = &e.rule;
+        if self.params.mode(rule.rule_type) == Mode::Drop {
+            return; // counted by the parser, never stored (feeds.md §2)
+        }
+        let dropping = self.policy.dropping(rule);
+        if !dropping.is_empty() {
+            self.record_drop(&e.raw, &dropping);
+            return; // whole rules only (feeds.md §8)
+        }
+        if let Some(n) = e.notice {
+            self.kept.notice(e.line_no, n, &e.raw);
+        }
+        if let Some(notice) = crate::psl::rule_notice(rule) {
+            self.kept.notice(e.line_no, notice, &e.raw);
+        }
+        let redirect =
+            picket_rules::policy::covering(rule).contains(&picket_rules::policy::PolicyOption::Redirects);
+        let staged = Staged {
+            rule_type: rule.rule_type,
+            kind: rule.kind,
+            key: rule.key.clone(),
+            flags: rule.flags.0,
+            value_json: rule.value_json(),
+            raw: cut(&e.raw, 64 * 1024),
+            line_no: Some(e.line_no),
+            first_seen: e
+                .first_seen
+                .map_or(self.run_us, |t| t.min(self.run_time).as_microsecond()),
+            addr: rule.ip_range().map(|r| (r.first_bytes(), r.last_bytes())),
+            redirect,
+            seq: 0,
+        };
+        if let Err(err) = self.stage.push(&staged) {
+            self.failed = Some(format!("cannot stage the file's rules: {err}"));
+        }
+    }
+}
+
 fn parse_with_open<R, O>(
     fs: &FsRef,
     staging: &std::path::Path,
@@ -664,14 +751,7 @@ where
     let mut cfg =
         picket_rules::formats::ParseConfig::new(params.rules_format(), params.rules_domains_as(), run_time);
     cfg.strict_hostnames = params.strict_hostnames;
-    let policy = params.policy();
-    let run_us = run_time.as_microsecond();
-    let mut stage = Stage::new(fs, staging);
-    let mut drops: Vec<(String, String)> = Vec::new();
-    let mut dropped_lines: HashSet<String> = HashSet::new();
-    let mut counts: PolicyCounts = BTreeMap::new();
-    let mut drops_seen = 0usize;
-    let mut failed: Option<String> = None;
+    let mut collector = EntryCollector::new(fs, staging, params, run_time);
     let audit = std::rc::Rc::new(std::cell::RefCell::new(ReadAudit::default()));
     // Every pass over the file goes through `RawMeter` + `Progress`, so each parse step stays
     // bounded by both compressed input and decoded bytes (core.md §3 preemption by splitting) and
@@ -703,79 +783,31 @@ where
             },
         ))
     };
-    // Notices are about rules kept: counted here, past the mode and the rule policy.
-    let mut kept = picket_rules::formats::ParseStats::default();
-    let parse_res = picket_rules::formats::parse_feed(&mut open, &cfg, |e: picket_rules::Entry| {
-        if failed.is_some() {
-            return;
-        }
-        let rule = &e.rule;
-        if params.mode(rule.rule_type) == Mode::Drop {
-            return; // counted by the parser, never stored (feeds.md §2)
-        }
-        let dropping = policy.dropping(rule);
-        if !dropping.is_empty() {
-            for o in &dropping {
-                *counts.entry(option_name(*o).to_string()).or_insert(0) += 1;
-            }
-            if drops_seen < MAX_DROPS_PER_RUN {
-                drops_seen += 1;
-                let raw = cut(&e.raw, 4096);
-                if dropped_lines.insert(raw.clone()) {
-                    let opts: Vec<&str> = dropping.iter().map(|o| option_name(*o)).collect();
-                    drops.push((raw, opts.join(",")));
-                }
-            }
-            return; // whole rules only (feeds.md §8)
-        }
-        if let Some(n) = e.notice {
-            kept.notice(e.line_no, n, &e.raw);
-        }
-        if let Some(notice) = crate::psl::rule_notice(rule) {
-            kept.notice(e.line_no, notice, &e.raw);
-        }
-        let redirect =
-            picket_rules::policy::covering(rule).contains(&picket_rules::policy::PolicyOption::Redirects);
-        let staged = Staged {
-            rule_type: rule.rule_type,
-            kind: rule.kind,
-            key: rule.key.clone(),
-            flags: rule.flags.0,
-            value_json: rule.value_json(),
-            raw: cut(&e.raw, 64 * 1024),
-            line_no: Some(e.line_no),
-            first_seen: e.first_seen.map_or(run_us, |t| t.min(run_time).as_microsecond()),
-            addr: rule.ip_range().map(|r| (r.first_bytes(), r.last_bytes())),
-            redirect,
-            seq: 0,
-        };
-        if let Err(err) = stage.push(&staged) {
-            failed = Some(format!("cannot stage the file's rules: {err}"));
-        }
-    });
+    let parse_res = picket_rules::formats::parse_feed(&mut open, &cfg, |e| collector.push(e));
     if let Some(err) = audit.borrow_mut().take_err() {
         return Err(err);
     }
     let mut stats = parse_res.map_err(|e| ParseFailed::read(&e))?;
     audit.borrow_mut().verify_all_passes()?;
-    stats.notices = kept.notices;
-    stats.notice_samples = kept.notice_samples;
-    if let Some(e) = failed {
+    stats.notices = collector.kept.notices;
+    stats.notice_samples = collector.kept.notice_samples;
+    if let Some(e) = collector.failed {
         return Err(e.into());
     }
     let misp_type = if params.format == crate::config::model::FeedFormat::MispWarninglist {
-        stage_misp_metadata(&mut open, &audit, &mut stage, run_time)?
+        stage_misp_metadata(&mut open, &audit, &mut collector.stage, run_time)?
     } else {
         None
     };
-    let collapse = stage
+    let collapse = collector
+        .stage
         .finish()
         .map_err(|e| format!("cannot stage the file's rules: {e}"))?;
     Ok(Parsed {
         collapse,
         stats,
-        counts,
-        drops,
+        counts: collector.counts,
+        drops: collector.drops,
         misp_type,
     })
 }
@@ -1667,9 +1699,6 @@ impl IngestJob {
             .filter(|s| !s.is_empty())
         {
             run.params.omitted_replays = prev_omitted.clone();
-            if let Some(blob) = &run.blob {
-                run.params.omitted_replays.remove(blob);
-            }
         }
         if matches!(self.work, Work::Import { .. }) {
             if live_open > 0 {
@@ -1681,6 +1710,9 @@ impl IngestJob {
                     .is_some_and(|r| r.retains_other_format_settings(&run.params));
             }
             return Ok(Listing::Import);
+        }
+        if let Some(blob) = &run.blob {
+            run.params.omitted_replays.remove(blob);
         }
         let replace_all = replaces(latest.as_ref(), &run.params, run.parse.misp_type.as_deref());
         if replace_all {
@@ -1841,7 +1873,9 @@ impl IngestJob {
                 .map(|p| p.omitted_replays.clone())
                 .unwrap_or_default()
         };
-        let known_readable_omitted = (!applied).then(|| blob.clone()).flatten();
+        let known_readable_omitted = (!applied || matches!(self.work, Work::Import { .. }))
+            .then(|| blob.clone())
+            .flatten();
         let feed_name = run.def.name.clone();
         let alerts = state.alerts.clone();
         let is_download_feed = !run.manual;
@@ -2156,7 +2190,7 @@ impl IngestJob {
             })
             .await?;
         self.guard.finished();
-        if !remaining_omitted.is_empty() {
+        if !applied || !remaining_omitted.is_empty() {
             let feed_q = self.feed.clone();
             if let Ok(active) = state
                 .db

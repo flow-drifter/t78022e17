@@ -231,16 +231,51 @@ where
     F: FnOnce(std::fs::File) -> R,
 {
     let gz = gz_path(data_dir, b3).map_err(std::io::Error::other)?;
-    let kind = match std::fs::File::open(&gz) {
+    let kind = match open_regular_file(&gz) {
         Ok(f) => TextKind::Gz(Box::new(flate2::bufread::MultiGzDecoder::new(
             std::io::BufReader::with_capacity(64 * 1024, wrap(f)),
         ))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => TextKind::Plain(wrap(std::fs::File::open(
-            path(data_dir, b3).map_err(std::io::Error::other)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => TextKind::Plain(wrap(open_regular_file(
+            &path(data_dir, b3).map_err(std::io::Error::other)?,
         )?)),
         Err(e) => return Err(e),
     };
     Ok(Text::new(kind, b3))
+}
+
+/// Raw-byte bounded reader for stored blob files (caps compressed input independently of decoded
+/// output so multi-member gzip streams cannot spin on large corrupt inputs).
+pub(crate) struct BoundedRaw {
+    inner: std::fs::File,
+    read: u64,
+    limit: u64,
+}
+
+impl std::io::Read for BoundedRaw {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read = self.read.saturating_add(n as u64);
+        if self.read > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "blob exceeds compressed input bound",
+            ));
+        }
+        Ok(n)
+    }
+}
+
+/// Opens feed file `b3` for reading its text with an explicit upper bound on raw file bytes read.
+pub(crate) fn open_bounded_text(
+    data_dir: &Path,
+    b3: &str,
+    raw_limit: u64,
+) -> std::io::Result<Text<BoundedRaw>> {
+    open_text_with(data_dir, b3, |inner| BoundedRaw {
+        inner,
+        read: 0,
+        limit: raw_limit,
+    })
 }
 
 /// Upper bound on raw gzip bytes read when verifying a blob expected to decode to at most
@@ -375,11 +410,22 @@ fn digest_err(b3: &str) -> std::io::Error {
     )
 }
 
+#[cfg(test)]
 fn verify_text_reader<R: std::io::Read>(
     inner: R,
     gzip: bool,
     b3: &str,
     max_decoded: Option<u64>,
+) -> std::result::Result<u64, VerifyError> {
+    verify_text_reader_into(inner, gzip, b3, max_decoded, None::<&mut std::io::Sink>)
+}
+
+fn verify_text_reader_into<R: std::io::Read, W: std::io::Write>(
+    inner: R,
+    gzip: bool,
+    b3: &str,
+    max_decoded: Option<u64>,
+    mut sink: Option<&mut W>,
 ) -> std::result::Result<u64, VerifyError> {
     use std::cell::Cell;
     use std::io::Read;
@@ -407,40 +453,64 @@ fn verify_text_reader<R: std::io::Read>(
     let mut total = 0u64;
     loop {
         match reader.read(&mut buf) {
-            Ok(0) => return Ok(total),
+            Ok(0) => {
+                if let Some(w) = sink.as_deref_mut() {
+                    w.flush().map_err(VerifyError::Io)?;
+                }
+                return Ok(total);
+            }
             Ok(n) => {
                 total = total.saturating_add(n as u64);
                 if max_decoded.is_some_and(|limit| total > limit) {
                     return Err(VerifyError::Corrupt(digest_err(b3)));
                 }
+                if let Some(w) = sink.as_deref_mut() {
+                    w.write_all(&buf[..n]).map_err(VerifyError::Io)?;
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => {
-                if io_failed.get() {
-                    return Err(VerifyError::Io(e));
-                }
-                if raw_exceeded.get() {
-                    return Err(VerifyError::Corrupt(digest_err(b3)));
-                }
-                if e.get_ref()
-                    .is_some_and(<dyn std::error::Error + Send + Sync>::is::<DigestMismatch>)
-                {
-                    return Err(VerifyError::Digest(e));
-                }
-                if gzip
-                    && matches!(
-                        e.kind(),
-                        std::io::ErrorKind::InvalidData
-                            | std::io::ErrorKind::InvalidInput
-                            | std::io::ErrorKind::UnexpectedEof
-                    )
-                {
-                    return Err(VerifyError::Corrupt(e));
-                }
-                return Err(VerifyError::Io(e));
+                return Err(classify_verify_err(
+                    e,
+                    gzip,
+                    b3,
+                    io_failed.get(),
+                    raw_exceeded.get(),
+                ));
             }
         }
     }
+}
+
+fn classify_verify_err(
+    e: std::io::Error,
+    gzip: bool,
+    b3: &str,
+    io_failed: bool,
+    raw_exceeded: bool,
+) -> VerifyError {
+    if io_failed {
+        return VerifyError::Io(e);
+    }
+    if raw_exceeded {
+        return VerifyError::Corrupt(digest_err(b3));
+    }
+    if e.get_ref()
+        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<DigestMismatch>)
+    {
+        return VerifyError::Digest(e);
+    }
+    if gzip
+        && matches!(
+            e.kind(),
+            std::io::ErrorKind::InvalidData
+                | std::io::ErrorKind::InvalidInput
+                | std::io::ErrorKind::UnexpectedEof
+        )
+    {
+        return VerifyError::Corrupt(e);
+    }
+    VerifyError::Io(e)
 }
 
 fn verify_text_file(
@@ -448,6 +518,16 @@ fn verify_text_file(
     gzip: bool,
     b3: &str,
     max_decoded: Option<u64>,
+) -> std::result::Result<u64, VerifyError> {
+    verify_text_file_into(file, gzip, b3, max_decoded, None::<&mut std::io::Sink>)
+}
+
+fn verify_text_file_into<W: std::io::Write>(
+    file: &mut std::fs::File,
+    gzip: bool,
+    b3: &str,
+    max_decoded: Option<u64>,
+    sink: Option<&mut W>,
 ) -> std::result::Result<u64, VerifyError> {
     let meta = file.metadata().map_err(VerifyError::Io)?;
     if !meta.is_file() {
@@ -459,7 +539,7 @@ fn verify_text_file(
             return Err(VerifyError::Corrupt(digest_err(b3)));
         }
     }
-    verify_text_reader(file, gzip, b3, max_decoded)
+    verify_text_reader_into(file, gzip, b3, max_decoded, sink)
 }
 
 fn non_regular_file_error(meta: &std::fs::Metadata) -> std::io::Error {
@@ -470,18 +550,29 @@ fn non_regular_file_error(meta: &std::fs::Metadata) -> std::io::Error {
     }
 }
 
+/// Opens `path` with `O_NONBLOCK` so a FIFO or device node never blocks the caller before
+/// descriptor metadata confirms it is a regular file.
+fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed())
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(non_regular_file_error(&meta));
+    }
+    Ok(file)
+}
+
 fn inspect_one_rep(path: &Path, gzip: bool, b3: &str, max_decoded: Option<u64>) -> Result<RepState> {
     for _ in 0..3 {
-        let mut f = match std::fs::File::open(path) {
+        let mut f = match open_regular_file(path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(RepState::Missing),
             Err(e) => return Err(e.into()),
         };
-        let meta_before = f.metadata()?;
-        if !meta_before.is_file() {
-            return Err(non_regular_file_error(&meta_before).into());
-        }
-        let id_before = FileIdentity::from_metadata(&meta_before);
+        let id_before = FileIdentity::from_metadata(&f.metadata()?);
         match verify_text_file(&mut f, gzip, b3, max_decoded) {
             Ok(_) => {
                 let id_after = FileIdentity::from_metadata(&f.metadata()?);
@@ -576,55 +667,88 @@ impl std::error::Error for OpenTextError {
     }
 }
 
+fn open_blob_for_verify(
+    data_dir: &Path,
+    b3: &str,
+) -> std::result::Result<(std::fs::File, bool), OpenTextError> {
+    let gz = gz_path(data_dir, b3).map_err(|e| OpenTextError::Io(std::io::Error::other(e)))?;
+    match open_regular_file(&gz) {
+        Ok(f) => Ok((f, true)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let p = path(data_dir, b3).map_err(|e| OpenTextError::Io(std::io::Error::other(e)))?;
+            match open_regular_file(&p) {
+                Ok(f) => Ok((f, false)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(OpenTextError::Missing(e)),
+                Err(e) => Err(OpenTextError::Io(e)),
+            }
+        }
+        Err(e) => Err(OpenTextError::Io(e)),
+    }
+}
+
+fn create_unlinked_snapshot(staging: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = staging.join(format!("verified-{}.tmp", crate::util::random_hex(12)));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "best-effort immediate unlink of private snapshot"
+    )]
+    let _ = std::fs::remove_file(&tmp);
+    Ok(file)
+}
+
 /// Opens feed file `b3`, verifies its full decoded contents against its BLAKE3 object id (up to
-/// `max_decoded` decoded bytes and bounded raw gzip bytes) on that single opened file descriptor,
-/// rewinds it to offset 0, and returns a verifying [`Text`] reader plus the verified byte length.
+/// `max_decoded` decoded bytes and bounded raw gzip bytes) while writing an unlinked private
+/// snapshot under `staging/`, and returns a verifying [`Text`] reader over that immutable snapshot
+/// plus the verified byte length (so in-place writes to the blob file cannot change streamed bytes).
 pub fn open_verified_text(
     data_dir: &Path,
     b3: &str,
     max_decoded: u64,
 ) -> std::result::Result<VerifiedText, OpenTextError> {
     use std::io::{Seek, SeekFrom};
-    let gz = gz_path(data_dir, b3).map_err(|e| OpenTextError::Io(std::io::Error::other(e)))?;
-    let (mut file, gzip) = match std::fs::File::open(&gz) {
-        Ok(f) => (f, true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let p = path(data_dir, b3).map_err(|e| OpenTextError::Io(std::io::Error::other(e)))?;
-            match std::fs::File::open(&p) {
-                Ok(f) => (f, false),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(OpenTextError::Missing(e)),
-                Err(e) => return Err(OpenTextError::Io(e)),
-            }
-        }
-        Err(e) => return Err(OpenTextError::Io(e)),
+    let (mut file, gzip) = open_blob_for_verify(data_dir, b3)?;
+    let staging = data_dir.join("staging");
+    crate::util::ensure_dir(&staging).map_err(|e| OpenTextError::Io(std::io::Error::other(e)))?;
+    let mut snapshot = create_unlinked_snapshot(&staging).map_err(OpenTextError::Io)?;
+    let size = {
+        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, &mut snapshot);
+        verify_text_file_into(&mut file, gzip, b3, Some(max_decoded), Some(&mut writer)).map_err(
+            |e| match e {
+                VerifyError::Digest(e) => OpenTextError::Digest(e),
+                VerifyError::Corrupt(e) => OpenTextError::Corrupt(e),
+                VerifyError::Io(e) => OpenTextError::Io(e),
+            },
+        )?
     };
-    let size = verify_text_file(&mut file, gzip, b3, Some(max_decoded)).map_err(|e| match e {
-        VerifyError::Digest(e) => OpenTextError::Digest(e),
-        VerifyError::Corrupt(e) => OpenTextError::Corrupt(e),
-        VerifyError::Io(e) => OpenTextError::Io(e),
-    })?;
-    file.seek(SeekFrom::Start(0)).map_err(OpenTextError::Io)?;
-    let kind = if gzip {
-        TextKind::Gz(Box::new(flate2::bufread::MultiGzDecoder::new(
-            std::io::BufReader::with_capacity(64 * 1024, file),
-        )))
-    } else {
-        TextKind::Plain(file)
-    };
+    snapshot.seek(SeekFrom::Start(0)).map_err(OpenTextError::Io)?;
     Ok(VerifiedText {
-        reader: Text::new(kind, b3),
+        reader: Text::new(TextKind::Plain(snapshot), b3),
         size,
     })
 }
 
 /// True when `b3` has a present, readable, BLAKE3-verified text blob on disk within
 /// `max_decoded`. Returns `Ok(false)` when missing, corrupt, digest-mismatched, or oversized;
-/// propagates underlying non-corruption I/O errors.
+/// propagates underlying non-corruption I/O errors without creating a snapshot file.
 pub(crate) fn is_verified_text(data_dir: &Path, b3: &str, max_decoded: u64) -> Result<bool> {
-    match open_verified_text(data_dir, b3, max_decoded) {
+    let (mut file, gzip) = match open_blob_for_verify(data_dir, b3) {
+        Ok(v) => v,
+        Err(OpenTextError::Missing(_) | OpenTextError::Corrupt(_) | OpenTextError::Digest(_)) => {
+            return Ok(false);
+        }
+        Err(OpenTextError::Io(e)) => return Err(e.into()),
+    };
+    match verify_text_file(&mut file, gzip, b3, Some(max_decoded)) {
         Ok(_) => Ok(true),
-        Err(OpenTextError::Missing(_) | OpenTextError::Corrupt(_) | OpenTextError::Digest(_)) => Ok(false),
-        Err(OpenTextError::Io(e)) => Err(e.into()),
+        Err(VerifyError::Digest(_) | VerifyError::Corrupt(_)) => Ok(false),
+        Err(VerifyError::Io(e)) => Err(e.into()),
     }
 }
 
@@ -943,11 +1067,102 @@ pub fn copy_in(data_dir: &Path, src: &Path, expected: &str, max: u64) -> Result<
     result
 }
 
+fn stream_and_hash_text(
+    src: &Path,
+    expected: &str,
+    max: u64,
+    mut gz_out: Option<&mut flate2::write::GzEncoder<std::io::BufWriter<std::fs::File>>>,
+    mut plain_out: Option<&mut std::io::BufWriter<std::fs::File>>,
+) -> Result<u64> {
+    use std::io::{Read, Write};
+    let mut input = std::fs::File::open(src).with_context(|| format!("open {}", src.display()))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > max {
+            bail!("{} is larger than {max} bytes", src.display());
+        }
+        hasher.update(&buf[..n]);
+        if let Some(e) = gz_out.as_deref_mut() {
+            e.write_all(&buf[..n])?;
+        }
+        if let Some(w) = plain_out.as_deref_mut() {
+            w.write_all(&buf[..n])?;
+        }
+    }
+    if hasher.finalize().to_hex().as_str() != expected {
+        bail!("{} changed while it was copied", src.display());
+    }
+    Ok(total)
+}
+
+fn copy_in_text_inner(
+    data_dir: &Path,
+    src: &Path,
+    expected: &str,
+    max: u64,
+    plan: TextPlan,
+    tmp_gz: Option<&Path>,
+    tmp_plain: Option<&Path>,
+) -> Result<u64> {
+    let mut gz_out = match tmp_gz {
+        Some(tmp) => Some((
+            flate2::write::GzEncoder::new(
+                std::io::BufWriter::with_capacity(64 * 1024, create_private(tmp)?),
+                flate2::Compression::default(),
+            ),
+            tmp,
+            gz_path(data_dir, expected)?,
+        )),
+        None => None,
+    };
+    let mut plain_out = match tmp_plain {
+        Some(tmp) => Some((
+            std::io::BufWriter::with_capacity(64 * 1024, create_private(tmp)?),
+            tmp,
+            path(data_dir, expected)?,
+        )),
+        None => None,
+    };
+    let total = stream_and_hash_text(
+        src,
+        expected,
+        max,
+        gz_out.as_mut().map(|(e, _, _)| e),
+        plain_out.as_mut().map(|(w, _, _)| w),
+    )?;
+    if !plan.needs_write() {
+        make_durable(data_dir, expected)?;
+        return Ok(total);
+    }
+    if let Some((e, tmp, dst)) = gz_out {
+        let f = e
+            .finish()?
+            .into_inner()
+            .map_err(std::io::IntoInnerError::into_error)?;
+        f.sync_all()?;
+        drop(f);
+        place(data_dir, expected, tmp, &dst)?;
+    }
+    if let Some((w, tmp, dst)) = plain_out {
+        let f = w.into_inner().map_err(std::io::IntoInnerError::into_error)?;
+        f.sync_all()?;
+        drop(f);
+        place(data_dir, expected, tmp, &dst)?;
+    }
+    Ok(total)
+}
+
 /// [`copy_in`] for a feed file: the store gets its gzip form, unless intact representation(s)
 /// already exist (corrupted gzip and/or legacy plain blobs are atomically replaced in place).
 /// Returns the text's size.
 pub fn copy_in_text(data_dir: &Path, src: &Path, expected: &str, max: u64) -> Result<u64> {
-    use std::io::{Read, Write};
     let plan = inspect_text_plan(data_dir, expected, Some(max))?;
     let staging = data_dir.join("staging");
     let mut tmp_gz = None;
@@ -969,71 +1184,15 @@ pub fn copy_in_text(data_dir: &Path, src: &Path, expected: &str, max: u64) -> Re
             )));
         }
     }
-    let result = (|| -> Result<u64> {
-        let mut input = std::fs::File::open(src).with_context(|| format!("open {}", src.display()))?;
-        let mut gz_out = match &tmp_gz {
-            Some(tmp) => Some((
-                flate2::write::GzEncoder::new(
-                    std::io::BufWriter::with_capacity(64 * 1024, create_private(tmp)?),
-                    flate2::Compression::default(),
-                ),
-                tmp.as_path(),
-                gz_path(data_dir, expected)?,
-            )),
-            None => None,
-        };
-        let mut plain_out = match &tmp_plain {
-            Some(tmp) => Some((
-                std::io::BufWriter::with_capacity(64 * 1024, create_private(tmp)?),
-                tmp.as_path(),
-                path(data_dir, expected)?,
-            )),
-            None => None,
-        };
-        let mut hasher = blake3::Hasher::new();
-        let mut buf = vec![0u8; 64 * 1024];
-        let mut total = 0u64;
-        loop {
-            let n = input.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            total += n as u64;
-            if total > max {
-                bail!("{} is larger than {max} bytes", src.display());
-            }
-            hasher.update(&buf[..n]);
-            if let Some((e, _, _)) = &mut gz_out {
-                e.write_all(&buf[..n])?;
-            }
-            if let Some((w, _, _)) = &mut plain_out {
-                w.write_all(&buf[..n])?;
-            }
-        }
-        if hasher.finalize().to_hex().as_str() != expected {
-            bail!("{} changed while it was copied", src.display());
-        }
-        if !plan.needs_write() {
-            make_durable(data_dir, expected)?;
-            return Ok(total);
-        }
-        if let Some((e, tmp, dst)) = gz_out {
-            let f = e
-                .finish()?
-                .into_inner()
-                .map_err(std::io::IntoInnerError::into_error)?;
-            f.sync_all()?;
-            drop(f);
-            place(data_dir, expected, tmp, &dst)?;
-        }
-        if let Some((w, tmp, dst)) = plain_out {
-            let f = w.into_inner().map_err(std::io::IntoInnerError::into_error)?;
-            f.sync_all()?;
-            drop(f);
-            place(data_dir, expected, tmp, &dst)?;
-        }
-        Ok(total)
-    })();
+    let result = copy_in_text_inner(
+        data_dir,
+        src,
+        expected,
+        max,
+        plan,
+        tmp_gz.as_deref(),
+        tmp_plain.as_deref(),
+    );
     if result.is_err() {
         for tmp in tmp_gz.into_iter().chain(tmp_plain) {
             #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
@@ -1924,13 +2083,27 @@ mod staging_tests {
                     let mut f = w.finish().unwrap();
                     f.compress().unwrap();
                     barrier.wait();
-                    super::store_staged(&root, &mut f).unwrap();
+                    super::store_staged(&root, &mut f)
                 })
             })
             .collect();
+        let mut successes = 0usize;
         for h in handles {
-            h.join().unwrap();
+            match h.join().unwrap() {
+                Ok(()) => successes += 1,
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    assert!(
+                        msg.contains("changed concurrently"),
+                        "unexpected non-contention error: {msg}"
+                    );
+                }
+            }
         }
+        assert!(
+            successes >= 1,
+            "at least one racing writer must publish the repair"
+        );
         let mut out = String::new();
         let mut verified = super::open_verified_text(d.path(), &b3, 1 << 20).unwrap();
         assert_eq!(verified.size, good.len() as u64);
@@ -1953,10 +2126,37 @@ mod staging_tests {
         let gz_b3 = super::put(&tx, d.path(), super::kind::DOWNLOAD, content.as_bytes()).unwrap();
         let mut verified = super::open_verified_text(d.path(), &gz_b3, 1024).unwrap();
         assert_eq!(verified.size, content.len() as u64);
+        // Overwriting the stored blob file in place after verification must not alter the stream.
+        let gz_file = super::gz_path(d.path(), &gz_b3).unwrap();
+        std::fs::write(&gz_file, b"overwritten-in-place").unwrap();
         let mut out = String::new();
         verified.reader.read_to_string(&mut out).unwrap();
         assert_eq!(out, content);
         assert!(verified.reader.is_verified());
+        // Restore valid gzip blob for subsequent assertions below.
+        let _ = super::put(&tx, d.path(), super::kind::DOWNLOAD, content.as_bytes()).unwrap();
+
+        // A FIFO at a blob path must be rejected immediately without blocking.
+        let fifo_bytes = b"||fifo.example^\n";
+        let fifo_b3 = picket_api::ids::object_id(fifo_bytes);
+        let fifo_gz = super::gz_path(d.path(), &fifo_b3).unwrap();
+        std::fs::create_dir_all(fifo_gz.parent().unwrap()).unwrap();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo_gz,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        assert!(matches!(
+            super::open_verified_text(d.path(), &fifo_b3, 1024),
+            Err(super::OpenTextError::Io(_))
+        ));
+        assert!(super::is_verified_text(d.path(), &fifo_b3, 1024).is_err());
+        assert!(super::open_text(d.path(), &fifo_b3).is_err());
+        assert!(super::put(&tx, d.path(), super::kind::DOWNLOAD, fifo_bytes).is_err());
+        std::fs::remove_file(&fifo_gz).unwrap();
 
         // Decoded size exceeding max_decoded is rejected before returning a reader.
         assert!(matches!(

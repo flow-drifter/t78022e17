@@ -50,16 +50,20 @@ afterEach(() => {
 });
 
 // Node's fetch Request needs absolute URLs and rejects jsdom's AbortSignal; the UI uses relative
-// URLs (same origin). Resolve URLs the way a browser would and leave cancellation out of tests.
+// URLs (same origin). Resolve URLs the way a browser would and keep the caller's signal on the
+// request instance so mockApi can observe request cancellation in tests.
 const NativeRequest = globalThis.Request;
 class BrowserLikeRequest extends NativeRequest {
+  readonly testSignal?: AbortSignal;
   constructor(input: RequestInfo | URL, init?: RequestInit) {
     if (typeof input === "string" && input.startsWith("/")) input = new URL(input, window.location.origin).toString();
+    const sig = init?.signal ?? undefined;
     if (init?.signal) {
       const { signal: _drop, ...rest } = init;
       init = rest;
     }
     super(input, init);
+    this.testSignal = sig;
   }
 }
 globalThis.Request = BrowserLikeRequest;

@@ -127,6 +127,7 @@ export async function importBaseVersion(
   line?: Line,
   fresh = false,
   bound?: { version: string | null } | null,
+  signal?: AbortSignal,
 ): Promise<string | null> {
   if (!fresh) {
     if (bound) return bound.version;
@@ -135,7 +136,7 @@ export async function importBaseVersion(
     const state = qc.getQueryState<FeedFile | null>(qk.manualFile(id));
     if (state?.data !== undefined && !state.isInvalidated) return state.data?.version ?? null;
   }
-  const st = await unwrap(client.GET("/api/ui/v1/feeds/{id}/status", { params: { path: { id } } }));
+  const st = await unwrap(client.GET("/api/ui/v1/feeds/{id}/status", { params: { path: { id } }, signal }));
   return st.version ?? null;
 }
 

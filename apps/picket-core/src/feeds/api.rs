@@ -2307,6 +2307,7 @@ fn unchanged_provider(p: &FeedProviderDef) -> crate::config::Outcome {
             ..Default::default()
         }),
         models: None,
+        feed_source_gen: None,
     }
 }
 

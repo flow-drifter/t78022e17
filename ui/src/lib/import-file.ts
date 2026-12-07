@@ -510,29 +510,43 @@ export function hasSource(s: ImportSourceValue): boolean {
  * it), so what past the head makes it an export decides the kind as it does for core
  * (feeds.md §4), and the import's query never sends a setting such a file declares.
  */
+function createPartialScanner(info: ImportInfo): { push: (chunk: string) => void; kind: () => ImportKind } | null {
+  if (!info.partial) return null;
+  if (info.kind === "list" || info.kind === "file-export") {
+    const header = new HeaderReader();
+    return {
+      push: (t: string) => header.push(t),
+      kind: () => {
+        header.end();
+        return header.result() ? "file-export" : "list";
+      },
+    };
+  }
+  const keys = new TopLevelKeys();
+  return {
+    push: (t: string) => keys.push(t),
+    kind: () => keys.kind(),
+  };
+}
+
 export async function importBody(src: ImportSourceValue, signal?: AbortSignal): Promise<{ body: Blob; kind: ImportKind }> {
   const info = src.info ?? inspectImport(src.text.slice(0, HEAD_BYTES), src.text.length <= HEAD_BYTES);
-  const lineFormat = info.kind === "list" || info.kind === "file-export";
-  const keys = info.partial && !lineFormat ? new TopLevelKeys() : null;
-  const header = info.partial && lineFormat ? new HeaderReader() : null;
-  const onText = keys ? (t: string) => keys.push(t) : header ? (t: string) => header.push(t) : undefined;
-  const kindNow = (): ImportKind => {
-    if (keys) return keys.kind();
-    if (!header) return info.kind;
-    header.end();
-    return header.result() ? "file-export" : "list";
-  };
+  const scanner = createPartialScanner(info);
   if (src.file) {
     signal?.throwIfAborted();
-    if (onText) for await (const chunk of decoded(src.file, signal)) onText(chunk);
+    if (scanner) {
+      for await (const chunk of decoded(src.file, signal)) scanner.push(chunk);
+    }
     signal?.throwIfAborted();
-    const kind = onText ? kindNow() : info.kind;
+    const kind = scanner ? scanner.kind() : info.kind;
     if (kind === "json-export") return { body: await withoutBom(src.file), kind };
     return { body: src.file.slice(0, src.file.size, "application/octet-stream"), kind };
   }
   const text = textWithoutBom(src.text);
-  if (onText) for (const chunk of slices(text)) onText(chunk);
-  const kind = onText ? kindNow() : info.kind;
+  if (scanner) {
+    for (const chunk of slices(text)) scanner.push(chunk);
+  }
+  const kind = scanner ? scanner.kind() : info.kind;
   return { body: new Blob([text], { type: kind === "json-export" ? "application/json" : "text/plain;charset=utf-8" }), kind };
 }
 

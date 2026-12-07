@@ -74,7 +74,7 @@ export { timeOrder };
 
 export function createLine(): Line {
   const l: Line = { newest: null, writes: 0, listeners: new Set(), rechecks: new Set(), recorded: 0, replacements: new Set(), era: 0 };
-  recoverySlots.set(l, { id: ++nextLineId, base: null, editorBase: null, listeners: new Set(), displayedListeners: new Set() });
+  recoverySlots.set(l, { id: ++nextLineId, base: null, editorBase: null, editorOwner: null, listeners: new Set(), displayedListeners: new Set() });
   return l;
 }
 
@@ -145,22 +145,104 @@ interface RecoverySlot {
   id: number;
   base: RecoveryBase | null;
   editorBase: { version: string | null } | null;
+  editorOwner: symbol | null;
   listeners: Set<() => void>;
   displayedListeners: Set<() => void>;
+}
+
+export interface FeedRepairNotice {
+  version: string;
+  savedAt: string | null;
+  changed: boolean;
+}
+
+interface RecoverySubscriber {
+  line: Line;
+  fn: (ev: FeedRepairNotice) => void;
 }
 
 let nextLineId = 0;
 
 /** Per-page recovery and displayed-base state scoped to each `Line` instance's lifetime without adding enumerable keys to `Line`. */
 const recoverySlots = new WeakMap<Line, RecoverySlot>();
+/** Live feed pages by feed id, so a repair/import started on an earlier page reconciles with the page now open. */
+const activeFeedLines = new Map<string, Set<Line>>();
+/** Currently mounted recovery editors by feed id, so completed imports let live drafts carry over instead of unmounting them. */
+const mountedRecoverySubscribers = new Map<string, Set<RecoverySubscriber>>();
 
 function recoverySlot(l: Line): RecoverySlot {
   let slot = recoverySlots.get(l);
   if (!slot) {
-    slot = { id: ++nextLineId, base: null, editorBase: null, listeners: new Set(), displayedListeners: new Set() };
+    slot = { id: ++nextLineId, base: null, editorBase: null, editorOwner: null, listeners: new Set(), displayedListeners: new Set() };
     recoverySlots.set(l, slot);
   }
   return slot;
+}
+
+/** Registers a mounted feed page's `Line` for cross-navigation repair reconciliation. */
+export function registerFeedLine(feedId: string, l: Line): () => void {
+  let set = activeFeedLines.get(feedId);
+  if (!set) {
+    set = new Set();
+    activeFeedLines.set(feedId, set);
+  }
+  set.add(l);
+  return () => {
+    set.delete(l);
+    if (set.size === 0) activeFeedLines.delete(feedId);
+  };
+}
+
+/** Subscribes a mounted recovery editor to completed import/repair notifications for `feedId`. */
+export function subscribeFeedRepaired(feedId: string, line: Line, fn: (ev: FeedRepairNotice) => void): () => void {
+  let set = mountedRecoverySubscribers.get(feedId);
+  if (!set) {
+    set = new Set();
+    mountedRecoverySubscribers.set(feedId, set);
+  }
+  const entry: RecoverySubscriber = { line, fn };
+  set.add(entry);
+  return () => {
+    set.delete(entry);
+    if (set.size === 0) mountedRecoverySubscribers.delete(feedId);
+  };
+}
+
+/** True when any mounted page of `feedId` currently holds a pinned recovery base. */
+export function hasAnyPinnedRecovery(feedId: string): boolean {
+  const lines = activeFeedLines.get(feedId);
+  if (!lines) return false;
+  for (const l of lines) {
+    if (getRecoveryBase(l) !== null) return true;
+  }
+  return false;
+}
+
+/**
+ * Reconciles a completed manual-file import/repair with every open page for `feedId`:
+ * - mounted recovery editors recheck the repaired file while preserving any live draft,
+ * - open pages pinned in recovery without a mounted recovery editor (e.g. on another tab) clear
+ *   their stale recovery pin,
+ * - other open pages learn of changed saves via `recordSave`.
+ */
+export function notifyFeedRepaired(feedId: string, origin: Line, ev: FeedRepairNotice): { handledByMounted: boolean } {
+  const subs = [...(mountedRecoverySubscribers.get(feedId) ?? [])];
+  const handledLines = new Set<Line>();
+  for (const sub of subs) {
+    handledLines.add(sub.line);
+    sub.fn(ev);
+  }
+  const lines = new Set<Line>(activeFeedLines.get(feedId) ?? []);
+  lines.add(origin);
+  for (const l of lines) {
+    if (!handledLines.has(l) && getRecoveryBase(l) !== null) {
+      replaceRecoveryBase(l, null);
+    }
+    if (l !== origin && ev.changed) {
+      recordSave(l, { version: ev.version, at: ev.savedAt, content: null });
+    }
+  }
+  return { handledByMounted: subs.length > 0 };
 }
 
 /** Stable per-page identifier for a feed page's `Line` (distinct across full page departures/returns, stable across tab switches). */
@@ -190,12 +272,21 @@ export function getDisplayedBase(l: Line): { version: string | null } | null {
   return slot.editorBase;
 }
 
-/** Records or clears the file version currently displayed by a mounted normal editor (`ManualFileEditorInner`). */
-export function setEditorBase(l: Line, base: { version: string | null } | null): void {
+/** Records the file version currently displayed by the mounted normal editor (`ManualFileEditorInner`) owning `owner`. */
+export function setEditorBase(l: Line, owner: symbol, base: { version: string | null }): void {
   const slot = recoverySlot(l);
-  if (slot.editorBase === null && base === null) return;
-  if (slot.editorBase !== null && base !== null && slot.editorBase.version === base.version) return;
+  if (slot.editorOwner === owner && slot.editorBase !== null && slot.editorBase.version === base.version) return;
+  slot.editorOwner = owner;
   slot.editorBase = base;
+  notifyDisplayed(slot);
+}
+
+/** Clears the displayed base only if `owner` is still the active mounted editor on `l`. */
+export function clearEditorBase(l: Line, owner: symbol): void {
+  const slot = recoverySlots.get(l);
+  if (!slot || slot.editorOwner !== owner) return;
+  slot.editorOwner = null;
+  slot.editorBase = null;
   notifyDisplayed(slot);
 }
 

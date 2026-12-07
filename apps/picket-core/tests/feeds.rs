@@ -4176,7 +4176,14 @@ async fn provider_omitted_replays_recover_after_checks_and_zero_rule_head_stays_
     .await;
     let c = core_with(Some(&srv), None).await;
 
-    for (id, path) in [("p3", "/p3.txt"), ("pz", "/pz.txt")] {
+    for (id, path, gates) in [
+        ("p3", "/p3.txt", json!({ "reject_drop_ratio": null })),
+        (
+            "pz",
+            "/pz.txt",
+            json!({ "reject_drop_ratio": null, "min_entries": null }),
+        ),
+    ] {
         create_feed(
             &c,
             json!({
@@ -4186,7 +4193,7 @@ async fn provider_omitted_replays_recover_after_checks_and_zero_rule_head_stays_
                 "provider_config": { "url": format!("https://{HOST}{path}") },
                 "format": "plain",
                 "modes": { "dns": { "mode": "aggregate" } },
-                "update_gates": { "reject_drop_ratio": null },
+                "update_gates": gates,
             }),
         )
         .await;
@@ -4216,6 +4223,29 @@ async fn provider_omitted_replays_recover_after_checks_and_zero_rule_head_stays_
         })
         .await;
     }
+    let pz_third = c
+        .state
+        .db
+        .read(|conn| {
+            let mut st = conn.prepare(
+                "SELECT status, parse_json FROM feed_runs WHERE feed_id = 'pz' ORDER BY id DESC LIMIT 1",
+            )?;
+            Ok::<_, anyhow::Error>(st.query_row([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        pz_third.0, "accepted",
+        "comment-only third pz run must be accepted"
+    );
+    let pz_parse: serde_json::Value = serde_json::from_str(pz_third.1.as_deref().unwrap_or("{}")).unwrap();
+    assert_eq!(
+        pz_parse.get("rules").and_then(serde_json::Value::as_u64),
+        Some(0),
+        "comment-only third pz run must parse zero rules: {pz_parse}"
+    );
     let all_three = [
         "dns:example.prov-one",
         "dns:example.prov-three",

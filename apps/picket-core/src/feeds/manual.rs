@@ -715,6 +715,127 @@ fn after(prev: Option<Timestamp>, now: Timestamp) -> Timestamp {
 /// no-op timestamps and refcounts, and returns `(SaveResult, needs_run)` where `needs_run` is true
 /// only when damaged bytes were repaired, a missing `blobs` row was restored, or this feed still
 /// owed its post-repair scheduling wake from an earlier failed repair attempt.
+enum FastManualRepair {
+    Done(SaveResult, bool),
+    Retry,
+    NeedsWrite,
+}
+
+enum ManualRepairStep {
+    Done(String, Timestamp, bool),
+    Retry(StagedFile),
+}
+
+struct ManualRepairTarget<'a> {
+    data_dir: &'a std::path::Path,
+    repairs: &'a super::RepairTracker,
+    feed: &'a str,
+    b3: &'a str,
+    size: u64,
+    guard: &'a ManualGuard,
+}
+
+async fn try_fast_identical_manual_repair(
+    db: &crate::db::Db,
+    target: &ManualRepairTarget<'_>,
+    plan: crate::blobs::TextPlan,
+) -> Result<FastManualRepair, SaveError> {
+    let f = target.feed.to_string();
+    let b3_r = target.b3.to_string();
+    let size = target.size;
+    let g = target.guard.clone();
+    let (live, registered) = db
+        .read(move |conn| {
+            let live = match verify_manual_guard(conn, &f, &g) {
+                Ok(live) => live,
+                Err(e) => return Ok::<_, anyhow::Error>(Err(e)),
+            };
+            let registered = crate::blobs::registered_size_matches(conn, &b3_r, size)? == Some(true);
+            Ok(Ok((live, registered)))
+        })
+        .await??;
+    let Some((live_b3, version, saved_at)) = live.filter(|_| registered) else {
+        return Ok(FastManualRepair::NeedsWrite);
+    };
+    if live_b3 != target.b3 {
+        return Ok(FastManualRepair::NeedsWrite);
+    }
+    // Ensure the inspected files are still intact and the full directory chain through data_dir is
+    // durable even when a previous repair renamed bytes onto disk and then failed fsync while the
+    // registry row already matched.
+    let dir = target.data_dir.to_path_buf();
+    let b3_d = target.b3.to_string();
+    match tokio::task::spawn_blocking(move || crate::blobs::ensure_durable_unchanged(&dir, &b3_d, plan))
+        .await
+        .map_err(|e| anyhow::anyhow!("syncing manual feed file stopped: {e}"))?
+    {
+        Ok(()) => {
+            let had_pending = target.repairs.has_pending_blob_repair_for_gen(
+                target.feed,
+                target.guard.source_gen,
+                target.b3,
+            );
+            Ok(FastManualRepair::Done(
+                SaveResult {
+                    version,
+                    saved_at: Some(crate::util::ts(&saved_at)),
+                    changed: false,
+                },
+                had_pending,
+            ))
+        }
+        Err(crate::blobs::AdoptError::Changed) => Ok(FastManualRepair::Retry),
+        Err(crate::blobs::AdoptError::Other(e)) => Err(SaveError::Other(e)),
+    }
+}
+
+fn write_identical_manual_repair_tx(
+    conn: &mut rusqlite::Connection,
+    target: &ManualRepairTarget<'_>,
+    mut file: StagedFile,
+    plan: crate::blobs::TextPlan,
+) -> anyhow::Result<Result<ManualRepairStep, SaveError>> {
+    let tx = conn.transaction()?;
+    let live = match verify_manual_guard(&tx, target.feed, target.guard) {
+        Ok(live) => live,
+        Err(e) => return Ok(Err(e)),
+    };
+    let Some((live_b3, version, saved_at)) = live else {
+        return Ok(Err(SaveError::Conflict {
+            current: String::new(),
+        }));
+    };
+    if live_b3 != target.b3 {
+        return Ok(Err(SaveError::Conflict { current: version }));
+    }
+    let damaged_bytes = plan.needs_write();
+    let missing_row = crate::blobs::info(&tx, target.b3)?.is_none();
+    if damaged_bytes || missing_row {
+        target
+            .repairs
+            .note_pending_blob_repair(target.feed, target.guard.source_gen, target.b3);
+    }
+    match crate::blobs::adopt_prepared_staged(target.data_dir, &mut file, plan) {
+        Ok(()) => {}
+        Err(crate::blobs::AdoptError::Changed) => return Ok(Ok(ManualRepairStep::Retry(file))),
+        Err(crate::blobs::AdoptError::Other(e)) => return Err(e),
+    }
+    if missing_row {
+        crate::blobs::register(&tx, target.b3, crate::blobs::kind::MANUAL_FILE, target.size)?;
+    } else {
+        tx.execute(
+            "UPDATE blobs SET size = ?2 WHERE blake3 = ?1 AND size <> ?2",
+            rusqlite::params![target.b3, target.size],
+        )?;
+    }
+    tx.commit()?;
+    Ok(Ok(ManualRepairStep::Done(
+        version,
+        saved_at,
+        damaged_bytes || missing_row,
+    )))
+}
+
 async fn repair_identical_manual_blob(
     db: &crate::db::Db,
     data_dir: &std::path::Path,
@@ -726,10 +847,14 @@ async fn repair_identical_manual_blob(
 ) -> Result<(SaveResult, bool), SaveError> {
     let b3 = current.blake3.clone();
     let size = file.size();
-    enum RepairStep {
-        Done(String, Timestamp, bool),
-        Retry(StagedFile),
-    }
+    let target = ManualRepairTarget {
+        data_dir,
+        repairs,
+        feed,
+        b3: &b3,
+        size,
+        guard,
+    };
     for _ in 0..crate::blobs::MAX_ADOPT_RETRIES {
         let dir = data_dir.to_path_buf();
         let (prepared_file, plan) = tokio::task::spawn_blocking(move || {
@@ -740,50 +865,13 @@ async fn repair_identical_manual_blob(
         .map_err(|e| anyhow::anyhow!("checking manual feed file stopped: {e}"))??;
         file = prepared_file;
         if !plan.needs_write() && current.blob_registered && current.size == size {
-            let f = feed.to_string();
-            let b3_r = b3.clone();
-            let g = guard.clone();
-            let verified = db
-                .read(move |conn| {
-                    let live = match verify_manual_guard(conn, &f, &g) {
-                        Ok(live) => live,
-                        Err(e) => return Ok::<_, anyhow::Error>(Err(e)),
-                    };
-                    let registered = crate::blobs::registered_size_matches(conn, &b3_r, size)? == Some(true);
-                    Ok(Ok((live, registered)))
-                })
-                .await??;
-            let (live, registered) = verified;
-            if registered
-                && let Some((live_b3, version, saved_at)) = live
-                && live_b3 == b3
-            {
-                // Ensure the inspected files are still intact and the full directory chain through
-                // data_dir is durable even when a previous repair renamed bytes onto disk and then
-                // failed fsync while the registry row already matched.
-                let dir = data_dir.to_path_buf();
-                let b3_d = b3.clone();
-                match tokio::task::spawn_blocking(move || {
-                    crate::blobs::ensure_durable_unchanged(&dir, &b3_d, plan)
-                })
-                .await
-                .map_err(|e| anyhow::anyhow!("syncing manual feed file stopped: {e}"))?
-                {
-                    Ok(()) => {
-                        file.discard();
-                        let had_pending = repairs.take_pending_blob_repair(feed, guard.source_gen, &b3);
-                        return Ok((
-                            SaveResult {
-                                version,
-                                saved_at: Some(crate::util::ts(&saved_at)),
-                                changed: false,
-                            },
-                            had_pending,
-                        ));
-                    }
-                    Err(crate::blobs::AdoptError::Changed) => continue,
-                    Err(crate::blobs::AdoptError::Other(e)) => return Err(SaveError::Other(e)),
+            match try_fast_identical_manual_repair(db, &target, plan).await? {
+                FastManualRepair::Done(result, had_pending) => {
+                    file.discard();
+                    return Ok((result, had_pending));
                 }
+                FastManualRepair::Retry => continue,
+                FastManualRepair::NeedsWrite => {}
             }
         }
         let dir = data_dir.to_path_buf();
@@ -793,51 +881,20 @@ async fn repair_identical_manual_blob(
         let repairs_w = repairs.clone();
         let step = db
             .write(move |conn| {
-                let tx = conn.transaction()?;
-                let live = match verify_manual_guard(&tx, &f, &g) {
-                    Ok(live) => live,
-                    Err(e) => return Ok::<_, anyhow::Error>(Err(e)),
+                let target_w = ManualRepairTarget {
+                    data_dir: &dir,
+                    repairs: &repairs_w,
+                    feed: &f,
+                    b3: &b3_w,
+                    size,
+                    guard: &g,
                 };
-                let Some((live_b3, version, saved_at)) = live else {
-                    return Ok(Err(SaveError::Conflict {
-                        current: String::new(),
-                    }));
-                };
-                if live_b3 != b3_w {
-                    return Ok(Err(SaveError::Conflict { current: version }));
-                }
-                let damaged_bytes = plan.needs_write();
-                let row = crate::blobs::info(&tx, &b3_w)?;
-                let missing_row = row.is_none();
-                if damaged_bytes || missing_row {
-                    repairs_w.note_pending_blob_repair(&f, g.source_gen, &b3_w);
-                }
-                match crate::blobs::adopt_prepared_staged(&dir, &mut file, plan) {
-                    Ok(()) => {}
-                    Err(crate::blobs::AdoptError::Changed) => {
-                        return Ok(Ok(RepairStep::Retry(file)));
-                    }
-                    Err(crate::blobs::AdoptError::Other(e)) => return Err(e),
-                }
-                if missing_row {
-                    crate::blobs::register(&tx, &b3_w, crate::blobs::kind::MANUAL_FILE, size)?;
-                } else {
-                    tx.execute(
-                        "UPDATE blobs SET size = ?2 WHERE blake3 = ?1 AND size <> ?2",
-                        rusqlite::params![b3_w, size],
-                    )?;
-                }
-                tx.commit()?;
-                Ok(Ok(RepairStep::Done(
-                    version,
-                    saved_at,
-                    damaged_bytes || missing_row,
-                )))
+                write_identical_manual_repair_tx(conn, &target_w, file, plan)
             })
             .await??;
         match step {
-            RepairStep::Done(version, saved_at, repaired_now) => {
-                let had_pending = repairs.take_pending_blob_repair(feed, guard.source_gen, &b3);
+            ManualRepairStep::Done(version, saved_at, repaired_now) => {
+                let had_pending = repairs.has_pending_blob_repair_for_gen(feed, guard.source_gen, &b3);
                 return Ok((
                     SaveResult {
                         version,
@@ -847,7 +904,7 @@ async fn repair_identical_manual_blob(
                     repaired_now || had_pending,
                 ));
             }
-            RepairStep::Retry(returned) => {
+            ManualRepairStep::Retry(returned) => {
                 file = returned;
             }
         }
@@ -873,22 +930,17 @@ pub(crate) async fn store_and_check(
         && c.blake3 == file.blake3()
     {
         let b3 = c.blake3.clone();
-        let (result, repaired_blob) = repair_identical_manual_blob(
-            &state.db,
-            &state.data_dir,
-            &state.feeds.repair_tracker(),
-            feed,
-            file,
-            c,
-            &guard,
-        )
-        .await?;
+        let repairs = state.feeds.repair_tracker();
+        let (result, repaired_blob) =
+            repair_identical_manual_blob(&state.db, &state.data_dir, &repairs, feed, file, c, &guard).await?;
         let f = feed.to_string();
         let active_omitted = state
             .db
             .read(move |conn| Ok::<_, anyhow::Error>(super::store::active_omitted_replays(conn, &f)?))
             .await?;
         let woke_omitted = super::any_omitted_blob_readable(state, &active_omitted, Some(&b3)).await?;
+        // Hand off any owed rebuild wake and clear the pending obligation synchronously with no
+        // suspension in between so cancellation or errors during the reads above never lose the wake.
         if woke_omitted {
             tracing::warn!(
                 feed = %feed,
@@ -896,13 +948,15 @@ pub(crate) async fn store_and_check(
                 "restored an omitted manual replay source; scheduling rebuild"
             );
             state.feeds.wake_omitted_replay_rebuild(state, feed);
+            let _ = repairs.take_pending_blob_repair(feed, guard.source_gen, &b3);
         } else if repaired_blob {
             tracing::warn!(
                 feed = %feed,
                 version = %result.version,
                 "repaired a damaged or unregistered manual feed file from an identical replacement"
             );
-            state.feeds.wake_after_blob_repair(state, feed, true);
+            state.feeds.wake_after_blob_repair(state, feed, true, Some(&b3));
+            let _ = repairs.take_pending_blob_repair(feed, guard.source_gen, &b3);
         }
         return Ok(result);
     }
@@ -1430,6 +1484,9 @@ mod saved_at_tests {
                     "recovery after failed fsync must wake rebuild at {} (missing_row={missing_row})",
                     failing_dir.display()
                 );
+                // Inner repair leaves the obligation armed until store_and_check hands off the wake.
+                assert!(repairs.has_pending_blob_repair("m1"));
+                assert!(repairs.take_pending_blob_repair("m1", guard.source_gen, &b3));
                 assert!(!repairs.has_pending_blob_repair("m1"));
                 if missing_row {
                     let row = read_blob_row(&db, &b3).await.unwrap();
@@ -2506,13 +2563,12 @@ mod saved_at_tests {
         //         and stay quiet once healthy.
         {
             let live_dir = testkit::view(&state, "m-race").unwrap().dir;
-            assert!(
-                state
-                    .entries
-                    .registry()
-                    .mark_damaged(live_dir, "initial rebuild damage")
-            );
-            assert!(state.feeds.begin_test_rebuild(&state, "m-race"));
+            assert!(state.feeds.begin_test_rebuild_on_damage(
+                &state,
+                "m-race",
+                live_dir,
+                "initial rebuild damage"
+            ));
             let repaired_view = (*state.entries.registry().live("m-race").unwrap()).clone();
             state.entries.registry().install_repaired(repaired_view);
             assert!(!state.entries.registry().live_is_damaged("m-race"));
@@ -2550,13 +2606,12 @@ mod saved_at_tests {
         //     (b) Same window even if `release()` runs BEFORE the watcher runs `rebuild::request`.
         {
             let live_dir = testkit::view(&state, "m-race").unwrap().dir;
-            assert!(
-                state
-                    .entries
-                    .registry()
-                    .mark_damaged(live_dir, "initial rebuild damage b")
-            );
-            assert!(state.feeds.begin_test_rebuild(&state, "m-race"));
+            assert!(state.feeds.begin_test_rebuild_on_damage(
+                &state,
+                "m-race",
+                live_dir,
+                "initial rebuild damage b"
+            ));
             let repaired_view = (*state.entries.registry().live("m-race").unwrap()).clone();
             state.entries.registry().install_repaired(repaired_view);
             assert!(
@@ -2586,13 +2641,12 @@ mod saved_at_tests {
         //         NOT spin in a tight rebuild loop — it frees the feed for `RETRY` backoff.
         {
             let live_dir = testkit::view(&state, "m-race").unwrap().dir;
-            assert!(
-                state
-                    .entries
-                    .registry()
-                    .mark_damaged(live_dir, "same damage across failed rebuild")
-            );
-            assert!(state.feeds.begin_test_rebuild(&state, "m-race"));
+            assert!(state.feeds.begin_test_rebuild_on_damage(
+                &state,
+                "m-race",
+                live_dir,
+                "same damage across failed rebuild"
+            ));
             assert!(crate::feeds::rebuild::request(&state));
             let runs_before = run_count(&state, "m-race").await;
             let heavy_before_fail = state.scheduler.heavy.stats();

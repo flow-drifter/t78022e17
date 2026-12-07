@@ -728,7 +728,8 @@ fn copy_reader(mut r: impl Read, out: &mut SyncStageWriter, max: u64) -> Result<
     }
 }
 
-/// Stages the current file's verified text for merge, bounded by the same cap as the import.
+/// Stages the current file's verified text for merge, bounding both compressed input bytes and
+/// decoded output bytes (so damaged multi-member gzip files cannot spin while holding the save lock).
 fn stage_current_for_merge(
     data_dir: &std::path::Path,
     b3: &str,
@@ -736,7 +737,8 @@ fn stage_current_for_merge(
     feed: &str,
     max: u64,
 ) -> Result<crate::modules::download::StagedFile, SaveError> {
-    let text = crate::blobs::open_text(data_dir, b3).map_err(anyhow::Error::from)?;
+    let raw_cap = crate::blobs::raw_gzip_cap(max);
+    let text = crate::blobs::open_bounded_text(data_dir, b3, raw_cap).map_err(anyhow::Error::from)?;
     let mut out = stage_sync_in(staging, feed, max).map_err(anyhow::Error::from)?;
     copy_reader(text, &mut out, max)?;
     Ok(out.finish().map_err(anyhow::Error::from)?)
@@ -1357,7 +1359,7 @@ pub async fn import(
                 .ok_or_else(|| invalid("a new manual feed needs an id (?id=)"))?;
             let def = new_manual_def(&id, name, &s, made.declared.as_ref(), made.settings.is_some(), &q)?;
             let body = crate::config::feed_live::feed_body(&def);
-            state
+            let created = state
                 .config
                 .apply(EntityKind::Feed, Op::Create(body), actor.clone(), None)
                 .await
@@ -1368,8 +1370,8 @@ pub async fn import(
                     crate::error::CoreError::Validation(v) => SaveError::Issues(v),
                     e => SaveError::Other(anyhow::anyhow!("{e}")),
                 })?;
+            let new_source_gen = created.feed_source_gen;
             state.feeds.reload(state).await;
-            let new_source_gen = manual::manual_source_gen(state, &id).await?;
             let lock = state.feeds.save_lock(&id);
             let _g = lock.lock().await;
             let guard = manual::ManualGuard {
@@ -1435,16 +1437,25 @@ pub async fn import(
             let file = if replace {
                 made.file
             } else {
-                let cur = current.as_ref().map(|c| c.blake3.clone());
+                let cur = current.as_ref().map(|c| (c.blake3.clone(), c.size));
                 let (st3, f3) = (staging.clone(), feed.clone());
                 let data_dir = state.data_dir.clone();
                 let imported = made.file;
                 tokio::task::spawn_blocking(move || {
                     // The current file's text, as a file the merge reads (more than once for a
-                    // warninglist).
+                    // warninglist). For MISP merges (which compact duplicates/whitespace), allow
+                    // staging a previously saved file larger than a lowered download cap while
+                    // still capping `merge_misp` scratch work and merged output at `max`.
                     let cur = cur
-                        .as_deref()
-                        .map(|b3| stage_current_for_merge(&data_dir, b3, &st3, &f3, max))
+                        .as_ref()
+                        .map(|(b3, cur_size)| {
+                            let input_cap = if def.format == FeedFormat::MispWarninglist {
+                                (*cur_size).max(max)
+                            } else {
+                                max
+                            };
+                            stage_current_for_merge(&data_dir, b3, &st3, &f3, input_cap)
+                        })
                         .transpose()?;
                     let r = merge_files(
                         cur.as_ref().map(|c| c.path()),
@@ -1750,6 +1761,26 @@ mod tests {
         assert!(matches!(stage(8), Err(SaveError::TooLarge(8))));
         assert_eq!(staging.path().read_dir().unwrap().count(), 0);
         assert_eq!(std::fs::read(stage(9).unwrap().path()).unwrap(), b"firstlast");
+
+        // An externally modified stored gzip file with many empty members must be bounded by the
+        // compressed input cap independently of decoded staging size.
+        let mut empty_member = Vec::new();
+        flate2::write::GzEncoder::new(&mut empty_member, Default::default())
+            .finish()
+            .unwrap();
+        let flood_id = picket_api::ids::object_id(b"ok");
+        let flood_path = crate::blobs::gz_path(data.path(), &flood_id).unwrap();
+        std::fs::create_dir_all(flood_path.parent().unwrap()).unwrap();
+        let mut flood = std::fs::File::create(&flood_path).unwrap();
+        let reps = (crate::blobs::raw_gzip_cap(16) as usize / empty_member.len()) + 8;
+        for _ in 0..reps {
+            flood.write_all(&empty_member).unwrap();
+        }
+        let mut real = flate2::write::GzEncoder::new(&mut flood, Default::default());
+        real.write_all(b"ok").unwrap();
+        real.finish().unwrap();
+        assert!(stage_current_for_merge(data.path(), &flood_id, staging.path(), "manual", 16).is_err());
+        assert_eq!(staging.path().read_dir().unwrap().count(), 0);
     }
 
     /// FP4 (feeds.md §4): a MISP merge joins the lists in order (duplicates collapse) and the

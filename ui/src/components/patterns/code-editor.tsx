@@ -108,7 +108,10 @@ export function CodeEditor({
     });
     if (!view.current) {
       const base = cleanInitialRef.current;
-      clean.current = base === undefined ? state.doc : typeof base === "string" ? Text.of(base.split(/\r\n?|\n/)) : base;
+      let cleanDoc: Text = state.doc;
+      if (typeof base === "string") cleanDoc = Text.of(base.split(/\r\n?|\n/));
+      else if (base !== undefined) cleanDoc = base;
+      clean.current = cleanDoc;
       dirty.current = !state.doc.eq(clean.current);
     }
     const v = new EditorView({ parent: host.current, state });
