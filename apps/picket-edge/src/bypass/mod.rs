@@ -1112,6 +1112,11 @@ impl Bypass {
 
     /// Creates, re-times and revokes `device`'s allows (`PATCH`; `PUT` also revokes every allow
     /// it leaves out). All or nothing. Returns the device's allows after the change.
+    ///
+    /// `key` is the device the request came from at `src`. Once the change has its turn, `src`
+    /// must still belong to it under the active config (#134 item 85); if the address moved or
+    /// the config names the device otherwise, the change is refused (403) before any allow is
+    /// read.
     #[expect(
         clippy::too_many_arguments,
         reason = "one allow change: the device, its entries and where the change came from"
@@ -1147,6 +1152,15 @@ impl Bypass {
             ));
         };
         let rt = &*active_rt;
+        let device = rt.device(src, edge.neighbours.mac_of(&src));
+        if rt.clients.key(&device) != *key {
+            return Err(Refusal::new(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "the request's address belongs to another device now",
+                None,
+            ));
+        }
         let now = self.now();
         let text = key.text();
         let addrs = device_addrs(edge, key, src);
@@ -1157,7 +1171,7 @@ impl Bypass {
             .filter(|a| a.device == text && a.expires_at > now)
             .collect();
         let gov = governing(rt, key, &addrs);
-        let device_name = rt.clients.log_name(&rt.device(src, edge.neighbours.mac_of(&src)));
+        let device_name = rt.clients.log_name(&device);
         let mut plans: Vec<Plan> = Vec::new();
         let mut plan_entries: Vec<Option<usize>> = Vec::new();
         let mut touched: Vec<String> = Vec::new();
@@ -3755,6 +3769,62 @@ pub(crate) mod tests {
         tbl.addrs.insert(own4, 2);
         tbl.nets.push((ipnet::IpNet::new(own4, 24).unwrap().trunc(), 2));
         tbl
+    }
+
+    /// A change whose source address moved to another device while it waited for its turn is
+    /// refused, rather than made for the device it came from with the new owner's address
+    /// (#134 item 85).
+    #[tokio::test]
+    async fn a_change_from_an_address_that_moved_meanwhile_is_refused() {
+        let cfg = test_bypass_cfg(true, false);
+        let (_dir, edge, bypass, rt) = build_offline_test_edge(&cfg);
+        let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:01").unwrap();
+        let mac2 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:02").unwrap();
+        let src: IpAddr = "192.168.1.10".parse().unwrap();
+        edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+        // The request came from mac1; by its turn the address is mac2's.
+        edge.neighbours.replace(&[(src, mac2)]);
+        let end = Timestamp::now().as_second() + 600;
+        let entry = AllowEntry {
+            allow_id: None,
+            block_id: None,
+            ip: Some("93.184.216.34".into()),
+            subdomains: None,
+            expires_at: end,
+        };
+        for put in [false, true] {
+            let err = apply_change(
+                &bypass,
+                &edge,
+                &rt,
+                &DeviceKey::Mac(mac1),
+                src,
+                vec![entry.clone()],
+                put,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                (err.status, err.code),
+                (StatusCode::FORBIDDEN, "forbidden"),
+                "put={put}"
+            );
+            assert!(edge.allows.list().is_empty());
+        }
+        // The same request from the address's owner gets past that check (this edge's
+        // firewall doesn't enforce, so there is nothing to lift).
+        let err = apply_change(
+            &bypass,
+            &edge,
+            &rt,
+            &DeviceKey::Mac(mac2),
+            src,
+            vec![entry],
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!((err.code, err.index), ("not_blocked", Some(0)));
     }
 
     #[tokio::test]
