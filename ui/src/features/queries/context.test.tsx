@@ -2489,6 +2489,7 @@ describe("the record's page", () => {
         path: "/profiles",
         body: page([stock, { ...stock, id: record.profile, name: "Custom", admitted_sources: [{ network: "corp-net" }] }]),
       },
+      { method: "GET", path: "/settings", body: { ...fixtures["/settings"], settings: { ...fixtures["/settings"].settings, default_profile: null } } },
       { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
       {
         method: "GET",

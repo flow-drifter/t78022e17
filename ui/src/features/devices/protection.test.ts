@@ -3172,6 +3172,9 @@ describe("client draft impact preview (edge selection rules)", () => {
     );
     expect(entryEval.changes).toHaveLength(1);
     expect(entryEval.changes[0]?.addresses.map((a) => [a.address, a.before.source, a.after.source, a.after.profileId])).toEqual([
+      [macB, "none", "client", "p-b"],
+    ]);
+    expect(entryEval.subject?.map((a) => [a.address, a.before.source, a.after.source, a.after.profileId])).toEqual([
       [macA, "none", "none", null],
       [macB, "none", "client", "p-b"],
     ]);
