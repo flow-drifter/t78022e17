@@ -64,8 +64,6 @@ MOUNTINFO_DEFAULT = "/proc/self/mountinfo"
 BTRFS_MEMBERS_PREFIX = "btrfs_members:"
 ARM_COLD_PROBE_FILENAME = "arm_cold_probe.json"
 ALLOWED_CAMPAIGN_FIXED_ROOTS = (
-    "/tmp",
-    "/var/tmp",
     "/data",
     "/volume1",
     "/mnt",
