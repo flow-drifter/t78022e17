@@ -226,9 +226,11 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
             // Keys and address runs: the build's become the head's.
             prepared.commit(tx)?.into_swaps(swaps);
             let mut published = None;
+            // Shard bookkeeping: the head's shards, none for a build without an edge bundle (a
+            // bundle whose purpose no longer publishes one keeps none of its old head's).
+            tx.execute("DELETE FROM bundle_shards WHERE bundle_id = ?1", [&b])?;
+            tx.execute("DELETE FROM bundle_ip_shards WHERE bundle_id = ?1", [&b])?;
             if let (Some(a), Some(head), Some(hb)) = (&assembly, &head, &head_blob) {
-                // Shard bookkeeping.
-                tx.execute("DELETE FROM bundle_shards WHERE bundle_id = ?1", [&b])?;
                 let mut ins = tx.prepare_cached(
                     "INSERT INTO bundle_shards(bundle_id, part, shard, prefix, prefix_bits, base_blake3, base_seq, seq,
                         overlay_bytes, created_at, keys, mem_bytes, disk_bytes, overlay_entries, deltas, overlay_key_bytes)
@@ -261,7 +263,6 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                         ])?;
                     }
                 }
-                tx.execute("DELETE FROM bundle_ip_shards WHERE bundle_id = ?1", [&b])?;
                 let mut ins = tx.prepare_cached(
                     "INSERT INTO bundle_ip_shards(bundle_id, ip_shard, base_blake3, base_seq, seq, overlay_bytes, created_at,
                         runs, mem_bytes, overlay_entries, deltas) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
@@ -343,12 +344,15 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                     published = Some(hb.id.clone());
                 }
             }
+            store::claim_row(tx, &b, incarnation)?;
             tx.execute(
-                "INSERT INTO bundle_builds(bundle_id, feed_runs_json, definition_hash, head_id, built_at, status, error,
-                    failed_at, stats_json, state_json) VALUES (?1, ?2, ?3, ?4, ?5, 'ok', NULL, NULL, ?6, ?7)
-                 ON CONFLICT(bundle_id) DO UPDATE SET feed_runs_json = ?2, definition_hash = ?3, head_id = ?4,
-                    built_at = ?5, status = 'ok', error = NULL, failed_at = NULL, stats_json = ?6, state_json = ?7",
-                params![b, runs_json, def_hash, head_id2, now, stats_s, state_s],
+                "INSERT INTO bundle_builds(bundle_id, incarnation, attempt, feed_runs_json, definition_hash, head_id,
+                    built_at, status, error, failed_at, stats_json, state_json)
+                 VALUES (?1, ?8, 1, ?2, ?3, ?4, ?5, 'ok', NULL, NULL, ?6, ?7)
+                 ON CONFLICT(bundle_id) DO UPDATE SET attempt = attempt + 1, feed_runs_json = ?2,
+                    definition_hash = ?3, head_id = ?4, built_at = ?5, status = 'ok', error = NULL,
+                    failed_at = NULL, stats_json = ?6, state_json = ?7",
+                params![b, runs_json, def_hash, head_id2, now, stats_s, state_s, incarnation],
             )?;
             // Alerts.
             super::guard::apply(
@@ -430,7 +434,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
         Ended::Committed(ch, published, changed) => (ch, published, changed),
         Ended::Deleted => {
             tracing::info!(bundle = %bundle, "bundle deleted (or created again) while it built; nothing committed");
-            return super::retire(cx, bundle).await;
+            return super::retire(cx, bundle, Some(incarnation)).await;
         }
     };
     cx.alerts.announce(ch);

@@ -11,7 +11,7 @@ import { qk, useEntities } from "@/api/queries";
 import type { BundleDef, BundleDetail, ProfileDef } from "@/api/types";
 import { formatRelative } from "@/lib/format";
 import { BUNDLE_PURPOSE, label } from "@/lib/terms";
-import { useFollow, useFollowClock } from "@/features/rollout/follow";
+import { useFollow, useFollowClock, type Follow } from "@/features/rollout/follow";
 import { bundleRollout, publishedStage, rolloutSettled, useEdgeStatuses } from "@/features/rollout/rollout";
 
 /** How a profile uses a bundle: it blocks with it, allows with it, or has it on trial. */
@@ -60,9 +60,14 @@ export function UsedBy({ bundle }: { bundle: BundleDef }) {
   );
 }
 
-/** The built stage of a bundle, from its status and whether the saved feeds are in the built version. */
-export function builtStage(bundle: BundleDef, d: BundleDetail): Stage {
+/**
+ * The built stage of a bundle, from its status and whether the saved feeds are in the built
+ * version. With a followed change, a failure of a build from before it (an attempt not after the
+ * one read before the save) is not its outcome: the change's own build is still to come.
+ */
+export function builtStage(bundle: BundleDef, d: BundleDetail, follow?: Follow | null): Stage {
   if (d.building) return { id: "built", state: "active", detail: "Building now" };
+  if (d.status === "failed" && follow?.attempt !== undefined && d.attempt <= follow.attempt) return { id: "built", state: "waiting", detail: "Waiting for the build of this change" };
   if (d.status === "failed") return { id: "built", state: "failed", detail: "The last build failed; edges keep the previous version" };
   if (d.status === "never" || !d.built_at) return { id: "built", state: "waiting", detail: "Not built yet" };
   const missing = (bundle.feeds ?? []).filter((f) => !Object.hasOwn(d.feed_runs, f.feed ?? ""));
@@ -93,7 +98,7 @@ export function BundleDelivery({ bundle, d }: { bundle: BundleDef; d: BundleDeta
   }, [clock.interval, id, qc]);
   const purpose = bundle.purpose ?? "block";
   const delivered = purpose === "block" || purpose === "allow";
-  const built = builtStage(bundle, d);
+  const built = builtStage(bundle, d, follow);
   const edges = bundleRollout(statuses, d.head, d.edges);
   const total = Object.keys(d.edges).length;
   const publishedTo = Object.values(d.edges).filter((h) => d.head && h.published === d.head).length;

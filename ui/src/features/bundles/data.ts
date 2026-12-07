@@ -2,7 +2,7 @@
 // safety findings, and the build a reader asked for.
 import * as React from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { JOB_KIND, reportOver, useConnection, useJobReports, type JobReport } from "@/api/events";
+import { JOB_KIND, useConnection, useJobReports, type JobReport } from "@/api/events";
 import { client, unwrap } from "@/api/http";
 import { nextOrder, ordered, readOrder } from "@/api/order";
 import { qk } from "@/api/queries";
@@ -26,39 +26,36 @@ export function stat(stats: unknown, key: string): number | null {
   return typeof v === "number" ? v : null;
 }
 
-/** Build now: when it was asked, and when its request was answered in the page's order of reports and reads (api/order.ts; null until then). */
+/**
+ * Build now: when it was asked, when core answered in the page's order of reports and reads
+ * (api/order.ts), and the bundle's `attempt` core answered with (both null until then).
+ */
 export interface BuildAsk {
   at: number;
   answered: number | null;
+  attempt: number | null;
+  /** How the build asked for ended, kept once seen: a later build of the bundle doesn't change it. */
+  ended?: Extract<BuildProgress, { state: "done" | "failed" }>;
 }
 
 /**
- * The build asked for is over by the bundle's status: `building` holds from a build's request to
- * its end, so a status read sent after the request was answered, and after the build's newest
- * report, that shows no build running or waiting means it ended, whether or not its `job`
- * events came (api.md §7: a report can be missed).
+ * The build asked for has ended once a status read sent after core's answer shows a later
+ * attempt than the answer's and no build running or waiting: the bundle reads as building from
+ * the request until the build that took it ends, and that build counts as a later attempt. The
+ * status is then that build's outcome. A `job` report says nothing about which build it is.
  */
-export function buildOver(ask: BuildAsk, report: JobReport | undefined, status: BundleDetail | undefined): boolean {
-  if (report?.phase === "end") return true;
-  if (!status || ask.answered === null) return false;
-  const read = readOrder(status);
-  if (read <= ask.answered) return false;
-  return report ? reportOver(report, read, status.building) : !status.building;
+export function buildOver(ask: BuildAsk, status: BundleDetail | undefined): boolean {
+  if (!status || ask.answered === null || ask.attempt === null) return false;
+  return readOrder(status) > ask.answered && status.attempt > ask.attempt && !status.building;
 }
 
 /** What became of the build asked for: waiting, running, or how it ended. */
-export type BuildProgress = { state: "queued" } | { state: "running" } | { state: "done"; ms: number | null } | { state: "failed"; ms: number | null } | { state: "superseded" };
+export type BuildProgress = { state: "queued" } | { state: "running" } | { state: "done"; ms: number | null } | { state: "failed" };
 
 export function buildProgress(ask: BuildAsk, report: JobReport | undefined, status: BundleDetail | undefined): BuildProgress {
-  const over = buildOver(ask, report, status);
-  if (report && (report.phase === "end" || !over)) {
-    if (report.phase === "start") return { state: "running" };
-    if (report.outcome === "failed") return { state: "failed", ms: report.ms ?? null };
-    if (report.outcome === "superseded") return { state: "superseded" };
-    return { state: "done", ms: report.ms ?? null };
-  }
-  if (status && over) return status.status === "failed" ? { state: "failed", ms: null } : { state: "done", ms: null };
-  return { state: "queued" };
+  if (ask.ended) return ask.ended;
+  if (status && buildOver(ask, status)) return status.status === "failed" ? { state: "failed" } : { state: "done", ms: stat(status.stats, "duration_ms") };
+  return report?.phase === "start" ? { state: "running" } : { state: "queued" };
 }
 
 /**
@@ -76,7 +73,7 @@ export function useBundleBuild(bundleId: string) {
     queryKey: qk.bundle(bundleId, "status"),
     queryFn: ordered((signal) => unwrap(client.GET("/api/ui/v1/bundles/{id}/status", { params: { path: { id: bundleId } }, signal }))),
     structuralSharing: false,
-    refetchInterval: (q) => (ask !== null && !live && !buildOver(ask, report, q.state.data) ? 3000 : false),
+    refetchInterval: (q) => (ask !== null && !ask.ended && !live && !buildOver(ask, q.state.data) ? 3000 : false),
   });
   const qc = useQueryClient();
   const build = useMutation({
@@ -85,7 +82,7 @@ export function useBundleBuild(bundleId: string) {
       setAlready(!r.queued);
       // Before the reads below: a read sent from here on shows the build asked for (or its end).
       const answered = nextOrder();
-      setAsk((a) => (a ? { ...a, answered } : a));
+      setAsk((a) => (a ? { ...a, answered, attempt: r.attempt } : a));
       void qc.invalidateQueries({ queryKey: ["bundles"] });
     },
     onError: (e) => {
@@ -93,6 +90,9 @@ export function useBundleBuild(bundleId: string) {
       setRefusal(e);
     },
   });
+  const progress = ask ? buildProgress(ask, report, detail.data) : null;
+  // The first outcome seen is the build's: kept until dismissed or asked again.
+  if (ask && !ask.ended && (progress?.state === "done" || progress?.state === "failed")) setAsk({ ...ask, ended: progress });
   return {
     detail,
     ask,
@@ -100,12 +100,12 @@ export function useBundleBuild(bundleId: string) {
     refusal,
     /** A build was already waiting when this one was asked for. */
     already,
-    progress: ask ? buildProgress(ask, report, detail.data) : null,
+    progress,
     asking: build.isPending,
     start: () => {
       // Followed from before the request: a fast build's start and end may come before its answer.
       setRefusal(null);
-      setAsk({ at: Date.now(), answered: null });
+      setAsk({ at: Date.now(), answered: null, attempt: null });
       build.mutate();
     },
     dismiss: () => {

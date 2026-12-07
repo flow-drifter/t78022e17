@@ -686,9 +686,9 @@ async fn the_same_inputs_give_byte_identical_outputs() {
     save(&c, "df", &text).await;
     build(&c, "det").await.unwrap();
     // Two builds from scratch over the same entries.
-    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "det").await.unwrap();
+    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "det", None).await.unwrap();
     let h1 = build(&c, "det").await.unwrap();
-    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "det").await.unwrap();
+    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "det", None).await.unwrap();
     let h2 = build(&c, "det").await.unwrap();
     assert_eq!(h1, h2, "byte-identical heads");
     let (_, _, head) = load(&c, &h1);
@@ -841,7 +841,7 @@ async fn fresh_builds_continue_the_shard_numbering() {
                 id = build(&c, "num").await.unwrap();
             }
             Retired => {
-                picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "num").await.unwrap();
+                picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "num", None).await.unwrap();
                 id = build(&c, "num").await.unwrap();
             }
             DamagedSame | DamagedChanged | DamagedColdRefilled => {
@@ -961,7 +961,7 @@ async fn a_build_stopped_part_way_is_rebuilt_at_start() {
     // so the bundle is new again.
     settle(&c, "rb").await;
     let reference_head = build_row(&c, "rb").await.unwrap().1.unwrap();
-    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "rb").await.unwrap();
+    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "rb", None).await.unwrap();
     // Drive a build by hand into its key pass and stop it there.
     let mut job = picket_core::compiler::build::BuildJob::new(picket_core::compiler::BuildCx::of(&c.state), "rb");
     for _ in 0..8 {

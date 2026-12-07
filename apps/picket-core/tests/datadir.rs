@@ -749,7 +749,7 @@ async fn a_queued_failure_write_keeps_the_directory_locked() {
     // The failure's write is queued behind it, and its future goes.
     let waited = tokio::time::timeout(
         std::time::Duration::from_millis(200),
-        picket_core::compiler::fail(&cx, "b", "a test failure"),
+        picket_core::compiler::fail(&cx, "b", "a test failure", None),
     )
     .await;
     assert!(waited.is_err(), "the write waits behind the held writer");

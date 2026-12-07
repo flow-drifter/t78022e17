@@ -36,6 +36,8 @@ mod upstream_group;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeMap;
+
 use anyhow::Result;
 use rusqlite::Transaction;
 use serde::Serialize;
@@ -116,6 +118,10 @@ pub struct Outcome {
     /// What must now happen for the change to take effect (UI need A-3): null where core did
     /// not work it out (a change that never reached the configuration).
     pub effects: Option<Effects>,
+    /// The configuration revision the change was saved at ([`bump_revision`]), for its effects.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub revision: Option<i64>,
     /// The configuration before and after the change, from its own transaction, for
     /// [`crate::edges::effects`].
     #[serde(skip)]
@@ -137,6 +143,13 @@ pub struct Effects {
     /// Edges whose configuration object changes: now, or once one of `builds` has a new head
     /// (the edge's config names that bundle).
     pub edges: Vec<String>,
+    /// For each of `edges` whose configuration gets another id now, that id: the configuration
+    /// that carries exactly this change.
+    pub edge_configs: BTreeMap<String, String>,
+    /// The configuration revision the change was saved at (null for a preview): a configuration
+    /// core rendered for an edge at this revision or later (`EdgeStatusView.config_revision`)
+    /// holds the change, the id in `edge_configs` or a newer one.
+    pub revision: Option<i64>,
     /// Nothing to deliver: no build and no edge.
     pub none: bool,
 }
@@ -709,9 +722,30 @@ fn apply_kind<H: Handler>(
         feeds_added: selected.added,
         feeds_deleted: cascade.unselected,
         effects: None,
+        revision: Some(bump_revision(tx)?),
         models: None,
         set_off,
     })
+}
+
+/// Moves the configuration revision on (`config_revision`), in the change's transaction; returns
+/// the new one.
+fn bump_revision(tx: &Transaction<'_>) -> Result<i64> {
+    Ok(tx.query_row(
+        "INSERT INTO config_revision(id, revision) VALUES (1, 1)
+         ON CONFLICT(id) DO UPDATE SET revision = revision + 1 RETURNING revision",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// The configuration revision (0 before the first saved change).
+pub fn revision(c: &rusqlite::Connection) -> rusqlite::Result<i64> {
+    c.query_row(
+        "SELECT coalesce((SELECT revision FROM config_revision WHERE id = 1), 0)",
+        [],
+        |r| r.get(0),
+    )
 }
 
 fn warnings_for(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {

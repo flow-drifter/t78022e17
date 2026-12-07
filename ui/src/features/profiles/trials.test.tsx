@@ -1,7 +1,7 @@
 // A trial's page (DESIGN §9 journey 5, §11 area 2): what a block bundle would have blocked in a
 // profile, how far those figures go, and the decision to stop or enforce it, against core's
 // captured trial results (test/core-w5.ts).
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { W5 } from "@/test/core-w5";
@@ -280,6 +280,25 @@ describe("deciding a trial", () => {
     await waitFor(() => expect(puts(c.calls)).toHaveLength(1), T);
     // Enforced on top of what the other change left, never merged from the page's old copy.
     expect(puts(c.calls)[0]!.body).toMatchObject({ name: "Children", block: ["block-extra", "block-common", "block-new"], trial_bundles: [] });
+  });
+
+  it("asks again after a conflict only once the profile was read again (#148)", async () => {
+    const user = userEvent.setup();
+    const c = core();
+    renderApp(TRIAL);
+    await user.click(await screen.findByRole("button", { name: "Enforce…" }, T));
+    const dialog = await screen.findByRole("alertdialog", undefined, T);
+    c.elsewhere("kids", (p) => ({ ...p, name: "Children" }));
+    // The read after the conflict fails.
+    vi.stubGlobal("fetch", async (req: Request) => {
+      if (req.method === "GET" && new URL(req.url).pathname === "/api/ui/v1/profiles/kids") return new Response(JSON.stringify({ error: { code: "unavailable", message: "core is busy" } }), { status: 503, headers: { "content-type": "application/json" } });
+      return c.fetchMock(req);
+    });
+    await user.click(within(dialog).getByRole("button", { name: "Enforce for the whole profile" }));
+    expect(await screen.findByText(/It could not be read again: reload the page before deciding again\./, undefined, T)).toBeInTheDocument();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(puts(c.calls)).toHaveLength(0);
+    vi.stubGlobal("fetch", c.fetchMock);
   });
 
   it("does not ask again when the other change already ended the trial", async () => {

@@ -41,8 +41,9 @@ fn returning_all_feeds_to_hot_still_waits_for_its_tier_change_dry_run() {
     let proposal = tier::proposed(&spec).to_string();
     let released = json!({"hot_max_mib": null, "tiers": {"f": "cold"}}).to_string();
     db.execute(
-        "INSERT INTO tier_dry_runs(bundle_id, definition_hash, proposed_json, status, started_at, released_json)
-         VALUES ('b', 'new-hot', ?1, 'running', ?2, ?3)",
+        "INSERT INTO tier_dry_runs(bundle_id, incarnation, definition_hash, proposed_json, status, started_at,
+            released_json)
+         VALUES ('b', 0, 'new-hot', ?1, 'running', ?2, ?3)",
         rusqlite::params![proposal, picket_core::util::ts(&now), released],
     )
     .unwrap();
@@ -52,13 +53,13 @@ fn returning_all_feeds_to_hot_still_waits_for_its_tier_change_dry_run() {
         Tier::Cold,
         "the old cold tier holds until the new hot proposal reports"
     );
-    assert!(!release);
+    assert!(release.is_none());
     // Once it reports, the all-hot split applies.
     db.execute("UPDATE tier_dry_runs SET status = 'done'", [])
         .unwrap();
     let (effective, release) = tier::effective_in(&db, &spec, now).unwrap();
     assert_eq!(effective.members[0].tier, Tier::Hot);
-    assert!(release);
+    assert!(release.is_some());
 }
 
 /// A tiering dry-run pause holds even when it is set while submit_dry_runs is suspended right
@@ -81,8 +82,10 @@ async fn a_dry_run_pause_set_mid_submission_holds() {
         .db
         .write(move |c| {
             c.execute(
-                "INSERT INTO tier_dry_runs(bundle_id, definition_hash, proposed_json, status, started_at, released_json)
-                 VALUES ('b1', 'h', ?1, 'done', '2026-11-24T00:00:00Z', ?1)",
+                "INSERT INTO tier_dry_runs(bundle_id, incarnation, definition_hash, proposed_json, status, started_at,
+                    released_json)
+                 VALUES ('b1', (SELECT incarnation FROM bundles WHERE id = 'b1'), 'h', ?1, 'done',
+                    '2026-11-24T00:00:00Z', ?1)",
                 rusqlite::params![p2],
             )?;
             Ok::<_, anyhow::Error>(())

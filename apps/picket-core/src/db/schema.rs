@@ -91,9 +91,12 @@ pub struct Schema {
 /// Version 29 stores a profile's and an edge's intent (`profiles.intent_json`,
 /// `edges.intent_json`): `body_json` and `settings_json` hold the effective definition, refreshed
 /// at each start (#71, decision record 0220).
+/// Version 30: a bundle's build row records the incarnation it belongs to and counts its build
+/// attempts, a tiering dry run records the incarnation and run it belongs to, and
+/// `config_revision` counts saved configuration changes (#148).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 29,
+    version: 30,
     sql: CORE_SQL,
 };
 
@@ -730,6 +733,12 @@ CREATE TABLE config_changes (
     diff_json TEXT NOT NULL
 ) STRICT;
 CREATE INDEX config_changes_at ON config_changes(at);
+-- The configuration's revision (one row): every saved change of an object moves it on in its own
+-- transaction, so a model read with revision r holds every change saved at r or before.
+CREATE TABLE config_revision (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    revision INTEGER NOT NULL
+) STRICT;
 -- One object's history (A-32: `GET config-changes?entity&entity_id`), newest first.
 CREATE INDEX config_changes_entity ON config_changes(entity, entity_id, id);
 
@@ -1770,8 +1779,13 @@ CREATE INDEX alert_evidence_rules_backfill ON alert_evidence_rules(alert_id) WHE
 -- then plus compiler::tier::DRY_RUN_HOLD); progress_json: a running dry run's position and
 -- counts, so a restart resumes it; released_json: the proposal the bundle's builds apply (null:
 -- never split, every feed hot).
+-- A block bundle's last tiering dry run: `incarnation` is the bundle's (`bundles.incarnation`) the
+-- row belongs to, `run_id` the run that writes its progress and report (each new run, and each
+-- new proposal, takes the next one), so a run a newer one replaced writes nothing.
 CREATE TABLE tier_dry_runs (
     bundle_id TEXT PRIMARY KEY,
+    incarnation INTEGER NOT NULL,
+    run_id INTEGER NOT NULL DEFAULT 0,
     definition_hash TEXT NOT NULL,
     proposed_json TEXT NOT NULL,
     status TEXT NOT NULL,
@@ -1791,9 +1805,13 @@ CREATE TABLE tier_dry_runs (
 -- publish no edge version): the feed runs and definition hash the last build recorded (start
 -- re-derivation, bundles.md §2 "At start"), the head it published (null: no edge bundle), its
 -- status (ok, failed) and error, the stats the UI shows, and the tiering cutoffs (bundles.md §2
--- Tiering) and pattern digest the next incremental build continues from.
+-- Tiering) and pattern digest the next incremental build continues from. `incarnation` is the
+-- bundle's (`bundles.incarnation`) the row belongs to: a row of another incarnation counts as no
+-- row. `attempt` counts the builds of that incarnation that ended with a version or a failure.
 CREATE TABLE bundle_builds (
     bundle_id TEXT PRIMARY KEY,
+    incarnation INTEGER NOT NULL,
+    attempt INTEGER NOT NULL DEFAULT 0,
     feed_runs_json TEXT NOT NULL DEFAULT '{}',
     definition_hash TEXT NOT NULL DEFAULT '',
     head_id TEXT,
@@ -2148,6 +2166,7 @@ mod tests {
         "clients",
         "cold_share_state",
         "config_changes",
+        "config_revision",
         "crosscheck_queue",
         "crosscheck_seen",
         "dataset",

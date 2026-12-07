@@ -712,7 +712,7 @@ export function EdgePage() {
             </PairBadge>
           </PairBadges>
         }
-        actions={<EdgeActions edge={edge} status={s} />}
+        actions={<EdgeActions key={edgeId} edge={edge} status={s} />}
       />
       <ConfigRollout followKey={edgeFollowKey(edgeId)} title="These settings' way to the edge" />
       {s && <Attention status={s} />}

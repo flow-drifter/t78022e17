@@ -45,6 +45,8 @@
     "manual-allow": 4
    },
    "head": "b7a8cbda6d2901cf9b15cd798c71d9e2a7d538ce65de2f1f573f07b4433c8f2e",
+   "attempt": 1,
+   "failed_at": null,
    "open_alerts": 0,
    "stats": {
     "badfiltered": 0,
@@ -97,6 +99,8 @@
     "manual-block": 7
    },
    "head": "853ad822f1864f393cd77a02c5bf7f608159ef87b44e5cf0128e2b278173e775",
+   "attempt": 1,
+   "failed_at": null,
    "open_alerts": 0,
    "stats": {
     "badfiltered": 0,
@@ -148,6 +152,8 @@
     "lookup-exclude": 3
    },
    "head": "ad7581794276793ba41b4ea1a2369b094d5d1b3f24ae180b29fd344e58c61b0a",
+   "attempt": 1,
+   "failed_at": null,
    "open_alerts": 0,
    "stats": {
     "badfiltered": 0,
@@ -199,6 +205,8 @@
     "manual-warn": 5
    },
    "head": null,
+   "attempt": 1,
+   "failed_at": null,
    "open_alerts": 0,
    "stats": {
     "badfiltered": 0,
@@ -344,6 +352,8 @@
   },
   "head": "853ad822f1864f393cd77a02c5bf7f608159ef87b44e5cf0128e2b278173e775",
   "ip_shards": [],
+  "attempt": 1,
+  "failed_at": null,
   "open_alerts": 0,
   "safety_checks": [],
   "shards": [

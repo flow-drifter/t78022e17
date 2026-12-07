@@ -3299,6 +3299,13 @@ export interface components {
         /** @description How the planning budget shaped a provider's `k` (`KChoice::budget`). */
         BudgetFit: "within" | "slowed" | "none_fits";
         BuildQueued: {
+            /**
+             * Format: int64
+             * @description The bundle's `attempt` (`BundleStatus.attempt`) just before the build was asked for: the
+             *     build asked for has ended once a status read after this answer shows a greater `attempt`
+             *     and no build running or waiting, and that status is its outcome.
+             */
+            attempt: number;
             bundle: string;
             queued: boolean;
         };
@@ -3337,6 +3344,14 @@ export interface components {
         };
         /** @description One bundle's detail. */
         BundleDetail: {
+            /**
+             * Format: int64
+             * @description How many builds of the bundle ended with a version or a failure: `status` is the last
+             *     one's. It only grows while the bundle is defined, so a build asked for when it was `n`
+             *     has ended once a status read after the request shows more than `n` and no build running
+             *     or waiting.
+             */
+            attempt: number;
             /** @description The browser list's URL path, when the bundle has one. */
             browser_list?: string | null;
             /** @description A build is running or waiting. */
@@ -3357,6 +3372,8 @@ export interface components {
                 [key: string]: components["schemas"]["RolloutItem"];
             };
             error?: string | null;
+            /** @description When the last build failed (null unless `status` is `failed`). */
+            failed_at?: string | null;
             /** @description The feed runs the last build read, by feed id. */
             feed_runs: {
                 [key: string]: number;
@@ -3444,6 +3461,14 @@ export interface components {
         };
         /** @description What the UI shows for one bundle (core.md §12 Bundles). */
         BundleStatus: {
+            /**
+             * Format: int64
+             * @description How many builds of the bundle ended with a version or a failure: `status` is the last
+             *     one's. It only grows while the bundle is defined, so a build asked for when it was `n`
+             *     has ended once a status read after the request shows more than `n` and no build running
+             *     or waiting.
+             */
+            attempt: number;
             /** @description The browser list's URL path, when the bundle has one. */
             browser_list?: string | null;
             /** @description A build is running or waiting. */
@@ -3451,6 +3476,8 @@ export interface components {
             built_at?: string | null;
             bundle: string;
             error?: string | null;
+            /** @description When the last build failed (null unless `status` is `failed`). */
+            failed_at?: string | null;
             /** @description The feed runs the last build read, by feed id. */
             feed_runs: {
                 [key: string]: number;
@@ -4400,8 +4427,17 @@ export interface components {
             conditions: unknown[];
             /** @description The config core serves the edge now (its id: what the edge reports running). */
             config?: string | null;
+            /** @description Why core holds a newer config back from the edge, while it does. */
+            config_held?: components["schemas"]["EdgeConfigHeld"] | null;
             /** @description When core first published that config. */
             config_published_at?: string | null;
+            /**
+             * Format: int64
+             * @description The configuration revision core last rendered that config at: it holds every change
+             *     saved at that revision or before (`Effects.revision`). Null until core rendered it since
+             *     it started; it doesn't move while a newer config is held back.
+             */
+            config_revision?: number | null;
             edge: string;
             events: components["schemas"]["EventView"][];
             /** @description What the edge last reported it keeps (api.md §3 `have`). */
@@ -4615,12 +4651,26 @@ export interface components {
              */
             builds: string[];
             /**
+             * @description For each of `edges` whose configuration gets another id now, that id: the configuration
+             *     that carries exactly this change.
+             */
+            edge_configs: {
+                [key: string]: string;
+            };
+            /**
              * @description Edges whose configuration object changes: now, or once one of `builds` has a new head
              *     (the edge's config names that bundle).
              */
             edges: string[];
             /** @description Nothing to deliver: no build and no edge. */
             none: boolean;
+            /**
+             * Format: int64
+             * @description The configuration revision the change was saved at (null for a preview): a configuration
+             *     core rendered for an edge at this revision or later (`EdgeStatusView.config_revision`)
+             *     holds the change, the id in `edge_configs` or a newer one.
+             */
+            revision?: number | null;
         };
         /** @description An empty JSON object, ignored: the operation takes no input. */
         Empty: Record<string, never>;

@@ -105,7 +105,7 @@ function SaveWarnings({ api }: { api: BundleForm }) {
   );
 }
 
-function useBundleForm(saved: BundleDef | undefined, start: BundleDef | undefined, onSaved?: (id: string) => void): BundleForm {
+function useBundleForm(saved: BundleDef | undefined, start: BundleDef | undefined, onSaved?: (id: string) => void, attempt?: () => number | undefined): BundleForm {
   const all = useEntities("bundles");
   const taken = React.useMemo(() => (all.data ?? []).map((b) => b.id ?? ""), [all.data]);
   return useListsForm({
@@ -114,6 +114,7 @@ function useBundleForm(saved: BundleDef | undefined, start: BundleDef | undefine
     start,
     what: "Bundle",
     followKey: bundleFollowKey,
+    followFrom: attempt && (() => ({ attempt: attempt() })),
     labels: BUNDLE_LABELS,
     validate: (v) => (saved ? {} : checkNameId(v, taken, "bundle")),
     onSaved,
@@ -124,7 +125,12 @@ function BundleBody({ bundle }: { bundle: BundleDef }) {
   const id = bundle.id ?? "";
   const purpose = bundle.purpose ?? "block";
   const build = useBundleBuild(id);
-  const api = useBundleForm(bundle, undefined);
+  // The build attempt as the save goes: a failure of that build or an earlier one is not the save's outcome.
+  const attempt = React.useRef<number | undefined>(undefined);
+  React.useEffect(() => {
+    attempt.current = build.detail.data?.attempt;
+  });
+  const api = useBundleForm(bundle, undefined, undefined, () => attempt.current);
   const inv = useInvestigation({ sources: ["metrics"], windowsOnly: true });
   // From the status this page reads, so the badge and the delivery panel never disagree.
   const state = buildState(build.detail.data);

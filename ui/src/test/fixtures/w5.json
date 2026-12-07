@@ -182,6 +182,8 @@
    "wide_digest": "0d0fdd2b724e6c8c43a32306514a6924504c69d18fd8509f02cd31160b8d9d73"
   },
   "browser_list": "/lists/b1.txt",
+  "attempt": 1,
+  "failed_at": null,
   "open_alerts": 1,
   "shards": [
    {

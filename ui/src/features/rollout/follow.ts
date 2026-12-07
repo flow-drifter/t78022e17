@@ -1,4 +1,5 @@
 import * as React from "react";
+import type { components } from "@/api/schema";
 
 // Following a change to the edges after a save (DESIGN §6.4). One mechanism for every kind of
 // change: the page that saves calls `startFollow` under a key; whichever page shows the object
@@ -16,8 +17,13 @@ export interface Follow {
    * was read by then. An edge missing here is judged by `since` instead.
    */
   baseline?: Map<string, string | null>;
+  /**
+   * For a bundle's change: the bundle's `attempt` read before the save. A failed build is this
+   * change's outcome only when it is a later attempt; an earlier failure says nothing about it.
+   */
+  attempt?: number;
   /** What core said the save sets in motion (`Outcome.effects`), once its answer is in. */
-  effects?: { builds: string[]; edges: string[]; none: boolean };
+  effects?: components["schemas"]["Effects"];
 }
 
 /** How long a rollout is polled before the page stops asking and says what is still open. */

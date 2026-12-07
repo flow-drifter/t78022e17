@@ -87,23 +87,32 @@ pub struct TierCutoffs {
 /// A bundle's `bundle_builds` row.
 #[derive(Clone, Debug, Default)]
 pub struct BuildRow {
+    /// The bundle's incarnation the row belongs to (`bundles.incarnation`).
+    pub incarnation: i64,
+    /// The builds of that incarnation that ended with a version or a failure.
+    pub attempt: i64,
     pub feed_runs: super::spec::Runs,
     pub definition_hash: String,
     pub head_id: Option<String>,
     pub built_at: Option<String>,
     pub status: String,
     pub error: Option<String>,
+    pub failed_at: Option<String>,
     pub stats: Option<serde_json::Value>,
     pub state: BuildState,
 }
 
 pub fn build_row(c: &Connection, bundle: &str) -> rusqlite::Result<Option<BuildRow>> {
     c.query_row(
-        "SELECT feed_runs_json, definition_hash, head_id, built_at, status, error, stats_json, state_json
+        "SELECT feed_runs_json, definition_hash, head_id, built_at, status, error, stats_json, state_json,
+                incarnation, attempt, failed_at
          FROM bundle_builds WHERE bundle_id = ?1",
         [bundle],
         |r| {
             Ok(BuildRow {
+                incarnation: r.get(8)?,
+                attempt: r.get(9)?,
+                failed_at: r.get(10)?,
                 feed_runs: super::spec::parse_runs(&r.get::<_, String>(0)?),
                 definition_hash: r.get(1)?,
                 head_id: r.get(2)?,
@@ -123,6 +132,15 @@ pub fn build_row(c: &Connection, bundle: &str) -> rusqlite::Result<Option<BuildR
     .optional()
 }
 
+/// The build row of the bundle defined as `bundle` now: `None` when there is none, or when the
+/// row belongs to another incarnation (the bundle was deleted and created again since, #168).
+pub fn live_build_row(c: &Connection, bundle: &str) -> rusqlite::Result<Option<BuildRow>> {
+    let Some(inc) = incarnation(c, bundle)? else {
+        return Ok(None);
+    };
+    Ok(build_row(c, bundle)?.filter(|r| r.incarnation == inc))
+}
+
 /// Every bundle's build row.
 pub fn build_rows(c: &Connection) -> rusqlite::Result<BTreeMap<String, BuildRow>> {
     let ids: Vec<String> = {
@@ -138,15 +156,64 @@ pub fn build_rows(c: &Connection) -> rusqlite::Result<BTreeMap<String, BuildRow>
     Ok(out)
 }
 
-/// Records a failed build: the previous version stays (bundles.md §2; core.md §9
-/// `bundle_build_failed`).
-pub fn record_failure(tx: &Transaction<'_>, bundle: &str, error: &str, now: &str) -> rusqlite::Result<()> {
+/// Every bundle's incarnation (`bundles.incarnation`).
+pub fn incarnations(c: &Connection) -> rusqlite::Result<BTreeMap<String, i64>> {
+    let mut st = c.prepare("SELECT id, incarnation FROM bundles")?;
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+}
+
+/// Makes `bundle`'s build row one of `incarnation`: a row another incarnation left goes, so a
+/// build of this one never continues from it.
+pub fn claim_row(tx: &Transaction<'_>, bundle: &str, incarnation: i64) -> rusqlite::Result<()> {
     tx.execute(
-        "INSERT INTO bundle_builds(bundle_id, status, error, failed_at) VALUES (?1, 'failed', ?2, ?3)
-         ON CONFLICT(bundle_id) DO UPDATE SET status = 'failed', error = ?2, failed_at = ?3",
-        params![bundle, error, now],
+        "DELETE FROM bundle_builds WHERE bundle_id = ?1 AND incarnation <> ?2",
+        params![bundle, incarnation],
     )?;
     Ok(())
+}
+
+/// What a failed build left of the bundle's earlier builds, for the alert's wording.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Previous {
+    /// A version edges keep.
+    Version,
+    /// An earlier build of a bundle that publishes no edge version.
+    Build,
+    /// Nothing: no build of the bundle succeeded yet.
+    None,
+}
+
+/// Records a failed build of the bundle defined as `bundle` now, one more attempt: the previous
+/// version stays (bundles.md §2; core.md §9 `bundle_build_failed`). `None`, with nothing written,
+/// when the bundle is gone, or is no longer the incarnation the build set up for (`built`;
+/// `None`: it failed before it read one).
+pub fn record_failure(
+    tx: &Transaction<'_>,
+    bundle: &str,
+    built: Option<i64>,
+    error: &str,
+    now: &str,
+) -> rusqlite::Result<Option<Previous>> {
+    let Some(inc) = incarnation(tx, bundle)? else {
+        return Ok(None);
+    };
+    if built.is_some_and(|b| b != inc) {
+        return Ok(None);
+    }
+    claim_row(tx, bundle, inc)?;
+    let previous = match build_row(tx, bundle)? {
+        Some(r) if r.head_id.is_some() => Previous::Version,
+        Some(r) if r.built_at.is_some() => Previous::Build,
+        _ => Previous::None,
+    };
+    tx.execute(
+        "INSERT INTO bundle_builds(bundle_id, incarnation, attempt, status, error, failed_at)
+         VALUES (?1, ?2, 1, 'failed', ?3, ?4)
+         ON CONFLICT(bundle_id) DO UPDATE SET attempt = attempt + 1, status = 'failed', error = ?3,
+            failed_at = ?4",
+        params![bundle, inc, error, now],
+    )?;
+    Ok(Some(previous))
 }
 
 /// The incarnation of the bundle defined as `bundle` now (`bundles.incarnation`: drawn when its

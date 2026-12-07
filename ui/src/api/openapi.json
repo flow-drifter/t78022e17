@@ -1712,6 +1712,11 @@
       },
       "BuildQueued": {
         "properties": {
+          "attempt": {
+            "description": "The bundle's `attempt` (`BundleStatus.attempt`) just before the build was asked for: the\nbuild asked for has ended once a status read after this answer shows a greater `attempt`\nand no build running or waiting, and that status is its outcome.",
+            "format": "int64",
+            "type": "integer"
+          },
           "bundle": {
             "type": "string"
           },
@@ -1721,7 +1726,8 @@
         },
         "required": [
           "bundle",
-          "queued"
+          "queued",
+          "attempt"
         ],
         "type": "object"
       },
@@ -1804,6 +1810,11 @@
       "BundleDetail": {
         "description": "One bundle's detail.",
         "properties": {
+          "attempt": {
+            "description": "How many builds of the bundle ended with a version or a failure: `status` is the last\none's. It only grows while the bundle is defined, so a build asked for when it was `n`\nhas ended once a status read after the request shows more than `n` and no build running\nor waiting.",
+            "format": "int64",
+            "type": "integer"
+          },
           "browser_list": {
             "description": "The browser list's URL path, when the bundle has one.",
             "type": [
@@ -1843,6 +1854,13 @@
             "type": "object"
           },
           "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "failed_at": {
+            "description": "When the last build failed (null unless `status` is `failed`).",
             "type": [
               "string",
               "null"
@@ -1903,6 +1921,7 @@
           "bundle",
           "purpose",
           "status",
+          "attempt",
           "building",
           "feed_runs",
           "open_alerts",
@@ -2056,6 +2075,11 @@
       "BundleStatus": {
         "description": "What the UI shows for one bundle (core.md §12 Bundles).",
         "properties": {
+          "attempt": {
+            "description": "How many builds of the bundle ended with a version or a failure: `status` is the last\none's. It only grows while the bundle is defined, so a build asked for when it was `n`\nhas ended once a status read after the request shows more than `n` and no build running\nor waiting.",
+            "format": "int64",
+            "type": "integer"
+          },
           "browser_list": {
             "description": "The browser list's URL path, when the bundle has one.",
             "type": [
@@ -2077,6 +2101,13 @@
             "type": "string"
           },
           "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "failed_at": {
+            "description": "When the last build failed (null unless `status` is `failed`).",
             "type": [
               "string",
               "null"
@@ -2117,6 +2148,7 @@
           "bundle",
           "purpose",
           "status",
+          "attempt",
           "building",
           "feed_runs",
           "open_alerts"
@@ -4201,10 +4233,29 @@
               "null"
             ]
           },
+          "config_held": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EdgeConfigHeld"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why core holds a newer config back from the edge, while it does."
+          },
           "config_published_at": {
             "description": "When core first published that config.",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "config_revision": {
+            "description": "The configuration revision core last rendered that config at: it holds every change\nsaved at that revision or before (`Effects.revision`). Null until core rendered it since\nit started; it doesn't move while a newer config is held back.",
+            "format": "int64",
+            "type": [
+              "integer",
               "null"
             ]
           },
@@ -4605,6 +4656,13 @@
             },
             "type": "array"
           },
+          "edge_configs": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "For each of `edges` whose configuration gets another id now, that id: the configuration\nthat carries exactly this change.",
+            "type": "object"
+          },
           "edges": {
             "description": "Edges whose configuration object changes: now, or once one of `builds` has a new head\n(the edge's config names that bundle).",
             "items": {
@@ -4615,11 +4673,20 @@
           "none": {
             "description": "Nothing to deliver: no build and no edge.",
             "type": "boolean"
+          },
+          "revision": {
+            "description": "The configuration revision the change was saved at (null for a preview): a configuration\ncore rendered for an edge at this revision or later (`EdgeStatusView.config_revision`)\nholds the change, the id in `edge_configs` or a newer one.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
           "builds",
           "edges",
+          "edge_configs",
           "none"
         ],
         "type": "object"

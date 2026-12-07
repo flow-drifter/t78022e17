@@ -51,7 +51,7 @@ async fn a_commit_names_what_it_publishes() {
         assert_ne!(e.kind, "bundle_version", "{:?}", e.data);
     }
     // A retirement goes through it too.
-    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "pb")
+    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "pb", None)
         .await
         .unwrap();
     assert_eq!(*recorder.1.lock().unwrap(), ["pb"]);

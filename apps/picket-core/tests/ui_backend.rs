@@ -293,10 +293,28 @@ async fn a_change_says_what_it_sets_in_motion() {
     let (st, out) = send(&c, Method::POST, "/profiles", json!({"id": "kids", "name": "Kids", "block": ["b"]})).await;
     assert_eq!(st, StatusCode::CREATED, "{out}");
     assert_eq!(out["effects"]["edges"], json!([edge.id]), "{out}");
+    // #148: the configuration the save gives the edge, and the revision it was saved at; the
+    // edge's status names that configuration once core publishes it, rendered at that revision
+    // or later.
+    let target = out["effects"]["edge_configs"][&edge.id]
+        .as_str()
+        .unwrap_or_else(|| panic!("the edge's new configuration: {out}"))
+        .to_string();
+    let revision = out["effects"]["revision"].as_i64().expect("a revision");
+    let path = format!("/edges/{}/status", edge.id);
+    common::bundles::wait("the edge's status to name the save's configuration", || async {
+        let (_, st) = get(&c, &path).await;
+        st["config"] == target.as_str() && st["config_revision"].as_i64().is_some_and(|r| r >= revision)
+    })
+    .await;
     let body = out["entity"].clone();
     let (st, out) = send(&c, Method::PUT, "/profiles/kids", body).await;
     assert_eq!(st, StatusCode::OK, "{out}");
-    assert_eq!(out["effects"], json!({"builds": [], "edges": [], "none": true}), "the same body changes nothing");
+    assert_eq!(
+        out["effects"],
+        json!({"builds": [], "edges": [], "edge_configs": {}, "revision": revision + 1, "none": true}),
+        "the same body changes nothing, at a later revision"
+    );
 }
 
 /// A-4, A-28: a device's protection says what the configuration gives it now and why, and what

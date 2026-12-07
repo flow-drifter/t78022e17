@@ -88,17 +88,34 @@ export function configBaseline(s: EdgeStatuses): Map<string, string | null> {
 }
 
 /** Starts following a configuration change saved now, from what the edges were served before it. */
-export function followConfigChange(key: string, what: string, before: EdgeStatuses) {
-  startFollow(key, { what, baseline: configBaseline(before) });
+export function followConfigChange(key: string, what: string, before: EdgeStatuses, from?: Partial<Pick<Follow, "attempt" | "since">>) {
+  startFollow(key, { what, baseline: configBaseline(before), ...from });
 }
 
-/** Whether the configuration core names for an edge now is newer than the followed save. */
-function isNewConfig(follow: Follow, edge: string, item: RolloutItem): boolean {
+/** Whether the configuration core names for an edge now holds the followed save. */
+function isNewConfig(follow: Follow, edge: string, item: RolloutItem, status: EdgeStatusView): boolean {
+  // Core said which configuration the save gives this edge, and at which revision: that
+  // configuration, or one core rendered at that revision or later (a newer change on top of it).
+  // Another one, even one published after the save was sent, is not the save's.
+  const target = follow.effects?.edge_configs[edge];
+  const revision = follow.effects?.revision;
+  if (target !== undefined && revision != null) return item.published === target || (status.config_revision ?? -1) >= revision;
+  // No new id yet (it comes once the save's builds are in): a configuration rendered before the
+  // save's revision is not the save's, whatever else was published since the baseline.
+  if (revision != null && (status.config_revision ?? -1) < revision) return false;
   // Known before the save: any other configuration is the new one. Not read by then (the save
   // came before the rollout did): a configuration published after the save is.
   if (follow.baseline?.has(edge)) return follow.baseline.get(edge) !== item.published;
   const at = Date.parse(item.published_at);
   return Number.isFinite(at) && at >= follow.since - 2_000;
+}
+
+/** Why an edge's configuration says nothing about the followed save yet. */
+function waitingReason(follow: Follow, status: EdgeStatusView, late: boolean): string {
+  if (status.config_held) return `${escapeControl(status.config_held.message)}.`;
+  if (late && !follow.effects) return "Core published no new configuration to this edge after the save. Either the change does not concern this edge, or core has not published it; the edge's page shows what it runs.";
+  if (follow.effects && follow.effects.builds.length > 0) return "Waiting for the bundles this change builds again; core publishes the new configuration once they are built.";
+  return "Waiting for core to publish the new configuration to this edge…";
 }
 
 /**
@@ -117,18 +134,13 @@ export function configRollout(s: EdgeStatuses, follow?: Follow | null, late = fa
     const st = rolloutOfStatus(status);
     if (follow?.effects && !follow.effects.edges.includes(id)) return { ...base, state: "applied", reason: "Not affected: this change leaves its configuration as it is." };
     const c = st.config;
-    if (!c?.published) return { ...base, state: "unconfirmed", offline: !st.online, reason: "Core has not published a configuration to this edge." };
-    if (follow && !isNewConfig(follow, id, c)) {
+    if (!c?.published) return { ...base, state: "unconfirmed", offline: !st.online, reason: status.config_held ? `${escapeControl(status.config_held.message)}.` : "Core has not published a configuration to this edge." };
+    if (follow && !isNewConfig(follow, id, c, status)) {
       return {
         ...base,
         state: "unconfirmed",
         offline: !st.online,
-        reason:
-          late && !follow.effects
-            ? "Core published no new configuration to this edge after the save. Either the change does not concern this edge, or core has not published it; the edge's page shows what it runs."
-            : follow.effects && follow.effects.builds.length > 0
-              ? "Waiting for the bundles this change builds again; core publishes the new configuration once they are built."
-              : "Waiting for core to publish the new configuration to this edge…",
+        reason: waitingReason(follow, status, late),
       };
     }
     return { ...base, ...itemRollout(c, st) };

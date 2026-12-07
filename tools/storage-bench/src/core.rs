@@ -1224,8 +1224,9 @@ impl CoreStore {
             }
             drop(vb);
             tx.execute(
-                "INSERT INTO bundle_builds(bundle_id, feed_runs_json, definition_hash, head_id, built_at, status, stats_json)
-                 VALUES (?1, ?2, '', ?3, ?4, 'ok', ?5)
+                "INSERT INTO bundle_builds(bundle_id, incarnation, feed_runs_json, definition_hash, head_id, built_at,
+                    status, stats_json)
+                 VALUES (?1, 0, ?2, '', ?3, ?4, 'ok', ?5)
                  ON CONFLICT(bundle_id) DO UPDATE SET
                     feed_runs_json = excluded.feed_runs_json,
                     head_id = excluded.head_id,

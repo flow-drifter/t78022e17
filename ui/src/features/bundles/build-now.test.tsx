@@ -19,6 +19,17 @@ import "@/features/feeds/new-feed";
 const T = { timeout: 8000 };
 
 
+/** The bundle's page against core's build (test/build-core.ts), its Build now button shown. */
+async function buildPage(opts?: { endsAtOnce?: boolean }) {
+  const user = userEvent.setup();
+  const { fixtures } = mockApi();
+  const b = buildCore(fixtures, opts);
+  const { calls } = mockApi(b.routes);
+  renderApp("/bundles/block-common");
+  const buildNow = await screen.findByRole("button", { name: /Build now/ }, T);
+  return { user, b, calls, buildNow };
+}
+
 /** A job event as core sends it (test/events.ts `jobFrame`: JobEvent with its `run` and `dropped`). */
 const job = jobFrame;
 
@@ -48,34 +59,30 @@ describe("Build now follows a build whose events come before its request's answe
   }, 20000);
 
   it("takes a status read after the answer that shows the build done as its end (no events)", async () => {
-    const user = userEvent.setup();
-    const { fixtures } = mockApi();
-    const b = buildCore(fixtures, { endsAtOnce: true });
-    mockApi(b.routes);
-    renderApp("/bundles/block-common");
-    const buildNow = await screen.findByRole("button", { name: /Build now/ }, T);
+    const { user, buildNow } = await buildPage({ endsAtOnce: true });
     openSocket();
     await user.click(buildNow);
-    expect(await within(await screen.findByLabelText("Build progress", undefined, T)).findByText("Finished", undefined, T)).toBeInTheDocument();
+    expect(await within(await screen.findByLabelText("Build progress", undefined, T)).findByText("Finished in 2 s", undefined, T)).toBeInTheDocument();
   }, 20000);
 
   it("takes a build that failed again as before (a status equal to the one read before the click) as failed", async () => {
     const user = userEvent.setup();
     const { fixtures } = mockApi();
     const failed = { building: false, status: "failed", error: "out of memory" };
-    let building = false;
+    let attempt = 1;
     mockApi([
       {
         method: "POST",
         path: "/bundles/block-common/build",
         status: 202,
         body: () => {
-          // It fails at once, as the last build did: the status reads as before.
-          building = false;
-          return { queued: true };
+          // It fails at once, as the last build did: the status reads as before but its attempt.
+          const asked = attempt;
+          attempt += 1;
+          return { bundle: "block-common", queued: true, attempt: asked };
         },
       },
-      { method: "GET", path: "/bundles/block-common/status", body: () => ({ ...(fixtures["/bundles/block-common/status"] as object), ...failed, building }) },
+      { method: "GET", path: "/bundles/block-common/status", body: () => ({ ...(fixtures["/bundles/block-common/status"] as object), ...failed, attempt }) },
     ]);
     renderApp("/bundles/block-common");
     const buildNow = await screen.findByRole("button", { name: /Build now/ }, T);
@@ -87,20 +94,46 @@ describe("Build now follows a build whose events come before its request's answe
     expect(progress).toHaveTextContent(/the reason is under Delivery to edges/);
   }, 20000);
 
-  it("stops polling once the build's end was reported", async () => {
-    const user = userEvent.setup();
-    const { fixtures } = mockApi();
-    const b = buildCore(fixtures);
-    const { calls } = mockApi(b.routes);
-    renderApp("/bundles/block-common");
-    const buildNow = await screen.findByRole("button", { name: /Build now/ }, T);
+  it("doesn't take an end report as the build's end while the bundle still reads as building", async () => {
+    const { user, b, buildNow } = await buildPage();
     openSocket();
     await user.click(buildNow);
+    // A build that ran before the request ends; the one asked for still waits.
     act(() => socket().emit(job("bundle_build", "block-common", "start")));
     act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 1500 })));
-    expect(await within(await screen.findByLabelText("Build progress", undefined, T)).findByText("Finished in 2 s", undefined, T)).toBeInTheDocument();
-    // The socket drops before a status read showed the end (the build still holds the bundle busy).
-    act(() => socket().onclose?.());
+    await sleep(500);
+    expect(within(screen.getByLabelText("Build progress")).getByText("Waiting for its turn")).toBeInTheDocument();
+    b.finish();
+    act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 1500 })));
+    expect(await within(screen.getByLabelText("Build progress")).findByText("Finished in 2 s", undefined, T)).toBeInTheDocument();
+  }, 20000);
+
+  it("keeps how the build asked for ended when a later build of the bundle starts or fails", async () => {
+    const { user, b, buildNow } = await buildPage();
+    openSocket();
+    await user.click(buildNow);
+    b.finish();
+    act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 1500 })));
+    const progress = await screen.findByLabelText("Build progress", undefined, T);
+    expect(await within(progress).findByText("Finished in 2 s", undefined, T)).toBeInTheDocument();
+    // A later build, not asked for here, starts and fails.
+    b.st.building = true;
+    act(() => socket().emit(job("bundle_build", "block-common", "start")));
+    await sleep(300);
+    b.st.building = false;
+    b.st.status = "failed";
+    b.st.attempt += 1;
+    act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 1500 })));
+    await sleep(500);
+    expect(within(screen.getByLabelText("Build progress")).getByText("Finished in 2 s")).toBeInTheDocument();
+  }, 20000);
+
+  it("stops polling once a status read showed the build's end", async () => {
+    const { user, b, calls, buildNow } = await buildPage();
+    // The event socket isn't open: the page polls the status until it shows the build's end.
+    await user.click(buildNow);
+    b.finish();
+    expect(await within(await screen.findByLabelText("Build progress", undefined, T)).findByText("Finished in 2 s", undefined, { timeout: 6000 })).toBeInTheDocument();
     const reads = () => calls.filter((c) => c.method === "GET" && c.path === "/bundles/block-common/status").length;
     await sleep(500);
     const before = reads();
@@ -109,12 +142,7 @@ describe("Build now follows a build whose events come before its request's answe
   }, 20000);
 
   it("doesn't poll while the event socket is open", async () => {
-    const user = userEvent.setup();
-    const { fixtures } = mockApi();
-    const b = buildCore(fixtures);
-    const { calls } = mockApi(b.routes);
-    renderApp("/bundles/block-common");
-    const buildNow = await screen.findByRole("button", { name: /Build now/ }, T);
+    const { user, calls, buildNow } = await buildPage();
     openSocket();
     await user.click(buildNow);
     act(() => socket().emit(job("bundle_build", "block-common", "start")));

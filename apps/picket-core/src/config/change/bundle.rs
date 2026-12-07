@@ -52,9 +52,25 @@ impl Handler for Bundle {
         write_bundle(tx, &m.bundles[id])
     }
 
+    fn persist(
+        tx: &Transaction<'_>,
+        before: &Model,
+        after: &Model,
+        id: &str,
+        _set_off: &mut Vec<super::SetOff>,
+    ) -> Result<()> {
+        Self::write(tx, after, id)?;
+        if !before.bundles.contains_key(id) {
+            // A bundle created (again) never takes a dry run or a split of one deleted before.
+            tx.execute("DELETE FROM tier_dry_runs WHERE bundle_id = ?1", [id])?;
+        }
+        Ok(())
+    }
+
     fn delete_rows(tx: &Transaction<'_>, id: &str) -> Result<()> {
         tx.execute("DELETE FROM bundles WHERE id = ?1", [id])?;
         tx.execute("DELETE FROM bundle_feeds WHERE bundle_id = ?1", [id])?;
+        tx.execute("DELETE FROM tier_dry_runs WHERE bundle_id = ?1", [id])?;
         // A preset install waiting to attach feeds to it ends here, visibly: a bundle made
         // again with this id is not the one the install meant.
         tx.execute(

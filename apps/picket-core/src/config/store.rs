@@ -1106,7 +1106,9 @@ pub fn read_manual_file(conn: &Connection, data_dir: &Path, feed_id: &str) -> Re
 // Changes: each kind's create, replace and delete is in [`super::change`].
 
 use super::change::invalid;
-pub use super::change::{Actor, Effects, Op, Outcome, SaveOpts, SetOff, apply, apply_selected, apply_with};
+pub use super::change::{
+    Actor, Effects, Op, Outcome, SaveOpts, SetOff, apply, apply_selected, apply_with, revision,
+};
 
 /// A hello is evidence only for the key that actually sent it. Restoring a backup
 /// can replace a registration while preserving its operational status row.

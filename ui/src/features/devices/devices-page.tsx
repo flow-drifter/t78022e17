@@ -194,9 +194,12 @@ function DefaultProfile() {
   const affected = devices.data && clients.data ? devices.data.items.filter((d) => protectionFor(d, clients.data, [], "x").source === "default") : null;
   const submit = () =>
     void action
-      .run({ doing: "Saving the default profile…", done: "Default profile saved", failed: "The default profile was not saved" }, () => {
-        followConfigChange(DEFAULT_PROFILE_FOLLOW, "Default profile saved", edges);
-        return save.mutateAsync({ patch: { default_profile: next } });
+      .run({ doing: "Saving the default profile…", done: "Default profile saved", failed: "The default profile was not saved" }, async () => {
+        const since = Date.now();
+        const saved = await save.mutateAsync({ patch: { default_profile: next } });
+        // Followed once the write succeeded, from the edges as read before it and when it was sent.
+        followConfigChange(DEFAULT_PROFILE_FOLLOW, "Default profile saved", edges, { since });
+        return saved;
       })
       .then((ok) => ok !== undefined && setChoice(undefined));
   return (
@@ -263,9 +266,11 @@ function ClientTable({ clients }: { clients: ClientDef[] }) {
     // Optimistic: the order is ours alone, and a failure rolls it back and stays on the page.
     qc.setQueryData(key, next);
     void action.run({ doing: "Saving the order…", done: `Order saved: ${x.name} is now number ${to + 1}`, failed: "The order was not saved, and is shown as it was" }, async () => {
-      followConfigChange(CLIENTS_FOLLOW, "Order saved", edges);
       try {
+        const since = Date.now();
         await request("PUT", "/clients/order", { body: { names: next.map((c) => c.name) } });
+        // Followed once the write succeeded, from the edges as read before it and when it was sent.
+        followConfigChange(CLIENTS_FOLLOW, "Order saved", edges, { since });
       } catch (e) {
         qc.setQueryData(key, previous);
         throw e;

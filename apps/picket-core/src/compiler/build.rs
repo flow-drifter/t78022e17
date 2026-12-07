@@ -310,6 +310,9 @@ pub struct BuildJob {
     bundle: String,
     phase: Phase,
     ctx: Option<Box<Ctx>>,
+    /// The bundle's incarnation the build set up for, kept past the commit's taking of `ctx`: a
+    /// failure is recorded for it only.
+    incarnation: Option<i64>,
     started: std::time::Instant,
     /// Holds the bundle's "building" mark; dropping it (end, failure, panic) clears it.
     guard: Option<super::RunGuard>,
@@ -322,6 +325,7 @@ impl BuildJob {
             bundle: bundle.to_string(),
             phase: Phase::Setup,
             ctx: None,
+            incarnation: None,
             started: std::time::Instant::now(),
             guard: None,
         }
@@ -501,7 +505,7 @@ impl BuildJob {
         let model = self.cx.config.model().await?;
         let Some(def) = model.bundles.get(&self.bundle).cloned() else {
             // Deleted: its rows go (versions age out with retention).
-            super::retire(&self.cx, &self.bundle).await?;
+            super::retire(&self.cx, &self.bundle, None).await?;
             return Ok(None);
         };
         // A proposed split (a tier or `hot_max_mib` change) waits for its dry run (bundles.md §2
@@ -519,7 +523,8 @@ impl BuildJob {
                     return Ok::<_, anyhow::Error>(None);
                 };
                 let snapshot = spec::snapshot(&entries, &spec2);
-                let row = store::build_row(c, &bundle)?;
+                // A row another incarnation left is not this bundle's: it builds afresh.
+                let row = store::build_row(c, &bundle)?.filter(|r| r.incarnation == incarnation);
                 let prev = match row.as_ref().and_then(|r| r.head_id.clone()) {
                     Some(h) => match store::read_head(c, &dd, &h)? {
                         Some((head, _)) => {
@@ -550,9 +555,10 @@ impl BuildJob {
             .await?;
         let Some((crate::entries::Snapshot { runs, pin }, row, prev, seed_head, incarnation)) = read else {
             // Deleted since the model was read: as above.
-            super::retire(&self.cx, &self.bundle).await?;
+            super::retire(&self.cx, &self.bundle, None).await?;
             return Ok(None);
         };
+        self.incarnation = Some(incarnation);
         let seed = bundle_hash_seed(&self.bundle);
         let ok_row = row.as_ref().filter(|r| r.status == "ok" || r.head_id.is_some());
         let prev = prev.filter(|p| p.head.format == picket_bundle::FORMAT && p.head.hash_seed == seed);
@@ -1931,27 +1937,61 @@ impl HeavyJob for BuildJob {
 
     fn step(&mut self) -> BoxFuture<'_, Result<Step>> {
         Box::pin(async move {
-            match self.run_step().await {
+            // A panicking step is a failed build: its failure is recorded, raised and retried as
+            // any other's, rather than the lane dropping the job with the bundle's status as it
+            // was.
+            match unwind_as_error(self.run_step()).await {
                 Ok(s) => Ok(s),
                 // A step that failed because the bundle was deleted meanwhile, or created again
                 // (its retirement took the work rows): it retires, raising nothing and retrying
                 // nothing (#168).
                 Err(e) if self.ctx.is_some() && !self.same_bundle().await => {
                     tracing::info!(bundle = %self.bundle, error = %format!("{e:#}"), "a build step failed after its bundle was deleted");
-                    self.ctx = None;
+                    let incarnation = self.ctx.take().map(|c| c.incarnation);
                     self.phase = Phase::Done;
-                    super::retire(&self.cx, &self.bundle).await?;
+                    super::retire(&self.cx, &self.bundle, incarnation).await?;
                     Ok(Step::Done)
                 }
                 Err(e) => {
                     let msg = format!("{e:#}");
                     tracing::warn!(bundle = %self.bundle, error = %msg, "bundle build failed; the previous version stays");
-                    super::fail(&self.cx, &self.bundle, &msg).await;
+                    super::fail(&self.cx, &self.bundle, &msg, self.incarnation).await;
                     self.ctx = None;
                     self.phase = Phase::Done;
                     Ok(Step::Done)
                 }
             }
         })
+    }
+}
+
+/// `f`'s result, with a panic inside it as an error.
+async fn unwind_as_error<T>(f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    use futures_util::FutureExt;
+    match std::panic::AssertUnwindSafe(f).catch_unwind().await {
+        Ok(r) => r,
+        Err(p) => {
+            let what = p
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| p.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "no message".into());
+            Err(anyhow!("the build panicked: {what}"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_panic_in_a_step_is_an_error() {
+        let ok: Result<u8> = unwind_as_error(async { Ok(1) }).await;
+        assert_eq!(ok.unwrap(), 1);
+        let failed: Result<u8> = unwind_as_error(async { Err(anyhow!("plain")) }).await;
+        assert_eq!(failed.unwrap_err().to_string(), "plain");
+        let panicked: Result<u8> = unwind_as_error(async { panic!("boom {}", 7) }).await;
+        assert_eq!(panicked.unwrap_err().to_string(), "the build panicked: boom 7");
     }
 }

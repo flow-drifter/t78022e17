@@ -7,6 +7,8 @@ import userEvent from "@testing-library/user-event";
 import { clearFollows, useFollow } from "@/features/rollout/follow";
 import { mockApi, mutations, reply, type Call, type Route } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
+import type { BundleDef, BundleDetail } from "@/api/types";
+import { builtStage } from "./delivery";
 
 const T = { timeout: 8000 };
 type Rec = Record<string, unknown>;
@@ -93,7 +95,8 @@ describe("adding feeds to a bundle", () => {
     const chain = screen.getByRole("list", { name: "Delivery to edges" });
     expect(within(chain).getByText("The saved feeds are not in a built version yet")).toBeInTheDocument();
     expect(within(chain).getByText("Applied").closest("li")).toHaveAttribute("data-state", "waiting");
-    expect(renderHook(() => useFollow("bundle:b-ads")).result.current).toMatchObject({ what: "Feeds saved" });
+    // From the build attempt read before the save: a failure up to it is not this change's outcome.
+    expect(renderHook(() => useFollow("bundle:b-ads")).result.current).toMatchObject({ what: "Feeds saved", attempt: 1 });
   });
 
   it("keeps a refused save on the page with core's reasons, and the staged change with it", async () => {
@@ -150,5 +153,21 @@ describe("adding feeds to a bundle", () => {
     const table = await screen.findByRole("table", { name: "Bundle feeds" }, T);
     await waitFor(() => expect(within(table).getByText("Not in a built version yet")).toBeInTheDocument(), T);
     expect(within(table).queryByText("Built with its current content")).toBeNull();
+  });
+});
+
+describe("the built stage of a followed change (#148)", () => {
+  const bundle = { id: "b", feeds: [] } as BundleDef;
+  const failed = { building: false, status: "failed", attempt: 3, error: "out of memory", built_at: "2026-11-23T10:40:34Z", feed_runs: {} } as unknown as BundleDetail;
+  const follow = { what: "Feeds saved", since: 0, attempt: 3 };
+
+  it("doesn't take the failure of a build from before the change for its outcome", () => {
+    expect(builtStage(bundle, failed, follow)).toMatchObject({ state: "waiting", detail: "Waiting for the build of this change" });
+  });
+
+  it("takes a later attempt's failure as the change's, and any failure as such without a followed change", () => {
+    expect(builtStage(bundle, { ...failed, attempt: 4 }, follow)).toMatchObject({ state: "failed" });
+    expect(builtStage(bundle, failed)).toMatchObject({ state: "failed" });
+    expect(builtStage(bundle, { ...failed, building: true }, follow)).toMatchObject({ state: "active" });
   });
 });

@@ -1774,6 +1774,12 @@ pub struct EdgeStatusView {
     pub conditions: Vec<Value>,
     /// The config core serves the edge now (its id: what the edge reports running).
     pub config: Option<String>,
+    /// The configuration revision core last rendered that config at: it holds every change
+    /// saved at that revision or before (`Effects.revision`). Null until core rendered it since
+    /// it started; it doesn't move while a newer config is held back.
+    pub config_revision: Option<i64>,
+    /// Why core holds a newer config back from the edge, while it does.
+    pub config_held: Option<crate::edges::publish::Held>,
     /// When core first published that config.
     pub config_published_at: Option<String>,
     /// The manifest core serves the edge now: the config, envelope, targets and requests it
@@ -1826,7 +1832,7 @@ pub async fn view(state: &SharedState, edge: &str) -> CoreResult<EdgeStatusView>
     let live = state.edges.hub.live(edge);
     let now = Timestamp::now();
     let current = crate::edges::interfaces::current(&live);
-    let published = state.edges.publisher.current(edge);
+    let (published, decision) = state.edges.publisher.served(edge);
     let (e1, applied) = (edge.to_string(), live.applied.clone());
     let offered = state.edges.releases.offer().map(|o| o.version);
     let (named, requests, events) = state
@@ -1958,6 +1964,8 @@ pub async fn view(state: &SharedState, edge: &str) -> CoreResult<EdgeStatusView>
             .filter_map(|c| serde_json::to_value(c).ok())
             .collect(),
         config: published.as_ref().map(|p| p.config_id.clone()),
+        config_revision: published.as_ref().and_then(|p| p.config_revision),
+        config_held: decision.held,
         config_published_at: published.as_ref().map(|p| p.config_published_at.clone()),
         manifest: published.as_ref().map(|p| p.id.clone()),
         manifest_published_at: published.as_ref().map(|p| p.published_at.clone()),
