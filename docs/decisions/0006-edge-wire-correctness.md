@@ -1,6 +1,6 @@
 # 0006: Edge wire correctness: DNAME, freshness, stale NXDOMAIN, flushes, UDP sources
 
-Issues: #192, #173, #174, #193.
+Issues: #192, #173, #174, #193; later #141.
 
 These four fixes each had a choice of where the rule lives and how far it reaches. This record
 documents what was built.
@@ -59,6 +59,18 @@ The DoH listener uses it; the pipeline no longer carries TTLs for HTTP (`Outboun
 `finish_reply`'s TTL argument are gone), so no future path can report a wrong one. The facts'
 `min_ttl` now counts the negative SOA at its negative TTL, matching the copies, for the
 firewall's fallback and any later reader.
+
+**Later (#141).** `freshness` now judges a reply as the answer scrub judges an upstream answer,
+so the HTTP lifetime and the response cache's agree. It gives `None` for a reply with TC set and
+for a full response code (the header's bits and the OPT's upper bits) other than NOERROR or
+NXDOMAIN, so an upstream error served with the records the scrub kept, or a BADVERS whose header
+bits read NOERROR, is never fresh. A reply is negative when an ANY question has no record at the
+terminal name of the answer's CNAME chain (an alias-only answer), or another question has no
+record of its type. A negative reply is fresh only with an authority SOA at or above that
+terminal name. Ineligible replies keep `max-age=0`, the explicit zero lifetime RFC 8484 §5.1
+asks for. The scrub also refuses an answer whose encoded answer section, synthesised CNAMEs
+included, would pass 1,024 records (`too_many_records`), so the logged wire and restored copies
+always pass the structure check of a re-check.
 
 **Consequences.** A CNAME rewrite onto a negative target served the target's SOA at the TTL in
 the copy's bytes (the upstream's, 300), where a hit on the target serves it at its negative TTL

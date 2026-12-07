@@ -515,6 +515,74 @@ fn dname_without_cname_is_synthesised() {
     super::differential::assert_domain_accepts(v.wire());
 }
 
+/// Issue #141: the CNAME synthesised from a DNAME can't take the encoded answer section past
+/// [`MAX_SECTION_RECORDS`], the bound a re-check of the logged wire (core's rebuild, a cache
+/// restore) applies to its header. Reachable within the edge's RRset limit: the addresses are
+/// spread over the chain's names, at most 256 per RRset.
+#[test]
+fn dname_synthesis_stays_within_the_section_bound() {
+    use crate::answer::{DEFAULT_MAX_RRSET, MAX_SECTION_RECORDS};
+    let edge = AnswerLimits {
+        max_rrset: Some(DEFAULT_MAX_RRSET),
+        ..AnswerLimits::default()
+    };
+    let chain = [
+        "a.old.example",
+        "a.new.example",
+        "b.new.example",
+        "c.new.example",
+        "d.new.example",
+    ];
+    // The DNAME, the CNAMEs a.new → b.new → c.new → d.new, `with_cname` the one the DNAME
+    // implies, then addresses at the chain's names up to `total` records.
+    let build = |total: usize, with_cname: bool| {
+        let mut m = Msg::response(ID, "a.old.example", rtype::A, 0);
+        m.rr(1, &n("old.example"), rtype::DNAME, 600, &n("new.example"));
+        if with_cname {
+            m.rr(1, &ptr(12), rtype::CNAME, 600, &n("a.new.example"));
+        }
+        for w in chain[1..].windows(2) {
+            m.rr(1, &n(w[0]), rtype::CNAME, 600, &n(w[1]));
+        }
+        let mut count = 1 + usize::from(with_cname) + chain.len() - 2;
+        let mut i = 0usize;
+        while count < total {
+            let owner = chain[i % chain.len()];
+            m.rr(
+                1,
+                &n(owner),
+                rtype::A,
+                300,
+                &a(&format!("10.0.{}.{}", i / 250, i % 250)),
+            );
+            count += 1;
+            i += 1;
+        }
+        m
+    };
+    let bound = usize::from(MAX_SECTION_RECORDS);
+    let s = sent_for(ID, "a.old.example", rtype::A);
+    // A full section with the CNAME present, and one record short of full without it: the
+    // encoded section is exactly full, and its re-check passes.
+    for (total, with_cname) in [(bound, true), (bound - 1, false)] {
+        let m = build(total, with_cname);
+        let got = check_answer(&m.build(), &s.sent(), &edge).unwrap();
+        let d = decode(got.wire());
+        assert_eq!(d.answers.len(), bound, "with_cname {with_cname}");
+        assert!(check_answer(got.wire(), &s.sent(), &AnswerLimits::default()).is_ok());
+    }
+    // A full section whose DNAME needs its CNAME synthesised would encode one record more.
+    let m = build(bound, false);
+    assert_eq!(
+        check_answer(&m.build(), &s.sent(), &edge).unwrap_err(),
+        Invalid::TooManyRecords
+    );
+    assert_eq!(
+        check(&m, "a.old.example", rtype::A).unwrap_err(),
+        Invalid::TooManyRecords
+    );
+}
+
 /// The facts of a DNAME substitution don't depend on whether the upstream sent the synthesised
 /// CNAME: a question for CNAME is answered by it either way (not NODATA), a question for ANY is
 /// judged at the terminal name either way, and a re-check of the logged wire (which carries the

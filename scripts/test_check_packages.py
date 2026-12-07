@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+"""Unit and regression tests for scripts/check-packages.sh and .github/workflows/packages.yml."""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import re
+import subprocess
+import tempfile
+import unittest
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+CHECK_PACKAGES = REPO_ROOT / "scripts" / "check-packages.sh"
+PACKAGES_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "packages.yml"
+DISPATCH_MARKER = "\ntrap write_summary EXIT\ncase \"$stage\" in\n"
+
+# Mimics systemd's real multi-unit `is-active` behavior (exits 0 if ANY requested unit is active)
+# so accidental multi-unit `systemctl is-active` calls are caught.
+FAKE_SYSTEMCTL = """#!/bin/sh
+set -eu
+[ "${1:-}" = is-active ] || { echo "unexpected systemctl args: $*" >&2; exit 2; }
+shift
+quiet=0
+[ "${1:-}" = --quiet ] && { quiet=1; shift; }
+poll=0
+[ -f "${FAKE_POLL_FILE:-}" ] && poll=$(cat "$FAKE_POLL_FILE")
+state="${FAKE_STATE_PREFIX}.${poll}"
+[ -f "$state" ] || state="${FAKE_STATE_PREFIX}.default"
+any_active=0
+for u in "$@"; do
+    st=$(awk -v u="$u" '$1 == u { print $2; f = 1 } END { if (!f) print "inactive" }' "$state")
+    [ "$quiet" -eq 0 ] && printf '%s\\n' "$st"
+    [ "$st" = active ] && any_active=1
+done
+[ "$any_active" -eq 1 ] && exit 0
+exit 3
+"""
+
+FAKE_SLEEP = """#!/bin/sh
+set -eu
+cur=0
+[ -f "$FAKE_POLL_FILE" ] && cur=$(cat "$FAKE_POLL_FILE")
+printf '%s\\n' "$((cur + 1))" > "$FAKE_POLL_FILE"
+"""
+
+FAKE_SUDO = """#!/bin/sh
+set -eu
+printf '%s\\n' "$*" >> "$FAKE_SUDO_LOG"
+if [ -n "${FAKE_SUDO_OUTPUT:-}" ]; then
+    printf '%s\\n' "$FAKE_SUDO_OUTPUT"
+    exit 0
+fi
+exit "${FAKE_SUDO_EXIT:-99}"
+"""
+
+
+def extract_workflow_run_steps(workflow_text: str) -> list[tuple[str, str]]:
+    """Return (job_name, run_script) pairs for every `run:` step in a GitHub Actions workflow."""
+    steps: list[tuple[str, str]] = []
+    lines = workflow_text.splitlines()
+    job = ""
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        m_job = re.match(r"^  ([a-z0-9_-]+):\s*$", line)
+        if m_job:
+            job = m_job.group(1)
+            i += 1
+            continue
+        m_run = re.match(r"^(\s+)(?:-\s+)?run:\s*(.*)$", line)
+        if m_run and job:
+            indent = len(m_run.group(1))
+            val = m_run.group(2).strip()
+            if val in ("|", "|-", "|+", ">", ">-", ">+"):
+                block: list[str] = []
+                i += 1
+                body_indent: int | None = None
+                while i < len(lines):
+                    cur = lines[i]
+                    if cur.strip() == "":
+                        block.append("")
+                        i += 1
+                        continue
+                    cur_indent = len(cur) - len(cur.lstrip(" "))
+                    if cur_indent <= indent:
+                        break
+                    if body_indent is None:
+                        body_indent = cur_indent
+                    block.append(cur[min(cur_indent, body_indent) :])
+                    i += 1
+                steps.append((job, "\n".join(block)))
+                continue
+            steps.append((job, val))
+        i += 1
+    return steps
+
+
+class CheckPackagesTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = pathlib.Path(self.tmp.name)
+        self.bin_dir = self.root / "bin"
+        self.bin_dir.mkdir()
+        for name, body in (
+            ("systemctl", FAKE_SYSTEMCTL),
+            ("sleep", FAKE_SLEEP),
+            ("sudo", FAKE_SUDO),
+        ):
+            tool = self.bin_dir / name
+            tool.write_text(body, encoding="utf-8")
+            tool.chmod(0o755)
+        self.sudo_log = self.root / "sudo.log"
+        self.poll_file = self.root / "poll"
+        self.state_prefix = self.root / "state"
+
+        # Verify executable dispatch is unconditional at top level, then extract only the function
+        # definitions into a temporary library file so helper tests exercise the real code without
+        # adding any bypass flag to scripts/check-packages.sh.
+        script_text = CHECK_PACKAGES.read_text(encoding="utf-8")
+        self.assertEqual(script_text.count(DISPATCH_MARKER), 1)
+        self.helpers_sh = self.root / "check-packages-helpers.sh"
+        self.helpers_sh.write_text(script_text.split(DISPATCH_MARKER, 1)[0] + "\n", encoding="utf-8")
+
+    def _base_env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        env = dict(os.environ)
+        env["PATH"] = f"{self.bin_dir}{os.pathsep}{env.get('PATH', '')}"
+        env["FAKE_POLL_FILE"] = str(self.poll_file)
+        env["FAKE_STATE_PREFIX"] = str(self.state_prefix)
+        env["FAKE_SUDO_LOG"] = str(self.sudo_log)
+        if extra:
+            env.update(extra)
+        return env
+
+    def _set_states(self, suffix: str, states: dict[str, str]) -> None:
+        body = "".join(f"{unit} {st}\n" for unit, st in states.items())
+        pathlib.Path(f"{self.state_prefix}.{suffix}").write_text(body, encoding="utf-8")
+
+    def _run_helper(
+        self, snippet: str, extra_env: dict[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        script = f'. "{self.helpers_sh}"\n{snippet}\n'
+        return subprocess.run(
+            ["/bin/sh", "-eu", "-c", script, str(CHECK_PACKAGES)],
+            env=self._base_env(extra_env),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_executable_dispatch_is_unconditional_and_fails_on_missing_manifest(self) -> None:
+        empty_out = self.root / "empty-out"
+        empty_out.mkdir()
+        for extra in (
+            {"PICKET_PACKAGES_OUT": str(empty_out)},
+            {"PICKET_PACKAGES_OUT": str(empty_out), "PICKET_CHECK_PACKAGES_SOURCE_ONLY": "1"},
+        ):
+            env = dict(os.environ, GITHUB_STEP_SUMMARY=os.devnull, **extra)
+            res = subprocess.run(
+                [str(CHECK_PACKAGES), "contents"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("MANIFEST.sha256", res.stderr)
+
+            bad_stage = subprocess.run(
+                [str(CHECK_PACKAGES), "not-a-stage"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(bad_stage.returncode, 2)
+
+    def test_all_active_and_wait_active_require_every_unit_in_same_poll(self) -> None:
+        units = "picket-edge-helper.service picket-edge.service picket-edge-update.path"
+        self._set_states(
+            "default",
+            {
+                "picket-edge-helper.service": "active",
+                "picket-edge.service": "inactive",
+                "picket-edge-update.path": "active",
+            },
+        )
+        self.assertNotEqual(self._run_helper(f"all_active {units}").returncode, 0)
+        self.assertNotEqual(self._run_helper("all_active").returncode, 0)
+
+        self._set_states(
+            "default",
+            {
+                "picket-edge-helper.service": "active",
+                "picket-edge.service": "active",
+                "picket-edge-update.path": "active",
+            },
+        )
+        res = self._run_helper(f"all_active {units}")
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+        # Alternating liveness across polls (never both active in the same poll) must fail.
+        self._set_states("0", {"picket-edge-helper.service": "active", "picket-edge.service": "inactive"})
+        self._set_states("1", {"picket-edge-helper.service": "inactive", "picket-edge.service": "active"})
+        self._set_states("default", {"picket-edge-helper.service": "inactive", "picket-edge.service": "active"})
+        res_fail = self._run_helper("wait_active 2 picket-edge-helper.service picket-edge.service")
+        self.assertNotEqual(res_fail.returncode, 0)
+        self.assertIn("picket-edge-helper.service: inactive", res_fail.stderr)
+        self.assertIn("picket-edge.service: active", res_fail.stderr)
+
+        # Poll 2 has both active together; wait_active 3 must succeed on poll 2.
+        self.poll_file.unlink(missing_ok=True)
+        self._set_states("2", {"picket-edge-helper.service": "active", "picket-edge.service": "active"})
+        res_ok = self._run_helper("wait_active 3 picket-edge-helper.service picket-edge.service")
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+        self.assertEqual(self.poll_file.read_text(encoding="utf-8").strip(), "2")
+
+    def test_current_and_active_checks_symlink_and_every_unit(self) -> None:
+        link = self.root / "current"
+        link.symlink_to("0.1.1")
+        cmd = f'edge_current_link="{link}"\ncurrent_and_active'
+
+        self._set_states("default", {"picket-edge-helper.service": "active", "picket-edge.service": "inactive"})
+        self.assertNotEqual(
+            self._run_helper(f"{cmd} 0.1.1 picket-edge-helper.service picket-edge.service").returncode,
+            0,
+        )
+
+        self._set_states("default", {"picket-edge-helper.service": "active", "picket-edge.service": "active"})
+        self.assertNotEqual(
+            self._run_helper(f"{cmd} 0.1.0 picket-edge-helper.service picket-edge.service").returncode,
+            0,
+        )
+        res = self._run_helper(f"{cmd} 0.1.1 picket-edge-helper.service picket-edge.service")
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_read_first_line_direct_when_readable_and_elevated_otherwise(self) -> None:
+        pw_file = self.root / "initial-password"
+        pw_file.write_text("secret-pass-1\nsecond-line\n", encoding="utf-8")
+        pw_file.chmod(0o600)
+
+        res = self._run_helper(f'read_first_line "{pw_file}"')
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout, "secret-pass-1\n")
+        self.assertFalse(self.sudo_log.exists(), "sudo must not be called for readable files")
+
+        if os.geteuid() != 0:
+            unreadable = self.root / "root-password"
+            unreadable.write_text("hidden\n", encoding="utf-8")
+            unreadable.chmod(0o000)
+            self.addCleanup(lambda: unreadable.chmod(0o600))
+            res_root = self._run_helper(
+                f'read_first_line "{unreadable}"',
+                extra_env={"FAKE_SUDO_OUTPUT": "root-secret"},
+            )
+            self.assertEqual(res_root.returncode, 0, res_root.stderr)
+            self.assertEqual(res_root.stdout, "root-secret\n")
+            self.assertIn(f"head -n 1 {unreadable}", self.sudo_log.read_text(encoding="utf-8"))
+
+    def test_sign_in_reads_user_file_without_sudo_and_restores_umask_on_failure(self) -> None:
+        work = self.root / "work"
+        work.mkdir()
+        pw_file = self.root / "initial-password"
+        pw_file.write_text("my-first-password\n", encoding="utf-8")
+        pw_file.chmod(0o600)
+        captured = self.root / "captured.json"
+
+        snippet = f"""
+work="{work}"
+core_curl() {{
+    case "$*" in
+    *"-c $work/cookies"*)
+        cp "$work/sign-in.json" "{captured}"
+        printf 'picket-session=tok\\n' > "$work/cookies"
+        ;;
+    *"-w %{{http_code}}"*) printf '200' ;;
+    *) return 1 ;;
+    esac
+}}
+sign_in "https://127.0.0.1:8443" "{pw_file}"
+"""
+        res = self._run_helper(snippet)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse(self.sudo_log.exists())
+        self.assertEqual(
+            json.loads(captured.read_text(encoding="utf-8")),
+            {"user": "admin", "password": "my-first-password"},
+        )
+        self.assertFalse((work / "sign-in.json").exists())
+
+        empty_pw = self.root / "empty-password"
+        empty_pw.write_text("", encoding="utf-8")
+        res_fail = self._run_helper(
+            f'work="{work}"\n'
+            f'if sign_in "https://127.0.0.1:8443" "{empty_pw}"; then exit 9; fi\n'
+            "umask"
+        )
+        self.assertEqual(res_fail.returncode, 0, res_fail.stderr)
+        self.assertEqual(res_fail.stdout.strip(), "0022")
+        self.assertFalse((work / "sign-in.json").exists())
+
+    def test_packages_workflow_executes_apt_update_before_minisign_install(self) -> None:
+        # Execute each minisign-installing step's actual `run:` shell block under bash with a
+        # stand-in `sudo` that logs executed commands (so commented-out updates cannot pass).
+        steps = extract_workflow_run_steps(PACKAGES_WORKFLOW.read_text(encoding="utf-8"))
+        minisign_steps = [
+            (job, body) for job, body in steps if "apt-get" in body and "minisign" in body
+        ]
+        self.assertCountEqual(
+            [job for job, _ in minisign_steps],
+            ["assemble", "edge", "edge-arm64"],
+        )
+        for job, body in minisign_steps:
+            self.sudo_log.unlink(missing_ok=True)
+            res = subprocess.run(
+                ["/bin/bash", "-euo", "pipefail", "-c", body],
+                env=self._base_env({"FAKE_SUDO_EXIT": "0"}),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, f"{job}: {res.stderr}")
+            cmds = self.sudo_log.read_text(encoding="utf-8").splitlines()
+            update_idxs = [
+                i for i, c in enumerate(cmds) if re.search(r"\bapt-get\b.*\bupdate\b", c)
+            ]
+            install_idxs = [
+                i for i, c in enumerate(cmds) if re.search(r"\bapt-get\b.*\binstall\b.*\bminisign\b", c)
+            ]
+            self.assertTrue(update_idxs, f"{job}: no apt-get update executed (cmds={cmds})")
+            self.assertTrue(install_idxs, f"{job}: no apt-get install minisign executed (cmds={cmds})")
+            self.assertLess(
+                update_idxs[0],
+                install_idxs[0],
+                f"{job}: apt-get update must execute before installing minisign (cmds={cmds})",
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
