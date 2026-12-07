@@ -1283,6 +1283,24 @@ async fn verdict_set_publication_uses_the_core_clock() {
         true,
     )
     .await;
+    // The planner's own first base, on the heavy lane, has to be over: committed after the
+    // rebuilds below, it would replace their head.
+    wait_for("the planner's first base", 20, || async {
+        let st = s.c.state.clone();
+        let based = st
+            .db
+            .read(|db| {
+                Ok::<_, anyhow::Error>(db.query_row(
+                    "SELECT count(*) FROM verdict_set_state WHERE provider_id = 'q9'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        based > 0 && st.scheduler.heavy.idle()
+    })
+    .await;
     rebuild_base(&s.c.state, "q9").await.unwrap();
     let first: String = q(
         &s.c,

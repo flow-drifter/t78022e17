@@ -1425,7 +1425,7 @@ impl crate::retention::RetentionHook for SetRetention {
         Box::pin(async move {
             let window = cx.settings.retention.bundle_versions.as_duration();
             let log_window = cx.settings.retention.query_logs.as_duration();
-            let now = Timestamp::now();
+            let now = cx.clock.now();
             let cutoff = crate::util::ts(&crate::util::window_start(now, window));
             let log_cutoff = crate::util::ts(&crate::util::window_start(now, log_window));
             let grace = crate::util::ts(&(now - BLOB_GRACE));

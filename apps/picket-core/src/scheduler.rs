@@ -1383,10 +1383,14 @@ mod tests {
             let (lane, log) = (lane.clone(), log.clone());
             move || {
                 let mut seen_idle = false;
-                while log.lock().unwrap().len() < STEPS {
-                    seen_idle |= lane.idle();
+                loop {
+                    // Sampled before the log: idle after the last step is the job's end.
+                    let idle = lane.idle();
+                    if log.lock().unwrap().len() >= STEPS {
+                        return seen_idle;
+                    }
+                    seen_idle |= idle;
                 }
-                seen_idle
             }
         });
         let stop = CancellationToken::new();
