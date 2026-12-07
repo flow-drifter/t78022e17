@@ -3387,4 +3387,32 @@ mod tests {
             ]
         );
     }
+
+    /// CodeRabbit review: an unusable `tmp/` beside the database (one that can't take a new
+    /// directory) doesn't stop the check of a recoverable database: the stand-ins go to the
+    /// system's temporary directory. Skipped when the process can write a directory it made
+    /// read-only (root).
+    #[test]
+    fn an_unusable_tmp_falls_back_to_the_systems() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let (_, metrics) = fresh(d.path());
+        let tmp = d.path().join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let (main, wal) = wal_fixture(
+            &metrics,
+            &format!("{METRICS_SQL}; PRAGMA user_version = {};", METRICS.version),
+        );
+        lay_files(&metrics, &main, Some(&wal), None);
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o500)).unwrap();
+        if std::fs::create_dir(tmp.join("probe")).is_ok() {
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700)).unwrap();
+            eprintln!("skipped: a read-only directory is writable here");
+            return;
+        }
+        let got = evidence::committed(&metrics.path);
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(got.unwrap(), evidence::Committed::Version(METRICS.version));
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+    }
 }

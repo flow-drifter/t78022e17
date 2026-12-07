@@ -243,8 +243,9 @@ fn recovered(path: &Path, main_len: u64, wal: Option<&Path>, journal: Option<&Pa
 }
 
 /// A private directory (0700) for [`recovered`]'s stand-ins, removed with what it holds when
-/// dropped: `tmp/` beside the database when there is one (the data directory's, emptied at every
-/// start, on the same filesystem so the WAL can be linked), else the system's.
+/// dropped: in `tmp/` beside the database when there is one (the data directory's, emptied at
+/// every start, on the same filesystem so the WAL can be linked), else, or when one can't be
+/// made there (a read-only or full `tmp/`), in the system's.
 struct Scratch {
     dir: PathBuf,
 }
@@ -252,17 +253,19 @@ struct Scratch {
 impl Scratch {
     fn new(db: &Path) -> Result<Self> {
         use std::os::unix::fs::DirBuilderExt;
-        let beside = db.parent().map(|p| p.join("tmp"));
-        let base = match beside {
-            Some(p) if std::fs::metadata(&p).is_ok_and(|m| m.is_dir()) => p,
-            _ => std::env::temp_dir(),
-        };
-        let dir = base.join(format!(".db-check-{}", crate::util::random_hex(8)));
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&dir)
-            .with_context(|| format!("create {}", dir.display()))?;
-        Ok(Self { dir })
+        let beside = db
+            .parent()
+            .map(|p| p.join("tmp"))
+            .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_dir()));
+        let mut last = None;
+        for base in beside.into_iter().chain([std::env::temp_dir()]) {
+            let dir = base.join(format!(".db-check-{}", crate::util::random_hex(8)));
+            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => return Ok(Self { dir }),
+                Err(e) => last = Some(anyhow::Error::from(e).context(format!("create {}", dir.display()))),
+            }
+        }
+        Err(last.unwrap_or_else(|| anyhow::anyhow!("no scratch directory")))
     }
 }
 
