@@ -4272,7 +4272,7 @@ describe("device identity naming vs protection supplier and default-fallback rea
     await waitFor(
       () => {
         const impact = document.querySelector("[data-slot=impact]");
-        expect(impact).toHaveTextContent("of 2 seen devices (1 on all observed addresses; 1 on some MAC addresses only)");
+        expect(impact).toHaveTextContent("of 2 seen devices (1 on all observed addresses; 1 on some MACs and observed addresses only)");
       },
       T,
     );
