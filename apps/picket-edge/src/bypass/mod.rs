@@ -117,6 +117,15 @@ pub struct Bypass {
     #[cfg(feature = "testkit")]
     #[doc(hidden)]
     pub events_handled: std::sync::atomic::AtomicU64,
+    /// Replays that found the allow changes' turn taken and waited for it (tests).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub replays_waiting: std::sync::atomic::AtomicU64,
+    /// Replays that, once they had the turn, found the clock unsynchronised and were kept
+    /// (tests).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub replays_deferred: std::sync::atomic::AtomicU64,
     /// The re-checks' checkpoints, for tests ([`RecheckMarks`]).
     #[cfg(feature = "testkit")]
     #[doc(hidden)]
@@ -575,6 +584,10 @@ impl Bypass {
             skipped: AtomicBool::new(false),
             #[cfg(feature = "testkit")]
             events_handled: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "testkit")]
+            replays_waiting: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "testkit")]
+            replays_deferred: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "testkit")]
             recheck_marks: Mutex::new(RecheckMarks::default()),
             #[cfg(feature = "testkit")]
@@ -1490,12 +1503,18 @@ impl Bypass {
         #[cfg(feature = "testkit")]
         {
             let id = {
-                let mut m = self.recheck_marks.lock().unwrap_or_else(|p| p.into_inner());
+                let mut m = self
+                    .recheck_marks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 m.started += 1;
                 m.started
             };
             self.recheck_in_turn(edge, scope, id).await;
-            let mut m = self.recheck_marks.lock().unwrap_or_else(|p| p.into_inner());
+            let mut m = self
+                .recheck_marks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             m.ended += 1;
             RecheckMarks::keep(&mut m.ended_ids, id);
         }
@@ -1515,7 +1534,10 @@ impl Bypass {
             let p = lock.as_mut().poll(cx);
             if p.is_pending() && !marked {
                 marked = true;
-                let mut m = self.recheck_marks.lock().unwrap_or_else(|p| p.into_inner());
+                let mut m = self
+                    .recheck_marks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 RecheckMarks::keep(&mut m.queued_ids, id);
             }
             p
@@ -1538,178 +1560,184 @@ impl Bypass {
         // The clock and the config as they stand once the re-check has its turn (#134): it can
         // wait behind a change that waits for the helper.
         let _g = self.recheck_turn(id).await;
-        // README §2 Clocks: expiries are wall-clock times. Remembered, so the task that follows
-        // the clock runs a full re-check once it syncs.
-        if !edge.clock.synced() {
-            self.skipped.store(true, Ordering::SeqCst);
-            // Synced in between: the clock task may have looked before the flag was set. Both
-            // flags are SeqCst ([`Clock::synced`]), so either this load sees the sync or that
-            // task's swap sees `skipped`.
-            if !edge.clock.synced() {
-                return;
-            }
+        if !self.recheck_clock(edge) {
+            return;
         }
         // One activated while it waited governs, not one it replaced.
         let Some(rt) = edge.active().dns.clone() else {
             return;
         };
         let now = self.now();
-        let mut revoke: Vec<StoredAllow> = Vec::new();
-        // Changed allows: shortened (logged `changed`, `via: config`) or expanded to the
-        // device's new addresses (no record: `allow` records carry no addresses), or both.
-        let mut changes: Vec<(StoredAllow, Option<AllowAction>)> = Vec::new();
-        // Keys this re-check granted to new addresses, with the device each was granted to (put
-        // back if nothing records them). A catch-up re-checks every device's allows.
-        let mut granted: DeviceKeys = Vec::new();
-        // What each of those grants staged, in order: put back if the write fails.
-        let mut stagings: Vec<Granted> = Vec::new();
+        let mut rc = Recheck::default();
         for a in edge.allows.list() {
             if only.is_some_and(|d| d != a.device) || a.expires_at <= now {
                 continue;
             }
-            let (key, mac) = match crate::neighbours::parse_mac(&a.device) {
-                Some(m) => (DeviceKey::Mac(m), Some(m)),
-                None => match a.device.parse::<IpAddr>() {
-                    Ok(ip) => (DeviceKey::Addr(ip), None),
-                    Err(_) => (DeviceKey::Client(a.device.as_str().into()), None),
-                },
-            };
-            let src = a.source_addr.parse::<IpAddr>().ok();
-            // The device's addresses now (edge.md §12): for a MAC, those it holds in the
-            // neighbour table. The address the allow was made from is never added back: once it
-            // moved to another device it is that device's (edge-firewall.md §1), and listing it
-            // again would hand that device this one's allow.
-            // One snapshot of the table for this allow: its governing profiles, the addresses it
-            // keeps and the ones it adds all come from it, so they agree (a move after it is
-            // caught by each grant's own ownership check).
-            let snap = edge.neighbours.snapshot();
-            let current: Vec<IpAddr> = match mac {
-                Some(m) => snap
-                    .by_mac
-                    .get(&m)
-                    .map(|s| s.iter().copied().collect())
-                    .unwrap_or_default(),
-                None => src.into_iter().collect(),
-            };
-            // Governing profiles from those; with none known (aged out of the neighbour table),
-            // from the addresses the allow still lists, else its source address.
-            let listed: Vec<IpAddr> = a.addresses.iter().filter_map(|x| x.parse().ok()).collect();
-            let gov_addrs: Vec<IpAddr> = if !current.is_empty() {
-                current.clone()
-            } else if !listed.is_empty() {
-                listed
-            } else {
-                src.into_iter().collect()
-            };
-            let gov = governing(&rt, &key, &gov_addrs);
-            let mut profs: Vec<Arc<ProfileRt>> = gov.unwrap_or_default();
-            let mut ok = !profs.is_empty();
-            if a.kind == AllowKind::Dns
-                && let Some(p) = &a.profile
-            {
-                match rt.profile(p) {
-                    Some(pr) => {
-                        if !profs.iter().any(|x| x.id == pr.id) {
-                            profs.push(Arc::clone(pr));
-                        }
-                    }
-                    None => ok = false,
-                }
-            }
-            let refs: Vec<&ProfileRt> = profs.iter().map(|p| &**p).collect();
-            match (ok, limits(&refs, a.kind)) {
-                (true, Some(l)) => {
-                    let mut n = a.clone();
-                    let mut expanded = false;
-                    let max_end = ends_by(now, l.max_duration);
-                    let shortened = a.expires_at > max_end;
-                    if shortened {
-                        n.expires_at = max_end;
-                    }
-                    // In a device or catch-up re-check, an IP allow also covers the device's
-                    // current addresses, shortened or not (edge.md §12: both apply at once).
-                    // Addresses another device holds now stop being listed (the firewall deletes
-                    // their entries as the address moves); only the device's current addresses
-                    // are added, each once its entries are granted, with the allow's (possibly
-                    // shortened) expiry.
-                    if a.kind == AllowKind::Ip
-                        && expand
-                        && let Some(m) = mac
-                    {
-                        drop_others_addresses(edge, &mut n, &m, &snap);
-                        if let Ok(ip) = n.target.parse::<IpAddr>().map(|i| i.to_canonical()) {
-                            // A listed address whose entry the device no longer holds is granted
-                            // again: its entry was taken while the address was another device's,
-                            // and a write that would have stopped listing it failed.
-                            let in_use = edge.fw.needed();
-                            let lacks = |x: &IpAddr| {
-                                let k = FwKey {
-                                    set: SetId::pair(ip.is_ipv4()),
-                                    src: Some(x.to_canonical()),
-                                    dst: ip,
-                                };
-                                in_use && !edge.fw.holds_allow(&n.device, &k)
-                            };
-                            let added: Vec<IpAddr> = current
-                                .iter()
-                                .filter(|x| {
-                                    x.is_ipv4() == ip.is_ipv4()
-                                        && (!n.addresses.contains(&x.to_string()) || lacks(x))
-                                })
-                                .copied()
-                                .collect();
-                            // Each grant's time left is reckoned as it is made, not at the start
-                            // of the re-check (earlier grants waited for the helper), and none is
-                            // made for an allow that has ended meanwhile.
-                            let expires_at = n.expires_at;
-                            if !added.is_empty() {
-                                // One grant per address, all at once: an address that changes
-                                // owner before its grant is refused alone, and the device's other
-                                // new addresses are still covered (a grant is all or nothing),
-                                // within one wait for the helper's acks.
-                                let device = n.device.as_str();
-                                let results =
-                                    futures_util::future::join_all(added.iter().map(|&x| async move {
-                                        let grant = match secs_left(expires_at, self.now()) {
-                                            Some(secs) => edge.fw.grant_staged(device, &[x], ip, secs).await,
-                                            None => {
-                                                Err("its end came before the firewall could take it"
-                                                    .to_owned())
-                                            }
-                                        };
-                                        (x, grant)
-                                    }))
-                                    .await;
-                                for (x, r) in results {
-                                    match r {
-                                        Ok(g) => {
-                                            granted.extend(g.keys().iter().map(|k| (n.device.clone(), *k)));
-                                            stagings.push(g);
-                                            if !n.addresses.contains(&x.to_string()) {
-                                                n.addresses.push(x.to_string());
-                                            }
-                                            expanded = true;
-                                        }
-                                        Err(e) => {
-                                            tracing::debug!("allow {}: not expanded to {x}: {e}", n.allow_id)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if shortened {
-                        changes.push((n, Some(AllowAction::Changed)));
-                    } else if expanded || n.addresses != a.addresses {
-                        changes.push((n, None));
-                    }
-                }
-                _ => revoke.push(a),
-            }
+            self.recheck_allow(edge, &rt, a, now, expand, &mut rc).await;
         }
-        if revoke.is_empty() && changes.is_empty() {
+        if rc.revoke.is_empty() && rc.changes.is_empty() {
             return;
         }
+        self.commit_recheck(edge, rc).await;
+    }
+
+    /// Whether a re-check may run on the clock (README §2 Clocks: expiries are wall-clock
+    /// times). When it may not, that is remembered, so the task that follows the clock runs a full
+    /// re-check once it syncs.
+    fn recheck_clock(&self, edge: &Edge) -> bool {
+        if edge.clock.synced() {
+            return true;
+        }
+        self.skipped.store(true, Ordering::SeqCst);
+        // Synced in between: the clock task may have looked before the flag was set. Both flags
+        // are SeqCst ([`Clock::synced`]), so either this load sees the sync or that task's swap
+        // sees `skipped`.
+        edge.clock.synced()
+    }
+
+    /// Checks one stored allow `a` against the active config `rt` (edge.md §12), noting in `rc`
+    /// whether it is revoked, shortened, or (`expand`, an IP allow of a device known by its MAC)
+    /// expanded to the device's current addresses.
+    async fn recheck_allow(
+        &self,
+        edge: &Edge,
+        rt: &DnsRuntime,
+        a: StoredAllow,
+        now: Timestamp,
+        expand: bool,
+        rc: &mut Recheck,
+    ) {
+        let (key, mac) = match crate::neighbours::parse_mac(&a.device) {
+            Some(m) => (DeviceKey::Mac(m), Some(m)),
+            None => match a.device.parse::<IpAddr>() {
+                Ok(ip) => (DeviceKey::Addr(ip), None),
+                Err(_) => (DeviceKey::Client(a.device.as_str().into()), None),
+            },
+        };
+        // The device's addresses now (edge.md §12): for a MAC, those it holds in the neighbour
+        // table. The address the allow was made from is never added back: once it moved to
+        // another device it is that device's (edge-firewall.md §1), and listing it again would
+        // hand that device this one's allow.
+        // One snapshot of the table for this allow: its governing profiles, the addresses it
+        // keeps and the ones it adds all come from it, so they agree (a move after it is caught by
+        // each grant's own ownership check).
+        let snap = edge.neighbours.snapshot();
+        let src = a.source_addr.parse::<IpAddr>().ok();
+        let current: Vec<IpAddr> = match mac {
+            Some(m) => snap
+                .by_mac
+                .get(&m)
+                .map(|s| s.iter().copied().collect())
+                .unwrap_or_default(),
+            None => src.into_iter().collect(),
+        };
+        let Some(l) = allow_limits(rt, &a, &key, &current, src) else {
+            rc.revoke.push(a);
+            return;
+        };
+        let mut n = a.clone();
+        let max_end = ends_by(now, l.max_duration);
+        let shortened = a.expires_at > max_end;
+        if shortened {
+            n.expires_at = max_end;
+        }
+        // In a device or catch-up re-check, an IP allow also covers the device's current
+        // addresses, shortened or not (edge.md §12: both apply at once). Addresses another device
+        // holds now stop being listed (the firewall deletes their entries as the address moves);
+        // only the device's current addresses are added, each once its entries are granted, with
+        // the allow's (possibly shortened) expiry.
+        let expanded = match mac {
+            Some(m) if a.kind == AllowKind::Ip && expand => {
+                self.expand_allow(edge, &mut n, &m, &current, &snap, rc).await
+            }
+            _ => false,
+        };
+        if shortened {
+            rc.changes.push((n, Some(AllowAction::Changed)));
+        } else if expanded || n.addresses != a.addresses {
+            rc.changes.push((n, None));
+        }
+    }
+
+    /// Expands the IP allow `n` of the device `m` to its `current` addresses (`snap`, the table
+    /// they come from): one grant per address it doesn't list or whose entry the device no longer
+    /// holds, each noted in `rc`, and each address granted listed. Whether any was.
+    async fn expand_allow(
+        &self,
+        edge: &Edge,
+        n: &mut StoredAllow,
+        m: &crate::neighbours::Mac,
+        current: &[IpAddr],
+        snap: &crate::neighbours::NeighbourMap,
+        rc: &mut Recheck,
+    ) -> bool {
+        drop_others_addresses(edge, n, m, snap);
+        let Ok(ip) = n.target.parse::<IpAddr>().map(|i| i.to_canonical()) else {
+            return false;
+        };
+        // A listed address whose entry the device no longer holds is granted again: its entry
+        // was taken while the address was another device's, and a write that would have stopped
+        // listing it failed.
+        let in_use = edge.fw.needed();
+        let lacks = |x: &IpAddr| {
+            let k = FwKey {
+                set: SetId::pair(ip.is_ipv4()),
+                src: Some(x.to_canonical()),
+                dst: ip,
+            };
+            in_use && !edge.fw.holds_allow(&n.device, &k)
+        };
+        let added: Vec<IpAddr> = current
+            .iter()
+            .filter(|x| x.is_ipv4() == ip.is_ipv4() && (!n.addresses.contains(&x.to_string()) || lacks(x)))
+            .copied()
+            .collect();
+        if added.is_empty() {
+            return false;
+        }
+        // One grant per address, all at once: an address that changes owner before its grant is
+        // refused alone, and the device's other new addresses are still covered (a grant is all
+        // or nothing), within one wait for the helper's acks. Each grant's time left is reckoned
+        // as it is made, not at the start of the re-check (earlier grants waited for the helper),
+        // and none is made for an allow that has ended meanwhile.
+        let (device, expires_at) = (n.device.as_str(), n.expires_at);
+        let results = futures_util::future::join_all(added.iter().map(|&x| async move {
+            let grant = match secs_left(expires_at, self.now()) {
+                Some(secs) => edge.fw.grant_staged(device, &[x], ip, secs).await,
+                None => Err("its end came before the firewall could take it".to_owned()),
+            };
+            (x, grant)
+        }))
+        .await;
+        let mut expanded = false;
+        for (x, r) in results {
+            let g = match r {
+                Ok(g) => g,
+                Err(e) => {
+                    tracing::debug!("allow {}: not expanded to {x}: {e}", n.allow_id);
+                    continue;
+                }
+            };
+            rc.granted.extend(g.keys().iter().map(|k| (n.device.clone(), *k)));
+            rc.stagings.push(g);
+            if !n.addresses.contains(&x.to_string()) {
+                n.addresses.push(x.to_string());
+            }
+            expanded = true;
+        }
+        expanded
+    }
+
+    /// Writes what a re-check found (`rc`), and sets the firewall to it: the keys of revoked and
+    /// shortened allows, and the keys expansions granted, take what stands after the write; if
+    /// it fails, each key an expansion granted goes back to what it held before.
+    async fn commit_recheck(&self, edge: &Edge, rc: Recheck) {
+        let Recheck {
+            revoke,
+            mut changes,
+            granted,
+            stagings,
+        } = rc;
         // An address that moved while grants were awaited isn't listed again (the firewall took
         // it off the stored allow as it moved), and a key just granted to it goes again, so its
         // new owner doesn't get this device's allow (edge-firewall.md §1).
@@ -1782,8 +1810,17 @@ impl Bypass {
     /// times (README §2 Clocks): with the clock unsynchronised once the turn comes, it doesn't run
     /// (false), to be run once the clock syncs.
     async fn replay_in_turn(&self, edge: &Edge) -> bool {
-        let _g = self.ops.lock().await;
+        let _g = match self.ops.try_lock() {
+            Ok(g) => g,
+            Err(_) => {
+                #[cfg(feature = "testkit")]
+                self.replays_waiting.fetch_add(1, Ordering::SeqCst);
+                self.ops.lock().await
+            }
+        };
         if !edge.clock.synced() {
+            #[cfg(feature = "testkit")]
+            self.replays_deferred.fetch_add(1, Ordering::SeqCst);
             return false;
         }
         edge.fw.replay();
@@ -1893,6 +1930,55 @@ fn drop_others_addresses(
 
 /// Keys, each with the device (its allow's `device`) it was granted to.
 type DeviceKeys = Vec<(String, FwKey)>;
+
+/// What a re-check found ([`Bypass::recheck_allow`]): allows to revoke; changed allows, shortened
+/// (logged `changed`, `via: config`) or expanded to the device's new addresses (no record:
+/// `allow` records carry no addresses), or both; the keys expansions granted, with the device
+/// each was granted to (put back if nothing records them; a catch-up re-checks every device's
+/// allows); and what each of those grants staged, in order (put back if the write fails).
+#[derive(Default)]
+struct Recheck {
+    revoke: Vec<StoredAllow>,
+    changes: Vec<(StoredAllow, Option<AllowAction>)>,
+    granted: DeviceKeys,
+    stagings: Vec<Granted>,
+}
+
+/// The limits the active config `rt` puts on the stored allow `a` of the device `key` (edge.md
+/// §12), or none when nothing permits it any more. Its governing profiles are those of the
+/// device's `current` addresses; with none known (aged out of the neighbour table), of the
+/// addresses the allow still lists, else of its source address `src`. A DNS allow's own profile
+/// counts too, and one gone from the config ends it.
+fn allow_limits(
+    rt: &DnsRuntime,
+    a: &StoredAllow,
+    key: &DeviceKey,
+    current: &[IpAddr],
+    src: Option<IpAddr>,
+) -> Option<Limits> {
+    let listed: Vec<IpAddr> = a.addresses.iter().filter_map(|x| x.parse().ok()).collect();
+    let gov_addrs: Vec<IpAddr> = if !current.is_empty() {
+        current.to_vec()
+    } else if !listed.is_empty() {
+        listed
+    } else {
+        src.into_iter().collect()
+    };
+    let mut profs: Vec<Arc<ProfileRt>> = governing(rt, key, &gov_addrs).unwrap_or_default();
+    if profs.is_empty() {
+        return None;
+    }
+    if a.kind == AllowKind::Dns
+        && let Some(p) = &a.profile
+    {
+        let pr = rt.profile(p)?;
+        if !profs.iter().any(|x| x.id == pr.id) {
+            profs.push(Arc::clone(pr));
+        }
+    }
+    let refs: Vec<&ProfileRt> = profs.iter().map(|p| &**p).collect();
+    limits(&refs, a.kind)
+}
 
 /// [`settle_allow_keys`] for keys of several devices, each with its device.
 fn settle_each(fw: &FwClient, keys: &[(String, FwKey)], standing: &[StoredAllow], now: Timestamp) {

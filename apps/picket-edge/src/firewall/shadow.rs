@@ -171,6 +171,11 @@ pub struct Shadow {
     allow_marks: HashMap<FwKey, u64>,
     /// The last mark given out.
     last_mark: u64,
+    /// Per key whose allow is still what a grant made on its own wrote ([`Shadow::finish_standalone`]):
+    /// that grant's mark. A change staged on top of it that is undone puts it back, as it puts
+    /// back an earlier stage still in progress. Any other write of the key's allow, its removal
+    /// included, takes it off; only keys the map holds have one.
+    standalone: HashMap<FwKey, u64>,
     /// The marks of staged writes whose change hasn't finished with them yet
     /// ([`Shadow::end_stage`]), at most [`MAX_ACTIVE_STAGES`]: a grant that would stage past it
     /// is refused ([`Shadow::stage_room`]), and none in progress is dropped.
@@ -385,6 +390,7 @@ impl Shadow {
                     e.allow_exp = a;
                     e.allow_owner = (a > 0).then_some(owner);
                     self.allow_marks.remove(&k);
+                    self.standalone.remove(&k);
                 }
                 e.changed = stamp(now);
                 let prev_owner = e.owner;
@@ -437,6 +443,7 @@ impl Shadow {
             e.allow_owner = allow_owner.filter(|_| allow_exp > 0);
             e.changed = stamp(now);
             self.allow_marks.remove(k);
+            self.standalone.remove(k);
         }
     }
 
@@ -453,7 +460,12 @@ impl Shadow {
     /// write), and returns the write's mark: the key holds it until another write of its allow
     /// ([`Self::allow_mark`]) or the change finishes with it ([`Self::end_stage`]).
     pub fn stage_allow(&mut self, k: FwKey, allow_exp: u64, owner: u64, now: u64) -> u64 {
+        // A grant on its own the stage sits on top of stays known, to come back if it is undone.
+        let standalone = self.standalone.get(&k).copied();
         self.upsert(k, 0, Some(allow_exp), owner, now);
+        if let Some(m) = standalone {
+            self.standalone.insert(k, m);
+        }
         self.last_mark += 1;
         self.allow_marks.insert(k, self.last_mark);
         // Within the bound a grant checked for ([`Self::stage_room`]); past it (never, then), the
@@ -492,6 +504,22 @@ impl Shadow {
     /// The mark of the staged write `k`'s allow still is, if it is one ([`Self::stage_allow`]).
     pub fn allow_mark(&self, k: &FwKey) -> Option<u64> {
         self.allow_marks.get(k).copied()
+    }
+
+    /// A grant made on its own is done with the write it staged on `k` (`mark`): no longer in
+    /// progress, and, where it is still the key's allow, a write that stands
+    /// ([`Self::standalone_mark`]), keeping its mark.
+    pub fn finish_standalone(&mut self, k: &FwKey, mark: u64) {
+        self.active_stages.remove(&mark);
+        if self.allow_marks.get(k) == Some(&mark) {
+            self.standalone.insert(*k, mark);
+        }
+    }
+
+    /// The mark of the grant made on its own whose write `k`'s allow still is, or that a stage
+    /// in progress sits on top of ([`Self::finish_standalone`]).
+    pub fn standalone_mark(&self, k: &FwKey) -> Option<u64> {
+        self.standalone.get(k).copied()
     }
 
     /// A change is done with the write it staged on `k` (`mark`), whether or not it is still
@@ -592,6 +620,7 @@ impl Shadow {
     fn drop_entry(&mut self, k: &FwKey) -> Option<Entry> {
         let e = self.map.remove(k)?;
         self.allow_marks.remove(k);
+        self.standalone.remove(k);
         if let Some(src) = k.src
             && let Some(keys) = self.by_src.get_mut(&src)
         {

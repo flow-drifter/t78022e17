@@ -1252,6 +1252,21 @@ struct AckGate {
     path: PathBuf,
     hold: tokio::sync::watch::Sender<bool>,
     held: Arc<std::sync::atomic::AtomicUsize>,
+    /// Every `ensure` entry the edge sent, in order: (destination, timeout).
+    sent: Arc<std::sync::Mutex<Vec<(String, u32)>>>,
+}
+
+impl AckGate {
+    /// The timeouts of the `ensure` entries sent for `dst`, in order.
+    fn sent_for(&self, dst: &str) -> Vec<u32> {
+        self.sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(d, _)| d == dst)
+            .map(|(_, t)| *t)
+            .collect()
+    }
 }
 
 fn ack_gate(upstream: PathBuf, path: PathBuf) -> AckGate {
@@ -1262,14 +1277,24 @@ fn ack_gate(upstream: PathBuf, path: PathBuf) -> AckGate {
     let l = tokio::net::UnixListener::bind(&path).unwrap();
     let (hold, _) = tokio::sync::watch::channel(false);
     let held = Arc::new(AtomicUsize::new(0));
-    let (hold2, held2) = (hold.clone(), Arc::clone(&held));
+    let sent: Arc<std::sync::Mutex<Vec<(String, u32)>>> = Arc::default();
+    let (hold2, held2, sent2) = (hold.clone(), Arc::clone(&held), Arc::clone(&sent));
     tokio::spawn(async move {
         while let Ok((sock, _)) = l.accept().await {
             let up = tokio::net::UnixStream::connect(&upstream).await.unwrap();
             let (mut csink, mut cstream) = Framed::new(sock, LengthDelimitedCodec::new()).split();
             let (mut usink, mut ustream) = Framed::new(up, LengthDelimitedCodec::new()).split();
+            let sent = Arc::clone(&sent2);
             tokio::spawn(async move {
                 while let Some(Ok(b)) = cstream.next().await {
+                    if let Ok(f) = serde_json::from_slice::<Frame>(&b)
+                        && f.kind == kind::ENSURE
+                        && let Ok(r) = f.parse_data::<picket_api::helper::EnsureRequest>()
+                    {
+                        sent.lock()
+                            .unwrap()
+                            .extend(r.entries.iter().map(|e| (e.dst.to_string(), e.timeout_s)));
+                    }
                     if usink.send(b.freeze()).await.is_err() {
                         return;
                     }
@@ -1310,7 +1335,12 @@ fn ack_gate(upstream: PathBuf, path: PathBuf) -> AckGate {
             });
         }
     });
-    AckGate { path, hold, held }
+    AckGate {
+        path,
+        hold,
+        held,
+        sent,
+    }
 }
 
 /// What [`refuse_gate`] does with a frame the edge sends the helper.
@@ -2269,10 +2299,22 @@ async fn a_recheck_gives_a_shared_absent_key_the_latest_end() {
     let edge = Arc::clone(&e.r.edge);
     assert!(wait_until(T, || edge.fw.state.load().connected).await);
     let a = [0x02, 0, 0, 0, 0, 0x0a];
+    // The fixture's own address event, handled while the store is still empty: no re-check it
+    // causes can grant a key before the one this test runs.
+    let handled = || {
+        edge.bypass
+            .events_handled
+            .load(std::sync::atomic::Ordering::SeqCst)
+    };
+    let before = handled();
     edge.neighbours.apply(&[Change::Upsert {
         ip: loopback(),
         mac: a,
     }]);
+    assert!(
+        wait_until(T, || handled() > before).await,
+        "the event's re-check ran"
+    );
     let dev = format_mac(&a);
     let timeout_of = |target: &str| {
         h.members("picket4")
@@ -2357,7 +2399,13 @@ async fn the_stored_allows_replay_waits_for_a_change_in_progress() {
             let req = e.ext("PATCH", Some(body));
             let ask = async {
                 assert!(wait_until(T, || gate.held.load(Ordering::SeqCst) > 0).await);
+                let waiting = edge.bypass.replays_waiting.load(Ordering::SeqCst);
                 edge.fw.request_replay();
+                // The replay has reached the turn the change holds, and waits for it.
+                assert!(
+                    wait_until(T, || edge.bypass.replays_waiting.load(Ordering::SeqCst) > waiting).await,
+                    "the replay never reached the turn"
+                );
                 assert!(
                     !wait_until(Duration::from_millis(500), || replays() > before).await,
                     "a replay ran inside the change"
@@ -2634,18 +2682,23 @@ async fn a_landed_change_keeps_the_devices_longer_claim_on_a_granted_key() {
 }
 
 /// A re-check's expansion to an address its device gained reckons each grant's time left when
-/// the grant is made (#134): 30 s on (the fake clock), an allow's new address gets what is left
-/// of it then; an allow past the config's `max_duration` is shortened to it, from then, and its
-/// new address gets that; an allow whose end has come by then gets none.
+/// the grant is made (#134), not when the re-check began: with the first allow's grant waiting
+/// for its ack while the (fake) clock moves on 30 s, the next allow's grant, shortened to the
+/// config's `max_duration` at the re-check's start, goes out with what is left of that then;
+/// an allow whose end came meanwhile gets none. Once written, each key has what is left of its
+/// allow.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rechecks_expansion_reckons_each_grant_when_it_is_made() {
     use picket_edge::neighbours::Change;
     use std::sync::atomic::Ordering;
     let h = helperkit::start();
+    let d = dirs();
+    std::fs::create_dir_all(&d.run).unwrap();
+    let gate = ack_gate(h.path.clone(), d.run.join("gate.sock"));
     let e = env(
         json!({"self_service": true, "max_duration": "10m", "ips": true}),
         enforce_lo(),
-        Some(h.path.clone()),
+        Some(gate.path.clone()),
     )
     .await;
     let edge = Arc::clone(&e.r.edge);
@@ -2653,7 +2706,13 @@ async fn a_rechecks_expansion_reckons_each_grant_when_it_is_made() {
     assert!(wait_until(T, || edge.fw.replays_done.load(Ordering::SeqCst) >= 1).await);
     let a = [0x02, 0, 0, 0, 0, 0x0a];
     let (x, y): (IpAddr, IpAddr) = ("127.0.0.1".parse().unwrap(), "127.0.0.2".parse().unwrap());
+    let handled = || edge.bypass.events_handled.load(Ordering::SeqCst);
+    let before = handled();
     edge.neighbours.apply(&[Change::Upsert { ip: x, mac: a }]);
+    assert!(
+        wait_until(T, || handled() > before).await,
+        "the event's re-check ran"
+    );
     let on_y = |target: &str| {
         h.members("picket4")
             .into_iter()
@@ -2671,8 +2730,17 @@ async fn a_rechecks_expansion_reckons_each_grant_when_it_is_made() {
         edge.allows.upsert(s.clone()).unwrap();
         stored.push(s);
     }
-    edge.bypass.clock_skew_s.store(30, Ordering::SeqCst);
+    // The first allow's grants wait for their acks while the clock moves on.
+    gate.held.store(0, Ordering::SeqCst);
+    gate.hold.send_replace(true);
     edge.neighbours.apply(&[Change::Upsert { ip: y, mac: a }]);
+    assert!(wait_until(T, || gate.held.load(Ordering::SeqCst) > 0).await);
+    assert!(
+        gate.sent_for("203.0.113.92").is_empty(),
+        "the next allow's grant waits"
+    );
+    edge.bypass.clock_skew_s.store(30, Ordering::SeqCst);
+    gate.hold.send_replace(false);
     assert!(
         wait_until(T, || on_y("203.0.113.91").is_some()
             && on_y("203.0.113.92").is_some())
@@ -2680,10 +2748,27 @@ async fn a_rechecks_expansion_reckons_each_grant_when_it_is_made() {
         "{:?}",
         h.members("picket4")
     );
-    let (plain, long) = (on_y("203.0.113.91").unwrap(), on_y("203.0.113.92").unwrap());
-    assert!((440..=470).contains(&plain), "what is left 30 s on: {plain}");
-    assert!((570..=600).contains(&long), "max_duration from then: {long}");
-    assert_eq!(on_y("203.0.113.93"), None, "ended by then");
+    let (first, next) = (gate.sent_for("203.0.113.91"), gate.sent_for("203.0.113.92"));
+    assert!(
+        first.first().is_some_and(|t| (470..=500).contains(t)),
+        "made at the start: {first:?}"
+    );
+    assert!(
+        next.first().is_some_and(|t| (540..=570).contains(t)),
+        "made 30 s on: {next:?}"
+    );
+    assert!(gate.sent_for("203.0.113.93").is_empty(), "ended by then");
+    // Written and settled: what is left of each allow 30 s on.
+    let near = |t: Option<u32>, hi: u32| t.is_some_and(|t| t <= hi && t + 30 >= hi);
+    assert!(
+        wait_until(T, || near(on_y("203.0.113.91"), 470)
+            && near(on_y("203.0.113.92"), 570))
+        .await,
+        "{:?} {:?}",
+        on_y("203.0.113.91"),
+        on_y("203.0.113.92")
+    );
+    assert_eq!(on_y("203.0.113.93"), None);
     let listed = |id: &str| {
         edge.allows
             .list()
@@ -2798,15 +2883,27 @@ async fn a_replay_waits_for_the_clock_when_its_turn_comes() {
     assert!(wait_until(T, || replays() >= 1).await, "no startup replay");
     let before = replays();
     // Asked for while a change has the turn: taken up, and queued for the turn.
+    let (waiting, deferred) = (
+        edge.bypass.replays_waiting.load(Ordering::SeqCst),
+        edge.bypass.replays_deferred.load(Ordering::SeqCst),
+    );
     let turn = edge.bypass.hold_turn().await;
     edge.fw.request_replay();
-    assert!(wait_until(T, || !edge.fw.replay_asked()).await);
+    // The replay waits for the turn; the clock goes unsynchronised before it gets it.
+    assert!(
+        wait_until(T, || edge.bypass.replays_waiting.load(Ordering::SeqCst) > waiting).await,
+        "the replay never reached the turn"
+    );
     edge.clock.set(false);
     drop(turn);
+    // Once it has the turn, it reads the clock and is kept.
     assert!(
-        !wait_until(Duration::from_millis(500), || replays() > before).await,
-        "a replay ran on an unsynchronised clock"
+        wait_until(T, || edge.bypass.replays_deferred.load(Ordering::SeqCst)
+            > deferred)
+        .await,
+        "the replay wasn't kept for the clock"
     );
+    assert_eq!(replays(), before, "a replay ran on an unsynchronised clock");
     // The turn is free again: the replay isn't holding it.
     drop(edge.bypass.hold_turn().await);
     edge.clock.set(true);
@@ -2918,12 +3015,20 @@ async fn a_grant_takes_what_is_left_of_its_allow_when_it_is_made() {
         skew_while_held(300)
     );
     assert_eq!(st, 200, "{v}");
-    // The second grant took what was left when it was made; after the write, each granted key
-    // is settled against what was committed, on the clock then: both have what is left of their
-    // allow.
-    let (first, second) = (timeout_of("203.0.113.21"), timeout_of("203.0.113.22"));
-    assert!(first.is_some_and(|t| (240..=300).contains(&t)), "{first:?}");
-    assert!(second.is_some_and(|t| (240..=300).contains(&t)), "{second:?}");
+    // The second grant took what was left when it was made: its `ensure` went out with it.
+    let sent = gate.sent_for("203.0.113.22");
+    assert!(sent.first().is_some_and(|t| (240..=300).contains(t)), "{sent:?}");
+    // After the write, each granted key is settled against what was committed, on the clock
+    // then: both have what is left of their allow once the helper has the settlement.
+    let left = |t: Option<u32>| t.is_some_and(|t| (240..=300).contains(&t));
+    assert!(
+        wait_until(T, || left(timeout_of("203.0.113.21"))
+            && left(timeout_of("203.0.113.22")))
+        .await,
+        "{:?} {:?}",
+        timeout_of("203.0.113.21"),
+        timeout_of("203.0.113.22")
+    );
     // The second allow's end (100 s) comes while the first grant's ack waits (200 s).
     edge.bypass.clock_skew_s.store(0, Ordering::SeqCst);
     let before = edge.allows.list();

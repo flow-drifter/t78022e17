@@ -420,7 +420,11 @@ impl AllowsStore {
         self.before_end();
         #[cfg(feature = "testkit")]
         {
-            let gate = self.end_gate.lock().unwrap_or_else(|p| p.into_inner()).take();
+            let gate = self
+                .end_gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
             if let Some((begun, release)) = gate {
                 let _begun = begun.send(());
                 let _released = release.recv();
@@ -446,7 +450,11 @@ impl AllowsStore {
     /// Runs what a test put between taking `write` and an end's decision.
     #[cfg(test)]
     fn before_end(&self) {
-        let hook = self.end_hook.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let hook = self
+            .end_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         if let Some(f) = hook {
             f(self);
         }
