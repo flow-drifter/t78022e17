@@ -154,6 +154,23 @@ function isSamePreSaveOk(d: BundleDetail, baseline: BundleBuildBaseline | null, 
   );
 }
 
+function isFreshMatchingOk(
+  d: BundleDetail,
+  unbuilt: boolean,
+  target: FollowTargetCheck,
+  baseline: BundleBuildBaseline | null,
+  fromPreSave: boolean,
+): boolean {
+  if (d.status !== "ok" || d.built_at == null) return false;
+  if (target.targetDefHash === null && unbuilt) return false;
+  if (target.targetRev !== null && !target.revBuilt) return false;
+  return !hasWrongDefinitionHash(d, target.targetDefHash) && !isSamePreSaveOk(d, baseline, fromPreSave);
+}
+
+function pendingEndFollowState(freshMatchingOk: boolean): BuildFollowState | undefined {
+  return freshMatchingOk ? undefined : { waiting: true };
+}
+
 function followStateFromReport(
   report: JobReport | undefined,
   read: number,
@@ -170,21 +187,13 @@ function followStateFromReport(
   // Use WebSocket `end` notifications to trigger and await a post-event status read; judge the
   // actual outcome from refreshed status so a late unrelated `end`/`failed` or `end`/`superseded`
   // never overrides a fresh matching status (or misattributes another build's failure).
-  const freshMatchingOk =
-    d.status === "ok" &&
-    (target.targetDefHash !== null || !unbuilt) &&
-    d.built_at != null &&
-    !hasWrongDefinitionHash(d, target.targetDefHash) &&
-    !isSamePreSaveOk(d, baseline, fromPreSave) &&
-    (target.targetRev === null || target.revBuilt);
-  if (read > 0 && read <= report.seen) return freshMatchingOk ? undefined : { waiting: true };
-  if (report.outcome === "superseded") {
-    return target.targetDefHash === null && target.targetRev === null ? { waiting: true } : undefined;
-  }
-  if (report.outcome !== "failed" || target.targetDefHash !== null || target.targetRev !== null) return undefined;
+  const freshMatchingOk = isFreshMatchingOk(d, unbuilt, target, baseline, fromPreSave);
+  if (read > 0 && read <= report.seen) return pendingEndFollowState(freshMatchingOk);
+  if (target.targetDefHash !== null || target.targetRev !== null) return undefined;
+  if (report.outcome === "superseded") return { waiting: true };
   // Legacy mocks without `effects.build_definitions`: keep WS `end`/`failed` support unless
   // refreshed status already shows a fresh successful build.
-  return freshMatchingOk ? undefined : { waiting: false, failed: true };
+  return report.outcome === "failed" && !freshMatchingOk ? { waiting: false, failed: true } : undefined;
 }
 
 function hasFailureBaselineHashChanged(
