@@ -159,6 +159,9 @@ fn send_encoded_chunk_before<T: Transport>(
     now: &mut dyn FnMut() -> Duration,
     deadline: Option<Duration>,
 ) -> (Vec<Result<(), IpsetError>>, Option<IpsetError>) {
+    if let Err(e) = apply_deadline(io, now, deadline) {
+        return (vec![Err(e.clone()); seqs.len()], Some(e));
+    }
     if let Err(e) = io.send(dgram) {
         return (vec![Err(e.clone()); seqs.len()], Some(e));
     }
@@ -1568,6 +1571,69 @@ mod tests {
             "expired chunk must not be sent after encoding"
         );
         assert_eq!(out, vec![Err(IpsetError::Timeout)]);
+
+        // Part 2: clock advances AFTER `send_and_recv_chunk_before`'s pre-encode deadline check
+        // and encoding, right before `io.send`: `send_encoded_chunk_before` must reject it.
+        let mut io2 = FakeTransport::new();
+        let mut seq2 = 0u32;
+        let reqs2 = [proto::req_del(
+            proto::IPSET_PROTOCOL,
+            "picket-static4",
+            &Elem::net(Ipv4Addr::new(10, 0, 0, 1).into(), 32),
+        )];
+        let mut calls = 0usize;
+        let (out2, fatal2) = send_and_recv_chunk_before(
+            &mut io2,
+            &mut seq2,
+            &reqs2,
+            &mut || {
+                calls += 1;
+                if calls <= 2 {
+                    // Calls 1..=2 happen inside the pre-encode `apply_deadline`.
+                    Duration::from_secs(7)
+                } else {
+                    // Call 3 happens after encoding, immediately before `io.send`.
+                    Duration::from_secs(8)
+                }
+            },
+            Some(deadline),
+        );
+        assert!(
+            io2.sent.is_empty(),
+            "delete chunk must not be sent when clock crosses deadline after encoding"
+        );
+        assert_eq!(out2, vec![Err(IpsetError::Timeout)]);
+        assert_eq!(fatal2, Some(IpsetError::Timeout));
+
+        // Part 3: aged-add path (`add_aged_batch_before`) crossing the deadline after `buf.refresh`
+        // and datagram encoding must also abort in `send_encoded_chunk_before` before `io.send`.
+        let mut io3 = FakeTransport::new();
+        let mut seq3 = 0u32;
+        let entries3 = [("picket-g4", Elem::ip(Ipv4Addr::new(10, 1, 0, 9).into()))];
+        let mut aged_calls = 0usize;
+        let out3 = add_aged_batch_before(
+            &mut io3,
+            &mut seq3,
+            proto::IPSET_PROTOCOL,
+            &entries3,
+            &mut || {
+                aged_calls += 1;
+                // Calls 1..=5 cover `prepare` (2), pre-refresh `apply_deadline` (2), and
+                // `post_timeout` (1); call 6 is the pre-`io.send` check in `send_encoded_chunk_before`.
+                if aged_calls <= 5 {
+                    Duration::from_secs(7)
+                } else {
+                    Duration::from_secs(8)
+                }
+            },
+            Some(deadline),
+            |_idx, _at| Some(30),
+        );
+        assert!(
+            io3.sent.is_empty(),
+            "aged-add chunk must not be sent when clock crosses deadline after refresh/encoding"
+        );
+        assert_eq!(out3, vec![AgedAddResult::Err(IpsetError::Timeout)]);
     }
 
     #[test]

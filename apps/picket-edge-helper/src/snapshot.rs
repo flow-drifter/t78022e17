@@ -307,10 +307,17 @@ impl<B: Backend + ?Sized> Ctx<'_, B> {
                 attempt_start.saturating_add(self.recovery_budget.saturating_sub(self.recovery_spent))
             });
             let mut last_chunk_start: Option<Duration> = None;
+            let mut last_chunk_max_idx: Option<usize> = None;
             let results = self
                 .b
                 .ipset_add_ctl_aged_before(&ops, retry_deadline, &mut |idx, chunk_now| {
-                    last_chunk_start = Some(chunk_now);
+                    // Only advancing into a new chunk updates `last_chunk_start`; post-`set_timeout`
+                    // TTL refreshes re-visit indices `<= last_chunk_max_idx` and must not move the
+                    // recovery clock forward.
+                    if last_chunk_max_idx.is_none_or(|m| idx > m) {
+                        last_chunk_max_idx = Some(idx);
+                        last_chunk_start = Some(chunk_now);
+                    }
                     Self::remaining_secs(mono_start, start, live[idx].2, chunk_now)
                 });
             let attempt_end = self.b.mono();
@@ -1504,5 +1511,171 @@ mod tests {
         let rep2 = restore_with_recovery_budget(&b2, &[sets::PICKET_G4], Duration::from_secs(30)).unwrap();
         assert_eq!(rep2.restored, BATCH);
         assert_eq!(rep2.failed, 0);
+    }
+
+    #[test]
+    fn restore_ttl_refresh_does_not_reset_failed_chunk_recovery_clock() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Wraps `FakeBackend` so chunk 0 (64 entries) succeeds cleanly, and chunk 1 samples TTLs
+        // at `t_chunk_start`, spends 4 s before a post-`set_timeout` TTL refresh on the SAME chunk
+        // indices, then spends 2 s more before failing with `Timeout` (total 6 s). With a 5 s
+        // recovery budget, restore must charge the full 6 s and stop without retrying.
+        struct RefreshingClockBackend {
+            inner: FakeBackend,
+            calls: AtomicUsize,
+        }
+
+        impl Backend for RefreshingClockBackend {
+            fn ipset_header(&self, name: &str) -> Result<Option<crate::ipset::SetHeader>, IpsetError> {
+                self.inner.ipset_header(name)
+            }
+            fn ipset_create(&self, spec: &CreateSpec) -> Result<(), IpsetError> {
+                self.inner.ipset_create(spec)
+            }
+            fn ipset_destroy(&self, name: &str) -> Result<(), IpsetError> {
+                self.inner.ipset_destroy(name)
+            }
+            fn ipset_list_observed(
+                &self,
+                name: &str,
+                sink: &mut dyn FnMut(crate::ipset::Member, Duration),
+            ) -> Result<crate::ipset::SetHeader, IpsetError> {
+                self.inner.ipset_list_observed(name, sink)
+            }
+            fn ipset_list_sets(
+                &self,
+                name: &str,
+                sink: &mut dyn FnMut(crate::ipset::SetMember),
+            ) -> Result<crate::ipset::SetHeader, IpsetError> {
+                self.inner.ipset_list_sets(name, sink)
+            }
+            fn ipset_add_ctl(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>> {
+                self.inner.ipset_add_ctl(ops)
+            }
+            fn ipset_add_ctl_aged(
+                &self,
+                ops: &[AgedAddOp],
+                timeout_at: &mut dyn FnMut(usize, Duration) -> Option<u32>,
+            ) -> Vec<AgedAddResult> {
+                self.ipset_add_ctl_aged_before(ops, None, timeout_at)
+            }
+            fn ipset_add_ctl_aged_before(
+                &self,
+                ops: &[AgedAddOp],
+                _deadline: Option<Duration>,
+                timeout_at: &mut dyn FnMut(usize, Duration) -> Option<u32>,
+            ) -> Vec<AgedAddResult> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                let mut out = vec![AgedAddResult::Skipped; ops.len()];
+                // Chunk 0 (first 64 entries) succeeds at t = 0.
+                let chunk0_end = ops.len().min(64);
+                let t0 = self.inner.mono();
+                for (i, item) in out.iter_mut().enumerate().take(chunk0_end) {
+                    if timeout_at(i, t0).is_some() {
+                        *item = AgedAddResult::Added;
+                    }
+                }
+                if chunk0_end == ops.len() {
+                    return out;
+                }
+                // Chunk 1 starts at t = 0, spends 4 s before TTL refresh (re-invoking `timeout_at`
+                // on the same indices), then spends 2 s more and fails with `Timeout` (total 6 s).
+                let c1_start = self.inner.mono();
+                for i in chunk0_end..ops.len() {
+                    let _ = timeout_at(i, c1_start);
+                }
+                self.inner.advance(Duration::from_secs(4));
+                let refreshed = self.inner.mono();
+                for i in chunk0_end..ops.len() {
+                    let _ = timeout_at(i, refreshed);
+                }
+                self.inner.advance(Duration::from_secs(2));
+                out[chunk0_end..].fill(AgedAddResult::Err(IpsetError::Timeout));
+                out
+            }
+            fn ipset_del_ctl(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>> {
+                self.inner.ipset_del_ctl(ops)
+            }
+            fn ipset_add(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>> {
+                self.inner.ipset_add(ops)
+            }
+            fn ipset_del(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>> {
+                self.inner.ipset_del(ops)
+            }
+            fn ipset_probe(&self) -> Result<(), IpsetError> {
+                self.inner.ipset_probe()
+            }
+            fn save(
+                &self,
+                family: crate::iptables::Family,
+                table: crate::iptables::TableName,
+            ) -> Result<String, crate::iptables::ExecError> {
+                self.inner.save(family, table)
+            }
+            fn restore(
+                &self,
+                family: crate::iptables::Family,
+                text: &str,
+            ) -> Result<(), crate::iptables::ExecError> {
+                self.inner.restore(family, text)
+            }
+            fn addresses(&self) -> Result<Vec<crate::iptables::nat::IfAddr>, crate::iptables::ExecError> {
+                self.inner.addresses()
+            }
+            fn wall_ms(&self) -> i64 {
+                self.inner.wall_ms()
+            }
+            fn mono(&self) -> Duration {
+                self.inner.mono()
+            }
+            fn uptime(&self) -> Option<Duration> {
+                self.inner.uptime()
+            }
+            fn read_file(&self, name: &str, max: u64) -> io::Result<Option<Vec<u8>>> {
+                self.inner.read_file(name, max)
+            }
+            fn open_file(&self, name: &str) -> io::Result<Option<Box<dyn Read + Send>>> {
+                self.inner.open_file(name)
+            }
+            fn write_file(
+                &self,
+                name: &str,
+                write: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<()>,
+            ) -> io::Result<()> {
+                self.inner.write_file(name, write)
+            }
+            fn remove_file(&self, name: &str) -> io::Result<()> {
+                self.inner.remove_file(name)
+            }
+        }
+
+        let inner = FakeBackend::new();
+        make_timed_set(
+            &inner,
+            sets::PICKET_G4,
+            SetType::HashIp,
+            SetFamily::Inet,
+            sets::MAXELEM,
+        );
+        // 80 rows -> chunk 0 (64 rows) succeeds, chunk 1 (16 rows) spends 4 s + TTL refresh + 2 s.
+        let body = format!(
+            r#"{{"set":"picket-g4","entries":[{}]}}"#,
+            g4_entries_json(0, 80, 600).join(",")
+        );
+        write_snap_json(&inner, inner.wall_ms(), &body);
+        inner.st().uptime = Some(Duration::ZERO);
+        let b = RefreshingClockBackend {
+            inner,
+            calls: AtomicUsize::new(0),
+        };
+        let rep = restore_with_recovery_budget(&b, &[sets::PICKET_G4], Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            b.calls.load(Ordering::Relaxed),
+            1,
+            "full 6 s failed chunk duration must exhaust the 5 s recovery budget without retrying"
+        );
+        assert_eq!(rep.restored, 64);
+        assert_eq!(rep.failed, 16);
     }
 }

@@ -3667,8 +3667,9 @@ fn static_sync_fails_closed_on_undecoded_rows_and_retries_cleanly() {
     r.always_reachable = vec!["10.20.0.0/24".into(), "10.21.0.0/24".into()];
     assert!(g.apply(&r).rules_ok);
 
-    // Override `ipset_list` header with `undecoded = 1` while removing `10.21.0.0/24` from config:
-    // helper MUST NOT diff/delete or cache `static_checked` from an incomplete listing.
+    // Override `ipset_list` header with `undecoded = 1` while replacing `10.21.0.0/24` with
+    // `10.22.0.0/24` (keeping the member count at 2): helper MUST NOT diff/delete or cache
+    // `static_checked` from an incomplete listing, so reassert reconciles without a count mismatch.
     let mut hdr = g.b.ipset_header(sets::STATIC4).unwrap().unwrap();
     hdr.undecoded = 1;
     {
@@ -3676,7 +3677,7 @@ fn static_sync_fails_closed_on_undecoded_rows_and_retries_cleanly() {
         st.list_header_override.insert(sets::STATIC4.into(), hdr);
         st.ctl_log = Some(Vec::new());
     }
-    r.always_reachable = vec!["10.20.0.0/24".into()];
+    r.always_reachable = vec!["10.20.0.0/24".into(), "10.22.0.0/24".into()];
     let rep = g.apply(&r);
     assert!(!rep.rules_ok, "{rep:?}");
     assert!(
@@ -3691,11 +3692,12 @@ fn static_sync_fails_closed_on_undecoded_rows_and_retries_cleanly() {
     );
     assert!(g.b.st().ctl_log.take().unwrap().is_empty());
 
-    // Once listing decodes cleanly, the uncached follow-up pass reconciles immediately.
+    // Once listing decodes cleanly, the uncached follow-up pass reconciles immediately despite
+    // equal installed and desired member counts (2 == 2).
     g.b.st().list_header_override.remove(sets::STATIC4);
     let rep2 = g.e.pass(Mode::Reassert);
     assert!(rep2.rules_ok && rep2.pending.is_empty(), "{rep2:?}");
-    assert_eq!(nets(&g.b, sets::STATIC4), ["10.20.0.0/24"]);
+    assert_eq!(nets(&g.b, sets::STATIC4), ["10.20.0.0/24", "10.22.0.0/24"]);
     let _: SetHeader = g.b.ipset_header(sets::STATIC4).unwrap().unwrap();
 }
 
@@ -4228,4 +4230,147 @@ fn static_sync_retains_and_retries_failed_swap_rollback_until_recovered_or_polic
     let members2: std::collections::HashSet<_> =
         g2.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
     assert!(!members2.contains(&net("10.51.0.0/24")));
+}
+
+#[test]
+fn static_sync_retains_swap_on_timeout_avoids_blind_restore_on_unknown_outcome_and_reserves_slot() {
+    use picket_edge_helper::ipset::IpsetError;
+
+    let filler = fill_static4(1);
+
+    // 1. Swap replacement retries BOTH time out -> retain `{old, replacement}` for the next pass.
+    //    On Pass 2, another `Timeout` (unknown outcome!) must NOT blindly restore `old`; only a
+    //    confirmed definitive rejection restores `old`.
+    let mut g = unifi("filter-block-all-reject.rules");
+    let mut r = lan();
+    r.always_reachable = filler.clone();
+    r.always_reachable.push("10.52.0.0/24".into());
+    assert!(g.apply(&r).rules_ok);
+    {
+        let mut st = g.b.st();
+        // Initial add hits full; swap replacement attempt 1 & retry 2 BOTH time out.
+        st.add_ctl_faults.push_back((
+            1,
+            IpsetError::Kernel(picket_edge_helper::ipset::proto::IPSET_ERR_HASH_FULL),
+        ));
+        st.add_ctl_faults.push_back((0, IpsetError::Timeout));
+        st.add_ctl_faults.push_back((0, IpsetError::Timeout));
+    }
+    r.always_reachable = filler.clone();
+    r.always_reachable.push("10.52.0.1/32".into());
+    assert!(!g.apply(&r).rules_ok);
+    let m1: std::collections::HashSet<_> = g.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
+    assert!(!m1.contains(&net("10.52.0.0/24")));
+    assert!(!m1.contains(&net("10.52.0.1/32")));
+
+    // Pass 2: replacement times out again (unknown outcome — may have committed with lost ACK!).
+    // Helper MUST NOT re-add the revoked `10.52.0.0/24` while replacement outcome is unknown.
+    g.b.st().add_ctl_faults.push_back((0, IpsetError::Timeout));
+    let p2 = g.e.pass(Mode::Reassert);
+    assert!(!p2.rules_ok, "{p2:?}");
+    let m2: std::collections::HashSet<_> = g.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
+    assert!(
+        !m2.contains(&net("10.52.0.0/24")),
+        "unknown transport/timeout replacement outcome must not blindly re-add revoked old CIDR"
+    );
+
+    // Pass 3: replacement now gets a CONFIRMED definitive kernel rejection -> helper restores old!
+    g.b.st().add_ctl_faults.push_back((0, IpsetError::Kernel(22)));
+    let p3 = g.e.pass(Mode::Reassert);
+    assert!(!p3.rules_ok, "{p3:?}");
+    let m3: std::collections::HashSet<_> = g.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
+    assert!(
+        m3.contains(&net("10.52.0.0/24")),
+        "confirmed definitive rejection after prior swap timeout must restore retained old CIDR"
+    );
+
+    // 2. Slot reservation: when a pending swap restore holds the only free slot and fails to
+    //    restore on Pass 2, an unrelated addition MUST NOT steal that slot; on Pass 3, once the
+    //    socket recovers, the retained old CIDR restores into the preserved slot.
+    let mut g2 = unifi("filter-block-all-reject.rules");
+    let mut r2 = lan();
+    r2.always_reachable = filler.clone();
+    r2.always_reachable.push("10.54.0.0/24".into());
+    assert!(g2.apply(&r2).rules_ok);
+    {
+        let mut st = g2.b.st();
+        st.add_ctl_faults.push_back((
+            1,
+            IpsetError::Kernel(picket_edge_helper::ipset::proto::IPSET_ERR_HASH_FULL),
+        ));
+        st.add_ctl_faults.push_back((0, IpsetError::Kernel(22)));
+        st.add_ctl_faults.push_back((0, IpsetError::Timeout));
+    }
+    r2.always_reachable = filler.clone();
+    r2.always_reachable.push("10.54.0.1/32".into());
+    assert!(!g2.apply(&r2).rules_ok);
+    assert_eq!(g2.b.members(sets::STATIC4).len(), STATIC_MAX as usize - 1);
+
+    // Pass 2: add unrelated `10.55.0.1/32` while `10.54.0.1/32` is still rejected and `10.54.0.0/24`
+    // restore times out again: `10.55.0.1/32` MUST NOT consume the 1 reserved free slot!
+    {
+        let mut st = g2.b.st();
+        st.add_ctl_faults.push_back((0, IpsetError::Kernel(22)));
+        st.add_ctl_faults.push_back((0, IpsetError::Timeout));
+    }
+    r2.always_reachable = filler.clone();
+    r2.always_reachable.push("10.54.0.1/32".into());
+    r2.always_reachable.push("10.55.0.1/32".into());
+    assert!(!g2.apply(&r2).rules_ok);
+    let m_res: std::collections::HashSet<_> =
+        g2.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
+    assert!(
+        !m_res.contains(&net("10.55.0.1/32")),
+        "unrelated addition must not consume the slot reserved for a pending swap restore"
+    );
+
+    // Pass 3: socket recovers (`10.54.0.1/32` still rejected) -> `10.54.0.0/24` restores into the
+    // preserved slot ahead of unrelated `10.55.0.1/32`.
+    g2.b.st().add_ctl_faults.push_back((0, IpsetError::Kernel(22)));
+    assert!(!g2.e.pass(Mode::Reassert).rules_ok);
+    let m_restored: std::collections::HashSet<_> =
+        g2.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
+    assert!(
+        m_restored.contains(&net("10.54.0.0/24")),
+        "retained old CIDR must restore into its reserved slot once rollback write succeeds"
+    );
+    assert!(!m_restored.contains(&net("10.55.0.1/32")));
+
+    // 3. When the replacement had committed with a lost ACK (present on the next fresh listing),
+    //    pruning discards the pending restore and NEVER re-adds the revoked old CIDR.
+    let mut g3 = unifi("filter-block-all-reject.rules");
+    let mut r3 = lan();
+    r3.always_reachable = filler.clone();
+    r3.always_reachable.push("10.56.0.0/24".into());
+    assert!(g3.apply(&r3).rules_ok);
+    {
+        let mut st = g3.b.st();
+        st.add_ctl_faults.push_back((
+            1,
+            IpsetError::Kernel(picket_edge_helper::ipset::proto::IPSET_ERR_HASH_FULL),
+        ));
+        st.add_ctl_faults.push_back((0, IpsetError::Timeout));
+        st.add_ctl_faults.push_back((0, IpsetError::Timeout));
+    }
+    r3.always_reachable = filler;
+    r3.always_reachable.push("10.56.0.1/32".into());
+    assert!(!g3.apply(&r3).rules_ok);
+    // Simulate the replacement having committed in the kernel before the lost ACK.
+    assert!(
+        g3.b.ipset_add_ctl(&[picket_edge_helper::backend::SetOp {
+            set: sets::STATIC4,
+            elem: net("10.56.0.1/32"),
+            timeout: None,
+        }])[0]
+            .is_ok()
+    );
+    let p_fresh = g3.e.pass(Mode::Reassert);
+    assert!(p_fresh.rules_ok && p_fresh.pending.is_empty(), "{p_fresh:?}");
+    let m_fresh: std::collections::HashSet<_> =
+        g3.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
+    assert!(m_fresh.contains(&net("10.56.0.1/32")));
+    assert!(
+        !m_fresh.contains(&net("10.56.0.0/24")),
+        "fresh listing showing replacement present must drop pending restore without re-adding old CIDR"
+    );
 }

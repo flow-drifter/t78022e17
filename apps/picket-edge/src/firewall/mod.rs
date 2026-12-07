@@ -2102,10 +2102,20 @@ impl FwClient {
         self.complete(op, &OpResult::Unreachable);
     }
 
-    /// Completes an already-expired replay `Ensure` dropped locally before submission: releases
-    /// pending fast-op tracking and its unseeded replay-provenance reservation without touching
-    /// `shadow` (never confirming or settling a newer entry that may have replaced it).
+    /// Completes an already-expired replay `Ensure` dropped locally before submission: removes an
+    /// expired allow-only stub that still carries this op's tag (without confirming or touching
+    /// any live or DNS entry) and releases pending fast-op tracking and replay-provenance state.
     fn complete_skipped_replay(&self, mut op: Op) {
+        if op.tag != 0 {
+            let now = self.now_s();
+            let mut sh = self.shadow();
+            if sh
+                .get(&op.key)
+                .is_some_and(|e| e.dns_exp == 0 && e.allow_exp <= now && e.ext == op.tag)
+            {
+                sh.remove(&op.key);
+            }
+        }
         self.clear_deferred_replay_key(op.key);
         if op.abs_exp.take().is_some() {
             self.finish_unseeded_replay_key(op.key, false);
@@ -4376,13 +4386,12 @@ impl FwClient {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
         self.seeded_sets[set.index()].store(SEED_READY, SeqCst);
-        if SetId::ALL.iter().all(|&s| self.set_seeded(s))
-            && !self.seeded.swap(true, std::sync::atomic::Ordering::Release)
-        {
-            self.seed_done.notify_waiters();
+        if SetId::ALL.iter().all(|&s| self.set_seeded(s)) && !self.seeded.load(Relaxed) {
             if self.helper_grant_ready() {
                 self.bump_helper_ready();
             }
+            self.seeded.store(true, std::sync::atomic::Ordering::Release);
+            self.seed_done.notify_waiters();
         }
     }
 
@@ -4522,6 +4531,17 @@ impl FwClient {
         if k.src.is_some_and(|src| ctx.revoked_srcs.contains(&src)) {
             return SeedRow::DeferRevoke;
         }
+        // Consult replay provenance BEFORE treating an unconfirmed shadow entry as authoritative:
+        // `replay_one_allow` writes an unconfirmed allow-only shadow entry before queuing its op,
+        // so while that replay has not yet been sent (`!prov.may_have_applied`), a dump row for
+        // the same key must defer seeding without revoking the set or deleting a cached DNS row.
+        if let Some(prov) = ctx.replayed_keys.get(&k) {
+            return if prov.may_have_applied || ctx.sh.get(&k).is_some_and(|e| e.dns_exp > 0) {
+                SeedRow::DeferRevoke
+            } else {
+                SeedRow::PendingReplay
+            };
+        }
         // An answer's `ensure` or allow mutation touched this key while the dump was out: keep
         // the shadow map's state, and defer readiness if the entry is expired/unconfirmed/ext.
         if let Some(e) = ctx.sh.get(&k) {
@@ -4529,13 +4549,6 @@ impl FwClient {
                 SeedRow::DeferRevoke
             } else {
                 SeedRow::Adopted
-            };
-        }
-        if let Some(prov) = ctx.replayed_keys.get(&k) {
-            return if prov.may_have_applied {
-                SeedRow::DeferRevoke
-            } else {
-                SeedRow::PendingReplay
             };
         }
         if ctx.pending_keys.contains_key(&k) {
@@ -5097,7 +5110,7 @@ impl FwClient {
         } else {
             let failed = self.seed(c).await?;
             self.start_allow_replay();
-            if self.helper_grant_ready() {
+            if !self.seeded.load(Relaxed) && self.helper_grant_ready() {
                 self.bump_helper_ready();
             }
             unclean.record(failed);
@@ -13286,40 +13299,120 @@ mod tests {
             "revoking deferred allow must not leave a phantom DNS grant behind"
         );
 
-        // Part 2: An unsettled queued replay that is later locally skipped must NOT lock `P4` into
-        // `SEED_REVOKED_UNSEEDED`; once the skipped replay clears provenance, the next dump adopts
-        // the pre-existing cached DNS row for that key.
+        // Part 2: Calling `replay_allows()` (`replay_one_allow`) writes an unconfirmed shadow
+        // entry BEFORE queuing the replay op. While that replay is still pending (`!may_have_applied`),
+        // seeding a dump containing an existing cached DNS row for the same key MUST defer without
+        // revoking `P4` into `SEED_REVOKED_UNSEEDED`; once the queued replay expires and is locally
+        // skipped, the next dump adopts the cached DNS row. Conversely, once provenance indicates
+        // the replay may have applied, seeding MUST revoke (`SEED_REVOKED_UNSEEDED`).
         let (c2, _ctl2) = client_t(&f.path, |t| {
             t.seed_wait = Duration::from_secs(2);
             t.reconnect = (Duration::from_millis(40), Duration::from_millis(80));
         });
+        c2.interfaces
+            .set_with_local_uncertainty(crate::dns::interfaces::Table::default(), false);
+        let src2: IpAddr = "192.168.1.197".parse().unwrap();
+        let mac2 = [0x02, 0, 0, 0, 19, 7];
+        c2.neighbours.replace(&[(src2, mac2)]);
         let k_cached = pkey("192.168.1.197", "8.8.8.8");
-        assert!(c2.try_begin_unseeded_replay_key(k_cached));
-        let mut expired_replay = FwClient::op(OpKind::Ensure, k_cached, 30, None);
-        expired_replay.abs_exp = Some(c2.now_s());
-        expired_replay.pending = Some(c2.track_fast_op(k_cached));
+        let mut stored2 =
+            crate::allows::tests::allow("pending-replay-dns", picket_api::logs::AllowKind::Ip, 10);
+        stored2.device = crate::neighbours::format_mac(&mac2);
+        stored2.target = "8.8.8.8".into();
+        stored2.source_addr = src2.to_string();
+        stored2.addresses = vec![src2.to_string()];
+        c2.allows.upsert(stored2).unwrap();
+
+        assert!(c2.replay_allows());
+        {
+            let sh = c2.shadow();
+            let e = sh
+                .get(&k_cached)
+                .expect("replay_one_allow records unconfirmed shadow entry before queueing");
+            assert_eq!(e.dns_exp, 0);
+            assert!(e.unconfirmed);
+            assert_ne!(e.ext, 0);
+        }
 
         let now_ms2 = c2.now_ms();
         let dump2 = SetDump {
             incarnation: Some(1),
-            entries: vec![(k_cached, KernelExpiry::FiniteMs(now_ms2 + 120_000))],
+            entries: vec![(k_cached, KernelExpiry::FiniteMs(now_ms2 + 300_000))],
         };
         assert!(!c2.seed_entries(SetId::P4, &dump2, c2.repairs(SetId::P4)));
         assert_eq!(
             c2.set_seed_state(SetId::P4),
             SEED_UNSEEDED,
-            "unsettled pending replay must keep P4 eligible for adoption on the next dump"
+            "pending replay's unconfirmed shadow entry must NOT revoke P4 before replay settles"
         );
-        assert!(c2.live_exp(&k_cached).is_none());
 
-        // Dispatch skips the expired replay locally -> next dump adopts the cached DNS row!
-        let filtered = c2.filter_expired_batch(vec![expired_replay]);
+        // Advance clock past the 10 s allow so dispatch skips the queued replay locally, then re-seed:
+        // the cached 300 s DNS row must be adopted cleanly.
+        let queued_op = c2
+            .fast_rx
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .try_recv()
+            .expect("replay_one_allow queued replay op");
+        c2.skew_s.fetch_add(20, Relaxed);
+        let filtered = c2.filter_expired_batch(vec![queued_op]);
         assert!(filtered.is_empty());
-        assert!(c2.seed_entries(SetId::P4, &dump2, c2.repairs(SetId::P4)));
+        let now_ms_after = c2.now_ms();
+        let dump2_after = SetDump {
+            incarnation: Some(1),
+            entries: vec![(k_cached, KernelExpiry::FiniteMs(now_ms_after + 280_000))],
+        };
+        assert!(c2.seed_entries(SetId::P4, &dump2_after, c2.repairs(SetId::P4)));
         assert_eq!(c2.set_seed_state(SetId::P4), SEED_READY);
-        assert!(
-            c2.live_exp(&k_cached).is_some(),
-            "cached DNS row must be adopted after expired replay is locally skipped"
+        {
+            let sh = c2.shadow();
+            let e = sh
+                .get(&k_cached)
+                .expect("cached DNS row must be adopted after pending replay is locally skipped");
+            assert!(
+                e.dns_exp > c2.now_s(),
+                "adopted row must preserve cached DNS expiry"
+            );
+        }
+
+        // Part 3: When replay provenance indicates the replay may have applied, seeding MUST
+        // preserve revocation (`SEED_REVOKED_UNSEEDED`) instead of adopting as DNS.
+        let (c3, _ctl3) = client_t(&f.path, |t| {
+            t.seed_wait = Duration::from_secs(2);
+            t.reconnect = (Duration::from_millis(40), Duration::from_millis(80));
+        });
+        c3.interfaces
+            .set_with_local_uncertainty(crate::dns::interfaces::Table::default(), false);
+        c3.neighbours.replace(&[(src2, mac2)]);
+        let mut stored3 =
+            crate::allows::tests::allow("applied-replay-dns", picket_api::logs::AllowKind::Ip, 120);
+        stored3.device = crate::neighbours::format_mac(&mac2);
+        stored3.target = "8.8.8.8".into();
+        stored3.source_addr = src2.to_string();
+        stored3.addresses = vec![src2.to_string()];
+        c3.allows.upsert(stored3).unwrap();
+        assert!(c3.replay_allows());
+        let queued3 = c3
+            .fast_rx
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .try_recv()
+            .expect("queued replay op");
+        c3.complete(queued3, &OpResult::Ok);
+        let now_ms3 = c3.now_ms();
+        let dump3 = SetDump {
+            incarnation: Some(1),
+            entries: vec![(k_cached, KernelExpiry::FiniteMs(now_ms3 + 120_000))],
+        };
+        assert!(!c3.seed_entries(SetId::P4, &dump3, c3.repairs(SetId::P4)));
+        assert_eq!(
+            c3.set_seed_state(SetId::P4),
+            SEED_REVOKED_UNSEEDED,
+            "replay that may have applied must still defer to authoritative reconcile"
         );
     }
 
