@@ -1195,8 +1195,8 @@ async fn failed_purge_bundle_lookup_preserves_retry_state_and_feed_busy() {
     let (at_retry_tx, at_retry_rx) = tokio::sync::oneshot::channel::<()>();
     let (release_retry_tx, release_retry_rx) = tokio::sync::oneshot::channel::<()>();
     c.state.feeds.pause_next_purge_retry(Box::pin(async move {
-        let _ = at_retry_tx.send(());
-        let _ = release_retry_rx.await;
+        at_retry_tx.send(()).ok();
+        release_retry_rx.await.ok();
     }));
     let run: i64 = c
         .state
@@ -1302,7 +1302,7 @@ async fn failed_purge_bundle_lookup_preserves_retry_state_and_feed_busy() {
         })
         .await
         .unwrap();
-    let _ = release_retry_tx.send(());
+    release_retry_tx.send(()).expect("retry task still waiting on gate");
     tokio::time::timeout(Duration::from_secs(15), settled(&c))
         .await
         .expect("settled() finishes after scheduled purge retry succeeds and rebuilds dependent bundle");
