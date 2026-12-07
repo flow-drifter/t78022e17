@@ -3301,9 +3301,9 @@ export interface components {
         BuildQueued: {
             /**
              * Format: int64
-             * @description The bundle's `attempt` (`BundleStatus.attempt`) once the build was asked for: the build
-             *     asked for has ended once a status read after this answer shows a greater `attempt` and no
-             *     build running or waiting, and that status is its outcome.
+             * @description The bundle's `attempt` (`BundleStatus.attempt`) just before the build was asked for: the
+             *     build asked for has ended once a status read after this answer shows a greater `attempt`
+             *     and no build running or waiting, and that status is its outcome.
              */
             attempt: number;
             bundle: string;

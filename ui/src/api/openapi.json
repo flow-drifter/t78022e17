@@ -1713,7 +1713,7 @@
       "BuildQueued": {
         "properties": {
           "attempt": {
-            "description": "The bundle's `attempt` (`BundleStatus.attempt`) once the build was asked for: the build\nasked for has ended once a status read after this answer shows a greater `attempt` and no\nbuild running or waiting, and that status is its outcome.",
+            "description": "The bundle's `attempt` (`BundleStatus.attempt`) just before the build was asked for: the\nbuild asked for has ended once a status read after this answer shows a greater `attempt`\nand no build running or waiting, and that status is its outcome.",
             "format": "int64",
             "type": "integer"
           },
