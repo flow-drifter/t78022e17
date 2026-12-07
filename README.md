@@ -249,8 +249,7 @@ review starts the full set of checks selected by its diff, including affected pa
 In Picket CI, `ubuntu-latest` uses hybrid runners and
 `ubuntu-26.04` uses cloud runners only. Draft PR change selection, the `CI` gate, dependency review
 and the SonarQube sync use `ubuntu-slim` (1 CPU, 15-minute job cap, no Rust toolchain).
-Ready-PR change selection and the UI job (its layout tests launch Chromium, whose system
-libraries the self-hosted image lacks) use `ubuntu-26.04`, and native edge tests use `ubuntu-24.04-arm`. The cross-build stays alongside the
+Ready-PR change selection uses `ubuntu-26.04`, and native edge tests use `ubuntu-24.04-arm`. The cross-build stays alongside the
 arm64 tests so the edge checks still work where only x86_64 runners exist.
 
 To run the Rust checks locally:
