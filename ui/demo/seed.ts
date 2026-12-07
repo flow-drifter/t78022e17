@@ -91,7 +91,7 @@ const logWatchers = new WeakMap<DemoState, LogWatcher>();
 
 function wrapLogsArray(arr: LogRecord[], watcher: LogWatcher): LogRecord[] {
   const notifyAdded = (items: readonly LogRecord[]) => {
-    if (items.length === 0) return;
+    if (items.length === 0 || arr !== watcher.logs) return;
     watcher.listener?.(items);
   };
   Object.defineProperties(arr, {
@@ -116,12 +116,9 @@ function wrapLogsArray(arr: LogRecord[], watcher: LogWatcher): LogRecord[] {
     splice: {
       configurable: true,
       writable: true,
-      value(start: number, deleteCount?: number, ...items: LogRecord[]) {
-        const res =
-          deleteCount === undefined
-            ? Array.prototype.splice.call(arr, start, arr.length)
-            : Array.prototype.splice.apply(arr, [start, deleteCount, ...items]);
-        notifyAdded(items);
+      value(...args: unknown[]) {
+        const res = Array.prototype.splice.apply(arr, args as [number, number, ...LogRecord[]]);
+        if (args.length > 2) notifyAdded(args.slice(2) as LogRecord[]);
         return res;
       },
     },

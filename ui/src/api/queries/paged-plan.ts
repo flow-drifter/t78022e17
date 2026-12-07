@@ -147,10 +147,6 @@ export function viewPageAt<P extends ListPage>(view: MergedView<P>, idx: number)
   return idx === 0 ? view.headPage : view.sourcePages[view.sourceStart + idx];
 }
 
-export function viewParamAt<P extends ListPage>(view: MergedView<P>, idx: number): string | undefined {
-  return idx === 0 ? view.headParam : view.sourceParams[view.sourceStart + idx];
-}
-
 export function materializeView<P extends ListPage>(view: MergedView<P>): ListData<P> {
   const pages: P[] = [view.headPage];
   const pageParams: (string | undefined)[] = [view.headParam];
@@ -398,7 +394,7 @@ function planTailRevisit<P extends ListPage>(
       prefixMeta,
     };
   }
-  const tailCursor = view.length > 1 ? viewParamAt(view, view.length - 1) : undefined;
+  const tailCursor = view.length > 1 ? (viewPageAt(view, view.length - 2)?.next_cursor ?? undefined) : undefined;
   if (watchTail && tailCursor !== undefined) {
     return {
       kind: "revalidate",
@@ -464,7 +460,7 @@ function planPrunedRevalidate<P extends ListPage>(
   if (pruned.pageIndex === 0) {
     return planPage0Boundary(view, view.headPage, pruned.rowIndex, meta, headLength, rowKey);
   }
-  const cursor = viewParamAt(view, pruned.pageIndex);
+  const cursor = viewPageAt(view, pruned.pageIndex - 1)?.next_cursor ?? undefined;
   if (cursor === undefined) return { kind: "prune" };
   const cut = view.sourceStart + pruned.pageIndex;
   return {

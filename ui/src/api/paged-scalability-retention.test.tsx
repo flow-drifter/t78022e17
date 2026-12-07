@@ -213,6 +213,7 @@ describe("bounded index ownership and lifetime", () => {
         let maxPages = 0;
         let maxExtraIndexed = 0;
         let restarted = false;
+        let sawNewGen = false;
         while (m.result.current.isResyncing) {
           const pages = qc.getQueryData<InfiniteData<Page>>(key)?.pages ?? [];
           const meta = getHeadMeta(pages[0]);
@@ -222,25 +223,30 @@ describe("bounded index ownership and lifetime", () => {
           }
           if (restartAtPass > 0 && !restarted && passes >= restartAtPass) {
             restarted = true;
+            const genBefore = meta?.pending?.resyncGen;
+            expect(genBefore).toBeDefined();
             await act(async () => {
               resync(qc);
               await vi.advanceTimersByTimeAsync(10);
             });
+            const genAfter = getHeadMeta(qc.getQueryData<InfiniteData<Page>>(key)?.pages[0])?.pending?.resyncGen;
+            expect(genAfter).toBeDefined();
+            expect(genAfter).not.toBe(genBefore);
+            sawNewGen = true;
           } else {
             await act(async () => {
               await vi.advanceTimersByTimeAsync(RESYNC_CONTINUE_GAP_MS);
             });
           }
         }
+        if (restartAtPass > 0) expect(sawNewGen).toBe(true);
         maxPassRequests = Math.max(maxPassRequests, currentPassRequests);
         globalThis.Set = origSet;
         const simulatedMs = Date.now() - simStart;
         const finalPages = qc.getQueryData<InfiniteData<Page>>(key)?.pages ?? [];
         const finalMeta = getHeadMeta(finalPages[0]);
-        const finalIds = new Set(finalPages.flatMap((p) => p.items.map((r) => r.id)));
-        expect(finalIds.has("missed-mid")).toBe(true);
-        expect(finalIds.has("missed-deep")).toBe(true);
-        expect(finalIds.size).toBe(store.length);
+        const finalIds = finalPages.flatMap((p) => p.items.map((r) => r.id));
+        expect(finalIds).toEqual(store.map((r) => r.id));
         expect(finalMeta?.keyIndex).toBeUndefined();
         expect(finalMeta?.verifiedKeys).toBeUndefined();
         expect(finalMeta?.retainCache).toBeUndefined();
@@ -248,7 +254,7 @@ describe("bounded index ownership and lifetime", () => {
         expect(maxPassRequests).toBeLessThanOrEqual(9);
         m.unmount();
         qc.clear();
-        return { passes, requests, rowKeyCalls, keepCalls, setCopyElements, maxPages, simulatedMs };
+        return { passes, requests, rowKeyCalls, keepCalls, setCopyElements, maxPages, simulatedMs, sawNewGen };
       } finally {
         globalThis.Set = origSet;
         vi.useRealTimers();
@@ -270,6 +276,8 @@ describe("bounded index ownership and lifetime", () => {
     // Mid-resync page count stays tightly bounded by actual row count (zero unpruned page bloat).
     expect(largeStatic.maxPages).toBeLessThanOrEqual(513);
     expect(largeMoving.maxPages).toBeLessThanOrEqual(515);
+    expect(largeRestart.sawNewGen).toBe(true);
+    expect(largeRestart.passes).toBeGreaterThan(largeStatic.passes);
     expect(largeRestart.maxPages).toBeLessThanOrEqual(513);
     // Continuation pacing avoids forced 2s-per-pass stalls (64 passes in <15s simulated vs 128s).
     expect(largeStatic.simulatedMs).toBeLessThan(15_000);
@@ -419,12 +427,21 @@ describe("bounded index ownership and lifetime", () => {
         });
 
         let maxExtraIndexed = 0;
+        let watchedTailRow: Item | undefined;
+        let verifiedByKeyEviction = false;
         let prevSnapPages = qc.getQueryData<InfiniteData<Page>>(key)?.pages ?? [];
         while (m.result.current.isResyncing) {
           const curPages = qc.getQueryData<InfiniteData<Page>>(key)?.pages ?? [];
           const meta = getHeadMeta(curPages[0]);
           if (meta?.keyIndex) {
             maxExtraIndexed = Math.max(maxExtraIndexed, meta.keyIndex.pageKeys.size - curPages.length);
+            if (!watchedTailRow) {
+              const tailRow = curPages.at(-1)?.items.at(-1);
+              if (tailRow && meta.keyIndex.byKey.has(tailRow.id)) watchedTailRow = tailRow;
+            } else if (!verifiedByKeyEviction && cutoff > watchedTailRow.score) {
+              expect(meta.keyIndex.byKey.has(watchedTailRow.id)).toBe(false);
+              verifiedByKeyEviction = true;
+            }
           }
           if (newHeadPagesPerPass > 0 && curPages.length > prevSnapPages.length && prevSnapPages.length > 20) {
             const shift = curPages.length - prevSnapPages.length;
@@ -447,9 +464,8 @@ describe("bounded index ownership and lifetime", () => {
         const finalPages = qc.getQueryData<InfiniteData<Page>>(key)?.pages ?? [];
         const finalRows = finalPages.flatMap((p) => p.items);
         const expectedRows = store.filter((r) => r.score >= cutoff);
-        expect(finalRows.every((r) => r.score >= cutoff)).toBe(true);
-        expect(finalRows.some((r) => r.id === "missed-mid")).toBe(true);
-        expect(finalRows).toHaveLength(expectedRows.length);
+        expect(finalRows.map((r) => r.id)).toEqual(expectedRows.map((r) => r.id));
+        if (cutoffStepPerPass > 0) expect(verifiedByKeyEviction).toBe(true);
         expect(maxExtraIndexed).toBe(0);
         expect(maxPassRequests).toBeLessThanOrEqual(9);
         expect(getHeadMeta(finalPages[0])?.keyIndex).toBeUndefined();

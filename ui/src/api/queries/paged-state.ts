@@ -38,6 +38,7 @@ export interface ActiveQueryRead {
 
 export interface PaginationSeenIndex {
   pages: readonly ListPage[];
+  pageParams: (string | undefined)[];
   cursors: Set<string>;
   keys: Set<string>;
 }
@@ -299,18 +300,24 @@ function resumePendingAfterSuccess(
   }
 }
 
-function isPagesPrefix(prev: readonly ListPage[], current: readonly unknown[] | undefined): boolean {
-  if (!current || current.length < prev.length) return false;
-  for (let i = 0; i < prev.length; i++) {
-    if (current[i] !== prev[i]) return false;
+function isSeenPrefix(
+  prev: PaginationSeenIndex,
+  currentPages: readonly unknown[] | undefined,
+  currentParams: readonly unknown[] | undefined,
+): boolean {
+  if (!currentPages || !currentParams || currentPages.length < prev.pages.length || currentParams.length < prev.pageParams.length) {
+    return false;
+  }
+  for (let i = 0; i < prev.pages.length; i++) {
+    if (currentPages[i] !== prev.pages[i] || currentParams[i] !== prev.pageParams[i]) return false;
   }
   return true;
 }
 
 function pruneStaleSeenIndex(state: PagedQueryState | undefined, data: unknown): void {
   if (!state?.seenIndex) return;
-  const currentPages = (data as Partial<InfiniteData<unknown>> | undefined)?.pages;
-  if (!isPagesPrefix(state.seenIndex.pages, currentPages)) state.seenIndex = undefined;
+  const inf = data as Partial<InfiniteData<unknown, string | undefined>> | undefined;
+  if (!isSeenPrefix(state.seenIndex, inf?.pages, inf?.pageParams)) state.seenIndex = undefined;
 }
 
 function handleCacheUpdate(
@@ -480,12 +487,14 @@ export function markInactiveBoundedResync(qc: QueryClient, handled: ReadonlySet<
 function indexPagesRange<P extends ListPage>(
   cursors: Set<string>,
   keys: Set<string>,
+  pageParams: (string | undefined)[],
   existing: ListData<P>,
   startIndex: number,
   rowKey: (row: P["items"][number]) => string,
 ): void {
   for (let i = startIndex; i < existing.pages.length; i++) {
     const param = existing.pageParams[i];
+    pageParams.push(param);
     if (param !== undefined) cursors.add(param);
     const items = existing.pages[i]?.items;
     if (!items) continue;
@@ -504,19 +513,16 @@ export function syncPaginationSeen<P extends ListPage>(
     return { cursors: new Set(), keys: new Set() };
   }
   const prev = state?.seenIndex;
-  const canExtend =
-    prev !== undefined &&
-    existing.pages.length >= prev.pages.length &&
-    prev.pages.every((page, idx) => existing.pages[idx] === page);
-  if (canExtend) {
-    indexPagesRange(prev.cursors, prev.keys, existing, prev.pages.length, rowKey);
+  if (prev && isSeenPrefix(prev, existing.pages, existing.pageParams)) {
+    indexPagesRange(prev.cursors, prev.keys, prev.pageParams, existing, prev.pages.length, rowKey);
     prev.pages = existing.pages;
     return prev;
   }
   const cursors = new Set<string>();
   const keys = new Set<string>();
-  indexPagesRange(cursors, keys, existing, 0, rowKey);
-  const next: PaginationSeenIndex = { pages: existing.pages, cursors, keys };
+  const pageParams: (string | undefined)[] = [];
+  indexPagesRange(cursors, keys, pageParams, existing, 0, rowKey);
+  const next: PaginationSeenIndex = { pages: existing.pages, pageParams, cursors, keys };
   if (state) state.seenIndex = next;
   return next;
 }

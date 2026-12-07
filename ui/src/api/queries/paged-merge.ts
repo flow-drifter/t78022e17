@@ -104,8 +104,15 @@ function mergeHeadCore<P extends ListPage>(
   if (!page) return alone(true);
   const rest = page.items.slice(overlap.rowIndex + 1);
   // Rows left on page m: go on where page m did. None: from `head`'s last row, which may be
-  // past page m's (a cursor from page m would read rows twice).
-  const next = rest.length > 0 ? page.next_cursor : head.next_cursor;
+  // past page m's (a cursor from page m would read rows twice). If `head` still ends at a saved
+  // `revisit` boundary on the last page, keep `null` so `planTailRevisit` rechecks that cursor.
+  const sameRevisitTail =
+    rest.length === 0 &&
+    overlap.pageIndex === data.pages.length - 1 &&
+    headTail !== undefined &&
+    prevMeta?.revisit?.afterKey === rowKey(headTail) &&
+    prevMeta.revisit.cursor === head.next_cursor;
+  const next = rest.length > 0 ? page.next_cursor : sameRevisitTail ? null : head.next_cursor;
   const mergedItems = rest.length > 0 ? [...head.items, ...rest] : head.items;
   const mergedPage0: P = { ...head, items: mergedItems, next_cursor: next };
   const view: MergedView<P> = {
@@ -235,7 +242,7 @@ function applyBoundaryStep<P extends ListPage>(args: {
   const clipped = filtered.dropped;
   if (!filtered.page || filtered.page.items.length === 0) {
     const built = materializePrefixAndSteps(plan, stepPages, stepParams);
-    const emptyDone = finishEmptyBoundary(built.pages, built.pageParams, cursor, rawBoundary.next_cursor ?? null, plan.prefixMeta, rowKey);
+    const emptyDone = finishEmptyBoundary(built.pages, built.pageParams, cursor, clipped ? null : (rawBoundary.next_cursor ?? null), plan.prefixMeta, rowKey);
     return finish(emptyDone.data, emptyDone.meta);
   }
   const boundary: P = clipped ? { ...filtered.page, next_cursor: null } : filtered.page;
@@ -555,7 +562,7 @@ function applyBridgeStep<P extends ListPage>(args: {
   const filtered = filterPageWithRetain(raw, retain);
   const clipped = filtered.dropped;
   if (!filtered.page || filtered.page.items.length === 0) {
-    return { done: { kind: "done", ...finishEmptyBoundary(pages, pageParams, cursor, raw.next_cursor ?? null, headMetaBase, rowKey) } };
+    return { done: { kind: "done", ...finishEmptyBoundary(pages, pageParams, cursor, clipped ? null : (raw.next_cursor ?? null), headMetaBase, rowKey) } };
   }
   const bridge: P = clipped ? { ...filtered.page, next_cursor: null } : filtered.page;
   if (bridge.next_cursor == null) {

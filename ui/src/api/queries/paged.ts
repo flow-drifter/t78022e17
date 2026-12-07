@@ -780,17 +780,38 @@ function trackObserved(..._values: unknown[]): void {
   // Triggers TanStack's tracked observer getters when the proxy overrides fields during replacement.
 }
 
-function guardedFetchNextPage(target: PagedQueryTarget, qc: QueryClient, hash: string) {
-  return (...callArgs: Parameters<PagedQueryTarget["fetchNextPage"]>) =>
-    isReplacementPending(qc.getQueryCache().get(hash)) ? Promise.resolve(target) : target.fetchNextPage(...callArgs);
+function currentReplacementError(cached: { state: { error: unknown } } | undefined): Error | null {
+  const err = cached?.state.error;
+  return err instanceof Error ? err : null;
+}
+
+function blockedReplacementResult(
+  qc: QueryClient,
+  hash: string,
+  getLatest: () => PagedQueryTarget,
+): PagedQueryTarget {
+  const effectiveError = currentReplacementError(qc.getQueryCache().get(hash));
+  return new Proxy(getLatest(), {
+    get(t, prop) {
+      if (prop === "fetchNextPage") {
+        return (...callArgs: Parameters<PagedQueryTarget["fetchNextPage"]>) =>
+          isReplacementPending(qc.getQueryCache().get(hash))
+            ? Promise.resolve(blockedReplacementResult(qc, hash, getLatest))
+            : getLatest().fetchNextPage(...callArgs);
+      }
+      return readPagedProxyProp(t, prop, {
+        isResyncing: false,
+        replacementPending: true,
+        effectiveError,
+      });
+    },
+  });
 }
 
 function readPagedProxyProp(
   target: PagedQueryTarget,
   prop: PropertyKey,
   opts: {
-    qc: QueryClient;
-    hash: string;
     isResyncing: boolean;
     replacementPending: boolean;
     effectiveError: Error | null;
@@ -798,7 +819,6 @@ function readPagedProxyProp(
 ): unknown {
   if (prop === "isResyncing") return opts.isResyncing;
   if (prop === "error") return opts.effectiveError;
-  if (prop === "fetchNextPage") return guardedFetchNextPage(target, opts.qc, opts.hash);
   if (opts.replacementPending && REPLACEMENT_PROPS.has(prop)) return replacementProp(prop, opts.effectiveError);
   return Reflect.get(target, prop, target);
 }
@@ -851,6 +871,10 @@ export function usePagedList<P extends ListPage, S = undefined>({
     structuralSharing,
     ...pagedRefresh(interval, bounded),
   });
+  const latestResult = React.useRef<PagedQueryTarget>(q);
+  React.useEffect(() => {
+    latestResult.current = q;
+  });
   const [failed, setFailed] = React.useState<FailedHeadRead | null>(null);
   const [resyncing, setResyncing] = React.useState(() => hasPendingGap(qc.getQueryCache().get(hash)));
   const retryHeadRef = React.useRef<(() => Promise<boolean>) | null>(null);
@@ -868,7 +892,13 @@ export function usePagedList<P extends ListPage, S = undefined>({
       if (prop === "refetch" && wrapRefetch) {
         return () => retryOrRefetch(retryHeadRef.current, () => target.refetch());
       }
-      return readPagedProxyProp(target, prop, { qc, hash, isResyncing, replacementPending, effectiveError });
+      if (prop === "fetchNextPage") {
+        return (...callArgs: Parameters<PagedQueryTarget["fetchNextPage"]>) =>
+          isReplacementPending(qc.getQueryCache().get(hash))
+            ? Promise.resolve(blockedReplacementResult(qc, hash, () => latestResult.current))
+            : target.fetchNextPage(...callArgs);
+      }
+      return readPagedProxyProp(target, prop, { isResyncing, replacementPending, effectiveError });
     },
   });
 }

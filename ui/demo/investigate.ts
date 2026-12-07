@@ -156,7 +156,7 @@ function fallbackLogTemplate(s: DemoState, deviceKey: string, now: number): LogR
 /** Adds records to the demo's query log: the requests an alert's evidence is copied from. */
 function addRecords(s: DemoState, now: number, like: { device: string; qname: string; decision: "allow" | "block"; bundle?: string; minutesAgo: number[] }): LogRecord[] {
   const dev = s.devices.find((d) => d.key === like.device);
-  const template = s.logs.find((r) => r.device === like.device) ?? s.logs[0] ?? fallbackLogTemplate(s, like.device, now);
+  const template = s.logs.find((r) => r.device === like.device) ?? fallbackLogTemplate(s, like.device, now);
   const added = like.minutesAgo.map((m, i) => {
     const ts = now - m * MIN - i * 173;
     const seq = 10_000 + s.logs.length + i;
@@ -475,7 +475,9 @@ function alertRule(a: Alert): { domain: string; device: string | null } | null {
 
 function alertRuleKey(a: Alert): string {
   const rule = alertRule(a);
-  return rule ? `${rule.domain}\u001f${rule.device ?? ""}` : "";
+  if (!rule) return "";
+  const domain = stripDotLower(rule.domain);
+  return domain.length > 0 ? `${domain}\u001f${rule.device ?? ""}` : "";
 }
 
 function matchesAlertRule(a: Alert, r: LogRecord): boolean {

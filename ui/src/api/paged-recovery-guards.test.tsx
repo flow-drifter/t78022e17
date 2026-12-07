@@ -31,35 +31,42 @@ function createScoredSource(initial: Item[], pageSize = 2) {
   let minScore = -Infinity;
   let failCursor: string | null = null;
   let failAll: string | null = null;
-  const holds = new Map<string, { promise: Promise<void>; release: () => void; signal?: AbortSignal }>();
+  const holds = new Map<string, { promise: Promise<void>; release: () => void; signal?: AbortSignal; capture?: boolean }>();
   const cursors: (string | undefined)[] = [];
 
-  const hold = (cursor: string) => {
+  const hold = (cursor: string, opts?: { capture?: boolean }) => {
     let release!: () => void;
     const promise = new Promise<void>((r) => {
       release = r;
     });
-    const gate = { promise, release, signal: undefined as AbortSignal | undefined };
+    const gate = { promise, release, signal: undefined as AbortSignal | undefined, capture: opts?.capture };
     holds.set(cursor, gate);
     return gate;
+  };
+
+  const buildPage = (cursor: string | undefined): Page => {
+    const valid = store.filter((r) => r.score >= minScore);
+    const start = cursor ? valid.findIndex((r) => r.id === cursor) + 1 : 0;
+    const slice = valid.slice(start, start + pageSize);
+    const hasMore = start + pageSize < valid.length;
+    return { items: slice, next_cursor: hasMore ? slice.at(-1)!.id : null };
   };
 
   const fetchPage = async (cursor: string | undefined, signal: AbortSignal): Promise<Page> => {
     cursors.push(cursor);
     const gateKey = cursor ?? "HEAD";
     const gate = holds.get(gateKey);
+    let captured: Page | undefined;
     if (gate) {
       holds.delete(gateKey);
       gate.signal = signal;
+      if (gate.capture) captured = buildPage(cursor);
       await gate.promise;
     }
+    if (captured) return captured;
     if (failAll) throw new Error(failAll);
     if (failCursor !== null && cursor === failCursor) throw new Error(`cursor ${cursor} failed`);
-    const valid = store.filter((r) => r.score >= minScore);
-    const start = cursor ? valid.findIndex((r) => r.id === cursor) + 1 : 0;
-    const slice = valid.slice(start, start + pageSize);
-    const hasMore = start + pageSize < valid.length;
-    return { items: slice, next_cursor: hasMore ? slice.at(-1)!.id : null };
+    return buildPage(cursor);
   };
 
   const opts = (queryKey: readonly unknown[], bounded = true) => ({
@@ -358,7 +365,7 @@ describe("replacement row discarding (Decision 0240)", () => {
     await act(() => m1.result.current.fetchNextPage());
     await waitFor(() => expect(idsOf(m1.result.current.data)).toEqual(["10", "9", "8", "7"]));
 
-    const oldNext = s1.hold("7");
+    const oldNext = s1.hold("7", { capture: true });
     act(() => {
       void m1.result.current.fetchNextPage();
     });
@@ -502,11 +509,18 @@ describe("superseded ordinary resync auto-completion on non-polling lists", () =
     await act(() => m3.result.current.fetchNextPage());
     await waitFor(() => expect(m3.result.current.isFetchNextPageError).toBe(true));
     const callsBeforeRelease = s3.cursors.length;
-    await act(async () => h3.release());
-    await new Promise((r) => setTimeout(r, 30));
-    expect(s3.cursors).toHaveLength(callsBeforeRelease);
-    expect(m3.result.current.isFetchNextPageError).toBe(true);
-    expect(m3.result.current.error?.message).toBe("cursor 7 failed");
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        h3.release();
+        await vi.advanceTimersByTimeAsync(RESYNC_CONTINUE_GAP_MS * 2);
+      });
+      expect(s3.cursors).toHaveLength(callsBeforeRelease);
+      expect(m3.result.current.isFetchNextPageError).toBe(true);
+      expect(m3.result.current.error?.message).toBe("cursor 7 failed");
+    } finally {
+      vi.useRealTimers();
+    }
 
     // Once the user retries Load older and it succeeds, the pending authoritative reconnect resumes
     // automatically once idle and closes the interior gap without any error loop.
@@ -518,8 +532,15 @@ describe("superseded ordinary resync auto-completion on non-polling lists", () =
     expect(m3.result.current.isResyncing).toBe(false);
     expect(qc.getQueryCache().find({ queryKey: ["auto-resync-error"] })?.isStale()).toBe(false);
     const settledCalls = s3.cursors.length;
-    await new Promise((r) => setTimeout(r, 30));
-    expect(s3.cursors).toHaveLength(settledCalls);
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(RESYNC_CONTINUE_GAP_MS * 2);
+      });
+      expect(s3.cursors).toHaveLength(settledCalls);
+    } finally {
+      vi.useRealTimers();
+    }
     m3.unmount();
 
     // 4. Same pagination failure + successful Retry finishing BEFORE the held resync head settles
@@ -583,10 +604,17 @@ describe("superseded ordinary resync auto-completion on non-polling lists", () =
     await act(() => m5.result.current.fetchNextPage());
     await waitFor(() => expect(m5.result.current.isFetchNextPageError).toBe(true));
     const callsBeforeFailedHead = s5.cursors.length;
-    await act(async () => headGate.release());
-    await new Promise((r) => setTimeout(r, 30));
-    expect(s5.cursors).toHaveLength(callsBeforeFailedHead);
-    expect(m5.result.current.isFetchNextPageError).toBe(true);
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        headGate.release();
+        await vi.advanceTimersByTimeAsync(RESYNC_CONTINUE_GAP_MS * 2);
+      });
+      expect(s5.cursors).toHaveLength(callsBeforeFailedHead);
+      expect(m5.result.current.isFetchNextPageError).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
 
     // Manual Retry succeeds -> authoritative reconnect resumes once idle and recovers "22.5".
     s5.setFailCursor(null);
@@ -597,8 +625,15 @@ describe("superseded ordinary resync auto-completion on non-polling lists", () =
     expect(m5.result.current.isResyncing).toBe(false);
     expect(qc.getQueryCache().find({ queryKey: k5 })?.isStale()).toBe(false);
     const settledAfterRetry = s5.cursors.length;
-    await new Promise((r) => setTimeout(r, 30));
-    expect(s5.cursors).toHaveLength(settledAfterRetry);
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(RESYNC_CONTINUE_GAP_MS * 2);
+      });
+      expect(s5.cursors).toHaveLength(settledAfterRetry);
+    } finally {
+      vi.useRealTimers();
+    }
     m5.unmount();
 
     // 6. Repeated manual cache mutations without user pagination progress still cap superseded retries.
@@ -626,9 +661,16 @@ describe("superseded ordinary resync auto-completion on non-polling lists", () =
       if (d) qc.setQueryData(k6, { pages: [...d.pages], pageParams: [...d.pageParams] });
     });
     const beforeCap = s6.cursors.length;
-    await act(async () => g6.release());
-    await new Promise((r) => setTimeout(r, 30));
-    expect(s6.cursors).toHaveLength(beforeCap);
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        g6.release();
+        await vi.advanceTimersByTimeAsync(RESYNC_CONTINUE_GAP_MS * 2);
+      });
+      expect(s6.cursors).toHaveLength(beforeCap);
+    } finally {
+      vi.useRealTimers();
+    }
     m6.unmount();
     qc.clear();
   });
@@ -1133,5 +1175,151 @@ describe("capped authoritative reconnect continuations without polling", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("revalidates pruned pages from the retained prefix cursor, clears cursor on wholly expired pages, and rejects rewritten duplicate params", async () => {
+    const { qc, wrapper } = makeClient();
+
+    // 1. Pruned row on page 1 after head advances past page 0: walk starts from head.next_cursor ("c4"),
+    //    never re-reading page 1's stale saved param ("c5") which would repeat row "4" and fail duplicate checks.
+    {
+      let minScore = 1;
+      let phase: "init" | "refresh" = "init";
+      const sentCursors: (string | undefined)[] = [];
+      const key = ["boundary-prefix-cursor-advance"];
+      const m = renderHook(
+        () =>
+          usePagedList<Page, number>({
+            queryKey: key,
+            rowKey: (r) => r.id,
+            snapshot: () => minScore,
+            keep: (min) => (r) => r.score >= min,
+            fetchPage: async (cursor): Promise<Page> => {
+              sentCursors.push(cursor);
+              if (phase === "init") {
+                if (cursor === undefined) return { items: makeItems(["7", 7], ["6", 6], ["5", 5]), next_cursor: "c5" };
+                return { items: makeItems(["3", 3], ["2", 2], ["1", 1]), next_cursor: "c1" };
+              }
+              if (cursor === undefined) return { items: makeItems(["6", 6], ["5", 5], ["4", 4]), next_cursor: "c4" };
+              if (cursor === "c5") return { items: makeItems(["4", 4], ["3", 3], ["2", 2]), next_cursor: null };
+              if (cursor === "c4") return { items: makeItems(["3", 3], ["2", 2]), next_cursor: null };
+              return { items: [], next_cursor: null };
+            },
+          }),
+        { wrapper },
+      );
+      await waitFor(() => expect(idsOf(m.result.current.data)).toEqual(["7", "6", "5"]));
+      await act(() => m.result.current.fetchNextPage());
+      await waitFor(() => expect(idsOf(m.result.current.data)).toEqual(["7", "6", "5", "3", "2", "1"]));
+
+      phase = "refresh";
+      minScore = 2;
+      sentCursors.length = 0;
+      await act(() => m.result.current.refetch());
+      await waitFor(() => expect(idsOf(m.result.current.data)).toEqual(["6", "5", "4", "3", "2"]));
+      expect(m.result.current.error).toBeNull();
+      expect(sentCursors).toEqual([undefined, "c4"]);
+      m.unmount();
+    }
+
+    // 2. When retention drops every row of a fetched page (boundary revalidation AND head bridge),
+    //    clear next_cursor so Load older closes AND keep revisit cursor to recover late in-window rows.
+    {
+      let minScore = 1;
+      let phase: "init" | "all-expired-boundary" | "late-arrival" | "all-expired-bridge" = "init";
+      const key = ["wholly-expired-clears-cursor"];
+      const m = renderHook(
+        () =>
+          usePagedList<Page, number>({
+            queryKey: key,
+            rowKey: (r) => r.id,
+            snapshot: () => minScore,
+            keep: (min) => (r) => r.score >= min,
+            fetchPage: async (cursor): Promise<Page> => {
+              if (phase === "init") {
+                if (cursor === undefined) return { items: makeItems(["10", 10], ["9", 9]), next_cursor: "c9" };
+                return { items: makeItems(["4", 4], ["3", 3]), next_cursor: "c3" };
+              }
+              if (phase === "all-expired-boundary") {
+                if (cursor === undefined) return { items: makeItems(["10", 10], ["9", 9]), next_cursor: "c9" };
+                if (cursor === "c9") return { items: makeItems(["4", 4], ["3", 3]), next_cursor: "c-older-expired" };
+                return { items: [], next_cursor: null };
+              }
+              if (phase === "late-arrival") {
+                if (cursor === undefined) return { items: makeItems(["10", 10], ["9", 9]), next_cursor: "c9" };
+                if (cursor === "c9") return { items: makeItems(["8", 8]), next_cursor: null };
+                return { items: [], next_cursor: null };
+              }
+              // Disjoint head bridge where the bridge step returns only expired rows with a non-null cursor.
+              if (cursor === undefined) return { items: makeItems(["20", 20], ["19", 19]), next_cursor: "c19" };
+              if (cursor === "c19") return { items: makeItems(["2", 2], ["1", 1]), next_cursor: "c-bridge-expired" };
+              return { items: [], next_cursor: null };
+            },
+          }),
+        { wrapper },
+      );
+      await waitFor(() => expect(idsOf(m.result.current.data)).toEqual(["10", "9"]));
+      await act(() => m.result.current.fetchNextPage());
+      await waitFor(() => expect(idsOf(m.result.current.data)).toEqual(["10", "9", "4", "3"]));
+
+      phase = "all-expired-boundary";
+      minScore = 5;
+      await act(() => m.result.current.refetch());
+      await waitFor(() => expect(idsOf(m.result.current.data)).toEqual(["10", "9"]));
+      expect(m.result.current.hasNextPage).toBe(false);
+      expect(m.result.current.data?.pages.at(-1)?.next_cursor).toBeNull();
+      expect(getHeadMeta(m.result.current.data?.pages[0])?.revisit).toEqual({ cursor: "c9", afterKey: "9" });
+
+      // Preserved revisit cursor recovers a late in-window record arriving after "9".
+      phase = "late-arrival";
+      await act(() => m.result.current.refetch());
+      await waitFor(() => expect(idsOf(m.result.current.data)).toEqual(["10", "9", "8"]));
+
+      // Same invariant on disjoint head bridge: wholly expired bridge page clears next_cursor and keeps revisit.
+      phase = "all-expired-bridge";
+      await act(() => m.result.current.refetch());
+      await waitFor(() => expect(idsOf(m.result.current.data)).toEqual(["20", "19"]));
+      expect(m.result.current.hasNextPage).toBe(false);
+      expect(m.result.current.data?.pages.at(-1)?.next_cursor).toBeNull();
+      expect(getHeadMeta(m.result.current.data?.pages[0])?.revisit).toEqual({ cursor: "c19", afterKey: "19" });
+      m.unmount();
+    }
+
+    // 3. Parameter-only manual setQueryData write invalidates seenIndex so a repeated rewritten cursor still fails.
+    {
+      const key = ["param-only-seen-cursor-guard"];
+      const m = renderHook(
+        () =>
+          usePagedList<Page>({
+            queryKey: key,
+            rowKey: (r) => r.id,
+            fetchPage: async (cursor): Promise<Page> => {
+              if (cursor === undefined) return makePage(["10", "9"], "c1");
+              if (cursor === "c1") return makePage(["8", "7"], "c2");
+              if (cursor === "c2") return makePage(["6", "5"], "rewritten-c1");
+              return makePage([], null);
+            },
+          }),
+        { wrapper },
+      );
+      await waitFor(() => expect(idsOf(m.result.current.data)).toEqual(["10", "9"]));
+      await act(() => m.result.current.fetchNextPage());
+      await waitFor(() => expect(idsOf(m.result.current.data)).toEqual(["10", "9", "8", "7"]));
+
+      // Rewrite pageParams[1] while preserving exact page object references.
+      act(() => {
+        qc.setQueryData<InfiniteData<Page, string | undefined>>(key, (prev) =>
+          prev ? { pages: prev.pages, pageParams: [undefined, "rewritten-c1"] } : prev,
+        );
+      });
+
+      await act(() => m.result.current.fetchNextPage());
+      await waitFor(() => expect(m.result.current.isFetchNextPageError).toBe(true));
+      expect(m.result.current.error?.message).toMatch(/repeated a pagination cursor/i);
+      expect(idsOf(m.result.current.data)).toEqual(["10", "9", "8", "7"]);
+      m.unmount();
+    }
+
+    qc.clear();
   });
 });

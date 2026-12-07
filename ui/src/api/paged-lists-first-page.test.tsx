@@ -1070,10 +1070,16 @@ describe("a paged list past its first page still shows new rows, reading only it
     const preCapturedLoad = m3.result.current.fetchNextPage;
     p3.setStore(scored(["10", 10], ["9", 9], ["3", 3], ["2", 2], ["1", 1]));
     p3.hold("HEAD");
+    let blockedResult: Awaited<ReturnType<typeof preCapturedLoad>> | undefined;
     await act(async () => {
       resync(qc, true);
-      await preCapturedLoad();
+      blockedResult = await preCapturedLoad();
     });
+    expect(blockedResult?.data).toBeUndefined();
+    expect(blockedResult?.hasNextPage).toBe(false);
+    expect(blockedResult?.isSuccess).toBe(false);
+    expect(blockedResult?.isPending).toBe(true);
+    expect(blockedResult?.status).toBe("pending");
     expect(qc.getQueryData(["stale-load-fence"])).toBeUndefined();
     await waitFor(() => expect(m3.result.current.data).toBeUndefined());
     expect(m3.result.current.hasNextPage).toBe(false);

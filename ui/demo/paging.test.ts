@@ -311,9 +311,14 @@ describe("demo keyset pagination stability", () => {
     expect(getEmpty("/alerts").status).toBe(200);
     expect((getEmpty("/logs").body as { items: LogRecord[] }).items).toEqual([]);
 
-    // 3. Synthetic uninitialized DemoState with empty logs passed directly to handle() never throws on template.edge.
+    // 3. Synthetic uninitialized DemoState with empty logs passed directly to handle() never throws on template.edge,
+    //    and uses device-specific fallback templates so kids-console backfills both generated records.
     const rawState = { ...seed({ ...wave5, ...core }, fixedNow), logs: [] as LogRecord[] };
     expect(handle(rawState, "GET", "/alerts", new URLSearchParams(), undefined, fixedNow).status).toBe(200);
+    const rawKids = rawState.alerts.find((a) => a.kind === "category_answered")!;
+    const rawKidsEv = handle(rawState, "GET", `/alerts/${rawKids.id}/evidence`, new URLSearchParams({ limit: "10" }), undefined, fixedNow).body as { items: LogRecord[]; total: number };
+    expect(rawKidsEv.total).toBe(2);
+    expect(rawKidsEv.items.every((r) => r.device === "kids-console")).toBe(true);
 
     // 4. Assigning a replacement array with two genuinely appended records preserves capture order ([611, 610]),
     //    even when 610 has a newer event timestamp than 611; cover unshift, splice, and ingestDemoLogs too.
@@ -358,6 +363,35 @@ describe("demo keyset pagination stability", () => {
     s2.logs.push(lateLive);
     const afterLateLive = get2(`/alerts/${newAlertId}/evidence`, { limit: "10" }).body as { items: LogRecord[] };
     expect(afterLateLive.items.map((r) => r.id)).toEqual(["late-live-1s-before", "in-backfill-window"]);
+
+    // 6. Equivalent domain spelling keeps stored evidence after source expiry; detached arrays & splice(start, undefined) match native semantics.
+    const detachedLogs = s2.logs;
+    s2.logs = [];
+    detachedLogs.push({ ...tpl2, id: "detached-ignored", device: "a4:83:e7:01:02:03", qname: "backfill-scope.example", ts: iso(alertStartMs + 20_000), seq: 92_004 });
+    const afterDetached = get2(`/alerts/${newAlertId}/evidence`, { limit: "10" }).body as { items: LogRecord[] };
+    expect(afterDetached.items.map((r) => r.id)).toEqual(["late-live-1s-before", "in-backfill-window"]);
+
+    const customAlert = s2.alerts.find((a) => a.id === newAlertId)!;
+    customAlert.details = { device: "a4:83:e7:01:02:03", domain: "BACKFILL-SCOPE.EXAMPLE." };
+    const afterEquivalentSpelling = get2(`/alerts/${newAlertId}/evidence`, { limit: "10" }).body as { items: LogRecord[]; total: number };
+    expect(afterEquivalentSpelling.total).toBe(2);
+    expect(afterEquivalentSpelling.items.map((r) => r.id)).toEqual(["late-live-1s-before", "in-backfill-window"]);
+
+    // Changing to a distinct domain rebuilds the store.
+    customAlert.details = { device: "a4:83:e7:01:02:03", domain: "other-domain.example" };
+    const afterDifferentDomain = get2(`/alerts/${newAlertId}/evidence`, { limit: "10" }).body as { items: LogRecord[]; total: number };
+    expect(afterDifferentDomain.total).toBe(0);
+
+    // splice(start, undefined) removes nothing, while splice(start) removes the tail.
+    s2.logs = [
+      { ...tpl2, id: "sp-1", seq: 1 },
+      { ...tpl2, id: "sp-2", seq: 2 },
+      { ...tpl2, id: "sp-3", seq: 3 },
+    ];
+    expect(s2.logs.splice(1, undefined as unknown as number)).toEqual([]);
+    expect(s2.logs.map((r) => r.id)).toEqual(["sp-1", "sp-2", "sp-3"]);
+    expect(s2.logs.splice(1).map((r) => r.id)).toEqual(["sp-2", "sp-3"]);
+    expect(s2.logs.map((r) => r.id)).toEqual(["sp-1"]);
   });
 
   it("caps retained copies at alerts.evidence_per_alert (1,000) with half-first/half-latest eviction, preserves cumulative counts on eviction and deletion, isolates alerts, and bounds bookkeeping across 4,000 expired source logs", () => {
