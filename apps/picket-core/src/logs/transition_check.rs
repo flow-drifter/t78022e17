@@ -1438,9 +1438,21 @@ struct RecoveredAttempt {
 
 fn scan_partition_transition_totals(
     part: &mut super::Partition,
+    prev_match: Option<(Timestamp, &mut super::Partition)>,
+    hour: Timestamp,
+    suppress_prev_override: bool,
+    out: &mut BTreeMap<(String, String), RecoveredAttempt>,
+) -> Result<()> {
+    scan_partition_transition_totals_mode(part, prev_match, hour, suppress_prev_override, true, None, out)
+}
+
+fn scan_partition_transition_totals_mode(
+    part: &mut super::Partition,
     mut prev_match: Option<(Timestamp, &mut super::Partition)>,
     hour: Timestamp,
     suppress_prev_override: bool,
+    persist_deduct: bool,
+    prev_deduct_caps: Option<&HashMap<(String, String), i64>>,
     out: &mut BTreeMap<(String, String), RecoveredAttempt>,
 ) -> Result<()> {
     if !part.has_table("transition_only_totals") {
@@ -1464,8 +1476,12 @@ fn scan_partition_transition_totals(
     };
     for (edge, aid, raw) in rows_vec {
         let prev_opt = prev_match.as_mut().map(|(_, pp)| &mut **pp);
-        let (eff, prev_override) =
-            super::writer::effective_totals_with_overlap(part, prev_opt, &edge, &aid, raw)?;
+        let (eff, prev_override) = if persist_deduct {
+            super::writer::effective_totals_with_overlap(part, prev_opt, &edge, &aid, raw)?
+        } else {
+            let cap = prev_deduct_caps.map(|m| m.get(&(edge.clone(), aid.clone())).copied().unwrap_or(0));
+            super::writer::effective_totals_with_overlap_readonly(part, prev_opt, &edge, &aid, raw, cap)?
+        };
         let entry = out.entry((edge, aid)).or_insert_with(|| RecoveredAttempt {
             hours: BTreeMap::new(),
             authoritative: BTreeMap::new(),
@@ -1617,23 +1633,58 @@ async fn apply_pre_delete_recovered(
     Ok(())
 }
 
+/// Outcome of [`reconcile_partition_before_delete`].
+pub(crate) enum PreDeleteHandoff {
+    /// The expiring partition was readable (or already absent) and its durable counts are committed
+    /// in `core.db`; retention may persist overlap deductions onto readable neighbors and unlink.
+    Reconciled,
+    /// The expiring partition itself has a persistent unreadable/corrupt file error: retention
+    /// should clamp any unbacked overlap deductions on a readable following partition down to the
+    /// durable `core.db` kept counts in this map, then unlink without trying to open the file.
+    UnreadableExpired(HashMap<(String, String), i64>),
+}
+
+fn core_kept_for_hour(
+    snap: &BTreeMap<(String, String), String>,
+    hour_key: &str,
+) -> HashMap<(String, String), i64> {
+    let mut out = HashMap::new();
+    for (key, json) in snap {
+        let m: BTreeMap<String, (i64, i64)> = serde_json::from_str(json).unwrap_or_default();
+        if let Some(&(kept, _)) = m.get(hour_key)
+            && kept > 0
+        {
+            out.insert(key.clone(), kept);
+        }
+    }
+    out
+}
+
+enum NeighborOpen {
+    Present(super::Partition),
+    Missing,
+    Unreadable,
+}
+
 fn open_neighbor_for_pre_delete(
     store: &super::LogStore,
     hour: Timestamp,
     neighbor: Timestamp,
-) -> Result<Option<super::Partition>> {
+) -> Result<NeighborOpen> {
+    let neighbor_path = store.path_for(&neighbor);
     match store.open(&neighbor, false) {
-        Ok(part) => Ok(part),
-        Err(e) if super::writer::is_transient_sqlite_err(&e) => Err(e),
-        Err(e) => {
+        Ok(Some(part)) => Ok(NeighborOpen::Present(part)),
+        Ok(None) => Ok(NeighborOpen::Missing),
+        Err(e) if super::writer::is_unreadable_partition_err(&neighbor_path, &e) => {
             tracing::warn!(
                 hour = %super::partition::hour_key(&hour),
                 neighbor = %super::partition::hour_key(&neighbor),
                 error = %format!("{e:#}"),
-                "unreadable adjacent pre-epoch partition during pre-delete reconciliation; falling back to conservative raw counts"
+                "unreadable adjacent pre-epoch partition during pre-delete reconciliation; falling back conservatively"
             );
-            Ok(None)
+            Ok(NeighborOpen::Unreadable)
         }
+        Err(e) => Err(e),
     }
 }
 
@@ -1647,11 +1698,20 @@ fn try_scan_following_for_pre_delete(
         return Ok(());
     }
     let next_h = super::partition::hour_end(&hour);
-    let Some(mut next_part) = open_neighbor_for_pre_delete(store, hour, next_h)? else {
+    let NeighborOpen::Present(mut next_part) = open_neighbor_for_pre_delete(store, hour, next_h)? else {
         return Ok(());
     };
+    let next_path = store.path_for(&next_h);
     let mut next_out = out.clone();
-    match scan_partition_transition_totals(&mut next_part, Some((hour, part)), next_h, false, &mut next_out) {
+    match scan_partition_transition_totals_mode(
+        &mut next_part,
+        Some((hour, part)),
+        next_h,
+        false,
+        false,
+        None,
+        &mut next_out,
+    ) {
         Ok(()) => {
             *out = next_out;
             for rec in out.values_mut() {
@@ -1659,8 +1719,7 @@ fn try_scan_following_for_pre_delete(
             }
             Ok(())
         }
-        Err(e) if super::writer::is_transient_sqlite_err(&e) => Err(e),
-        Err(e) => {
+        Err(e) if super::writer::is_unreadable_partition_err(&next_path, &e) => {
             tracing::warn!(
                 hour = %super::partition::hour_key(&hour),
                 neighbor = %super::partition::hour_key(&next_h),
@@ -1669,62 +1728,117 @@ fn try_scan_following_for_pre_delete(
             );
             Ok(())
         }
+        Err(e) => Err(e),
     }
+}
+
+enum PreDeleteScan {
+    Recovered(BTreeMap<(String, String), RecoveredAttempt>),
+    UnreadableExpiring,
 }
 
 fn scan_partition_for_pre_delete(
     store: &super::LogStore,
     hour: Timestamp,
-) -> Result<BTreeMap<(String, String), RecoveredAttempt>> {
-    let Some(mut part) = store.open(&hour, false)? else {
-        return Ok(BTreeMap::new());
+    prev_core_kept: Option<&HashMap<(String, String), i64>>,
+) -> Result<PreDeleteScan> {
+    let hour_path = store.path_for(&hour);
+    let mut part = match store.open(&hour, false) {
+        Ok(Some(p)) => p,
+        Ok(None) => return Ok(PreDeleteScan::Recovered(BTreeMap::new())),
+        Err(e) if super::writer::is_unreadable_partition_err(&hour_path, &e) => {
+            tracing::warn!(
+                hour = %super::partition::hour_key(&hour),
+                error = %format!("{e:#}"),
+                "expiring log partition itself is persistently unreadable; falling back to terminal unlink"
+            );
+            return Ok(PreDeleteScan::UnreadableExpiring);
+        }
+        Err(e) => return Err(e),
     };
-    let mut prev_part = match record::prev_pre_epoch_hour(hour) {
-        Some(ph) => open_neighbor_for_pre_delete(store, hour, ph)?.map(|p| (ph, p)),
-        None => None,
+    let (mut prev_part, prev_unreadable) = match record::prev_pre_epoch_hour(hour) {
+        Some(ph) => match open_neighbor_for_pre_delete(store, hour, ph)? {
+            NeighborOpen::Present(p) => (Some((ph, p)), false),
+            NeighborOpen::Missing => (None, false),
+            NeighborOpen::Unreadable => (None, true),
+        },
+        None => (None, false),
     };
     let mut out: BTreeMap<(String, String), RecoveredAttempt> = BTreeMap::new();
-    let scan_res = scan_partition_transition_totals(
+    let initial_caps = if prev_unreadable { prev_core_kept } else { None };
+    let scan_res = scan_partition_transition_totals_mode(
         &mut part,
         prev_part.as_mut().map(|(ph, p)| (*ph, p)),
         hour,
         false,
+        false,
+        initial_caps,
         &mut out,
     );
     if let Err(e) = scan_res {
-        if prev_part.is_some() && !super::writer::is_transient_sqlite_err(&e) {
+        if let Some((ph, _)) = prev_part.as_ref()
+            && super::writer::is_unreadable_partition_err(&store.path_for(ph), &e)
+        {
+            tracing::warn!(
+                hour = %super::partition::hour_key(&hour),
+                neighbor = %super::partition::hour_key(ph),
+                error = %format!("{e:#}"),
+                "preceding pre-epoch partition failed during pre-delete scan; retrying with core.db-backed deduction cap"
+            );
+            out.clear();
+            scan_partition_transition_totals_mode(
+                &mut part,
+                None,
+                hour,
+                false,
+                false,
+                prev_core_kept,
+                &mut out,
+            )?;
+        } else if super::writer::is_unreadable_partition_err(&hour_path, &e) {
             tracing::warn!(
                 hour = %super::partition::hour_key(&hour),
                 error = %format!("{e:#}"),
-                "preceding pre-epoch partition failed during pre-delete scan; retrying with conservative raw counts"
+                "expiring log partition failed to read during pre-delete scan; falling back to terminal unlink"
             );
-            out.clear();
-            scan_partition_transition_totals(&mut part, None, hour, false, &mut out)?;
+            return Ok(PreDeleteScan::UnreadableExpiring);
         } else {
             return Err(e);
         }
     }
     try_scan_following_for_pre_delete(store, hour, &mut part, &mut out)?;
-    Ok(out)
+    Ok(PreDeleteScan::Recovered(out))
 }
 
-/// Reconciles durable `transition_only_totals` of one expiring pre-epoch/epoch partition into
-/// `core.db` before retention persists overlap deductions onto its surviving neighbor and unlinks
-/// the file, ensuring unmerged kept keys are never lost from admission counts. When an adjacent
-/// neighbor has a persistent read failure, falls back to reconciling `hour`'s own raw totals
-/// conservatively so readable expired logs still honor expiry without weakening the cap.
+/// Reconciles durable `transition_only_totals` of one expiring partition into `core.db` before
+/// retention persists overlap deductions onto any surviving neighbor and unlinks the file,
+/// ensuring unmerged kept keys are never lost from admission counts (whether neighbored or
+/// isolated). Scans partitions read-only before `core.db` commits, caps predecessor deductions at
+/// `core.db`'s durable count when the predecessor is unreadable, and returns
+/// [`PreDeleteHandoff::UnreadableExpired`] when the expiring file itself is persistently unreadable.
 pub(crate) async fn reconcile_partition_before_delete(
     db: &crate::db::Db,
     logs: &super::LogStore,
     hour: Timestamp,
-) -> Result<()> {
+) -> Result<PreDeleteHandoff> {
     let snap = db
         .read(|c| Ok::<_, anyhow::Error>(snapshot_transition_counts_in(c)?))
         .await?;
+    let prev_core_kept = record::prev_pre_epoch_hour(hour)
+        .map(|ph| core_kept_for_hour(&snap, &super::partition::hour_key(&ph)));
+    let hour_core_kept = core_kept_for_hour(&snap, &super::partition::hour_key(&hour));
     let store = logs.clone();
-    let recovered =
-        tokio::task::spawn_blocking(move || scan_partition_for_pre_delete(&store, hour)).await??;
-    apply_pre_delete_recovered(db, recovered, snap).await
+    let scan = tokio::task::spawn_blocking(move || {
+        scan_partition_for_pre_delete(&store, hour, prev_core_kept.as_ref())
+    })
+    .await??;
+    match scan {
+        PreDeleteScan::Recovered(recovered) => {
+            apply_pre_delete_recovered(db, recovered, snap).await?;
+            Ok(PreDeleteHandoff::Reconciled)
+        }
+        PreDeleteScan::UnreadableExpiring => Ok(PreDeleteHandoff::UnreadableExpired(hour_core_kept)),
+    }
 }
 
 /// Reconciles durable `transition_only_totals` across all retained partitions on disk into
@@ -7888,7 +8002,14 @@ mod tests {
                 "INSERT INTO activation_windows(
                      edge_id, attempt_id, boot, kind, start_seq, started_at, closed_at,
                      first_query_at, last_query_at, status, dirty
-                 ) VALUES ('e-rep', 'a-rep', 'b1', 'attempt', 1, ?1, ?2, ?2, ?1, 'pending', 1)",
+                 ) VALUES ('e-rep', 'a-first', 'b1', 'attempt', 1, ?1, ?2, ?2, ?1, 'pending', 1)",
+                params![neg2, neg1],
+            )?;
+            c.execute(
+                "INSERT INTO activation_windows(
+                     edge_id, attempt_id, boot, kind, start_seq, started_at, closed_at,
+                     first_query_at, last_query_at, status, dirty
+                 ) VALUES ('e-rep', 'a-rep', 'b1', 'attempt', 2, ?1, ?2, ?2, ?1, 'pending', 1)",
                 params![neg2, neg1],
             )?;
             Ok::<_, anyhow::Error>(())
@@ -7918,7 +8039,8 @@ mod tests {
         assert!(deferred);
         drop(guard);
 
-        // Inject a commit failure: reversal marker AND recorded extrema must both survive rollback.
+        // Inject a failure on the second candidate (`a-rep`) AFTER `a-first` succeeds inside the
+        // same transaction: both `a-first`'s update AND `a-rep`'s extrema must survive rollback.
         db.write(|c| {
             c.execute_batch(
                 "CREATE TRIGGER fail_repair_commit BEFORE UPDATE ON activation_windows
@@ -7929,20 +8051,38 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(
-            commit_repaired_bounds(
-                &db,
-                vec![(
-                    LegacyBoundsTable::Windows,
-                    "e-rep".into(),
-                    "a-rep".into(),
-                    neg2.into(),
-                    neg1.into(),
-                )],
-                None,
-            )
+        let batch = vec![
+            (
+                LegacyBoundsTable::Windows,
+                "e-rep".into(),
+                "a-first".into(),
+                neg2.into(),
+                neg1.into(),
+            ),
+            (
+                LegacyBoundsTable::Windows,
+                "e-rep".into(),
+                "a-rep".into(),
+                neg2.into(),
+                neg1.into(),
+            ),
+        ];
+        assert!(commit_repaired_bounds(&db, batch.clone(), None).await.is_err());
+        let first_after_abort: (String, String) = db
+            .read(|c| {
+                Ok::<_, anyhow::Error>(c.query_row(
+                    "SELECT first_query_at, last_query_at FROM activation_windows
+                     WHERE edge_id = 'e-rep' AND attempt_id = 'a-first'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
             .await
-            .is_err()
+            .unwrap();
+        assert_eq!(
+            first_after_abort,
+            (neg1.to_string(), neg2.to_string()),
+            "earlier candidate in the same batch must roll back and stay reversed when a later update aborts"
         );
         db.write(|c| {
             c.execute_batch("DROP TRIGGER fail_repair_commit;")?;
@@ -7951,32 +8091,116 @@ mod tests {
         .await
         .unwrap();
 
-        // After the fault clears, repair commits atomically and widens to `later`.
-        let (_, requeued, deferred_after) = commit_repaired_bounds(
-            &db,
-            vec![(
-                LegacyBoundsTable::Windows,
-                "e-rep".into(),
-                "a-rep".into(),
-                neg2.into(),
-                neg1.into(),
-            )],
-            None,
-        )
-        .await
-        .unwrap();
+        // After the fault clears, repair commits both candidates atomically and widens `a-rep` to `later`.
+        let (_, requeued, deferred_after) = commit_repaired_bounds(&db, batch, None).await.unwrap();
         assert!(requeued && !deferred_after);
-        let pair: (String, String) = db
+        let (first_pair, rep_pair): ((String, String), (String, String)) = db
             .read(|c| {
-                Ok::<_, anyhow::Error>(c.query_row(
+                let p1 = c.query_row(
+                    "SELECT first_query_at, last_query_at FROM activation_windows
+                     WHERE edge_id = 'e-rep' AND attempt_id = 'a-first'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let p2 = c.query_row(
                     "SELECT first_query_at, last_query_at FROM activation_windows
                      WHERE edge_id = 'e-rep' AND attempt_id = 'a-rep'",
                     [],
                     |r| Ok((r.get(0)?, r.get(1)?)),
-                )?)
+                )?;
+                Ok::<_, anyhow::Error>((p1, p2))
             })
             .await
             .unwrap();
-        assert_eq!(pair, (neg2.to_string(), later.to_string()));
+        assert_eq!(first_pair, (neg2.to_string(), neg1.to_string()));
+        assert_eq!(rep_pair, (neg2.to_string(), later.to_string()));
+    }
+
+    #[tokio::test]
+    async fn pre_delete_handoff_caps_stored_deduction_at_core_db_when_predecessor_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = crate::db::DbOptions::core(dir.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let db = crate::db::Db::open(opts).unwrap();
+        let store = super::super::LogStore::new(&dir.path().join("logs"));
+        let h23: Timestamp = "1969-12-31T23:00:00Z".parse().unwrap();
+        let h00: Timestamp = "1970-01-01T00:00:00Z".parse().unwrap();
+        let hk23 = super::super::partition::hour_key(&h23);
+        let t_old = "1969-12-31T23:10:00.000000Z";
+        let backed_json = format!("{{\"{hk23}\":[1,0]}}");
+        let backed_json_db = backed_json.clone();
+        db.write(move |c| {
+            c.execute(
+                "INSERT INTO edges(id, name, key_sha256, platform, settings_json, created_at)
+                 VALUES ('e-ded', 'e-ded', 'fp-ded', 'debian', '{}', ?1)",
+                [t_old],
+            )?;
+            // `a-unbacked`: T23's count never reached core.db (`{}`), even though T00 holds kept_deduct = 1.
+            c.execute(
+                "INSERT INTO activation_windows(
+                     edge_id, attempt_id, boot, kind, start_seq, started_at, closed_at,
+                     first_query_at, last_query_at, status, dirty,
+                     transition_counts_json, transition_only_count, transition_only_not_kept
+                 ) VALUES ('e-ded', 'a-unbacked', 'b1', 'attempt', 1, ?1, ?1, ?1, ?1, 'open', 0, '{}', 0, 0)",
+                [t_old],
+            )?;
+            // `a-backed`: core.db already durably accounts for T23's kept = 1.
+            c.execute(
+                "INSERT INTO activation_windows(
+                     edge_id, attempt_id, boot, kind, start_seq, started_at, closed_at,
+                     first_query_at, last_query_at, status, dirty,
+                     transition_counts_json, transition_only_count, transition_only_not_kept
+                 ) VALUES ('e-ded', 'a-backed', 'b1', 'attempt', 2, ?1, ?1, ?1, ?1, 'open', 0, ?2, 1, 0)",
+                params![t_old, backed_json_db],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
+        {
+            let p00 = store.open(&h00, true).unwrap().unwrap();
+            for aid in ["a-unbacked", "a-backed"] {
+                p00.conn
+                    .execute(
+                        "INSERT INTO transition_only_totals(edge_id, attempt_id, kept, not_kept, kept_deduct)
+                         VALUES ('e-ded', ?1, 1, 0, 1)",
+                        [aid],
+                    )
+                    .unwrap();
+            }
+            std::fs::write(store.path_for(&h23), b"corrupt-t23").unwrap();
+        }
+
+        let handoff = reconcile_partition_before_delete(&db, &store, h00).await.unwrap();
+        assert!(matches!(handoff, PreDeleteHandoff::Reconciled));
+        let (unbacked, backed): ((i64, i64), (i64, i64)) = db
+            .read(|c| {
+                let u = c.query_row(
+                    "SELECT transition_only_count, transition_only_not_kept FROM activation_windows
+                     WHERE edge_id = 'e-ded' AND attempt_id = 'a-unbacked'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let b = c.query_row(
+                    "SELECT transition_only_count, transition_only_not_kept FROM activation_windows
+                     WHERE edge_id = 'e-ded' AND attempt_id = 'a-backed'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                Ok::<_, anyhow::Error>((u, b))
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            unbacked,
+            (1, 0),
+            "unpersisted predecessor count must NOT be subtracted when predecessor is unreadable"
+        );
+        assert_eq!(
+            backed,
+            (1, 0),
+            "predecessor count already durable in core.db must retain exact deduction"
+        );
     }
 }

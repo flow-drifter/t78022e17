@@ -77,52 +77,34 @@ impl RetentionHook for LogRetention {
                 // A partition holds an hour's records; it goes once that whole hour is past the
                 // window (ingest drops records older than the window on arrival).
                 if partition::hour_end(&hour) <= cutoff {
-                    let store_for_check = writer.store().clone();
-                    let needs_handoff = match tokio::task::spawn_blocking(move || {
-                        writer::has_pre_epoch_neighbor_on_disk(&store_for_check, hour)
-                    })
+                    // Always reconcile durable `transition_only_totals` into `core.db` before
+                    // unlinking any readable expired partition (whether neighbored or isolated),
+                    // or take the terminal unreadable-partition unlink path after clamping any
+                    // unbacked deductions on a readable following neighbor.
+                    let del_res = match async {
+                        let expected_gen = writer.flush_hour_gen(hour).await.map_err(anyhow::Error::from)?;
+                        let handoff = transition_check::reconcile_partition_before_delete(
+                            &self.db,
+                            writer.store(),
+                            hour,
+                        )
+                        .await?;
+                        Ok::<_, anyhow::Error>((expected_gen, handoff))
+                    }
                     .await
                     {
-                        Ok(Ok(v)) => v,
-                        Ok(Err(e)) => {
-                            tracing::warn!(
-                                hour = %hour,
-                                error = %format!("{e:#}"),
-                                "neighbor check failed; deferring expired log partition delete"
-                            );
-                            continue;
+                        Ok((expected_gen, transition_check::PreDeleteHandoff::Reconciled)) => {
+                            writer.delete_if_unchanged(hour, expected_gen).await
                         }
-                        Err(e) => {
-                            tracing::warn!(
-                                hour = %hour,
-                                error = %e,
-                                "neighbor check task failed; deferring expired log partition delete"
-                            );
-                            continue;
+                        Ok((
+                            expected_gen,
+                            transition_check::PreDeleteHandoff::UnreadableExpired(prev_core_kept),
+                        )) => {
+                            writer
+                                .delete_unreadable_if_unchanged(hour, expected_gen, prev_core_kept)
+                                .await
                         }
-                    };
-                    let del_res = if needs_handoff {
-                        // Flush queued writes, snapshot `hour`'s transition-only write generation,
-                        // commit its effective counts (plus following-neighbor reverse deductions)
-                        // durably into `core.db`, and unlink only if no late write arrived since.
-                        let pre_res = async {
-                            let expected_gen =
-                                writer.flush_hour_gen(hour).await.map_err(anyhow::Error::from)?;
-                            transition_check::reconcile_partition_before_delete(
-                                &self.db,
-                                writer.store(),
-                                hour,
-                            )
-                            .await?;
-                            Ok::<_, anyhow::Error>(expected_gen)
-                        }
-                        .await;
-                        match pre_res {
-                            Ok(expected_gen) => writer.delete_if_unchanged(hour, expected_gen).await,
-                            Err(e) => Err(e),
-                        }
-                    } else {
-                        writer.delete(hour).await
+                        Err(e) => Err(e),
                     };
                     if let Err(e) = del_res {
                         tracing::warn!(

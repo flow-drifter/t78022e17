@@ -5537,10 +5537,65 @@ async fn pre_epoch_overlap_deduction_survives_retention_reopen_and_subsequent_wr
                 "independent expired partition sorting after the failing pair must still be deleted"
             );
             assert!(
+                !store_del.path_for(&h_pair).exists(),
+                "expired healthy neighbor T20 is deleted in pass 1, leaving T19 isolated"
+            );
+            assert!(
                 store_del.path_for(&h_fail).exists(),
                 "expired partition whose pre-delete core.db handoff failed must remain deferred on disk"
             );
         }
+        // Pass 2 (with neighbor T20 already removed so T19 is now isolated, trigger STILL active):
+        // retention MUST still run pre-delete reconciliation and keep T19 on disk rather than
+        // unlinking it via an isolated shortcut before its counts reach core.db.
+        assert_eq!(
+            LogRetention::of(&c_del.state).step(&cx_del).await.unwrap(),
+            Step::Done
+        );
+        assert!(
+            c_del.state.logs.writer().store().path_for(&h_fail).exists(),
+            "isolated retry with failing core.db handoff must keep T19 on disk"
+        );
+        // Clear fault and run pass 3: isolated T19 must reconcile its (1, 0) count into core.db
+        // before unlinking.
+        c_del
+            .state
+            .db
+            .write(|c| {
+                c.execute_batch("DROP TRIGGER refuse_defer_bounds;")?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            LogRetention::of(&c_del.state).step(&cx_del).await.unwrap(),
+            Step::Done
+        );
+        assert!(
+            !c_del.state.logs.writer().store().path_for(&h_fail).exists(),
+            "T19 must unlink once isolated pre-delete handoff succeeds"
+        );
+        let deferred_counts: (i64, i64) = c_del
+            .state
+            .db
+            .read({
+                let eid = edge.id.clone();
+                move |c| {
+                    Ok::<_, anyhow::Error>(c.query_row(
+                        "SELECT transition_only_count, transition_only_not_kept
+                         FROM activation_query_bounds WHERE edge_id = ?1 AND attempt_id = ?2",
+                        rusqlite::params![eid, aid_defer],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?)
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            deferred_counts,
+            (1, 0),
+            "isolated retry after neighbor deletion must preserve T19's kept count in core.db"
+        );
         c_del.stop.cancel();
     }
 
@@ -5832,19 +5887,38 @@ async fn readable_expired_partition_deletes_beside_persistently_unreadable_pre_e
         settings: c.state.settings(),
     };
 
+    let h_15: Timestamp = "1969-12-31T15:00:00Z".parse().unwrap();
+    let h_16: Timestamp = "1969-12-31T16:00:00Z".parse().unwrap();
+    let h_17: Timestamp = "1969-12-31T17:00:00Z".parse().unwrap();
+    let h_18: Timestamp = "1969-12-31T18:00:00Z".parse().unwrap();
     let h_19: Timestamp = "1969-12-31T19:00:00Z".parse().unwrap();
     let h_20: Timestamp = "1969-12-31T20:00:00Z".parse().unwrap();
     let h_23: Timestamp = "1969-12-31T23:00:00Z".parse().unwrap();
     let h_00: Timestamp = "1970-01-01T00:00:00Z".parse().unwrap();
     let aid_next = "aa55000000000001";
     let aid_prev = "aa55000000000002";
+    let aid_clamped = "aa55000000000003";
 
     // Case A: readable expired T23 (with client IP/device payload + transition_only_totals (2, 0))
     // beside persistently corrupt LIVE T00 (not yet expired).
     // Case B: persistently corrupt expired T19 beside readable expired T20 (with client IP/device
     // payload + transition_only_totals (1, 0)).
+    // Case C: two adjacent expired persistently corrupt pre-epoch partitions T17 and T18 (must
+    // both take the terminal unlink path without deadlocking each other).
+    // Case D: persistently corrupt expired T15 beside readable expired T16 whose kept_deduct = 1
+    // was never backed by core.db (terminal unlink of T15 clamps T16's unbacked deduction to 0 so
+    // T16 preserves its (1, 0) kept count in core.db).
     let store = c.state.logs.writer().store().clone();
     {
+        let p16 = store.open(&h_16, true).unwrap().unwrap();
+        p16.conn
+            .execute(
+                "INSERT INTO transition_only_totals(edge_id, attempt_id, kept, not_kept, kept_deduct)
+                 VALUES (?1, ?2, 1, 0, 1)",
+                rusqlite::params![edge.id, aid_clamped],
+            )
+            .unwrap();
+
         let p23 = store.open(&h_23, true).unwrap().unwrap();
         p23.conn
             .execute(
@@ -5877,14 +5951,19 @@ async fn readable_expired_partition_deletes_beside_persistently_unreadable_pre_e
             )
             .unwrap();
 
-        std::fs::write(store.path_for(&h_00), b"corrupt-live-t00").unwrap();
+        std::fs::write(store.path_for(&h_15), b"corrupt-expired-t15").unwrap();
+        std::fs::write(store.path_for(&h_17), b"corrupt-expired-t17").unwrap();
+        std::fs::write(store.path_for(&h_18), b"corrupt-expired-t18").unwrap();
         std::fs::write(store.path_for(&h_19), b"corrupt-expired-t19").unwrap();
+        std::fs::write(store.path_for(&h_00), b"corrupt-live-t00").unwrap();
     }
 
-    // Pass 1:
-    // - Readable expired T23 reconciles raw (2, 0) into core.db and is deleted even while corrupt
-    //   live T00 remains present on disk.
-    // - Readable expired T20 reconciles raw (1, 0) into core.db and is deleted despite corrupt T19.
+    // Single pass:
+    // - Case A: readable expired T23 reconciles raw (2, 0) and is deleted while corrupt live T00 stays.
+    // - Case B: corrupt expired T19 takes terminal unlink; readable expired T20 reconciles (1, 0) and deletes.
+    // - Case C: adjacent corrupt expired T17 & T18 both take terminal unlink without deadlocking.
+    // - Case D: corrupt expired T15 clamps T16's unbacked kept_deduct to 0 before unlinking, so
+    //   readable expired T16 reconciles (1, 0) into core.db and deletes.
     assert_eq!(LogRetention::of(&c.state).step(&cx).await.unwrap(), Step::Done);
     assert!(
         !store.path_for(&h_23).exists(),
@@ -5895,16 +5974,16 @@ async fn readable_expired_partition_deletes_beside_persistently_unreadable_pre_e
         "unexpired corrupt T00 must remain untouched until it expires"
     );
     assert!(
-        !store.path_for(&h_20).exists(),
-        "readable expired T20 must be deleted despite corrupt preceding T19"
+        !store.path_for(&h_20).exists() && !store.path_for(&h_19).exists(),
+        "corrupt expired T19 and readable expired T20 must both delete cleanly"
     );
-
-    // Pass 2: corrupt expired T19 now has no surviving neighbor and deletes cleanly via the
-    // isolated-file deletion path.
-    assert_eq!(LogRetention::of(&c.state).step(&cx).await.unwrap(), Step::Done);
     assert!(
-        !store.path_for(&h_19).exists(),
-        "expired corrupt T19 must be deleted once isolated after readable T20 is removed"
+        !store.path_for(&h_17).exists() && !store.path_for(&h_18).exists(),
+        "two adjacent expired unreadable partitions must both unlink via the terminal path"
+    );
+    assert!(
+        !store.path_for(&h_15).exists() && !store.path_for(&h_16).exists(),
+        "corrupt expired T15 and readable expired T16 must both delete cleanly"
     );
 
     let read_bound_counts = |aid: &'static str| {
@@ -5934,5 +6013,10 @@ async fn readable_expired_partition_deletes_beside_persistently_unreadable_pre_e
         read_bound_counts(aid_prev).await,
         (1, 0),
         "T20 raw transition-only counts must be reconciled conservatively before deletion"
+    );
+    assert_eq!(
+        read_bound_counts(aid_clamped).await,
+        (1, 0),
+        "terminal unlink of corrupt T15 must clamp T16's unbacked deduction so T16 preserves (1, 0)"
     );
 }

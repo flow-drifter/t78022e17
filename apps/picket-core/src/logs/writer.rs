@@ -148,9 +148,22 @@ pub enum StoreError {
 /// `None` when the partition doesn't exist (retention deleted it, or nothing was stored there).
 type PartitionFn = Box<dyn FnOnce(Option<&mut Partition>) + Send>;
 
+enum DeleteMode {
+    Normal,
+    /// Expiring partition itself is persistently unreadable: clamp any unbacked overlap
+    /// deductions on a readable following partition down to `core.db`'s durable kept count for
+    /// this hour, then unlink without trying to open the unreadable file.
+    Unreadable(HashMap<(String, String), i64>),
+}
+
 enum Job {
     Store(StoreJob, oneshot::Sender<Result<StoreOutcome, StoreError>>),
-    Delete(Timestamp, Option<u64>, oneshot::Sender<anyhow::Result<()>>),
+    Delete(
+        Timestamp,
+        Option<u64>,
+        DeleteMode,
+        oneshot::Sender<anyhow::Result<()>>,
+    ),
     Exec(Timestamp, PartitionFn),
     Delivery(Timestamp, PartitionFn),
     Barrier(Option<Timestamp>, oneshot::Sender<u64>),
@@ -214,6 +227,7 @@ fn handle_delete_job(
     hour_transition_gen: &mut HashMap<Timestamp, u64>,
     hour: Timestamp,
     expected_gen: Option<u64>,
+    mode: DeleteMode,
 ) -> anyhow::Result<()> {
     let cur_gen = hour_transition_gen.get(&hour).copied().unwrap_or(0);
     if expected_gen.is_some_and(|g| g != cur_gen) {
@@ -221,7 +235,13 @@ fn handle_delete_job(
             "partition received a transition-only write after pre-delete reconciliation"
         ));
     }
-    match persist_overlap_before_delete(store, open, hour) {
+    let prep = match mode {
+        DeleteMode::Normal => persist_overlap_before_delete(store, open, hour),
+        DeleteMode::Unreadable(prev_core_kept) => {
+            clamp_unbacked_next_deduct(store, open, hour, &prev_core_kept)
+        }
+    };
+    match prep {
         Ok(()) => {
             open.retain(|o| o.hour != hour);
             let del = store.delete(&hour);
@@ -234,7 +254,7 @@ fn handle_delete_job(
             tracing::warn!(
                 hour = %hour,
                 error = %format!("{e:#}"),
-                "cannot persist pre-epoch overlap deductions; deferring partition delete"
+                "cannot prepare pre-epoch neighbor deductions; deferring partition delete"
             );
             Err(e)
         }
@@ -267,8 +287,15 @@ fn run_writer_loop(store: LogStore, mut rx: mpsc::Receiver<Job>) {
                 )]
                 let _ = reply.send(r);
             }
-            Job::Delete(hour, expected_gen, reply) => {
-                let res = handle_delete_job(&store, &mut open, &mut hour_transition_gen, hour, expected_gen);
+            Job::Delete(hour, expected_gen, mode, reply) => {
+                let res = handle_delete_job(
+                    &store,
+                    &mut open,
+                    &mut hour_transition_gen,
+                    hour,
+                    expected_gen,
+                    mode,
+                );
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "best-effort channel send; receiver may have dropped"
@@ -399,19 +426,38 @@ impl LogWriter {
 
     /// Deletes a whole partition (retention), closing it first.
     pub async fn delete(&self, hour: Timestamp) -> anyhow::Result<()> {
-        self.delete_checked(hour, None).await
+        self.delete_checked(hour, None, DeleteMode::Normal).await
     }
 
     /// Deletes a partition only if its transition-only write generation still matches
     /// `expected_gen`, preventing unlinking a late store that arrived after pre-delete reconcile.
     pub(crate) async fn delete_if_unchanged(&self, hour: Timestamp, expected_gen: u64) -> anyhow::Result<()> {
-        self.delete_checked(hour, Some(expected_gen)).await
+        self.delete_checked(hour, Some(expected_gen), DeleteMode::Normal)
+            .await
     }
 
-    async fn delete_checked(&self, hour: Timestamp, expected_gen: Option<u64>) -> anyhow::Result<()> {
+    /// Terminal deletion for a persistently unreadable expired partition: clamps any unbacked
+    /// overlap deductions on a readable following neighbor down to `prev_core_kept`, then unlinks
+    /// `hour` without attempting to open the corrupt file.
+    pub(crate) async fn delete_unreadable_if_unchanged(
+        &self,
+        hour: Timestamp,
+        expected_gen: u64,
+        prev_core_kept: HashMap<(String, String), i64>,
+    ) -> anyhow::Result<()> {
+        self.delete_checked(hour, Some(expected_gen), DeleteMode::Unreadable(prev_core_kept))
+            .await
+    }
+
+    async fn delete_checked(
+        &self,
+        hour: Timestamp,
+        expected_gen: Option<u64>,
+        mode: DeleteMode,
+    ) -> anyhow::Result<()> {
         let (tx, rx) = oneshot::channel();
         self.tx
-            .send(Job::Delete(hour, expected_gen, tx))
+            .send(Job::Delete(hour, expected_gen, mode, tx))
             .await
             .map_err(|_| anyhow::anyhow!("the log writer stopped"))?;
         rx.await.map_err(|_| anyhow::anyhow!("the log writer stopped"))?
@@ -1003,32 +1049,37 @@ fn live_pair_overlap(
     Ok((k, nk, pnk, Some(prev_raw)))
 }
 
-/// Computes effective `(kept, not_kept)` for `part` using both live overlap against `prev_part`
-/// (when present) and any persisted `(kept_deduct, not_kept_deduct)` surviving deletion of an
-/// adjacent partition. Persists newly discovered deductions to `part` (and reverse `not_kept`
-/// deductions to `prev_part`), returning `(effective_cur, optional_effective_prev_override)`.
-pub(crate) fn effective_totals_with_overlap(
+fn effective_totals_with_overlap_inner(
     part: &mut Partition,
     prev_part: Option<&mut Partition>,
     edge: &str,
     attempt_id: &str,
     raw: TransitionCounts,
+    persist: bool,
+    prev_deduct_cap: Option<i64>,
 ) -> anyhow::Result<EffectiveOverlap> {
     if raw.0 <= 0 && raw.1 <= 0 {
         return Ok((raw, None));
     }
     let stored = read_stored_deduct(part, edge, attempt_id)?;
     let Some(prev) = prev_part else {
-        let total_nk_d = stored.1.saturating_add(stored.2);
+        let (kept_d, prev_nk_d) = match prev_deduct_cap {
+            Some(cap) => {
+                let c = cap.max(0);
+                (stored.0.min(c), stored.1.min(c))
+            }
+            None => (stored.0, stored.1),
+        };
+        let total_nk_d = prev_nk_d.saturating_add(stored.2);
         let eff = (
-            raw.0.saturating_sub(stored.0).max(0),
+            raw.0.saturating_sub(kept_d).max(0),
             raw.1.saturating_sub(total_nk_d).max(0),
         );
         return Ok((eff, None));
     };
     let (live_k, live_nk, live_prev_nk, prev_raw) = live_pair_overlap(part, prev, edge, attempt_id, raw)?;
     let next_stored = (stored.0.max(live_k), stored.1.max(live_nk), stored.2);
-    if next_stored != stored {
+    if persist && next_stored != stored {
         persist_stored_deduct(part, edge, attempt_id, next_stored)?;
     }
     let prev_override = if live_prev_nk > 0
@@ -1036,7 +1087,7 @@ pub(crate) fn effective_totals_with_overlap(
     {
         let prev_stored = read_stored_deduct(prev, edge, attempt_id)?;
         let prev_next = (prev_stored.0, prev_stored.1, prev_stored.2.max(live_prev_nk));
-        if prev_next != prev_stored {
+        if persist && prev_next != prev_stored {
             persist_stored_deduct(prev, edge, attempt_id, prev_next)?;
         }
         let prev_nk_total = prev_next.1.saturating_add(prev_next.2);
@@ -1055,12 +1106,51 @@ pub(crate) fn effective_totals_with_overlap(
     Ok((eff, prev_override))
 }
 
-fn persist_pair_overlaps(cur: &mut Partition, prev: &mut Partition) -> anyhow::Result<()> {
+/// Computes effective `(kept, not_kept)` for `part` using both live overlap against `prev_part`
+/// (when present) and any persisted `(kept_deduct, not_kept_deduct)` surviving deletion of an
+/// adjacent partition. Persists newly discovered deductions to `part` (and reverse `not_kept`
+/// deductions to `prev_part`), returning `(effective_cur, optional_effective_prev_override)`.
+pub(crate) fn effective_totals_with_overlap(
+    part: &mut Partition,
+    prev_part: Option<&mut Partition>,
+    edge: &str,
+    attempt_id: &str,
+    raw: TransitionCounts,
+) -> anyhow::Result<EffectiveOverlap> {
+    effective_totals_with_overlap_inner(part, prev_part, edge, attempt_id, raw, true, None)
+}
+
+/// Read-only variant of [`effective_totals_with_overlap`] used during pre-delete reconciliation:
+/// never mutates partition deduction columns before `core.db` commits, and when `prev_deduct_cap`
+/// is `Some(cap)` (unreadable predecessor) caps any stored predecessor deductions at what
+/// `core.db` already durably accounts for so unpersisted counts are never subtracted.
+pub(crate) fn effective_totals_with_overlap_readonly(
+    part: &mut Partition,
+    prev_part: Option<&mut Partition>,
+    edge: &str,
+    attempt_id: &str,
+    raw: TransitionCounts,
+    prev_deduct_cap: Option<i64>,
+) -> anyhow::Result<EffectiveOverlap> {
+    effective_totals_with_overlap_inner(part, prev_part, edge, attempt_id, raw, false, prev_deduct_cap)
+}
+
+struct PairOverlapUpdate {
+    edge: String,
+    aid: String,
+    cur_deduct: Option<StoredDeduct>,
+    prev_deduct: Option<StoredDeduct>,
+}
+
+fn compute_pair_overlaps(
+    cur: &mut Partition,
+    prev: &mut Partition,
+) -> anyhow::Result<Vec<PairOverlapUpdate>> {
     if !cur.has_table("transition_only_totals")
         || !cur.has_table("transition_only_seen")
         || !prev.has_table("transition_only_seen")
     {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let entries: Vec<(String, String, (i64, i64))> = {
         let mut st = cur
@@ -1075,30 +1165,32 @@ fn persist_pair_overlaps(cur: &mut Partition, prev: &mut Partition) -> anyhow::R
         })?
         .collect::<rusqlite::Result<_>>()?
     };
+    let mut updates = Vec::new();
     for (edge, aid, raw) in entries {
-        let _ = effective_totals_with_overlap(cur, Some(prev), &edge, &aid, raw)?;
-    }
-    Ok(())
-}
-
-/// True when an adjacent pre-epoch/epoch partition exists on disk (or in the writer cache) that
-/// could share overlap keys with `hour`.
-pub(crate) fn has_pre_epoch_neighbor_on_disk(store: &LogStore, hour: Timestamp) -> anyhow::Result<bool> {
-    if hour > Timestamp::UNIX_EPOCH {
-        return Ok(false);
-    }
-    if hour < Timestamp::UNIX_EPOCH {
-        let next_h = super::partition::hour_end(&hour);
-        if store.path_for(&next_h).try_exists()? {
-            return Ok(true);
+        if raw.0 <= 0 && raw.1 <= 0 {
+            continue;
+        }
+        let stored = read_stored_deduct(cur, &edge, &aid)?;
+        let (live_k, live_nk, live_prev_nk, prev_raw) = live_pair_overlap(cur, prev, &edge, &aid, raw)?;
+        let next_cur = (stored.0.max(live_k), stored.1.max(live_nk), stored.2);
+        let cur_deduct = (next_cur != stored).then_some(next_cur);
+        let prev_deduct = if live_prev_nk > 0 && prev_raw.is_some() {
+            let ps = read_stored_deduct(prev, &edge, &aid)?;
+            let pn = (ps.0, ps.1, ps.2.max(live_prev_nk));
+            (pn != ps).then_some(pn)
+        } else {
+            None
+        };
+        if cur_deduct.is_some() || prev_deduct.is_some() {
+            updates.push(PairOverlapUpdate {
+                edge,
+                aid,
+                cur_deduct,
+                prev_deduct,
+            });
         }
     }
-    if let Some(prev_h) = super::record::prev_pre_epoch_hour(hour)
-        && store.path_for(&prev_h).try_exists()?
-    {
-        return Ok(true);
-    }
-    Ok(false)
+    Ok(updates)
 }
 
 fn has_surviving_pre_epoch_neighbor(
@@ -1123,47 +1215,202 @@ fn has_surviving_pre_epoch_neighbor(
     Ok(false)
 }
 
-/// True when `e` is a transient SQLite lock/busy failure where deferring and retrying on a later
-/// pass can succeed, as opposed to a persistent unreadable/corrupt partition file.
-pub(crate) fn is_transient_sqlite_err(e: &anyhow::Error) -> bool {
+/// True ONLY when `e` indicates the partition file at `path` itself cannot be opened or read due
+/// to corruption or OS read-permission denial — explicitly excluding write failures (`DiskFull`,
+/// `ReadOnly`), transient lock contention (`DatabaseBusy`, `DatabaseLocked`), and generic I/O
+/// failures so deduction write errors never silently authorize unlinking a partition.
+pub(crate) fn is_unreadable_partition_err(path: &std::path::Path, e: &anyhow::Error) -> bool {
     e.chain().any(|cause| {
-        matches!(
-            cause.downcast_ref::<rusqlite::Error>(),
-            Some(rusqlite::Error::SqliteFailure(code, _))
-                if matches!(
-                    code.code,
-                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-                )
-        )
+        if let Some(sql_err) = cause.downcast_ref::<rusqlite::Error>() {
+            match sql_err {
+                rusqlite::Error::SqliteFailure(code, _) => match code.code {
+                    ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt => true,
+                    // `open_existing` opens read-write; distinguish unreadable (`chmod 000`) from
+                    // readable read-only (`chmod 444`) by checking whether `File::open` succeeds.
+                    ErrorCode::CannotOpen => std::fs::File::open(path).is_err(),
+                    _ => false,
+                },
+                _ => false,
+            }
+        } else if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            io_err.kind() == std::io::ErrorKind::PermissionDenied
+        } else {
+            false
+        }
     })
 }
 
-fn try_persist_neighbor_overlap(
+fn persist_next_neighbor_overlap(
+    store: &LogStore,
+    open: &mut VecDeque<Open>,
     hour: Timestamp,
-    neighbor: Timestamp,
-    res: anyhow::Result<()>,
+    dying: &mut Partition,
 ) -> anyhow::Result<()> {
-    match res {
-        Ok(()) => Ok(()),
-        Err(e) if is_transient_sqlite_err(&e) => Err(e),
-        Err(e) => {
+    let next_h = super::partition::hour_end(&hour);
+    let next_path = store.path_for(&next_h);
+    let mut owned_next = None;
+    let next_part = if let Some(o) = open.iter_mut().find(|o| o.hour == next_h) {
+        &mut o.part
+    } else {
+        match store.open(&next_h, false) {
+            Ok(Some(p)) => owned_next.insert(p),
+            Ok(None) => return Ok(()),
+            Err(e) if is_unreadable_partition_err(&next_path, &e) => {
+                tracing::warn!(
+                    hour = %hour,
+                    neighbor = %next_h,
+                    error = %format!("{e:#}"),
+                    "skipping overlap persistence onto unreadable following pre-epoch partition so expired partition can be deleted"
+                );
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let updates = match compute_pair_overlaps(next_part, dying) {
+        Ok(u) => u,
+        Err(e) if is_unreadable_partition_err(&next_path, &e) => {
             tracing::warn!(
                 hour = %hour,
-                neighbor = %neighbor,
+                neighbor = %next_h,
                 error = %format!("{e:#}"),
-                "skipping overlap persistence onto unreadable adjacent pre-epoch partition so expired partition can be deleted"
+                "skipping overlap persistence after read failure on unreadable following pre-epoch partition"
             );
-            Ok(())
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    // Phase 2: write deductions onto the readable neighbor; NEVER swallow write failures.
+    for u in updates {
+        if let Some(d) = u.cur_deduct {
+            persist_stored_deduct(next_part, &u.edge, &u.aid, d)?;
         }
     }
+    Ok(())
+}
+
+fn persist_prev_neighbor_overlap(
+    store: &LogStore,
+    open: &mut VecDeque<Open>,
+    hour: Timestamp,
+    prev_h: Timestamp,
+    dying: &mut Partition,
+) -> anyhow::Result<()> {
+    let prev_path = store.path_for(&prev_h);
+    let mut owned_prev = None;
+    let prev_part = if let Some(o) = open.iter_mut().find(|o| o.hour == prev_h) {
+        &mut o.part
+    } else {
+        match store.open(&prev_h, false) {
+            Ok(Some(p)) => owned_prev.insert(p),
+            Ok(None) => return Ok(()),
+            Err(e) if is_unreadable_partition_err(&prev_path, &e) => {
+                tracing::warn!(
+                    hour = %hour,
+                    neighbor = %prev_h,
+                    error = %format!("{e:#}"),
+                    "skipping overlap persistence onto unreadable preceding pre-epoch partition so expired partition can be deleted"
+                );
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let updates = match compute_pair_overlaps(dying, prev_part) {
+        Ok(u) => u,
+        Err(e) if is_unreadable_partition_err(&prev_path, &e) => {
+            tracing::warn!(
+                hour = %hour,
+                neighbor = %prev_h,
+                error = %format!("{e:#}"),
+                "skipping overlap persistence after read failure on unreadable preceding pre-epoch partition"
+            );
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    // Phase 2: write reverse deductions onto the readable neighbor; NEVER swallow write failures.
+    for u in updates {
+        if let Some(d) = u.prev_deduct {
+            persist_stored_deduct(prev_part, &u.edge, &u.aid, d)?;
+        }
+    }
+    Ok(())
+}
+
+/// Before unlinking a persistently unreadable expired pre-epoch partition, clamps any stored
+/// `kept_deduct` / `not_kept_deduct` on its readable following partition down to what `core.db`
+/// already durably accounts for in `hour`, so unlinking the unreadable file never leaves an
+/// unbacked deduction behind. Write failures on a readable neighbor defer unlink.
+fn clamp_unbacked_next_deduct(
+    store: &LogStore,
+    open: &mut VecDeque<Open>,
+    hour: Timestamp,
+    prev_core_kept: &HashMap<(String, String), i64>,
+) -> anyhow::Result<()> {
+    if hour >= Timestamp::UNIX_EPOCH {
+        return Ok(());
+    }
+    let next_h = super::partition::hour_end(&hour);
+    let next_path = store.path_for(&next_h);
+    let mut owned_next = None;
+    let next_part = if let Some(o) = open.iter_mut().find(|o| o.hour == next_h) {
+        &mut o.part
+    } else {
+        match store.open(&next_h, false) {
+            Ok(Some(p)) => owned_next.insert(p),
+            Ok(None) => return Ok(()),
+            Err(e) if is_unreadable_partition_err(&next_path, &e) => {
+                tracing::warn!(
+                    hour = %hour,
+                    neighbor = %next_h,
+                    error = %format!("{e:#}"),
+                    "following pre-epoch partition is also unreadable; proceeding with terminal unlink"
+                );
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    if !next_part.has_table("transition_only_totals") || !has_deduct_columns(next_part) {
+        return Ok(());
+    }
+    let rows: Vec<(String, String, i64, i64)> = {
+        let mut st = next_part.conn.prepare_cached(
+            "SELECT edge_id, attempt_id, kept_deduct, not_kept_deduct
+             FROM transition_only_totals
+             WHERE kept_deduct > 0 OR not_kept_deduct > 0",
+        )?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for (edge, aid, kd, nkd) in rows {
+        let cap = prev_core_kept
+            .get(&(edge.clone(), aid.clone()))
+            .copied()
+            .unwrap_or(0)
+            .max(0);
+        if kd > cap || nkd > cap {
+            next_part
+                .conn
+                .prepare_cached(
+                    "UPDATE transition_only_totals
+                     SET kept_deduct = min(kept_deduct, ?3),
+                         not_kept_deduct = min(not_kept_deduct, ?3)
+                     WHERE edge_id = ?1 AND attempt_id = ?2",
+                )?
+                .execute(rusqlite::params![edge, aid, cap])?;
+        }
+    }
+    Ok(())
 }
 
 /// Before retention deletes a partition at or before the Unix epoch, persists any cross-partition
 /// overlap deductions onto its surviving pre-epoch neighbour(s) so subsequent writes, reopen
 /// reconciliation, and replay never double-count duplicates after either file is removed.
 /// Skips opening `hour` when no adjacent neighbour exists so an unreadable isolated expired file
-/// can still be deleted cleanly, and degrades conservatively when an adjacent neighbour has a
-/// persistent read failure so readable expired data still honors log expiry.
+/// can still be deleted cleanly, falls back only when a neighbour is persistently unreadable, and
+/// always defers unlink when a required deduction write onto a readable neighbour fails.
 fn persist_overlap_before_delete(
     store: &LogStore,
     open: &mut VecDeque<Open>,
@@ -1178,27 +1425,10 @@ fn persist_overlap_before_delete(
         return Ok(());
     };
     if hour < Timestamp::UNIX_EPOCH {
-        let next_h = super::partition::hour_end(&hour);
-        let res = if let Some(o) = open.iter_mut().find(|o| o.hour == next_h) {
-            persist_pair_overlaps(&mut o.part, &mut dying)
-        } else {
-            store.open(&next_h, false).and_then(|opt| match opt {
-                Some(mut next_p) => persist_pair_overlaps(&mut next_p, &mut dying),
-                None => Ok(()),
-            })
-        };
-        try_persist_neighbor_overlap(hour, next_h, res)?;
+        persist_next_neighbor_overlap(store, open, hour, &mut dying)?;
     }
     if let Some(prev_h) = super::record::prev_pre_epoch_hour(hour) {
-        let res = if let Some(o) = open.iter_mut().find(|o| o.hour == prev_h) {
-            persist_pair_overlaps(&mut dying, &mut o.part)
-        } else {
-            store.open(&prev_h, false).and_then(|opt| match opt {
-                Some(mut prev_p) => persist_pair_overlaps(&mut dying, &mut prev_p),
-                None => Ok(()),
-            })
-        };
-        try_persist_neighbor_overlap(hour, prev_h, res)?;
+        persist_prev_neighbor_overlap(store, open, hour, prev_h, &mut dying)?;
     }
     Ok(())
 }
@@ -2097,5 +2327,80 @@ mod tests {
         let (eff23_alone, _) = effective_totals_with_overlap(&mut p23, None, "e1", "a1", (0, 2)).unwrap();
         assert_eq!(eff23_alone, (0, 0));
         assert_eq!(read_stored_deduct(&mut p23, "e1", "a1").unwrap(), (0, 1, 1));
+    }
+
+    #[tokio::test]
+    async fn delete_if_unchanged_defers_unlink_when_deduction_write_fails_on_readable_neighbor() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LogStore::new(dir.path());
+        let h23: Timestamp = "1969-12-31T23:00:00Z".parse().unwrap();
+        let h00: Timestamp = "1970-01-01T00:00:00Z".parse().unwrap();
+        {
+            let p23 = store.open(&h23, true).unwrap().unwrap();
+            p23.conn
+                .execute(
+                    "INSERT INTO transition_only_seen(edge_id, boot, seq, attempt_id, kept)
+                     VALUES ('e1', 'b1', 1, 'a1', 1)",
+                    [],
+                )
+                .unwrap();
+            p23.conn
+                .execute(
+                    "INSERT INTO transition_only_totals(edge_id, attempt_id, kept, not_kept)
+                     VALUES ('e1', 'a1', 1, 0)",
+                    [],
+                )
+                .unwrap();
+            let p00 = store.open(&h00, true).unwrap().unwrap();
+            p00.conn
+                .execute(
+                    "INSERT INTO transition_only_seen(edge_id, boot, seq, attempt_id, kept)
+                     VALUES ('e1', 'b1', 1, 'a1', 1)",
+                    [],
+                )
+                .unwrap();
+            p00.conn
+                .execute(
+                    "INSERT INTO transition_only_totals(edge_id, attempt_id, kept, not_kept)
+                     VALUES ('e1', 'a1', 1, 0)",
+                    [],
+                )
+                .unwrap();
+            // Simulate a write failure (e.g. DiskFull / ReadOnly) while persisting the required
+            // deduction onto readable T00.
+            p00.conn
+                .execute_batch(
+                    "CREATE TRIGGER fail_deduct_write BEFORE UPDATE ON transition_only_totals
+                     BEGIN SELECT RAISE(ABORT, 'simulated deduction write failure'); END;",
+                )
+                .unwrap();
+        }
+        let writer = LogWriter::start(store.clone()).unwrap();
+        let gen0 = writer.flush_hour_gen(h23).await.unwrap();
+        assert!(
+            writer.delete_if_unchanged(h23, gen0).await.is_err(),
+            "deduction write failure on readable T00 must fail and defer unlink"
+        );
+        assert!(
+            store.path_for(&h23).exists(),
+            "T23 must remain on disk when writing the required deduction onto T00 fails"
+        );
+
+        // Once the write fault clears, deleting T23 persists kept_deduct = 1 onto T00 and unlinks T23.
+        writer
+            .with_partition(h00, |p| {
+                p.conn.execute_batch("DROP TRIGGER fail_deduct_write;")?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let gen1 = writer.flush_hour_gen(h23).await.unwrap();
+        writer.delete_if_unchanged(h23, gen1).await.unwrap();
+        assert!(
+            !store.path_for(&h23).exists(),
+            "T23 must be unlinked once deduction persists"
+        );
+        let mut p00 = store.open(&h00, false).unwrap().unwrap();
+        assert_eq!(read_stored_deduct(&mut p00, "e1", "a1").unwrap(), (1, 0, 0));
     }
 }
