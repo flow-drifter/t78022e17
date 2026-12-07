@@ -105,6 +105,7 @@ def _deny_access_path(path: Path):
     target = path.resolve()
     orig_iterdir = Path.iterdir
     orig_read_bytes = Path.read_bytes
+    orig_read_text = Path.read_text
     orig_os_open = os.open
 
     def _matches(p) -> bool:
@@ -123,6 +124,11 @@ def _deny_access_path(path: Path):
             raise PermissionError(errno.EACCES, "Permission denied", str(self))
         return orig_read_bytes(self)
 
+    def _patched_read_text(self, *args, **kwargs):
+        if _matches(self):
+            raise PermissionError(errno.EACCES, "Permission denied", str(self))
+        return orig_read_text(self, *args, **kwargs)
+
     def _patched_os_open(p, flags, *args, **kwargs):
         if _matches(p):
             raise PermissionError(errno.EACCES, "Permission denied", str(p))
@@ -131,6 +137,7 @@ def _deny_access_path(path: Path):
     with (
         mock.patch.object(Path, "iterdir", _patched_iterdir),
         mock.patch.object(Path, "read_bytes", _patched_read_bytes),
+        mock.patch.object(Path, "read_text", _patched_read_text),
         mock.patch.object(os, "open", _patched_os_open),
     ):
         yield
@@ -6423,6 +6430,32 @@ fi
             )
             with self.assertRaisesRegex(vc.ValidationError, "activation_rss_measurement_kind"):
                 vc.validate_heap_verify(p_sampled_wrong, schema="current", expected_arch="aarch64")
+
+            # 2b. `rss_vm_hwm_window_backed=False` when EVERY batch claims `batch_rss_vm_hwm_backed=True`
+            #     MUST be rejected (not classified as partial).
+            def _make_all_true_but_window_false(obj):
+                c = obj["cases"][0]
+                c["rss_vm_hwm_window_backed"] = False
+                c["rss_vm_hwm_reset_error"] = "EPERM"
+                c["activation_rss_measurement_kind"] = vc.RSS_KIND_PARTIAL_HWM_500US
+
+            p_all_true_false_win = _write_heap("all_true_false_win", _make_all_true_but_window_false)
+            with self.assertRaisesRegex(vc.ValidationError, "conflicts with all batches"):
+                vc.validate_heap_verify(p_all_true_false_win, schema="current", expected_arch="aarch64")
+
+            # 2c. Hidden duplicate child mount listed after visible mount at same path must not cover it.
+            mi_path = root / "hidden_dup_mountinfo"
+            mi_path.write_text(
+                "10 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+                "20 10 8:2 / /mnt rw - ext4 /dev/sda2 rw\n"
+                "40 10 8:3 / /mnt rw - ext4 /dev/sda3 rw\n"
+                "50 40 8:4 / /mnt/sub rw - ext4 /dev/sda4 rw\n"
+                "30 20 8:5 / /mnt/sub rw - ext4 /dev/sda5 rw\n"
+            )
+            vis_entry = vc._find_visible_mount(mi_path, 50, "/mnt/sub/work", "dup-test")
+            self.assertEqual(vis_entry["mount_id"], 50)
+            with self.assertRaisesRegex(vc.ValidationError, "hidden|overmount"):
+                vc._find_visible_mount(mi_path, 30, "/mnt/sub/work", "dup-test")
 
             # 3. `arm_cold_probe.json` min_page_spacing == max(8, read_ahead_kib // 4 + 1).
             arm_obj = json.loads((stage / "arm_cold_probe.json").read_text())

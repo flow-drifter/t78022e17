@@ -510,8 +510,9 @@ predate these fixes):
   directory untouched with a warning if identity verification fails) inside the directory it is
   given, never deleting or overwriting pre-existing sibling files when run standalone; it also
   verifies every layout directory (`arm-cold-probe`) and compaction scratch/target subdirectory
-  (`compaction-ssd`) against the opened scratch root's device and mount ID before writes and
-  before publishing results. `edge_live_measure.rs` similarly uses exclusive `TempDir`
+  (`compaction-ssd`, including each per-schedule nested target directory) against the opened
+  scratch root's device and mount ID before writes and after writes before removing or publishing
+  results. `edge_live_measure.rs` similarly uses exclusive `TempDir`
   subdirectories under `PLAN153_SSD_DIR`.
   `arm-cold-probe` resolves kernel BDI `read_ahead_kb` by opening the probe scratch directory
   once (`O_RDONLY | O_DIRECTORY | O_CLOEXEC`) and resolving its `st_dev` (`fstat`), live kernel

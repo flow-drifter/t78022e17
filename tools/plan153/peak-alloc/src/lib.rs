@@ -298,6 +298,12 @@ impl PeakAlloc {
         self.state.with_lock(|t| t.global_peak)
     }
 
+    #[cfg(test)]
+    #[inline]
+    fn is_locked(&self) -> bool {
+        self.state.locked.load(Ordering::Acquire)
+    }
+
     #[inline]
     fn record_alloc(&self, delta: usize) {
         if delta == 0 {
@@ -1160,8 +1166,9 @@ mod tests {
             });
 
             let old_layout = Layout::from_size_align(shrink_buf.len, shrink_buf.align).unwrap();
-            let worker_finished_before_shrink_unlocked = Arc::new(AtomicBool::new(false));
-            let race_flag = Arc::clone(&worker_finished_before_shrink_unlocked);
+            let lock_held_during_backend = Arc::new(AtomicBool::new(false));
+            let lock_held_flag = Arc::clone(&lock_held_during_backend);
+            let alloc_cb = Arc::clone(&alloc);
             let new_ptr = unsafe {
                 alloc.realloc_with_backend(
                     shrink_buf.ptr,
@@ -1169,26 +1176,29 @@ mod tests {
                     small_size,
                     |old_raw, old_underlying, new_total| {
                         let raw = System.realloc(old_raw, old_underlying, new_total);
+                        // Deterministically observe that the tracker lock is held across the
+                        // backing shrink (independent of worker thread scheduling).
+                        lock_held_flag.store(alloc_cb.is_locked(), Ordering::Release);
                         after_backing_shrink.store(true, Ordering::Release);
                         while !worker_attempting.load(Ordering::Acquire) {
                             std::hint::spin_loop();
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(2));
-                        if worker_allocated.load(Ordering::Acquire) {
-                            race_flag.store(true, Ordering::Release);
                         }
                         raw
                     },
                 )
             };
             assert!(!new_ptr.is_null());
+            assert!(
+                lock_held_during_backend.load(Ordering::Acquire),
+                "shrinking realloc invoked backing realloc without holding the tracker lock"
+            );
             shrink_buf.ptr = new_ptr;
             shrink_buf.len = small_size;
 
             worker.join().unwrap();
             assert!(
-                !worker_finished_before_shrink_unlocked.load(Ordering::Acquire),
-                "worker completed tracked allocation before shrinking realloc released its accounting lock"
+                worker_allocated.load(Ordering::Acquire),
+                "worker must complete tracked allocation after shrink releases lock"
             );
             let stats = alloc.take_batch_and_reset();
             assert_eq!(

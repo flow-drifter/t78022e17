@@ -48,11 +48,15 @@ if [[ $offline_fixture_mode == 1 ]]; then
       exit 1
     fi
   done
-  sys_block="$PLAN153_SYS_BLOCK_DIR"
-  dev_root="$PLAN153_DEV_DIR"
-  sys_fs_btrfs="$PLAN153_SYS_FS_BTRFS_DIR"
-  mountinfo_path="$PLAN153_MOUNTINFO_PATH"
-  sys_dev_block="$PLAN153_SYS_DEV_BLOCK_DIR"
+  sys_block=$(realpath -m -s -- "$PLAN153_SYS_BLOCK_DIR")
+  dev_root=$(realpath -m -s -- "$PLAN153_DEV_DIR")
+  sys_fs_btrfs=$(realpath -m -s -- "$PLAN153_SYS_FS_BTRFS_DIR")
+  mountinfo_path=$(realpath -m -s -- "$PLAN153_MOUNTINFO_PATH")
+  sys_dev_block=$(realpath -m -s -- "$PLAN153_SYS_DEV_BLOCK_DIR")
+  btrfs_fs_info_path=""
+  if [[ -n ${PLAN153_BTRFS_FS_INFO:-} ]]; then
+    btrfs_fs_info_path=$(realpath -m -s -- "$PLAN153_BTRFS_FS_INFO")
+  fi
 else
   for var in PLAN153_SYS_BLOCK_DIR PLAN153_DEV_DIR PLAN153_SYS_FS_BTRFS_DIR PLAN153_MOUNTINFO_PATH PLAN153_SYS_DEV_BLOCK_DIR PLAN153_TARGET_ST_DEV PLAN153_TARGET_MOUNT_ID PLAN153_BTRFS_FS_INFO; do
     if [[ -n ${!var:-} ]]; then
@@ -101,6 +105,7 @@ elif [[ -f "$work_dir/verify_campaign.py" ]]; then
     exit 1
   fi
   validator_tmp=$(mktemp)
+  validator_tmp=$(realpath -- "$validator_tmp")
   chmod 600 "$validator_tmp"
   cp -- "$work_dir/verify_campaign.py" "$validator_tmp"
   chmod 600 "$validator_tmp"
@@ -155,8 +160,8 @@ run_check_storage() {
     if [[ -n ${PLAN153_TARGET_MOUNT_ID:-} ]]; then
       check_storage_args+=(--target-mount-id "$PLAN153_TARGET_MOUNT_ID")
     fi
-    if [[ -n ${PLAN153_BTRFS_FS_INFO:-} ]]; then
-      check_storage_args+=(--btrfs-fs-info "$PLAN153_BTRFS_FS_INFO")
+    if [[ -n ${btrfs_fs_info_path:-} ]]; then
+      check_storage_args+=(--btrfs-fs-info "$btrfs_fs_info_path")
     fi
   fi
   (

@@ -891,18 +891,18 @@ fn find_visible_mount(
         }
     }
 
-    // 2) Only among already tree-visible entries, resolve duplicate mount points (sibling or
-    //    external-parent chroot overmounts); a hidden lower-mount child never shadows a visible mount.
-    let tree_visible: Vec<bool> = (0..n)
-        .map(|i| is_mount_visible_under_coverage(&entries, &by_id, &covered, i))
-        .collect();
+    // 2) Resolve duplicate mount points top-down by mount-point depth (preserving row order
+    //    within each path) and recheck visibility against live `covered` state so a mount hidden
+    //    beneath an overmounted ancestor never covers an earlier visible mount at the same path.
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&i| (entries[i].mount_point.components().count(), i));
     let mut seen_visible_mp: HashMap<&OsStr, usize> = HashMap::new();
     let mut visible_overmounts: Vec<usize> = Vec::new();
-    for (idx, entry) in entries.iter().enumerate() {
-        if !tree_visible[idx] {
+    for idx in order {
+        if !is_mount_visible_under_coverage(&entries, &by_id, &covered, idx) {
             continue;
         }
-        let mp = entry.mount_point.as_os_str();
+        let mp = entries[idx].mount_point.as_os_str();
         if let Some(prev_idx) = seen_visible_mp.insert(mp, idx) {
             covered[prev_idx] = true;
             visible_overmounts.push(idx);
@@ -2378,6 +2378,11 @@ fn compaction_ssd_cmd(args: &[String]) {
                     let mut files = 0usize;
                     let sub = churn_dir.join(&label);
                     fs::create_dir_all(&sub).unwrap();
+                    opened_run_dir
+                        .verify_child_on_same_fs(&sub)
+                        .unwrap_or_else(|e| {
+                            panic!("compaction target dir {label} mount check failed before writes: {e}")
+                        });
 
                     // Group cold base rebuilds by revision so each feed file is read once.
                     let mut by_rev: BTreeMap<usize, Vec<(usize, u32, ShardDir)>> = BTreeMap::new();
@@ -2513,6 +2518,11 @@ fn compaction_ssd_cmd(args: &[String]) {
                             files += 1;
                         }
                     }
+                    opened_run_dir
+                        .verify_child_on_same_fs(&sub)
+                        .unwrap_or_else(|e| {
+                            panic!("compaction target dir {label} mount check failed after writes: {e}")
+                        });
                     let _ = fs::remove_dir_all(&sub);
                     (total_bytes, files)
                 });
@@ -4191,6 +4201,33 @@ mod tests {
         assert!(
             err.contains("different mount or device"),
             "unexpected child fs mismatch error: {err}"
+        );
+    }
+
+    #[test]
+    fn find_visible_mount_ignores_hidden_duplicate_listed_after_visible_mount() {
+        // Parent mount 20 (`/mnt`) is covered by external/sibling mount 40 (`/mnt`).
+        // Visible mount 50 (`/mnt/sub`, parent 40) is listed BEFORE hidden mount 30 (`/mnt/sub`,
+        // parent 20). Rechecking visibility against live coverage ensures hidden mount 30 never
+        // covers visible mount 50.
+        let mountinfo = concat!(
+            "10 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
+            "20 10 8:2 / /mnt rw - ext4 /dev/sda2 rw\n",
+            "40 10 8:3 / /mnt rw - ext4 /dev/sda3 rw\n",
+            "50 40 8:4 / /mnt/sub rw - ext4 /dev/sda4 rw\n",
+            "30 20 8:5 / /mnt/sub rw - ext4 /dev/sda5 rw\n",
+        );
+        let entry = find_visible_mount(mountinfo.as_bytes(), 50, Path::new("/mnt/sub/work"))
+            .expect("hidden duplicate child mount 30 must not cover visible mount 50");
+        assert_eq!(entry.mount_id, 50);
+        assert_eq!(entry.major, 8);
+        assert_eq!(entry.minor, 4);
+
+        let hidden_err = find_visible_mount(mountinfo.as_bytes(), 30, Path::new("/mnt/sub/work"))
+            .expect_err("hidden mount 30 beneath covered parent 20 must be rejected");
+        assert!(
+            hidden_err.contains("hidden") || hidden_err.contains("overmount"),
+            "unexpected error for hidden mount 30: {hidden_err}"
         );
     }
 }

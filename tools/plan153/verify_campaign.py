@@ -1670,13 +1670,13 @@ def _compute_effective_mount_coverage(entries, by_id):
         if parent_idx is not None and entries[parent_idx]["mount_point"] == entry["mount_point"]:
             covered[parent_idx] = True
 
-    tree_visible = [_is_mount_visible_under_coverage(entries, by_id, covered, i) for i in range(n)]
+    order = sorted(range(n), key=lambda i: (len(entries[i]["mount_point"].parts), i))
     seen_visible_mp = {}
     visible_overmounts = []
-    for idx, entry in enumerate(entries):
-        if not tree_visible[idx]:
+    for idx in order:
+        if not _is_mount_visible_under_coverage(entries, by_id, covered, idx):
             continue
-        mp = entry["mount_point"]
+        mp = entries[idx]["mount_point"]
         if mp in seen_visible_mp:
             covered[seen_visible_mp[mp]] = True
             visible_overmounts.append(idx)
@@ -4451,6 +4451,10 @@ def _collect_heap_per_batch_observations(per_batch, cname, case_meta, cctx, *, s
 
 
 def _check_hwm_failure_monotonic(recomp_all_hwm, cctx):
+    if all(recomp_all_hwm):
+        raise ValidationError(
+            f"{cctx}: rss_vm_hwm_window_backed=False conflicts with all batches reporting batch_rss_vm_hwm_backed=True"
+        )
     seen_false = False
     for bi, hwm_ok in enumerate(recomp_all_hwm):
         if not hwm_ok:

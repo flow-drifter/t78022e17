@@ -2049,8 +2049,48 @@ impl PublicationObserver for WitnessObserver {
     }
 }
 
+/// Returns true when the test binary was invoked directly for exactly this single test
+/// (matching the `--exact` filter path used by `run_campaign.sh` and `run_unifi_arm.sh`).
+fn is_exact_single_test_invocation(test_name: &str) -> bool {
+    let args: Vec<String> = std::env::args().collect();
+    let mut has_exact = false;
+    let mut filters: Vec<&str> = Vec::new();
+    let mut skip_next = false;
+    for arg in args.iter().skip(1) {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg == "--exact" {
+            has_exact = true;
+        } else if matches!(
+            arg.as_str(),
+            "--test-threads"
+                | "--skip"
+                | "--format"
+                | "--color"
+                | "--logfile"
+                | "--report-time"
+                | "--shuffle-seed"
+        ) {
+            skip_next = true;
+        } else if !arg.starts_with('-') {
+            filters.push(arg.as_str());
+        }
+    }
+    has_exact && filters.len() == 1 && filters[0] == test_name
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn verify_layers_batches_and_reserve() {
+    if !is_exact_single_test_invocation("verify_layers_batches_and_reserve")
+        && run_in_isolated_single_test_process(
+            "verify_layers_batches_and_reserve",
+            Duration::from_secs(600),
+        )
+    {
+        return;
+    }
     let _campaign_guard = heap_campaign_lock().lock().await;
     let dir = feeds_dir();
     let psl = PublicSuffixList::parse(&std::fs::read_to_string(psl_path()).unwrap());
@@ -2615,6 +2655,14 @@ async fn verify_layers_batches_and_reserve() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn verify_revert_publications() {
+    if !is_exact_single_test_invocation("verify_revert_publications")
+        && run_in_isolated_single_test_process(
+            "verify_revert_publications",
+            Duration::from_secs(600),
+        )
+    {
+        return;
+    }
     let _campaign_guard = heap_campaign_lock().lock().await;
     let dir = feeds_dir();
     let psl = PublicSuffixList::parse(&std::fs::read_to_string(psl_path()).unwrap());

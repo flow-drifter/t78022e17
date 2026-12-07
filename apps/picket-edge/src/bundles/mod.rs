@@ -3021,23 +3021,17 @@ impl BundleManager {
                     return outcome(e);
                 }
             };
-            let current_attempt_id = self
-                .attempt
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-                .map(|c| c.id.clone())
-                .or_else(|| {
-                    if t.from_disk {
-                        None
-                    } else {
-                        Some(
-                            t.attempt_id
-                                .clone()
-                                .unwrap_or_else(picket_api::ids::new_id64),
-                        )
-                    }
-                });
+            // Reserve the attempt ID once from the new target (never reusing a stale `self.attempt`
+            // left behind by an interrupted prior activation), leaving disk starts unbound.
+            let current_attempt_id = if t.from_disk {
+                None
+            } else {
+                Some(
+                    t.attempt_id
+                        .clone()
+                        .unwrap_or_else(picket_api::ids::new_id64),
+                )
+            };
             #[cfg(feature = "testkit")]
             {
                 let consumed = self.tuning.observe.as_ref().is_some_and(|observer| {
