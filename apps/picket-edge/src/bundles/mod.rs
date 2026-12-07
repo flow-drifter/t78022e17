@@ -140,12 +140,7 @@ pub trait PublicationObserver: std::fmt::Debug + Send + Sync {
     ///
     /// Return `true` when the observer consumes the plan itself so `BundleManager` skips the
     /// testkit-only `self.last_plan` clone on the tracked heap.
-    fn planned(
-        &self,
-        _object_id: &str,
-        _attempt_id: Option<&str>,
-        _plan: &plan::object::ObjectPlan,
-    ) -> bool {
+    fn planned(&self, _object_id: &str, _attempt_id: Option<&str>, _plan: &plan::object::ObjectPlan) -> bool {
         false
     }
 }
@@ -3026,11 +3021,7 @@ impl BundleManager {
             let current_attempt_id = if t.from_disk {
                 None
             } else {
-                Some(
-                    t.attempt_id
-                        .clone()
-                        .unwrap_or_else(picket_api::ids::new_id64),
-                )
+                Some(t.attempt_id.clone().unwrap_or_else(picket_api::ids::new_id64))
             };
             #[cfg(feature = "testkit")]
             {
