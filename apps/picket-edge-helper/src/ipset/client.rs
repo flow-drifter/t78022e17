@@ -841,6 +841,7 @@ mod tests {
 
     struct FakeTransport {
         sent: Vec<Vec<u32>>,
+        sent_bytes: Vec<Vec<u8>>,
         send_results: VecDeque<Result<(), IpsetError>>,
         recv_results: VecDeque<Result<Vec<Reply>, IpsetError>>,
     }
@@ -849,6 +850,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 sent: Vec::new(),
+                sent_bytes: Vec::new(),
                 send_results: VecDeque::new(),
                 recv_results: VecDeque::new(),
             }
@@ -863,6 +865,7 @@ mod tests {
                 .map(|r| r.seq())
                 .collect();
             self.sent.push(seqs);
+            self.sent_bytes.push(bytes.to_vec());
             self.send_results.pop_front().unwrap_or(Ok(()))
         }
 
@@ -1681,7 +1684,7 @@ mod tests {
         assert_eq!(out, vec![AgedAddResult::Skipped, AgedAddResult::Added]);
         assert_eq!(io.sent.len(), 1);
         assert_eq!(
-            io.sent[0],
+            io.sent_bytes[0],
             proto::req_add(proto::IPSET_PROTOCOL, "picket-g4", &entries[1].1, Some(4)).encode(1),
             "re-aged submission must encode the refreshed 4 s timeout rather than the stale 5 s value"
         );
