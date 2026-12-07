@@ -1492,7 +1492,7 @@ describe("live and paused", () => {
       // Pinned route must not start live polling after reconnect settles.
       const pinnedCountAfterSettle = pinned.reads().length;
       await act(() => vi.advanceTimersByTimeAsync(20_000));
-      expect(pinned.reads().length).toBe(pinnedCountAfterSettle);
+      expect(pinned.reads()).toHaveLength(pinnedCountAfterSettle);
       r1.unmount();
 
       // 2. Paused route (/queries?range=1h -> click Live -> Paused): same immediate Load older collision.
@@ -1532,7 +1532,7 @@ describe("live and paused", () => {
       expect(screen.getByRole("button", { name: "Paused" })).toBeInTheDocument();
       const pausedCountAfterSettle = paused.reads().length;
       await act(() => vi.advanceTimersByTimeAsync(20_000));
-      expect(paused.reads().length).toBe(pausedCountAfterSettle);
+      expect(paused.reads()).toHaveLength(pausedCountAfterSettle);
       r2.unmount();
     }));
 
@@ -1708,7 +1708,7 @@ describe("live and paused", () => {
       await act(async () => {
         await vi.advanceTimersByTimeAsync(10_000);
       });
-      expect(reads().length).toBe(callsAfterFresh);
+      expect(reads()).toHaveLength(callsAfterFresh);
     }));
 });
 

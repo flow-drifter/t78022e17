@@ -308,7 +308,7 @@ export type BoundaryPlan<P extends ListPage> =
       prefixStart: number;
       prefixEnd: number;
       headOverride?: P;
-      headParamOverride?: string | undefined;
+      headParamOverride?: string;
       tailSource: readonly P[];
       tailParamSource: readonly (string | undefined)[];
       tailStart: number;
@@ -540,8 +540,7 @@ function filterUnseenTailRows<P extends ListPage>(
 ): { kept: P["items"]; clipped: boolean } {
   const kept: P["items"] = [];
   let clipped = false;
-  for (let i = 0; i < rows.length; i++) {
-    const row = rows[i];
+  for (const row of rows) {
     if (!retain(row)) clipped = true;
     else if (!hasSeenKey(rowKey(row))) kept.push(row);
   }

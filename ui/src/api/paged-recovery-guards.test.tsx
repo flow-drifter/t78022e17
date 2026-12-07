@@ -504,7 +504,7 @@ describe("superseded ordinary resync auto-completion on non-polling lists", () =
     const callsBeforeRelease = s3.cursors.length;
     await act(async () => h3.release());
     await new Promise((r) => setTimeout(r, 30));
-    expect(s3.cursors.length).toBe(callsBeforeRelease);
+    expect(s3.cursors).toHaveLength(callsBeforeRelease);
     expect(m3.result.current.isFetchNextPageError).toBe(true);
     expect(m3.result.current.error?.message).toBe("cursor 7 failed");
 
@@ -519,7 +519,7 @@ describe("superseded ordinary resync auto-completion on non-polling lists", () =
     expect(qc.getQueryCache().find({ queryKey: ["auto-resync-error"] })?.isStale()).toBe(false);
     const settledCalls = s3.cursors.length;
     await new Promise((r) => setTimeout(r, 30));
-    expect(s3.cursors.length).toBe(settledCalls);
+    expect(s3.cursors).toHaveLength(settledCalls);
     m3.unmount();
 
     // 4. Same pagination failure + successful Retry finishing BEFORE the held resync head settles
@@ -585,7 +585,7 @@ describe("superseded ordinary resync auto-completion on non-polling lists", () =
     const callsBeforeFailedHead = s5.cursors.length;
     await act(async () => headGate.release());
     await new Promise((r) => setTimeout(r, 30));
-    expect(s5.cursors.length).toBe(callsBeforeFailedHead);
+    expect(s5.cursors).toHaveLength(callsBeforeFailedHead);
     expect(m5.result.current.isFetchNextPageError).toBe(true);
 
     // Manual Retry succeeds -> authoritative reconnect resumes once idle and recovers "22.5".
@@ -598,7 +598,7 @@ describe("superseded ordinary resync auto-completion on non-polling lists", () =
     expect(qc.getQueryCache().find({ queryKey: k5 })?.isStale()).toBe(false);
     const settledAfterRetry = s5.cursors.length;
     await new Promise((r) => setTimeout(r, 30));
-    expect(s5.cursors.length).toBe(settledAfterRetry);
+    expect(s5.cursors).toHaveLength(settledAfterRetry);
     m5.unmount();
 
     // 6. Repeated manual cache mutations without user pagination progress still cap superseded retries.
@@ -628,7 +628,7 @@ describe("superseded ordinary resync auto-completion on non-polling lists", () =
     const beforeCap = s6.cursors.length;
     await act(async () => g6.release());
     await new Promise((r) => setTimeout(r, 30));
-    expect(s6.cursors.length).toBe(beforeCap);
+    expect(s6.cursors).toHaveLength(beforeCap);
     m6.unmount();
     qc.clear();
   });
@@ -788,7 +788,7 @@ describe("capped authoritative reconnect continuations without polling", () => {
       await act(async () => {
         await vi.advanceTimersByTimeAsync(PAGED_EVENT_GAP_MS * 3);
       });
-      expect(src.cursors.length).toBe(callsAfterFail);
+      expect(src.cursors).toHaveLength(callsAfterFail);
 
       // User Retry resumes directly from resumeCursor (NO rewalk of Pass 1's verified prefix!), caps at <= 9 calls.
       src.setFailCursor(null);
@@ -832,7 +832,7 @@ describe("capped authoritative reconnect continuations without polling", () => {
       await act(async () => {
         await vi.advanceTimersByTimeAsync(PAGED_EVENT_GAP_MS * 3);
       });
-      expect(src.cursors.length).toBe(callsAfterDone);
+      expect(src.cursors).toHaveLength(callsAfterDone);
 
       m.unmount();
       qc.clear();
@@ -1004,7 +1004,7 @@ describe("capped authoritative reconnect continuations without polling", () => {
         // Quiet period after completion sends ZERO extra requests.
         const callsAfterFresh = src.cursors.length;
         await act(async () => { await vi.advanceTimersByTimeAsync(PAGED_EVENT_GAP_MS * 5); });
-        expect(src.cursors.length).toBe(callsAfterFresh);
+        expect(src.cursors).toHaveLength(callsAfterFresh);
 
         m.unmount();
         qc.clear();
@@ -1070,7 +1070,7 @@ describe("capped authoritative reconnect continuations without polling", () => {
             // Zero timer spin while in error state.
             const callsOnErr = src.cursors.length;
             await act(async () => { await vi.advanceTimersByTimeAsync(PAGED_EVENT_GAP_MS * 3); });
-            expect(src.cursors.length).toBe(callsOnErr);
+            expect(src.cursors).toHaveLength(callsOnErr);
             // Manual Retry clears error and finishes revisit!
             src.setFailCursor(null);
             await act(async () => {
@@ -1096,7 +1096,7 @@ describe("capped authoritative reconnect continuations without polling", () => {
 
         const quietCalls = src.cursors.length;
         await act(async () => { await vi.advanceTimersByTimeAsync(PAGED_EVENT_GAP_MS * 4); });
-        expect(src.cursors.length).toBe(quietCalls);
+        expect(src.cursors).toHaveLength(quietCalls);
 
         // 3. Replacement fence mid-revisit discards old data cleanly without splicing old rows.
         const repStore = Array.from({ length: 40 }, (_, i) => ({ id: `old-${40 - i}`, score: 40 - i }));

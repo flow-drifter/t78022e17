@@ -289,7 +289,7 @@ function resumePendingAfterSuccess(
 ): void {
   if (qc.getQueryCache().get(query.queryHash) !== query) return;
   const state = queryStates.get(query);
-  if (!state || state.readGen !== token || state.activeRead !== undefined || state.continueTimer !== undefined) return;
+  if (state?.readGen !== token || state.activeRead !== undefined || state.continueTimer !== undefined) return;
   if (isReplacementPending(query) || !isResyncPending(query)) return;
   if (query.state.fetchStatus !== "idle" || query.state.error !== null || query.state.status === "error") return;
   const entries = pagedObservers.get(qc)?.get(query.queryHash);

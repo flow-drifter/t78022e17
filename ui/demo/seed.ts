@@ -132,11 +132,10 @@ function wrapLogsArray(arr: LogRecord[], watcher: LogWatcher): LogRecord[] {
 function collectNewlyAssignedLogs(prev: readonly LogRecord[], next: readonly LogRecord[]): LogRecord[] {
   if (next.length === 0) return [];
   const prevIds = new Set<string>();
-  for (let i = 0; i < prev.length; i++) prevIds.add(prev[i].id);
+  for (const r of prev) prevIds.add(r.id);
   const seen = new Set<string>();
   const added: LogRecord[] = [];
-  for (let i = 0; i < next.length; i++) {
-    const r = next[i];
+  for (const r of next) {
     if (prevIds.has(r.id) || seen.has(r.id)) continue;
     seen.add(r.id);
     added.push(r);

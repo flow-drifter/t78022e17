@@ -111,8 +111,8 @@ function summarizePage(page: ListPage, spec: MonotonicCutoffSpec): PageRankSumma
   const cached = getCachedSummary(page, spec);
   if (cached) return cached;
   const acc = createBoundsAcc();
-  for (let i = 0; i < page.items.length; i++) {
-    recordRankValue(acc, spec.rank(page.items[i]), spec.floor);
+  for (const item of page.items) {
+    recordRankValue(acc, spec.rank(item), spec.floor);
   }
   return storeSummary(page, spec, acc);
 }
@@ -146,8 +146,7 @@ function filterPageMonotonic<P extends ListPage>(page: P, spec: MonotonicCutoffS
   const fullAcc = createBoundsAcc();
   const keptAcc = createBoundsAcc();
   let dropped = false;
-  for (let i = 0; i < page.items.length; i++) {
-    const row = page.items[i];
+  for (const row of page.items) {
     const v = spec.rank(row);
     recordRankValue(fullAcc, v, spec.floor);
     if (Number.isNaN(v) || v < spec.floor || v >= spec.cutoff) {
@@ -208,9 +207,8 @@ export function collectRetainedRows<P extends ListPage>(
 ): P["items"] {
   if (!pages || pages.length === 0) return [];
   const out: P["items"] = [];
-  for (let i = 0; i < pages.length; i++) {
-    const page = pages[i];
-    if (page && page.items.length > 0) appendRetainedPageItems(page, retain, out);
+  for (const page of pages) {
+    if (page.items.length > 0) appendRetainedPageItems(page, retain, out);
   }
   return out;
 }
@@ -262,8 +260,8 @@ function shareItemsByKey(
   rowKey: (row: unknown) => string,
 ): { items: unknown[]; samePositions: boolean; replacedAny: boolean } {
   const oldByKey = new Map<string, unknown>();
-  for (let i = 0; i < oldItems.length; i++) {
-    oldByKey.set(rowKey(oldItems[i]), oldItems[i]);
+  for (const item of oldItems) {
+    oldByKey.set(rowKey(item), item);
   }
   const sharedItems = new Array<unknown>(newItems.length);
   let samePositions = oldItems.length === newItems.length;
@@ -315,9 +313,8 @@ function getUnusedByFirstKey(
 ): Map<string, ListPage> {
   if (lazyIndex.byFirst) return lazyIndex.byFirst;
   const map = new Map<string, ListPage>();
-  for (let i = 0; i < oldPages.length; i++) {
-    const p = oldPages[i];
-    if (p && !reusedOldPages.has(p) && p.items.length > 0) map.set(rowKey(p.items[0]), p);
+  for (const p of oldPages) {
+    if (!reusedOldPages.has(p) && p.items.length > 0) map.set(rowKey(p.items[0]), p);
   }
   lazyIndex.byFirst = map;
   return map;

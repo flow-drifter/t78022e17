@@ -434,7 +434,7 @@ function canResumeResync<P extends ListPage>(
 ): boolean {
   if (qc.getQueryCache().get(hash) !== query) return false;
   const state = queryStates.get(query);
-  if (!state || state.readGen !== token || state.activeRead !== undefined) return false;
+  if (state?.readGen !== token || state.activeRead !== undefined) return false;
   return isResyncPending(query) && !isReplacementPending(query) && query.state.error === null;
 }
 

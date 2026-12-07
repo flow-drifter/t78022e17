@@ -93,12 +93,12 @@ function RecordTime({ ts, zone }: { ts: string; zone: Zone }) {
   return <time dateTime={d.toISOString()}>{formatInstant(d, zone, { date: !today })}</time>;
 }
 
-function ResyncStatus({ query }: { query: { isResyncing: boolean; error: unknown } }) {
+function ResyncStatus({ query }: Readonly<{ query: Readonly<{ isResyncing: boolean; error: unknown }> }>) {
   if (!query.isResyncing || query.error) return null;
   return (
-    <p role="status" data-testid="resync-pending" className="text-caption text-muted-foreground">
+    <output data-testid="resync-pending" className="block text-caption text-muted-foreground">
       Refreshing older loaded records after reconnect…
-    </p>
+    </output>
   );
 }
 

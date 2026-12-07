@@ -570,7 +570,7 @@ function ensureAlertStore(
 ): AlertEvidenceStore {
   const rk = alertRuleKey(a);
   const existing = inv.evidence.get(a.id);
-  if (existing && existing.ruleKey === rk) return existing;
+  if (existing?.ruleKey === rk) return existing;
   const store = makeEmptyStore(rk);
   inv.evidence.set(a.id, store);
   if (rk && backfill && backfill.length > 0) {
@@ -597,7 +597,7 @@ function captureLogsForAlerts(inv: Investigate, s: DemoState, added: readonly Lo
     const prev = inv.evidence.get(a.id);
     const rk = alertRuleKey(a);
     let store = prev;
-    if (!store || store.ruleKey !== rk) {
+    if (store?.ruleKey !== rk) {
       if (priorLogs === undefined) {
         const addedSet = new Set(added);
         priorLogs = s.logs.filter((r) => !addedSet.has(r));

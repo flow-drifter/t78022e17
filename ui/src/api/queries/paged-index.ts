@@ -136,7 +136,7 @@ export function buildRangeLookup<P extends ListPage>(
   rowKey: (row: P["items"][number]) => string,
   base?: PageKeyIndex,
 ): PageLookup {
-  if (base && base.sourcePages === pages) {
+  if (base?.sourcePages === pages) {
     return {
       pageOrder: base.pageOrder,
       rangeStart: start,
@@ -185,7 +185,7 @@ export function didHeadChange<P extends ListPage>(
   if (freshHead.items.length === 0) {
     return oldHead.items.length > 0 || oldHead.next_cursor !== freshHead.next_cursor;
   }
-  if (!overlap || overlap.pageIndex !== 0 || overlap.rowIndex + 1 !== freshHead.items.length) return true;
+  if (overlap?.pageIndex !== 0 || overlap.rowIndex + 1 !== freshHead.items.length) return true;
   const cachedOldKeys = oldKeyIndex?.pageKeys.get(oldHead);
   for (let i = 0; i < freshHead.items.length; i++) {
     const oldK = cachedOldKeys ? cachedOldKeys[i] : rowKey(oldHead.items[i]);
@@ -257,7 +257,7 @@ export function sameSnapshot(a: unknown, b: unknown): boolean {
   const keysA = Object.keys(oa);
   if (keysA.length !== Object.keys(ob).length) return false;
   for (const k of keysA) {
-    if (!Object.prototype.hasOwnProperty.call(ob, k) || !Object.is(oa[k], ob[k])) return false;
+    if (!Object.hasOwn(ob, k) || !Object.is(oa[k], ob[k])) return false;
   }
   return true;
 }
@@ -490,7 +490,7 @@ function clearLastTailCursor(
 ): void {
   if (outPages.length <= remainingStart) return;
   const last = outPages.at(-1);
-  if (!last || last.next_cursor == null) return;
+  if (last?.next_cursor == null) return;
   const off = outPages.length - 1 - remainingStart;
   if (!syntheticOffsets.includes(off)) syntheticOffsets.push(off);
   outPages[outPages.length - 1] = { ...last, next_cursor: null };
@@ -556,7 +556,7 @@ function pushPrefixAndSteps<P extends ListPage>(args: {
   prefixStart: number;
   prefixEnd: number;
   headOverride?: P;
-  headParamOverride?: string | undefined;
+  headParamOverride?: string;
   stepPages: readonly P[];
   stepParams: readonly (string | undefined)[];
 }): { outPages: P[]; outParams: (string | undefined)[] } {
@@ -591,7 +591,7 @@ export function assembleCappedPages<P extends ListPage>(args: {
   prefixStart: number;
   prefixEnd: number;
   headOverride?: P;
-  headParamOverride?: string | undefined;
+  headParamOverride?: string;
   stepPages: readonly P[];
   stepParams: readonly (string | undefined)[];
   tailSource: readonly P[];
