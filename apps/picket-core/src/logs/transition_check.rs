@@ -551,9 +551,10 @@ fn finalize_repair_batch(
 /// multi-step background repair batch may be scanning a stale partition snapshot. Drained inside
 /// `commit_repaired_bounds`'s `db.write` transaction (serialized with `mark_attempts_dirty_in`)
 /// so clearing the reversal state never drops an accepted query.
-static REVERSED_ACCEPTED_EXTREMA: std::sync::LazyLock<
-    std::sync::Mutex<HashMap<(String, String), (String, String)>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+type ReversedExtremaMap = HashMap<(String, String), (String, String)>;
+
+static REVERSED_ACCEPTED_EXTREMA: std::sync::LazyLock<std::sync::Mutex<ReversedExtremaMap>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 fn record_reversed_extrema(edge: &str, attempt_id: &str, first: &str, last: &str) {
     let Ok(mut g) = REVERSED_ACCEPTED_EXTREMA.lock() else {
