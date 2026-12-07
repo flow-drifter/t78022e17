@@ -124,5 +124,7 @@ describe("the demo's profiles and edges (#71)", () => {
     expect(stored()).not.toContain("default_profile");
     expect(request("PUT", "/settings", { web: { port: null } }).status).toBe(200);
     expect(stored()).not.toContain("web.port");
+    // The capture set the port (18443); its reset brings back core's default, not the capture's.
+    expect((request("GET", "/settings").body as { settings: { web: { port: number } } }).settings.web.port).toBe(8443);
   });
 });

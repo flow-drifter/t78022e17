@@ -153,7 +153,10 @@ const num = (path: NumberField, v: unknown): string => {
   return typeof d === "number" || typeof d === "string" ? String(d) : "";
 };
 
-function valuesOf(e: EdgeView, overrides: readonly string[] = []): EdgeValues {
+function valuesOf(e: EdgeView, overrides: readonly string[] = [], stored?: unknown): EdgeValues {
+  // Set here to the platform's budget (`null`): the field stays empty, and a save keeps the null,
+  // although what the edge runs with is the platform's number.
+  const budgetNull = stored !== null && typeof stored === "object" && (stored as Record<string, unknown>).overlay_budget_mib === null;
   return {
     $overrides: [...overrides].sort((a, b) => a.localeCompare(b)),
     name: e.name ?? "",
@@ -163,7 +166,7 @@ function valuesOf(e: EdgeView, overrides: readonly string[] = []): EdgeValues {
     "logging.query_waterfall": e.logging?.query_waterfall ?? false,
     bundle_budget_mib: num("bundle_budget_mib", e.bundle_budget_mib),
     // Empty while inherited: the field shows the draft's platform's budget as its placeholder.
-    overlay_budget_mib: overrides.includes("overlay_budget_mib") && typeof e.overlay_budget_mib === "number" ? String(e.overlay_budget_mib) : "",
+    overlay_budget_mib: overrides.includes("overlay_budget_mib") && !budgetNull && typeof e.overlay_budget_mib === "number" ? String(e.overlay_budget_mib) : "",
     verdict_budget_mib: num("verdict_budget_mib", e.verdict_budget_mib),
     "firewall.interfaces": (e.firewall?.interfaces ?? []).map((i) => ({ name: i.name ?? "", mode: i.mode ?? "monitor" })),
     "firewall.always_reachable": (e.firewall?.always_reachable ?? []).map((r) => ({ network: r.network })),
@@ -273,8 +276,9 @@ export function edgeProvenance(path: InheritedField, v: Pick<EdgeValues, "$overr
 export const EDGE_LAYERS = {
   managed: ["id", "name", "key", "platform", "created_at", "unifi"],
   sent: ["name", "key", "platform", "unifi"],
-  // The UniFi redirect check exists on UniFi only: the platform and it are taken from one side.
-  together: ["platform", "unifi"],
+  // The UniFi redirect exists on UniFi only and needs the edge's firewall interfaces: the
+  // platform, the redirect and the firewall are taken from one side, or asked about.
+  together: ["platform", "unifi", "firewall"],
   presetGives: () => false,
 } as const;
 
@@ -515,7 +519,7 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
   const remove = useEdgeMutation(() => unwrap(client.DELETE("/api/ui/v1/edges/{id}", { params: { path: { id } } })), { removes: true });
   const out = useOutcome();
   const [deleting, setDeleting] = React.useState(false);
-  const start = React.useMemo(() => valuesOf(current, edgeOverridesOf(view.stored)), [current, view]);
+  const start = React.useMemo(() => valuesOf(current, edgeOverridesOf(view.stored), view.stored), [current, view]);
   const raw = useFormState<EdgeValues, Snapshot>({
     initial: start,
     // What the draft was started from: the edge and core's view of it. A save reads core's view
@@ -531,25 +535,31 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
       const mine = bodyOf(v);
       // Paths both sides changed that the reader confirmed, each with what both sides held then.
       const confirmed = new Map<string, string>();
+      // Each write, a retried one included (core refused one on an older read), starts the
+      // rollout from the edges' statuses as they are then: a configuration published before it
+      // is not taken for this one.
+      const sending = (c: Composed<EdgeDef>): Composed<EdgeDef> => {
+        followConfigChange(key, "Edge settings saved", latestStatuses.current);
+        return c;
+      };
       const compose = async (): Promise<Composed<EdgeDef>> => {
         const now = usableIntent(await unwrap(client.GET("/api/ui/v1/edges/{id}/resolved", { params: { path: { id } } })));
         const moved = !sameJson(now.stored, from.view.stored) || !deepEqual(now.effective, from.view.effective);
         // The write is conditional on this read (`revision`): nothing written after it is lost.
-        if (!moved) return { body: mine, revision: now.revision };
+        if (!moved) return sending({ body: mine, revision: now.revision });
         if (!overwrite) throw new StaleEntity(now.effective);
         // "Save mine over it", path by path: what this draft did not change is taken as core has
         // it now (a value set or reset elsewhere stays so); where both changed a setting, it is
         // said first, and asked again if either side's value there moved since.
-        const ancestor = bodyOf(valuesOf(from.edge, edgeOverridesOf(from.view.stored)));
+        const ancestor = bodyOf(valuesOf(from.edge, edgeOverridesOf(from.view.stored), from.view.stored));
         const overlap = overlapsOf(ancestor, mine, now.stored, EDGE_LAYERS);
         const signature = overlap.map((p): [string, string] => [p, JSON.stringify({ theirs: at(now.stored, p), mine: at(mine, p) })]);
         if (signature.some(([p, sig]) => confirmed.get(p) !== sig)) {
           throw new NeedsConfirmation(overlap.map((p) => `${Object.hasOwn(LABELS, p) ? LABELS[p] : p}: yours replaces what was set elsewhere.`), signature);
         }
-        return { body: mergeIntents(ancestor, mine, now.stored, EDGE_LAYERS), revision: now.revision };
+        return sending({ body: mergeIntents(ancestor, mine, now.stored, EDGE_LAYERS), revision: now.revision });
       };
       const attempt = async (): Promise<void> => {
-        followConfigChange(key, "Edge settings saved", latestStatuses.current);
         try {
           const outcome = await save.mutateAsync({ compose });
           followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects);

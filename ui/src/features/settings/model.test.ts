@@ -70,6 +70,18 @@ describe("what a save sends", () => {
     expect(changesOf(base, { ...base, "web.port": 7000, [RESET]: ["web.port"] })).toEqual({ "web.port": 7000 });
   });
 
+  it("resets one cross-check field as null, and a whole Reset as the setting's null alone (#71)", () => {
+    const cc = { ...(base.crosscheck as object), max_per_minute: 120 };
+    const from = { ...base, crosscheck: cc };
+    const field = { ...from, crosscheck: { ...cc, max_per_minute: 60 }, [RESET]: ["crosscheck.max_per_minute"] };
+    expect(patchOf(changesOf(from, field, ["crosscheck.max_per_minute"]))).toEqual({ crosscheck: { max_per_minute: null } });
+    // Another writer reset it too and the latest read no longer stores it: the reset still goes.
+    expect(patchOf(changesOf(from, field, []))).toEqual({ crosscheck: { max_per_minute: null } });
+    // The field, then the whole cross-check: every stored field goes back to its default.
+    const whole = { ...field, crosscheck: defaultOf("crosscheck"), [RESET]: ["crosscheck.max_per_minute", "crosscheck"] };
+    expect(patchOf(changesOf(from, whole, ["crosscheck.max_per_minute", "crosscheck.enabled"]))).toEqual({ crosscheck: null });
+  });
+
   it("removing one alert delay sends the whole map without that kind", () => {
     const next = { ...base, "alerts.delays": { feed_down: "2h" } };
     expect(patchOf(changesOf(base, next))).toEqual({ alerts: { delays: { feed_down: "2h" } } });

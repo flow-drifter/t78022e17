@@ -11,6 +11,7 @@ import type { SecretView } from "../src/api/types";
 import { hex, iso, type DemoState } from "./seed";
 import { providerView } from "../src/test/feed-core";
 import { savedIntent } from "./lists";
+import openapi from "../src/api/openapi.json";
 
 interface Answer {
   status: number;
@@ -162,9 +163,39 @@ function applyPatch(st: SystemState, patch: Rec) {
   }
 }
 
+/**
+ * What a reset (`null`) brings back: core's code default for the key, as its OpenAPI document
+ * states it; the captured value only where the document states none. A captured value may itself
+ * be set there (the demo's web port), so it is not the default.
+ */
+function defaultFor(key: string, captured: unknown): unknown {
+  const def = settingsDefault(key);
+  return structuredClone(def === undefined ? captured : def);
+}
+
+type SchemaNode = { $ref?: string; default?: unknown; properties?: Record<string, SchemaNode>; allOf?: SchemaNode[] };
+const SCHEMAS = (openapi as unknown as { components: { schemas: Record<string, SchemaNode> } }).components.schemas;
+const deref = (n: SchemaNode | undefined): SchemaNode | undefined => {
+  if (n?.$ref) return deref(SCHEMAS[n.$ref.split("/").at(-1) ?? ""]);
+  return n?.allOf?.length === 1 ? deref(n.allOf[0]) : n;
+};
+
+/** The default the OpenAPI document states for a settings key: a parent's default names its fields, else the field's own. */
+function settingsDefault(key: string): unknown {
+  let node: SchemaNode | undefined = SCHEMAS.Settings;
+  let value: unknown = undefined;
+  for (const part of key.split(".")) {
+    const next: SchemaNode | undefined = deref(node)?.properties?.[part];
+    const fromParent = value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Rec)[part] : undefined;
+    value = fromParent !== undefined ? fromParent : (next?.default ?? deref(next)?.default);
+    node = next;
+  }
+  return value;
+}
+
 /** A key stored whole, or a section reset (`null`): its value replaced, its stored keys with it. */
 function replaceSection(st: SystemState, section: string, v: unknown) {
-  st.settings[section] = v === null ? structuredClone(st.fresh[section]) : v;
+  st.settings[section] = v === null ? defaultFor(section, st.fresh[section]) : v;
   markStored(st, section, v !== null);
 }
 
@@ -189,7 +220,7 @@ function patched(st: SystemState, path: string, current: Rec | undefined, fresh:
       now[field] = patched(st, key, now[field] as Rec | undefined, fresh?.[field] as Rec | undefined, value as Rec);
       continue;
     }
-    now[field] = value === null ? structuredClone(fresh?.[field]) : value;
+    now[field] = value === null ? defaultFor(key, fresh?.[field]) : value;
     markStored(st, key, value !== null);
   }
   return now;

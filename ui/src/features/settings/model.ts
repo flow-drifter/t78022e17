@@ -248,9 +248,12 @@ export function changesOf(base: Values, values: Values, stored: readonly string[
   // explicit `false` set here, #71): the save removes the row, so it follows the default again.
   const isStored = (k: string) => stored.some((x) => x === k || x.startsWith(`${k}.`));
   // A field of a setting stored per field (`crosscheck.max_per_minute`) Reset on its own: sent as
-  // null for that field, the setting's other fields as they changed.
-  const fieldResets = (k: string) => reset.filter((r) => r.startsWith(`${k}.`) && isStored(r)).map((r) => r.slice(k.length + 1));
-  const keys = [...new Set([...changedKeys(base, values), ...reset.filter((k) => isStored(k) && isDefault(k, values[k])), ...FIELD_KEYS.filter((k) => fieldResets(k).length > 0)])];
+  // null for that field, the setting's other fields as they changed. It is sent whether or not
+  // core's latest read still stores the field (another writer may have reset it too): null
+  // removes nothing there. A Reset of the whole setting covers its fields: its null alone is sent.
+  const fieldResets = (k: string) => (reset.includes(k) ? [] : reset.filter((r) => r.startsWith(`${k}.`)).map((r) => r.slice(k.length + 1)));
+  const isField = (k: string) => FIELD_KEYS.some((f) => k.startsWith(`${f}.`));
+  const keys = [...new Set([...changedKeys(base, values), ...reset.filter((k) => !isField(k) && isStored(k) && isDefault(k, values[k])), ...FIELD_KEYS.filter((k) => fieldResets(k).length > 0)])];
   return Object.fromEntries(
     keys.map((k) => {
       if (reset.includes(k) && isDefault(k, values[k])) return [k, null];

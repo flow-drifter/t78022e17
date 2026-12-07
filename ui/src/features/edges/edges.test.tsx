@@ -1231,6 +1231,13 @@ describe("an edge's settings", () => {
     // Only one side changed the pair: nothing to ask, that side's is taken.
     expect(overlapsOf(base, { ...base, name: "f" }, theirs, EDGE_LAYERS)).toEqual([]);
     expect(mergeIntents(base, { ...base, name: "f" }, theirs, EDGE_LAYERS)).toEqual({ name: "f", platform: "unifi", unifi: { redirect: true } });
+    // One side drops the last firewall interface, the other turns the redirect on: asked about,
+    // and saving mine takes the firewall and the redirect from mine, never one from each.
+    const fw = { name: "e", platform: "unifi", firewall: { interfaces: [{ name: "br0", mode: "enforce" }] }, unifi: { redirect: { interfaces: [] } } };
+    const dropped = { ...fw, firewall: { interfaces: [] } };
+    const redirected = { ...fw, unifi: { redirect: { interfaces: ["br0"] } } };
+    expect(overlapsOf(fw, dropped, redirected, EDGE_LAYERS)).toEqual(["firewall.interfaces", "unifi"]);
+    expect(mergeIntents(fw, dropped, redirected, EDGE_LAYERS)).toEqual(dropped);
   });
 
   /** Core's view of the edge with a revision that moves on every write, and a PUT refused on an older one, as core refuses it (#71). */
@@ -1332,7 +1339,8 @@ describe("an edge's settings", () => {
   it("keep an overlay budget set here to the platform's (null) through a rename (#71)", async () => {
     const user = userEvent.setup();
     const view = edgeView(EDGE);
-    const served = { ...view, stored: { ...view.stored, overlay_budget_mib: null } };
+    // Core runs it with the platform's number; the intent keeps null.
+    const served = { ...view, stored: { ...view.stored, overlay_budget_mib: null }, effective: { ...view.effective, overlay_budget_mib: 16 } };
     const { calls } = networkCore({ statuses: { [EDGE_ID]: edgeStatus() } }, [{ method: "GET", path: `/edges/${EDGE_ID}/resolved`, body: served }]);
     renderApp(`/edges/${EDGE_ID}?tab=settings`);
     const form = await screen.findByRole("form", { name: "Edge settings" }, T);

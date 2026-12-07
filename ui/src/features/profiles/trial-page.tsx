@@ -53,6 +53,11 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
   const save = useSaveEntity("profiles");
   const fresh = useEntity("profiles", id);
   const edges = useEdgeStatuses();
+  // The edges' statuses as last read, for a write that runs after the page read them.
+  const latestEdges = React.useRef(edges);
+  React.useEffect(() => {
+    latestEdges.current = edges;
+  });
   const { reach, failed } = useReach(id);
   const action = useOutcome();
   const [asking, setAsking] = React.useState<"enforce" | "stop" | null>(null);
@@ -62,7 +67,6 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
     const next = what === "enforce" ? enforceTrial(profile, bundleId) : stopTrial(profile, bundleId);
     if (!next) return;
     const key = profileFollowKey(id);
-    followConfigChange(key, what === "enforce" ? `${bundleId} enforced` : `Trial of ${bundleId} stopped`, edges);
     setChanged(false);
     const stale =
       (await action.run(
@@ -77,6 +81,8 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
             const compose = async () => {
               const now = await getProfileResolved(id);
               if (!deepEqual(now.effective, profile)) throw new StaleEntity(now.effective);
+              // The rollout starts from the edges as they are as each write goes, a retried one included.
+              followConfigChange(key, what === "enforce" ? `${bundleId} enforced` : `Trial of ${bundleId} stopped`, latestEdges.current);
               return { body: intentOf(next, now.stored), revision: now.revision };
             };
             await save.mutateAsync({ id, body: next, compose });

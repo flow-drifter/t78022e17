@@ -81,7 +81,9 @@ export function withoutSystem(v: unknown): unknown {
 export function replacedLine(path: string, mine: ProfileValues, theirs: ProfileValues): string {
   const f = fieldOf(path);
   const label = f ? FIELDS[f].label : path;
-  return `${label}: yours, ${valueWords(path, mine)}, replaces ${valueWords(path, theirs)}, set elsewhere.`;
+  // Their side as core stores it: a value set there, or (a Reset made there) the value it inherits.
+  const inherited = overrideKey(path) !== null && !isSet(path, theirs);
+  return `${label}: yours, ${valueWords(path, mine)}, replaces ${valueWords(path, theirs)}, ${inherited ? "which it inherits since a reset elsewhere" : "set elsewhere"}.`;
 }
 
 /** The objects a profile sets or inherits whole. */

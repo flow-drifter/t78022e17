@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import fixtures from "@/test/fixtures/core.json";
-import { mutations, type Call } from "@/test/mock-api";
+import { mutations, reply, type Call } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { clearFollows } from "@/features/rollout/follow";
 import { DEFAULT, KIDS, Q9, T, VALIDATOR, core, optionsOf, page, profileChange, puts, tab, type Rec } from "./testing";
@@ -525,6 +525,41 @@ describe("a profile's intent changed elsewhere (#71)", () => {
     await waitFor(() => expect(puts(c.calls)).toHaveLength(1), T);
     expect(puts(c.calls)[0]!.body).toMatchObject({ query_log: "none" });
   });
+
+  it("never merges firewall entries off from one side with confirmation on from the other: it says so and takes both from mine (#71)", async () => {
+    const user = userEvent.setup();
+    const c = core();
+    renderApp("/profiles/kids?tab=settings");
+    await screen.findByLabelText("Name", undefined, T);
+    await user.click(section(/^Edge firewall/));
+    await user.click(screen.getByRole("switch", { name: "Open the firewall for answers" }));
+    c.elsewhereIntent("kids", (i) => ({ ...i, firewall: { ...((i.firewall) ?? {}), confirm_before_answer: true } }));
+    await user.click(screen.getByRole("button", { name: "Save profile" }));
+    await user.click(await screen.findByRole("button", { name: "Save mine over it" }, T));
+    const dialog = await screen.findByRole("alertdialog", { name: "Saving yours replaces a change made elsewhere" }, T);
+    expect(dialog).toHaveTextContent("Confirm the firewall before answering: yours, Answer without waiting, replaces Wait for the firewall, set elsewhere.");
+    expect(dialog).not.toHaveTextContent("Open the firewall for answers");
+    expect(puts(c.calls)).toHaveLength(0);
+    await user.click(within(dialog).getByRole("button", { name: "Save mine over it" }));
+    await waitFor(() => expect(puts(c.calls)).toHaveLength(1), T);
+    const fw = (puts(c.calls)[0]!.body as { firewall?: Record<string, unknown> }).firewall;
+    expect(fw?.add_entries).toBe(false);
+    expect(fw?.confirm_before_answer).not.toBe(true);
+  });
+
+  it("says a value the other side reset is inherited, not set elsewhere (#71)", async () => {
+    const user = userEvent.setup();
+    const c = core([DEFAULT, VALIDATOR, { ...KIDS, query_log: "none" }]);
+    renderApp("/profiles/kids?tab=settings");
+    await screen.findByLabelText("Name", undefined, T);
+    await user.click(within(await optionsOf(user, "Query log")).getByRole("option", { name: "Blocked and problem queries" }));
+    // Elsewhere, the query log is reset: it inherits again.
+    c.elsewhereIntent("kids", (i) => Object.fromEntries(Object.entries(i).filter(([k]) => k !== "query_log")));
+    await user.click(screen.getByRole("button", { name: "Save profile" }));
+    await user.click(await screen.findByRole("button", { name: "Save mine over it" }, T));
+    const dialog = await screen.findByRole("alertdialog", { name: "Saving yours replaces a change made elsewhere" }, T);
+    expect(dialog).toHaveTextContent("Query log: yours, Blocked and problem queries, replaces All queries, which it inherits since a reset elsewhere.");
+  });
 });
 
 describe("deleting a profile", () => {
@@ -557,6 +592,25 @@ describe("deleting a profile", () => {
     await waitFor(() => expect(router.state.location.pathname).toBe("/profiles"), T);
     expect(mutations(c.calls).map((m) => `${m.method} ${m.path}`)).toEqual(["DELETE /profiles/spare"]);
     expect(await screen.findByRole("region", { name: "The profile list's way to the edges" }, T)).toHaveTextContent("Profile spare deleted");
+  });
+});
+
+describe("a profile whose settings core can't read (#71)", () => {
+  it("still shows its overview and history, and deletes it", async () => {
+    const user = userEvent.setup();
+    const c = core([DEFAULT, VALIDATOR, { ...KIDS, id: "spare", name: "Spare" }], [
+      { method: "GET", path: "/profiles/spare/resolved", refuses: true, body: () => reply(409, { error: { code: "intent_unreadable", message: "this profile's stored settings can't be read" } }) },
+    ]);
+    const { router } = renderApp("/profiles/spare");
+    expect((await screen.findAllByRole("button", { name: "Retry" }, T)).length).toBeGreaterThan(0);
+    // The overview and the history read the profile alone.
+    expect(await screen.findByText("Who gets this profile", undefined, T)).toBeInTheDocument();
+    expect(await screen.findByText("Changes to this profile", undefined, T)).toBeInTheDocument();
+    await user.click(await screen.findByRole("button", { name: /Delete profile/ }, T));
+    const dialog = await screen.findByRole("alertdialog", { name: "Delete the profile Spare?" }, T);
+    await user.click(within(dialog).getByRole("button", { name: "Delete profile" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/profiles"), T);
+    expect(mutations(c.calls).map((m) => `${m.method} ${m.path}`)).toEqual(["DELETE /profiles/spare"]);
   });
 });
 

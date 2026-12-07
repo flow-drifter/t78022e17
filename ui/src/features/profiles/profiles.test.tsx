@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { mutations, reply } from "@/test/mock-api";
+import { page } from "@/test/helpers";
 import { profileIntentView } from "@/test/local-core";
 import { renderApp } from "@/test/render";
 import { clearFollows } from "@/features/rollout/follow";
@@ -98,8 +99,10 @@ describe("creating a profile", () => {
 
   it("copies from core's view alone, not from an older read of the profile (#71)", async () => {
     const user = userEvent.setup();
-    // Core's view: the query log set here to none; an older read of the profile says all.
-    const { calls } = core([{ ...KIDS, query_log: "none" }], [{ method: "GET", path: "/profiles/kids", body: { ...KIDS, query_log: "all" } }]);
+    // Core's view: the query log set here to none; older reads of the profile, its own and the
+    // list's, say all.
+    const older = { ...KIDS, query_log: "all" };
+    const { calls } = core([{ ...KIDS, query_log: "none" }], [{ method: "GET", path: "/profiles/kids", body: older }, { method: "GET", path: "/profiles", body: page([older]) }]);
     renderApp("/new/profile?from=kids");
     await user.click(await screen.findByRole("button", { name: "Create profile" }, T));
     await waitFor(() => expect(mutations(calls).find((c) => c.path === "/profiles")?.body).toHaveProperty("query_log", "none"), T);

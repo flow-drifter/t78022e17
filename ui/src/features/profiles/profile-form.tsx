@@ -19,9 +19,23 @@ import { at, mergeIntents, overlapsOf, sameJson } from "@/features/lists/inherit
 import { endFollow, followEffects } from "@/features/rollout/follow";
 import { followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { getProfileResolved, profileFollowKey } from "./data";
-import { FIELDS, PROFILE_LAYERS, bodyOf, changeLines, replacedLine, withoutSystem, changedFields, defaultOf, fieldOf, hiddenWhy, inheritedValues, overrideKey, overridesOf, provenanceOf, validateProfile, valueWords, valuesOf, withOverride, type ProfileField, type ProfileTab, type ProfileValues } from "./model";
+import { FIELDS, PROFILE_LAYERS, bodyOf, soundValues, changeLines, replacedLine, withoutSystem, changedFields, defaultOf, fieldOf, hiddenWhy, inheritedValues, overrideKey, overridesOf, provenanceOf, validateProfile, valueWords, valuesOf, withOverride, type ProfileField, type ProfileTab, type ProfileValues } from "./model";
 
 /** Both sides changed these paths: the reader is asked before mine replaces theirs (#71). */
+/** The firewall settings core checks together: confirming needs entries added. */
+const FIREWALL_PAIR = ["firewall.add_entries", "firewall.confirm_before_answer"];
+
+/** An intent with `path` set to `value`, or left out (inherited) where `value` is undefined. */
+function withPath(intent: Record<string, unknown>, path: string, value: unknown): Record<string, unknown> {
+  const [head, ...rest] = path.split(".");
+  if (head === undefined) return intent;
+  const others = Object.fromEntries(Object.entries(intent).filter(([k]) => k !== head));
+  if (rest.length === 0) return value === undefined ? others : { ...others, [head]: value };
+  const inner = intent[head];
+  const next = withPath(inner !== null && typeof inner === "object" && !Array.isArray(inner) ? (inner as Record<string, unknown>) : {}, rest.join("."), value);
+  return Object.keys(next).length === 0 ? others : { ...others, [head]: next };
+}
+
 class NeedsConfirmation extends Error {
   constructor(
     readonly lines: string[],
@@ -159,10 +173,23 @@ export function useProfileForm({
     save: async (values, { overwrite, base }) => {
       const key = profileFollowKey(values.id);
       const write = async (args: Parameters<typeof save.mutateAsync>[0], what: string) => {
-        // What each edge is served now, to tell the configuration this save produces from it.
-        followConfigChange(key, what, latestEdges.current);
+        // What each edge is served now, to tell the configuration this save produces from it:
+        // taken as each write goes, a retried one included (core refused one on an older read),
+        // so a configuration published before it is not taken for this one.
+        const compose = args.compose;
+        if (!compose) followConfigChange(key, what, latestEdges.current);
+        const sent = compose
+          ? {
+              ...args,
+              compose: async () => {
+                const c = await compose();
+                followConfigChange(key, what, latestEdges.current);
+                return c;
+              },
+            }
+          : args;
         try {
-          const outcome = await save.mutateAsync(args);
+          const outcome = await save.mutateAsync(sent);
           followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects);
           setWarnings(((outcome as { warnings?: Issue[] }).warnings ?? []).filter((w) => w.severity !== "error"));
         } catch (e) {
@@ -199,17 +226,23 @@ export function useProfileForm({
         // words first, and asked again if either side's value there moved since.
         const ancestor = bodyOf(fromValues, from.profile);
         const theirs = valuesOf(now.effective as ProfileDef, overridesOf(now.stored));
-        const overlap = overlapsOf(ancestor, mine, now.stored, PROFILE_LAYERS);
+        let merged = mergeIntents(ancestor, mine, now.stored, PROFILE_LAYERS);
+        // Confirming the firewall needs entries added: a merge that would take entries off from
+        // one side and confirmation on from the other (core refuses it) takes both from mine,
+        // after saying so.
+        const firewallClash = at(merged, "firewall.add_entries") === false && at(merged, "firewall.confirm_before_answer") === true;
+        if (firewallClash) for (const p of FIREWALL_PAIR) merged = withPath(merged, p, at(mine, p));
+        const overlap = [...new Set([...overlapsOf(ancestor, mine, now.stored, PROFILE_LAYERS), ...(firewallClash ? FIREWALL_PAIR.filter((p) => !sameJson(at(now.stored, p), at(ancestor, p)) && !sameJson(at(mine, p), at(now.stored, p))) : [])])].sort((a, b) => a.localeCompare(b));
         const signature = overlap.map((p): [string, string] => [p, JSON.stringify({ theirs: at(now.stored, p), mine: at(mine, p) })]);
         if (signature.some(([p, sig]) => confirmed.get(p) !== sig)) {
           const coupled = overlap.filter((p) => (COUPLED_FIELDS.profiles ?? []).flat().includes(p));
           const lines = [
             ...(coupled.length > 0 ? changeLines(theirs, { ...theirs, block: values.block, trial_bundles: values.trial_bundles, lookup_providers: values.lookup_providers }) : []),
-            ...overlap.filter((p) => !coupled.includes(p)).map((p) => replacedLine(p, values, theirs)),
+            ...overlap.filter((p) => !coupled.includes(p)).map((p) => replacedLine(p, soundValues(values, from.profile), theirs)),
           ];
           throw new NeedsConfirmation(lines, coupled.length > 0, signature);
         }
-        return { body: mergeIntents(ancestor, mine, now.stored, PROFILE_LAYERS), revision: now.revision };
+        return { body: merged, revision: now.revision };
       };
       const attempt = async (): Promise<void> => {
         try {

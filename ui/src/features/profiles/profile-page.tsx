@@ -57,7 +57,7 @@ function SaveWarnings({ api }: { api: ProfileFormApi }) {
 }
 
 /** Deleting a profile, or why it cannot be deleted: core refuses while something still names it. */
-function DeleteProfile({ profile, api }: { profile: ProfileDef; api: ProfileFormApi }) {
+function DeleteProfile({ profile, allowNext }: { profile: ProfileDef; allowNext: () => void }) {
   const id = profile.id ?? "";
   const navigate = useNavigate();
   const { reach, failed, defaultProfile } = useReach(id);
@@ -123,12 +123,23 @@ function DeleteProfile({ profile, api }: { profile: ProfileDef; api: ProfileForm
               endFollow(PROFILES_FOLLOW);
               return;
             }
-            api.guard.allowNext();
+            allowNext();
             void navigate({ to: "/profiles" });
           });
         }}
       />
     </Panel>
+  );
+}
+
+/** A profile whose settings core can't resolve: what reads only its definition, and Delete. */
+function ProfileWithoutView({ profile }: Readonly<{ profile: ProfileDef }>) {
+  return (
+    <div className="space-y-4">
+      <ProfileOverview profile={profile} dirty={false} />
+      <ProfileHistory profileId={profile.id ?? ""} />
+      <DeleteProfile profile={profile} allowNext={() => undefined} />
+    </div>
   );
 }
 
@@ -153,7 +164,7 @@ function ProfileBody({ profile, view }: { profile: ProfileDef; view: ResolvedVie
         <>
           <BasicsFields api={api} />
           <AdvancedFields api={api} />
-          <DeleteProfile profile={profile} api={api} />
+          <DeleteProfile profile={profile} allowNext={api.guard.allowNext} />
         </>
       )}
       {tab === "history" && <ProfileHistory profileId={id} />}
@@ -223,6 +234,9 @@ export function ProfilePage() {
           </QueryView>
         )}
       </QueryView>
+      {/* Without core's view (its intent can't be read: 409), editing waits; what reads only the
+          profile (its overview, its history) and deleting it do not. */}
+      {p && resolved.data === undefined && resolved.error ? <ProfileWithoutView profile={p} /> : null}
     </div>
   );
 }
