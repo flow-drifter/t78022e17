@@ -109,6 +109,8 @@ export interface ProtectionVariation {
 export interface Protection {
   /** The client entry that gives the profile (or names the device when no entry supplies a profile), if any. */
   entry: ClientDef | null;
+  /** Raw client name reported by core `configured.client` even when that entry is absent from the loaded `/clients` list. */
+  configuredClientName?: string | null;
   /** The current client entry that names the device (separate from a broader range supplier), if any. */
   namingEntry?: { entry: ClientDef; matchedBy: "mac" | "source_range" } | null;
   /** How the entry was found. */
@@ -1522,6 +1524,7 @@ function protectionOfMaps(
   const profileId = c.profile ?? null;
   return {
     entry,
+    ...(c.client ? { configuredClientName: c.client } : {}),
     ...(namingEntry !== undefined ? { namingEntry } : {}),
     matchedBy: matchedByFromConfigured(c.reason, namingEntry),
     profileId,
@@ -5153,7 +5156,18 @@ export function evaluateClientDraft(
   return impact;
 }
 
-function collectTransitionEvalSlots(
+function uncoveredRangesKey(uncovered: DeviceEvalSlot["uncoveredRanges"]): string {
+  if (!uncovered) return "";
+  const v4 = uncovered.v4.map((iv) => `${iv.lo}-${iv.hi}`).join(",");
+  const v6 = uncovered.v6.map((iv) => `${iv.lo}-${iv.hi}`).join(",");
+  return `${v4}|${v6}`;
+}
+
+function rangeOnlySlotKey(slot: DeviceEvalSlot): string {
+  return slot.ipLabel !== null ? `ip:${slot.ipLabel}` : `ranges:${uncoveredRangesKey(slot.uncoveredRanges)}`;
+}
+
+export function collectTransitionEvalSlots(
   device: SeenDevice,
   beforeCompiled: CompiledClients,
   afterCompiled: CompiledClients,
@@ -5161,9 +5175,9 @@ function collectTransitionEvalSlots(
   const beforeRes = deviceEvalSlots(device, beforeCompiled);
   const afterRes = deviceEvalSlots(device, afterCompiled);
   const existingRangeOnlyKeys = new Set(
-    beforeRes.slots.filter((s) => s.rangeOnly).map((s) => s.ipLabel ?? ""),
+    beforeRes.slots.filter((s) => s.rangeOnly).map(rangeOnlySlotKey),
   );
-  const addedRangeOnly = afterRes.slots.filter((s) => s.rangeOnly && !existingRangeOnlyKeys.has(s.ipLabel ?? ""));
+  const addedRangeOnly = afterRes.slots.filter((s) => s.rangeOnly && !existingRangeOnlyKeys.has(rangeOnlySlotKey(s)));
   if (addedRangeOnly.length === 0) return beforeRes.slots;
   const multiIp = beforeRes.slots.some((s) => s.ipLabel !== null) && new Set(beforeRes.slots.map((s) => s.ipLabel)).size > 1;
   const relabeledBefore = beforeRes.slots.map((s) => {
@@ -5196,6 +5210,8 @@ export interface EntryChangeEvaluation {
   changes: EntryDeviceChange[];
   /** Every canonical address transition for the focus device (including unchanged addresses). */
   subject?: EntryAddressChange[];
+  /** Number of focus-device slots affected (including hidden-under-unknown fallthrough), even when outside `devices`. */
+  subjectAffectedCount?: number;
   /** Seen devices (excluding `subjectDevice`) currently named by `saved`, whether or not their profile changes. */
   otherNamedCount: number;
 }
@@ -5326,23 +5342,27 @@ export function evaluateEntryChangeWithSubject(
 
   const changes: EntryDeviceChange[] = [];
   let subject: EntryAddressChange[] | undefined;
+  let subjectAffectedCount: number | undefined;
   let otherNamedCount = 0;
 
   for (const device of devices) {
     const evaluated = evaluateDeviceSlotTransitions(device, transitionCtx);
     const allSlots = evaluated.map((s) => s.entry);
+    const addrChanges = evaluated.filter((s) => isSlotAffectedByEntryChange(s, transitionCtx)).map((s) => s.entry);
     if (subjectDevice && device.key === subjectDevice.key) {
       subject = allSlots;
+      subjectAffectedCount = addrChanges.length;
     } else if (allSlots.some((s) => s.before.naming?.entry.name === saved.name)) {
       otherNamedCount += 1;
     }
-    const addrChanges = evaluated.filter((s) => isSlotAffectedByEntryChange(s, transitionCtx)).map((s) => s.entry);
     if (addrChanges.length > 0) changes.push({ device, addresses: addrChanges });
   }
   if (subjectDevice && subject === undefined) {
-    subject = evaluateDeviceSlotTransitions(subjectDevice, transitionCtx).map((s) => s.entry);
+    const evaluated = evaluateDeviceSlotTransitions(subjectDevice, transitionCtx);
+    subject = evaluated.map((s) => s.entry);
+    subjectAffectedCount = evaluated.filter((s) => isSlotAffectedByEntryChange(s, transitionCtx)).length;
   }
-  return { changes, subject, otherNamedCount };
+  return { changes, subject, ...(subjectAffectedCount !== undefined ? { subjectAffectedCount } : {}), otherNamedCount };
 }
 
 /**

@@ -4317,4 +4317,204 @@ describe("device identity naming vs protection supplier and default-fallback rea
     await waitFor(() => expect(screen.getByRole("alertdialog")).toHaveTextContent("Delete the client entry tablet?"), T);
     vStaleInUse.unmount();
   });
+
+  it("covers round-3 review fixes across disjoint-slot partial naming loss, out-of-inventory focus unread change, single-slot /profiles refusal, and unresolved supplier display", async () => {
+    const user = userEvent.setup();
+    const defaultProf = DEFAULT ?? {};
+    const noDefSettings = { ...fx["/settings"], settings: { ...(fx["/settings"]?.settings as Rec), default_profile: null } };
+    const protRange = { from: "2026-04-16T00:00:00Z", to: "2026-04-17T00:00:00Z" };
+    const mkSeen = (key: string, over: Rec = {}): Rec => ({
+      key,
+      name: null,
+      client: null,
+      mac: null,
+      macs: [],
+      addresses: [key],
+      edge: EDGE,
+      last_seen: "2026-04-17T08:00:00Z",
+      queries: 5,
+      blocked: 0,
+      configured: { profile: "p1", reason: "client_range", client: "broad" },
+      ...over,
+    });
+
+    // 1) Partial naming loss with disjoint slot sets (range moves from A to B while MAC moves away) stays partial.
+    const macM = "02:aa:bb:cc:dd:e1";
+    const radioDisjoint = mkSeen("radio-d", {
+      name: "radio-d",
+      client: "radio-d",
+      mac: macM,
+      macs: [macM],
+      addresses: ["10.14.0.1", "10.14.0.2"],
+      configured: { profile: null, reason: "none", client: null },
+    });
+    core([
+      { method: "GET", path: "/settings", body: noDefSettings },
+      { method: "GET", path: "/devices", body: { items: [radioDisjoint], next_cursor: null, total: 1, complete: true } },
+      {
+        method: "GET",
+        path: "/clients",
+        pure: true,
+        body: {
+          items: [
+            { name: "radio-d", macs: [macM], source_ips: ["10.14.0.1/32"], profile: null, tags: [], position: 0 },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/profiles", body: { items: [defaultProf, P1], next_cursor: null } },
+    ]);
+    const vDisjoint = renderApp("/clients/radio-d");
+    const disjointForm = await screen.findByRole("form", { name: "Edit client" }, T);
+    await user.click(within(disjointForm).getByRole("button", { name: `Remove ${macM}` }));
+    await user.click(within(disjointForm).getByRole("button", { name: "Remove 10.14.0.1/32" }));
+    const rangeInput = within(disjointForm).getByPlaceholderText("192.0.2.0/24");
+    await user.type(rangeInput, "10.14.0.2/32{Enter}");
+    await waitFor(
+      () => {
+        const impact = disjointForm.querySelector("[data-slot=impact]");
+        expect(impact).toHaveTextContent("1 seen device leaves this entry on some paths:");
+      },
+      T,
+    );
+    vDisjoint.unmount();
+
+    // 2) Focus device outside loaded /devices still reports possible change under an unread /24 profile.
+    const pUnread = { ...defaultProf, id: "p-unread", name: "Unread", admitted_sources: [{ network: "corp-net" }] };
+    const pB = { ...P1, id: "p-b", name: "Alt" };
+    core([
+      { method: "GET", path: "/settings", body: noDefSettings },
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+      {
+        method: "GET",
+        path: "/clients",
+        pure: true,
+        body: {
+          items: [
+            { name: "narrow-u", macs: [], source_ips: ["10.15.0.0/24"], profile: "p-unread", tags: [], position: 0 },
+            { name: "broad-u", macs: [], source_ips: ["10.15.0.0/16"], profile: "p1", tags: [], position: 1 },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/profiles", body: { items: [defaultProf, P1, pB, pUnread], next_cursor: null } },
+      { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
+      {
+        method: "GET",
+        path: "/devices/10.15.0.5/protection",
+        body: {
+          device: "10.15.0.5",
+          client: "broad-u",
+          configured: { profile: "p1", reason: "client_range", client: "broad-u" },
+          observed: [],
+          complete: true,
+          range: protRange,
+        },
+      },
+    ]);
+    const vOoi = renderApp("/devices/10.15.0.5");
+    await screen.findByRole("heading", { name: "Protection" }, T);
+    await user.click(await screen.findByRole("combobox", { name: "Profile assigned by the client entry broad-u" }, T));
+    await user.click(await screen.findByRole("option", { name: "Alt (p-b)" }, T));
+    await waitFor(
+      () => {
+        const impact = document.querySelector("[data-slot=impact]");
+        expect(impact).toHaveTextContent("This may change this device's protection if an earlier entry's unread profile does not admit it");
+      },
+      T,
+    );
+    vOoi.unmount();
+
+    // 3) Single-slot device with core-confirmed refusal while /profiles fails states the refusal first, then unread admission details.
+    const macS = "02:aa:bb:cc:dd:e2";
+    const singleDev = mkSeen("radio-s", {
+      name: "radio-s",
+      client: "radio-s",
+      mac: macS,
+      macs: [macS],
+      addresses: ["10.16.0.5"],
+      configured: { profile: null, reason: "none", client: null },
+    });
+    core([
+      { method: "GET", path: "/settings", body: noDefSettings },
+      { method: "GET", path: "/devices", body: { items: [singleDev], next_cursor: null, total: 1, complete: true } },
+      {
+        method: "GET",
+        path: "/clients",
+        pure: true,
+        body: { items: [{ name: "radio-s", macs: [macS], source_ips: [], profile: "p1", tags: [], position: 0 }], next_cursor: null },
+      },
+      { method: "GET", path: "/profiles", status: 500, body: { error: { code: "internal", message: "profiles down" } } },
+      {
+        method: "GET",
+        path: "/devices/radio-s/protection",
+        body: {
+          device: "radio-s",
+          client: "radio-s",
+          configured: { profile: null, reason: "none", client: null },
+          observed: [],
+          complete: true,
+          range: protRange,
+        },
+      },
+    ]);
+    const vSingleRef = renderApp("/devices/radio-s");
+    const singleProtPanel = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+    await waitFor(
+      () =>
+        expect(singleProtPanel).toHaveTextContent(
+          "No profile applies to the evaluated request (its queries are refused); admission details could not be read: the client entry radio-s names this device and assigns the profile p1, whose admission is not known yet because profiles could not be read, and no default profile is set.",
+        ),
+      T,
+    );
+    vSingleRef.unmount();
+
+    // 4) Unresolved configured supplier keeps the configured profile and supplier name visible without editing the names-only MAC owner.
+    const macOwner = "02:aa:bb:cc:dd:e3";
+    const unresolvedDev = mkSeen("owner-a", {
+      name: "owner-a",
+      client: "owner-a",
+      mac: macOwner,
+      macs: [macOwner],
+      addresses: ["10.17.0.5"],
+      configured: { profile: "p1", reason: "client_range", client: "missing-range-b" },
+    });
+    core([
+      { method: "GET", path: "/settings", body: noDefSettings },
+      { method: "GET", path: "/devices", body: { items: [unresolvedDev], next_cursor: null, total: 1, complete: true } },
+      {
+        method: "GET",
+        path: "/clients",
+        pure: true,
+        body: { items: [{ name: "owner-a", macs: [macOwner], source_ips: [], profile: null, tags: [], position: 0 }], next_cursor: null },
+      },
+      { method: "GET", path: "/profiles", body: { items: [defaultProf, P1], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/devices/owner-a/protection",
+        body: {
+          device: "owner-a",
+          client: "owner-a",
+          configured: { profile: "p1", reason: "client_range", client: "missing-range-b" },
+          observed: [],
+          complete: true,
+          range: protRange,
+        },
+      },
+    ]);
+    const vUnres = renderApp("/devices/owner-a");
+    const unresProtPanel = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+    await waitFor(
+      () =>
+        expect(unresProtPanel).toHaveTextContent(
+          "By the current configuration it gets the profile p1 because the client entry missing-range-b (not in the loaded client list), matched by source range, assigns it.",
+        ),
+      T,
+    );
+    expect(unresProtPanel).toHaveTextContent(
+      "The client entry missing-range-b that assigns this device's profile is not in the loaded client list, so its profile cannot be edited here.",
+    );
+    expect(unresProtPanel.textContent).not.toContain("No client entry names this device");
+    vUnres.unmount();
+  });
 });

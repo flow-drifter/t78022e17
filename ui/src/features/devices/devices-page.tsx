@@ -275,7 +275,7 @@ function profileSourceCaption(p: Protection, defaultProfile: string | null | und
   if (p.source === "client") {
     return (
       <>
-        from the client entry <SafeText>{p.entry?.name}</SafeText>
+        from the client entry <SafeText>{p.entry?.name ?? p.configuredClientName}</SafeText>
       </>
     );
   }

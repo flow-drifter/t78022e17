@@ -2360,22 +2360,74 @@ describe("the record's page", () => {
     });
     expect(shadowedUnread.hasUnknownFeasibleProfile).toBe(true);
 
-    // 2) Range candidate admitting unconfigured MAC AND referencing an unread network keeps success for U AND marks unknown without claiming definite refusal.
+    // 1b) Unread MAC path with shadowed or historical range fallback never appends a concrete refusal to ownedMacOutcomes.
+    const unreadMacShadowed = chooseProfile(
+      { device: "room", address: "10.0.0.5" },
+      [
+        mkClient("room", [macA], ["10.0.0.0/24"], "p-unread", 0),
+        mkClient("narrow", [], ["10.0.0.5/32"], "q-all", 1),
+      ],
+      [mkProf("q-all", [{ network: "everyone" }]), mkProf("p-unread", [{ network: "custom-net" }])],
+      null,
+      undefined,
+    );
+    expect(unreadMacShadowed.dependsOnMac).toMatchObject({
+      reason: "mac_or_shadowed_range",
+      profile: null,
+      macUnknown: true,
+      altProfile: "q-all",
+    });
+    expect(unreadMacShadowed.hasUnknownFeasibleProfile).toBe(true);
+    expect(unreadMacShadowed.ownedMacOutcomes ?? []).toEqual([]);
+
+    const unreadMacHistorical = chooseProfile(
+      { device: "room", address: "10.0.0.5" },
+      [
+        mkClient("room", [macA], [], "p-unread", 0),
+        mkClient("lan", [], ["10.0.0.0/24"], "q-all", 1),
+      ],
+      [mkProf("q-all", [{ network: "everyone" }]), mkProf("p-unread", [{ network: "custom-net" }])],
+      null,
+      undefined,
+    );
+    expect(unreadMacHistorical.hasUnknownFeasibleProfile).toBe(true);
+    expect(unreadMacHistorical.ownedMacOutcomes ?? []).toEqual([]);
+
+    // 2a) Loaded network listing an unconfigured MAC (owned by no client) exercises byUnconfiguredMac: true.
+    const unconfLoaded = chooseProfile(
+      { device: "range-dev", address: "10.0.0.5" },
+      [mkClient("range-dev", [], ["10.0.0.0/24"], "p-u", 0)],
+      [mkProf("p-u", [{ network: "net-u" }])],
+      null,
+      [{ id: "net-u", name: "Net U", entries: [macU], system: false }],
+    );
+    expect(unconfLoaded.dependsOnMac).toMatchObject({ profile: "p-u", reason: "unconfigured_mac" });
+    expect(unconfLoaded.rangeOutcomes).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          profile: "p-u",
+          through: { kind: "range_entry", entry: "range-dev", range: "10.0.0.0/24" },
+          byUnconfiguredMac: true,
+        }),
+      ]),
+    );
+
+    // 2b) Omitted network catalog marks unread admission unknown without claiming definite refusal.
     const unconfUnread = chooseProfile(
       { device: "range-dev", address: "10.0.0.5" },
-      [
-        mkClient("u-group", [macU], [], null, 0),
-        mkClient("range-dev", [], ["10.0.0.0/24"], "p-u-unread", 1),
-      ],
-      [mkProf("p-u-unread", [{ client: "u-group" }, { network: "custom-net" }])],
+      [mkClient("range-dev", [], ["10.0.0.0/24"], "p-u-unread", 0)],
+      [mkProf("p-u-unread", [{ network: "custom-net" }])],
       null,
       undefined,
     );
     expect(unconfUnread.hasUnknownFeasibleProfile).toBe(true);
-    expect(unconfUnread.rangeOutcomes?.some((o) => o.profile === null && o.through.kind === "none")).toBeFalsy();
+    expect(unconfUnread.profileId).toBeNull();
+    expect(unconfUnread.defaultPassedOver).toBeUndefined();
+    expect(unconfUnread.rangeOutcomes ?? []).toEqual([]);
 
-    // 3) When /networks fails (500), WhyProfile still shows a profile the chooser decides without the catalog (everyone),
-    //    while keeping "could not be read" when the profile depends on an unread custom network.
+    // 3) When /networks fails (500), WhyProfile still shows a profile or refusal the chooser decides without the catalog,
+    //    shows a resolved MAC path beside an unread shadowed range (without claiming a difference), and keeps
+    //    "could not be read" when no profile is decided and admission depends on an unread custom network.
     mockApi([
       withProfile,
       { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
@@ -2390,6 +2442,46 @@ describe("the record's page", () => {
     const nowEveryone = (await within(whyEveryone).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
     expect(nowEveryone).toHaveTextContent(`${record.profile}, through the client entry ${record.device}`);
     vEveryone.unmount();
+
+    mockApi([
+      withProfile,
+      { method: "GET", path: "/settings", body: { settings: { default_profile: null } } },
+      { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
+      { method: "GET", path: "/clients", body: page([]) },
+    ]);
+    const vRefused = renderApp(`/queries/${recordId(2)}`);
+    const whyRefused = await panel("Why this profile");
+    const nowRefused = (await within(whyRefused).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    expect(nowRefused).toHaveTextContent("No profile: the edge refuses queries from this source.");
+    vRefused.unmount();
+
+    mockApi([
+      {
+        method: "GET",
+        path: "/profiles",
+        body: page([
+          stock,
+          { ...stock, id: "q-all", name: "QAll", admitted_sources: [{ network: "everyone" }] },
+          { ...stock, id: "p-unread", name: "Unread", admitted_sources: [{ network: "corp-net" }] },
+        ]),
+      },
+      { method: "GET", path: "/settings", body: { settings: { default_profile: null } } },
+      { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
+      {
+        method: "GET",
+        path: "/clients",
+        body: page([
+          { name: record.device, position: 0, macs: [macA], source_ips: [`${record.source_addr}/24`], tags: [], profile: "q-all" },
+          { name: "narrow", position: 1, macs: [], source_ips: [`${record.source_addr}/32`], tags: [], profile: "p-unread" },
+        ]),
+      },
+    ]);
+    const vShadowed = renderApp(`/queries/${recordId(2)}`);
+    const whyShadowed = await panel("Why this profile");
+    const nowShadowed = (await within(whyShadowed).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    expect(nowShadowed).toHaveTextContent("give profile q-all while a range match would now not be known yet (admission depends on unread network definitions)");
+    expect(whyShadowed.textContent).not.toContain("This differs from the profile applied then.");
+    vShadowed.unmount();
 
     mockApi([
       {

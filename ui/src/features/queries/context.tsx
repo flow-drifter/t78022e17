@@ -685,6 +685,15 @@ function PossibleRangeFallbackOutcome({
       </>
     );
   }
+  if (fallback.hasUnknown) {
+    return (
+      <>
+        {withSubject
+          ? "whether a profile applies is not known yet (admission depends on unread network definitions)"
+          : "not known yet (admission depends on unread network definitions)"}
+      </>
+    );
+  }
   return <>it now gets no profile (refused)</>;
 }
 
@@ -788,6 +797,38 @@ function NoProfileWithOverridesFact({
   );
 }
 
+function NoProfileClientListFact({
+  now,
+  notReadyText,
+  appliedProfile,
+  allMacOverrides,
+}: {
+  readonly now: ChosenNow | null;
+  readonly notReadyText: string;
+  readonly appliedProfile: string;
+  readonly allMacOverrides: readonly MacOverride[];
+}) {
+  if (allMacOverrides.length > 0) {
+    return <NoProfileWithOverridesFact now={now} appliedProfile={appliedProfile} allMacOverrides={allMacOverrides} />;
+  }
+  if (now?.possibleRangeFallback && (now.possibleRangeFallback.profile || now.possibleRangeFallback.dependsOnMac)) {
+    return (
+      <span>
+        No profile by MAC entry, unless the record was historically named by a source range without that MAC, in which case{" "}
+        <PossibleRangeFallbackOutcome fallback={now.possibleRangeFallback} appliedProfile={appliedProfile} withSubject />.
+      </span>
+    );
+  }
+  if (now?.hasUnknownFeasibleProfile) {
+    return <>{notReadyText}</>;
+  }
+  return (
+    <span>
+      No profile: the edge refuses queries from this source. {defaultPassedOverReason(now?.defaultPassedOver, false)}
+    </span>
+  );
+}
+
 function CurrentClientListFact({
   ready,
   notReadyText,
@@ -858,21 +899,13 @@ function CurrentClientListFact({
       </span>
     );
   }
-  if (allMacOverrides.length > 0) {
-    return <NoProfileWithOverridesFact now={now} appliedProfile={appliedProfile} allMacOverrides={allMacOverrides} />;
-  }
-  if (now?.possibleRangeFallback && (now.possibleRangeFallback.profile || now.possibleRangeFallback.dependsOnMac)) {
-    return (
-      <span>
-        No profile by MAC entry, unless the record was historically named by a source range without that MAC, in which case{" "}
-        <PossibleRangeFallbackOutcome fallback={now.possibleRangeFallback} appliedProfile={appliedProfile} withSubject />.
-      </span>
-    );
-  }
   return (
-    <span>
-      No profile: the edge refuses queries from this source. {defaultPassedOverReason(now?.defaultPassedOver, false)}
-    </span>
+    <NoProfileClientListFact
+      now={now}
+      notReadyText={notReadyText}
+      appliedProfile={appliedProfile}
+      allMacOverrides={allMacOverrides}
+    />
   );
 }
 
@@ -931,12 +964,13 @@ function resolveWhyProfileState(
   settingsData: ReturnType<typeof useSettings>["data"],
   networksData: ReturnType<typeof useEntities<"networks">>["data"],
   networksError: boolean,
-): { now: ChosenNow | null; ready: boolean } {
-  if (!clientsData || !profilesData || !settingsData) return { now: null, ready: false };
-  if (networksData === undefined && !networksError) return { now: null, ready: false };
+): { now: ChosenNow | null; ready: boolean; canCompareDifference: boolean } {
+  if (!clientsData || !profilesData || !settingsData) return { now: null, ready: false, canCompareDifference: false };
+  if (networksData === undefined && !networksError) return { now: null, ready: false, canCompareDifference: false };
   // From the record's own source address and the name the edge logged, in the edge's order.
-  // When /networks fails, still run the chooser so profiles decidable without the network catalog
-  // (e.g. `everyone` or client-ref admissions) stay visible instead of dropping to "could not be read".
+  // When /networks fails, still run the chooser so outcomes decidable without the network catalog
+  // (including confirmed refusals and resolved MAC paths whose shadowed range path is unread) stay
+  // visible, while keeping the difference notice suppressed whenever any feasible path is unread.
   const now = chooseProfile(
     { device: r.device, address: r.source_addr },
     clientsData,
@@ -944,8 +978,13 @@ function resolveWhyProfileState(
     settingsData.settings.default_profile ?? null,
     networksData,
   );
-  const decidedWithoutNetworks = !now.hasUnknownFeasibleProfile && (now.profileId !== null || now.dependsOnMac !== undefined);
-  return { now, ready: networksData !== undefined || decidedWithoutNetworks };
+  const fullyDecided = !now.hasUnknownFeasibleProfile;
+  const hasKnownPath = now.profileId !== null || now.dependsOnMac !== undefined;
+  return {
+    now,
+    ready: networksData !== undefined || fullyDecided || hasKnownPath,
+    canCompareDifference: fullyDecided,
+  };
 }
 
 /** Which profile the client list as it is now gives the record's source, beside the profile the edge applied then. */
@@ -958,7 +997,7 @@ export function WhyProfile({ r }: { r: LogDetail }) {
   const failed = Boolean(clients.error || profiles.error || networks.error || settings.error);
   const notReadyText = failed ? "could not be read" : "reading…";
   const entryByName: ClientDef | undefined = r.device ? clients.data?.find((c) => c.name === r.device) : undefined;
-  const { now, ready } = resolveWhyProfileState(r, clients.data, profiles.data, settings.data, networks.data, Boolean(networks.error));
+  const { now, ready, canCompareDifference } = resolveWhyProfileState(r, clients.data, profiles.data, settings.data, networks.data, Boolean(networks.error));
   const derived = computeWhyProfileDerived(now, r.profile);
   const encrypted = r.proto === "doh" || r.proto === "dot";
   const deviceStatusSuffix = deviceNameStatusSuffix(entryByName, ready);
@@ -1016,7 +1055,7 @@ export function WhyProfile({ r }: { r: LogDetail }) {
           ))}
         </ul>
       )}
-      {ready && !derived.feasiblePathMatchesApplied && (
+      {canCompareDifference && !derived.feasiblePathMatchesApplied && (
         <Explain className="mt-3">
           This differs from the profile applied then. That does not have to be a change. The client list, a profile&apos;s admitted sources or the default profile may have been edited since.
           {r.device && !normalizeMacKey(r.device) && " The record gives the device name. A client entry that lists MACs is matched using the name the edge logged."}

@@ -7,6 +7,7 @@ import { devicesNamedBy } from "./client-page";
 import { CompiledAdmissions, compileClients, deviceEvalSlots, deviceMac, evaluateAt, lastIpOf, type SelectionOutcome } from "./selection";
 import {
   clientEntryFor,
+  collectTransitionEvalSlots,
   computeProtectionVariation,
   configuredSelection,
   devicesOf,
@@ -3028,6 +3029,7 @@ describe("client draft impact preview (edge selection rules)", () => {
       { entry: ownerA, matchedBy: "mac" },
     );
     expect(res.entry).toBeNull();
+    expect(res.configuredClientName).toBe("deleted-range-b");
     expect(res.namingEntry).toEqual({ entry: ownerA, matchedBy: "mac" });
   });
 
@@ -3080,5 +3082,56 @@ describe("client draft impact preview (edge selection rules)", () => {
       networks: netList,
     });
     expect(shadowedImpact.named[0]?.addresses.map((s) => s.address)).toEqual(["192.0.2.10"]);
+  });
+
+  it("exposes subjectAffectedCount for a focus device outside the loaded inventory", () => {
+    const profList: ProfileDef[] = [
+      { id: "p-unread", admitted_sources: [{ network: "custom-net" }] },
+      { id: "p-all", admitted_sources: [{ network: "everyone" }] },
+      { id: "p-a", admitted_sources: [{ network: "everyone" }] },
+      { id: "p-b", admitted_sources: [{ network: "everyone" }] },
+    ];
+    const narrowUnread = client("narrow", { source_ips: ["10.20.0.0/24"], profile: "p-unread", position: 0 });
+    const broad = client("broad", { source_ips: ["10.20.0.0/16"], profile: "p-a", position: 1 });
+    const focus = device("10.20.0.5", { addresses: ["10.20.0.5"] });
+
+    const unreadRes = evaluateEntryChangeWithSubject(
+      broad,
+      { ...broad, profile: "p-b" },
+      [narrowUnread, broad],
+      [],
+      null,
+      { profiles: profList, networks: undefined },
+      focus,
+    );
+    expect(unreadRes.changes).toHaveLength(0);
+    expect(unreadRes.subjectAffectedCount).toBe(1);
+
+    const narrowShadow = client("narrow", { source_ips: ["10.20.0.0/24"], profile: "p-all", position: 0 });
+    const shadowedRes = evaluateEntryChangeWithSubject(
+      broad,
+      { ...broad, profile: "p-b" },
+      [narrowShadow, broad],
+      [],
+      null,
+      { profiles: profList, networks: undefined },
+      focus,
+    );
+    expect(shadowedRes.subjectAffectedCount).toBe(0);
+  });
+
+  it("deduplicates addressless range-only slots by uncoveredRanges rather than null ipLabel", () => {
+    const macA = "02:aa:bb:cc:dd:d4";
+    const beforeRadio = client("radio", { macs: [macA], source_ips: ["192.0.2.0/24"], profile: "kids", position: 0 });
+    const movedRadio = { ...beforeRadio, source_ips: ["198.51.100.0/24"] };
+    const addrlessDev = device("radio", { mac: macA, macs: [macA], addresses: [] });
+
+    const movedSlots = collectTransitionEvalSlots(addrlessDev, compileClients([beforeRadio]), compileClients([movedRadio]));
+    expect(movedSlots.filter((s) => s.rangeOnly)).toHaveLength(2);
+    expect(movedSlots).toHaveLength(3);
+
+    const sameSlots = collectTransitionEvalSlots(addrlessDev, compileClients([beforeRadio]), compileClients([beforeRadio]));
+    expect(sameSlots.filter((s) => s.rangeOnly)).toHaveLength(1);
+    expect(sameSlots).toHaveLength(2);
   });
 });

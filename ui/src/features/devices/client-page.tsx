@@ -24,6 +24,7 @@ import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/r
 import { CLIENTS_FOLLOW, isDeviceListPartial, useSeenDevices } from "./devices-page";
 import { PRIVATE_MAC_TEXT, deviceLabel, isHyperVMac, isPrivateMac, newClientOf, normalizeMac } from "./mac";
 import {
+  collectTransitionEvalSlots,
   compileClients,
   deviceEvalSlots,
   deviceKnownMacs,
@@ -349,9 +350,11 @@ function createSplitLabeler(
   const recordDevice = (d: SeenDevice) => {
     bucketCount.set(d.key, (bucketCount.get(d.key) ?? 0) + 1);
     if (!totalSlotsByKey.has(d.key)) {
-      const beforeCount = deviceEvalSlots(d, beforeCompiled ?? undefined).slots.length;
-      const afterCount = afterCompiled ? deviceEvalSlots(d, afterCompiled).slots.length : beforeCount;
-      totalSlotsByKey.set(d.key, Math.max(beforeCount, afterCount));
+      const total =
+        beforeCompiled && afterCompiled
+          ? collectTransitionEvalSlots(d, beforeCompiled, afterCompiled).length
+          : deviceEvalSlots(d, beforeCompiled ?? afterCompiled ?? undefined).slots.length;
+      totalSlotsByKey.set(d.key, total);
     }
   };
   for (const list of [impact.named, impact.profileOnly, impact.lost, impact.indirect, impact.shadowed, impact.unknown]) {

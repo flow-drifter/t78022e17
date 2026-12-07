@@ -123,6 +123,8 @@ export interface ProfileChoice {
     reachableProfiles?: string[];
     /** Distinct concrete outcomes along the MAC-less / unconfigured-MAC range path. */
     outcomes?: PathOutcome[];
+    /** True when admission along the range fallback path depends on unread network definitions. */
+    hasUnknown?: boolean;
   };
   /** Distinct concrete outcomes across the named client's own configured MACs when MAC-uncertain. */
   ownedMacOutcomes?: PathOutcome[];
@@ -1347,8 +1349,11 @@ function resolveOwnMacReachForChoice(
   choice: ProfileChoice,
 ): { profiles: string[]; outcomes: PathOutcome[]; hasUnknown: boolean } {
   if (choice.dependsOnMac) return collectOwnedNamedMacProfiles(env);
+  const isUnreadStop = choice.profileId === null && Boolean(choice.hasUnknownFeasibleProfile);
   const outcomes: PathOutcome[] =
-    choice.through.kind === "mac_or_shadowed_range_entry" ? [] : [{ profile: choice.profileId, through: choice.through }];
+    choice.through.kind === "mac_or_shadowed_range_entry" || isUnreadStop
+      ? []
+      : [{ profile: choice.profileId, through: choice.through }];
   return {
     profiles: choice.profileId ? [choice.profileId] : [],
     outcomes,
@@ -1462,6 +1467,7 @@ function attachHistoricalRangeFallback(
     passedOver: otherMacs ? otherMacs.fallbackPassed : rawFallback.passedOver,
     reachableProfiles: rangeReach.profiles,
     outcomes: rangeReach.outcomes,
+    ...(fallbackUnknown ? { hasUnknown: true } : {}),
   };
   const hasUnknownFeasible =
     Boolean(choice.hasUnknownFeasibleProfile) ||

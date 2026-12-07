@@ -483,24 +483,41 @@ function DefaultNonUseClause({
   );
 }
 
+function noProfileLead(anyConditional: boolean, noAddress: boolean, hasOtherSlots: boolean, readFailed: boolean): string {
+  if (!anyConditional) return "No profile applies by the current configuration: ";
+  if (noAddress) return "Whether a profile applies is not fully known yet: ";
+  if (hasOtherSlots) {
+    return "No profile applies to the evaluated request (its queries are refused); whether other MACs or addresses get a profile is not known yet: ";
+  }
+  return readFailed
+    ? "No profile applies to the evaluated request (its queries are refused); admission details could not be read: "
+    : "No profile applies to the evaluated request (its queries are refused); admission details are not loaded yet: ";
+}
+
 function WhyNoProfileWithCandidate({
   p,
   ctx,
   defaultProfile,
+  noAddress,
+  hasOtherSlots,
   passedOverRangeEntries,
 }: {
-  p: Protection;
-  ctx: NonUseContext;
-  defaultProfile: string | null | undefined;
-  passedOverRangeEntries: readonly ClientDef[];
+  readonly p: Protection;
+  readonly ctx: NonUseContext;
+  readonly defaultProfile: string | null | undefined;
+  readonly noAddress: boolean;
+  readonly hasOtherSlots: boolean;
+  readonly passedOverRangeEntries: readonly ClientDef[];
 }) {
   const entryInfo = p.entry ? describeAssignedReason(p.entry, ctx) : null;
   const defaultReason = defaultProfile ? checkNonUse(defaultProfile, ctx) : null;
   const anyPassedConditional = passedOverRangeEntries.some((e) => e.profile != null && isConditionalReason(checkNonUse(e.profile, ctx)));
   const anyConditional = Boolean(entryInfo?.conditional) || (defaultReason !== null && isConditionalReason(defaultReason)) || anyPassedConditional;
+  const readFailed = ctx.profilesFailed || ctx.networksFailed;
+  const toneClass = anyConditional && noAddress ? "text-body text-muted-foreground" : "text-body text-critical-foreground";
   return (
-    <p className={anyConditional ? "text-body text-muted-foreground" : "text-body text-critical-foreground"}>
-      {anyConditional ? "Whether a profile applies is not fully known yet: " : "No profile applies by the current configuration: "}
+    <p className={toneClass}>
+      {noProfileLead(anyConditional, noAddress, hasOtherSlots, readFailed)}
       {p.entry && entryInfo ? (
         <>
           the client entry <ClientLink name={p.entry.name ?? ""} /> {entryInfo.node}
@@ -522,9 +539,12 @@ function noAddressUnconfirmedCopy(unknownCause: SelectionOutcome["unknownCause"]
 }
 
 function whyClientProtectionLine(p: Protection, variation: ProtectionVariation | undefined) {
+  const supplierName = p.entry?.name ?? p.configuredClientName ?? "";
   return (
     <p className="text-body">
-      By the current configuration it gets the profile <ProfileLink id={p.profileId ?? ""} /> because the client entry <ClientLink name={p.entry?.name ?? ""} />, {MATCHED_BY[p.matchedBy ?? "mac"]}, assigns it.
+      By the current configuration it gets the profile <ProfileLink id={p.profileId ?? ""} /> because the client entry{" "}
+      {p.entry ? <ClientLink name={supplierName} /> : <SafeText mono>{supplierName}</SafeText>}
+      {!p.entry && " (not in the loaded client list)"}, {MATCHED_BY[p.matchedBy ?? "mac"]}, assigns it.
       {variation && (
         <>
           {" "}Selection varies by {variationAxisPhrase(variation.by)}: <DescribeVariationClause variation={variation} />.
@@ -532,6 +552,10 @@ function whyClientProtectionLine(p: Protection, variation: ProtectionVariation |
       )}
     </p>
   );
+}
+
+function hasConfiguredClientProfile(p: Protection): boolean {
+  return p.source === "client" && Boolean(p.profileId) && Boolean(p.entry ?? p.configuredClientName);
 }
 
 /** Which profile, and why (DESIGN §4), by the configuration as it is now. */
@@ -546,6 +570,7 @@ function Why({
   networksFailed,
   defaultProfile,
   noAddress,
+  hasOtherSlots,
   prediction,
   variation,
   passedOverRangeEntries,
@@ -560,6 +585,7 @@ function Why({
   networksFailed: boolean;
   defaultProfile: string | null | undefined;
   noAddress: boolean;
+  hasOtherSlots: boolean;
   prediction: SelectionOutcome | null;
   variation: ProtectionVariation | undefined;
   passedOverRangeEntries: readonly ClientDef[];
@@ -570,7 +596,7 @@ function Why({
   );
   const ctx: NonUseContext = { profileIds, admissions, primaryMac, lastIp, allowUnconfiguredMac, profilesFailed, networksFailed };
 
-  if (p.source === "client" && p.entry && p.profileId) {
+  if (hasConfiguredClientProfile(p)) {
     return whyClientProtectionLine(p, variation);
   }
   if (variation) {
@@ -597,7 +623,16 @@ function Why({
     return <p className="text-body text-muted-foreground">{noAddressUnconfirmedCopy(prediction.unknownCause)}</p>;
   }
   if (p.entry?.profile || defaultProfile || passedOverRangeEntries.length > 0) {
-    return <WhyNoProfileWithCandidate p={p} ctx={ctx} defaultProfile={defaultProfile} passedOverRangeEntries={passedOverRangeEntries} />;
+    return (
+      <WhyNoProfileWithCandidate
+        p={p}
+        ctx={ctx}
+        defaultProfile={defaultProfile}
+        noAddress={noAddress}
+        hasOtherSlots={hasOtherSlots}
+        passedOverRangeEntries={passedOverRangeEntries}
+      />
+    );
   }
   return (
     <p className="text-body text-critical-foreground">
@@ -781,6 +816,21 @@ function toProfileSelectOptions(profiles: readonly ProfileDef[]) {
   return profiles.map((x) => ({ value: x.id ?? "", label: x.name ? `${x.name} (${x.id})` : x.id }));
 }
 
+function MissingEntryNotice({ p, deviceKey }: { readonly p: Protection; readonly deviceKey: string }) {
+  if (p.source === "client" && p.configuredClientName) {
+    return (
+      <Explain>
+        The client entry <SafeText mono>{p.configuredClientName}</SafeText> that assigns this device&apos;s profile is not in the loaded client list, so its profile cannot be edited here. Reload or inspect{" "}
+        <Link to="/devices" search={{ tab: "clients" }} className="underline underline-offset-2">
+          Clients
+        </Link>
+        .
+      </Explain>
+    );
+  }
+  return <NoClientEntryNotice deviceKey={deviceKey} />;
+}
+
 function NoClientEntryNotice({ deviceKey }: { deviceKey: string }) {
   return (
     <div className="space-y-2">
@@ -824,7 +874,7 @@ function ChangeProfileImpactSection({
   onCancel: () => void;
 }) {
   const otherChanges = (evaluation?.changes ?? []).filter((c) => c.device.key !== device.key);
-  const subjectAffectedCount = evaluation?.changes.find((c) => c.device.key === device.key)?.addresses.length ?? 0;
+  const subjectAffectedCount = evaluation?.subjectAffectedCount ?? 0;
   const otherNamedCount = evaluation?.otherNamedCount ?? 0;
   const ownLine = buildOwnChangeLine(evaluation?.subject ?? [], next, entry.name, subjectAffectedCount);
   const otherLabels = otherChanges.map((c) => formatOtherChangeLabel(c, compiledClientsForSlots));
@@ -908,7 +958,7 @@ function ChangeProfile({
   );
   const compiledClientsForSlots = React.useMemo(() => compileClients(clients), [clients]);
 
-  if (!entry) return <NoClientEntryNotice deviceKey={device.key} />;
+  if (!entry) return <MissingEntryNotice p={p} deviceKey={device.key} />;
 
   const entryName = entry.name ?? "";
   const { followMessage, doneMessage } = buildProfileSaveMessages(entryName, next);
@@ -1026,6 +1076,10 @@ export function DevicePage() {
   }, [compiledClients, p, device]);
   const partial = isDeviceListPartial(devices.data);
   const noAddress = device.addresses.length === 0 && parseIpExact(device.key) === null;
+  const hasOtherSlots = React.useMemo(
+    () => (compiledClients ? deviceEvalSlots(device, compiledClients).slots.length > 1 : false),
+    [device, compiledClients],
+  );
   const defaultProfile = settings.data !== undefined ? (settings.data.settings.default_profile ?? null) : undefined;
   const compiledAdmissions = React.useMemo(
     () =>
@@ -1135,6 +1189,7 @@ export function DevicePage() {
                 networksFailed={Boolean(networks.error)}
                 defaultProfile={defaultProfile}
                 noAddress={noAddress}
+                hasOtherSlots={hasOtherSlots}
                 prediction={prediction}
                 variation={variation}
                 passedOverRangeEntries={passedOverRangeEntries}
