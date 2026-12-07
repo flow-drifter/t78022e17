@@ -3413,7 +3413,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                 ("mmcblk0", "mmc", "mmc_platform", "mmc:platform", "mmcblk0p1"),
                 ("mmcblk0", "mmc", "mmc_pci", "mmc:pci", "mmcblk0p1"),
                 ("sda", "scsi", "scsi_ata_pci", "scsi:ata:pci", "sda1"),
-                ("hda", "ide", "ide_pci", "ide:pci", "hda1"),
+                ("hdb", "ide", "ide_pci", "ide:pci", "hdb1"),
             ):
                 with self.subTest(physical_ctrl_accept=(disk_name, bus_name, ctrl_mode)):
                     sb = _make_mock_sys_block(
