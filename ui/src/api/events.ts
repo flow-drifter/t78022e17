@@ -7,11 +7,12 @@
 import * as React from "react";
 import { useQueryClient, type Query, type QueryClient, type QueryFilters } from "@tanstack/react-query";
 import { API_BASE, request } from "./http";
-import { pagesLoaded, qk, refreshPagedLists } from "./queries";
+import { pagesLoaded, qk, refreshPagedLists, resyncPagedLists } from "./queries";
 import { nextOrder } from "./order";
 import { WS_SESSION_ENDED, session } from "./session";
 import type { AlertEvent, AlertEventItem, DnssecEvent, FeedRunEvent, FeedRunItem, JobEvent, JobsView, LancaEvent, TempAllowEvent, UiEventFrame } from "./types";
 import { timeOrder } from "@/lib/format";
+import { advanceJobsResyncFence, applyJobsEvent, prepareJobsReplacement, reconcileJobsQuery } from "./jobs-order";
 
 /**
  * The UI events core sends (its OpenAPI `UiEventFrame`: api.md §7's five, and core's
@@ -98,10 +99,13 @@ export function parseEvent(raw: unknown): UiEvent | null {
  * at once, so whoever awaits a cancelled read of an active query gets the new one; an inactive
  * one keeps its earlier state, marked stale.
  */
-export function invalidateAll(qc: QueryClient) {
-  const notManualFile = (q: { queryKey: readonly unknown[] }) => q.queryKey[0] !== qk.manualFile("")[0];
-  void qc.cancelQueries({ predicate: notManualFile }, { silent: true });
-  void qc.invalidateQueries({ predicate: notManualFile });
+export function invalidateAll(qc: QueryClient, replaced = false) {
+  advanceJobsResyncFence(qc);
+  const handled = resyncPagedLists(qc, replaced);
+  const target = (q: { queryKey: readonly unknown[]; queryHash: string }) =>
+    q.queryKey[0] !== qk.manualFile("")[0] && !handled.has(q.queryHash);
+  void qc.cancelQueries({ predicate: target }, { silent: true });
+  void qc.invalidateQueries({ predicate: target });
   markClosedFilesStale(qc);
 }
 
@@ -158,8 +162,12 @@ export function invalidateFresh(qc: QueryClient, filters: QueryFilters | QueryFi
  * file again (manual-line.ts `replaced`).
  */
 export function resync(qc: QueryClient, replaced = false) {
-  invalidateAll(qc);
-  if (replaced) qc.removeQueries({ queryKey: qk.manualFile("").slice(0, 1), type: "inactive" });
+  if (replaced) prepareJobsReplacement(qc);
+  invalidateAll(qc, replaced);
+  if (replaced) {
+    qc.removeQueries({ queryKey: qk.manualFile("").slice(0, 1), type: "inactive" });
+    qc.removeQueries({ queryKey: qk.jobs, exact: true, type: "inactive" });
+  }
   for (const l of listeners) l({ type: "resync", data: replaced ? { replaced: true } : null });
 }
 
@@ -344,12 +352,18 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       inv(qk.settings);
       break;
     case "job": {
-      // A heavy job's start or end with the lanes' state as `GET jobs` gives it (JobEvent): the
-      // jobs view takes it as it is (no request); a bundle build's start and end refresh the
-      // bundle's status (`building`, its result; a failed build sends no bundle_version).
+      // A heavy job's start or end with the lanes' state as `GET jobs` gives it (JobEvent):
+      // ordered by `(snapshot_epoch, snapshot_seq)` against `GET /jobs` (api/jobs-order.ts), so
+      // newer snapshots update `qk.jobs` directly without an extra request, older or retired-epoch
+      // snapshots are skipped, and unseen foreign epochs or invalidated caches reconcile via one
+      // bounded `GET /jobs`. Lifecycle delivery (`useJobReports`), bundle status invalidations,
+      // and `dropped > 0` invalidations always run independently of snapshot skipping.
       const j = ev.data as JobEvent | null;
       if (!j || typeof j !== "object" || typeof j.kind !== "string") break;
-      qc.setQueryData<JobsView>(qk.jobs, jobsOf(j));
+      const snapshot = jobsOf(j);
+      if (applyJobsEvent(qc, snapshot) === "reconcile") {
+        reconcileJobsQuery(qc);
+      }
       if (j.kind === JOB_KIND.build) {
         inv(qk.bundleStatus);
         inv(qk.bundle(j.target, "status"));
@@ -412,8 +426,8 @@ function missedByJobs(key: readonly unknown[]): boolean {
 
 /** The lanes' state a `job` event carries (the fields of `GET jobs`). */
 export function jobsOf(j: JobEvent): JobsView {
-  const { light_depth, light_dropped, heavy_depth, heavy_dropped, heavy_completed, heavy_failed, heavy_running } = j;
-  return { light_depth, light_dropped, heavy_depth, heavy_dropped, heavy_completed, heavy_failed, heavy_running: heavy_running ?? null };
+  const { snapshot_epoch, snapshot_seq, light_depth, light_dropped, heavy_depth, heavy_dropped, heavy_completed, heavy_failed, heavy_running } = j;
+  return { snapshot_epoch, snapshot_seq, light_depth, light_dropped, heavy_depth, heavy_dropped, heavy_completed, heavy_failed, heavy_running: heavy_running ?? null };
 }
 
 type Listener = (ev: UiEvent) => void;
