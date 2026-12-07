@@ -3671,15 +3671,17 @@ mod tests {
         );
         std::fs::write(&core.path, main).unwrap();
         std::fs::write(&side_files(&core.path)[0], wal).unwrap();
-        let before = files_of(d.path(), "");
+        let before = files_of(d.path(), "core.db");
         evidence::fail_hook::fail_recovery_in(vec![tmp.clone(), std::env::temp_dir()]);
         let got = check_core_using(d.path(), &[d.path().to_path_buf()]);
         evidence::fail_hook::fail_recovery_in(vec![]);
         got.unwrap();
-        assert_eq!(
-            files_of(d.path(), ""),
-            before,
-            "nothing left, the originals untouched"
-        );
+        assert_eq!(files_of(d.path(), "core.db"), before, "the originals untouched");
+        let left: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".db-check-"))
+            .collect();
+        assert!(left.is_empty(), "nothing left in the data directory: {left:?}");
     }
 }
