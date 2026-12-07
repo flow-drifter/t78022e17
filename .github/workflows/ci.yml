@@ -39,9 +39,9 @@ env:
   # The edge side of the workspace. Its tests run natively on arm64 (edge-arm64), where the edge
   # ships. The x86_64 test shards run the rest.
   EDGE_PACKAGES: picket-edge picket-edge-helper picket-edge-update picket-wire picket-rules picket-bundle picket-lookup picket-api
-  # nextest's ci profile stops at the first failure. The weekly run sets this, and the test steps
-  # pass `--no-fail-fast`, so it reports every failing test.
-  NEXTEST_NO_FAIL_FAST: ${{ github.event_name == 'schedule' && 'true' || '' }}
+  # nextest's ci profile stops at the first failure. Every run but a PR's sets this, and the test
+  # steps pass `--no-fail-fast`, so main reports every failing test.
+  NEXTEST_NO_FAIL_FAST: ${{ github.event_name != 'pull_request' && 'true' || '' }}
 jobs:
   changes:
     name: Changes and lint
@@ -452,9 +452,9 @@ jobs:
     timeout-minutes: 45
     permissions: *cancel-run-permissions
     strategy:
-      # A failing entry cancels its siblings (the job still reports failure to the CI gate). The
-      # weekly run lets every entry finish, to report every failure.
-      fail-fast: ${{ github.event_name != 'schedule' }}
+      # On a PR, a failing entry cancels its siblings (the job still reports failure to the CI
+      # gate). Main runs let every entry finish, to report every failure.
+      fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
         check: [doctests, schedule, storage-bench, provider]
     steps:
@@ -584,9 +584,9 @@ jobs:
     timeout-minutes: 30
     permissions: *cancel-run-permissions
     strategy:
-      # A failing entry cancels its siblings (the job still reports failure to the CI gate). The
-      # weekly run lets every entry finish, to report every failure.
-      fail-fast: ${{ github.event_name != 'schedule' }}
+      # On a PR, a failing entry cancels its siblings (the job still reports failure to the CI
+      # gate). Main runs let every entry finish, to report every failure.
+      fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
         shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
@@ -680,9 +680,9 @@ jobs:
     timeout-minutes: 30
     permissions: *cancel-run-permissions
     strategy:
-      # A failing entry cancels its siblings (the job still reports failure to the CI gate). The
-      # weekly run lets every entry finish, to report every failure.
-      fail-fast: ${{ github.event_name != 'schedule' }}
+      # On a PR, a failing entry cancels its siblings (the job still reports failure to the CI
+      # gate). Main runs let every entry finish, to report every failure.
+      fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
         shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
@@ -925,9 +925,9 @@ jobs:
     runs-on: ubuntu-26.04
     # PRs and warm main runs split the build. Only the combined job seeds a compiled cache.
     strategy:
-      # A failing entry cancels its siblings (the job still reports failure to the CI gate). The
-      # weekly run lets every entry finish, to report every failure.
-      fail-fast: ${{ github.event_name != 'schedule' }}
+      # On a PR, a failing entry cancels its siblings (the job still reports failure to the CI
+      # gate). Main runs let every entry finish, to report every failure.
+      fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
         group: ${{ fromJSON(needs.changes.outputs.fuzz_parallel == 'true' && '["core","edge","other"]' || '["all"]') }}
     timeout-minutes: 180
