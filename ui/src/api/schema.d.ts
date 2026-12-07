@@ -12314,7 +12314,7 @@ export interface operations {
                  *     save is refused with `409 intent_changed` unless the entity still has it, so nothing
                  *     written since that read is lost. Left out, the save is unconditional.
                  */
-                base_revision?: string | null;
+                base_revision?: string;
             };
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
@@ -16314,7 +16314,7 @@ export interface operations {
                  *     save is refused with `409 intent_changed` unless the entity still has it, so nothing
                  *     written since that read is lost. Left out, the save is unconditional.
                  */
-                base_revision?: string | null;
+                base_revision?: string;
             };
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
