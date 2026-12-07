@@ -896,7 +896,7 @@ impl Feeds {
     /// `source_gen` is the provider source generation the check ran under. An edit of the source
     /// while it ran (a newer generation: a source, module, config or proxy change) reset the
     /// provider's last check, so the edited source's own check isn't held back by `min_interval`
-    /// (`config::store::invalidate_provider_source`); this check, of the old source, leaves that
+    /// (`config::change` feed providers); this check, of the old source, leaves that
     /// reset in place rather than record its time over it, and leaves the trigger's next time to
     /// the edited source's own check.
     pub(crate) fn provider_checked(

@@ -1,0 +1,97 @@
+//! Edges (core.md §4): registered by name and key.
+//!
+//! - **Validation.** A create without an id gets `e-` and random hex. `created_at` is kept.
+//! - **Storage.** The `edges` row. A delete takes everything kept for the edge: its listener
+//!   assignments, status, requests, grants, pins, keys, envelopes and manifests.
+//! - **Sets off.** Registering a key ends its pending entry ([`SetOff::EdgeKeyRegistered`]).
+//!   The edge's configuration object follows from the model ([`crate::edges::effects`]).
+
+use anyhow::Result;
+use rusqlite::Transaction;
+use serde_json::Value;
+
+use super::{Cascade, Decode, Handler, SetOff, parse};
+use crate::config::model::{EdgeDef, EntityKind, Model};
+use crate::config::store::write_edge;
+use crate::error::CoreResult;
+
+pub(crate) struct Edge;
+
+impl Handler for Edge {
+    const KIND: EntityKind = EntityKind::Edge;
+    type Def = EdgeDef;
+    const EDGE_MODULES: bool = true;
+
+    fn decode(_m: &Model, body: Value, cx: &mut Decode) -> CoreResult<EdgeDef> {
+        let mut e: EdgeDef = parse(Self::KIND, body)?;
+        if cx.path_id.is_none() && e.id.is_empty() {
+            e.id = format!("e-{}", crate::util::random_hex(4));
+        }
+        Ok(e)
+    }
+
+    fn id(def: &mut EdgeDef) -> &mut String {
+        &mut def.id
+    }
+
+    fn store(m: &mut Model, id: &str, mut e: EdgeDef, _cx: &mut Decode) -> CoreResult<()> {
+        e.created_at = match m.edges.get(id) {
+            Some(old) => old.created_at.clone(),
+            None => Some(crate::util::now_ts()),
+        };
+        m.edges.insert(id.into(), e);
+        Ok(())
+    }
+
+    fn remove(m: &mut Model, id: &str, _cascade: &mut Cascade) {
+        m.edges.remove(id);
+        // The listener assignment is a relation: deleting the edge drops it.
+        for l in m.listeners.values_mut() {
+            l.edges.retain(|e| e != id);
+        }
+    }
+
+    fn write(tx: &Transaction<'_>, m: &Model, id: &str) -> Result<()> {
+        write_edge(tx, &m.edges[id])
+    }
+
+    fn persist(
+        tx: &Transaction<'_>,
+        _before: &Model,
+        after: &Model,
+        id: &str,
+        set_off: &mut Vec<SetOff>,
+    ) -> Result<()> {
+        let e = &after.edges[id];
+        write_edge(tx, e)?;
+        // A registered (or replaced) key is no longer pending (core.md §4), in the same
+        // transaction as the registration.
+        if tx.execute("DELETE FROM edge_pending WHERE key_sha256 = ?1", [&e.key])? > 0 {
+            set_off.push(SetOff::EdgeKeyRegistered(id.into()));
+        }
+        Ok(())
+    }
+
+    fn delete_rows(tx: &Transaction<'_>, id: &str) -> Result<()> {
+        tx.execute("DELETE FROM edges WHERE id = ?1", [id])?;
+        tx.execute("DELETE FROM listener_edges WHERE edge_id = ?1", [id])?;
+        tx.execute("DELETE FROM edge_status WHERE edge_id = ?1", [id])?;
+        tx.execute("DELETE FROM edge_requests WHERE edge_id = ?1", [id])?;
+        // Grants wait for their edge as requests do (A-26): an edge added later under the
+        // same id must not receive them.
+        tx.execute("DELETE FROM edge_grants WHERE edge_id = ?1", [id])?;
+        // storage.md §4: deleting an edge drops its pins.
+        tx.execute("DELETE FROM edge_pins WHERE edge_id = ?1", [id])?;
+        tx.execute("DELETE FROM edge_named WHERE edge_id = ?1", [id])?;
+        // Decision record 0131: its secrets key, the envelopes sealed to it and its manifests
+        // go with it. An edge added later under the same id reports its own key and gets
+        // new manifests; nothing else reads these. Its configs stay for the query records
+        // that name them (retention).
+        tx.execute("DELETE FROM edge_keys WHERE edge_id = ?1", [id])?;
+        tx.execute("DELETE FROM edge_envelopes WHERE edge_id = ?1", [id])?;
+        tx.execute("DELETE FROM edge_manifests WHERE edge_id = ?1", [id])?;
+        tx.execute("DELETE FROM activation_query_bounds WHERE edge_id = ?1", [id])?;
+        tx.execute("DELETE FROM activation_windows WHERE edge_id = ?1", [id])?;
+        Ok(())
+    }
+}

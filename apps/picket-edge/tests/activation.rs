@@ -4747,10 +4747,13 @@ async fn a_head_that_cant_be_fetched_stops_the_object_before_any_bundle_changes(
     assert_eq!(v.bundles.get("z"), Some(&plain(&t.z1)));
     assert_eq!(t.r.edge.active().object_id.as_deref(), Some(t.cfg1.as_str()));
     assert!(!blocked(&t.r, "a-two.example").await);
+    // The heartbeat and the shipped event travel separately: the event can reach core after the
+    // heartbeat that reports the failure.
     assert!(
-        events(&t.core, "activation_failed")
+        wait_until(T, || events(&t.core, "activation_failed")
             .iter()
-            .any(|e| e["bundle"] == "z" && e["part"] == "head"),
+            .any(|e| e["bundle"] == "z" && e["part"] == "head"))
+        .await,
         "{:#?}",
         events(&t.core, "activation_failed")
     );
@@ -7165,10 +7168,11 @@ async fn boundary_events_snapshot_ids_and_failed_attempts() {
             "exactly one activation_failed per attempt {aid}: {pre_fails:?}"
         );
     }
-    core.with(|s| s.unavailable.remove(&withheld_pre));
 
     // Post-swap failure: incremental update whose cold delta is withheld, so the hot shard swaps
-    // first (`published == true`) and then the cold step fails.
+    // first (`published == true`) and then the cold step fails. `cfg_pre`'s blob stays withheld
+    // until `cfg3` has failed: released earlier, a retry of `cfg_pre` could go live before the
+    // edge fetches `cfg3`, which would then start from `h_pre` rather than `cfg2`.
     let (h2, s2, _, _) = incremental(
         &b1.head,
         &b1.blobs,
@@ -7206,6 +7210,8 @@ async fn boundary_events_snapshot_ids_and_failed_attempts() {
         .unwrap();
     let failed_aid = post_fail["attempt_id"].as_str().unwrap().to_owned();
     assert_eq!(post_fail["previous_object"], cfg2);
+    // `cfg3` is the edge's target now, so `cfg_pre` is never tried again.
+    core.with(|s| s.unavailable.remove(&withheld_pre));
 
     // Queries served while the partial swap is live carry the attempt's attempt_id and a newer
     // publication_id.
@@ -7876,6 +7882,15 @@ struct ObjectCoverage {
     union_held: usize,
     /// Queries the assertion held at a publication of the transitional runtime.
     transitional_held: usize,
+    /// The queries held at those publications only because the transitional allow lists keep
+    /// them unblocked (#120): an added allow bundle allows them, and every split bundle deciding
+    /// them swaps under a layer or the fast path ([`objects::untouched`]).
+    transitional_covered: usize,
+    /// Of those, the ones the lists are what keeps unblocked at that publication, by the rules
+    /// and the parts it serves: the running ladder reaches nothing that can decide the query
+    /// before a split bundle that blocks it in its target version, and the publication serves
+    /// that bundle at its target (`objects::Untouched::shielded`, [`at_head`]).
+    transitional_shielded: usize,
 }
 
 /// True when `p`, a publication of a degraded attempt, served a profile's allow list as the
@@ -7918,7 +7933,12 @@ impl ObjectCoverage {
     /// retained parts are what keeps each one unblocked: some were published before the bundle
     /// swapped a part. `transitional_held` counts what a publication serving the transitional
     /// allow lists held, which shows the assertion reached those publications, not that the lists
-    /// are what keeps those queries unblocked.
+    /// are what keeps those queries unblocked. `transitional_covered` counts the ones held there
+    /// only because the lists allow them (#120), and `transitional_shielded` those of them the
+    /// rules say the publication would block without the lists: the ladder's first terminal
+    /// decision is a split bundle's target block, and the publication serves that bundle at the
+    /// destination head in exactly the parts that head names ([`at_head`]). That is the rules' account; that the edge blocks them without the lists is
+    /// what a mutation removing the runtime shows (record 0180).
     fn note(
         &mut self,
         p: &objects::ObjectPublication,
@@ -7937,8 +7957,200 @@ impl ObjectCoverage {
         }
         if transitional {
             self.transitional_held += held.all.iter().filter(|h| **h).count();
+            // Counted where the assertion bites: unblocked in every revision.
+            let asserted = |of: &[bool]| {
+                of.iter()
+                    .enumerate()
+                    .filter(|(i, h)| **h && revisions.iter().all(|r| r[*i] != objects::Seen::Blocked))
+                    .count()
+            };
+            self.transitional_covered += asserted(&held.transitional);
+            let served: Vec<bool> = held
+                .shielded
+                .iter()
+                .map(|b| {
+                    b.as_ref().is_some_and(|b| {
+                        let (Some(v), Some(h)) = (p.versions.get(b), held.target.get(b)) else {
+                            return false;
+                        };
+                        at_head(v, h)
+                    })
+                })
+                .collect();
+            self.transitional_shielded += asserted(&served);
         }
     }
+}
+
+/// A transition destination's head of one bundle, as a publication reports a bundle serving it:
+/// the head's id and the parts it names (hot, cold and IP shard numbers), from the head itself.
+#[derive(Clone, Debug)]
+struct TargetParts {
+    id: String,
+    hot: std::collections::BTreeSet<String>,
+    cold: std::collections::BTreeSet<String>,
+    ip: std::collections::BTreeSet<String>,
+}
+
+/// The destination parts of every bundle of a transition whose destination heads are `heads`.
+fn target_parts(
+    heads: &[(picket_bundle::head::Head, Store)],
+) -> std::collections::BTreeMap<String, TargetParts> {
+    heads
+        .iter()
+        .map(|(h, _)| {
+            let parts = TargetParts {
+                id: h.to_blob().1,
+                hot: h.shards.iter().map(|s| s.shard.to_string()).collect(),
+                cold: h.cold_shards.iter().map(|s| s.shard.to_string()).collect(),
+                ip: h.ip_shards.iter().map(|s| s.ip_shard.to_string()).collect(),
+            };
+            (h.bundle.clone(), parts)
+        })
+        .collect()
+}
+
+/// True when version `v` of a bundle serves the destination head `t` in every part, a layer
+/// aside: a plain entry naming it, or parts naming exactly the head's hot, cold and IP shards
+/// and the two segments a version reports (`patterns.bin`, `rich.json`), each at that head, no
+/// cold shard mid-move and no retained version. A part the head names that isn't reported (a
+/// cold part not loaded yet), one it doesn't name, or one at another head is not at the head.
+fn at_head(v: &BundleVersion, t: &TargetParts) -> bool {
+    use picket_api::logs::ColdShardVersion;
+    let short = picket_api::ids::short_id(&t.id);
+    let exact = |m: &std::collections::BTreeMap<String, String>,
+                 keys: &std::collections::BTreeSet<String>| {
+        m.len() == keys.len() && m.iter().all(|(k, h)| keys.contains(k) && h == short)
+    };
+    let segments: std::collections::BTreeSet<String> =
+        [picket_bundle::head::PATTERNS, picket_bundle::head::RICH]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+    match v {
+        BundleVersion::Plain(h) => h == short,
+        BundleVersion::Parts(p) => {
+            exact(&p.shards, &t.hot)
+                && exact(&p.ip_shards, &t.ip)
+                && exact(&p.segments, &segments)
+                && p.cold_shards.len() == t.cold.len()
+                && p.cold_shards
+                    .iter()
+                    .all(|(k, c)| t.cold.contains(k) && matches!(c, ColdShardVersion::One(h) if h == short))
+                && p.previous.is_none()
+        }
+    }
+}
+
+/// Ordinary fixtures for [`at_head`] against heads built as the gate builds them: the running
+/// version O of `a`, a target T adding `track.demo` only in a cold part (its first cold shard;
+/// O has none), and T2 adding another hot name besides. Before T's cold part loads, a version
+/// reports T's hot shards and segments and no cold shard, which T's head names: not at T. After,
+/// it is. A plain entry, a missing, extra or stale part, a cold shard mid-move or a retained
+/// version decide as the head says; a category the head names none of (O's cold part) needs
+/// none. The destination is the one the transition goes to: forward T, superseded T2, and O on
+/// the way back.
+#[test]
+fn a_destination_head_is_served_only_in_exactly_its_parts() {
+    use picket_api::logs::{BundleParts, ColdShardVersion};
+    use picket_rules::matcher::BundlePurpose;
+    use picket_rules::name::reverse_dotted;
+    let head = |rules: &[&str], cold: &[&str]| {
+        let spec = objects::BundleSpec {
+            purpose: BundlePurpose::Block,
+            rules: rules.iter().map(|r| (*r).to_owned()).collect(),
+            cold: cold.iter().map(|n| reverse_dotted(n)).collect(),
+            cap: 4,
+            decides: Default::default(),
+        };
+        let rev = objects::ObjectRevision {
+            bundles: [("a".to_owned(), spec)].into(),
+            profiles: Default::default(),
+            clients: vec![None; objects::CLIENTS.len()],
+            provider: None,
+        };
+        let b = rev.build("a");
+        let parts = target_parts(&[(b.head, b.blobs)]);
+        parts["a"].clone()
+    };
+    let o = head(&["||filler-a.demo^", "||ads.demo^"], &[]);
+    let t = head(
+        &["||filler-a.demo^", "||ads.demo^", "||track.demo^"],
+        &["track.demo"],
+    );
+    let t2 = head(
+        &["||filler-a.demo^", "||ads.demo^", "||track.demo^", "||game.demo^"],
+        &["track.demo"],
+    );
+    assert!(
+        o.cold.is_empty() && !t.cold.is_empty() && o.hot == t.hot,
+        "{o:?} {t:?}"
+    );
+    let short = |p: &TargetParts| picket_api::ids::short_id(&p.id).to_owned();
+    // Every part `p` names, at `at`'s head, its cold part loaded or not.
+    let parts = |p: &TargetParts, at: &TargetParts, cold: bool| {
+        let h = short(at);
+        let all =
+            |keys: &std::collections::BTreeSet<String>| keys.iter().map(|k| (k.clone(), h.clone())).collect();
+        BundleParts {
+            head: h.clone(),
+            shards: all(&p.hot),
+            cold_shards: if cold {
+                p.cold
+                    .iter()
+                    .map(|k| (k.clone(), ColdShardVersion::One(h.clone())))
+                    .collect()
+            } else {
+                Default::default()
+            },
+            ip_shards: all(&p.ip),
+            segments: [picket_bundle::head::PATTERNS, picket_bundle::head::RICH]
+                .iter()
+                .map(|s| ((*s).to_owned(), h.clone()))
+                .collect(),
+            ..BundleParts::default()
+        }
+    };
+    let v = |p: BundleParts| BundleVersion::Parts(p);
+    // Plain entries.
+    assert!(at_head(&BundleVersion::Plain(short(&t)), &t));
+    assert!(!at_head(&BundleVersion::Plain(short(&o)), &t));
+    // Forward to T: before its cold part loads (no decision for the name), and after (a block).
+    assert!(
+        !at_head(&v(parts(&t, &t, false)), &t),
+        "cold part not reported yet"
+    );
+    assert!(at_head(&v(parts(&t, &t, true)), &t));
+    // Missing, extra and stale parts, a cold shard mid-move, a retained version.
+    let mut missing = parts(&t, &t, true);
+    let first = missing.shards.keys().next().unwrap().clone();
+    missing.shards.remove(&first);
+    assert!(!at_head(&v(missing), &t));
+    let mut extra = parts(&t, &t, true);
+    extra.shards.insert("99".to_owned(), short(&t));
+    assert!(!at_head(&v(extra), &t));
+    let mut stale = parts(&t, &t, true);
+    stale.shards.insert(first.clone(), short(&o));
+    assert!(!at_head(&v(stale), &t));
+    let mut moving = parts(&t, &t, true);
+    for c in moving.cold_shards.values_mut() {
+        *c = ColdShardVersion::Moving([short(&o), short(&t)]);
+    }
+    assert!(!at_head(&v(moving), &t));
+    let mut retained = parts(&t, &t, true);
+    retained.previous = Some(Box::new(BundleVersion::Plain(short(&o))));
+    assert!(!at_head(&v(retained), &t));
+    let mut stray_cold = parts(&o, &o, false);
+    stray_cold
+        .cold_shards
+        .insert("0".to_owned(), ColdShardVersion::One(short(&o)));
+    assert!(!at_head(&v(stray_cold), &o), "a cold shard O's head doesn't name");
+    // Superseded: the destination is T2, so T's parts are not at it, and T2's are.
+    assert!(!at_head(&v(parts(&t, &t, true)), &t2));
+    assert!(at_head(&v(parts(&t2, &t2, true)), &t2));
+    // The way back to O, whose head names no cold part: none needed, and T's parts are not O's.
+    assert!(at_head(&v(parts(&o, &o, false)), &o));
+    assert!(!at_head(&v(parts(&t, &t, true)), &o));
 }
 
 /// The object gate's variants.
@@ -8008,6 +8220,103 @@ async fn object_transitions_degraded_never_block_what_the_split_leaves_alone() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn object_transitions_under_random_headroom_never_block_what_every_revision_allows() {
     object_gate(Gate::Headroom).await;
+}
+
+/// Ordinary fixtures for the transitional runtime's candidates (#120, `objects::untouched`): the
+/// target's `default` adds the allow bundle `x`, allowing the name, and the split block bundle
+/// `a` of `default`'s running block list writes a rule for it only in the target. Every query
+/// is held, as the lists allow it; whether `a` is what the lists keep from blocking it follows
+/// the naming client (the most specific entry holding the address, with or without a profile,
+/// supplies `$client` names and `$ctag` tags, whichever entry supplies the profile) and the
+/// ladder's first terminal decision (an earlier rewrite answers before `a` is reached).
+#[test]
+fn transitional_candidates_follow_the_naming_client_and_the_ladders_first_decision() {
+    use objects::{BundleSpec, ObjectQuery, ObjectRevision, ProfileSpec};
+    use picket_rules::matcher::BundlePurpose;
+    let n = objects::SHIELDED;
+    let spec = |purpose, rules: &[String]| BundleSpec {
+        purpose,
+        rules: rules.to_vec(),
+        cold: Default::default(),
+        cap: 4,
+        decides: rules
+            .iter()
+            .any(|r| r.contains(&format!("||{n}^")))
+            .then(|| n.to_owned())
+            .into_iter()
+            .collect(),
+    };
+    // tablet and laptop and lab-pi have no profile; lab, the /24 lab-pi is inside, has one.
+    let clients = vec![None, None, Some("default".to_owned()), None];
+    let filler = |b: &str| format!("||filler-{b}.demo^");
+    let revisions = |c: &[String], a: &[String]| {
+        let mut block = vec!["a".to_owned()];
+        let mut bundles = std::collections::BTreeMap::new();
+        bundles.insert("a".to_owned(), spec(BundlePurpose::Block, &[filler("a")]));
+        if !c.is_empty() {
+            block.insert(0, "c".to_owned());
+            bundles.insert("c".to_owned(), spec(BundlePurpose::Block, c));
+        }
+        let profile = |allow: &[&str]| ProfileSpec {
+            allow: allow.iter().map(|b| (*b).to_owned()).collect(),
+            block: block.clone(),
+            ..ProfileSpec::default()
+        };
+        let old = ObjectRevision {
+            bundles: bundles.clone(),
+            profiles: [("default".to_owned(), profile(&[]))].into(),
+            clients: clients.clone(),
+            provider: None,
+        };
+        bundles.insert("a".to_owned(), spec(BundlePurpose::Block, a));
+        bundles.insert("x".to_owned(), spec(BundlePurpose::Allow, &[format!("||{n}^")]));
+        let new = ObjectRevision {
+            bundles,
+            profiles: [("default".to_owned(), profile(&["x"]))].into(),
+            clients: clients.clone(),
+            provider: None,
+        };
+        (old, new)
+    };
+    let sources = ["10.0.0.2", "10.0.1.5", "10.0.1.7", "192.168.9.9"];
+    let queries: Vec<ObjectQuery> = sources
+        .iter()
+        .map(|s| ObjectQuery {
+            client: s.parse().unwrap(),
+            name: n.to_owned(),
+        })
+        .collect();
+    let modes: std::collections::BTreeMap<String, String> =
+        [("a", "FastPath"), ("c", "Unchanged"), ("x", "Added")]
+            .iter()
+            .map(|(b, m)| ((*b).to_owned(), (*m).to_owned()))
+            .collect();
+    let candidates = |c: &[String], a: &[String]| {
+        let (old, new) = revisions(c, a);
+        let u = objects::untouched(&old, &new, &["a".to_owned()], &modes, &queries);
+        assert!(
+            u.transitional.iter().all(|h| *h),
+            "every query held by the lists: {u:?}"
+        );
+        u.shielded
+            .iter()
+            .map(|b| b.as_deref() == Some("a"))
+            .collect::<Vec<bool>>()
+    };
+    let block = format!("||{n}^");
+    // A target exception for the named client: the laptop (no profile of its own) gets it.
+    let excepted = [filler("a"), block.clone(), format!("@@||{n}^$client=laptop")];
+    assert_eq!(candidates(&[], &excepted), [false, true, true, true]);
+    // A target block for the tag: lab-pi, more specific than the lab range whose profile it is
+    // served by, names the client and carries `kids`; the rest of the lab doesn't.
+    let tagged = [filler("a"), format!("||{n}^$ctag=kids")];
+    assert_eq!(candidates(&[], &tagged), [false, false, true, false]);
+    // An earlier rewrite in the running ladder answers before `a`: no candidate, and with it
+    // gone, every client is one.
+    let plain = [filler("a"), block.clone()];
+    let rewrite = [filler("c"), format!("||{n}^$dnsrewrite=10.8.0.1")];
+    assert_eq!(candidates(&rewrite, &plain), [false; 4]);
+    assert_eq!(candidates(&[filler("c")], &plain), [true; 4]);
 }
 
 async fn object_gate(gate: Gate) {
@@ -8089,6 +8398,13 @@ async fn object_gate(gate: Gate) {
             "{coverage:?}"
         );
         assert!(coverage.transitional_held > 0, "{coverage:?}");
+        // The transitional runtime held to the assertion (#120): queries only its allow lists
+        // keep unblocked, at its publications, some of them blocked by a split bundle's target
+        // version.
+        assert!(
+            coverage.transitional_covered > 0 && coverage.transitional_shielded > 0,
+            "{coverage:?}"
+        );
     }
 }
 
@@ -8099,6 +8415,13 @@ async fn object_gate(gate: Gate) {
 struct Held {
     all: Vec<bool>,
     unions: Vec<bool>,
+    /// Held only because the transitional allow lists keep them unblocked (#120), and of those,
+    /// the split bundle whose target version the rules say blocks them without the lists
+    /// ([`objects::Untouched`]).
+    transitional: Vec<bool>,
+    shielded: Vec<Option<String>>,
+    /// Each bundle's head at the transition's destination, for what a publication serves of it.
+    target: std::collections::BTreeMap<String, TargetParts>,
     /// The attempt ran as a degraded transition, so a publication whose allow lists differ from
     /// O's is serving the transitional runtime's and not just a changed config's.
     degraded: bool,
@@ -8108,6 +8431,7 @@ fn held_queries(
     x: &Executed,
     old: &objects::ObjectRevision,
     new: &objects::ObjectRevision,
+    target: &std::collections::BTreeMap<String, TargetParts>,
     queries: &[objects::ObjectQuery],
     cov: &mut ObjectCoverage,
 ) -> Held {
@@ -8118,17 +8442,23 @@ fn held_queries(
         return Held {
             all: vec![true; queries.len()],
             unions: vec![false; queries.len()],
+            transitional: vec![false; queries.len()],
+            shielded: vec![None; queries.len()],
+            target: target.clone(),
             degraded: false,
         };
     }
     cov.several_degraded += usize::from(several);
     cov.degraded += 1;
     cov.transitional += usize::from(x.ran.iter().flatten().any(|s| s == "transitional"));
-    let (all, unions) = objects::untouched(old, new, &x.split, &x.modes, queries);
-    cov.untouched += all.iter().filter(|h| **h).count();
+    let u = objects::untouched(old, new, &x.split, &x.modes, queries);
+    cov.untouched += u.all.iter().filter(|h| **h).count();
     Held {
-        all,
-        unions,
+        all: u.all,
+        unions: u.unions,
+        transitional: u.transitional,
+        shielded: u.shielded,
+        target: target.clone(),
         degraded: true,
     }
 }
@@ -8528,6 +8858,15 @@ async fn check_object_transition(
             new = n;
         }
     }
+    // One degraded seed in eight, by index, holds the case only the transitional runtime keeps
+    // unblocked (#120): the target's `default` adds an allow bundle allowing a name that a split
+    // block bundle of `default`'s running list blocks in the target alone. Left to the draw, it
+    // came up in 4 of the 42 seeds of 48 not built for it and none of the suite's first eight.
+    // Seed 3 of every eight: neither failing nor superseded, so T runs forward and back; the case
+    // takes no draw, so the others are as they were.
+    if degraded && seed % 8 == 3 {
+        objects::shield_by_transitional_lists(&mut old, &mut new);
+    }
     // Half the failing seeds skip T (O, T never activated, T2), by index: once T's attempt
     // fails, core moves on to T2, drawn from T, and the edge goes from O to T2 and back. Drawn
     // apart, so the other draws stay as they were.
@@ -8611,7 +8950,7 @@ async fn check_object_transition(
     let mut t2 = t2.map(|(rev, heads, reference, resident)| {
         let ids = publish_heads(&core, &heads);
         let cfg = rev.config(&up, &ids, &publish_sets(&core, &rev));
-        (rev, reference, resident, cfg)
+        (rev, reference, resident, cfg, target_parts(&heads))
     });
     // The way back: O again, under its own budget with random headroom.
     let mut back_cfg = old_cfg.clone();
@@ -8765,7 +9104,7 @@ async fn check_object_transition(
                     .map(|p| p.executed.clone())
                     .unwrap_or_default();
                 cov.merged += usize::from(merged_undo(&x));
-                let held = held_queries(&x, &old, &new, &queries, cov);
+                let held = held_queries(&x, &old, &new, &target_parts(&new_heads), &queries, cov);
 
                 // Another publisher's under O before the attempt's first.
                 for p in &all[..start] {
@@ -8799,15 +9138,18 @@ async fn check_object_transition(
 
     // Core skipped T, which never went live, or superseded it before its attempt started: T2 is
     // the target from here on, the way there and back held to O's and T2's answers.
-    let (new, ref_new, new_cfg, (to, from)) = match t2 {
-        Some((rev, reference, _, cfg)) if t_failed => {
+    // Each bundle's head where the forward transition ends: T's, or T2's.
+    let (new, ref_new, new_cfg, new_parts, (to, from)) = match t2 {
+        Some((rev, reference, _, cfg, parts)) if t_failed => {
             cov.skipped += 1;
-            (rev, reference, cfg, (" to T2", " from T2"))
+            (rev, reference, cfg, parts, (" to T2", " from T2"))
         }
-        Some((rev, reference, _, cfg)) if supersede => (rev, reference, cfg, (" to T2", " from T2")),
+        Some((rev, reference, _, cfg, parts)) if supersede => {
+            (rev, reference, cfg, parts, (" to T2", " from T2"))
+        }
         _ => {
             cov.retried += usize::from(t_failed);
-            (new, ref_new, new_cfg, ("", ""))
+            (new, ref_new, new_cfg, target_parts(&new_heads), ("", ""))
         }
     };
     // The target the transition runs to, drawn or substituted: what it exercises counts here,
@@ -8825,14 +9167,14 @@ async fn check_object_transition(
         // hold point, in the spirit of record 0004, which is what #54 asks for): the fetch is
         // answered with T2, which core set while it was
         // held, so the edge fetches once and never sees T. The edge has one config fetch in
-        // flight at a time, and the hold is shut before T is offered, so no answer can carry T.
-        // The session's welcome wakes a fetch of its own, which can pass the mock's gate before
-        // the gate is shut and then be answered with T. So the hold waits for the edge to have
-        // settled on O: its activation over, and that second fetch behind it.
+        // flight at a time, and the hold is shut before T is offered, so no answer can carry T:
+        // the mock decides each answer under the lock it checks the gate under, so a GET that
+        // passed the gate before it was shut was answered with O, and any later one is held.
+        // That covers the fetch the session's welcome wakes, whenever it runs. How many fetches
+        // the edge made by now is not fixed: the welcome's wake-up is a stored `Notify` permit,
+        // and when it is stored before the convergence loop first waits, that loop's first fetch
+        // can take it, leaving no second fetch.
         activation_ended(&r).await;
-        if !wait_until(T, || core.with(|st| st.fetches.len() >= 2)).await {
-            v.0.push(phase("supersede: the edge settled on O without a second fetch"));
-        }
         let mut steps = core.step_config_fetches();
         let t_id = core.set_config(t_cfg.as_ref().expect("T's config on a superseding seed"));
         core.changed(&t_id);
@@ -8891,7 +9233,7 @@ async fn check_object_transition(
         .map_or_else(|| r.edge.bundles.executed(), |p| p.executed.clone());
     xs.extend(fwd.as_ref().map(|p| p.executed.clone()));
     records(&forward, &xs.iter().collect::<Vec<_>>(), v);
-    let held = held_queries(&x, &old, &new, &queries, cov);
+    let held = held_queries(&x, &old, &new, &new_parts, &queries, cov);
     for p in &seen {
         cov.note(p, &held, served_transitional(p, &at_old, &held), &revisions);
         v.intermediate(&forward, &queries, &revisions, &p.seen, &upstream, &held.all);
@@ -8927,7 +9269,7 @@ async fn check_object_transition(
         .map_or_else(|| r.edge.bundles.executed(), |p| p.executed.clone());
     xs.extend(back.as_ref().map(|p| p.executed.clone()));
     records(&back_phase, &xs.iter().collect::<Vec<_>>(), v);
-    let held = held_queries(&x, &new, &old, &queries, cov);
+    let held = held_queries(&x, &new, &old, &target_parts(&old_heads), &queries, cov);
     let start = at_target.as_ref().unwrap_or(&at_old);
     for p in &seen {
         cov.note(p, &held, served_transitional(p, start, &held), &back_revisions);
