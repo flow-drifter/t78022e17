@@ -3938,11 +3938,15 @@ mod saved_at_tests {
             }
         }
 
-        async fn start_core(data_dir: &std::path::Path) -> (SharedState, CancellationToken) {
+        async fn start_core(
+            data_dir: &std::path::Path,
+            clock: &crate::clock::ManualTime,
+        ) -> (SharedState, CancellationToken) {
             let stop = CancellationToken::new();
             let opts = StartOptions {
                 any_port: true,
                 clock_synced: Some(true),
+                time: Some(clock.clone()),
                 disk_watch: false,
                 release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
                 ..StartOptions::default()
@@ -4015,7 +4019,8 @@ mod saved_at_tests {
             lanca_zones: None,
         })
         .unwrap();
-        let (state, stop) = start_core(dir.path()).await;
+        let clock = crate::clock::ManualTime::new();
+        let (state, stop) = start_core(dir.path(), &clock).await;
 
         let feed_doc = serde_json::json!({
             "id": "m-indep",
@@ -4151,46 +4156,98 @@ mod saved_at_tests {
             repairs.has_pending_for_gen_digest("m-indep", sgen, &b3_a),
             "failed local repair obligation for A must stay armed"
         );
+        assert!(
+            state.feeds.omitted_replay_retry_at("m-indep").is_some(),
+            "waking rebuild for B must NOT clear A's scheduled omitted-replay retry deadline"
+        );
 
-        // Subtest 2 (Finding #3): an earlier non-repairing handoff (`repaired_blob = false`) on C
-        // waking an older omission (A) must NOT clear a later pending repair obligation on C.
+        // Advance the controlled clock past A's retry deadline (with EIO cleared) and verify A
+        // recovers purely from its scheduled retry via `check_turn` — no direct handoff needed!
+        let runs_before_sched_a = run_count(&state, "m-indep").await;
+        clock.advance(Duration::from_secs(61));
+        let _ = super::super::check_turn(&state);
+        wait_until("A recovers from scheduled retry after EIO clears", || async {
+            run_count(&state, "m-indep").await > runs_before_sched_a
+                && omitted_of(&state, "m-indep").await.is_empty()
+                && !state.entries.registry().live_is_damaged("m-indep")
+                && !state.feeds.is_busy("m-indep")
+        })
+        .await;
+        assert_eq!(
+            open_keys(&state, "m-indep"),
+            vec![
+                "dns:example.indep-a",
+                "dns:example.indep-b",
+                "dns:example.indep-c"
+            ]
+        );
+        assert!(
+            !repairs.has_pending_for_gen_digest("m-indep", sgen, &b3_a),
+            "scheduled retry recovery must clear A's repair obligation"
+        );
+
+        // Subtest 2: an earlier non-repairing handoff (`repaired_blob = false`) on C waking an
+        // older omission (A) must NOT clear a later pending repair obligation on C.
+        std::fs::remove_file(&gz_a).unwrap();
+        let view_h = testkit::view(&state, "m-indep").unwrap();
+        for seg in &view_h.segs {
+            let _ = std::fs::remove_file(seg.path());
+        }
+        let runs_before_omit_h = run_count(&state, "m-indep").await;
+        assert!(
+            state
+                .entries
+                .registry()
+                .mark_damaged(view_h.dir, "omit A for handoff check")
+        );
+        wait_until("rebuild omits A for handoff check", || async {
+            run_count(&state, "m-indep").await > runs_before_omit_h
+                && !state.entries.registry().live_is_damaged("m-indep")
+                && !state.feeds.is_busy("m-indep")
+        })
+        .await;
+        std::fs::write(&gz_a, &bytes_a).unwrap();
         repairs.note_pending_blob_repair("m-indep", sgen, &b3_c);
         handoff_identical_manual_repair(&state, "m-indep", &b3_c, &r3.version, sgen, false).await;
         assert!(
             repairs.has_pending_for_gen_digest("m-indep", sgen, &b3_c),
             "non-repairing handoff must not clear a pending repair obligation on C"
         );
-
-        // Wait for the wake from subtest 2 to settle, then prepare Subtest 3 (Architecture #8):
-        // remove `blobs` rows for A (omitted) and C (head) and verify restart reconciles durability
-        // + restores missing `blobs` metadata BEFORE authorizing replay / clearing omissions.
         wait_until("subtest 2 rebuild settles", || async {
             !state.entries.registry().live_is_damaged("m-indep") && !state.feeds.is_busy("m-indep")
         })
         .await;
-        // Re-create an active omission on A while leaving A's valid replacement bytes on disk
-        // WITHOUT a `blobs` row (simulating a repair that wrote bytes then failed before SQLite commit).
+
+        // Subtest 3: restart with BOTH A (EIO + missing blobs row, untracked across restart) and
+        // B (ready) omitted — startup must note A's pending repair, let ready B rebuild and clear
+        // B from omitted_replays, AND keep A's retry deadline armed so advancing the clock once
+        // EIO clears restores A's missing blobs row and recovers all 3 rules automatically.
         std::fs::remove_file(&gz_a).unwrap();
+        std::fs::remove_file(&gz_b).unwrap();
         let view2 = testkit::view(&state, "m-indep").unwrap();
         for seg in &view2.segs {
             let _ = std::fs::remove_file(seg.path());
         }
-        let runs_before_omit_a = run_count(&state, "m-indep").await;
+        let runs_before_omit_ab = run_count(&state, "m-indep").await;
         assert!(
             state
                 .entries
                 .registry()
-                .mark_damaged(view2.dir, "omit A before restart")
+                .mark_damaged(view2.dir, "omit A and B before restart")
         );
-        wait_until("rebuild omits A again", || async {
-            run_count(&state, "m-indep").await > runs_before_omit_a
+        wait_until("rebuild omits A and B before restart", || async {
+            run_count(&state, "m-indep").await > runs_before_omit_ab
                 && !state.entries.registry().live_is_damaged("m-indep")
                 && !state.feeds.is_busy("m-indep")
         })
         .await;
-        assert_eq!(omitted_of(&state, "m-indep").await, [b3_a.clone()].into());
-        // Put A's replacement bytes back on disk but delete A's `blobs` row (uncommitted SQLite).
+        assert_eq!(
+            omitted_of(&state, "m-indep").await,
+            [b3_a.clone(), b3_b.clone()].into()
+        );
+        // Restore both A and B on disk, but delete A's `blobs` row (simulating failed SQLite commit).
         std::fs::write(&gz_a, &bytes_a).unwrap();
+        std::fs::write(&gz_b, &bytes_b).unwrap();
         state
             .db
             .write({
@@ -4202,18 +4259,124 @@ mod saved_at_tests {
             })
             .await
             .unwrap();
-        let runs_before_restart2 = run_count(&state, "m-indep").await;
+        let runs_before_restart_ab = run_count(&state, "m-indep").await;
         stop.cancel();
         drop(state);
 
-        // Restart #1 with EIO on A's prefix dir: startup must NOT authorize replay or clear omission A.
+        let (state_ab, stop_ab) = {
+            let _fail_a = fsync_hook::ScopedFail::new(prefix_a.clone());
+            let (s_ab, st_ab) = start_core(dir.path(), &clock).await;
+            wait_until("restart with EIO on A still recovers ready B", || async {
+                run_count(&s_ab, "m-indep").await > runs_before_restart_ab
+                    && omitted_of(&s_ab, "m-indep").await == [b3_a.clone()].into()
+                    && !s_ab.entries.registry().live_is_damaged("m-indep")
+                    && !s_ab.feeds.is_busy("m-indep")
+                    && s_ab.feeds.omitted_replay_retry_at("m-indep").is_some()
+            })
+            .await;
+            assert_eq!(
+                open_keys(&s_ab, "m-indep"),
+                vec!["dns:example.indep-b", "dns:example.indep-c"]
+            );
+            (s_ab, st_ab)
+        };
+        // EIO cleared: advance clock past retry deadline -> A's scheduled retry restores A's
+        // missing `blobs` row and recovers all 3 rules without another restart!
+        let runs_before_sched_ab = run_count(&state_ab, "m-indep").await;
+        clock.advance(Duration::from_secs(61));
+        let _ = super::super::check_turn(&state_ab);
+        wait_until("restart scheduled retry restores A and blobs row", || async {
+            run_count(&state_ab, "m-indep").await > runs_before_sched_ab
+                && omitted_of(&state_ab, "m-indep").await.is_empty()
+                && !state_ab.entries.registry().live_is_damaged("m-indep")
+                && !state_ab.feeds.is_busy("m-indep")
+        })
+        .await;
+        let row_a = state_ab
+            .db
+            .read({
+                let b3_a = b3_a.clone();
+                move |c| Ok::<_, anyhow::Error>(blobs::info(c, &b3_a)?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            row_a.map(|(k, sz, _)| (k, sz)),
+            Some((blobs::kind::MANUAL_FILE.to_string(), src_a.len() as u64)),
+            "startup/retry recovery must restore missing blobs registration before replay"
+        );
+        assert_eq!(
+            open_keys(&state_ab, "m-indep"),
+            vec![
+                "dns:example.indep-a",
+                "dns:example.indep-b",
+                "dns:example.indep-c"
+            ]
+        );
+
+        // Subtest 4: single-omission restart with EIO active on A's prefix dir — wait until the
+        // startup probe finishes and arms its retry WHILE EIO is still held, and verify startup
+        // neither marked the live store damaged nor queued a rebuild.
+        std::fs::remove_file(&gz_a).unwrap();
+        let view_single = testkit::view(&state_ab, "m-indep").unwrap();
+        for seg in &view_single.segs {
+            let _ = std::fs::remove_file(seg.path());
+        }
+        let runs_before_omit_single = run_count(&state_ab, "m-indep").await;
+        assert!(
+            state_ab
+                .entries
+                .registry()
+                .mark_damaged(view_single.dir, "omit only A before restart")
+        );
+        wait_until("rebuild omits only A", || async {
+            run_count(&state_ab, "m-indep").await > runs_before_omit_single
+                && !state_ab.entries.registry().live_is_damaged("m-indep")
+                && !state_ab.feeds.is_busy("m-indep")
+        })
+        .await;
+        std::fs::write(&gz_a, &bytes_a).unwrap();
+        state_ab
+            .db
+            .write({
+                let b3_a = b3_a.clone();
+                move |c| {
+                    c.execute("DELETE FROM blobs WHERE blake3 = ?1", [&b3_a])?;
+                    Ok::<_, anyhow::Error>(())
+                }
+            })
+            .await
+            .unwrap();
+        let runs_before_restart_single = run_count(&state_ab, "m-indep").await;
+        stop_ab.cancel();
+        drop(state_ab);
+
         let (state2, stop2) = {
             let _fail_a = fsync_hook::ScopedFail::new(prefix_a.clone());
-            let (s2, st2) = start_core(dir.path()).await;
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            let (s2, st2) = start_core(dir.path(), &clock).await;
+            wait_until("startup probe completes and arms retry under EIO", || async {
+                let st = s2.scheduler.heavy.stats();
+                s2.feeds.omitted_replay_retry_at("m-indep").is_some()
+                    && st.queued == 0
+                    && st.running.is_none()
+            })
+            .await;
+            let st = s2.scheduler.heavy.stats();
+            assert!(
+                !s2.entries.registry().live_is_damaged("m-indep"),
+                "startup must not mark the live store damaged while durability sync fails"
+            );
+            assert!(
+                !s2.feeds.is_busy("m-indep"),
+                "startup must not keep m-indep busy with a rebuild while EIO persists"
+            );
+            assert_eq!(
+                st.failed, 0,
+                "startup must not queue a rebuild that fails durability under EIO"
+            );
             assert_eq!(
                 run_count(&s2, "m-indep").await,
-                runs_before_restart2,
+                runs_before_restart_single,
                 "startup must not authorize replay while durability sync for omitted blob A fails"
             );
             assert_eq!(omitted_of(&s2, "m-indep").await, [b3_a.clone()].into());
@@ -4231,42 +4394,33 @@ mod saved_at_tests {
         stop2.cancel();
         drop(state2);
 
-        // Restart #2 with EIO cleared: startup reconciles durability AND restores A's `blobs` row
-        // before waking replay, clearing omission A and restoring all 3 rules.
-        let (state3, stop3) = start_core(dir.path()).await;
-        wait_until("restart #2 reconciles metadata and restores A", || async {
-            run_count(&state3, "m-indep").await > runs_before_restart2
+        // Subtest 5: damaged-store direct rebuild across restart when head blob C lost its `blobs`
+        // row. Install a SQLite trigger on `feed_runs` that aborts if C's `blobs` row is not
+        // already committed inside `publish_rebuild`'s transaction!
+        let (state3, stop3) = start_core(dir.path(), &clock).await;
+        wait_until("restart reconciles A before damaged-store subtest", || async {
+            run_count(&state3, "m-indep").await > runs_before_restart_single
                 && omitted_of(&state3, "m-indep").await.is_empty()
                 && !state3.entries.registry().live_is_damaged("m-indep")
                 && !state3.feeds.is_busy("m-indep")
         })
         .await;
-        let row_a = state3
-            .db
-            .read({
-                let b3_a = b3_a.clone();
-                move |c| Ok::<_, anyhow::Error>(blobs::info(c, &b3_a)?)
-            })
-            .await
-            .unwrap();
-        assert_eq!(
-            row_a.map(|(k, sz, _)| (k, sz)),
-            Some((blobs::kind::MANUAL_FILE.to_string(), src_a.len() as u64)),
-            "startup omitted-replay recovery must restore missing blobs registration before replay"
-        );
-        assert_eq!(
-            open_keys(&state3, "m-indep"),
-            vec![
-                "dns:example.indep-a",
-                "dns:example.indep-b",
-                "dns:example.indep-c"
-            ]
-        );
-
-        // Also test damaged-store direct rebuild across restart when head blob C lost its `blobs` row:
-        // RebuildJob must sync durability and atomically restore C's `blobs` row inside publish_rebuild.
         assert!(gz_c.exists());
         let view3 = testkit::view(&state3, "m-indep").unwrap();
+        let trigger_sql = format!(
+            "CREATE TRIGGER assert_c_registered_on_publish
+             AFTER INSERT ON feed_runs
+             WHEN NEW.feed_id = 'm-indep' AND NEW.kind = 'rebuild'
+             BEGIN
+               SELECT CASE
+                 WHEN NOT EXISTS (
+                   SELECT 1 FROM blobs WHERE blake3 = '{b3_c}' AND size = {}
+                 )
+                 THEN RAISE(ABORT, 'C blobs row not registered inside publish_rebuild transaction')
+               END;
+             END;",
+            src_c.len()
+        );
         state3
             .db
             .write({
@@ -4278,6 +4432,7 @@ mod saved_at_tests {
                         "UPDATE feed_store SET damaged = 'restart missing row' WHERE dir = ?1",
                         [dir_id],
                     )?;
+                    c.execute_batch(&trigger_sql)?;
                     Ok::<_, anyhow::Error>(())
                 }
             })
@@ -4287,9 +4442,9 @@ mod saved_at_tests {
         stop3.cancel();
         drop(state3);
 
-        let (state4, stop4) = start_core(dir.path()).await;
+        let (state4, stop4) = start_core(dir.path(), &clock).await;
         wait_until(
-            "restart #3 rebuilds damaged store and restores C blobs row",
+            "restart #3 rebuilds damaged store and atomically registers C blobs row",
             || async {
                 run_count(&state4, "m-indep").await > runs_before_restart3
                     && !state4.entries.registry().live_is_damaged("m-indep")

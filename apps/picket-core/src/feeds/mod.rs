@@ -1934,6 +1934,12 @@ impl Feeds {
     }
 
     #[cfg(test)]
+    pub(crate) fn omitted_replay_retry_at(&self, feed: &str) -> Option<Timestamp> {
+        self.with(|i| i.feeds.get(feed).and_then(|f| f.omitted_replay_retry))
+            .flatten()
+    }
+
+    #[cfg(test)]
     pub(crate) fn begin_test_rebuild_on_damage(
         &self,
         state: &SharedState,
@@ -3932,57 +3938,90 @@ pub(crate) async fn any_omitted_blob_readable(
     .map_err(|e| anyhow::anyhow!("verifying omitted replay blobs stopped: {e}"))?
 }
 
-/// Verifies, syncs durability, and reconciles `blobs` registration metadata for an omitted replay
-/// digest before authorizing a rebuild. Skips digests in `blocked` or currently tracked as
-/// unresolved local repairs so one failing repair never authorizes itself or blocks independent
-/// readable omissions.
+struct OmittedProbeResult {
+    ready: Option<String>,
+    retry_err: Option<anyhow::Error>,
+}
+
+/// Verifies, syncs durability, and reconciles `blobs` registration metadata for omitted replay
+/// digests before authorizing a rebuild. Inspects every eligible digest so one failing repair
+/// records its pending obligation and preserves retry scheduling even when another independent
+/// omitted digest is ready to rebuild.
 async fn probe_and_reconcile_omitted_replay(
     state: &SharedState,
     feed: &str,
     omitted: &std::collections::BTreeSet<String>,
     blocked: &std::collections::BTreeSet<String>,
-) -> anyhow::Result<Option<String>> {
+) -> OmittedProbeResult {
     let repairs = state.feeds.repair_tracker();
-    let mut first_err: Option<anyhow::Error> = None;
+    let mut ready: Option<String> = None;
+    let mut retry_err: Option<anyhow::Error> = None;
     for b3 in omitted {
         if blocked.contains(b3) || repairs.tracked_gen(feed, b3).is_some() {
             continue;
         }
         match check::reconcile_retained_blob_for_replay(state, feed, b3).await {
-            Ok(check::LocalReconcileOutcome::Ready) => return Ok(Some(b3.clone())),
+            Ok(check::LocalReconcileOutcome::Ready) => {
+                ready.get_or_insert_with(|| b3.clone());
+            }
             Ok(
                 check::LocalReconcileOutcome::Unavailable
                 | check::LocalReconcileOutcome::Unretained
                 | check::LocalReconcileOutcome::Stale,
             ) => {}
             Ok(check::LocalReconcileOutcome::Inconclusive) => {
-                first_err.get_or_insert_with(|| {
+                retry_err.get_or_insert_with(|| {
                     anyhow::anyhow!("omitted replay blob {b3} exceeded verification cap")
                 });
             }
             Err(e) => {
-                first_err.get_or_insert(e);
+                retry_err.get_or_insert(e);
             }
         }
     }
-    match first_err {
-        Some(e) => Err(e),
-        None => Ok(None),
+    OmittedProbeResult { ready, retry_err }
+}
+
+async fn handle_omitted_probe_outcome(
+    state: &SharedState,
+    feed: &str,
+    probe: OmittedProbeResult,
+    prior_retry_needed: bool,
+    context: &str,
+) {
+    let need_retry = prior_retry_needed || probe.retry_err.is_some();
+    if let Some(e) = probe.retry_err {
+        tracing::warn!(
+            feed = %feed,
+            error = %format!("{e:#}"),
+            "cannot verify or reconcile omitted replay blobs {context}; scheduling retry"
+        );
+    }
+    if let Some(verified) = probe.ready {
+        let _ = state
+            .feeds
+            .wake_omitted_replay_rebuild(state, feed, &verified)
+            .await;
+    }
+    // Arm retry AFTER `wake_omitted_replay_rebuild` returns so waking a rebuild for an
+    // independent ready digest never clears the retry deadline owed by a still-failing digest.
+    if need_retry {
+        state
+            .feeds
+            .retry_omitted_replay(feed, state.clock.now() + OMITTED_REPLAY_RETRY);
     }
 }
 
 async fn retry_omitted_replay_one(state: SharedState, feed: String) {
     // Finish any pending local durability/metadata repair (e.g. after a partial identical-save
-    // publication whose fsync or SQLite commit failed). If one digest fails, re-arm retry for it
-    // while still probing independent readable omissions so unrelated digests can recover.
+    // publication whose fsync or SQLite commit failed). If one digest fails, preserve retry
+    // scheduling for it while still probing independent readable omissions so unrelated digests
+    // can recover.
     let mut blocked = std::collections::BTreeSet::new();
+    let mut local_retry_needed = false;
     if let Some((sgen, _)) = state.feeds.repair_tracker().tracked_for_feed(&feed) {
         let local = check::retry_local_pending_repairs(&state, &feed, sgen).await;
-        if local.retry_needed {
-            state
-                .feeds
-                .retry_omitted_replay(&feed, state.clock.now() + OMITTED_REPLAY_RETRY);
-        }
+        local_retry_needed = local.retry_needed;
         blocked = local.blocked_digests;
     }
     let f = feed.clone();
@@ -4001,27 +4040,15 @@ async fn retry_omitted_replay_one(state: SharedState, feed: String) {
         }
     };
     if omitted.is_empty() {
-        return;
-    }
-    match probe_and_reconcile_omitted_replay(&state, &feed, &omitted, &blocked).await {
-        Ok(Some(verified)) => {
-            let _ = state
-                .feeds
-                .wake_omitted_replay_rebuild(&state, &feed, &verified)
-                .await;
-        }
-        Ok(None) => {}
-        Err(e) => {
-            tracing::warn!(
-                feed = %feed,
-                error = %format!("{e:#}"),
-                "cannot verify or reconcile omitted replay blobs during retry; scheduling another attempt"
-            );
+        if local_retry_needed {
             state
                 .feeds
                 .retry_omitted_replay(&feed, state.clock.now() + OMITTED_REPLAY_RETRY);
         }
+        return;
     }
+    let probe = probe_and_reconcile_omitted_replay(&state, &feed, &omitted, &blocked).await;
+    handle_omitted_probe_outcome(&state, &feed, probe, local_retry_needed, "during retry").await;
 }
 
 /// Startup recovery for feeds whose previous rebuild omitted retained source blobs that have
@@ -4056,25 +4083,8 @@ async fn resume_omitted_replays(state: &SharedState) {
     }
     let no_blocked = std::collections::BTreeSet::new();
     for (feed, omitted) in feeds {
-        match probe_and_reconcile_omitted_replay(state, &feed, &omitted, &no_blocked).await {
-            Ok(Some(verified)) => {
-                let _ = state
-                    .feeds
-                    .wake_omitted_replay_rebuild(state, &feed, &verified)
-                    .await;
-            }
-            Ok(None) => {}
-            Err(e) => {
-                tracing::warn!(
-                    feed = %feed,
-                    error = %format!("{e:#}"),
-                    "cannot verify or reconcile omitted replay blobs on startup; scheduling retry"
-                );
-                state
-                    .feeds
-                    .retry_omitted_replay(&feed, state.clock.now() + OMITTED_REPLAY_RETRY);
-            }
-        }
+        let probe = probe_and_reconcile_omitted_replay(state, &feed, &omitted, &no_blocked).await;
+        handle_omitted_probe_outcome(state, &feed, probe, false, "on startup").await;
     }
 }
 

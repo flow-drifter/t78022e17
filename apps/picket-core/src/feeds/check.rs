@@ -1543,8 +1543,27 @@ enum RepairOutcome {
     Repaired,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetainedRepairResult {
+    Repaired,
+    MetadataOnly,
+    Healthy,
+    Stale,
+    Unretained,
+}
+
+impl RetainedRepairResult {
+    fn into_outcome(self) -> RepairOutcome {
+        match self {
+            Self::Repaired => RepairOutcome::Repaired,
+            Self::MetadataOnly => RepairOutcome::MetadataOnly,
+            Self::Healthy | Self::Stale | Self::Unretained => RepairOutcome::Skipped,
+        }
+    }
+}
+
 enum FastRetainedRepair {
-    Done(RepairOutcome),
+    Done(RetainedRepairResult),
     Retry,
     NeedsWrite,
 }
@@ -1615,12 +1634,12 @@ async fn try_fast_retained_blob_repair(
         })
         .await?;
     match status {
-        ReadStatus::SkipStale => Ok(FastRetainedRepair::Done(RepairOutcome::Skipped)),
+        ReadStatus::SkipStale => Ok(FastRetainedRepair::Done(RetainedRepairResult::Stale)),
         ReadStatus::SkipUnretained => {
             target
                 .repairs
                 .prune_blob_repair(target.feed, target.sgen, target.b3);
-            Ok(FastRetainedRepair::Done(RepairOutcome::Skipped))
+            Ok(FastRetainedRepair::Done(RetainedRepairResult::Unretained))
         }
         ReadStatus::NeedsWrite => Ok(FastRetainedRepair::NeedsWrite),
         ReadStatus::MatchedRow => {
@@ -1641,9 +1660,9 @@ async fn try_fast_retained_blob_repair(
                             .repairs
                             .has_pending_blob_repair_for_gen(target.feed, target.sgen, target.b3);
                     Ok(FastRetainedRepair::Done(if had_pending {
-                        RepairOutcome::Repaired
+                        RetainedRepairResult::Repaired
                     } else {
-                        RepairOutcome::Skipped
+                        RetainedRepairResult::Healthy
                     }))
                 }
                 Err(crate::blobs::AdoptError::Changed) => Ok(FastRetainedRepair::Retry),
@@ -1720,18 +1739,18 @@ fn write_retained_blob_repair_tx(
 fn resolve_retained_step(
     target: &RetainedRepairTarget<'_>,
     step: RetainedRepairStep,
-) -> std::result::Result<RepairOutcome, StagedFile> {
+) -> std::result::Result<RetainedRepairResult, StagedFile> {
     match step {
-        RetainedRepairStep::Repaired => Ok(RepairOutcome::Repaired),
+        RetainedRepairStep::Repaired => Ok(RetainedRepairResult::Repaired),
         RetainedRepairStep::MetadataOnly => {
             let had_pending =
                 target
                     .repairs
                     .has_pending_blob_repair_for_gen(target.feed, target.sgen, target.b3);
             Ok(if had_pending {
-                RepairOutcome::Repaired
+                RetainedRepairResult::Repaired
             } else {
-                RepairOutcome::MetadataOnly
+                RetainedRepairResult::MetadataOnly
             })
         }
         RetainedRepairStep::Unchanged => {
@@ -1740,20 +1759,26 @@ fn resolve_retained_step(
                     .repairs
                     .has_pending_blob_repair_for_gen(target.feed, target.sgen, target.b3);
             Ok(if had_pending {
-                RepairOutcome::Repaired
+                RetainedRepairResult::Repaired
             } else {
-                RepairOutcome::Skipped
+                RetainedRepairResult::Healthy
             })
         }
-        RetainedRepairStep::SkippedStale => Ok(RepairOutcome::Skipped),
+        RetainedRepairStep::SkippedStale => Ok(RetainedRepairResult::Stale),
         RetainedRepairStep::SkippedUnretained => {
             target
                 .repairs
                 .prune_blob_repair(target.feed, target.sgen, target.b3);
-            Ok(RepairOutcome::Skipped)
+            Ok(RetainedRepairResult::Unretained)
         }
         RetainedRepairStep::Retry(returned) => Err(returned),
     }
+}
+
+struct RetainedRepairScope<'a> {
+    feed: &'a str,
+    sgen: Option<i64>,
+    allow_manual: bool,
 }
 
 async fn repair_retained_blob_inner(
@@ -1765,23 +1790,29 @@ async fn repair_retained_blob_inner(
     file: StagedFile,
     on_prepared: impl FnMut(usize),
 ) -> Result<RepairOutcome> {
-    repair_retained_blob_with_kind(db, data_dir, repairs, feed, sgen, file, false, on_prepared).await
+    let scope = RetainedRepairScope {
+        feed,
+        sgen,
+        allow_manual: false,
+    };
+    Ok(
+        repair_retained_blob_with_kind(db, data_dir, repairs, &scope, file, on_prepared)
+            .await?
+            .into_outcome(),
+    )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal retained repair path parameterized by provider-only vs manual+provider scope"
-)]
 async fn repair_retained_blob_with_kind(
     db: &crate::db::Db,
     data_dir: &std::path::Path,
     repairs: &super::RepairTracker,
-    feed: &str,
-    sgen: Option<i64>,
+    scope: &RetainedRepairScope<'_>,
     mut file: StagedFile,
-    allow_manual: bool,
     mut on_prepared: impl FnMut(usize),
-) -> Result<RepairOutcome> {
+) -> Result<RetainedRepairResult> {
+    let feed = scope.feed;
+    let sgen = scope.sgen;
+    let allow_manual = scope.allow_manual;
     let b3 = file.blake3().to_string();
     let size = file.size();
     let target = RetainedRepairTarget {
@@ -1994,19 +2025,26 @@ async fn finish_partial_local_repair(
     let Some(file) = staged else {
         return Ok(None);
     };
+    let scope = RetainedRepairScope {
+        feed: target.feed,
+        sgen: target.sgen,
+        allow_manual: true,
+    };
     let outcome = repair_retained_blob_with_kind(
         &target.state.db,
         &target.state.data_dir,
         target.repairs,
-        target.feed,
-        target.sgen,
+        &scope,
         file,
-        true,
         |_| {},
     )
     .await?;
-    if outcome == RepairOutcome::Skipped {
-        return Ok(Some(LocalReconcileOutcome::Unretained));
+    match outcome {
+        RetainedRepairResult::Stale => return Ok(Some(LocalReconcileOutcome::Stale)),
+        RetainedRepairResult::Unretained => return Ok(Some(LocalReconcileOutcome::Unretained)),
+        RetainedRepairResult::Repaired
+        | RetainedRepairResult::MetadataOnly
+        | RetainedRepairResult::Healthy => {}
     }
     if target.wake_on_ready {
         let is_manual = target.state.feeds.def(target.feed).is_some_and(|d| d.is_manual());
@@ -2129,9 +2167,23 @@ async fn reconcile_local_blob_attempt(
     {
         Ok(()) => {}
         Err(crate::blobs::AdoptError::Changed) => return Ok(None),
-        Err(crate::blobs::AdoptError::Other(e)) => return Err(e),
+        Err(crate::blobs::AdoptError::Other(e)) => {
+            target
+                .repairs
+                .note_pending_blob_repair(target.feed, target.sgen, target.b3);
+            return Err(e);
+        }
     }
-    match commit_local_repair_metadata(target, plan, size).await? {
+    let commit = match commit_local_repair_metadata(target, plan, size).await {
+        Ok(status) => status,
+        Err(e) => {
+            target
+                .repairs
+                .note_pending_blob_repair(target.feed, target.sgen, target.b3);
+            return Err(e);
+        }
+    };
+    match commit {
         LocalCommitStatus::Stale => Ok(Some(LocalReconcileOutcome::Stale)),
         LocalCommitStatus::Unretained => {
             if target.wake_on_ready {
@@ -4490,6 +4542,35 @@ mod repair_tests {
             !repairs.has_pending_for_gen_digest("m-hist", sgen, &b3),
             "completed local retry using recorded blobs.size must clear the pending obligation"
         );
+
+        // Case C: `finish_partial_local_repair` sees a healthy no-op (e.g. another feed repaired
+        // the shared blob between inspect and staged adopt): must report `Ready` (not `Unretained`),
+        // while stale source_gen reports `Stale` and unretained digest reports `Unretained`.
+        let gz_plan = blobs::inspect_text_plan(dir.path(), &b3, Some(content.len() as u64)).unwrap();
+        let healthy_target = LocalRepairTarget {
+            state: &state,
+            repairs: &repairs,
+            feed: "m-hist",
+            sgen,
+            b3: &b3,
+            wake_on_ready: false,
+        };
+        let out_healthy = super::finish_partial_local_repair(&healthy_target, gz_plan, content.len() as u64)
+            .await
+            .unwrap();
+        assert_eq!(
+            out_healthy,
+            Some(LocalReconcileOutcome::Ready),
+            "healthy no-op after concurrent repair must report Ready so omitted replay wakes"
+        );
+        let stale_target = LocalRepairTarget {
+            sgen: Some(sgen.unwrap_or(0) + 999),
+            ..healthy_target
+        };
+        let out_stale = super::finish_partial_local_repair(&stale_target, gz_plan, content.len() as u64)
+            .await
+            .unwrap();
+        assert_eq!(out_stale, Some(LocalReconcileOutcome::Stale));
 
         stop.cancel();
         drop(state);

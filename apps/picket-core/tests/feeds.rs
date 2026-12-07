@@ -4172,17 +4172,33 @@ async fn provider_redownload_of_identical_content_repairs_corrupted_retained_blo
     let tar_clone = tar_body.clone();
     let seen_inm: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::new(Mutex::new(Vec::new()));
     let seen_inm_srv = seen_inm.clone();
+    let rotate_unchanged = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let rotate_srv = rotate_unchanged.clone();
     let srv = TestServer::start(&[HOST], move |s: &Seen| {
         if s.path == "/unchanged.txt" {
             let inm = s.header("if-none-match").map(str::to_string);
             seen_inm_srv.lock().unwrap().push((s.path.clone(), inm.clone()));
-            let etag = if inm.is_some() { "\"v2\"" } else { "\"v1\"" };
-            Reply::ok(original).header("etag", etag)
+            if inm.as_deref() == Some("\"v1\"") {
+                if rotate_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                    Reply::ok(original).header("etag", "\"v2\"")
+                } else {
+                    Reply::status(304).header("etag", "\"v1\"")
+                }
+            } else {
+                Reply::ok(original).header("etag", "\"v1\"")
+            }
         } else if s.path == "/unchanged.tar" {
             let inm = s.header("if-none-match").map(str::to_string);
             seen_inm_srv.lock().unwrap().push((s.path.clone(), inm.clone()));
-            let etag = if inm.is_some() { "\"tar-v2\"" } else { "\"tar-v1\"" };
-            Reply::ok(tar_clone.clone()).header("etag", etag)
+            if inm.as_deref() == Some("\"tar-v1\"") {
+                if rotate_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                    Reply::ok(tar_clone.clone()).header("etag", "\"tar-v2\"")
+                } else {
+                    Reply::status(304).header("etag", "\"tar-v1\"")
+                }
+            } else {
+                Reply::ok(tar_clone.clone()).header("etag", "\"tar-v1\"")
+            }
         } else if s.path == "/lists.tar" {
             Reply::ok(tar_clone.clone())
         } else {
@@ -4427,19 +4443,25 @@ async fn provider_redownload_of_identical_content_repairs_corrupted_retained_blo
         .await
         .unwrap();
     let unchanged_http_gz = picket_core::blobs::gz_path(&c.state.data_dir, &unchanged_http_blob).unwrap();
-    let has_last_http: bool = c
-        .state
-        .db
-        .read(|db| {
-            Ok::<_, anyhow::Error>(db.query_row(
-                "SELECT last_json IS NOT NULL FROM feed_state WHERE feed_id = 'rep-http-unchanged'",
-                [],
-                |r| r.get(0),
-            )?)
-        })
-        .await
-        .unwrap();
-    assert!(has_last_http);
+    let last_http_before: serde_json::Value = serde_json::from_str(
+        &c.state
+            .db
+            .read(|db| {
+                Ok::<_, anyhow::Error>(db.query_row(
+                    "SELECT last_json FROM feed_state WHERE feed_id = 'rep-http-unchanged'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )?)
+            })
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(last_http_before["version"], "\"v1\"");
+    // Clear the initial-probe request log and switch the fixture from 304 to 200 ("v2", identical
+    // bytes) so the repair request itself must carry `If-None-Match: "v1"` and hit `Unchanged`.
+    seen_inm.lock().unwrap().clear();
+    rotate_unchanged.store(true, std::sync::atomic::Ordering::SeqCst);
     std::fs::write(&unchanged_http_gz, gzip(b"tampered-unchanged-http.example\n")).unwrap();
     let checks_before = checks(&c, "rep-http-unchanged").await;
     check_now(&c, "rep-http-unchanged").await;
@@ -4454,8 +4476,27 @@ async fn provider_redownload_of_identical_content_repairs_corrupted_retained_blo
             .unwrap()
             .iter()
             .any(|(p, h)| p == "/unchanged.txt" && h.as_deref() == Some("\"v1\"")),
-        "staged Unchanged path must preserve LastRun and send If-None-Match"
+        "repair request itself must preserve LastRun and send If-None-Match: \"v1\""
     );
+    let last_http_after: serde_json::Value = serde_json::from_str(
+        &c.state
+            .db
+            .read(|db| {
+                Ok::<_, anyhow::Error>(db.query_row(
+                    "SELECT last_json FROM feed_state WHERE feed_id = 'rep-http-unchanged'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )?)
+            })
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        last_http_after["version"], "\"v1\"",
+        "CheckOutcome::Unchanged must preserve LastRun.version as \"v1\" (Changed would overwrite it with \"v2\")"
+    );
+    assert_eq!(last_http_after["state"]["etag"], "\"v2\"");
     let mut restored_http = String::new();
     picket_core::blobs::open_verified_text(&c.state.data_dir, &unchanged_http_blob, 1 << 20)
         .unwrap()
@@ -4465,9 +4506,11 @@ async fn provider_redownload_of_identical_content_repairs_corrupted_retained_blo
     assert_eq!(restored_http, original);
 
     // Path E: true staged `CheckOutcome::Unchanged { file: Some(..) }` in `http/members.rs`
-    // (archive member). Same setup: corrupt retained `.gz` without failing a rebuild so `LastRun`
-    // stays intact, server receives `If-None-Match: "tar-v1"`, returns 200 with identical bytes,
-    // and the member blob is repaired without creating a new feed run.
+    // (archive member). Reset the fixture to return 304 on the initial conditional probe so the
+    // archive provider adopts conditional checking, then clear the log, flip to 200 ("tar-v2",
+    // identical bytes), corrupt `.gz`, and assert the repair request itself sends `"tar-v1"` and
+    // preserves `LastRun` unchanged.
+    rotate_unchanged.store(false, std::sync::atomic::Ordering::SeqCst);
     create_feed(
         &c,
         json!({
@@ -4496,19 +4539,22 @@ async fn provider_redownload_of_identical_content_repairs_corrupted_retained_blo
         .await
         .unwrap();
     let unchanged_tar_gz = picket_core::blobs::gz_path(&c.state.data_dir, &unchanged_tar_blob).unwrap();
-    let has_last_tar: bool = c
-        .state
-        .db
-        .read(|db| {
-            Ok::<_, anyhow::Error>(db.query_row(
-                "SELECT last_json IS NOT NULL FROM feed_state WHERE feed_id = 'rep-tar-unchanged'",
-                [],
-                |r| r.get(0),
-            )?)
-        })
-        .await
-        .unwrap();
-    assert!(has_last_tar);
+    let last_tar_before: serde_json::Value = serde_json::from_str(
+        &c.state
+            .db
+            .read(|db| {
+                Ok::<_, anyhow::Error>(db.query_row(
+                    "SELECT last_json FROM feed_state WHERE feed_id = 'rep-tar-unchanged'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )?)
+            })
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    seen_inm.lock().unwrap().clear();
+    rotate_unchanged.store(true, std::sync::atomic::Ordering::SeqCst);
     std::fs::write(&unchanged_tar_gz, gzip(b"tampered-unchanged-tar.example\n")).unwrap();
     let checks_before = checks(&c, "rep-tar-unchanged").await;
     check_now(&c, "rep-tar-unchanged").await;
@@ -4523,7 +4569,25 @@ async fn provider_redownload_of_identical_content_repairs_corrupted_retained_blo
             .unwrap()
             .iter()
             .any(|(p, h)| p == "/unchanged.tar" && h.as_deref() == Some("\"tar-v1\"")),
-        "staged Unchanged tar path must preserve LastRun and send If-None-Match"
+        "repair request itself must preserve archive validator and send If-None-Match: \"tar-v1\""
+    );
+    let last_tar_after: serde_json::Value = serde_json::from_str(
+        &c.state
+            .db
+            .read(|db| {
+                Ok::<_, anyhow::Error>(db.query_row(
+                    "SELECT last_json FROM feed_state WHERE feed_id = 'rep-tar-unchanged'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )?)
+            })
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        last_tar_after, last_tar_before,
+        "staged Unchanged tar member must preserve LastRun intact (Changed would update updated_at)"
     );
     let mut restored_tar = String::new();
     picket_core::blobs::open_verified_text(&c.state.data_dir, &unchanged_tar_blob, 1 << 20)

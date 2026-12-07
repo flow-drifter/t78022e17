@@ -816,6 +816,17 @@ async fn ensure_replay_durable(state: &SharedState, feed: &str, replay: &Replay)
     Ok(true)
 }
 
+fn rearm_deferred_omitted_repairs(state: &SharedState, feed: &str, omitted: &BTreeSet<String>) {
+    if omitted
+        .iter()
+        .any(|b3| state.feeds.repair_tracker().tracked_gen(feed, b3).is_some())
+    {
+        state
+            .feeds
+            .retry_omitted_replay(feed, state.clock.now() + super::OMITTED_REPLAY_RETRY);
+    }
+}
+
 fn ensure_replayed_blobs_registered(
     tx: &rusqlite::Transaction<'_>,
     feed: &str,
@@ -1291,9 +1302,11 @@ impl RebuildJob {
                 Ok::<_, anyhow::Error>((ch, bundles))
             })
             .await?;
+        let published_omitted = run.params.omitted_replays.clone();
         self.guard.finished();
         // A run that met the damage, or found the store waiting, published nothing.
         state.feeds.after_rebuild(&self.feed);
+        rearm_deferred_omitted_repairs(&state, &self.feed, &published_omitted);
         state.alerts.announce(ch);
         // Every bundle of the feed builds again: the runs their last builds read are gone.
         state.feeds.dirty().mark(&bundles, &self.feed);
