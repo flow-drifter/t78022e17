@@ -290,10 +290,10 @@ impl Held {
                     "Core can't encrypt the new configuration's secrets for this edge ({reason}), so it holds it back"
                 ),
             }),
-            RenderError::MissingFeature { proxy, .. } => Some(Held {
+            RenderError::MissingFeature { needs, .. } => Some(Held {
                 reason: HeldReason::MissingFeature,
                 message: format!(
-                    "The edge's release doesn't run proxy routes, which proxy {proxy} needs: it would connect directly, so core holds the new configuration back until the edge is updated"
+                    "The edge's release doesn't run proxy routes, which {needs} needs: it would connect directly or resolve through its default group, so core holds the new configuration back until the edge is updated"
                 ),
             }),
             RenderError::UnknownEdge(_) | RenderError::Serialize(_) => None,
@@ -927,14 +927,14 @@ impl Publisher {
             .db
             .read(move |c| crate::config::store::lookup_report(c, &id, None))
             .await?;
-        if let Some(proxy) = published.config.proxies.keys().next()
+        if let Some(needs) = super::render::route_need(&published.config)
             && !super::render::supports_feature(
                 hello.as_ref().map(|h| h.features.as_slice()),
                 picket_api::session::feature::PROXY_ROUTES,
             )
         {
             return Err(CoreError::Conflict(format!(
-                "edge {edge:?} doesn't run proxy routes, which proxy {proxy:?} needs"
+                "edge {edge:?} doesn't run proxy routes, which {needs} needs"
             )));
         }
         let reported = hello.as_ref().map(|h| h.lookup_modules.as_slice());

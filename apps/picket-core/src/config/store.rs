@@ -1046,9 +1046,10 @@ pub(crate) fn lookup_report(
 pub fn edge_module_issues(conn: &Connection, model: &Model) -> Result<Vec<Issue>> {
     let mut issues = Vec::new();
     let required = crate::lookups::sync_providers(model);
-    // The proxies edges route through (#66): an edge whose release doesn't run routes would
-    // ignore them and connect directly.
-    let routed = crate::edges::render::edge_proxies(model);
+    // The proxies edges route through and the DNS groups providers chose (#66): an edge whose
+    // release doesn't run routes would ignore them, connecting directly or resolving through
+    // its default group.
+    let routed = crate::edges::render::model_route_needs(model);
     if required.is_empty() && routed.is_empty() {
         return Ok(issues);
     }
@@ -1056,14 +1057,15 @@ pub fn edge_module_issues(conn: &Connection, model: &Model) -> Result<Vec<Issue>
         let Some(hello) = lookup_report(conn, &edge.id, Some(&edge.key))? else {
             continue;
         };
-        if let Some(proxy) = routed.iter().next()
-            && !crate::edges::render::supports_feature(
-                Some(hello.features.as_slice()),
-                picket_api::session::feature::PROXY_ROUTES,
-            )
-        {
-            issues.push(Issue { severity: validate::Severity::Error, entity: "edge".into(), id: edge.id.clone(), field: None, code: "unsupported_proxy_routes".into(),
-                message: format!("edge {:?} runs a release without proxy routes, which proxy {proxy:?} needs there: update the edge, or route those groups and providers directly", edge.id) });
+        // One issue per need, so removing one never reads as a new error.
+        if !crate::edges::render::supports_feature(
+            Some(hello.features.as_slice()),
+            picket_api::session::feature::PROXY_ROUTES,
+        ) {
+            for needs in &routed {
+                issues.push(Issue { severity: validate::Severity::Error, entity: "edge".into(), id: edge.id.clone(), field: None, code: "unsupported_proxy_routes".into(),
+                    message: format!("edge {:?} runs a release without proxy routes, which {needs} needs there: update the edge, or route those groups and providers directly and let them inherit their DNS group", edge.id) });
+            }
         }
         let modules = Some(hello.lookup_modules.as_slice());
         for id in &required {

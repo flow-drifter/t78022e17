@@ -283,6 +283,36 @@ pub fn forwarding_upstreams(m: &Model) -> BTreeMap<String, BTreeSet<String>> {
     out
 }
 
+/// A lookup provider's own proxy for its HTTP requests (#66). A `dns` provider's queries follow
+/// its servers' group's route ([`provider_route`]): a `proxy` such a provider kept (from a
+/// release that took one) routes nothing, so it is neither run, sent to an edge nor read.
+pub fn provider_proxy(p: &LookupProviderDef) -> Option<&str> {
+    if p.module == picket_lookup::modules::dns::ID {
+        return None;
+    }
+    p.proxy.as_deref()
+}
+
+/// The upstream group an HTTP provider's host names resolve through, when set (#66): its
+/// `dns_group` while it connects directly. A provider with its own proxy has the proxy resolve
+/// them, and a `dns` provider asks its servers' group: neither uses a `dns_group` it kept.
+pub fn provider_dns_group(p: &LookupProviderDef) -> Option<&str> {
+    if p.module == picket_lookup::modules::dns::ID || provider_proxy(p).is_some() {
+        return None;
+    }
+    p.dns_group.as_deref()
+}
+
+/// The proxy a lookup provider's calls go through (#66): an HTTP provider's own, a `dns`
+/// provider's servers' group's route; `None` for direct.
+pub fn provider_route<'a>(m: &'a Model, p: &'a LookupProviderDef) -> Option<&'a str> {
+    provider_proxy(p).or_else(|| {
+        lookup_group(p)
+            .and_then(|g| m.upstream_groups.get(g))
+            .and_then(|g| g.proxy.as_deref())
+    })
+}
+
 /// The upstream group a `dns` lookup provider's config names in `servers`, if any.
 pub fn lookup_group(p: &LookupProviderDef) -> Option<&str> {
     if p.module != picket_lookup::modules::dns::ID {

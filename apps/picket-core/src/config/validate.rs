@@ -2215,15 +2215,21 @@ fn route_rules(m: &Model, o: &mut Out) {
                 format!("dns_group names no upstream group {g:?}"),
             );
         }
+        // A `dns` provider asks its servers' group: a DNS group for HTTP host names is for an
+        // HTTP module only, as its own proxy is.
+        if p.module == picket_lookup::modules::dns::ID && p.dns_group.is_some() {
+            o.err(
+                "lookup_provider",
+                id,
+                Some("dns_group"),
+                "dns_group_not_http",
+                "a `dns` provider's queries go to its servers' group; only an HTTP module resolves host names through a DNS group".into(),
+            );
+        }
         // The group its names resolve through when it connects directly (its `dns_group`, #66),
         // on core and on edges: DoT and DoH members only, and at most as many as core's
         // resolver asks. A provider with its own proxy uses none (the proxy resolves its names).
-        if let Some(g) = p
-            .dns_group
-            .as_ref()
-            .filter(|_| p.proxy.is_none())
-            .and_then(|g| m.upstream_groups.get(g))
-        {
+        if let Some(g) = super::shared::provider_dns_group(p).and_then(|g| m.upstream_groups.get(g)) {
             if g.upstreams
                 .iter()
                 .filter_map(|u| m.upstreams.get(u))
@@ -2281,10 +2287,7 @@ fn route_rules(m: &Model, o: &mut Out) {
         let Some(p) = m.lookup_providers.get(pid) else {
             continue;
         };
-        let servers = super::shared::lookup_group(p)
-            .and_then(|g| m.upstream_groups.get(g))
-            .and_then(|g| g.proxy.as_deref());
-        for proxy in [p.proxy.as_deref(), servers].into_iter().flatten() {
+        if let Some(proxy) = super::shared::provider_route(m, p) {
             on_edges.entry(proxy).or_default().push(("lookup_provider", pid));
         }
     }
@@ -2368,7 +2371,7 @@ fn route_rules(m: &Model, o: &mut Out) {
         if let Some(g) = super::shared::lookup_group(p) {
             core_groups.push(("lookup_provider", id, "config.servers", g));
         }
-        if let Some(g) = p.dns_group.as_ref().filter(|_| p.proxy.is_none()) {
+        if let Some(g) = super::shared::provider_dns_group(p) {
             core_groups.push(("lookup_provider", id, "dns_group", g));
         }
     }
@@ -3776,6 +3779,14 @@ mod tests {
         assert_eq!(
             codes(&m, "lookup_provider", "lp"),
             [(Severity::Error, "proxy_not_http".to_owned())]
+        );
+        // Nor a DNS group for HTTP host names (#66): its own group is its servers'.
+        let lp = m.lookup_providers.get_mut("lp").unwrap();
+        lp.proxy = None;
+        lp.dns_group = Some("ok".into());
+        assert_eq!(
+            codes(&m, "lookup_provider", "lp"),
+            [(Severity::Error, "dns_group_not_http".to_owned())]
         );
     }
 

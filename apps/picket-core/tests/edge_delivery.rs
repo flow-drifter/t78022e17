@@ -1036,3 +1036,181 @@ async fn proxy_credentials_reach_an_edge_that_runs_routes_and_wait_for_one_that_
         assert!(values.contains_key(n), "{n} left the envelope of a held config");
     }
 }
+
+/// A secret source that records every name it is asked for.
+struct Recording {
+    source: picket_core::config::sources::testing::ReadOnly,
+    asked: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl picket_core::config::sources::SecretSource for Recording {
+    fn id(&self) -> &str {
+        self.source.id()
+    }
+    fn writable(&self) -> bool {
+        false
+    }
+    async fn list(&self) -> picket_core::error::CoreResult<Vec<picket_core::config::sources::SecretEntry>> {
+        self.source.list().await
+    }
+    async fn read(
+        &self,
+        names: &[String],
+    ) -> picket_core::error::CoreResult<BTreeMap<String, picket_core::config::sources::Read>> {
+        self.asked.lock().unwrap().extend(names.iter().cloned());
+        self.source.read(names).await
+    }
+}
+
+/// #66: a `dns` provider asks its servers' group, so a `dns_group` it kept from before saves
+/// refused one (written straight into its stored intent, as an upgrade would find it) routes
+/// nothing: the group, its proxy and the proxy's credential neither go to the edge nor are read.
+/// A save can't give it one now.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dns_providers_kept_dns_group_sends_and_reads_nothing() {
+    let c = common::start_core(plain()).await;
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    let source = Arc::new(Recording {
+        source: picket_core::config::sources::testing::ReadOnly {
+            id: "vault".into(),
+            ..Default::default()
+        },
+        asked: std::sync::Mutex::default(),
+    });
+    source.source.values.lock().unwrap().insert("stale_pw".into(), ("unused-password".into(), "1".into()));
+    c.state.config.secret_sources().add(source.clone());
+    let all = json!({"core": true, "edges": "all"});
+    apply(&c, EntityKind::Proxy, Op::Create(json!({"id": "stale", "name": "Stale", "protocol": "http",
+        "address": "192.0.2.10:3128", "reachable_from": all,
+        "authentication": {"username": "u", "password_secret": "${secret:stale_pw}"}}))).await;
+    for (id, ip) in [("m1", "192.0.2.53"), ("m2", "192.0.2.54")] {
+        apply(&c, EntityKind::Upstream, Op::Create(json!({"id": id, "name": id, "protocol": "dot", "ip": ip,
+            "port": 853, "tls_host": "dns.example", "operator": "example"}))).await;
+    }
+    apply(&c, EntityKind::UpstreamGroup, Op::Create(json!({"id": "direct", "name": "Direct", "upstreams": ["m1"]}))).await;
+    apply(&c, EntityKind::UpstreamGroup, Op::Create(json!({"id": "routed", "name": "Routed", "upstreams": ["m2"],
+        "proxy": "stale"}))).await;
+    let dns = json!({"id": "d9", "name": "d9", "module": "dns", "config": {"servers": {"group": "direct"}},
+        "recheck": {"enabled": false}});
+    apply(&c, EntityKind::LookupProvider, Op::Create(dns.clone())).await;
+    apply(&c, EntityKind::Profile, Op::Create(profile(&[("d9", "before_answer")]))).await;
+    // Saves refuse a DNS group for it.
+    let mut with_group = dns.clone();
+    with_group["dns_group"] = json!("routed");
+    let refused = c
+        .state
+        .config
+        .apply(EntityKind::LookupProvider, Op::Update("d9".into(), with_group), Actor::cli(), None)
+        .await
+        .unwrap_err();
+    assert!(format!("{refused:?}").contains("dns_group_not_http"), "{refused:?}");
+    // One kept from before, as an upgrade finds it.
+    c.state
+        .db
+        .write(|db| {
+            db.execute(
+                "UPDATE lookup_providers SET intent_json = json_set(coalesce(intent_json, '{}'), '$.dns_group', 'routed') WHERE id = 'd9'",
+                [],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        c.state.config.model().await.unwrap().lookup_providers["d9"].dns_group.as_deref(),
+        Some("routed"),
+        "kept in the model"
+    );
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let kp = KeyPair::generate().unwrap();
+    let (_ws, _) = a.session(hello_with_key("b1", &kp)).await;
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    assert!(eventually(|| async { a.config(None).await.0 == 200 }).await);
+    let (_, _, cfg) = a.config(None).await;
+    assert!(cfg["lookup_providers"]["d9"]["dns_group"].is_null(), "{}", cfg["lookup_providers"]["d9"]);
+    assert!(cfg["upstream_groups"].get("routed").is_none());
+    assert!(cfg["proxies"].as_object().is_none_or(serde_json::Map::is_empty), "{}", cfg["proxies"]);
+    assert!(
+        !source.asked.lock().unwrap().iter().any(|n| n == "stale_pw"),
+        "an unused credential is never read: {:?}",
+        source.asked.lock().unwrap()
+    );
+    if let Some((_, _, values)) = opened(&a, &kp).await {
+        assert!(!values.contains_key("stale_pw"));
+    }
+}
+
+/// #66: a provider's explicit DNS group needs an edge that runs routes, even a direct group with
+/// no proxy anywhere: an older release would resolve through its default group. Such an edge
+/// gets the provider while it inherits; the explicit choice is held back from it (and refused at
+/// save while it reports), and its cached configuration is never served to it. An edge that runs
+/// routes gets the choice.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_explicit_dns_group_waits_for_an_edge_that_runs_routes() {
+    use picket_core::edges::publish::HeldReason;
+    let c = common::start_core(plain()).await;
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    assert_eq!(set_secret(&c, "tok", "provider-token").await, StatusCode::OK);
+    for (id, ip) in [("m1", "192.0.2.53"), ("m2", "192.0.2.54")] {
+        apply(&c, EntityKind::Upstream, Op::Create(json!({"id": id, "name": id, "protocol": "dot", "ip": ip,
+            "port": 853, "tls_host": "dns.example", "operator": "example"}))).await;
+    }
+    for (g, m) in [("first", "m1"), ("second", "m2")] {
+        apply(&c, EntityKind::UpstreamGroup, Op::Create(json!({"id": g, "name": g, "upstreams": [m]}))).await;
+    }
+    apply(&c, EntityKind::LookupProvider, Op::Create(provider("q9", "tok"))).await;
+    apply(&c, EntityKind::Profile, Op::Create(profile(&[("q9", "before_answer")]))).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let mut old = hello("b1");
+    old.as_object_mut().unwrap().remove("features");
+    let (_ws, _) = a.session(old).await;
+    // Inherited, direct, no proxy: an older release runs it.
+    assert!(eventually(|| async { a.config(None).await.0 == 200 }).await);
+    let (_, _, cfg) = a.config(None).await;
+    assert!(cfg["lookup_providers"]["q9"]["dns_group"].is_null());
+    assert!(cfg["proxies"].as_object().is_none_or(serde_json::Map::is_empty));
+    // An explicit group: refused while the older edge reports.
+    let mut chosen = provider("q9", "tok");
+    chosen["dns_group"] = json!("second");
+    let refused = c
+        .state
+        .config
+        .apply(EntityKind::LookupProvider, Op::Update("q9".into(), chosen.clone()), Actor::cli(), None)
+        .await
+        .unwrap_err();
+    assert!(format!("{refused:?}").contains("unsupported_proxy_routes"), "{refused:?}");
+    // Kept anyway (as a restore or an older save would): held back, and the cached config isn't
+    // served with it.
+    c.state
+        .db
+        .write(|db| {
+            db.execute(
+                "UPDATE lookup_providers SET intent_json = json_set(coalesce(intent_json, '{}'), '$.dns_group', 'second') WHERE id = 'q9'",
+                [],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    let (served, decision) = c.state.edges.publisher.served(&a.id);
+    assert_eq!(decision.held.map(|h| h.reason), Some(HeldReason::MissingFeature));
+    assert!(
+        served.unwrap().config.lookup_providers["q9"].dns_group.is_none(),
+        "the older edge keeps its inherited config"
+    );
+    assert_eq!(a.config(None).await.0, 200, "the config it can run is still served");
+    // An edge that runs routes gets the choice.
+    let (_ws2, _) = a.session(hello("b2")).await;
+    assert!(
+        eventually(|| async { a.config(None).await.2["lookup_providers"]["q9"]["dns_group"] == "second" }).await,
+        "{:?}",
+        c.state.edges.publisher.served(&a.id).1
+    );
+    // That cached config is never served to an edge that reports the older release again.
+    let mut again = hello("b3");
+    again.as_object_mut().unwrap().remove("features");
+    let (_ws3, _) = a.session(again).await;
+    assert!(eventually(|| async { a.config(None).await.0 == 409 }).await, "the cached config isn't served");
+}
