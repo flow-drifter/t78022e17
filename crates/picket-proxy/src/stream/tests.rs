@@ -146,13 +146,34 @@ async fn read_head_never_consumes_tunnel_bytes() {
 
 #[tokio::test]
 async fn names_and_ipv6_addresses_are_sent_as_authorities_and_bad_names_never_dial() {
+    // Every accepted socket is counted before anything is read from it.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let log = Arc::clone(&seen);
-    let addr = scripted(move |req| {
-        log.lock().unwrap().push(req.to_owned());
-        b"HTTP/1.1 200 OK\r\n\r\n".to_vec()
-    })
-    .await;
+    let (count, log) = (Arc::clone(&accepted), Arc::clone(&seen));
+    let server = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((mut conn, _)) = listener.accept().await {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                match conn.read_u8().await {
+                    Ok(b) => head.push(b),
+                    Err(_) => break,
+                }
+            }
+            log.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&head).into_owned());
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "test proxy; the client may hang up"
+            )]
+            let _ = conn.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
+            held.push(conn);
+        }
+    });
     let route = plain(addr, None);
     route
         .connect(
@@ -187,6 +208,13 @@ async fn names_and_ipv6_addresses_are_sent_as_authorities_and_bad_names_never_di
             .unwrap_err();
         assert!(matches!(err, ProxyError::Destination(_)), "{host:?}: {err}");
     }
+    // A dial the bad names made would be accepted by now.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        accepted.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "only the two valid destinations dialed"
+    );
     assert_eq!(
         *seen.lock().unwrap(),
         [
@@ -194,6 +222,8 @@ async fn names_and_ipv6_addresses_are_sent_as_authorities_and_bad_names_never_di
             "CONNECT [2001:db8::53]:853 HTTP/1.1\r\nHost: [2001:db8::53]:853\r\n\r\n",
         ]
     );
+    assert!(!server.is_finished(), "the fixture is still serving");
+    server.abort();
 }
 
 #[tokio::test]
@@ -254,7 +284,11 @@ async fn non_2xx_and_malformed_replies_fail_the_tunnel() {
     let dest = Destination::Address("192.0.2.53:443".parse().unwrap());
     for (reply, expect) in [
         (&b"HTTP/1.1 502 Bad Gateway\r\n\r\n"[..], "could not reach"),
-        (b"HTTP/1.1 101 Switching Protocols\r\n\r\n", "unexpected"),
+        (b"HTTP/1.1 101 Switching Protocols\r\n\r\n", "switched protocols"),
+        (
+            &b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 102 Processing\r\n\r\nHTTP/1.1 103 a\r\n\r\nHTTP/1.1 103 b\r\n\r\nHTTP/1.1 200 OK\r\n\r\n"[..],
+            "informational",
+        ),
         (b"HTTP/1.1 301 Moved\r\nLocation: /\r\n\r\n", "unexpected"),
         (b"HTTP/2 200\r\n\r\n", "malformed"),
         (b"HTTP/1.1 2000 OK\r\n\r\n", "malformed"),
@@ -276,6 +310,32 @@ async fn non_2xx_and_malformed_replies_fail_the_tunnel() {
         );
         server.await.unwrap();
     }
+}
+
+/// #66: informational replies before the final one are skipped; the reason phrase may be any
+/// bytes (only the version and code are read as text); a 407's reason, which a proxy could fill
+/// with a credential, is never part of the error.
+#[tokio::test]
+async fn informational_replies_and_any_reason_bytes_are_read_and_a_407_reason_is_dropped() {
+    let dest = Destination::Address("192.0.2.53:443".parse().unwrap());
+    for reply in [
+        &b"HTTP/1.1 103 Early Hints\r\nLink: </a>; rel=preload\r\n\r\nHTTP/1.1 200 Connection established\r\n\r\n"[..],
+        b"HTTP/1.1 200 Connect\xe9\r\n\r\n",
+        b"HTTP/1.1 200\r\n\r\n",
+    ] {
+        let addr = scripted(move |_| reply.to_vec()).await;
+        let mut tunnel = plain(addr, None).connect(dest, soon()).await.unwrap();
+        tunnel.write_all(b"x").await.unwrap();
+        assert_eq!(tunnel.read_u8().await.unwrap(), b'x', "{:?}", String::from_utf8_lossy(reply));
+    }
+    let addr = scripted(|_| b"HTTP/1.1 407 user:secret-in-reason\r\n\r\n".to_vec()).await;
+    let err = plain(addr, Some(("user", "pw")))
+        .connect(dest, soon())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ProxyError::Authentication(_)), "{err}");
+    assert!(!err.to_string().contains("secret"), "{err}");
+    assert!(err.to_string().contains("407"), "{err}");
 }
 
 #[tokio::test]

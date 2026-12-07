@@ -342,8 +342,16 @@ impl HttpConnect {
                 .await
                 .map_err(ProxyError::io)?;
             stream.flush().await.map_err(ProxyError::io)?;
-            let head = read_head(&mut stream).await?;
-            check_reply(&head, destination.port(), self.authorization.is_some())
+            // Informational replies (`103 Early Hints`) come before the final one.
+            for _ in 0..=MAX_INFORMATIONAL {
+                let head = read_head(&mut stream).await?;
+                if check_reply(&head, destination.port(), self.authorization.is_some())? == Reply::Tunnel {
+                    return Ok(());
+                }
+            }
+            Err(ProxyError::Protocol(format!(
+                "more than {MAX_INFORMATIONAL} informational CONNECT replies"
+            )))
         };
         tokio::time::timeout_at(deadline, exchange)
             .await
@@ -438,45 +446,64 @@ async fn read_head<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Vec<u8>, Prox
     }
 }
 
-/// A 2xx status is a tunnel (RFC 9110 §9.3.6; its headers and any length are ignored). 407 is
-/// authentication; another 4xx is the proxy refusing the destination (its port, typically); 5xx
-/// is the proxy failing to reach it.
-fn check_reply(head: &[u8], port: u16, authenticated: bool) -> Result<(), ProxyError> {
-    let line = head
-        .split(|&b| b == b'\r')
-        .next()
-        .and_then(|l| str::from_utf8(l).ok())
-        .ok_or_else(|| ProxyError::Protocol("the CONNECT reply status line isn't text".into()))?;
+/// What a CONNECT reply head says ([`check_reply`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Reply {
+    /// A 2xx: the tunnel is open.
+    Tunnel,
+    /// A 1xx other than 101 (`100 Continue`, `103 Early Hints`): the final reply follows.
+    Informational,
+}
+
+/// The most informational replies read before the final one.
+const MAX_INFORMATIONAL: usize = 4;
+
+/// A 2xx status is a tunnel (RFC 9110 §9.3.6; its headers and any length are ignored), and a 1xx
+/// other than 101 precedes the final reply. 407 is authentication; another 4xx is the proxy
+/// refusing the destination (its port, typically); 5xx is the proxy failing to reach it. The
+/// version and code are read as ASCII; the reason phrase, which may be any bytes, is only
+/// diagnostic text, and never part of an authentication error (a proxy could echo a credential).
+fn check_reply(head: &[u8], port: u16, authenticated: bool) -> Result<Reply, ProxyError> {
+    let line = head.split(|&b| b == b'\r').next().unwrap_or_default();
     let malformed = || {
         ProxyError::Protocol(format!(
             "malformed CONNECT reply status line {:?}",
             printable(line)
         ))
     };
-    let (version, rest) = line.split_once(' ').ok_or_else(malformed)?;
-    if !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
+    let (version, rest) = match line.iter().position(|&b| b == b' ') {
+        Some(i) => (&line[..i], &line[i + 1..]),
+        None => return Err(malformed()),
+    };
+    if !matches!(version, b"HTTP/1.0" | b"HTTP/1.1") {
         return Err(malformed());
     }
-    let (code, reason) = rest.split_once(' ').unwrap_or((rest, ""));
-    if code.len() != 3 || !code.bytes().all(|b| b.is_ascii_digit()) {
+    let (code, reason) = match rest.get(3) {
+        None => (rest, &[][..]),
+        Some(b' ') => (&rest[..3], &rest[4..]),
+        Some(_) => return Err(malformed()),
+    };
+    if code.len() != 3 || !code.iter().all(u8::is_ascii_digit) {
         return Err(malformed());
     }
-    let status: u16 = code.parse().map_err(|_| malformed())?;
+    let status = code.iter().fold(0u16, |n, &d| n * 10 + u16::from(d - b'0'));
     let detail = || {
         format!("HTTP {status} {}", printable(reason))
             .trim_end()
             .to_owned()
     };
     match status {
-        200..=299 => Ok(()),
-        407 if authenticated => Err(ProxyError::Authentication(format!(
-            "the proxy refused the configured credentials ({})",
-            detail()
-        ))),
-        407 => Err(ProxyError::Authentication(format!(
-            "the proxy requires credentials and none are configured ({})",
-            detail()
-        ))),
+        200..=299 => Ok(Reply::Tunnel),
+        101 => Err(ProxyError::Protocol(
+            "the proxy switched protocols instead of opening the tunnel".into(),
+        )),
+        100..=199 => Ok(Reply::Informational),
+        407 if authenticated => Err(ProxyError::Authentication(
+            "the proxy refused the configured credentials (HTTP 407)".into(),
+        )),
+        407 => Err(ProxyError::Authentication(
+            "the proxy requires credentials and none are configured (HTTP 407)".into(),
+        )),
         400..=499 => Err(ProxyError::DestinationRefused {
             port,
             detail: detail(),
@@ -489,11 +516,13 @@ fn check_reply(head: &[u8], port: u16, authenticated: bool) -> Result<(), ProxyE
     }
 }
 
-/// Proxy-supplied text for a message: printable ASCII, at most 64 characters.
-fn printable(s: &str) -> String {
-    s.chars()
-        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+/// Proxy-supplied bytes for a message: printable ASCII, at most 64 characters.
+fn printable(s: &[u8]) -> String {
+    s.iter()
+        .copied()
+        .filter(|&b| b.is_ascii_graphic() || b == b' ')
         .take(64)
+        .map(char::from)
         .collect()
 }
 
