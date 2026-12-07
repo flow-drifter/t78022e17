@@ -506,7 +506,9 @@ export const signOutWarning = {
   },
   subscribe(fn: () => void): () => void {
     incompleteListeners.add(fn);
-    return () => void incompleteListeners.delete(fn);
+    return () => {
+      incompleteListeners.delete(fn);
+    };
   },
 };
 

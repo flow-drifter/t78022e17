@@ -379,7 +379,7 @@ export function SignOutButton() {
 }
 
 /** What the sign-out popover says. */
-function SignOutNote({ signOut }: { signOut: SignOut }) {
+function SignOutNote({ signOut }: Readonly<{ signOut: SignOut }>) {
   if (signOut.state === "superseded")
     return (
       <div role="alert" className="space-y-1">
