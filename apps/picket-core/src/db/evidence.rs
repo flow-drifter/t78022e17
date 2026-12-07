@@ -74,6 +74,8 @@ pub fn committed_using(path: &Path, extra: &[PathBuf]) -> Result<Committed> {
         Err(e) => return Err(e).with_context(|| format!("resolve {}", path.display())),
     };
     let path = resolved.as_path();
+    // What a check of this database left when it was stopped part way goes first.
+    Scratch::sweep(path, extra);
     let [wal, _shm, journal] = side_files(path);
     let (wal_len, journal_len) = (side_len(&wal)?, side_len(&journal)?);
     if wal_len == Some(u64::MAX) || journal_len == Some(u64::MAX) {
@@ -279,6 +281,28 @@ struct Scratch {
 }
 
 impl Scratch {
+    /// Removes the private directories a check of the database at `db` left in its workspaces
+    /// when the process was stopped part way (a crash, a kill): `Drop` never ran, and the system's
+    /// temporary directory or a backup's output directory is not cleaned at start. Only this
+    /// database's ([`scratch_prefix`]), and safely: every check runs under the data directory's
+    /// lock, so no other check of it can be using them.
+    fn sweep(db: &Path, extra: &[PathBuf]) {
+        let prefix = scratch_prefix(db);
+        for base in Self::workspaces(db, extra) {
+            let Ok(entries) = std::fs::read_dir(&base) else {
+                continue;
+            };
+            for e in entries.flatten() {
+                if e.file_name().to_str().is_some_and(|n| n.starts_with(&prefix))
+                    && e.file_type().is_ok_and(|t| t.is_dir())
+                {
+                    #[expect(clippy::let_underscore_must_use, reason = "best-effort scratch cleanup")]
+                    let _ = std::fs::remove_dir_all(e.path());
+                }
+            }
+        }
+    }
+
     /// Where stand-ins of the database at `db` may go, in order: `tmp/` beside it when it is a
     /// directory, the system's temporary directory, then `extra`.
     fn workspaces(db: &Path, extra: &[PathBuf]) -> Vec<PathBuf> {
@@ -304,7 +328,7 @@ impl Scratch {
         journal: Option<&Path>,
     ) -> Result<Self> {
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-        let dir = base.join(format!(".db-check-{}", crate::util::random_hex(8)));
+        let dir = base.join(format!("{}{}", scratch_prefix(db), crate::util::random_hex(8)));
         std::fs::DirBuilder::new()
             .mode(0o700)
             .create(&dir)
@@ -346,6 +370,15 @@ impl Drop for Scratch {
         #[expect(clippy::let_underscore_must_use, reason = "best-effort scratch cleanup")]
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// The name every private directory of a check of the database at `db` starts with: a hash of
+/// its (resolved) path, so a check removes what an interrupted check of the same database left
+/// ([`Scratch::sweep`]) and never another's.
+pub(crate) fn scratch_prefix(db: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let hash = blake3::hash(db.as_os_str().as_bytes());
+    format!(".db-check-{}-", &hash.to_hex()[..16])
 }
 
 /// Fails the preparation of stand-ins in one workspace, after its directory is made (tests).

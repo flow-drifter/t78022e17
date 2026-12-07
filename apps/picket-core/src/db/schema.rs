@@ -3575,4 +3575,36 @@ mod tests {
             "its stand-ins are removed"
         );
     }
+
+    /// CodeRabbit review: the private directories an interrupted check left (its process killed
+    /// before `Drop`) are removed by the next check of the same database, in every workspace,
+    /// the system's temporary directory and a backup's output directory included; another
+    /// database's are left alone.
+    #[test]
+    fn an_interrupted_checks_private_directories_are_removed_by_the_next() {
+        let d = tempfile::tempdir().unwrap();
+        let (core, _) = fresh(d.path());
+        let tmp = d.path().join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let resolved = std::fs::canonicalize(&core.path).unwrap();
+        let prefix = evidence::scratch_prefix(&resolved);
+        let mut left = Vec::new();
+        for base in [tmp.clone(), std::env::temp_dir(), out.path().to_path_buf()] {
+            let stale = base.join(format!("{prefix}0123456789abcdef"));
+            std::fs::create_dir(&stale).unwrap();
+            std::fs::write(stale.join("db"), b"private pages").unwrap();
+            left.push(stale);
+        }
+        let other = out.path().join(format!(
+            "{}0123456789abcdef",
+            evidence::scratch_prefix(Path::new("/elsewhere/core.db"))
+        ));
+        std::fs::create_dir(&other).unwrap();
+        evidence::committed_using(&core.path, &[out.path().to_path_buf()]).unwrap();
+        for stale in &left {
+            assert!(!stale.try_exists().unwrap(), "{} removed", stale.display());
+        }
+        assert!(other.try_exists().unwrap(), "another database's is left alone");
+    }
 }
