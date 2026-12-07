@@ -931,6 +931,9 @@ pub struct FwClient {
     fast_up: AtomicBool,
     /// The fast queue refused ops since a reconcile was last asked for on their account.
     dropped: AtomicBool,
+    /// A fast-path failure or unsettled deferred replay needs a rate-limited reconcile pass once
+    /// the fast queue drains (without falsely signaling queue-drain capacity recovery).
+    fast_reconcile_needed: AtomicBool,
     seed_done: Notify,
     /// A replay of the stored allows is due ([`Self::request_replay`]), and its wake-up.
     replay_due: AtomicBool,
@@ -1171,6 +1174,7 @@ impl FwClient {
             fast_hello: AtomicBool::new(false),
             fast_up: AtomicBool::new(false),
             dropped: AtomicBool::new(false),
+            fast_reconcile_needed: AtomicBool::new(false),
             seed_done: Notify::new(),
             replay_due: AtomicBool::new(false),
             replay_ready: Notify::new(),
@@ -1759,18 +1763,18 @@ impl FwClient {
         if kind == OpKind::Delete {
             if reason != error_code::NO_SET {
                 self.note_unseeded_revocation(set);
-                self.dropped.store(true, Relaxed);
+                self.fast_reconcile_needed.store(true, Relaxed);
             }
             return;
         }
         if is_definite_ensure_refusal(reason) {
             if reason == error_code::BUSY && !has_record {
-                self.dropped.store(true, Relaxed);
+                self.fast_reconcile_needed.store(true, Relaxed);
             }
             return;
         }
         self.note_unseeded_revocation(set);
-        self.dropped.store(true, Relaxed);
+        self.fast_reconcile_needed.store(true, Relaxed);
     }
 
     fn finish_op_tracking(&self, set: SetId, pending: Option<FastOpToken>, had_flight: bool) {
@@ -4345,7 +4349,7 @@ impl FwClient {
             self.clear_deferred_replay_key(key);
         } else if was_deferred_replay {
             self.note_deferred_replay_pending(key);
-            self.dropped.store(true, Relaxed);
+            self.fast_reconcile_needed.store(true, Relaxed);
         }
     }
 
@@ -5275,15 +5279,24 @@ impl FwClient {
                 let first = match held.pop_front().or_else(|| rx.try_recv().ok()) {
                     Some(o) => o,
                     None => {
-                        // The queue has drained: what it refused while full is compared now,
-                        // or once the last such reconcile is `drop_reconcile_every` old.
+                        // The queue has drained: what it refused while full (or fast failures
+                        // needing reconcile) is compared now, or once the last such reconcile is
+                        // `drop_reconcile_every` old. Only genuine queue-drop drains wake
+                        // helper-deferred bypass retries.
                         let due = drop_reconcile.map(|at| at + self.tuning.drop_reconcile_every);
-                        let wait = self.dropped.load(Relaxed)
-                            && due.is_some_and(|d| d > tokio::time::Instant::now());
-                        if !wait && self.dropped.swap(false, Relaxed) {
-                            drop_reconcile = Some(tokio::time::Instant::now());
-                            self.reconcile_soon();
-                            self.bump_helper_ready();
+                        let need_reconcile =
+                            self.dropped.load(Relaxed) || self.fast_reconcile_needed.load(Relaxed);
+                        let wait = need_reconcile && due.is_some_and(|d| d > tokio::time::Instant::now());
+                        if !wait && need_reconcile {
+                            let queue_dropped = self.dropped.swap(false, Relaxed);
+                            let fast_failed = self.fast_reconcile_needed.swap(false, Relaxed);
+                            if queue_dropped || fast_failed {
+                                drop_reconcile = Some(tokio::time::Instant::now());
+                                self.reconcile_soon();
+                            }
+                            if queue_dropped {
+                                self.bump_helper_ready();
+                            }
                         }
                         let later = async {
                             match due {
