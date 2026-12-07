@@ -231,11 +231,9 @@ fn recovered(path: &Path, main_len: u64, wal: Option<&Path>, journal: Option<&Pa
                 )));
             }
             Err(e) => {
-                last = Some(anyhow::Error::from(e).context(format!(
-                    "recover a copy of {} in {}",
-                    path.display(),
-                    base.display()
-                )));
+                let failed: Result<()> = Err(e)
+                    .with_context(|| format!("recover a copy of {} in {}", path.display(), base.display()));
+                last = failed.err();
             }
         }
     }
