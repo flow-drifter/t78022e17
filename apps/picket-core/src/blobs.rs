@@ -1115,24 +1115,44 @@ fn list_blob_files(root: &Path) -> Vec<(String, PathBuf)> {
 
 fn unnamed_files(c: &rusqlite::Connection, files: Vec<(String, PathBuf)>) -> Result<Vec<PathBuf>> {
     // Preserve any blob still registered in `blobs` OR still referenced by live feed recovery
-    // tables (`manual_files`, `feed_runs`, `feed_imports`): if a `blobs` registry row went missing
+    // tables (`feed_runs`, `manual_files`, `feed_imports`): if a `blobs` registry row went missing
     // before an interrupted repair/restart, keeping its referenced bytes lets startup rebuild
     // recover the feed's rules instead of sweeping the recovery source away, while truly
     // unreferenced orphan placements (and expired runs whose `feed_runs.blob` retention nulled)
     // are still deleted cleanly.
-    let mut statement = c.prepare_cached(
-        "SELECT 1 FROM blobs WHERE blake3 = ?1
-         UNION ALL
-         SELECT 1 FROM manual_files WHERE blob = ?1
-         UNION ALL
-         SELECT 1 FROM feed_runs WHERE blob = ?1
-         UNION ALL
-         SELECT 1 FROM feed_imports WHERE blob = ?1
-         LIMIT 1",
-    )?;
+    //
+    // Fast indexed checks (`blobs` PK and `feed_runs_blob`) run first; `manual_files` and
+    // `feed_imports` have no `blob` index, so their distinct blob ids are lazily loaded at most
+    // once per call (never once per orphan) into a HashSet only if a file misses both indexes.
+    let mut in_blobs = c.prepare_cached("SELECT 1 FROM blobs WHERE blake3 = ?1 LIMIT 1")?;
+    let mut in_feed_runs = c.prepare_cached("SELECT 1 FROM feed_runs WHERE blob = ?1 LIMIT 1")?;
+    let mut extra_refs: Option<std::collections::HashSet<String>> = None;
     let mut unnamed = Vec::new();
     for (b3, path) in files {
-        if !statement.exists([b3])? {
+        if in_blobs.exists([b3.as_str()])? {
+            continue;
+        }
+        if in_feed_runs.exists([b3.as_str()])? {
+            continue;
+        }
+        let extra = match &mut extra_refs {
+            Some(set) => set,
+            None => {
+                let mut set = std::collections::HashSet::new();
+                for sql in [
+                    "SELECT DISTINCT blob FROM manual_files WHERE blob IS NOT NULL",
+                    "SELECT DISTINCT blob FROM feed_imports WHERE blob IS NOT NULL",
+                ] {
+                    let mut st = c.prepare_cached(sql)?;
+                    let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+                    for row in rows {
+                        set.insert(row?);
+                    }
+                }
+                extra_refs.insert(set)
+            }
+        };
+        if !extra.contains(b3.as_str()) {
             unnamed.push(path);
         }
     }
@@ -2391,20 +2411,36 @@ mod staging_tests {
             orphan_paths.push(gz);
         }
 
-        // Also place a referenced recovery blob whose `blobs` row is missing (named only by
-        // `manual_files` / `feed_runs`), simulating EIO after repair rename before restart:
-        // startup sweep must preserve it while still deleting all 64 unreferenced novel orphans.
+        // Also place referenced recovery blobs whose `blobs` rows are missing (named only by
+        // `manual_files`, `feed_runs`, and `feed_imports`), simulating EIO after repair rename
+        // before restart: startup sweep must preserve all three while deleting all 64 orphans
+        // without per-orphan scans of `manual_files` or `feed_imports`.
         let recovery = b"||keep-referenced-recovery.example^\n";
         let recovery_b3 = picket_api::ids::object_id(recovery);
         let recovery_gz = super::gz_path(d.path(), &recovery_b3).unwrap();
+        let run_recovery = b"||keep-run-referenced.example^\n";
+        let run_recovery_b3 = picket_api::ids::object_id(run_recovery);
+        let run_recovery_gz = super::gz_path(d.path(), &run_recovery_b3).unwrap();
+        let import_recovery = b"||keep-import-referenced.example^\n";
+        let import_recovery_b3 = picket_api::ids::object_id(import_recovery);
+        let import_recovery_gz = super::gz_path(d.path(), &import_recovery_b3).unwrap();
         {
-            let mut f = stage(recovery);
-            let plan = super::prepare_staged_text(d.path(), &mut f).unwrap();
-            let _fail = super::fsync_hook::ScopedFail::new(d.path().join(super::BLOBS_DIR));
-            assert!(super::adopt_prepared_staged(d.path(), &mut f, plan).is_err());
-            assert!(recovery_gz.exists());
+            for (bytes, gz) in [
+                (recovery.as_slice(), &recovery_gz),
+                (run_recovery.as_slice(), &run_recovery_gz),
+                (import_recovery.as_slice(), &import_recovery_gz),
+            ] {
+                let mut f = stage(bytes);
+                let plan = super::prepare_staged_text(d.path(), &mut f).unwrap();
+                let _fail = super::fsync_hook::ScopedFail::new(d.path().join(super::BLOBS_DIR));
+                assert!(super::adopt_prepared_staged(d.path(), &mut f, plan).is_err());
+                assert!(gz.exists());
+            }
             let b = recovery_b3.clone();
             let v = picket_api::ids::short_id(&b).to_string();
+            let rb = run_recovery_b3.clone();
+            let rv = picket_api::ids::short_id(&rb).to_string();
+            let ib = import_recovery_b3.clone();
             db.write(move |c| {
                 let tx = c.transaction()?;
                 tx.execute(
@@ -2417,6 +2453,16 @@ mod staging_tests {
                      VALUES ('m-rec', ?1, ?2, '2026-11-24T12:00:00Z')",
                     rusqlite::params![b, v],
                 )?;
+                tx.execute(
+                    "INSERT INTO feed_runs(id, feed_id, version, blob, status, kind)
+                     VALUES (1, 'm-rec', ?1, ?2, 'accepted', 'save')",
+                    rusqlite::params![rv, rb],
+                )?;
+                tx.execute(
+                    "INSERT INTO feed_imports(id, feed_id, blob, source_gen, params_json, at)
+                     VALUES (1, 'm-rec', ?1, NULL, '{}', '2026-11-24T12:00:00Z')",
+                    rusqlite::params![ib],
+                )?;
                 tx.commit()?;
                 Ok::<_, anyhow::Error>(())
             })
@@ -2425,7 +2471,7 @@ mod staging_tests {
         }
 
         // Actual startup sweep removes all 64 orphan files while keeping both the registered
-        // healthy blob and the live-referenced recovery blob whose `blobs` row is missing.
+        // healthy blob and all live-referenced recovery blobs whose `blobs` rows are missing.
         let removed = super::sweep_unregistered(&db, d.path()).await.unwrap();
         assert_eq!(removed, 64);
         for p in &orphan_paths {
@@ -2434,7 +2480,15 @@ mod staging_tests {
         assert!(super::gz_path(d.path(), &healthy_b3).unwrap().exists());
         assert!(
             recovery_gz.exists(),
-            "referenced recovery blob must survive startup sweep even with missing blobs row"
+            "manual_files recovery blob must survive startup sweep even with missing blobs row"
+        );
+        assert!(
+            run_recovery_gz.exists(),
+            "feed_runs recovery blob must survive startup sweep even with missing blobs row"
+        );
+        assert!(
+            import_recovery_gz.exists(),
+            "feed_imports recovery blob must survive startup sweep even with missing blobs row"
         );
         assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
 
@@ -2458,5 +2512,7 @@ mod staging_tests {
         assert!(!extra_gz.exists());
         assert!(super::gz_path(d.path(), &healthy_b3).unwrap().exists());
         assert!(recovery_gz.exists());
+        assert!(run_recovery_gz.exists());
+        assert!(import_recovery_gz.exists());
     }
 }

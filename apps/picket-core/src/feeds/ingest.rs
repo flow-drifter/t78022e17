@@ -1660,6 +1660,17 @@ impl IngestJob {
             .and_then(|r| r.parse.as_ref())
             .and_then(|p| p.misp_type.clone());
         run.params.replay_from = latest.as_ref().and_then(RunRow::replay_from);
+        if let Some(prev_omitted) = latest
+            .as_ref()
+            .and_then(|r| r.params.as_ref())
+            .map(|p| &p.omitted_replays)
+            .filter(|s| !s.is_empty())
+        {
+            run.params.omitted_replays = prev_omitted.clone();
+            if let Some(blob) = &run.blob {
+                run.params.omitted_replays.remove(blob);
+            }
+        }
         if matches!(self.work, Work::Import { .. }) {
             if live_open > 0 {
                 run.params.mixed_hostname_policies = latest
@@ -1674,6 +1685,11 @@ impl IngestJob {
         let replace_all = replaces(latest.as_ref(), &run.params, run.parse.misp_type.as_deref());
         if replace_all {
             run.params.replay_from = Some(u64::try_from(run.run_id)?);
+            run.params.omitted_replays.clear();
+        } else if !run.params.has_aggregate_mode() {
+            // A full listing where every rule type is in Replace mode supersedes all prior
+            // listings, so previously omitted earlier sources no longer affect effective rules.
+            run.params.omitted_replays.clear();
         }
         Ok(Listing::Full { replace_all })
     }
@@ -1817,6 +1833,15 @@ impl IngestJob {
         let parse_json = serde_json::to_string(&parse)?;
         let policy_json = serde_json::to_string(&run.policy_counts)?;
         let blob = run.blob.clone();
+        let remaining_omitted = if applied {
+            run.params.omitted_replays.clone()
+        } else {
+            run.prev_params
+                .as_ref()
+                .map(|p| p.omitted_replays.clone())
+                .unwrap_or_default()
+        };
+        let known_readable_omitted = (!applied).then(|| blob.clone()).flatten();
         let feed_name = run.def.name.clone();
         let alerts = state.alerts.clone();
         let is_download_feed = !run.manual;
@@ -2131,6 +2156,19 @@ impl IngestJob {
             })
             .await?;
         self.guard.finished();
+        if !remaining_omitted.is_empty() {
+            let feed_q = self.feed.clone();
+            if let Ok(active) = state
+                .db
+                .read(move |c| Ok::<_, anyhow::Error>(store::active_omitted_replays(c, &feed_q)?))
+                .await
+                && super::any_omitted_blob_readable(&state, &active, known_readable_omitted.as_deref())
+                    .await
+                    .unwrap_or(false)
+            {
+                state.feeds.wake_omitted_replay_rebuild(&state, &self.feed);
+            }
+        }
         if let Some(v) = state.entries.registry().view(dir).filter(|_| applied) {
             super::maintain::after_publish(&state, &v);
         }
@@ -2463,6 +2501,7 @@ mod tests {
             mixed_hostname_policies: false,
             mixed_format_settings: false,
             replay_from: None,
+            omitted_replays: std::collections::BTreeSet::new(),
             format: FeedFormat::MispWarninglist,
             domains_as: None,
             modes: Modes::default(),

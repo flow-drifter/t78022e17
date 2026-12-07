@@ -2,6 +2,8 @@
 //! `feed_provider_checks`, `feed_checks`, `feed_changes`, rate-limit pauses. Plain functions over a
 //! connection or a transaction, so the callers decide what commits together.
 
+use std::collections::BTreeSet;
+
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
@@ -925,41 +927,46 @@ pub fn newest_with_blob(c: &Connection, feed: &str) -> rusqlite::Result<Option<R
     )
 }
 
-/// True when `feed`'s newest source run with a blob was followed by an accepted `rebuild` run
-/// that did not replay that source listing (for example because the blob was missing on disk or
-/// unreadable invalid gzip at rebuild time). Once the source bytes are restored, manual and
-/// provider callers use this so the skipped source replays instead of leaving an empty or stale
-/// rebuilt store permanently treated as up to date.
-pub fn latest_source_skipped_by_rebuild(c: &Connection, feed: &str) -> rusqlite::Result<bool> {
-    let Some(newest) = newest_with_blob(c, feed)? else {
-        return Ok(false);
-    };
-    if newest.status != Some(RunStatus::Accepted) {
-        return Ok(false);
-    }
-    let latest_rebuild: Option<Option<String>> = c
-        .query_row(
-            "SELECT parse_json FROM feed_runs
-             WHERE feed_id = ?1 AND status = 'accepted' AND kind = 'rebuild' AND id > ?2
-             ORDER BY id DESC LIMIT 1",
-            params![feed, newest.id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let Some(parse_json) = latest_rebuild else {
-        return Ok(false);
-    };
-    let Some(parse) = parse_json
-        .as_deref()
-        .and_then(|j| serde_json::from_str::<super::types::ParseSummary>(j).ok())
+/// Omitted replay digests recorded on `feed`'s latest accepted run that are still referenced by
+/// an accepted `feed_runs` row of `feed` (so retention-released blobs never trigger spurious
+/// rebuilds even if another feed later stores identical bytes).
+pub fn active_omitted_replays(c: &Connection, feed: &str) -> rusqlite::Result<BTreeSet<String>> {
+    let Some(omitted) = latest_applied(c, feed)?
+        .and_then(|r| r.params)
+        .map(|p| p.omitted_replays)
+        .filter(|s| !s.is_empty())
     else {
-        return Ok(false);
+        return Ok(BTreeSet::new());
     };
-    let Some(rebuild) = parse.rebuild else {
-        return Ok(false);
-    };
-    let newest_had_entries = newest.parse.as_ref().is_some_and(|p| p.kept > 0);
-    Ok(rebuild.downloads == 0 || (parse.kept == 0 && (rebuild.entries_before > 0 || newest_had_entries)))
+    let mut st = c.prepare_cached(
+        "SELECT 1 FROM feed_runs
+         WHERE feed_id = ?1 AND status = 'accepted' AND blob = ?2
+         LIMIT 1",
+    )?;
+    let mut active = BTreeSet::new();
+    for b3 in omitted {
+        if st.exists(params![feed, &b3])? {
+            active.insert(b3);
+        }
+    }
+    Ok(active)
+}
+
+/// Live feeds whose latest accepted run still records omitted replay digests that remain
+/// referenced by accepted `feed_runs` rows.
+pub fn feeds_with_active_omitted_replays(
+    c: &Connection,
+) -> rusqlite::Result<Vec<(String, BTreeSet<String>)>> {
+    let mut st = c.prepare("SELECT id FROM feeds ORDER BY id")?;
+    let ids: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let mut out = Vec::new();
+    for id in ids {
+        let omitted = active_omitted_replays(c, &id)?;
+        if !omitted.is_empty() {
+            out.push((id, omitted));
+        }
+    }
+    Ok(out)
 }
 
 /// The latest applied source run with a blob (what a re-ingest reads: a download's or a save's

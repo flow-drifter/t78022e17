@@ -199,8 +199,8 @@ pub(crate) struct FeedBefore {
     pub st: FeedState,
     pub newest_download: Option<RunRow>,
     pub newest_blob: Option<String>,
-    /// True when an accepted `rebuild` after `newest_blob` skipped replaying the newest source.
-    pub skipped_by_rebuild: bool,
+    /// Omitted replay digests recorded on the latest accepted run that remain retained.
+    pub omitted_replays: BTreeSet<String>,
     pub mean_unchanged_bytes: Option<f64>,
     pub source: Option<store::StoredSource>,
 }
@@ -209,7 +209,7 @@ pub(crate) fn load_feed_before(c: &rusqlite::Connection, f: &str) -> Result<Feed
     let st = store::load_state(c, f)?;
     let newest_download = store::newest_download(c, f)?;
     let newest_blob = store::newest_with_blob(c, f)?.and_then(|r| r.blob);
-    let skipped_by_rebuild = store::latest_source_skipped_by_rebuild(c, f)?;
+    let omitted_replays = store::active_omitted_replays(c, f)?;
     let since = crate::util::ts(&(Timestamp::now() - jiff::SignedDuration::from_hours(24 * 7)));
     let mean_unchanged_bytes: Option<f64> = c.query_row(
         "SELECT avg(bytes) FROM feed_checks WHERE feed_id = ?1 AND ok = 1 AND changed = 0 AND t >= ?2 AND method <> 'bootstrap'",
@@ -221,7 +221,7 @@ pub(crate) fn load_feed_before(c: &rusqlite::Connection, f: &str) -> Result<Feed
         st,
         newest_download,
         newest_blob,
-        skipped_by_rebuild,
+        omitted_replays,
         mean_unchanged_bytes,
         source,
     })
@@ -1134,58 +1134,39 @@ async fn finish_feeds(
                 bytes,
                 method,
             }) => {
-                if before.skipped_by_rebuild
-                    && let Some(file) = file
-                {
-                    let c = ChangedFile {
-                        updated_at: before.st.last.as_ref().map_or(now_done, |l| l.updated_at),
-                        version: before
-                            .st
-                            .last
-                            .as_ref()
-                            .map(|l| l.version.clone())
-                            .unwrap_or_else(|| picket_api::ids::short_id(file.blake3()).to_string()),
-                        state: new_state
-                            .or_else(|| before.st.last.as_ref().map(|l| l.state.clone()))
-                            .unwrap_or_else(|| json!({})),
-                        change_times: observed,
-                        file,
-                        bytes,
-                        method,
-                    };
-                    match on_changed(&fc, c).await {
-                        Ok(submitted) => submitted,
-                        Err(e) => {
-                            on_failure(&fc, CheckError::Failed(e), suppress_down).await?;
-                            false
+                let repair_err = if let Some(file) = file {
+                    repair_retained_blob(&fc, file).await.err()
+                } else if !before.omitted_replays.is_empty() {
+                    match super::any_omitted_blob_readable(state, &before.omitted_replays, None).await {
+                        Ok(true) => {
+                            state.feeds.wake_omitted_replay_rebuild(state, fc.feed());
+                            None
                         }
+                        Ok(false) => None,
+                        Err(e) => Some(e),
                     }
                 } else {
-                    let repair_err = if let Some(file) = file {
-                        repair_retained_blob(&fc, file).await.err()
-                    } else {
-                        None
+                    None
+                };
+                if let Some(e) = repair_err {
+                    on_failure(&fc, CheckError::Failed(e), suppress_down).await?;
+                    false
+                } else {
+                    let times = checked_times(&observed, before.st.last_ok_at, now_done);
+                    let new_last = match (&before.st.last, new_state) {
+                        (Some(l), Some(s)) => Some(LastRun {
+                            state: s,
+                            ..l.clone()
+                        }),
+                        _ => None,
                     };
-                    if let Some(e) = repair_err {
-                        on_failure(&fc, CheckError::Failed(e), suppress_down).await?;
-                        false
-                    } else {
-                        let times = checked_times(&observed, before.st.last_ok_at, now_done);
-                        let new_last = match (&before.st.last, new_state) {
-                            (Some(l), Some(s)) => Some(LastRun {
-                                state: s,
-                                ..l.clone()
-                            }),
-                            _ => None,
-                        };
-                        // The module says the source still serves `last`'s version.
-                        let seen = Seen {
-                            blob: None,
-                            version: before.st.last.as_ref().map(|l| l.version.clone()),
-                            full: crate::modules::download::is_full_download(method),
-                        };
-                        on_unchanged(&fc, bytes, method, times, new_last, seen).await?
-                    }
+                    // The module says the source still serves `last`'s version.
+                    let seen = Seen {
+                        blob: None,
+                        version: before.st.last.as_ref().map(|l| l.version.clone()),
+                        full: crate::modules::download::is_full_download(method),
+                    };
+                    on_unchanged(&fc, bytes, method, times, new_last, seen).await?
                 }
             }
             Ok(CheckOutcome::Changed {
@@ -1688,24 +1669,43 @@ async fn repair_retained_blob(fc: &FeedCtx<'_>, file: StagedFile) -> Result<bool
         |_| {},
     )
     .await?;
+    let mut woke_omitted = false;
+    if outcome == RepairOutcome::Repaired || !fc.before.omitted_replays.is_empty() {
+        let f = fc.feed().to_string();
+        let active_omitted = state
+            .db
+            .read(move |c| Ok::<_, anyhow::Error>(store::active_omitted_replays(c, &f)?))
+            .await?;
+        let known_readable = (outcome == RepairOutcome::Repaired).then_some(b3.as_str());
+        if super::any_omitted_blob_readable(state, &active_omitted, known_readable).await? {
+            tracing::warn!(
+                feed = %fc.feed(),
+                blob = %b3,
+                "restored an omitted retained replay source; scheduling rebuild"
+            );
+            state.feeds.wake_omitted_replay_rebuild(state, fc.feed());
+            woke_omitted = true;
+        }
+    }
     if outcome == RepairOutcome::Repaired {
         tracing::warn!(
             feed = %fc.feed(),
             blob = %b3,
             "repaired a damaged or unregistered retained feed blob from a fresh download"
         );
-        state.feeds.wake_after_blob_repair(state, fc.feed(), false);
+        if !woke_omitted {
+            state.feeds.wake_after_blob_repair(state, fc.feed(), false);
+        }
         return Ok(true);
     }
-    Ok(false)
+    Ok(woke_omitted)
 }
 
 async fn on_changed(fc: &FeedCtx<'_>, c: ChangedFile) -> Result<bool> {
     let state = fc.state;
     let feed = fc.feed().to_string();
     let now = fc.now;
-    let identical =
-        fc.before.newest_blob.as_deref() == Some(c.file.blake3()) && !fc.before.skipped_by_rebuild;
+    let identical = fc.before.newest_blob.as_deref() == Some(c.file.blake3());
     let times = change_times_of(fc.before, &c, now);
     let new_last = LastRun {
         updated_at: c.updated_at,
@@ -3637,12 +3637,111 @@ mod repair_tests {
         assert!(!repairs.has_pending_blob_repair_for("f1", &b1));
         assert!(repairs.has_pending_blob_repair_for("f1", &b2));
 
-        // Explicit bound: >32 distinct digests for one feed never exceed the per-feed cap.
-        for i in 0..64usize {
-            let synthetic = picket_api::ids::object_id(format!("cap-{i}").as_bytes());
-            repairs.note_pending_blob_repair("f1", Some(sgen), &synthetic);
+        // Actual retention without arbitrary 32-slot FIFO eviction: 65 still-retained digests in
+        // one generation (64 `raw_downloads_previous` + current head) all fail sync and ALL 65
+        // keep their pending obligations (including #0, #32, and #64) while an independent feed
+        // `f2` owns its obligations separately.
+        let mut retained_65: Vec<(Vec<u8>, String)> = Vec::with_capacity(65);
+        for i in 0..65usize {
+            let text = format!("retained-slot-{i}.example\n").into_bytes();
+            let run_id = 100 + i as i64;
+            let data_dir = dir.path().to_path_buf();
+            let text_w = text.clone();
+            let b = db
+                .write(move |c| {
+                    let tx = c.transaction()?;
+                    let b = blobs::put(&tx, &data_dir, blobs::kind::DOWNLOAD, &text_w)?;
+                    tx.execute(
+                        "INSERT INTO feed_runs(id, feed_id, blob, status, kind, downloaded_at)
+                         VALUES (?1, 'f1', ?2, 'accepted', 'download', '2026-11-26T12:00:00Z')",
+                        rusqlite::params![run_id, &b],
+                    )?;
+                    tx.commit()?;
+                    Ok::<_, anyhow::Error>(b)
+                })
+                .await
+                .unwrap();
+            let gz = blobs::gz_path(dir.path(), &b).unwrap();
+            std::fs::write(&gz, b"corrupt-slot").unwrap();
+            let _fail = fsync_hook::ScopedFail::new(blobs_dir.clone());
+            assert!(
+                repair_retained_blob_inner(
+                    &db,
+                    dir.path(),
+                    &repairs,
+                    "f1",
+                    Some(sgen),
+                    stage_bytes(&staging, &text),
+                    |_| {},
+                )
+                .await
+                .is_err()
+            );
+            retained_65.push((text, b));
         }
-        assert_eq!(repairs.pending_blob_repair_count(), 32);
+        // f2 also tracks digest #0 independently.
+        let shared_b0 = retained_65[0].1.clone();
+        let sgen2 = db
+            .write({
+                let sb = shared_b0.clone();
+                move |c| {
+                    let tx = c.transaction()?;
+                    let sgen2 = seed_provider_feed(&tx, "f2", &sb);
+                    tx.commit()?;
+                    Ok::<_, anyhow::Error>(sgen2)
+                }
+            })
+            .await
+            .unwrap();
+        feeds.insert_test_feed(test_provider_feed_def("f2"));
+        repairs.note_pending_blob_repair("f2", Some(sgen2), &shared_b0);
+        // Every one of the 65 retained digests for f1 (plus b2) is preserved — no 32-slot FIFO eviction.
+        for (_, b) in &retained_65 {
+            assert!(
+                repairs.has_pending_blob_repair_for("f1", b),
+                "retained digest {b} must not be evicted"
+            );
+        }
+        // Retrying slot #0 (first/oldest), #32 (33rd), and #64 (65th) all return Repaired on f1,
+        // without disturbing f2's independent ownership of slot #0.
+        for idx in [0usize, 32, 64] {
+            let (text, b) = &retained_65[idx];
+            assert_eq!(
+                repair_retained_blob_inner(
+                    &db,
+                    dir.path(),
+                    &repairs,
+                    "f1",
+                    Some(sgen),
+                    stage_bytes(&staging, text),
+                    |_| {},
+                )
+                .await
+                .unwrap(),
+                RepairOutcome::Repaired,
+                "retained slot #{idx} must wake after EIO clears"
+            );
+            assert!(!repairs.has_pending_blob_repair_for("f1", b));
+        }
+        assert!(
+            repairs.has_pending_blob_repair_for("f2", &shared_b0),
+            "discharging f1's obligation must not touch f2's independent ownership"
+        );
+        assert_eq!(
+            repair_retained_blob_inner(
+                &db,
+                dir.path(),
+                &repairs,
+                "f2",
+                Some(sgen2),
+                stage_bytes(&staging, &retained_65[0].0),
+                |_| {},
+            )
+            .await
+            .unwrap(),
+            RepairOutcome::Repaired
+        );
+        assert!(!repairs.has_pending_blob_repair("f2"));
         repairs.clear_pending_blob_repair("f1");
         assert_eq!(repairs.pending_blob_repair_count(), 0);
     }

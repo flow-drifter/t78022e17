@@ -85,13 +85,12 @@ impl FeedRetention {
     }
 }
 
-/// Takes the download from the runs that no longer keep theirs (module docs): `?1` the start of
-/// `retention.raw_downloads`, `?2` the recorded run ids as a JSON array, `?3`
-/// `retention.raw_downloads_previous`, `?4` the most rows of one step. A run that names the
-/// head download's bytes keeps naming them: that costs nothing.
-const RELEASE_DOWNLOADS: &str = "
-UPDATE feed_runs SET blob = NULL WHERE id IN (
-  SELECT r.id FROM feed_runs r
+/// Shared `FROM ... WHERE ... LIMIT ?4` clause of [`RELEASE_DOWNLOADS`] so retention can either
+/// run the single `UPDATE` directly (when no repair obligations are tracked) or select the exact
+/// released `(id, feed_id, blob)` rows to prune only actually-released tracked obligations.
+macro_rules! release_downloads_where {
+    () => {
+        "FROM feed_runs r
   WHERE r.blob IS NOT NULL
     AND r.status <> 'held'
     AND NOT EXISTS (SELECT 1 FROM feed_runs_open o WHERE o.run_id = r.id)
@@ -111,7 +110,21 @@ UPDATE feed_runs SET blob = NULL WHERE id IN (
                 AND x.blob <> coalesce((SELECT h.blob FROM feed_runs h WHERE h.feed_id = r.feed_id
                     AND h.status = 'accepted' AND h.blob IS NOT NULL AND coalesce(h.kind, 'download') <> 'import'
                     ORDER BY h.id DESC LIMIT 1), '')) >= ?3)))
-  LIMIT ?4)";
+  LIMIT ?4"
+    };
+}
+
+/// Takes the download from the runs that no longer keep theirs (module docs): `?1` the start of
+/// `retention.raw_downloads`, `?2` the recorded run ids as a JSON array, `?3`
+/// `retention.raw_downloads_previous`, `?4` the most rows of one step. A run that names the
+/// head download's bytes keeps naming them: that costs nothing.
+const RELEASE_DOWNLOADS: &str = concat!(
+    "UPDATE feed_runs SET blob = NULL WHERE id IN (SELECT r.id ",
+    release_downloads_where!(),
+    ")"
+);
+
+const SELECT_RELEASE_DOWNLOADS: &str = concat!("SELECT r.id, r.feed_id, r.blob ", release_downloads_where!());
 
 /// What retained bundle versions record, and what each bundle's last build recorded (the run an
 /// incremental build replays from: warn and browser-only bundles publish no version, and any
@@ -199,9 +212,10 @@ impl RetentionHook for FeedRetention {
                 .write(move |c| {
                     let recorded_json = serde_json::to_string(&Recorded::read(c)?.ids())?;
                     let tx = c.transaction()?;
+                    let track_repairs = repairs.as_ref().is_some_and(super::RepairTracker::has_any);
+                    let mut candidates: BTreeSet<(String, Option<i64>, String)> = BTreeSet::new();
                     // Old runs, keeping what is still needed.
-                    let runs_deleted = tx.execute(
-                        "DELETE FROM feed_runs WHERE id IN (
+                    const DELETE_OLD_RUNS_BODY: &str = "DELETE FROM feed_runs WHERE id IN (
                            SELECT r.id FROM feed_runs r
                            WHERE coalesce(r.downloaded_at, r.confirmed_at, r.updated_at, '') < ?1
                              AND r.id <> (SELECT max(id) FROM feed_runs x WHERE x.feed_id = r.feed_id)
@@ -221,17 +235,58 @@ impl RetentionHook for FeedRetention {
                                    WHERE x.feed_id = (SELECT y.feed_id FROM feed_runs y WHERE y.id = p.value)
                                      AND x.id <= p.value AND x.status = 'accepted') AS a
                                  FROM json_each(?3) p) WHERE a IS NOT NULL)
-                           LIMIT ?2)",
-                        params![runs_cut, CHUNK, recorded_json],
-                    )?;
+                           LIMIT ?2)";
+                    let runs_deleted = if track_repairs {
+                        let mut st = tx.prepare(&format!("{DELETE_OLD_RUNS_BODY} RETURNING feed_id, blob"))?;
+                        let rows: Vec<(String, Option<String>)> = st
+                            .query_map(params![runs_cut, CHUNK, recorded_json], |r| {
+                                Ok((r.get(0)?, r.get(1)?))
+                            })?
+                            .collect::<rusqlite::Result<_>>()?;
+                        if let Some(repairs) = &repairs {
+                            for (feed, blob) in &rows {
+                                if let Some(b3) = blob
+                                    && let Some(sgen) = repairs.tracked_gen(feed, b3)
+                                {
+                                    candidates.insert((feed.clone(), sgen, b3.clone()));
+                                }
+                            }
+                        }
+                        rows.len()
+                    } else {
+                        tx.execute(DELETE_OLD_RUNS_BODY, params![runs_cut, CHUNK, recorded_json])?
+                    };
                     // The downloads retained runs no longer keep, then the raw downloads and
                     // manual files nothing names: no run, manual file, import, restore or last
                     // check, nor a row of another kind naming the same bytes (`crate::blobs`
                     // Collection).
-                    let released = tx.execute(
-                        RELEASE_DOWNLOADS,
-                        params![blobs_cut, recorded_json, blobs_previous, CHUNK],
-                    )?;
+                    let released = if track_repairs {
+                        let rows: Vec<(i64, String, String)> = {
+                            let mut st = tx.prepare(SELECT_RELEASE_DOWNLOADS)?;
+                            st.query_map(params![blobs_cut, recorded_json, blobs_previous, CHUNK], |r| {
+                                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                            })?
+                            .collect::<rusqlite::Result<_>>()?
+                        };
+                        if !rows.is_empty() {
+                            let mut upd =
+                                tx.prepare_cached("UPDATE feed_runs SET blob = NULL WHERE id = ?1")?;
+                            for (id, feed, b3) in &rows {
+                                upd.execute([id])?;
+                                if let Some(repairs) = &repairs
+                                    && let Some(sgen) = repairs.tracked_gen(feed, b3)
+                                {
+                                    candidates.insert((feed.clone(), sgen, b3.clone()));
+                                }
+                            }
+                        }
+                        rows.len()
+                    } else {
+                        tx.execute(
+                            RELEASE_DOWNLOADS,
+                            params![blobs_cut, recorded_json, blobs_previous, CHUNK],
+                        )?
+                    };
                     let blobs = crate::blobs::unreferenced(
                         &tx,
                         &[crate::blobs::kind::DOWNLOAD, crate::blobs::kind::MANUAL_FILE],
@@ -270,24 +325,25 @@ impl RetentionHook for FeedRetention {
                                 tx.execute(&format!("DELETE FROM {t} WHERE feed_id = ?1"), [feed])?;
                             }
                         }
+                        if let Some(repairs) = &repairs
+                            && let Some((sgen, digests)) = repairs.tracked_for_feed(feed)
+                        {
+                            for b3 in digests {
+                                candidates.insert((feed.clone(), sgen, b3));
+                            }
+                        }
                     }
-                    let tracked = repairs
-                        .as_ref()
-                        .map(super::RepairTracker::tracked_pairs)
-                        .unwrap_or_default();
                     let mut unretained = Vec::new();
-                    if !tracked.is_empty() {
+                    if !candidates.is_empty() {
                         let mut still_retained = tx.prepare_cached(
                             "SELECT 1 FROM feed_runs WHERE feed_id = ?1 AND blob = ?2
                              UNION ALL
                              SELECT 1 FROM manual_files WHERE feed_id = ?1 AND blob = ?2
                              LIMIT 1",
                         )?;
-                        for (feed, digests) in tracked {
-                            for b3 in digests {
-                                if !still_retained.exists(params![&feed, &b3])? {
-                                    unretained.push((feed.clone(), b3));
-                                }
+                        for (feed, sgen, b3) in candidates {
+                            if !still_retained.exists(params![&feed, &b3])? {
+                                unretained.push((feed, sgen, b3));
                             }
                         }
                     }

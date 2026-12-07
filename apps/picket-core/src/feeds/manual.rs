@@ -269,14 +269,13 @@ async fn run_inner(state: &SharedState, feed: &str) -> anyhow::Result<bool> {
         return Ok(false);
     }
     let f = feed.to_string();
-    let (file, newest, sgen, skipped_by_rebuild) = state
+    let (file, newest, sgen) = state
         .db
         .read(move |c| {
             Ok::<_, anyhow::Error>((
                 super::store::manual_file(c, &f)?,
                 super::store::newest_with_blob(c, &f)?.and_then(|r| r.blob),
                 super::store::source_gen(c, &f)?,
-                super::store::latest_source_skipped_by_rebuild(c, &f)?,
             ))
         })
         .await?;
@@ -284,23 +283,8 @@ async fn run_inner(state: &SharedState, feed: &str) -> anyhow::Result<bool> {
         return Ok(false);
     };
     if newest.as_deref() == Some(blob.as_str()) {
-        if !skipped_by_rebuild {
-            // The newest run already read this file (a save identical to it makes no run).
-            return Ok(false);
-        }
-        // A rebuild after the newest run skipped this source (missing or unreadable at rebuild
-        // time). Replay it as soon as verified bytes are back on disk, while staying quiet if the
-        // file is still missing or unreadable.
-        let data_dir = state.data_dir.clone();
-        let b = blob.clone();
-        let (max, _) = caps(state);
-        let readable =
-            tokio::task::spawn_blocking(move || crate::blobs::is_verified_text(&data_dir, &b, max))
-                .await
-                .map_err(|e| anyhow::anyhow!("verifying manual feed blob stopped: {e}"))??;
-        if !readable {
-            return Ok(false);
-        }
+        // The newest run already read this file (a save identical to it makes no run).
+        return Ok(false);
     }
     state.feeds.submit(
         state,
@@ -766,11 +750,10 @@ async fn repair_identical_manual_blob(
                         Err(e) => return Ok::<_, anyhow::Error>(Err(e)),
                     };
                     let registered = crate::blobs::registered_size_matches(conn, &b3_r, size)? == Some(true);
-                    let skipped = super::store::latest_source_skipped_by_rebuild(conn, &f)?;
-                    Ok(Ok((live, registered, skipped)))
+                    Ok(Ok((live, registered)))
                 })
                 .await??;
-            let (live, registered, skipped) = verified;
+            let (live, registered) = verified;
             if registered
                 && let Some((live_b3, version, saved_at)) = live
                 && live_b3 == b3
@@ -795,7 +778,7 @@ async fn repair_identical_manual_blob(
                                 saved_at: Some(crate::util::ts(&saved_at)),
                                 changed: false,
                             },
-                            had_pending || skipped,
+                            had_pending,
                         ));
                     }
                     Err(crate::blobs::AdoptError::Changed) => continue,
@@ -844,12 +827,11 @@ async fn repair_identical_manual_blob(
                         rusqlite::params![b3_w, size],
                     )?;
                 }
-                let skipped = super::store::latest_source_skipped_by_rebuild(&tx, &f)?;
                 tx.commit()?;
                 Ok(Ok(RepairStep::Done(
                     version,
                     saved_at,
-                    damaged_bytes || missing_row || skipped,
+                    damaged_bytes || missing_row,
                 )))
             })
             .await??;
@@ -890,7 +872,8 @@ pub(crate) async fn store_and_check(
     if let Some(c) = &current
         && c.blake3 == file.blake3()
     {
-        let (result, needs_run) = repair_identical_manual_blob(
+        let b3 = c.blake3.clone();
+        let (result, repaired_blob) = repair_identical_manual_blob(
             &state.db,
             &state.data_dir,
             &state.feeds.repair_tracker(),
@@ -900,7 +883,20 @@ pub(crate) async fn store_and_check(
             &guard,
         )
         .await?;
-        if needs_run {
+        let f = feed.to_string();
+        let active_omitted = state
+            .db
+            .read(move |conn| Ok::<_, anyhow::Error>(super::store::active_omitted_replays(conn, &f)?))
+            .await?;
+        let woke_omitted = super::any_omitted_blob_readable(state, &active_omitted, Some(&b3)).await?;
+        if woke_omitted {
+            tracing::warn!(
+                feed = %feed,
+                version = %result.version,
+                "restored an omitted manual replay source; scheduling rebuild"
+            );
+            state.feeds.wake_omitted_replay_rebuild(state, feed);
+        } else if repaired_blob {
             tracing::warn!(
                 feed = %feed,
                 version = %result.version,
@@ -2503,6 +2499,118 @@ mod saved_at_tests {
         assert!(heavy_after.running.is_none());
         assert_eq!(heavy_after.completed, heavy_before.completed);
 
+        // 1b. Post-install_repaired / pre-release window (Defect 3):
+        //     (a) Rebuild starts on damage mark m1, installs healthy view, fresh damage m2 arrives
+        //         AND the damage watcher runs `rebuild::request(&state)` BEFORE `release()`.
+        //         `release()` must immediately launch a new rebuild (never stalling idle for 600s),
+        //         and stay quiet once healthy.
+        {
+            let live_dir = testkit::view(&state, "m-race").unwrap().dir;
+            assert!(
+                state
+                    .entries
+                    .registry()
+                    .mark_damaged(live_dir, "initial rebuild damage")
+            );
+            assert!(state.feeds.begin_test_rebuild(&state, "m-race"));
+            let repaired_view = (*state.entries.registry().live("m-race").unwrap()).clone();
+            state.entries.registry().install_repaired(repaired_view);
+            assert!(!state.entries.registry().live_is_damaged("m-race"));
+
+            // Fresh damage strikes AFTER install_repaired and BEFORE release, and watcher runs.
+            assert!(
+                state
+                    .entries
+                    .registry()
+                    .mark_damaged(live_dir, "fresh damage before release")
+            );
+            assert!(crate::feeds::rebuild::request(&state));
+            let runs_before = run_count(&state, "m-race").await;
+            state.feeds.release(&state, "m-race");
+            wait_until(
+                "post-install_repaired fresh damage with watcher rebuilds immediately",
+                || async {
+                    let st = state.scheduler.heavy.stats();
+                    !state.entries.registry().live_is_damaged("m-race")
+                        && run_count(&state, "m-race").await > runs_before
+                        && !state.feeds.is_busy("m-race")
+                        && st.queued == 0
+                        && st.running.is_none()
+                },
+            )
+            .await;
+            let runs_settled = run_count(&state, "m-race").await;
+            let heavy_settled = state.scheduler.heavy.stats();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert!(!state.feeds.is_busy("m-race"));
+            assert_eq!(run_count(&state, "m-race").await, runs_settled);
+            assert_eq!(state.scheduler.heavy.stats().completed, heavy_settled.completed);
+        }
+
+        //     (b) Same window even if `release()` runs BEFORE the watcher runs `rebuild::request`.
+        {
+            let live_dir = testkit::view(&state, "m-race").unwrap().dir;
+            assert!(
+                state
+                    .entries
+                    .registry()
+                    .mark_damaged(live_dir, "initial rebuild damage b")
+            );
+            assert!(state.feeds.begin_test_rebuild(&state, "m-race"));
+            let repaired_view = (*state.entries.registry().live("m-race").unwrap()).clone();
+            state.entries.registry().install_repaired(repaired_view);
+            assert!(
+                state
+                    .entries
+                    .registry()
+                    .mark_damaged(live_dir, "fresh damage before watcher and release")
+            );
+            let runs_before = run_count(&state, "m-race").await;
+            state.feeds.release(&state, "m-race");
+            wait_until(
+                "post-install_repaired fresh damage before watcher rebuilds immediately",
+                || async {
+                    let st = state.scheduler.heavy.stats();
+                    !state.entries.registry().live_is_damaged("m-race")
+                        && run_count(&state, "m-race").await > runs_before
+                        && !state.feeds.is_busy("m-race")
+                        && st.queued == 0
+                        && st.running.is_none()
+                },
+            )
+            .await;
+        }
+
+        //     (c) Failed rebuild on the SAME damage mark (never called `install_repaired`): even
+        //         if the watcher re-observes the same damage during the rebuild, `release()` must
+        //         NOT spin in a tight rebuild loop — it frees the feed for `RETRY` backoff.
+        {
+            let live_dir = testkit::view(&state, "m-race").unwrap().dir;
+            assert!(
+                state
+                    .entries
+                    .registry()
+                    .mark_damaged(live_dir, "same damage across failed rebuild")
+            );
+            assert!(state.feeds.begin_test_rebuild(&state, "m-race"));
+            assert!(crate::feeds::rebuild::request(&state));
+            let runs_before = run_count(&state, "m-race").await;
+            let heavy_before_fail = state.scheduler.heavy.stats();
+            state.feeds.release(&state, "m-race");
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert!(!state.feeds.is_busy("m-race"));
+            assert!(state.entries.registry().live_is_damaged("m-race"));
+            assert_eq!(run_count(&state, "m-race").await, runs_before);
+            assert_eq!(
+                state.scheduler.heavy.stats().completed,
+                heavy_before_fail.completed
+            );
+            // Restore healthy view before continuing to concurrent race rounds.
+            let repaired_view = (*state.entries.registry().live("m-race").unwrap()).clone();
+            state.entries.registry().install_repaired(repaired_view);
+            assert!(!state.entries.registry().live_is_damaged("m-race"));
+        }
+
         // 2. Concurrent interleaving: race release() against fresh mark_damaged() + want_rebuild()
         //    on two OS threads behind a Barrier across 16 rounds. Every round MUST immediately
         //    rebuild without ever leaving a damaged idle feed stalled for RETRY (600s) or
@@ -2631,5 +2739,456 @@ mod saved_at_tests {
 
         stop.cancel();
         drop(state);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restart_omitted_replays_recover_all_three_sources_and_zero_rule_head_stays_quiet() {
+        use super::{SaveError, file_info, save};
+        use crate::blobs::{self, fsync_hook};
+        use crate::config::{Actor, EntityKind, store::Op};
+        use crate::feeds::{store as feed_store, testkit};
+        use crate::instance::{InitOptions, init};
+        use crate::run::{StartOptions, start_with};
+        use crate::state::SharedState;
+        use std::collections::BTreeSet;
+        use std::path::{Path, PathBuf};
+        use std::time::Duration;
+        use tokio_util::sync::CancellationToken;
+
+        async fn wait_until<F, Fut>(label: &str, mut pred: F)
+        where
+            F: FnMut() -> Fut,
+            Fut: std::future::Future<Output = bool>,
+        {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                if pred().await {
+                    return;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for: {label}"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        async fn run_count(state: &SharedState, feed: &str) -> i64 {
+            let f = feed.to_string();
+            state
+                .db
+                .read(move |c| {
+                    Ok::<_, anyhow::Error>(c.query_row(
+                        "SELECT count(*) FROM feed_runs WHERE feed_id = ?1",
+                        [f],
+                        |r| r.get(0),
+                    )?)
+                })
+                .await
+                .unwrap()
+        }
+
+        async fn newest_run_kind(state: &SharedState, feed: &str) -> Option<String> {
+            let f = feed.to_string();
+            state
+                .db
+                .read(move |c| {
+                    use rusqlite::OptionalExtension;
+                    Ok::<_, anyhow::Error>(
+                        c.query_row(
+                            "SELECT kind FROM feed_runs WHERE feed_id = ?1 ORDER BY id DESC LIMIT 1",
+                            [f],
+                            |r| r.get(0),
+                        )
+                        .optional()?,
+                    )
+                })
+                .await
+                .unwrap()
+        }
+
+        async fn omitted_of(state: &SharedState, feed: &str) -> BTreeSet<String> {
+            let f = feed.to_string();
+            state
+                .db
+                .read(move |c| Ok::<_, anyhow::Error>(feed_store::active_omitted_replays(c, &f)?))
+                .await
+                .unwrap()
+        }
+
+        fn open_keys(state: &SharedState, feed: &str) -> Vec<String> {
+            let mut keys: Vec<String> = testkit::rows(state, feed)
+                .into_iter()
+                .filter(|r| r.is_open())
+                .map(|r| format!("{}:{}", r.rule_type, r.key))
+                .collect();
+            keys.sort();
+            keys
+        }
+
+        fn free_port() -> u16 {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|l| l.local_addr())
+                .map(|a| a.port())
+                .unwrap()
+        }
+
+        async fn start_core(data_dir: &Path) -> (SharedState, CancellationToken) {
+            let stop = CancellationToken::new();
+            let opts = StartOptions {
+                any_port: true,
+                clock_synced: Some(true),
+                disk_watch: false,
+                release_dir: PathBuf::from("/nonexistent/picket-core/edge"),
+                ..Default::default()
+            };
+            let mut tries = 0;
+            let (state, _info) = loop {
+                match start_with(data_dir, stop.clone(), opts.clone()).await {
+                    Err(e) if e.code == crate::error::EXIT_IN_USE && tries < 150 => {
+                        tries += 1;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    r => break r.unwrap(),
+                }
+            };
+            (state, stop)
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let web_port = free_port();
+        let mut edge_port = free_port();
+        while edge_port == web_port {
+            edge_port = free_port();
+        }
+        init(&InitOptions {
+            data_dir: dir.path().to_path_buf(),
+            web_port: Some(web_port),
+            web_addresses: None,
+            edge_port: Some(edge_port),
+            lanca_zones: None,
+        })
+        .unwrap();
+
+        let (state1, stop1) = start_core(dir.path()).await;
+        for (id, name) in [
+            ("m3-repair", "Three Retained Repair"),
+            ("m3-saves", "Three Retained Saves"),
+            ("m-donor", "Donor Feed"),
+            ("m-zero", "Zero Rule Head"),
+        ] {
+            state1
+                .config
+                .apply(
+                    EntityKind::Feed,
+                    Op::Create(serde_json::json!({
+                        "id": id,
+                        "name": name,
+                        "category": "mixed",
+                        "format": "plain",
+                        "modes": { "dns": { "mode": "aggregate" } },
+                    })),
+                    Actor::cli(),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        state1.feeds.reload(&state1).await;
+
+        let src1 = b"rule-one.example\n";
+        let src2 = b"rule-two.example\n";
+        let src3 = b"rule-three.example\n";
+        let b1 = picket_api::ids::object_id(src1);
+        let b3 = picket_api::ids::object_id(src3);
+        let all_three = vec![
+            "dns:example.rule-one".to_string(),
+            "dns:example.rule-three".to_string(),
+            "dns:example.rule-two".to_string(),
+        ];
+
+        // Seed both 3-source aggregate feeds with all three retained sources.
+        let mut v3_repair = String::new();
+        let mut v3_saves = String::new();
+        for (feed, v3_out) in [("m3-repair", &mut v3_repair), ("m3-saves", &mut v3_saves)] {
+            let mut base: Option<String> = None;
+            for (idx, body) in [src1.as_slice(), src2.as_slice(), src3.as_slice()]
+                .into_iter()
+                .enumerate()
+            {
+                let res = save(
+                    &state1,
+                    feed,
+                    base.clone(),
+                    axum::body::Body::from(body.to_vec()),
+                    None,
+                    Actor::cli(),
+                )
+                .await
+                .unwrap();
+                base = Some(res.version);
+                let want = (idx + 1) as i64;
+                wait_until(&format!("{feed} save {want}"), || async {
+                    run_count(&state1, feed).await == want && !state1.feeds.is_busy(feed)
+                })
+                .await;
+            }
+            *v3_out = base.unwrap();
+            assert_eq!(open_keys(&state1, feed), all_three);
+        }
+
+        // Seed zero-rule newest head feed: 2 non-empty sources + 1 legitimate empty/comment head.
+        let z1 = b"zero-one.example\n";
+        let z2 = b"zero-two.example\n";
+        let z3_empty = b"# legitimate zero-rule head\n";
+        let want_zero_keys = vec![
+            "dns:example.zero-one".to_string(),
+            "dns:example.zero-two".to_string(),
+        ];
+        let mut z_base: Option<String> = None;
+        for (idx, body) in [z1.as_slice(), z2.as_slice(), z3_empty.as_slice()]
+            .into_iter()
+            .enumerate()
+        {
+            let res = save(
+                &state1,
+                "m-zero",
+                z_base.clone(),
+                axum::body::Body::from(body.to_vec()),
+                None,
+                Actor::cli(),
+            )
+            .await
+            .unwrap();
+            z_base = Some(res.version);
+            let want = (idx + 1) as i64;
+            wait_until(&format!("m-zero save {want}"), || async {
+                run_count(&state1, "m-zero").await == want && !state1.feeds.is_busy("m-zero")
+            })
+            .await;
+        }
+        let z3_version = z_base.unwrap();
+        assert_eq!(open_keys(&state1, "m-zero"), want_zero_keys);
+
+        // Damage segments for all three feeds; additionally delete TWO of the three retained
+        // source blobs (b1 and b3) on disk and from `blobs` so restart rebuilds skip both for
+        // `m3-repair` and `m3-saves`, while ALL 3 blobs stay intact for `m-zero`.
+        for feed in ["m3-repair", "m3-saves", "m-zero"] {
+            let v = testkit::view(&state1, feed).unwrap();
+            let d = v.dir;
+            for seg in &v.segs {
+                std::fs::remove_file(seg.path()).unwrap();
+            }
+            drop(v);
+            state1
+                .db
+                .write(move |c| {
+                    c.execute(
+                        "UPDATE feed_store SET damaged = 'lost segments on restart' WHERE dir = ?1",
+                        [d],
+                    )?;
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await
+                .unwrap();
+        }
+        state1
+            .db
+            .write({
+                let b1_s = b1.clone();
+                let b3_s = b3.clone();
+                move |c| {
+                    c.execute("DELETE FROM blobs WHERE blake3 IN (?1, ?2)", [b1_s, b3_s])?;
+                    Ok::<_, anyhow::Error>(())
+                }
+            })
+            .await
+            .unwrap();
+        std::fs::remove_file(blobs::gz_path(dir.path(), &b1).unwrap()).unwrap();
+        std::fs::remove_file(blobs::gz_path(dir.path(), &b3).unwrap()).unwrap();
+
+        // --- Real Restart #1 ---
+        stop1.cancel();
+        drop(state1);
+        let (state2, stop2) = start_core(dir.path()).await;
+
+        for feed in ["m3-repair", "m3-saves", "m-zero"] {
+            wait_until(&format!("restart #1 rebuilds {feed}"), || async {
+                let st = state2.scheduler.heavy.stats();
+                state2
+                    .entries
+                    .registry()
+                    .live(feed)
+                    .is_some_and(|v| !state2.entries.registry().is_damaged(v.dir))
+                    && run_count(&state2, feed).await == 4
+                    && !state2.feeds.is_busy(feed)
+                    && st.queued == 0
+                    && st.running.is_none()
+            })
+            .await;
+        }
+
+        // Counterexample check (`m-zero`): all 3 sources replayed cleanly despite zero-rule newest
+        // head -> zero omitted replays, effective rules intact, NO spurious 4th save!
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(run_count(&state2, "m-zero").await, 4);
+        assert_eq!(
+            newest_run_kind(&state2, "m-zero").await.as_deref(),
+            Some("rebuild")
+        );
+        assert!(omitted_of(&state2, "m-zero").await.is_empty());
+        assert_eq!(open_keys(&state2, "m-zero"), want_zero_keys);
+        let z_noop = save(
+            &state2,
+            "m-zero",
+            Some(z3_version.clone()),
+            axum::body::Body::from(z3_empty.to_vec()),
+            None,
+            Actor::cli(),
+        )
+        .await
+        .unwrap();
+        assert!(!z_noop.changed);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(run_count(&state2, "m-zero").await, 4);
+        assert_eq!(open_keys(&state2, "m-zero"), want_zero_keys);
+
+        // Both `m3-repair` and `m3-saves` skipped TWO of three sources (`b1` and `b3`), leaving
+        // only `rule-two.example` and persisting both exact omissions.
+        let want_omitted_both: BTreeSet<String> = [b1.clone(), b3.clone()].into_iter().collect();
+        for feed in ["m3-repair", "m3-saves"] {
+            assert_eq!(open_keys(&state2, feed), vec!["dns:example.rule-two"]);
+            assert_eq!(omitted_of(&state2, feed).await, want_omitted_both);
+        }
+
+        // Path 1 (`m3-repair`): restore `b3` via identical save (with a transient fsync EIO retry
+        // first!), then restore `b1` via an ordinary save on `m-donor` (shared content-addressed
+        // blob) and a second identical check/save on `m3-repair` -> ALL 3 effective rules return!
+        let blobs_dir = dir.path().join(blobs::BLOBS_DIR);
+        {
+            let _fail = fsync_hook::ScopedFail::new(blobs_dir.clone());
+            let err = save(
+                &state2,
+                "m3-repair",
+                Some(v3_repair.clone()),
+                axum::body::Body::from(src3.to_vec()),
+                None,
+                Actor::cli(),
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, SaveError::Other(_)));
+        }
+        let runs_before_b3 = run_count(&state2, "m3-repair").await;
+        let r_b3 = save(
+            &state2,
+            "m3-repair",
+            Some(v3_repair.clone()),
+            axum::body::Body::from(src3.to_vec()),
+            None,
+            Actor::cli(),
+        )
+        .await
+        .unwrap();
+        assert!(!r_b3.changed);
+        wait_until(
+            "m3-repair rebuild recovers b3 while keeping b1 omitted",
+            || async {
+                !state2.entries.registry().live_is_damaged("m3-repair")
+                    && run_count(&state2, "m3-repair").await > runs_before_b3
+                    && !state2.feeds.is_busy("m3-repair")
+            },
+        )
+        .await;
+        assert_eq!(
+            open_keys(&state2, "m3-repair"),
+            vec!["dns:example.rule-three", "dns:example.rule-two"]
+        );
+        assert_eq!(
+            omitted_of(&state2, "m3-repair").await,
+            BTreeSet::from([b1.clone()])
+        );
+
+        // Now restore `b1` via an ordinary save on `m-donor`, then retry identical save on
+        // `m3-repair` -> sees `b1` is readable on disk and rebuilds to recover ALL 3 rules!
+        let _ = save(
+            &state2,
+            "m-donor",
+            None,
+            axum::body::Body::from(src1.to_vec()),
+            None,
+            Actor::cli(),
+        )
+        .await
+        .unwrap();
+        wait_until("m-donor saves b1", || async {
+            run_count(&state2, "m-donor").await == 1 && !state2.feeds.is_busy("m-donor")
+        })
+        .await;
+        let runs_before_b1 = run_count(&state2, "m3-repair").await;
+        let r_b1 = save(
+            &state2,
+            "m3-repair",
+            Some(v3_repair.clone()),
+            axum::body::Body::from(src3.to_vec()),
+            None,
+            Actor::cli(),
+        )
+        .await
+        .unwrap();
+        assert!(!r_b1.changed);
+        wait_until("m3-repair rebuild recovers all 3 rules", || async {
+            !state2.entries.registry().live_is_damaged("m3-repair")
+                && run_count(&state2, "m3-repair").await > runs_before_b1
+                && !state2.feeds.is_busy("m3-repair")
+        })
+        .await;
+        assert_eq!(open_keys(&state2, "m3-repair"), all_three);
+        assert!(omitted_of(&state2, "m3-repair").await.is_empty());
+        assert!(
+            file_info(&state2, "m3-repair")
+                .await
+                .unwrap()
+                .unwrap()
+                .blob_registered
+        );
+
+        // Path 2 (`m3-saves`): both `b1` and `b3` are now back on disk, while `m3-saves` has NOT
+        // been touched yet (still has 1 rule and `omitted_replays == {b1, b3}`). A real Restart #2
+        // automatically resumes omitted replays and recovers ALL 3 effective rules on `m3-saves`,
+        // while keeping `m-zero` and `m3-repair` completely quiet!
+        assert_eq!(open_keys(&state2, "m3-saves"), vec!["dns:example.rule-two"]);
+        let runs_m3_repair_before_r2 = run_count(&state2, "m3-repair").await;
+        let runs_m3_saves_before_r2 = run_count(&state2, "m3-saves").await;
+        let runs_m_zero_before_r2 = run_count(&state2, "m-zero").await;
+        stop2.cancel();
+        drop(state2);
+
+        let (state3, stop3) = start_core(dir.path()).await;
+        wait_until("restart #2 recovers all 3 rules for m3-saves", || async {
+            let st = state3.scheduler.heavy.stats();
+            !state3.entries.registry().live_is_damaged("m3-saves")
+                && run_count(&state3, "m3-saves").await > runs_m3_saves_before_r2
+                && !state3.feeds.is_busy("m3-saves")
+                && st.queued == 0
+                && st.running.is_none()
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(open_keys(&state3, "m3-saves"), all_three);
+        assert!(omitted_of(&state3, "m3-saves").await.is_empty());
+        assert_eq!(open_keys(&state3, "m3-repair"), all_three);
+        assert_eq!(run_count(&state3, "m3-repair").await, runs_m3_repair_before_r2);
+        assert_eq!(open_keys(&state3, "m-zero"), want_zero_keys);
+        assert_eq!(run_count(&state3, "m-zero").await, runs_m_zero_before_r2);
+
+        // Confirm `v3_saves` is still the active head version of `m3-saves`.
+        assert_eq!(
+            file_info(&state3, "m3-saves").await.unwrap().unwrap().version,
+            v3_saves
+        );
+
+        stop3.cancel();
+        drop(state3);
     }
 }

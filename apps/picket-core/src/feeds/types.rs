@@ -1,7 +1,7 @@
 //! Types the feed modules share: per-type counts, the parameters an ingest uses, run kinds and
 //! statuses, and the parse summary a run keeps (storage.md §3 `feed_runs`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -68,6 +68,10 @@ pub struct IngestParams {
     /// Oldest source run eligible for rebuild after a full listing replaced all entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) replay_from: Option<u64>,
+    /// Content hashes of retained runs omitted by a rebuild (missing or unreadable on disk when
+    /// the rebuild ran) and not yet recovered by a later complete rebuild or full replacement.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) omitted_replays: BTreeSet<String>,
     pub format: FeedFormat,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domains_as: Option<DomainsAs>,
@@ -84,6 +88,7 @@ impl IngestParams {
             mixed_hostname_policies: false,
             mixed_format_settings: false,
             replay_from: None,
+            omitted_replays: BTreeSet::new(),
             format: f.format,
             domains_as: f.format_options.effective(f.format).domains_as,
             modes: f.modes.clone(),
@@ -123,6 +128,12 @@ impl IngestParams {
             picket_rules::RuleType::Ip => self.modes.ip.mode,
             picket_rules::RuleType::Browser => self.modes.browser.mode,
         }
+    }
+
+    pub(super) fn has_aggregate_mode(&self) -> bool {
+        self.modes.dns.mode == Mode::Aggregate
+            || self.modes.ip.mode == Mode::Aggregate
+            || self.modes.browser.mode == Mode::Aggregate
     }
 
     pub fn expire_after(&self, t: picket_rules::RuleType) -> Option<std::time::Duration> {

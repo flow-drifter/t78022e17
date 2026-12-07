@@ -234,20 +234,15 @@ pub struct AcceptReq {
     pub running: bool,
 }
 
-/// Per-feed cap on simultaneously tracked pending blob-repair obligations. Far above the normal
-/// retention window per feed while bounding memory strictly even under pathological fault storms.
-const MAX_PENDING_BLOB_REPAIRS_PER_FEED: usize = 32;
-
 /// Per-feed repair wake obligations recorded once a repair of this feed's retained blob verified
 /// its live guard and observed damaged bytes or a missing `blobs` row. Scoped to one `source_gen`
-/// with a bounded set of distinct retained digests, so multiple retained digests in the same
-/// generation coexist without clobbering one another, unrelated feeds and shared-digest adoptions
-/// never collide, and entries are pruned on discharge, retention release, deletion, purge, or
-/// retarget.
+/// with independent per-feed ownership on [`FeedRt`], naturally bounded by the feed's actual
+/// retained digests in SQLite (no arbitrary FIFO eviction of still-retained digests), and pruned
+/// on discharge, retention release, deletion, purge, or retarget.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct PendingBlobRepairs {
     source_gen: Option<i64>,
-    digests: std::collections::VecDeque<String>,
+    digests: std::collections::HashSet<String>,
 }
 
 impl PendingBlobRepairs {
@@ -268,13 +263,7 @@ impl PendingBlobRepairs {
             self.digests.clear();
         }
         self.source_gen = source_gen;
-        if self.digests.iter().any(|b| b == blake3) {
-            return;
-        }
-        while self.digests.len() >= MAX_PENDING_BLOB_REPAIRS_PER_FEED {
-            self.digests.pop_front();
-        }
-        self.digests.push_back(blake3.to_string());
+        self.digests.insert(blake3.to_string());
     }
 
     fn take(&mut self, source_gen: Option<i64>, blake3: &str) -> bool {
@@ -282,8 +271,7 @@ impl PendingBlobRepairs {
             return false;
         }
         if self.source_gen == source_gen {
-            if let Some(pos) = self.digests.iter().position(|b| b == blake3) {
-                self.digests.remove(pos);
+            if self.digests.remove(blake3) {
                 if self.digests.is_empty() {
                     self.source_gen = None;
                 }
@@ -302,30 +290,18 @@ impl PendingBlobRepairs {
             return;
         }
         if self.source_gen == source_gen {
-            if let Some(pos) = self.digests.iter().position(|b| b == blake3) {
-                self.digests.remove(pos);
-                if self.digests.is_empty() {
-                    self.source_gen = None;
-                }
+            if self.digests.remove(blake3) && self.digests.is_empty() {
+                self.source_gen = None;
             }
         } else if self.source_gen < source_gen {
             self.clear();
         }
     }
-
-    fn remove_digest(&mut self, blake3: &str) {
-        if let Some(pos) = self.digests.iter().position(|b| b == blake3) {
-            self.digests.remove(pos);
-            if self.digests.is_empty() {
-                self.source_gen = None;
-            }
-        }
-    }
 }
 
 /// Cloneable handle into [`Feeds`]'s per-feed `pending_blob_repairs` slot inside [`FeedRt`].
-/// Bounded strictly by live configured feeds in [`Feeds`] and `MAX_PENDING_BLOB_REPAIRS_PER_FEED`
-/// rather than an unbounded global map.
+/// Owned independently per live configured feed and bounded by actual retained digests rather
+/// than an unbounded global map or arbitrary FIFO cap.
 #[derive(Clone)]
 pub(crate) struct RepairTracker(Arc<Mutex<Inner>>);
 
@@ -364,33 +340,49 @@ impl RepairTracker {
         }
     }
 
-    /// Snapshots all currently tracked `(feed_id, digests)` pairs so retention can prune any
-    /// digest that is no longer referenced by `feed_runs` or `manual_files`.
-    pub(crate) fn tracked_pairs(&self) -> Vec<(String, Vec<String>)> {
-        let Ok(i) = self.0.lock() else {
-            return Vec::new();
-        };
-        i.feeds
-            .iter()
-            .filter(|(_, f)| !f.pending_blob_repairs.is_empty())
-            .map(|(id, f)| {
-                (
-                    id.clone(),
-                    f.pending_blob_repairs.digests.iter().cloned().collect(),
-                )
-            })
-            .collect()
+    /// Fast O(1) check whether any feed currently holds a pending repair wake obligation.
+    pub(crate) fn has_any(&self) -> bool {
+        self.0
+            .lock()
+            .ok()
+            .is_some_and(|i| i.feeds.values().any(|f| !f.pending_blob_repairs.is_empty()))
     }
 
-    /// Prunes `(feed_id, blake3)` pairs that retention confirmed are no longer retained.
-    pub(crate) fn prune_unretained(&self, unretained: &[(String, String)]) {
+    /// If `(feed, blake3)` is currently tracked, returns `Some(source_gen)` so retention can
+    /// check and prune ONLY the specific `(feed, source_gen, blake3)` pairs actually released in
+    /// that writer step without touching other digests, other feeds, or a newer generation.
+    pub(crate) fn tracked_gen(&self, feed: &str, blake3: &str) -> Option<Option<i64>> {
+        let i = self.0.lock().ok()?;
+        let f = i.feeds.get(feed)?;
+        f.pending_blob_repairs
+            .digests
+            .contains(blake3)
+            .then_some(f.pending_blob_repairs.source_gen)
+    }
+
+    /// Snapshots `(source_gen, digests)` for a single `feed`, if it has any tracked obligations.
+    pub(crate) fn tracked_for_feed(&self, feed: &str) -> Option<(Option<i64>, Vec<String>)> {
+        let i = self.0.lock().ok()?;
+        let f = i.feeds.get(feed)?;
+        if f.pending_blob_repairs.is_empty() {
+            return None;
+        }
+        Some((
+            f.pending_blob_repairs.source_gen,
+            f.pending_blob_repairs.digests.iter().cloned().collect(),
+        ))
+    }
+
+    /// Prunes `(feed_id, source_gen, blake3)` tuples that retention confirmed are no longer
+    /// retained, without affecting a newer generation of the same feed.
+    pub(crate) fn prune_unretained(&self, unretained: &[(String, Option<i64>, String)]) {
         if unretained.is_empty() {
             return;
         }
         if let Ok(mut i) = self.0.lock() {
-            for (feed, b3) in unretained {
+            for (feed, sgen, b3) in unretained {
                 if let Some(f) = i.feeds.get_mut(feed) {
-                    f.pending_blob_repairs.remove_digest(b3);
+                    f.pending_blob_repairs.prune(*sgen, b3);
                 }
             }
         }
@@ -422,7 +414,7 @@ impl RepairTracker {
             .and_then(|i| {
                 i.feeds
                     .get(feed)
-                    .map(|f| f.pending_blob_repairs.digests.iter().any(|b| b == blake3))
+                    .map(|f| f.pending_blob_repairs.digests.contains(blake3))
             })
             .unwrap_or(false)
     }
@@ -458,6 +450,10 @@ struct FeedRt {
     pending_purge: Option<i64>,
     /// The feed is busy with the rebuild of its damaged store ([`rebuild`]), queued or running.
     rebuilding: bool,
+    /// The `(dir, damage_marks)` identity that the currently in-flight rebuild started on, so
+    /// fresh post-repair damage arriving before [`Feeds::release`] can be distinguished from the
+    /// same damage mark on a failing rebuild (which must back off for `RETRY`).
+    rebuilding_damage: Option<(u64, u64)>,
     /// The feed's store is damaged: its rebuild starts when the feed is free.
     pending_rebuild: bool,
     /// Retained blob repairs whose post-repair scheduling wakes are still owed by this feed.
@@ -1507,6 +1503,7 @@ impl Feeds {
                 f.floor = None;
                 f.manual_retry = None;
                 f.ask = None;
+                f.rebuilding_damage = None;
                 f.pending_blob_repairs.clear();
                 let def = f.def.as_ref()?;
                 Some((def.is_manual(), def.provider.clone()))
@@ -1554,7 +1551,8 @@ impl Feeds {
                 let Some(f) = i.feeds.get_mut(feed) else {
                     return Next::None;
                 };
-                f.rebuilding = false;
+                let was_rebuilding = std::mem::take(&mut f.rebuilding);
+                let prev_rebuild_damage = f.rebuilding_damage.take();
                 if let Some(run) = f.pending_purge.take() {
                     f.busy = false;
                     return if mark_purge(f, run) {
@@ -1565,11 +1563,27 @@ impl Feeds {
                 }
                 // A damaged store is rebuilt before anything else of the feed runs: until then
                 // its runs fail. Evaluate live damage inside `Feeds.inner` right when consuming
-                // `pending_rebuild` and before clearing `busy`, so a concurrent damage watcher
-                // that saw `busy == true` and queued `pending_rebuild` can never be swallowed by
-                // stale healthy evidence.
-                if std::mem::take(&mut f.pending_rebuild) && f.def.is_some() && reg.live_is_damaged(feed) {
+                // `pending_rebuild` and before clearing `busy`, so:
+                // - a concurrent damage watcher that queued `pending_rebuild` while `busy == true`
+                //   can never be swallowed by stale healthy evidence,
+                // - fresh damage arriving after a rebuild installed a healthy view (distinct
+                //   `(dir, damage_marks)`) but before `release` runs immediately launches a new
+                //   rebuild instead of stalling idle for 600s,
+                // - a failed rebuild on the SAME `(dir, damage_marks)` with no `pending_rebuild`
+                //   still backs off for `RETRY`, and a healthy store stays completely quiet.
+                let pending_rebuild = std::mem::take(&mut f.pending_rebuild);
+                let current_damage = if f.def.is_some() {
+                    reg.live_damage_state(feed)
+                } else {
+                    None
+                };
+                let fresh_after_rebuild =
+                    was_rebuilding && current_damage.is_some() && current_damage != prev_rebuild_damage;
+                if (pending_rebuild || fresh_after_rebuild)
+                    && let Some(dmg) = current_damage
+                {
                     f.rebuilding = true;
+                    f.rebuilding_damage = Some(dmg);
                     return Next::Rebuild;
                 }
                 let accept = f.accept.take().filter(|a| !a.running && f.def.is_some());
@@ -1672,6 +1686,7 @@ impl Feeds {
     }
 
     fn want_rebuild_inner(&self, state: &SharedState, feed: &str, queue_if_rebuilding: bool) {
+        let reg = state.entries.registry();
         let start = self
             .with(|i| {
                 let Some(f) = i.feeds.get_mut(feed) else {
@@ -1680,8 +1695,15 @@ impl Feeds {
                 if f.def.is_none() || f.purging.is_some() {
                     return false;
                 }
+                let Some(current) = reg.live_damage_state(feed) else {
+                    return false;
+                };
                 if f.rebuilding {
-                    if queue_if_rebuilding {
+                    // Queue a follow-up rebuild if explicitly requested (e.g. retained blob
+                    // repaired mid-rebuild) OR if fresh damage arrived after the in-flight
+                    // rebuild installed a healthy view (`current != rebuilding_damage`).
+                    // Re-observing the same damage during a failing rebuild still backs off.
+                    if queue_if_rebuilding || f.rebuilding_damage != Some(current) {
                         f.pending_rebuild = true;
                     }
                     return false;
@@ -1692,12 +1714,46 @@ impl Feeds {
                 }
                 f.busy = true;
                 f.rebuilding = true;
+                f.rebuilding_damage = Some(current);
                 true
             })
             .unwrap_or(false);
         if start {
             rebuild::submit(state, feed);
         }
+    }
+
+    /// Marks `feed`'s live store for rebuild and wakes the rebuild scheduler so previously
+    /// omitted replay sources whose verified bytes are now back on disk replay into the live
+    /// store (even if an earlier rebuild or job is still finishing).
+    pub(crate) fn wake_omitted_replay_rebuild(&self, state: &SharedState, feed: &str) {
+        let reg = state.entries.registry();
+        if let Some(view) = reg.live(feed) {
+            reg.mark_damaged(view.dir, "replaying restored download");
+            self.want_rebuild_inner(state, feed, true);
+            reg.notify_damage();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_test_rebuild(&self, state: &SharedState, feed: &str) -> bool {
+        let reg = state.entries.registry();
+        self.with(|i| {
+            let Some(f) = i.feeds.get_mut(feed) else {
+                return false;
+            };
+            if f.busy || f.def.is_none() || f.purging.is_some() {
+                return false;
+            }
+            let Some(current) = reg.live_damage_state(feed) else {
+                return false;
+            };
+            f.busy = true;
+            f.rebuilding = true;
+            f.rebuilding_damage = Some(current);
+            true
+        })
+        .unwrap_or(false)
     }
 
     /// Synchronously wakes damaged-store rebuild (queueing a follow-up rebuild even if an
@@ -3304,6 +3360,7 @@ pub async fn start(state: &SharedState) -> anyhow::Result<()> {
         }
     }
     resume_imports(state).await;
+    resume_omitted_replays(state).await;
     rebuild::spawn_watch(state);
     spawn_loop(state.clone());
     spawn_config_watch(state.clone(), config);
@@ -3348,6 +3405,63 @@ async fn resume_imports(state: &SharedState) {
 #[doc(hidden)]
 pub async fn resume_imports_now(state: &SharedState) {
     resume_imports(state).await;
+}
+
+/// True when `omitted` is non-empty and either `known_readable` is among `omitted` or at least
+/// one omitted digest now has verified readable bytes on disk. Returns `Ok(false)` immediately
+/// (without blocking I/O) when `omitted` is empty.
+pub(crate) async fn any_omitted_blob_readable(
+    state: &SharedState,
+    omitted: &std::collections::BTreeSet<String>,
+    known_readable: Option<&str>,
+) -> anyhow::Result<bool> {
+    if omitted.is_empty() {
+        return Ok(false);
+    }
+    if let Some(b3) = known_readable
+        && omitted.contains(b3)
+    {
+        return Ok(true);
+    }
+    let data_dir = state.data_dir.clone();
+    let max = u64::from(state.settings().feeds.max_download_mib) * 1024 * 1024;
+    let digests: Vec<String> = omitted.iter().cloned().collect();
+    tokio::task::spawn_blocking(move || {
+        for b3 in &digests {
+            if crate::blobs::is_verified_text(&data_dir, b3, max)? {
+                return Ok::<_, anyhow::Error>(true);
+            }
+        }
+        Ok(false)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("verifying omitted replay blobs stopped: {e}"))?
+}
+
+/// Startup recovery for feeds whose previous rebuild omitted retained source blobs that have
+/// since become readable on disk (for example after a crash between blob repair and rebuild).
+async fn resume_omitted_replays(state: &SharedState) {
+    let feeds = state
+        .db
+        .read(|c| Ok::<_, anyhow::Error>(store::feeds_with_active_omitted_replays(c)?))
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %format!("{e:#}"), "cannot read omitted replay markers on startup");
+            vec![]
+        });
+    for (feed, omitted) in feeds {
+        match any_omitted_blob_readable(state, &omitted, None).await {
+            Ok(true) => state.feeds.wake_omitted_replay_rebuild(state, &feed),
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(
+                    feed = %feed,
+                    error = %format!("{e:#}"),
+                    "cannot verify omitted replay blobs on startup"
+                );
+            }
+        }
+    }
 }
 
 fn spawn_loop(state: SharedState) {

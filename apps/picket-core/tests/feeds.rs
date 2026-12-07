@@ -140,8 +140,7 @@ async fn strict_hostname_edit_preserves_import_only_rules_until_the_first_source
     let before = newest_run(&c, "seeded").await;
     merge(&c, imported_file).await;
     wait_until("the strict import", || async {
-        newest_run(&c, "seeded").await["id"] != before["id"]
-            && !c.state.feeds.is_busy("seeded")
+        newest_run(&c, "seeded").await["id"] != before["id"] && !c.state.feeds.is_busy("seeded")
     })
     .await;
     let c = restarted_with(c, &srv).await;
@@ -198,16 +197,31 @@ async fn strict_hostname_edit_preserves_import_only_rules_until_the_first_source
     .await;
     *response.lock().unwrap() = Reply::ok("fresh.com\nnext.com\n");
     check_now(&c, "seeded").await;
-    assert_eq!(open_keys(&c, "seeded"), ["dns:com.fresh", "dns:com.keep", "dns:com.next"]);
+    assert_eq!(
+        open_keys(&c, "seeded"),
+        ["dns:com.fresh", "dns:com.keep", "dns:com.next"]
+    );
     // Even when ordinary run and download history expires, recovery still needs the
     // last full replacement to verify entries from older segments.
-    c.state.db.write(move |db| {
-        db.execute("UPDATE feed_runs SET downloaded_at = '2000-01-01T00:00:00Z' WHERE id = ?1", [replacement_id])?;
-        Ok::<_, anyhow::Error>(())
-    }).await.unwrap();
+    c.state
+        .db
+        .write(move |db| {
+            db.execute(
+                "UPDATE feed_runs SET downloaded_at = '2000-01-01T00:00:00Z' WHERE id = ?1",
+                [replacement_id],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
     use picket_core::retention::RetentionHook;
     let retention = picket_core::feeds::retention::FeedRetention::of(&c.state);
-    while retention.step(&picket_core::retention::RetentionCx::of(&c.state)).await.unwrap() == picket_core::scheduler::Step::More {}
+    while retention
+        .step(&picket_core::retention::RetentionCx::of(&c.state))
+        .await
+        .unwrap()
+        == picket_core::scheduler::Step::More
+    {}
     let retained = get_json(&c, &format!("/feeds/seeded/runs/{replacement_id}")).await;
     assert_eq!(retained["run"]["blob"], replacement_blob);
     let c = restarted_with(c, &srv).await;
@@ -219,7 +233,10 @@ async fn strict_hostname_edit_preserves_import_only_rules_until_the_first_source
         std::fs::remove_file(segment.path()).unwrap();
     }
     rebuild(&c).await;
-    assert_eq!(open_keys(&c, "seeded"), ["dns:com.fresh", "dns:com.keep", "dns:com.next"]);
+    assert_eq!(
+        open_keys(&c, "seeded"),
+        ["dns:com.fresh", "dns:com.keep", "dns:com.next"]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -288,11 +305,15 @@ async fn replace_mode_diffs_and_change_ratio_hold() {
     assert_eq!(old["run"]["resolution"]["how"], "superseded");
     assert_eq!(old["run"]["resolution"]["run"], r["id"]);
     // #126: a superseded update is not accepted.
-    let resp = ui(&c, Method::POST, &format!("/feeds/list/runs/{}/accept", held["id"]))
-        .json(&json!({"blob": held["blob"]}))
-        .send()
-        .await
-        .unwrap();
+    let resp = ui(
+        &c,
+        Method::POST,
+        &format!("/feeds/list/runs/{}/accept", held["id"]),
+    )
+    .json(&json!({"blob": held["blob"]}))
+    .send()
+    .await
+    .unwrap();
     assert_eq!(resp.status(), StatusCode::CONFLICT);
     let e: Value = resp.json().await.unwrap();
     assert_eq!(e["error"]["code"], "superseded", "{e}");
@@ -343,9 +364,7 @@ async fn held_run_confirmed_after_confirm_after() {
     let r = get_json(&c, &format!("/feeds/conf/runs/{}", held["id"])).await;
     assert_eq!(r["run"]["status"], "accepted", "{r}");
     assert!(
-        open_keys(&c, "conf")
-            .iter()
-            .all(|k| k.contains(":example.b")),
+        open_keys(&c, "conf").iter().all(|k| k.contains(":example.b")),
         "the held entries are applied"
     );
     assert_eq!(
@@ -383,7 +402,11 @@ async fn an_admin_accepts_the_held_update_reviewed() {
     let held = newest_run(&c, "acc").await;
     assert_eq!(held["status"], "held", "{held}");
     let p = get_json(&c, "/feeds/acc/status").await["pending_update"].clone();
-    assert_eq!((p["run"].clone(), p["status"].as_str()), (held["id"].clone(), Some("held")), "{p}");
+    assert_eq!(
+        (p["run"].clone(), p["status"].as_str()),
+        (held["id"].clone(), Some("held")),
+        "{p}"
+    );
     assert_eq!(p["gate"], "change_ratio");
     assert_eq!(p["blob"], held["blob"]);
     assert_eq!(p["next"]["kind"], "judged_again");
@@ -391,29 +414,66 @@ async fn an_admin_accepts_the_held_update_reviewed() {
     let earliest = picket_core::util::parse_ts(p["next"]["earliest"].as_str().unwrap()).unwrap();
     assert_eq!((earliest - since).as_secs(), 3600, "since + confirm_after");
     assert_eq!(p["actions"], json!(["accept", "discard", "check_now"]));
-    let dns = p["changes"].as_array().unwrap().iter().find(|t| t["rule_type"] == "dns").unwrap().clone();
-    assert_eq!((dns["added"].as_u64(), dns["removed"].as_u64(), dns["previous"].as_u64(), dns["limit"].as_u64()), (Some(50), Some(50), Some(50), Some(5)), "{p}");
+    let dns = p["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["rule_type"] == "dns")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (
+            dns["added"].as_u64(),
+            dns["removed"].as_u64(),
+            dns["previous"].as_u64(),
+            dns["limit"].as_u64()
+        ),
+        (Some(50), Some(50), Some(50), Some(5)),
+        "{p}"
+    );
     let alert = c.state.alerts.get_by_key("feed_held:acc").await.unwrap().unwrap();
-    assert_eq!(alert.details["pending_update"]["run"], held["id"], "the alert carries the same object");
+    assert_eq!(
+        alert.details["pending_update"]["run"], held["id"],
+        "the alert carries the same object"
+    );
 
     let path = format!("/feeds/acc/runs/{}/accept", held["id"]);
     let (st, e) = post(&c, &path, json!({"blob": "0000"})).await;
-    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("superseded")), "{e}");
+    assert_eq!(
+        (st, e["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("superseded")),
+        "{e}"
+    );
     let (st, out) = post(&c, &path, json!({"blob": held["blob"]})).await;
     assert_eq!(st, StatusCode::OK, "{out}");
-    assert!(matches!(out["state"].as_str(), Some("queued" | "running")), "{out}");
+    assert!(
+        matches!(out["state"].as_str(), Some("queued" | "running")),
+        "{out}"
+    );
     wait_until("the accept", || async { !c.state.feeds.is_busy("acc") }).await;
     let r = get_json(&c, &format!("/feeds/acc/runs/{}", held["id"])).await["run"].clone();
     assert_eq!(r["status"], "accepted", "{r}");
     assert_eq!(r["source_run"], held["id"]);
-    assert_eq!((r["resolution"]["how"].as_str(), r["resolution"]["by"].as_str()), (Some("accepted"), Some("admin")));
-    assert!(open_keys(&c, "acc").iter().all(|k| k.contains(":example.b")), "the reviewed entries are applied");
-    assert_eq!(alert_state(&c, "feed_held:acc").await.as_deref(), Some("resolved"));
+    assert_eq!(
+        (r["resolution"]["how"].as_str(), r["resolution"]["by"].as_str()),
+        (Some("accepted"), Some("admin"))
+    );
+    assert!(
+        open_keys(&c, "acc").iter().all(|k| k.contains(":example.b")),
+        "the reviewed entries are applied"
+    );
+    assert_eq!(
+        alert_state(&c, "feed_held:acc").await.as_deref(),
+        Some("resolved")
+    );
     assert!(get_json(&c, "/feeds/acc/status").await["pending_update"].is_null());
     // A retried request: the outcome, not a conflict.
     let (st, again) = post(&c, &path, json!({"blob": held["blob"]})).await;
     assert_eq!(st, StatusCode::OK, "{again}");
-    assert_eq!((again["state"].as_str(), again["accepted_as"].clone()), (Some("accepted"), r["id"].clone()));
+    assert_eq!(
+        (again["state"].as_str(), again["accepted_as"].clone()),
+        (Some("accepted"), r["id"].clone())
+    );
 }
 
 /// #126: an accept that another gate rejects says so in the run's history and the pending
@@ -441,10 +501,15 @@ async fn an_accept_another_gate_rejects_and_a_discard() {
     c.state
         .db
         .write(move |db| {
-            let p: String = db.query_row("SELECT params_json FROM feed_runs WHERE id = ?1", [id], |r| r.get(0))?;
+            let p: String = db.query_row("SELECT params_json FROM feed_runs WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })?;
             let mut p: Value = serde_json::from_str(&p)?;
             p["update_gates"]["reject_drop_ratio"] = json!(0.5);
-            db.execute("UPDATE feed_runs SET params_json = ?2 WHERE id = ?1", rusqlite::params![id, p.to_string()])?;
+            db.execute(
+                "UPDATE feed_runs SET params_json = ?2 WHERE id = ?1",
+                rusqlite::params![id, p.to_string()],
+            )?;
             Ok::<_, anyhow::Error>(())
         })
         .await
@@ -458,16 +523,35 @@ async fn an_accept_another_gate_rejects_and_a_discard() {
     assert_eq!(st, StatusCode::OK, "{out}");
     wait_until("the accept", || async { !c.state.feeds.is_busy("rj") }).await;
     let r = get_json(&c, &format!("/feeds/rj/runs/{id}")).await["run"].clone();
-    assert_eq!((r["status"].as_str(), r["gate"].as_str()), (Some("rejected"), Some("drop")), "{r}");
-    assert_eq!((r["resolution"]["how"].as_str(), r["resolution"]["by"].as_str(), r["resolution"]["gate"].as_str()), (Some("rejected"), Some("admin"), Some("drop")));
+    assert_eq!(
+        (r["status"].as_str(), r["gate"].as_str()),
+        (Some("rejected"), Some("drop")),
+        "{r}"
+    );
+    assert_eq!(
+        (
+            r["resolution"]["how"].as_str(),
+            r["resolution"]["by"].as_str(),
+            r["resolution"]["gate"].as_str()
+        ),
+        (Some("rejected"), Some("admin"), Some("drop"))
+    );
     assert_eq!(open_keys(&c, "rj").len(), 200, "the feed keeps what it had");
     let p = get_json(&c, "/feeds/rj/status").await["pending_update"].clone();
-    assert_eq!((p["status"].as_str(), p["gate"].as_str()), (Some("rejected"), Some("drop")), "{p}");
+    assert_eq!(
+        (p["status"].as_str(), p["gate"].as_str()),
+        (Some("rejected"), Some("drop")),
+        "{p}"
+    );
     assert_eq!(p["last_judged"]["by"], "admin");
     assert_eq!(p["actions"], json!(["discard", "check_now"]));
     // Retried: the outcome. Never forced through.
     let (st, again) = post(&c, &path, json!({"blob": held["blob"]})).await;
-    assert_eq!((st, again["state"].as_str(), again["gate"].as_str()), (StatusCode::OK, Some("rejected"), Some("drop")), "{again}");
+    assert_eq!(
+        (st, again["state"].as_str(), again["gate"].as_str()),
+        (StatusCode::OK, Some("rejected"), Some("drop")),
+        "{again}"
+    );
     // Discard: the wait ends, the alert resolves; retried, the same row.
     let (st, row) = post(&c, &format!("/feeds/rj/runs/{id}/discard"), Value::Null).await;
     assert_eq!(st, StatusCode::OK, "{row}");
@@ -479,7 +563,11 @@ async fn an_accept_another_gate_rejects_and_a_discard() {
     // A discarded update waits for nothing: accepting it is `409 not_waiting`, never "a gate
     // judged the content".
     let (st, e) = post(&c, &path, json!({"blob": held["blob"]})).await;
-    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("not_waiting")), "{e}");
+    assert_eq!(
+        (st, e["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("not_waiting")),
+        "{e}"
+    );
     // So is a held update once discarded (gate `discarded`).
     *body.lock().unwrap() = format!("{}{}", names("a", 200), names("b", 50));
     check_now(&c, "rj").await;
@@ -487,9 +575,22 @@ async fn an_accept_another_gate_rejects_and_a_discard() {
     assert_eq!(held["status"], "held", "{held}");
     let id = held["id"].as_i64().unwrap();
     let (st, row) = post(&c, &format!("/feeds/rj/runs/{id}/discard"), Value::Null).await;
-    assert_eq!((st, row["gate"].as_str()), (StatusCode::OK, Some("discarded")), "{row}");
-    let (st, e) = post(&c, &format!("/feeds/rj/runs/{id}/accept"), json!({"blob": held["blob"]})).await;
-    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("not_waiting")), "{e}");
+    assert_eq!(
+        (st, row["gate"].as_str()),
+        (StatusCode::OK, Some("discarded")),
+        "{row}"
+    );
+    let (st, e) = post(
+        &c,
+        &format!("/feeds/rj/runs/{id}/accept"),
+        json!({"blob": held["blob"]}),
+    )
+    .await;
+    assert_eq!(
+        (st, e["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("not_waiting")),
+        "{e}"
+    );
 }
 
 /// #126: a rejected update is not accepted by hand.
@@ -511,8 +612,17 @@ async fn a_rejected_update_is_not_overridable() {
     check_now(&c, "no").await;
     let r = newest_run(&c, "no").await;
     assert_eq!(r["gate"], "drop", "{r}");
-    let (st, e) = post(&c, &format!("/feeds/no/runs/{}/accept", r["id"]), json!({"blob": r["blob"]})).await;
-    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("not_overridable")), "{e}");
+    let (st, e) = post(
+        &c,
+        &format!("/feeds/no/runs/{}/accept", r["id"]),
+        json!({"blob": r["blob"]}),
+    )
+    .await;
+    assert_eq!(
+        (st, e["error"]["code"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("not_overridable")),
+        "{e}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -540,7 +650,10 @@ async fn an_extreme_drop_is_rejected_not_held() {
     );
     assert_eq!(open_keys(&c, "drop").len(), 200);
     assert_eq!(alert_state(&c, "feed_held:drop").await.as_deref(), Some("open"));
-    assert_eq!(get_json(&c, "/feeds/drop/status").await["pending_update"]["status"], "rejected");
+    assert_eq!(
+        get_json(&c, "/feeds/drop/status").await["pending_update"]["status"],
+        "rejected"
+    );
 
     // Turning the gate off judges the rejected run again: the change-ratio gate holds it.
     let mut off = def.clone();
@@ -590,10 +703,7 @@ async fn reject_gates_parse_errors_and_entry_counts() {
         (Some("rejected"), Some("parse_errors")),
         "{r}"
     );
-    assert!(
-        open_keys(&c, "bad").is_empty(),
-        "a rejected run is never applied"
-    );
+    assert!(open_keys(&c, "bad").is_empty(), "a rejected run is never applied");
     assert!(!r["parse"]["error_samples"].as_array().unwrap().is_empty());
     assert_eq!(alert_state(&c, "feed_held:bad").await.as_deref(), Some("open"));
     // The provider's last moved on: the same file isn't run again.
@@ -840,8 +950,7 @@ async fn appends_to_hosts_and_adblock_manual_feeds() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     wait_until("manual-block's run", || async {
-        open_keys(&c, "manual-block")
-            .contains(&"dns:example.clicked".to_string())
+        open_keys(&c, "manual-block").contains(&"dns:example.clicked".to_string())
     })
     .await;
     let r = ui(&c, Method::POST, "/feeds/manual-allow/file/lines")
@@ -851,8 +960,7 @@ async fn appends_to_hosts_and_adblock_manual_feeds() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     wait_until("manual-allow's run", || async {
-        open_keys(&c, "manual-allow")
-            .contains(&"dns:example.allowed".to_string())
+        open_keys(&c, "manual-allow").contains(&"dns:example.allowed".to_string())
     })
     .await;
     // A script appending to a hosts feed (no file yet, no trailing newline issues).
@@ -878,15 +986,14 @@ async fn appends_to_hosts_and_adblock_manual_feeds() {
         "a newline first when the file lacks one"
     );
     // System feeds stay: lookup-exclude and canaries were pre-loaded and ingested at start.
-    wait_until("canaries' run", || async {
-        open_keys(&c, "canaries").len() == 3
-    })
-    .await;
+    wait_until("canaries' run", || async { open_keys(&c, "canaries").len() == 3 }).await;
 }
 
 async fn put_file(c: &Core, feed: &str, content: &str, base: Option<&str>) -> reqwest::Response {
     ui(c, Method::PUT, &format!("/feeds/{feed}/file"))
-        .base_version(base).header("content-type", "text/plain").body(content.to_string())
+        .base_version(base)
+        .header("content-type", "text/plain")
+        .body(content.to_string())
         .send()
         .await
         .unwrap()
@@ -943,7 +1050,13 @@ async fn a_file_save_is_the_file_as_it_is() {
     };
     let cap = 1024 * 1024;
     for (ct, enc, body, status, says) in [
-        (Some("text/plain"), None, b"a.example\nb\xe9.example\n".to_vec(), 422, "line 2 isn't UTF-8"),
+        (
+            Some("text/plain"),
+            None,
+            b"a.example\nb\xe9.example\n".to_vec(),
+            422,
+            "line 2 isn't UTF-8",
+        ),
         (
             Some("text/plain; charset=utf-8"),
             None,
@@ -951,13 +1064,37 @@ async fn a_file_save_is_the_file_as_it_is() {
             422,
             "feed export",
         ),
-        (Some("application/json"), None, b"x.example\n".to_vec(), 415, "the file itself"),
-        (Some("application/x-www-form-urlencoded"), None, b"x.example".to_vec(), 415, "the file itself"),
-        (Some("text/plain; charset=iso-8859-1"), None, b"x.example\n".to_vec(), 415, "UTF-8"),
+        (
+            Some("application/json"),
+            None,
+            b"x.example\n".to_vec(),
+            415,
+            "the file itself",
+        ),
+        (
+            Some("application/x-www-form-urlencoded"),
+            None,
+            b"x.example".to_vec(),
+            415,
+            "the file itself",
+        ),
+        (
+            Some("text/plain; charset=iso-8859-1"),
+            None,
+            b"x.example\n".to_vec(),
+            415,
+            "UTF-8",
+        ),
         (None, None, b"x.example\n".to_vec(), 415, "text/plain"),
         (Some("text/plain"), None, vec![b'x'; cap + 1], 413, "cap"),
         // Small on the wire, past the cap decompressed.
-        (Some("text/plain"), Some("gzip"), gzip(&vec![b'a'; 2 * cap]), 413, "cap"),
+        (
+            Some("text/plain"),
+            Some("gzip"),
+            gzip(&vec![b'a'; 2 * cap]),
+            413,
+            "cap",
+        ),
         (Some("text/plain"), Some("br"), b"x".to_vec(), 415, "br"),
     ] {
         let r = put(ct, enc, body, Some(v1.clone())).await.unwrap();
@@ -972,19 +1109,25 @@ async fn a_file_save_is_the_file_as_it_is() {
     for i in 0..cap / 64 {
         full.extend_from_slice(format!("h{i:054}.example\n").as_bytes());
     }
-    let r = put(Some("text/plain"), None, full.clone(), Some(v1.clone())).await.unwrap();
+    let r = put(Some("text/plain"), None, full.clone(), Some(v1.clone()))
+        .await
+        .unwrap();
     assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
     let v2 = r.json::<Value>().await.unwrap()["version"]
         .as_str()
         .unwrap()
         .to_string();
     assert_eq!(get_json(&c, "/feeds/raw/file").await["size"], cap);
-    let r = put(Some("text/plain"), Some("gzip"), gzip(&full), Some(v2)).await.unwrap();
+    let r = put(Some("text/plain"), Some("gzip"), gzip(&full), Some(v2))
+        .await
+        .unwrap();
     assert_eq!(r.json::<Value>().await.unwrap()["changed"], false);
     // A stale version is refused before the body is read: a body that never ends still gets its
     // 409 at once (not the body deadline's 408).
     let never_ends = reqwest::Body::wrap_stream(futures_util::StreamExt::chain(
-        futures_util::stream::iter(vec![Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"a.example\n"))]),
+        futures_util::stream::iter(vec![Ok::<_, std::io::Error>(bytes::Bytes::from_static(
+            b"a.example\n",
+        ))]),
         futures_util::stream::pending(),
     ));
     let r = tokio::time::timeout(
@@ -1020,10 +1163,7 @@ async fn manual_feed_saves_appends_and_limits() {
         runs(&c, "mine").await == 1 && !c.state.feeds.is_busy("mine")
     })
     .await;
-    assert_eq!(
-        open_keys(&c, "mine"),
-        vec!["dns:example.one", "ip:10.1.0.0/16"]
-    );
+    assert_eq!(open_keys(&c, "mine"), vec!["dns:example.one", "ip:10.1.0.0/16"]);
     // A stale base_version: 409, nothing changes.
     let r = put_file(&c, "mine", "x.example\n", None).await;
     assert_eq!(r.status(), StatusCode::CONFLICT);
@@ -1051,10 +1191,7 @@ async fn manual_feed_saves_appends_and_limits() {
         runs(&c, "mine").await == 2 && !c.state.feeds.is_busy("mine")
     })
     .await;
-    assert!(
-        open_keys(&c, "mine")
-            .contains(&"dns:example.two".to_string())
-    );
+    assert!(open_keys(&c, "mine").contains(&"dns:example.two".to_string()));
     let file = get_json(&c, "/feeds/mine/file").await;
     assert_eq!(
         file["content"],
@@ -1126,10 +1263,7 @@ async fn misp_warninglist_and_adblock_types() {
         put_file(&c, "wl", &list.to_string(), None).await.status(),
         StatusCode::OK
     );
-    wait_until("the warninglist run", || async {
-        open_keys(&c, "wl").len() == 2
-    })
-    .await;
+    wait_until("the warninglist run", || async { open_keys(&c, "wl").len() == 2 }).await;
     create_feed(
         &c,
         json!({"id": "ab", "name": "AB", "provider": "manual", "format": "adblock", "modes": {"browser": {"mode": "replace"}}}),
@@ -1146,10 +1280,7 @@ async fn misp_warninglist_and_adblock_types() {
         .status(),
         StatusCode::OK
     );
-    wait_until("the adblock run", || async {
-        open_keys(&c, "ab").len() == 3
-    })
-    .await;
+    wait_until("the adblock run", || async { open_keys(&c, "ab").len() == 3 }).await;
     let keys = open_keys(&c, "ab");
     assert!(
         keys.iter().any(|k| k.starts_with("browser:")) && keys.iter().any(|k| k.starts_with("ip:")),
@@ -1612,7 +1743,10 @@ async fn presets_install_and_restore() {
         .await
         .unwrap();
     assert_eq!(r["feeds"], json!(["firehol"]), "{r}");
-    assert_eq!(r["bundle_added"], true, "the restored feed joins the bundle again: {r}");
+    assert_eq!(
+        r["bundle_added"], true,
+        "the restored feed joins the bundle again: {r}"
+    );
     assert!(in_block_common(&c, "firehol").await);
     assert_eq!(
         get_json(&c, "/feed-providers/firehol").await["exclude"],
@@ -1824,18 +1958,26 @@ async fn preset_install_refuses_a_provider_of_another_source() {
     // The admin's own GitHub provider named `hagezi`, of an unrelated repository, excluding a
     // file the preset selects.
     let r = ui(&c, Method::POST, "/feed-providers")
-        .json(&json!({"id": "hagezi", "name": "Mine", "module": "github", "enabled": false,
+        .json(
+            &json!({"id": "hagezi", "name": "Mine", "module": "github", "enabled": false,
                       "config": {"owner": "someone", "repo": "lists"},
                       "files": [{"match": "mine.txt", "feed": {"format": "plain", "category": "mixed"}}],
-                      "exclude": ["adblock/tif.txt"]}))
+                      "exclude": ["adblock/tif.txt"]}),
+        )
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::CREATED, "{}", r.text().await.unwrap());
     for (config, why) in [
-        (json!({"owner": "someone", "repo": "lists"}), "another owner and repository"),
+        (
+            json!({"owner": "someone", "repo": "lists"}),
+            "another owner and repository",
+        ),
         (json!({"owner": "hagezi", "repo": "lists"}), "another repository"),
-        (json!({"owner": "someone", "repo": "dns-blocklists"}), "another owner"),
+        (
+            json!({"owner": "someone", "repo": "dns-blocklists"}),
+            "another owner",
+        ),
         (
             json!({"owner": "hagezi", "repo": "dns-blocklists", "branch": "release"}),
             "an explicit branch, not the default the preset follows",
@@ -1849,7 +1991,11 @@ async fn preset_install_refuses_a_provider_of_another_source() {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::OK, "{why}: {}", r.text().await.unwrap());
-        assert_eq!(installed(get_json(&c, "/feed-presets").await, "hagezi"), false, "{why}");
+        assert_eq!(
+            installed(get_json(&c, "/feed-presets").await, "hagezi"),
+            false,
+            "{why}"
+        );
         let before = snapshot().await;
         let (status, body) = try_install("hagezi").await;
         assert_eq!(status, StatusCode::CONFLICT, "{why}: {body}");
@@ -1858,7 +2004,11 @@ async fn preset_install_refuses_a_provider_of_another_source() {
             msg.contains("another source") && msg.contains("delete it first") && msg.contains("keep it"),
             "{why}: {msg}"
         );
-        assert_eq!(snapshot().await, before, "{why}: a refused install changes nothing");
+        assert_eq!(
+            snapshot().await,
+            before,
+            "{why}: a refused install changes nothing"
+        );
     }
     // The preset's source in another spelling (GitHub names are case-insensitive) is the
     // preset, installed; a reinstall brings back its files and keeps the admin's name, files
@@ -1890,15 +2040,20 @@ async fn preset_install_refuses_a_provider_of_another_source() {
     // http: another URL under the preset's provider id is refused; the same canonical URL (host
     // case, the scheme's default port spelled out) is the preset.
     let r = ui(&c, Method::POST, "/feed-providers")
-        .json(&json!({"id": "firehol", "name": "Mine", "module": "http", "enabled": false,
-                      "config": {"url": "https://lists.example/firehol_level2.netset"}}))
+        .json(
+            &json!({"id": "firehol", "name": "Mine", "module": "http", "enabled": false,
+                      "config": {"url": "https://lists.example/firehol_level2.netset"}}),
+        )
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::CREATED, "{}", r.text().await.unwrap());
     let feeds_before = get_json(&c, "/feeds").await;
     let bundle_before = get_json(&c, "/bundles/block-common").await;
-    assert_eq!(installed(get_json(&c, "/feed-presets").await, "firehol-level1"), false);
+    assert_eq!(
+        installed(get_json(&c, "/feed-presets").await, "firehol-level1"),
+        false
+    );
     let (status, body) = try_install("firehol-level1").await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(get_json(&c, "/feeds").await, feeds_before);
@@ -1911,7 +2066,10 @@ async fn preset_install_refuses_a_provider_of_another_source() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
-    assert_eq!(installed(get_json(&c, "/feed-presets").await, "firehol-level1"), true);
+    assert_eq!(
+        installed(get_json(&c, "/feed-presets").await, "firehol-level1"),
+        true
+    );
     let (status, body) = try_install("firehol-level1").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(get_json(&c, "/feed-providers/firehol").await["name"], "Mine");
@@ -2001,7 +2159,11 @@ async fn a_failed_or_interrupted_run_leaves_no_partial_applied_set() {
     while !job.applied() {
         assert_eq!(job.step().await.unwrap(), picket_core::scheduler::Step::More);
     }
-    assert_eq!(snapshot(), before, "a run publishes nothing before its final transaction");
+    assert_eq!(
+        snapshot(),
+        before,
+        "a run publishes nothing before its final transaction"
+    );
     // A crash: nothing runs the job's guard; the next start forgets the open run.
     std::mem::forget(job);
     let n = picket_core::feeds::store::forget_open_runs(&c.state.db)
@@ -2180,7 +2342,12 @@ async fn retention_keeps_what_bundle_versions_need() {
         .await
         .unwrap();
     let hook = picket_core::feeds::retention::FeedRetention::of(&c.state);
-    while hook.step(&picket_core::retention::RetentionCx::of(&c.state)).await.unwrap() == picket_core::scheduler::Step::More {}
+    while hook
+        .step(&picket_core::retention::RetentionCx::of(&c.state))
+        .await
+        .unwrap()
+        == picket_core::scheduler::Step::More
+    {}
     let closed = common::feeds::closed_entries(&c, "r");
     assert_eq!(closed, 1, "a.example is needed to replay run 1");
     assert_eq!(runs(&c, "r").await, 2, "run 1 is recorded by a bundle version");
@@ -2193,7 +2360,12 @@ async fn retention_keeps_what_bundle_versions_need() {
         })
         .await
         .unwrap();
-    while hook.step(&picket_core::retention::RetentionCx::of(&c.state)).await.unwrap() == picket_core::scheduler::Step::More {}
+    while hook
+        .step(&picket_core::retention::RetentionCx::of(&c.state))
+        .await
+        .unwrap()
+        == picket_core::scheduler::Step::More
+    {}
     assert_eq!(common::feeds::closed_entries(&c, "r"), 0);
     assert_eq!(
         runs(&c, "r").await,
@@ -2265,7 +2437,12 @@ async fn a_feed_keeps_its_head_download_and_the_newest_earlier_ones() {
     };
     let pass = || async {
         let hook = picket_core::feeds::retention::FeedRetention::of(&c.state);
-        while hook.step(&picket_core::retention::RetentionCx::of(&c.state)).await.unwrap() == picket_core::scheduler::Step::More {}
+        while hook
+            .step(&picket_core::retention::RetentionCx::of(&c.state))
+            .await
+            .unwrap()
+            == picket_core::scheduler::Step::More
+        {}
     };
     assert_eq!(kept().await, [true; 5]);
     // A feed file is stored gzip, under its text's hash.
@@ -2273,10 +2450,18 @@ async fn a_feed_keeps_its_head_download_and_the_newest_earlier_ones() {
     assert!(!picket_core::blobs::path(&dir, &blobs[4]).unwrap().exists());
 
     pass().await;
-    assert_eq!(kept().await, [false, false, true, true, true], "the head's and two before it");
+    assert_eq!(
+        kept().await,
+        [false, false, true, true, true],
+        "the head's and two before it"
+    );
     assert_eq!(runs(&c, "k").await, 5);
     assert_eq!(
-        sql_i64(&c, "SELECT count(*) FROM feed_runs WHERE feed_id = 'k' AND blob IS NULL").await,
+        sql_i64(
+            &c,
+            "SELECT count(*) FROM feed_runs WHERE feed_id = 'k' AND blob IS NULL"
+        )
+        .await,
         2
     );
 
@@ -2314,8 +2499,16 @@ async fn a_feed_keeps_its_head_download_and_the_newest_earlier_ones() {
         .await
         .unwrap();
     pass().await;
-    assert_eq!(kept().await, [false, false, false, false, true], "the head's stays whatever its age");
-    assert_eq!(runs(&c, "k").await, 5, "the runs are kept for retention.feed_runs");
+    assert_eq!(
+        kept().await,
+        [false, false, false, false, true],
+        "the head's stays whatever its age"
+    );
+    assert_eq!(
+        runs(&c, "k").await,
+        5,
+        "the runs are kept for retention.feed_runs"
+    );
     // The file reads back, and the feed re-ingests from it.
     assert_eq!(get_json(&c, "/feeds/k/file").await["content"], "a5.example\n");
     update_feed(
@@ -2329,7 +2522,10 @@ async fn a_feed_keeps_its_head_download_and_the_newest_earlier_ones() {
     })
     .await;
     let last = newest_run(&c, "k").await;
-    assert_eq!((&last["status"], &last["kind"]), (&json!("accepted"), &json!("reingest")));
+    assert_eq!(
+        (&last["status"], &last["kind"]),
+        (&json!("accepted"), &json!("reingest"))
+    );
     assert_eq!(open_keys(&c, "k").len(), 1);
 }
 
@@ -2377,11 +2573,7 @@ async fn a_newer_run_within_the_held_runs_limit_confirms_it() {
     let r = newest_run(&c, "nh").await;
     assert_eq!(r["status"], "accepted", "{r}");
     assert_eq!(open_keys(&c, "nh").len(), 50);
-    assert!(
-        open_keys(&c, "nh")
-            .iter()
-            .all(|k| !k.contains(":example.a"))
-    );
+    assert!(open_keys(&c, "nh").iter().all(|k| !k.contains(":example.a")));
     assert_eq!(alert_state(&c, "feed_held:nh").await.as_deref(), Some("resolved"));
 }
 
@@ -2587,7 +2779,11 @@ async fn a_github_preset_joins_its_bundle_once_listed() {
         provider_feed_ids(&c, "hagezi").len() == 3 && !c.state.feeds.is_checking("hagezi")
     })
     .await;
-    assert_eq!(bundled(&c, "hagezi").await, feeds, "the new file's feed isn't bundled");
+    assert_eq!(
+        bundled(&c, "hagezi").await,
+        feeds,
+        "the new file's feed isn't bundled"
+    );
     // The admin takes one preset feed out of the bundle: it stays out through later listings.
     let mut b = get_json(&c, "/bundles/block-common").await;
     b["feeds"]
@@ -2666,7 +2862,11 @@ async fn github_presets_complete_or_say_why_not() {
     assert_eq!(sql_i64(&c, "SELECT count(*) FROM preset_pending").await, 0);
     repo.lock().unwrap().down = true;
     let (st, v) = install_preset(&c, "adguard-dns-filter").await;
-    assert_eq!((st, v["pending"]["state"].clone()), (StatusCode::OK, json!("waiting")), "{v}");
+    assert_eq!(
+        (st, v["pending"]["state"].clone()),
+        (StatusCode::OK, json!("waiting")),
+        "{v}"
+    );
     let mut p = get_json(&c, "/feed-providers/adguard").await;
     p["config"] = json!({"owner": "someone", "repo": "else"});
     let r = ui(&c, Method::PUT, "/feed-providers/adguard")
@@ -2692,7 +2892,11 @@ async fn github_presets_complete_or_say_why_not() {
     // The bundle gone before the listing (a stand-in bundle, deleted): nothing attached.
     repo.lock().unwrap().down = true;
     let (st, v) = install_preset(&c, "oisd-big").await;
-    assert_eq!((st, v["pending"]["state"].clone()), (StatusCode::OK, json!("waiting")), "{v}");
+    assert_eq!(
+        (st, v["pending"]["state"].clone()),
+        (StatusCode::OK, json!("waiting")),
+        "{v}"
+    );
     c.state
         .db
         .write(|db| {
@@ -2724,11 +2928,19 @@ async fn github_presets_complete_or_say_why_not() {
     // The bundle deleted, and one made again with its id, before the listing: the intent ends
     // with the deletion, so nothing joins the new bundle.
     let bundle = |id: &str| json!({"id": id, "name": "Stand-in", "purpose": "block", "feeds": []});
-    let r = ui(&c, Method::POST, "/bundles").json(&bundle("standin")).send().await.unwrap();
+    let r = ui(&c, Method::POST, "/bundles")
+        .json(&bundle("standin"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), StatusCode::CREATED, "{}", r.text().await.unwrap());
     repo.lock().unwrap().down = true;
     let (st, v) = install_preset(&c, "oisd-big").await;
-    assert_eq!((st, v["pending"]["state"].clone()), (StatusCode::OK, json!("waiting")), "{v}");
+    assert_eq!(
+        (st, v["pending"]["state"].clone()),
+        (StatusCode::OK, json!("waiting")),
+        "{v}"
+    );
     c.state
         .db
         .write(|db| {
@@ -2740,10 +2952,18 @@ async fn github_presets_complete_or_say_why_not() {
         })
         .await
         .unwrap();
-    let r = ui(&c, Method::DELETE, "/bundles/standin").json(&json!({})).send().await.unwrap();
+    let r = ui(&c, Method::DELETE, "/bundles/standin")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
     assert!(r.status().is_success(), "{}", r.text().await.unwrap());
     assert_eq!(preset_pending(&c, "oisd-big").await["state"], "bundle_missing");
-    let r = ui(&c, Method::POST, "/bundles").json(&bundle("standin")).send().await.unwrap();
+    let r = ui(&c, Method::POST, "/bundles")
+        .json(&bundle("standin"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), StatusCode::CREATED, "{}", r.text().await.unwrap());
     repo.lock().unwrap().down = false;
     // The install started a check while the repository was down: a check asked for now would
@@ -2888,8 +3108,7 @@ async fn streaming_ingest_entry_gates_preserve_params_and_leave_staging_clean() 
     )
     .await;
     wait_until("re-gate settled", || async {
-        newest_run(&c, "sg").await["resolution"]["by"] == "gates_changed"
-            && !c.state.feeds.is_busy("sg")
+        newest_run(&c, "sg").await["resolution"]["by"] == "gates_changed" && !c.state.feeds.is_busy("sg")
     })
     .await;
     *body.lock().unwrap() = "dup.example\n".repeat(25);
@@ -3234,7 +3453,10 @@ async fn provider_redownload_repairs_missing_or_wrong_size_blobs_row_without_rev
         .unwrap();
     assert_eq!(
         restored.map(|(k, sz, _)| (k, sz)),
-        Some((picket_core::blobs::kind::DOWNLOAD.to_string(), original.len() as u64))
+        Some((
+            picket_core::blobs::kind::DOWNLOAD.to_string(),
+            original.len() as u64
+        ))
     );
 
     // 2. Tampered bytes (digest mismatch) + missing blobs row while store is damaged:
@@ -3733,6 +3955,10 @@ async fn manual_file_get_failure_and_full_replacement_recovery() {
         .unwrap();
     assert_eq!(empty_misp.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
+    wait_until("empty manual run settles", || async {
+        runs(&c, "man-rec").await >= 4 && !c.state.feeds.is_busy("man-rec")
+    })
+    .await;
     assert_eq!(staged(&c), 0);
 }
 
@@ -3784,7 +4010,12 @@ async fn provider_loop_preserves_other_feeds_on_blob_io_error_and_alphamountain_
         .send()
         .await
         .unwrap();
-    assert_eq!(prov.status(), StatusCode::CREATED, "{}", prov.text().await.unwrap());
+    assert_eq!(
+        prov.status(),
+        StatusCode::CREATED,
+        "{}",
+        prov.text().await.unwrap()
+    );
     wait_until("multi-tar discovered feeds ingested", || async {
         let ids = provider_feed_ids(&c, "multi-tar");
         if ids.len() != 2 {
@@ -3853,7 +4084,10 @@ async fn provider_loop_preserves_other_feeds_on_blob_io_error_and_alphamountain_
     })
     .await;
     let ch_a = get_json(&c, &format!("/feeds/{feed_a}/checks")).await;
-    assert_eq!(ch_a["items"][0]["ok"], false, "feed A I/O error must be recorded: {ch_a}");
+    assert_eq!(
+        ch_a["items"][0]["ok"], false,
+        "feed A I/O error must be recorded: {ch_a}"
+    );
     assert!(!c.state.entries.registry().is_damaged(dir_b));
     assert_eq!(open_keys(&c, &feed_b), ["dns:example.feed-b"]);
     // Clean up symlink before tempdir drop.
@@ -3870,7 +4104,12 @@ async fn provider_loop_preserves_other_feeds_on_blob_io_error_and_alphamountain_
         .send()
         .await
         .unwrap();
-    assert_eq!(am_prov.status(), StatusCode::CREATED, "{}", am_prov.text().await.unwrap());
+    assert_eq!(
+        am_prov.status(),
+        StatusCode::CREATED,
+        "{}",
+        am_prov.text().await.unwrap()
+    );
     wait_until("initial alphamountain run", || async {
         runs(&c, "am-rep").await == 1 && !c.state.feeds.is_busy("am-rep")
     })
@@ -3898,17 +4137,201 @@ async fn provider_loop_preserves_other_feeds_on_blob_io_error_and_alphamountain_
 
     let am_checks_before = checks(&c, "am-rep").await;
     check_now(&c, "am-rep").await;
-    wait_until("alphamountain identical 200 repairs gz and completes rebuild", || async {
-        checks(&c, "am-rep").await > am_checks_before
-            && runs(&c, "am-rep").await == 2
-            && newest_run(&c, "am-rep").await["kind"] == "rebuild"
-            && !c.state.feeds.is_busy("am-rep")
-    })
+    wait_until(
+        "alphamountain identical 200 repairs gz and completes rebuild",
+        || async {
+            checks(&c, "am-rep").await > am_checks_before
+                && runs(&c, "am-rep").await == 2
+                && newest_run(&c, "am-rep").await["kind"] == "rebuild"
+                && !c.state.feeds.is_busy("am-rep")
+        },
+    )
     .await;
     assert!(!c.state.entries.registry().is_damaged(am_dir));
     assert_eq!(
         open_keys(&c, "am-rep"),
         ["dns:example.first-threat", "dns:example.second-threat"]
     );
+    assert_eq!(staged(&c), 0);
+}
+
+/// Issue #135: after a real restart skips two of three retained provider downloads, restoring both
+/// via ordinary checks recovers all three effective rules without an explicit rebuild; conversely,
+/// a legitimate zero-rule newest head after 3/3 successful replays triggers no spurious 4th run.
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_omitted_replays_recover_after_checks_and_zero_rule_head_stays_quiet() {
+    use picket_core::feeds::testkit;
+    use std::sync::{Arc, Mutex};
+
+    let p3_body = Arc::new(Mutex::new("prov-one.example\n".to_string()));
+    let pz_body = Arc::new(Mutex::new("pz-one.example\n".to_string()));
+    let p3_srv = p3_body.clone();
+    let pz_srv = pz_body.clone();
+    let srv = TestServer::start(&[HOST], move |s: &Seen| match s.path.as_str() {
+        "/p3.txt" => Reply::ok(p3_srv.lock().unwrap().clone()),
+        "/donor.txt" => Reply::ok("prov-one.example\n"),
+        "/pz.txt" => Reply::ok(pz_srv.lock().unwrap().clone()),
+        _ => Reply::status(404),
+    })
+    .await;
+    let c = core_with(Some(&srv), None).await;
+
+    for (id, path) in [("p3", "/p3.txt"), ("pz", "/pz.txt")] {
+        create_feed(
+            &c,
+            json!({
+                "id": id,
+                "name": id,
+                "provider": "http",
+                "provider_config": { "url": format!("https://{HOST}{path}") },
+                "format": "plain",
+                "modes": { "dns": { "mode": "aggregate" } },
+                "update_gates": { "reject_drop_ratio": null },
+            }),
+        )
+        .await;
+    }
+
+    // Download 3 distinct retained sources for `p3` and 3 (ending in a legitimate zero-rule head)
+    // for `pz`.
+    let p3_seq = ["prov-one.example\n", "prov-two.example\n", "prov-three.example\n"];
+    let pz_seq = [
+        "pz-one.example\n",
+        "pz-two.example\n",
+        "# legitimate zero-rule head\n",
+    ];
+    for idx in 0..3usize {
+        *p3_body.lock().unwrap() = p3_seq[idx].to_string();
+        *pz_body.lock().unwrap() = pz_seq[idx].to_string();
+        let want = (idx + 1) as i64;
+        if idx > 0 {
+            check_now(&c, "p3").await;
+            check_now(&c, "pz").await;
+        }
+        wait_until(&format!("initial download {}", idx + 1), || async {
+            runs(&c, "p3").await == want
+                && !c.state.feeds.is_busy("p3")
+                && runs(&c, "pz").await == want
+                && !c.state.feeds.is_busy("pz")
+        })
+        .await;
+    }
+    let all_three = [
+        "dns:example.prov-one",
+        "dns:example.prov-three",
+        "dns:example.prov-two",
+    ];
+    let pz_two = ["dns:example.pz-one", "dns:example.pz-two"];
+    assert_eq!(open_keys(&c, "p3"), all_three);
+    assert_eq!(open_keys(&c, "pz"), pz_two);
+
+    let b1 = picket_api::ids::object_id(p3_seq[0].as_bytes());
+    let b3 = picket_api::ids::object_id(p3_seq[2].as_bytes());
+
+    // Delete segments for both feeds, and remove TWO of `p3`'s three retained blobs (`b1` and
+    // `b3`) from disk and `blobs` while keeping all 3 of `pz`'s blobs intact.
+    for feed in ["p3", "pz"] {
+        let v = testkit::view(&c.state, feed).unwrap();
+        let d = v.dir;
+        for seg in &v.segs {
+            std::fs::remove_file(seg.path()).unwrap();
+        }
+        drop(v);
+        c.state
+            .db
+            .write(move |db| {
+                db.execute(
+                    "UPDATE feed_store SET damaged = 'lost segments on restart' WHERE dir = ?1",
+                    [d],
+                )?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+    }
+    c.state
+        .db
+        .write({
+            let b1_s = b1.clone();
+            let b3_s = b3.clone();
+            move |db| {
+                db.execute("DELETE FROM blobs WHERE blake3 IN (?1, ?2)", [b1_s, b3_s])?;
+                Ok::<_, anyhow::Error>(())
+            }
+        })
+        .await
+        .unwrap();
+    std::fs::remove_file(picket_core::blobs::gz_path(&c.state.data_dir, &b1).unwrap()).unwrap();
+    std::fs::remove_file(picket_core::blobs::gz_path(&c.state.data_dir, &b3).unwrap()).unwrap();
+
+    // Real restart: `p3` rebuild skips both `b1` and `b3` (leaving only `prov-two`); `pz` rebuild
+    // replays all 3 cleanly including the zero-rule newest head.
+    let c = restarted_with(c, &srv).await;
+    wait_until("post-restart rebuilds finish", || async {
+        !c.state.entries.registry().live_is_damaged("p3")
+            && runs(&c, "p3").await >= 4
+            && !c.state.feeds.is_busy("p3")
+            && !c.state.entries.registry().live_is_damaged("pz")
+            && runs(&c, "pz").await == 4
+            && !c.state.feeds.is_busy("pz")
+    })
+    .await;
+
+    // Counterexample (`pz`): 3/3 successful replays + legitimate zero-rule head -> ordinary
+    // check_now serving the identical empty head triggers ZERO spurious 4th download/run!
+    let pz_checks_before = checks(&c, "pz").await;
+    check_now(&c, "pz").await;
+    wait_until("pz check after rebuild finishes", || async {
+        checks(&c, "pz").await > pz_checks_before && !c.state.feeds.is_busy("pz")
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(runs(&c, "pz").await, 4);
+    assert_eq!(newest_run(&c, "pz").await["kind"], "rebuild");
+    assert_eq!(open_keys(&c, "pz"), pz_two);
+
+    // Note: `after_rebuild` on `p3` triggers an immediate check that serves `b3` (`prov-three`),
+    // restoring `b3` and rebuilding automatically to recover `prov-three` + `prov-two`!
+    wait_until("p3 ordinary check restores b3", || async {
+        !c.state.entries.registry().live_is_damaged("p3")
+            && open_keys(&c, "p3") == ["dns:example.prov-three", "dns:example.prov-two"]
+            && !c.state.feeds.is_busy("p3")
+    })
+    .await;
+
+    // Now restore `b1` via an ordinary donor provider check (putting verified `b1` back in the
+    // shared blob store) and run an ordinary check on `p3` -> `p3` detects its remaining omitted
+    // replay `b1` is readable and rebuilds to recover ALL 3 effective rules!
+    create_feed(
+        &c,
+        json!({
+            "id": "p-donor",
+            "name": "p-donor",
+            "provider": "http",
+            "provider_config": { "url": format!("https://{HOST}/donor.txt") },
+            "format": "plain",
+        }),
+    )
+    .await;
+    wait_until("donor provider restores b1", || async {
+        runs(&c, "p-donor").await == 1 && !c.state.feeds.is_busy("p-donor")
+    })
+    .await;
+
+    let p3_checks_before = checks(&c, "p3").await;
+    check_now(&c, "p3").await;
+    wait_until(
+        "p3 ordinary check triggers rebuild recovering all 3 rules",
+        || async {
+            checks(&c, "p3").await > p3_checks_before
+                && !c.state.entries.registry().live_is_damaged("p3")
+                && open_keys(&c, "p3") == all_three
+                && !c.state.feeds.is_busy("p3")
+        },
+    )
+    .await;
+    assert_eq!(open_keys(&c, "p3"), all_three);
+    assert_eq!(open_keys(&c, "pz"), pz_two);
+    assert_eq!(runs(&c, "pz").await, 4);
     assert_eq!(staged(&c), 0);
 }

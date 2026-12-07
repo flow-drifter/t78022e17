@@ -28,7 +28,7 @@
 //! not rebuilt: nothing reads its head, and a rebuild would end what its versions can still be
 //! asked about.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -592,6 +592,8 @@ struct Run {
     replays: VecDeque<Replay>,
     replaying: Option<Replay>,
     replayed: u64,
+    /// Blobs planned for replay by this rebuild that were missing or unreadable on disk.
+    omitted_replays: BTreeSet<String>,
     salvaged: Option<Salvaged>,
     pieces: Vec<Piece>,
     open: PerType<u64>,
@@ -749,6 +751,7 @@ impl RebuildJob {
             replays,
             replaying: None,
             replayed: 0,
+            omitted_replays: BTreeSet::new(),
             salvaged: None,
             pieces: Vec::new(),
             open: [0; 3],
@@ -786,6 +789,7 @@ impl RebuildJob {
         while let Some(replay) = run.replays.pop_front() {
             if !crate::blobs::try_has_text(&self.state.data_dir, &replay.blob)? {
                 tracing::warn!(feed = %self.feed, blob = %replay.blob, "a kept download is gone; the rebuild goes on without it");
+                run.omitted_replays.insert(replay.blob);
                 continue;
             }
             let parser = ingest::spawn_parser(
@@ -987,6 +991,7 @@ impl RebuildJob {
             }),
         )
         .feed(feed.clone());
+        run.params.omitted_replays = std::mem::take(&mut run.omitted_replays);
         let params_json = serde_json::to_string(&run.params)?;
         let parse_json = serde_json::to_string(&parse)?;
         let counts_json = (
@@ -1132,6 +1137,11 @@ impl RebuildJob {
                         // A download that cannot be read gives nothing back; the rest still does.
                         tracing::warn!(feed = %self.feed, error = %format!("{e:#}"),
                             "a kept download cannot be read; the rebuild goes on without it");
+                        if let Some(run) = self.run.as_mut()
+                            && let Some(replay) = run.replaying.take()
+                        {
+                            run.omitted_replays.insert(replay.blob);
+                        }
                         self.phase = Phase::Next;
                     }
                     // A digest mismatch or a failure of the moment fails the rebuild without

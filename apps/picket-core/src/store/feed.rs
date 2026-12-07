@@ -346,12 +346,20 @@ impl Registry {
         self.resolve(feed, HEAD)
     }
 
+    /// Atomically returns `Some((dir, damage_marks))` when `feed` currently has a live store
+    /// marked damaged under a single registry lock. Because `damage_marks` strictly increments on
+    /// every healthy -> damaged transition and never resets on repair, callers can distinguish
+    /// fresh post-repair damage from the damage mark an in-flight rebuild already started on.
+    pub fn live_damage_state(&self, feed: &str) -> Option<(u64, u64)> {
+        let (view, damaged, marks) = self.resolve_with_damage(feed, HEAD)?;
+        damaged.then_some((view.dir, marks))
+    }
+
     /// True when `feed` currently has a live store marked damaged, checked atomically under a
     /// single registry lock (so callers cannot race between resolving the view and reading its
     /// damage state).
     pub fn live_is_damaged(&self, feed: &str) -> bool {
-        self.resolve_with_damage(feed, HEAD)
-            .is_some_and(|(_, damaged, _)| damaged)
+        self.live_damage_state(feed).is_some()
     }
 
     /// Every store that has or had feed id `feed`, oldest first.
