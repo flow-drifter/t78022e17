@@ -170,6 +170,8 @@ impl World {
     ///   `ent.test.` (an empty non-terminal: `x.ent.test.` A); in `other.test.` (signed),
     ///   `www` A and `alias` CNAME `gone.test.`; in `past.test.`, `alias` CNAME
     ///   `gone.past.test.`;
+    /// - `late.test.`, signed with signatures that start half an hour ago, and its signed child
+    ///   `kid.late.test.` (`www` A), which `alias-ds.test.` CNAMEs to;
     /// - `pz.test.` (signed) with `*.pz` CNAME `gone.cz.pz.test.`, and its signed child
     ///   `cz.pz.test.` with `www` A;
     /// - `bits.test.`: A, MX, TYPE1234 and TYPE65280, so its NSEC bitmap spans windows 0, 4
@@ -219,6 +221,10 @@ impl World {
                 rec(&name("bits.test."), unknown(65280)),
                 rec(&name("alias-bits.test."), RData::CNAME(CNAME(name("bits.test.")))),
                 rec(&name("x.ent.test."), RData::A(A(Ipv4Addr::new(192, 0, 2, 10)))),
+                rec(
+                    &name("alias-ds.test."),
+                    RData::CNAME(CNAME(name("kid.late.test."))),
+                ),
                 rec(&name("alias-ent.test."), RData::CNAME(CNAME(name("ent.test.")))),
             ],
         };
@@ -280,6 +286,29 @@ impl World {
         // A wildcard alias from a parent zone to a denial in its signed child, whose proof for
         // `a.d.pz.test.` is the parent's NSEC at the delegation point, the child's apex NSEC
         // proving the target's denial at the same owner.
+        // A zone re-signed half an hour ago: its signatures (its child's DS among them) start
+        // then. `alias-ds.test.` CNAME `kid.late.test.`, a signed child.
+        zones.push(Zone {
+            apex: name("late.test."),
+            key: Some(Key::generate()),
+            published: None,
+            ds_key: None,
+            window: (t - 1800, t + 30 * 86_400),
+            data_window: None,
+            records: vec![],
+        });
+        zones.push(Zone {
+            apex: name("kid.late.test."),
+            key: Some(Key::generate()),
+            published: None,
+            ds_key: None,
+            window: good,
+            data_window: None,
+            records: vec![rec(
+                &name("www.kid.late.test."),
+                RData::A(A(Ipv4Addr::new(192, 0, 2, 12))),
+            )],
+        });
         zones.push(Zone {
             apex: name("pz.test."),
             key: Some(Key::generate()),

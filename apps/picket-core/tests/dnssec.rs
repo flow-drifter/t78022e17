@@ -393,43 +393,57 @@ async fn signed_answers_through_aliases_are_judged_part_by_part() {
     let at = Timestamp::now() - jiff::SignedDuration::from_mins(5);
     // (what, qname, qtype, the answer's shape: NXDOMAIN, NODATA or data at the chain's end,
     // the verdict)
-    let cases: &[(&str, &str, &str, &str, &str)] = &[
-        ("a wildcard alias from a parent zone into its child's denial", "a.d.pz.test", "A", "NXDOMAIN", "secure"),
-        ("an NXDOMAIN behind a CNAME", "alias-nx.test", "A", "NXDOMAIN", "secure"),
-        ("a NODATA behind a CNAME", "alias-www.test", "AAAA", "NODATA", "secure"),
-        ("data behind a CNAME", "alias-www.test", "A", "data", "secure"),
-        ("a denial in an unsigned zone behind a signed CNAME", "alias-unsigned.test", "A", "NXDOMAIN", "insecure"),
-        ("a denial in another signed zone (its SOA)", "alias-other.test", "A", "NXDOMAIN", "secure"),
-        ("a denial in the alias's parent zone", "alias.other.test", "A", "NXDOMAIN", "secure"),
-        ("three aliases across two zones", "hop1.test", "A", "NXDOMAIN", "secure"),
-        ("a wildcard-expanded CNAME to an NXDOMAIN", "a.b.wild.test", "A", "NXDOMAIN", "secure"),
+    let cases: &[(&str, &str, &str, &str, usize, &str, &str)] = &[
+        ("a wildcard alias from a parent zone into its child's denial", "a.d.pz.test", "A", "NXDOMAIN", 1, "gone.cz.pz.test", "secure"),
+        ("an NXDOMAIN behind a CNAME", "alias-nx.test", "A", "NXDOMAIN", 1, "gone.test", "secure"),
+        ("a NODATA behind a CNAME", "alias-www.test", "AAAA", "NODATA", 1, "www.test", "secure"),
+        ("data behind a CNAME", "alias-www.test", "A", "data", 1, "www.test", "secure"),
+        ("a denial in an unsigned zone behind a signed CNAME", "alias-unsigned.test", "A", "NXDOMAIN", 1, "gone.unsigned.test", "insecure"),
+        ("a denial in another signed zone (its SOA)", "alias-other.test", "A", "NXDOMAIN", 1, "gone.other.test", "secure"),
+        ("a denial in the alias's parent zone", "alias.other.test", "A", "NXDOMAIN", 1, "gone.test", "secure"),
+        ("three aliases across two zones", "hop1.test", "A", "NXDOMAIN", 3, "gone.test", "secure"),
+        ("a wildcard-expanded CNAME to an NXDOMAIN", "a.b.wild.test", "A", "NXDOMAIN", 1, "gone.test", "secure"),
         // hickory 0.26.4's NSEC check of a wildcard expanded one label below its parent wants an
         // NSEC covering the wildcard itself, which exists, so the alias fails closed (Bogus,
         // EDE 6), as any such expansion does without an alias.
-        ("a wildcard expanded one label down (hickory: fails closed)", "x.wild.test", "A", "NXDOMAIN", "bogus"),
-        ("a DNAME to an NXDOMAIN in another zone", "gone.dn.test", "A", "NXDOMAIN", "secure"),
-        ("a DNAME to data in another zone", "www.dn.test", "A", "data", "secure"),
-        ("a CNAME question a DNAME answers (its CNAME synthesised)", "x.dn.test", "CNAME", "data", "secure"),
-        ("a CNAME question", "alias-nx.test", "CNAME", "data", "secure"),
-        ("a CNAME question a wildcard answers", "a.b.wild.test", "CNAME", "data", "secure"),
-        ("an empty non-terminal's NODATA", "ent.test", "A", "NODATA", "secure"),
-        ("an empty non-terminal's NODATA behind a CNAME", "alias-ent.test", "A", "NODATA", "secure"),
-        ("a NODATA whose bitmap spans windows 0, 4 and 255", "bits.test", "AAAA", "NODATA", "secure"),
-        ("a NODATA for a type in no window", "alias-bits.test", "TYPE999", "NODATA", "secure"),
-        ("data of a window 4 type behind a CNAME", "alias-bits.test", "TYPE1234", "data", "secure"),
-        ("data of a window 255 type", "bits.test", "TYPE65280", "data", "secure"),
+        ("a wildcard expanded one label down (hickory: fails closed)", "x.wild.test", "A", "NXDOMAIN", 1, "gone.test", "bogus"),
+        ("a DNAME to an NXDOMAIN in another zone", "gone.dn.test", "A", "NXDOMAIN", 1, "gone.other.test", "secure"),
+        ("a DNAME to data in another zone", "www.dn.test", "A", "data", 1, "www.other.test", "secure"),
+        ("a CNAME question a DNAME answers (its CNAME synthesised)", "x.dn.test", "CNAME", "data", 0, "x.dn.test", "secure"),
+        ("a CNAME question", "alias-nx.test", "CNAME", "data", 0, "alias-nx.test", "secure"),
+        ("a CNAME question a wildcard answers", "a.b.wild.test", "CNAME", "data", 0, "a.b.wild.test", "secure"),
+        ("an empty non-terminal's NODATA", "ent.test", "A", "NODATA", 0, "ent.test", "secure"),
+        ("an empty non-terminal's NODATA behind a CNAME", "alias-ent.test", "A", "NODATA", 1, "ent.test", "secure"),
+        ("a NODATA whose bitmap spans windows 0, 4 and 255", "bits.test", "AAAA", "NODATA", 0, "bits.test", "secure"),
+        ("a NODATA for a type in no window", "alias-bits.test", "TYPE999", "NODATA", 1, "bits.test", "secure"),
+        ("data of a window 4 type behind a CNAME", "alias-bits.test", "TYPE1234", "data", 1, "bits.test", "secure"),
+        ("data of a window 255 type", "bits.test", "TYPE65280", "data", 0, "bits.test", "secure"),
     ];
     let mut lines = Vec::new();
     let mut ids = Vec::new();
-    for (what, qname, qtype, shape, _) in cases {
+    for (what, qname, qtype, shape, hops, end, _) in cases {
         let rtype = picket_core::dnssec::validator::parse_qtype(qtype).unwrap();
         let wire = w.answer(&name(&format!("{qname}.")), rtype);
         let m = Message::from_vec(&wire).unwrap();
         let rcode = picket_wire::types::rcode_mnemonic(u16::from(m.metadata.response_code))
             .unwrap()
             .to_string();
-        // The fixture answers as the case says, so each verdict is about that shape.
-        let data = m.answers.iter().any(|r| r.record_type() == rtype);
+        // The fixture answers as the case says, so each verdict is about that shape: the aliases
+        // (a CNAME question's own CNAME is its answer, not followed), the end's name, and data of
+        // the question's type there or not.
+        let mut at = name(&format!("{qname}."));
+        let mut followed = 0;
+        while rtype != RecordType::CNAME
+            && let Some(next) = m.answers.iter().find_map(|r| match &r.data {
+                RData::CNAME(c) if r.name == at => Some(c.0.clone()),
+                _ => None,
+            })
+        {
+            at = next;
+            followed += 1;
+        }
+        assert_eq!((followed, at.clone()), (*hops, name(&format!("{end}."))), "{what}: {m:?}");
+        let data = m.answers.iter().any(|r| r.record_type() == rtype && r.name == at);
         let got = match (rcode.as_str(), data) {
             ("NXDOMAIN", false) => "NXDOMAIN",
             ("NOERROR", false) => "NODATA",
@@ -447,7 +461,7 @@ async fn signed_answers_through_aliases_are_judged_part_by_part() {
     s.run().await;
     let mut seen = Vec::new();
     let mut wrong = 0;
-    for ((what, _, _, _, want), id) in cases.iter().zip(&ids) {
+    for ((what, _, _, _, _, _, want), id) in cases.iter().zip(&ids) {
         let id = id.clone();
         let (got, detail): (String, String) = s
             .c
@@ -1506,6 +1520,29 @@ async fn nsec_records_at_a_delegation_stay_with_their_zones() {
     }
 }
 
+/// Issue #138 item 76: a part judged as of the response's time never takes a proof judged as of
+/// now. `alias-ds.test.` CNAMEs to `kid.late.test.`, whose DS RRset `late.test.` signed half an
+/// hour ago; beside it, a record `kid.late.test.` signed, whose validation checks that DS RRset
+/// as of now. Received two hours ago, the DS RRset's signature wasn't valid yet (EDE 8);
+/// received ten minutes ago, it is Secure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parts_never_take_proofs_judged_at_another_time() {
+    let s = Setup::new(None).await;
+    let mut m = s.world.answer_message(&name("alias-ds.test."), RecordType::DS);
+    m.answers
+        .extend(s.world.answer_message(&name("www.kid.late.test."), RecordType::A).answers);
+    let (a, id) = s.answer(&m.to_vec().unwrap());
+    let ago = |mins: i64| Timestamp::now() - jiff::SignedDuration::from_mins(mins);
+    let q = |at: Timestamp| s.q("alias-ds.test", "DS", "NOERROR", "allow", Some((&id, at)), &[], json!({}));
+    s.post(vec![a, q(ago(120)), q(ago(10))]).await;
+    s.run().await;
+    let r = s.results("alias-ds.test").await;
+    assert_eq!(r.len(), 2, "{r:?}");
+    let by = |o: &str| r.iter().find(|(x, _)| x == o).unwrap_or_else(|| panic!("{r:?}"));
+    assert_eq!(by("bogus").1["ede"], json!(8), "Signature Not Yet Valid: {r:?}");
+    assert_eq!(by("secure").1["ede"], json!(null), "{r:?}");
+}
+
 /// Issue #138 item 76: an answer RRset off the alias chain is judged as a part of its
 /// own, with the wildcard proof hickory asks of any expanded RRset: beside a valid aliased
 /// NXDOMAIN, a wildcard-expanded CNAME RRset with its NSEC proof is Secure; the same RRset
@@ -2074,6 +2111,73 @@ async fn a_negative_check_joining_a_sinkhole_item_is_judged() {
             "{check}"
         );
     }
+}
+
+/// Issue #138 item 96: a cross-check disagreement about the root keeps the root's records as its
+/// evidence (its rule names the root, `.`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_root_disagreement_keeps_the_roots_records() {
+    use picket_core::dnssec::crosscheck;
+    let (s, f) = crosscheck_setup(true).await;
+    f.answers
+        .lock()
+        .unwrap()
+        .insert(String::new(), (0, vec![Ipv4Addr::new(192, 0, 2, 77)], None, None));
+    // The root's record in the log, then its negative check flagged.
+    let record = s.q("", "A", "NXDOMAIN", "allow", None, &[], json!({}));
+    let seq = record["seq"].as_i64().unwrap();
+    s.post(vec![record]).await;
+    picket_core::logs::analysis::drain(&s.c.state).await.unwrap();
+    let edge = s.edge.id.clone();
+    s.c.state
+        .db
+        .write(move |c| {
+            let tx = c.transaction()?;
+            let mut sizes = crosscheck::Sizes::load(&tx)?;
+            let now = picket_api::time::format_micros(&Timestamp::now());
+            let rec = picket_core::dnssec::queue::RecRef {
+                edge,
+                boot: BOOT.into(),
+                seq,
+                client: "tablet".into(),
+                group: Some("cloudflare".into()),
+                answered: Some(picket_core::config::shared::Identity::logged(
+                    "cf-dot-1",
+                    "1.1.1.1".parse().unwrap(),
+                    Some("one.one.one.one"),
+                    Some("cloudflare"),
+                )),
+                rcode: Some("NXDOMAIN".into()),
+                ..Default::default()
+            };
+            let flag = crosscheck::Flag {
+                check: crosscheck::Check::Negative,
+                qname: "",
+                qtype: "A",
+                rcode: "NXDOMAIN",
+                addrs: vec![],
+                rec,
+                carried: None,
+            };
+            crosscheck::admit_in(&tx, &flag, &now, Some(""), &mut sizes)?;
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    picket_core::dnssec::crosscheck::drain(&s.c.state).await.unwrap();
+    let id: i64 = s
+        .sql("SELECT id FROM alerts WHERE kind = 'upstream_disagrees'")
+        .await;
+    assert!(
+        common::edge::eventually(|| async {
+            s.sql::<i64>(&format!("SELECT count(*) FROM alert_evidence WHERE alert_id = {id}"))
+                .await
+                >= 1
+        })
+        .await,
+        "the root's record is evidence"
+    );
 }
 
 /// A cross-check resolver that signals when the root is asked and waits for the test before it

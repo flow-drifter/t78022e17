@@ -210,6 +210,11 @@ pub struct Context {
     /// waits on (or the reverse) is judged on the same answer, one query for both.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub also: Vec<Check>,
+    /// Which check each upstream group's records were flagged for (issue #138), so a check
+    /// raises only for the groups it was owed by. Empty for an item stored before: then every
+    /// group is the item's own check's ([`Context::materialize_legacy`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flagged: Vec<(Check, String)>,
 }
 
 fn push(v: &mut Vec<String>, s: &str) {
@@ -242,7 +247,15 @@ impl Context {
     /// Gives a context stored before observations were kept its first record's rcode as that
     /// record's observation (issue #138), before anything joins or merges: the rcode the item
     /// was flagged with is that record's, and no other record's.
-    fn materialize_legacy(&mut self) {
+    fn materialize_legacy(&mut self, own: Check) {
+        if self.flagged.is_empty() {
+            for g in self.groups.clone() {
+                self.flag(own, &g);
+            }
+            if self.groups.is_empty() && !self.records.is_empty() {
+                self.flag(own, "");
+            }
+        }
         if !self.observed.is_empty() || self.rcode.is_empty() {
             return;
         }
@@ -253,6 +266,38 @@ impl Context {
             first.rcode = Some(rcode);
             let first = first.clone();
             Observed::add(&mut self.observed, &first);
+        }
+    }
+
+    /// Notes that `group`'s records were flagged for `check`, within the bound.
+    fn flag(&mut self, check: Check, group: &str) {
+        let f = (check, group.to_string());
+        if self.flagged.len() < 2 * super::queue::MAX_NAMED && !self.flagged.contains(&f) {
+            self.flagged.push(f);
+        }
+    }
+
+    /// Notes a flagged record: its group's check.
+    fn flag_rec(&mut self, check: Check, r: &RecRef) {
+        self.flag(check, r.group.as_deref().unwrap_or(""));
+    }
+
+    /// The groups a disagreement on `check` is raised for: those flagged for it (every group,
+    /// for an item stored before checks were noted per group).
+    fn groups_for(&self, check: Check) -> Vec<String> {
+        let groups: Vec<String> = if self.flagged.is_empty() {
+            self.groups.clone()
+        } else {
+            self.flagged
+                .iter()
+                .filter(|(c, _)| *c == check)
+                .map(|(_, g)| g.clone())
+                .collect()
+        };
+        if groups.is_empty() && self.flagged.is_empty() {
+            vec![String::new()]
+        } else {
+            groups
         }
     }
 
@@ -294,6 +339,9 @@ impl Context {
             if !self.also.contains(c) {
                 self.also.push(*c);
             }
+        }
+        for (c, g) in &other.flagged {
+            self.flag(*c, g);
         }
     }
 
@@ -387,11 +435,16 @@ pub fn admit_in(
         .optional()?;
     if let Some((stored, ctx, check)) = queued {
         let mut c = Context::parse(ctx.as_deref());
-        c.materialize_legacy();
-        c.owe(Check::parse(&check), f.check);
+        let own = Check::parse(&check);
+        c.materialize_legacy(own);
+        c.owe(own, f.check);
         c.join(&f.rec);
+        c.flag_rec(f.check, &f.rec);
         if let Some(d) = f.carried {
             c.carry(d);
+            for g in &d.groups {
+                c.flag(f.check, g);
+            }
         }
         tx.execute(
             "UPDATE crosscheck_queue SET context_json = ?3 WHERE qname = ?1 AND qtype = ?2",
@@ -421,8 +474,12 @@ pub fn admit_in(
         ..Context::default()
     };
     c.join(&f.rec);
+    c.flag_rec(f.check, &f.rec);
     if let Some(d) = f.carried {
         c.carry(d);
+        for g in &d.groups {
+            c.flag(f.check, g);
+        }
     }
     tx.execute(
         "INSERT INTO crosscheck_queue(qname, qtype, \"check\", first_seen, attempts, next_at, context_json, edge_id, stamped)
@@ -500,12 +557,12 @@ pub fn coalesce_roots_in(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
         }
         let own = Check::parse(&first.2);
         let mut c = Context::parse(first.6.as_deref());
-        c.materialize_legacy();
+        c.materialize_legacy(own);
         let (mut first_seen, mut attempts, mut next_at, mut stamped) =
             (first.3.clone(), first.4, first.5.clone(), first.8);
         for r in mine.iter().skip(1) {
             let mut o = Context::parse(r.6.as_deref());
-            o.materialize_legacy();
+            o.materialize_legacy(Check::parse(&r.2));
             o.owe(own, Check::parse(&r.2));
             c.absorb(&o);
             first_seen = first_seen.min(r.3.clone());
@@ -1215,12 +1272,17 @@ fn raise_disagreement(
     ch: &mut Changes,
 ) -> anyhow::Result<Vec<(i64, String)>> {
     let (it, a, by, ctx) = (d.it, d.answer, d.by, d.ctx);
-    let groups: Vec<String> = if ctx.groups.is_empty() {
-        vec![String::new()]
-    } else {
-        ctx.groups.clone()
-    };
+    // Only the groups flagged for this check: an owed check's disagreement never speaks for a
+    // group that flagged the other one (issue #138).
+    let groups = ctx.groups_for(it.check);
     let domain = crate::psl::grouping_key(&it.qname);
+    // The root has no registrable domain; its evidence rule names the root itself (`.`, issue
+    // #138), which matches the root's own records only.
+    let rule_domain = if domain.is_empty() {
+        ".".to_string()
+    } else {
+        domain.clone()
+    };
     let server = by.member.as_ref().map(|m| {
         json!({
             "group": by.group, "upstream": m.upstream,
@@ -1297,11 +1359,11 @@ fn raise_disagreement(
         )
         .seen_on_edges(&ctx.edges);
         let rule = crate::logs::evidence::EvidenceRule {
-            domain: domain.clone(),
+            domain: rule_domain.clone(),
             ..Default::default()
         };
         if let Some(id) = crate::logs::evidence::raise_security_with_rule_in(alerts, tx, &spec, &rule, ch)? {
-            new.push((id, domain.clone()));
+            new.push((id, rule_domain.clone()));
         }
         // The resolver's answer, beside the copied records and their answers, charged to the
         // shared evidence budget (core.md §9).
@@ -1400,7 +1462,7 @@ mod tests {
         c.join(&rec("a", 1, None));
         c.join(&rec("a", 2, None));
         assert!(c.observed.is_empty(), "as stored before");
-        c.materialize_legacy();
+        c.materialize_legacy(Check::Negative);
         c.join(&rec("b", 3, Some("SERVFAIL")));
         let seen: Vec<(Option<&str>, &str)> = c
             .observed
@@ -1412,6 +1474,12 @@ mod tests {
             c.records[1].rcode, None,
             "the second legacy record's rcode isn't known"
         );
+        // The legacy records' group is the item's own check's; a group flagged only for
+        // another check isn't raised for this one.
+        assert_eq!(c.groups_for(Check::Negative), ["a"]);
+        c.flag(Check::Sinkhole, "b");
+        assert_eq!(c.groups_for(Check::Sinkhole), ["b"]);
+        assert_eq!(c.groups_for(Check::Negative), ["a"]);
         c.owe(Check::Sinkhole, Check::Negative);
         c.owe(Check::Sinkhole, Check::Negative);
         c.owe(Check::Sinkhole, Check::Sinkhole);

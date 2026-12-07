@@ -1444,14 +1444,21 @@ fn positive_part(m: &Message, owner: &Name, rtype: RecordType, class: DNSClass) 
 }
 
 /// The denial of `(target, qtype)` within `m`, as a response of its own: `m`'s rcode and the
-/// authority records of the target's zone ([`authority_for`]), no answers.
+/// authority records of the target's zone ([`authority_for`]), no answers. A DS denial is the
+/// parent's: the zone above the target, whose NSEC and SOA prove it, whatever child-signed
+/// records share the section.
 fn denial_part(m: &Message, target: &Name, qtype: RecordType, class: DNSClass) -> Message {
     let mut p = m.clone();
     let mut q = Query::query(target.clone(), qtype);
     q.set_query_class(class);
     p.queries = vec![q];
     p.answers.clear();
-    p.authorities = authority_for(m, target, true);
+    let proved_in = if qtype == RecordType::DS && !target.is_root() {
+        target.base_name()
+    } else {
+        target.clone()
+    };
+    p.authorities = authority_for(m, &proved_in, true);
     p.additionals.clear();
     p
 }
@@ -1841,8 +1848,12 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
         trace: trace.clone(),
         waits: waits.clone(),
     };
-    let handle =
-        DnssecDnsHandle::with_trust_anchor(adapter, shared.anchors.clone()).validation_cache_size(64);
+    // One validator, and so one validation cache, per component (issue #138): hickory's cache
+    // keys a proof by its query, not by the time it was judged against, so a chain proof judged
+    // as of now must never stand in for a part judged as of the response's time.
+    let fresh = || {
+        DnssecDnsHandle::with_trust_anchor(adapter.clone(), shared.anchors.clone()).validation_cache_size(64)
+    };
     let captured: Arc<Mutex<Vec<String>>> = Arc::default();
     let opts = DnsRequestOptions::default();
     // hickory judges the whole response first (its response-wide checks, a fallback answer's
@@ -1850,7 +1861,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
     // component's proof errors are kept apart, so the verdict's details are those of the
     // component that decided it ([`Diag`]).
     let fut = {
-        let (handle, query, trace, captured) = (&handle, query.clone(), trace.clone(), captured.clone());
+        let (fresh, query, trace, captured) = (&fresh, query.clone(), trace.clone(), captured.clone());
         async move {
             let kinds = || {
                 captured
@@ -1859,7 +1870,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                     .unwrap_or_default()
             };
             let sigs_seen = || trace.lock().map(|t| t.rrsigs.len()).unwrap_or(0);
-            let whole = handle.lookup(query.clone(), opts).first_answer().await;
+            let whole = fresh().lookup(query.clone(), opts).first_answer().await;
             let fetched = match &logged_msg {
                 Some(_) => None,
                 None => trace.lock().ok().and_then(|t| t.original.clone()),
@@ -1926,7 +1937,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                         if let Ok(mut d) = derived.lock() {
                             d.start(&q);
                         }
-                        results.push(handle.lookup(q, opts).first_answer().await);
+                        results.push(fresh().lookup(q, opts).first_answer().await);
                         diags.push(Diag {
                             kinds: kinds(),
                             message,
@@ -2589,6 +2600,42 @@ mod tests {
                 "{reversed}"
             );
         }
+    }
+
+    /// Issue #138: a DS denial at a chain's end keeps the parent's NSEC and SOA (the zone above
+    /// the target holds the DS RRset), even beside child-signed records.
+    #[test]
+    fn a_ds_denial_keeps_the_parents_proof() {
+        let (_, mut m) = msg("alias.test.", RecordType::DS, ResponseCode::NoError, vec![]);
+        let parent_nsec = r(
+            "c.p.test.",
+            RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(n("p.test."), [RecordType::NS]))),
+        );
+        m.authorities = vec![
+            soa("p.test."),
+            sig("p.test.", RecordType::SOA, "p.test.", 2),
+            parent_nsec.clone(),
+            sig("c.p.test.", RecordType::NSEC, "p.test.", 3),
+            nsec("x.c.p.test.", "z.c.p.test."),
+            sig("x.c.p.test.", RecordType::NSEC, "c.p.test.", 4),
+        ];
+        let d = denial_part(&m, &n("c.p.test."), RecordType::DS, DNSClass::IN);
+        let kept: Vec<(String, RecordType)> = d
+            .authorities
+            .iter()
+            .filter(|r| r.record_type() != RecordType::RRSIG)
+            .map(|r| (r.name.to_string(), r.record_type()))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                ("p.test.".to_string(), RecordType::SOA),
+                ("c.p.test.".to_string(), RecordType::NSEC)
+            ]
+        );
+        // Any other type's denial at that name is the child's.
+        let d = denial_part(&m, &n("c.p.test."), RecordType::A, DNSClass::IN);
+        assert!(d.authorities.iter().all(|r| r.name != n("p.test.")));
     }
 
     /// Issue #138: an alias whose RRset names more than one target can't be followed: never
