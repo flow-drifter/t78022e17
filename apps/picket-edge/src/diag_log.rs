@@ -10,6 +10,9 @@
 //! - Each write opens `edge.log` (`O_APPEND | O_NOFOLLOW`), appends and closes: no file stays open
 //!   on the SSD, so UniFi can unmount it. A write that fails goes to stderr, says once why, and asks
 //!   for an SSD re-check; the file is tried again with the next line.
+//! - `logs/` must be a real directory (not a symlink, which could lead off the SSD) owned by the
+//!   service's user. A line that would take the SSD below its free-space floor (the spool's rule,
+//!   [`crate::storage::ssd_space`]) deletes the oldest rotated files first, else goes to stderr.
 //! - Each line starts with its UTC time, which journald used to stamp.
 //! - `edge.log` is renamed `edge.log.<n>` (`n` grows) at [`Limits::rotate_bytes`] or once its first
 //!   line is [`Limits::rotate_age`] old. Rotated files whose last line is older than
@@ -21,12 +24,13 @@
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, IsTerminal as _, Write};
+use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::{DirBuilderExt as _, FileExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use picket_api::time::{SignedDuration, Timestamp};
 
@@ -138,19 +142,30 @@ pub fn flush(timeout: Duration) {
     let Some(Some(g)) = GLOBAL.get() else {
         return;
     };
+    let deadline = Instant::now() + timeout;
     let (tx, rx) = mpsc::channel();
-    if g.tx.try_send(Msg::Flush(tx)).is_ok() {
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "a writer stuck past the timeout can't be helped at exit"
-        )]
-        let _ = rx.recv_timeout(timeout);
+    // A full queue is waited on within the budget: the lines in it are still to be written.
+    let mut msg = Msg::Flush(tx);
+    loop {
+        match g.tx.try_send(msg) {
+            Ok(()) => break,
+            Err(TrySendError::Full(m)) if Instant::now() < deadline => {
+                msg = m;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return,
+        }
     }
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "a writer stuck past the timeout can't be helped at exit"
+    )]
+    let _ = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
 }
 
 fn start() -> Option<Global> {
     let (tx, rx) = mpsc::sync_channel(QUEUE);
-    let router = Arc::new(Router::new(Limits::default()));
+    let router = Arc::new(Router::new(FileLog::new(Limits::default())));
     let r = Arc::clone(&router);
     std::thread::Builder::new()
         .name("diag-log".into())
@@ -195,10 +210,10 @@ pub struct Router {
 }
 
 impl Router {
-    pub fn new(limits: Limits) -> Self {
+    pub fn new(file: FileLog) -> Self {
         Self {
             target: Mutex::new(None),
-            file: Mutex::new(FileLog::new(limits)),
+            file: Mutex::new(file),
         }
     }
 
@@ -209,7 +224,9 @@ impl Router {
     fn run(&self, rx: &Receiver<Msg>) {
         for msg in rx {
             match msg {
-                Msg::Line(l) => self.write_line(&l, &mut io::stderr().lock()),
+                // Unlocked: stderr is locked per write, never across the SSD's I/O, which a
+                // producer the full queue turned away may be waiting to use.
+                Msg::Line(l) => self.write_line(&l, &mut io::stderr()),
                 Msg::Flush(done) => {
                     #[expect(
                         clippy::let_underscore_must_use,
@@ -261,9 +278,14 @@ impl Router {
     }
 }
 
+/// `(available, floor)` bytes for the filesystem holding a path.
+pub type SpaceFn = fn(&Path) -> Option<(u64, u64)>;
+
 /// The rotating file in a log directory.
 pub struct FileLog {
     limits: Limits,
+    /// The SSD's free-space floor ([`crate::storage::ssd_space`]), left free as the spool does.
+    space: SpaceFn,
     /// The directory and the time of its `edge.log`'s first line, once known.
     current: Option<(PathBuf, Timestamp)>,
     /// The first write of this run has pruned.
@@ -274,8 +296,13 @@ pub struct FileLog {
 
 impl FileLog {
     pub fn new(limits: Limits) -> Self {
+        Self::with_space(limits, crate::storage::ssd_space)
+    }
+
+    pub fn with_space(limits: Limits, space: SpaceFn) -> Self {
         Self {
             limits,
+            space,
             current: None,
             pruned: false,
             failing: false,
@@ -322,12 +349,40 @@ impl FileLog {
             self.pruned = true;
             self.prune(dir, now, synced);
         }
+        self.keep_floor(dir, u64::try_from(rec.len()).unwrap_or(u64::MAX))?;
         f.write_all(&rec)
+    }
+
+    /// Leaves the SSD's free-space floor free (the spool's rule, so diagnostics never push it
+    /// into evicting records): the oldest rotated files go first; if that isn't enough, the line
+    /// isn't written here.
+    fn keep_floor(&self, dir: &Path, need: u64) -> io::Result<()> {
+        let Some((mut avail, floor)) = (self.space)(dir) else {
+            return Err(io::Error::other("can't read the SSD's free space"));
+        };
+        let want = floor.saturating_add(need);
+        if avail >= want {
+            return Ok(());
+        }
+        for (_, p, m) in rotated(dir).unwrap_or_default() {
+            if fs::remove_file(&p).is_ok() {
+                avail = avail.saturating_add(m.len());
+                if avail >= want {
+                    return Ok(());
+                }
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            "the SSD is down to its free-space floor",
+        ))
     }
 
     /// Deletes rotated files past the age, then the oldest past the total.
     fn prune(&self, dir: &Path, now: Timestamp, synced: bool) {
-        let mut files = rotated(dir);
+        let Ok(mut files) = rotated(dir) else {
+            return;
+        };
         if synced {
             files.retain(|(_, p, m)| {
                 let old = m
@@ -353,27 +408,39 @@ impl FileLog {
     }
 }
 
+/// Opens `edge.log` for appending, creating the directory if it's missing. The directory must be
+/// a real one (not a symlink, which could lead off the SSD) owned by this process's user, as the
+/// updater makes it.
 fn open_append(dir: &Path, path: &Path) -> io::Result<File> {
-    let open = || {
-        OpenOptions::new()
-            .read(true)
-            .append(true)
-            .create(true)
-            .mode(0o640)
-            .custom_flags(fsutil::o_nofollow())
-            .open(path)
-    };
-    match open() {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            match DirBuilder::new().mode(0o750).create(dir) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e),
-            }
-            open()
+    check_dir(dir).or_else(|e| {
+        if e.kind() != io::ErrorKind::NotFound {
+            return Err(e);
         }
-        r => r,
+        match DirBuilder::new().mode(0o750).create(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        check_dir(dir)
+    })?;
+    OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .mode(0o640)
+        .custom_flags(fsutil::o_nofollow())
+        .open(path)
+}
+
+fn check_dir(dir: &Path) -> io::Result<()> {
+    let m = fs::symlink_metadata(dir)?;
+    if !m.is_dir() {
+        return Err(io::Error::other("not a directory (a symlink or a file)"));
     }
+    if m.uid() != rustix::process::geteuid().as_raw() {
+        return Err(io::Error::other("owned by another user"));
+    }
+    Ok(())
 }
 
 /// The time stamped on the file's first line.
@@ -386,35 +453,41 @@ fn first_stamp(f: &File) -> Option<Timestamp> {
     picket_api::time::parse(s).ok()
 }
 
-/// Renames `edge.log` to `edge.log.<n>`, `n` one past the highest there.
+/// Renames `edge.log` to `edge.log.<n>`, `n` one past the highest there. A listing that fails
+/// fails the rotation, and an existing target is never replaced: either would lose a file.
 fn rotate(dir: &Path, path: &Path) -> io::Result<()> {
-    let next = rotated(dir).last().map_or(1, |(n, _, _)| n.saturating_add(1));
-    fs::rename(path, dir.join(format!("{FILE}.{next}")))
+    let next = rotated(dir)?.last().map_or(1, |(n, _, _)| n.saturating_add(1));
+    let to = dir.join(format!("{FILE}.{next}"));
+    match fs::symlink_metadata(&to) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::rename(path, to),
+        Err(e) => Err(e),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} already exists", to.display()),
+        )),
+    }
 }
 
-/// The rotated files, oldest (lowest number) first.
-fn rotated(dir: &Path) -> Vec<(u64, PathBuf, fs::Metadata)> {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut out: Vec<_> = rd
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name();
-            let n = name
-                .to_str()?
-                .strip_prefix(FILE)?
-                .strip_prefix('.')?
-                .parse::<u64>()
-                .ok()?;
-            let m = fs::symlink_metadata(e.path())
-                .ok()
-                .filter(fs::Metadata::is_file)?;
-            Some((n, e.path(), m))
-        })
-        .collect();
+/// The rotated files, oldest (lowest number) first. Any listing error fails it: a partial list
+/// could pick a rotation number that's taken.
+fn rotated(dir: &Path) -> io::Result<Vec<(u64, PathBuf, fs::Metadata)>> {
+    let mut out = Vec::new();
+    for e in fs::read_dir(dir)? {
+        let e = e?;
+        let name = e.file_name();
+        let Some(n) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix(FILE)?.strip_prefix('.')?.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        let m = fs::symlink_metadata(e.path())?;
+        if m.is_file() {
+            out.push((n, e.path(), m));
+        }
+    }
     out.sort_by_key(|(n, _, _)| *n);
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -434,6 +507,15 @@ mod tests {
         }
     }
 
+    /// Plenty of room above the floor, whatever the test machine's disk.
+    fn roomy(_: &Path) -> Option<(u64, u64)> {
+        Some((u64::MAX, 0))
+    }
+
+    fn log_with(limits: Limits) -> FileLog {
+        FileLog::with_space(limits, roomy)
+    }
+
     fn names(dir: &Path) -> Vec<String> {
         let mut v: Vec<String> = fs::read_dir(dir)
             .unwrap()
@@ -447,7 +529,7 @@ mod tests {
     fn stamps_lines_and_creates_the_directory() {
         let d = tempfile::tempdir().unwrap();
         let dir = d.path().join("logs");
-        let mut log = FileLog::new(small());
+        let mut log = log_with(small());
         let now = ts("2026-12-07T05:00:00Z");
         log.write(&dir, b" WARN one\n", now, true).unwrap();
         log.write(&dir, b" WARN two", now, true).unwrap();
@@ -464,7 +546,7 @@ mod tests {
     fn rotates_by_size_and_age() {
         let d = tempfile::tempdir().unwrap();
         let dir = d.path();
-        let mut log = FileLog::new(small());
+        let mut log = log_with(small());
         let t0 = ts("2026-12-07T00:00:00Z");
         let line = [b'x'; 60];
         for _ in 0..3 {
@@ -472,7 +554,7 @@ mod tests {
         }
         assert_eq!(names(dir), ["edge.log", "edge.log.1"]);
         // Age: only once the clock is synchronised. A new run reads the first line's time.
-        let mut log = FileLog::new(small());
+        let mut log = log_with(small());
         let late = ts("2026-12-08T00:00:01Z");
         log.write(dir, b"a", late, false).unwrap();
         assert_eq!(names(dir), ["edge.log", "edge.log.1"]);
@@ -492,16 +574,51 @@ mod tests {
             fs::write(dir.join(format!("edge.log.{n}")), [b'x'; 300]).unwrap();
         }
         // Total: 4 × 300 + the line > 1000, so the oldest goes; nothing is old by mtime yet.
-        let mut log = FileLog::new(small());
+        let mut log = log_with(small());
         let now = Timestamp::now();
         log.write(dir, b"a", now, true).unwrap();
         assert_eq!(names(dir), ["edge.log", "edge.log.2", "edge.log.3", "edge.log.4"]);
         // Age: three days on, every rotated file is past the window, but not while unsynced.
         let later = now + SignedDuration::from_hours(73);
-        FileLog::new(small()).prune(dir, later, false);
+        log_with(small()).prune(dir, later, false);
         assert_eq!(names(dir).len(), 4);
-        FileLog::new(small()).prune(dir, later, true);
+        log_with(small()).prune(dir, later, true);
         assert_eq!(names(dir), ["edge.log"]);
+    }
+
+    #[test]
+    fn keeps_the_free_space_floor() {
+        // 10 bytes free above nothing, a floor of 100: the line needs ~30 more.
+        fn tight(_: &Path) -> Option<(u64, u64)> {
+            Some((10, 100))
+        }
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let now = ts("2026-12-07T05:00:00Z");
+        // No rotated files to give back: the line isn't written here.
+        let mut log = FileLog::with_space(small(), tight);
+        let e = log.write(dir, b"a", now, true).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(fs::metadata(dir.join(FILE)).unwrap().len(), 0);
+        // Rotated files go, oldest first, until the line fits above the floor.
+        for n in 1..=4 {
+            fs::write(dir.join(format!("edge.log.{n}")), [b'x'; 50]).unwrap();
+        }
+        log.write(dir, b"a", now, true).unwrap();
+        assert_eq!(names(dir), ["edge.log", "edge.log.4"]);
+    }
+
+    #[test]
+    fn refuses_a_symlinked_directory() {
+        let d = tempfile::tempdir().unwrap();
+        let elsewhere = d.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        let dir = d.path().join("logs");
+        std::os::unix::fs::symlink(&elsewhere, &dir).unwrap();
+        let now = ts("2026-12-07T05:00:00Z");
+        let mut log = log_with(small());
+        assert!(log.write(&dir, b"a", now, true).is_err());
+        assert!(names(&elsewhere).is_empty());
     }
 
     struct Fake {
@@ -524,7 +641,7 @@ mod tests {
     #[test]
     fn routes_to_the_file_or_falls_back() {
         let d = tempfile::tempdir().unwrap();
-        let router = Router::new(small());
+        let router = Router::new(log_with(small()));
         let mut out = Vec::new();
         // No target: the fallback.
         router.write_line(b"one\n", &mut out);
