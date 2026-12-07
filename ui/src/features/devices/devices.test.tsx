@@ -5311,19 +5311,24 @@ describe("device identity naming vs protection supplier and default-fallback rea
     );
     vRefusedEval.unmount();
 
-    // 16) Loaded 32-address device matches Core's reported `(last_mac, last_ip)` tuple against the grid
-    //     when `/networks` is unread, and leaves local slots unknown when the reported tuple is not in the grid.
-    const cappedMac = "02:aa:bb:cc:dd:97";
+    // 16) Loaded 32-address client-name device matches Core's reported `(last_mac, last_ip)` tuple
+    //     (where `last_mac` differs from the inventory primary MAC) against the grid when `/networks`
+    //     is unread, and leaves all inventory slots unresolved when the reported tuple is not in the grid.
+    const cappedMac1 = "02:aa:bb:cc:dd:97";
+    const cappedMac2 = "02:aa:bb:cc:dd:9b";
+    const cappedMac3 = "02:aa:bb:cc:dd:9c";
     const thirtyTwoAddrs = Array.from({ length: 32 }, (_, idx) => `10.97.0.${idx + 1}`);
-    const cappedDev = mkSeen(cappedMac, {
-      mac: cappedMac,
-      macs: [cappedMac],
+    const cappedDev = mkSeen("capped-client", {
+      name: "capped-client",
+      client: "capped-client",
+      mac: cappedMac1,
+      macs: [cappedMac1, cappedMac2, cappedMac3],
       addresses: thirtyTwoAddrs,
       configured: { profile: "p-unread", reason: "client_mac", client: "capped-client" },
     });
     const cappedClients: Rec[] = [
-      { name: "capped-client", macs: [cappedMac], source_ips: [], profile: "p-unread", tags: [], position: 0 },
-      { name: "known-single", macs: [], source_ips: ["10.97.0.1/32"], profile: "default", tags: [], position: 1 },
+      { name: "capped-client", macs: [cappedMac1, cappedMac2], source_ips: [], profile: "p-unread", tags: [], position: 0 },
+      { name: "known-mac-client", macs: [cappedMac3], source_ips: [], profile: "default", tags: [], position: 1 },
     ];
     core([
       { method: "GET", path: "/settings", body: noDefSettings },
@@ -5333,11 +5338,11 @@ describe("device identity naming vs protection supplier and default-fallback rea
       { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
       {
         method: "GET",
-        path: `/devices/${encodeURIComponent(cappedMac)}/protection`,
+        path: "/devices/capped-client/protection",
         body: {
-          device: cappedMac,
+          device: "capped-client",
           client: "capped-client",
-          last_mac: cappedMac,
+          last_mac: cappedMac2,
           last_ip: "10.97.0.17",
           configured: { profile: "p-unread", reason: "client_mac", client: "capped-client" },
           observed: [],
@@ -5346,15 +5351,22 @@ describe("device identity naming vs protection supplier and default-fallback rea
         },
       },
     ]);
-    const vCappedHit = renderApp(`/devices/${encodeURIComponent(cappedMac)}`);
+    const vCappedHit = renderApp("/devices/capped-client");
     const cappedHitPanel = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
     await waitFor(
       () => {
-        expect(cappedHitPanel).toHaveTextContent("10.97.0.17 gets profile p-unread");
+        expect(cappedHitPanel).toHaveTextContent(`${cappedMac2} at 10.97.0.17 gets profile p-unread`);
         expect(cappedHitPanel).toHaveTextContent("not known yet (networks unread)");
+        expect(cappedHitPanel).toHaveTextContent("profile default");
       },
       T,
     );
+    const hitWhyText =
+      [...cappedHitPanel.querySelectorAll("p")].find((el) => el.textContent.includes("By the current configuration"))?.textContent ?? "";
+    const hitVariationText = hitWhyText.split("Selection varies by")[1] ?? "";
+    expect(hitVariationText).toContain(`${cappedMac2} at 10.97.0.17 gets profile p-unread`);
+    expect(hitVariationText).toContain(`${cappedMac1} at 10.97.0.1`);
+    expect(hitVariationText).not.toContain(`${cappedMac1} at 10.97.0.17 gets profile p-unread`);
     vCappedHit.unmount();
 
     core([
@@ -5365,11 +5377,11 @@ describe("device identity naming vs protection supplier and default-fallback rea
       { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
       {
         method: "GET",
-        path: `/devices/${encodeURIComponent(cappedMac)}/protection`,
+        path: "/devices/capped-client/protection",
         body: {
-          device: cappedMac,
+          device: "capped-client",
           client: "capped-client",
-          last_mac: cappedMac,
+          last_mac: cappedMac2,
           last_ip: "10.97.9.99",
           configured: { profile: "p-unread", reason: "client_mac", client: "capped-client" },
           observed: [],
@@ -5378,14 +5390,22 @@ describe("device identity naming vs protection supplier and default-fallback rea
         },
       },
     ]);
-    const vCappedMiss = renderApp(`/devices/${encodeURIComponent(cappedMac)}`);
+    const vCappedMiss = renderApp("/devices/capped-client");
     const cappedMissPanel = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
     await waitFor(
-      () => expect(cappedMissPanel).toHaveTextContent("By the current configuration it gets the profile"),
+      () => {
+        expect(cappedMissPanel).toHaveTextContent("Selection varies by");
+        expect(cappedMissPanel).toHaveTextContent("not known yet (networks unread)");
+        expect(cappedMissPanel).toHaveTextContent("profile default");
+      },
       T,
     );
-    expect(cappedMissPanel.textContent).not.toContain("10.97.0.17 gets profile p-unread");
-    expect(cappedMissPanel.textContent).not.toContain("10.97.0.1 gets profile p-unread");
+    const missWhyText =
+      [...cappedMissPanel.querySelectorAll("p")].find((el) => el.textContent.includes("By the current configuration"))?.textContent ?? "";
+    const [missLeadText = "", missVariationText = ""] = missWhyText.split("Selection varies by");
+    expect(missLeadText).toContain("p-unread");
+    expect(missVariationText).toContain("not known yet (networks unread)");
+    expect(missVariationText).not.toContain("p-unread");
     vCappedMiss.unmount();
 
     // 17) `protectionAnswer` evaluates an unseen named client's `configured` with that client's first MAC,
@@ -5417,5 +5437,186 @@ describe("device identity naming vs protection supplier and default-fallback rea
       reason: "client_mac",
       client: "unseen-mac-client",
     });
+
+    // 18) ChangeProfile help cites the address that actually produced `p.matchedBy` (inventory address when
+    //     `p.source !== "client"`, not a different `/protection.last_ip`).
+    const mismatchHelpMac = "02:aa:bb:cc:dd:9d";
+    const mismatchHelpDev = mkSeen(mismatchHelpMac, {
+      mac: mismatchHelpMac,
+      macs: [mismatchHelpMac],
+      addresses: ["10.98.1.5"],
+      configured: { profile: "default", reason: "default", client: null },
+    });
+    core([
+      { method: "GET", path: "/settings", body: { ...noDefSettings, settings: { ...noDefSettings.settings, default_profile: "default" } } },
+      { method: "GET", path: "/devices", body: { items: [mismatchHelpDev], next_cursor: null, total: 1, complete: true } },
+      {
+        method: "GET",
+        path: "/clients",
+        pure: true,
+        body: {
+          items: [
+            { name: "inv-range", macs: [], source_ips: ["10.98.1.0/24"], profile: null, tags: [], position: 0 },
+            { name: "prot-range", macs: [], source_ips: ["10.98.2.0/24"], profile: null, tags: [], position: 1 },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/profiles", body: { items: [defaultProf, P1], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: [snapEveryoneNet], next_cursor: null } },
+      {
+        method: "GET",
+        path: `/devices/${encodeURIComponent(mismatchHelpMac)}/protection`,
+        body: {
+          device: mismatchHelpMac,
+          client: null,
+          last_mac: mismatchHelpMac,
+          last_ip: "10.98.2.9",
+          configured: { profile: "default", reason: "default", client: null },
+          observed: [],
+          complete: true,
+          range: protRange,
+        },
+      },
+    ]);
+    const vMismatchHelp = renderApp(`/devices/${encodeURIComponent(mismatchHelpMac)}`);
+    await screen.findByRole("combobox", { name: "Profile assigned by the client entry inv-range" }, T);
+    const mismatchHelpPanel = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+    expect(mismatchHelpPanel).toHaveTextContent("Matched via this device's previously observed address 10.98.1.5.");
+    expect(mismatchHelpPanel.textContent).not.toContain("previously observed address 10.98.2.9");
+    vMismatchHelp.unmount();
+
+    // 19) Seen client-name device names-only preflight resolves the client's current MAC from the fresh
+    //     client list so a MAC rotation from M1 to M2 still saves when another client owns its IP range.
+    const rotMac1 = "02:aa:bb:cc:dd:9e";
+    const rotMac2 = "02:aa:bb:cc:dd:9f";
+    let rotClientReads = 0;
+    let rotClients: Rec[] = [
+      { name: "rot-client", macs: [rotMac1], source_ips: [], profile: null, tags: [], position: 0 },
+      { name: "other-range", macs: [], source_ips: ["10.98.5.0/24"], profile: null, tags: [], position: 1 },
+    ];
+    const rotDev = mkSeen("rot-client", {
+      name: "rot-client",
+      client: "rot-client",
+      mac: rotMac1,
+      macs: [rotMac1],
+      addresses: ["10.98.5.10"],
+      configured: { profile: "default", reason: "default", client: null },
+    });
+    const rotApi = core([
+      { method: "GET", path: "/settings", body: { ...noDefSettings, settings: { ...noDefSettings.settings, default_profile: "default" } } },
+      { method: "GET", path: "/devices", body: { items: [rotDev], next_cursor: null, total: 1, complete: true } },
+      {
+        method: "GET",
+        path: "/clients",
+        pure: true,
+        body: () => {
+          rotClientReads += 1;
+          if (rotClientReads >= 2) {
+            rotClients = [
+              { name: "rot-client", macs: [rotMac2], source_ips: [], profile: null, tags: [], position: 0 },
+              { name: "other-range", macs: [], source_ips: ["10.98.5.0/24"], profile: null, tags: [], position: 1 },
+            ];
+          }
+          return { items: rotClients, next_cursor: null };
+        },
+      },
+      { method: "GET", path: "/clients/rot-client", body: () => rotClients[0] },
+      {
+        method: "PUT",
+        path: "/clients/rot-client",
+        body: (c: Call) => {
+          rotClients = [c.body as Rec, rotClients[1]!];
+          return { id: "rot-client", entity: c.body, warnings: [] };
+        },
+      },
+      { method: "GET", path: "/profiles", body: { items: [defaultProf, P1], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: [snapEveryoneNet], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/devices/rot-client/protection",
+        body: {
+          device: "rot-client",
+          client: "rot-client",
+          last_mac: rotMac1,
+          last_ip: "10.98.5.10",
+          configured: { profile: "default", reason: "default", client: null },
+          observed: [],
+          complete: true,
+          range: protRange,
+        },
+      },
+    ]);
+    const vRot = renderApp("/devices/rot-client");
+    await user.click(await screen.findByRole("combobox", { name: "Profile assigned by the client entry rot-client" }, T));
+    await user.click(await screen.findByRole("option", { name: "Kids (p1)" }, T));
+    await user.click(await screen.findByRole("button", { name: "Save change" }, T));
+    await waitFor(
+      () => expect(rotApi.calls.some((c) => c.method === "PUT" && c.path === "/clients/rot-client")).toBe(true),
+      T,
+    );
+    const rotPut = rotApi.calls.find((c) => c.method === "PUT" && c.path === "/clients/rot-client")!;
+    expect(rotPut.query.get("for_device")).toBe("rot-client");
+    expect(rotPut.query.get("for_ip")).toBe("10.98.5.10");
+    expect(rotPut.query.get("for_mac")).toBeNull();
+    expect(rotPut.query.get("profile_only")).toBe("true");
+    vRot.unmount();
+
+    // 20) Range-named device with no configured MAC keeps its unrecorded-MAC slot unresolved even when
+    //     `/protection` reports a no-MAC refusal at `last_ip`, and shows Core's no-MAC result separately.
+    const unconfVipMac = "02:aa:bb:cc:dd:f1";
+    const vipMacNet = { id: "vip-mac-98", name: "VipMac98", entries: [unconfVipMac], system: false };
+    const vipMacProf = { ...DEFAULT, id: "vip-mac-98", name: "VipMac98", admitted_sources: [{ network: "vip-mac-98" }] };
+    const rangeNoMacDev = mkSeen("office-vip-98", {
+      name: "office-vip-98",
+      client: "office-vip-98",
+      mac: null,
+      macs: [],
+      addresses: ["10.98.3.5", "10.98.4.5"],
+      configured: { profile: null, reason: "none", client: null },
+    });
+    core([
+      { method: "GET", path: "/settings", body: noDefSettings },
+      { method: "GET", path: "/devices", body: { items: [rangeNoMacDev], next_cursor: null, total: 1, complete: true } },
+      {
+        method: "GET",
+        path: "/clients",
+        pure: true,
+        body: {
+          items: [
+            { name: "office-vip-98", macs: [], source_ips: ["10.98.3.0/24"], profile: "vip-mac-98", tags: [], position: 0 },
+            { name: "office-lan-98", macs: [], source_ips: ["10.98.4.0/24"], profile: "default", tags: [], position: 1 },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/profiles", body: { items: [defaultProf, vipMacProf], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: [snapEveryoneNet, vipMacNet], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/devices/office-vip-98/protection",
+        body: {
+          device: "office-vip-98",
+          client: "office-vip-98",
+          last_ip: "10.98.3.5",
+          configured: { profile: null, reason: "none", client: null },
+          observed: [],
+          complete: true,
+          range: protRange,
+        },
+      },
+    ]);
+    const vRangeNoMac = renderApp("/devices/office-vip-98");
+    const rangeNoMacPanel = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+    await waitFor(
+      () => {
+        expect(rangeNoMacPanel).toHaveTextContent("10.98.3.5 gets depends on MAC address");
+        expect(rangeNoMacPanel).toHaveTextContent("10.98.4.5 gets profile default");
+        expect(rangeNoMacPanel).toHaveTextContent("Without a MAC at 10.98.3.5, no profile applies (refused).");
+      },
+      T,
+    );
+    expect(rangeNoMacPanel.textContent).not.toContain("10.98.3.5 gets no profile (refused)");
+    vRangeNoMac.unmount();
   });
 });

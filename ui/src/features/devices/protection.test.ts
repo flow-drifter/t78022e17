@@ -2683,7 +2683,15 @@ describe("client draft impact preview (edge selection rules)", () => {
         const brute = slots.map((s) => {
           let out = evaluateAt(compiled, admissions, s.mac, s.ip, curDef, { allowUnconfiguredMac: s.allowUnconfiguredMac });
           const sIpKey = s.ip ? `${s.ip.family}:${s.ip.value}` : null;
-          if (!s.rangeOnly && s.mac === pMac && sIpKey === lastIpKey && out.source === "unknown") {
+          if (
+            !s.rangeOnly &&
+            !s.allowUnconfiguredMac &&
+            s.mac === pMac &&
+            sIpKey === lastIpKey &&
+            out.source === "unknown" &&
+            out.unknownCause !== "mac" &&
+            out.unknownCause !== "address"
+          ) {
             out =
               d.configured.reason === "default"
                 ? { naming: out.naming, profileId: d.configured.profile ?? null, source: "default", profileClient: null }
@@ -3220,6 +3228,60 @@ describe("client draft impact preview (edge selection rules)", () => {
     expect(ev.subject?.map((s) => [s.address, s.before.profileId, s.after.profileId])).toEqual([
       ["10.96.0.5", null, null],
       ["192.168.96.9", "default", "p1"],
+    ]);
+  });
+
+  it("never overwrites a range-named device's unrecorded-MAC grid row with Core's no-MAC refusal", () => {
+    const unconfMac = "02:aa:bb:cc:dd:d8";
+    const netList: NetworkDef[] = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      { id: "vip-mac-net", name: "VipMac", entries: [unconfMac], system: false },
+    ];
+    const profList: ProfileDef[] = [
+      { id: "default", admitted_sources: [{ network: "everyone" }] },
+      { id: "vip-mac", admitted_sources: [{ network: "vip-mac-net" }] },
+    ];
+    const rangeVip = client("office-vip", { macs: [], source_ips: ["10.98.3.0/24"], profile: "vip-mac", position: 0 });
+    const rangeLan = client("office-lan", { macs: [], source_ips: ["10.98.4.0/24"], profile: "default", position: 1 });
+    const compiled = compileClients([rangeVip, rangeLan]);
+    const admissions = new CompiledAdmissions(compiled, { profiles: profList, networks: netList });
+
+    // Two addresses in `office-vip` (both unknownCause: "mac") must stay unresolved (variation undefined),
+    // not flip 10.98.3.5 to refused because Core evaluated without a MAC.
+    const sameRangeDev = device("office-vip", {
+      mac: null,
+      macs: [],
+      addresses: ["10.98.3.5", "10.98.3.6"],
+      configured: { profile: null, reason: "none", client: null },
+    });
+    const sameRangeVar = computeProtectionVariation(
+      sameRangeDev,
+      compiled,
+      admissions,
+      null,
+      { profile: null, reason: "none", client: null },
+      { mac: null, ip: parseIp("10.98.3.5") },
+    );
+    expect(sameRangeVar).toBeUndefined();
+
+    // Mixed addresses (one MAC-dependent, one IP-admitted) must keep 10.98.3.5 unknown (mac), not refused.
+    const mixedDev = device("office-vip", {
+      mac: null,
+      macs: [],
+      addresses: ["10.98.3.5", "10.98.4.5"],
+      configured: { profile: null, reason: "none", client: null },
+    });
+    const mixedVar = computeProtectionVariation(
+      mixedDev,
+      compiled,
+      admissions,
+      null,
+      { profile: null, reason: "none", client: null },
+      { mac: null, ip: parseIp("10.98.3.5") },
+    );
+    expect(mixedVar?.outcomes.map((o) => [o.label, o.outcome.source, o.outcome.unknownCause, o.outcome.profileId])).toEqual([
+      ["10.98.3.5", "unknown", "mac", null],
+      ["10.98.4.5", "client", undefined, "default"],
     ]);
   });
 });

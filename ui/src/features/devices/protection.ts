@@ -996,6 +996,14 @@ interface AddresslessVariationInput {
   defaultProfile: string | null | undefined;
 }
 
+function isAdmissionUnreadOutcome(outcome: SelectionOutcome | undefined): boolean {
+  return (
+    outcome?.source === "unknown" &&
+    outcome.unknownCause !== "mac" &&
+    outcome.unknownCause !== "address"
+  );
+}
+
 function computeAddresslessVariation(input: AddresslessVariationInput): ProtectionVariation | undefined {
   const { knownMacs, baseAllowUnconf, rangeOnlyUncovered, configuredOutcome, primaryMacRow, primaryIpCol, cache, defaultProfile } = input;
   const { compiled, admissions } = cache;
@@ -1006,7 +1014,7 @@ function computeAddresslessVariation(input: AddresslessVariationInput): Protecti
     let out = evaluateAt(compiled, admissions, m, null, defaultProfile, {
       allowUnconfiguredMac: m === null ? baseAllowUnconf : false,
     });
-    if (i === primaryMacRow && primaryIpCol === 0 && configuredOutcome !== null && out.source === "unknown") {
+    if (i === primaryMacRow && primaryIpCol === 0 && configuredOutcome !== null && isAdmissionUnreadOutcome(out)) {
       out = configuredOutcome;
     }
     rowOutcomes.push({ label: m, outcome: out, key: variationOutcomeKey(out) });
@@ -1338,7 +1346,7 @@ function resolvePrimaryConfiguredOverride(
     return { primaryOverridden: false, configuredKey: "", allSameKeys: grid.allSameKeys };
   }
   const primaryLocal = grid.gridOutcomes[(macClassOf[primaryMacRow] ?? 0) * numIpClasses + (ipClassOf[primaryIpCol] ?? 0)];
-  if (!primaryLocal || primaryLocal.source !== "unknown") {
+  if (!isAdmissionUnreadOutcome(primaryLocal)) {
     return { primaryOverridden: false, configuredKey: "", allSameKeys: grid.allSameKeys };
   }
   const configuredKey = variationOutcomeKey(configuredOutcome);
@@ -1445,7 +1453,10 @@ function computeProtectionVariationWithCache(
   else if (rangeOnlyUncovered) rangeOnlyCount = 1;
   if (baseMacCount * ipCount + rangeOnlyCount <= 1) return undefined;
 
-  const { primaryMacRow, primaryIpCol } = matchConfiguredSlotIndices(knownMacs, canonicalIps, configuredInputs);
+  // Range-named devices with no configured MAC (`baseAllowUnconf`) represent any unrecorded MAC on
+  // their single grid row rather than an exact `(MAC, IP)` tuple; never overwrite that row with Core's no-MAC result.
+  const exactTupleInputs = baseAllowUnconf ? null : configuredInputs;
+  const { primaryMacRow, primaryIpCol } = matchConfiguredSlotIndices(knownMacs, canonicalIps, exactTupleInputs);
   const configuredOutcome =
     primaryMacRow >= 0 && primaryIpCol >= 0
       ? configuredOutcomeForPrimary(device, cache, configured, configuredInputs?.ip ?? null)

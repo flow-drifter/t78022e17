@@ -566,6 +566,57 @@ function hasConfiguredClientProfile(p: Protection): boolean {
   return p.source === "client" && Boolean(p.profileId) && Boolean(p.entry ?? p.configuredClientName);
 }
 
+function formatNoMacVerifiedNote(
+  p: Protection,
+  allowUnconfiguredMac: boolean,
+  hasReportedMac: boolean,
+  evaluatedIp: string | null,
+): string | null {
+  if (!allowUnconfiguredMac || hasReportedMac || !evaluatedIp) return null;
+  const parsed = parseIp(evaluatedIp);
+  if (!parsed) return null;
+  const ip = formatIp(parsed);
+  if (p.source === "default" && p.profileId) {
+    return `Without a MAC at ${ip}, it gets the default profile (${p.profileId}).`;
+  }
+  if (p.source === "none") {
+    return `Without a MAC at ${ip}, no profile applies (refused).`;
+  }
+  return null;
+}
+
+function whyVariationLine(
+  variation: ProtectionVariation,
+  p: Protection,
+  allowUnconfiguredMac: boolean,
+  hasReportedMac: boolean,
+  evaluatedIp: string | null,
+) {
+  const hasUnknown = variation.outcomes.some((o) => o.outcome.source === "unknown");
+  const noMacNote = hasUnknown ? formatNoMacVerifiedNote(p, allowUnconfiguredMac, hasReportedMac, evaluatedIp) : null;
+  return (
+    <p className="text-body">
+      Protection depends on the device&apos;s {variationAxisPhrase(variation.by)}: <DescribeVariationClause variation={variation} />.
+      {noMacNote && ` ${noMacNote}`}
+    </p>
+  );
+}
+
+function whyUnknownMacLine(
+  p: Protection,
+  allowUnconfiguredMac: boolean,
+  hasReportedMac: boolean,
+  evaluatedIp: string | null,
+) {
+  const noMacNote = formatNoMacVerifiedNote(p, allowUnconfiguredMac, hasReportedMac, evaluatedIp);
+  return (
+    <p className="text-body text-muted-foreground">
+      The profile for this address depends on the device&apos;s MAC address, which was not recorded.
+      {noMacNote && ` ${noMacNote}`}
+    </p>
+  );
+}
+
 /** Which profile, and why (DESIGN §4), by the configuration as it is now. */
 function Why({
   p,
@@ -574,6 +625,8 @@ function Why({
   primaryMac,
   lastIp,
   allowUnconfiguredMac,
+  hasReportedMac,
+  evaluatedIp,
   profilesFailed,
   networksFailed,
   defaultProfile,
@@ -589,6 +642,8 @@ function Why({
   primaryMac: string | null;
   lastIp: ReturnType<typeof lastIpOf>;
   allowUnconfiguredMac: boolean;
+  hasReportedMac: boolean;
+  evaluatedIp: string | null;
   profilesFailed: boolean;
   networksFailed: boolean;
   defaultProfile: string | null | undefined;
@@ -608,21 +663,13 @@ function Why({
     return whyClientProtectionLine(p, variation);
   }
   if (variation) {
-    return (
-      <p className="text-body">
-        Protection depends on the device&apos;s {variationAxisPhrase(variation.by)}: <DescribeVariationClause variation={variation} />.
-      </p>
-    );
+    return whyVariationLine(variation, p, allowUnconfiguredMac, hasReportedMac, evaluatedIp);
   }
   if (p.source === "default" && p.profileId) {
     return <WhyDefaultFallback p={p} ctx={ctx} noAddress={noAddress} passedOverRangeEntries={passedOverRangeEntries} />;
   }
   if (!noAddress && prediction?.unknownCause === "mac") {
-    return (
-      <p className="text-body text-muted-foreground">
-        The profile for this address depends on the device's MAC address, which was not recorded.
-      </p>
-    );
+    return whyUnknownMacLine(p, allowUnconfiguredMac, hasReportedMac, evaluatedIp);
   }
   // Use the shared future-query prediction (`evaluateAt`) rather than a per-view heuristic:
   // when core returned `configured: none` without a seen IP, do not promise future refusal if the
@@ -966,6 +1013,7 @@ function ChangeProfileImpactSection({
           ownLine,
           otherLine,
           partial && `Only the first ${devicesCount} seen devices were loaded from core, so more devices in the retained log may also change.`,
+          "Preview reflects the client selectors loaded here; saving preserves concurrent selector edits on this entry and applies the new profile to every device it matches at save time.",
           "Edges use the new profile once they apply the change; an offline edge keeps the old one until it reconnects. Answers already cached on devices are not recalled.",
         ]}
         action={<QueryPreviewTrigger key={device.key} device={device.key} edge={device.edge ?? undefined} proposedChange={{ kind: "client", op: "put", id: entry.name ?? "", body: { ...entry, profile: next } }} />}
@@ -1021,6 +1069,12 @@ function buildProfileSaveMessages(entryName: string, next: string | null) {
   };
 }
 
+function resolvedSaveIp(device: SeenDevice, evaluatedIp: string | null): string | null {
+  const keyIp = parseIpExact(device.key);
+  const resolved = keyIp ?? (evaluatedIp ? parseIp(evaluatedIp) : null) ?? lastIpOf(device);
+  return resolved ? formatIp(resolved) : null;
+}
+
 function clientOwnerSaveFlags(
   device: SeenDevice,
   isSeen: boolean,
@@ -1028,8 +1082,7 @@ function clientOwnerSaveFlags(
 ): SaveFlags {
   const keyMac = normalizeMacKey(device.key);
   const keyIp = parseIpExact(device.key);
-  const resolvedIp = keyIp ?? (evaluatedIp ? parseIp(evaluatedIp) : null) ?? lastIpOf(device);
-  const ip = resolvedIp ? formatIp(resolvedIp) : null;
+  const ip = resolvedSaveIp(device, evaluatedIp);
   const flags: SaveFlags = { profile_only: true };
   if (!isSeen || (keyMac === null && keyIp === null)) {
     flags.for_device = device.key;
@@ -1057,9 +1110,23 @@ function deviceWithEvaluatedIp(device: SeenDevice, evaluatedIp: string | null): 
   return { ...device, addresses: [canonical, ...rest] };
 }
 
-function changeProfileHelp(p: Protection, deviceKey: string, saveIp: string | null): string | undefined {
-  if (p.matchedBy === "source_range" && parseIpExact(deviceKey) === null && saveIp !== null) {
-    return `Matched via this device's previously observed address ${saveIp}. Saves on this client entry, which applies to every device it matches.`;
+function matchedRangeAddress(p: Protection, device: SeenDevice, evaluatedIp: string | null): string | null {
+  if (p.source === "client") {
+    const evalParsed = evaluatedIp ? parseIp(evaluatedIp) : null;
+    if (evalParsed) return formatIp(evalParsed);
+    const inv = lastIpOf(device);
+    return inv && device.addresses.length < 32 ? formatIp(inv) : null;
+  }
+  const inv = lastIpOf(device);
+  return inv ? formatIp(inv) : null;
+}
+
+function changeProfileHelp(p: Protection, device: SeenDevice, evaluatedIp: string | null): string | undefined {
+  if (p.matchedBy === "source_range" && parseIpExact(device.key) === null) {
+    const addr = matchedRangeAddress(p, device, evaluatedIp);
+    return addr !== null
+      ? `Matched via this device's previously observed address ${addr}. Saves on this client entry, which applies to every device it matches.`
+      : "Matched via a previously observed address. Saves on this client entry, which applies to every device it matches.";
   }
   return p.source === "client" ? undefined : "Saves on this client entry, which applies to every device it matches.";
 }
@@ -1074,9 +1141,13 @@ async function verifyNamesOnlyOwnerBeforeSave(
 ): Promise<void> {
   if (source === "client") return;
   const fresh = await listEntities("clients");
-  const candidate = isSeen
-    ? deviceWithEvaluatedIp(device, evaluatedIp)
-    : buildUnseenDeviceIdentity(device.key, fresh, device.configured, evaluatedIp);
+  const keyMac = normalizeMacKey(device.key);
+  const keyIp = parseIpExact(device.key);
+  const saveIp = resolvedSaveIp(device, evaluatedIp);
+  const candidate =
+    !isSeen || (keyMac === null && keyIp === null)
+      ? buildUnseenDeviceIdentity(device.key, fresh, device.configured, saveIp)
+      : deviceWithEvaluatedIp(device, saveIp);
   const currentOwner = namingForCompiled(candidate, compileClients(fresh))?.entry.name ?? null;
   if (currentOwner !== entryName) {
     void qc.invalidateQueries({ queryKey: ["config", "clients"] });
@@ -1231,7 +1302,7 @@ function ChangeProfile({
             Profile assigned by the client entry <SafeText>{entryName}</SafeText>
           </>
         }
-        help={changeProfileHelp(p, device.key, ownerFlags.for_ip ?? null)}
+        help={changeProfileHelp(p, device, evaluatedIp)}
         id="device-profile"
         className="max-w-xl"
       >
@@ -1272,21 +1343,14 @@ function ChangeProfile({
 
 function resolveReportedVariationOverride(
   protData: components["schemas"]["Protection"],
-  compiledClients: ReturnType<typeof compileClients>,
   deviceKey: string,
 ): { configured: SeenDevice["configured"] | undefined; inputs: ConfiguredSlotInputs | null } {
   const keyMac = normalizeMacKey(deviceKey);
   const evalMac = keyMac ?? (protData.last_mac ? normalizeMac(protData.last_mac) : null);
-  const evalIp = protData.last_ip ? parseIp(protData.last_ip) : null;
-  if (evalMac === null && evalIp === null) {
+  if (evalMac === null) {
     return { configured: undefined, inputs: null };
   }
-  if (evalMac === null && keyMac === null) {
-    const namedIdx = compiledClients.indexByName.get(deviceKey);
-    if (namedIdx !== undefined && (compiledClients.clients[namedIdx]?.macs?.length ?? 0) > 0) {
-      return { configured: undefined, inputs: null };
-    }
-  }
+  const evalIp = protData.last_ip ? parseIp(protData.last_ip) : null;
   return {
     configured: protData.configured,
     inputs: { mac: evalMac, ip: evalIp },
@@ -1303,7 +1367,7 @@ function resolveVariationOverride(
   const keyIp = parseIpExact(deviceKey);
   if (keyIp !== null) return { configured: protData.configured, inputs: { mac: null, ip: keyIp } };
   if (protData.last_ip || protData.last_mac || (!seen && protData.observed.length === 0)) {
-    return resolveReportedVariationOverride(protData, compiledClients, deviceKey);
+    return resolveReportedVariationOverride(protData, deviceKey);
   }
   if (
     seen?.configured &&
@@ -1457,6 +1521,8 @@ export function DevicePage() {
                 primaryMac={primaryMac}
                 lastIp={lastIp}
                 allowUnconfiguredMac={allowUnconfiguredMac}
+                hasReportedMac={Boolean(prot.data?.last_mac)}
+                evaluatedIp={evaluatedIp}
                 profilesFailed={Boolean(profiles.error)}
                 networksFailed={Boolean(networks.error)}
                 defaultProfile={defaultProfile}
