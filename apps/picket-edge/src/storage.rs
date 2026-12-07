@@ -661,14 +661,15 @@ impl Storage {
         // interval passes without any.
         self.diag_backlog
             .store(crate::diag_log::take_overflowed(), Relaxed);
-        self.publish_diag();
+        let failure = self.diag_failure.lock().unwrap_or_else(|p| p.into_inner());
+        self.publish_diag(*failure);
         st
     }
 
     /// `diag_off_ssd` while the SSD passes but diagnostics go to stderr: a failed write's reason
     /// first, else [`crate::diag_log::BACKLOG`]. Not while the SSD fails (`ssd_unavailable`).
-    fn publish_diag(&self) {
-        let failure = *self.diag_failure.lock().unwrap_or_else(|p| p.into_inner());
+    /// Callers hold `diag_failure` so a periodic check can't clear a reason the writer just set.
+    fn publish_diag(&self, failure: Option<&'static str>) {
         let backlog = self
             .diag_backlog
             .load(Relaxed)
@@ -829,8 +830,9 @@ impl crate::diag_log::Target for Storage {
     }
 
     fn off_ssd(&self, reason: Option<&'static str>) {
-        *self.diag_failure.lock().unwrap_or_else(|p| p.into_inner()) = reason;
-        self.publish_diag();
+        let mut failure = self.diag_failure.lock().unwrap_or_else(|p| p.into_inner());
+        *failure = reason;
+        self.publish_diag(*failure);
     }
 }
 
@@ -1275,7 +1277,7 @@ mod tests {
         assert_eq!(reason(&conds), None);
         // A backlog seen by a check holds until a check sees none; a write failure's reason wins.
         s.diag_backlog.store(true, Relaxed);
-        s.publish_diag();
+        s.publish_diag(None);
         assert_eq!(reason(&conds).as_deref(), Some(crate::diag_log::BACKLOG));
         s.off_ssd(Some("floor"));
         assert_eq!(reason(&conds).as_deref(), Some("floor"));
