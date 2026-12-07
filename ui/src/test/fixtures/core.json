@@ -2497,7 +2497,9 @@
   "heavy_failed": 0,
   "heavy_running": null,
   "light_depth": 0,
-  "light_dropped": 0
+  "light_dropped": 0,
+  "snapshot_epoch": "test-jobs-epoch",
+  "snapshot_seq": 1
  },
  "/listeners": {
   "items": [

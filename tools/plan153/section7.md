@@ -401,47 +401,228 @@ own. They come from shared x86_64 runners, not the gateway; scheduler CPU can re
 window p99 is one of its slowest few queries, not comparable with a control's (item 1, *The
 window's p99*). The whole run's p99 stayed at 414–460 µs against 403–454 µs. Item 7's counts from deployed edges: Picket won't have any.
 
-For #29, the measurements the method above couldn't make:
+For #29, the measurements the method above couldn't make (item 5 was settled by #67 / #99, which
+measured rich-rule CPU in context with paired A/B realistic activations; see decision record 0190):
 
 - **Physical writes.** Count block-device writes, journal included (a loopback ext4 image and its
   `/sys/block` statistics on a runner, `nvme smart-log` on hardware); write hot shards, heads and
   `overrides.bin` too; use production's shard caps and tiering; replay at least 60 days so the
   16 MiB budget and the 30-day backstop both come into play. Compare front-coded with legacy, and
-  exact with slot-only at 4 MiB a bundle. Fixed partitions get their answer from that run.
-- **Rich-rule CPU in context.** Change `rich.json` inside a realistic activation and compare it with
-  the same activation unchanged on the same build, the segment's drop outside the timer.
+  exact with slot-only at 4 MiB a bundle. Fixed partitions get their answer from that run (#118).
 - **The revert from a cold store**, and batch counts and per-batch peaks on unpadded configs at 64,
-  128 and 384 MiB.
+  128 and 384 MiB (#119).
 
-**Harness defects to fix before the next campaign.** The gateway run above fixes the hosted cold probe's
-tick clock and residency checks. The remaining findings from the hosted campaign follow.
+**Harness defects (fixed for the next campaign; #117).** The gateway run above fixed the hosted cold
+probe's tick clock and residency checks (#108). Every remaining harness defect found in the hosted
+campaign and #88's local runs has now been fixed (the archived `2026-12-05` results quoted above
+predate these fixes):
 
-- Scheduler CPU misses a thread that exits mid-window, and silently skips one whose `sched` file
-  it can't read (item 1, *CPU to the millisecond*): a sweep should fail when its thread set
-  changes or a read fails.
-- `heap_verify`'s publication count failed once in #88's 13 local runs: `adguard_base_tight`'s
-  observer recorded five publications against four planned batches, while the executor ran the four
-  it approved with no divergence. The observer records every publication while it captures, so one
-  from outside the activation counts too — likely a background version refresh such as the storage
-  follower's. It should count only the activation's publications.
-- `heap_verify` plans with default inputs (item 1, `BATCH_RESERVE`). Its per-batch peaks can also
-  land in the next batch when a sample races a batch boundary; the hosted table quotes only
-  whole-run peaks, and #88's per-joining-batch figure is subject to this race. Its 500 µs polling
-  can miss brief spikes: a high-water mark kept in the allocator wrapper would catch them.
-- `heap_verify` can stop capturing before the publisher's last callback runs, and its sampler can
-  return its peak before that callback's observation lands. A callback that never lands fails the
-  run's count check, but one that lands late can pass the check and still be missing from the
-  peak, so a passing run doesn't rule out a low in-process peak (item 1, `BATCH_RESERVE`).
-  Synchronize the sampler with the callback.
-- The revert check counts fetches of old blobs and of the old target head, not of old companion
-  heads, so "no old blob fetched" covers blobs only.
-- The rich-rule share falls back to wall time when a scheduler figure is missing. Not here: none
-  was.
-- `compaction-ssd` deletes and recreates two fixed directory names under the directory it is
-  given, whatever they held, and `arm-cold-probe` overwrites fixed page-file names under its own. Both runners now hand it a directory inside their own per-run scratch,
-  so that can't reach anything else; run on its own, it still can.
+- **Whole-process CPU clock.** `edge_live_measure.rs` now reads the kernel's nanosecond process CPU
+  clock via `tools/plan153/proc-cpu` (`clock_getcpuclockid(pid)` + `clock_gettime`) instead of
+  sweeping `/proc/<pid>/task/*/sched` at window endpoints. That captures all live threads **and**
+  any worker threads born and retired strictly inside the window, works on Linux kernels without
+  `CONFIG_SCHED_DEBUG` (`/proc/<pid>/task/*/sched`), rejects PIDs that overflow Linux's signed
+  dynamic CPU clock encoding (`pid > (i32::MAX as u32 >> 3)`, preventing clock/PID aliasing),
+  verifies child liveness **after** the final CPU reads (catching a child that exited into an
+  unreaped zombie on the final boundary), and fails closed on syscall errors or non-monotonic
+  deltas. It still measures whole-process CPU rather than per-thread attribution or
+  contention-adjusted CPU (which remains reported alongside `foreign_cpu_cores` and
+  `steal_cpu_cores`).
+- **`heap_verify` publication count.** `WitnessObserver` now arms against the target object ID
+  (holding config fetches while arming), binds captured plans, publication snapshots, and the
+  execution record to one activation `attempt_id` via `BundleManager::executed_attempt_len` and
+  `attempt_window` (`testkit`), and ignores background version refreshes such as the storage
+  follower's.
+- **`heap_verify` and `live_window` plan inputs, out-of-process mock core, live-heap tracking, and
+  RSS observations.** `edge_heap_measure.rs` isolates `MockCore` in a dedicated child OS process
+  (`IsolatedMockCore`, communicating over a private Unix control socket) so serving multi-MiB
+  bundle blobs and TLS/HTTP/WS buffers induces zero mock-server tracked heap (`PeakAlloc`) or OS
+  RSS (`VmRSS`/`VmHWM`) in the measured `picket-edge` process. It captures the runtime's own
+  `ObjectPlan` via `PublicationObserver::planned` (`testkit`) strictly inside
+  `GLOBAL.without_tracking`, returning `true` so `BundleManager` skips its testkit-only
+  `self.last_plan` clone on the tracked heap while real product `plan_object` construction remains
+  tracked; `verify_revert_publications` resolves `fail_batch_index` from that captured runtime plan
+  so it stays consistent with `planned_batches`. By contrast, `live_window` in
+  `edge_live_measure.rs` drives an uninstrumented production `picket-edge` binary and reports a
+  standalone `ObjectPlan` estimated from its tuning inputs; its status check confirms only that a
+  multi-batch activation ran and does not match the runtime's batches or peak estimates to that
+  standalone plan, so `live_window` RSS-to-plan comparisons are not runtime-aligned evidence. Live
+  heap tracking replaces 500 µs polling with
+  `tools/plan153/peak-alloc` (`PeakAlloc`, a linearizable spinlock-serialized global allocator
+  wrapper over `std::alloc::System`, explicitly excluded from root workspace membership alongside
+  `tools/plan153/proc-cpu`; its exact-byte unit tests run on isolated `PeakAlloc` instances and its
+  `#[global_allocator]` exact-byte suite runs in a dedicated single-test integration binary so
+  ordinary parallel `cargo test` with default output capture has zero libtest worker noise),
+  capturing exact Rust-owned live heap bytes, whole-window high-water mark, and causal per-batch
+  `max_{t1 <= t2} (H[t2] - H[t1])` rise on every allocation (out-of-place system `realloc` copies
+  remain allocator-internal and are observed via OS RSS). Inside `WitnessObserver` (`planned` and
+  `published`) and `SharedRss` (including the 500 µs background `RssSampler` thread), all observer
+  and `/proc` sampling bookkeeping runs inside per-thread `PeakAlloc::without_tracking` scopes
+  (const-initialized TLS, panic-safe, leaving concurrent edge worker threads tracked normally).
+  `PeakAlloc` stores an inline ownership tag immediately before every user pointer (O(1), zero
+  auxiliary ownership map or recursive allocations) so allocations created inside `without_tracking`
+  remain untracked even if resized or freed in another scope or thread, while real product
+  allocations remain tracked even if resized or freed during observer bookkeeping; witness lookups
+  read cold page files via a read-only `FilePages` wrapper so they never mutate `edge.metrics.cold`.
+  Target config staging (`prepare_activation`, held in the child `IsolatedMockCore` process, whose
+  spawned subprocess is guarded immediately by an RAII `ChildGuard` through handshake, EOF/timeout
+  errors, panic unwinds, and normal drop) and `RssSampler` startup/warm-up (stopped and joined by
+  both `Drop` and explicit `finish` inside `GLOBAL.without_tracking`) run strictly before BOTH
+  `rss.start_window()` and `GLOBAL.start_window()`, and `publish_and_notify` triggers the child
+  swap with zero parent heap allocations or deallocations. The tracked heap peaks exclude the mock
+  server and observer bookkeeping. `GLOBAL.take_batch_and_reset()` transitions between batches
+  atomically. The operating system measures RSS for the entire Edge process. The plan copy,
+  callback scratch space and sampler can therefore increase its observed RSS even while heap
+  tracking is suppressed. The mock server's own resident pages belong to its separate process.
+  For RSS, `SharedRss` serializes reads under its mutex, reads every baseline strictly **before**
+  calling `/proc/self/clear_refs` (`5`) (so a pre-baseline RSS drop cannot manufacture a phantom
+  causal rise), folds intervening `VmHWM` into activation-window `global_peak_rss_kib` before
+  resetting once per batch boundary (so spikes during observer bookkeeping are not dropped), and
+  checks every `clear_refs` reset (permanently degrading the remainder of the window to
+  sampled-only without importing stale `VmHWM` and recording the error on failure). Even when every
+  `clear_refs` reset succeeds (`rss_vm_hwm_window_backed: true`, indicating reset success rather
+  than gapless HWM coverage), a spike that begins and ends between reading `VmHWM` and calling
+  `clear_refs` cannot be recovered. Because Linux's per-thread
+  lazy `rss_stat` counter batching, read/reset and polling gaps, query-cache growth, and allocator
+  retention leave
+  sampled `/proc/<pid>/status` `VmRSS`/`VmHWM` deltas with unquantified endpoint error that can
+  both **overstate** and **understate** true activation RSS growth, neither `edge_heap_measure.rs`
+  nor `edge_live_measure.rs` emits a definitive RSS coverage verdict (`true` or `false`): both
+  report observed RSS values and observational relations (`observed_within_reserve` /
+  `observed_above_reserve`) with `null` in all `reserve_covers_*_rss_*` fields (rendered as `-` by
+  `summarise.py`), keeping exact linearized `PeakAlloc` Rust live-heap verdicts (`true`/`false`)
+  clearly distinct.
+- **`heap_verify` last callback.** `verify_layers_batches_and_reserve` waits until `WitnessObserver`
+  has finished the final target commit callback (which freezes the activation's final peaks and
+  stops capture) before stopping the RSS sampler and reading peaks; `verify_revert_publications`
+  similarly waits until every publication in `executed.ran` is captured.
+- **Revert check old companion heads.** Both `edge_heap_measure.rs` (`verify_revert_publications`)
+  and `edge_live_measure.rs` (`overrides_batches_and_revert`) now include every old companion head
+  (`bundles/<companion>/heads/<id>.json`) alongside old blobs and the old target head, and assert
+  every checked key is present in the mock core before triggering the attempt.
+- **Rich-rule wall-time fallback.** `edge_live_measure.rs` no longer substitutes wall time in
+  `parse_pct_of_activation_sched_cpu` when process CPU is absent (`None`), and `summarise.py`
+  renders missing fields as `-`.
+- **Fixed directory, page-file names, and `arm-cold-probe` BDI read-ahead lookup.**
+  `bundle_measure.rs` (`compaction-ssd` and `arm-cold-probe`) creates an exclusively owned `0700`
+  per-run scratch subdirectory (`RunScratchDir`, anchored to opened parent/child directory file
+  descriptors and cleaned up via `openat`/`unlinkat` on drop, leaving any swapped replacement
+  directory untouched with a warning if identity verification fails) inside the directory it is
+  given, never deleting or overwriting pre-existing sibling files when run standalone; it also
+  verifies every layout directory (`arm-cold-probe`) and compaction scratch/target subdirectory
+  (`compaction-ssd`, including each per-schedule nested target directory) against the opened
+  scratch root's device and mount ID before writes and after writes before removing or publishing
+  results. `edge_live_measure.rs` similarly uses exclusive `TempDir`
+  subdirectories under `PLAN153_SSD_DIR`.
+  `arm-cold-probe` resolves kernel BDI `read_ahead_kb` by opening the probe scratch directory
+  once (`O_RDONLY | O_DIRECTORY | O_CLOEXEC`) and resolving its `st_dev` (`fstat`), live kernel
+  path (`/proc/self/fd/<fd>`), live mount ID (`/proc/self/fdinfo/<fd>` `mnt_id`), and (for Btrfs)
+  live `BTRFS_IOC_FS_INFO` FSID directly on that opened file descriptor, binding that exact
+  `mount_id` directly inside byte-level `/proc/self/mountinfo` (tolerating unrelated non-UTF-8
+  mount paths and valid visible mounts whose parent lies outside a chroot or when no `/` record is
+  present, distinguishing visible vs older hidden nested external-parent mounts in no-root chroots,
+  and rejecting absent, child-shadowed, overmount-hidden, or non-block mounts), then verifying
+  `st_dev` against that mount across whole disks and stacked block devices
+  (`/sys/class/bdi/<maj>:<min>` or `/sys/dev/block/<maj>:<min>/bdi`), partitioned block devices
+  (verifying `/sys/dev/block/<maj>:<min>/partition` and resolving the parent whole-disk BDI), and
+  Btrfs mounts/subvolumes (using only the opened-fd FSID at `/sys/fs/btrfs/<fsid>/bdi/read_ahead_kb`
+  and `dev_t`-bound `/sys/class/bdi/0:<minor>`, never mount-source aliases or lone unbound
+  `/sys/class/bdi/btrfs-*` entries), redacting FSIDs, private paths, and raw invalid values from
+  all errors while failing closed on missing or conflicting BDI evidence.
+- **Bounded libtest-independent child handshakes, CPU-clock worker controls, and isolated exact-heap
+  controls.** Retired-thread child-process tests in `tools/plan153/proc-cpu` and
+  `tools/plan153/edge_live_measure.rs` coordinate over a private Unix domain socket with bounded
+  accept/read/write timeouts, bounded post-`BYE` child exit waits (`wait_exit_bounded`) that retain
+  guard ownership on timeout so `Drop` kills and reaps stalled children, and worker burn loops
+  driven by `CLOCK_THREAD_CPUTIME_ID` (`plan153_proc_cpu::thread_cpu_ns`, bounded by a wall-clock
+  safety cap) instead of wall time so controls stay reliable under CPU contention. In
+  `tools/plan153/edge_heap_measure.rs`, the five exact-`GLOBAL` `PeakAlloc` control tests isolate
+  themselves into bounded single-test child processes (`PLAN153_EXACT_HEAP_TEST_CHILD=1`) so
+  concurrent `libtest` execution (`RUST_TEST_THREADS=1/2/4`) never perturbs exact-byte assertions.
+- **Campaign runners (`run_campaign.sh` and `run_unifi_arm.sh`) and strict publication gate.**
+  `run_unifi_arm.sh` is at parity with `run_campaign.sh`: validates `aarch64` architecture,
+  `PLAN153_REPEATS`, and a recognized physical whole-disk block device (`nvme*n*`, `mmcblk*`,
+  `sd*`, `hd*`, rejecting virtual/memory-backed devices such as `nullb0`) with a readable
+  `/sys/block/<block_dev>/stat` counter up front before claiming the work lock, and verifies
+  workload-filesystem -> single physical backing-disk lineage (`verify_campaign.py check-storage`,
+  requiring all five system evidence roots together — `/sys/block`, `/dev`, `/sys/fs/btrfs`,
+  `/proc/self/mountinfo`, and `/sys/dev/block` — in production live mode while forbidding mixed
+  system/fixture roots even under explicit `--allow-fixture-roots` /
+  `PLAN153_OFFLINE_FIXTURE_MODE=1` offline fixture testing; binding the opened target directory's
+  live kernel object via `--target-path`, `/proc/self/fd/<fd>`, `/proc/self/fdinfo/<fd>` `mnt_id`
+  directly in byte-level `/proc/self/mountinfo` so hidden chroot submounts and overmounts can never
+  shadow the visible mount, `/sys/dev/block/<maj>:<min>` + superblock `st_rdev` checks for
+  `ext2`/`ext3`/`ext4`, and live `BTRFS_IOC_FS_INFO` ioctl identity + device count for `btrfs`
+  subvolumes so reused source aliases such as `/dev/mapper/...` or `/dev/disk/by-uuid/...` cannot
+  override the mounted kernel object; requiring positive nearest-endpoint hardware-bus and
+  single-physical controller evidence — non-virtual `/sys/block/<block_dev>` with valid
+  `/sys/block/<block_dev>/device/subsystem` bus recorded as `storage_block_bus` and positively
+  allowlisted bound endpoint controller ancestry recorded as host-identifier-free
+  `storage_block_controller` (`nvme:pcie:pci`, `mmc:*`, `scsi:ata:*`, `ide:*`, `ata:*`), rejecting
+  USB mass-storage / file-backed USB gadgets, cloud/virtual/emulated PCIe NVMe and SCSI/MMC disks
+  (including AWS Elastic Block Store / Nitro, GCE Persistent Disk, QEMU, VMware, VirtualBox,
+  Hyper-V, Xen, virtual PCI vendors, and PCI RAID classes), unbound endpoints under upstream-only
+  `pcieport` bridges, hardware RAID/SAN or indeterminate SCSI HBAs such as `megaraid_sas` and
+  `mpt3sas`, and virtual/paravirtual/simulated/network transports such as `virtio_scsi`,
+  `scsi_debug`, `hv_storvsc`, `vmw_pvscsi`, `tcm_loop`, `iscsi_tcp`, `vhci_hcd`, `dummy_hcd`,
+  `xen_scsifront`, and NVMe-oF non-`pcie` transports; zero slaves (with unreadable or non-UTF-8
+  sysfs files/directories handled as redacted `ValidationError`s with zero private-path
+  tracebacks); non-empty mount options with no `sb=` alternate ext superblock; complete
+  filesystem-specific physical-write evidence — `ext2`/`ext3`/`ext4` superblock verification at
+  offset 1024 proving an internal or absent journal with no
+  `journal_path=`/`journal_dev=`/`logdev=`/`rtdev=` mount options, or healthy same-disk `btrfs`
+  with full `/sys/fs/btrfs/<fsid>/devices` AND mandatory count-matched `devinfo/*/missing == 0`
+  evidence — while conservatively refusing `f2fs`, `xfs`, `zfs`, `bcachefs`, degraded/missing-
+  `devinfo` Btrfs, external-journal ext4, `tmpfs`, `nullb0`/virtual devices, multi-disk
+  `dm`/`md`/Btrfs arrays, and unrelated disks; and emitting strictly allowlisted, value-validated
+  `machine.txt` lines — filtering `lscpu` to non-BIOS CPU architecture fields, omitting
+  `device/model` (`storage_nvme_model`) and raw `nvme smart-log`, validating both keys and values
+  of staged `machine.txt` via `verify_campaign.py machine` before running benchmarks or publishing
+  in both runners and offline verification, redacting malformed build-host binary digests, writing
+  staged `machine.txt` directly without teeing untrusted values to stdout, and never echoing
+  untrusted device names, volume UUIDs, disk serials, subvol names, mapper/VG names, private paths,
+  or raw Btrfs `<fsid>` paths in `machine.txt` or diagnostics)
+  before claiming the output directory; verifies and runs all four binaries (adding
+  `plan153_edge_heap` for `heap_verify` and `revert_verify`); requires `fincore` and `python3`;
+  stages exact `summarise.py` filenames; and publishes them atomically with `machine.txt` last.
+  `run_campaign.sh` similarly validates `x86_64` or `aarch64` architecture (without echoing raw
+  untrusted `uname` strings) and `PLAN153_REPEATS` up
+  front. Both runners unconditionally export `PLAN153_SKIP_COMPANIONS=0` (so an inherited
+  `PLAN153_SKIP_COMPANIONS=1` cannot drop the four companion variants), verify production
+  `picket-edge` has no `testkit`, `PublicationObserver`, `plan153_peak_alloc`, or
+  `plan153_proc_cpu` symbols, and run `tools/plan153/verify_campaign.py` in strict
+  `--schema current` mode after every step and across the whole staging directory before publishing
+  `machine.txt`. The `--schema current` gate (kept separate from explicit `--schema legacy-archive`
+  used only for historical `2026-12-05` runs) parses JSON strictly, rejects `libtest`
+  zero-match/wrong-test/ignored outputs, allowlists public `storage_*` keys (rejecting
+  `storage_nvme_model`, unknown `storage_*` keys, duplicate `storage_*` and required `machine.txt`
+  fields, and any `storage_*` keys on non-UniFi runners), enforces strict JSON-type-aware stream-to-summary
+  equivalence (`LIVE_ROW` vs `LIVE_SUMMARY.rows` and `OVERRIDES_REVERT_CASE` vs
+  `OVERRIDES_REVERT_SUMMARY.cases`, rejecting `false` vs numeric `0`), enforces every
+  producer/consumer field (`window_p99_us`, typed integer indices rejecting boolean `batch_index`,
+  non-empty `planned_batches` entries and plan aggregates, leading and inter-batch continuity and
+  activation-vs-batch peak reconciliation in `heap_verify.log`, per-repeat sample arrays,
+  per-variant budgets and paired companion counts, `clock_getcpuclockid`, runtime `ObjectPlan`
+  provenance, recomputed per-batch and joining-batch exact live-heap reserve verdicts, and `null`
+  sampled RSS verdicts), checks `edge_prod_sha256` parity between `machine.txt` and all four
+  live-edge logs, validates runner architecture across `machine.txt` and every artifact (requiring
+  `arm_cold_probe.json` on `aarch64` and rejecting it on `x86_64`), and requires a recognized
+  physical whole-disk `block_dev` + consistent `storage_block_bus` + `storage_block_controller`, sanitized canonical
+  source/parent/member single-disk storage lineage and filesystem evidence (`storage_mount_source ==
+  storage_mount_resolved`, `storage_mount_source_kind`, `storage_fs_evidence`, plus
+  `storage_fs_members` and `btrfs_members:` chains for `btrfs`; refusing `nullb0`/virtual devices,
+  virtual SCSI/NVMe-oF controllers,
+  leaked alias paths such as `/dev/disk/by-uuid/...`, missing/external-journal ext4 evidence,
+  unenumerated or missing-`devinfo` Btrfs, `f2fs`/`xfs`/`zfs`/`bcachefs`, multi-disk
+  `dm`/`md`/Btrfs arrays, mismatched direct sources such as `/dev/sda1` claimed as an NVMe
+  partition, and `tmpfs`), and sector-aligned positive `block_dev_host_write_bytes` counters
+  (`% 512 == 0` and `% storage_logical_block_size == 0`) on every active write window of
+  `compaction_ssd_x86.json` for `unifi-arm64`. Storage-lineage verification is bounded to
+  preflight and post-run `check-storage` checks plus before/after per-subcommand mount-identity
+  verification in `bundle_measure.rs`, and `/sys/block/<block_dev>/stat` counts whole-disk writes
+  (including any unrelated host traffic); operators running the UniFi hardware campaign must keep
+  mount topology and unrelated host disk activity stable throughout the measurement window.
 
-`run_campaign.sh` now runs the cold probe on aarch64 and records `lscpu`, and its binary check
-fails closed. `run_unifi_arm.sh`, for the gateway run, predates those fixes: it skips the
-companion variants and the in-process checks, names its files apart from what `summarise.py`
-reads. The gateway item 3 run invoked the probe directly. The harness changes the rest would need are new work, not fixes to this run.
+The harness changes #118 and #119 need (block-device physical writes under production shard caps
+and 60+ days of history; unpadded configs and cold-store reverts) remain separate work for those
+issues.

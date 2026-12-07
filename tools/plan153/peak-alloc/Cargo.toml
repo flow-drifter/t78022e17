@@ -1,0 +1,21 @@
+[package]
+name = "plan153-peak-alloc"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+# Standalone workspace: excluded from the root workspace so root crates retain
+# `unsafe_code = "forbid"` and default workspace membership stays unchanged.
+[workspace]
+members = ["."]
+
+[lints.rust]
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = "warn"
+
+[[test]]
+name = "global_exact"
+harness = false

@@ -178,7 +178,7 @@ A summary records everything needed to rerun it or to tell two runs apart:
   command with toolchain and `RUSTFLAGS` when given. Where the binary was built isn't recorded:
   the hash identifies it.
 - **Harness**: its version (`HARNESS`, bumped whenever a scenario or a figure changes; now
-  `picket-workload/4`) and its commit.
+  `picket-workload/5`) and its commit.
 - **Inputs**: the generator version, the seed, and each feed's rule count, size and SHA-256. The
   inputs are deterministic (splitmix64 from the seed), so the same seed and generator version give
   identical bytes. A changed generator shows up as different hashes, never as a performance

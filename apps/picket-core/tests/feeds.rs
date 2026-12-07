@@ -474,8 +474,12 @@ async fn an_accept_another_gate_rejects_and_a_discard() {
     assert_eq!(row["resolution"]["how"], "discarded");
     assert!(get_json(&c, "/feeds/rj/status").await["pending_update"].is_null());
     assert_eq!(alert_state(&c, "feed_held:rj").await.as_deref(), Some("resolved"));
-    let (st, _) = post(&c, &format!("/feeds/rj/runs/{id}/discard"), Value::Null).await;
-    assert_eq!(st, StatusCode::OK);
+    let (st, again) = post(&c, &format!("/feeds/rj/runs/{id}/discard"), Value::Null).await;
+    assert_eq!(
+        (st, again["error"]["code"].as_str(), again["resolution"]["how"].as_str()),
+        (StatusCode::OK, None, Some("discarded")),
+        "a retried discard: {again}"
+    );
     // A discarded update waits for nothing: accepting it is `409 not_waiting`, never "a gate
     // judged the content".
     let (st, e) = post(&c, &path, json!({"blob": held["blob"]})).await;
@@ -490,6 +494,481 @@ async fn an_accept_another_gate_rejects_and_a_discard() {
     assert_eq!((st, row["gate"].as_str()), (StatusCode::OK, Some("discarded")), "{row}");
     let (st, e) = post(&c, &format!("/feeds/rj/runs/{id}/accept"), json!({"blob": held["blob"]})).await;
     assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("not_waiting")), "{e}");
+}
+
+/// A list server for the #115 discard tests: answers its body at once or, while `hold` names a
+/// release, holds each answer until released and counts the held requests as they arrive (a
+/// check that sends one is in its download, its feeds taken).
+struct HeldList {
+    body: Arc<Mutex<String>>,
+    hold: Arc<Mutex<Option<tokio_util::sync::CancellationToken>>>,
+    arrived: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+async fn held_list_server() -> (TestServer, HeldList) {
+    let h = HeldList {
+        body: Arc::default(),
+        hold: Arc::default(),
+        arrived: Arc::default(),
+    };
+    let (body, hold, arrived) = (h.body.clone(), h.hold.clone(), h.arrived.clone());
+    let srv = TestServer::start(&[HOST], move |_s: &Seen| {
+        let text = body.lock().unwrap().clone();
+        match hold.lock().unwrap().clone() {
+            Some(release) => {
+                arrived.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Reply {
+                    body: ReplyBody::Gated {
+                        chunk: text.into(),
+                        release,
+                    },
+                    ..Reply::ok("")
+                }
+            }
+            None => Reply::ok(text),
+        }
+    })
+    .await;
+    (srv, h)
+}
+
+/// A held update of a new http feed `id`: 200 names, then 1 with the drop gate off, held by the
+/// change limit. Its run.
+async fn held_update(c: &Core, h: &HeldList, id: &str) -> i64 {
+    *h.body.lock().unwrap() = names("a", 200);
+    create_feed(
+        c,
+        json!({"id": id, "name": "Held", "provider": "http", "provider_config": {"url": format!("https://{HOST}/{id}.txt")},
+               "format": "plain", "update_gates": {"max_change_ratio": 0.1, "min_change_allowance": 5, "reject_drop_ratio": null}}),
+    )
+    .await;
+    wait_until("the first run", || async {
+        runs(c, id).await >= 1 && !c.state.feeds.is_busy(id)
+    })
+    .await;
+    *h.body.lock().unwrap() = names("a", 1);
+    check_now(c, id).await;
+    let held = newest_run(c, id).await;
+    assert_eq!(held["status"], "held", "{held}");
+    held["id"].as_i64().unwrap()
+}
+
+/// Waits until nothing holds `feed` (an http feed: its provider has its id) and no check of it
+/// runs.
+async fn feed_free(c: &Core, feed: &str) {
+    wait_until("the feed to be free", || async {
+        !c.state.feeds.is_busy(feed) && !c.state.feeds.is_checking(feed)
+    })
+    .await;
+}
+
+/// Holds a check of `feed`'s provider at its download, started once nothing holds the feed: a
+/// held request that arrives after this call shows the check took the feed.
+async fn hold_check(c: &Core, h: &HeldList, feed: &str) -> tokio_util::sync::CancellationToken {
+    feed_free(c, feed).await;
+    let before = h.arrived.load(std::sync::atomic::Ordering::SeqCst);
+    let release = tokio_util::sync::CancellationToken::new();
+    *h.hold.lock().unwrap() = Some(release.clone());
+    common::feeds::check_provider(c, feed).await;
+    wait_until("the held download to arrive", || async {
+        h.arrived.load(std::sync::atomic::Ordering::SeqCst) > before
+    })
+    .await;
+    assert!(c.state.feeds.is_busy(feed), "the held check took the feed");
+    release
+}
+
+async fn release_check(c: &Core, h: &HeldList, release: tokio_util::sync::CancellationToken, feed: &str) {
+    *h.hold.lock().unwrap() = None;
+    release.cancel();
+    feed_free(c, feed).await;
+}
+
+/// What a discard writes, as the database has it: the feed's runs (raw), its `feed_held`
+/// alert with its history, and the feed's `held_since`.
+async fn discard_effects(c: &Core, feed: &str) -> Value {
+    let f = feed.to_string();
+    c.state
+        .db
+        .read(move |db| {
+            use rusqlite::OptionalExtension as _;
+            let mut st = db.prepare(
+                "SELECT id, status, gate, hex(parse_json), hex(resolution_json) FROM feed_runs WHERE feed_id = ?1 ORDER BY id",
+            )?;
+            let runs = st
+                .query_map([&f], |r| {
+                    Ok(json!([
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?
+                    ]))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let alert = db
+                .query_row(
+                    "SELECT state, count, last_seen, (SELECT json_group_array(json_array(h.change, h.at)) FROM alert_history h WHERE h.alert_id = a.id)
+                     FROM alerts a WHERE dedupe_key = ?1",
+                    [format!("feed_held:{f}")],
+                    |r| {
+                        Ok(json!([
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?
+                        ]))
+                    },
+                )
+                .optional()?;
+            let held_since: Option<String> = db
+                .query_row("SELECT held_since FROM feed_state WHERE feed_id = ?1", [&f], |r| r.get(0))
+                .optional()?
+                .flatten();
+            Ok::<_, anyhow::Error>(json!({"runs": runs, "alert": alert, "held_since": held_since}))
+        })
+        .await
+        .unwrap()
+}
+
+/// #115: once a discard committed, a retry answers the row it saved even while a run holds the
+/// feed (a check of its provider, held at its download), where it was `409 busy`, and writes
+/// nothing. A first discard still waits for the run: `409 busy`, writing nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retried_discard_answers_while_a_run_holds_the_feed() {
+    let (srv, h) = held_list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    let id = held_update(&c, &h, "rd").await;
+    let path = format!("/feeds/rd/runs/{id}/discard");
+
+    let release = hold_check(&c, &h, "rd").await;
+    let before = discard_effects(&c, "rd").await;
+    let (st, e) = post(&c, &path, Value::Null).await;
+    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("busy")), "{e}");
+    assert_eq!(discard_effects(&c, "rd").await, before, "a busy discard writes nothing");
+    release_check(&c, &h, release, "rd").await;
+    let run = get_json(&c, &format!("/feeds/rd/runs/{id}")).await["run"].clone();
+    assert_eq!((run["status"].as_str(), &run["resolution"]), (Some("held"), &Value::Null), "{run}");
+
+    let (st, first) = post(&c, &path, Value::Null).await;
+    assert_eq!((st, first["resolution"]["how"].as_str()), (StatusCode::OK, Some("discarded")), "{first}");
+    assert_eq!(alert_state(&c, "feed_held:rd").await.as_deref(), Some("resolved"));
+
+    let release = hold_check(&c, &h, "rd").await;
+    let committed = discard_effects(&c, "rd").await;
+    let (st, again) = post(&c, &path, Value::Null).await;
+    assert_eq!(
+        (st, again["error"]["code"].as_str(), again["resolution"]["how"].as_str()),
+        (StatusCode::OK, None, Some("discarded")),
+        "a retried discard while the feed is busy: {again}"
+    );
+    assert_eq!(again, first, "the row the discard saved");
+    assert_eq!(discard_effects(&c, "rd").await, committed, "a retried discard writes nothing");
+    assert!(c.state.feeds.is_busy("rd"), "the held check still holds the feed");
+    release_check(&c, &h, release, "rd").await;
+}
+
+/// #115: while the feed is busy, a discard answers a saved row only for a run of this feed that
+/// a discard resolved. It reads that row alone and decodes only its resolution first, so a run of
+/// another feed, or one of this feed no discard resolved (an unreadable parse summary, an
+/// invalid resolution, a resolution of another kind, an operations error), is `409 busy`, never
+/// a 500, and nothing is written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_discard_answers_only_a_discarded_run_of_its_feed() {
+    let (srv, h) = held_list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    let held = held_update(&c, &h, "rd").await;
+    // The rows are added while the check holds the feed, so no run of the feed reads them.
+    let release = hold_check(&c, &h, "rd").await;
+    let first = held + 1000;
+    let resolution = |how: &str, run: i64| {
+        json!({"how": how, "by": "admin", "run": run, "gate": null, "at": "2026-12-06T00:00:00.000000Z"}).to_string()
+    };
+    // (id, feed, status, gate, error, parse_json, resolution_json) as SQL; the ids above any run.
+    let rows: Vec<(i64, &str, &str, &str, &str, &str, String)> = vec![
+        (first, "zz", "rejected", "'discarded'", "NULL", "CAST(x'ff' AS TEXT)", format!("'{}'", resolution("discarded", first))),
+        (first + 1, "rd", "held", "'change'", "NULL", "CAST(x'ff' AS TEXT)", "NULL".into()),
+        (first + 2, "rd", "rejected", "'change'", "NULL", "NULL", "'{'".into()),
+        (first + 3, "rd", "rejected", "'change'", "NULL", "NULL", "CAST(x'ff' AS TEXT)".into()),
+        (first + 4, "rd", "rejected", "'drop'", "NULL", "NULL", format!("'{}'", resolution("rejected", first + 4))),
+        (first + 5, "rd", "failed", "NULL", "'the download failed'", "NULL", "NULL".into()),
+        (first + 6, "rd", "rejected", "'discarded'", "NULL", "NULL", format!("'{}'", resolution("discarded", first + 6))),
+    ];
+    let sql: Vec<String> = rows
+        .iter()
+        .map(|(id, feed, status, gate, error, parse, res)| {
+            format!(
+                "INSERT INTO feed_runs(id, feed_id, status, kind, gate, error, parse_json, resolution_json)
+                 VALUES ({id}, '{feed}', '{status}', 'expire', {gate}, {error}, {parse}, {res})"
+            )
+        })
+        .collect();
+    c.state
+        .db
+        .write(move |db| {
+            for s in &sql {
+                db.execute(s, [])?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let before = discard_effects(&c, "rd").await;
+    let cases = [
+        (first, "another feed's run"),
+        (first + 1, "an unreadable parse summary, not resolved"),
+        (first + 2, "an invalid resolution"),
+        (first + 3, "an unreadable resolution"),
+        (first + 4, "a resolution of another kind"),
+        (first + 5, "an operations error"),
+        (held, "the held update itself"),
+    ];
+    for (run, what) in cases {
+        let (st, e) = post(&c, &format!("/feeds/rd/runs/{run}/discard"), Value::Null).await;
+        assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("busy")), "{what}: {e}");
+    }
+    // A run of this feed a discard resolved: its row.
+    let (st, row) = post(&c, &format!("/feeds/rd/runs/{}/discard", first + 6), Value::Null).await;
+    assert_eq!(
+        (st, row["id"].as_i64(), row["resolution"]["how"].as_str()),
+        (StatusCode::OK, Some(first + 6), Some("discarded")),
+        "{row}"
+    );
+    assert_eq!(discard_effects(&c, "rd").await, before, "nothing is written");
+    assert!(c.state.feeds.is_busy("rd"), "the held check still holds the feed");
+    // The rows the test added go before the check reads the feed's runs.
+    c.state
+        .db
+        .write(move |db| {
+            db.execute("DELETE FROM feed_runs WHERE id >= ?1", [first])?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    release_check(&c, &h, release, "rd").await;
+}
+
+/// #115: a discard that overlaps another not yet committed (the core database's writer held
+/// around that commit) is `409 busy` and sees nothing of it; the first commits once, and a retry
+/// after the commit answers the same row, writing nothing more: one resolution, one alert
+/// resolve.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_overlapping_discard_before_the_commit_is_busy() {
+    let (srv, h) = held_list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    let id = held_update(&c, &h, "rd").await;
+    let path = format!("/feeds/rd/runs/{id}/discard");
+    feed_free(&c, "rd").await;
+    let before = discard_effects(&c, "rd").await;
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let (started_tx, started) = std::sync::mpsc::channel::<()>();
+    let db = c.state.db.clone();
+    let writer = tokio::spawn(async move {
+        db.write(move |_| {
+            started_tx.send(()).unwrap();
+            gate.recv().unwrap();
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+    });
+    while started.try_recv().is_err() {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    let first = post(&c, &path, Value::Null);
+    let overlap = async {
+        // The first discard took the feed and waits for the writer to commit.
+        wait_until("the first discard to wait for its commit", || async {
+            c.state.feeds.is_busy("rd") && c.state.db.pending_writes() >= 1
+        })
+        .await;
+        let (st, e) = post(&c, &path, Value::Null).await;
+        assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("busy")), "{e}");
+        assert_eq!(discard_effects(&c, "rd").await, before, "nothing committed yet");
+        release.send(()).unwrap();
+    };
+    let ((st, row), ()) = tokio::join!(first, overlap);
+    writer.await.unwrap().unwrap();
+    assert_eq!((st, row["resolution"]["how"].as_str()), (StatusCode::OK, Some("discarded")), "{row}");
+    feed_free(&c, "rd").await;
+    let committed = discard_effects(&c, "rd").await;
+    let (st, again) = post(&c, &path, Value::Null).await;
+    assert_eq!((st, &again), (StatusCode::OK, &row), "a retry after the commit");
+    assert_eq!(discard_effects(&c, "rd").await, committed, "a retry writes nothing");
+    let changes: Vec<String> = serde_json::from_str::<Vec<Value>>(committed["alert"][3].as_str().unwrap())
+        .unwrap()
+        .iter()
+        .map(|c| c[0].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(changes.iter().filter(|c| *c == "resolved").count(), 1, "{changes:?}");
+}
+
+/// #115: a busy discard answers only a discard of the feed's current life. A feed deleted after
+/// its update was discarded and created again with its id before the deleted feed's purge
+/// commits (the heavy lane held, so the purge waits and keeps the id busy) still has that run
+/// under its id; a discard naming it is `409 busy`, never the deleted feed's discard.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_discard_never_answers_a_deleted_feeds_run() {
+    let (srv, h) = held_list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    let id = held_update(&c, &h, "rd").await;
+    let path = format!("/feeds/rd/runs/{id}/discard");
+    let (st, first) = post(&c, &path, Value::Null).await;
+    assert_eq!((st, first["resolution"]["how"].as_str()), (StatusCode::OK, Some("discarded")), "{first}");
+    feed_free(&c, "rd").await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let g = gate.clone();
+    c.state
+        .scheduler
+        .heavy
+        .submit_fn("test", "block", picket_core::scheduler::Priority::P0, move || async move {
+            g.notified().await;
+            Ok(())
+        });
+    wait_until("the heavy lane held", || async {
+        c.state.scheduler.heavy.stats().running.as_deref() == Some("test:block")
+    })
+    .await;
+    for p in ["/feeds/rd", "/feed-providers/rd"] {
+        let r = ui(&c, Method::DELETE, p).json(&json!({})).send().await.unwrap();
+        assert!(r.status().is_success(), "{p}: {}", r.text().await.unwrap());
+    }
+    create_feed(&c, json!({"id": "rd", "name": "Again", "provider": "manual", "format": "plain"})).await;
+    wait_until("the purge to keep the id busy", || async { c.state.feeds.is_busy("rd") }).await;
+    let (old, purges): (i64, i64) = c
+        .state
+        .db
+        .read(move |db| {
+            Ok::<_, anyhow::Error>((
+                db.query_row("SELECT count(*) FROM feed_runs WHERE id = ?1 AND feed_id = 'rd'", [id], |r| r.get(0))?,
+                db.query_row("SELECT count(*) FROM feed_purges WHERE feed_id = 'rd'", [], |r| r.get(0))?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!((old, purges), (1, 1), "the deleted feed's run is still under its id, its purge waiting");
+    let (st, e) = post(&c, &path, Value::Null).await;
+    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("busy")), "{e}");
+    gate.notify_one();
+}
+
+/// #115: a busy retry answers a discard only while it stands. An `update_gates` edit re-gates
+/// the discarded update as before (judged under the new gates, it is held again), so a retry
+/// while the feed is busy is `409 busy` rather than the earlier discard, and a discard once the
+/// feed is free discards it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_retry_answers_a_discard_only_while_it_stands() {
+    let (srv, h) = held_list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    let id = held_update(&c, &h, "rd").await;
+    let path = format!("/feeds/rd/runs/{id}/discard");
+    let (st, first) = post(&c, &path, Value::Null).await;
+    assert_eq!(
+        (st, first["status"].as_str(), first["resolution"]["how"].as_str()),
+        (StatusCode::OK, Some("rejected"), Some("discarded")),
+        "{first}"
+    );
+    feed_free(&c, "rd").await;
+    update_feed(
+        &c,
+        "rd",
+        json!({"name": "Held", "provider": "http", "provider_config": {"url": format!("https://{HOST}/rd.txt")},
+               "format": "plain", "update_gates": {"max_change_ratio": 0.2, "min_change_allowance": 5, "reject_drop_ratio": null}}),
+    )
+    .await;
+    let run_path = format!("/feeds/rd/runs/{id}");
+    wait_until("the re-gate to hold the update again", || async {
+        get_json(&c, &run_path).await["run"]["status"] == "held"
+    })
+    .await;
+    let release = hold_check(&c, &h, "rd").await;
+    let (st, e) = post(&c, &path, Value::Null).await;
+    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("busy")), "{e}");
+    release_check(&c, &h, release, "rd").await;
+    let (st, again) = post(&c, &path, Value::Null).await;
+    assert_eq!(
+        (st, again["status"].as_str(), again["gate"].as_str(), again["resolution"]["how"].as_str()),
+        (StatusCode::OK, Some("rejected"), Some("discarded"), Some("discarded")),
+        "discarded again: {again}"
+    );
+}
+
+/// #115: a busy discard whose lookup fails is `409 busy`, as without the lookup, never a 500:
+/// here the core database's runs table can't be read (renamed away for the request) while a
+/// check holds the feed. Once it reads again, the discard works as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_discard_whose_lookup_fails_is_busy() {
+    let (srv, h) = held_list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    let id = held_update(&c, &h, "rd").await;
+    let path = format!("/feeds/rd/runs/{id}/discard");
+    let rename = |from: &'static str, to: &'static str| {
+        let db = c.state.db.clone();
+        async move {
+            db.write(move |db| {
+                db.execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        }
+    };
+    let release = hold_check(&c, &h, "rd").await;
+    rename("feed_runs", "feed_runs_away").await;
+    let (st, e) = post(&c, &path, Value::Null).await;
+    rename("feed_runs_away", "feed_runs").await;
+    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("busy")), "{e}");
+    release_check(&c, &h, release, "rd").await;
+    let (st, row) = post(&c, &path, Value::Null).await;
+    assert_eq!((st, row["resolution"]["how"].as_str()), (StatusCode::OK, Some("discarded")), "{row}");
+}
+
+/// #115: a busy discard never waits for a reader of the core database: with every reader taken
+/// by other work (held here until the test lets go) while a check holds the feed, a discard is
+/// still `409 busy`, at once rather than once a reader frees. Once the readers and the feed are
+/// free, the discard works as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_discard_never_waits_for_a_reader() {
+    let (srv, h) = held_list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    let id = held_update(&c, &h, "rd").await;
+    let path = format!("/feeds/rd/runs/{id}/discard");
+    let release = hold_check(&c, &h, "rd").await;
+    // Readers taken one by one, each until the test lets go, until one waits: all are taken.
+    let (mut held, mut readers) = (Vec::new(), Vec::new());
+    loop {
+        assert!(readers.len() < 64, "the readers never ran out");
+        let (started_tx, started) = tokio::sync::oneshot::channel::<()>();
+        let (let_go, wait) = std::sync::mpsc::channel::<()>();
+        let db = c.state.db.clone();
+        readers.push(tokio::spawn(async move {
+            db.read(move |_| {
+                if started_tx.send(()).is_err() {
+                    return Ok(());
+                }
+                while wait.recv().is_ok() {}
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+        }));
+        held.push(let_go);
+        if tokio::time::timeout(std::time::Duration::from_millis(500), started)
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+    let (st, e) = tokio::time::timeout(std::time::Duration::from_secs(10), post(&c, &path, Value::Null))
+        .await
+        .expect("the busy answer doesn't wait for a reader");
+    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("busy")), "{e}");
+    drop(held);
+    for r in readers {
+        r.await.unwrap().unwrap();
+    }
+    release_check(&c, &h, release, "rd").await;
+    let (st, row) = post(&c, &path, Value::Null).await;
+    assert_eq!((st, row["resolution"]["how"].as_str()), (StatusCode::OK, Some("discarded")), "{row}");
 }
 
 /// #126: a rejected update is not accepted by hand.
