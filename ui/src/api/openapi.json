@@ -4833,6 +4833,13 @@
             },
             "type": "array"
           },
+          "config_committed_at": {
+            "description": "RFC 3339 timestamp when Core committed this configuration write, so rollout tracking after\na Core restart rejects predecessor configurations published before this write committed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "config_epoch": {
             "description": "Process-unique epoch scoping `config_generation`; generations from different epochs (across\na Core restart) are not directly ordered against each other.",
             "type": [

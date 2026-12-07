@@ -92,10 +92,24 @@ export interface EdgeRollout {
   offline?: boolean;
   /** Core held the target configuration back and did not publish it to this edge. */
   held?: boolean;
+  /** Core affirmatively published the target (or a causal successor) to this edge, independent of edge confirmation. */
+  published?: boolean;
 }
 
 const EDGE_TONE: Record<EdgeRolloutState, Tone> = { applied: "ok", pending: "info", failed: "critical", unconfirmed: "attention" };
 const EDGE_WORD: Record<EdgeRolloutState, string> = { applied: "Applied", pending: "Not applied yet", failed: "Failed to apply", unconfirmed: "Not confirmed" };
+
+function edgeStatusTone(e: EdgeRollout): Tone {
+  if (e.held) return "critical";
+  if (e.offline && e.state !== "applied") return "attention";
+  return EDGE_TONE[e.state];
+}
+
+function edgeStatusLabel(e: EdgeRollout): string {
+  if (e.held) return "Held by core";
+  if (e.offline && e.state === "pending") return "Offline, not applied yet";
+  return EDGE_WORD[e.state];
+}
 
 /**
  * One line per edge: whether it runs the published version, and if not, why. On one edge's own
@@ -121,7 +135,7 @@ export function EdgeRolloutList({
       {edges.map((e) => (
         <li key={e.edge} data-edge={e.edge} data-state={e.state} data-offline={e.offline ? "" : undefined} className="flex flex-wrap items-center gap-x-3 gap-y-0.5 px-3 py-1.5">
           <span className="min-w-0 font-medium break-words">{e.link ?? e.name}</span>
-          <StatusText tone={e.offline && e.state !== "applied" ? "attention" : EDGE_TONE[e.state]}>{e.offline && e.state === "pending" ? "Offline, not applied yet" : EDGE_WORD[e.state]}</StatusText>
+          <StatusText tone={edgeStatusTone(e)}>{edgeStatusLabel(e)}</StatusText>
           {e.reason && <span className="text-small text-muted-foreground">{e.reason}</span>}
         </li>
       ))}
@@ -136,13 +150,17 @@ export function appliedStage(edges: EdgeRollout[]): Stage {
   if (total === 0) return { id: "applied", state: "waiting", detail: "No edges configured" };
   const detail = `On ${applied} of ${total} ${total === 1 ? "edge" : "edges"}`;
   if (applied === total) return { id: "applied", state: "done", detail };
-  if (edges.some((e) => e.state === "failed")) return { id: "applied", state: "failed", detail };
+  if (edges.some((e) => e.state === "failed" && !e.held)) return { id: "applied", state: "failed", detail };
   const pending = edges.filter((e) => e.state === "pending");
   // An edge that is connected and has not confirmed is in progress. Offline edges are waited
   // for, which can take days: that is said, not spun.
   if (pending.some((e) => !e.offline)) return { id: "applied", state: "active", detail };
   if (pending.length > 0 && pending.length + applied === total) {
     return { id: "applied", state: "waiting", detail: `${detail}; waiting for ${pending.length} offline ${pending.length === 1 ? "edge" : "edges"}` };
+  }
+  const held = edges.filter((e) => e.held);
+  if (held.length > 0 && held.length + pending.length + applied === total) {
+    return { id: "applied", state: "waiting", detail: `${detail}; held by core on ${held.length} ${held.length === 1 ? "edge" : "edges"}` };
   }
   return { id: "applied", state: "unknown", detail };
 }

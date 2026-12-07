@@ -1,8 +1,8 @@
-import { act, fireEvent, renderHook, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { EdgeStatusView, EdgeView } from "@/api/types";
-import { appliedStage } from "@/components/patterns/rollout";
+import { EdgeRolloutList, appliedStage } from "@/components/patterns/rollout";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { FOLLOW_MAX_MS, FOLLOW_POLL_MS, SETTLE_MS, clearFollows, dismissFollow, endFollow, followEffects, reserveFollow, startFollow, useFollow, useFollowClock, useFollowPending, type Follow } from "./follow";
@@ -242,12 +242,13 @@ describe("following a change", () => {
     const here = renderHook(() => useFollow(key));
     const effects = { builds: ["office"], build_revisions: { office: "v1:2" }, edges: [], none: false };
     act(() => {
-      const saved = startFollow(key, { what: "Settings saved", pendingWrite: true });
+      const saved = startFollow(key, { what: "Settings saved", since: SAVED, pendingWrite: true });
       const pending = reserveFollow(key);
       followEffects(key, effects, saved);
       endFollow(key, pending);
     });
     expect(here.result.current).toMatchObject({ what: "Settings saved", pendingWrite: false, effects });
+    expect(here.result.current?.acceptedAt).toBeGreaterThanOrEqual(SAVED);
   });
 
   it("reserves follow ownership on action start so stale late commits cannot replace a newer writer and failed writes preserve an earlier displayed follow", () => {
@@ -685,9 +686,28 @@ describe("following a change", () => {
       ),
       f,
     );
-    expect(activeHold[0]).toMatchObject({ state: "failed", held: true, reason: "Bundle b doesn't fit." });
+    expect(activeHold[0]).toMatchObject({ state: "failed", held: true, published: false, reason: "Bundle b doesn't fit." });
     expect(rolloutSettled(activeHold)).toBe(true);
-    expect(activeHold.filter((e) => e.state !== "unconfirmed" && !e.held)).toHaveLength(0);
+    expect(activeHold.filter((e) => e.published === true)).toHaveLength(0);
+    // A Core hold does not mark the Applied stage failed (it was never published) and renders a hold label.
+    expect(appliedStage(activeHold)).toMatchObject({ id: "applied", state: "waiting" });
+    const applyFailure = { edge: "e2", name: "e2", state: "failed" as const, published: true, reason: "Rejected." };
+    expect(appliedStage([applyFailure])).toMatchObject({ id: "applied", state: "failed" });
+    const rendered = render(<EdgeRolloutList edges={[{ ...activeHold[0]!, link: undefined }, applyFailure]} />);
+    expect(within(rendered.container).getByText("Held by core")).toBeInTheDocument();
+    expect(within(rendered.container).getByText("Failed to apply")).toBeInTheDocument();
+    rendered.unmount();
+
+    // When Core names the exact target for an online edge whose application state is still
+    // unconfirmed, the row carries affirmative publication evidence (`published: true`).
+    const exactUnconfirmed = configRollout(
+      edgeStatuses(
+        { id: "cfg-c", named_at: after, active_at: null, state: "unconfirmed", reason: "unknown" },
+        { config_epoch: "epoch-1", config_generation: 10 },
+      ),
+      f,
+    );
+    expect(exactUnconfirmed[0]).toMatchObject({ state: "unconfirmed", published: true });
 
     // Later save D (gen 11 >= 10) supersedes C: pending while activating, then settles applied once D applies.
     const supersededPending = configRollout(
@@ -734,7 +754,37 @@ describe("following a change", () => {
       edgeStatuses({ id: "cfg-b", named_at: before, active_at: before }, { config_epoch: "epoch-2", config_generation: 1 }),
       f,
     );
-    expect(restartedPreSave[0]).toMatchObject({ state: "unconfirmed" });
+    expect(restartedPreSave[0]).toMatchObject({ state: "unconfirmed", published: false });
+
+    // A predecessor config published AFTER follow start (`10:00:00`) at `10:00:01` but BEFORE the
+    // write was accepted (`10:00:02`) must NOT settle the follow as superseded after a Core restart.
+    const midPredecessor = "2026-11-29T10:00:01Z";
+    const writeCommitted = "2026-11-29T10:00:02Z";
+    const postCommitSuccessor = "2026-11-29T10:00:03Z";
+    const fWithCommit: Follow = {
+      ...f,
+      acceptedAt: Date.parse(writeCommitted),
+      effects: { ...f.effects!, config_committed_at: writeCommitted },
+    };
+    const restartedMidPredecessor = configRollout(
+      edgeStatuses({ id: "cfg-b", named_at: midPredecessor, active_at: midPredecessor }, { config_epoch: "epoch-2", config_generation: 1 }),
+      fWithCommit,
+    );
+    expect(restartedMidPredecessor[0]).toMatchObject({ state: "unconfirmed", published: false });
+    // Even without server `config_committed_at`, client `acceptedAt` rejects the mid-flight predecessor.
+    const fAcceptedOnly: Follow = { ...f, acceptedAt: Date.parse(writeCommitted) };
+    expect(
+      configRollout(
+        edgeStatuses({ id: "cfg-b", named_at: midPredecessor, active_at: midPredecessor }, { config_epoch: "epoch-2", config_generation: 1 }),
+        fAcceptedOnly,
+      )[0],
+    ).toMatchObject({ state: "unconfirmed", published: false });
+    expect(
+      configRollout(
+        edgeStatuses({ id: "cfg-d", named_at: postCommitSuccessor, active_at: postCommitSuccessor }, { config_epoch: "epoch-2", config_generation: 1 }),
+        fWithCommit,
+      )[0],
+    ).toMatchObject({ state: "applied", published: true, reason: "Superseded by a newer configuration." });
 
     const restartedSuperseded = configRollout(
       edgeStatuses({ id: "cfg-d", named_at: after, active_at: after }, { config_epoch: "epoch-2", config_generation: 1 }),
@@ -742,6 +792,7 @@ describe("following a change", () => {
     );
     expect(restartedSuperseded[0]).toMatchObject({
       state: "applied",
+      published: true,
       reason: "Superseded by a newer configuration.",
     });
   });

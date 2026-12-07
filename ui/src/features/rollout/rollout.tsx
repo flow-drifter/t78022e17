@@ -127,8 +127,10 @@ function targetConfigRelation(follow: Follow, targetConfig: string, item: Rollou
     const newerGen = typeof targetGen === "number" && typeof publishedGen === "number" && publishedGen >= targetGen;
     return newerGen ? "superseded" : "waiting";
   }
+  const committedAt = follow.effects?.config_committed_at ? Date.parse(follow.effects.config_committed_at) : Number.NaN;
+  const acceptedAt = Number.isFinite(committedAt) ? committedAt : (follow.acceptedAt ?? follow.since);
   const at = Date.parse(item.published_at);
-  return Number.isFinite(at) && at >= follow.since ? "superseded" : "waiting";
+  return Number.isFinite(at) && at >= acceptedAt ? "superseded" : "waiting";
 }
 
 /** How the configuration core names for an edge relates to the followed save. */
@@ -180,8 +182,8 @@ function heldOrUnconfirmed(
   held: { message: string } | null,
   fallbackReason: string,
 ): EdgeRollout {
-  if (held) return { ...base, state: "failed", held: true, offline: !online, reason: held.message };
-  return { ...base, state: "unconfirmed", offline: !online, reason: fallbackReason };
+  if (held) return { ...base, state: "failed", held: true, published: false, offline: !online, reason: held.message };
+  return { ...base, state: "unconfirmed", published: false, offline: !online, reason: fallbackReason };
 }
 
 function edgeConfigRollout(e: EdgeView, s: EdgeStatuses, follow: Follow | null | undefined, late: boolean): EdgeRollout {
@@ -190,11 +192,11 @@ function edgeConfigRollout(e: EdgeView, s: EdgeStatuses, follow: Follow | null |
   const status = s.statuses.get(id);
   if (!status) {
     const reason = s.unread.includes(id) ? "Its status could not be read." : "Reading its status…";
-    return { ...base, state: "unconfirmed", reason };
+    return { ...base, state: "unconfirmed", published: false, reason };
   }
   const st = rolloutOfStatus(status);
   if (follow?.effects && !follow.effects.edges.includes(id)) {
-    return { ...base, state: "applied", reason: "Not affected: this change leaves its configuration as it is." };
+    return { ...base, state: "applied", published: true, reason: "Not affected: this change leaves its configuration as it is." };
   }
   const held = heldForFollow(follow, status);
   const c = st.config;
@@ -207,9 +209,9 @@ function edgeConfigRollout(e: EdgeView, s: EdgeStatuses, follow: Follow | null |
   }
   const out = itemRollout(c, st);
   if (relation === "superseded" && out.state === "applied") {
-    return { ...base, ...out, reason: "Superseded by a newer configuration." };
+    return { ...base, ...out, published: true, reason: "Superseded by a newer configuration." };
   }
-  return { ...base, ...out };
+  return { ...base, ...out, published: true };
 }
 
 /**
@@ -331,7 +333,7 @@ export function ConfigRollout({ followKey, title = "Delivery to edges" }: { foll
   const now = noDelivery || (!pendingWrite && rolloutSettled(list));
   if (reset || now !== track.settled) setTrack({ followId, settled: now });
   const applied = appliedStage(list);
-  const published = list.filter((e) => !e.held && (e.state === "applied" || e.state === "pending" || e.state === "failed")).length;
+  const published = list.filter((e) => e.published === true).length;
   const stages: Stage[] = [{ id: "saved", state: "done", detail: follow.what }, publishedStage(list, published), applied];
   return (
     <section className="space-y-3 rounded-lg border bg-card p-4" data-slot="config-rollout" aria-label={title}>

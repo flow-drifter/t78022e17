@@ -437,6 +437,22 @@ impl ConfigStore {
         edit: impl FnOnce(&Model) -> CoreResult<Op> + Send + 'static,
         read: impl FnOnce(&rusqlite::Transaction<'_>, &Outcome) -> CoreResult<T> + Send + 'static,
     ) -> CoreResult<(Outcome, T)> {
+        self.apply_with_post_commit(kind, actor, opts, edit, read, |_| {})
+            .await
+    }
+
+    /// [`Self::apply_reading`], plus `on_commit` run on the writer thread immediately after
+    /// `tx.commit()` and before publishing the next generation (for side effects that must follow
+    /// SQLite commit order, such as [`crate::alerts::Alerts::committed`]).
+    pub(crate) async fn apply_with_post_commit<T: Send + 'static>(
+        &self,
+        kind: EntityKind,
+        actor: Actor,
+        opts: store::SaveOpts,
+        edit: impl FnOnce(&Model) -> CoreResult<Op> + Send + 'static,
+        read: impl FnOnce(&rusqlite::Transaction<'_>, &Outcome) -> CoreResult<T> + Send + 'static,
+        on_commit: impl FnOnce(&T) + Send + 'static,
+    ) -> CoreResult<(Outcome, T)> {
         let p = self.publisher();
         let epoch = self.epoch.clone();
         let modules = self.modules.clone();
@@ -451,7 +467,9 @@ impl ConfigStore {
                 let after = store::load_selected(&tx, None, &modules).map_err(CoreError::Other)?;
                 let read = read(&tx, &out)?;
                 tx.commit()?;
+                on_commit(&read);
                 let config_gen = p.publish(c, None);
+                out.config_committed_at = Some(crate::util::now_ts());
                 out.config_epoch = Some(epoch.to_string());
                 out.config_generation = Some(config_gen);
                 out.models = Some(std::sync::Arc::new((before, after)));

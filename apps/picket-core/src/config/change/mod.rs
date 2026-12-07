@@ -134,6 +134,11 @@ pub struct Outcome {
     #[serde(skip)]
     #[schemars(skip)]
     pub build_delta: Option<BuildDelta>,
+    /// Core timestamp when this configuration write committed, scoping cross-restart comparisons
+    /// against persisted configuration publication times.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub config_committed_at: Option<String>,
     /// Process-unique epoch scoping `config_generation` across Core restarts.
     #[serde(skip)]
     #[schemars(skip)]
@@ -168,6 +173,10 @@ pub struct Effects {
     /// observed this save rather than a prior attempt of a reusable definition hash.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub build_revisions: BTreeMap<String, String>,
+    /// RFC 3339 timestamp when Core committed this configuration write, so rollout tracking after
+    /// a Core restart rejects predecessor configurations published before this write committed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_committed_at: Option<String>,
     /// Process-unique epoch scoping `config_generation`; generations from different epochs (across
     /// a Core restart) are not directly ordered against each other.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -769,6 +778,7 @@ fn apply_kind<H: Handler>(
         set_off,
         build_revisions,
         build_delta,
+        config_committed_at: None,
         config_epoch: None,
         config_generation: None,
     })

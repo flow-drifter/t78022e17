@@ -1223,12 +1223,14 @@ fn retire_in_tx(
     // run waiting to finish), and keep a live bundle's `tier_dry_runs` across an
     // explicit `retire` of its compiled state.
     if !row_belongs_to_live {
-        alerts.resolve_in(
-            tx,
-            &format!("bundle_build_failed:{b}"),
-            Some(&json!({"bundle_deleted": true})),
-            &mut ch,
-        )?;
+        if live_inc.is_none() {
+            alerts.resolve_in(
+                tx,
+                &format!("bundle_build_failed:{b}"),
+                Some(&json!({"bundle_deleted": true})),
+                &mut ch,
+            )?;
+        }
         tx.execute("DELETE FROM bundle_builds WHERE bundle_id = ?1", [b])?;
         if !(force && live_inc.is_some()) {
             tx.execute("DELETE FROM tier_dry_runs WHERE bundle_id = ?1", [b])?;

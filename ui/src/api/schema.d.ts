@@ -4710,6 +4710,11 @@ export interface components {
              */
             builds: string[];
             /**
+             * @description RFC 3339 timestamp when Core committed this configuration write, so rollout tracking after
+             *     a Core restart rejects predecessor configurations published before this write committed.
+             */
+            config_committed_at?: string | null;
+            /**
              * @description Process-unique epoch scoping `config_generation`; generations from different epochs (across
              *     a Core restart) are not directly ordered against each other.
              */

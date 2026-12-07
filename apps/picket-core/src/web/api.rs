@@ -284,6 +284,35 @@ async fn delete_entity(
     actor: Actor,
     id: String,
 ) -> ApiResult<Json<Outcome>> {
+    if kind == EntityKind::Bundle {
+        let alerts_in = state.alerts.clone();
+        let alerts_post = state.alerts.clone();
+        let bundle_id = id.clone();
+        let (out, alert_changes) = state
+            .config
+            .apply_with_post_commit(
+                kind,
+                actor,
+                Default::default(),
+                move |_| Ok(Change::Delete(id)),
+                move |tx, _out| {
+                    let mut ch = crate::alerts::Changes::default();
+                    alerts_in
+                        .resolve_in(
+                            tx,
+                            &format!("bundle_build_failed:{bundle_id}"),
+                            Some(&serde_json::json!({"bundle_deleted": true})),
+                            &mut ch,
+                        )
+                        .map_err(crate::error::CoreError::from)?;
+                    Ok(ch)
+                },
+                move |ch| alerts_post.committed(ch),
+            )
+            .await?;
+        state.alerts.announce(alert_changes);
+        return Ok(Json(crate::edges::effects::fill(&state, out).await));
+    }
     let out = state.config.apply(kind, Change::Delete(id), actor, None).await?;
     Ok(Json(crate::edges::effects::fill(&state, out).await))
 }
@@ -1465,10 +1494,11 @@ pub struct AlertQuery {
     pub limit: Option<usize>,
 }
 
-/// Backfills missing `details.purpose` on a legacy open `bundle_build_failed` alert ONLY when
-/// core can establish the live bundle owns that failure (same live failed build row and error,
-/// never inferring a replacement bundle's purpose for a historical or predecessor alert).
-async fn enrich_bundle_build_failed_purposes(s: &SharedState, alerts: &mut [Alert]) {
+/// Backfills missing `details.purpose` on a legacy open `bundle_build_failed` alert inside the
+/// same SQLite read snapshot that loaded the alert, ONLY when core can establish the live bundle
+/// owns that failure (same live failed build row and error, never inferring a replacement bundle's
+/// purpose for a historical or predecessor alert).
+fn enrich_bundle_build_failed_purposes_in(tx: &rusqlite::Transaction<'_>, alerts: &mut [Alert]) {
     let needed = alerts.iter().any(|a| {
         a.kind == "bundle_build_failed"
             && a.state == crate::alerts::AlertState::Open
@@ -1477,16 +1507,13 @@ async fn enrich_bundle_build_failed_purposes(s: &SharedState, alerts: &mut [Aler
     if !needed {
         return;
     }
-    let Ok((model, incs, rows)) =
-        s.db.read(|c| {
-            let tx = c.unchecked_transaction()?;
-            let model = crate::config::store::load_model(&tx)?;
-            let incs = crate::compiler::store::incarnations(&tx)?;
-            let rows = crate::compiler::store::build_rows(&tx)?;
-            Ok::<_, anyhow::Error>((model, incs, rows))
-        })
-        .await
-    else {
+    let Ok(model) = crate::config::store::load_model(tx) else {
+        return;
+    };
+    let Ok(incs) = crate::compiler::store::incarnations(tx) else {
+        return;
+    };
+    let Ok(rows) = crate::compiler::store::build_rows(tx) else {
         return;
     };
     for alert in alerts {
@@ -1543,7 +1570,16 @@ async fn list_alerts(
         }
         None => None,
     };
-    let mut items = s.alerts.list(q.filter, after, limit + 1).await?;
+    let filter = q.filter;
+    let mut items =
+        s.db.read(move |c| {
+            let tx = c.unchecked_transaction()?;
+            let mut items = crate::alerts::Alerts::list_in(&tx, filter, after, limit + 1)?;
+            let enrich_len = items.len().min(limit);
+            enrich_bundle_build_failed_purposes_in(&tx, &mut items[..enrich_len]);
+            Ok::<_, crate::error::CoreError>(items)
+        })
+        .await?;
     let next_cursor = if items.len() > limit {
         items.truncate(limit);
         items
@@ -1552,7 +1588,6 @@ async fn list_alerts(
     } else {
         None
     };
-    enrich_bundle_build_failed_purposes(&s, &mut items).await;
     // Alerts are kept until deleted: nothing older is gone, so retained_from is null.
     Ok(Json(RangedPage {
         items,
@@ -1572,8 +1607,14 @@ pub struct AlertDetail {
 }
 
 async fn get_alert(State(s): State<SharedState>, ApiPath(id): ApiPath<i64>) -> ApiResult<Json<AlertDetail>> {
-    let (mut alert, history, history_dropped) = s.alerts.get(id).await?;
-    enrich_bundle_build_failed_purposes(&s, std::slice::from_mut(&mut alert)).await;
+    let (alert, history, history_dropped) =
+        s.db.read(move |c| {
+            let tx = c.unchecked_transaction()?;
+            let (mut alert, history, history_dropped) = crate::alerts::Alerts::get_in(&tx, id)?;
+            enrich_bundle_build_failed_purposes_in(&tx, std::slice::from_mut(&mut alert));
+            Ok::<_, crate::error::CoreError>((alert, history, history_dropped))
+        })
+        .await?;
     Ok(Json(AlertDetail {
         alert,
         history,

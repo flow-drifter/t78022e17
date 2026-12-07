@@ -2737,10 +2737,107 @@ describe("adding feeds to a bundle", () => {
     const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
     await waitFor(() => {
       expect(screen.getByText(/Bundle b-ads doesn't fit the edge's memory budgets\./i)).toBeInTheDocument();
+      expect(screen.getByText("Held by core")).toBeInTheDocument();
+      expect(screen.queryByText("Failed to apply")).not.toBeInTheDocument();
       const publishedLi = within(chain()).getByText("Published").closest("li");
       expect(publishedLi).toHaveAttribute("data-state", "failed");
       expect(publishedLi).toHaveTextContent("To 0 of 1 edge");
       expect(within(chain()).getByText("Applied").closest("li")).toHaveAttribute("data-state", "waiting");
+    }, T);
+    unmount();
+  });
+
+  it("marks Published done and Applied not confirmed when Core publishes exact target to an online unconfirmed edge", async () => {
+    const base = mockApi().fixtures;
+    const baseStatus = base["/bundles/block-common/status"] as Record<string, unknown>;
+    const bundleDef = {
+      id: "b-ads",
+      name: "Ads",
+      purpose: "block",
+      feeds: [{ feed: "manual-block", rule_types: null, tier: null }],
+      max_shard_keys: 1_000_000,
+      hot_max_mib: null,
+    };
+    mockApi([
+      { method: "GET", path: "/edges", pure: true, body: { items: [{ id: "edge-1", name: "edge-1" }], next_cursor: null } },
+      { method: "GET", path: "/bundles/b-ads", pure: true, body: bundleDef },
+      {
+        method: "GET",
+        path: "/bundles/b-ads/status",
+        body: {
+          ...baseStatus,
+          bundle: "b-ads",
+          status: "ok",
+          building: false,
+          head: "h-1",
+          edges: {
+            "edge-1": {
+              published: "h-1",
+              published_at: "2026-11-23T10:15:01Z",
+              applied: "h-1",
+              applied_at: "2026-11-23T10:15:02Z",
+              state: "applied",
+              reason: null,
+              detail: null,
+              mixed: false,
+            },
+          },
+        },
+      },
+      {
+        method: "GET",
+        path: "/edges/edge-1/status",
+        body: {
+          edge: "edge-1",
+          name: "edge-1",
+          online: true,
+          last_seen: "2026-11-23T10:15:06Z",
+          config_epoch: "epoch-1",
+          config_generation: 10,
+          activation: null,
+          rollout: {
+            config: {
+              kind: "config",
+              target: "",
+              published: "cfg-new",
+              published_at: "2026-11-23T10:15:05Z",
+              applied: null,
+              applied_at: null,
+              state: "unconfirmed",
+              reason: "unknown",
+              detail: null,
+              mixed: false,
+            },
+            bundles: [],
+            verdict_sets: [],
+            secrets: null,
+          },
+        },
+      },
+    ]);
+
+    clearFollows();
+    startFollow("bundle:b-ads", {
+      what: "Bundle saved",
+      baseline: new Map([["edge-1", "cfg-old"]]),
+      effects: {
+        builds: [],
+        config_epoch: "epoch-1",
+        config_generation: 10,
+        edge_configs: { "edge-1": "cfg-new" },
+        edges: ["edge-1"],
+        none: false,
+      },
+    });
+    const { unmount } = renderApp("/bundles/b-ads");
+    const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
+    await waitFor(() => {
+      const publishedLi = within(chain()).getByText("Published").closest("li");
+      expect(publishedLi).toHaveAttribute("data-state", "done");
+      expect(publishedLi).toHaveTextContent("To 1 of 1 edge");
+      const appliedLi = within(chain()).getByText("Applied").closest("li");
+      expect(appliedLi).toHaveAttribute("data-state", "unknown");
+      expect(appliedLi).toHaveTextContent("On 0 of 1 edge");
     }, T);
     unmount();
   });

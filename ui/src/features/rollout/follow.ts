@@ -26,6 +26,7 @@ export interface FollowEffects {
   builds: string[];
   build_definitions?: Record<string, string>;
   build_revisions?: Record<string, string>;
+  config_committed_at?: string | null;
   config_epoch?: string | null;
   config_generation?: number | null;
   edge_configs?: Record<string, string>;
@@ -45,8 +46,10 @@ export interface Follow {
   id?: number;
   /** What was saved, for the chain's first stage: "Client entry saved". */
   what: string;
-  /** When it was saved (ms). A version named after this is the change's. */
+  /** When the follow started (ms). */
   since: number;
+  /** When core accepted the followed write (ms), set when a prestarted follow confirms or a post-commit follow starts. */
+  acceptedAt?: number;
   /**
    * The configuration core named for each edge just before the save, for the edges whose status
    * was read by then. An edge missing here is judged by `since` instead.
@@ -175,10 +178,12 @@ export function reserveFollow(key: string): number {
 
 export function startFollow(key: string, follow: Omit<Follow, "since" | "id"> & { since?: number }, expectedId?: number): number {
   const st = stateOf(key);
+  const since = follow.since ?? Date.now();
+  const acceptedAt = follow.acceptedAt ?? (follow.pendingWrite ? undefined : since);
   if (expectedId !== undefined) {
     if (!st.reserved.has(expectedId)) return expectedId;
     st.reserved.delete(expectedId);
-    const entry: Follow = { ...follow, id: expectedId, since: follow.since ?? Date.now() };
+    const entry: Follow = { ...follow, id: expectedId, since, ...(acceptedAt === undefined ? {} : { acceptedAt }) };
     if (entry.pendingWrite) {
       st.pending.set(expectedId, entry);
     } else {
@@ -189,7 +194,7 @@ export function startFollow(key: string, follow: Omit<Follow, "since" | "id"> & 
     return expectedId;
   }
   const id = ++nextFollowId;
-  const entry: Follow = { ...follow, id, since: follow.since ?? Date.now() };
+  const entry: Follow = { ...follow, id, since, ...(acceptedAt === undefined ? {} : { acceptedAt }) };
   if (entry.pendingWrite) {
     st.pending.set(id, entry);
   } else {
@@ -205,10 +210,11 @@ export function followEffects(key: string, effects: Follow["effects"] | null | u
   if (!st) return;
   const targetId = id ?? st.current?.id;
   if (targetId === undefined) return;
+  const acceptedAt = Date.now();
   const pendingEntry = st.pending.get(targetId);
   if (pendingEntry) {
     st.pending.delete(targetId);
-    const updated: Follow = { ...pendingEntry, ...(effects ? { effects } : {}), pendingWrite: false };
+    const updated: Follow = { ...pendingEntry, ...(effects ? { effects } : {}), acceptedAt, pendingWrite: false };
     st.committed.set(targetId, updated);
     st.confirmed.add(targetId);
     recompute(key, st);
@@ -221,7 +227,12 @@ export function followEffects(key: string, effects: Follow["effects"] | null | u
     recompute(key, st);
     return;
   }
-  const updated: Follow = { ...committedEntry, ...(effects ? { effects } : {}), pendingWrite: false };
+  const updated: Follow = {
+    ...committedEntry,
+    ...(effects ? { effects } : {}),
+    acceptedAt: committedEntry.pendingWrite ? acceptedAt : (committedEntry.acceptedAt ?? acceptedAt),
+    pendingWrite: false,
+  };
   st.committed.set(targetId, updated);
   st.confirmed.add(targetId);
   recompute(key, st);

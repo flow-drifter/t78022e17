@@ -1281,27 +1281,37 @@ impl Alerts {
     /// An alert, its kept history (the first row and the newest, [`MAX_HISTORY`] in all) and how
     /// many rows between them core dropped (A-61; 0 when the history is whole).
     pub async fn get(&self, id: i64) -> CoreResult<(Alert, Vec<HistoryEntry>, i64)> {
-        self.db
-            .read(move |c| {
-                let a = c
-                    .query_row(&format!("SELECT {ALERT_COLUMNS} FROM alerts WHERE id = ?1"), [id], row_to_alert)
-                    .optional()?
-                    .ok_or_else(|| CoreError::NotFound(format!("no alert {id}")))?;
-                let dropped: i64 =
-                    c.query_row("SELECT history_dropped FROM alerts WHERE id = ?1", [id], |r| r.get(0))?;
-                let mut st = c.prepare("SELECT at, change, detail_json FROM alert_history WHERE alert_id = ?1 ORDER BY id LIMIT 1000")?;
-                let h = st
-                    .query_map([id], |r| {
-                        Ok(HistoryEntry {
-                            at: r.get(0)?,
-                            change: r.get(1)?,
-                            detail: r.get::<_, Option<String>>(2)?.and_then(|s| serde_json::from_str(&s).ok()),
-                        })
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok::<_, CoreError>((a, h, dropped))
-            })
-            .await
+        self.db.read(move |c| Self::get_in(c, id)).await
+    }
+
+    /// [`Self::get`] on an existing read connection or transaction snapshot.
+    pub(crate) fn get_in(c: &rusqlite::Connection, id: i64) -> CoreResult<(Alert, Vec<HistoryEntry>, i64)> {
+        let a = c
+            .query_row(
+                &format!("SELECT {ALERT_COLUMNS} FROM alerts WHERE id = ?1"),
+                [id],
+                row_to_alert,
+            )
+            .optional()?
+            .ok_or_else(|| CoreError::NotFound(format!("no alert {id}")))?;
+        let dropped: i64 = c.query_row("SELECT history_dropped FROM alerts WHERE id = ?1", [id], |r| {
+            r.get(0)
+        })?;
+        let mut st = c.prepare(
+            "SELECT at, change, detail_json FROM alert_history WHERE alert_id = ?1 ORDER BY id LIMIT 1000",
+        )?;
+        let h = st
+            .query_map([id], |r| {
+                Ok(HistoryEntry {
+                    at: r.get(0)?,
+                    change: r.get(1)?,
+                    detail: r
+                        .get::<_, Option<String>>(2)?
+                        .and_then(|s| serde_json::from_str(&s).ok()),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((a, h, dropped))
     }
 
     pub async fn get_by_key(&self, dedupe_key: &str) -> CoreResult<Option<Alert>> {
@@ -1327,70 +1337,76 @@ impl Alerts {
         after: Option<(String, i64)>,
         limit: usize,
     ) -> CoreResult<Vec<Alert>> {
-        self.db
-            .read(move |c| {
-                let mut sql = format!("SELECT {ALERT_COLUMNS} FROM alerts WHERE 1 = 1");
-                let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-                if let Some(t) = f.alert_type {
-                    args.push(Box::new(s(t)));
-                    sql.push_str(&format!(" AND type = ?{}", args.len()));
-                }
-                if let Some(v) = f.severity {
-                    args.push(Box::new(s(v)));
-                    sql.push_str(&format!(" AND severity = ?{}", args.len()));
-                }
-                if let Some(v) = f.state {
-                    args.push(Box::new(s(v)));
-                    sql.push_str(&format!(" AND state = ?{}", args.len()));
-                }
-                if let Some(v) = f.kind {
-                    args.push(Box::new(v));
-                    sql.push_str(&format!(" AND kind = ?{}", args.len()));
-                }
-                if let Some(a) = f.area {
-                    let (cond, names) = area_filter(a, args.len() + 1);
-                    args.push(Box::new(names));
-                    sql.push_str(&cond);
-                }
-                if let Some(v) = f.edge {
-                    args.push(Box::new(v));
-                    sql.push_str(&format!(" AND edge_id = ?{}", args.len()));
-                }
-                if let Some(v) = f.bundle {
-                    args.push(Box::new(v));
-                    sql.push_str(&format!(" AND bundle_id = ?{}", args.len()));
-                }
-                if let Some((from, to)) = f.overlaps {
-                    args.push(Box::new(to));
-                    let t = args.len();
-                    args.push(Box::new(from));
-                    sql.push_str(&format!(
-                        " AND first_seen < ?{t} AND last_seen >= ?{}",
-                        args.len()
-                    ));
-                }
-                if let Some((ls, id)) = after {
-                    args.push(Box::new(ls));
-                    let a = args.len();
-                    args.push(Box::new(id));
-                    let b = args.len();
-                    sql.push_str(&format!(
-                        " AND (last_seen < ?{a} OR (last_seen = ?{a} AND id < ?{b}))"
-                    ));
-                }
-                args.push(Box::new(limit));
-                sql.push_str(&format!(
-                    " ORDER BY last_seen DESC, id DESC LIMIT ?{}",
-                    args.len()
-                ));
-                let mut st = c.prepare(&sql)?;
-                let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
-                let v = st
-                    .query_map(refs.as_slice(), row_to_alert)?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok::<_, CoreError>(v)
-            })
-            .await
+        self.db.read(move |c| Self::list_in(c, f, after, limit)).await
+    }
+
+    /// [`Self::list`] on an existing read connection or transaction snapshot.
+    pub(crate) fn list_in(
+        c: &rusqlite::Connection,
+        f: AlertFilter,
+        after: Option<(String, i64)>,
+        limit: usize,
+    ) -> CoreResult<Vec<Alert>> {
+        let mut sql = format!("SELECT {ALERT_COLUMNS} FROM alerts WHERE 1 = 1");
+        let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        if let Some(t) = f.alert_type {
+            args.push(Box::new(s(t)));
+            sql.push_str(&format!(" AND type = ?{}", args.len()));
+        }
+        if let Some(v) = f.severity {
+            args.push(Box::new(s(v)));
+            sql.push_str(&format!(" AND severity = ?{}", args.len()));
+        }
+        if let Some(v) = f.state {
+            args.push(Box::new(s(v)));
+            sql.push_str(&format!(" AND state = ?{}", args.len()));
+        }
+        if let Some(v) = f.kind {
+            args.push(Box::new(v));
+            sql.push_str(&format!(" AND kind = ?{}", args.len()));
+        }
+        if let Some(a) = f.area {
+            let (cond, names) = area_filter(a, args.len() + 1);
+            args.push(Box::new(names));
+            sql.push_str(&cond);
+        }
+        if let Some(v) = f.edge {
+            args.push(Box::new(v));
+            sql.push_str(&format!(" AND edge_id = ?{}", args.len()));
+        }
+        if let Some(v) = f.bundle {
+            args.push(Box::new(v));
+            sql.push_str(&format!(" AND bundle_id = ?{}", args.len()));
+        }
+        if let Some((from, to)) = f.overlaps {
+            args.push(Box::new(to));
+            let t = args.len();
+            args.push(Box::new(from));
+            sql.push_str(&format!(
+                " AND first_seen < ?{t} AND last_seen >= ?{}",
+                args.len()
+            ));
+        }
+        if let Some((ls, id)) = after {
+            args.push(Box::new(ls));
+            let a = args.len();
+            args.push(Box::new(id));
+            let b = args.len();
+            sql.push_str(&format!(
+                " AND (last_seen < ?{a} OR (last_seen = ?{a} AND id < ?{b}))"
+            ));
+        }
+        args.push(Box::new(limit));
+        sql.push_str(&format!(
+            " ORDER BY last_seen DESC, id DESC LIMIT ?{}",
+            args.len()
+        ));
+        let mut st = c.prepare(&sql)?;
+        let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
+        let v = st
+            .query_map(refs.as_slice(), row_to_alert)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(v)
     }
 
     /// Deletes alerts with their history and evidence (single or bulk; both UI endpoints) in one

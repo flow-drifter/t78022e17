@@ -1953,11 +1953,9 @@ async fn pre_upgrade_base_db_migration_publication_and_setup_read_retry() {
     )
     .await;
 
-    // Render edge publication right now (before `inc_old` retires and before `inc_new` builds):
-    // edge manifest, current_heads, trial current_head + coverage_rows, versions API, metrics,
-    // and retention must NOT treat `h_pub_old` as current (while keeping `h_pub_old` in
-    // `bundle_versions` for history/replay).
-    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    // Headless control (before seeding the stale row and WITHOUT calling `publisher.render`, so
+    // `edge`'s manifest still names `h_pub_old`): direct `current_heads` and trial reads must not
+    // treat `h_pub_old` as current while `inc_old` is unretired and `inc_new` has not built.
     assert_eq!(
         c.state
             .edges
@@ -1967,8 +1965,8 @@ async fn pre_upgrade_base_db_migration_publication_and_setup_read_retry() {
             .manifest
             .bundles
             .get("b-pub"),
-        None,
-        "edge publication must NOT select old incarnation's head for recreated b-pub"
+        Some(&h_pub_old),
+        "edge manifest must still name h_pub_old before publication-fallback test"
     );
     let now_real = jiff::Timestamp::now();
     let from = now_real - jiff::SignedDuration::from_hours(24);
@@ -1995,10 +1993,10 @@ async fn pre_upgrade_base_db_migration_publication_and_setup_read_retry() {
         "trial coverage must not mark replacement complete from historical bundle_versions"
     );
 
-    // Backdate `last_used_at` on `h_pub_old` (still within retention window for replay, not served
-    // by edge after render above) AND explicitly seed a stale `bundle_builds` row still pointing
-    // to `h_pub_old` under `old_pub_inc` so retention, versions, and metrics must actually enforce
-    // incarnation ownership rather than only passing because `head_id` was cleared to NULL.
+    // Backdate `last_used_at` on `h_pub_old` AND explicitly seed a stale `bundle_builds` row still
+    // pointing to `h_pub_old` under `old_pub_inc` WHILE `edge`'s current manifest still names
+    // `h_pub_old`, so `effective_edge_heads`'s legacy-continuity fallback, `current_heads`, trial
+    // reads, retention, versions, and metrics must all enforce incarnation ownership directly.
     let stale_used = picket_core::util::ts(&(jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1)));
     let h_pub_old_ret = h_pub_old.clone();
     let stale_used_w = stale_used.clone();
@@ -2029,10 +2027,22 @@ async fn pre_upgrade_base_db_migration_publication_and_setup_read_retry() {
         .unwrap();
     assert_eq!(seeded_head.as_deref(), Some(h_pub_old.as_str()));
     assert_eq!(seeded_inc, Some(old_pub_inc));
+    assert_eq!(
+        c.state
+            .edges
+            .publisher
+            .current(&edge.id)
+            .unwrap()
+            .manifest
+            .bundles
+            .get("b-pub"),
+        Some(&h_pub_old),
+        "edge manifest must still name h_pub_old immediately prior to seeded stale-row render"
+    );
 
-    // Repeat edge publication, `current_heads`, and trial reads WITH the stale old-owned row still
-    // pointing to `h_pub_old` (while retirement and replacement build are still paused) to verify
-    // incarnation ownership itself gates publication and trial coverage rather than a NULL head_id.
+    // Render edge publication, `current_heads`, and trial reads WITH both `edge`'s current manifest
+    // and the stale old-owned `bundle_builds` row still pointing to `h_pub_old` (while retirement
+    // and the replacement build stay paused).
     c.state.edges.publisher.render(&c.state, None).await.unwrap();
     assert_eq!(
         c.state
@@ -2044,7 +2054,7 @@ async fn pre_upgrade_base_db_migration_publication_and_setup_read_retry() {
             .bundles
             .get("b-pub"),
         None,
-        "edge publication must ignore stale old-owned head_id while retirement is paused"
+        "edge publication must drop stale old-owned head_id even when current manifest still named it"
     );
     let (heads_seeded, trial_head_seeded, cov_seeded) = c
         .state
@@ -4961,16 +4971,28 @@ async fn review_regressions_all_hot_dry_run_preset_attach_and_legacy_alert_purpo
         "{detail_body}"
     );
 
-    // Delete `b-legacy-ref` (resolving its build-failure alert on retirement) and recreate the ID
-    // as a `block` bundle: the retained alert must NOT be backfilled with `"purpose": "block"`.
+    // Delete `b-legacy-ref` while retirement is paused and immediately recreate the ID as a
+    // `block` bundle before retirement can run: the deletion transaction itself must resolve the
+    // predecessor's build-failure alert immediately, and the retained alert must NEVER be open on
+    // the replacement or backfilled with `"purpose": "block"`.
+    let (ret_pause_tx, ret_pause_rx) = tokio::sync::oneshot::channel::<()>();
+    c.state.compiler.pause_next_retire(Box::pin(async move {
+        #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel")]
+        let _ = ret_pause_rx.await;
+    }));
     let del_legacy = ui(&c, Method::DELETE, "/bundles/b-legacy-ref")
         .json(&json!({}))
         .send()
         .await
         .unwrap();
     assert!(del_legacy.status().is_success());
-    settled(&c).await;
-    idle(&c).await;
+    // Immediately after DELETE returns (before retirement runs!), the alert is already resolved.
+    let (imm_detail_code, imm_detail_body) = get(&c, &format!("/alerts/{alert_id}")).await;
+    assert_eq!(imm_detail_code, reqwest::StatusCode::OK, "{imm_detail_body}");
+    assert_eq!(
+        imm_detail_body["alert"]["state"], "resolved",
+        "DELETE /bundles must resolve bundle_build_failed inside the deletion transaction: {imm_detail_body}"
+    );
     put_entity(
         &c,
         "bundles",
@@ -4978,6 +5000,8 @@ async fn review_regressions_all_hot_dry_run_preset_attach_and_legacy_alert_purpo
         json!({"id": "b-legacy-ref", "name": "LegacyBlockReplacement", "purpose": "block", "feeds": [{"feed": "f"}]}),
     )
     .await;
+    #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel")]
+    let _ = ret_pause_tx.send(());
     settled(&c).await;
     idle(&c).await;
     let (after_detail_code, after_detail_body) = get(&c, &format!("/alerts/{alert_id}")).await;
@@ -4994,7 +5018,7 @@ async fn review_regressions_all_hot_dry_run_preset_attach_and_legacy_alert_purpo
             .unwrap()
             .iter()
             .all(|a| a["id"].as_i64() != Some(alert_id)),
-        "deleted bundle's build-failure alert must be resolved on retirement: {after_open_body}"
+        "deleted bundle's build-failure alert must stay resolved across immediate recreate: {after_open_body}"
     );
     let (after_list_code, after_list_body) = get(&c, "/alerts?state=resolved").await;
     assert_eq!(after_list_code, reqwest::StatusCode::OK, "{after_list_body}");

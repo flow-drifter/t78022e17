@@ -489,7 +489,7 @@ function buildConfigEdges(
       .map((e) => [e.edge, e] as const),
   );
   return effectEdges.map(
-    (edgeId) => byEdge.get(edgeId) ?? { edge: edgeId, name: edgeId, state: "unconfirmed" as const, reason: "Reading its status…" },
+    (edgeId) => byEdge.get(edgeId) ?? { edge: edgeId, name: edgeId, state: "unconfirmed" as const, published: false, reason: "Reading its status…" },
   );
 }
 
@@ -564,7 +564,7 @@ function computeDeliveryView(opts: {
   const configEffectEdges = expectsBuild ? Object.keys(follow?.effects?.edge_configs ?? {}) : effectEdges;
   const edgeOnlyFollow = !noDelivery && follow !== null && !hasPendingWrite && !expectsBuild && effectEdges.length > 0;
   const configEdges = buildConfigEdges(configEffectEdges, statuses, follow, late);
-  const configPublished = configEdges.filter((e) => e.state !== "unconfirmed" && !e.held).length;
+  const configPublished = configEdges.filter((e) => e.published === true).length;
   const edgeConfigSettled = configEffectEdges.length === 0 || rolloutSettled(configEdges);
   const done = isBundleDeliveryDone(delivered, expectsBuild, built.state, total, publishedTo, edges, edgeConfigSettled);
   const through = noDelivery || (!hasPendingWrite && done);
