@@ -13,7 +13,7 @@ The type-check script uses the TypeScript 7 compiler installed as `typescript-na
 |---|---|
 | `npm ci` | installs the pinned dependencies (`package-lock.json`) |
 | `npm run build` | builds `dist/brave` (Chromium MV3) and `dist/firefox` (Firefox MV3 ≥ 128 ESR) |
-| `npm run lint` | type-checks, runs ESLint and `web-ext lint` on `dist/firefox` (build first) |
+| `npm run lint` | type-checks, runs ESLint and `addons-linter` on `dist/firefox` (build first) |
 | `npm test` | runs the Vitest suites (jsdom, a fake WebExtension API) |
 | `npm run test:fuzz` | runs the DoH codec's seeded random tests (`test/dns-fuzz.test.ts`: generated, broken and arbitrary replies, replies built to hit each parser guard, dense replies at the 64 KiB limit, EXTRA-TEXT as the edge writes it) with 100,000 cases each (4,000 for the dense replies) from a random seed (about 5 minutes; not in CI, where `npm test` runs 2,000 from seed 1). A failure prints its seed: `PICKET_FUZZ_SEED=<seed> npm run test:fuzz` repeats it, and `PICKET_FUZZ_RUNS` sets the cases (both are kept when set) |
 | `npm run test:browser` | builds, then runs the real-browser tests in Playwright's Chromium and Firefox, headless (first `npx playwright install chromium firefox`; `PICKET_HEADED=1` shows the browsers) |
