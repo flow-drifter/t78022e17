@@ -1158,7 +1158,11 @@ end.
   session the failed sign-out was for (`DELETE /session?session=<id>`, the `id` of `GET
   /session`), and is offered only when the page knew it: core ends only that session, and answers
   `409 session_mismatch` without ending anything when the browser presents any other session too.
-  The page then says it wasn't signed out and checks its session.
+  The page then says it wasn't signed out and checks its session. A `503` says when to try again
+  (`Retry-After`). A `400` (more session cookies than core reads: it ended the sessions of those it
+  read, not any beyond) also leaves a warning with what to do (clear the site's cookies; change the
+  password or restart core to end the rest) that outlasts the session: in the shell, in the
+  sign-in dialog, and after signing in again, until dismissed.
 - Sign-in, password change and sign-out change the session cookie. A tab sends them one at a time,
   in the order asked. The tab applies the outcome to the page before sending the next request
   (`api/session.ts` `changeCookie`). A password change waits up to 30 s for core's whole answer. A

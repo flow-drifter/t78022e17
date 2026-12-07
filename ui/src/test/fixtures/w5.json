@@ -27091,6 +27091,8 @@
      "outcome": "ok",
      "phase": "end",
      "run": 9,
+     "snapshot_epoch": "w5-jobs-epoch",
+     "snapshot_seq": 1,
      "target": "bundle:allow-common"
     }
    },
@@ -27112,6 +27114,8 @@
      "outcome": "ok",
      "phase": "end",
      "run": 10,
+     "snapshot_epoch": "w5-jobs-epoch",
+     "snapshot_seq": 2,
      "target": "bundle:block-common"
     }
    },
@@ -27133,6 +27137,8 @@
      "outcome": "ok",
      "phase": "end",
      "run": 11,
+     "snapshot_epoch": "w5-jobs-epoch",
+     "snapshot_seq": 3,
      "target": "bundle:lookup-exclude"
     }
    },
@@ -27154,6 +27160,8 @@
      "outcome": "ok",
      "phase": "end",
      "run": 12,
+     "snapshot_epoch": "w5-jobs-epoch",
+     "snapshot_seq": 4,
      "target": "bundle:warn-common"
     }
    }

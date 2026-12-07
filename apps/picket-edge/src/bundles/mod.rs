@@ -134,6 +134,15 @@ pub trait PublicationObserver: std::fmt::Debug + Send + Sync {
     /// may read pages here, or run queries through the DNS pipeline on `edge` (the state just
     /// stored is the one they load; the object-level gate of #153 §3.11 does this).
     fn published(&self, edge: &Edge, state: &ActiveState);
+
+    /// Runs synchronously when preflight produces an [`plan::object::ObjectPlan`] for `object_id`
+    /// under `attempt_id`.
+    ///
+    /// Return `true` when the observer consumes the plan itself so `BundleManager` skips the
+    /// testkit-only `self.last_plan` clone on the tracked heap.
+    fn planned(&self, _object_id: &str, _attempt_id: Option<&str>, _plan: &plan::object::ObjectPlan) -> bool {
+        false
+    }
 }
 
 /// Knobs tests shorten.
@@ -343,6 +352,9 @@ pub struct BundleManager {
     /// The verdict sets whose heads the last plan was given (testkit).
     #[cfg(feature = "testkit")]
     planned_sets: Mutex<Vec<String>>,
+    /// The object plan the last attempt's preflight produced, with its target object id (testkit).
+    #[cfg(feature = "testkit")]
+    last_plan: Mutex<Option<(String, plan::object::ObjectPlan)>>,
     /// Running verdict sets detached by a degraded replacement during the attempt under way: while
     /// non-empty, revert keeps `ActiveState.attempt_id` set and defers `activation_reverted` until
     /// the follower loads the running config's sets again.
@@ -1101,6 +1113,8 @@ impl BundleManager {
             target_dirs: Mutex::new(HashMap::new()),
             #[cfg(feature = "testkit")]
             planned_sets: Mutex::new(Vec::new()),
+            #[cfg(feature = "testkit")]
+            last_plan: Mutex::new(None),
             attempt: Mutex::new(None),
             recent_attempts: Mutex::new(VecDeque::new()),
             staged: Mutex::new(Vec::new()),
@@ -1808,6 +1822,31 @@ impl BundleManager {
     #[doc(hidden)]
     pub fn executed(&self) -> executed::Executed {
         self.executed.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Returns `Some(ran.len())` when the last attempt's target object equals `target`, without
+    /// cloning the record (testkit).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub fn executed_ran_len(&self, target: &str) -> Option<usize> {
+        let g = self.executed.lock().unwrap_or_else(|p| p.into_inner());
+        (g.object == target).then_some(g.ran.len())
+    }
+
+    /// Returns `Some((attempt_id, ran.len()))` when the last attempt's target object equals `target`,
+    /// binding publication counts to a single activation attempt without cloning `ran` (testkit).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub fn executed_attempt_len(&self, target: &str) -> Option<(Option<String>, usize)> {
+        let g = self.executed.lock().unwrap_or_else(|p| p.into_inner());
+        (g.object == target).then(|| (g.attempt_id.clone(), g.ran.len()))
+    }
+
+    /// The object plan the last attempt's preflight produced, with its target object id (testkit).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub fn last_plan(&self) -> Option<(String, plan::object::ObjectPlan)> {
+        self.last_plan.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     /// The memory the bundle budget holds now, and of it the replaced parts held past their
@@ -2977,8 +3016,30 @@ impl BundleManager {
                     return outcome(e);
                 }
             };
-            *self.executed.lock().unwrap_or_else(|p| p.into_inner()) =
-                executed::Executed::of(&t.object_id, &object);
+            // Reserve the attempt ID once from the new target (never reusing a stale `self.attempt`
+            // left behind by an interrupted prior activation), leaving disk starts unbound.
+            let current_attempt_id = if t.from_disk {
+                None
+            } else {
+                Some(t.attempt_id.clone().unwrap_or_else(picket_api::ids::new_id64))
+            };
+            #[cfg(feature = "testkit")]
+            {
+                let consumed = self.tuning.observe.as_ref().is_some_and(|observer| {
+                    observer.planned(&t.object_id, current_attempt_id.as_deref(), &object)
+                });
+                let fallback = (!consumed).then(|| (t.object_id.clone(), object.clone()));
+                *self
+                    .last_plan
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = fallback;
+            }
+            let mut exec_rec = executed::Executed::of(&t.object_id, &object);
+            exec_rec.attempt_id = current_attempt_id.clone();
+            *self
+                .executed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = exec_rec;
             self.degraded.store(
                 matches!(object.outcome, plan::object::Outcome::Degraded(_)),
                 Relaxed,
@@ -3022,7 +3083,7 @@ impl BundleManager {
             // Phase 1 boundary (#153 §3.5, §4): emit `activation_started` once the plan is
             // accepted, right before executing the first batch (a start from disk emits none).
             if !t.from_disk {
-                self.start_attempt(edge, t);
+                self.start_attempt(edge, t, current_attempt_id);
             }
             match self.run_plan(edge, t, &cfg, cold_ok, &object).await {
                 Ok(x) => break x,
@@ -3363,8 +3424,10 @@ impl BundleManager {
     /// Opens a step-6b transition window and emits `activation_started` (#153 §4). Called after
     /// any pending revert has either completed or yielded to a leftover-based `resume` /
     /// `after_degraded` attempt.
-    fn start_attempt(&self, edge: &Edge, t: &ActivationTarget) {
-        let id = t.attempt_id.clone().unwrap_or_else(picket_api::ids::new_id64);
+    fn start_attempt(&self, edge: &Edge, t: &ActivationTarget, reserved_id: Option<String>) {
+        let id = reserved_id
+            .or_else(|| t.attempt_id.clone())
+            .unwrap_or_else(picket_api::ids::new_id64);
         let previous_object = edge.active().object_id.clone();
         let (mode, leftovers): (Option<&'static str>, Vec<String>) = {
             let g = self.revert_pending.lock().unwrap_or_else(|p| p.into_inner());

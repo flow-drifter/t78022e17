@@ -193,7 +193,7 @@ export function RecordView({ id }: { id: string }) {
     },
   });
   // What a rule added from here did, said under the actions.
-  const [note, setNote] = React.useState<{ text: string; at: number } | null>(null);
+  const [note, setNote] = React.useState<{ id: string; text: string; at: number } | null>(null);
   if (q.data === undefined) return q.error ? <ErrorState error={q.error} onRetry={() => void q.refetch()} /> : <LoadingState rows={6} />;
   const r = q.data;
   const name = r.qname.replace(/\.$/, "");
@@ -214,8 +214,8 @@ export function RecordView({ id }: { id: string }) {
 
       <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Actions for this name">
         {/* Only what fits the decision: a blocked name can be allowed, an answered one blocked. */}
-        {blocked && <NameRuleButton action="allow" name={name} label="Allow permanently" onDone={(text) => setNote({ text, at: Date.now() })} />}
-        {answered && <NameRuleButton action="block" name={name} label="Block this name" onDone={(text) => setNote({ text, at: Date.now() })} />}
+        {blocked && <NameRuleButton key={`${r.id}:allow`} action="allow" name={name} label="Allow permanently" onDone={(text) => setNote({ id: r.id, text, at: Date.now() })} />}
+        {answered && <NameRuleButton key={`${r.id}:block`} action="block" name={name} label="Block this name" onDone={(text) => setNote({ id: r.id, text, at: Date.now() })} />}
         {r.profile && (
           <Button asChild size="sm" variant="ghost">
             <Link to="/check" search={{ name, qtype: r.qtype && r.qtype !== "A" ? r.qtype : undefined, profile: r.profile }}>
@@ -229,7 +229,7 @@ export function RecordView({ id }: { id: string }) {
           </Link>
         </Button>
       </div>
-      {note && <OutcomeNote outcome={{ state: "done", text: note.text, at: note.at }} onDismiss={() => setNote(null)} />}
+      {note && note.id === r.id && <OutcomeNote outcome={{ state: "done", text: note.text, at: note.at }} onDismiss={() => setNote(null)} />}
       {blocked && matchedElsewhere && (
         <Explain>
           The block matched {matchedElsewhere.what}
@@ -328,7 +328,7 @@ export function RecordView({ id }: { id: string }) {
       </Panel>
 
       <WhyProfile r={r} />
-      <Today r={r} />
+      <Today key={`today:${r.id}`} r={r} />
       <SinceThen r={r} />
 
       <Panel title="Rules that matched" description="Every rule of the bundle versions used that matched, as it stood at those runs, with its role.">

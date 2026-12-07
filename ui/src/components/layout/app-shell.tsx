@@ -18,7 +18,7 @@ import { page } from "@/lib/page";
 import { escapeControl } from "@/lib/text";
 import { useTheme } from "@/lib/theme";
 import { cn } from "@/lib/utils";
-import { SignInDialog, SignOutButton, useSessionState } from "@/features/session/sign-in";
+import { IncompleteSignOutWarning, SignInDialog, SignOutButton, useSessionState } from "@/features/session/sign-in";
 import { NAV, navItemFor, type NavCount } from "./nav";
 
 /** An item's figure. `n` null is "could not be read": shown as "?", never as nothing (#130). */
@@ -323,6 +323,10 @@ export function AppShell({ children }: { children?: React.ReactNode }) {
             <SignOutButton />
           </div>
         </header>
+        {/* Signed out, the sign-in dialog says it instead. */}
+        {signedIn && (
+          <IncompleteSignOutWarning className="flex flex-wrap items-center gap-2 border-b border-critical/50 bg-critical-surface px-5 py-2 text-body" />
+        )}
         {update && (
           // Persistent, and never a reload by itself: the page may hold drafts.
           <div role="alert" className="flex flex-wrap items-center gap-2 border-b border-info/40 bg-info-surface px-5 py-2 text-body">

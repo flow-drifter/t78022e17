@@ -1182,6 +1182,8 @@ mod tooltip_tests {
             "ms",
             "coalesced",
             "dropped",
+            "snapshot_epoch",
+            "snapshot_seq",
             "heavy_running",
             "light_depth",
         ] {

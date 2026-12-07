@@ -1629,9 +1629,10 @@ describe("Try again with the session known", () => {
     const { calls } = mockApi([{ method: "DELETE", path: "/session", refuses: true, body: () => deletes.shift()!() }]);
     renderApp("/system");
     await user.click(await screen.findByRole("button", { name: "Sign out" }, T));
-    const note = await screen.findByRole("alert", undefined, T);
-    expect(note).toHaveTextContent("Sign-out not confirmed");
-    await user.click(within(note.closest("[data-slot=sign-out-unconfirmed]") as HTMLElement).getByRole("button", { name: "Try again" }));
+    // A 400 also leaves the incomplete sign-out's own warning (`signOutWarning`): the popover is the attempt's.
+    const popover = await waitFor(() => document.querySelector<HTMLElement>("[data-slot=sign-out-unconfirmed]")!, T);
+    expect(within(popover).getByRole("alert")).toHaveTextContent("Sign-out not confirmed");
+    await user.click(within(popover).getByRole("button", { name: "Try again" }));
     expect(await screen.findByRole("dialog", { name: "Sign in to Picket" }, T)).toBeInTheDocument();
     expect(mutations(calls).map((c) => `${c.method} ${c.path}`)).toEqual(["DELETE /session", "DELETE /session"]);
     deletes = [];
@@ -2091,5 +2092,89 @@ describe("a refused reconnect", () => {
     online = true;
     act(() => socket().open());
     expect(await screen.findByRole("status", { name: /Connected/ }, T)).toBeInTheDocument();
+  });
+});
+
+describe("an incomplete sign-out (core's 400: more session cookies than it reads)", () => {
+  const TOO_MANY = () => reply(400, { error: { code: "bad_request", message: "too many session cookies; complete sign-out could not be confirmed" } });
+  const incomplete = () => document.querySelector("[data-slot=sign-out-incomplete]");
+
+  it("its warning outlasts the session: in the shell, in the sign-in dialog, and after signing in again, until dismissed", async () => {
+    const user = userEvent.setup();
+    let signedIn = true;
+    mockApi([
+      { method: "GET", path: "/session", refuses: true, body: () => (signedIn ? SESSION : expired()) },
+      {
+        method: "POST",
+        path: "/session",
+        refuses: true,
+        body: () => {
+          signedIn = true;
+          return SESSION;
+        },
+      },
+      { method: "DELETE", path: "/session", refuses: true, body: TOO_MANY },
+    ]);
+    renderApp("/system");
+    await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThan(0), T);
+    act(() => socket().open());
+    await user.click(await screen.findByRole("button", { name: "Sign out" }, T));
+    await waitFor(() => expect(incomplete()).toHaveTextContent(/Sign-out was incomplete: too many session cookies.*Clear this site's cookies.*doesn't end sessions on core/), T);
+    expect(incomplete()).toHaveAttribute("role", "alert");
+    // Core ended the session it read: the socket says so.
+    signedIn = false;
+    act(() => socket().onclose?.({ code: 4401 }));
+    const dialog = await screen.findByRole("dialog", { name: "Your session ended" }, T);
+    expect(within(dialog).getByRole("alert")).toHaveTextContent("Sign-out was incomplete");
+    await user.type(within(dialog).getByLabelText("Admin password"), "the admin password");
+    await user.click(within(dialog).getByRole("button", { name: "Sign in" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), T);
+    // Signed in again, the sessions core couldn't read may still be live: the warning stays.
+    await waitFor(() => expect(incomplete()).toHaveTextContent("Sign-out was incomplete"), T);
+    await user.click(within(incomplete() as HTMLElement).getByRole("button", { name: "Dismiss" }));
+    expect(incomplete()).toBeNull();
+  });
+
+  it("answered while the socket's 4401 is out, it still shows in the sign-in dialog", async () => {
+    const user = userEvent.setup();
+    let signedIn = true;
+    let answer!: () => void;
+    mockApi([
+      { method: "GET", path: "/session", refuses: true, body: () => (signedIn ? SESSION : expired()) },
+      { method: "DELETE", path: "/session", refuses: true, body: () => new Promise((resolve) => (answer = () => resolve(TOO_MANY()))) },
+    ]);
+    renderApp("/system");
+    await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThan(0), T);
+    act(() => socket().open());
+    await user.click(await screen.findByRole("button", { name: "Sign out" }, T));
+    await waitFor(() => expect(answer).toBeDefined(), T);
+    signedIn = false;
+    // The socket's check waits for the sign-out out before it (its deadline at most).
+    act(() => socket().onclose?.({ code: 4401 }));
+    await act(async () => {
+      answer();
+    });
+    const dialog = await screen.findByRole("dialog", { name: "Your session ended" }, T);
+    await waitFor(() => expect(within(dialog).getByRole("alert")).toHaveTextContent("Sign-out was incomplete"), T);
+    await user.click(within(dialog).getByRole("button", { name: "Dismiss" }));
+    expect(incomplete()).toBeNull();
+  });
+
+  it("core's 503 says when to try again", async () => {
+    const user = userEvent.setup();
+    mockApi([
+      {
+        method: "DELETE",
+        path: "/session",
+        refuses: true,
+        headers: { "retry-after": "5" },
+        body: () => reply(503, { error: { code: "unavailable", message: "session policy is updating; try again" } }),
+      },
+    ]);
+    renderApp("/system");
+    await user.click(await screen.findByRole("button", { name: "Sign out" }, T));
+    const note = await screen.findByRole("alert", undefined, T);
+    expect(note).toHaveTextContent("session policy is updating; try again Try again in 5 s.");
+    expect(incomplete()).toBeNull();
   });
 });

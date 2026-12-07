@@ -1298,10 +1298,16 @@ async fn change_password(
         }
         Err(r) => return Ok(session::refused(r)),
     };
-    let limits = session::Limits::of(&s.settings());
+    let settings_state = s.clone();
     let (token, _) = s
         .auth
-        .set_password(&s.data_dir, current, &body.new, limits, Some(ip.to_string()))
+        .set_password_with(
+            &s.data_dir,
+            current,
+            &body.new,
+            move || session::PolicySnapshot::from_settings(settings_state.settings()),
+            Some(ip.to_string()),
+        )
         .await?;
     tracing::info!(peer = %ip, "the UI admin password changed: every other session ended");
     let tls = session::conn_tls(&s, conn.as_ref().map(|c| &c.0));
@@ -1554,6 +1560,12 @@ async fn delete_alerts(
 
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct JobsView {
+    /// Identifies this running scheduler instance (changes on core restart or instance recovery),
+    /// scoping `snapshot_seq` so snapshots from different processes are never ordered together.
+    pub snapshot_epoch: String,
+    /// Monotonic snapshot sequence within `snapshot_epoch`, updated atomically with every field of
+    /// `JobsView` so `GET jobs` and `job` WebSocket frames compare cleanly.
+    pub snapshot_seq: u64,
     pub light_depth: usize,
     pub light_dropped: u64,
     pub heavy_depth: usize,
@@ -1565,15 +1577,17 @@ pub struct JobsView {
 
 /// The lanes' state now (`GET jobs`, and each `job` event's fields).
 pub fn jobs_view(s: &crate::state::AppState) -> JobsView {
-    let h = s.scheduler.heavy.stats();
+    let snap = s.scheduler.snapshot();
     JobsView {
-        light_depth: s.scheduler.light.depth(),
-        light_dropped: s.scheduler.light.dropped(),
-        heavy_depth: s.scheduler.heavy.depth(),
-        heavy_dropped: h.dropped,
-        heavy_completed: h.completed,
-        heavy_failed: h.failed,
-        heavy_running: h.running,
+        snapshot_epoch: snap.epoch,
+        snapshot_seq: snap.seq,
+        light_depth: snap.light_depth,
+        light_dropped: snap.light_dropped,
+        heavy_depth: snap.heavy_depth,
+        heavy_dropped: snap.heavy_dropped,
+        heavy_completed: snap.heavy_completed,
+        heavy_failed: snap.heavy_failed,
+        heavy_running: snap.heavy_running,
     }
 }
 
@@ -1723,6 +1737,10 @@ pub fn routes() -> Routes {
             .body::<session::Login>()
             .ok::<session::SessionView>()
             .err(
+                "400",
+                "`bad_request`: the request carried more than 32 matching session cookies; nothing changed.",
+            )
+            .err(
                 "401",
                 "`invalid_credentials`: wrong user or password, counted toward the failed-sign-in limit (5 in a minute from one address block it for a minute).",
             )
@@ -1730,7 +1748,10 @@ pub fn routes() -> Routes {
                 "429",
                 "`too_many_requests`: this address is blocked after failed sign-ins, or has too many sign-ins checking at once (`Retry-After`).",
             )
-            .err("503", "`busy`: too many password checks at once (`Retry-After`).")
+            .err(
+                "503",
+                "Too many concurrent password checks (`busy`) or a session policy update (`unavailable`). Both responses include `Retry-After`.",
+            )
             .err("413", "`bad_body`: the body is over 8 KiB."),
             session::login,
             // Read before any session: a small bound, so stalled sign-ins can't hold much memory.
@@ -1751,13 +1772,21 @@ pub fn routes() -> Routes {
             Op::delete(
                 "/session",
                 "signOut",
-                "Sign out (needs no session): ends the session the request presents, if any, and clears its cookie. Only this 204 confirms the sign-out. With session, only the session it names is ended",
+                "Sign out (needs no session): ends every session the request presents, if any, and clears its cookie. Only this 204 confirms the sign-out. With session, nothing is ended unless every current session presented is the one it names",
                 "session",
             )
             .public()
             .query::<session::SignOutQuery>()
             .no_content()
-            .err("409", "`session_mismatch`: the request presents a current session other than the one `session` names (another tab signed in since, replacing or beside it); nothing was signed out and no cookie was set."),
+            .err(
+                "400",
+                "`bad_request`: the request carried more than 32 matching session cookies; sessions within the first 32 were ended, but complete sign-out could not be confirmed.",
+            )
+            .err("409", "`session_mismatch`: the request presents a current session other than the one `session` names (another tab signed in since, replacing or beside it); nothing was signed out and no cookie was set.")
+            .err(
+                "503",
+                "`unavailable`: with `session`, a session policy update kept core from telling whether another presented session is current. Nothing was signed out; includes `Retry-After`.",
+            ),
             session::logout,
         )
         .route_with(
@@ -1785,7 +1814,10 @@ pub fn routes() -> Routes {
                 "429",
                 "`too_many_requests`: this address is blocked after failed sign-ins, or has too many checks at once (`Retry-After`).",
             )
-            .err("503", "`busy`: too many password checks at once (`Retry-After`).")
+            .err(
+                "503",
+                "Too many concurrent password checks (`busy`) or a session policy update (`unavailable`). Both responses include `Retry-After`.",
+            )
             .err("413", "`bad_body`: the body is over 16 KiB."),
             change_password,
             |m| m.layer(axum::extract::DefaultBodyLimit::max(PASSWORD_CHANGE_BODY_LIMIT)),

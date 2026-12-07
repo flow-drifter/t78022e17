@@ -489,6 +489,27 @@ function tellViewed(mine: Owner) {
   }
 }
 
+/**
+ * The warning a sign-out core answered `400` leaves (DELETE /session carried more session cookies
+ * than core reads, so it ended the sessions of those it read and could not confirm the rest):
+ * kept, whatever the page's session does since, until dismissed.
+ */
+let incompleteSignOut: string | null = null;
+const incompleteListeners = new Set<() => void>();
+
+/** The incomplete sign-out's warning (`incompleteSignOut`): set by the sign-out, cleared by Dismiss. */
+export const signOutWarning = {
+  get: (): string | null => incompleteSignOut,
+  set(warning: string | null) {
+    incompleteSignOut = warning;
+    for (const fn of incompleteListeners) fn();
+  },
+  subscribe(fn: () => void): () => void {
+    incompleteListeners.add(fn);
+    return () => void incompleteListeners.delete(fn);
+  },
+};
+
 export const session = {
   get: (): SessionState => state,
   subscribe(fn: () => void): () => void {
@@ -679,6 +700,7 @@ export const session = {
     confirmingTicket = null;
     confirmAgain = false;
     settle();
+    incompleteSignOut = null;
     setState("ok");
   },
 };

@@ -9,7 +9,7 @@ import { Input } from "@/components/ui/input";
 import { ApiError, errorMessage } from "@/api/errors";
 import { request } from "@/api/http";
 import { qk, useSession } from "@/api/queries";
-import { isSessionView, noteSessionView, OutcomeUnknown, session, SKIPPED, withDeadline, type SessionMark, type SessionState } from "@/api/session";
+import { isSessionView, noteSessionView, OutcomeUnknown, session, signOutWarning, SKIPPED, withDeadline, type SessionMark, type SessionState } from "@/api/session";
 
 // Signing in and out with core's cookie session (API-NEEDS A-21, docs/decisions/0009):
 // POST /session {user, password}, DELETE /session, and GET /session once at startup, which tells
@@ -131,6 +131,7 @@ export function SignInDialog() {
               ? "It was signed out, it expired, the admin password changed or core restarted. Sign in again to continue. This page stays as it is, with anything you have not saved. Filtering is not affected."
               : "Enter the admin password of this Picket."}
           </DialogPrimitive.Description>
+          <IncompleteSignOutWarning className="space-y-2 rounded-md border border-critical/50 bg-critical-surface p-3 text-small" />
           <form onSubmit={(e) => void submit(e)} className="space-y-3" aria-label="Sign in">
             <input type="text" name="username" autoComplete="username" value="admin" readOnly hidden />
             <div className="space-y-1.5">
@@ -213,11 +214,35 @@ export async function signOutConfirmed(sessionId?: string): Promise<void> {
     );
   } catch (e) {
     if (e instanceof ApiError && e.status === 409 && e.code === "session_mismatch") throw new SignOutSuperseded();
+    // More session cookies than core reads: it ended the sessions of those it read, not any
+    // beyond. Whatever this browser's session does since, that stays to be said (`signOutWarning`).
+    if (e instanceof ApiError && e.status === 400) signOutWarning.set(`Sign-out was incomplete: ${e.message}. ${COOKIE_RECOVERY}`);
     throw e;
   }
   if (r.status === 204) return;
   // Something other than core's own answer (a proxy's page, say): what happened is unknown.
   throw new Error(`The answer to the sign-out was not core's confirmation (HTTP ${r.status}).`);
+}
+
+/** What to do after an incomplete sign-out (`signOutWarning`). */
+const COOKIE_RECOVERY =
+  "Clear this site's cookies in your browser before signing in again. That alone doesn't end sessions on core: to end any that remain, sign in and change the admin password, or restart core.";
+
+/**
+ * An incomplete sign-out's warning (`signOutWarning`), with Dismiss: in the sign-in dialog while
+ * signed out, in the shell while signed in.
+ */
+export function IncompleteSignOutWarning({ className }: Readonly<{ className?: string }>) {
+  const warning = React.useSyncExternalStore((fn) => signOutWarning.subscribe(fn), () => signOutWarning.get());
+  if (warning === null) return null;
+  return (
+    <div role="alert" data-slot="sign-out-incomplete" className={className}>
+      <p>{warning}</p>
+      <Button size="sm" variant="ghost" onClick={() => signOutWarning.set(null)}>
+        Dismiss
+      </Button>
+    </div>
+  );
 }
 
 /** What a sign-in whose answer didn't come in time, was lost, or couldn't be read says. */
@@ -238,7 +263,9 @@ function useSessionChanges(): number {
 /** What a sign-out's failure becomes: core said the browser holds another session, or the sign-out is unconfirmed. */
 function failedSignOut(e: unknown, mark: SessionMark, sessionId: string | null): SignOut {
   if (e instanceof SignOutSuperseded) return { state: "superseded", mark };
-  return { state: "unconfirmed", mark, sessionId, reason: errorMessage(e) };
+  // Core's 503 says when to try again.
+  const after = e instanceof ApiError && e.status === 503 && e.retryAfter !== null ? ` Try again in ${e.retryAfter} s.` : "";
+  return { state: "unconfirmed", mark, sessionId, reason: `${errorMessage(e)}${after}` };
 }
 
 /**

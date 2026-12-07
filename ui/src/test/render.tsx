@@ -9,8 +9,8 @@ import { makeQueryClient } from "@/lib/query-client";
  * Renders the whole app (router, query client, providers) at a path. Queries don't retry unless
  * `retry` asks for the app's own rule (lib/query-client.ts); `strict` wraps it in StrictMode.
  */
-export function renderApp(path = "/", opts: { retry?: boolean; strict?: boolean } = {}) {
-  const queryClient = makeQueryClient({ retry: opts.retry ?? false });
+export function renderApp(path = "/", opts: { retry?: boolean; strict?: boolean; queryClient?: ReturnType<typeof makeQueryClient> } = {}) {
+  const queryClient = opts.queryClient ?? makeQueryClient({ retry: opts.retry ?? false });
   const router = createAppRouter(queryClient, createMemoryHistory({ initialEntries: [path] }));
   rendered.routers.add(router);
   const app = <App queryClient={queryClient} router={router} />;
