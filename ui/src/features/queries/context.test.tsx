@@ -2373,7 +2373,7 @@ describe("the record's page", () => {
     );
     expect(unreadMacShadowed.dependsOnMac).toMatchObject({
       reason: "mac_or_shadowed_range",
-      profile: null,
+      profile: "",
       macUnknown: true,
       altProfile: "q-all",
     });

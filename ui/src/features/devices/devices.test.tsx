@@ -4348,6 +4348,8 @@ describe("device identity naming vs protection supplier and default-fallback rea
       addresses: ["10.14.0.1", "10.14.0.2"],
       configured: { profile: null, reason: "none", client: null },
     });
+    const radioClient = { name: "radio-d", macs: [macM], source_ips: ["10.14.0.1/32"], profile: null, tags: [], position: 0 };
+    const laterMacClient = { name: "other-mac", macs: [macM], source_ips: [], profile: null, tags: [], position: 1 };
     core([
       { method: "GET", path: "/settings", body: noDefSettings },
       { method: "GET", path: "/devices", body: { items: [radioDisjoint], next_cursor: null, total: 1, complete: true } },
@@ -4356,19 +4358,18 @@ describe("device identity naming vs protection supplier and default-fallback rea
         path: "/clients",
         pure: true,
         body: {
-          items: [
-            { name: "radio-d", macs: [macM], source_ips: ["10.14.0.1/32"], profile: null, tags: [], position: 0 },
-          ],
+          items: [radioClient, laterMacClient],
           next_cursor: null,
         },
       },
+      { method: "GET", path: "/clients/radio-d", body: radioClient },
       { method: "GET", path: "/profiles", body: { items: [defaultProf, P1], next_cursor: null } },
     ]);
     const vDisjoint = renderApp("/clients/radio-d");
     const disjointForm = await screen.findByRole("form", { name: "Edit client" }, T);
     await user.click(within(disjointForm).getByRole("button", { name: `Remove ${macM}` }));
     await user.click(within(disjointForm).getByRole("button", { name: "Remove 10.14.0.1/32" }));
-    const rangeInput = within(disjointForm).getByPlaceholderText("192.0.2.0/24");
+    const rangeInput = within(disjointForm).getByLabelText("Source ranges");
     await user.type(rangeInput, "10.14.0.2/32{Enter}");
     await waitFor(
       () => {
