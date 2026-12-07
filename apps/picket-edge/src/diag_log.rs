@@ -355,21 +355,20 @@ impl FileLog {
 
     /// Leaves the SSD's free-space floor free (the spool's rule, so diagnostics never push it
     /// into evicting records): the oldest rotated files go first; if that isn't enough, the line
-    /// isn't written here.
+    /// isn't written here. Space is measured again after each deletion, since a file a reader
+    /// still holds open gives nothing back.
     fn keep_floor(&self, dir: &Path, need: u64) -> io::Result<()> {
-        let Some((mut avail, floor)) = (self.space)(dir) else {
-            return Err(io::Error::other("can't read the SSD's free space"));
+        let fits = || -> io::Result<bool> {
+            let (avail, floor) =
+                (self.space)(dir).ok_or_else(|| io::Error::other("can't read the SSD's free space"))?;
+            Ok(avail >= floor.saturating_add(need))
         };
-        let want = floor.saturating_add(need);
-        if avail >= want {
+        if fits()? {
             return Ok(());
         }
-        for (_, p, m) in rotated(dir).unwrap_or_default() {
-            if fs::remove_file(&p).is_ok() {
-                avail = avail.saturating_add(m.len());
-                if avail >= want {
-                    return Ok(());
-                }
+        for (_, p, _) in rotated(dir).unwrap_or_default() {
+            if fs::remove_file(&p).is_ok() && fits()? {
+                return Ok(());
             }
         }
         Err(io::Error::new(
@@ -600,11 +599,35 @@ mod tests {
         let e = log.write(dir, b"a", now, true).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::StorageFull);
         assert_eq!(fs::metadata(dir.join(FILE)).unwrap().len(), 0);
-        // Rotated files go, oldest first, until the line fits above the floor.
+        // Deleting rotated files that give no space back (a reader holds them open) isn't
+        // credited: they all go and the line still isn't written here.
         for n in 1..=4 {
             fs::write(dir.join(format!("edge.log.{n}")), [b'x'; 50]).unwrap();
         }
-        log.write(dir, b"a", now, true).unwrap();
+        let e = log.write(dir, b"a", now, true).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(names(dir), ["edge.log"]);
+        assert_eq!(fs::metadata(dir.join(FILE)).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn frees_rotated_files_until_the_floor_is_kept() {
+        // 10 bytes free above nothing plus whatever deleting the 200 rotated bytes gives back,
+        // a floor of 100: the line needs ~30 more.
+        fn freed(dir: &Path) -> Option<(u64, u64)> {
+            let left: u64 = rotated(dir).unwrap().iter().map(|(_, _, m)| m.len()).sum();
+            Some((210 - left, 100))
+        }
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let now = ts("2026-12-07T05:00:00Z");
+        for n in 1..=4 {
+            fs::write(dir.join(format!("edge.log.{n}")), [b'x'; 50]).unwrap();
+        }
+        // Rotated files go, oldest first, until the line fits above the floor.
+        FileLog::with_space(small(), freed)
+            .write(dir, b"a", now, true)
+            .unwrap();
         assert_eq!(names(dir), ["edge.log", "edge.log.4"]);
     }
 
