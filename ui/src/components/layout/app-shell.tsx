@@ -280,6 +280,14 @@ export function AppShell({ children }: { children?: React.ReactNode }) {
   const reread = useReadAgainOnceKnown(known, identity.isError);
   const attention = useAttention();
   const signOut = useSignOut();
+  const retrySignOutRef = React.useRef<HTMLButtonElement>(null);
+  const retryingSignOut = React.useRef(false);
+  React.useEffect(() => {
+    if (!signOut.busy && retryingSignOut.current) {
+      retryingSignOut.current = false;
+      if (signOut.error) retrySignOutRef.current?.focus();
+    }
+  }, [signOut.busy, signOut.error]);
   return (
     <div className="flex min-h-screen">
       {/* Signed out, the page stays mounted (its drafts with it) but hidden and out of reach. */}
@@ -329,7 +337,16 @@ export function AppShell({ children }: { children?: React.ReactNode }) {
             <CircleAlertIcon className="size-4 shrink-0 text-critical-foreground" aria-hidden />
             <span>{signOut.error}</span>
             <div className="ml-auto flex items-center gap-2">
-              <Button size="sm" variant="outline" disabled={signOut.busy} onClick={() => void signOut.signOut()}>
+              <Button
+                ref={retrySignOutRef}
+                size="sm"
+                variant="outline"
+                disabled={signOut.busy}
+                onClick={() => {
+                  retryingSignOut.current = true;
+                  void signOut.signOut();
+                }}
+              >
                 {signOut.busy ? "Signing out…" : "Retry sign out"}
               </Button>
               <Button size="sm" variant="ghost" onClick={signOut.dismiss}>

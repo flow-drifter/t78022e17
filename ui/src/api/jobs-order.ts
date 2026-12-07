@@ -118,6 +118,16 @@ function retireEpoch(track: JobsTrack, epoch: string, retiredAt: number) {
   }
 }
 
+function isPendingConfirmationState(track: JobsTrack): boolean {
+  return track.unverifiedReplacedEpoch !== null || track.pendingForeign.size > 0;
+}
+
+function notifyConfirmationIfChanged(track: JobsTrack, wasPending: boolean) {
+  if (wasPending !== isPendingConfirmationState(track)) {
+    for (const l of track.confirmationListeners) l();
+  }
+}
+
 function notePendingForeign(track: JobsTrack, view: OrderedJobsView): number {
   // Keep the first observation order so a single read sent after this epoch first appeared settles
   // the entire burst, while retaining the highest-seq snapshot seen for this epoch.
@@ -129,23 +139,22 @@ function notePendingForeign(track: JobsTrack, view: OrderedJobsView): number {
     }
     return existing.observedAt;
   }
+  const wasPending = isPendingConfirmationState(track);
   const observedAt = nextOrder();
   track.pendingForeign.set(epoch, { observedAt, latest: view });
   if (track.pendingForeign.size > MAX_PENDING_FOREIGN) {
     const oldest = track.pendingForeign.keys().next().value;
     if (oldest !== undefined) track.pendingForeign.delete(oldest);
   }
+  notifyConfirmationIfChanged(track, wasPending);
   return observedAt;
 }
 
 function setUnverifiedReplacedEpoch(track: JobsTrack, epoch: string | null) {
-  const wasPending = track.unverifiedReplacedEpoch !== null;
-  const nowPending = epoch !== null;
+  const wasPending = isPendingConfirmationState(track);
   track.unverifiedReplacedEpoch = epoch;
   if (epoch === null) track.pendingReplacedLatest = null;
-  if (wasPending !== nowPending) {
-    for (const l of track.confirmationListeners) l();
-  }
+  notifyConfirmationIfChanged(track, wasPending);
 }
 
 function hasCoveringInFlightRead(track: JobsTrack, sinceOrder: number, excludeReadAt?: number): boolean {
@@ -157,6 +166,7 @@ function hasCoveringInFlightRead(track: JobsTrack, sinceOrder: number, excludeRe
 }
 
 function resolvePendingForeign(track: JobsTrack, readAt: number, acceptedEpoch: string) {
+  const wasPending = isPendingConfirmationState(track);
   let retiredAt: number | null = null;
   for (const [foreign, entry] of track.pendingForeign) {
     if (readAt >= entry.observedAt) {
@@ -167,9 +177,11 @@ function resolvePendingForeign(track: JobsTrack, readAt: number, acceptedEpoch: 
       }
     }
   }
+  notifyConfirmationIfChanged(track, wasPending);
 }
 
 function takeNewestForConfirmedEpoch(track: JobsTrack, next: OrderedJobsView): OrderedJobsView {
+  const wasPending = isPendingConfirmationState(track);
   let chosen = next;
   const pending = track.pendingForeign.get(next.snapshot_epoch);
   track.pendingForeign.delete(next.snapshot_epoch);
@@ -183,6 +195,7 @@ function takeNewestForConfirmedEpoch(track: JobsTrack, next: OrderedJobsView): O
   ) {
     chosen = track.pendingReplacedLatest;
   }
+  notifyConfirmationIfChanged(track, wasPending);
   return chosen;
 }
 
@@ -256,9 +269,13 @@ export function reconcileJobsQuery(qc: QueryClient, unordered = false): void {
   void qc.invalidateQueries({ predicate: (x) => x === q });
 }
 
-/** True while waiting for a post-replacement `GET /jobs` to confirm or retire the prior epoch. */
+/**
+ * True while waiting for a `GET /jobs` confirmation — either after a dataset replacement
+ * (`unverifiedReplacedEpoch`) or while an unfamiliar foreign epoch is buffered (`pendingForeign`).
+ */
 export function isJobsConfirmationPending(qc: QueryClient): boolean {
-  return Boolean(trackByClient.get(qc)?.unverifiedReplacedEpoch);
+  const track = trackByClient.get(qc);
+  return track !== undefined && isPendingConfirmationState(track);
 }
 
 /** Subscribes to changes in [`isJobsConfirmationPending`] for this `QueryClient`. */

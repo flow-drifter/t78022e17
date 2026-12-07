@@ -1775,10 +1775,6 @@ pub fn routes() -> Routes {
             .err(
                 "400",
                 "`bad_request`: the request carried more than 32 matching session cookies; nothing ended.",
-            )
-            .err(
-                "503",
-                "`unavailable`: session policy is updating (`Retry-After`); nothing ended.",
             ),
             session::logout,
         )

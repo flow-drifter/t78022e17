@@ -469,7 +469,13 @@ impl AuthState {
         replacing: Option<&crate::web::session::Key>,
     ) -> Result<(String, Authenticated), Refused> {
         match self
-            .login_with(ip, user, pw, || PolicySnapshot::fixed(limits), replacing)
+            .login_with(
+                ip,
+                user,
+                pw,
+                || PolicySnapshot::fixed(limits),
+                replacing.map_or(&[][..], std::slice::from_ref),
+            )
             .await
         {
             Ok((token, auth, _)) => Ok((token, auth)),
@@ -481,15 +487,15 @@ impl AuthState {
     /// [`Self::login`], reading the latest coherent session policy under `credentials -> store`
     /// after password verification completes so a concurrent limits extension (e.g. 5 min -> 30
     /// min during Argon2) never prunes healthy unrelated sessions or stamps a stale
-    /// [`super::session::SessionView`], and `replacing` is removed only once generation and policy
-    /// checks succeed.
+    /// [`super::session::SessionView`], and every key in `replacing` is removed only once
+    /// generation and policy checks succeed.
     pub async fn login_with(
         &self,
         ip: IpAddr,
         user: &str,
         pw: &str,
         snapshot: impl FnMut() -> PolicySnapshot,
-        replacing: Option<&crate::web::session::Key>,
+        replacing: &[crate::web::session::Key],
     ) -> Result<(String, Authenticated, Limits), LoginRefused> {
         let generation = self.sessions.generation();
         let v = self.verify(ip, user, pw).await.map_err(LoginRefused::Refused)?;
@@ -1059,7 +1065,7 @@ mod tests {
                 ADMIN,
                 "the right password",
                 move || PolicySnapshot::from_settings(snap_ref.load_full()),
-                None,
+                &[],
             )
             .await
             .unwrap();
@@ -1088,7 +1094,7 @@ mod tests {
                     ver += 1;
                     PolicySnapshot::versioned(ver, five_min)
                 },
-                Some(&replacing_auth.key),
+                std::slice::from_ref(&replacing_auth.key),
             )
             .await
             .err(),

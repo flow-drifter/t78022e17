@@ -2849,17 +2849,21 @@ mod tests {
             assert!(Instant::now() < deadline, "admitter failed to update snapshot");
             std::thread::yield_now();
         }
-        // Admitter has updated stats/snapshot and is now waiting in `signal_activity` for `guard`.
-        // `queue` MUST already be released so `try_lock` and `depth()` succeed immediately.
-        {
-            let q = sched
-                .heavy
-                .inner
-                .queue
-                .try_lock()
-                .expect("queue lock must be released before signaling activity");
-            assert_eq!(q.len(), 1);
-        }
+        // Admitter has updated stats/snapshot and will release `queue` before waiting in
+        // `signal_activity` for `guard`. Retry `try_lock` until the lock drops or `deadline`
+        // expires (if signaling ever moves back under `queue`, this times out instead of hanging).
+        let q = loop {
+            if let Ok(q) = sched.heavy.inner.queue.try_lock() {
+                break q;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "queue lock must be released before signaling activity"
+            );
+            std::thread::yield_now();
+        };
+        assert_eq!(q.len(), 1);
+        drop(q);
         assert_eq!(sched.heavy.depth(), 1);
         drop(guard);
         assert_eq!(admitter.join().unwrap(), Submitted::Queued);

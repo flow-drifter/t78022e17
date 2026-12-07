@@ -8,7 +8,7 @@ import { mockApi } from "@/test/mock-api";
 import { jobFrame } from "@/test/events";
 import { renderApp } from "@/test/render";
 import { applyEvent, resync, useEventStream, useJobReports } from "@/api/events";
-import { qk, useJobs } from "@/api/queries";
+import { JOBS_CONFIRM_TIMEOUT_MS, qk, useJobs } from "@/api/queries";
 import {
   acceptJobsHttpRead,
   advanceJobsResyncFence,
@@ -1401,24 +1401,31 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
     qc.setQueryData<JobsView>(qk.jobs, acceptJobsHttpRead(qc, firstRead, initial));
     endJobsHttpRead(qc, firstRead);
 
-    // Start a pre-fence read, then advance the resync fence BEFORE it settles (no AbortSignal).
+    // 1. Observe `epoch-b` BEFORE starting `preFenceRead`, so `preFenceRead` genuinely covers
+    //    `epoch-b` by observation order until the resync fence advances.
+    const foreign1 = view("epoch-b", 1, { heavy_completed: 0, heavy_running: "bundle_build:b1" });
+    expect(applyJobsEvent(qc, foreign1)).toBe("reconcile");
     const preFenceRead = beginJobsHttpRead(qc);
-    advanceJobsResyncFence(qc);
+    const foreign2 = view("epoch-b", 2, { heavy_completed: 0, heavy_running: "bundle_build:b2" });
+    expect(applyJobsEvent(qc, foreign2)).toBe("skipped");
 
-    // 1. A pre-fence read carrying a higher same-epoch sequence leaves the cached view unchanged.
+    // 2. Advance the resync fence BEFORE `preFenceRead` settles (without AbortSignal):
+    //    - `preFenceRead` with a higher same-epoch sequence leaves the cached view unchanged;
+    //    - while `preFenceRead` stays in `inFlightReads`, a subsequent `epoch-b` frame now asks
+    //      for reconciliation because the fence excludes `preFenceRead` from coverage.
+    advanceJobsResyncFence(qc);
     const staleHigher = view("epoch-a", 25, { heavy_completed: 25, heavy_running: "bundle_build:stale" });
     expect(acceptJobsHttpRead(qc, preFenceRead, staleHigher)).toEqual(initial);
     expect(qc.getQueryData<JobsView>(qk.jobs)).toEqual(initial);
 
-    // 2. While `preFenceRead` is still in `inFlightReads`, a foreign frame is NOT skipped because
-    //    a fenced read can never confirm it.
-    const foreign1 = view("epoch-b", 1, { heavy_completed: 0, heavy_running: "bundle_build:b1" });
-    expect(applyJobsEvent(qc, foreign1)).toBe("reconcile");
+    const foreign3 = view("epoch-b", 3, { heavy_completed: 0, heavy_running: "bundle_build:b3" });
+    expect(applyJobsEvent(qc, foreign3)).toBe("reconcile");
 
-    // 3. Starting a post-fence read DOES coalesce subsequent foreign frames and advances the cache.
+    // 3. Starting a post-fence read coalesces subsequent foreign frames, advances the cache, and
+    //    retires `epoch-b`.
     const postFenceRead = beginJobsHttpRead(qc);
-    const foreign2 = view("epoch-b", 2, { heavy_completed: 0, heavy_running: "bundle_build:b2" });
-    expect(applyJobsEvent(qc, foreign2)).toBe("skipped");
+    const foreign4 = view("epoch-b", 4, { heavy_completed: 0, heavy_running: "bundle_build:b4" });
+    expect(applyJobsEvent(qc, foreign4)).toBe("skipped");
 
     const postFenceView = view("epoch-a", 15, { heavy_completed: 15, heavy_running: null });
     const accepted = acceptJobsHttpRead(qc, postFenceRead, postFenceView);
@@ -1427,8 +1434,7 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
     endJobsHttpRead(qc, preFenceRead);
     expect(accepted).toEqual(postFenceView);
     expect(qc.getQueryData<JobsView>(qk.jobs)?.snapshot_seq).toBe(15);
-    // `epoch-b` was retired by the post-fence read.
-    expect(applyJobsEvent(qc, view("epoch-b", 3, { heavy_completed: 1 }))).toBe("skipped");
+    expect(applyJobsEvent(qc, view("epoch-b", 5, { heavy_completed: 1 }))).toBe("skipped");
   });
 
   it("skips queued follow-up GET when a 503 retry already reconciled the epoch, and retains it when retries fail", async () => {
@@ -1545,7 +1551,7 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
       act(() => resync(queryClient, true));
       await waitFor(() => expect(jobsGates).toHaveLength(1), T);
 
-      const noticeText = await screen.findByText(/Confirming job queues with recovered core/i, undefined, T);
+      const noticeText = await screen.findByText(/Confirming job queues with core/i, undefined, T);
       const banner = noticeText.closest<HTMLElement>('[data-slot="jobs-confirming"]');
       expect(banner).not.toBeNull();
       expect(banner?.tagName).toBe("OUTPUT");
@@ -1564,6 +1570,83 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
       });
       expect(queryClient.getQueryData<JobsView>(qk.jobs)?.snapshot_epoch).toBe("epoch-new");
     } finally {
+      vi.stubGlobal("fetch", fetchMock);
+    }
+  });
+
+  it("bounds an already-in-flight GET /jobs when an ordinary foreign-epoch frame arrives and surfaces Retry on timeout", async () => {
+    let jobsReply = view("epoch-a", 10, { heavy_completed: 10, heavy_running: null });
+    let stallJobs = false;
+    let jobsFetchCount = 0;
+    const { fetchMock } = mockApi([{ method: "GET", path: "/jobs", body: () => jobsReply }]);
+    vi.stubGlobal("fetch", async (req: Request) => {
+      if (req.method === "GET" && new URL(req.url).pathname.endsWith("/jobs")) {
+        jobsFetchCount += 1;
+        if (stallJobs) {
+          return new Promise<Response>(() => {});
+        }
+      }
+      return fetchMock(req);
+    });
+    const abortSpy = vi.spyOn(AbortController.prototype, "abort");
+    try {
+      const user = userEvent.setup();
+      const { queryClient } = renderApp("/system");
+      const figures = await screen.findByRole("group", { name: "Job queues now" }, T);
+      await waitFor(() => expect(queryClient.getQueryData<JobsView>(qk.jobs)?.snapshot_epoch).toBe("epoch-a"), T);
+      openSocket();
+      await waitFor(() => expect(queryClient.isFetching()).toBe(0), T);
+      const readsAtSteady = jobsFetchCount;
+
+      // Start an ordinary poll while NO confirmation is pending; it stalls (and so does the
+      // automatic follow-up GET so the timeout error remains visible for manual Retry).
+      stallJobs = true;
+      const poll = queryClient.refetchQueries({ queryKey: qk.jobs, exact: true });
+      await waitFor(() => expect(jobsFetchCount).toBe(readsAtSteady + 1), T);
+      expect(document.querySelector('[data-slot="jobs-confirming"]')).toBeNull();
+
+      // Ordinary Core restart emits a foreign-epoch frame while the poll is already in flight:
+      // visible confirmation notice appears immediately and arms the confirmation deadline.
+      abortSpy.mockClear();
+      vi.useFakeTimers();
+      act(() => {
+        socket().emit(
+          job("bundle_build", "after-restart", "start", {
+            ...view("epoch-b", 1, { heavy_completed: 0, heavy_running: "bundle_build:after-restart" }),
+          }),
+        );
+      });
+      const confirmingNotice = screen.getByText(/Confirming job queues with core/i);
+      expect(confirmingNotice.closest('[data-slot="jobs-confirming"]')?.tagName).toBe("OUTPUT");
+
+      // Advancing past JOBS_CONFIRM_TIMEOUT_MS aborts the already-in-flight poll (1st abort) and
+      // starts the automatic confirming follow-up GET; advancing once more aborts that stalled
+      // follow-up (2nd abort) and surfaces Retry.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(JOBS_CONFIRM_TIMEOUT_MS);
+        await poll.catch(() => undefined);
+      });
+      expect(abortSpy).toHaveBeenCalledTimes(1);
+      expect(jobsFetchCount).toBe(readsAtSteady + 2);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(JOBS_CONFIRM_TIMEOUT_MS);
+      });
+      vi.useRealTimers();
+      expect(abortSpy).toHaveBeenCalledTimes(2);
+
+      const timeoutAlert = await screen.findByText(/Timed out confirming job queues with core/i, undefined, T);
+      const retryBtn = within(timeoutAlert.closest("div")!.parentElement!).getByRole("button", { name: "Retry" });
+
+      stallJobs = false;
+      jobsReply = view("epoch-b", 1, { heavy_completed: 0, heavy_running: "bundle_build:after-restart" });
+      await user.click(retryBtn);
+      await waitFor(() => expect(queryClient.getQueryData<JobsView>(qk.jobs)?.snapshot_epoch).toBe("epoch-b"), T);
+      expect(within(figures).getByText("bundle_build:after-restart")).toBeInTheDocument();
+      await waitFor(() => expect(document.querySelector('[data-slot="jobs-confirming"]')).toBeNull(), T);
+    } finally {
+      vi.useRealTimers();
+      abortSpy.mockRestore();
       vi.stubGlobal("fetch", fetchMock);
     }
   });

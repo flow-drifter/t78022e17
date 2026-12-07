@@ -138,11 +138,13 @@ export function useSignOut() {
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const inFlight = React.useRef(false);
+  const lifecycle = React.useRef(0);
 
   React.useEffect(
     () =>
       session.subscribe(() => {
-        if (session.get() !== "ok") setError(null);
+        lifecycle.current += 1;
+        setError(null);
       }),
     [],
   );
@@ -150,15 +152,20 @@ export function useSignOut() {
   const signOut = React.useCallback(async () => {
     if (inFlight.current) return;
     inFlight.current = true;
+    const attemptLifecycle = lifecycle.current;
     setBusy(true);
-    setError(null);
     try {
       await request("DELETE", "/session");
+      if (lifecycle.current !== attemptLifecycle) return;
+      setError(null);
       // What was read belongs to the session that ended.
       queryClient.clear();
       session.set("signed_out");
     } catch (err) {
-      setError(signOutError(err));
+      // Discard failures if the session lifecycle changed while DELETE /session was pending.
+      if (lifecycle.current === attemptLifecycle && session.get() === "ok") {
+        setError(signOutError(err));
+      }
     } finally {
       inFlight.current = false;
       setBusy(false);

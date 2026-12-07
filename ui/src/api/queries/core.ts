@@ -262,30 +262,52 @@ export function useSecrets() {
   });
 }
 
-/** Maximum time a post-replacement confirming `GET /jobs` may hang before aborting for retry. */
+/** Maximum time a `GET /jobs` read that gates buffered epoch confirmation may hang before aborting for retry. */
 export const JOBS_CONFIRM_TIMEOUT_MS = 15_000;
 
-async function fetchJobsWithDeadline(signal: AbortSignal, timeoutMs: number | null) {
-  if (timeoutMs === null) {
-    return unwrap(client.GET("/api/ui/v1/jobs", { signal }));
-  }
-  const controller = new AbortController();
-  const timeoutReason = Symbol("jobs-confirm-timeout");
-  const onAbort = () => controller.abort();
-  if (signal.aborted) controller.abort();
-  else signal.addEventListener("abort", onAbort, { once: true });
-  const timer = setTimeout(() => {
-    controller.abort(timeoutReason);
-  }, timeoutMs);
-  try {
-    return await unwrap(client.GET("/api/ui/v1/jobs", { signal: controller.signal }));
-  } catch (err) {
-    if (controller.signal.reason === timeoutReason && !signal.aborted) {
-      throw new ApiError(408, "timeout", "Timed out confirming job queues with core; try again.");
-    }
-    throw err;
-  } finally {
+function createConfirmationDeadline(qc: QueryClient, outerSignal: AbortSignal, controller: AbortController) {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let rejectTimeout: ((err: ApiError) => void) | null = null;
+  const timedOut = new Promise<never>((_, reject) => {
+    rejectTimeout = reject;
+  });
+  const clear = () => {
+    if (timer === null) return;
     clearTimeout(timer);
+    timer = null;
+  };
+  const fire = () => {
+    timer = null;
+    if (outerSignal.aborted) return;
+    rejectTimeout?.(new ApiError(408, "timeout", "Timed out confirming job queues with core; try again."));
+    controller.abort();
+  };
+  const arm = () => {
+    if (outerSignal.aborted || timer !== null || !isJobsConfirmationPending(qc)) return;
+    timer = setTimeout(fire, JOBS_CONFIRM_TIMEOUT_MS);
+  };
+  return { timedOut, arm, clear };
+}
+
+async function fetchJobsWithDeadline(qc: QueryClient, signal: AbortSignal) {
+  const controller = new AbortController();
+  const deadline = createConfirmationDeadline(qc, signal, controller);
+  const onAbort = () => {
+    deadline.clear();
+    controller.abort();
+  };
+  if (signal.aborted) onAbort();
+  else signal.addEventListener("abort", onAbort, { once: true });
+  const unsubscribe = subscribeJobsConfirmation(qc, deadline.arm);
+  deadline.arm();
+  const req = unwrap(client.GET("/api/ui/v1/jobs", { signal: controller.signal }));
+  // Prevent unhandled rejections if the confirmation deadline rejects before the aborted transport settles.
+  void req.catch(() => undefined);
+  try {
+    return await Promise.race([req, deadline.timedOut]);
+  } finally {
+    unsubscribe();
+    deadline.clear();
     signal.removeEventListener("abort", onAbort);
   }
 }
@@ -304,9 +326,8 @@ export function useJobs(refetchInterval?: number) {
     queryKey: qk.jobs,
     queryFn: async ({ client: qc, signal }) => {
       const readAt = beginJobsHttpRead(qc);
-      const timeoutMs = isJobsConfirmationPending(qc) ? JOBS_CONFIRM_TIMEOUT_MS : null;
       try {
-        const data = await fetchJobsWithDeadline(signal, timeoutMs);
+        const data = await fetchJobsWithDeadline(qc, signal);
         if (signal.aborted) return data;
         return acceptJobsHttpRead(qc, readAt, data);
       } finally {

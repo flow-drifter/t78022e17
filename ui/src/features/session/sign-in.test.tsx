@@ -153,13 +153,16 @@ describe("sign-in", () => {
       expect(screen.getByRole("button", { name: "Sign out" })).toBeEnabled();
       expect(clearSpy).not.toHaveBeenCalled();
 
-      // 2. 400 too many session cookies: stays signed in and shows cookie guidance.
+      // 2. 400 too many session cookies: stays signed in, keeps alert mounted during retry,
+      //    shows cookie guidance, and restores focus to "Retry sign out" on failure.
       deleteMode = "400";
-      await user.click(within(alert503).getByRole("button", { name: "Retry sign out" }));
+      const retryBtn = within(alert503).getByRole("button", { name: "Retry sign out" });
+      await user.click(retryBtn);
       await waitFor(
         () => expect(screen.getByRole("alert")).toHaveTextContent(/too many session cookies presented.*Clear this site's cookies/i),
         T,
       );
+      expect(screen.getByRole("button", { name: "Retry sign out" })).toHaveFocus();
       expect(screen.queryByRole("dialog")).toBeNull();
       expect(screen.getByRole("button", { name: "Sign out" })).toBeEnabled();
       expect(clearSpy).not.toHaveBeenCalled();
@@ -180,6 +183,73 @@ describe("sign-in", () => {
       expect(await screen.findByRole("dialog", { name: "Sign in to Picket" }, T)).toBeInTheDocument();
       expect(clearSpy).toHaveBeenCalledTimes(1);
       expect(queryClient.getQueryData(["session"])).toBeUndefined();
+      expect(document.querySelector('[data-slot="sign-out-error"]')).toBeNull();
+    } finally {
+      vi.stubGlobal("fetch", fetchMock);
+    }
+  });
+
+  it("discards a stale DELETE /session failure if the session ended while sign-out was pending", async () => {
+    let signedIn = true;
+    let releaseDelete!: () => void;
+    let deleteStarted = false;
+    const { fetchMock } = mockApi([
+      {
+        method: "GET",
+        path: "/session",
+        refuses: true,
+        body: () =>
+          signedIn
+            ? SESSION
+            : reply(401, { error: { code: "session_expired", message: "the session ended" } }),
+      },
+      {
+        method: "POST",
+        path: "/session",
+        body: () => {
+          signedIn = true;
+          return SESSION;
+        },
+      },
+      {
+        method: "DELETE",
+        path: "/session",
+        refuses: true,
+        body: () => reply(503, { error: { code: "unavailable", message: "try again" } }),
+      },
+    ]);
+    vi.stubGlobal("fetch", async (req: Request) => {
+      if (req.method === "DELETE" && new URL(req.url).pathname.endsWith("/session")) {
+        deleteStarted = true;
+        await new Promise<void>((r) => {
+          releaseDelete = r;
+        });
+      }
+      return fetchMock(req);
+    });
+    try {
+      const user = userEvent.setup();
+      renderApp("/system");
+      const signOutBtn = await screen.findByRole("button", { name: "Sign out" }, T);
+      await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThan(0), T);
+      act(() => socket().open());
+
+      // Start DELETE /session (held pending), then end the session via 4401 before DELETE settles.
+      await user.click(signOutBtn);
+      await waitFor(() => expect(deleteStarted).toBe(true), T);
+      signedIn = false;
+      act(() => socket().onclose?.({ code: 4401 }));
+      const dialog = await screen.findByRole("dialog", ended, T);
+
+      // Now let the pending DELETE /session fail with 503: error must be discarded.
+      await act(async () => {
+        releaseDelete();
+      });
+
+      // Sign in again: the stale warning from the ended session lifecycle must NOT appear.
+      await user.type(within(dialog).getByLabelText("Admin password"), "the admin password");
+      await user.click(within(dialog).getByRole("button", { name: "Sign in" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), T);
       expect(document.querySelector('[data-slot="sign-out-error"]')).toBeNull();
     } finally {
       vi.stubGlobal("fetch", fetchMock);

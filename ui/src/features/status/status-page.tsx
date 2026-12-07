@@ -132,7 +132,7 @@ function JobsNow() {
       </div>
       {confirming && !q.error ? (
         <output data-slot="jobs-confirming" className="flex flex-wrap items-center gap-2 rounded-md border border-attention/50 bg-attention-surface px-3 py-2 text-body">
-          <span>Confirming job queues with recovered core; live updates are held until this read completes.</span>
+          <span>Confirming job queues with core; live updates are held until this read completes.</span>
           <Button size="sm" variant="outline" className="ml-auto" onClick={retryJobs}>
             Retry
           </Button>
