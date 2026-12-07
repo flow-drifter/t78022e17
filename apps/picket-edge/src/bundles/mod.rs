@@ -3034,11 +3034,17 @@ impl BundleManager {
                     observer.planned(&t.object_id, current_attempt_id.as_deref(), &object)
                 });
                 let fallback = (!consumed).then(|| (t.object_id.clone(), object.clone()));
-                *self.last_plan.lock().unwrap_or_else(|p| p.into_inner()) = fallback;
+                *self
+                    .last_plan
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = fallback;
             }
             let mut exec_rec = executed::Executed::of(&t.object_id, &object);
             exec_rec.attempt_id = current_attempt_id;
-            *self.executed.lock().unwrap_or_else(|p| p.into_inner()) = exec_rec;
+            *self
+                .executed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = exec_rec;
             self.degraded.store(
                 matches!(object.outcome, plan::object::Outcome::Degraded(_)),
                 Relaxed,

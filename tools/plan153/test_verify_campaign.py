@@ -4573,6 +4573,20 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                     allow_fixture_roots=True,
                 )
 
+            # 6) Confined-root guard refuses reading paths outside allowed roots (e.g. /etc).
+            with self.assertRaisesRegex(vc.ValidationError, "outside allowed directories"):
+                vc.validate_machine_txt("/etc/hosts", "unifi-arm64", schema="current")
+            with self.assertRaisesRegex(vc.ValidationError, "outside allowed directories"):
+                vc._parse_mountinfo_entries("/etc/hosts", "ctx")
+            with self.assertRaisesRegex(vc.ValidationError, "outside allowed directories"):
+                vc._read_text_safe(Path("/etc/hosts"), "sysfs", "ctx")
+            with self.assertRaisesRegex(vc.ValidationError, "outside allowed directories"):
+                vc._read_ext_superblock_bytes(Path("/etc/hosts"), "ext4", "ctx")
+            with self.assertRaisesRegex(vc.ValidationError, "outside allowed directories"):
+                vc._open_confined_fd_raw(
+                    "/etc", vc._campaign_allowed_roots(), os.O_RDONLY | os.O_DIRECTORY, "target", "ctx"
+                )
+
 
 class RunnerEndToEndTests(unittest.TestCase):
     def _stage_unifi_stubs(

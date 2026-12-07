@@ -39,6 +39,7 @@ import stat
 import statistics
 import struct
 import sys
+import tempfile
 import uuid
 from pathlib import Path
 
@@ -62,6 +63,19 @@ SYS_FS_BTRFS_DEFAULT = "/sys/fs/btrfs"
 MOUNTINFO_DEFAULT = "/proc/self/mountinfo"
 BTRFS_MEMBERS_PREFIX = "btrfs_members:"
 ARM_COLD_PROBE_FILENAME = "arm_cold_probe.json"
+ALLOWED_CAMPAIGN_FIXED_ROOTS = (
+    "/tmp",
+    "/var/tmp",
+    "/data",
+    "/volume1",
+    "/mnt",
+    "/srv",
+    "/opt",
+    "/home",
+    "/root",
+    "/run",
+    "/workspace",
+)
 
 # Supported physical block filesystems with complete filesystem-specific physical-write evidence:
 # - ext2/ext3/ext4: verified via on-disk superblock (offset 1024, magic 0xEF53) proving no
@@ -317,15 +331,91 @@ def _resolve_contained_path(base_dir, rel_path, label, context):
     return resolved_target
 
 
-def _read_campaign_text_file(path, label, context, *, base_dir=None):
-    """Read a campaign artifact or metadata file after canonical path and regular-file checks."""
-    resolved = _validate_path_input(path, label, context)
-    if base_dir is not None:
-        resolved_base = _validate_path_input(base_dir, "stage directory", context)
-        if not resolved.is_relative_to(resolved_base):
-            raise ValidationError(f"{context}: {label} escapes stage directory")
+def _campaign_allowed_roots():
+    """Return untainted canonical roots allowed for campaign files and offline fixtures."""
+    roots = [
+        Path.cwd().resolve(),
+        Path(__file__).resolve().parent,
+        Path(tempfile.gettempdir()).resolve(),
+    ]
     try:
-        fd = os.open(resolved, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+        roots.append(Path.home().resolve())
+    except RuntimeError:
+        pass
+    for fixed in ALLOWED_CAMPAIGN_FIXED_ROOTS:
+        roots.append(Path(fixed).resolve())
+    return tuple(roots)
+
+
+def _sysfs_allowed_roots():
+    """Return untainted canonical roots allowed for live sysfs or offline fixture reads."""
+    return (Path("/sys").resolve(), *_campaign_allowed_roots())
+
+
+def _dev_allowed_roots():
+    """Return untainted canonical roots allowed for live /dev or offline fixture superblock reads."""
+    return (Path(DEV_ROOT_DEFAULT).resolve(), *_campaign_allowed_roots())
+
+
+def _coerce_abs_path(path, label, context):
+    if not isinstance(path, (str, os.PathLike)):
+        raise ValidationError(f"{context}: invalid {label} path")
+    raw = os.fspath(path)
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+        raise ValidationError(f"{context}: invalid {label} path")
+    p = Path(raw)
+    return p if p.is_absolute() else (Path.cwd() / p)
+
+
+def _check_optional_containment(cand, extra_base, label, context):
+    if extra_base is not None:
+        resolved_base = _validate_path_input(extra_base, "stage directory", context)
+        if not cand.is_relative_to(resolved_base):
+            raise ValidationError(f"{context}: {label} escapes stage directory")
+
+
+def _open_confined_fd_raw(path, roots, flags, label, context, *, extra_base=None):
+    """Resolve `path` against untainted allowed `roots` and open an fd only when confined."""
+    raw_p = _coerce_abs_path(path, label, context)
+    for base in roots:
+        try:
+            cand = (base / raw_p).resolve()
+        except OSError as exc:
+            raise ValidationError(
+                f"{context}: cannot resolve {label} path ({_sanitize_os_error(exc)})"
+            ) from exc
+        if cand.is_relative_to(base):
+            _check_optional_containment(cand, extra_base, label, context)
+            return os.open(cand, flags), cand
+    raise ValidationError(f"{context}: {label} path is outside allowed directories")
+
+
+def _read_confined_bytes_raw(path, roots, label, context):
+    """Resolve `path` against untainted allowed `roots` and read bytes only when confined."""
+    raw_p = _coerce_abs_path(path, label, context)
+    for base in roots:
+        try:
+            cand = (base / raw_p).resolve()
+        except OSError as exc:
+            raise ValidationError(
+                f"{context}: cannot resolve {label} path ({_sanitize_os_error(exc)})"
+            ) from exc
+        if cand.is_relative_to(base):
+            return cand.read_bytes()
+    raise ValidationError(f"{context}: {label} path is outside allowed directories")
+
+
+def _read_campaign_text_file(path, label, context, *, base_dir=None):
+    """Read a campaign artifact or metadata file after root-confinement and regular-file checks."""
+    try:
+        fd, _ = _open_confined_fd_raw(
+            path,
+            _campaign_allowed_roots(),
+            os.O_RDONLY | getattr(os, "O_CLOEXEC", 0),
+            label,
+            context,
+            extra_base=base_dir,
+        )
     except FileNotFoundError as exc:
         raise ValidationError(f"{context}: {label} is missing") from exc
     except OSError as exc:
@@ -905,20 +995,34 @@ def _list_dir_names_safe(path, label, context, *, missing_ok=False):
     return sorted(p.name for p in entries)
 
 
-def _read_text_safe(path, label, context, *, missing_ok=False):
-    """Read a small sysfs text file safely without leaking private host paths or tracebacks."""
-    try:
-        return path.read_text(encoding="utf-8")
-    except UnicodeDecodeError:
+def _handle_sysfs_read_error(exc, label, context, missing_ok):
+    if isinstance(exc, UnicodeDecodeError):
         raise ValidationError(f"{context}: {label} is not valid UTF-8") from None
-    except FileNotFoundError as exc:
+    if isinstance(exc, FileNotFoundError):
         if missing_ok:
             return None
         raise ValidationError(f"{context}: {label} is missing") from exc
-    except OSError as exc:
-        raise ValidationError(
-            f"{context}: cannot read {label} ({_sanitize_os_error(exc)})"
-        ) from exc
+    raise ValidationError(
+        f"{context}: cannot read {label} ({_sanitize_os_error(exc)})"
+    ) from exc
+
+
+def _read_text_safe(path, label, context, *, missing_ok=False):
+    """Read a small sysfs text file safely without leaking private host paths or tracebacks."""
+    raw_p = _coerce_abs_path(path, label, context)
+    for base in _sysfs_allowed_roots():
+        try:
+            cand = (base / raw_p).resolve()
+        except OSError as exc:
+            raise ValidationError(
+                f"{context}: cannot resolve {label} path ({_sanitize_os_error(exc)})"
+            ) from exc
+        if cand.is_relative_to(base):
+            try:
+                return cand.read_text(encoding="utf-8")
+            except (UnicodeDecodeError, OSError) as exc:
+                return _handle_sysfs_read_error(exc, label, context, missing_ok)
+    raise ValidationError(f"{context}: {label} path is outside allowed directories")
 
 
 def _is_positive_ata_driver(drv):
@@ -1484,9 +1588,16 @@ def _parse_mountinfo_line(raw_line, lineno, context):
 
 
 def _parse_mountinfo_entries(mountinfo_path, context):
-    resolved_mi = _validate_path_input(mountinfo_path, "mountinfo", context)
     try:
-        raw = resolved_mi.read_bytes()
+        if (
+            isinstance(mountinfo_path, (str, os.PathLike))
+            and os.fspath(mountinfo_path) == MOUNTINFO_DEFAULT
+        ):
+            raw = Path(MOUNTINFO_DEFAULT).read_bytes()
+        else:
+            raw = _read_confined_bytes_raw(
+                mountinfo_path, _campaign_allowed_roots(), "mountinfo", context
+            )
     except OSError as exc:
         raise ValidationError(
             f"{context}: cannot read mountinfo ({_sanitize_os_error(exc)})"
@@ -1752,8 +1863,17 @@ def _check_fs_uuid_name(fs_uuid, context):
 
 
 def _read_ext_superblock_bytes(dev_path, ft, context, *, expected_rdev=None):
+    fd = -1
     try:
-        with open(dev_path, "rb") as fh:
+        fd, _ = _open_confined_fd_raw(
+            dev_path,
+            _dev_allowed_roots(),
+            os.O_RDONLY | getattr(os, "O_CLOEXEC", 0),
+            f"{ft} superblock",
+            context,
+        )
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
             if expected_rdev is not None:
                 st = os.fstat(fh.fileno())
                 if not stat.S_ISBLK(st.st_mode) or (
@@ -1771,6 +1891,9 @@ def _read_ext_superblock_bytes(dev_path, ft, context, *, expected_rdev=None):
             f"{context}: cannot read {ft} superblock on resolved block device "
             f"({_sanitize_os_error(exc)}); physical-write topology unprovable"
         ) from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
     if len(raw) < EXT_SUPERBLOCK_OFFSET + EXT_SUPERBLOCK_SIZE:
         raise ValidationError(
             f"{context}: truncated {ft} superblock on resolved block device; "
@@ -2614,10 +2737,13 @@ def _bind_live_target_mount(
     fixture_identity,
     ctx,
 ):
-    resolved_target = _validate_path_input(target_path, "target directory", ctx)
     try:
-        target_fd = os.open(
-            resolved_target, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0)
+        target_fd, resolved_target = _open_confined_fd_raw(
+            target_path,
+            _campaign_allowed_roots(),
+            os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0),
+            "target directory",
+            ctx,
         )
     except OSError as exc:
         raise ValidationError(
