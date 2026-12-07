@@ -1629,7 +1629,7 @@ fn zone_in_kind(kind: &str) -> Option<String> {
 /// | hickory's proof error | code |
 /// |---|---|
 /// | `rrsigs are not present` | 10 RRSIGs Missing |
-/// | `no dnskey was found`, `ds record exists, but no dnskey`, `dnskey has no ds` (no DNSKEY matches the parent's DS) | 9 DNSKEY Missing |
+/// | `no dnskey was found`, `ds record exists, but no dnskey`, `dnskey has no ds` (no DNSKEY matches the parent's DS) | 9 DNSKEY Missing, or 7 / 8 when a signature of what failed was expired / not yet valid at its time |
 /// | `not a zone signing key` (the key lacks the Zone Key bit) | 11 No Zone Key Bit Set |
 /// | `ds record should exist` without NSEC/NSEC3 in the answer | 12 NSEC Missing |
 /// | an NSEC proof that fails with no NSEC/NSEC3 in the answer | 12 NSEC Missing |
@@ -1657,12 +1657,14 @@ pub fn ede_for(kind: Option<&str>, nsec_error: bool, had_nsec: bool, sigs: &[Sig
     };
     match kind {
         Some(k) if k.contains("rrsigs are not present") => RRSIGS_MISSING,
+        // Keys that were there but whose signature wasn't valid at its time (a DNSKEY RRset
+        // judged as of an answer's receive time, issue #138) are a signature's timing.
         Some(k)
             if k.contains("no dnskey was found")
                 || k.contains("ds record exists, but no dnskey")
                 || k.contains("dnskey has no ds") =>
         {
-            DNSKEY_MISSING
+            timing().unwrap_or(DNSKEY_MISSING)
         }
         Some(k) if k.contains("not a zone signing key") => NO_ZONE_KEY_BIT,
         Some(k) if k.contains("ds record should exist") => {
@@ -2708,6 +2710,16 @@ mod tests {
         );
         assert_eq!(ede_for(Some("no dnskey was found: a."), false, false, &[]), 9);
         assert_eq!(ede_for(Some("dnskey has no ds: a."), false, false, &[]), 9);
+        // Keys whose signature wasn't valid yet at its time (issue #138).
+        assert_eq!(
+            ede_for(
+                Some("ds record exists, but no dnskey: a."),
+                false,
+                false,
+                &[w(35, 90, 30)]
+            ),
+            8
+        );
         assert_eq!(
             ede_for(
                 Some("not a zone signing key: test. key_tag: 10"),
