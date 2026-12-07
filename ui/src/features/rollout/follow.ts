@@ -26,6 +26,7 @@ export interface FollowEffects {
   builds: string[];
   build_definitions?: Record<string, string>;
   build_revisions?: Record<string, string>;
+  edge_configs?: Record<string, string>;
   edges: string[];
   none: boolean;
 }

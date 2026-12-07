@@ -4691,6 +4691,14 @@ export interface components {
              */
             builds: string[];
             /**
+             * @description For each edge whose rendered configuration object (`config_id`) changes in this write, the
+             *     target `config_id` produced by this write so callers can wait for this exact configuration
+             *     rather than any configuration newer than a cached baseline (empty on bundle-only saves).
+             */
+            edge_configs?: {
+                [key: string]: string;
+            };
+            /**
              * @description Edges whose configuration object changes: now, or once one of `builds` has a new head
              *     (the edge's config names that bundle).
              */

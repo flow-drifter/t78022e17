@@ -394,11 +394,7 @@ fn upsert_state_row(
     if reset || is_new_row {
         tx.execute("DELETE FROM bundle_shards WHERE bundle_id = ?1", [bundle])?;
         tx.execute("DELETE FROM bundle_ip_shards WHERE bundle_id = ?1", [bundle])?;
-        if reset {
-            tx.execute("DELETE FROM tier_dry_runs WHERE bundle_id = ?1", [bundle])?;
-        } else {
-            super::tier::purge_unowned_row(tx, bundle, inc)?;
-        }
+        super::tier::purge_unowned_row(tx, bundle, inc)?;
     }
     if reset {
         tx.execute(
@@ -531,9 +527,7 @@ pub fn record_failure_attempt(
     if reset || is_new_row {
         tx.execute("DELETE FROM bundle_shards WHERE bundle_id = ?1", [bundle])?;
         tx.execute("DELETE FROM bundle_ip_shards WHERE bundle_id = ?1", [bundle])?;
-        if reset {
-            tx.execute("DELETE FROM tier_dry_runs WHERE bundle_id = ?1", [bundle])?;
-        } else if let Some(inc) = current_inc {
+        if let Some(inc) = current_inc {
             super::tier::purge_unowned_row(tx, bundle, inc)?;
         }
     }
@@ -1498,20 +1492,159 @@ mod tests {
             )])
         );
 
-        // Unowned legacy row (`b-legacy`): accepting Build now, saving config, or failing a startup
-        // rebuild conservatively resets `head_id` and shards while preserving `legacy_continuity`
-        // until an owned head commits or the bundle is deleted/recreated.
+        // Unowned legacy rows: test each writer (`accept_build_request`, `record_config_change`,
+        // and `record_failure_attempt`) independently against its own unstamped fixture. Each
+        // first takeover resets `head_id` and shards, preserves live-incarnation-owned
+        // `tier_dry_runs` rows while purging unowned ones, and initializes `legacy_continuity`
+        // so restored pre-upgrade heads stay protected until an owned head commits.
+        let seed_unstamped = |conn: &Connection, id: &str, inc: i64, owned_dry_run: bool| {
+            conn.execute(
+                "INSERT INTO bundles(id, \"purpose\", incarnation) VALUES (?1, 'block', ?2)",
+                params![id, inc],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bundle_builds(bundle_id, definition_hash, head_id, built_at, status, state_json)
+                 VALUES (?1, 'd-same', 'h-legacy', '2026-12-01T00:01:00Z', 'ok', '{}')",
+                [id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bundle_versions(bundle_id, head_id, definition_json)
+                 VALUES (?1, 'h-legacy', '{\"purpose\":\"block\",\"members\":[]}'),
+                        (?1, 'h-held', '{\"purpose\":\"block\",\"members\":[]}')",
+                [id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bundle_shards(bundle_id, part, shard, keys, overlay_bytes) VALUES (?1, 'hot', 0, 5, 128)",
+                [id],
+            )
+            .unwrap();
+            let detail = if owned_dry_run {
+                format!("{{\"incarnation\":{inc},\"proposal_seq\":0}}")
+            } else {
+                "{}".into()
+            };
+            conn.execute(
+                "INSERT INTO tier_dry_runs(bundle_id, proposed_json, status, detail_json)
+                 VALUES (?1, '{\"cold\":[]}', 'ok', ?2)",
+                params![id, detail],
+            )
+            .unwrap();
+        };
+        let dry_run_exists = |conn: &Connection, id: &str| -> bool {
+            conn.query_row("SELECT 1 FROM tier_dry_runs WHERE bundle_id = ?1", [id], |_| {
+                Ok(())
+            })
+            .optional()
+            .unwrap()
+            .is_some()
+        };
+
+        // Case A: `accept_build_request` takes over `b-legacy` with a live-owned `tier_dry_runs` row.
+        conn.execute(
+            "INSERT INTO tier_dry_runs(bundle_id, proposed_json, status, detail_json)
+             VALUES ('b-legacy', '{\"cold\":[]}', 'ok', '{\"incarnation\":160,\"proposal_seq\":0}')",
+            [],
+        )
+        .unwrap();
         {
             let tx = conn.transaction().unwrap();
             assert_eq!(accept_build_request(&tx, "b-legacy").unwrap(), Some((160, 1)));
-            assert_eq!(record_config_change(&tx, "b-legacy").unwrap(), Some((160, 1)));
+            tx.commit().unwrap();
+        }
+        let build_now_row = build_row(&conn, "b-legacy").unwrap().unwrap();
+        assert_eq!(build_now_row.status, "never");
+        assert_eq!(build_now_row.head_id, None);
+        assert_eq!(build_now_row.state.incarnation, Some(160));
+        assert!(build_now_row.state.legacy_continuity);
+        assert!(shard_rows(&conn, "b-legacy").unwrap().is_empty());
+        assert!(
+            dry_run_exists(&conn, "b-legacy"),
+            "accept_build_request takeover must preserve a dry run owned by the live incarnation"
+        );
+        assert_eq!(
+            legacy_continuity_heads(&conn, &legacy_named).unwrap(),
+            BTreeMap::from([(
+                "b-legacy".into(),
+                BTreeSet::from(["h-held".into(), "h-legacy".into()]),
+            )]),
+            "legacy continuity survives Build now takeover"
+        );
+
+        // Case B: `record_config_change` takes over its own unstamped fixture (`b-legacy-cfg`)
+        // while preserving a live-owned dry run and purging an unowned one (`b-legacy-cfg-stale`).
+        seed_unstamped(&conn, "b-legacy-cfg", 162, true);
+        seed_unstamped(&conn, "b-legacy-cfg-stale", 163, false);
+        {
+            let tx = conn.transaction().unwrap();
+            assert_eq!(record_config_change(&tx, "b-legacy-cfg").unwrap(), Some((162, 1)));
+            assert_eq!(
+                record_config_change(&tx, "b-legacy-cfg-stale").unwrap(),
+                Some((163, 1))
+            );
+            tx.commit().unwrap();
+        }
+        let cfg_row = build_row(&conn, "b-legacy-cfg").unwrap().unwrap();
+        assert_eq!(cfg_row.status, "never");
+        assert_eq!(cfg_row.head_id, None);
+        assert_eq!(cfg_row.state.incarnation, Some(162));
+        assert!(cfg_row.state.legacy_continuity);
+        assert!(shard_rows(&conn, "b-legacy-cfg").unwrap().is_empty());
+        assert!(
+            dry_run_exists(&conn, "b-legacy-cfg"),
+            "record_config_change takeover must preserve live-owned dry run"
+        );
+        assert!(
+            !dry_run_exists(&conn, "b-legacy-cfg-stale"),
+            "record_config_change takeover must purge unowned dry run"
+        );
+        assert_eq!(
+            legacy_continuity_heads(
+                &conn,
+                &[
+                    ("b-legacy-cfg".into(), "h-legacy".into()),
+                    ("b-legacy-cfg".into(), "h-held".into()),
+                ]
+            )
+            .unwrap(),
+            BTreeMap::from([(
+                "b-legacy-cfg".into(),
+                BTreeSet::from(["h-held".into(), "h-legacy".into()]),
+            )]),
+            "legacy continuity survives independent config save takeover"
+        );
+
+        // Case C: `record_failure_attempt` takes over its own unstamped fixture (`b-legacy-fail`)
+        // while preserving a live-owned dry run and purging an unowned one (`b-legacy-fail-stale`).
+        seed_unstamped(&conn, "b-legacy-fail", 164, true);
+        seed_unstamped(&conn, "b-legacy-fail-stale", 165, false);
+        {
+            let tx = conn.transaction().unwrap();
             assert!(
                 record_failure_attempt(
                     &tx,
-                    "b-legacy",
+                    "b-legacy-fail",
                     "startup fail",
                     "2026-12-06T00:00:00Z",
-                    Some(160),
+                    Some(164),
+                    Some("d1".into()),
+                    Some("d1".into()),
+                    Some(1),
+                    Some(1),
+                    Some(50),
+                )
+                .unwrap()
+                .is_some()
+            );
+            assert!(
+                record_failure_attempt(
+                    &tx,
+                    "b-legacy-fail-stale",
+                    "startup fail",
+                    "2026-12-06T00:00:00Z",
+                    Some(165),
                     Some("d1".into()),
                     Some("d1".into()),
                     Some(1),
@@ -1523,19 +1656,34 @@ mod tests {
             );
             tx.commit().unwrap();
         }
-        let rec_row = build_row(&conn, "b-legacy").unwrap().unwrap();
-        assert_eq!(rec_row.status, "failed");
-        assert_eq!(rec_row.head_id, None);
-        assert_eq!(rec_row.state.incarnation, Some(160));
-        assert!(rec_row.state.legacy_continuity);
-        assert!(shard_rows(&conn, "b-legacy").unwrap().is_empty());
+        let fail_row = build_row(&conn, "b-legacy-fail").unwrap().unwrap();
+        assert_eq!(fail_row.status, "failed");
+        assert_eq!(fail_row.head_id, None);
+        assert_eq!(fail_row.state.incarnation, Some(164));
+        assert!(fail_row.state.legacy_continuity);
+        assert!(shard_rows(&conn, "b-legacy-fail").unwrap().is_empty());
+        assert!(
+            dry_run_exists(&conn, "b-legacy-fail"),
+            "record_failure_attempt takeover must preserve live-owned dry run"
+        );
+        assert!(
+            !dry_run_exists(&conn, "b-legacy-fail-stale"),
+            "record_failure_attempt takeover must purge unowned dry run"
+        );
         assert_eq!(
-            legacy_continuity_heads(&conn, &legacy_named).unwrap(),
+            legacy_continuity_heads(
+                &conn,
+                &[
+                    ("b-legacy-fail".into(), "h-legacy".into()),
+                    ("b-legacy-fail".into(), "h-held".into()),
+                ]
+            )
+            .unwrap(),
             BTreeMap::from([(
-                "b-legacy".into(),
+                "b-legacy-fail".into(),
                 BTreeSet::from(["h-held".into(), "h-legacy".into()]),
             )]),
-            "legacy continuity survives Build now, config save, and failed startup rebuild"
+            "legacy continuity survives independent failed rebuild takeover"
         );
 
         // Delete sealing clears `legacy_continuity` and stamps the deleting incarnation so a

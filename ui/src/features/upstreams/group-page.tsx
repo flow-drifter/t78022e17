@@ -29,7 +29,7 @@ import { qk, useDeleteEntity, useEntities, useEntity, useSaveEntity, useSettings
 import type { LookupProviderDef, ResolvedView, Settings, UpstreamDef, UpstreamGroupDef } from "@/api/types";
 import { GROUP_STRATEGY, UPSTREAM_PROTOCOL, label, options } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { endFollow, extractEffects, followEffects } from "@/features/rollout/follow";
+import { endFollow, extractEffects, followEffects, type FollowEffects } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { GROUP_LAYERS, isPlain, mergeIntents, presetRefOf, sameJson, storedIntent, type PresetRef } from "@/features/lists/inherit";
 import { ChangePresetDialog, InheritsPanel, PresetParams, RemovePresetDialog, liveFields, paramsProblem, presetOfView, type PresetField, type PresetInfo } from "@/features/lists/live";
@@ -532,19 +532,23 @@ function PresetActions({ presets, v, view, source, members, onPreset, isSet }: {
   );
 }
 
-type SaveGroup = (args: { id?: string; body: Record<string, unknown>; check?: () => Promise<void> }) => Promise<{ entity?: unknown }>;
+type SaveGroup = (args: { id?: string; body: Record<string, unknown>; check?: () => Promise<void> }) => Promise<{ entity?: unknown; effects?: unknown }>;
+type SavedGroup = { entity: UpstreamGroupDef; effects?: FollowEffects };
 
 /** Creates a group from its stored form; what core made of it (its members built), or what was sent. */
-async function createGroup(send: SaveGroup, body: Record<string, unknown>): Promise<UpstreamGroupDef> {
+async function createGroup(send: SaveGroup, body: Record<string, unknown>): Promise<SavedGroup> {
   const outcome = await send({ body });
-  return (outcome.entity as UpstreamGroupDef | null | undefined) ?? body;
+  return {
+    entity: (outcome.entity as UpstreamGroupDef | null | undefined) ?? body,
+    effects: extractEffects(outcome),
+  };
 }
 
 /**
  * Saves a saved group's stored form (#12): core's stored intent is what the save checks, and
  * "Save mine over it" (`overwrite`) merges the draft's fields into what core holds now.
  */
-async function updateGroup(send: SaveGroup, id: string, body: Record<string, unknown>, base: ResolvedView | undefined, overwrite: boolean): Promise<UpstreamGroupDef> {
+async function updateGroup(send: SaveGroup, id: string, body: Record<string, unknown>, base: ResolvedView | undefined, overwrite: boolean): Promise<SavedGroup> {
   let against = base;
   let sent = body;
   if (overwrite) {
@@ -556,8 +560,11 @@ async function updateGroup(send: SaveGroup, id: string, body: Record<string, unk
     const now = await getGroupResolved(id);
     if (!sameJson(storedIntent(now.stored, GROUP_LAYERS), storedIntent(against?.stored, GROUP_LAYERS))) throw new StaleEntity(now.effective);
   };
-  await send({ id, body: sent, check });
-  return body;
+  const outcome = await send({ id, body: sent, check });
+  return {
+    entity: body,
+    effects: extractEffects(outcome),
+  };
 }
 
 /** `list` with `item` taken out if it is in it, put in at the end if not. */
@@ -680,10 +687,10 @@ export function GroupForm({
       const body = bodyOf(v);
       const key = groupFollowKey(v.id);
       const followId = followConfigChange(key, saved ? "Upstream group saved" : "Upstream group created", edges);
-      let entity: UpstreamGroupDef;
+      let savedGroup: SavedGroup;
       try {
-        entity = saved ? await updateGroup(save.mutateAsync, v.id, body, base ?? view, overwrite) : await createGroup(save.mutateAsync, body);
-        followEffects(key, undefined, followId);
+        savedGroup = saved ? await updateGroup(save.mutateAsync, v.id, body, base ?? view, overwrite) : await createGroup(save.mutateAsync, body);
+        followEffects(key, savedGroup.effects, followId);
       } catch (e) {
         endFollow(key, followId);
         throw e;
@@ -691,7 +698,7 @@ export function GroupForm({
       // The group's members are upstreams too: they come and go with its preset and `exclude`.
       await qc.invalidateQueries({ queryKey: qk.config("upstreams") });
       guard.allowNext();
-      onSaved(v.id, entity);
+      onSaved(v.id, savedGroup.entity);
     },
   });
   const v = form.values;

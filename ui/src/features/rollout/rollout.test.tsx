@@ -569,24 +569,36 @@ describe("following a change", () => {
       await user.click(within(table).getByRole("button", { name: "Move lan up" }));
       await waitFor(() => expect(orderStarted).toBe(1), T);
 
-      if (order === "delete-then-order") {
-        await act(async () => finishDelete());
-        // Wait for the post-delete `useDeleteEntity` invalidation & refetch removing `tablet` from the table.
-        await waitFor(() => expect(within(table).queryByText("tablet")).toBeNull(), T);
+      const { result: deletionFollow, unmount: unmountFollow } = renderHook(() => useFollow("clients:list"));
+      try {
+        if (order === "delete-then-order") {
+          await act(async () => finishDelete());
+          // Wait for both the post-delete table refetch removing `tablet` AND `followEffects`
+          // clearing `pendingWrite` on the deletion follow before releasing the failing order request.
+          await waitFor(() => {
+            expect(within(table).queryByText("tablet")).toBeNull();
+            expect(deletionFollow.current).toMatchObject({ what: "Client entry tablet deleted", pendingWrite: false });
+          }, T);
+          const region = await screen.findByRole("region", { name: "The client list's way to the edges" }, T);
+          expect(region).toHaveTextContent("Client entry tablet deleted");
+          await act(async () => finishOrder());
+          expect(await screen.findByText(/order failed 503/i, undefined, T)).toBeInTheDocument();
+        } else {
+          await act(async () => finishOrder());
+          expect(await screen.findByText(/order failed 503/i, undefined, T)).toBeInTheDocument();
+          await act(async () => finishDelete());
+          await waitFor(() => {
+            expect(within(table).queryByText("tablet")).toBeNull();
+            expect(deletionFollow.current).toMatchObject({ what: "Client entry tablet deleted", pendingWrite: false });
+          }, T);
+        }
+
         const region = await screen.findByRole("region", { name: "The client list's way to the edges" }, T);
         expect(region).toHaveTextContent("Client entry tablet deleted");
-        await act(async () => finishOrder());
-        expect(await screen.findByText(/order failed 503/i, undefined, T)).toBeInTheDocument();
-      } else {
-        await act(async () => finishOrder());
-        expect(await screen.findByText(/order failed 503/i, undefined, T)).toBeInTheDocument();
-        await act(async () => finishDelete());
-        await waitFor(() => expect(within(table).queryByText("tablet")).toBeNull(), T);
+      } finally {
+        unmountFollow();
+        unmount();
       }
-
-      const region = await screen.findByRole("region", { name: "The client list's way to the edges" }, T);
-      expect(region).toHaveTextContent("Client entry tablet deleted");
-      unmount();
     }
   });
 

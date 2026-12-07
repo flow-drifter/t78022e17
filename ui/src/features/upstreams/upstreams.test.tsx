@@ -3,14 +3,14 @@
 // what applies to the protocol; deletes that say what still uses the object instead of asking and
 // then failing. Against core's captured answers, with a little state of its own.
 import { afterEach, describe, expect, it } from "vitest";
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { act, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import fixtures from "@/test/fixtures/core.json";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { netCore } from "@/test/net-core";
 import { SYSTEM_GROUP } from "@/test/net-model";
 import { renderApp } from "@/test/render";
-import { clearFollows } from "@/features/rollout/follow";
+import { clearFollows, useFollow } from "@/features/rollout/follow";
 import { crosscheckConflicts, encryptedGroupProblem, forwardingGroupProblem, forwardingUpstreams, groupTransport, groupUsers, listenerUsers, lookupGroupProblem, upstreamUsers, zoneUsers } from "@/features/network/references";
 import { isIpAddress, isUnspecified, joinBind, nameInZones, parsePort, splitBind } from "@/features/network/addresses";
 import type { EdgeView, ListenerDef, ProfileDef, UpstreamDef } from "@/api/types";
@@ -727,6 +727,38 @@ describe("a Network object changed elsewhere under an edit", () => {
     await waitFor(() => expect(mutations(c.calls)).toHaveLength(1), T);
     expect(mutations(c.calls)[0]!.body).toMatchObject({ name: "Theirs two" });
     expect(form.querySelector("[data-slot=form-conflict]")).toBeNull();
+  });
+
+  it("attaches saved upstream group effects so effects.none settles the rollout", async () => {
+    const user = userEvent.setup();
+    const noneEffects = { builds: [], edges: [], none: true };
+    core([
+      {
+        method: "PUT",
+        path: "/upstream-groups/quad9",
+        body: (c: Call) => ({ id: "quad9", entity: c.body, warnings: [], effects: noneEffects }),
+      },
+    ]);
+    const { result: groupFollow, unmount: unmountFollow } = renderHook(() => useFollow("upstream-group:quad9"));
+    const { unmount } = renderApp("/upstream-groups/quad9");
+    try {
+      const form = await screen.findByRole("form", { name: "Edit upstream group" }, T);
+      await user.clear(within(form).getByLabelText("Name"));
+      await user.type(within(form).getByLabelText("Name"), "Quad9 Renamed");
+      await user.click(within(form).getByRole("button", { name: "Save upstream group" }));
+      await waitFor(
+        () =>
+          expect(groupFollow.current).toMatchObject({
+            what: "Upstream group saved",
+            pendingWrite: false,
+            effects: noneEffects,
+          }),
+        T,
+      );
+    } finally {
+      unmountFollow();
+      unmount();
+    }
   });
 });
 

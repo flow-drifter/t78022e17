@@ -112,8 +112,12 @@ export function followConfigChange(key: string, what: string, before: EdgeStatus
   return startFollow(key, { what, baseline: configBaseline(before), pendingWrite: true, ...extra });
 }
 
-/** Whether the configuration core names for an edge now is newer than the followed save. */
+/** Whether the configuration core names for an edge now matches or supersedes the followed save. */
 function isNewConfig(follow: Follow, edge: string, item: RolloutItem): boolean {
+  // When core reported the exact configuration id produced by this save, confirm that exact id
+  // so a pre-existing newer config (e.g. baseline A, live B, saved C) is never accepted for C.
+  const targetConfig = follow.effects?.edge_configs?.[edge];
+  if (targetConfig) return item.published === targetConfig;
   // Known before the save: any other configuration is the new one. Not read by then (the save
   // came before the rollout did): a configuration published after the save is.
   if (follow.baseline?.has(edge)) return follow.baseline.get(edge) !== item.published;

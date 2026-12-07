@@ -3857,19 +3857,63 @@ async fn review_regressions_upgrade_continuity_dropped_build_now_and_retry_owner
             .get("b-cont"),
         Some(&h_cont_v1)
     );
-    // Produce a newer version `h_cont_v2` while keeping `h_cont_v1` in `bundle_versions`, then
-    // simulate `e1` still holding older budget-held `h_cont_v1` while `bundle_builds.head_id` is
-    // `h_cont_v2` (and `$.incarnation` is absent as in a pre-upgrade DB).
+    // Produce a newer version `h_cont_v2` whose stats exceed the edge's budget (inflated
+    // atomically inside its commit tx via trigger, matching the repo's budget-hold tests) so `e1`
+    // stays genuinely budget-held on its valid content-addressed manifest naming `h_cont_v1` while
+    // `bundle_builds.head_id` advances to `h_cont_v2`.
+    let inflate_sql = format!(
+        "CREATE TRIGGER inflate_cont_v2 AFTER INSERT ON bundle_versions
+         WHEN NEW.bundle_id = 'b-cont' AND NEW.head_id != '{h_cont_v1}'
+         BEGIN UPDATE bundle_versions SET stats_json = json_set(stats_json, '$.edge_mem_bytes', 1073741824)
+           WHERE bundle_id = NEW.bundle_id AND head_id = NEW.head_id; END"
+    );
+    c.state
+        .db
+        .write(move |db| {
+            db.execute(&inflate_sql, [])?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
     save(&c, "f", "||ads.example^\n||trackers.example^\n").await;
     idle(&c).await;
     let h_cont_v2 = build(&c, "b-cont").await.expect("b-cont v2 head");
     assert_ne!(h_cont_v1, h_cont_v2);
-    // `e1` still holds the older pre-upgrade head `h_cont_v1` while `bundle_builds.head_id` is
-    // the newer `h_cont_v2` (and `$.incarnation` is stripped as in a pre-upgrade DB): rendering
-    // must keep `e1` on its budget-held `h_cont_v1` while keeping newly added `e2` isolated.
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    // Before stripping `$.incarnation`, verify `e1` is genuinely budget-held on `h_cont_v1` while
+    // `bundle_builds.head_id` already names the newer `h_cont_v2`.
+    assert_eq!(
+        c.state
+            .edges
+            .publisher
+            .current(&edge.id)
+            .unwrap()
+            .manifest
+            .bundles
+            .get("b-cont"),
+        Some(&h_cont_v1),
+        "e1 must stay budget-held on h_cont_v1 before simulating upgrade"
+    );
+    let pre_upgrade_head: Option<String> = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT head_id FROM bundle_builds WHERE bundle_id = 'b-cont'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(pre_upgrade_head.as_deref(), Some(h_cont_v2.as_str()));
+
+    // Strip `$.incarnation` to simulate a pre-upgrade DB: rendering must keep `e1` on its
+    // budget-held `h_cont_v1` while keeping newly added `e2` isolated.
     c.state
         .db
         .write(|db| {
+            db.execute("DROP TRIGGER inflate_cont_v2", [])?;
             db.execute(
                 "UPDATE bundle_builds SET state_json = json_remove(state_json, '$.incarnation') WHERE bundle_id = 'b-cont'",
                 [],
@@ -3905,36 +3949,17 @@ async fn review_regressions_upgrade_continuity_dropped_build_now_and_retry_owner
         "newly added edge must not receive an unstamped pre-upgrade head"
     );
 
-    // Budget-held older head (`h_cont_v1` != `bundle_builds.head_id = h_cont_v2`): update `e1`'s
-    // latest persisted manifest to name `h_cont_v1`, restore via full restart with the startup
-    // rebuild failing once (clearing `head_id` to NULL via `record_failure_attempt` + `accept_build_request`
-    // + `record_config_change`), and verify `e1` NEVER drops `h_cont_v1` across renders until an
-    // owned head commits!
+    // Budget-held older head (`h_cont_v1` != `bundle_builds.head_id = h_cont_v2`): `e1`'s latest
+    // persisted manifest already validly names `h_cont_v1` with matching `manifest_id`. Simulate
+    // Build now + config save + failed startup rebuild taking over the unstamped row (`head_id`
+    // cleared to NULL while `legacy_continuity` stays true), then restart and verify `e1` NEVER
+    // drops `h_cont_v1` across renders until an owned head commits.
     let e1_id = edge.id.clone();
     c.state
         .db
         .write({
-            let e1 = e1_id.clone();
-            let v1 = h_cont_v1.clone();
             let v2 = h_cont_v2.clone();
             move |db| {
-                // Keep `h_cont_v1` named on `e1`'s latest stored manifest (budget-held pre-upgrade state).
-                let latest_seq: i64 = db.query_row(
-                    "SELECT MAX(pub_seq) FROM edge_manifests WHERE edge_id = ?1",
-                    [&e1],
-                    |r| r.get(0),
-                )?;
-                let body: String = db.query_row(
-                    "SELECT body_json FROM edge_manifests WHERE edge_id = ?1 AND pub_seq = ?2",
-                    rusqlite::params![&e1, latest_seq],
-                    |r| r.get(0),
-                )?;
-                let mut v: serde_json::Value = serde_json::from_str(&body)?;
-                v["bundles"]["b-cont"] = json!(v1);
-                db.execute(
-                    "UPDATE edge_manifests SET body_json = ?1 WHERE edge_id = ?2 AND pub_seq = ?3",
-                    rusqlite::params![v.to_string(), &e1, latest_seq],
-                )?;
                 // Verify `bundle_builds.head_id` is still the newer `h_cont_v2` (unstamped).
                 let cur_head: Option<String> = db.query_row(
                     "SELECT head_id FROM bundle_builds WHERE bundle_id = 'b-cont'",
@@ -4034,6 +4059,65 @@ async fn review_regressions_upgrade_continuity_dropped_build_now_and_retry_owner
             "post-upgrade manifest #{idx} must never drop restored/budget-held b-cont across failed rebuild: {v}"
         );
     }
+
+    // Verify `Effects::edge_configs` distinguishes bundle-only saves from edge-config changes:
+    // - A bundle-only save (`max_shard_keys`) lists consuming edges in `effects.edges` (bundle head
+    //   rollout) while omitting `effects.edge_configs` because `config_id` is unchanged.
+    // - An edge-config save (`PUT /profiles/p-cont`) populates `effects.edge_configs[e1]` with the
+    //   exact newly rendered `config_id`.
+    let bundle_only_res = ui(&c, Method::PUT, "/bundles/b-cont")
+        .json(&json!({
+            "id": "b-cont",
+            "name": "Continuity",
+            "max_shard_keys": 500_000,
+            "feeds": [{"feed": "f"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(bundle_only_res.status().is_success());
+    let bundle_only_body: serde_json::Value = bundle_only_res.json().await.unwrap();
+    assert!(
+        bundle_only_body["effects"]["builds"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("b-cont"))),
+        "bundle-only save must include b-cont in builds: {bundle_only_body}"
+    );
+    assert!(
+        bundle_only_body["effects"]["edges"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(e1_id.as_str()))),
+        "bundle-only save must list consuming edge in effects.edges: {bundle_only_body}"
+    );
+    assert!(
+        bundle_only_body["effects"].get("edge_configs").is_none(),
+        "bundle-only save must omit edge_configs when config_id does not change: {bundle_only_body}"
+    );
+    idle(&c).await;
+
+    let edge_cfg_res = ui(&c, Method::PUT, "/profiles/p-cont")
+        .json(&json!({"id": "p-cont", "name": "ContProfile", "block": []}))
+        .send()
+        .await
+        .unwrap();
+    assert!(edge_cfg_res.status().is_success());
+    let edge_cfg_body: serde_json::Value = edge_cfg_res.json().await.unwrap();
+    let target_cfg_id = edge_cfg_body["effects"]["edge_configs"][&e1_id]
+        .as_str()
+        .expect("edge-config save must report exact target config_id for e1");
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    assert_eq!(
+        c.state
+            .edges
+            .publisher
+            .current(&e1_id)
+            .unwrap()
+            .manifest
+            .config
+            .as_str(),
+        target_cfg_id,
+        "effects.edge_configs[e1] must match the exact rendered config_id"
+    );
 
     // 2. Dropped HTTP `POST /bundles/b-ref/build` on a non-edge bundle still dispatches once its
     //    queued SQLite acceptance commits.
@@ -4387,6 +4471,58 @@ async fn review_regressions_all_hot_dry_run_preset_attach_and_legacy_alert_purpo
         .await
         .unwrap();
     assert_eq!(eff_hot.def_hash, spec_hot.def_hash);
+
+    // Complete the all-hot dry run (`proposed = all-hot`, `released = NULL`), then bounce
+    // A (all-hot) -> B (cold) -> A (all-hot) before B registers: the older-sequence row has the
+    // same `proposed_json` as A, yet `dry_runs_due` must still schedule a fresh dry run so bundle
+    // detail does not stay stuck hiding the stale report.
+    let hot_run = picket_core::compiler::tier::dry_run(&cx, &spec_hot, jiff::Timestamp::now())
+        .await
+        .unwrap();
+    assert_eq!(hot_run.status, "done", "all-hot dry run finished");
+    put_entity(
+        &c,
+        "bundles",
+        "b-pending-cold",
+        json!({"id": "b-pending-cold", "name": "PendingCold", "feeds": [{"feed": "f", "tier": "cold"}]}),
+    )
+    .await;
+    put_entity(
+        &c,
+        "bundles",
+        "b-pending-cold",
+        json!({"id": "b-pending-cold", "name": "PendingCold", "feeds": [{"feed": "f", "tier": "hot"}]}),
+    )
+    .await;
+    settled(&c).await;
+    let due_after_bounce: Vec<String> = picket_core::compiler::tier::dry_runs_due(&cx)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    assert!(
+        due_after_bounce.iter().any(|id| id == "b-pending-cold"),
+        "A (all-hot) -> B (cold) -> A (all-hot) bounce must stay due for a fresh dry run: {due_after_bounce:?}"
+    );
+    assert!(
+        !due_after_bounce.iter().any(|id| id == "b-always-hot"),
+        "always-hot bundle with no dry-run row must stay skipped: {due_after_bounce:?}"
+    );
+    let (_, st_hidden) = get(&c, "/bundles/b-pending-cold/status").await;
+    assert!(
+        st_hidden["dry_run"].is_null(),
+        "stale older-sequence dry run stays hidden until replaced: {st_hidden}"
+    );
+    let refreshed_run = picket_core::compiler::tier::dry_run(&cx, &spec_hot, jiff::Timestamp::now())
+        .await
+        .unwrap();
+    assert_eq!(refreshed_run.status, "done");
+    let (_, st_refreshed) = get(&c, "/bundles/b-pending-cold/status").await;
+    assert_eq!(
+        st_refreshed["dry_run"]["status"], "done",
+        "fresh dry run restores visible report after A -> B -> A bounce: {st_refreshed}"
+    );
 
     // 2. Preset save attaching an EXISTING feed to `b-preset` computes build delta/revision AND
     //    advances `tier_proposal_seq` in the same transaction.

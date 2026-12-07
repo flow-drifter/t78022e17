@@ -890,9 +890,7 @@ async fn dry_runs_due_with_incarnation(cx: &BuildCx) -> Result<Vec<(Spec, Target
                 let is_due = match existing {
                     Some(row) => match classify_with_build(live_inc, build, row.detail.as_deref()) {
                         RowOwnership::CurrentProposal(_) => row.proposed != p || row.status == "running",
-                        RowOwnership::SameIncarnationOlderProposal => {
-                            spec.cold_capable() || released_cold(row.released.as_deref()) || row.proposed != p
-                        }
+                        RowOwnership::SameIncarnationOlderProposal => true,
                         RowOwnership::Unowned => spec.cold_capable(),
                     },
                     None => spec.cold_capable(),

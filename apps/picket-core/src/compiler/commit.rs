@@ -363,9 +363,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
             let existed = existing.is_some();
             let mut cur_state = existing.unwrap_or_default();
             let reset = store::reset_if_stale_incarnation(&mut cur_state, incarnation, existed);
-            if reset {
-                tx.execute("DELETE FROM tier_dry_runs WHERE bundle_id = ?1", [&b])?;
-            } else if !existed {
+            if reset || !existed {
                 super::tier::purge_unowned_row(tx, &b, incarnation)?;
             }
             let mut next_state = st.clone();

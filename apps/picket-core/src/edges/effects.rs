@@ -75,6 +75,7 @@ pub async fn of_with_builds(
     // ends the holds it no longer needs when it renders the committed one).
     let shared = crate::edges::publish::SharedInputs::peek(state, after).await?;
     let mut edges = Vec::new();
+    let mut edge_configs = BTreeMap::new();
     for (id, def) in &after.edges {
         let st = state.edges.publisher.edge_state(state, def, &shared).await?;
         let Ok(new) = crate::edges::render(after, id, &st) else {
@@ -88,6 +89,7 @@ pub async fn of_with_builds(
         let names_built = builds
             .iter()
             .any(|b| new.manifest.bundles.contains_key(b) || new.missing_heads.contains(b));
+        let config_changed = old.as_ref().is_none_or(|o| o.config_id != new.config_id);
         // The manifest names the config, its targets and requests; the secrets it needs too.
         if old
             .as_ref()
@@ -96,12 +98,16 @@ pub async fn of_with_builds(
         {
             edges.push(id.clone());
         }
+        if config_changed {
+            edge_configs.insert(id.clone(), new.config_id);
+        }
     }
     let none = builds.is_empty() && edges.is_empty();
     Ok(Effects {
         builds,
         build_definitions,
         build_revisions: BTreeMap::new(),
+        edge_configs,
         edges,
         none,
     })

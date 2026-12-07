@@ -160,6 +160,11 @@ pub struct Effects {
     /// observed this save rather than a prior attempt of a reusable definition hash.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub build_revisions: BTreeMap<String, String>,
+    /// For each edge whose rendered configuration object (`config_id`) changes in this write, the
+    /// target `config_id` produced by this write so callers can wait for this exact configuration
+    /// rather than any configuration newer than a cached baseline (empty on bundle-only saves).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub edge_configs: BTreeMap<String, String>,
     /// Edges whose configuration object changes: now, or once one of `builds` has a new head
     /// (the edge's config names that bundle).
     pub edges: Vec<String>,

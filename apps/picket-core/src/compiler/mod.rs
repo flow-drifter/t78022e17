@@ -144,10 +144,15 @@ struct Inner {
     queued: HashSet<String>,
     requests: HashMap<String, Request>,
     priorities: HashMap<String, Priority>,
-    /// `(owning_incarnation, due_at)`: deadlines stay scoped to the incarnation that failed so an
-    /// older incarnation's retirement never deletes a live replacement's retry timer.
-    retry_at: HashMap<String, (Option<i64>, tokio::time::Instant)>,
-    retry_work: HashMap<String, RetryWork>,
+    /// Monotonic counter incremented on every [`Compiler::schedule_retry_work`] call so post-commit
+    /// retirement cleanup never drops unowned retries created after the retirement committed.
+    retry_gen: u64,
+    /// `(owning_incarnation, retry_seq, due_at)`: deadlines stay scoped to the incarnation that
+    /// failed and the generation at which they were scheduled.
+    retry_at: HashMap<String, (Option<i64>, u64, tokio::time::Instant)>,
+    /// `(unidentified_seq, work)`: carried retry maintenance work together with the latest
+    /// generation at which `unidentified` work was recorded.
+    retry_work: HashMap<String, (u64, RetryWork)>,
 }
 
 /// How a build ended, as [`Compiler::events`] reports it. Sent once its result is in core.db and
@@ -587,8 +592,11 @@ impl Compiler {
                 queued: sorted(&mut g.queued.iter()),
                 requested: sorted(&mut g.requests.keys()),
                 retrying: {
-                    let mut v: Vec<(String, tokio::time::Instant)> =
-                        g.retry_at.iter().map(|(b, (_, at))| (b.clone(), *at)).collect();
+                    let mut v: Vec<(String, tokio::time::Instant)> = g
+                        .retry_at
+                        .iter()
+                        .map(|(b, (_, _, at))| (b.clone(), *at))
+                        .collect();
                     v.sort();
                     v
                 },
@@ -795,7 +803,7 @@ impl Compiler {
             .map(|mut g| {
                 g.priorities.remove(bundle);
                 let req = g.requests.remove(bundle).unwrap_or_default();
-                let retry = g.retry_work.remove(bundle).unwrap_or_default();
+                let retry = g.retry_work.remove(bundle).map(|(_, w)| w).unwrap_or_default();
                 (req, retry)
             })
             .unwrap_or_default()
@@ -813,6 +821,10 @@ impl Compiler {
         None
     }
 
+    fn retry_gen(&self) -> u64 {
+        self.inner.lock().map(|g| g.retry_gen).unwrap_or(0)
+    }
+
     pub(crate) fn schedule_retry_work(
         &self,
         bundle: &str,
@@ -821,21 +833,28 @@ impl Compiler {
         work: RetryWork,
     ) {
         if let Ok(mut g) = self.inner.lock() {
+            g.retry_gen = g.retry_gen.saturating_add(1);
+            let retry_seq = g.retry_gen;
             g.retry_at
-                .insert(bundle.to_string(), (owner_inc, now + RETRY_AFTER));
+                .insert(bundle.to_string(), (owner_inc, retry_seq, now + RETRY_AFTER));
             if !work.is_empty() {
-                g.retry_work
+                let has_unidentified = work.unidentified.is_some();
+                let entry = g
+                    .retry_work
                     .entry(bundle.to_string())
-                    .or_default()
-                    .merge_from(work);
+                    .or_insert_with(|| (0, RetryWork::default()));
+                entry.1.merge_from(work);
+                if has_unidentified {
+                    entry.0 = retry_seq;
+                }
             }
         }
         self.touch();
     }
 
     /// Drops any retry timer and carried retry maintenance flags owned by a retired bundle
-    /// incarnation without discarding queued requests or retry timers owned by a newly recreated
-    /// bundle with the same id.
+    /// incarnation without discarding queued requests, retry timers owned by a newly recreated
+    /// bundle with the same id, or unidentified retries recorded after the retirement committed.
     fn clear_retired(&self, bundle: &str, scope: ClearScope) {
         let Ok(mut g) = self.inner.lock() else { return };
         if scope == ClearScope::All {
@@ -843,23 +862,27 @@ impl Compiler {
             g.retry_at.remove(bundle);
             return;
         }
-        let target = match scope {
-            ClearScope::Incarnation(old_inc) => Some(old_inc),
-            ClearScope::UnownedOnly | ClearScope::All => None,
+        let (target, max_unowned_seq) = match scope {
+            ClearScope::Incarnation { inc, max_unowned_seq } => (Some(inc), max_unowned_seq),
+            ClearScope::UnownedBefore(cut) => (None, Some(cut)),
+            ClearScope::All => (None, None),
         };
-        if let Some(w) = g.retry_work.get_mut(bundle) {
+        if let Some((unidentified_seq, w)) = g.retry_work.get_mut(bundle) {
             if target.is_some() && w.owned.as_ref().is_some_and(|(id, _)| Some(*id) == target) {
                 w.owned = None;
             }
-            w.unidentified = None;
+            if max_unowned_seq.is_some_and(|cut| *unidentified_seq <= cut) {
+                w.unidentified = None;
+                *unidentified_seq = 0;
+            }
             if w.is_empty() {
                 g.retry_work.remove(bundle);
             }
         }
-        let remove_timer = g
-            .retry_at
-            .get(bundle)
-            .is_some_and(|(owner, _)| owner.is_none() || (target.is_some() && *owner == target));
+        let remove_timer = g.retry_at.get(bundle).is_some_and(|(owner, retry_seq, _)| {
+            (owner.is_none() && max_unowned_seq.is_some_and(|cut| *retry_seq <= cut))
+                || (target.is_some() && *owner == target)
+        });
         if remove_timer {
             g.retry_at.remove(bundle);
         }
@@ -1098,8 +1121,8 @@ pub async fn retire(cx: &BuildCx, bundle: &str) -> anyhow::Result<()> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ClearScope {
     All,
-    Incarnation(i64),
-    UnownedOnly,
+    Incarnation { inc: i64, max_unowned_seq: Option<u64> },
+    UnownedBefore(u64),
 }
 
 enum RetireMode {
@@ -1110,9 +1133,13 @@ enum RetireMode {
 
 enum RetireOutcome {
     /// Compiled state of the deleted or replaced old incarnation was cleaned up, carrying the
-    /// retired row's incarnation (if known) so post-commit cleanup never cancels a replacement's
-    /// retry timer.
-    Retired(Changes, Option<i64>),
+    /// retired row's incarnation (if known) and whether no live bundle existed at commit time so
+    /// post-commit cleanup never cancels a replacement's retry timer or unidentified carried work.
+    Retired {
+        changes: Changes,
+        retired_inc: Option<i64>,
+        absent_at_commit: bool,
+    },
     /// A replacement incarnation already owns committed state (or the bundle was recreated
     /// before an untargeted `retire` ran): nothing in SQLite or keyset was removed.
     Skipped,
@@ -1178,10 +1205,11 @@ fn retire_in_tx(
         }
     }
     store::clear_work(tx, b)?;
-    Ok(crate::store::publish::Decision::Publish(RetireOutcome::Retired(
-        ch,
+    Ok(crate::store::publish::Decision::Publish(RetireOutcome::Retired {
+        changes: ch,
         retired_inc,
-    )))
+        absent_at_commit: live_inc.is_none(),
+    }))
 }
 
 async fn retire_inner(cx: &BuildCx, bundle: &str, mode: RetireMode) -> anyhow::Result<()> {
@@ -1192,23 +1220,27 @@ async fn retire_inner(cx: &BuildCx, bundle: &str, mode: RetireMode) -> anyhow::R
     let b = bundle.to_string();
     let alerts = cx.alerts.clone();
     let keys = cx.keys.clone();
+    let compiler = Arc::clone(&cx.compiler);
     let retiring_inc = match mode {
         RetireMode::Incarnation(inc) => Some(inc),
         RetireMode::Force | RetireMode::IfDeleted => None,
     };
     let force = matches!(mode, RetireMode::Force);
     let lock = Arc::clone(&cx.lock);
-    let outcome = cx
+    let (outcome, commit_retry_seq) = cx
         .db
         .write(move |c| {
             let _held = &lock;
             let published = crate::store::publish::publish(c, Vec::new(), |tx, swaps| {
                 retire_in_tx(tx, swaps, &alerts, &keys, &b, retiring_inc, force)
             })?;
-            if let RetireOutcome::Retired(ref ch, _) = published.value {
-                alerts.committed(ch);
+            if let RetireOutcome::Retired { ref changes, .. } = published.value {
+                alerts.committed(changes);
             }
-            Ok::<_, anyhow::Error>(published.value)
+            // Snapshot the retry generation while still holding the SQLite writer lock so no
+            // recreated replacement bundle can exist or fail a build before this boundary.
+            let cutoff = compiler.retry_gen();
+            Ok::<_, anyhow::Error>((published.value, cutoff))
         })
         .await?;
     #[cfg(feature = "testkit")]
@@ -1218,20 +1250,33 @@ async fn retire_inner(cx: &BuildCx, bundle: &str, mode: RetireMode) -> anyhow::R
     match outcome {
         RetireOutcome::Skipped => {
             if let Some(inc) = retiring_inc {
-                cx.compiler.clear_retired(bundle, ClearScope::Incarnation(inc));
+                cx.compiler.clear_retired(
+                    bundle,
+                    ClearScope::Incarnation {
+                        inc,
+                        max_unowned_seq: None,
+                    },
+                );
             }
             return Ok(());
         }
-        RetireOutcome::Retired(ch, retired_inc) => {
+        RetireOutcome::Retired {
+            changes: ch,
+            retired_inc,
+            absent_at_commit,
+        } => {
             cx.keys.end_build(bundle);
+            let max_unowned_seq = absent_at_commit.then_some(commit_retry_seq);
             let scope = if force {
-                ClearScope::All
+                Some(ClearScope::All)
             } else if let Some(inc) = retired_inc {
-                ClearScope::Incarnation(inc)
+                Some(ClearScope::Incarnation { inc, max_unowned_seq })
             } else {
-                ClearScope::UnownedOnly
+                max_unowned_seq.map(ClearScope::UnownedBefore)
             };
-            cx.compiler.clear_retired(bundle, scope);
+            if let Some(scope) = scope {
+                cx.compiler.clear_retired(bundle, scope);
+            }
             cx.alerts.announce(ch);
         }
     }
@@ -1531,7 +1576,7 @@ fn spawn_sweep(cx: BuildCx, shutdown: tokio_util::sync::CancellationToken) {
                 let retry: Vec<String> = g
                     .retry_at
                     .iter()
-                    .filter(|(_, (_, at))| *at <= now)
+                    .filter(|(_, (_, _, at))| *at <= now)
                     .map(|(b, _)| b.clone())
                     .collect();
                 for b in &retry {
@@ -1773,18 +1818,71 @@ mod tests {
         let now = tokio::time::Instant::now();
         // Replacement incarnation 200 fails a plain Build now (no RetryWork flags).
         compiler.schedule_retry_work("b", Some(200), now, RetryWork::default());
+        let cut = compiler.retry_gen();
         assert_eq!(compiler.pending().retrying.len(), 1);
         // Old incarnation 100 or an unowned deletion retirement must NOT remove incarnation 200's timer.
-        compiler.clear_retired("b", ClearScope::Incarnation(100));
+        compiler.clear_retired(
+            "b",
+            ClearScope::Incarnation {
+                inc: 100,
+                max_unowned_seq: Some(cut),
+            },
+        );
         assert_eq!(compiler.pending().retrying.len(), 1);
-        compiler.clear_retired("b", ClearScope::UnownedOnly);
+        compiler.clear_retired("b", ClearScope::UnownedBefore(cut));
         assert_eq!(compiler.pending().retrying.len(), 1);
         // Retiring incarnation 200 itself DOES clear its timer.
-        compiler.clear_retired("b", ClearScope::Incarnation(200));
+        compiler.clear_retired(
+            "b",
+            ClearScope::Incarnation {
+                inc: 200,
+                max_unowned_seq: None,
+            },
+        );
         assert!(compiler.pending().retrying.is_empty());
-        // Unowned timer is cleared by `UnownedOnly` and `All`.
-        compiler.schedule_retry_work("b", None, now, RetryWork::default());
-        compiler.clear_retired("b", ClearScope::UnownedOnly);
+
+        // Pre-commit unidentified retry is cleared, while a post-commit unidentified retry
+        // (e.g. a recreated replacement whose first Build now failed before reading incarnation)
+        // survives when the paused old retirement finishes cleanup.
+        let mut pre_work = RetryWork::default();
+        pre_work.merge_unidentified(Request {
+            force: true,
+            ..Request::default()
+        });
+        compiler.schedule_retry_work("b", None, now, pre_work);
+        let commit_cut = compiler.retry_gen();
+
+        // Post-commit replacement fails before reading its incarnation, scheduling an unowned
+        // retry and carrying unidentified force work after `commit_cut`.
+        let mut post_work = RetryWork::default();
+        post_work.merge_unidentified(Request {
+            force: true,
+            rerank: true,
+            ..Request::default()
+        });
+        compiler.schedule_retry_work("b", None, now, post_work);
+
+        compiler.clear_retired(
+            "b",
+            ClearScope::Incarnation {
+                inc: 100,
+                max_unowned_seq: Some(commit_cut),
+            },
+        );
+        assert_eq!(
+            compiler.pending().retrying.len(),
+            1,
+            "post-commit unidentified retry deadline must survive old retirement cleanup"
+        );
+        let (_, carried) = compiler.take_request_with_retry("b");
+        assert!(
+            carried.unidentified.as_ref().is_some_and(|r| r.force && r.rerank),
+            "post-commit unidentified carried work must survive old retirement cleanup"
+        );
+
+        // An unowned timer recorded at or before the commit boundary IS cleared.
+        let cut_after = compiler.retry_gen();
+        compiler.clear_retired("b", ClearScope::UnownedBefore(cut_after));
         assert!(compiler.pending().retrying.is_empty());
     }
 }

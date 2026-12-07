@@ -4797,6 +4797,13 @@
             },
             "type": "array"
           },
+          "edge_configs": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "For each edge whose rendered configuration object (`config_id`) changes in this write, the\ntarget `config_id` produced by this write so callers can wait for this exact configuration\nrather than any configuration newer than a cached baseline (empty on bundle-only saves).",
+            "type": "object"
+          },
           "edges": {
             "description": "Edges whose configuration object changes: now, or once one of `builds` has a new head\n(the edge's config names that bundle).",
             "items": {

@@ -516,7 +516,7 @@ function isBundleDeliveryDone(
   if (!expectsBuild) return edgeConfigSettled;
   if (builtState === "failed") return true;
   if (builtState !== "done") return false;
-  if (!delivered) return true;
+  if (!delivered) return edgeConfigSettled;
   if (total === 0) return edgeConfigSettled;
   return publishedTo === total && rolloutSettled(edges) && edgeConfigSettled;
 }
@@ -558,10 +558,14 @@ function computeDeliveryView(opts: {
   const publishedTo = Object.values(d.edges).filter((h) => Boolean(d.head) && h.published === d.head).length;
   const expectsBuild = follow?.effects ? follow.effects.builds.includes(id) : true;
   const effectEdges = follow?.effects?.edges ?? [];
+  // Bundle-only saves list consuming edges in `effects.edges` for bundle-head delivery without
+  // changing `config_id` (`effects.edge_configs` omits them); only require edge-config settlement
+  // on build saves for edges whose rendered configuration object actually changed.
+  const configEffectEdges = expectsBuild ? Object.keys(follow?.effects?.edge_configs ?? {}) : effectEdges;
   const edgeOnlyFollow = !noDelivery && follow !== null && !hasPendingWrite && !expectsBuild && effectEdges.length > 0;
-  const configEdges = buildConfigEdges(effectEdges, statuses, follow, late);
+  const configEdges = buildConfigEdges(configEffectEdges, statuses, follow, late);
   const configPublished = configEdges.filter((e) => e.state !== "unconfirmed").length;
-  const edgeConfigSettled = effectEdges.length === 0 || rolloutSettled(configEdges);
+  const edgeConfigSettled = configEffectEdges.length === 0 || rolloutSettled(configEdges);
   const done = isBundleDeliveryDone(delivered, expectsBuild, built.state, total, publishedTo, edges, edgeConfigSettled);
   const through = noDelivery || (!hasPendingWrite && done);
   const showEdgeStages = delivered || edgeOnlyFollow;
