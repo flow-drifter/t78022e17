@@ -165,8 +165,7 @@ for c in "${commits[@]}"; do
   src="$scratch/src-$short"
   rm -rf "$src" && mkdir -p "$src"
   git -C "$repo" archive "$sha" | tar -x -C "$src"
-  run_child bash -c 'cd "$1" && shift && exec "$@"' _ "$src" \
-    env CARGO_TARGET_DIR="$scratch/target-$short" \
+  run_child env -C "$src" CARGO_TARGET_DIR="$scratch/target-$short" \
     cargo build --release --locked -p picket-core -p picket-edge
   mkdir -p "$dest"
   cp "$scratch/target-$short/release/picket-core" "$scratch/target-$short/release/picket-edge" "$dest/"
@@ -179,8 +178,7 @@ if [[ -n "$harness_bin" && -x "$harness_bin" ]]; then
   echo "== reusing prebuilt harness binary"
 else
   echo "== building the harness"
-  run_child bash -c 'cd "$1" && shift && exec "$@"' _ "$tool" \
-    env CARGO_TARGET_DIR="$scratch/target-harness" \
+  run_child env -C "$tool" CARGO_TARGET_DIR="$scratch/target-harness" \
     cargo build --release --locked
   harness="$scratch/target-harness/release/picket-workload"
 fi
