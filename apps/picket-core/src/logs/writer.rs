@@ -1123,11 +1123,47 @@ fn has_surviving_pre_epoch_neighbor(
     Ok(false)
 }
 
+/// True when `e` is a transient SQLite lock/busy failure where deferring and retrying on a later
+/// pass can succeed, as opposed to a persistent unreadable/corrupt partition file.
+pub(crate) fn is_transient_sqlite_err(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(code, _))
+                if matches!(
+                    code.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                )
+        )
+    })
+}
+
+fn try_persist_neighbor_overlap(
+    hour: Timestamp,
+    neighbor: Timestamp,
+    res: anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    match res {
+        Ok(()) => Ok(()),
+        Err(e) if is_transient_sqlite_err(&e) => Err(e),
+        Err(e) => {
+            tracing::warn!(
+                hour = %hour,
+                neighbor = %neighbor,
+                error = %format!("{e:#}"),
+                "skipping overlap persistence onto unreadable adjacent pre-epoch partition so expired partition can be deleted"
+            );
+            Ok(())
+        }
+    }
+}
+
 /// Before retention deletes a partition at or before the Unix epoch, persists any cross-partition
 /// overlap deductions onto its surviving pre-epoch neighbour(s) so subsequent writes, reopen
 /// reconciliation, and replay never double-count duplicates after either file is removed.
 /// Skips opening `hour` when no adjacent neighbour exists so an unreadable isolated expired file
-/// can still be deleted cleanly.
+/// can still be deleted cleanly, and degrades conservatively when an adjacent neighbour has a
+/// persistent read failure so readable expired data still honors log expiry.
 fn persist_overlap_before_delete(
     store: &LogStore,
     open: &mut VecDeque<Open>,
@@ -1143,18 +1179,26 @@ fn persist_overlap_before_delete(
     };
     if hour < Timestamp::UNIX_EPOCH {
         let next_h = super::partition::hour_end(&hour);
-        if let Some(o) = open.iter_mut().find(|o| o.hour == next_h) {
-            persist_pair_overlaps(&mut o.part, &mut dying)?;
-        } else if let Some(mut next_p) = store.open(&next_h, false)? {
-            persist_pair_overlaps(&mut next_p, &mut dying)?;
-        }
+        let res = if let Some(o) = open.iter_mut().find(|o| o.hour == next_h) {
+            persist_pair_overlaps(&mut o.part, &mut dying)
+        } else {
+            store.open(&next_h, false).and_then(|opt| match opt {
+                Some(mut next_p) => persist_pair_overlaps(&mut next_p, &mut dying),
+                None => Ok(()),
+            })
+        };
+        try_persist_neighbor_overlap(hour, next_h, res)?;
     }
     if let Some(prev_h) = super::record::prev_pre_epoch_hour(hour) {
-        if let Some(o) = open.iter_mut().find(|o| o.hour == prev_h) {
-            persist_pair_overlaps(&mut dying, &mut o.part)?;
-        } else if let Some(mut prev_p) = store.open(&prev_h, false)? {
-            persist_pair_overlaps(&mut dying, &mut prev_p)?;
-        }
+        let res = if let Some(o) = open.iter_mut().find(|o| o.hour == prev_h) {
+            persist_pair_overlaps(&mut dying, &mut o.part)
+        } else {
+            store.open(&prev_h, false).and_then(|opt| match opt {
+                Some(mut prev_p) => persist_pair_overlaps(&mut dying, &mut prev_p),
+                None => Ok(()),
+            })
+        };
+        try_persist_neighbor_overlap(hour, prev_h, res)?;
     }
     Ok(())
 }

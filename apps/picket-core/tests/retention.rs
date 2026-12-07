@@ -5488,20 +5488,44 @@ async fn pre_epoch_overlap_deduction_survives_retention_reopen_and_subsequent_wr
             (2, 0),
             "deletion-first LogRetention must preserve expiring 23.db kept counts in core.db before unlink"
         );
-        // Arch #2: A single expired pre-epoch partition whose neighbor is unreadable must defer
+        // Arch #2: A single expired pre-epoch partition whose pre-delete handoff fails must defer
         // only itself without blocking deletion of later unrelated expired partitions (`LogStore::list`
-        // sorts oldest-first, so place the corrupt pair T19/T20 earlier than independent T22 with an
+        // sorts oldest-first, so place the failing T19/T20 pair earlier than independent T22 with an
         // empty T21 gap and already-deleted T23).
         let h_fail: Timestamp = "1969-12-31T19:00:00Z".parse().unwrap();
-        let h_corrupt: Timestamp = "1969-12-31T20:00:00Z".parse().unwrap();
+        let h_pair: Timestamp = "1969-12-31T20:00:00Z".parse().unwrap();
         let h_later_indep: Timestamp = "1969-12-31T22:00:00Z".parse().unwrap();
+        let aid_defer = "bb44000000000099";
         {
             let store_del = c_del.state.logs.writer().store().clone();
-            let _ = store_del.open(&h_fail, true).unwrap().unwrap();
+            let p_fail = store_del.open(&h_fail, true).unwrap().unwrap();
+            p_fail
+                .conn
+                .execute(
+                    "INSERT INTO transition_only_totals(edge_id, attempt_id, kept, not_kept)
+                     VALUES (?1, ?2, 1, 0)",
+                    rusqlite::params![edge.id, aid_defer],
+                )
+                .unwrap();
+            let _ = store_del.open(&h_pair, true).unwrap().unwrap();
             let _ = store_del.open(&h_later_indep, true).unwrap().unwrap();
-            let p_corrupt_path = store_del.path_for(&h_corrupt);
-            std::fs::write(&p_corrupt_path, b"corrupt-neighbor").unwrap();
         }
+        c_del
+            .state
+            .db
+            .write({
+                let sql = format!(
+                    "CREATE TRIGGER refuse_defer_bounds BEFORE INSERT ON activation_query_bounds
+                     WHEN NEW.attempt_id = '{aid_defer}'
+                     BEGIN SELECT RAISE(ABORT, 'inject pre-delete handoff failure'); END;"
+                );
+                move |c| {
+                    c.execute_batch(&sql)?;
+                    Ok::<_, anyhow::Error>(())
+                }
+            })
+            .await
+            .unwrap();
         assert_eq!(
             LogRetention::of(&c_del.state).step(&cx_del).await.unwrap(),
             Step::Done
@@ -5510,11 +5534,11 @@ async fn pre_epoch_overlap_deduction_survives_retention_reopen_and_subsequent_wr
             let store_del = c_del.state.logs.writer().store().clone();
             assert!(
                 store_del.open(&h_later_indep, false).unwrap().is_none(),
-                "independent expired partition sorting after the corrupt pair must still be deleted"
+                "independent expired partition sorting after the failing pair must still be deleted"
             );
             assert!(
                 store_del.path_for(&h_fail).exists(),
-                "expired partition with unreadable neighbor must remain deferred on disk"
+                "expired partition whose pre-delete core.db handoff failed must remain deferred on disk"
             );
         }
         c_del.stop.cancel();
@@ -5786,4 +5810,129 @@ async fn http_log_ingest_uses_core_clock_for_retention_window() {
         )
         .unwrap();
     assert_eq!(stored_after, 1);
+}
+
+#[tokio::test]
+async fn readable_expired_partition_deletes_beside_persistently_unreadable_pre_epoch_neighbor() {
+    use picket_core::clock::ManualTime;
+    use picket_core::logs::LogRetention;
+    use picket_core::retention::{RetentionCx, RetentionHook};
+    use picket_core::scheduler::Step;
+    use serde_json::json;
+
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    c.state.clock.pin(true);
+    common::settled(&c).await;
+    let edge = common::edge::FakeEdge::registered(&c, "edge-corrupt-neighbor").await;
+    let log_window = c.state.settings().retention.query_logs.as_duration();
+    let cutoff: Timestamp = "1970-01-01T00:01:00Z".parse().unwrap();
+    let retention_now = cutoff.checked_add(log_window).unwrap();
+    let cx = RetentionCx {
+        clock: picket_core::clock::Clock::with_time(Some(ManualTime::starting_at(retention_now))).into(),
+        settings: c.state.settings(),
+    };
+
+    let h_19: Timestamp = "1969-12-31T19:00:00Z".parse().unwrap();
+    let h_20: Timestamp = "1969-12-31T20:00:00Z".parse().unwrap();
+    let h_23: Timestamp = "1969-12-31T23:00:00Z".parse().unwrap();
+    let h_00: Timestamp = "1970-01-01T00:00:00Z".parse().unwrap();
+    let aid_next = "aa55000000000001";
+    let aid_prev = "aa55000000000002";
+
+    // Case A: readable expired T23 (with client IP/device payload + transition_only_totals (2, 0))
+    // beside persistently corrupt LIVE T00 (not yet expired).
+    // Case B: persistently corrupt expired T19 beside readable expired T20 (with client IP/device
+    // payload + transition_only_totals (1, 0)).
+    let store = c.state.logs.writer().store().clone();
+    {
+        let p23 = store.open(&h_23, true).unwrap().unwrap();
+        p23.conn
+            .execute(
+                "INSERT INTO events(edge_id, boot, seq, ts, client_ip, device, qname, decision)
+                 VALUES (?1, 'b1', 1, '1969-12-31T23:30:00.000000Z', '192.0.2.10', 'dev-23', 'expired.example', 'allow')",
+                [&edge.id],
+            )
+            .unwrap();
+        p23.conn
+            .execute(
+                "INSERT INTO transition_only_totals(edge_id, attempt_id, kept, not_kept)
+                 VALUES (?1, ?2, 2, 0)",
+                rusqlite::params![edge.id, aid_next],
+            )
+            .unwrap();
+
+        let p20 = store.open(&h_20, true).unwrap().unwrap();
+        p20.conn
+            .execute(
+                "INSERT INTO events(edge_id, boot, seq, ts, client_ip, device, qname, decision)
+                 VALUES (?1, 'b1', 2, '1969-12-31T20:30:00.000000Z', '192.0.2.20', 'dev-20', 'expired20.example', 'allow')",
+                [&edge.id],
+            )
+            .unwrap();
+        p20.conn
+            .execute(
+                "INSERT INTO transition_only_totals(edge_id, attempt_id, kept, not_kept)
+                 VALUES (?1, ?2, 1, 0)",
+                rusqlite::params![edge.id, aid_prev],
+            )
+            .unwrap();
+
+        std::fs::write(store.path_for(&h_00), b"corrupt-live-t00").unwrap();
+        std::fs::write(store.path_for(&h_19), b"corrupt-expired-t19").unwrap();
+    }
+
+    // Pass 1:
+    // - Readable expired T23 reconciles raw (2, 0) into core.db and is deleted even while corrupt
+    //   live T00 remains present on disk.
+    // - Readable expired T20 reconciles raw (1, 0) into core.db and is deleted despite corrupt T19.
+    assert_eq!(LogRetention::of(&c.state).step(&cx).await.unwrap(), Step::Done);
+    assert!(
+        !store.path_for(&h_23).exists(),
+        "readable expired T23 must be deleted even while corrupt live T00 remains on disk"
+    );
+    assert!(
+        store.path_for(&h_00).exists(),
+        "unexpired corrupt T00 must remain untouched until it expires"
+    );
+    assert!(
+        !store.path_for(&h_20).exists(),
+        "readable expired T20 must be deleted despite corrupt preceding T19"
+    );
+
+    // Pass 2: corrupt expired T19 now has no surviving neighbor and deletes cleanly via the
+    // isolated-file deletion path.
+    assert_eq!(LogRetention::of(&c.state).step(&cx).await.unwrap(), Step::Done);
+    assert!(
+        !store.path_for(&h_19).exists(),
+        "expired corrupt T19 must be deleted once isolated after readable T20 is removed"
+    );
+
+    let read_bound_counts = |aid: &'static str| {
+        let state = c.state.clone();
+        let eid = edge.id.clone();
+        async move {
+            state
+                .db
+                .read(move |conn| {
+                    Ok::<_, anyhow::Error>(conn.query_row(
+                        "SELECT transition_only_count, transition_only_not_kept
+                         FROM activation_query_bounds WHERE edge_id = ?1 AND attempt_id = ?2",
+                        rusqlite::params![eid, aid],
+                        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+                    )?)
+                })
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(
+        read_bound_counts(aid_next).await,
+        (2, 0),
+        "T23 raw transition-only counts must be reconciled conservatively before deletion"
+    );
+    assert_eq!(
+        read_bound_counts(aid_prev).await,
+        (1, 0),
+        "T20 raw transition-only counts must be reconciled conservatively before deletion"
+    );
 }

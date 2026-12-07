@@ -578,8 +578,10 @@ fn run_edges_expiry_tx(
         let inflight_json = serde_json::to_string(&inflight).unwrap_or_else(|_| "[]".into());
         let tx = c.transaction()?;
         let deleted_attempts = delete_expired_windows_in(&tx, cutoff, &inflight_json)?;
-        // Pin manifests and configs referenced by open/pending/reversed/in-flight activation windows.
-        let pinned = crate::logs::transition_check::pinned_revisions(&tx, cutoff)?;
+        // Pin manifests and configs using the same in-flight snapshot used for window deletion
+        // so a key present in `inflight_set` always protects both its window and its revisions.
+        let pinned =
+            crate::logs::transition_check::pinned_revisions_with_inflight(&tx, cutoff, &inflight_json)?;
         let mut current = base_current.to_vec();
         current.extend(pinned.manifests);
         current.extend(pinned.configs);
