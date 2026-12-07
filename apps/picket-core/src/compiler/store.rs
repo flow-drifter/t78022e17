@@ -1522,13 +1522,15 @@ mod tests {
             )
             .unwrap();
             let detail = if owned_dry_run {
-                format!("{{\"incarnation\":{inc},\"proposal_seq\":0}}")
+                format!(
+                    "{{\"_picket_owner\":{{\"incarnation\":{inc},\"proposal_seq\":0,\"token\":\"t-{inc}\"}}}}"
+                )
             } else {
                 "{}".into()
             };
             conn.execute(
-                "INSERT INTO tier_dry_runs(bundle_id, proposed_json, status, detail_json)
-                 VALUES (?1, '{\"cold\":[]}', 'ok', ?2)",
+                "INSERT INTO tier_dry_runs(bundle_id, definition_hash, proposed_json, status, started_at, detail_json)
+                 VALUES (?1, 'd-same', '{\"cold\":[]}', 'ok', '2026-12-06T00:00:00Z', ?2)",
                 params![id, detail],
             )
             .unwrap();
@@ -1544,8 +1546,8 @@ mod tests {
 
         // Case A: `accept_build_request` takes over `b-legacy` with a live-owned `tier_dry_runs` row.
         conn.execute(
-            "INSERT INTO tier_dry_runs(bundle_id, proposed_json, status, detail_json)
-             VALUES ('b-legacy', '{\"cold\":[]}', 'ok', '{\"incarnation\":160,\"proposal_seq\":0}')",
+            "INSERT INTO tier_dry_runs(bundle_id, definition_hash, proposed_json, status, started_at, detail_json)
+             VALUES ('b-legacy', 'd-same', '{\"cold\":[]}', 'ok', '2026-12-06T00:00:00Z', '{\"_picket_owner\":{\"incarnation\":160,\"proposal_seq\":0,\"token\":\"t-160\"}}')",
             [],
         )
         .unwrap();
