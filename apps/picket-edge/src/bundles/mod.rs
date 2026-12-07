@@ -135,11 +135,17 @@ pub trait PublicationObserver: std::fmt::Debug + Send + Sync {
     /// stored is the one they load; the object-level gate of #153 §3.11 does this).
     fn published(&self, edge: &Edge, state: &ActiveState);
 
-    /// Runs synchronously when preflight produces an [`plan::object::ObjectPlan`] for `object_id`.
+    /// Runs synchronously when preflight produces an [`plan::object::ObjectPlan`] for `object_id`
+    /// under `attempt_id`.
     ///
     /// Return `true` when the observer consumes the plan itself so `BundleManager` skips the
     /// testkit-only `self.last_plan` clone on the tracked heap.
-    fn planned(&self, _object_id: &str, _plan: &plan::object::ObjectPlan) -> bool {
+    fn planned(
+        &self,
+        _object_id: &str,
+        _attempt_id: Option<&str>,
+        _plan: &plan::object::ObjectPlan,
+    ) -> bool {
         false
     }
 }
@@ -1832,6 +1838,15 @@ impl BundleManager {
         (g.object == target).then_some(g.ran.len())
     }
 
+    /// Returns `Some((attempt_id, ran.len()))` when the last attempt's target object equals `target`,
+    /// binding publication counts to a single activation attempt without cloning `ran` (testkit).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub fn executed_attempt_len(&self, target: &str) -> Option<(Option<String>, usize)> {
+        let g = self.executed.lock().unwrap_or_else(|p| p.into_inner());
+        (g.object == target).then(|| (g.attempt_id.clone(), g.ran.len()))
+    }
+
     /// The object plan the last attempt's preflight produced, with its target object id (testkit).
     #[cfg(feature = "testkit")]
     #[doc(hidden)]
@@ -3006,18 +3021,24 @@ impl BundleManager {
                     return outcome(e);
                 }
             };
+            let current_attempt_id = self
+                .attempt
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .map(|c| c.id.clone())
+                .or_else(|| t.attempt_id.clone());
             #[cfg(feature = "testkit")]
             {
-                let consumed = self
-                    .tuning
-                    .observe
-                    .as_ref()
-                    .is_some_and(|observer| observer.planned(&t.object_id, &object));
+                let consumed = self.tuning.observe.as_ref().is_some_and(|observer| {
+                    observer.planned(&t.object_id, current_attempt_id.as_deref(), &object)
+                });
                 let fallback = (!consumed).then(|| (t.object_id.clone(), object.clone()));
                 *self.last_plan.lock().unwrap_or_else(|p| p.into_inner()) = fallback;
             }
-            *self.executed.lock().unwrap_or_else(|p| p.into_inner()) =
-                executed::Executed::of(&t.object_id, &object);
+            let mut exec_rec = executed::Executed::of(&t.object_id, &object);
+            exec_rec.attempt_id = current_attempt_id;
+            *self.executed.lock().unwrap_or_else(|p| p.into_inner()) = exec_rec;
             self.degraded.store(
                 matches!(object.outcome, plan::object::Outcome::Degraded(_)),
                 Relaxed,

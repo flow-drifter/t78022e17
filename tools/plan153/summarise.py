@@ -24,6 +24,13 @@ from pathlib import Path
 
 
 RESERVE = "reserve B"
+COLD_PROBE_CPU_SERIES = (
+    "codec1_hit_cpu_us_per_probe_by_round",
+    "codec2_hit_cpu_us_per_probe_by_round",
+    "codec1_miss_cpu_us_per_probe_by_round",
+    "codec2_miss_cpu_us_per_probe_by_round",
+)
+OFFLINE_FIXTURE_MARKER = "offline_fixture_mode.marker"
 
 
 def opt_fmt(value, fmt):
@@ -66,6 +73,27 @@ def table(head, body):
     print()
 
 
+def _control_cpu_rate(by, variant):
+    # CPU a millisecond while serving the offered load alone (the control's window).
+    rates = [
+        r["window_sched_cpu_ms"] / r["update_ms"]
+        for r in by[variant]
+        if r["window_sched_cpu_ms"] is not None
+    ]
+    return statistics.median(rates) if rates else None
+
+
+def _legacy_rss_short_col(rep, legacy_rss):
+    if not legacy_rss or not all("rss_verdict_note" not in r for r in rep):
+        return "-"
+    verdicts = [
+        r["reserve_covers_activation_rss_excess"]
+        for r in rep
+        if r.get("reserve_covers_activation_rss_excess") is not None
+    ]
+    return f"{verdicts.count(False)} of {len(verdicts)}" if verdicts else "-"
+
+
 def item1(d, *, legacy_rss=False):
     live = rows(d / "live_window.log", "LIVE_ROW")
     by = {}
@@ -82,17 +110,11 @@ def item1(d, *, legacy_rss=False):
         "delta_layered_384_companions": "no_update_384_companions",
     }
 
-    def rate(v):
-        # CPU a millisecond while serving the offered load alone (the control's window).
-        rs = by[v]
-        v = [r["window_sched_cpu_ms"] / r["update_ms"] for r in rs if r["window_sched_cpu_ms"] is not None]
-        return statistics.median(v) if v else None
-
     print("#### Item 1 - the live window, by variant\n")
     body = []
     for v, rs in by.items():
         net = "-"
-        ctrl = rate(control[v]) if v in control else None
+        ctrl = _control_cpu_rate(by, control[v]) if v in control else None
         if ctrl is not None:
             net = mr([r["window_sched_cpu_ms"] - ctrl * r["update_ms"] for r in rs
                       if r["window_sched_cpu_ms"] is not None], "{:.1f}")
@@ -123,14 +145,9 @@ def item1(d, *, legacy_rss=False):
         rep = [r for r in rs if r.get("excess_rss_vs_activation_plan_peak_bytes") is not None]
         if not rep:
             continue
-        short_col = "-"
-        if legacy_rss and all("rss_verdict_note" not in r for r in rep):
-            verdicts = [r["reserve_covers_activation_rss_excess"] for r in rep
-                        if r.get("reserve_covers_activation_rss_excess") is not None]
-            if verdicts:
-                short_col = f"{verdicts.count(False)} of {len(verdicts)}"
         body.append([
-            f"`{v}`", short_col, mr([r["batch_reserve_bytes"] for r in rep]),
+            f"`{v}`", _legacy_rss_short_col(rep, legacy_rss),
+            mr([r["batch_reserve_bytes"] for r in rep]),
             mr([r["excess_rss_vs_activation_plan_peak_bytes"] for r in rep]),
         ])
     table(["variant", "reps short of it", RESERVE, "RSS over the plan's peak B"], body)
@@ -227,7 +244,7 @@ def item3(d):
                 print(f"- `{lay['layout']}` {k}: p50 {a.get('p50_us')} us, p99 {a.get('p99_us')} us, n {a.get('n')}")
     # The cold rounds' CPU came from /proc/self/stat ticks; count the medians that read zero.
     cpu = [statistics.median(lay["os_cold_probe"][k]["samples"]) for lay in c["layouts"]
-           for k in lay["os_cold_probe"] if k.endswith("_cpu_us_per_probe_by_round")]
+           for k in COLD_PROBE_CPU_SERIES]
     clock = c.get("cpu_clock", "tick-based")
     print(f"- cold-round CPU medians ({clock}) that read zero: {sum(1 for x in cpu if x == 0)} of {len(cpu)}")
     print()
@@ -373,12 +390,16 @@ def main():
 
 
 GATEWAY = "a probe-only gateway run, which this doesn't summarise"
+OFFLINE_FIXTURE = "an offline fixture test run, which this doesn't summarise"
 
 
 def incomplete(d):
     """Why `d` isn't a complete campaign run, or None when it is. A complete run's directory
     (from run_campaign.sh or run_unifi_arm.sh) holds machine.txt once it's complete (published
-    last); an archived probe-only gateway run (2026-12-06-unifi) holds machine_arm.txt instead."""
+    last); an archived probe-only gateway run (2026-12-06-unifi) holds machine_arm.txt instead.
+    Offline fixture test runs carry `offline_fixture_mode.marker` and are never summarised."""
+    if (d / OFFLINE_FIXTURE_MARKER).exists():
+        return OFFLINE_FIXTURE
     if (d / MACHINE).exists():
         lacks = missing(d)
         return f"incomplete, no {', '.join(lacks)}" if lacks else None

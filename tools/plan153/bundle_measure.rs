@@ -659,13 +659,64 @@ fn is_safe_btrfs_fsid(fsid: &str) -> bool {
         && !fsid.chars().any(char::is_whitespace)
 }
 
+fn mount_parent_of(entries: &[MountInfoEntry], by_id: &HashMap<u64, usize>, idx: usize) -> Option<usize> {
+    let pid = entries[idx].parent_id;
+    if pid == entries[idx].mount_id {
+        return None;
+    }
+    by_id.get(&pid).copied().filter(|&p| p != idx)
+}
+
+fn is_mount_visible_under_coverage(
+    entries: &[MountInfoEntry],
+    by_id: &HashMap<u64, usize>,
+    covered: &[bool],
+    idx: usize,
+) -> bool {
+    if covered[idx] {
+        return false;
+    }
+    let mut cur = idx;
+    for _ in 0..entries.len() {
+        let Some(parent_idx) = mount_parent_of(entries, by_id, cur) else {
+            return true;
+        };
+        if covered[parent_idx] && entries[cur].mount_point != entries[parent_idx].mount_point {
+            return false;
+        }
+        cur = parent_idx;
+    }
+    false
+}
+
+/// Walk past any covered same-mountpoint overmount chain to find the attaching parent mount
+/// of `idx` in the visible mount tree (e.g. `50 -> 40 -> 22` at `/volume1` attaches to `22`).
+fn effective_visible_parent(
+    entries: &[MountInfoEntry],
+    by_id: &HashMap<u64, usize>,
+    covered: &[bool],
+    idx: usize,
+) -> Option<usize> {
+    let mp = &entries[idx].mount_point;
+    let mut cur = idx;
+    for _ in 0..entries.len() {
+        let parent_idx = mount_parent_of(entries, by_id, cur)?;
+        if covered[parent_idx] && entries[parent_idx].mount_point == *mp {
+            cur = parent_idx;
+            continue;
+        }
+        return Some(parent_idx);
+    }
+    None
+}
+
 /// Bind the opened directory file descriptor's kernel `mount_id` (from `/proc/self/fdinfo/<fd>`)
 /// directly to `/proc/self/mountinfo` at the raw-byte level.
 ///
-/// Tolerates unrelated non-UTF-8 mount paths and valid visible mounts whose parent lies outside a
-/// chroot (including mountinfo tables without a `/` entry and no-root chroots where `/work`
-/// covers an older hidden `/work/sub` with another external parent), while rejecting absent,
-/// out-of-prefix, child-shadowed, or overmount-hidden mount IDs.
+/// Resolves coverage via the kernel `parent_id` mount tree (matching
+/// `fixtures/mountinfo-visibility.txt`, so a hidden lower-mount child listed later at the same
+/// path never shadows a visible mount) while tolerating unrelated non-UTF-8 mount paths and valid
+/// visible mounts whose parent lies outside a chroot.
 fn find_visible_mount(
     canonical: &Path,
     opened_mount_id: u64,
@@ -701,75 +752,82 @@ fn find_visible_mount(
         return Err("opened directory path does not lie under its mountinfo mount point".into());
     }
 
-    let mut children: HashMap<u64, Vec<usize>> = HashMap::new();
-    let mut seen_mp: BTreeSet<&OsStr> = BTreeSet::new();
-    let mut overmount_indices = Vec::new();
-    for (idx, entry) in entries.iter().enumerate() {
-        if !seen_mp.insert(entry.mount_point.as_os_str()) {
-            overmount_indices.push(idx);
-        }
-        if entry.parent_id != entry.mount_id && by_id.contains_key(&entry.parent_id) {
-            children.entry(entry.parent_id).or_default().push(idx);
-        }
-    }
-
-    // Walk in-table parent links from `target_idx` upward to build its ancestor set.
+    // Walk in-table parent links from `target_idx` upward to build its ancestor set and detect cycles.
     let mut ancestors_set = BTreeSet::new();
     let mut walk = target_idx;
     loop {
         if !ancestors_set.insert(walk) {
             return Err("cycle detected in mountinfo parent chain".into());
         }
-        let pid = entries[walk].parent_id;
-        if pid == entries[walk].mount_id {
-            break;
-        }
-        match by_id.get(&pid) {
-            Some(&parent_idx) => walk = parent_idx,
+        match mount_parent_of(&entries, &by_id, walk) {
+            Some(parent_idx) => walk = parent_idx,
             None => break,
         }
     }
 
-    // 1) Reject if `target_idx` itself is overmounted or has a deeper in-table child mount along
-    //    `canonical` (which means `opened_mount_id` disagrees with the visible mount at `canonical`).
-    if let Some(kids) = children.get(&target_entry.mount_id) {
-        if kids.iter().any(|&k| entries[k].mount_point == target_entry.mount_point) {
-            return Err("opened directory mount_id is shadowed by an overmount".into());
-        }
-        for &k in kids {
-            let kmp = &entries[k].mount_point;
-            if kmp.starts_with(&target_entry.mount_point) && canonical.starts_with(kmp) {
-                return Err(
-                    "opened directory mount_id disagrees with visible child mount along target path"
-                        .into(),
-                );
-            }
+    // 1) Mark parent-child direct overmounts (`parent_id` links at identical mount point).
+    let n = entries.len();
+    let mut covered = vec![false; n];
+    for (idx, entry) in entries.iter().enumerate() {
+        if let Some(parent_idx) = mount_parent_of(&entries, &by_id, idx)
+            && entries[parent_idx].mount_point == entry.mount_point
+        {
+            covered[parent_idx] = true;
         }
     }
 
-    // 2) Reject if any ancestor of `target_idx` (including `target_idx`) is shadowed by an
-    //    overmount that is not itself an ancestor of `target_idx`.
-    for &anc_idx in &ancestors_set {
-        let anc = &entries[anc_idx];
-        if let Some(kids) = children.get(&anc.mount_id) {
-            for &k in kids {
-                if entries[k].mount_point == anc.mount_point && !ancestors_set.contains(&k) {
-                    return Err("opened directory mount_id is hidden beneath an overmount".into());
-                }
-            }
+    // 2) Only among already tree-visible entries, resolve duplicate mount points (sibling or
+    //    external-parent chroot overmounts); a hidden lower-mount child never shadows a visible mount.
+    let tree_visible: Vec<bool> = (0..n)
+        .map(|i| is_mount_visible_under_coverage(&entries, &by_id, &covered, i))
+        .collect();
+    let mut seen_visible_mp: HashMap<&OsStr, usize> = HashMap::new();
+    let mut visible_overmounts: Vec<usize> = Vec::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        if !tree_visible[idx] {
+            continue;
         }
-        for (other_idx, other) in entries.iter().enumerate().skip(anc_idx + 1) {
-            if other.mount_point == anc.mount_point && !ancestors_set.contains(&other_idx) {
-                return Err("opened directory mount_id is hidden beneath an overmount".into());
-            }
+        let mp = entry.mount_point.as_os_str();
+        if let Some(prev_idx) = seen_visible_mp.insert(mp, idx) {
+            covered[prev_idx] = true;
+            visible_overmounts.push(idx);
+        }
+    }
+    let visible: Vec<bool> = (0..n)
+        .map(|i| is_mount_visible_under_coverage(&entries, &by_id, &covered, i))
+        .collect();
+
+    if covered[target_idx] {
+        return Err("opened directory mount_id is shadowed by an overmount".into());
+    }
+    if !visible[target_idx] {
+        return Err("opened directory mount_id is hidden beneath an overmount".into());
+    }
+
+    // 3) Reject if a visible child mount (including an overmount attached via covered layers at the
+    //    same path) lies along `canonical` beneath `target_idx`.
+    for (idx, entry) in entries.iter().enumerate() {
+        if !visible[idx] {
+            continue;
+        }
+        if effective_visible_parent(&entries, &by_id, &covered, idx) == Some(target_idx)
+            && entry.mount_point.starts_with(&target_entry.mount_point)
+            && canonical.starts_with(&entry.mount_point)
+        {
+            return Err(
+                "opened directory mount_id disagrees with visible child mount along target path"
+                    .into(),
+            );
         }
     }
 
-    // 3) Reject if a later overmount (e.g., an external-parent overmount in a chroot) shadows a
-    //    prefix of `target_idx`'s mount point without being an ancestor of `target_idx`.
-    for &ov_idx in &overmount_indices {
+    // 4) For external-parent chroot overmounts (whose parent lies outside this mountinfo table),
+    //    reject if a later visible external-parent overmount covers a prefix of `target_idx`.
+    for &ov_idx in &visible_overmounts {
         if ov_idx > target_idx
+            && visible[ov_idx]
             && !ancestors_set.contains(&ov_idx)
+            && mount_parent_of(&entries, &by_id, ov_idx).is_none()
             && target_entry
                 .mount_point
                 .starts_with(&entries[ov_idx].mount_point)
@@ -1489,6 +1547,12 @@ fn arm_cold_probe_cmd(args: &[String]) {
             "end_to_end": cold_results[1],
         }));
     }
+
+    // Re-check scratch directory identity after all layout reads complete and before reporting
+    // results so a remount that remains in place at completion fails closed.
+    opened_run_dir
+        .verify_path_matches_opened(run_dir.path())
+        .unwrap_or_else(|e| panic!("probe directory verification failed after reads: {e}"));
 
     let meta_after = machine_meta();
     let out = json!({
@@ -3267,9 +3331,11 @@ mod tests {
         fs::write(bdi_actual.join("read_ahead_kb"), "128\n").unwrap();
 
         // 2b) Unreadable `/sys/fs/btrfs/<FSID>/bdi/read_ahead_kb` MUST fail closed without leaking
-        //     the raw FSID or private base path!
+        //     the raw FSID or private base path! Use a directory at `read_ahead_kb` (`EISDIR`) so
+        //     this non-NotFound read error is deterministic even under `CAP_DAC_OVERRIDE`/root.
         let ra_path = bdi_actual.join("read_ahead_kb");
-        fs::set_permissions(&ra_path, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::remove_file(&ra_path).unwrap();
+        fs::create_dir(&ra_path).unwrap();
         let err = resolve_test_bdi(
             &mnt_actual,
             101,
@@ -3280,7 +3346,8 @@ mod tests {
             Some(Ok(fsid_actual_id)),
         )
         .unwrap_err();
-        fs::set_permissions(&ra_path, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::remove_dir(&ra_path).unwrap();
+        fs::write(&ra_path, "128\n").unwrap();
         assert!(err.contains("/sys/fs/btrfs/<fsid>/bdi/read_ahead_kb"), "unexpected error: {err}");
         assert!(!err.contains(fsid_actual_id), "FSID leaked on unreadable read_ahead_kb: {err}");
         assert!(
@@ -3359,11 +3426,29 @@ mod tests {
         );
         assert!(!err.contains(fsid_actual_id) && !err.contains(fsid_retargeted_id));
 
-        // 6) Live ioctl on a non-Btrfs directory fd (`fd_btrfs_fsid = None`) fails closed cleanly.
-        let err = resolve_test_bdi(&mnt_actual, 101, 0, 42, &roots, None, None).unwrap_err();
+        // 6) Injected ioctl failure fails closed deterministically even if TMPDIR is on Btrfs,
+        //    and real `OpenedDir::btrfs_fsid()` on guaranteed non-Btrfs `/proc` also fails closed.
+        let err = resolve_test_bdi(
+            &mnt_actual,
+            101,
+            0,
+            42,
+            &roots,
+            Some(Err("injected BTRFS_IOC_FS_INFO ENOTTY")),
+            None,
+        )
+        .unwrap_err();
         assert!(
-            err.contains("BTRFS_IOC_FS_INFO ioctl on opened probe directory failed"),
-            "expected live BTRFS_IOC_FS_INFO failure on non-btrfs dir, got: {err}"
+            err.contains("injected BTRFS_IOC_FS_INFO ENOTTY"),
+            "expected injected BTRFS_IOC_FS_INFO failure to propagate, got: {err}"
+        );
+        let proc_dir = super::OpenedTargetDir::open(Path::new("/proc")).expect("open /proc");
+        let proc_err = proc_dir
+            .btrfs_fsid()
+            .expect_err("real BTRFS_IOC_FS_INFO ioctl must fail on non-Btrfs /proc");
+        assert!(
+            proc_err.contains("BTRFS_IOC_FS_INFO ioctl on opened probe directory failed"),
+            "unexpected /proc BTRFS_IOC_FS_INFO error: {proc_err}"
         );
     }
 
@@ -3840,6 +3925,71 @@ mod tests {
         assert!(
             !parent_path.exists(),
             "exclusive test parent dir must be removed on drop"
+        );
+    }
+
+    #[test]
+    fn find_visible_mount_matches_shared_mountinfo_visibility_fixture() {
+        let scratch = RunScratchDir::new_in(&std::env::temp_dir(), "mountinfo-fixture");
+        let vectors = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/mountinfo-visibility.txt");
+        let raw = fs::read_to_string(&vectors).expect("read fixtures/mountinfo-visibility.txt");
+
+        for (sec_idx, section) in raw.split("\n===\n").enumerate() {
+            let Some((meta, body)) = section.split_once("\n---\n") else {
+                continue;
+            };
+            let mi_path = scratch.path().join(format!("mountinfo-{sec_idx}"));
+            fs::write(&mi_path, body).unwrap();
+            let parsed: Vec<super::MountInfoEntry> = body
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| super::parse_mountinfo_line(l.as_bytes()).unwrap())
+                .collect();
+            for row in meta.lines().filter_map(|l| l.trim().strip_prefix("query:")) {
+                let (qp, exp) = row.split_once("=>").unwrap();
+                let query_path = Path::new(qp.trim());
+                let expected_dev = exp.trim();
+                let mut accepted: Vec<String> = Vec::new();
+                for entry in &parsed {
+                    if let Ok(found) = find_visible_mount(query_path, entry.mount_id, &mi_path) {
+                        accepted.push(format!("{}:{}", found.major, found.minor));
+                    }
+                }
+                if expected_dev == "NONE" {
+                    assert!(
+                        accepted.is_empty(),
+                        "{meta}: expected no visible mount for {query_path:?}, accepted {accepted:?}"
+                    );
+                } else {
+                    assert_eq!(
+                        accepted,
+                        vec![expected_dev.to_owned()],
+                        "{meta}: wrong visible mount set for {query_path:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn verify_path_matches_opened_rejects_replaced_scratch_dir() {
+        let parent = RunScratchDir::new_in(&std::env::temp_dir(), "recheck-parent");
+        let probe_path = parent.path().join("probe");
+        let moved_path = parent.path().join("probe-moved");
+        fs::create_dir(&probe_path).unwrap();
+        let opened = OpenedTargetDir::open(&probe_path).unwrap();
+        opened.verify_path_matches_opened(&probe_path).unwrap();
+
+        // Replace `probe_path` with a newly created directory (different inode).
+        fs::rename(&probe_path, &moved_path).unwrap();
+        fs::create_dir(&probe_path).unwrap();
+        let err = opened
+            .verify_path_matches_opened(&probe_path)
+            .expect_err("replaced directory at probe path must fail final re-check");
+        assert!(
+            err.contains("changed") || err.contains("replaced") || err.contains("mismatch") || err.contains("disagrees"),
+            "unexpected mismatch error: {err}"
         );
     }
 }

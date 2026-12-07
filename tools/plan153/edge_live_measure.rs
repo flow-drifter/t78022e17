@@ -154,6 +154,60 @@ fn proc_rss_kib(pid: u32) -> Option<u64> {
         .ok()
 }
 
+/// RAII guard for the 1 ms `/proc/<pid>/status` RSS sampler thread in `live_window`.
+/// Ensures an early panic (for example from a failed CPU clock read or liveness check)
+/// signals shutdown and joins the sampler thread during unwind instead of leaking it.
+struct LiveRssSamplerGuard {
+    done: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<u64>>,
+}
+
+impl LiveRssSamplerGuard {
+    fn spawn(pid: u32, initial_rss_kib: u64) -> Self {
+        Self::spawn_with(initial_rss_kib, move || proc_rss_kib(pid))
+    }
+
+    fn spawn_with<F>(initial_rss_kib: u64, mut sample_rss_kib: F) -> Self
+    where
+        F: FnMut() -> Option<u64> + Send + 'static,
+    {
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&done);
+        let handle = std::thread::spawn(move || {
+            let mut top = initial_rss_kib;
+            while !flag.load(Ordering::Acquire) {
+                if let Some(r) = sample_rss_kib() {
+                    top = top.max(r);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            top
+        });
+        Self {
+            done,
+            handle: Some(handle),
+        }
+    }
+
+    fn finish(mut self) -> u64 {
+        self.done.store(true, Ordering::Release);
+        self.handle
+            .take()
+            .expect("live RSS sampler handle already taken")
+            .join()
+            .expect("live RSS sampler thread panicked")
+    }
+}
+
+impl Drop for LiveRssSamplerGuard {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Whole-process nanosecond CPU time for a target PID via POSIX/Linux `clock_getcpuclockid(pid)`
 /// and `clock_gettime`. Includes every live thread AND any worker threads born and retired
 /// strictly inside the measurement window, without depending on `/proc/<pid>/task/*/sched`.
@@ -1556,19 +1610,8 @@ async fn live_window() {
             tokio::time::sleep(Duration::from_millis(3500)).await;
 
             // Sample RSS at 1 ms resolution during the update window.
-            let done = Arc::new(AtomicBool::new(false));
-            let flag = Arc::clone(&done);
             let activation_start_rss_kib = proc_rss_kib(pid).unwrap();
-            let sampler = std::thread::spawn(move || {
-                let mut top = activation_start_rss_kib;
-                while !flag.load(Ordering::Relaxed) {
-                    if let Some(r) = proc_rss_kib(pid) {
-                        top = top.max(r);
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                top
-            });
+            let sampler = LiveRssSamplerGuard::spawn(pid, activation_start_rss_kib);
 
             let host0 = host_cpu_ticks();
             let cpu0 = proc_values(pid);
@@ -1593,8 +1636,7 @@ async fn live_window() {
             let cpu1 = proc_values(pid);
             assert_child_alive(&mut child, &format!("{variant} rep {rep}"));
             let host1 = host_cpu_ticks();
-            done.store(true, Ordering::Relaxed);
-            let peak_rss_kib = sampler.join().unwrap().max(cpu0.0).max(cpu1.0);
+            let peak_rss_kib = sampler.finish().max(cpu0.0).max(cpu1.0);
 
             let after_multi_batches = multi_batch_count(&after_status);
             let delta_multi_batches = after_multi_batches.saturating_sub(before_multi_batches);
@@ -3078,7 +3120,11 @@ fn mid_window_worker_child_helper() {
     match fault_mode.as_deref() {
         Some("exit_early") => std::process::exit(42),
         Some("drop_after_connect") => {
-            let _s = UnixStream::connect(&sock_path).unwrap();
+            let s = UnixStream::connect(&sock_path).unwrap();
+            drop(s);
+            // Keep the child alive after closing the control socket so the parent tests
+            // EOF-while-alive and guard-driven kill/reap rather than racing process exit.
+            std::thread::sleep(Duration::from_secs(30));
             return;
         }
         Some("stall_before_ready") => {
@@ -3479,4 +3525,52 @@ fn live_rss_sampling_emits_no_definitive_reserve_verdict() {
     assert_eq!(live_rss_observed_relation(-500, 100), "observed_within_reserve");
     assert_eq!(live_rss_observed_relation(100, 100), "observed_within_reserve");
     assert_eq!(live_rss_observed_relation(101, 100), "observed_above_reserve");
+}
+
+#[test]
+fn live_rss_sampler_guard_stops_and_joins_on_unwind() {
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    // Normal completion path returns the highest observed RSS sample.
+    let samples = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let samples_bg = Arc::clone(&samples);
+    let guard = LiveRssSamplerGuard::spawn_with(100, move || {
+        let n = samples_bg.fetch_add(1, Ordering::AcqRel);
+        Some(100 + (n as u64).min(5) * 10)
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while samples.load(Ordering::Acquire) < 3 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let peak = guard.finish();
+    assert!(peak >= 120, "expected peak >= 120 KiB, got {peak}");
+
+    // Unwind path (e.g., panic during CPU clock read) must signal and join the sampler thread.
+    let exited = Arc::new(AtomicBool::new(false));
+    let exited_bg = Arc::clone(&exited);
+    let ticked = Arc::new(AtomicBool::new(false));
+    let ticked_bg = Arc::clone(&ticked);
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let drop_witness = DropFlag(exited_bg);
+        let _guard = LiveRssSamplerGuard::spawn_with(50, move || {
+            let _keep = &drop_witness;
+            ticked_bg.store(true, Ordering::Release);
+            Some(64)
+        });
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while !ticked.load(Ordering::Acquire) && Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("simulated process CPU clock read failure");
+    }));
+    assert!(unwind.is_err(), "expected simulated panic to unwind");
+    assert!(
+        exited.load(Ordering::Acquire),
+        "LiveRssSamplerGuard::drop must stop and join the sampler thread before unwind finishes"
+    );
 }

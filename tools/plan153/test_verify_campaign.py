@@ -1202,6 +1202,7 @@ def _make_mock_sys_block(
     partitions: tuple[str, ...] = (),
     stacked_devices: dict[str, tuple[str, ...]] | None = None,
     stacked_partitions: dict[str, tuple[str, ...]] | None = None,
+    md_bitmap_locations: dict[str, str | None] | None = None,
     other_disks: dict[str, tuple[str, ...]] | None = None,
     block_dev_slaves: tuple[str, ...] = (),
 ) -> Path:
@@ -1503,6 +1504,13 @@ def _make_mock_sys_block(
         if dm.startswith("md"):
             _reg_dev(dm_dir, 9, md_minor)
             md_minor += 1
+            if md_bitmap_locations is not None and dm in md_bitmap_locations:
+                bm_val = md_bitmap_locations[dm]
+            else:
+                bm_val = "none\n"
+            if bm_val is not None:
+                (dm_dir / "md/bitmap").mkdir(parents=True, exist_ok=True)
+                (dm_dir / "md/bitmap/location").write_text(bm_val)
         else:
             _reg_dev(dm_dir, 253, dm_minor)
             dm_minor += 1
@@ -2653,8 +2661,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                 target_path=str(ch_sub),
                 mountinfo_path=str(mi_ch),
                 sys_dev_block_dir=str(sdb_ch),
-                target_st_dev="259:1",
-                target_mount_id=60,
+                fixture_identity=vc.FixtureMountIdentity(target_st_dev="259:1", target_mount_id=60),
                 mount_options="rw,relatime",
                 allow_fixture_roots=True,
             )
@@ -2668,8 +2675,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                 target_path=str(ch_sub),
                 mountinfo_path=str(mi_ch),
                 sys_dev_block_dir=str(sdb_ch),
-                target_st_dev="259:2",
-                target_mount_id=61,
+                fixture_identity=vc.FixtureMountIdentity(target_st_dev="259:2", target_mount_id=61),
                 mount_options="rw,relatime",
                 allow_fixture_roots=True,
             )
@@ -2693,8 +2699,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                             target_path=str(tpath),
                             mountinfo_path=str(mi_ch),
                             sys_dev_block_dir=str(sdb_ch),
-                            target_st_dev=stdev,
-                            target_mount_id=mid,
+                            fixture_identity=vc.FixtureMountIdentity(target_st_dev=stdev, target_mount_id=mid),
                             mount_options="rw,relatime",
                             allow_fixture_roots=True,
                         )
@@ -2716,8 +2721,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                 target_path=str(ch_sub),
                 mountinfo_path=str(mi_ch),
                 sys_dev_block_dir=str(sdb_ch),
-                target_st_dev="259:2",
-                target_mount_id=61,
+                fixture_identity=vc.FixtureMountIdentity(target_st_dev="259:2", target_mount_id=61),
                 mount_options="rw,relatime",
                 allow_fixture_roots=True,
             )
@@ -2732,8 +2736,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                     target_path=str(ch_sub),
                     mountinfo_path=str(mi_ch),
                     sys_dev_block_dir=str(sdb_ch),
-                    target_st_dev="259:1",
-                    target_mount_id=60,
+                    fixture_identity=vc.FixtureMountIdentity(target_st_dev="259:1", target_mount_id=60),
                     mount_options="rw,relatime",
                     allow_fixture_roots=True,
                 )
@@ -2754,8 +2757,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                     target_path=str(ch_sub),
                     mountinfo_path=str(mi_ch),
                     sys_dev_block_dir=str(sdb_ch),
-                    target_st_dev="0:65",
-                    target_mount_id=62,
+                    fixture_identity=vc.FixtureMountIdentity(target_st_dev="0:65", target_mount_id=62),
                     mount_options="rw,relatime",
                     allow_fixture_roots=True,
                 )
@@ -2769,8 +2771,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                     target_path=str(ch_sub),
                     mountinfo_path=str(mi_ch),
                     sys_dev_block_dir=str(sdb_ch),
-                    target_st_dev="259:2",
-                    target_mount_id=61,
+                    fixture_identity=vc.FixtureMountIdentity(target_st_dev="259:2", target_mount_id=61),
                     mount_options="rw,relatime",
                     allow_fixture_roots=True,
                 )
@@ -2790,8 +2791,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                     target_path=str(ch_sub),
                     mountinfo_path=str(mi_ch),
                     sys_dev_block_dir=str(sdb_ch),
-                    target_st_dev="259:2",
-                    target_mount_id=64,
+                    fixture_identity=vc.FixtureMountIdentity(target_st_dev="259:2", target_mount_id=64),
                     mount_options="rw,relatime",
                     allow_fixture_roots=True,
                 )
@@ -3448,8 +3448,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                 target_path=str(mnt_work),
                 mountinfo_path=str(mi_live),
                 sys_dev_block_dir=str(sdb_live),
-                target_st_dev="259:1",
-                target_mount_id=2,
+                fixture_identity=vc.FixtureMountIdentity(target_st_dev="259:1", target_mount_id=2),
             )
             self.assertEqual(info_live["block_controller"], "nvme:pcie:pci")
             self.assertEqual(info_live["mount_resolved"], "/dev/nvme0n1p1")
@@ -3470,8 +3469,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                     target_path=str(mnt_work),
                     mountinfo_path=str(mi_live),
                     sys_dev_block_dir=str(sdb_live),
-                    target_st_dev="8:1",
-                    target_mount_id=2,
+                    fixture_identity=vc.FixtureMountIdentity(target_st_dev="8:1", target_mount_id=2),
                 )
             self.assertNotIn("FAKE-", str(cm.exception))
 
@@ -3492,8 +3490,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                     target_path=str(mnt_work),
                     mountinfo_path=str(mi_live),
                     sys_dev_block_dir=str(sdb_live),
-                    target_st_dev="0:65",
-                    target_mount_id=4,
+                    fixture_identity=vc.FixtureMountIdentity(target_st_dev="0:65", target_mount_id=4),
                 )
             with self.assertRaisesRegex(vc.ValidationError, "hidden beneath an overmount"):
                 resolve(
@@ -3505,8 +3502,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                     target_path=str(mnt_work),
                     mountinfo_path=str(mi_live),
                     sys_dev_block_dir=str(sdb_live),
-                    target_st_dev="259:1",
-                    target_mount_id=3,
+                    fixture_identity=vc.FixtureMountIdentity(target_st_dev="259:1", target_mount_id=3),
                 )
 
             # Alternate superblock `sb=` hidden in kernel mountinfo super_opts -> REFUSED even if
@@ -3525,8 +3521,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                     target_path=str(mnt_work),
                     mountinfo_path=str(mi_live),
                     sys_dev_block_dir=str(sdb_live),
-                    target_st_dev="259:1",
-                    target_mount_id=2,
+                    fixture_identity=vc.FixtureMountIdentity(target_st_dev="259:1", target_mount_id=2),
                 )
 
             # Live Btrfs binding: nested subvolume dev number (`0:43` under mount `0:42`) ACCEPTED,
@@ -3553,9 +3548,11 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                 target_path=str(mnt_work),
                 mountinfo_path=str(mi_live),
                 sys_dev_block_dir=str(sdb_live),
-                target_st_dev="0:43",
-                target_mount_id=2,
-                btrfs_fs_info=("FAKE-LIVE-NVME-FSID", 1),
+                fixture_identity=vc.FixtureMountIdentity(
+                    target_st_dev="0:43",
+                    target_mount_id=2,
+                    btrfs_fs_info=("FAKE-LIVE-NVME-FSID", 1),
+                ),
             )
             self.assertEqual(info_btrfs_sub["fs_evidence"], "btrfs_devinfo:complete_healthy_1")
             self.assertNotIn("FAKE-", json.dumps(info_btrfs_sub))
@@ -3572,9 +3569,11 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                     target_path=str(mnt_work),
                     mountinfo_path=str(mi_live),
                     sys_dev_block_dir=str(sdb_live),
-                    target_st_dev="0:43",
-                    target_mount_id=2,
-                    btrfs_fs_info=("FAKE-LIVE-SDA-FSID", 1),
+                    fixture_identity=vc.FixtureMountIdentity(
+                        target_st_dev="0:43",
+                        target_mount_id=2,
+                        btrfs_fs_info=("FAKE-LIVE-SDA-FSID", 1),
+                    ),
                 )
             self.assertNotIn("FAKE-", str(cm.exception))
 
@@ -3590,9 +3589,11 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                     target_path=str(mnt_work),
                     mountinfo_path=str(mi_live),
                     sys_dev_block_dir=str(sdb_live),
-                    target_st_dev="0:42",
-                    target_mount_id=2,
-                    btrfs_fs_info=("FAKE-LIVE-NVME-FSID", 2),
+                    fixture_identity=vc.FixtureMountIdentity(
+                        target_st_dev="0:42",
+                        target_mount_id=2,
+                        btrfs_fs_info=("FAKE-LIVE-NVME-FSID", 2),
+                    ),
                 )
             self.assertNotIn("FAKE-", str(cm.exception))
 
@@ -4365,6 +4366,212 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                 vc.main(["stage", str(ARCHIVED_X86), "--runner", "hosted-x86", "--schema", "current"]),
                 1,
             )
+
+    def test_md_write_intent_bitmap_location_enforced(self):
+        with _temp_root() as root:
+            # Valid bitmap locations ("none", "+8", "-16") are accepted on md arrays.
+            for idx, loc in enumerate(("none\n", "+8\n", "-16\n")):
+                with self.subTest(valid_bitmap_location=loc.strip()):
+                    sub = root / f"ok_{idx}"
+                    sb = _make_mock_sys_block(
+                        sub,
+                        "nvme0n1",
+                        partitions=("nvme0n1p1",),
+                        stacked_devices={"md0": ("nvme0n1p1",)},
+                        md_bitmap_locations={"md0": loc},
+                    )
+                    dr = _make_mock_dev_root(sub, ("nvme0n1", "nvme0n1p1", "md0"))
+                    res = vc.resolve_storage_lineage(
+                        "/dev/md0",
+                        "ext4",
+                        "nvme0n1",
+                        sys_block_dir=str(sb),
+                        dev_root=str(dr),
+                        mount_options="rw,relatime",
+                        allow_fixture_roots=True,
+                    )
+                    self.assertEqual(res["lineage"], "stacked_device:md0->nvme0n1p1->nvme0n1")
+
+            # External file bitmap, empty/malformed/non-ASCII/missing bitmap location must fail closed
+            # on direct md arrays AND beneath stacked partitions / dm layers.
+            for idx, (label, loc) in enumerate(
+                (
+                    ("external_file", "file\n"),
+                    ("empty", "\n"),
+                    ("malformed", "offset 8\n"),
+                    ("non_ascii_digits", "+٨\n"),
+                    ("missing", None),
+                )
+            ):
+                with self.subTest(rejected_md_bitmap=label):
+                    sub = root / f"bad_{idx}"
+                    sb = _make_mock_sys_block(
+                        sub,
+                        "nvme0n1",
+                        partitions=("nvme0n1p1",),
+                        stacked_devices={"md0": ("nvme0n1p1",), "dm-0": ("md0p1",)},
+                        stacked_partitions={"md0": ("md0p1",)},
+                        md_bitmap_locations={"md0": loc},
+                    )
+                    dr = _make_mock_dev_root(sub, ("nvme0n1", "nvme0n1p1", "md0", "md0p1", "dm-0"))
+                    for mount_src in ("/dev/md0", "/dev/md0p1", "/dev/dm-0"):
+                        with self.assertRaisesRegex(vc.ValidationError, "bitmap"):
+                            vc.resolve_storage_lineage(
+                                mount_src,
+                                "ext4",
+                                "nvme0n1",
+                                sys_block_dir=str(sb),
+                                dev_root=str(dr),
+                                mount_options="rw,relatime",
+                                allow_fixture_roots=True,
+                            )
+
+    def test_mountinfo_visibility_matches_shared_fixture(self):
+        fixture_path = PLAN153_DIR.parent.parent / "fixtures" / "mountinfo-visibility.txt"
+        raw = fixture_path.read_text(encoding="utf-8")
+        sections = [s for s in raw.split("\n===\n") if "\n---\n" in s]
+        self.assertGreaterEqual(len(sections), 7)
+
+        with _temp_root() as root:
+            for sec_idx, section in enumerate(sections):
+                meta, body = section.split("\n---\n", 1)
+                mi_path = root / f"mountinfo_{sec_idx}"
+                mi_path.write_text(body, encoding="utf-8")
+                entries, _ = vc._parse_mountinfo_entries(str(mi_path), f"sec_{sec_idx}")
+                queries = [
+                    line.strip()[len("query:") :].strip()
+                    for line in meta.splitlines()
+                    if line.strip().startswith("query:")
+                ]
+                self.assertTrue(queries, f"section {sec_idx} missing queries")
+                for row in queries:
+                    qp, exp = (part.strip() for part in row.split("=>", 1))
+                    accepted = []
+                    for entry in entries:
+                        try:
+                            found = vc._find_visible_mount(
+                                qp, str(mi_path), f"sec_{sec_idx}", target_mount_id=entry["mount_id"]
+                            )
+                            accepted.append((found["mount_id"], f"{found['major']}:{found['minor']}"))
+                        except vc.ValidationError:
+                            pass
+                    if exp == "NONE":
+                        self.assertEqual(accepted, [], f"{meta}: expected NONE for {qp}")
+                    else:
+                        self.assertEqual(
+                            [mm for _, mm in accepted],
+                            [exp],
+                            f"{meta}: wrong visible mount set for {qp}: {accepted}",
+                        )
+                    if "hidden child listed after visible child" in meta and qp == "/volume1/.srv":
+                        self.assertEqual(accepted, [(12, "259:4")])
+
+    def test_json_constants_ip_delta_median_cold_probe_series_ascii_and_path_hardening(self):
+        # 1) Nonstandard JSON constants (NaN/Infinity/-Infinity) rejected while null stays valid.
+        self.assertEqual(vc._loads_strict('{"ok": null}', "ctx"), {"ok": None})
+        for bad_json in ('{"x": NaN}', '{"x": Infinity}', '{"x": -Infinity}'):
+            with self.subTest(bad_json=bad_json):
+                with self.assertRaisesRegex(vc.ValidationError, "non-standard JSON constant"):
+                    vc._loads_strict(bad_json, "ctx")
+
+        with _temp_root() as root:
+            stage = _build_current_fixture(root / "stage", runner="unifi-arm64", readonly=False)
+
+            # 2) ip_deltas.json decode_ms median mismatch against samples must fail closed.
+            ip_path = stage / "ip_deltas.json"
+            ip_data = json.loads(ip_path.read_text(encoding="utf-8"))
+            first_dec = ip_data["cases"][0]["decoders"][0]
+            first_dec["decode_ms"]["median"] = first_dec["decode_ms"]["median"] + 1.5
+            bad_ip = root / "bad_ip_deltas.json"
+            bad_ip.write_text(json.dumps(ip_data), encoding="utf-8")
+            with self.assertRaisesRegex(vc.ValidationError, "reported median"):
+                vc.validate_ip_deltas(bad_ip, expected_rounds=15, schema="current", expected_arch="aarch64")
+
+            # 3) Unexpected *_cpu_us_per_probe_by_round / *_wall_us_per_probe_by_round series in
+            #    arm_cold_probe.json must fail closed, and summarise uses explicit COLD_PROBE_CPU_SERIES.
+            self.assertEqual(
+                summarise.COLD_PROBE_CPU_SERIES,
+                (
+                    "codec1_hit_cpu_us_per_probe_by_round",
+                    "codec2_hit_cpu_us_per_probe_by_round",
+                    "codec1_miss_cpu_us_per_probe_by_round",
+                    "codec2_miss_cpu_us_per_probe_by_round",
+                ),
+            )
+            cold_path = stage / "arm_cold_probe.json"
+            for extra_key in ("extra_cpu_us_per_probe_by_round", "extra_wall_us_per_probe_by_round"):
+                with self.subTest(extra_cold_series=extra_key):
+                    cold_data = json.loads(cold_path.read_text(encoding="utf-8"))
+                    cold_data["layouts"][0]["os_cold_probe"][extra_key] = [1.0] * 8
+                    bad_cold = root / f"bad_{extra_key}.json"
+                    bad_cold.write_text(json.dumps(cold_data), encoding="utf-8")
+                    with self.assertRaisesRegex(vc.ValidationError, "unexpected cold-probe series"):
+                        vc.validate_arm_cold_probe(
+                            bad_cold,
+                            expected_inpage_rounds=15,
+                            expected_cold_rounds=8,
+                            schema="current",
+                            expected_arch="aarch64",
+                        )
+
+            # 4) Non-ASCII Unicode digits rejected in machine.txt and physical block device names.
+            m_orig = (stage / "machine.txt").read_text(encoding="utf-8")
+            for label, bad_text in (
+                ("non_ascii_cpus", m_orig + "CPU(s): ٤\n"),
+                (
+                    "non_ascii_nproc",
+                    "\n".join(
+                        "nproc=٤" if line.startswith("nproc=") else line
+                        for line in m_orig.splitlines()
+                    )
+                    + "\n",
+                ),
+            ):
+                with self.subTest(non_ascii=label):
+                    self.assertNotEqual(bad_text, m_orig)
+                    bad_m = root / f"machine_{label}.txt"
+                    bad_m.write_text(bad_text, encoding="utf-8")
+                    with self.assertRaises(vc.ValidationError):
+                        vc.validate_machine_txt(bad_m, "unifi-arm64", schema="current")
+            self.assertIsNone(vc.PHYSICAL_WHOLE_DISK_RE.match("nvme٠n١"))
+            with self.assertRaisesRegex(vc.ValidationError, "unrecognized block device name"):
+                vc._check_physical_whole_disk_name("nvme٠n١", "ctx")
+
+            # 5) Path containment & regular-file hardening: directory input, symlink escaping stage_dir,
+            #    and symlink escaping dev_root for superblock read must all fail closed.
+            with self.assertRaisesRegex(vc.ValidationError, "not a regular file"):
+                vc.validate_machine_txt(stage, "unifi-arm64", schema="current")
+            with self.assertRaisesRegex(vc.ValidationError, "not a regular file"):
+                vc.validate_ip_deltas(stage, expected_rounds=15, schema="current")
+
+            escaped_file = root / "outside_ip_deltas.json"
+            shutil.copyfile(ip_path, escaped_file)
+            ip_path.unlink()
+            ip_path.symlink_to(escaped_file)
+            with self.assertRaisesRegex(vc.ValidationError, "escapes expected directory root"):
+                vc.validate_stage(
+                    stage,
+                    runner="unifi-arm64",
+                    expected_repeats=5,
+                    schema="current",
+                    expected_block_dev="nvme0n1",
+                )
+
+            sb_esc = _make_mock_sys_block(root / "esc", "nvme0n1", partitions=("nvme0n1p1",))
+            dr_esc = _make_mock_dev_root(root / "esc", ("nvme0n1",))
+            outside_sb = root / "outside_superblock.bin"
+            outside_sb.write_bytes(_make_ext_superblock("internal"))
+            (dr_esc / "nvme0n1p1").symlink_to(outside_sb)
+            with self.assertRaisesRegex(vc.ValidationError, "escapes device root"):
+                vc.resolve_storage_lineage(
+                    "/dev/nvme0n1p1",
+                    "ext4",
+                    "nvme0n1",
+                    sys_block_dir=str(sb_esc),
+                    dev_root=str(dr_esc),
+                    mount_options="rw,relatime",
+                    allow_fixture_roots=True,
+                )
 
 
 class RunnerEndToEndTests(unittest.TestCase):
@@ -5885,6 +6092,109 @@ fi
                 self.assertNotEqual(r_rep.returncode, 0)
                 self.assertIn("PLAN153_REPEATS must be a positive integer", r_rep.stderr)
                 self.assertFalse(out_rep.exists())
+
+    def test_unifi_runner_post_run_storage_recheck_validator_pinning_and_fixture_marker(self):
+        # 1) Offline-fixture output writes `offline_fixture_mode.marker` and `summarise.incomplete`
+        #    excludes it so offline-fixture runs can never be rendered as real hardware results.
+        with self.subTest(case="offline_fixture_marker_and_summarise_exclusion"), _temp_root() as root:
+            work, env, _ = self._stage_unifi_stubs(root)
+            out = root / "out_marker"
+            res = subprocess.run(
+                ["bash", str(PLAN153_DIR / "run_unifi_arm.sh"), str(work), str(out)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
+            self.assertTrue((out / "offline_fixture_mode.marker").is_file())
+            self.assertIn("offline fixture", summarise.incomplete(out))
+
+        # 2) Mid-run storage topology drift (between initial check-storage and post-Step-8 recheck)
+        #    must fail closed and NEVER publish `machine.txt`.
+        with self.subTest(case="post_run_storage_recheck_catches_mid_run_drift"), _temp_root() as root:
+            work, env, fixtures = self._stage_unifi_stubs(root)
+            mi_path = Path(env["PLAN153_MOUNTINFO_PATH"])
+            work_c = os.path.realpath(work)
+            # Wrap `plan153_edge_live` so Step 8 mutates mountinfo to a different partition right
+            # before the final storage recheck runs.
+            orig_live = (work / "bin/plan153_edge_live").read_text(encoding="utf-8")
+            mutated_live = orig_live.replace(
+                f'  activations_counts_campaign) cat "{fixtures}/activations_counts.log" ;;',
+                (
+                    "  activations_counts_campaign)\n"
+                    f'    printf "1 0 259:0 / / rw,relatime - ext4 /dev/nvme0n1 rw\\n2 1 259:2 / {work_c} rw,relatime - ext4 /dev/nvme0n1p2 rw\\n" > "{mi_path}"\n'
+                    f'    cat "{fixtures}/activations_counts.log"\n'
+                    "    ;;"
+                ),
+            )
+            self.assertNotEqual(mutated_live, orig_live)
+            _write_executable(work / "bin/plan153_edge_live", mutated_live)
+            env["PLAN153_EDGE_LIVE_SHA256"] = _sha256(work / "bin/plan153_edge_live")
+
+            out = root / "out_drift"
+            res = subprocess.run(
+                ["bash", str(PLAN153_DIR / "run_unifi_arm.sh"), str(work), str(out)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0, "mid-run storage drift unexpectedly succeeded")
+            self.assertFalse((out / "machine.txt").exists())
+
+        # 3) Staged `$work_dir/verify_campaign.py` without colocated script requires an exact
+        #    64-hex `PLAN153_VALIDATOR_SHA256` digest verified on a private temp copy.
+        with self.subTest(case="validator_pinning_when_not_colocated"), _temp_root() as root:
+            work, env, _ = self._stage_unifi_stubs(root)
+            isolated_bin = root / "runner_only"
+            isolated_bin.mkdir()
+            isolated_runner = isolated_bin / "run_unifi_arm.sh"
+            shutil.copy2(PLAN153_DIR / "run_unifi_arm.sh", isolated_runner)
+            shutil.copyfile(PLAN153_DIR / "verify_campaign.py", work / "verify_campaign.py")
+            good_sha = _sha256(PLAN153_DIR / "verify_campaign.py")
+
+            # 3a) Missing PLAN153_VALIDATOR_SHA256 -> refused.
+            env_no_pin = dict(env)
+            env_no_pin.pop("PLAN153_VALIDATOR_SHA256", None)
+            out_no_pin = root / "out_no_pin"
+            r_no_pin = subprocess.run(
+                ["bash", str(isolated_runner), str(work), str(out_no_pin)],
+                env=env_no_pin,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(r_no_pin.returncode, 0)
+            self.assertIn("PLAN153_VALIDATOR_SHA256", r_no_pin.stderr)
+            self.assertFalse((out_no_pin / "machine.txt").exists())
+
+            # 3b) Wrong 64-hex PLAN153_VALIDATOR_SHA256 -> refused.
+            env_bad_pin = dict(env, PLAN153_VALIDATOR_SHA256="0" * 64)
+            out_bad_pin = root / "out_bad_pin"
+            r_bad_pin = subprocess.run(
+                ["bash", str(isolated_runner), str(work), str(out_bad_pin)],
+                env=env_bad_pin,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(r_bad_pin.returncode, 0)
+            self.assertIn("does not match PLAN153_VALIDATOR_SHA256", r_bad_pin.stderr)
+            self.assertFalse((out_bad_pin / "machine.txt").exists())
+
+            # 3c) Exact PLAN153_VALIDATOR_SHA256 -> accepted.
+            env_good_pin = dict(env, PLAN153_VALIDATOR_SHA256=good_sha)
+            out_good_pin = root / "out_good_pin"
+            r_good_pin = subprocess.run(
+                ["bash", str(isolated_runner), str(work), str(out_good_pin)],
+                env=env_good_pin,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                r_good_pin.returncode,
+                0,
+                f"pinned validator failed: stdout={r_good_pin.stdout}\nstderr={r_good_pin.stderr}",
+            )
+            self.assertTrue((out_good_pin / "machine.txt").is_file())
+            self.assertTrue((out_good_pin / "offline_fixture_mode.marker").is_file())
 
 
 if __name__ == "__main__":

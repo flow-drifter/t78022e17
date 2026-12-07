@@ -323,10 +323,18 @@ impl SharedRss {
         });
     }
 
-    /// Snapshots RSS statistics for the batch ending now and resets per-batch tracking for the
-    /// next interval. Never imports `VmHWM` unless `clear_refs` succeeded after this batch's
-    /// baseline read.
-    fn take_batch_and_reset(&self) -> BatchRssStats {
+    /// Snapshots RSS statistics for the batch ending now without performing a redundant
+    /// intermediate `clear_refs` reset.
+    ///
+    /// Callers starting a subsequent batch call [`Self::reset_batch`] after observer bookkeeping
+    /// completes, which folds any intervening `VmHWM` into `global_peak_rss_kib` and performs the
+    /// single `clear_refs` reset for the next batch. Leaving `batch_hwm_valid = false` here ensures
+    /// a caller that skips `reset_batch` never imports stale `VmHWM`.
+    ///
+    /// Note: `window_hwm_backed` indicates that every `clear_refs` reset succeeded, not gapless
+    /// HWM coverage — a spike beginning and ending between reading `VmHWM` and calling
+    /// `clear_refs` at `start_window()` or `reset_batch()` cannot be recovered.
+    fn take_batch(&self) -> BatchRssStats {
         GLOBAL.without_tracking(|| {
             let mut g = self.inner.lock().unwrap();
             let (cur_r, hwm_r) = (g.read_rss_hwm)();
@@ -352,39 +360,30 @@ impl SharedRss {
                 window_hwm_backed,
                 reset_error: g.state.reset_error.clone(),
             };
-            // Seed next interval's baseline from `cur_r` (already read) strictly BEFORE `clear_refs`.
             g.state.reset_batch(cur_r);
-            if g.state.window_hwm_valid {
-                match (g.reset_hwm)() {
-                    Ok(()) => {
-                        g.state.batch_hwm_valid = true;
-                    }
-                    Err(e) => {
-                        g.state.batch_hwm_valid = false;
-                        g.state.window_hwm_valid = false;
-                        g.state.reset_error.get_or_insert_with(|| e.to_string());
-                    }
-                }
-            } else {
-                g.state.batch_hwm_valid = false;
-            }
+            // Do not import `VmHWM` for a subsequent batch until `reset_batch()` resets it.
+            g.state.batch_hwm_valid = false;
             out
         })
     }
 
     /// Re-seeds the next batch after observer bookkeeping completes without dropping concurrent
     /// spikes from the activation-window `global_peak_rss_kib`:
-    /// 1. Reads `(cur_r, hwm_r)` first and folds both (when `batch_hwm_valid`) into
+    /// 1. Reads `(cur_r, hwm_r)` first and folds both (when `window_hwm_valid`) into
     ///    `global_peak_rss_kib`.
     /// 2. Seeds the next batch's baseline to `cur_r` strictly *before* calling `clear_refs`.
-    /// 3. If `clear_refs` fails here, latches `batch_hwm_valid = false` and
-    ///    `window_hwm_valid = false` so subsequent batches never import stale `VmHWM`.
+    /// 3. Performs the single `clear_refs` reset for the next batch; if `clear_refs` fails here,
+    ///    latches `batch_hwm_valid = false` and `window_hwm_valid = false` so subsequent batches
+    ///    never import stale `VmHWM`.
+    ///
+    /// A spike beginning and ending between step 1 (`read_rss_hwm`) and step 3 (`clear_refs`)
+    /// cannot be recovered even when the reset succeeds.
     fn reset_batch(&self) -> u64 {
         GLOBAL.without_tracking(|| {
             let mut g = self.inner.lock().unwrap();
             let (cur_r, hwm_r) = (g.read_rss_hwm)();
             g.state.global_peak_rss_kib = g.state.global_peak_rss_kib.max(cur_r);
-            if g.state.batch_hwm_valid {
+            if g.state.window_hwm_valid {
                 g.state.global_peak_rss_kib = g.state.global_peak_rss_kib.max(hwm_r);
             }
             g.state.reset_batch(cur_r);
@@ -920,6 +919,7 @@ struct PubSnapshot {
 struct CaptureState {
     capturing: bool,
     target_object: String,
+    attempt_id: Option<String>,
     stop_on_target_commit: bool,
     last_ran_len: usize,
     final_observed: bool,
@@ -930,18 +930,54 @@ struct CaptureState {
     next_batch_start_heap: isize,
     next_batch_start_rss_kib: u64,
     last_plan: Option<(String, ObjectPlan)>,
+    last_executed: Option<picket_edge::bundles::executed::Executed>,
     snaps: Vec<PubSnapshot>,
 }
 
 /// Captured observer outputs. `PeakAlloc`'s inline per-allocation ownership tags preserve exact
 /// lifetime automatically when these buffers are dropped outside `GLOBAL.without_tracking`.
 struct ObservedCapture {
+    attempt_id: Option<String>,
     final_peak_heap: Option<isize>,
     final_peak_rss_kib: Option<u64>,
     final_rss_window_hwm_backed: bool,
     final_rss_reset_error: Option<String>,
     last_plan: Option<(String, ObjectPlan)>,
+    last_executed: Option<picket_edge::bundles::executed::Executed>,
     snaps: Vec<PubSnapshot>,
+}
+
+/// Convert a full bundle witness lookup [`picket_bundle::matcher::Decision`] into a tri-state
+/// witness result: `Some(true)` on block, `None` when the cold check could not be completed
+/// (`ColdCheck::Unchecked` or `ColdCheck::Needed`, which MUST NOT pass the no-false-block gate),
+/// and `Some(false)` only when the lookup completed cleanly without blocking.
+fn witness_lookup_outcome(out: &picket_bundle::matcher::Decision) -> Option<bool> {
+    if matches!(out.outcome, picket_rules::matcher::Outcome::Block) {
+        Some(true)
+    } else if matches!(
+        out.cold,
+        picket_bundle::matcher::ColdCheck::Unchecked { .. }
+            | picket_bundle::matcher::ColdCheck::Needed
+    ) {
+        None
+    } else {
+        Some(false)
+    }
+}
+
+/// True only after `Convergence` finishes the entire activation future for `object_id` (returning
+/// `Activation::Active` after `sync_cold`, `persist`, `bypass.recheck_all`, `wait_all_freed`,
+/// `prune_heads`, and `gc`) and clears `in_progress` with `ActivationState::Applied`.
+fn activation_fully_applied(edge: &Edge, object_id: &str) -> bool {
+    let a = edge.active();
+    let conv = edge.convergence.load();
+    a.object_id.as_deref() == Some(object_id)
+        && a.versions.as_deref().is_some_and(|v| v.not_loaded.is_empty())
+        && conv.in_progress.is_none()
+        && conv.activation.as_ref().is_some_and(|act| {
+            act.state == picket_api::session::ActivationState::Applied
+                && act.target.as_deref() == Some(object_id)
+        })
 }
 
 /// Read-only `PageReader` backed by `edge.bundles.pages.get(file)` that reads registered cold page
@@ -1738,6 +1774,7 @@ impl WitnessObserver {
             capture: Mutex::new(CaptureState {
                 capturing: false,
                 target_object: String::new(),
+                attempt_id: None,
                 stop_on_target_commit: true,
                 last_ran_len: 0,
                 final_observed: false,
@@ -1748,6 +1785,7 @@ impl WitnessObserver {
                 next_batch_start_heap: 0,
                 next_batch_start_rss_kib: 0,
                 last_plan: None,
+                last_executed: None,
                 snaps: Vec::new(),
             }),
             notify: Notify::new(),
@@ -1758,6 +1796,7 @@ impl WitnessObserver {
         GLOBAL.without_tracking(|| {
             let mut g = self.capture.lock().unwrap();
             g.target_object = target_object.to_owned();
+            g.attempt_id = None;
             g.stop_on_target_commit = stop_on_target_commit;
             g.last_ran_len = 0;
             g.final_observed = false;
@@ -1768,6 +1807,7 @@ impl WitnessObserver {
             g.next_batch_start_heap = start_heap;
             g.next_batch_start_rss_kib = start_rss_kib;
             g.last_plan = None;
+            g.last_executed = None;
             g.snaps.clear();
             g.capturing = true;
             self.ignored_while_armed.store(0, Ordering::Relaxed);
@@ -1787,17 +1827,31 @@ impl WitnessObserver {
         self.capture.lock().unwrap().snaps.len()
     }
 
+    fn captured_attempt_id(&self) -> Option<String> {
+        self.capture.lock().unwrap().attempt_id.clone()
+    }
+
+    fn captured_executed_matches(&self, attempt_id: &str) -> bool {
+        let g = self.capture.lock().unwrap();
+        g.attempt_id.as_deref() == Some(attempt_id)
+            && g.last_executed.as_ref().is_some_and(|ex| {
+                ex.attempt_id.as_deref() == Some(attempt_id) && ex.ran.len() == g.snaps.len()
+            })
+    }
+
     fn stop_and_take(&self) -> ObservedCapture {
         GLOBAL.without_tracking(|| {
             self.active.store(false, Ordering::Release);
             let mut g = self.capture.lock().unwrap();
             g.capturing = false;
             ObservedCapture {
+                attempt_id: g.attempt_id.take(),
                 final_peak_heap: g.final_peak_heap,
                 final_peak_rss_kib: g.final_peak_rss_kib,
                 final_rss_window_hwm_backed: g.final_rss_window_hwm_backed,
                 final_rss_reset_error: g.final_rss_reset_error.take(),
                 last_plan: g.last_plan.take(),
+                last_executed: g.last_executed.take(),
                 snaps: std::mem::take(&mut g.snaps),
             }
         })
@@ -1813,7 +1867,7 @@ impl std::fmt::Debug for WitnessObserver {
 }
 
 impl PublicationObserver for WitnessObserver {
-    fn planned(&self, object_id: &str, plan: &ObjectPlan) -> bool {
+    fn planned(&self, object_id: &str, attempt_id: Option<&str>, plan: &ObjectPlan) -> bool {
         // Consume the runtime `ObjectPlan` inside `GLOBAL.without_tracking` and return `true` so
         // `BundleManager` skips the testkit-only `self.last_plan` clone on the tracked heap while
         // real product `plan_object` construction remains fully tracked.
@@ -1824,6 +1878,16 @@ impl PublicationObserver for WitnessObserver {
             let mut g = self.capture.lock().unwrap();
             if !g.capturing || object_id != g.target_object {
                 return;
+            }
+            if g.attempt_id.is_some() && attempt_id != g.attempt_id.as_deref() {
+                // A retry attempt for the same target object has begun; freeze the first
+                // attempt's captured plan, snapshots, and execution record without mixing attempts.
+                g.capturing = false;
+                self.active.store(false, Ordering::Release);
+                return;
+            }
+            if g.attempt_id.is_none() {
+                g.attempt_id = attempt_id.map(str::to_owned);
             }
             g.last_plan = Some((object_id.to_owned(), plan.clone()));
         });
@@ -1844,37 +1908,44 @@ impl PublicationObserver for WitnessObserver {
             if !cap.capturing {
                 return;
             }
-            // Count ONLY publications of the armed target activation: background version refreshes
-            // (such as `follow_locations -> refresh_versions`) and pre-plan evictions do not advance
-            // `executed.ran` for `target_object`.
-            let Some(ran_len) = edge.bundles.executed_ran_len(&cap.target_object) else {
+            // Count ONLY publications of the armed target activation and its bound attempt_id:
+            // background version refreshes and retries of a newer attempt_id are excluded.
+            let Some((exec_attempt, ran_len)) = edge.bundles.executed_attempt_len(&cap.target_object)
+            else {
                 self.ignored_while_armed.fetch_add(1, Ordering::Relaxed);
                 return;
             };
+            if cap.attempt_id.is_some() && exec_attempt != cap.attempt_id {
+                cap.capturing = false;
+                self.active.store(false, Ordering::Release);
+                return;
+            }
+            if cap.attempt_id.is_none() {
+                cap.attempt_id = exec_attempt;
+            }
             if ran_len <= cap.last_ran_len {
                 self.ignored_while_armed.fetch_add(1, Ordering::Relaxed);
                 return;
             }
 
             // Atomically close batch `k` and open batch `k + 1` at `heap.end_bytes` BEFORE any
-            // observer work. Because this callback runs inside `GLOBAL.without_tracking`, all
-            // observer allocations/drops below have zero effect on `GLOBAL`, so no second
-            // `GLOBAL.reset_batch()` is needed and concurrent Edge threads have zero blind window.
+            // observer work. `SharedRss::take_batch()` reads RSS/VmHWM without a redundant
+            // intermediate `clear_refs`; non-final batches perform the single reset in
+            // `reset_batch()` after observer work finishes.
             let heap = GLOBAL.take_batch_and_reset();
-            let rss_snap = self.rss.take_batch_and_reset();
+            let rss_snap = self.rss.take_batch();
 
             let pub_index = ran_len - 1;
             let total_accounted = edge.bundles.accounted(edge).0;
+            let exec_snap = edge.bundles.executed();
 
             let batch_start_heap = cap.next_batch_start_heap;
             let batch_start_rss = cap.next_batch_start_rss_kib;
             if let Some(b) = state.bundles.bundles.get(self.bundle.as_str()) {
-                let step_names = edge
-                    .bundles
-                    .executed()
+                let step_names = exec_snap
                     .ran
-                    .into_iter()
-                    .nth(pub_index)
+                    .get(pub_index)
+                    .cloned()
                     .unwrap_or_default();
                 let trans = match b.versions() {
                     BundleVersion::Parts(p) => p.transition.len(),
@@ -1891,7 +1962,7 @@ impl PublicationObserver for WitnessObserver {
                 } else {
                     b.lookup_labels(&labels, &ctx)
                 };
-                let blocked = matches!(out.outcome, picket_rules::matcher::Outcome::Block);
+                let witness_blocked = witness_lookup_outcome(&out);
                 cap.snaps.push(PubSnapshot {
                     pub_index,
                     step_names,
@@ -1899,7 +1970,7 @@ impl PublicationObserver for WitnessObserver {
                     target_bundle_memory_usage: b.memory_usage(),
                     layer_bytes: b.layer_bytes(),
                     transition_heads: trans,
-                    witness_blocked: Some(blocked),
+                    witness_blocked,
                     batch_start_heap_bytes: batch_start_heap,
                     pub_heap_bytes: heap.end_bytes,
                     batch_min_heap_bytes: heap.min_bytes,
@@ -1913,6 +1984,7 @@ impl PublicationObserver for WitnessObserver {
                     batch_rss_hwm_backed: rss_snap.batch_hwm_backed,
                 });
             }
+            cap.last_executed = Some(exec_snap);
             cap.last_ran_len = ran_len;
 
             let is_final = cap.stop_on_target_commit
@@ -2118,16 +2190,12 @@ async fn verify_layers_batches_and_reserve() {
         .await
         .unwrap();
 
+        // Wait until `o1`'s entire activation future has returned `Activation::Active` (after
+        // `sync_cold`, `persist`, `bypass.recheck_all`, `wait_all_freed`, `prune_heads`, and `gc`)
+        // so trailing `o1` cleanup allocations cannot leak into `o2`'s RSS or heap window.
         assert!(
-            support::wait_until(T, || {
-                let a = running.edge.active();
-                a.object_id.as_deref() == Some(o1.as_str())
-                    && a.versions
-                        .as_deref()
-                        .is_some_and(|v| v.not_loaded.is_empty())
-            })
-            .await,
-            "{case_name}: v1 did not load; conv={:?}",
+            support::wait_until(T, || activation_fully_applied(&running.edge, &o1)).await,
+            "{case_name}: v1 did not finish full activation; conv={:?}",
             running.edge.convergence.load()
         );
 
@@ -2244,6 +2312,7 @@ async fn verify_layers_batches_and_reserve() {
             .max()
             .unwrap_or(0);
         let any_witness_blocked = captured.iter().any(|s| s.witness_blocked == Some(true));
+        let any_witness_incomplete = captured.iter().any(|s| s.witness_blocked.is_none());
 
         assert!(
             matches!(planned.modes.get("b"), Some(PlanMode::Layer(_))),
@@ -2259,6 +2328,10 @@ async fn verify_layers_batches_and_reserve() {
             max_transition_heads
         );
         if check_witness_layer {
+            assert!(
+                !any_witness_incomplete,
+                "{case_name}: incomplete cold witness check (ColdCheck::Unchecked/Needed) cannot pass no-false-block gate!"
+            );
             assert!(
                 !any_witness_blocked,
                 "{case_name}: FALSE BLOCK of witness during intermediate layered publication!"
@@ -2660,15 +2733,8 @@ async fn verify_revert_publications() {
                 .unwrap();
 
                 assert!(
-                    support::wait_until(T, || {
-                        let a = running.edge.active();
-                        a.object_id.as_deref() == Some(o1.as_str())
-                            && a.versions
-                                .as_deref()
-                                .is_some_and(|v| v.not_loaded.is_empty())
-                    })
-                    .await,
-                    "{label}: v1 did not load"
+                    support::wait_until(T, || activation_fully_applied(&running.edge, &o1)).await,
+                    "{label}: v1 did not finish full activation"
                 );
 
                 // Remove planned later-batch shard blob to force mid-activation revert!
@@ -2712,27 +2778,27 @@ async fn verify_revert_publications() {
                     support::wait_until(T, || {
                         let c = running.edge.bundles.counts();
                         c.reverts.completed >= 1
-                            && matches!(
-                                running.edge.convergence.load().activation.as_ref().map(|a| a.state),
-                                Some(
-                                    picket_api::session::ActivationState::Blocked
-                                        | picket_api::session::ActivationState::Retrying
-                                )
-                            )
-                            && running
-                                .edge
-                                .bundles
-                                .executed_ran_len(&o2)
-                                .is_some_and(|n| observer.captured_len() == n)
+                            && observer.captured_attempt_id().is_some_and(|aid| {
+                                running.edge.bundles.attempt_window(&aid).is_some()
+                                    && observer.captured_executed_matches(&aid)
+                            })
                     })
                     .await,
-                    "{label}: revert did not complete; conv={:?} counts={:?}",
+                    "{label}: revert did not complete for bound attempt; conv={:?} counts={:?}",
                     running.edge.convergence.load(),
                     running.edge.bundles.counts()
                 );
                 let revert_obs = observer.stop_and_take();
                 drop(prepared);
                 let revert_captured = &revert_obs.snaps;
+                let bound_attempt_id = revert_obs
+                    .attempt_id
+                    .as_deref()
+                    .unwrap_or_else(|| panic!("{label}: observer did not capture attempt_id"));
+                assert!(
+                    running.edge.bundles.attempt_window(bound_attempt_id).is_some(),
+                    "{label}: bound attempt_id {bound_attempt_id} missing from attempt_window"
+                );
 
                 assert!(
                     running.edge.bundles.last_plan().is_none(),
@@ -2763,7 +2829,15 @@ async fn verify_revert_publications() {
                     runtime_plan.batches.len()
                 );
 
-                let executed = running.edge.bundles.executed();
+                let executed = revert_obs
+                    .last_executed
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{label}: observer did not capture Executed bound to attempt"));
+                assert_eq!(
+                    executed.attempt_id.as_deref(),
+                    Some(bound_attempt_id),
+                    "{label}: captured Executed attempt_id disagrees with observer attempt_id"
+                );
                 assert_eq!(
                     revert_captured.len(),
                     executed.ran.len(),
@@ -3025,13 +3099,8 @@ fn regression_observer_filters_background_refreshes_and_uses_runtime_plan() {
         .unwrap();
 
         assert!(
-            support::wait_until(T, || {
-                let a = running.edge.active();
-                a.object_id.as_deref() == Some(o1.as_str())
-                    && a.versions.as_deref().is_some_and(|v| v.not_loaded.is_empty())
-            })
-            .await,
-            "v1 did not load"
+            support::wait_until(T, || activation_fully_applied(&running.edge, &o1)).await,
+            "v1 did not finish full activation"
         );
 
         let prepared = prepare_activation(&core, &make_cfg(&id2));
@@ -3211,12 +3280,8 @@ fn shared_rss_handles_clear_refs_reset_failures_and_distinguishes_bounds() {
             *h = *c;
             Ok(())
         }));
-        // 3rd reset (take_batch_and_reset after batch 0): normal
-        g.on_reset.push_back(Box::new(|c, h| {
-            *h = *c;
-            Ok(())
-        }));
-        // 4th reset (reset_batch after observer): concurrent drop 25_000 -> 15_000 before clear_refs!
+        // 3rd reset (reset_batch after observer — take_batch performs NO redundant intermediate
+        // reset!): concurrent drop 25_000 -> 15_000 before clear_refs!
         g.on_reset.push_back(Box::new(|c, h| {
             *c = 15_000;
             *h = *c;
@@ -3232,8 +3297,15 @@ fn shared_rss_handles_clear_refs_reset_failures_and_distinguishes_bounds() {
     assert_eq!(start_r, 20_000);
     assert_eq!(mk.lock().unwrap().ops, vec!["read", "reset"]);
 
-    // Batch 0 stays flat at 10_000: zero rise occurred after baseline 20_000.
-    let b0_benign = rss_order.take_batch_and_reset();
+    // Batch 0 stays flat at 10_000: zero rise occurred after baseline 20_000, and `take_batch()`
+    // performs ONLY a read (no redundant intermediate `clear_refs` reset).
+    mk.lock().unwrap().ops.clear();
+    let b0_benign = rss_order.take_batch();
+    assert_eq!(
+        mk.lock().unwrap().ops,
+        vec!["read"],
+        "take_batch must not perform a redundant intermediate clear_refs reset"
+    );
     assert!(b0_benign.batch_hwm_backed && b0_benign.window_hwm_backed);
     assert_eq!(b0_benign.peak_rss_kib, 20_000);
     assert_eq!(b0_benign.peak_rss_kib.saturating_sub(start_r), 0);
@@ -3243,7 +3315,7 @@ fn shared_rss_handles_clear_refs_reset_failures_and_distinguishes_bounds() {
     );
     assert_eq!(b0_benign.global_peak_rss_kib, 20_000);
 
-    // During observer bookkeeping between `take_batch_and_reset` and `reset_batch`, a background
+    // During observer bookkeeping between `take_batch` and `reset_batch`, a background
     // thread spikes RSS to 48_000 and then settles at 25_000 before `reset_batch()`.
     MockKernel::set_rss(&mk, 48_000);
     MockKernel::set_rss(&mk, 25_000);
@@ -3259,7 +3331,7 @@ fn shared_rss_handles_clear_refs_reset_failures_and_distinguishes_bounds() {
     // Batch 1 stays flat at 15_000 (after benign pre-reset drop 25_000 -> 15_000):
     // - Batch 1 itself sees ZERO phantom rise and is NOT polluted by the 48_000 observer spike.
     // - Activation `global_peak_rss_kib` PRESERVES the 48_000 spike from the observer gap!
-    let b1_benign = rss_order.take_batch_and_reset();
+    let b1_benign = rss_order.take_batch();
     assert!(b1_benign.batch_hwm_backed && b1_benign.window_hwm_backed);
     assert_eq!(b1_benign.peak_rss_kib, 25_000);
     assert_eq!(b1_benign.peak_rss_kib.saturating_sub(b1_start), 0);
@@ -3272,19 +3344,20 @@ fn shared_rss_handles_clear_refs_reset_failures_and_distinguishes_bounds() {
         "observer-bookkeeping spike was dropped from global_peak_rss_kib: {b1_benign:?}"
     );
 
-    // --- 2. clear_refs failure after batch 0 must NOT import stale VmHWM into batch 1 ---
+    // --- 2. clear_refs failure at reset_batch after batch 0 must NOT import stale VmHWM into batch 1 ---
     let mut reads = VecDeque::from([
         (10_000u64, 10_000u64), // with_io()
         (10_000, 10_000),       // start_window()
         (8_000, 10_000),        // batch 0 sample()
-        (12_000, 50_000),       // batch 0 take_batch_and_reset() (genuine post-reset spike 50_000)
+        (12_000, 50_000),       // batch 0 take_batch() (genuine post-reset spike 50_000)
+        (12_000, 50_000),       // reset_batch() after batch 0 (clear_refs denied)
         (19_000, 50_000),       // batch 1 sample() (stale kernel VmHWM still 50_000)
-        (20_000, 50_000),       // batch 1 take_batch_and_reset() (must NOT import stale 50_000)
+        (20_000, 50_000),       // batch 1 take_batch() (must NOT import stale 50_000)
     ]);
     let mut resets: VecDeque<io::Result<()>> = VecDeque::from([
         Ok(()), // with_io()
         Ok(()), // start_window()
-        Err(io::Error::new(io::ErrorKind::PermissionDenied, "clear_refs denied")), // after batch 0
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, "clear_refs denied")), // reset_batch after batch 0
     ]);
 
     let rss = SharedRss::with_io(
@@ -3294,7 +3367,7 @@ fn shared_rss_handles_clear_refs_reset_failures_and_distinguishes_bounds() {
 
     assert_eq!(rss.start_window(), 10_000);
     rss.sample();
-    let b0 = rss.take_batch_and_reset();
+    let b0 = rss.take_batch();
     assert!(b0.batch_hwm_backed, "batch 0 started after successful clear_refs");
     assert!(b0.window_hwm_backed, "window was HWM-backed through batch 0");
     assert_eq!(b0.reset_error, None);
@@ -3302,8 +3375,9 @@ fn shared_rss_handles_clear_refs_reset_failures_and_distinguishes_bounds() {
     assert_eq!(b0.global_peak_rss_kib, 50_000);
     assert_eq!(b0.max_rise_rss_observed_kib, 40_000);
 
+    assert_eq!(rss.reset_batch(), 12_000);
     rss.sample();
-    let b1 = rss.take_batch_and_reset();
+    let b1 = rss.take_batch();
     assert!(!b1.batch_hwm_backed, "batch 1 must not claim HWM backing after reset failure");
     assert!(!b1.window_hwm_backed, "window HWM backing must stay false after reset failure");
     assert!(
@@ -3325,14 +3399,13 @@ fn shared_rss_handles_clear_refs_reset_failures_and_distinguishes_bounds() {
     let mut reads2 = VecDeque::from([
         (10_000u64, 10_000u64), // with_io()
         (10_000, 10_000),       // start_window()
-        (11_000, 30_000),       // batch 0 take_batch_and_reset()
+        (11_000, 30_000),       // batch 0 take_batch()
         (11_000, 34_000),       // reset_batch() read (observer-gap HWM 34_000) before failed reset
-        (12_000, 34_000),       // batch 1 take_batch_and_reset() with stale 34_000 HWM
+        (12_000, 34_000),       // batch 1 take_batch() with stale 34_000 HWM
     ]);
     let mut resets2: VecDeque<io::Result<()>> = VecDeque::from([
         Ok(()), // with_io()
         Ok(()), // start_window()
-        Ok(()), // batch 0 take_batch_and_reset()
         Err(io::Error::new(io::ErrorKind::ReadOnlyFilesystem, "clear_refs ro")), // reset_batch()
     ]);
     let rss2 = SharedRss::with_io(
@@ -3340,10 +3413,10 @@ fn shared_rss_handles_clear_refs_reset_failures_and_distinguishes_bounds() {
         Box::new(move || resets2.pop_front().expect("unexpected extra clear_refs call")),
     );
     assert_eq!(rss2.start_window(), 10_000);
-    let first = rss2.take_batch_and_reset();
+    let first = rss2.take_batch();
     assert!(first.batch_hwm_backed && first.window_hwm_backed);
     assert_eq!(rss2.reset_batch(), 11_000);
-    let second = rss2.take_batch_and_reset();
+    let second = rss2.take_batch();
     assert!(!second.batch_hwm_backed);
     assert!(!second.window_hwm_backed);
     assert!(
@@ -3496,13 +3569,8 @@ fn observer_callback_boundary_preserves_retained_64kib_batch_delta() {
         .unwrap();
 
         assert!(
-            support::wait_until(T, || {
-                let a = running.edge.active();
-                a.object_id.as_deref() == Some(o1.as_str())
-                    && a.versions.as_deref().is_some_and(|v| v.not_loaded.is_empty())
-            })
-            .await,
-            "v1 did not load; conv={:?}",
+            support::wait_until(T, || activation_fully_applied(&running.edge, &o1)).await,
+            "v1 did not finish activation; conv={:?}",
             running.edge.convergence.load()
         );
 
@@ -3510,13 +3578,8 @@ fn observer_callback_boundary_preserves_retained_64kib_batch_delta() {
         let o2 = prepared.object_id.clone();
         prepared.publish_and_notify(&core);
         assert!(
-            support::wait_until(T, || {
-                let a = running.edge.active();
-                a.object_id.as_deref() == Some(o2.as_str())
-                    && a.versions.as_deref().is_some_and(|v| v.not_loaded.is_empty())
-            })
-            .await,
-            "v2 did not converge; conv={:?}",
+            support::wait_until(T, || activation_fully_applied(&running.edge, &o2)).await,
+            "v2 did not finish activation; conv={:?}",
             running.edge.convergence.load()
         );
 
@@ -4042,13 +4105,8 @@ fn actual_observed_edge_path_preserves_baselines_cold_counters_and_8kib_retained
         .unwrap();
 
         assert!(
-            support::wait_until(T, || {
-                let a = running.edge.active();
-                a.object_id.as_deref() == Some(o1.as_str())
-                    && a.versions.as_deref().is_some_and(|v| v.not_loaded.is_empty())
-            })
-            .await,
-            "v1 did not load"
+            support::wait_until(T, || activation_fully_applied(&running.edge, &o1)).await,
+            "v1 did not finish full activation"
         );
         // Verify that the witness genuinely hits the cold bloom filter (requiring a cold page read
         // during `lookup_labels_full`), and capture `edge.metrics.cold` page_reads before `v1 -> v2`.
@@ -4120,6 +4178,10 @@ fn actual_observed_edge_path_preserves_baselines_cold_counters_and_8kib_retained
             "expected layered intermediate publication with overrides.bin"
         );
         assert!(
+            !cap2.snaps.iter().any(|s| s.witness_blocked.is_none()),
+            "cold witness must complete cleanly without ColdCheck::Unchecked during layered publications"
+        );
+        assert!(
             !cap2.snaps.iter().any(|s| s.witness_blocked == Some(true)),
             "cold witness must NOT be false-blocked during layered intermediate publications"
         );
@@ -4156,6 +4218,13 @@ fn actual_observed_edge_path_preserves_baselines_cold_counters_and_8kib_retained
         assert_eq!(cap2.snaps[0].batch_start_rss_kib, start_rss2);
         let max_b_rss2 = cap2.snaps.iter().map(|s| s.batch_peak_rss_kib).max().unwrap();
         assert!(cap2.final_peak_rss_kib.unwrap() >= max_b_rss2);
+
+        // Wait for v2's post-active prune/GC to finish before starting the v3 measurement window.
+        assert!(
+            support::wait_until(T, || activation_fully_applied(&running.edge, &o2)).await,
+            "v2 did not finish post-active cleanup before v3; conv={:?}",
+            running.edge.convergence.load()
+        );
 
         // 2b. Retained 64 KiB across actual observed Edge activation (`v2 -> v3`).
         let prepared3 = prepare_activation(&core, &make_cfg(&id3));
@@ -4452,7 +4521,7 @@ fn isolated_mock_core_4mib_fetch_and_untracked_plan_controls() {
             }
 
             let heap_stats = GLOBAL.take_batch_and_reset();
-            let rss_stats = rss.take_batch_and_reset();
+            let rss_stats = rss.take_batch();
             sampler.finish();
             drop(sender);
             #[expect(
@@ -4573,7 +4642,7 @@ fn isolated_mock_core_4mib_fetch_and_untracked_plan_controls() {
     let w_start = GLOBAL.start_window();
     obs.arm("obj-plan-ctrl", true, w_start, 10_000);
     assert!(
-        obs.planned("obj-plan-ctrl", &runtime_plan),
+        obs.planned("obj-plan-ctrl", Some("attempt-ctrl"), &runtime_plan),
         "WitnessObserver::planned must return true so BundleManager skips testkit self.last_plan"
     );
     let obs_stats = GLOBAL.take_batch_and_reset();
@@ -4631,7 +4700,7 @@ async fn mixed_fallback_and_consumed_plan_clears_stale_manager_last_plan() {
     }
 
     impl PublicationObserver for TogglePlanObserver {
-        fn planned(&self, object_id: &str, plan: &ObjectPlan) -> bool {
+        fn planned(&self, object_id: &str, _attempt_id: Option<&str>, plan: &ObjectPlan) -> bool {
             if !self.consume.load(Ordering::Acquire) {
                 return false;
             }
@@ -4727,12 +4796,7 @@ async fn mixed_fallback_and_consumed_plan_clears_stale_manager_last_plan() {
     .unwrap();
 
     assert!(
-        support::wait_until(T, || {
-            let a = running.edge.active();
-            a.object_id.as_deref() == Some(o1.as_str())
-                && a.versions.as_deref().is_some_and(|v| v.not_loaded.is_empty())
-        })
-        .await,
+        support::wait_until(T, || activation_fully_applied(&running.edge, &o1)).await,
         "v1 did not load"
     );
     assert_eq!(
@@ -4754,12 +4818,7 @@ async fn mixed_fallback_and_consumed_plan_clears_stale_manager_last_plan() {
     let o2 = p2.object_id.clone();
     p2.publish_and_notify(&core);
     assert!(
-        support::wait_until(T, || {
-            let a = running.edge.active();
-            a.object_id.as_deref() == Some(o2.as_str())
-                && a.versions.as_deref().is_some_and(|v| v.not_loaded.is_empty())
-        })
-        .await,
+        support::wait_until(T, || activation_fully_applied(&running.edge, &o2)).await,
         "v2 did not load"
     );
     assert!(
@@ -4783,12 +4842,7 @@ async fn mixed_fallback_and_consumed_plan_clears_stale_manager_last_plan() {
     let o3 = p3.object_id.clone();
     p3.publish_and_notify(&core);
     assert!(
-        support::wait_until(T, || {
-            let a = running.edge.active();
-            a.object_id.as_deref() == Some(o3.as_str())
-                && a.versions.as_deref().is_some_and(|v| v.not_loaded.is_empty())
-        })
-        .await,
+        support::wait_until(T, || activation_fully_applied(&running.edge, &o3)).await,
         "v3 did not load"
     );
     assert_eq!(
@@ -4953,4 +5007,120 @@ fn isolated_mock_core_and_rss_sampler_lifecycle_cleanup_on_drop_and_early_failur
         pid
     };
     assert_pid_reaped(normal_pid, "normal_drop");
+}
+
+#[test]
+fn witness_lookup_outcome_rejects_incomplete_cold_checks_and_observer_binds_single_attempt() {
+    use picket_bundle::matcher::{ColdCheck, Decision};
+    use picket_rules::matcher::Outcome;
+
+    // 1. ColdCheck::Unchecked / ColdCheck::Needed on non-blocking hot outcome MUST return None
+    //    (incomplete witness), NEVER Some(false), while Outcome::Block stays Some(true).
+    assert_eq!(
+        witness_lookup_outcome(&Decision {
+            outcome: Outcome::None,
+            reason: None,
+            cold: ColdCheck::Unchecked {
+                refetch: vec!["s0.pages".into()],
+            },
+        }),
+        None
+    );
+    assert_eq!(
+        witness_lookup_outcome(&Decision {
+            outcome: Outcome::None,
+            reason: None,
+            cold: ColdCheck::Needed,
+        }),
+        None
+    );
+    assert_eq!(
+        witness_lookup_outcome(&Decision {
+            outcome: Outcome::Allow,
+            reason: None,
+            cold: ColdCheck::Unchecked { refetch: vec![] },
+        }),
+        None
+    );
+    assert_eq!(
+        witness_lookup_outcome(&Decision {
+            outcome: Outcome::None,
+            reason: None,
+            cold: ColdCheck::Clear,
+        }),
+        Some(false)
+    );
+    assert_eq!(
+        witness_lookup_outcome(&Decision {
+            outcome: Outcome::None,
+            reason: None,
+            cold: ColdCheck::NotApplicable,
+        }),
+        Some(false)
+    );
+    assert_eq!(
+        witness_lookup_outcome(&Decision {
+            outcome: Outcome::Block,
+            reason: None,
+            cold: ColdCheck::Matched,
+        }),
+        Some(true)
+    );
+    assert_eq!(
+        witness_lookup_outcome(&Decision {
+            outcome: Outcome::Block,
+            reason: None,
+            cold: ColdCheck::Unchecked { refetch: vec![] },
+        }),
+        Some(true)
+    );
+
+    // 2. WitnessObserver::planned binds capture to the first attempt_id for target_object and
+    //    freezes capture immediately if a retry starts with a different attempt_id.
+    let rss = Arc::new(SharedRss::new());
+    let observer = WitnessObserver::new("b".into(), vec![b"example".to_vec()], rss);
+    observer.arm("obj-retry", false, 0, 100);
+    let plan_attempt_1 = ObjectPlan {
+        budget: 100,
+        reserve: 2,
+        start: 10,
+        steady: 12,
+        overlays: 0,
+        overlay_budget: 0,
+        detach: Vec::new(),
+        staged_sets: false,
+        all_at_once: false,
+        step_by_step: false,
+        modes: BTreeMap::new(),
+        tainted: Default::default(),
+        outcome: picket_edge::bundles::plan::object::Outcome::Normal,
+        steps: Vec::new(),
+        batches: Vec::new(),
+    };
+    let plan_attempt_2 = ObjectPlan {
+        budget: 200,
+        reserve: 4,
+        start: 20,
+        steady: 24,
+        overlays: 0,
+        overlay_budget: 0,
+        detach: Vec::new(),
+        staged_sets: false,
+        all_at_once: false,
+        step_by_step: false,
+        modes: BTreeMap::new(),
+        tainted: Default::default(),
+        outcome: picket_edge::bundles::plan::object::Outcome::Normal,
+        steps: Vec::new(),
+        batches: Vec::new(),
+    };
+    assert!(observer.planned("obj-retry", Some("attempt-1"), &plan_attempt_1));
+    assert_eq!(observer.captured_attempt_id().as_deref(), Some("attempt-1"));
+    // A second attempt (retry) for the SAME target object must freeze attempt-1 without overwriting.
+    assert!(observer.planned("obj-retry", Some("attempt-2"), &plan_attempt_2));
+    let cap = observer.stop_and_take();
+    assert_eq!(cap.attempt_id.as_deref(), Some("attempt-1"));
+    let (obj, captured_plan) = cap.last_plan.expect("attempt-1 plan preserved");
+    assert_eq!(obj, "obj-retry");
+    assert_eq!(captured_plan.budget, 100);
 }

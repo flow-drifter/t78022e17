@@ -73,9 +73,22 @@ mod imp {
     // POSIX `clock_getcpuclockid`, `clock_gettime`, and Linux `ioctl` live directly in `libc.so.6`
     // on glibc >= 2.17 (both x86_64-unknown-linux-gnu and aarch64-unknown-linux-gnu) and musl.
     const CLOCK_THREAD_CPUTIME_ID: c_int = 3;
-    // `_IOR(0x94, 31, struct btrfs_ioctl_fs_info_args)` (1024-byte struct; identical on x86_64 and
-    // aarch64 Linux).
+    // `_IOR(0x94, 31, struct btrfs_ioctl_fs_info_args)` (1024-byte struct).
+    // Generic Linux uses a 2-bit direction field (`_IOC_READ = 2 << 30`, giving `0x8400_941F`);
+    // powerpc64, mips64, and sparc64 use a 3-bit direction field (`_IOC_READ = 2 << 29`, giving
+    // `0x4400_941F`).
+    #[cfg(not(any(
+        target_arch = "powerpc64",
+        target_arch = "mips64",
+        target_arch = "sparc64"
+    )))]
     const BTRFS_IOC_FS_INFO_RAW: u32 = 0x8400_941F;
+    #[cfg(any(
+        target_arch = "powerpc64",
+        target_arch = "mips64",
+        target_arch = "sparc64"
+    ))]
+    const BTRFS_IOC_FS_INFO_RAW: u32 = 0x4400_941F;
 
     unsafe extern "C" {
         fn clock_getcpuclockid(pid: c_int, clock_id: *mut c_int) -> c_int;
@@ -588,7 +601,11 @@ mod tests {
         match fault_mode.as_deref() {
             Some("exit_early") => std::process::exit(42),
             Some("drop_after_connect") => {
-                let _s = UnixStream::connect(&sock_path).unwrap();
+                let s = UnixStream::connect(&sock_path).unwrap();
+                drop(s);
+                // Keep child alive until parent observes EOF and `ChildGuard` reaps it so a
+                // scheduling delay never turns this case into `exited before connecting`.
+                std::thread::sleep(Duration::from_secs(30));
                 return;
             }
             Some("stall_before_ready") => {
@@ -672,14 +689,20 @@ mod tests {
         // exact final-boundary contract: Linux's `clock_getcpuclockid(pid)` still succeeds on an
         // unreaped zombie, so callers MUST check `try_wait()` after the final CPU read.
         let z_deadline = Instant::now() + Duration::from_secs(5);
+        let mut observed_zombie = false;
         while Instant::now() < z_deadline {
             if let Ok(status_txt) = std::fs::read_to_string(format!("/proc/{pid}/status"))
                 && status_txt.lines().any(|l| l.starts_with("State:\tZ"))
             {
+                observed_zombie = true;
                 break;
             }
             std::thread::sleep(Duration::from_millis(2));
         }
+        assert!(
+            observed_zombie,
+            "child pid {pid} did not enter unreaped zombie state (State: Z) before deadline"
+        );
         let zombie_cpu = process_cpu_ns(pid).expect("kernel clock still reads unreaped zombie");
         assert!(zombie_cpu >= cpu1);
         let exited = worker

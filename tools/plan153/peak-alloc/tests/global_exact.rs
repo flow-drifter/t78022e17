@@ -1,21 +1,74 @@
-//! Dedicated single-test integration binary exercising `#[global_allocator] static GLOBAL: PeakAlloc`
-//! on real standard-library allocations (`Vec`, `String`, `Box`, `catch_unwind` panics, and
-//! cross-thread transfers) with exact-byte assertions under ordinary `cargo test` (default
-//! parallel + capture).
+//! Dedicated `harness = false` integration binary exercising `#[global_allocator] static GLOBAL:
+//! PeakAlloc` on real standard-library allocations (`Vec`, `String`, `Box`, `catch_unwind` panics,
+//! and cross-thread transfers) with exact-byte assertions under ordinary `cargo test`.
 //!
-//! Keeping this exact `#[global_allocator]` test in its own single-test integration binary ensures
-//! zero sibling libtest worker threads allocate concurrently on `GLOBAL`, while replacing the
-//! panic hook with a non-allocating no-op only during the intentional `catch_unwind` prevents
-//! libtest's captured-output buffer from growing during the exact unwind assertion.
+//! Running with `harness = false` removes libtest's coordinator thread completely so neither
+//! sibling workers nor libtest's `running_tests` / `timeout_queue` maps can allocate through
+//! `GLOBAL` during quiet exact-byte windows. Replacing the panic hook with a non-allocating no-op
+//! only during the intentional `catch_unwind` keeps unwind reporting allocation-free.
 
 use plan153_peak_alloc::PeakAlloc;
 use std::hint::black_box;
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Barrier, Condvar, Mutex};
 
 #[global_allocator]
 static GLOBAL: PeakAlloc = PeakAlloc::new();
 
-#[test]
+/// Panic-safe one-shot completion latch: if a worker thread panics before marking success, its
+/// drop guard signals `Some(false)` so the parent wakes immediately and joins the worker to report
+/// the panic instead of blocking forever on a `Barrier`.
+struct CompletionSignal {
+    state: Mutex<Option<bool>>,
+    cvar: Condvar,
+}
+
+impl CompletionSignal {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(None),
+            cvar: Condvar::new(),
+        })
+    }
+
+    fn arm_guard(self: &Arc<Self>) -> CompletionGuard {
+        CompletionGuard {
+            signal: Arc::clone(self),
+            succeeded: false,
+        }
+    }
+
+    fn wait_success(&self) -> bool {
+        let mut g = self.state.lock().unwrap();
+        while g.is_none() {
+            g = self.cvar.wait(g).unwrap();
+        }
+        g.unwrap_or(false)
+    }
+}
+
+struct CompletionGuard {
+    signal: Arc<CompletionSignal>,
+    succeeded: bool,
+}
+
+impl CompletionGuard {
+    fn mark_success(mut self) {
+        self.succeeded = true;
+    }
+}
+
+impl Drop for CompletionGuard {
+    fn drop(&mut self) {
+        let mut g = self.signal.state.lock().unwrap();
+        *g = Some(self.succeeded);
+        self.signal.cvar.notify_all();
+    }
+}
+
+fn main() {
+    global_allocator_exact_byte_invariants_across_scopes_threads_and_panic();
+}
+
 fn global_allocator_exact_byte_invariants_across_scopes_threads_and_panic() {
     // 1. Nested `without_tracking` with real `Vec` alloc/realloc/drop leaves exact 0 B perturbation.
     let start = GLOBAL.start_window();
@@ -74,18 +127,19 @@ fn global_allocator_exact_byte_invariants_across_scopes_threads_and_panic() {
     //    strictly outside the exact-byte window).
     let slot_untracked: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
     let b_u_go = Arc::new(Barrier::new(2));
-    let b_u_done = Arc::new(Barrier::new(2));
+    let sig_u_done = CompletionSignal::new();
     let su = Arc::clone(&slot_untracked);
     let ug = Arc::clone(&b_u_go);
-    let ud = Arc::clone(&b_u_done);
+    let ud = Arc::clone(&sig_u_done);
     let t_drop_untracked = GLOBAL.without_tracking(|| {
         std::thread::spawn(move || {
+            let guard = ud.arm_guard();
             ug.wait();
             // Runs OUTSIDE `without_tracking` on a different thread.
             let buf = su.lock().unwrap().take().unwrap();
             black_box(&buf);
             drop(buf);
-            ud.wait();
+            guard.mark_success();
         })
     });
 
@@ -101,7 +155,10 @@ fn global_allocator_exact_byte_invariants_across_scopes_threads_and_panic() {
     let suppressed_mt = GLOBAL.without_tracking(|| vec![0x99u8; 64 * 1024]);
     *slot_untracked.lock().unwrap() = Some(suppressed_mt);
     b_u_go.wait();
-    b_u_done.wait();
+    if !sig_u_done.wait_success() {
+        GLOBAL.without_tracking(|| t_drop_untracked.join().unwrap());
+        panic!("untracked worker exited without signalling success");
+    }
     let cross_stats = GLOBAL.take_batch_and_reset();
     assert_eq!(cross_stats.end_bytes, cross_start);
     assert_eq!(cross_stats.min_bytes, cross_start);
@@ -115,12 +172,13 @@ fn global_allocator_exact_byte_invariants_across_scopes_threads_and_panic() {
     // pre-spawned worker thread) MUST preserve full product tracking and exact 0 B drift.
     let slot_tracked: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
     let b_t_go = Arc::new(Barrier::new(2));
-    let b_t_done = Arc::new(Barrier::new(2));
+    let sig_t_done = CompletionSignal::new();
     let st = Arc::clone(&slot_tracked);
     let tg = Arc::clone(&b_t_go);
-    let td = Arc::clone(&b_t_done);
+    let td = Arc::clone(&sig_t_done);
     let t_drop_tracked = GLOBAL.without_tracking(|| {
         std::thread::spawn(move || {
+            let guard = td.arm_guard();
             tg.wait();
             GLOBAL.without_tracking(|| {
                 let mut buf = st.lock().unwrap().take().unwrap();
@@ -130,7 +188,7 @@ fn global_allocator_exact_byte_invariants_across_scopes_threads_and_panic() {
                 black_box(&buf);
                 drop(buf);
             });
-            td.wait();
+            guard.mark_success();
         })
     });
 
@@ -153,7 +211,10 @@ fn global_allocator_exact_byte_invariants_across_scopes_threads_and_panic() {
     let prod_mt_buf = vec![0x12u8; 64 * 1024];
     *slot_tracked.lock().unwrap() = Some(prod_mt_buf);
     b_t_go.wait();
-    b_t_done.wait();
+    if !sig_t_done.wait_success() {
+        GLOBAL.without_tracking(|| t_drop_tracked.join().unwrap());
+        panic!("tracked worker exited without signalling success");
+    }
     let prod_mt_stats = GLOBAL.take_batch_and_reset();
     assert_eq!(prod_mt_stats.end_bytes, prod_mt_start);
     assert_eq!(prod_mt_stats.min_bytes, prod_mt_start);

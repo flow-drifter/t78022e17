@@ -429,9 +429,10 @@ predate these fixes):
   contention-adjusted CPU (which remains reported alongside `foreign_cpu_cores` and
   `steal_cpu_cores`).
 - **`heap_verify` publication count.** `WitnessObserver` now arms against the target object ID
-  (holding config fetches while arming) and records only publications that advance `executed.ran`
-  for that target object via `BundleManager::executed_ran_len` (`testkit`), ignoring background
-  version refreshes such as the storage follower's.
+  (holding config fetches while arming), binds captured plans, publication snapshots, and the
+  execution record to one activation `attempt_id` via `BundleManager::executed_attempt_len` and
+  `attempt_window` (`testkit`), and ignores background version refreshes such as the storage
+  follower's.
 - **`heap_verify` and `live_window` plan inputs, out-of-process mock core, live-heap tracking, and
   RSS observations.** `edge_heap_measure.rs` isolates `MockCore` in a dedicated child OS process
   (`IsolatedMockCore`, communicating over a private Unix control socket) so serving multi-MiB
@@ -441,7 +442,12 @@ predate these fixes):
   `GLOBAL.without_tracking`, returning `true` so `BundleManager` skips its testkit-only
   `self.last_plan` clone on the tracked heap while real product `plan_object` construction remains
   tracked; `verify_revert_publications` resolves `fail_batch_index` from that captured runtime plan
-  so it stays consistent with `planned_batches`. Live heap tracking replaces 500 µs polling with
+  so it stays consistent with `planned_batches`. By contrast, `live_window` in
+  `edge_live_measure.rs` drives an uninstrumented production `picket-edge` binary and reports a
+  standalone `ObjectPlan` estimated from its tuning inputs; its status check confirms only that a
+  multi-batch activation ran and does not match the runtime's batches or peak estimates to that
+  standalone plan, so `live_window` RSS-to-plan comparisons are not runtime-aligned evidence. Live
+  heap tracking replaces 500 µs polling with
   `tools/plan153/peak-alloc` (`PeakAlloc`, a linearizable spinlock-serialized global allocator
   wrapper over `std::alloc::System`, explicitly excluded from root workspace membership alongside
   `tools/plan153/proc-cpu`; its exact-byte unit tests run on isolated `PeakAlloc` instances and its
@@ -471,10 +477,14 @@ predate these fixes):
   For RSS, `SharedRss` serializes reads under its mutex, reads every baseline strictly **before**
   calling `/proc/self/clear_refs` (`5`) (so a pre-baseline RSS drop cannot manufacture a phantom
   causal rise), folds intervening `VmHWM` into activation-window `global_peak_rss_kib` before
-  resetting for the next batch (so spikes during observer bookkeeping are not dropped), and checks
-  every `clear_refs` reset (permanently degrading the remainder of the window to sampled-only
-  without importing stale `VmHWM` and recording the error on failure). Because Linux's per-thread
-  lazy `rss_stat` counter batching, polling gaps, query-cache growth, and allocator retention leave
+  resetting once per batch boundary (so spikes during observer bookkeeping are not dropped), and
+  checks every `clear_refs` reset (permanently degrading the remainder of the window to
+  sampled-only without importing stale `VmHWM` and recording the error on failure). Even when every
+  `clear_refs` reset succeeds (`rss_vm_hwm_window_backed: true`, indicating reset success rather
+  than gapless HWM coverage), a spike that begins and ends between reading `VmHWM` and calling
+  `clear_refs` cannot be recovered. Because Linux's per-thread
+  lazy `rss_stat` counter batching, read/reset and polling gaps, query-cache growth, and allocator
+  retention leave
   sampled `/proc/<pid>/status` `VmRSS`/`VmHWM` deltas with unquantified endpoint error that can
   both **overstate** and **understate** true activation RSS growth, neither `edge_heap_measure.rs`
   nor `edge_live_measure.rs` emits a definitive RSS coverage verdict (`true` or `false`): both

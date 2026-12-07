@@ -10,9 +10,9 @@
 #
 # Runs the full campaign (including companion variants and the in-process heap_verify and
 # revert_verify checks), semantically validates every artifact and the full stage via
-# verify_campaign.py (staged beside this script or in <work_dir>), writes the exact file names
-# summarise.py reads into a per-run staging directory, and publishes them atomically into
-# <out_dir> with machine.txt last.
+# verify_campaign.py (shipped beside this script, or a private SHA-256-verified copy when
+# PLAN153_VALIDATOR_SHA256 is supplied), writes the exact file names summarise.py reads into a
+# per-run staging directory, and publishes them atomically into <out_dir> with machine.txt last.
 set -euo pipefail
 
 work_dir=$(cd "${1:?staged work directory}" && pwd)
@@ -77,57 +77,91 @@ exec 9>"$work_dir/.plan153.lock"
 flock -n 9 || { echo "ERROR: another run holds $work_dir" >&2; exit 1; }
 command -v fincore >/dev/null || { echo "ERROR: util-linux fincore is required on PATH for arm-cold-probe" >&2; exit 1; }
 command -v python3 >/dev/null || { echo "ERROR: python3 is required on PATH to validate campaign artifacts" >&2; exit 1; }
+validator_tmp=""
+scratch=""
+cleanup() {
+  local rc=$?
+  if [[ -n $scratch ]]; then
+    rm -rf "$scratch"
+  fi
+  if [[ -n $validator_tmp ]]; then
+    rm -f "$validator_tmp"
+  fi
+  return "$rc"
+}
+trap cleanup EXIT
+
 script_dir=$(cd "$(dirname "$0")" && pwd)
 if [[ -f "$script_dir/verify_campaign.py" ]]; then
   validator="$script_dir/verify_campaign.py"
 elif [[ -f "$work_dir/verify_campaign.py" ]]; then
-  validator="$work_dir/verify_campaign.py"
+  expected_validator_sha="${PLAN153_VALIDATOR_SHA256:-}"
+  if [[ ! $expected_validator_sha =~ ^[0-9a-f]{64}$ ]]; then
+    echo "ERROR: staged verify_campaign.py in $work_dir requires 64-hex PLAN153_VALIDATOR_SHA256 (or ship verify_campaign.py beside run_unifi_arm.sh)" >&2
+    exit 1
+  fi
+  validator_tmp=$(mktemp)
+  chmod 600 "$validator_tmp"
+  cp -- "$work_dir/verify_campaign.py" "$validator_tmp"
+  chmod 600 "$validator_tmp"
+  got_validator_sha=$(sha256sum "$validator_tmp" | awk '{print $1}')
+  if [[ $got_validator_sha != "$expected_validator_sha" ]]; then
+    echo "ERROR: staged verify_campaign.py does not match PLAN153_VALIDATOR_SHA256" >&2
+    exit 1
+  fi
+  validator="$validator_tmp"
 else
-  echo "ERROR: missing verify_campaign.py (stage beside run_unifi_arm.sh or in $work_dir)" >&2
+  echo "ERROR: missing verify_campaign.py beside run_unifi_arm.sh" >&2
   exit 1
 fi
 [[ -d "$work_dir/feeds" ]] || { echo "ERROR: missing staged feeds directory $work_dir/feeds" >&2; exit 1; }
 [[ -f "$work_dir/public_suffix_list.dat" ]] || { echo "ERROR: missing $work_dir/public_suffix_list.dat" >&2; exit 1; }
 [[ -f "$work_dir/hagezi_nov_history.json" ]] || { echo "ERROR: missing $work_dir/hagezi_nov_history.json" >&2; exit 1; }
 
-# Verify BEFORE claiming out_arg that work_dir resides on a supported block filesystem with
-# complete physical-write evidence backed solely by the single physical whole disk /dev/$block_dev
-# (ext2/3/4 with superblock-verified internal or no journal, or healthy same-disk Btrfs with full
-# `/sys/fs/btrfs/<fsid>/devices` + `devinfo/*/missing==0` evidence). Sanitized canonical kernel
-# device names and provenance kinds are emitted (never raw volume UUIDs or alias identifiers).
-mount_src=$(findmnt -n -o SOURCE --target "$work_dir" 2>/dev/null || df -P "$work_dir" | awk 'NR==2{print $1}')
-mount_fstype=$(findmnt -n -o FSTYPE --target "$work_dir" 2>/dev/null || awk -v src="$mount_src" '$1==src{print $3; exit}' /proc/mounts)
-mount_uuid=$(findmnt -n -o UUID --target "$work_dir" 2>/dev/null || true)
-mount_opts=$(findmnt -n -o OPTIONS --target "$work_dir" 2>/dev/null || awk -v src="$mount_src" '$1==src{print $4; exit}' /proc/mounts)
-check_storage_args=(
-  "$mount_src"
-  "$mount_fstype"
-  "$block_dev"
-  --sys-block "$sys_block"
-  --dev-root "$dev_root"
-  --sys-fs-btrfs "$sys_fs_btrfs"
-  --target-path "$work_dir"
-  --mountinfo "$mountinfo_path"
-  --sys-dev-block "$sys_dev_block"
-)
-if [[ -n $mount_uuid ]]; then
-  check_storage_args+=(--fs-uuid "$mount_uuid")
-fi
-if [[ $offline_fixture_mode == 1 ]]; then
-  check_storage_args+=(--allow-fixture-roots)
-  if [[ -n ${PLAN153_TARGET_ST_DEV:-} ]]; then
-    check_storage_args+=(--target-st-dev "$PLAN153_TARGET_ST_DEV")
+# Verify BEFORE claiming out_arg (and again before final publication) that work_dir resides on a
+# supported block filesystem with complete physical-write evidence backed solely by the single
+# physical whole disk /dev/$block_dev (ext2/3/4 with superblock-verified internal or no journal,
+# or healthy same-disk Btrfs with full `/sys/fs/btrfs/<fsid>/devices` + `devinfo/*/missing==0`
+# evidence). Sanitized canonical kernel device names and provenance kinds are emitted (never raw
+# volume UUIDs or alias identifiers).
+run_check_storage() {
+  local mount_src mount_fstype mount_uuid mount_opts
+  local -a check_storage_args
+  mount_src=$(findmnt -n -o SOURCE --target "$work_dir" 2>/dev/null || df -P "$work_dir" | awk 'NR==2{print $1}')
+  mount_fstype=$(findmnt -n -o FSTYPE --target "$work_dir" 2>/dev/null || awk -v src="$mount_src" '$1==src{print $3; exit}' /proc/mounts)
+  mount_uuid=$(findmnt -n -o UUID --target "$work_dir" 2>/dev/null || true)
+  mount_opts=$(findmnt -n -o OPTIONS --target "$work_dir" 2>/dev/null || awk -v src="$mount_src" '$1==src{print $4; exit}' /proc/mounts)
+  [[ -n $mount_opts ]] || { echo "ERROR: cannot determine storage mount options" >&2; return 1; }
+  check_storage_args=(
+    "$mount_src"
+    "$mount_fstype"
+    "$block_dev"
+    --sys-block "$sys_block"
+    --dev-root "$dev_root"
+    --sys-fs-btrfs "$sys_fs_btrfs"
+    --target-path "$work_dir"
+    --mountinfo "$mountinfo_path"
+    --sys-dev-block "$sys_dev_block"
+    --mount-options "$mount_opts"
+  )
+  if [[ -n $mount_uuid ]]; then
+    check_storage_args+=(--fs-uuid "$mount_uuid")
   fi
-  if [[ -n ${PLAN153_TARGET_MOUNT_ID:-} ]]; then
-    check_storage_args+=(--target-mount-id "$PLAN153_TARGET_MOUNT_ID")
+  if [[ $offline_fixture_mode == 1 ]]; then
+    check_storage_args+=(--allow-fixture-roots)
+    if [[ -n ${PLAN153_TARGET_ST_DEV:-} ]]; then
+      check_storage_args+=(--target-st-dev "$PLAN153_TARGET_ST_DEV")
+    fi
+    if [[ -n ${PLAN153_TARGET_MOUNT_ID:-} ]]; then
+      check_storage_args+=(--target-mount-id "$PLAN153_TARGET_MOUNT_ID")
+    fi
+    if [[ -n ${PLAN153_BTRFS_FS_INFO:-} ]]; then
+      check_storage_args+=(--btrfs-fs-info "$PLAN153_BTRFS_FS_INFO")
+    fi
   fi
-  if [[ -n ${PLAN153_BTRFS_FS_INFO:-} ]]; then
-    check_storage_args+=(--btrfs-fs-info "$PLAN153_BTRFS_FS_INFO")
-  fi
-fi
-[[ -n $mount_opts ]] || { echo "ERROR: cannot determine storage mount options" >&2; exit 1; }
-check_storage_args+=(--mount-options "$mount_opts")
-storage_meta=$(python3 "$validator" check-storage "${check_storage_args[@]}")
+  python3 "$validator" check-storage "${check_storage_args[@]}"
+}
+storage_meta=$(run_check_storage)
 nvme_logical_bs=$(printf '%s\n' "$storage_meta" | awk -F= '$1=="storage_logical_block_size"{print $2; exit}')
 
 # A run's results stand alone: the output directory must not exist yet, and the run claims it
@@ -143,7 +177,6 @@ scratch=$(mktemp -d "$work_dir/run.XXXXXX")
 # Results are written here and published to the output directory only once every step is done.
 stage="$scratch/out"
 mkdir "$stage"
-trap 'rm -rf "$scratch"' EXIT
 export PLAN153_SSD_DIR="$scratch/edge_ssd"
 export PLAN153_SKIP_COMPANIONS=0
 
@@ -308,6 +341,14 @@ run_exact_test "$scratch/plan153_edge_live" overrides_batches_and_revert "$stage
 echo "=== [ARM] Step 8: Item 7 ARM/NVMe status.activations counts ==="
 run_exact_test "$scratch/plan153_edge_live" activations_counts_campaign "$stage/activations_counts.log" activations_counts
 
+# Re-verify storage topology after all measurements complete and before the final stage gate so
+# any mid-run device or mount topology change fails closed before publication.
+post_storage_meta=$(run_check_storage)
+if [[ $post_storage_meta != "$storage_meta" ]]; then
+  echo "ERROR: storage topology changed between preflight and publication" >&2
+  exit 1
+fi
+
 # Final end-to-end strict publication gate check of the entire staged directory before publishing.
 python3 "$validator" stage "$stage" \
   --schema current \
@@ -328,6 +369,9 @@ for f in "$stage"/*; do
   [[ $base == machine.txt ]] && continue
   mv "$f" "$out_dir/$base"
 done
+if [[ $offline_fixture_mode == 1 ]]; then
+  printf 'offline_fixture_mode=1\n' > "$out_dir/offline_fixture_mode.marker"
+fi
 cp "$stage/machine.txt" "$out_dir/.machine.txt.part"
 mv "$out_dir/.machine.txt.part" "$out_dir/machine.txt"
 echo "=== ARM campaign complete! Files in $out_dir ==="

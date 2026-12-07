@@ -61,7 +61,8 @@ cp "$scripts/edge_heap_measure.rs" "$checkout/apps/picket-edge/tests/plan153_edg
 
 # Cargo includes the target triple in output paths when one is configured.
 built_executable() {
-  python3 - "$1" "$2" "$3" <<'PYTHON'
+  local records=$1 name=$2 kind=$3
+  python3 - "$records" "$name" "$kind" <<'PYTHON'
 import json, sys
 
 records, name, kind = sys.argv[1:]

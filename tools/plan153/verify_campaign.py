@@ -17,15 +17,26 @@ Schema modes:
   `unifi-arm64`.
 - `legacy-archive`: explicit compatibility mode for historical archived runs (e.g. `2026-12-05-*`
   before #108/#117). Never used by the campaign publication runners.
+
+Trust boundary:
+- Local, read-only CLI validator invoked by operators and shell campaign runners (`run_campaign.sh`,
+  `run_unifi_arm.sh`) against local staging/work directories. It is not an HTTP service or LLM tool
+  endpoint and performs no filesystem writes, deletions, or subprocess executions.
+- File-reading helpers reject NUL bytes, non-regular artifact files, and symlink escapes outside
+  `stage_dir` or `dev_root`, and live host storage verification pins all five system roots to fixed
+  constants.
 """
 
 import argparse
+from dataclasses import dataclass
 import fcntl
 import json
 import math
 import os
+import platform
 import re
 import stat
+import statistics
 import struct
 import sys
 import uuid
@@ -42,6 +53,15 @@ VALID_ARCHS = ("x86_64", "aarch64")
 
 SECTOR_BYTES = 512
 U64_MAX = (1 << 64) - 1
+
+DEV_PREFIX = "/dev/"
+DEV_ROOT_DEFAULT = "/dev"
+SYS_BLOCK_DEFAULT = "/sys/block"
+SYS_DEV_BLOCK_DEFAULT = "/sys/dev/block"
+SYS_FS_BTRFS_DEFAULT = "/sys/fs/btrfs"
+MOUNTINFO_DEFAULT = "/proc/self/mountinfo"
+BTRFS_MEMBERS_PREFIX = "btrfs_members:"
+ARM_COLD_PROBE_FILENAME = "arm_cold_probe.json"
 
 # Supported physical block filesystems with complete filesystem-specific physical-write evidence:
 # - ext2/ext3/ext4: verified via on-disk superblock (offset 1024, magic 0xEF53) proving no
@@ -60,7 +80,11 @@ EXT_SUPERBLOCK_SIZE = 1024
 EXT_SUPER_MAGIC = 0xEF53
 EXT_FEATURE_COMPAT_HAS_JOURNAL = 0x0004
 EXT_FEATURE_INCOMPAT_JOURNAL_DEV = 0x0008
-BTRFS_IOC_FS_INFO = 0x8400941F
+BTRFS_IOC_FS_INFO = (
+    0x4400941F
+    if platform.machine() in ("ppc64", "ppc64le", "mips64", "sparc64")
+    else 0x8400941F
+)
 BTRFS_FS_INFO_SIZE = 1024
 
 # Non-disk / virtual / network filesystems that cannot back physical block-device SSD accounting.
@@ -145,6 +169,19 @@ COLD_PROBE_LAYOUTS = (
     "scale1_16shard_dir",
     "old_1shard",
 )
+COLD_PROBE_WALL_SERIES = (
+    "codec1_hit_wall_us_per_probe_by_round",
+    "codec2_hit_wall_us_per_probe_by_round",
+    "codec1_miss_wall_us_per_probe_by_round",
+    "codec2_miss_wall_us_per_probe_by_round",
+)
+COLD_PROBE_CPU_SERIES = (
+    "codec1_hit_cpu_us_per_probe_by_round",
+    "codec2_hit_cpu_us_per_probe_by_round",
+    "codec1_miss_cpu_us_per_probe_by_round",
+    "codec2_miss_cpu_us_per_probe_by_round",
+)
+COLD_PROBE_ROUND_SERIES = frozenset(COLD_PROBE_WALL_SERIES + COLD_PROBE_CPU_SERIES)
 
 RICH_ACTIVATION_FIXTURES = (
     "adguard_dns_filter_plus_1_rich",
@@ -223,11 +260,94 @@ BASE_STAGE_FILES = (
 )
 
 RSS_VERDICT_NOTE = "unbounded_proc_rss_endpoint_error_no_definitive_verdict"
-HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 
 
 class ValidationError(ValueError):
     """Raised when a Plan 153 campaign artifact fails syntactic or semantic validation."""
+
+
+@dataclass(frozen=True)
+class FixtureMountIdentity:
+    """Test-only mount identity overrides for offline fixture storage verification."""
+
+    target_st_dev: object = None
+    target_mount_id: object = None
+    btrfs_fs_info: object = None
+
+    def has_overrides(self) -> bool:
+        return (
+            self.target_st_dev is not None
+            or self.target_mount_id is not None
+            or self.btrfs_fs_info is not None
+        )
+
+
+def _validate_path_input(path, label, context):
+    """Validate and canonicalize a local filesystem path without leaking private paths."""
+    if not isinstance(path, (str, os.PathLike)):
+        raise ValidationError(f"{context}: invalid {label} path")
+    raw = os.fspath(path)
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+        raise ValidationError(f"{context}: invalid {label} path")
+    try:
+        return Path(os.path.realpath(raw))
+    except OSError as exc:
+        raise ValidationError(
+            f"{context}: cannot resolve {label} path ({_sanitize_os_error(exc)})"
+        ) from exc
+
+
+def _resolve_contained_path(base_dir, rel_path, label, context):
+    """Resolve `base_dir / rel_path` and verify the canonical target stays within `base_dir`."""
+    resolved_base = _validate_path_input(base_dir, f"{label} root", context)
+    if not isinstance(rel_path, (str, os.PathLike)):
+        raise ValidationError(f"{context}: invalid {label} path")
+    raw_rel = os.fspath(rel_path)
+    if not isinstance(raw_rel, str) or not raw_rel.strip() or "\x00" in raw_rel:
+        raise ValidationError(f"{context}: invalid {label} path")
+    try:
+        resolved_target = Path(os.path.realpath(resolved_base / raw_rel))
+    except OSError as exc:
+        raise ValidationError(
+            f"{context}: cannot resolve {label} ({_sanitize_os_error(exc)})"
+        ) from exc
+    if not resolved_target.is_relative_to(resolved_base):
+        raise ValidationError(f"{context}: {label} escapes expected directory root")
+    return resolved_target
+
+
+def _read_campaign_text_file(path, label, context, *, base_dir=None):
+    """Read a campaign artifact or metadata file after canonical path and regular-file checks."""
+    resolved = _validate_path_input(path, label, context)
+    if base_dir is not None:
+        resolved_base = _validate_path_input(base_dir, "stage directory", context)
+        if not resolved.is_relative_to(resolved_base):
+            raise ValidationError(f"{context}: {label} escapes stage directory")
+    try:
+        fd = os.open(resolved, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    except FileNotFoundError as exc:
+        raise ValidationError(f"{context}: {label} is missing") from exc
+    except OSError as exc:
+        raise ValidationError(
+            f"{context}: cannot read {label} ({_sanitize_os_error(exc)})"
+        ) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValidationError(f"{context}: {label} is not a regular file")
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            return fh.read()
+    except UnicodeDecodeError:
+        raise ValidationError(f"{context}: {label} is not valid UTF-8") from None
+    except OSError as exc:
+        raise ValidationError(
+            f"{context}: cannot read {label} ({_sanitize_os_error(exc)})"
+        ) from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def _check_schema(schema):
@@ -258,12 +378,13 @@ def _check_block_dev_name(dev, context):
 
 
 VIRTUAL_OR_STACKED_DEV_RE = re.compile(
-    r"^(dm-[0-9]+|md[0-9]+|md_d[0-9]+|loop[0-9]+|zram[0-9]+|ram[0-9]+|"
-    r"nullb[0-9]+|brd[0-9]+|vd[a-z]+|xvd[a-z]+|"
-    r"nbd[0-9]+|bcache[0-9]+|drbd[0-9]+|rbd[0-9]+|zd[0-9]+)(p[0-9]+)?$"
+    r"^(?:(?:dm-|md_d|md|loop|zram|ram|nullb|brd|nbd|bcache|drbd|rbd|zd)\d+|(?:vd|xvd)[a-z]+)"
+    r"(?:p\d+)?$",
+    re.ASCII,
 )
 PHYSICAL_WHOLE_DISK_RE = re.compile(
-    r"^(nvme[0-9]+n[0-9]+|mmcblk[0-9]+|sd[a-z]+|hd[a-z]+)$"
+    r"^(nvme\d+n\d+|mmcblk\d+|sd[a-z]+|hd[a-z]+)$",
+    re.ASCII,
 )
 PHYSICAL_DISK_ALLOWED_BUSES = {
     "nvme": frozenset({"nvme", "pci"}),
@@ -328,32 +449,50 @@ PUBLIC_MACHINE_OPTIONAL_KEYS = frozenset(
     }
 )
 ALLOWED_MACHINE_KV_KEYS = PUBLIC_MACHINE_COMMON_KEYS | PUBLIC_MACHINE_OPTIONAL_KEYS
-MACHINE_DATE_UTC_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
-MACHINE_PRODUCT_SHA_RE = re.compile(r"^([0-9a-f]{7,64}|unknown)$")
-MACHINE_UNAME_RE = re.compile(r"^Linux [0-9A-Za-z._+-]+ (x86_64|aarch64) (GNU/Linux|Linux)$")
+MACHINE_DATE_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", re.ASCII)
+MACHINE_PRODUCT_SHA_RE = re.compile(r"^([0-9a-f]{7,64}|unknown)$", re.ASCII)
+MACHINE_UNAME_RE = re.compile(
+    r"^Linux [0-9A-Za-z._+-]+ (x86_64|aarch64) (GNU/Linux|Linux)$", re.ASCII
+)
 MACHINE_RUSTC_RE = re.compile(
-    r"^rustc [0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z._-]+)? \([0-9A-Za-z._ -]+\)$"
+    r"^rustc \d+\.\d+\.\d+(-[0-9A-Za-z._-]+)? \([0-9A-Za-z._ -]+\)$", re.ASCII
 )
-MACHINE_POS_INT_RE = re.compile(r"^[1-9][0-9]*$")
-MACHINE_CGROUP_CPU_MAX_RE = re.compile(r"^(none|(max|[1-9][0-9]*)( [1-9][0-9]*)?)$")
-MACHINE_CGROUP_MEM_MAX_RE = re.compile(r"^(none|max|[1-9][0-9]*)$")
-MACHINE_CPU_GOV_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
-MACHINE_CPU_FREQ_RE = re.compile(r"^([0-9]+|unknown)$")
-MACHINE_CRATE_OR_FEAT_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
+MACHINE_POS_INT_RE = re.compile(r"^[1-9]\d*$", re.ASCII)
+MACHINE_CGROUP_CPU_MAX_RE = re.compile(r"^(none|(max|[1-9]\d*)( [1-9]\d*)?)$", re.ASCII)
+MACHINE_CGROUP_MEM_MAX_RE = re.compile(r"^(none|max|[1-9]\d*)$", re.ASCII)
+MACHINE_CPU_GOV_RE = re.compile(r"^[a-zA-Z0-9_-]+$", re.ASCII)
+MACHINE_CPU_FREQ_RE = re.compile(r"^(\d+|unknown)$", re.ASCII)
+MACHINE_CRATE_OR_FEAT_RE = re.compile(r"^[a-zA-Z0-9_-]+$", re.ASCII)
 MACHINE_CPU_COLON_LINE_RE = re.compile(
-    r"^(Architecture|Vendor ID|Model name|CPU\(s\)|model name|Model)[ \t]*:[ \t]*([^\r\n=]+)$"
+    r"^(Architecture|Vendor ID|Model name|CPU\(s\)|model name|Model)[ \t]*:([^\r\n=]*)$",
+    re.ASCII,
 )
-MACHINE_CPU_VENDOR_VAL_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9 _.-]{0,63}|-)$")
-MACHINE_CPU_MODEL_VAL_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9 .,_()+@-]{0,127}|-)$")
+MACHINE_CPU_VENDOR_VAL_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9 _.-]{0,63}|-)$", re.ASCII)
+MACHINE_CPU_MODEL_VAL_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9 .,_()+@-]{0,127}|-)$", re.ASCII)
+MACHINE_KV_PATTERNS = {
+    "date_utc": MACHINE_DATE_UTC_RE,
+    "product_sha": MACHINE_PRODUCT_SHA_RE,
+    "rustc": MACHINE_RUSTC_RE,
+    "nproc": MACHINE_POS_INT_RE,
+    "cgroup_cpu_max": MACHINE_CGROUP_CPU_MAX_RE,
+    "cgroup_memory_max": MACHINE_CGROUP_MEM_MAX_RE,
+    "cpu0_governor": MACHINE_CPU_GOV_RE,
+    "cpu0_freq_khz": MACHINE_CPU_FREQ_RE,
+}
 UUID_SUBSTR_RE = re.compile(
-    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+    re.ASCII,
 )
 ALLOWED_FREE_HEADER_RE = re.compile(
-    r"^[ \t]*total[ \t]+used[ \t]+free[ \t]+shared[ \t]+(buff/cache[ \t]+available|buffers[ \t]+cached)[ \t]*$"
+    r"^[ \t]*total[ \t]+used[ \t]+free[ \t]+shared[ \t]+(buff/cache[ \t]+available|buffers[ \t]+cached)[ \t]*$",
+    re.ASCII,
 )
-ALLOWED_FREE_MEM_RE = re.compile(r"^(Mem|Swap):[ \t]+[0-9]+([ \t]+[0-9]+)*[ \t]*$")
-PCI_VENDOR_RE = re.compile(r"^0x[0-9a-f]{4}$")
-PCI_CLASS_RE = re.compile(r"^0x[0-9a-f]{6}$")
+ALLOWED_FREE_MEM_RE = re.compile(r"^(Mem|Swap):[ \t]+\d+([ \t]+\d+)*[ \t]*$", re.ASCII)
+PCI_VENDOR_RE = re.compile(r"^0x[0-9a-f]{4}$", re.ASCII)
+PCI_CLASS_RE = re.compile(r"^0x[0-9a-f]{6}$", re.ASCII)
+SCSI_HOST_DIR_RE = re.compile(r"^host\d+$", re.ASCII)
+ATA_PORT_DIR_RE = re.compile(r"^ata\d+$", re.ASCII)
+MAJ_MIN_RE = re.compile(r"^\d+:\d+$", re.ASCII)
 VIRTUAL_OR_CLOUD_PCI_VENDORS = frozenset(
     {
         "0x1234",  # QEMU / Bochs
@@ -604,17 +743,15 @@ ATA_CONTROLLER_DRIVERS = frozenset(
 )
 HARDWARE_HOST_SUBSYSTEMS = frozenset({"pci", "platform", "acpi"})
 MMC_HOST_SUBSYSTEMS = frozenset({"platform", "pci", "acpi", "amba"})
-STORAGE_SIZE_GIB_RE = re.compile(r"^[0-9]+(\.[0-9]+)?$")
-STACKED_WHOLE_DEV_RE = re.compile(
-    r"^(dm-[0-9]+|md[0-9]+|md_d[0-9]+|bcache[0-9]+|drbd[0-9]+|rbd[0-9]+)$"
-)
-STACKED_PART_DEV_RE = re.compile(
-    r"^(dm-[0-9]+|md[0-9]+|md_d[0-9]+|bcache[0-9]+|drbd[0-9]+|rbd[0-9]+)p([0-9]+)$"
-)
+STORAGE_SIZE_GIB_RE = re.compile(r"^\d+(\.\d+)?$", re.ASCII)
+MD_ARRAY_DEV_RE = re.compile(r"^(?:md_d|md)\d+$", re.ASCII)
+MD_INTERNAL_BITMAP_RE = re.compile(r"^[+-]\d+$", re.ASCII)
+STACKED_WHOLE_DEV_RE = re.compile(r"^(?:dm-|md_d|md|bcache|drbd|rbd)\d+$", re.ASCII)
+STACKED_PART_DEV_RE = re.compile(r"^((?:dm-|md_d|md|bcache|drbd|rbd)\d+)p(\d+)$", re.ASCII)
 PARTITION_SHAPED_DEV_RE = re.compile(
-    r"^(nvme[0-9]+n[0-9]+p[0-9]+|mmcblk[0-9]+p[0-9]+|loop[0-9]+p[0-9]+|"
-    r"(sd|vd|hd|xvd|dasd)[a-z]+[0-9]+|"
-    r"(dm-[0-9]+|md[0-9]+|md_d[0-9]+|bcache[0-9]+|drbd[0-9]+|rbd[0-9]+)p[0-9]+)$"
+    r"^(?:nvme\d+n\d+p\d+|(?:mmcblk|loop|dm-|md_d|md|bcache|drbd|rbd)\d+p\d+|"
+    r"(?:sd|vd|hd|xvd|dasd)[a-z]+\d+)$",
+    re.ASCII,
 )
 DISK_ALIAS_SUBDIRS = ("by-uuid", "by-partuuid", "by-id", "by-path", "by-label", "by-partlabel")
 GENERIC_MOUNT_SOURCE_KINDS = frozenset(
@@ -700,6 +837,35 @@ def _read_symlink_or_dir_basename(path, label, context):
         ) from exc
 
 
+def _read_scsi_host_proc_name(cur, context):
+    if not SCSI_HOST_DIR_RE.fullmatch(cur.name):
+        return None
+    pn_path = cur / "scsi_host" / cur.name / "proc_name"
+    pn_txt = _read_text_safe(pn_path, "SCSI host proc_name", context, missing_ok=True)
+    return pn_txt.strip() if pn_txt is not None else None
+
+
+def _resolve_next_controller_ancestor(cur, seen, context):
+    """Follow explicit controller `device` symlink first when it escapes the subtree."""
+    dev_link = cur / "device"
+    try:
+        follow_link = dev_link.is_symlink() and dev_link.exists()
+    except OSError as exc:
+        raise ValidationError(
+            f"{context}: cannot inspect controller device link ({_sanitize_os_error(exc)})"
+        ) from exc
+    if follow_link:
+        try:
+            linked = Path(os.path.realpath(dev_link))
+        except OSError as exc:
+            raise ValidationError(
+                f"{context}: cannot resolve controller device link ({_sanitize_os_error(exc)})"
+            ) from exc
+        if str(linked) not in seen and linked != cur and linked.name not in ("", "devices", "sys"):
+            return linked
+    return cur.parent
+
+
 def _collect_controller_ancestry(real_device_dir, block_dev, context):
     """Walk sysfs device ancestry upward from `real_device_dir`, stopping at sysfs devices root."""
     ancestors = []
@@ -707,47 +873,18 @@ def _collect_controller_ancestry(real_device_dir, block_dev, context):
     cur = real_device_dir
     for _ in range(32):
         cur_str = str(cur)
-        if cur_str in seen:
+        if cur_str in seen or cur.name in ("", "devices", "sys") or cur == cur.parent:
             break
         seen.add(cur_str)
-        if cur.name in ("", "devices", "sys") or cur == cur.parent:
-            break
         sub = _read_symlink_or_dir_basename(
             cur / "subsystem", f"/sys/block/{block_dev} controller subsystem", context
         )
         drv = _read_symlink_or_dir_basename(
             cur / "driver", f"/sys/block/{block_dev} controller driver", context
         )
-        proc_name = None
-        if re.fullmatch(r"host[0-9]+", cur.name):
-            pn_path = cur / "scsi_host" / cur.name / "proc_name"
-            pn_txt = _read_text_safe(
-                pn_path, "SCSI host proc_name", context, missing_ok=True
-            )
-            if pn_txt is not None:
-                proc_name = pn_txt.strip()
+        proc_name = _read_scsi_host_proc_name(cur, context)
         ancestors.append((cur, cur.name, sub, drv, proc_name))
-
-        # Follow explicit controller `device` symlink first if it points outside the current subtree
-        # (e.g. NVMe controller `device` -> PCIe function), otherwise step to parent directory.
-        dev_link = cur / "device"
-        try:
-            follow_link = dev_link.is_symlink() and dev_link.exists()
-        except OSError as exc:
-            raise ValidationError(
-                f"{context}: cannot inspect controller device link ({_sanitize_os_error(exc)})"
-            ) from exc
-        if follow_link:
-            try:
-                linked = Path(os.path.realpath(dev_link))
-            except OSError as exc:
-                raise ValidationError(
-                    f"{context}: cannot resolve controller device link ({_sanitize_os_error(exc)})"
-                ) from exc
-            if str(linked) not in seen and linked != cur and linked.name not in ("", "devices", "sys"):
-                cur = linked
-                continue
-        cur = cur.parent
+        cur = _resolve_next_controller_ancestor(cur, seen, context)
     return ancestors
 
 
@@ -802,6 +939,61 @@ def _is_positive_mmc_host_driver(drv):
     return drv.startswith(MMC_HOST_DRIVER_PREFIXES)
 
 
+def _validate_pci_controller_class(anc_path, context, label, required_pci_class_prefixes):
+    pci_class_raw = _read_text_safe(
+        anc_path / "class", "PCI controller class", context
+    ).strip().lower()
+    if not PCI_CLASS_RE.match(pci_class_raw):
+        raise ValidationError(
+            f"{context}: {label} has invalid PCI controller class; "
+            "cannot certify a physical storage controller endpoint"
+        )
+    if pci_class_raw.startswith("0x06"):
+        raise ValidationError(
+            f"{context}: {label} PCI bridge device class cannot certify a storage controller endpoint"
+        )
+    if pci_class_raw.startswith("0x0104"):
+        raise ValidationError(
+            f"{context}: {label} PCI hardware RAID controller class cannot certify single physical disk backing"
+        )
+    if required_pci_class_prefixes is not None and not pci_class_raw.startswith(
+        required_pci_class_prefixes
+    ):
+        raise ValidationError(
+            f"{context}: {label} PCI controller class does not match expected physical storage controller"
+        )
+
+
+def _validate_pci_controller_vendors(anc_path, context, label):
+    pci_vendor_raw = _read_text_safe(
+        anc_path / "vendor", "PCI controller vendor", context
+    ).strip().lower()
+    if not PCI_VENDOR_RE.match(pci_vendor_raw):
+        raise ValidationError(
+            f"{context}: {label} has invalid PCI controller vendor; "
+            "cannot prove non-virtual physical storage backing"
+        )
+    if pci_vendor_raw in VIRTUAL_OR_CLOUD_PCI_VENDORS:
+        raise ValidationError(
+            f"{context}: {label} cloud, virtual, or emulated PCI storage vendor "
+            "cannot prove single physical local disk backing"
+        )
+    pci_subsys_vendor = _read_text_safe(
+        anc_path / "subsystem_vendor",
+        "PCI controller subsystem_vendor",
+        context,
+        missing_ok=True,
+    )
+    if pci_subsys_vendor is None:
+        return
+    sub_v = pci_subsys_vendor.strip().lower()
+    if not PCI_VENDOR_RE.match(sub_v) or sub_v in VIRTUAL_OR_CLOUD_PCI_VENDORS:
+        raise ValidationError(
+            f"{context}: {label} cloud, virtual, or emulated PCI subsystem vendor "
+            "cannot prove single physical local disk backing"
+        )
+
+
 def _find_nearest_host_endpoint(
     ancestors,
     allowed_subsystems,
@@ -830,127 +1022,92 @@ def _find_nearest_host_endpoint(
             "cannot certify a physical storage controller"
         )
     if anc_sub == "pci":
-        pci_class_raw = _read_text_safe(
-            anc_path / "class", "PCI controller class", context
-        ).strip().lower()
-        if not PCI_CLASS_RE.match(pci_class_raw):
-            raise ValidationError(
-                f"{context}: {label} has invalid PCI controller class; "
-                "cannot certify a physical storage controller endpoint"
-            )
-        if pci_class_raw.startswith("0x06"):
-            raise ValidationError(
-                f"{context}: {label} PCI bridge device class cannot certify a storage controller endpoint"
-            )
-        if pci_class_raw.startswith("0x0104"):
-            raise ValidationError(
-                f"{context}: {label} PCI hardware RAID controller class cannot certify single physical disk backing"
-            )
-        if required_pci_class_prefixes is not None and not pci_class_raw.startswith(
-            required_pci_class_prefixes
-        ):
-            raise ValidationError(
-                f"{context}: {label} PCI controller class does not match expected physical storage controller"
-            )
-        pci_vendor_raw = _read_text_safe(
-            anc_path / "vendor", "PCI controller vendor", context
-        ).strip().lower()
-        if not PCI_VENDOR_RE.match(pci_vendor_raw):
-            raise ValidationError(
-                f"{context}: {label} has invalid PCI controller vendor; "
-                "cannot prove non-virtual physical storage backing"
-            )
-        if pci_vendor_raw in VIRTUAL_OR_CLOUD_PCI_VENDORS:
-            raise ValidationError(
-                f"{context}: {label} cloud, virtual, or emulated PCI storage vendor "
-                "cannot prove single physical local disk backing"
-            )
-        pci_subsys_vendor = _read_text_safe(
-            anc_path / "subsystem_vendor",
-            "PCI controller subsystem_vendor",
-            context,
-            missing_ok=True,
-        )
-        if pci_subsys_vendor is not None:
-            sub_v = pci_subsys_vendor.strip().lower()
-            if not PCI_VENDOR_RE.match(sub_v) or sub_v in VIRTUAL_OR_CLOUD_PCI_VENDORS:
-                raise ValidationError(
-                    f"{context}: {label} cloud, virtual, or emulated PCI subsystem vendor "
-                    "cannot prove single physical local disk backing"
-                )
+        _validate_pci_controller_class(anc_path, context, label, required_pci_class_prefixes)
+        _validate_pci_controller_vendors(anc_path, context, label)
     return endpoint
+
+
+def _check_disk_model_identity(real_device_dir, block_dev, context):
+    model_raw = _read_text_safe(
+        real_device_dir / "model",
+        f"/sys/block/{block_dev}/device/model",
+        context,
+    ).strip()
+    if not model_raw:
+        raise ValidationError(
+            f"{context}: empty storage device model; "
+            "cannot prove single physical local disk backing"
+        )
+    if VIRTUAL_OR_INDETERMINATE_DISK_IDENTITY_RE.search(model_raw):
+        raise ValidationError(
+            f"{context}: cloud, virtual, emulated, or indeterminate storage device identity "
+            "cannot prove single physical local disk backing"
+        )
+
+
+def _check_nvme_identity(real_device_dir, block_dev, context):
+    subsysnqn = _read_text_safe(
+        real_device_dir / "subsysnqn",
+        f"/sys/block/{block_dev}/device/subsysnqn",
+        context,
+        missing_ok=True,
+    )
+    if subsysnqn is not None and VIRTUAL_OR_INDETERMINATE_DISK_IDENTITY_RE.search(subsysnqn):
+        raise ValidationError(
+            f"{context}: cloud, virtual, or non-local NVMe subsystem identity "
+            "cannot prove single physical local disk backing"
+        )
+
+
+def _check_sd_identity(real_device_dir, block_dev, context):
+    scsi_vendor = _read_text_safe(
+        real_device_dir / "vendor",
+        f"/sys/block/{block_dev}/device/vendor",
+        context,
+        missing_ok=True,
+    )
+    if scsi_vendor is None:
+        return
+    v_low = scsi_vendor.strip().lower()
+    if v_low in VIRTUAL_SCSI_VENDORS or VIRTUAL_OR_INDETERMINATE_DISK_IDENTITY_RE.search(v_low):
+        raise ValidationError(
+            f"{context}: cloud, virtual, emulated, or gadget SCSI vendor "
+            "cannot prove single physical local disk backing"
+        )
+
+
+def _check_mmc_identity(real_device_dir, block_dev, context):
+    card_name = _read_text_safe(
+        real_device_dir / "name",
+        f"/sys/block/{block_dev}/device/name",
+        context,
+        missing_ok=True,
+    )
+    if card_name is not None and VIRTUAL_OR_INDETERMINATE_DISK_IDENTITY_RE.search(card_name):
+        raise ValidationError(
+            f"{context}: virtual or simulated MMC device identity "
+            "cannot prove single physical local disk backing"
+        )
+
+
+_DISK_CLASS_IDENTITY_CHECKERS = {
+    "nvme": _check_nvme_identity,
+    "sd": _check_sd_identity,
+    "mmcblk": _check_mmc_identity,
+}
 
 
 def _check_physical_disk_identity(real_device_dir, block_dev, disk_cls, context):
     """Inspect kernel device identity attributes internally (never echoing raw values) to reject
     cloud/virtual/network/emulated/RAID/gadget disks such as AWS Elastic Block Store or QEMU."""
     if disk_cls in ("nvme", "sd", "hd"):
-        model_raw = _read_text_safe(
-            real_device_dir / "model",
-            f"/sys/block/{block_dev}/device/model",
-            context,
-        ).strip()
-        if not model_raw:
-            raise ValidationError(
-                f"{context}: empty storage device model; "
-                "cannot prove single physical local disk backing"
-            )
-        if VIRTUAL_OR_INDETERMINATE_DISK_IDENTITY_RE.search(model_raw):
-            raise ValidationError(
-                f"{context}: cloud, virtual, emulated, or indeterminate storage device identity "
-                "cannot prove single physical local disk backing"
-            )
-    if disk_cls == "nvme":
-        subsysnqn = _read_text_safe(
-            real_device_dir / "subsysnqn",
-            f"/sys/block/{block_dev}/device/subsysnqn",
-            context,
-            missing_ok=True,
-        )
-        if subsysnqn is not None and VIRTUAL_OR_INDETERMINATE_DISK_IDENTITY_RE.search(subsysnqn):
-            raise ValidationError(
-                f"{context}: cloud, virtual, or non-local NVMe subsystem identity "
-                "cannot prove single physical local disk backing"
-            )
-    elif disk_cls == "sd":
-        scsi_vendor = _read_text_safe(
-            real_device_dir / "vendor",
-            f"/sys/block/{block_dev}/device/vendor",
-            context,
-            missing_ok=True,
-        )
-        if scsi_vendor is not None:
-            v_low = scsi_vendor.strip().lower()
-            if v_low in VIRTUAL_SCSI_VENDORS or VIRTUAL_OR_INDETERMINATE_DISK_IDENTITY_RE.search(
-                v_low
-            ):
-                raise ValidationError(
-                    f"{context}: cloud, virtual, emulated, or gadget SCSI vendor "
-                    "cannot prove single physical local disk backing"
-                )
-    elif disk_cls == "mmcblk":
-        card_name = _read_text_safe(
-            real_device_dir / "name",
-            f"/sys/block/{block_dev}/device/name",
-            context,
-            missing_ok=True,
-        )
-        if card_name is not None and VIRTUAL_OR_INDETERMINATE_DISK_IDENTITY_RE.search(card_name):
-            raise ValidationError(
-                f"{context}: virtual or simulated MMC device identity "
-                "cannot prove single physical local disk backing"
-            )
+        _check_disk_model_identity(real_device_dir, block_dev, context)
+    checker = _DISK_CLASS_IDENTITY_CHECKERS.get(disk_cls)
+    if checker is not None:
+        checker(real_device_dir, block_dev, context)
 
 
-def _verify_physical_block_sysfs_backing(dev_sys, block_dev, context):
-    """Require positive kernel sysfs bus + single-physical endpoint controller evidence.
-
-    Rejects virtual, memory-backed, loopback, paravirtual, network, hardware RAID, SAN, generic
-    indeterminate SCSI HBA, and unbound/bridge-only controller topologies, and returns sanitized
-    `(block_bus, block_controller)` tokens containing zero host identifiers.
-    """
-    disk_cls = _physical_disk_class(block_dev)
-    allowed_buses = PHYSICAL_DISK_ALLOWED_BUSES.get(disk_cls, frozenset())
+def _resolve_sysfs_device_dir(dev_sys, block_dev, disk_cls, allowed_buses, context):
     try:
         real_dev_sys = Path(os.path.realpath(dev_sys))
     except OSError as exc:
@@ -1001,164 +1158,202 @@ def _verify_physical_block_sysfs_backing(dev_sys, block_dev, context):
             f"{context}: /sys/block/{block_dev}/device resolves to a virtual controller, "
             "not a physical backing disk"
         )
+    return bus, real_device_dir
 
+
+def _reject_virtual_ancestor(anc_name, anc_sub, anc_drv, anc_proc, context):
+    low_name = anc_name.lower()
+    if low_name in ("virtual", "nvme-fabrics") or low_name.startswith(VIRTUAL_ANCESTOR_PREFIXES):
+        raise ValidationError(
+            f"{context}: virtual or non-local controller ancestry cannot prove physical disk backing"
+        )
+    if anc_sub in VIRTUAL_CONTROLLER_SUBSYSTEMS:
+        raise ValidationError(
+            f"{context}: virtual or non-local storage transport subsystem cannot prove physical disk backing"
+        )
+    if anc_drv is not None and (
+        anc_drv in VIRTUAL_STORAGE_DRIVERS or anc_drv.startswith(("virtio", "iscsi", "xen"))
+    ):
+        raise ValidationError(
+            f"{context}: virtual or simulated storage controller driver cannot prove physical disk backing"
+        )
+    if anc_proc is not None and (
+        anc_proc in VIRTUAL_STORAGE_DRIVERS
+        or anc_proc.startswith(
+            ("iscsi", "virtio", "tcm_loop", "scsi_debug", "hv_storvsc", "vmw_pvscsi", "xen")
+        )
+    ):
+        raise ValidationError(
+            f"{context}: virtual or simulated SCSI host transport cannot prove physical disk backing"
+        )
+
+
+def _verify_nvme_backing(real_device_dir, block_dev, bus, ancestors, context):
+    transport_txt = _read_text_safe(
+        real_device_dir / "transport",
+        f"/sys/block/{block_dev}/device/transport",
+        context,
+        missing_ok=(bus == "pci"),
+    )
+    if transport_txt is not None and transport_txt.strip().lower() != "pcie":
+        raise ValidationError(
+            f"{context}: NVMe controller transport is not local PCIe; "
+            "cannot prove single physical NVMe backing disk"
+        )
+    pci_ctrl = _find_nearest_host_endpoint(
+        ancestors,
+        frozenset({"pci"}),
+        context,
+        "NVMe disk",
+        required_pci_class_prefixes=("0x0108",),
+    )
+    if pci_ctrl[3] not in NVME_ENDPOINT_DRIVERS:
+        raise ValidationError(
+            f"{context}: NVMe PCI endpoint controller lacks positive local nvme driver evidence"
+        )
+    _check_physical_disk_identity(real_device_dir, block_dev, "nvme", context)
+    return "nvme:pcie:pci"
+
+
+def _verify_mmc_backing(real_device_dir, block_dev, ancestors, context):
+    card_type = _read_text_safe(
+        real_device_dir / "type",
+        f"/sys/block/{block_dev}/device/type",
+        context,
+        missing_ok=True,
+    )
+    if card_type is not None and card_type.strip().upper() not in ("MMC", "SD"):
+        raise ValidationError(
+            f"{context}: MMC device type is not a physical MMC/SD block card"
+        )
+    mmc_ctrl = _find_nearest_host_endpoint(
+        ancestors,
+        MMC_HOST_SUBSYSTEMS,
+        context,
+        "MMC/eMMC disk",
+        required_pci_class_prefixes=("0x0805",),
+    )
+    if not _is_positive_mmc_host_driver(mmc_ctrl[3]):
+        raise ValidationError(
+            f"{context}: MMC/eMMC host controller lacks positive physical MMC host driver evidence"
+        )
+    _check_physical_disk_identity(real_device_dir, block_dev, "mmcblk", context)
+    return f"mmc:{mmc_ctrl[2]}"
+
+
+def _reject_usb_or_raid_ancestor(anc_sub, anc_drv, anc_proc, context):
+    is_usb = (
+        anc_sub == "usb"
+        or (anc_drv is not None and (anc_drv in USB_STORAGE_DRIVERS or _is_positive_usb_host_driver(anc_drv)))
+        or (anc_proc is not None and anc_proc in USB_STORAGE_DRIVERS)
+    )
+    if is_usb:
+        raise ValidationError(
+            f"{context}: USB mass-storage or USB gadget device cannot prove single physical "
+            "local disk backing (may be file-backed or bridged)"
+        )
+    is_raid_or_san = (anc_drv is not None and anc_drv in HARDWARE_RAID_OR_SAN_DRIVERS) or (
+        anc_proc is not None and anc_proc in HARDWARE_RAID_OR_SAN_DRIVERS
+    )
+    if is_raid_or_san:
+        raise ValidationError(
+            f"{context}: hardware RAID, SAN, or indeterminate SCSI HBA topology cannot prove "
+            "single physical disk backing"
+        )
+
+
+def _verify_sd_backing(real_device_dir, block_dev, ancestors, context):
+    sd_drv = _read_symlink_or_dir_basename(
+        real_device_dir / "driver", f"/sys/block/{block_dev}/device/driver", context
+    )
+    if sd_drv is not None and sd_drv != "sd":
+        raise ValidationError(
+            f"{context}: SCSI device is not bound to direct-access sd disk driver"
+        )
+    scsi_type = _read_text_safe(
+        real_device_dir / "type",
+        f"/sys/block/{block_dev}/device/type",
+        context,
+        missing_ok=True,
+    )
+    if scsi_type is not None and scsi_type.strip() != "0":
+        raise ValidationError(
+            f"{context}: SCSI device type is not a direct-access disk (TYPE_DISK)"
+        )
+    try:
+        has_raid_level = (real_device_dir / "raid_level").exists()
+    except OSError as exc:
+        raise ValidationError(
+            f"{context}: cannot inspect SCSI device RAID attributes ({_sanitize_os_error(exc)})"
+        ) from exc
+    if has_raid_level:
+        raise ValidationError(
+            f"{context}: SCSI hardware RAID logical volume cannot prove single physical disk backing"
+        )
+    for _anc_path, _anc_name, anc_sub, anc_drv, anc_proc in ancestors:
+        _reject_usb_or_raid_ancestor(anc_sub, anc_drv, anc_proc, context)
+
+    hw_ctrl = _find_nearest_host_endpoint(
+        ancestors,
+        HARDWARE_HOST_SUBSYSTEMS,
+        context,
+        "SCSI disk",
+        required_pci_class_prefixes=("0x0106", "0x0101"),
+    )
+    has_ata_port = any(
+        ATA_PORT_DIR_RE.fullmatch(a[1]) is not None
+        or (a[4] is not None and _is_positive_ata_driver(a[4]))
+        for a in ancestors
+    )
+    if not (has_ata_port and _is_positive_ata_driver(hw_ctrl[3])):
+        raise ValidationError(
+            f"{context}: indeterminate SCSI controller topology cannot prove single physical "
+            "disk backing (require positive direct local ATA/libata endpoint)"
+        )
+    _check_physical_disk_identity(real_device_dir, block_dev, "sd", context)
+    return f"scsi:ata:{hw_ctrl[2]}"
+
+
+def _verify_hd_backing(real_device_dir, block_dev, bus, ancestors, context):
+    hw_ctrl = _find_nearest_host_endpoint(
+        ancestors,
+        HARDWARE_HOST_SUBSYSTEMS,
+        context,
+        "IDE/ATA disk",
+        required_pci_class_prefixes=("0x0101", "0x0106"),
+    )
+    if not (_is_positive_ata_driver(hw_ctrl[3]) or hw_ctrl[3] in IDE_CONTROLLER_DRIVERS):
+        raise ValidationError(
+            f"{context}: IDE/ATA endpoint controller lacks positive physical ATA/IDE driver evidence"
+        )
+    _check_physical_disk_identity(real_device_dir, block_dev, "hd", context)
+    return f"{bus}:{hw_ctrl[2]}"
+
+
+def _verify_physical_block_sysfs_backing(dev_sys, block_dev, context):
+    """Require positive kernel sysfs bus + single-physical endpoint controller evidence.
+
+    Rejects virtual, memory-backed, loopback, paravirtual, network, hardware RAID, SAN, generic
+    indeterminate SCSI HBA, and unbound/bridge-only controller topologies, and returns sanitized
+    `(block_bus, block_controller)` tokens containing zero host identifiers.
+    """
+    disk_cls = _physical_disk_class(block_dev)
+    allowed_buses = PHYSICAL_DISK_ALLOWED_BUSES.get(disk_cls, frozenset())
+    bus, real_device_dir = _resolve_sysfs_device_dir(
+        dev_sys, block_dev, disk_cls, allowed_buses, context
+    )
     ancestors = _collect_controller_ancestry(real_device_dir, block_dev, context)
     for _anc_path, anc_name, anc_sub, anc_drv, anc_proc in ancestors:
-        low_name = anc_name.lower()
-        if low_name in ("virtual", "nvme-fabrics") or low_name.startswith(VIRTUAL_ANCESTOR_PREFIXES):
-            raise ValidationError(
-                f"{context}: virtual or non-local controller ancestry cannot prove physical disk backing"
-            )
-        if anc_sub in VIRTUAL_CONTROLLER_SUBSYSTEMS:
-            raise ValidationError(
-                f"{context}: virtual or non-local storage transport subsystem cannot prove physical disk backing"
-            )
-        if anc_drv is not None and (
-            anc_drv in VIRTUAL_STORAGE_DRIVERS or anc_drv.startswith(("virtio", "iscsi", "xen"))
-        ):
-            raise ValidationError(
-                f"{context}: virtual or simulated storage controller driver cannot prove physical disk backing"
-            )
-        if anc_proc is not None and (
-            anc_proc in VIRTUAL_STORAGE_DRIVERS
-            or anc_proc.startswith(("iscsi", "virtio", "tcm_loop", "scsi_debug", "hv_storvsc", "vmw_pvscsi", "xen"))
-        ):
-            raise ValidationError(
-                f"{context}: virtual or simulated SCSI host transport cannot prove physical disk backing"
-            )
+        _reject_virtual_ancestor(anc_name, anc_sub, anc_drv, anc_proc, context)
 
     if disk_cls == "nvme":
-        transport_txt = _read_text_safe(
-            real_device_dir / "transport",
-            f"/sys/block/{block_dev}/device/transport",
-            context,
-            missing_ok=(bus == "pci"),
-        )
-        if transport_txt is not None and transport_txt.strip().lower() != "pcie":
-            raise ValidationError(
-                f"{context}: NVMe controller transport is not local PCIe; "
-                "cannot prove single physical NVMe backing disk"
-            )
-        pci_ctrl = _find_nearest_host_endpoint(
-            ancestors,
-            frozenset({"pci"}),
-            context,
-            "NVMe disk",
-            required_pci_class_prefixes=("0x0108",),
-        )
-        if pci_ctrl[3] not in NVME_ENDPOINT_DRIVERS:
-            raise ValidationError(
-                f"{context}: NVMe PCI endpoint controller lacks positive local nvme driver evidence"
-            )
-        _check_physical_disk_identity(real_device_dir, block_dev, disk_cls, context)
-        controller_evidence = "nvme:pcie:pci"
+        controller_evidence = _verify_nvme_backing(real_device_dir, block_dev, bus, ancestors, context)
     elif disk_cls == "mmcblk":
-        card_type = _read_text_safe(
-            real_device_dir / "type",
-            f"/sys/block/{block_dev}/device/type",
-            context,
-            missing_ok=True,
-        )
-        if card_type is not None and card_type.strip().upper() not in ("MMC", "SD"):
-            raise ValidationError(
-                f"{context}: MMC device type is not a physical MMC/SD block card"
-            )
-        mmc_ctrl = _find_nearest_host_endpoint(
-            ancestors,
-            MMC_HOST_SUBSYSTEMS,
-            context,
-            "MMC/eMMC disk",
-            required_pci_class_prefixes=("0x0805",),
-        )
-        if not _is_positive_mmc_host_driver(mmc_ctrl[3]):
-            raise ValidationError(
-                f"{context}: MMC/eMMC host controller lacks positive physical MMC host driver evidence"
-            )
-        _check_physical_disk_identity(real_device_dir, block_dev, disk_cls, context)
-        controller_evidence = f"mmc:{mmc_ctrl[2]}"
+        controller_evidence = _verify_mmc_backing(real_device_dir, block_dev, ancestors, context)
     elif disk_cls == "sd":
-        sd_drv = _read_symlink_or_dir_basename(
-            real_device_dir / "driver", f"/sys/block/{block_dev}/device/driver", context
-        )
-        if sd_drv is not None and sd_drv != "sd":
-            raise ValidationError(
-                f"{context}: SCSI device is not bound to direct-access sd disk driver"
-            )
-        scsi_type = _read_text_safe(
-            real_device_dir / "type",
-            f"/sys/block/{block_dev}/device/type",
-            context,
-            missing_ok=True,
-        )
-        if scsi_type is not None and scsi_type.strip() != "0":
-            raise ValidationError(
-                f"{context}: SCSI device type is not a direct-access disk (TYPE_DISK)"
-            )
-        try:
-            has_raid_level = (real_device_dir / "raid_level").exists()
-        except OSError as exc:
-            raise ValidationError(
-                f"{context}: cannot inspect SCSI device RAID attributes ({_sanitize_os_error(exc)})"
-            ) from exc
-        if has_raid_level:
-            raise ValidationError(
-                f"{context}: SCSI hardware RAID logical volume cannot prove single physical disk backing"
-            )
-        for _anc_path, _anc_name, anc_sub, anc_drv, anc_proc in ancestors:
-            if (
-                anc_sub == "usb"
-                or (anc_drv is not None and (anc_drv in USB_STORAGE_DRIVERS or _is_positive_usb_host_driver(anc_drv)))
-                or (anc_proc is not None and anc_proc in USB_STORAGE_DRIVERS)
-            ):
-                raise ValidationError(
-                    f"{context}: USB mass-storage or USB gadget device cannot prove single physical "
-                    "local disk backing (may be file-backed or bridged)"
-                )
-            if (anc_drv is not None and anc_drv in HARDWARE_RAID_OR_SAN_DRIVERS) or (
-                anc_proc is not None and anc_proc in HARDWARE_RAID_OR_SAN_DRIVERS
-            ):
-                raise ValidationError(
-                    f"{context}: hardware RAID, SAN, or indeterminate SCSI HBA topology cannot prove "
-                    "single physical disk backing"
-                )
-
-        hw_ctrl = _find_nearest_host_endpoint(
-            ancestors,
-            HARDWARE_HOST_SUBSYSTEMS,
-            context,
-            "SCSI disk",
-            required_pci_class_prefixes=("0x0106", "0x0101"),
-        )
-        ctrl_sub = hw_ctrl[2]
-        ctrl_drv = hw_ctrl[3]
-
-        has_ata_port = any(
-            re.fullmatch(r"ata[0-9]+", a[1]) is not None
-            or (a[4] is not None and _is_positive_ata_driver(a[4]))
-            for a in ancestors
-        )
-        if has_ata_port and _is_positive_ata_driver(ctrl_drv):
-            _check_physical_disk_identity(real_device_dir, block_dev, disk_cls, context)
-            controller_evidence = f"scsi:ata:{ctrl_sub}"
-        else:
-            raise ValidationError(
-                f"{context}: indeterminate SCSI controller topology cannot prove single physical "
-                "disk backing (require positive direct local ATA/libata endpoint)"
-            )
+        controller_evidence = _verify_sd_backing(real_device_dir, block_dev, ancestors, context)
     elif disk_cls == "hd":
-        hw_ctrl = _find_nearest_host_endpoint(
-            ancestors,
-            HARDWARE_HOST_SUBSYSTEMS,
-            context,
-            "IDE/ATA disk",
-            required_pci_class_prefixes=("0x0101", "0x0106"),
-        )
-        if not (_is_positive_ata_driver(hw_ctrl[3]) or hw_ctrl[3] in IDE_CONTROLLER_DRIVERS):
-            raise ValidationError(
-                f"{context}: IDE/ATA endpoint controller lacks positive physical ATA/IDE driver evidence"
-            )
-        _check_physical_disk_identity(real_device_dir, block_dev, disk_cls, context)
-        controller_evidence = f"{bus}:{hw_ctrl[2]}"
+        controller_evidence = _verify_hd_backing(real_device_dir, block_dev, bus, ancestors, context)
     else:
         raise ValidationError(f"{context}: unsupported physical disk class")
 
@@ -1246,156 +1441,231 @@ def _read_fd_mount_id(fd, context):
     raise ValidationError(f"{context}: missing mnt_id in opened target directory fdinfo")
 
 
-def _find_visible_mount(canonical_target, mountinfo_path, context, *, target_mount_id):
-    """Bind the opened directory fd's kernel `mount_id` directly to `/proc/self/mountinfo`.
+def _is_mount_prefix(parent_mp, child_path):
+    p_parts = parent_mp.parts
+    c_parts = child_path.parts
+    return len(c_parts) >= len(p_parts) and c_parts[: len(p_parts)] == p_parts
 
-    Tolerates unrelated non-UTF-8 mount paths and valid visible mounts whose parent lies outside a
-    chroot (including mountinfo tables with no `/` record and no-root chroots where `/work`
-    covers an older hidden `/work/sub`), while rejecting absent, out-of-prefix, child-shadowed, or
-    overmount-hidden mount IDs.
-    """
-    if not _is_int(target_mount_id) or target_mount_id < 0:
-        raise ValidationError(f"{context}: invalid target mount_id")
+
+def _parse_mountinfo_line(raw_line, lineno, context):
+    line = raw_line.rstrip(b"\r")
+    if not line.strip():
+        return None
+    fields = line.split(b" ")
     try:
-        raw = Path(mountinfo_path).read_bytes()
+        sep = fields.index(b"-")
+    except ValueError as exc:
+        raise ValidationError(f"{context}: malformed mountinfo line {lineno}") from exc
+    if sep < 6 or len(fields) < sep + 4:
+        raise ValidationError(f"{context}: malformed mountinfo line {lineno}")
+    if not (
+        fields[0].isascii()
+        and fields[0].isdigit()
+        and fields[1].isascii()
+        and fields[1].isdigit()
+    ):
+        raise ValidationError(f"{context}: malformed mountinfo line {lineno}")
+    try:
+        dev_str = fields[2].decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise ValidationError(f"{context}: malformed mountinfo line {lineno}") from exc
+    maj, minor = _parse_maj_min_str(dev_str, "mountinfo dev", context)
+    return {
+        "mount_id": int(fields[0]),
+        "parent_id": int(fields[1]),
+        "major": maj,
+        "minor": minor,
+        "mount_point": Path(os.fsdecode(_unescape_mountinfo_bytes(fields[4]))),
+        "vfs_opts": fields[5].decode("utf-8", errors="surrogateescape"),
+        "fstype": fields[sep + 1].decode("utf-8", errors="surrogateescape"),
+        "mount_source": os.fsdecode(_unescape_mountinfo_bytes(fields[sep + 2])),
+        "super_opts": fields[sep + 3].decode("utf-8", errors="surrogateescape"),
+    }
+
+
+def _parse_mountinfo_entries(mountinfo_path, context):
+    resolved_mi = _validate_path_input(mountinfo_path, "mountinfo", context)
+    try:
+        raw = resolved_mi.read_bytes()
     except OSError as exc:
         raise ValidationError(
             f"{context}: cannot read mountinfo ({_sanitize_os_error(exc)})"
         ) from exc
-
     entries = []
     by_id = {}
     for lineno, raw_line in enumerate(raw.split(b"\n"), 1):
-        line = raw_line.rstrip(b"\r")
-        if not line.strip():
+        parsed = _parse_mountinfo_line(raw_line, lineno, context)
+        if parsed is None:
             continue
-        fields = line.split(b" ")
-        try:
-            sep = fields.index(b"-")
-        except ValueError as exc:
-            raise ValidationError(f"{context}: malformed mountinfo line {lineno}") from exc
-        if sep < 6 or len(fields) < sep + 4:
-            raise ValidationError(f"{context}: malformed mountinfo line {lineno}")
-        if not (
-            fields[0].isascii()
-            and fields[0].isdigit()
-            and fields[1].isascii()
-            and fields[1].isdigit()
-        ):
-            raise ValidationError(f"{context}: malformed mountinfo line {lineno}")
-        mount_id = int(fields[0])
-        parent_id = int(fields[1])
-        try:
-            dev_str = fields[2].decode("ascii")
-        except UnicodeDecodeError as exc:
-            raise ValidationError(f"{context}: malformed mountinfo line {lineno}") from exc
-        maj, minor = _parse_maj_min_str(dev_str, "mountinfo dev", context)
-        mp = Path(os.fsdecode(_unescape_mountinfo_bytes(fields[4])))
-        vfs_opts = fields[5].decode("utf-8", errors="surrogateescape")
-        fstype = fields[sep + 1].decode("utf-8", errors="surrogateescape")
-        mount_source = os.fsdecode(_unescape_mountinfo_bytes(fields[sep + 2]))
-        super_opts = fields[sep + 3].decode("utf-8", errors="surrogateescape")
+        mount_id = parsed["mount_id"]
         if mount_id in by_id:
             raise ValidationError(f"{context}: duplicate mount_id in mountinfo")
         by_id[mount_id] = len(entries)
-        entries.append(
-            {
-                "mount_id": mount_id,
-                "parent_id": parent_id,
-                "major": maj,
-                "minor": minor,
-                "mount_point": mp,
-                "vfs_opts": vfs_opts,
-                "fstype": fstype,
-                "mount_source": mount_source,
-                "super_opts": super_opts,
-            }
-        )
+        entries.append(parsed)
+    return entries, by_id
 
-    def _is_prefix(parent_mp, child_path):
-        p_parts = parent_mp.parts
-        c_parts = child_path.parts
-        return len(c_parts) >= len(p_parts) and c_parts[: len(p_parts)] == p_parts
 
-    target_p = Path(canonical_target)
+def _mount_parent_of(entries, by_id, idx):
+    pid = entries[idx]["parent_id"]
+    if pid == entries[idx]["mount_id"]:
+        return None
+    pidx = by_id.get(pid)
+    return pidx if pidx != idx else None
+
+
+def _collect_mount_ancestors(entries, by_id, target_idx):
+    ancestors_set = set()
+    walk = target_idx
+    while True:
+        if walk in ancestors_set:
+            return ancestors_set, True
+        ancestors_set.add(walk)
+        parent_idx = _mount_parent_of(entries, by_id, walk)
+        if parent_idx is None:
+            return ancestors_set, False
+        walk = parent_idx
+
+
+def _is_mount_visible_under_coverage(entries, by_id, covered, idx):
+    if covered[idx]:
+        return False
+    cur = idx
+    for _ in range(len(entries)):
+        parent_idx = _mount_parent_of(entries, by_id, cur)
+        if parent_idx is None:
+            return True
+        if covered[parent_idx] and entries[cur]["mount_point"] != entries[parent_idx]["mount_point"]:
+            return False
+        cur = parent_idx
+    return False
+
+
+def _compute_effective_mount_coverage(entries, by_id):
+    """Compute covered/visible mount states using parent-tree relationships first.
+
+    A hidden mount (such as a child mounted beneath an overmounted ancestor) never shadows a
+    visible mount listed earlier at the same path. Only among already tree-visible mounts do
+    duplicate mount points (e.g. sibling or external-parent chroot overmounts) cover earlier rows.
+    """
+    n = len(entries)
+    covered = [False] * n
+    for idx, entry in enumerate(entries):
+        parent_idx = _mount_parent_of(entries, by_id, idx)
+        if parent_idx is not None and entries[parent_idx]["mount_point"] == entry["mount_point"]:
+            covered[parent_idx] = True
+
+    tree_visible = [_is_mount_visible_under_coverage(entries, by_id, covered, i) for i in range(n)]
+    seen_visible_mp = {}
+    visible_overmounts = []
+    for idx, entry in enumerate(entries):
+        if not tree_visible[idx]:
+            continue
+        mp = entry["mount_point"]
+        if mp in seen_visible_mp:
+            covered[seen_visible_mp[mp]] = True
+            visible_overmounts.append(idx)
+        seen_visible_mp[mp] = idx
+
+    visible = [_is_mount_visible_under_coverage(entries, by_id, covered, i) for i in range(n)]
+    return covered, visible, visible_overmounts
+
+
+def _effective_visible_parent(entries, by_id, covered, idx):
+    """Walk past covered same-mountpoint overmount chains to find idx's attaching parent."""
+    mp = entries[idx]["mount_point"]
+    cur = idx
+    for _ in range(len(entries)):
+        parent_idx = _mount_parent_of(entries, by_id, cur)
+        if parent_idx is None:
+            return None
+        if covered[parent_idx] and entries[parent_idx]["mount_point"] == mp:
+            cur = parent_idx
+            continue
+        return parent_idx
+    return None
+
+
+def _check_visible_child_mounts(
+    entries, by_id, covered, visible, target_idx, target_entry, target_p, context
+):
+    t_mp = target_entry["mount_point"]
+    for idx, entry in enumerate(entries):
+        if not visible[idx]:
+            continue
+        if _effective_visible_parent(entries, by_id, covered, idx) != target_idx:
+            continue
+        kmp = entry["mount_point"]
+        if _is_mount_prefix(t_mp, kmp) and _is_mount_prefix(kmp, target_p):
+            raise ValidationError(
+                f"{context}: opened directory mount_id disagrees with visible child mount along target path"
+            )
+
+
+def _check_external_parent_overmounts(
+    entries, by_id, visible, visible_overmounts, ancestors_set, target_idx, target_mp, context
+):
+    for ov_idx in visible_overmounts:
+        if (
+            ov_idx > target_idx
+            and visible[ov_idx]
+            and ov_idx not in ancestors_set
+            and _mount_parent_of(entries, by_id, ov_idx) is None
+            and _is_mount_prefix(entries[ov_idx]["mount_point"], target_mp)
+        ):
+            raise ValidationError(
+                f"{context}: opened directory mount_id is hidden beneath an overmount"
+            )
+
+
+def _find_visible_mount(canonical_target, mountinfo_path, context, *, target_mount_id):
+    """Bind the opened directory fd's kernel `mount_id` directly to `/proc/self/mountinfo`.
+
+    Resolves visibility via the kernel `parent_id` mount tree (matching
+    `fixtures/mountinfo-visibility.txt`, so a hidden lower-mount child listed later at the same
+    path never shadows a visible mount) while tolerating unrelated non-UTF-8 mount paths and
+    valid visible mounts whose parent lies outside a chroot.
+    """
+    if not _is_int(target_mount_id) or target_mount_id < 0:
+        raise ValidationError(f"{context}: invalid target mount_id")
+    entries, by_id = _parse_mountinfo_entries(mountinfo_path, context)
     if target_mount_id not in by_id:
         raise ValidationError(
             f"{context}: opened directory mount_id is not present in mountinfo"
         )
     target_idx = by_id[target_mount_id]
     target_entry = entries[target_idx]
-    if not _is_prefix(target_entry["mount_point"], target_p):
+    target_p = Path(canonical_target)
+    if not _is_mount_prefix(target_entry["mount_point"], target_p):
         raise ValidationError(
             f"{context}: opened directory path does not lie under its mountinfo mount point"
         )
 
-    children = {}
-    seen_mp = set()
-    overmount_indices = []
-    for idx, entry in enumerate(entries):
-        mp_key = entry["mount_point"]
-        if mp_key in seen_mp:
-            overmount_indices.append(idx)
-        else:
-            seen_mp.add(mp_key)
-        pid = entry["parent_id"]
-        if pid != entry["mount_id"] and pid in by_id:
-            children.setdefault(pid, []).append(idx)
+    ancestors_set, has_cycle = _collect_mount_ancestors(entries, by_id, target_idx)
+    if has_cycle:
+        raise ValidationError(f"{context}: cycle in mountinfo parent chain")
 
-    ancestors_set = set()
-    walk = target_idx
-    while True:
-        if walk in ancestors_set:
-            raise ValidationError(f"{context}: cycle in mountinfo parent chain")
-        ancestors_set.add(walk)
-        pid = entries[walk]["parent_id"]
-        if pid == entries[walk]["mount_id"] or pid not in by_id:
-            break
-        walk = by_id[pid]
-
-    # 1) Reject if `target_idx` is directly overmounted or has a deeper in-table child mount along
-    #    `target_p` (indicating `target_mount_id` disagrees with the visible mount at `target_p`).
-    t_mp = target_entry["mount_point"]
-    direct_kids = children.get(target_entry["mount_id"], ())
-    if any(entries[k]["mount_point"] == t_mp for k in direct_kids):
+    covered, visible, visible_overmounts = _compute_effective_mount_coverage(entries, by_id)
+    if covered[target_idx]:
         raise ValidationError(
             f"{context}: opened directory mount_id is shadowed by an overmount"
         )
-    for k in direct_kids:
-        kmp = entries[k]["mount_point"]
-        if _is_prefix(t_mp, kmp) and _is_prefix(kmp, target_p):
-            raise ValidationError(
-                f"{context}: opened directory mount_id disagrees with visible child mount along target path"
-            )
-
-    # 2) Reject if any ancestor of `target_idx` (including `target_idx`) is shadowed by an
-    #    overmount that is not itself an ancestor of `target_idx`.
-    for anc_idx in ancestors_set:
-        anc = entries[anc_idx]
-        anc_mp = anc["mount_point"]
-        for k in children.get(anc["mount_id"], ()):
-            if entries[k]["mount_point"] == anc_mp and k not in ancestors_set:
-                raise ValidationError(
-                    f"{context}: opened directory mount_id is hidden beneath an overmount"
-                )
-        for other_idx in range(anc_idx + 1, len(entries)):
-            if entries[other_idx]["mount_point"] == anc_mp and other_idx not in ancestors_set:
-                raise ValidationError(
-                    f"{context}: opened directory mount_id is hidden beneath an overmount"
-                )
-
-    # 3) Reject if a later overmount (e.g. an external-parent overmount in a chroot) shadows a
-    #    prefix of `target_idx`'s mount point without being an ancestor of `target_idx`.
-    for ov_idx in overmount_indices:
-        if (
-            ov_idx > target_idx
-            and ov_idx not in ancestors_set
-            and _is_prefix(entries[ov_idx]["mount_point"], t_mp)
-        ):
-            raise ValidationError(
-                f"{context}: opened directory mount_id is hidden beneath an overmount"
-            )
-
+    if not visible[target_idx]:
+        raise ValidationError(
+            f"{context}: opened directory mount_id is hidden beneath an overmount"
+        )
+    _check_visible_child_mounts(
+        entries, by_id, covered, visible, target_idx, target_entry, target_p, context
+    )
+    _check_external_parent_overmounts(
+        entries,
+        by_id,
+        visible,
+        visible_overmounts,
+        ancestors_set,
+        target_idx,
+        target_entry["mount_point"],
+        context,
+    )
     return target_entry
 
 
@@ -1424,8 +1694,8 @@ def _is_partition_of(candidate, parent_dev):
     if not candidate or not parent_dev or candidate == parent_dev:
         return False
     if parent_dev[-1].isdigit():
-        return bool(re.fullmatch(rf"{re.escape(parent_dev)}p[0-9]+", candidate))
-    return bool(re.fullmatch(rf"{re.escape(parent_dev)}[0-9]+", candidate))
+        return bool(re.fullmatch(rf"{re.escape(parent_dev)}p\d+", candidate, flags=re.ASCII))
+    return bool(re.fullmatch(rf"{re.escape(parent_dev)}\d+", candidate, flags=re.ASCII))
 
 
 def _sanitize_os_error(exc):
@@ -1481,9 +1751,7 @@ def _check_fs_uuid_name(fs_uuid, context):
     return fs_uuid
 
 
-def _verify_ext_superblock(dev_path, resolved_dev, ft, context, *, expected_rdev=None):
-    """Verify an ext2/ext3/ext4 superblock proves no external journal device is configured."""
-    del resolved_dev
+def _read_ext_superblock_bytes(dev_path, ft, context, *, expected_rdev=None):
     try:
         with open(dev_path, "rb") as fh:
             if expected_rdev is not None:
@@ -1503,13 +1771,18 @@ def _verify_ext_superblock(dev_path, resolved_dev, ft, context, *, expected_rdev
             f"{context}: cannot read {ft} superblock on resolved block device "
             f"({_sanitize_os_error(exc)}); physical-write topology unprovable"
         ) from exc
-
     if len(raw) < EXT_SUPERBLOCK_OFFSET + EXT_SUPERBLOCK_SIZE:
         raise ValidationError(
             f"{context}: truncated {ft} superblock on resolved block device; "
             "physical-write topology unprovable"
         )
-    sb = raw[EXT_SUPERBLOCK_OFFSET : EXT_SUPERBLOCK_OFFSET + EXT_SUPERBLOCK_SIZE]
+    return raw[EXT_SUPERBLOCK_OFFSET : EXT_SUPERBLOCK_OFFSET + EXT_SUPERBLOCK_SIZE]
+
+
+def _verify_ext_superblock(dev_path, resolved_dev, ft, context, *, expected_rdev=None):
+    """Verify an ext2/ext3/ext4 superblock proves no external journal device is configured."""
+    del resolved_dev
+    sb = _read_ext_superblock_bytes(dev_path, ft, context, expected_rdev=expected_rdev)
     (s_magic,) = struct.unpack_from("<H", sb, 0x38)
     if s_magic != EXT_SUPER_MAGIC:
         raise ValidationError(
@@ -1551,6 +1824,187 @@ def _verify_ext_superblock(dev_path, resolved_dev, ft, context, *, expected_rdev
     return f"{ft}_journal:none"
 
 
+def _check_btrfs_member_sys_dev_block(dev_name, majmin, sys_dev_block_dir, context):
+    sdb_entry = Path(sys_dev_block_dir) / f"{majmin[0]}:{majmin[1]}"
+    try:
+        sdb_exists = sdb_entry.exists()
+        sdb_name = Path(os.path.realpath(sdb_entry)).name if sdb_exists else None
+    except OSError as exc:
+        raise ValidationError(
+            f"{context}: cannot inspect /sys/dev/block for btrfs member "
+            f"({_sanitize_os_error(exc)})"
+        ) from exc
+    if sdb_exists and sdb_name != dev_name:
+        raise ValidationError(
+            f"{context}: btrfs member sysfs dev disagrees with /sys/dev/block"
+        )
+
+
+def _read_btrfs_fsid_devices(fsid_dir, context, sys_dev_block_dir):
+    devices_dir = fsid_dir / "devices"
+    try:
+        devs = sorted(p.name for p in devices_dir.iterdir())
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        raise ValidationError(
+            f"{context}: unreadable btrfs devices directory (/sys/fs/btrfs/<fsid>/devices): "
+            f"{_sanitize_os_error(exc)}"
+        ) from exc
+    if not devs:
+        raise ValidationError(
+            f"{context}: unprovable btrfs member topology: /sys/fs/btrfs/<fsid>/devices "
+            "lists no member devices"
+        )
+    member_majmins = {}
+    for d in devs:
+        _check_block_dev_name(d, f"{context}:btrfs_member")
+        dev_attr_txt = _read_text_safe(
+            devices_dir / d / "dev", "btrfs member dev attribute", context, missing_ok=True
+        )
+        if dev_attr_txt is None:
+            continue
+        mm = _parse_maj_min_str(dev_attr_txt, "btrfs member dev", context)
+        member_majmins[d] = mm
+        if sys_dev_block_dir is not None:
+            _check_btrfs_member_sys_dev_block(d, mm, sys_dev_block_dir, context)
+    return devs, member_majmins
+
+
+def _read_btrfs_devinfo_entries(fsid_dir, context):
+    devinfo_dir = fsid_dir / "devinfo"
+    try:
+        raw_devinfo = list(devinfo_dir.iterdir())
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise ValidationError(
+            f"{context}: unprovable btrfs health: /sys/fs/btrfs/<fsid>/devinfo is missing"
+        ) from exc
+    except OSError as exc:
+        raise ValidationError(
+            f"{context}: unreadable btrfs devinfo directory (/sys/fs/btrfs/<fsid>/devinfo): "
+            f"{_sanitize_os_error(exc)}"
+        ) from exc
+    devinfo_entries = []
+    for p in raw_devinfo:
+        if not (p.name.isascii() and p.name.isdigit()):
+            continue
+        try:
+            if p.is_dir():
+                devinfo_entries.append(p)
+        except OSError as exc:
+            raise ValidationError(
+                f"{context}: cannot inspect btrfs devinfo entry ({_sanitize_os_error(exc)})"
+            ) from exc
+    devinfo_entries.sort(key=lambda p: int(p.name))
+    if not devinfo_entries:
+        raise ValidationError(
+            f"{context}: unprovable btrfs health: /sys/fs/btrfs/<fsid>/devinfo lists no devices"
+        )
+    return devinfo_entries
+
+
+def _verify_btrfs_devinfo_health(devinfo_entries, context):
+    for d_entry in devinfo_entries:
+        missing_raw = _read_text_safe(
+            d_entry / "missing",
+            f"unreadable btrfs devinfo missing flag (/sys/fs/btrfs/<fsid>/devinfo/{d_entry.name}/missing)",
+            context,
+            missing_ok=True,
+        )
+        if missing_raw is None:
+            raise ValidationError(
+                f"{context}: unprovable btrfs health: "
+                f"/sys/fs/btrfs/<fsid>/devinfo/{d_entry.name}/missing is absent"
+            )
+        if missing_raw.strip() != "0":
+            raise ValidationError(
+                f"{context}: degraded btrfs filesystem has missing member device "
+                f"(devid {d_entry.name}); topology unprovable"
+            )
+        replace_raw = _read_text_safe(
+            d_entry / "replace_target",
+            f"/sys/fs/btrfs/<fsid>/devinfo/{d_entry.name}/replace_target",
+            context,
+            missing_ok=True,
+        )
+        if replace_raw is not None and replace_raw.strip() != "0":
+            raise ValidationError(
+                f"{context}: btrfs filesystem has active replace_target "
+                f"(devid {d_entry.name}); topology unprovable"
+            )
+
+
+def _read_btrfs_fsid_devices_and_health(
+    fsid_dir,
+    context,
+    *,
+    expected_num_devices=None,
+    sys_dev_block_dir=None,
+):
+    devices_res = _read_btrfs_fsid_devices(fsid_dir, context, sys_dev_block_dir)
+    if devices_res is None:
+        return None
+    devs, member_majmins = devices_res
+    devinfo_entries = _read_btrfs_devinfo_entries(fsid_dir, context)
+    if len(devinfo_entries) != len(devs):
+        raise ValidationError(
+            f"{context}: unprovable btrfs health: btrfs devinfo lists {len(devinfo_entries)} "
+            f"devices but devices/ exposes {len(devs)}; topology unprovable"
+        )
+    if expected_num_devices is not None and len(devs) != expected_num_devices:
+        raise ValidationError(
+            f"{context}: unprovable btrfs health: live kernel BTRFS_IOC_FS_INFO reports "
+            f"{expected_num_devices} devices but sysfs exposes {len(devs)}; topology unprovable"
+        )
+    _verify_btrfs_devinfo_health(devinfo_entries, context)
+    return devs, f"btrfs_devinfo:complete_healthy_{len(devs)}", member_majmins
+
+
+def _fsid_dir_contains_device(entry, mount_dev, context):
+    try:
+        if not entry.is_dir():
+            return False
+    except OSError as exc:
+        raise ValidationError(
+            f"{context}: cannot inspect btrfs sysfs entry ({_sanitize_os_error(exc)})"
+        ) from exc
+    devices_dir = entry / "devices"
+    try:
+        names = {p.name for p in devices_dir.iterdir()}
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        raise ValidationError(
+            f"{context}: unreadable btrfs devices directory (/sys/fs/btrfs/<fsid>/devices): "
+            f"{_sanitize_os_error(exc)}"
+        ) from exc
+    return mount_dev in names
+
+
+def _find_btrfs_fsid_dir_by_member(sys_fs_btrfs, mount_dev, context):
+    try:
+        candidates = sorted(sys_fs_btrfs.iterdir(), key=lambda p: p.name)
+    except OSError as exc:
+        raise ValidationError(
+            f"{context}: unreadable btrfs sysfs directory (/sys/fs/btrfs): "
+            f"{_sanitize_os_error(exc)}"
+        ) from exc
+    matched = [
+        entry for entry in candidates if _fsid_dir_contains_device(entry, mount_dev, context)
+    ]
+    if not matched:
+        raise ValidationError(
+            f"{context}: unprovable btrfs member topology: resolved mount device "
+            "not found under /sys/fs/btrfs/*/devices"
+        )
+    if len(matched) > 1:
+        raise ValidationError(
+            f"{context}: ambiguous btrfs member topology: resolved mount device "
+            f"matched {len(matched)} filesystems under /sys/fs/btrfs; provide --fs-uuid"
+        )
+    return matched[0]
+
+
 def _enumerate_btrfs_members(
     mount_dev,
     *,
@@ -1579,184 +2033,92 @@ def _enumerate_btrfs_members(
             f"{context}: unprovable btrfs member topology: /sys/fs/btrfs is missing or unreadable"
         )
 
-    def _read_fsid_devices_and_health(fsid_dir):
-        devices_dir = fsid_dir / "devices"
-        try:
-            devs = sorted(p.name for p in devices_dir.iterdir())
-        except (FileNotFoundError, NotADirectoryError):
-            return None
-        except OSError as exc:
-            raise ValidationError(
-                f"{context}: unreadable btrfs devices directory (/sys/fs/btrfs/<fsid>/devices): "
-                f"{_sanitize_os_error(exc)}"
-            ) from exc
-        if not devs:
-            raise ValidationError(
-                f"{context}: unprovable btrfs member topology: /sys/fs/btrfs/<fsid>/devices "
-                "lists no member devices"
-            )
-        member_majmins = {}
-        for d in devs:
-            _check_block_dev_name(d, f"{context}:btrfs_member")
-            dev_attr = devices_dir / d / "dev"
-            dev_attr_txt = _read_text_safe(
-                dev_attr, "btrfs member dev attribute", context, missing_ok=True
-            )
-            if dev_attr_txt is not None:
-                mm = _parse_maj_min_str(dev_attr_txt, "btrfs member dev", context)
-                member_majmins[d] = mm
-                if sys_dev_block_dir is not None:
-                    sdb_entry = Path(sys_dev_block_dir) / f"{mm[0]}:{mm[1]}"
-                    try:
-                        sdb_exists = sdb_entry.exists()
-                        sdb_name = Path(os.path.realpath(sdb_entry)).name if sdb_exists else None
-                    except OSError as exc:
-                        raise ValidationError(
-                            f"{context}: cannot inspect /sys/dev/block for btrfs member "
-                            f"({_sanitize_os_error(exc)})"
-                        ) from exc
-                    if sdb_exists and sdb_name != d:
-                        raise ValidationError(
-                            f"{context}: btrfs member sysfs dev disagrees with /sys/dev/block"
-                        )
-
-        devinfo_dir = fsid_dir / "devinfo"
-        try:
-            raw_devinfo = list(devinfo_dir.iterdir())
-        except (FileNotFoundError, NotADirectoryError) as exc:
-            raise ValidationError(
-                f"{context}: unprovable btrfs health: /sys/fs/btrfs/<fsid>/devinfo is missing"
-            ) from exc
-        except OSError as exc:
-            raise ValidationError(
-                f"{context}: unreadable btrfs devinfo directory (/sys/fs/btrfs/<fsid>/devinfo): "
-                f"{_sanitize_os_error(exc)}"
-            ) from exc
-
-        devinfo_entries = []
-        for p in raw_devinfo:
-            if not p.name.isdigit():
-                continue
-            try:
-                if p.is_dir():
-                    devinfo_entries.append(p)
-            except OSError as exc:
-                raise ValidationError(
-                    f"{context}: cannot inspect btrfs devinfo entry ({_sanitize_os_error(exc)})"
-                ) from exc
-        devinfo_entries.sort(key=lambda p: int(p.name))
-        if not devinfo_entries:
-            raise ValidationError(
-                f"{context}: unprovable btrfs health: /sys/fs/btrfs/<fsid>/devinfo lists no devices"
-            )
-        if len(devinfo_entries) != len(devs):
-            raise ValidationError(
-                f"{context}: unprovable btrfs health: btrfs devinfo lists {len(devinfo_entries)} "
-                f"devices but devices/ exposes {len(devs)}; topology unprovable"
-            )
-        if expected_num_devices is not None and len(devs) != expected_num_devices:
-            raise ValidationError(
-                f"{context}: unprovable btrfs health: live kernel BTRFS_IOC_FS_INFO reports "
-                f"{expected_num_devices} devices but sysfs exposes {len(devs)}; topology unprovable"
-            )
-
-        for d_entry in devinfo_entries:
-            missing_file = d_entry / "missing"
-            missing_raw = _read_text_safe(
-                missing_file,
-                f"unreadable btrfs devinfo missing flag (/sys/fs/btrfs/<fsid>/devinfo/{d_entry.name}/missing)",
-                context,
-                missing_ok=True,
-            )
-            if missing_raw is None:
-                raise ValidationError(
-                    f"{context}: unprovable btrfs health: "
-                    f"/sys/fs/btrfs/<fsid>/devinfo/{d_entry.name}/missing is absent"
-                )
-            if missing_raw.strip() != "0":
-                raise ValidationError(
-                    f"{context}: degraded btrfs filesystem has missing member device "
-                    f"(devid {d_entry.name}); topology unprovable"
-                )
-
-            replace_file = d_entry / "replace_target"
-            replace_raw = _read_text_safe(
-                replace_file,
-                f"/sys/fs/btrfs/<fsid>/devinfo/{d_entry.name}/replace_target",
-                context,
-                missing_ok=True,
-            )
-            replace_val = "0" if replace_raw is None else replace_raw.strip()
-            if replace_val != "0":
-                raise ValidationError(
-                    f"{context}: btrfs filesystem has active replace_target "
-                    f"(devid {d_entry.name}); topology unprovable"
-                )
-
-        return devs, f"btrfs_devinfo:complete_healthy_{len(devs)}", member_majmins
-
     if fs_uuid is not None and str(fs_uuid).strip():
         clean_uuid = _check_fs_uuid_name(str(fs_uuid).strip(), context)
         fsid_dir = sys_fs_btrfs / clean_uuid
-        res = _read_fsid_devices_and_health(fsid_dir)
-        if res is None:
-            raise ValidationError(
-                f"{context}: unprovable btrfs member topology: /sys/fs/btrfs/<fsid>/devices not found"
-            )
-        devs, evidence, member_majmins = res
-        if mount_dev not in devs:
-            raise ValidationError(
-                f"{context}: btrfs filesystem members do not include resolved mount device"
-            )
-        return devs, evidence, member_majmins
+        require_member = True
+    else:
+        fsid_dir = _find_btrfs_fsid_dir_by_member(sys_fs_btrfs, mount_dev, context)
+        require_member = False
 
-    try:
-        candidates = sorted(sys_fs_btrfs.iterdir(), key=lambda p: p.name)
-    except OSError as exc:
-        raise ValidationError(
-            f"{context}: unreadable btrfs sysfs directory (/sys/fs/btrfs): "
-            f"{_sanitize_os_error(exc)}"
-        ) from exc
-
-    matched = []
-    for entry in candidates:
-        try:
-            is_dir = entry.is_dir()
-        except OSError as exc:
-            raise ValidationError(
-                f"{context}: cannot inspect btrfs sysfs entry ({_sanitize_os_error(exc)})"
-            ) from exc
-        if not is_dir:
-            continue
-        devices_dir = entry / "devices"
-        try:
-            names = {p.name for p in devices_dir.iterdir()}
-        except (FileNotFoundError, NotADirectoryError):
-            continue
-        except OSError as exc:
-            raise ValidationError(
-                f"{context}: unreadable btrfs devices directory (/sys/fs/btrfs/<fsid>/devices): "
-                f"{_sanitize_os_error(exc)}"
-            ) from exc
-        if mount_dev in names:
-            matched.append(entry)
-
-    if not matched:
-        raise ValidationError(
-            f"{context}: unprovable btrfs member topology: resolved mount device "
-            "not found under /sys/fs/btrfs/*/devices"
-        )
-    if len(matched) > 1:
-        raise ValidationError(
-            f"{context}: ambiguous btrfs member topology: resolved mount device "
-            f"matched {len(matched)} filesystems under /sys/fs/btrfs; provide --fs-uuid"
-        )
-    res = _read_fsid_devices_and_health(matched[0])
+    res = _read_btrfs_fsid_devices_and_health(
+        fsid_dir,
+        context,
+        expected_num_devices=expected_num_devices,
+        sys_dev_block_dir=sys_dev_block_dir,
+    )
     if res is None:
         raise ValidationError(
             f"{context}: unprovable btrfs member topology: /sys/fs/btrfs/<fsid>/devices not found"
         )
-    return res
+    devs, evidence, member_majmins = res
+    if require_member and mount_dev not in devs:
+        raise ValidationError(
+            f"{context}: btrfs filesystem members do not include resolved mount device"
+        )
+    return devs, evidence, member_majmins
+
+
+def _check_md_bitmap_location(dev_name, sys_block, ctx):
+    """Reject md arrays with a file-backed or unprovable write-intent bitmap.
+
+    Linux `drivers/md/md-bitmap.c` (`location_show`) emits `none` when no write-intent bitmap is
+    configured, signed sector offsets (`+<sectors>` / `-<sectors>`) for internal member-backed
+    bitmaps, and `file` when writes go to a separate file that can reside on another disk.
+    """
+    if not MD_ARRAY_DEV_RE.fullmatch(dev_name):
+        return
+    loc_raw = _read_text_safe(
+        sys_block / dev_name / "md" / "bitmap" / "location",
+        f"/sys/block/{dev_name}/md/bitmap/location",
+        ctx,
+        missing_ok=True,
+    )
+    if loc_raw is None:
+        raise ValidationError(
+            f"{ctx}: unprovable md write-intent bitmap location for /dev/{dev_name}; "
+            "cannot prove all physical writes land on single backing disk"
+        )
+    loc = loc_raw.strip()
+    if loc == "none" or MD_INTERNAL_BITMAP_RE.fullmatch(loc):
+        return
+    raise ValidationError(
+        f"{ctx}: md array /dev/{dev_name} has file-backed or unprovable write-intent bitmap; "
+        "cannot prove all physical writes land on single backing disk"
+    )
+
+
+def _walk_device_lineage(cur_dev, path_so_far, block_dev, sys_block, ctx, chains):
+    _check_md_bitmap_location(cur_dev, sys_block, ctx)
+    cur_slaves_dir = sys_block / cur_dev / "slaves"
+    entries = _list_dir_names_safe(
+        cur_slaves_dir, f"/sys/block/{cur_dev}/slaves", ctx, missing_ok=True
+    )
+    if entries:
+        for slave in entries:
+            _check_block_dev_name(slave, f"{ctx}:slave")
+            if slave in path_so_far:
+                raise ValidationError(f"{ctx}: cycle detected in block device slaves")
+            _walk_device_lineage(slave, path_so_far + [slave], block_dev, sys_block, ctx, chains)
+        return
+
+    parent = _find_partition_parent(cur_dev, sys_block, ctx)
+    if parent is not None:
+        if parent in path_so_far:
+            raise ValidationError(f"{ctx}: cycle detected in block device parents")
+        if parent == block_dev:
+            chains.append("->".join(path_so_far + [block_dev]))
+            return
+        _walk_device_lineage(parent, path_so_far + [parent], block_dev, sys_block, ctx, chains)
+        return
+
+    if cur_dev == block_dev:
+        chains.append("->".join(path_so_far))
+        return
+    raise ValidationError(
+        f"{ctx}: workload chain terminates on unrelated block device "
+        f"(expected single backing disk {block_dev!r})"
+    )
 
 
 def _resolve_single_device_lineage(dev_name, block_dev, sys_block, ft, ctx):
@@ -1773,58 +2135,19 @@ def _resolve_single_device_lineage(dev_name, block_dev, sys_block, ft, ctx):
     if is_part_dir:
         return "partition", f"partition:{dev_name}->{block_dev}"
 
-    chains = []
-
-    def _walk(cur_dev, path_so_far):
-        cur_slaves_dir = sys_block / cur_dev / "slaves"
-        entries = _list_dir_names_safe(
-            cur_slaves_dir, f"/sys/block/{cur_dev}/slaves", ctx, missing_ok=True
-        )
-        if entries:
-            for slave in entries:
-                _check_block_dev_name(slave, f"{ctx}:slave")
-                if slave in path_so_far:
-                    raise ValidationError(
-                        f"{ctx}: cycle detected in block device slaves"
-                    )
-                _walk(slave, path_so_far + [slave])
-            return
-
-        parent = _find_partition_parent(cur_dev, sys_block, ctx)
-        if parent is not None:
-            if parent in path_so_far:
-                raise ValidationError(
-                    f"{ctx}: cycle detected in block device parents"
-                )
-            if parent == block_dev:
-                chains.append("->".join(path_so_far + [block_dev]))
-                return
-            _walk(parent, path_so_far + [parent])
-            return
-
-        if cur_dev == block_dev:
-            chains.append("->".join(path_so_far))
-            return
-        raise ValidationError(
-            f"{ctx}: workload chain terminates on unrelated block device "
-            f"(expected single backing disk {block_dev!r})"
-        )
-
     dev_slaves = _list_dir_names_safe(
         sys_block / dev_name / "slaves", f"/sys/block/{dev_name}/slaves", ctx, missing_ok=True
     )
-    has_slaves = bool(dev_slaves)
     parent0 = _find_partition_parent(dev_name, sys_block, ctx)
-    if not has_slaves and parent0 is None:
+    if not dev_slaves and parent0 is None:
         raise ValidationError(
             f"{ctx}: workload device ({ft}) is not /dev/{block_dev}, "
             f"a partition of {block_dev}, or a stacked device backed by {block_dev}"
         )
-    _walk(dev_name, [dev_name])
+    chains = []
+    _walk_device_lineage(dev_name, [dev_name], block_dev, sys_block, ctx, chains)
     if not chains:
-        raise ValidationError(
-            f"{ctx}: stacked device has no underlying physical slaves"
-        )
+        raise ValidationError(f"{ctx}: stacked device has no underlying physical slaves")
     return "stacked_device", "stacked_device:" + ",".join(chains)
 
 
@@ -1832,43 +2155,46 @@ def _strip_mount_subvol(mount_source):
     return mount_source.split("[", 1)[0].strip()
 
 
+def _is_valid_sysfs_partition_parent(dev_name, parent, sys_block, context):
+    parent_dir = sys_block / parent
+    try:
+        if not parent_dir.is_dir():
+            return False
+    except OSError as exc:
+        raise ValidationError(
+            f"{context}: cannot inspect /sys/block entry ({_sanitize_os_error(exc)})"
+        ) from exc
+    if not _is_partition_of(dev_name, parent):
+        return False
+    part_dir = parent_dir / dev_name
+    try:
+        if not part_dir.is_dir():
+            return False
+    except OSError as exc:
+        raise ValidationError(
+            f"{context}: cannot inspect sysfs partition directory ({_sanitize_os_error(exc)})"
+        ) from exc
+    part_txt = _read_text_safe(
+        part_dir / "partition", "sysfs partition index", context, missing_ok=True
+    )
+    if part_txt is None:
+        return True
+    try:
+        return int(part_txt.strip()) >= 1
+    except ValueError:
+        return False
+
+
 def _find_partition_parent(dev_name, sys_block, context="storage"):
     """Return the sysfs parent block device name if `dev_name` is a partition under `sys_block`."""
-    parent_names = _list_dir_names_safe(sys_block, "/sys/block", context, missing_ok=True)
+    parent_names = _list_dir_names_safe(sys_block, SYS_BLOCK_DEFAULT, context, missing_ok=True)
     if not parent_names:
         return None
-    matches = []
-    for parent in parent_names:
-        parent_dir = sys_block / parent
-        try:
-            if not parent_dir.is_dir():
-                continue
-        except OSError as exc:
-            raise ValidationError(
-                f"{context}: cannot inspect /sys/block entry ({_sanitize_os_error(exc)})"
-            ) from exc
-        if not _is_partition_of(dev_name, parent):
-            continue
-        part_dir = parent_dir / dev_name
-        try:
-            if not part_dir.is_dir():
-                continue
-        except OSError as exc:
-            raise ValidationError(
-                f"{context}: cannot inspect sysfs partition directory ({_sanitize_os_error(exc)})"
-            ) from exc
-        part_file = part_dir / "partition"
-        part_txt = _read_text_safe(
-            part_file, "sysfs partition index", context, missing_ok=True
-        )
-        if part_txt is not None:
-            try:
-                part_num = int(part_txt.strip())
-            except ValueError:
-                continue
-            if part_num < 1:
-                continue
-        matches.append(parent)
+    matches = [
+        parent
+        for parent in parent_names
+        if _is_valid_sysfs_partition_parent(dev_name, parent, sys_block, context)
+    ]
     if len(matches) == 1:
         return matches[0]
     if len(matches) > 1:
@@ -1878,9 +2204,9 @@ def _find_partition_parent(dev_name, sys_block, context="storage"):
 
 def _classify_mount_source(stripped_src, context):
     """Classify a `/dev/...` mount source into a sanitized provenance kind without echoing identifiers."""
-    if not stripped_src.startswith("/dev/"):
+    if not stripped_src.startswith(DEV_PREFIX):
         raise ValidationError(f"{context}: mount source is not a /dev/ block device")
-    src_tail = stripped_src[len("/dev/"):]
+    src_tail = stripped_src[len(DEV_PREFIX):]
     parts = src_tail.split("/")
     if any(not p or p in (".", "..") or any(ch.isspace() for ch in p) for p in parts):
         raise ValidationError(f"{context}: malformed mount source path")
@@ -1889,7 +2215,7 @@ def _classify_mount_source(stripped_src, context):
         return "direct"
     if parts[0] == "disk" and len(parts) == 3 and parts[1] in DISK_ALIAS_SUBDIRS:
         return f"disk_{parts[1].replace('-', '_')}"
-    if parts[0] == "block" and len(parts) == 2 and re.fullmatch(r"[0-9]+:[0-9]+", parts[1]):
+    if parts[0] == "block" and len(parts) == 2 and MAJ_MIN_RE.fullmatch(parts[1]):
         return "dev_block"
     if parts[0] == "mapper" and len(parts) == 2:
         return "dev_mapper"
@@ -1951,7 +2277,456 @@ def _is_system_evidence_path(path):
         real = os.path.realpath(path)
     except OSError:
         return False
-    return real in ("/sys", "/dev", "/proc") or real.startswith(("/sys/", "/dev/", "/proc/"))
+    return real in ("/sys", DEV_ROOT_DEFAULT, "/proc") or real.startswith(
+        ("/sys/", DEV_PREFIX, "/proc/")
+    )
+
+
+def _validate_storage_evidence_roots_live(ctx, target_path, fixture_identity, roots):
+    sys_block_dir, dev_root, sys_fs_btrfs_dir, mountinfo_path, sys_dev_block_dir = roots
+    all_system_roots = (
+        os.path.realpath(sys_block_dir) == os.path.realpath(SYS_BLOCK_DEFAULT)
+        and os.path.realpath(dev_root) == os.path.realpath(DEV_ROOT_DEFAULT)
+        and os.path.realpath(sys_fs_btrfs_dir) == os.path.realpath(SYS_FS_BTRFS_DEFAULT)
+        and os.path.realpath(mountinfo_path) == os.path.realpath(MOUNTINFO_DEFAULT)
+        and os.path.realpath(sys_dev_block_dir) == os.path.realpath(SYS_DEV_BLOCK_DEFAULT)
+    )
+    if not all_system_roots:
+        raise ValidationError(
+            f"{ctx}: live host storage verification requires all system evidence roots together"
+        )
+    if target_path is None:
+        raise ValidationError(
+            f"{ctx}: live host storage verification requires --target-path"
+        )
+    if fixture_identity.has_overrides():
+        raise ValidationError(
+            f"{ctx}: test-only mount identity overrides are forbidden in live host mode"
+        )
+    return (
+        SYS_BLOCK_DEFAULT,
+        DEV_ROOT_DEFAULT,
+        SYS_FS_BTRFS_DEFAULT,
+        MOUNTINFO_DEFAULT,
+        SYS_DEV_BLOCK_DEFAULT,
+    )
+
+
+def _validate_storage_evidence_roots(
+    ctx,
+    ft,
+    target_path,
+    fixture_identity,
+    allow_fixture_roots,
+    roots,
+):
+    """Validate live vs fixture evidence roots; pin live mode to hardcoded system defaults."""
+    if not allow_fixture_roots:
+        return True, _validate_storage_evidence_roots_live(
+            ctx, target_path, fixture_identity, roots
+        )
+    sys_block_dir, dev_root, sys_fs_btrfs_dir, mountinfo_path, sys_dev_block_dir = roots
+    checked = [sys_block_dir, dev_root]
+    if ft == "btrfs":
+        checked.append(sys_fs_btrfs_dir)
+    if target_path is not None:
+        checked.extend((mountinfo_path, sys_dev_block_dir))
+    if any(_is_system_evidence_path(p) for p in checked):
+        raise ValidationError(
+            f"{ctx}: mixed system and fixture storage evidence roots are forbidden"
+        )
+    return False, roots
+
+
+def _verify_whole_disk_sysfs_attrs(sys_block, block_dev, ctx):
+    dev_sys = sys_block / block_dev
+    stat_fields = _read_text_safe(
+        dev_sys / "stat", f"physical block device counter /sys/block/{block_dev}/stat", ctx
+    ).split()
+    if len(stat_fields) < 7 or not all(f.isascii() and f.isdigit() for f in stat_fields[:7]):
+        raise ValidationError(f"{ctx}: invalid /sys/block/{block_dev}/stat format")
+    try:
+        is_part = (dev_sys / "partition").exists()
+    except OSError as exc:
+        raise ValidationError(
+            f"{ctx}: cannot inspect /sys/block/{block_dev}/partition ({_sanitize_os_error(exc)})"
+        ) from exc
+    if is_part:
+        raise ValidationError(
+            f"{ctx}: /sys/block/{block_dev} is a partition, not a physical whole disk"
+        )
+    if _list_dir_names_safe(dev_sys / "slaves", f"/sys/block/{block_dev}/slaves", ctx, missing_ok=True):
+        raise ValidationError(
+            f"{ctx}: /dev/{block_dev} has underlying slaves; "
+            "expected a single physical whole disk, not a stacked/multi-disk device"
+        )
+    block_bus, block_controller = _verify_physical_block_sysfs_backing(dev_sys, block_dev, ctx)
+    lbs_raw = _read_text_safe(
+        dev_sys / "queue" / "logical_block_size",
+        f"/sys/block/{block_dev}/queue/logical_block_size",
+        ctx,
+    ).strip()
+    try:
+        lbs = int(lbs_raw)
+    except ValueError as exc:
+        raise ValidationError(
+            f"{ctx}: invalid /sys/block/{block_dev}/queue/logical_block_size (invalid integer)"
+        ) from exc
+    if not _is_valid_logical_block_size(lbs):
+        raise ValidationError(
+            f"{ctx}: logical_block_size must be a power of two >= {SECTOR_BYTES}, got {lbs}"
+        )
+    return block_bus, block_controller, lbs
+
+
+def _resolve_block_alias_sys_dev(alias_rdev, sys_dev_block_dir, source_kind, ctx):
+    sys_dev_entry = Path(sys_dev_block_dir) / f"{alias_rdev[0]}:{alias_rdev[1]}"
+    try:
+        sde_exists = sys_dev_entry.exists()
+    except OSError as exc:
+        raise ValidationError(
+            f"{ctx}: cannot inspect /sys/dev/block for mount source ({_sanitize_os_error(exc)})"
+        ) from exc
+    if not sde_exists:
+        raise ValidationError(
+            f"{ctx}: block device ({source_kind}) has no /sys/dev/block entry"
+        )
+    try:
+        return os.path.basename(os.path.realpath(sys_dev_entry))
+    except OSError as exc:
+        raise ValidationError(
+            f"{ctx}: cannot resolve /sys/dev/block entry ({_sanitize_os_error(exc)})"
+        ) from exc
+
+
+def _resolve_existing_mount_source_alias(
+    candidate, host_dev_root, source_kind, live_host_mode, sys_block_dir, sys_dev_block_dir, ctx
+):
+    try:
+        st = os.stat(candidate)
+    except OSError as exc:
+        raise ValidationError(
+            f"{ctx}: cannot stat mount source ({source_kind}): {_sanitize_os_error(exc)}"
+        ) from exc
+    if live_host_mode and not stat.S_ISBLK(st.st_mode):
+        raise ValidationError(
+            f"{ctx}: mount source ({source_kind}) is not a block device node"
+        )
+    alias_rdev = (os.major(st.st_rdev), os.minor(st.st_rdev)) if stat.S_ISBLK(st.st_mode) else None
+    if alias_rdev is not None and os.path.realpath(sys_block_dir) == os.path.realpath(
+        SYS_BLOCK_DEFAULT
+    ):
+        alias_dev = _resolve_block_alias_sys_dev(alias_rdev, sys_dev_block_dir, source_kind, ctx)
+        return alias_dev, alias_rdev
+    try:
+        resolved_path = Path(os.path.realpath(candidate))
+    except OSError as exc:
+        raise ValidationError(
+            f"{ctx}: cannot resolve mount source ({source_kind}): {_sanitize_os_error(exc)}"
+        ) from exc
+    try:
+        alias_dev = resolved_path.relative_to(host_dev_root).as_posix()
+    except ValueError as exc:
+        raise ValidationError(
+            f"{ctx}: resolved mount source ({source_kind}) escapes device root"
+        ) from exc
+    return alias_dev, alias_rdev
+
+
+def _resolve_mount_source_alias(
+    dev_root, rel_src, source_kind, live_host_mode, sys_block_dir, sys_dev_block_dir, ctx
+):
+    host_dev_root = Path(os.path.realpath(dev_root))
+    candidate = Path(dev_root) / rel_src
+    try:
+        is_sym = candidate.is_symlink()
+        cand_exists = candidate.exists()
+    except OSError as exc:
+        raise ValidationError(
+            f"{ctx}: cannot inspect mount source ({source_kind}): {_sanitize_os_error(exc)}"
+        ) from exc
+    if is_sym and not cand_exists:
+        raise ValidationError(f"{ctx}: dangling device symlink ({source_kind})")
+    if cand_exists:
+        alias_dev, alias_rdev = _resolve_existing_mount_source_alias(
+            candidate,
+            host_dev_root,
+            source_kind,
+            live_host_mode,
+            sys_block_dir,
+            sys_dev_block_dir,
+            ctx,
+        )
+    else:
+        if live_host_mode:
+            raise ValidationError(f"{ctx}: mount source device ({source_kind}) does not exist")
+        if "/" in rel_src:
+            raise ValidationError(
+                f"{ctx}: unresolved device alias ({source_kind}) not found under device root"
+            )
+        alias_dev, alias_rdev = rel_src, None
+    _check_block_dev_name(alias_dev, f"{ctx}:resolved_mount_dev")
+    return host_dev_root, alias_dev, alias_rdev
+
+
+def _parse_target_st_dev(target_st, fixture_identity, ctx):
+    override = fixture_identity.target_st_dev
+    if override is None:
+        return os.major(target_st.st_dev), os.minor(target_st.st_dev)
+    if isinstance(override, tuple) and len(override) == 2:
+        return int(override[0]), int(override[1])
+    return _parse_maj_min_str(str(override), "target st_dev", ctx)
+
+
+def _parse_target_mount_id(target_fd, fixture_identity, ctx):
+    override = fixture_identity.target_mount_id
+    if override is None:
+        return _read_fd_mount_id(target_fd, ctx)
+    if isinstance(override, bool):
+        raise ValidationError(f"{ctx}: invalid target_mount_id override")
+    try:
+        return int(override)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(f"{ctx}: invalid target_mount_id override") from exc
+
+
+def _resolve_target_canonical_path(target_fd, resolved_target, ctx):
+    try:
+        fd_resolved = os.readlink(f"/proc/self/fd/{target_fd}")
+    except OSError:
+        return str(resolved_target)
+    if not fd_resolved.startswith("/") or fd_resolved.endswith(" (deleted)"):
+        raise ValidationError(f"{ctx}: opened target directory is unmounted or deleted")
+    return fd_resolved
+
+
+def _verify_sysfs_kernel_dev_attr(kernel_dev, block_dev, sys_block, stat_maj, stat_min, ctx):
+    dev_sys = sys_block / block_dev
+    if kernel_dev == block_dev:
+        attr_path = dev_sys / "dev"
+        label = f"/sys/block/{block_dev}/dev"
+        parse_label = "block_dev"
+        err_prefix = f"/sys/block/{block_dev}/dev"
+    elif _is_partition_of(kernel_dev, block_dev):
+        attr_path = dev_sys / kernel_dev / "dev"
+        label = f"/sys/block/{block_dev}/{kernel_dev}/dev"
+        parse_label = "partition dev"
+        err_prefix = "sysfs partition dev"
+    else:
+        attr_path = sys_block / kernel_dev / "dev"
+        label = f"/sys/block/{kernel_dev}/dev"
+        parse_label = "stacked dev"
+        err_prefix = "sysfs stacked device dev"
+    txt = _read_text_safe(attr_path, label, ctx, missing_ok=True)
+    if txt is not None and _parse_maj_min_str(txt, parse_label, ctx) != (stat_maj, stat_min):
+        raise ValidationError(f"{ctx}: {err_prefix} disagrees with live mounted st_dev")
+
+
+def _bind_ext_target_device(
+    stat_maj, stat_min, vmount, sys_dev_block_dir, sys_block, block_dev, alias_dev, alias_rdev, ctx
+):
+    if stat_maj <= 0 or (vmount["major"], vmount["minor"]) != (stat_maj, stat_min):
+        raise ValidationError(f"{ctx}: target st_dev disagrees with visible kernel block mount")
+    sdb_entry = Path(sys_dev_block_dir) / f"{stat_maj}:{stat_min}"
+    try:
+        sdb_exists = sdb_entry.exists()
+    except OSError as exc:
+        raise ValidationError(
+            f"{ctx}: cannot inspect /sys/dev/block for mounted device ({_sanitize_os_error(exc)})"
+        ) from exc
+    if not sdb_exists:
+        raise ValidationError(f"{ctx}: mounted kernel block device missing from /sys/dev/block")
+    try:
+        real_sdb = Path(os.path.realpath(sdb_entry))
+    except OSError as exc:
+        raise ValidationError(
+            f"{ctx}: cannot resolve /sys/dev/block entry ({_sanitize_os_error(exc)})"
+        ) from exc
+    dev_attr_txt = _read_text_safe(
+        real_sdb / "dev", "/sys/dev/block dev attribute", ctx, missing_ok=True
+    )
+    if dev_attr_txt is not None and _parse_maj_min_str(dev_attr_txt, "sysfs dev", ctx) != (
+        stat_maj,
+        stat_min,
+    ):
+        raise ValidationError(
+            f"{ctx}: /sys/dev/block dev attribute disagrees with mounted st_dev"
+        )
+    kernel_dev = _check_block_dev_name(real_sdb.name, f"{ctx}:kernel_mount_dev")
+    if alias_dev != kernel_dev or (alias_rdev is not None and alias_rdev != (stat_maj, stat_min)):
+        raise ValidationError(
+            f"{ctx}: mount source alias disagrees with live mounted kernel block device"
+        )
+    _verify_sysfs_kernel_dev_attr(kernel_dev, block_dev, sys_block, stat_maj, stat_min, ctx)
+    return kernel_dev, (stat_maj, stat_min)
+
+
+def _parse_btrfs_fs_info_override(raw_info, ctx):
+    if isinstance(raw_info, tuple) and len(raw_info) == 2:
+        raw_fsid, raw_ndev = raw_info
+    elif isinstance(raw_info, str) and ":" in raw_info:
+        raw_fsid, ndev_s = raw_info.rsplit(":", 1)
+        if not (ndev_s.isascii() and ndev_s.isdigit()):
+            raise ValidationError(f"{ctx}: invalid btrfs_fs_info override")
+        raw_ndev = int(ndev_s)
+    else:
+        raise ValidationError(f"{ctx}: invalid btrfs_fs_info override")
+    live_fsid = _check_fs_uuid_name(str(raw_fsid).strip(), ctx)
+    live_ndev = int(raw_ndev)
+    if live_ndev < 1:
+        raise ValidationError(f"{ctx}: invalid btrfs_fs_info device count")
+    return live_fsid, live_ndev
+
+
+def _bind_btrfs_target_fs_info(
+    target_fd, stat_maj, vmount, fs_uuid, live_host_mode, fixture_identity, ctx
+):
+    if stat_maj != 0 or vmount["major"] != 0:
+        raise ValidationError(f"{ctx}: btrfs mount requires anonymous major 0 device numbers")
+    if live_host_mode:
+        live_fsid, live_ndev = _query_btrfs_fs_info_fd(target_fd, ctx)
+    elif fixture_identity.btrfs_fs_info is not None:
+        live_fsid, live_ndev = _parse_btrfs_fs_info_override(fixture_identity.btrfs_fs_info, ctx)
+    else:
+        raise ValidationError(
+            f"{ctx}: live btrfs mount binding requires BTRFS_IOC_FS_INFO identity"
+        )
+    if fs_uuid is not None and str(fs_uuid).strip():
+        clean_declared = _check_fs_uuid_name(str(fs_uuid).strip(), ctx)
+        if clean_declared != live_fsid:
+            raise ValidationError(
+                f"{ctx}: declared btrfs filesystem UUID disagrees with live mounted filesystem"
+            )
+    return live_fsid, live_ndev
+
+
+def _bind_live_target_mount(
+    target_path,
+    ft,
+    block_dev,
+    sys_block,
+    mountinfo_path,
+    sys_dev_block_dir,
+    alias_dev,
+    alias_rdev,
+    fs_uuid,
+    live_host_mode,
+    fixture_identity,
+    ctx,
+):
+    resolved_target = _validate_path_input(target_path, "target directory", ctx)
+    try:
+        target_fd = os.open(
+            resolved_target, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0)
+        )
+    except OSError as exc:
+        raise ValidationError(
+            f"{ctx}: cannot open target directory ({_sanitize_os_error(exc)})"
+        ) from exc
+    try:
+        try:
+            target_st = os.fstat(target_fd)
+        except OSError as exc:
+            raise ValidationError(
+                f"{ctx}: cannot fstat target directory ({_sanitize_os_error(exc)})"
+            ) from exc
+        canonical_target = _resolve_target_canonical_path(target_fd, resolved_target, ctx)
+        stat_maj, stat_min = _parse_target_st_dev(target_st, fixture_identity, ctx)
+        effective_mount_id = _parse_target_mount_id(target_fd, fixture_identity, ctx)
+        vmount = _find_visible_mount(
+            canonical_target, mountinfo_path, ctx, target_mount_id=effective_mount_id
+        )
+        if _check_block_fstype(vmount["fstype"], ctx) != ft:
+            raise ValidationError(
+                f"{ctx}: declared filesystem type disagrees with visible kernel mount"
+            )
+        combined_opts = ",".join(
+            o for o in (vmount["vfs_opts"], vmount["super_opts"]) if o and o.strip()
+        )
+        _check_mount_options(combined_opts, ft, ctx)
+        if ft in EXT_BLOCK_FSTYPES:
+            mount_dev, bound_majmin = _bind_ext_target_device(
+                stat_maj,
+                stat_min,
+                vmount,
+                sys_dev_block_dir,
+                sys_block,
+                block_dev,
+                alias_dev,
+                alias_rdev,
+                ctx,
+            )
+            return mount_dev, bound_majmin, None, None
+        live_fsid, live_ndev = _bind_btrfs_target_fs_info(
+            target_fd, stat_maj, vmount, fs_uuid, live_host_mode, fixture_identity, ctx
+        )
+        return alias_dev, None, live_fsid, live_ndev
+    finally:
+        os.close(target_fd)
+
+
+def _resolve_btrfs_lineage(
+    mount_dev,
+    block_dev,
+    sys_block,
+    sys_fs_btrfs_dir,
+    sys_dev_block_dir,
+    effective_fs_uuid,
+    live_btrfs_num_devices,
+    alias_rdev,
+    ctx,
+):
+    member_devs, fs_evidence, member_majmins = _enumerate_btrfs_members(
+        mount_dev,
+        sys_fs_btrfs_dir=sys_fs_btrfs_dir,
+        fs_uuid=effective_fs_uuid,
+        context=ctx,
+        expected_num_devices=live_btrfs_num_devices,
+        sys_dev_block_dir=sys_dev_block_dir,
+    )
+    if alias_rdev is not None and mount_dev in member_majmins and alias_rdev != member_majmins[mount_dev]:
+        raise ValidationError(
+            f"{ctx}: mount source alias disagrees with live mounted btrfs member device"
+        )
+    member_lineages = []
+    mount_kind = None
+    for mdev in member_devs:
+        mkind, mlin = _resolve_single_device_lineage(mdev, block_dev, sys_block, "btrfs", ctx)
+        member_lineages.append(mlin)
+        if mdev == mount_dev:
+            mount_kind = mkind
+    assert mount_kind is not None
+    fs_members_str = ",".join(f"{DEV_PREFIX}{mdev}" for mdev in member_devs)
+    lineage = BTRFS_MEMBERS_PREFIX + ";".join(member_lineages)
+    return mount_kind, lineage, fs_evidence, fs_members_str
+
+
+def _resolve_ext_lineage(
+    mount_dev, block_dev, sys_block, host_dev_root, ft, live_host_mode, live_bound_majmin, ctx
+):
+    mount_kind, lineage = _resolve_single_device_lineage(mount_dev, block_dev, sys_block, ft, ctx)
+    if live_host_mode and live_bound_majmin is not None:
+        dev_block_rel = Path("block") / f"{live_bound_majmin[0]}:{live_bound_majmin[1]}"
+        try:
+            has_dev_block_node = (Path(DEV_ROOT_DEFAULT) / dev_block_rel).exists()
+        except OSError:
+            has_dev_block_node = False
+        superblock_rel = dev_block_rel if has_dev_block_node else mount_dev
+        superblock_base = Path(DEV_ROOT_DEFAULT)
+    else:
+        superblock_rel = mount_dev
+        superblock_base = Path(DEV_ROOT_DEFAULT) if live_host_mode else host_dev_root
+    superblock_path = _resolve_contained_path(
+        superblock_base, superblock_rel, f"{ft} superblock block device", ctx
+    )
+    fs_evidence = _verify_ext_superblock(
+        superblock_path,
+        mount_dev,
+        ft,
+        ctx,
+        expected_rdev=live_bound_majmin if live_host_mode else None,
+    )
+    return mount_kind, lineage, fs_evidence, None
 
 
 def resolve_storage_lineage(
@@ -1959,17 +2734,15 @@ def resolve_storage_lineage(
     mount_fstype,
     block_dev,
     *,
-    sys_block_dir="/sys/block",
-    dev_root="/dev",
-    sys_fs_btrfs_dir="/sys/fs/btrfs",
+    sys_block_dir=SYS_BLOCK_DEFAULT,
+    dev_root=DEV_ROOT_DEFAULT,
+    sys_fs_btrfs_dir=SYS_FS_BTRFS_DEFAULT,
     fs_uuid=None,
     mount_options=None,
     target_path=None,
-    mountinfo_path="/proc/self/mountinfo",
-    sys_dev_block_dir="/sys/dev/block",
-    target_st_dev=None,
-    target_mount_id=None,
-    btrfs_fs_info=None,
+    mountinfo_path=MOUNTINFO_DEFAULT,
+    sys_dev_block_dir=SYS_DEV_BLOCK_DEFAULT,
+    fixture_identity=None,
     allow_fixture_roots=False,
 ):
     """Verify that `mount_source` (`mount_fstype`) is backed solely by physical disk `block_dev`.
@@ -2003,400 +2776,90 @@ def resolve_storage_lineage(
          mapper/VG/LV names, and sysfs override paths are never echoed.
     """
     _check_physical_whole_disk_name(block_dev, "storage:block_dev")
-    ctx = f"storage(block_dev=/dev/{block_dev})"
+    ctx = f"storage(block_dev={DEV_PREFIX}{block_dev})"
     ft = _check_block_fstype(mount_fstype, ctx)
     _check_mount_options(mount_options, ft, ctx)
     if not isinstance(mount_source, str) or not mount_source.strip():
         raise ValidationError(f"{ctx}: missing or empty mount source")
+    if fixture_identity is None:
+        effective_identity = FixtureMountIdentity()
+    elif isinstance(fixture_identity, FixtureMountIdentity):
+        effective_identity = fixture_identity
+    else:
+        raise ValidationError(f"{ctx}: invalid fixture_identity override")
+
     stripped_src = _strip_mount_subvol(mount_source)
     source_kind = _classify_mount_source(stripped_src, ctx)
-    rel_src = stripped_src[len("/dev/"):]
+    rel_src = stripped_src[len(DEV_PREFIX):]
 
-    # Validate live vs explicit offline fixture evidence roots BEFORE reading any disk topology.
-    all_system_roots = (
-        os.path.realpath(sys_block_dir) == os.path.realpath("/sys/block")
-        and os.path.realpath(dev_root) == os.path.realpath("/dev")
-        and os.path.realpath(sys_fs_btrfs_dir) == os.path.realpath("/sys/fs/btrfs")
-        and os.path.realpath(mountinfo_path) == os.path.realpath("/proc/self/mountinfo")
-        and os.path.realpath(sys_dev_block_dir) == os.path.realpath("/sys/dev/block")
+    live_host_mode, eff_roots = _validate_storage_evidence_roots(
+        ctx,
+        ft,
+        target_path,
+        effective_identity,
+        allow_fixture_roots,
+        (sys_block_dir, dev_root, sys_fs_btrfs_dir, mountinfo_path, sys_dev_block_dir),
     )
-    if not allow_fixture_roots:
-        if not all_system_roots:
-            raise ValidationError(
-                f"{ctx}: live host storage verification requires all system evidence roots together"
-            )
-        if target_path is None:
-            raise ValidationError(
-                f"{ctx}: live host storage verification requires --target-path"
-            )
-        if target_st_dev is not None or target_mount_id is not None or btrfs_fs_info is not None:
-            raise ValidationError(
-                f"{ctx}: test-only mount identity overrides are forbidden in live host mode"
-            )
-        live_host_mode = True
-    else:
-        if _is_system_evidence_path(sys_block_dir) or _is_system_evidence_path(dev_root):
-            raise ValidationError(
-                f"{ctx}: mixed system and fixture storage evidence roots are forbidden"
-            )
-        if ft == "btrfs" and _is_system_evidence_path(sys_fs_btrfs_dir):
-            raise ValidationError(
-                f"{ctx}: mixed system and fixture storage evidence roots are forbidden"
-            )
-        if target_path is not None and (
-            _is_system_evidence_path(mountinfo_path) or _is_system_evidence_path(sys_dev_block_dir)
-        ):
-            raise ValidationError(
-                f"{ctx}: mixed system and fixture storage evidence roots are forbidden"
-            )
-        live_host_mode = False
+    sys_block_dir, dev_root, sys_fs_btrfs_dir, mountinfo_path, sys_dev_block_dir = eff_roots
 
     sys_block = Path(sys_block_dir)
-    dev_sys = sys_block / block_dev
-    stat_path = dev_sys / "stat"
-    stat_fields = _read_text_safe(
-        stat_path, f"physical block device counter /sys/block/{block_dev}/stat", ctx
-    ).split()
-    if len(stat_fields) < 7 or not all(f.isdigit() for f in stat_fields[:7]):
-        raise ValidationError(
-            f"{ctx}: invalid /sys/block/{block_dev}/stat format"
-        )
-    try:
-        is_part = (dev_sys / "partition").exists()
-    except OSError as exc:
-        raise ValidationError(
-            f"{ctx}: cannot inspect /sys/block/{block_dev}/partition ({_sanitize_os_error(exc)})"
-        ) from exc
-    if is_part:
-        raise ValidationError(
-            f"{ctx}: /sys/block/{block_dev} is a partition, not a physical whole disk"
-        )
-    block_slaves = _list_dir_names_safe(
-        dev_sys / "slaves", f"/sys/block/{block_dev}/slaves", ctx, missing_ok=True
+    block_bus, block_controller, lbs = _verify_whole_disk_sysfs_attrs(sys_block, block_dev, ctx)
+    host_dev_root, alias_dev, alias_rdev = _resolve_mount_source_alias(
+        dev_root, rel_src, source_kind, live_host_mode, sys_block_dir, sys_dev_block_dir, ctx
     )
-    if block_slaves:
-        raise ValidationError(
-            f"{ctx}: /dev/{block_dev} has underlying slaves; "
-            "expected a single physical whole disk, not a stacked/multi-disk device"
-        )
-    block_bus, block_controller = _verify_physical_block_sysfs_backing(dev_sys, block_dev, ctx)
-
-    lbs_path = dev_sys / "queue" / "logical_block_size"
-    lbs_raw = _read_text_safe(
-        lbs_path, f"/sys/block/{block_dev}/queue/logical_block_size", ctx
-    ).strip()
-    try:
-        lbs = int(lbs_raw)
-    except ValueError as exc:
-        raise ValidationError(
-            f"{ctx}: invalid /sys/block/{block_dev}/queue/logical_block_size (invalid integer)"
-        ) from exc
-    if not _is_valid_logical_block_size(lbs):
-        raise ValidationError(
-            f"{ctx}: logical_block_size must be a power of two >= {SECTOR_BYTES}, got {lbs}"
-        )
-
-    host_dev_root = Path(os.path.realpath(dev_root))
-    candidate = Path(dev_root) / rel_src
-    alias_rdev = None
-    try:
-        is_sym = candidate.is_symlink()
-        cand_exists = candidate.exists()
-    except OSError as exc:
-        raise ValidationError(
-            f"{ctx}: cannot inspect mount source ({source_kind}): {_sanitize_os_error(exc)}"
-        ) from exc
-    if is_sym and not cand_exists:
-        raise ValidationError(f"{ctx}: dangling device symlink ({source_kind})")
-    if cand_exists:
-        try:
-            st = os.stat(candidate)
-        except OSError as exc:
-            raise ValidationError(
-                f"{ctx}: cannot stat mount source ({source_kind}): {_sanitize_os_error(exc)}"
-            ) from exc
-        if live_host_mode and not stat.S_ISBLK(st.st_mode):
-            raise ValidationError(
-                f"{ctx}: mount source ({source_kind}) is not a block device node"
-            )
-        if stat.S_ISBLK(st.st_mode):
-            alias_rdev = (os.major(st.st_rdev), os.minor(st.st_rdev))
-        if stat.S_ISBLK(st.st_mode) and os.path.realpath(sys_block_dir) == os.path.realpath(
-            "/sys/block"
-        ):
-            sys_dev_entry = Path(sys_dev_block_dir) / f"{alias_rdev[0]}:{alias_rdev[1]}"
-            try:
-                sde_exists = sys_dev_entry.exists()
-            except OSError as exc:
-                raise ValidationError(
-                    f"{ctx}: cannot inspect /sys/dev/block for mount source ({_sanitize_os_error(exc)})"
-                ) from exc
-            if not sde_exists:
-                raise ValidationError(
-                    f"{ctx}: block device ({source_kind}) has no /sys/dev/block entry"
-                )
-            try:
-                alias_dev = os.path.basename(os.path.realpath(sys_dev_entry))
-            except OSError as exc:
-                raise ValidationError(
-                    f"{ctx}: cannot resolve /sys/dev/block entry ({_sanitize_os_error(exc)})"
-                ) from exc
-        else:
-            try:
-                resolved_path = Path(os.path.realpath(candidate))
-            except OSError as exc:
-                raise ValidationError(
-                    f"{ctx}: cannot resolve mount source ({source_kind}): {_sanitize_os_error(exc)}"
-                ) from exc
-            try:
-                alias_dev = resolved_path.relative_to(host_dev_root).as_posix()
-            except ValueError as exc:
-                raise ValidationError(
-                    f"{ctx}: resolved mount source ({source_kind}) escapes device root"
-                ) from exc
-    else:
-        if live_host_mode:
-            raise ValidationError(f"{ctx}: mount source device ({source_kind}) does not exist")
-        if "/" in rel_src:
-            raise ValidationError(
-                f"{ctx}: unresolved device alias ({source_kind}) not found under device root"
-            )
-        alias_dev = rel_src
-
-    _check_block_dev_name(alias_dev, f"{ctx}:resolved_mount_dev")
-
-    live_bound_majmin = None
-    live_btrfs_fsid = None
-    live_btrfs_num_devices = None
-    mount_dev = alias_dev
 
     if target_path is not None:
-        try:
-            target_fd = os.open(
-                target_path, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0)
+        mount_dev, live_bound_majmin, live_btrfs_fsid, live_btrfs_num_devices = (
+            _bind_live_target_mount(
+                target_path,
+                ft,
+                block_dev,
+                sys_block,
+                mountinfo_path,
+                sys_dev_block_dir,
+                alias_dev,
+                alias_rdev,
+                fs_uuid,
+                live_host_mode,
+                effective_identity,
+                ctx,
             )
-        except OSError as exc:
-            raise ValidationError(
-                f"{ctx}: cannot open target directory ({_sanitize_os_error(exc)})"
-            ) from exc
-        try:
-            try:
-                target_st = os.fstat(target_fd)
-            except OSError as exc:
-                raise ValidationError(
-                    f"{ctx}: cannot fstat target directory ({_sanitize_os_error(exc)})"
-                ) from exc
-            try:
-                fd_resolved = os.readlink(f"/proc/self/fd/{target_fd}")
-                if not fd_resolved.startswith("/") or fd_resolved.endswith(" (deleted)"):
-                    raise ValidationError(f"{ctx}: opened target directory is unmounted or deleted")
-                canonical_target = fd_resolved
-            except OSError:
-                canonical_target = os.path.realpath(target_path)
-            if target_st_dev is not None:
-                if isinstance(target_st_dev, tuple) and len(target_st_dev) == 2:
-                    stat_maj, stat_min = int(target_st_dev[0]), int(target_st_dev[1])
-                else:
-                    stat_maj, stat_min = _parse_maj_min_str(
-                        str(target_st_dev), "target st_dev", ctx
-                    )
-            else:
-                stat_maj = os.major(target_st.st_dev)
-                stat_min = os.minor(target_st.st_dev)
-
-            if target_mount_id is not None:
-                if isinstance(target_mount_id, bool):
-                    raise ValidationError(f"{ctx}: invalid target_mount_id override")
-                try:
-                    effective_mount_id = int(target_mount_id)
-                except (TypeError, ValueError) as exc:
-                    raise ValidationError(f"{ctx}: invalid target_mount_id override") from exc
-            else:
-                effective_mount_id = _read_fd_mount_id(target_fd, ctx)
-
-            vmount = _find_visible_mount(
-                canonical_target, mountinfo_path, ctx, target_mount_id=effective_mount_id
-            )
-            vmount_ft = _check_block_fstype(vmount["fstype"], ctx)
-            if vmount_ft != ft:
-                raise ValidationError(
-                    f"{ctx}: declared filesystem type disagrees with visible kernel mount"
-                )
-            combined_kernel_opts = ",".join(
-                o for o in (vmount["vfs_opts"], vmount["super_opts"]) if o and o.strip()
-            )
-            _check_mount_options(combined_kernel_opts, ft, ctx)
-
-            if ft in EXT_BLOCK_FSTYPES:
-                if stat_maj <= 0 or (vmount["major"], vmount["minor"]) != (stat_maj, stat_min):
-                    raise ValidationError(
-                        f"{ctx}: target st_dev disagrees with visible kernel block mount"
-                    )
-                sdb_entry = Path(sys_dev_block_dir) / f"{stat_maj}:{stat_min}"
-                try:
-                    sdb_exists = sdb_entry.exists()
-                except OSError as exc:
-                    raise ValidationError(
-                        f"{ctx}: cannot inspect /sys/dev/block for mounted device "
-                        f"({_sanitize_os_error(exc)})"
-                    ) from exc
-                if not sdb_exists:
-                    raise ValidationError(
-                        f"{ctx}: mounted kernel block device missing from /sys/dev/block"
-                    )
-                try:
-                    real_sdb = Path(os.path.realpath(sdb_entry))
-                except OSError as exc:
-                    raise ValidationError(
-                        f"{ctx}: cannot resolve /sys/dev/block entry ({_sanitize_os_error(exc)})"
-                    ) from exc
-                dev_attr = real_sdb / "dev"
-                dev_attr_txt = _read_text_safe(
-                    dev_attr, "/sys/dev/block dev attribute", ctx, missing_ok=True
-                )
-                if dev_attr_txt is not None:
-                    attr_mm = _parse_maj_min_str(dev_attr_txt, "sysfs dev", ctx)
-                    if attr_mm != (stat_maj, stat_min):
-                        raise ValidationError(
-                            f"{ctx}: /sys/dev/block dev attribute disagrees with mounted st_dev"
-                        )
-                kernel_dev = _check_block_dev_name(real_sdb.name, f"{ctx}:kernel_mount_dev")
-                if alias_dev != kernel_dev or (
-                    alias_rdev is not None and alias_rdev != (stat_maj, stat_min)
-                ):
-                    raise ValidationError(
-                        f"{ctx}: mount source alias disagrees with live mounted kernel block device"
-                    )
-                # Bind measured sysfs disk/partition `dev` attributes when present.
-                if kernel_dev == block_dev:
-                    bd_txt = _read_text_safe(
-                        dev_sys / "dev", f"/sys/block/{block_dev}/dev", ctx, missing_ok=True
-                    )
-                    if bd_txt is not None and _parse_maj_min_str(bd_txt, "block_dev", ctx) != (
-                        stat_maj,
-                        stat_min,
-                    ):
-                        raise ValidationError(
-                            f"{ctx}: /sys/block/{block_dev}/dev disagrees with live mounted st_dev"
-                        )
-                elif _is_partition_of(kernel_dev, block_dev):
-                    pt_txt = _read_text_safe(
-                        dev_sys / kernel_dev / "dev",
-                        f"/sys/block/{block_dev}/{kernel_dev}/dev",
-                        ctx,
-                        missing_ok=True,
-                    )
-                    if pt_txt is not None and _parse_maj_min_str(pt_txt, "partition dev", ctx) != (
-                        stat_maj,
-                        stat_min,
-                    ):
-                        raise ValidationError(
-                            f"{ctx}: sysfs partition dev disagrees with live mounted st_dev"
-                        )
-                else:
-                    st_txt = _read_text_safe(
-                        sys_block / kernel_dev / "dev",
-                        f"/sys/block/{kernel_dev}/dev",
-                        ctx,
-                        missing_ok=True,
-                    )
-                    if st_txt is not None and _parse_maj_min_str(st_txt, "stacked dev", ctx) != (
-                        stat_maj,
-                        stat_min,
-                    ):
-                        raise ValidationError(
-                            f"{ctx}: sysfs stacked device dev disagrees with live mounted st_dev"
-                        )
-                mount_dev = kernel_dev
-                live_bound_majmin = (stat_maj, stat_min)
-            else:
-                # Btrfs: mounted superblock and all subvolumes (including nested subvolumes) have
-                # anonymous `major == 0`, with `stat_min` equal to `vmount["minor"]` or another
-                # subvolume minor on the same filesystem. Bind directly via `BTRFS_IOC_FS_INFO`.
-                if stat_maj != 0 or vmount["major"] != 0:
-                    raise ValidationError(
-                        f"{ctx}: btrfs mount requires anonymous major 0 device numbers"
-                    )
-                if live_host_mode:
-                    live_btrfs_fsid, live_btrfs_num_devices = _query_btrfs_fs_info_fd(
-                        target_fd, ctx
-                    )
-                elif btrfs_fs_info is not None:
-                    if isinstance(btrfs_fs_info, tuple) and len(btrfs_fs_info) == 2:
-                        raw_fsid, raw_ndev = btrfs_fs_info
-                    elif isinstance(btrfs_fs_info, str) and ":" in btrfs_fs_info:
-                        raw_fsid, ndev_s = btrfs_fs_info.rsplit(":", 1)
-                        if not ndev_s.isdigit():
-                            raise ValidationError(f"{ctx}: invalid btrfs_fs_info override")
-                        raw_ndev = int(ndev_s)
-                    else:
-                        raise ValidationError(f"{ctx}: invalid btrfs_fs_info override")
-                    live_btrfs_fsid = _check_fs_uuid_name(str(raw_fsid).strip(), ctx)
-                    live_btrfs_num_devices = int(raw_ndev)
-                    if live_btrfs_num_devices < 1:
-                        raise ValidationError(f"{ctx}: invalid btrfs_fs_info device count")
-                else:
-                    raise ValidationError(
-                        f"{ctx}: live btrfs mount binding requires BTRFS_IOC_FS_INFO identity"
-                    )
-                if fs_uuid is not None and str(fs_uuid).strip():
-                    clean_declared = _check_fs_uuid_name(str(fs_uuid).strip(), ctx)
-                    if clean_declared != live_btrfs_fsid:
-                        raise ValidationError(
-                            f"{ctx}: declared btrfs filesystem UUID disagrees with live mounted filesystem"
-                        )
-        finally:
-            os.close(target_fd)
+        )
+    else:
+        mount_dev, live_bound_majmin, live_btrfs_fsid, live_btrfs_num_devices = (
+            alias_dev,
+            None,
+            None,
+            None,
+        )
 
     if ft == "btrfs":
-        effective_fs_uuid = live_btrfs_fsid if live_btrfs_fsid is not None else fs_uuid
-        member_devs, fs_evidence, member_majmins = _enumerate_btrfs_members(
+        mount_kind, lineage, fs_evidence, fs_members_str = _resolve_btrfs_lineage(
             mount_dev,
-            sys_fs_btrfs_dir=sys_fs_btrfs_dir,
-            fs_uuid=effective_fs_uuid,
-            context=ctx,
-            expected_num_devices=live_btrfs_num_devices,
-            sys_dev_block_dir=sys_dev_block_dir if target_path is not None else None,
-        )
-        if alias_rdev is not None and mount_dev in member_majmins:
-            if alias_rdev != member_majmins[mount_dev]:
-                raise ValidationError(
-                    f"{ctx}: mount source alias disagrees with live mounted btrfs member device"
-                )
-        member_lineages = []
-        mount_kind = None
-        for mdev in member_devs:
-            mkind, mlin = _resolve_single_device_lineage(mdev, block_dev, sys_block, ft, ctx)
-            member_lineages.append(mlin)
-            if mdev == mount_dev:
-                mount_kind = mkind
-        assert mount_kind is not None
-        fs_members_str = ",".join(f"/dev/{mdev}" for mdev in member_devs)
-        lineage = "btrfs_members:" + ";".join(member_lineages)
-    else:
-        mount_kind, lineage = _resolve_single_device_lineage(mount_dev, block_dev, sys_block, ft, ctx)
-        if live_host_mode and live_bound_majmin is not None:
-            dev_block_node = Path("/dev/block") / f"{live_bound_majmin[0]}:{live_bound_majmin[1]}"
-            try:
-                has_dev_block_node = dev_block_node.exists()
-            except OSError:
-                has_dev_block_node = False
-            superblock_path = dev_block_node if has_dev_block_node else (Path("/dev") / mount_dev)
-        else:
-            superblock_path = Path("/dev") / mount_dev if live_host_mode else (Path(dev_root) / mount_dev)
-        fs_evidence = _verify_ext_superblock(
-            superblock_path,
-            mount_dev,
-            ft,
+            block_dev,
+            sys_block,
+            sys_fs_btrfs_dir,
+            sys_dev_block_dir if target_path is not None else None,
+            live_btrfs_fsid if live_btrfs_fsid is not None else fs_uuid,
+            live_btrfs_num_devices,
+            alias_rdev,
             ctx,
-            expected_rdev=live_bound_majmin if live_host_mode else None,
         )
-        fs_members_str = None
+    else:
+        mount_kind, lineage, fs_evidence, fs_members_str = _resolve_ext_lineage(
+            mount_dev,
+            block_dev,
+            sys_block,
+            host_dev_root,
+            ft,
+            live_host_mode,
+            live_bound_majmin,
+            ctx,
+        )
 
     _check_source_kind_for_device(source_kind, mount_dev, mount_kind, ctx)
 
-    canonical_dev = f"/dev/{mount_dev}"
-    # Guarantee online output strictly satisfies the sanitized offline validator contract too.
+    canonical_dev = f"{DEV_PREFIX}{mount_dev}"
     _validate_offline_storage_lineage(
         canonical_dev,
         ft,
@@ -2426,6 +2889,60 @@ def resolve_storage_lineage(
     }
 
 
+def _validate_stacked_lineage_transition(nodes, idx, block_dev, context):
+    cur = nodes[idx]
+    nxt = nodes[idx + 1]
+    part_m = STACKED_PART_DEV_RE.match(cur)
+    if part_m is not None:
+        expected_parent = part_m.group(1)
+        if nxt != expected_parent:
+            raise ValidationError(
+                f"{context}: stacked partition in storage_block_lineage must step "
+                f"directly to its stacked parent {expected_parent!r}"
+            )
+        return
+    if idx == len(nodes) - 2 and _is_partition_of(cur, block_dev):
+        if nxt != block_dev:
+            raise ValidationError(
+                f"{context}: partition in storage_block_lineage must terminate at {block_dev!r}"
+            )
+        return
+    if not STACKED_WHOLE_DEV_RE.match(cur):
+        raise ValidationError(
+            f"{context}: stacked_device chain node is neither a stacked device, "
+            f"a stacked partition, nor a partition of {block_dev!r}"
+        )
+
+
+def _validate_stacked_lineage_chain(chain, resolved_dev, block_dev, context):
+    nodes = [n.strip() for n in chain.split("->")]
+    if len(nodes) < 2 or nodes[0] != resolved_dev or nodes[-1] != block_dev:
+        raise ValidationError(
+            f"{context}: stacked_device chain must start at resolved device and "
+            f"terminate at {block_dev!r}"
+        )
+    if len(set(nodes)) != len(nodes):
+        raise ValidationError(f"{context}: stacked_device chain contains a cycle")
+    for n in nodes:
+        _check_block_dev_name(n, f"{context}:storage_block_lineage")
+    for idx in range(len(nodes) - 1):
+        _validate_stacked_lineage_transition(nodes, idx, block_dev, context)
+
+
+def _validate_stacked_offline_lineage(chains, resolved_dev, block_dev, context):
+    if resolved_dev == block_dev or _is_partition_of(resolved_dev, block_dev):
+        raise ValidationError(
+            f"{context}: stacked_device lineage is inconsistent with non-stacked resolved device"
+        )
+    if not (STACKED_WHOLE_DEV_RE.match(resolved_dev) or STACKED_PART_DEV_RE.match(resolved_dev)):
+        raise ValidationError(
+            f"{context}: stacked_device resolved device is not a recognized stacked device "
+            "or partition of a stacked device"
+        )
+    for chain in chains:
+        _validate_stacked_lineage_chain(chain, resolved_dev, block_dev, context)
+
+
 def _validate_single_member_offline_lineage(resolved_dev, block_dev, block_lineage, context):
     if ":" not in block_lineage:
         raise ValidationError(f"{context}: malformed storage_block_lineage")
@@ -2450,58 +2967,88 @@ def _validate_single_member_offline_lineage(resolved_dev, block_dev, block_linea
             )
         return kind
     if kind == "stacked_device":
-        if resolved_dev == block_dev or _is_partition_of(resolved_dev, block_dev):
-            raise ValidationError(
-                f"{context}: stacked_device lineage is inconsistent with non-stacked resolved device"
-            )
-        if not (STACKED_WHOLE_DEV_RE.match(resolved_dev) or STACKED_PART_DEV_RE.match(resolved_dev)):
-            raise ValidationError(
-                f"{context}: stacked_device resolved device is not a recognized stacked device "
-                "or partition of a stacked device"
-            )
-        for chain in chains:
-            nodes = [n.strip() for n in chain.split("->")]
-            if len(nodes) < 2 or nodes[0] != resolved_dev or nodes[-1] != block_dev:
-                raise ValidationError(
-                    f"{context}: stacked_device chain must start at resolved device and "
-                    f"terminate at {block_dev!r}"
-                )
-            if len(set(nodes)) != len(nodes):
-                raise ValidationError(f"{context}: stacked_device chain contains a cycle")
-            for n in nodes:
-                _check_block_dev_name(n, f"{context}:storage_block_lineage")
-            # Validate every transition in the chain:
-            # - A partition of a stacked device (e.g. md0p1, dm-0p1) must step directly to its
-            #   exact parent stacked device (`md0`, `dm-0`).
-            # - A partition of `block_dev` (e.g. nvme0n1p2) may appear ONLY at `nodes[-2]`,
-            #   stepping directly to `block_dev`.
-            # - Every other non-final node must be a whole stacked device (`dm-*`, `md*`, etc.).
-            for idx in range(len(nodes) - 1):
-                cur = nodes[idx]
-                nxt = nodes[idx + 1]
-                part_m = STACKED_PART_DEV_RE.match(cur)
-                if part_m is not None:
-                    expected_parent = part_m.group(1)
-                    if nxt != expected_parent:
-                        raise ValidationError(
-                            f"{context}: stacked partition in storage_block_lineage must step "
-                            f"directly to its stacked parent {expected_parent!r}"
-                        )
-                elif idx == len(nodes) - 2 and _is_partition_of(cur, block_dev):
-                    if nxt != block_dev:
-                        raise ValidationError(
-                            f"{context}: partition in storage_block_lineage must terminate "
-                            f"at {block_dev!r}"
-                        )
-                elif STACKED_WHOLE_DEV_RE.match(cur):
-                    continue
-                else:
-                    raise ValidationError(
-                        f"{context}: stacked_device chain node is neither a stacked device, "
-                        f"a stacked partition, nor a partition of {block_dev!r}"
-                    )
+        _validate_stacked_offline_lineage(chains, resolved_dev, block_dev, context)
         return kind
     raise ValidationError(f"{context}: unknown storage_block_lineage kind")
+
+
+def _parse_canonical_offline_dev(mount_source, mount_resolved, context):
+    if not isinstance(mount_source, str) or not mount_source.startswith(DEV_PREFIX) or "[" in mount_source:
+        raise ValidationError(
+            f"{context}: storage_mount_source must be a canonical /dev/<kernel_dev> path "
+            "(unsanitized alias or subvol paths are forbidden)"
+        )
+    src_tail = mount_source[len(DEV_PREFIX):]
+    if "/" in src_tail or not src_tail or src_tail in (".", "..") or any(ch.isspace() for ch in src_tail):
+        raise ValidationError(
+            f"{context}: storage_mount_source must be a canonical /dev/<kernel_dev> path "
+            "(unsanitized alias paths such as /dev/disk/by-uuid/... or /dev/mapper/... are forbidden)"
+        )
+    if mount_resolved is None or not mount_resolved.startswith(DEV_PREFIX):
+        raise ValidationError(
+            f"{context}: storage_mount_resolved must be a canonical /dev/<kernel_dev> path"
+        )
+    resolved_dev = _check_block_dev_name(
+        mount_resolved[len(DEV_PREFIX):], f"{context}:storage_mount_resolved"
+    )
+    if src_tail != resolved_dev:
+        raise ValidationError(
+            f"{context}: canonical storage_mount_source conflicts with storage_mount_resolved"
+        )
+    return resolved_dev
+
+
+def _parse_offline_btrfs_members(fs_members, resolved_dev, context):
+    if not fs_members or not str(fs_members).strip():
+        raise ValidationError(
+            f"{context}: btrfs filesystem requires enumerated storage_fs_members "
+            "to prove single-disk topology"
+        )
+    raw_members = [m.strip() for m in str(fs_members).split(",")]
+    if not raw_members or any(not m.startswith(DEV_PREFIX) for m in raw_members):
+        raise ValidationError(f"{context}: malformed storage_fs_members")
+    member_devs = [
+        _check_block_dev_name(m[len(DEV_PREFIX):], f"{context}:storage_fs_members")
+        for m in raw_members
+    ]
+    if len(set(member_devs)) != len(member_devs) or member_devs != sorted(member_devs):
+        raise ValidationError(f"{context}: storage_fs_members must be unique and sorted")
+    if resolved_dev not in member_devs:
+        raise ValidationError(
+            f"{context}: storage_mount_resolved is not listed in storage_fs_members"
+        )
+    return member_devs
+
+
+def _validate_offline_btrfs_lineage(
+    resolved_dev, block_dev, block_lineage, fs_members, clean_source_kind, fs_evidence, context
+):
+    member_devs = _parse_offline_btrfs_members(fs_members, resolved_dev, context)
+    if not block_lineage or not block_lineage.startswith(BTRFS_MEMBERS_PREFIX):
+        raise ValidationError(
+            f"{context}: btrfs filesystem requires storage_block_lineage='btrfs_members:...' "
+            "covering all enumerated members"
+        )
+    member_lineages = [
+        part.strip() for part in block_lineage[len(BTRFS_MEMBERS_PREFIX):].split(";")
+    ]
+    if any(not part for part in member_lineages):
+        raise ValidationError(f"{context}: malformed empty entry in storage_block_lineage")
+    if len(member_lineages) != len(member_devs):
+        raise ValidationError(
+            f"{context}: btrfs_members lineage count ({len(member_lineages)}) does not match "
+            f"storage_fs_members count ({len(member_devs)})"
+        )
+    mount_kind = None
+    for idx, (mdev, mlin) in enumerate(zip(member_devs, member_lineages)):
+        mkind = _validate_single_member_offline_lineage(
+            mdev, block_dev, mlin, f"{context}:btrfs_member[{idx}]"
+        )
+        if mdev == resolved_dev:
+            mount_kind = mkind
+    assert mount_kind is not None
+    _check_source_kind_for_device(clean_source_kind, resolved_dev, mount_kind, context)
+    _check_fs_evidence("btrfs", fs_evidence, context, member_count=len(member_devs))
 
 
 def _validate_offline_storage_lineage(
@@ -2522,100 +3069,34 @@ def _validate_offline_storage_lineage(
     clean_bus = _check_physical_block_bus(block_dev, block_bus, context)
     _check_physical_block_controller(block_dev, clean_bus, block_controller, context)
     ft = _check_block_fstype(mount_fstype, context)
-
-    # Published `machine.txt` must record ONLY sanitized canonical `/dev/<kernel_dev>` paths —
-    # never raw `/dev/disk/by-uuid/...`, `/dev/disk/by-id/...`, `/dev/mapper/...`, or `[subvol]`.
-    if not isinstance(mount_source, str) or not mount_source.startswith("/dev/") or "[" in mount_source:
-        raise ValidationError(
-            f"{context}: storage_mount_source must be a canonical /dev/<kernel_dev> path "
-            "(unsanitized alias or subvol paths are forbidden)"
-        )
-    src_tail = mount_source[len("/dev/"):]
-    if "/" in src_tail or not src_tail or src_tail in (".", "..") or any(ch.isspace() for ch in src_tail):
-        raise ValidationError(
-            f"{context}: storage_mount_source must be a canonical /dev/<kernel_dev> path "
-            "(unsanitized alias paths such as /dev/disk/by-uuid/... or /dev/mapper/... are forbidden)"
-        )
-
-    if mount_resolved is None or not mount_resolved.startswith("/dev/"):
-        raise ValidationError(
-            f"{context}: storage_mount_resolved must be a canonical /dev/<kernel_dev> path"
-        )
-    resolved_dev = _check_block_dev_name(
-        mount_resolved[len("/dev/"):], f"{context}:storage_mount_resolved"
-    )
-    if src_tail != resolved_dev:
-        raise ValidationError(
-            f"{context}: canonical storage_mount_source conflicts with storage_mount_resolved"
-        )
-
+    resolved_dev = _parse_canonical_offline_dev(mount_source, mount_resolved, context)
     if mount_source_kind is None or not str(mount_source_kind).strip():
         raise ValidationError(f"{context}: missing storage_mount_source_kind")
     clean_source_kind = str(mount_source_kind).strip()
 
     if ft == "btrfs":
-        if not fs_members or not str(fs_members).strip():
-            raise ValidationError(
-                f"{context}: btrfs filesystem requires enumerated storage_fs_members "
-                "to prove single-disk topology"
-            )
-        if not block_lineage or not block_lineage.startswith("btrfs_members:"):
-            raise ValidationError(
-                f"{context}: btrfs filesystem requires storage_block_lineage='btrfs_members:...' "
-                "covering all enumerated members"
-            )
-        raw_members = [m.strip() for m in str(fs_members).split(",")]
-        if not raw_members or any(not m.startswith("/dev/") for m in raw_members):
-            raise ValidationError(f"{context}: malformed storage_fs_members")
-        member_devs = [
-            _check_block_dev_name(m[len("/dev/"):], f"{context}:storage_fs_members")
-            for m in raw_members
-        ]
-        if len(set(member_devs)) != len(member_devs) or member_devs != sorted(member_devs):
-            raise ValidationError(f"{context}: storage_fs_members must be unique and sorted")
-        if resolved_dev not in member_devs:
-            raise ValidationError(
-                f"{context}: storage_mount_resolved is not listed in storage_fs_members"
-            )
-        member_lineages = [
-            part.strip()
-            for part in block_lineage[len("btrfs_members:"):].split(";")
-        ]
-        if any(not part for part in member_lineages):
-            raise ValidationError(
-                f"{context}: malformed empty entry in storage_block_lineage"
-            )
-        if len(member_lineages) != len(member_devs):
-            raise ValidationError(
-                f"{context}: btrfs_members lineage count ({len(member_lineages)}) does not match "
-                f"storage_fs_members count ({len(member_devs)})"
-            )
-        mount_kind = None
-        for idx, (mdev, mlin) in enumerate(zip(member_devs, member_lineages)):
-            mkind = _validate_single_member_offline_lineage(
-                mdev, block_dev, mlin, f"{context}:btrfs_member[{idx}]"
-            )
-            if mdev == resolved_dev:
-                mount_kind = mkind
-        assert mount_kind is not None
-        _check_source_kind_for_device(clean_source_kind, resolved_dev, mount_kind, context)
-        _check_fs_evidence(ft, fs_evidence, context, member_count=len(member_devs))
+        _validate_offline_btrfs_lineage(
+            resolved_dev,
+            block_dev,
+            block_lineage,
+            fs_members,
+            clean_source_kind,
+            fs_evidence,
+            context,
+        )
         return
 
     if fs_members is not None and str(fs_members).strip():
         raise ValidationError(
             f"{context}: unexpected storage_fs_members for non-btrfs filesystem {ft!r}"
         )
-
     if not block_lineage:
         raise ValidationError(f"{context}: missing storage_block_lineage")
-    if block_lineage.startswith("btrfs_members:"):
+    if block_lineage.startswith(BTRFS_MEMBERS_PREFIX):
         raise ValidationError(
             f"{context}: btrfs_members lineage is only valid for btrfs, not {ft!r}"
         )
-    kind = _validate_single_member_offline_lineage(
-        resolved_dev, block_dev, block_lineage, context
-    )
+    kind = _validate_single_member_offline_lineage(resolved_dev, block_dev, block_lineage, context)
     _check_source_kind_for_device(clean_source_kind, resolved_dev, kind, context)
     _check_fs_evidence(ft, fs_evidence, context)
 
@@ -2629,11 +3110,19 @@ def _reject_duplicate_keys(pairs):
     return obj
 
 
+def _reject_json_constant(token):
+    raise ValidationError(f"non-standard JSON constant: {token!r}")
+
+
 def _loads_strict(text, context):
     if not text or not text.strip():
         raise ValidationError(f"{context}: empty JSON payload")
     try:
-        val = json.loads(text, object_pairs_hook=_reject_duplicate_keys)
+        val = json.loads(
+            text,
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_json_constant,
+        )
     except json.JSONDecodeError as exc:
         raise ValidationError(f"{context}: malformed or truncated JSON: {exc}") from exc
     if not isinstance(val, dict):
@@ -2907,74 +3396,53 @@ def _check_stream_equals_summary(stream_items, summary_items, stream_tag, summar
             )
 
 
-def _validate_planned_batches(
-    pb,
+def _validate_single_planned_batch(
+    bi, entry, plan_start, prev_end, context, *, require_live_fields, expected_steps
+):
+    ectx = f"{context}.planned_batches[{bi}]"
+    if not isinstance(entry, dict) or not entry:
+        raise ValidationError(f"{ectx}: planned_batches entry must be a non-empty object")
+    _require_int(entry, "batch_index", ectx, exact=bi)
+    steps = _require_int(entry, "steps", ectx, min_val=1, exact=expected_steps)
+    start = _require_int(entry, "start", ectx, min_val=0)
+    peak = _require_int(entry, "peak", ectx, min_val=start)
+    end = _require_int(entry, "end", ectx, min_val=0)
+    if end > peak:
+        raise ValidationError(f"{ectx}: planned end ({end}) exceeds planned peak ({peak})")
+    if bi == 0 and start > plan_start:
+        raise ValidationError(
+            f"{ectx}: planned_batches[0].start ({start}) exceeds plan_start ({plan_start})"
+        )
+    if bi > 0 and start > prev_end:
+        raise ValidationError(
+            f"{ectx}: planned_batches[{bi}].start ({start}) exceeds prior batch end ({prev_end})"
+        )
+    pms = _require_int(entry, "peak_minus_start", ectx, exact=peak - start)
+    _require_int(entry, "peak_minus_plan_start", ectx, exact=max(0, peak - plan_start))
+    rev_peak = _require_opt_int(entry, "revert_peak", ectx, min_val=0)
+    if rev_peak is not None and rev_peak < U64_MAX and rev_peak < end:
+        raise ValidationError(
+            f"{ectx}: finite revert_peak ({rev_peak}) is below batch end ({end})"
+        )
+    if require_live_fields:
+        _require_bool(entry, "is_joining_batch", ectx, exact=(steps >= 2))
+        _require_bool(entry, "revert_headroom", ectx)
+    return end, pms, peak, rev_peak
+
+
+def _check_planned_batches_aggregates(
+    deltas,
+    peaks,
+    finite_rev_peaks,
     plan_start,
-    expected_len,
     context,
     *,
-    require_live_fields=False,
-    step_counts=None,
     max_delta=None,
     max_peak=None,
     plan_peak_above_start=None,
     max_revert_peak=None,
     check_max_revert_peak=False,
 ):
-    if not isinstance(pb, list) or len(pb) != expected_len:
-        raise ValidationError(
-            f"{context}: planned_batches must be a list of length {expected_len}, "
-            f"got {type(pb).__name__} (len={len(pb) if isinstance(pb, list) else 'n/a'})"
-        )
-    if expected_len < 1:
-        raise ValidationError(f"{context}: planned_batches must be non-empty")
-
-    deltas = []
-    peaks = []
-    finite_rev_peaks = []
-    prev_end = None
-    for bi, entry in enumerate(pb):
-        ectx = f"{context}.planned_batches[{bi}]"
-        if not isinstance(entry, dict) or not entry:
-            raise ValidationError(f"{ectx}: planned_batches entry must be a non-empty object")
-        _require_int(entry, "batch_index", ectx, exact=bi)
-        steps = _require_int(
-            entry,
-            "steps",
-            ectx,
-            min_val=1,
-            exact=step_counts[bi] if step_counts is not None else None,
-        )
-        start = _require_int(entry, "start", ectx, min_val=0)
-        peak = _require_int(entry, "peak", ectx, min_val=start)
-        end = _require_int(entry, "end", ectx, min_val=0)
-        if end > peak:
-            raise ValidationError(f"{ectx}: planned end ({end}) exceeds planned peak ({peak})")
-        if bi == 0:
-            if start > plan_start:
-                raise ValidationError(
-                    f"{ectx}: planned_batches[0].start ({start}) exceeds plan_start ({plan_start})"
-                )
-        elif start > prev_end:
-            raise ValidationError(
-                f"{ectx}: planned_batches[{bi}].start ({start}) exceeds prior batch end ({prev_end})"
-            )
-        prev_end = end
-        pms = _require_int(entry, "peak_minus_start", ectx, exact=peak - start)
-        _require_int(entry, "peak_minus_plan_start", ectx, exact=max(0, peak - plan_start))
-        rev_peak = _require_opt_int(entry, "revert_peak", ectx, min_val=0)
-        if rev_peak is not None and rev_peak < U64_MAX and rev_peak < end:
-            raise ValidationError(
-                f"{ectx}: finite revert_peak ({rev_peak}) is below batch end ({end})"
-            )
-        if require_live_fields:
-            _require_bool(entry, "is_joining_batch", ectx, exact=(steps >= 2))
-            _require_bool(entry, "revert_headroom", ectx)
-        deltas.append(pms)
-        peaks.append(peak)
-        if rev_peak is not None and rev_peak < U64_MAX:
-            finite_rev_peaks.append(rev_peak)
-
     recomp_max_delta = max(deltas)
     recomp_max_peak = max(peaks)
     recomp_pas = max(0, recomp_max_peak - plan_start)
@@ -3002,11 +3470,90 @@ def _validate_planned_batches(
         )
 
 
+def _validate_planned_batches(
+    pb,
+    plan_start,
+    expected_len,
+    context,
+    *,
+    require_live_fields=False,
+    step_counts=None,
+    max_delta=None,
+    max_peak=None,
+    plan_peak_above_start=None,
+    max_revert_peak=None,
+    check_max_revert_peak=False,
+):
+    if not isinstance(pb, list) or len(pb) != expected_len:
+        raise ValidationError(
+            f"{context}: planned_batches must be a list of length {expected_len}, "
+            f"got {type(pb).__name__} (len={len(pb) if isinstance(pb, list) else 'n/a'})"
+        )
+    if expected_len < 1:
+        raise ValidationError(f"{context}: planned_batches must be non-empty")
+
+    deltas = []
+    peaks = []
+    finite_rev_peaks = []
+    prev_end = None
+    for bi, entry in enumerate(pb):
+        expected_steps = step_counts[bi] if step_counts is not None else None
+        prev_end, pms, peak, rev_peak = _validate_single_planned_batch(
+            bi,
+            entry,
+            plan_start,
+            prev_end,
+            context,
+            require_live_fields=require_live_fields,
+            expected_steps=expected_steps,
+        )
+        deltas.append(pms)
+        peaks.append(peak)
+        if rev_peak is not None and rev_peak < U64_MAX:
+            finite_rev_peaks.append(rev_peak)
+
+    _check_planned_batches_aggregates(
+        deltas,
+        peaks,
+        finite_rev_peaks,
+        plan_start,
+        context,
+        max_delta=max_delta,
+        max_peak=max_peak,
+        plan_peak_above_start=plan_peak_above_start,
+        max_revert_peak=max_revert_peak,
+        check_max_revert_peak=check_max_revert_peak,
+    )
+
+
+def _validate_ip_delta_decoder(d_idx, dec, expected_rounds, schema, cctx):
+    if not isinstance(dec, dict) or not isinstance(dec.get("encoding"), str):
+        raise ValidationError(f"{cctx}: decoders[{d_idx}] missing string 'encoding'")
+    ename = dec["encoding"]
+    dctx = f"{cctx}:decoder[{ename}]"
+    _require_int(dec, "allocations", dctx, min_val=0)
+    _require_int(dec, "peak_live_bytes", dctx, min_val=0)
+    if schema == "current":
+        _require_int(dec, "wire_bytes", dctx, min_val=1)
+        _require_int(dec, "per_shard_max_peak_live_bytes", dctx, min_val=0)
+        _require_int(dec, "per_shard_max_allocations", dctx, min_val=0)
+    dm = _require_dict(dec, "decode_ms", dctx)
+    samples = _require_num_samples(dm, "samples", expected_rounds, f"{dctx}.decode_ms")
+    reported_med = _require_num(dm, "median", f"{dctx}.decode_ms", gt_zero=True)
+    recomp_med = statistics.median(samples)
+    if not math.isclose(reported_med, recomp_med, rel_tol=1e-9, abs_tol=1e-9):
+        raise ValidationError(
+            f"{dctx}.decode_ms: reported median ({reported_med}) != "
+            f"recomputed sample median ({recomp_med})"
+        )
+    return ename
+
+
 def validate_ip_deltas(path, expected_rounds=15, *, schema="current", expected_arch=None):
     _check_schema(schema)
     _check_arch_arg(expected_arch)
     ctx = str(path)
-    data = _loads_strict(Path(path).read_text(), ctx)
+    data = _loads_strict(_read_campaign_text_file(path, "ip_deltas", ctx), ctx)
     if data.get("measurement") != "ip_range_deltas":
         raise ValidationError(f"{ctx}: unexpected measurement {data.get('measurement')!r}")
     _check_machine_arch(data, expected_arch, ctx)
@@ -3027,31 +3574,55 @@ def validate_ip_deltas(path, expected_rounds=15, *, schema="current", expected_a
         _require_int(c, "binary_wire_bytes", cctx, min_val=1)
         _require_num(c, "wire_ratio_bin_vs_json", cctx, gt_zero=True)
         decs = _require_list(c, "decoders", cctx)
-        enc_names = []
-        for d_idx, dec in enumerate(decs):
-            if not isinstance(dec, dict) or not isinstance(dec.get("encoding"), str):
-                raise ValidationError(f"{cctx}: decoders[{d_idx}] missing string 'encoding'")
-            ename = dec["encoding"]
-            enc_names.append(ename)
-            dctx = f"{cctx}:decoder[{ename}]"
-            _require_int(dec, "allocations", dctx, min_val=0)
-            _require_int(dec, "peak_live_bytes", dctx, min_val=0)
-            if schema == "current":
-                _require_int(dec, "wire_bytes", dctx, min_val=1)
-                _require_int(dec, "per_shard_max_peak_live_bytes", dctx, min_val=0)
-                _require_int(dec, "per_shard_max_allocations", dctx, min_val=0)
-            dm = _require_dict(dec, "decode_ms", dctx)
-            _require_num_samples(dm, "samples", expected_rounds, f"{dctx}.decode_ms")
-            _require_num(dm, "median", f"{dctx}.decode_ms", gt_zero=True)
+        enc_names = [
+            _validate_ip_delta_decoder(d_idx, dec, expected_rounds, schema, cctx)
+            for d_idx, dec in enumerate(decs)
+        ]
         _check_exact_keys(enc_names, IP_DELTA_DECODERS, f"{cctx}.decoders")
     _check_exact_keys(names, IP_DELTA_CASES, f"{ctx}.cases")
+
+
+def _validate_rich_rule_entry(idx, r, expected_rounds, schema, ctx):
+    if not isinstance(r, dict) or not isinstance(r.get("fixture"), str):
+        raise ValidationError(f"{ctx}: rich_rules[{idx}] missing string 'fixture'")
+    fname = r["fixture"]
+    rctx = f"{ctx}:rich_rules[{fname}]"
+    _require_int(r, "compiled_rich_rules", rctx, min_val=0)
+    _require_int(r, "rich_json_bytes", rctx, min_val=1)
+    _require_int(r, "charged_bytes", rctx, min_val=0)
+    _require_int(r, "peak_live_alloc_bytes", rctx, min_val=0)
+    _require_int(r, "total_allocations", rctx, min_val=0)
+    _require_num(r, "charged_to_json_ratio", rctx, min_val=0)
+    pw = _require_dict(r, "parse_wall_ms", rctx)
+    _require_num_samples(pw, "samples", expected_rounds, f"{rctx}.parse_wall_ms")
+    if schema == "current":
+        _require_int(r, "actual_parse_count", rctx, exact=expected_rounds)
+        pc = _require_dict(r, "parse_cpu_ms", rctx)
+        _require_num_samples(pc, "samples", expected_rounds, f"{rctx}.parse_cpu_ms")
+    return fname
+
+
+def _validate_override_entry(idx, o, schema, ctx):
+    if not isinstance(o, dict) or not isinstance(o.get("bundle"), str):
+        raise ValidationError(f"{ctx}: overrides[{idx}] missing string 'bundle'")
+    bname = o["bundle"]
+    octx = f"{ctx}:overrides[{bname}]"
+    _require_int(o, "compiled_keys", octx, min_val=1)
+    ov = _require_dict(o, "overrides", octx)
+    for field in ("blob_bytes", "loaded_memory_usage", "override_keys", "pattern_cost"):
+        _require_int(ov, field, f"{octx}.overrides", min_val=0)
+    if schema == "current":
+        for field in ("head_ram_hint", "head_scratch_hint", "override_rich_rules"):
+            _require_int(ov, field, f"{octx}.overrides", min_val=0)
+        _require_bool(ov, "has_answers", f"{octx}.overrides")
+    return bname
 
 
 def validate_rich_and_overrides(path, expected_rounds=15, *, schema="current", expected_arch=None):
     _check_schema(schema)
     _check_arch_arg(expected_arch)
     ctx = str(path)
-    data = _loads_strict(Path(path).read_text(), ctx)
+    data = _loads_strict(_read_campaign_text_file(path, "rich_and_overrides", ctx), ctx)
     if data.get("measurement") != "rich_rules_and_overrides":
         raise ValidationError(f"{ctx}: unexpected measurement {data.get('measurement')!r}")
     _check_machine_arch(data, expected_arch, ctx)
@@ -3060,43 +3631,14 @@ def validate_rich_and_overrides(path, expected_rounds=15, *, schema="current", e
         raise ValidationError(f"{ctx}: expected rounds={expected_rounds}, got {rounds}")
 
     rich_list = _require_list(data, "rich_rules", ctx)
-    fixtures = []
-    for idx, r in enumerate(rich_list):
-        if not isinstance(r, dict) or not isinstance(r.get("fixture"), str):
-            raise ValidationError(f"{ctx}: rich_rules[{idx}] missing string 'fixture'")
-        fname = r["fixture"]
-        fixtures.append(fname)
-        rctx = f"{ctx}:rich_rules[{fname}]"
-        _require_int(r, "compiled_rich_rules", rctx, min_val=0)
-        _require_int(r, "rich_json_bytes", rctx, min_val=1)
-        _require_int(r, "charged_bytes", rctx, min_val=0)
-        _require_int(r, "peak_live_alloc_bytes", rctx, min_val=0)
-        _require_int(r, "total_allocations", rctx, min_val=0)
-        _require_num(r, "charged_to_json_ratio", rctx, min_val=0)
-        pw = _require_dict(r, "parse_wall_ms", rctx)
-        _require_num_samples(pw, "samples", expected_rounds, f"{rctx}.parse_wall_ms")
-        if schema == "current":
-            _require_int(r, "actual_parse_count", rctx, exact=expected_rounds)
-            pc = _require_dict(r, "parse_cpu_ms", rctx)
-            _require_num_samples(pc, "samples", expected_rounds, f"{rctx}.parse_cpu_ms")
+    fixtures = [
+        _validate_rich_rule_entry(idx, r, expected_rounds, schema, ctx)
+        for idx, r in enumerate(rich_list)
+    ]
     _check_exact_keys(fixtures, RICH_RULE_FIXTURES, f"{ctx}.rich_rules")
 
     ov_list = _require_list(data, "overrides", ctx)
-    bundles = []
-    for idx, o in enumerate(ov_list):
-        if not isinstance(o, dict) or not isinstance(o.get("bundle"), str):
-            raise ValidationError(f"{ctx}: overrides[{idx}] missing string 'bundle'")
-        bname = o["bundle"]
-        bundles.append(bname)
-        octx = f"{ctx}:overrides[{bname}]"
-        _require_int(o, "compiled_keys", octx, min_val=1)
-        ov = _require_dict(o, "overrides", octx)
-        for field in ("blob_bytes", "loaded_memory_usage", "override_keys", "pattern_cost"):
-            _require_int(ov, field, f"{octx}.overrides", min_val=0)
-        if schema == "current":
-            for field in ("head_ram_hint", "head_scratch_hint", "override_rich_rules"):
-                _require_int(ov, field, f"{octx}.overrides", min_val=0)
-            _require_bool(ov, "has_answers", f"{octx}.overrides")
+    bundles = [_validate_override_entry(idx, o, schema, ctx) for idx, o in enumerate(ov_list)]
     _check_exact_keys(bundles, OVERRIDE_BUNDLES, f"{ctx}.overrides")
 
 
@@ -3131,9 +3673,6 @@ def _validate_write_window(
         _require_int(ww, "proc_io_wchar_bytes", context, min_val=0)
 
     if require_physical_block_dev:
-        # Physical block-device counter (`/sys/block/<dev>/stat` field 6 * 512) MUST be an integer:
-        # >= 0 for idle controls, strictly > 0 for every active synced write window, and aligned to
-        # 512-byte kernel sector granularity (plus logical block size when known).
         phys_bytes = _require_int(
             ww,
             "block_dev_host_write_bytes",
@@ -3150,6 +3689,71 @@ def _validate_write_window(
                 f"{context}: block_dev_host_write_bytes ({phys_bytes}) is not aligned to "
                 f"logical_block_size={logical_block_size}"
             )
+
+
+def _validate_compaction_simulations(data, ctx):
+    sims = _require_list(data, "simulations", ctx)
+    sim_keys = []
+    for idx, s in enumerate(sims):
+        if not isinstance(s, dict) or not isinstance(s.get("mode"), str):
+            raise ValidationError(f"{ctx}: simulations[{idx}] missing string 'mode'")
+        sctx = f"{ctx}:simulations[{idx}]"
+        budget = float(_require_num(s, "overlay_budget_mib", sctx, min_val=0))
+        copies = _require_int(s, "bundle_copies", sctx, min_val=1)
+        sim_keys.append((s["mode"], budget, copies))
+        for field in (
+            "budget_compaction_events",
+            "budget_rebuilds_hot",
+            "budget_rebuilds_cold",
+            "split_merge_rebuilds_hot",
+            "split_merge_rebuilds_cold",
+            "peak_overlay_bytes",
+            "end_overlay_bytes",
+        ):
+            _require_int(s, field, sctx, min_val=0)
+    _check_exact_keys(sim_keys, COMPACTION_SIM_TUPLES, f"{ctx}.simulations")
+
+
+def _validate_compaction_churn_runs(sw, ctx, *, schema, require_phys, logical_block_size):
+    churn = _require_list(sw, "compacted_churn_runs", f"{ctx}.ssd_writes")
+    churn_keys = []
+    for idx, r in enumerate(churn):
+        if not isinstance(r, dict) or not isinstance(r.get("tag"), str) or not isinstance(r.get("mode"), str):
+            raise ValidationError(f"{ctx}: compacted_churn_runs[{idx}] missing tag/mode")
+        rctx = f"{ctx}:churn[{r['tag']}/{r['mode']}]"
+        churn_keys.append((r["tag"], r["mode"]))
+        _require_int(r, "base_logical_bytes", rctx, min_val=0)
+        _require_int(r, "delta_logical_bytes", rctx, min_val=0)
+        ww = _require_dict(r, "write_window", rctx)
+        _validate_write_window(
+            ww,
+            f"{rctx}.write_window",
+            is_idle=False,
+            schema=schema,
+            require_physical_block_dev=require_phys,
+            logical_block_size=logical_block_size,
+        )
+    _check_exact_keys(churn_keys, COMPACTION_CHURN_RUNS, f"{ctx}.ssd_writes.compacted_churn_runs")
+
+
+def _validate_compaction_identical_runs(sw, ctx, *, schema, require_phys, logical_block_size):
+    ir = _require_dict(sw, "identical_replacement_scale1", f"{ctx}.ssd_writes")
+    ir_runs = _require_list(ir, "runs", f"{ctx}.ssd_writes.identical_replacement_scale1")
+    ir_labels = []
+    for idx, r in enumerate(ir_runs):
+        if not isinstance(r, dict) or not isinstance(r.get("label"), str):
+            raise ValidationError(f"{ctx}: identical_replacement_scale1.runs[{idx}] missing label")
+        lbl = r["label"]
+        ir_labels.append(lbl)
+        _validate_write_window(
+            r,
+            f"{ctx}:identical[{lbl}]",
+            is_idle=False,
+            schema=schema,
+            require_physical_block_dev=require_phys,
+            logical_block_size=logical_block_size,
+        )
+    _check_exact_keys(ir_labels, COMPACTION_IDENTICAL_LABELS, f"{ctx}.identical_replacement_scale1.runs")
 
 
 def validate_compaction_ssd(
@@ -3172,7 +3776,7 @@ def validate_compaction_ssd(
         raise ValidationError(
             f"{ctx}: logical_block_size must be power of two >= {SECTOR_BYTES}, got {logical_block_size!r}"
         )
-    data = _loads_strict(Path(path).read_text(), ctx)
+    data = _loads_strict(_read_campaign_text_file(path, "compaction_ssd", ctx), ctx)
     if data.get("measurement") != "compaction_and_ssd_writes":
         raise ValidationError(f"{ctx}: unexpected measurement {data.get('measurement')!r}")
     _check_machine_arch(data, expected_arch, ctx)
@@ -3180,35 +3784,14 @@ def validate_compaction_ssd(
     _require_int(hist, "revisions", f"{ctx}.history", min_val=1)
     _require_num(hist, "span_days", f"{ctx}.history", gt_zero=True)
 
-    sims = _require_list(data, "simulations", ctx)
-    sim_keys = []
-    for idx, s in enumerate(sims):
-        if not isinstance(s, dict) or not isinstance(s.get("mode"), str):
-            raise ValidationError(f"{ctx}: simulations[{idx}] missing string 'mode'")
-        sctx = f"{ctx}:simulations[{idx}]"
-        budget = float(_require_num(s, "overlay_budget_mib", sctx, min_val=0))
-        copies = _require_int(s, "bundle_copies", sctx, min_val=1)
-        sim_keys.append((s["mode"], budget, copies))
-        for field in (
-            "budget_compaction_events",
-            "budget_rebuilds_hot",
-            "budget_rebuilds_cold",
-            "split_merge_rebuilds_hot",
-            "split_merge_rebuilds_cold",
-            "peak_overlay_bytes",
-            "end_overlay_bytes",
-        ):
-            _require_int(s, field, sctx, min_val=0)
-    _check_exact_keys(sim_keys, COMPACTION_SIM_TUPLES, f"{ctx}.simulations")
+    _validate_compaction_simulations(data, ctx)
 
     sw = _require_dict(data, "ssd_writes", ctx)
     require_phys = expected_block_dev is not None
-    if require_phys:
-        got_dev = sw.get("block_dev")
-        if got_dev != expected_block_dev:
-            raise ValidationError(
-                f"{ctx}.ssd_writes: physical block_dev does not match expected {expected_block_dev!r}"
-            )
+    if require_phys and sw.get("block_dev") != expected_block_dev:
+        raise ValidationError(
+            f"{ctx}.ssd_writes: physical block_dev does not match expected {expected_block_dev!r}"
+        )
     if schema == "current" or require_phys:
         for idle_key in ("idle_before", "idle_after"):
             idle_w = _require_dict(sw, idle_key, f"{ctx}.ssd_writes")
@@ -3221,44 +3804,12 @@ def validate_compaction_ssd(
                 logical_block_size=logical_block_size,
             )
 
-    churn = _require_list(sw, "compacted_churn_runs", f"{ctx}.ssd_writes")
-    churn_keys = []
-    for idx, r in enumerate(churn):
-        if not isinstance(r, dict) or not isinstance(r.get("tag"), str) or not isinstance(r.get("mode"), str):
-            raise ValidationError(f"{ctx}: compacted_churn_runs[{idx}] missing tag/mode")
-        rctx = f"{ctx}:churn[{r['tag']}/{r['mode']}]"
-        churn_keys.append((r["tag"], r["mode"]))
-        _require_int(r, "base_logical_bytes", rctx, min_val=0)
-        _require_int(r, "delta_logical_bytes", rctx, min_val=0)
-        ww = _require_dict(r, "write_window", rctx)
-        _validate_write_window(
-            ww,
-            f"{rctx}.write_window",
-            is_idle=False,
-            schema=schema,
-            require_physical_block_dev=require_phys,
-            logical_block_size=logical_block_size,
-        )
-    _check_exact_keys(churn_keys, COMPACTION_CHURN_RUNS, f"{ctx}.ssd_writes.compacted_churn_runs")
-
-    ir = _require_dict(sw, "identical_replacement_scale1", f"{ctx}.ssd_writes")
-    ir_runs = _require_list(ir, "runs", f"{ctx}.ssd_writes.identical_replacement_scale1")
-    ir_labels = []
-    for idx, r in enumerate(ir_runs):
-        if not isinstance(r, dict) or not isinstance(r.get("label"), str):
-            raise ValidationError(f"{ctx}: identical_replacement_scale1.runs[{idx}] missing label")
-        lbl = r["label"]
-        ir_labels.append(lbl)
-        rctx = f"{ctx}:identical[{lbl}]"
-        _validate_write_window(
-            r,
-            rctx,
-            is_idle=False,
-            schema=schema,
-            require_physical_block_dev=require_phys,
-            logical_block_size=logical_block_size,
-        )
-    _check_exact_keys(ir_labels, COMPACTION_IDENTICAL_LABELS, f"{ctx}.identical_replacement_scale1.runs")
+    _validate_compaction_churn_runs(
+        sw, ctx, schema=schema, require_phys=require_phys, logical_block_size=logical_block_size
+    )
+    _validate_compaction_identical_runs(
+        sw, ctx, schema=schema, require_phys=require_phys, logical_block_size=logical_block_size
+    )
 
 
 def _validate_cold_probe_section(sec, expected_cold_rounds, context, *, schema):
@@ -3267,16 +3818,13 @@ def _validate_cold_probe_section(sec, expected_cold_rounds, context, *, schema):
         raise ValidationError(f"{context}: expected rounds={expected_cold_rounds}, got {rounds}")
     _require_int(sec, "hits_per_round", context, min_val=1)
     _require_int(sec, "misses_per_round", context, min_val=1)
-    for metric in (
-        "codec1_hit_wall_us_per_probe_by_round",
-        "codec2_hit_wall_us_per_probe_by_round",
-        "codec1_miss_wall_us_per_probe_by_round",
-        "codec2_miss_wall_us_per_probe_by_round",
-        "codec1_hit_cpu_us_per_probe_by_round",
-        "codec2_hit_cpu_us_per_probe_by_round",
-        "codec1_miss_cpu_us_per_probe_by_round",
-        "codec2_miss_cpu_us_per_probe_by_round",
-    ):
+    for key in sec:
+        if (
+            key.endswith(("_cpu_us_per_probe_by_round", "_wall_us_per_probe_by_round"))
+            and key not in COLD_PROBE_ROUND_SERIES
+        ):
+            raise ValidationError(f"{context}: unexpected cold-probe series {key!r}")
+    for metric in COLD_PROBE_WALL_SERIES + COLD_PROBE_CPU_SERIES:
         m = _require_dict(sec, metric, context)
         _require_num_samples(m, "samples", expected_cold_rounds, f"{context}.{metric}")
     if schema == "current":
@@ -3287,6 +3835,57 @@ def _validate_cold_probe_section(sec, expected_cold_rounds, context, *, schema):
             "codec2_miss_rejected_rounds",
         ):
             _require_int(sec, rej, context, min_val=0)
+
+
+def _validate_cold_probe_layout(
+    idx, lay, expected_inpage_rounds, expected_cold_rounds, schema, ctx
+):
+    if not isinstance(lay, dict) or not isinstance(lay.get("layout"), str):
+        raise ValidationError(f"{ctx}: layouts[{idx}] missing string 'layout'")
+    lname = lay["layout"]
+    lctx = f"{ctx}:layout[{lname}]"
+    for field in (
+        "keys",
+        "codec1_pages_bytes",
+        "codec2_pages_bytes",
+        "codec1_record_pages",
+        "codec2_record_pages",
+        "miss_queries_inpage",
+    ):
+        _require_int(lay, field, lctx, min_val=1)
+    _require_int(lay, "miss_filtered_by_bf8_no_disk_read", lctx, min_val=0)
+
+    w = _require_dict(lay, "inpage_decode", lctx)
+    w_rounds = _require_int(w, "rounds", f"{lctx}.inpage_decode", min_val=1)
+    if w_rounds != expected_inpage_rounds:
+        raise ValidationError(
+            f"{lctx}.inpage_decode: expected rounds={expected_inpage_rounds}, got {w_rounds}"
+        )
+    warm_metrics = [
+        "codec1_hit_ns_per_probe",
+        "codec2_hit_ns_per_probe",
+        "codec1_miss_ns_per_probe",
+        "codec2_miss_ns_per_probe",
+    ]
+    if schema == "current":
+        warm_metrics.extend(
+            [
+                "codec1_hit_cpu_ns_per_probe",
+                "codec2_hit_cpu_ns_per_probe",
+                "codec1_miss_cpu_ns_per_probe",
+                "codec2_miss_cpu_ns_per_probe",
+            ]
+        )
+    for metric in warm_metrics:
+        m = _require_dict(w, metric, f"{lctx}.inpage_decode")
+        _require_num_samples(m, "samples", expected_inpage_rounds, f"{lctx}.inpage_decode.{metric}")
+
+    o = _require_dict(lay, "os_cold_probe", lctx)
+    _validate_cold_probe_section(o, expected_cold_rounds, f"{lctx}.os_cold_probe", schema=schema)
+    if schema == "current":
+        e2e = _require_dict(lay, "end_to_end", lctx)
+        _validate_cold_probe_section(e2e, expected_cold_rounds, f"{lctx}.end_to_end", schema=schema)
+    return lname
 
 
 def validate_arm_cold_probe(
@@ -3300,7 +3899,7 @@ def validate_arm_cold_probe(
     _check_schema(schema)
     _check_arch_arg(expected_arch)
     ctx = str(path)
-    data = _loads_strict(Path(path).read_text(), ctx)
+    data = _loads_strict(_read_campaign_text_file(path, "arm_cold_probe", ctx), ctx)
     if data.get("measurement") != "arm_cold_probe":
         raise ValidationError(f"{ctx}: unexpected measurement {data.get('measurement')!r}")
     _check_machine_arch(data, expected_arch, ctx, key="machine_before")
@@ -3311,58 +3910,12 @@ def validate_arm_cold_probe(
         _require_int(data, "min_page_spacing", ctx, min_val=1)
 
     layouts = _require_list(data, "layouts", ctx)
-    names = []
-    for idx, lay in enumerate(layouts):
-        if not isinstance(lay, dict) or not isinstance(lay.get("layout"), str):
-            raise ValidationError(f"{ctx}: layouts[{idx}] missing string 'layout'")
-        lname = lay["layout"]
-        names.append(lname)
-        lctx = f"{ctx}:layout[{lname}]"
-        for field in (
-            "keys",
-            "codec1_pages_bytes",
-            "codec2_pages_bytes",
-            "codec1_record_pages",
-            "codec2_record_pages",
-            "miss_queries_inpage",
-        ):
-            _require_int(lay, field, lctx, min_val=1)
-        _require_int(lay, "miss_filtered_by_bf8_no_disk_read", lctx, min_val=0)
-
-        w = _require_dict(lay, "inpage_decode", lctx)
-        w_rounds = _require_int(w, "rounds", f"{lctx}.inpage_decode", min_val=1)
-        if w_rounds != expected_inpage_rounds:
-            raise ValidationError(
-                f"{lctx}.inpage_decode: expected rounds={expected_inpage_rounds}, got {w_rounds}"
-            )
-        warm_metrics = [
-            "codec1_hit_ns_per_probe",
-            "codec2_hit_ns_per_probe",
-            "codec1_miss_ns_per_probe",
-            "codec2_miss_ns_per_probe",
-        ]
-        if schema == "current":
-            warm_metrics.extend(
-                [
-                    "codec1_hit_cpu_ns_per_probe",
-                    "codec2_hit_cpu_ns_per_probe",
-                    "codec1_miss_cpu_ns_per_probe",
-                    "codec2_miss_cpu_ns_per_probe",
-                ]
-            )
-        for metric in warm_metrics:
-            m = _require_dict(w, metric, f"{lctx}.inpage_decode")
-            _require_num_samples(m, "samples", expected_inpage_rounds, f"{lctx}.inpage_decode.{metric}")
-
-        o = _require_dict(lay, "os_cold_probe", lctx)
-        _validate_cold_probe_section(
-            o, expected_cold_rounds, f"{lctx}.os_cold_probe", schema=schema
+    names = [
+        _validate_cold_probe_layout(
+            idx, lay, expected_inpage_rounds, expected_cold_rounds, schema, ctx
         )
-        if schema == "current":
-            e2e = _require_dict(lay, "end_to_end", lctx)
-            _validate_cold_probe_section(
-                e2e, expected_cold_rounds, f"{lctx}.end_to_end", schema=schema
-            )
+        for idx, lay in enumerate(layouts)
+    ]
     _check_exact_keys(names, COLD_PROBE_LAYOUTS, f"{ctx}.layouts")
 
 
@@ -3378,7 +3931,7 @@ def validate_rich_activation_cpu(
     _check_arch_arg(expected_arch)
     _check_edge_sha_arg(expected_edge_sha256)
     ctx = str(path)
-    text = Path(path).read_text()
+    text = _read_campaign_text_file(path, "rich_activation_cpu", ctx)
     _validate_libtest_header(text, "rich_activation_cpu", ctx)
     obj = _extract_single_summary(
         text, "rich_activation_cpu", "RICH_ACTIVATION_SUMMARY", "rich_activation_cpu", ctx
@@ -3428,11 +3981,516 @@ def validate_rich_activation_cpu(
     _check_exact_keys(pairs, RICH_ACTIVATION_PAIRS, f"{ctx}.results")
 
 
+def _validate_heap_case_live_heap_current(
+    start_heap, peak_heap, delta_heap, excess_heap, covers_heap, plan_peak_above_start, plan_reserve, cctx
+):
+    if peak_heap < start_heap:
+        raise ValidationError(
+            f"{cctx}: peak_live_heap_bytes ({peak_heap}) < start_live_heap_bytes ({start_heap})"
+        )
+    if delta_heap != max(0, peak_heap - start_heap):
+        raise ValidationError(
+            f"{cctx}: delta_live_heap_bytes ({delta_heap}) != max(0, peak - start)"
+        )
+    if excess_heap != delta_heap - plan_peak_above_start:
+        raise ValidationError(
+            f"{cctx}: excess_live_heap ({excess_heap}) != delta_heap - plan_peak_above_start"
+        )
+    if covers_heap != (excess_heap <= plan_reserve):
+        raise ValidationError(
+            f"{cctx}: reserve_covers_activation_live_heap_excess ({covers_heap}) inconsistent with excess={excess_heap} reserve={plan_reserve}"
+        )
+
+
+def _validate_heap_case_header(c, cname, cctx, *, schema):
+    budget_mib = _require_int(c, "budget_mib", cctx, min_val=24)
+    fixed_b = HEAP_FIXED_BUDGETS.get(cname)
+    if fixed_b is not None and budget_mib != fixed_b:
+        raise ValidationError(f"{cctx}: expected budget_mib={fixed_b}, got {budget_mib}")
+    expected_reserve = _expected_reserve_bytes(budget_mib)
+    batch_reserve = _require_int(c, "batch_reserve_bytes", cctx, exact=expected_reserve)
+    plan_reserve = _require_int(c, "plan_reserve_bytes", cctx, exact=expected_reserve)
+    _require_bool(c, "plan_all_at_once", cctx, exact=False)
+    plan_start = _require_int(c, "plan_start_bytes", cctx, min_val=1)
+    _require_int(c, "plan_steady_bytes", cctx, min_val=1)
+    max_plan_delta = _require_int(c, "max_planned_batch_delta_bytes", cctx, min_val=0)
+    max_plan_peak = _require_int(c, "max_planned_batch_peak_bytes", cctx, min_val=0)
+    plan_peak_above_start = _require_int(
+        c, "plan_peak_above_activation_start_bytes", cctx, min_val=0
+    )
+
+    batches = _require_int(c, "batches_count", cctx, min_val=2)
+    _require_int(c, "publications_observed", cctx, exact=batches)
+    step_counts = _require_int_samples(c, "batch_step_counts", batches, cctx, min_val=1)
+    has_join = _require_bool(c, "has_multi_step_joining_batch", cctx)
+    if has_join != any(n > 1 for n in step_counts):
+        raise ValidationError(
+            f"{cctx}: has_multi_step_joining_batch={has_join} disagrees with batch_step_counts={step_counts}"
+        )
+    divs = _require_list(c, "divergences", cctx)
+    if divs:
+        raise ValidationError(f"{cctx}: unexpected divergences: {divs!r}")
+    max_layer_obs = _require_int(c, "max_layer_bytes_observed", cctx, min_val=1)
+    max_trans_obs = _require_int(c, "max_transition_heads_observed", cctx, min_val=2)
+    max_pub_target = _require_int(c, "max_published_target_accounted_bytes", cctx, min_val=1)
+    witness_any_blocked = _require_bool(c, "witness_false_blocked_any_pub", cctx)
+    if witness_any_blocked:
+        raise ValidationError(f"{cctx}: witness_false_blocked_any_pub is True")
+
+    start_heap = _require_int(c, "start_live_heap_bytes", cctx)
+    peak_heap = _require_int(c, "peak_live_heap_bytes", cctx)
+    delta_heap = _require_int(c, "delta_live_heap_bytes", cctx, min_val=0)
+    excess_heap = _require_int(c, "excess_live_heap_vs_activation_plan_peak_bytes", cctx)
+    covers_heap = _require_bool(c, "reserve_covers_activation_live_heap_excess", cctx)
+    if schema == "current":
+        _validate_heap_case_live_heap_current(
+            start_heap,
+            peak_heap,
+            delta_heap,
+            excess_heap,
+            covers_heap,
+            plan_peak_above_start,
+            plan_reserve,
+            cctx,
+        )
+
+    start_rss = _require_int(c, "start_rss_kib", cctx, min_val=1)
+    peak_rss = _require_int(c, "peak_rss_kib", cctx, min_val=start_rss)
+    delta_rss = _require_int(c, "delta_rss_bytes", cctx, exact=(peak_rss - start_rss) * 1024)
+    excess_rss = _require_int(c, "excess_rss_vs_activation_plan_peak_bytes", cctx)
+    if excess_rss != delta_rss - plan_peak_above_start:
+        raise ValidationError(
+            f"{cctx}: excess_rss_vs_activation_plan_peak_bytes ({excess_rss}) != delta_rss - plan_peak_above_start"
+        )
+    return {
+        "batch_reserve": batch_reserve,
+        "plan_reserve": plan_reserve,
+        "plan_start": plan_start,
+        "max_plan_delta": max_plan_delta,
+        "max_plan_peak": max_plan_peak,
+        "plan_peak_above_start": plan_peak_above_start,
+        "batches": batches,
+        "step_counts": step_counts,
+        "has_join": has_join,
+        "max_layer_obs": max_layer_obs,
+        "max_trans_obs": max_trans_obs,
+        "max_pub_target": max_pub_target,
+        "witness_any_blocked": witness_any_blocked,
+        "start_heap": start_heap,
+        "peak_heap": peak_heap,
+        "start_rss": start_rss,
+        "peak_rss": peak_rss,
+        "excess_rss": excess_rss,
+    }
+
+
+def _check_heap_batch_plan_start(bi, p_start, plan_start, prev_p_end, bctx):
+    if bi == 0:
+        if p_start > plan_start:
+            raise ValidationError(
+                f"{bctx}: planned_start ({p_start}) exceeds plan_start_bytes ({plan_start})"
+            )
+    elif p_start > prev_p_end:
+        raise ValidationError(
+            f"{bctx}: planned_start ({p_start}) exceeds prior batch planned_end ({prev_p_end})"
+        )
+
+
+def _validate_heap_batch_planned(bi, b, cname, step_counts, plan_start, prev_p_end, bctx):
+    steps = _require_int(b, "steps", bctx, exact=step_counts[bi])
+    is_join = _require_bool(b, "is_joining_batch", bctx, exact=(steps >= 2))
+    snames = _require_list(b, "step_names", bctx)
+    if len(snames) != steps or any(not isinstance(s, str) or not s for s in snames):
+        raise ValidationError(f"{bctx}: step_names must have {steps} non-empty strings")
+    p_start = _require_int(b, "planned_start", bctx, min_val=0)
+    p_peak = _require_int(b, "planned_peak", bctx, min_val=p_start)
+    p_end = _require_int(b, "planned_end", bctx, min_val=0)
+    if p_end > p_peak:
+        raise ValidationError(f"{bctx}: planned_end ({p_end}) exceeds planned_peak ({p_peak})")
+    _check_heap_batch_plan_start(bi, p_start, plan_start, prev_p_end, bctx)
+    p_delta = _require_int(b, "planned_batch_delta", bctx, exact=p_peak - p_start)
+    _require_int(
+        b, "planned_peak_above_activation_start", bctx, exact=max(0, p_peak - plan_start)
+    )
+    p_rev_peak = _require_opt_int(b, "planned_revert_peak", bctx, min_val=0)
+    if p_rev_peak is not None and p_rev_peak < U64_MAX and p_rev_peak < p_end:
+        raise ValidationError(
+            f"{bctx}: finite planned_revert_peak ({p_rev_peak}) < planned_end ({p_end})"
+        )
+    obs_acc = _require_int(b, "obs_total_accounted_bytes", bctx, min_val=0)
+    _require_int(b, "obs_total_accounted_minus_planned_end", bctx, exact=obs_acc - p_end)
+    obs_target = _require_int(b, "obs_target_bundle_bytes", bctx, min_val=0)
+    obs_layer = _require_int(b, "obs_layer_bytes", bctx, min_val=0)
+    obs_trans = _require_int(b, "obs_transition_heads", bctx, min_val=0)
+    wb = _require_bool(b, "witness_blocked", bctx)
+    if cname.startswith("hagezi_") and wb:
+        raise ValidationError(f"{bctx}: hagezi case has witness_blocked=True")
+    return is_join, p_end, p_delta, p_peak, obs_layer, obs_trans, obs_target, wb
+
+
+def _validate_heap_batch_live_heap(
+    bi, b, start_heap, prev_pub_end_h, p_delta, batch_reserve, bctx
+):
+    b_start_h = _require_int(b, "boundary_start_heap_bytes", bctx)
+    b_min_h = _require_int(b, "batch_min_heap_bytes", bctx)
+    b_peak_h = _require_int(b, "batch_peak_heap_bytes", bctx)
+    b_end_h = _require_int(b, "pub_end_heap_bytes", bctx)
+    if bi == 0 and b_start_h != start_heap:
+        raise ValidationError(
+            f"{bctx}: boundary_start_heap_bytes ({b_start_h}) != start_live_heap_bytes ({start_heap})"
+        )
+    if bi > 0 and b_start_h != prev_pub_end_h:
+        raise ValidationError(
+            f"{bctx}: boundary_start_heap_bytes ({b_start_h}) != prior batch pub_end_heap_bytes ({prev_pub_end_h})"
+        )
+    if not (b_min_h <= b_start_h <= b_peak_h):
+        raise ValidationError(
+            f"{bctx}: heap start ordering violated (min={b_min_h}, start={b_start_h}, peak={b_peak_h})"
+        )
+    if not (b_min_h <= b_end_h <= b_peak_h):
+        raise ValidationError(
+            f"{bctx}: heap end ordering violated (min={b_min_h}, end={b_end_h}, peak={b_peak_h})"
+        )
+    h_delta_b = _require_int(
+        b, "batch_heap_delta_from_boundary_bytes", bctx, exact=max(0, b_peak_h - b_start_h)
+    )
+    h_delta_m = _require_int(b, "batch_heap_delta_from_min_bytes", bctx, min_val=0)
+    min_causal_h_rise = max(0, b_peak_h - b_start_h, b_end_h - b_min_h)
+    if h_delta_m < min_causal_h_rise or h_delta_m > b_peak_h - b_min_h:
+        raise ValidationError(
+            f"{bctx}: batch_heap_delta_from_min_bytes ({h_delta_m}) outside causal "
+            f"bounds [{min_causal_h_rise}, {b_peak_h - b_min_h}]"
+        )
+    _require_int(
+        b, "batch_heap_excess_vs_planned_delta_from_boundary_bytes", bctx, exact=h_delta_b - p_delta
+    )
+    h_exc_m = _require_int(
+        b, "batch_heap_excess_vs_planned_delta_from_min_bytes", bctx, exact=h_delta_m - p_delta
+    )
+    h_cov_m = _require_bool(
+        b, "reserve_covers_batch_heap_excess_from_min", bctx, exact=(h_exc_m <= batch_reserve)
+    )
+    return b_end_h, b_peak_h, h_exc_m, h_cov_m
+
+
+def _validate_heap_batch_rss(bi, b, start_rss, p_delta, batch_reserve, bctx):
+    b_start_r = _require_int(b, "boundary_start_rss_kib", bctx, min_val=1)
+    b_min_r = _require_int(b, "batch_min_rss_sampled_kib", bctx, min_val=1)
+    b_peak_r = _require_int(b, "batch_peak_rss_kib", bctx, min_val=b_min_r)
+    b_end_r = _require_int(b, "pub_end_rss_kib", bctx, min_val=1)
+    if bi == 0 and b_start_r != start_rss:
+        raise ValidationError(
+            f"{bctx}: boundary_start_rss_kib ({b_start_r}) != start_rss_kib ({start_rss})"
+        )
+    if not (b_min_r <= b_start_r <= b_peak_r):
+        raise ValidationError(
+            f"{bctx}: RSS start ordering violated (min={b_min_r}, start={b_start_r}, peak={b_peak_r})"
+        )
+    if not (b_min_r <= b_end_r <= b_peak_r):
+        raise ValidationError(
+            f"{bctx}: RSS end ordering violated (min={b_min_r}, end={b_end_r}, peak={b_peak_r})"
+        )
+    b_hwm = _require_bool(b, "batch_rss_vm_hwm_backed", bctx)
+    _require_str(
+        b,
+        "batch_rss_from_boundary_measurement_kind",
+        bctx,
+        exact=(
+            "proc_status_vm_hwm_and_500us_observed"
+            if b_hwm
+            else "proc_status_500us_sampled_observed"
+        ),
+    )
+    _require_str(
+        b,
+        "batch_rss_from_min_measurement_kind",
+        bctx,
+        exact="proc_status_500us_sampled_observed",
+    )
+    r_delta_b = _require_int(
+        b, "batch_rss_delta_from_boundary_bytes", bctx, exact=max(0, b_peak_r - b_start_r) * 1024
+    )
+    r_delta_m = _require_int(b, "batch_rss_delta_from_min_observed_bytes", bctx, min_val=0)
+    if r_delta_m % 1024 != 0:
+        raise ValidationError(
+            f"{bctx}: batch_rss_delta_from_min_observed_bytes ({r_delta_m}) must be a multiple of 1024"
+        )
+    min_causal_r_rise = max(0, b_peak_r - b_start_r, b_end_r - b_min_r) * 1024
+    max_r_rise = (b_peak_r - b_min_r) * 1024
+    if r_delta_m < min_causal_r_rise or r_delta_m > max_r_rise:
+        raise ValidationError(
+            f"{bctx}: batch_rss_delta_from_min_observed_bytes ({r_delta_m}) outside "
+            f"causal bounds [{min_causal_r_rise}, {max_r_rise}]"
+        )
+    r_exc_b = _require_int(
+        b, "batch_rss_excess_vs_planned_delta_from_boundary_bytes", bctx, exact=r_delta_b - p_delta
+    )
+    r_exc_m = _require_int(
+        b,
+        "batch_rss_excess_vs_planned_delta_from_min_observed_bytes",
+        bctx,
+        exact=r_delta_m - p_delta,
+    )
+    _require_str(
+        b,
+        "batch_rss_from_boundary_observed_relation_to_reserve",
+        bctx,
+        exact=_expected_rss_relation(r_exc_b, batch_reserve),
+    )
+    _require_str(
+        b,
+        "batch_rss_from_min_observed_relation_to_reserve",
+        bctx,
+        exact=_expected_rss_relation(r_exc_m, batch_reserve),
+    )
+    _require_null(b, "reserve_covers_batch_rss_excess_from_boundary", bctx)
+    _require_null(b, "reserve_covers_batch_rss_excess_from_min", bctx)
+    return b_hwm, max(b_start_r, b_peak_r, b_end_r), r_exc_b, r_exc_m
+
+
+def _collect_heap_per_batch_observations(per_batch, cname, case_meta, cctx, *, schema):
+    recomp = {
+        "p_deltas": [],
+        "p_peaks": [],
+        "layers": [],
+        "trans": [],
+        "target_mems": [],
+        "witness_blocked": [],
+        "all_heap_exc": [],
+        "all_rss_b_exc": [],
+        "all_rss_m_exc": [],
+        "join_heap_exc": [],
+        "join_heap_cov": [],
+        "join_rss_b_exc": [],
+        "join_rss_m_exc": [],
+        "join_hwm": [],
+        "all_hwm": [],
+        "batch_heap_peaks": [],
+        "batch_rss_maxes": [],
+    }
+    prev_p_end = None
+    prev_pub_end_h = None
+    for bi, b in enumerate(per_batch):
+        bctx = f"{cctx}.per_batch_observations[{bi}]"
+        if not isinstance(b, dict):
+            raise ValidationError(f"{bctx}: per_batch_observations entry must be an object")
+        _require_int(b, "batch_index", bctx, exact=bi)
+        if schema != "current":
+            continue
+        is_join, prev_p_end, p_delta, p_peak, obs_layer, obs_trans, obs_target, wb = (
+            _validate_heap_batch_planned(
+                bi, b, cname, case_meta["step_counts"], case_meta["plan_start"], prev_p_end, bctx
+            )
+        )
+        prev_pub_end_h, b_peak_h, h_exc_m, h_cov_m = _validate_heap_batch_live_heap(
+            bi, b, case_meta["start_heap"], prev_pub_end_h, p_delta, case_meta["batch_reserve"], bctx
+        )
+        b_hwm, batch_rss_max, r_exc_b, r_exc_m = _validate_heap_batch_rss(
+            bi, b, case_meta["start_rss"], p_delta, case_meta["batch_reserve"], bctx
+        )
+        recomp["p_deltas"].append(p_delta)
+        recomp["p_peaks"].append(p_peak)
+        recomp["layers"].append(obs_layer)
+        recomp["trans"].append(obs_trans)
+        recomp["target_mems"].append(obs_target)
+        recomp["witness_blocked"].append(wb)
+        recomp["all_heap_exc"].append(h_exc_m)
+        recomp["all_rss_b_exc"].append(r_exc_b)
+        recomp["all_rss_m_exc"].append(r_exc_m)
+        recomp["all_hwm"].append(b_hwm)
+        recomp["batch_heap_peaks"].append(b_peak_h)
+        recomp["batch_rss_maxes"].append(batch_rss_max)
+        if is_join:
+            recomp["join_heap_exc"].append(h_exc_m)
+            recomp["join_heap_cov"].append(h_cov_m)
+            recomp["join_rss_b_exc"].append(r_exc_b)
+            recomp["join_rss_m_exc"].append(r_exc_m)
+            recomp["join_hwm"].append(b_hwm)
+    return recomp
+
+
+def _check_hwm_failure_monotonic(recomp_all_hwm, cctx):
+    seen_false = False
+    for bi, hwm_ok in enumerate(recomp_all_hwm):
+        if not hwm_ok:
+            seen_false = True
+        elif seen_false:
+            raise ValidationError(
+                f"{cctx}: batch[{bi}] batch_rss_vm_hwm_backed=True after earlier HWM reset failure"
+            )
+
+
+def _validate_heap_hwm_consistency(c, recomp_all_hwm, cctx):
+    hwm_backed = _require_bool(c, "rss_vm_hwm_window_backed", cctx)
+    reset_err = c.get("rss_vm_hwm_reset_error")
+    if reset_err is not None and (not isinstance(reset_err, str) or not reset_err.strip()):
+        raise ValidationError(
+            f"{cctx}: rss_vm_hwm_reset_error must be null or non-empty string, got {reset_err!r}"
+        )
+    if hwm_backed:
+        if reset_err is not None:
+            raise ValidationError(
+                f"{cctx}: rss_vm_hwm_window_backed=True conflicts with non-null rss_vm_hwm_reset_error"
+            )
+        if not all(recomp_all_hwm):
+            raise ValidationError(
+                f"{cctx}: rss_vm_hwm_window_backed=True conflicts with non-HWM-backed batch"
+            )
+    else:
+        if reset_err is None:
+            raise ValidationError(
+                f"{cctx}: rss_vm_hwm_window_backed=False requires non-empty rss_vm_hwm_reset_error"
+            )
+        _check_hwm_failure_monotonic(recomp_all_hwm, cctx)
+    expected_kind = (
+        "proc_status_vm_hwm_and_500us_observed"
+        if hwm_backed
+        else "proc_status_500us_sampled_observed"
+    )
+    _require_str(c, "activation_rss_measurement_kind", cctx, exact=expected_kind)
+    _require_str(c, "activation_rss_verdict_note", cctx, exact=RSS_VERDICT_NOTE)
+
+
+def _validate_heap_case_aggregates(c, case_meta, recomp, cctx):
+    for field, reported, values in (
+        ("max_planned_batch_delta_bytes", case_meta["max_plan_delta"], recomp["p_deltas"]),
+        ("max_planned_batch_peak_bytes", case_meta["max_plan_peak"], recomp["p_peaks"]),
+        ("max_layer_bytes_observed", case_meta["max_layer_obs"], recomp["layers"]),
+        ("max_transition_heads_observed", case_meta["max_trans_obs"], recomp["trans"]),
+        ("max_published_target_accounted_bytes", case_meta["max_pub_target"], recomp["target_mems"]),
+    ):
+        recomp_max = max(values)
+        if reported != recomp_max:
+            raise ValidationError(
+                f"{cctx}: {field} ({reported}) != recomputed per-batch max ({recomp_max})"
+            )
+    expected_pas = max(0, case_meta["max_plan_peak"] - case_meta["plan_start"])
+    if case_meta["plan_peak_above_start"] != expected_pas:
+        raise ValidationError(
+            f"{cctx}: plan_peak_above_activation_start_bytes ({case_meta['plan_peak_above_start']}) != "
+            f"max(0, max_plan_peak - plan_start) ({expected_pas})"
+        )
+    if case_meta["witness_any_blocked"] != any(recomp["witness_blocked"]):
+        raise ValidationError(
+            f"{cctx}: witness_false_blocked_any_pub disagrees with per-batch observations"
+        )
+    _require_int(c, "max_all_batch_heap_excess_from_min_bytes", cctx, exact=max(recomp["all_heap_exc"]))
+    _require_int(
+        c, "max_all_batch_rss_excess_from_boundary_bytes", cctx, exact=max(recomp["all_rss_b_exc"])
+    )
+    _require_int(
+        c, "max_all_batch_rss_excess_from_min_observed_bytes", cctx, exact=max(recomp["all_rss_m_exc"])
+    )
+
+
+def _validate_heap_joining_aggregates(c, case_meta, recomp, cctx):
+    if not case_meta["has_join"]:
+        _require_bool(c, "joining_batches_all_rss_hwm_backed", cctx, exact=False)
+        for null_key in (
+            "max_joining_batch_heap_excess_from_min_bytes",
+            "reserve_covers_joining_batch_heap_excess",
+            "max_joining_batch_rss_excess_from_boundary_bytes",
+            "max_joining_batch_rss_excess_from_min_observed_bytes",
+            "joining_batch_rss_from_boundary_observed_relation_to_reserve",
+            "joining_batch_rss_from_min_observed_relation_to_reserve",
+        ):
+            _require_null(c, null_key, cctx)
+        return
+
+    recomp_mj_heap = max(recomp["join_heap_exc"])
+    recomp_mj_rss_b = max(recomp["join_rss_b_exc"])
+    recomp_mj_rss_m = max(recomp["join_rss_m_exc"])
+    plan_reserve = case_meta["plan_reserve"]
+    _require_bool(c, "joining_batches_all_rss_hwm_backed", cctx, exact=all(recomp["join_hwm"]))
+    _require_int(c, "max_joining_batch_heap_excess_from_min_bytes", cctx, exact=recomp_mj_heap)
+    expected_join_cov = recomp_mj_heap <= plan_reserve
+    if expected_join_cov != all(recomp["join_heap_cov"]):
+        raise ValidationError(
+            f"{cctx}: per-batch joining reserve verdicts inconsistent with largest joining batch"
+        )
+    _require_bool(c, "reserve_covers_joining_batch_heap_excess", cctx, exact=expected_join_cov)
+    _require_int(
+        c, "max_joining_batch_rss_excess_from_boundary_bytes", cctx, exact=recomp_mj_rss_b
+    )
+    _require_int(
+        c, "max_joining_batch_rss_excess_from_min_observed_bytes", cctx, exact=recomp_mj_rss_m
+    )
+    _require_str(
+        c,
+        "joining_batch_rss_from_boundary_observed_relation_to_reserve",
+        cctx,
+        exact=_expected_rss_relation(recomp_mj_rss_b, plan_reserve),
+    )
+    _require_str(
+        c,
+        "joining_batch_rss_from_min_observed_relation_to_reserve",
+        cctx,
+        exact=_expected_rss_relation(recomp_mj_rss_m, plan_reserve),
+    )
+
+
+def _validate_heap_case_current(c, case_meta, recomp, cctx):
+    _require_str(c, "plan_source", cctx, exact="runtime_plan_object")
+    _require_str(c, "heap_measurement", cctx, exact="linearizable_allocator_exact_rust_live_bytes")
+    _require_int(c, "start_total_accounted_bytes", cctx, min_val=1)
+    _require_int(c, "end_total_accounted_bytes", cctx, min_val=1)
+    _require_int(c, "start_target_accounted_bytes", cctx, min_val=1)
+    _require_int(c, "end_target_accounted_bytes", cctx, exact=recomp["target_mems"][-1])
+
+    max_batch_heap_peak = max(recomp["batch_heap_peaks"])
+    if case_meta["peak_heap"] != max_batch_heap_peak:
+        raise ValidationError(
+            f"{cctx}: peak_live_heap_bytes ({case_meta['peak_heap']}) != max per-batch "
+            f"batch_peak_heap_bytes ({max_batch_heap_peak})"
+        )
+    max_batch_rss_peak = max(case_meta["start_rss"], max(recomp["batch_rss_maxes"]))
+    if case_meta["peak_rss"] < max_batch_rss_peak:
+        raise ValidationError(
+            f"{cctx}: peak_rss_kib ({case_meta['peak_rss']}) < max per-batch RSS ({max_batch_rss_peak})"
+        )
+
+    _validate_heap_hwm_consistency(c, recomp["all_hwm"], cctx)
+    _require_str(
+        c,
+        "activation_rss_observed_relation_to_reserve",
+        cctx,
+        exact=_expected_rss_relation(case_meta["excess_rss"], case_meta["plan_reserve"]),
+    )
+    _require_null(c, "reserve_covers_activation_rss_excess", cctx)
+    _require_null(c, "reserve_covers_joining_batch_rss_excess_from_boundary", cctx)
+    _require_null(c, "reserve_covers_joining_batch_rss_excess_from_min", cctx)
+    _validate_heap_case_aggregates(c, case_meta, recomp, cctx)
+    _validate_heap_joining_aggregates(c, case_meta, recomp, cctx)
+
+
+def _validate_heap_case(idx, c, ctx, *, schema):
+    if not isinstance(c, dict) or not isinstance(c.get("case"), str):
+        raise ValidationError(f"{ctx}: cases[{idx}] missing string 'case'")
+    cname = c["case"]
+    cctx = f"{ctx}:case[{cname}]"
+    case_meta = _validate_heap_case_header(c, cname, cctx, schema=schema)
+    per_batch = _require_list(c, "per_batch_observations", cctx)
+    if len(per_batch) != case_meta["batches"]:
+        raise ValidationError(
+            f"{cctx}: per_batch_observations len ({len(per_batch)}) != batches_count ({case_meta['batches']})"
+        )
+    recomp = _collect_heap_per_batch_observations(per_batch, cname, case_meta, cctx, schema=schema)
+    if schema == "current":
+        _validate_heap_case_current(c, case_meta, recomp, cctx)
+    else:
+        rss_cov = c.get("reserve_covers_activation_rss_excess")
+        if rss_cov is not None and not isinstance(rss_cov, bool):
+            raise ValidationError(
+                f"{cctx}: reserve_covers_activation_rss_excess must be bool or null, got {rss_cov!r}"
+            )
+    return cname
+
+
 def validate_heap_verify(path, *, schema="current", expected_arch=None):
     _check_schema(schema)
     _check_arch_arg(expected_arch)
     ctx = str(path)
-    text = Path(path).read_text()
+    text = _read_campaign_text_file(path, "heap_verify", ctx)
     _validate_libtest_header(text, "verify_layers_batches_and_reserve", ctx)
     obj = _extract_single_summary(
         text,
@@ -3443,511 +4501,94 @@ def validate_heap_verify(path, *, schema="current", expected_arch=None):
     )
     _check_machine_arch(obj, expected_arch, ctx)
     cases = _require_list(obj, "cases", ctx)
-    names = []
-    for idx, c in enumerate(cases):
-        if not isinstance(c, dict) or not isinstance(c.get("case"), str):
-            raise ValidationError(f"{ctx}: cases[{idx}] missing string 'case'")
-        cname = c["case"]
-        names.append(cname)
-        cctx = f"{ctx}:case[{cname}]"
-
-        budget_mib = _require_int(c, "budget_mib", cctx, min_val=24)
-        fixed_b = HEAP_FIXED_BUDGETS.get(cname)
-        if fixed_b is not None and budget_mib != fixed_b:
-            raise ValidationError(f"{cctx}: expected budget_mib={fixed_b}, got {budget_mib}")
-        expected_reserve = _expected_reserve_bytes(budget_mib)
-        batch_reserve = _require_int(c, "batch_reserve_bytes", cctx, exact=expected_reserve)
-        plan_reserve = _require_int(c, "plan_reserve_bytes", cctx, exact=expected_reserve)
-        _require_bool(c, "plan_all_at_once", cctx, exact=False)
-        plan_start = _require_int(c, "plan_start_bytes", cctx, min_val=1)
-        _require_int(c, "plan_steady_bytes", cctx, min_val=1)
-        max_plan_delta = _require_int(c, "max_planned_batch_delta_bytes", cctx, min_val=0)
-        max_plan_peak = _require_int(c, "max_planned_batch_peak_bytes", cctx, min_val=0)
-        plan_peak_above_start = _require_int(
-            c, "plan_peak_above_activation_start_bytes", cctx, min_val=0
-        )
-
-        batches = _require_int(c, "batches_count", cctx, min_val=2)
-        _require_int(c, "publications_observed", cctx, exact=batches)
-        step_counts = _require_int_samples(c, "batch_step_counts", batches, cctx, min_val=1)
-        has_join = _require_bool(c, "has_multi_step_joining_batch", cctx)
-        if has_join != any(n > 1 for n in step_counts):
-            raise ValidationError(
-                f"{cctx}: has_multi_step_joining_batch={has_join} disagrees with batch_step_counts={step_counts}"
-            )
-        divs = _require_list(c, "divergences", cctx)
-        if divs:
-            raise ValidationError(f"{cctx}: unexpected divergences: {divs!r}")
-        max_layer_obs = _require_int(c, "max_layer_bytes_observed", cctx, min_val=1)
-        max_trans_obs = _require_int(c, "max_transition_heads_observed", cctx, min_val=2)
-        max_pub_target = _require_int(c, "max_published_target_accounted_bytes", cctx, min_val=1)
-        witness_any_blocked = _require_bool(c, "witness_false_blocked_any_pub", cctx)
-        if witness_any_blocked:
-            raise ValidationError(f"{cctx}: witness_false_blocked_any_pub is True")
-
-        start_heap = _require_int(c, "start_live_heap_bytes", cctx)
-        peak_heap = _require_int(c, "peak_live_heap_bytes", cctx)
-        delta_heap = _require_int(c, "delta_live_heap_bytes", cctx, min_val=0)
-        excess_heap = _require_int(c, "excess_live_heap_vs_activation_plan_peak_bytes", cctx)
-        covers_heap = _require_bool(c, "reserve_covers_activation_live_heap_excess", cctx)
-        if schema == "current":
-            if peak_heap < start_heap:
-                raise ValidationError(
-                    f"{cctx}: peak_live_heap_bytes ({peak_heap}) < start_live_heap_bytes ({start_heap})"
-                )
-            if delta_heap != max(0, peak_heap - start_heap):
-                raise ValidationError(
-                    f"{cctx}: delta_live_heap_bytes ({delta_heap}) != max(0, peak - start)"
-                )
-            if excess_heap != delta_heap - plan_peak_above_start:
-                raise ValidationError(
-                    f"{cctx}: excess_live_heap ({excess_heap}) != delta_heap - plan_peak_above_start"
-                )
-            if covers_heap != (excess_heap <= plan_reserve):
-                raise ValidationError(
-                    f"{cctx}: reserve_covers_activation_live_heap_excess ({covers_heap}) inconsistent with excess={excess_heap} reserve={plan_reserve}"
-                )
-
-        start_rss = _require_int(c, "start_rss_kib", cctx, min_val=1)
-        peak_rss = _require_int(c, "peak_rss_kib", cctx, min_val=start_rss)
-        delta_rss = _require_int(c, "delta_rss_bytes", cctx, exact=(peak_rss - start_rss) * 1024)
-        excess_rss = _require_int(c, "excess_rss_vs_activation_plan_peak_bytes", cctx)
-        if excess_rss != delta_rss - plan_peak_above_start:
-            raise ValidationError(
-                f"{cctx}: excess_rss_vs_activation_plan_peak_bytes ({excess_rss}) != delta_rss - plan_peak_above_start"
-            )
-
-        per_batch = _require_list(c, "per_batch_observations", cctx)
-        if len(per_batch) != batches:
-            raise ValidationError(
-                f"{cctx}: per_batch_observations len ({len(per_batch)}) != batches_count ({batches})"
-            )
-
-        # Track per-batch observations to recompute and cross-check every case-level aggregate,
-        # boundary continuity, and activation-vs-batch reconciliation.
-        recomp_p_deltas = []
-        recomp_p_peaks = []
-        recomp_layers = []
-        recomp_trans = []
-        recomp_target_mems = []
-        recomp_witness_blocked = []
-        recomp_all_heap_exc = []
-        recomp_all_rss_b_exc = []
-        recomp_all_rss_m_exc = []
-        recomp_join_heap_exc = []
-        recomp_join_heap_cov = []
-        recomp_join_rss_b_exc = []
-        recomp_join_rss_m_exc = []
-        recomp_join_hwm = []
-        recomp_all_hwm = []
-        recomp_batch_heap_peaks = []
-        recomp_batch_rss_maxes = []
-        prev_p_end = None
-        prev_pub_end_h = None
-
-        for bi, b in enumerate(per_batch):
-            bctx = f"{cctx}.per_batch_observations[{bi}]"
-            if not isinstance(b, dict):
-                raise ValidationError(f"{bctx}: per_batch_observations entry must be an object")
-            _require_int(b, "batch_index", bctx, exact=bi)
-            if schema == "current":
-                steps = _require_int(b, "steps", bctx, exact=step_counts[bi])
-                is_join = _require_bool(b, "is_joining_batch", bctx, exact=(steps >= 2))
-                snames = _require_list(b, "step_names", bctx)
-                if len(snames) != steps or any(not isinstance(s, str) or not s for s in snames):
-                    raise ValidationError(f"{bctx}: step_names must have {steps} non-empty strings")
-                p_start = _require_int(b, "planned_start", bctx, min_val=0)
-                p_peak = _require_int(b, "planned_peak", bctx, min_val=p_start)
-                p_end = _require_int(b, "planned_end", bctx, min_val=0)
-                if p_end > p_peak:
-                    raise ValidationError(
-                        f"{bctx}: planned_end ({p_end}) exceeds planned_peak ({p_peak})"
-                    )
-                if bi == 0:
-                    if p_start > plan_start:
-                        raise ValidationError(
-                            f"{bctx}: planned_start ({p_start}) exceeds plan_start_bytes ({plan_start})"
-                        )
-                elif p_start > prev_p_end:
-                    raise ValidationError(
-                        f"{bctx}: planned_start ({p_start}) exceeds prior batch planned_end ({prev_p_end})"
-                    )
-                prev_p_end = p_end
-                p_delta = _require_int(b, "planned_batch_delta", bctx, exact=p_peak - p_start)
-                _require_int(
-                    b,
-                    "planned_peak_above_activation_start",
-                    bctx,
-                    exact=max(0, p_peak - plan_start),
-                )
-                p_rev_peak = _require_opt_int(b, "planned_revert_peak", bctx, min_val=0)
-                if p_rev_peak is not None and p_rev_peak < U64_MAX and p_rev_peak < p_end:
-                    raise ValidationError(
-                        f"{bctx}: finite planned_revert_peak ({p_rev_peak}) < planned_end ({p_end})"
-                    )
-                obs_acc = _require_int(b, "obs_total_accounted_bytes", bctx, min_val=0)
-                _require_int(
-                    b,
-                    "obs_total_accounted_minus_planned_end",
-                    bctx,
-                    exact=obs_acc - p_end,
-                )
-                obs_target = _require_int(b, "obs_target_bundle_bytes", bctx, min_val=0)
-                obs_layer = _require_int(b, "obs_layer_bytes", bctx, min_val=0)
-                obs_trans = _require_int(b, "obs_transition_heads", bctx, min_val=0)
-                wb = _require_bool(b, "witness_blocked", bctx)
-                if cname.startswith("hagezi_") and wb:
-                    raise ValidationError(f"{bctx}: hagezi case has witness_blocked=True")
-                b_start_h = _require_int(b, "boundary_start_heap_bytes", bctx)
-                b_min_h = _require_int(b, "batch_min_heap_bytes", bctx)
-                b_peak_h = _require_int(b, "batch_peak_heap_bytes", bctx)
-                b_end_h = _require_int(b, "pub_end_heap_bytes", bctx)
-                if bi == 0:
-                    if b_start_h != start_heap:
-                        raise ValidationError(
-                            f"{bctx}: boundary_start_heap_bytes ({b_start_h}) != "
-                            f"start_live_heap_bytes ({start_heap})"
-                        )
-                elif b_start_h != prev_pub_end_h:
-                    raise ValidationError(
-                        f"{bctx}: boundary_start_heap_bytes ({b_start_h}) != "
-                        f"prior batch pub_end_heap_bytes ({prev_pub_end_h})"
-                    )
-                prev_pub_end_h = b_end_h
-                if not (b_min_h <= b_start_h <= b_peak_h):
-                    raise ValidationError(
-                        f"{bctx}: heap start ordering violated "
-                        f"(min={b_min_h}, start={b_start_h}, peak={b_peak_h})"
-                    )
-                if not (b_min_h <= b_end_h <= b_peak_h):
-                    raise ValidationError(
-                        f"{bctx}: heap end ordering violated "
-                        f"(min={b_min_h}, end={b_end_h}, peak={b_peak_h})"
-                    )
-                h_delta_b = _require_int(
-                    b,
-                    "batch_heap_delta_from_boundary_bytes",
-                    bctx,
-                    exact=max(0, b_peak_h - b_start_h),
-                )
-                h_delta_m = _require_int(b, "batch_heap_delta_from_min_bytes", bctx, min_val=0)
-                min_causal_h_rise = max(0, b_peak_h - b_start_h, b_end_h - b_min_h)
-                if h_delta_m < min_causal_h_rise or h_delta_m > b_peak_h - b_min_h:
-                    raise ValidationError(
-                        f"{bctx}: batch_heap_delta_from_min_bytes ({h_delta_m}) outside causal "
-                        f"bounds [{min_causal_h_rise}, {b_peak_h - b_min_h}]"
-                    )
-                _require_int(
-                    b,
-                    "batch_heap_excess_vs_planned_delta_from_boundary_bytes",
-                    bctx,
-                    exact=h_delta_b - p_delta,
-                )
-                h_exc_m = _require_int(
-                    b,
-                    "batch_heap_excess_vs_planned_delta_from_min_bytes",
-                    bctx,
-                    exact=h_delta_m - p_delta,
-                )
-                h_cov_m = _require_bool(
-                    b,
-                    "reserve_covers_batch_heap_excess_from_min",
-                    bctx,
-                    exact=(h_exc_m <= batch_reserve),
-                )
-                b_start_r = _require_int(b, "boundary_start_rss_kib", bctx, min_val=1)
-                b_min_r = _require_int(b, "batch_min_rss_sampled_kib", bctx, min_val=1)
-                b_peak_r = _require_int(b, "batch_peak_rss_kib", bctx, min_val=b_min_r)
-                b_end_r = _require_int(b, "pub_end_rss_kib", bctx, min_val=1)
-                if bi == 0 and b_start_r != start_rss:
-                    raise ValidationError(
-                        f"{bctx}: boundary_start_rss_kib ({b_start_r}) != start_rss_kib ({start_rss})"
-                    )
-                if not (b_min_r <= b_start_r <= b_peak_r):
-                    raise ValidationError(
-                        f"{bctx}: RSS start ordering violated "
-                        f"(min={b_min_r}, start={b_start_r}, peak={b_peak_r})"
-                    )
-                if not (b_min_r <= b_end_r <= b_peak_r):
-                    raise ValidationError(
-                        f"{bctx}: RSS end ordering violated "
-                        f"(min={b_min_r}, end={b_end_r}, peak={b_peak_r})"
-                    )
-                b_hwm = _require_bool(b, "batch_rss_vm_hwm_backed", bctx)
-                _require_str(
-                    b,
-                    "batch_rss_from_boundary_measurement_kind",
-                    bctx,
-                    exact=(
-                        "proc_status_vm_hwm_and_500us_observed"
-                        if b_hwm
-                        else "proc_status_500us_sampled_observed"
-                    ),
-                )
-                _require_str(
-                    b,
-                    "batch_rss_from_min_measurement_kind",
-                    bctx,
-                    exact="proc_status_500us_sampled_observed",
-                )
-                r_delta_b = _require_int(
-                    b,
-                    "batch_rss_delta_from_boundary_bytes",
-                    bctx,
-                    exact=max(0, b_peak_r - b_start_r) * 1024,
-                )
-                r_delta_m = _require_int(b, "batch_rss_delta_from_min_observed_bytes", bctx, min_val=0)
-                if r_delta_m % 1024 != 0:
-                    raise ValidationError(
-                        f"{bctx}: batch_rss_delta_from_min_observed_bytes ({r_delta_m}) must be a multiple of 1024"
-                    )
-                min_causal_r_rise = max(0, b_peak_r - b_start_r, b_end_r - b_min_r) * 1024
-                max_r_rise = (b_peak_r - b_min_r) * 1024
-                if r_delta_m < min_causal_r_rise or r_delta_m > max_r_rise:
-                    raise ValidationError(
-                        f"{bctx}: batch_rss_delta_from_min_observed_bytes ({r_delta_m}) outside "
-                        f"causal bounds [{min_causal_r_rise}, {max_r_rise}]"
-                    )
-                r_exc_b = _require_int(
-                    b,
-                    "batch_rss_excess_vs_planned_delta_from_boundary_bytes",
-                    bctx,
-                    exact=r_delta_b - p_delta,
-                )
-                r_exc_m = _require_int(
-                    b,
-                    "batch_rss_excess_vs_planned_delta_from_min_observed_bytes",
-                    bctx,
-                    exact=r_delta_m - p_delta,
-                )
-                _require_str(
-                    b,
-                    "batch_rss_from_boundary_observed_relation_to_reserve",
-                    bctx,
-                    exact=_expected_rss_relation(r_exc_b, batch_reserve),
-                )
-                _require_str(
-                    b,
-                    "batch_rss_from_min_observed_relation_to_reserve",
-                    bctx,
-                    exact=_expected_rss_relation(r_exc_m, batch_reserve),
-                )
-                _require_null(b, "reserve_covers_batch_rss_excess_from_boundary", bctx)
-                _require_null(b, "reserve_covers_batch_rss_excess_from_min", bctx)
-
-                recomp_p_deltas.append(p_delta)
-                recomp_p_peaks.append(p_peak)
-                recomp_layers.append(obs_layer)
-                recomp_trans.append(obs_trans)
-                recomp_target_mems.append(obs_target)
-                recomp_witness_blocked.append(wb)
-                recomp_all_heap_exc.append(h_exc_m)
-                recomp_all_rss_b_exc.append(r_exc_b)
-                recomp_all_rss_m_exc.append(r_exc_m)
-                recomp_all_hwm.append(b_hwm)
-                recomp_batch_heap_peaks.append(b_peak_h)
-                recomp_batch_rss_maxes.append(max(b_start_r, b_peak_r, b_end_r))
-                if is_join:
-                    recomp_join_heap_exc.append(h_exc_m)
-                    recomp_join_heap_cov.append(h_cov_m)
-                    recomp_join_rss_b_exc.append(r_exc_b)
-                    recomp_join_rss_m_exc.append(r_exc_m)
-                    recomp_join_hwm.append(b_hwm)
-
-        if schema == "current":
-            _require_str(c, "plan_source", cctx, exact="runtime_plan_object")
-            _require_str(
-                c, "heap_measurement", cctx, exact="linearizable_allocator_exact_rust_live_bytes"
-            )
-            _require_int(c, "start_total_accounted_bytes", cctx, min_val=1)
-            _require_int(c, "end_total_accounted_bytes", cctx, min_val=1)
-            _require_int(c, "start_target_accounted_bytes", cctx, min_val=1)
-            _require_int(c, "end_target_accounted_bytes", cctx, exact=recomp_target_mems[-1])
-
-            # Reconcile activation-wide peaks against the continuous per-batch timeline (covering
-            # leading work in batch 0 through the final commit batch with zero gaps).
-            max_batch_heap_peak = max(recomp_batch_heap_peaks)
-            if peak_heap != max_batch_heap_peak:
-                raise ValidationError(
-                    f"{cctx}: peak_live_heap_bytes ({peak_heap}) != max per-batch "
-                    f"batch_peak_heap_bytes ({max_batch_heap_peak})"
-                )
-            max_batch_rss_peak = max(start_rss, max(recomp_batch_rss_maxes))
-            if peak_rss < max_batch_rss_peak:
-                raise ValidationError(
-                    f"{cctx}: peak_rss_kib ({peak_rss}) < max per-batch RSS ({max_batch_rss_peak})"
-                )
-
-            hwm_backed = _require_bool(c, "rss_vm_hwm_window_backed", cctx)
-            reset_err = c.get("rss_vm_hwm_reset_error")
-            if reset_err is not None and (not isinstance(reset_err, str) or not reset_err.strip()):
-                raise ValidationError(
-                    f"{cctx}: rss_vm_hwm_reset_error must be null or non-empty string, got {reset_err!r}"
-                )
-            if hwm_backed:
-                if reset_err is not None:
-                    raise ValidationError(
-                        f"{cctx}: rss_vm_hwm_window_backed=True conflicts with non-null rss_vm_hwm_reset_error"
-                    )
-                if not all(recomp_all_hwm):
-                    raise ValidationError(
-                        f"{cctx}: rss_vm_hwm_window_backed=True conflicts with non-HWM-backed batch"
-                    )
-            else:
-                if reset_err is None:
-                    raise ValidationError(
-                        f"{cctx}: rss_vm_hwm_window_backed=False requires non-empty rss_vm_hwm_reset_error"
-                    )
-                seen_false = False
-                for bi, hwm_ok in enumerate(recomp_all_hwm):
-                    if not hwm_ok:
-                        seen_false = True
-                    elif seen_false:
-                        raise ValidationError(
-                            f"{cctx}: batch[{bi}] batch_rss_vm_hwm_backed=True after earlier HWM reset failure"
-                        )
-            expected_kind = (
-                "proc_status_vm_hwm_and_500us_observed"
-                if hwm_backed
-                else "proc_status_500us_sampled_observed"
-            )
-            _require_str(c, "activation_rss_measurement_kind", cctx, exact=expected_kind)
-            _require_str(c, "activation_rss_verdict_note", cctx, exact=RSS_VERDICT_NOTE)
-            _require_str(
-                c,
-                "activation_rss_observed_relation_to_reserve",
-                cctx,
-                exact=_expected_rss_relation(excess_rss, plan_reserve),
-            )
-            # Sampled `/proc` RSS MUST NEVER emit a definitive `true` or `false` coverage verdict.
-            _require_null(c, "reserve_covers_activation_rss_excess", cctx)
-            _require_null(c, "reserve_covers_joining_batch_rss_excess_from_boundary", cctx)
-            _require_null(c, "reserve_covers_joining_batch_rss_excess_from_min", cctx)
-
-            # Cross-check ALL case-level aggregates recomputed directly from `per_batch_observations`.
-            if max_plan_delta != max(recomp_p_deltas):
-                raise ValidationError(
-                    f"{cctx}: max_planned_batch_delta_bytes ({max_plan_delta}) != "
-                    f"recomputed per-batch max ({max(recomp_p_deltas)})"
-                )
-            if max_plan_peak != max(recomp_p_peaks):
-                raise ValidationError(
-                    f"{cctx}: max_planned_batch_peak_bytes ({max_plan_peak}) != "
-                    f"recomputed per-batch max ({max(recomp_p_peaks)})"
-                )
-            if plan_peak_above_start != max(0, max_plan_peak - plan_start):
-                raise ValidationError(
-                    f"{cctx}: plan_peak_above_activation_start_bytes ({plan_peak_above_start}) != "
-                    f"max(0, max_plan_peak - plan_start) ({max(0, max_plan_peak - plan_start)})"
-                )
-            if max_layer_obs != max(recomp_layers):
-                raise ValidationError(
-                    f"{cctx}: max_layer_bytes_observed ({max_layer_obs}) != "
-                    f"recomputed per-batch max ({max(recomp_layers)})"
-                )
-            if max_trans_obs != max(recomp_trans):
-                raise ValidationError(
-                    f"{cctx}: max_transition_heads_observed ({max_trans_obs}) != "
-                    f"recomputed per-batch max ({max(recomp_trans)})"
-                )
-            if max_pub_target != max(recomp_target_mems):
-                raise ValidationError(
-                    f"{cctx}: max_published_target_accounted_bytes ({max_pub_target}) != "
-                    f"recomputed per-batch max ({max(recomp_target_mems)})"
-                )
-            if witness_any_blocked != any(recomp_witness_blocked):
-                raise ValidationError(
-                    f"{cctx}: witness_false_blocked_any_pub disagrees with per-batch observations"
-                )
-
-            _require_int(
-                c,
-                "max_all_batch_heap_excess_from_min_bytes",
-                cctx,
-                exact=max(recomp_all_heap_exc),
-            )
-            _require_int(
-                c,
-                "max_all_batch_rss_excess_from_boundary_bytes",
-                cctx,
-                exact=max(recomp_all_rss_b_exc),
-            )
-            _require_int(
-                c,
-                "max_all_batch_rss_excess_from_min_observed_bytes",
-                cctx,
-                exact=max(recomp_all_rss_m_exc),
-            )
-            if has_join:
-                recomp_mj_heap = max(recomp_join_heap_exc)
-                recomp_mj_rss_b = max(recomp_join_rss_b_exc)
-                recomp_mj_rss_m = max(recomp_join_rss_m_exc)
-                _require_bool(
-                    c, "joining_batches_all_rss_hwm_backed", cctx, exact=all(recomp_join_hwm)
-                )
-                _require_int(
-                    c,
-                    "max_joining_batch_heap_excess_from_min_bytes",
-                    cctx,
-                    exact=recomp_mj_heap,
-                )
-                expected_join_cov = recomp_mj_heap <= plan_reserve
-                if expected_join_cov != all(recomp_join_heap_cov):
-                    raise ValidationError(
-                        f"{cctx}: per-batch joining reserve verdicts inconsistent with largest joining batch"
-                    )
-                _require_bool(
-                    c,
-                    "reserve_covers_joining_batch_heap_excess",
-                    cctx,
-                    exact=expected_join_cov,
-                )
-                _require_int(
-                    c,
-                    "max_joining_batch_rss_excess_from_boundary_bytes",
-                    cctx,
-                    exact=recomp_mj_rss_b,
-                )
-                _require_int(
-                    c,
-                    "max_joining_batch_rss_excess_from_min_observed_bytes",
-                    cctx,
-                    exact=recomp_mj_rss_m,
-                )
-                _require_str(
-                    c,
-                    "joining_batch_rss_from_boundary_observed_relation_to_reserve",
-                    cctx,
-                    exact=_expected_rss_relation(recomp_mj_rss_b, plan_reserve),
-                )
-                _require_str(
-                    c,
-                    "joining_batch_rss_from_min_observed_relation_to_reserve",
-                    cctx,
-                    exact=_expected_rss_relation(recomp_mj_rss_m, plan_reserve),
-                )
-            else:
-                _require_bool(c, "joining_batches_all_rss_hwm_backed", cctx, exact=False)
-                _require_null(c, "max_joining_batch_heap_excess_from_min_bytes", cctx)
-                _require_null(c, "reserve_covers_joining_batch_heap_excess", cctx)
-                _require_null(c, "max_joining_batch_rss_excess_from_boundary_bytes", cctx)
-                _require_null(c, "max_joining_batch_rss_excess_from_min_observed_bytes", cctx)
-                _require_null(c, "joining_batch_rss_from_boundary_observed_relation_to_reserve", cctx)
-                _require_null(c, "joining_batch_rss_from_min_observed_relation_to_reserve", cctx)
-        else:
-            rss_cov = c.get("reserve_covers_activation_rss_excess")
-            if rss_cov is not None and not isinstance(rss_cov, bool):
-                raise ValidationError(
-                    f"{cctx}: reserve_covers_activation_rss_excess must be bool or null, got {rss_cov!r}"
-                )
+    names = [_validate_heap_case(idx, c, ctx, schema=schema) for idx, c in enumerate(cases)]
     _check_exact_keys(names, HEAP_VERIFY_CASES, f"{ctx}.cases")
+
+
+def _validate_revert_case_spec(c, cname, cctx):
+    if cname in REVERT_CASE_SPECS:
+        exp_bundle, exp_mode, exp_budget = REVERT_CASE_SPECS[cname]
+        _require_str(c, "bundle", cctx, exact=exp_bundle)
+        _require_str(c, "mode", cctx, exact=exp_mode)
+        budget_mib = _require_int(c, "budget_mib", cctx, min_val=24)
+        if exp_budget is not None and budget_mib != exp_budget:
+            raise ValidationError(f"{cctx}: expected budget_mib={exp_budget}, got {budget_mib}")
+        return budget_mib
+    return _require_int(c, "budget_mib", cctx, min_val=24)
+
+
+def _validate_revert_planned_batches_field(c, cctx, *, schema):
+    pb = c.get("planned_batches")
+    if isinstance(pb, list):
+        if len(pb) < 2:
+            raise ValidationError(f"{cctx}: planned_batches has fewer than 2 batches")
+        if "fail_batch_index" in c or schema == "current":
+            fbi = _require_int(c, "fail_batch_index", cctx, min_val=0)
+            if fbi >= len(pb):
+                raise ValidationError(
+                    f"{cctx}: fail_batch_index ({fbi}) out of range for {len(pb)} batches"
+                )
+        return pb
+    if schema == "legacy-archive" and _is_int(pb):
+        if pb < 2:
+            raise ValidationError(f"{cctx}: planned_batches must be >= 2, got {pb}")
+        return pb
+    raise ValidationError(f"{cctx}: missing or invalid 'planned_batches' list")
+
+
+def _validate_revert_case_current(c, pb, budget_mib, plan_start, fwd, rev, cctx):
+    _require_str(c, "plan_source", cctx, exact="runtime_plan_object")
+    _require_int(c, "plan_reserve_bytes", cctx, exact=_expected_reserve_bytes(budget_mib))
+    _require_int(c, "tuned_fail_batch_index", cctx, min_val=0)
+    _require_int(c, "fail_shard_num", cctx, min_val=0)
+    _require_int(c, "old_companion_heads_checked", cctx, min_val=1)
+    _require_int(c, "failed_blob_404_gets", cctx, min_val=1)
+    _require_int(c, "target_new_blobs_200_distinct", cctx, min_val=0)
+    _require_int(c, "target_new_blobs_200_total_gets", cctx, min_val=0)
+    pubs = _require_int(c, "publications_observed", cctx, exact=fwd + rev)
+    ex_ran = _require_list(c, "executed_ran", cctx)
+    if len(ex_ran) != pubs:
+        raise ValidationError(
+            f"{cctx}: executed_ran len ({len(ex_ran)}) != publications_observed ({pubs})"
+        )
+    for bi, steps in enumerate(ex_ran):
+        if not isinstance(steps, list) or not steps or any(
+            not isinstance(s, str) or not s for s in steps
+        ):
+            raise ValidationError(f"{cctx}: executed_ran[{bi}] must be non-empty list of strings")
+    recomp_rev = sum(1 for steps in ex_ran if any(s.startswith("revert ") for s in steps))
+    recomp_fwd = len(ex_ran) - recomp_rev
+    if recomp_fwd != fwd or recomp_rev != rev:
+        raise ValidationError(
+            f"{cctx}: executed_ran forward/revert split ({recomp_fwd}/{recomp_rev}) != "
+            f"reported ({fwd}/{rev})"
+        )
+    _validate_planned_batches(pb, plan_start, len(pb), cctx, require_live_fields=False)
+
+
+def _validate_revert_case(idx, c, ctx, *, schema):
+    if not isinstance(c, dict) or not isinstance(c.get("case"), str):
+        raise ValidationError(f"{ctx}: cases[{idx}] missing string 'case'")
+    cname = c["case"]
+    cctx = f"{ctx}:case[{cname}]"
+    budget_mib = _validate_revert_case_spec(c, cname, cctx)
+    plan_start = _require_int(c, "plan_start_bytes", cctx, min_val=1)
+    fwd = _require_int(c, "forward_batches_published", cctx, min_val=2)
+    rev = _require_int(c, "revert_batches_published", cctx, min_val=1)
+    _require_int(c, "unconditional_old_object_fetches", cctx, exact=0)
+    _require_int(c, "reverts_completed", cctx, min_val=1)
+    _require_num(c, "reverting_ms", cctx, min_val=0)
+    pb = _validate_revert_planned_batches_field(c, cctx, schema=schema)
+    if schema == "current":
+        _validate_revert_case_current(c, pb, budget_mib, plan_start, fwd, rev, cctx)
+    return cname
 
 
 def validate_revert_verify(path, *, schema="current", expected_arch=None):
     _check_schema(schema)
     _check_arch_arg(expected_arch)
     ctx = str(path)
-    text = Path(path).read_text()
+    text = _read_campaign_text_file(path, "revert_verify", ctx)
     _validate_libtest_header(text, "verify_revert_publications", ctx)
     obj = _extract_single_summary(
         text,
@@ -3958,74 +4599,149 @@ def validate_revert_verify(path, *, schema="current", expected_arch=None):
     )
     _check_machine_arch(obj, expected_arch, ctx)
     cases = _require_list(obj, "cases", ctx)
-    names = []
-    for idx, c in enumerate(cases):
-        if not isinstance(c, dict) or not isinstance(c.get("case"), str):
-            raise ValidationError(f"{ctx}: cases[{idx}] missing string 'case'")
-        cname = c["case"]
-        names.append(cname)
-        cctx = f"{ctx}:case[{cname}]"
-        if cname in REVERT_CASE_SPECS:
-            exp_bundle, exp_mode, exp_budget = REVERT_CASE_SPECS[cname]
-            _require_str(c, "bundle", cctx, exact=exp_bundle)
-            _require_str(c, "mode", cctx, exact=exp_mode)
-            budget_mib = _require_int(c, "budget_mib", cctx, min_val=24)
-            if exp_budget is not None and budget_mib != exp_budget:
-                raise ValidationError(f"{cctx}: expected budget_mib={exp_budget}, got {budget_mib}")
-        else:
-            budget_mib = _require_int(c, "budget_mib", cctx, min_val=24)
-
-        plan_start = _require_int(c, "plan_start_bytes", cctx, min_val=1)
-        fwd = _require_int(c, "forward_batches_published", cctx, min_val=2)
-        rev = _require_int(c, "revert_batches_published", cctx, min_val=1)
-        _require_int(c, "unconditional_old_object_fetches", cctx, exact=0)
-        _require_int(c, "reverts_completed", cctx, min_val=1)
-        _require_num(c, "reverting_ms", cctx, min_val=0)
-        pb = c.get("planned_batches")
-        if isinstance(pb, list):
-            if len(pb) < 2:
-                raise ValidationError(f"{cctx}: planned_batches has fewer than 2 batches")
-            if "fail_batch_index" in c or schema == "current":
-                fbi = _require_int(c, "fail_batch_index", cctx, min_val=0)
-                if fbi >= len(pb):
-                    raise ValidationError(
-                        f"{cctx}: fail_batch_index ({fbi}) out of range for {len(pb)} batches"
-                    )
-        elif schema == "legacy-archive" and _is_int(pb):
-            if pb < 2:
-                raise ValidationError(f"{cctx}: planned_batches must be >= 2, got {pb}")
-        else:
-            raise ValidationError(f"{cctx}: missing or invalid 'planned_batches' list")
-
-        if schema == "current":
-            _require_str(c, "plan_source", cctx, exact="runtime_plan_object")
-            _require_int(c, "plan_reserve_bytes", cctx, exact=_expected_reserve_bytes(budget_mib))
-            _require_int(c, "tuned_fail_batch_index", cctx, min_val=0)
-            _require_int(c, "fail_shard_num", cctx, min_val=0)
-            _require_int(c, "old_companion_heads_checked", cctx, min_val=1)
-            _require_int(c, "failed_blob_404_gets", cctx, min_val=1)
-            _require_int(c, "target_new_blobs_200_distinct", cctx, min_val=0)
-            _require_int(c, "target_new_blobs_200_total_gets", cctx, min_val=0)
-            pubs = _require_int(c, "publications_observed", cctx, exact=fwd + rev)
-            ex_ran = _require_list(c, "executed_ran", cctx)
-            if len(ex_ran) != pubs:
-                raise ValidationError(
-                    f"{cctx}: executed_ran len ({len(ex_ran)}) != publications_observed ({pubs})"
-                )
-            for bi, steps in enumerate(ex_ran):
-                if not isinstance(steps, list) or not steps or any(
-                    not isinstance(s, str) or not s for s in steps
-                ):
-                    raise ValidationError(f"{cctx}: executed_ran[{bi}] must be non-empty list of strings")
-            recomp_rev = sum(1 for steps in ex_ran if any(s.startswith("revert ") for s in steps))
-            recomp_fwd = len(ex_ran) - recomp_rev
-            if recomp_fwd != fwd or recomp_rev != rev:
-                raise ValidationError(
-                    f"{cctx}: executed_ran forward/revert split ({recomp_fwd}/{recomp_rev}) != "
-                    f"reported ({fwd}/{rev})"
-                )
-            _validate_planned_batches(pb, plan_start, len(pb), cctx, require_live_fields=False)
+    names = [_validate_revert_case(idx, c, ctx, schema=schema) for idx, c in enumerate(cases)]
     _check_exact_keys(names, REVERT_CASES, f"{ctx}.cases")
+
+
+def _live_delta_multi_matches(delta_multi, dm_mode):
+    if dm_mode is None:
+        return True
+    return delta_multi == 0 if dm_mode == "zero" else delta_multi >= 1
+
+
+def _validate_live_variant_invariants(
+    row,
+    variant,
+    budget_mib,
+    comp_count,
+    layered_expected,
+    delta_multi,
+    delta_tight_mib,
+    base_tight_mib,
+    rctx,
+):
+    """Verify per-variant budget, companion, and layered-mode invariants via spec table."""
+    specs = {
+        "no_update_384": (384, False, False, "zero", None, None),
+        "delta_fast_384": (384, False, False, None, True, 1),
+        "no_update_tight": (delta_tight_mib, True, False, "zero", None, None),
+        "delta_layered_tight": (delta_tight_mib, True, True, "pos", False, 2),
+        "base_layered_tight": (base_tight_mib, True, True, "pos", False, 2),
+        "no_update_128_companions": (128, True, False, "zero", None, None),
+        "delta_layered_128_companions": (128, True, True, "pos", False, 2),
+        "no_update_384_companions": (384, True, False, "zero", None, None),
+        "delta_layered_384_companions": (384, True, True, "pos", False, 2),
+    }
+    spec = specs.get(variant)
+    if spec is None:
+        return None
+    exp_budget, req_comp, exp_layered, dm_mode, exp_all_at_once, min_batches = spec
+    comp_ok = (comp_count >= 1) if req_comp else (comp_count == 0)
+    if (
+        budget_mib != exp_budget
+        or not comp_ok
+        or layered_expected != exp_layered
+        or not _live_delta_multi_matches(delta_multi, dm_mode)
+    ):
+        dm_desc = {None: "", "zero": ", delta_multi=0", "pos": ", delta_multi>=1"}[dm_mode]
+        comp_desc = ">=1" if req_comp else "=0"
+        raise ValidationError(
+            f"{rctx}: {variant} requires budget={exp_budget}, companion_count{comp_desc}, "
+            f"layered_expected={exp_layered}{dm_desc}"
+        )
+    if exp_all_at_once is not None:
+        _require_bool(row, "plan_all_at_once", rctx, exact=exp_all_at_once)
+    return min_batches
+
+
+def _validate_live_row_current_update(row, min_batches, delta_rss_bytes, reserve_bytes, rctx):
+    plan_start = _require_int(row, "plan_start_bytes", rctx, min_val=1)
+    _require_int(row, "plan_steady_bytes", rctx, min_val=1)
+    plan_batches_count = _require_int(row, "plan_batches_count", rctx, min_val=min_batches)
+    step_counts = _require_int_samples(
+        row, "plan_batch_step_counts", plan_batches_count, rctx, min_val=1
+    )
+    _require_bool(
+        row, "has_multi_step_joining_batch", rctx, exact=any(c > 1 for c in step_counts)
+    )
+    max_plan_delta = _require_int(row, "max_planned_batch_delta_bytes", rctx, min_val=0)
+    max_plan_peak = _require_int(row, "max_planned_batch_peak_bytes", rctx, min_val=plan_start)
+    plan_peak_above_start = _require_int(
+        row, "plan_peak_above_activation_start_bytes", rctx, min_val=0
+    )
+    _validate_planned_batches(
+        row.get("planned_batches"),
+        plan_start,
+        plan_batches_count,
+        rctx,
+        require_live_fields=True,
+        step_counts=step_counts,
+        max_delta=max_plan_delta,
+        max_peak=max_plan_peak,
+        plan_peak_above_start=plan_peak_above_start,
+    )
+    excess = _require_int(
+        row,
+        "excess_rss_vs_activation_plan_peak_bytes",
+        rctx,
+        exact=delta_rss_bytes - plan_peak_above_start,
+    )
+    _require_str(
+        row,
+        "rss_observed_relation_to_reserve",
+        rctx,
+        exact=_expected_rss_relation(excess, reserve_bytes),
+    )
+
+
+def _validate_live_row_current(row, variant, min_batches, delta_rss_bytes, reserve_bytes, rctx):
+    pos = _require_int(row, "position", rctx, min_val=0)
+    if pos >= len(LIVE_VARIANTS):
+        raise ValidationError(f"{rctx}: position={pos} out of range 0..{len(LIVE_VARIANTS) - 1}")
+    _require_int(row, "initial_rss_kib", rctx, min_val=1)
+    status_after = _require_dict(row, "status_after", rctx)
+    _require_dict(status_after, "activations", f"{rctx}.status_after")
+    _require_str(row, "window_cpu_clock", rctx, exact="clock_getcpuclockid")
+    _require_num(row, "window_sched_cpu_ms", rctx, gt_zero=True)
+    _require_str(row, "rss_measurement_kind", rctx, exact="proc_status_1ms_sampled_observed")
+    _require_str(row, "rss_verdict_note", rctx, exact=RSS_VERDICT_NOTE)
+    _require_null(row, "reserve_covers_activation_rss_excess", rctx)
+
+    if variant in LIVE_UPDATE_VARIANTS:
+        _validate_live_row_current_update(row, min_batches, delta_rss_bytes, reserve_bytes, rctx)
+    elif variant in LIVE_CONTROL_VARIANTS:
+        for null_key in (
+            "plan_start_bytes",
+            "plan_steady_bytes",
+            "plan_all_at_once",
+            "plan_batches_count",
+            "plan_batch_step_counts",
+            "has_multi_step_joining_batch",
+            "max_planned_batch_delta_bytes",
+            "max_planned_batch_peak_bytes",
+            "plan_peak_above_activation_start_bytes",
+            "planned_batches",
+            "excess_rss_vs_activation_plan_peak_bytes",
+            "rss_observed_relation_to_reserve",
+        ):
+            _require_null(row, null_key, rctx)
+
+
+def _validate_live_row_legacy(row, variant, min_batches, rctx):
+    sched = row.get("window_sched_cpu_ms")
+    if sched is not None and (not _is_num(sched) or sched < 0):
+        raise ValidationError(f"{rctx}: invalid window_sched_cpu_ms={sched!r}")
+    if variant in LIVE_UPDATE_VARIANTS:
+        _require_int(row, "plan_batches_count", rctx, min_val=min_batches)
+        cov = row.get("reserve_covers_activation_rss_excess")
+        if cov is not None and not isinstance(cov, bool):
+            raise ValidationError(
+                f"{rctx}: update variant reserve_covers_activation_rss_excess must be bool or null"
+            )
+        _require_int(row, "excess_rss_vs_activation_plan_peak_bytes", rctx)
+    elif variant in LIVE_CONTROL_VARIANTS:
+        _require_null(row, "reserve_covers_activation_rss_excess", rctx)
+        _require_null(row, "plan_all_at_once", rctx)
 
 
 def _validate_live_row(
@@ -4048,70 +4764,24 @@ def _validate_live_row(
     rctx = f"{context}[{variant} rep={rep}]"
 
     budget_mib = _require_int(row, "bundle_budget_mib", rctx, min_val=24)
-    expected_reserve = _expected_reserve_bytes(budget_mib)
-    reserve_bytes = _require_int(row, "batch_reserve_bytes", rctx, exact=expected_reserve)
+    reserve_bytes = _require_int(
+        row, "batch_reserve_bytes", rctx, exact=_expected_reserve_bytes(budget_mib)
+    )
     comp_count = _require_int(row, "companion_count", rctx, min_val=0)
     _require_int(row, "b1_steady_ram_bytes", rctx, min_val=1)
     layered_expected = _require_bool(row, "layered_expected", rctx)
     delta_multi = _require_int(row, "delta_multi_batches_status", rctx, min_val=0)
-
-    min_batches = None
-    # Per-variant budget, companion, and layered-mode invariants.
-    if variant == "no_update_384":
-        if budget_mib != 384 or comp_count != 0 or layered_expected or delta_multi != 0:
-            raise ValidationError(
-                f"{rctx}: no_update_384 requires budget=384, companion_count=0, layered_expected=False, delta_multi=0"
-            )
-    elif variant == "delta_fast_384":
-        if budget_mib != 384 or comp_count != 0 or layered_expected:
-            raise ValidationError(
-                f"{rctx}: delta_fast_384 requires budget=384, companion_count=0, layered_expected=False"
-            )
-        _require_bool(row, "plan_all_at_once", rctx, exact=True)
-        min_batches = 1
-    elif variant == "no_update_tight":
-        if budget_mib != delta_tight_mib or comp_count < 1 or layered_expected or delta_multi != 0:
-            raise ValidationError(
-                f"{rctx}: no_update_tight requires budget={delta_tight_mib}, companion_count>=1, layered_expected=False, delta_multi=0"
-            )
-    elif variant == "delta_layered_tight":
-        if budget_mib != delta_tight_mib or comp_count < 1 or not layered_expected or delta_multi < 1:
-            raise ValidationError(
-                f"{rctx}: delta_layered_tight requires budget={delta_tight_mib}, companion_count>=1, layered_expected=True, delta_multi>=1"
-            )
-        _require_bool(row, "plan_all_at_once", rctx, exact=False)
-        min_batches = 2
-    elif variant == "base_layered_tight":
-        if budget_mib != base_tight_mib or comp_count < 1 or not layered_expected or delta_multi < 1:
-            raise ValidationError(
-                f"{rctx}: base_layered_tight requires budget={base_tight_mib}, companion_count>=1, layered_expected=True, delta_multi>=1"
-            )
-        _require_bool(row, "plan_all_at_once", rctx, exact=False)
-        min_batches = 2
-    elif variant == "no_update_128_companions":
-        if budget_mib != 128 or comp_count < 1 or layered_expected or delta_multi != 0:
-            raise ValidationError(
-                f"{rctx}: no_update_128_companions requires budget=128, companion_count>=1, layered_expected=False, delta_multi=0"
-            )
-    elif variant == "delta_layered_128_companions":
-        if budget_mib != 128 or comp_count < 1 or not layered_expected or delta_multi < 1:
-            raise ValidationError(
-                f"{rctx}: delta_layered_128_companions requires budget=128, companion_count>=1, layered_expected=True, delta_multi>=1"
-            )
-        _require_bool(row, "plan_all_at_once", rctx, exact=False)
-        min_batches = 2
-    elif variant == "no_update_384_companions":
-        if budget_mib != 384 or comp_count < 1 or layered_expected or delta_multi != 0:
-            raise ValidationError(
-                f"{rctx}: no_update_384_companions requires budget=384, companion_count>=1, layered_expected=False, delta_multi=0"
-            )
-    elif variant == "delta_layered_384_companions":
-        if budget_mib != 384 or comp_count < 1 or not layered_expected or delta_multi < 1:
-            raise ValidationError(
-                f"{rctx}: delta_layered_384_companions requires budget=384, companion_count>=1, layered_expected=True, delta_multi>=1"
-            )
-        _require_bool(row, "plan_all_at_once", rctx, exact=False)
-        min_batches = 2
+    min_batches = _validate_live_variant_invariants(
+        row,
+        variant,
+        budget_mib,
+        comp_count,
+        layered_expected,
+        delta_multi,
+        delta_tight_mib,
+        base_tight_mib,
+        rctx,
+    )
 
     start_rss = _require_int(row, "activation_start_rss_kib", rctx, min_val=1)
     peak_rss = _require_int(row, "peak_rss_kib", rctx, min_val=start_rss)
@@ -4119,7 +4789,6 @@ def _validate_live_row(
     delta_rss_bytes = _require_int(row, "delta_rss_bytes", rctx, exact=delta_rss_kib * 1024)
     _require_num(row, "update_ms", rctx, gt_zero=True)
     _require_int(row, "window_samples", rctx, min_val=1)
-    # `window_p99_us` is directly consumed by summarise.py and must be finite >= 0 (never null).
     _require_num(row, "window_p99_us", rctx, min_val=0)
     _require_num(row, "all_dns_p99_us", rctx, min_val=0)
     _require_num(row, "sender_lag_p99_us", rctx, min_val=0)
@@ -4130,92 +4799,9 @@ def _validate_live_row(
     _require_num(row, "steal_cpu_cores", rctx, min_val=0)
 
     if schema == "current":
-        pos = _require_int(row, "position", rctx, min_val=0)
-        if pos >= len(LIVE_VARIANTS):
-            raise ValidationError(f"{rctx}: position={pos} out of range 0..{len(LIVE_VARIANTS) - 1}")
-        _require_int(row, "initial_rss_kib", rctx, min_val=1)
-        status_after = _require_dict(row, "status_after", rctx)
-        _require_dict(status_after, "activations", f"{rctx}.status_after")
-        _require_str(row, "window_cpu_clock", rctx, exact="clock_getcpuclockid")
-        _require_num(row, "window_sched_cpu_ms", rctx, gt_zero=True)
-        _require_str(row, "rss_measurement_kind", rctx, exact="proc_status_1ms_sampled_observed")
-        _require_str(row, "rss_verdict_note", rctx, exact=RSS_VERDICT_NOTE)
-        # 1 ms `/proc/<pid>/status` polling MUST NOT emit a definitive `true` or `false` verdict.
-        _require_null(row, "reserve_covers_activation_rss_excess", rctx)
-
-        if variant in LIVE_UPDATE_VARIANTS:
-            plan_start = _require_int(row, "plan_start_bytes", rctx, min_val=1)
-            _require_int(row, "plan_steady_bytes", rctx, min_val=1)
-            plan_batches_count = _require_int(row, "plan_batches_count", rctx, min_val=min_batches)
-            step_counts = _require_int_samples(
-                row, "plan_batch_step_counts", plan_batches_count, rctx, min_val=1
-            )
-            _require_bool(
-                row,
-                "has_multi_step_joining_batch",
-                rctx,
-                exact=any(c > 1 for c in step_counts),
-            )
-            max_plan_delta = _require_int(row, "max_planned_batch_delta_bytes", rctx, min_val=0)
-            max_plan_peak = _require_int(row, "max_planned_batch_peak_bytes", rctx, min_val=plan_start)
-            plan_peak_above_start = _require_int(
-                row, "plan_peak_above_activation_start_bytes", rctx, min_val=0
-            )
-            _validate_planned_batches(
-                row.get("planned_batches"),
-                plan_start,
-                plan_batches_count,
-                rctx,
-                require_live_fields=True,
-                step_counts=step_counts,
-                max_delta=max_plan_delta,
-                max_peak=max_plan_peak,
-                plan_peak_above_start=plan_peak_above_start,
-            )
-            excess = _require_int(
-                row,
-                "excess_rss_vs_activation_plan_peak_bytes",
-                rctx,
-                exact=delta_rss_bytes - plan_peak_above_start,
-            )
-            _require_str(
-                row,
-                "rss_observed_relation_to_reserve",
-                rctx,
-                exact=_expected_rss_relation(excess, reserve_bytes),
-            )
-        elif variant in LIVE_CONTROL_VARIANTS:
-            for null_key in (
-                "plan_start_bytes",
-                "plan_steady_bytes",
-                "plan_all_at_once",
-                "plan_batches_count",
-                "plan_batch_step_counts",
-                "has_multi_step_joining_batch",
-                "max_planned_batch_delta_bytes",
-                "max_planned_batch_peak_bytes",
-                "plan_peak_above_activation_start_bytes",
-                "planned_batches",
-                "excess_rss_vs_activation_plan_peak_bytes",
-                "rss_observed_relation_to_reserve",
-            ):
-                _require_null(row, null_key, rctx)
+        _validate_live_row_current(row, variant, min_batches, delta_rss_bytes, reserve_bytes, rctx)
     else:
-        if variant in LIVE_UPDATE_VARIANTS:
-            _require_int(row, "plan_batches_count", rctx, min_val=min_batches)
-        sched = row.get("window_sched_cpu_ms")
-        if sched is not None and (not _is_num(sched) or sched < 0):
-            raise ValidationError(f"{rctx}: invalid window_sched_cpu_ms={sched!r}")
-        cov = row.get("reserve_covers_activation_rss_excess")
-        if variant in LIVE_UPDATE_VARIANTS:
-            if cov is not None and not isinstance(cov, bool):
-                raise ValidationError(
-                    f"{rctx}: update variant reserve_covers_activation_rss_excess must be bool or null"
-                )
-            _require_int(row, "excess_rss_vs_activation_plan_peak_bytes", rctx)
-        elif variant in LIVE_CONTROL_VARIANTS:
-            _require_null(row, "reserve_covers_activation_rss_excess", rctx)
-            _require_null(row, "plan_all_at_once", rctx)
+        _validate_live_row_legacy(row, variant, min_batches, rctx)
     return (variant, rep)
 
 
@@ -4231,7 +4817,7 @@ def validate_live_window(
     _check_arch_arg(expected_arch)
     _check_edge_sha_arg(expected_edge_sha256)
     ctx = str(path)
-    text = Path(path).read_text()
+    text = _read_campaign_text_file(path, "live_window", ctx)
     _validate_libtest_header(text, "live_window", ctx)
     stream_rows = _extract_tagged_objects(text, "live_window", "LIVE_ROW", ctx)
     summary = _extract_single_summary(
@@ -4275,8 +4861,6 @@ def validate_live_window(
     _check_exact_keys(summary_pairs, expected_pairs, f"{ctx}.LIVE_SUMMARY.rows")
     _check_stream_equals_summary(stream_rows, summary_rows, "LIVE_ROW", "LIVE_SUMMARY.rows", ctx)
 
-    # Cross-row consistency: every repeat of a variant has the same budget & companion_count,
-    # and paired control/update variants share identical companion_count & budget.
     by_variant = {}
     for r in summary_rows:
         by_variant.setdefault(r["variant"], []).append(r)
@@ -4302,18 +4886,66 @@ def validate_live_window(
             )
 
 
-def _validate_overrides_revert_case(c, expected_repeats, cctx, *, schema):
-    cname = c["case"]
-    if cname in REVERT_CASE_SPECS:
-        exp_bundle, exp_mode, exp_budget = REVERT_CASE_SPECS[cname]
-        _require_str(c, "bundle", cctx, exact=exp_bundle)
-        _require_str(c, "mode", cctx, exact=exp_mode)
-        budget_mib = _require_int(c, "budget_mib", cctx, min_val=24)
-        if exp_budget is not None and budget_mib != exp_budget:
-            raise ValidationError(f"{cctx}: expected budget_mib={exp_budget}, got {budget_mib}")
-    else:
-        budget_mib = _require_int(c, "budget_mib", cctx, min_val=24)
+def _validate_overrides_revert_case_current(
+    c, batches, plan_start, max_plan_peak, max_rev_peak, expected_repeats, cctx
+):
+    _require_int(c, "old_companion_heads_checked", cctx, min_val=1)
+    _require_int(c, "unconditional_old_object_fetches_during_revert", cctx, exact=0)
+    _require_int_samples(c, "failed_blob_404_gets", expected_repeats, cctx, min_val=1)
+    _require_int_samples(c, "target_new_blobs_200_distinct", expected_repeats, cctx, min_val=1)
+    _require_int_samples(c, "target_new_blobs_200_total_gets", expected_repeats, cctx, min_val=1)
+    exp_prior = _require_int(c, "prior_batch_new_blobs_expected", cctx, min_val=1)
+    _require_int_samples(
+        c,
+        "prior_batch_new_blobs_200_fetched",
+        expected_repeats,
+        cctx,
+        min_val=exp_prior,
+        exact=exp_prior,
+    )
+    step_counts = _require_int_samples(c, "batch_step_counts", batches, cctx, min_val=1)
+    _require_bool(
+        c, "has_multi_step_joining_batch", cctx, exact=any(n > 1 for n in step_counts)
+    )
+    max_plan_delta = _require_int(c, "max_planned_batch_delta_bytes", cctx, min_val=0)
+    plan_peak_above_start = _require_int(
+        c, "plan_peak_above_activation_start_bytes", cctx, min_val=0
+    )
+    _validate_planned_batches(
+        c.get("planned_batches"),
+        plan_start,
+        batches,
+        cctx,
+        require_live_fields=True,
+        step_counts=step_counts,
+        max_delta=max_plan_delta,
+        max_peak=max_plan_peak,
+        plan_peak_above_start=plan_peak_above_start,
+        max_revert_peak=max_rev_peak,
+        check_max_revert_peak=True,
+    )
+    fbi = _require_int(c, "fail_batch_index", cctx, min_val=0)
+    if fbi >= batches:
+        raise ValidationError(
+            f"{cctx}: fail_batch_index ({fbi}) out of range for {batches} batches"
+        )
 
+
+def _validate_overrides_revert_case_legacy(c, expected_repeats, cctx):
+    if "unconditional_old_object_fetches_during_revert" not in c:
+        return
+    old_f = c["unconditional_old_object_fetches_during_revert"]
+    if isinstance(old_f, list):
+        if len(old_f) != expected_repeats or any(x != 0 for x in old_f):
+            raise ValidationError(
+                f"{cctx}: expected {expected_repeats} zero old-object fetch counts, got {old_f!r}"
+            )
+    elif not _is_int(old_f) or old_f != 0:
+        raise ValidationError(f"{cctx}: expected 0 old-object fetches, got {old_f!r}")
+
+
+def _validate_overrides_revert_case(c, expected_repeats, cctx, *, schema):
+    budget_mib = _validate_revert_case_spec(c, c["case"], cctx)
     batches = _require_int(c, "batches_count", cctx, min_val=2)
     plan_start = _require_int(c, "plan_start_bytes", cctx, min_val=1)
     _require_int(c, "plan_reserve_bytes", cctx, exact=_expected_reserve_bytes(budget_mib))
@@ -4327,59 +4959,11 @@ def _validate_overrides_revert_case(c, expected_repeats, cctx, *, schema):
     _require_str(c, "store_cache_state", cctx)
 
     if schema == "current":
-        _require_int(c, "old_companion_heads_checked", cctx, min_val=1)
-        _require_int(c, "unconditional_old_object_fetches_during_revert", cctx, exact=0)
-        _require_int_samples(c, "failed_blob_404_gets", expected_repeats, cctx, min_val=1)
-        _require_int_samples(c, "target_new_blobs_200_distinct", expected_repeats, cctx, min_val=1)
-        _require_int_samples(c, "target_new_blobs_200_total_gets", expected_repeats, cctx, min_val=1)
-        exp_prior = _require_int(c, "prior_batch_new_blobs_expected", cctx, min_val=1)
-        _require_int_samples(
-            c,
-            "prior_batch_new_blobs_200_fetched",
-            expected_repeats,
-            cctx,
-            min_val=exp_prior,
-            exact=exp_prior,
+        _validate_overrides_revert_case_current(
+            c, batches, plan_start, max_plan_peak, max_rev_peak, expected_repeats, cctx
         )
-        step_counts = _require_int_samples(c, "batch_step_counts", batches, cctx, min_val=1)
-        _require_bool(
-            c,
-            "has_multi_step_joining_batch",
-            cctx,
-            exact=any(n > 1 for n in step_counts),
-        )
-        max_plan_delta = _require_int(c, "max_planned_batch_delta_bytes", cctx, min_val=0)
-        plan_peak_above_start = _require_int(
-            c, "plan_peak_above_activation_start_bytes", cctx, min_val=0
-        )
-        _validate_planned_batches(
-            c.get("planned_batches"),
-            plan_start,
-            batches,
-            cctx,
-            require_live_fields=True,
-            step_counts=step_counts,
-            max_delta=max_plan_delta,
-            max_peak=max_plan_peak,
-            plan_peak_above_start=plan_peak_above_start,
-            max_revert_peak=max_rev_peak,
-            check_max_revert_peak=True,
-        )
-        fbi = _require_int(c, "fail_batch_index", cctx, min_val=0)
-        if fbi >= batches:
-            raise ValidationError(
-                f"{cctx}: fail_batch_index ({fbi}) out of range for {batches} batches"
-            )
     else:
-        if "unconditional_old_object_fetches_during_revert" in c:
-            old_f = c["unconditional_old_object_fetches_during_revert"]
-            if isinstance(old_f, list):
-                if len(old_f) != expected_repeats or any(x != 0 for x in old_f):
-                    raise ValidationError(
-                        f"{cctx}: expected {expected_repeats} zero old-object fetch counts, got {old_f!r}"
-                    )
-            elif not _is_int(old_f) or old_f != 0:
-                raise ValidationError(f"{cctx}: expected 0 old-object fetches, got {old_f!r}")
+        _validate_overrides_revert_case_legacy(c, expected_repeats, cctx)
 
 
 def validate_overrides_revert(
@@ -4394,7 +4978,7 @@ def validate_overrides_revert(
     _check_arch_arg(expected_arch)
     _check_edge_sha_arg(expected_edge_sha256)
     ctx = str(path)
-    text = Path(path).read_text()
+    text = _read_campaign_text_file(path, "overrides_revert", ctx)
     _validate_libtest_header(text, "overrides_batches_and_revert", ctx)
     stream_cases = _extract_tagged_objects(
         text, "overrides_batches_and_revert", "OVERRIDES_REVERT_CASE", ctx
@@ -4437,7 +5021,7 @@ def validate_activations_counts(
     _check_arch_arg(expected_arch)
     _check_edge_sha_arg(expected_edge_sha256)
     ctx = str(path)
-    text = Path(path).read_text()
+    text = _read_campaign_text_file(path, "activations_counts", ctx)
     _validate_libtest_header(text, "activations_counts_campaign", ctx)
     obj = _extract_single_summary(
         text,
@@ -4465,6 +5049,20 @@ def validate_activations_counts(
         _require_int(f_rev, "completed", f"{ctx}.injected_fault_boot.reverts", min_val=1)
 
 
+def _validate_crate_features_entry(crate_name, feats, ctx):
+    if not isinstance(crate_name, str) or not MACHINE_CRATE_OR_FEAT_RE.match(crate_name):
+        raise ValidationError(f"{ctx}: invalid value for 'edge_prod_features'")
+    if not isinstance(feats, list):
+        raise ValidationError(f"{ctx}: invalid value for 'edge_prod_features'")
+    for feat in feats:
+        if (
+            not isinstance(feat, str)
+            or not MACHINE_CRATE_OR_FEAT_RE.match(feat)
+            or "testkit" in feat.lower()
+        ):
+            raise ValidationError(f"{ctx}: invalid value for 'edge_prod_features'")
+
+
 def _validate_edge_prod_features_value(val, ctx):
     s = val.strip()
     if s in ("default_none_verified_no_testkit", "default_none_verified_no_testkit_by_sha256"):
@@ -4480,56 +5078,33 @@ def _validate_edge_prod_features_value(val, ctx):
     if not isinstance(obj, dict) or not obj:
         raise ValidationError(f"{ctx}: invalid value for 'edge_prod_features'")
     for crate_name, feats in obj.items():
-        if not isinstance(crate_name, str) or not MACHINE_CRATE_OR_FEAT_RE.match(crate_name):
-            raise ValidationError(f"{ctx}: invalid value for 'edge_prod_features'")
-        if not isinstance(feats, list):
-            raise ValidationError(f"{ctx}: invalid value for 'edge_prod_features'")
-        for feat in feats:
-            if (
-                not isinstance(feat, str)
-                or not MACHINE_CRATE_OR_FEAT_RE.match(feat)
-                or "testkit" in feat.lower()
-            ):
-                raise ValidationError(f"{ctx}: invalid value for 'edge_prod_features'")
+        _validate_crate_features_entry(crate_name, feats, ctx)
 
 
 def _validate_machine_kv_value(key, raw_val, expected_arch, ctx):
     val = raw_val.strip()
-    if key == "date_utc":
-        if not MACHINE_DATE_UTC_RE.match(val):
-            raise ValidationError(f"{ctx}: invalid value for 'date_utc'")
-    elif key == "product_sha":
-        if not MACHINE_PRODUCT_SHA_RE.match(val):
-            raise ValidationError(f"{ctx}: invalid value for 'product_sha'")
-    elif key == "uname":
+    if key == "uname":
         _check_uname_arch(val, expected_arch, f"{ctx}:uname")
         if not MACHINE_UNAME_RE.match(val):
             raise ValidationError(f"{ctx}: invalid value for 'uname'")
-    elif key == "rustc":
-        if not MACHINE_RUSTC_RE.match(val):
-            raise ValidationError(f"{ctx}: invalid value for 'rustc'")
-    elif key == "edge_prod_sha256":
+        return
+    if key == "edge_prod_sha256":
         if not HEX64_RE.match(val):
             raise ValidationError(
                 f"{ctx}: edge_prod_sha256 must be a 64-character lowercase hex digest"
             )
-    elif key == "edge_prod_features":
+        return
+    if key == "edge_prod_features":
         _validate_edge_prod_features_value(val, ctx)
-    elif key == "nproc":
-        if not MACHINE_POS_INT_RE.match(val):
-            raise ValidationError(f"{ctx}: invalid value for 'nproc'")
-    elif key == "cgroup_cpu_max":
-        if not MACHINE_CGROUP_CPU_MAX_RE.match(val):
-            raise ValidationError(f"{ctx}: invalid value for 'cgroup_cpu_max'")
-    elif key == "cgroup_memory_max":
-        if not MACHINE_CGROUP_MEM_MAX_RE.match(val):
-            raise ValidationError(f"{ctx}: invalid value for 'cgroup_memory_max'")
-    elif key == "cpu0_governor":
-        if not MACHINE_CPU_GOV_RE.match(val):
-            raise ValidationError(f"{ctx}: invalid value for 'cpu0_governor'")
-    elif key == "cpu0_freq_khz":
-        if not MACHINE_CPU_FREQ_RE.match(val):
-            raise ValidationError(f"{ctx}: invalid value for 'cpu0_freq_khz'")
+        return
+    pat = MACHINE_KV_PATTERNS.get(key)
+    if pat is not None and not pat.match(val):
+        raise ValidationError(f"{ctx}: invalid value for '{key}'")
+
+
+def _validate_machine_cpu_text_value(label, val, count, pattern, ctx):
+    if count > 4 or ":" in val or not pattern.match(val) or UUID_SUBSTR_RE.search(val):
+        raise ValidationError(f"{ctx}: invalid value for '{label}' in machine.txt")
 
 
 def _validate_machine_cpu_colon_line(line, expected_arch, colon_counts, ctx):
@@ -4540,89 +5115,66 @@ def _validate_machine_cpu_colon_line(line, expected_arch, colon_counts, ctx):
     val = m.group(2).strip()
     if not val:
         raise ValidationError(f"{ctx}: empty value for '{label}' in machine.txt")
-    colon_counts[label] = colon_counts.get(label, 0) + 1
+    count = colon_counts.get(label, 0) + 1
+    colon_counts[label] = count
     if label == "Architecture":
-        if colon_counts[label] > 1 or val != expected_arch:
+        if count > 1 or val != expected_arch:
             raise ValidationError(f"{ctx}: invalid value for 'Architecture' in machine.txt")
     elif label == "CPU(s)":
-        if colon_counts[label] > 1 or not MACHINE_POS_INT_RE.match(val):
+        if count > 1 or not MACHINE_POS_INT_RE.match(val):
             raise ValidationError(f"{ctx}: invalid value for 'CPU(s)' in machine.txt")
     elif label == "Vendor ID":
-        if (
-            colon_counts[label] > 4
-            or ":" in val
-            or not MACHINE_CPU_VENDOR_VAL_RE.match(val)
-            or UUID_SUBSTR_RE.search(val)
-        ):
-            raise ValidationError(f"{ctx}: invalid value for 'Vendor ID' in machine.txt")
-    else:  # Model name, model name, Model
-        if (
-            colon_counts[label] > 4
-            or ":" in val
-            or not MACHINE_CPU_MODEL_VAL_RE.match(val)
-            or UUID_SUBSTR_RE.search(val)
-        ):
-            raise ValidationError(f"{ctx}: invalid value for '{label}' in machine.txt")
+        _validate_machine_cpu_text_value(label, val, count, MACHINE_CPU_VENDOR_VAL_RE, ctx)
+    else:
+        _validate_machine_cpu_text_value(label, val, count, MACHINE_CPU_MODEL_VAL_RE, ctx)
     return True
 
 
-def validate_machine_txt(
-    path,
-    runner,
-    *,
-    schema="current",
-    expected_block_dev=None,
-    expected_edge_sha256=None,
-):
-    _check_schema(schema)
-    if runner not in RUNNER_EXPECTED_ARCH:
-        raise ValidationError(f"unknown runner kind: {runner!r}")
-    _check_edge_sha_arg(expected_edge_sha256)
-    ctx = Path(path).name
-    if expected_block_dev is not None:
-        if schema == "current":
-            _check_physical_whole_disk_name(expected_block_dev, ctx)
-        else:
-            _check_block_dev_name(expected_block_dev, ctx)
-    text = _read_text_safe(Path(path), "file", ctx)
-    if not text.strip():
-        raise ValidationError(f"{ctx}: empty machine.txt")
-    expected_arch = RUNNER_EXPECTED_ARCH[runner]
+def _parse_machine_storage_kv_key(k, k_stripped, kv, runner, schema, ctx):
+    if k != k_stripped:
+        raise ValidationError(f"{ctx}: malformed storage field name")
+    if k in kv:
+        raise ValidationError(f"{ctx}: duplicate storage field")
+    if schema != "current":
+        return
+    if runner != "unifi-arm64":
+        raise ValidationError(f"{ctx}: unexpected storage metadata field for runner {runner!r}")
+    if k not in PUBLIC_STORAGE_KEYS:
+        raise ValidationError(f"{ctx}: disallowed storage metadata field")
 
+
+def _parse_machine_kv_line(line, kv, runner, expected_arch, schema, ctx):
+    k, v = line.split("=", 1)
+    k_stripped = k.strip()
+    if k_stripped.startswith("storage_"):
+        _parse_machine_storage_kv_key(k, k_stripped, kv, runner, schema, ctx)
+    elif schema == "current":
+        if k != k_stripped or k not in ALLOWED_MACHINE_KV_KEYS:
+            raise ValidationError(f"{ctx}: disallowed metadata field in machine.txt")
+        if k in kv:
+            kind_lbl = "required" if k in PUBLIC_MACHINE_COMMON_KEYS else "metadata"
+            raise ValidationError(f"{ctx}: duplicate {kind_lbl} field '{k}'")
+        _validate_machine_kv_value(k, v, expected_arch, ctx)
+    kv.setdefault(k, []).append(v)
+
+
+def _parse_machine_txt_lines(text, runner, expected_arch, schema, ctx):
     kv = {}
     colon_counts = {}
     for line in text.splitlines():
         if not line.strip():
             continue
         if "=" in line:
-            k, v = line.split("=", 1)
-            k_stripped = k.strip()
-            if k_stripped.startswith("storage_"):
-                if k != k_stripped:
-                    raise ValidationError(f"{ctx}: malformed storage field name")
-                if k in kv:
-                    raise ValidationError(f"{ctx}: duplicate storage field")
-                if schema == "current":
-                    if runner != "unifi-arm64":
-                        raise ValidationError(
-                            f"{ctx}: unexpected storage metadata field for runner {runner!r}"
-                        )
-                    if k not in PUBLIC_STORAGE_KEYS:
-                        raise ValidationError(f"{ctx}: disallowed storage metadata field")
-            elif schema == "current":
-                if k != k_stripped or k not in ALLOWED_MACHINE_KV_KEYS:
-                    raise ValidationError(f"{ctx}: disallowed metadata field in machine.txt")
-                if k in kv:
-                    kind_lbl = "required" if k in PUBLIC_MACHINE_COMMON_KEYS else "metadata"
-                    raise ValidationError(f"{ctx}: duplicate {kind_lbl} field '{k}'")
-                _validate_machine_kv_value(k, v, expected_arch, ctx)
-            kv.setdefault(k, []).append(v)
+            _parse_machine_kv_line(line, kv, runner, expected_arch, schema, ctx)
         elif schema == "current":
             if _validate_machine_cpu_colon_line(line, expected_arch, colon_counts, ctx):
                 continue
             if not (ALLOWED_FREE_HEADER_RE.match(line) or ALLOWED_FREE_MEM_RE.match(line)):
                 raise ValidationError(f"{ctx}: disallowed metadata line in machine.txt")
+    return kv
 
+
+def _check_machine_required_keys(kv, runner, schema, ctx):
     required_keys = ["date_utc", "product_sha", "uname", "edge_prod_sha256", "edge_prod_features"]
     if runner == "unifi-arm64":
         required_keys.append("storage_block_dev")
@@ -4644,96 +5196,146 @@ def validate_machine_txt(
         raw_vals = kv.get(key, [])
         if schema == "current" and len(raw_vals) > 1:
             raise ValidationError(f"{ctx}: duplicate required field '{key}'")
-        vals = [v for v in raw_vals if v.strip()]
-        if not vals:
+        if not [v for v in raw_vals if v.strip()]:
             raise ValidationError(f"{ctx}: missing non-empty '{key}=' line")
 
+
+def _first_non_empty_kv(kv, key):
+    vals = kv.get(key)
+    if vals and vals[0].strip():
+        return vals[0].strip()
+    return None
+
+
+def _parse_machine_storage_lbs(kv, ctx):
+    lbs_raw = kv["storage_logical_block_size"][0].strip()
+    try:
+        logical_block_size = int(lbs_raw)
+    except ValueError as exc:
+        raise ValidationError(f"{ctx}: storage_logical_block_size must be integer") from exc
+    if not _is_valid_logical_block_size(logical_block_size):
+        raise ValidationError(
+            f"{ctx}: storage_logical_block_size must be a power of two >= {SECTOR_BYTES}, "
+            f"got {logical_block_size}"
+        )
+    return logical_block_size
+
+
+def _validate_machine_storage_section(kv, expected_block_dev, schema, ctx):
+    raw_dev = kv["storage_block_dev"][0].strip()
+    if not raw_dev.startswith(DEV_PREFIX):
+        raise ValidationError(f"{ctx}: storage_block_dev must start with '/dev/'")
+    parsed_block_dev = _check_block_dev_name(raw_dev[len(DEV_PREFIX):], f"{ctx}:storage_block_dev")
+    if schema == "current":
+        _check_physical_whole_disk_name(parsed_block_dev, f"{ctx}:storage_block_dev")
+    if expected_block_dev is not None and parsed_block_dev != expected_block_dev:
+        raise ValidationError(
+            f"{ctx}: storage_block_dev does not match expected '/dev/{expected_block_dev}'"
+        )
+    if schema != "current":
+        return parsed_block_dev, None
+
+    if "storage_size_gib" in kv:
+        size_raw = kv["storage_size_gib"][0].strip()
+        if size_raw != "unknown" and not STORAGE_SIZE_GIB_RE.match(size_raw):
+            raise ValidationError(f"{ctx}: invalid storage_size_gib")
+    logical_block_size = _parse_machine_storage_lbs(kv, ctx)
+    _validate_offline_storage_lineage(
+        kv["storage_mount_source"][0].strip(),
+        kv["storage_mount_fstype"][0].strip(),
+        parsed_block_dev,
+        _first_non_empty_kv(kv, "storage_mount_resolved"),
+        _first_non_empty_kv(kv, "storage_block_lineage"),
+        ctx,
+        fs_members=_first_non_empty_kv(kv, "storage_fs_members"),
+        mount_source_kind=_first_non_empty_kv(kv, "storage_mount_source_kind"),
+        fs_evidence=_first_non_empty_kv(kv, "storage_fs_evidence"),
+        block_bus=kv["storage_block_bus"][0].strip(),
+        block_controller=kv["storage_block_controller"][0].strip(),
+    )
+    return parsed_block_dev, logical_block_size
+
+
+def _check_machine_edge_sha(edge_sha, expected_edge_sha256, schema, ctx):
+    if schema != "current":
+        return
+    if not HEX64_RE.match(edge_sha):
+        raise ValidationError(
+            f"{ctx}: edge_prod_sha256 must be a 64-character lowercase hex digest"
+        )
+    if expected_edge_sha256 is not None and edge_sha != expected_edge_sha256:
+        raise ValidationError(f"{ctx}: edge_prod_sha256 does not match expected digest")
+
+
+def validate_machine_txt(
+    path,
+    runner,
+    *,
+    schema="current",
+    expected_block_dev=None,
+    expected_edge_sha256=None,
+):
+    _check_schema(schema)
+    if runner not in RUNNER_EXPECTED_ARCH:
+        raise ValidationError(f"unknown runner kind: {runner!r}")
+    _check_edge_sha_arg(expected_edge_sha256)
+    ctx = Path(path).name
+    if expected_block_dev is not None:
+        checker = _check_physical_whole_disk_name if schema == "current" else _check_block_dev_name
+        checker(expected_block_dev, ctx)
+    text = _read_campaign_text_file(path, "file", ctx)
+    if not text.strip():
+        raise ValidationError(f"{ctx}: empty machine.txt")
+    expected_arch = RUNNER_EXPECTED_ARCH[runner]
+
+    kv = _parse_machine_txt_lines(text, runner, expected_arch, schema, ctx)
+    _check_machine_required_keys(kv, runner, schema, ctx)
     _check_uname_arch(kv["uname"][0], expected_arch, f"{ctx}:uname")
 
     edge_sha = kv["edge_prod_sha256"][0].strip()
-    if schema == "current":
-        if not HEX64_RE.match(edge_sha):
-            raise ValidationError(
-                f"{ctx}: edge_prod_sha256 must be a 64-character lowercase hex digest"
-            )
-        if expected_edge_sha256 is not None and edge_sha != expected_edge_sha256:
-            raise ValidationError(
-                f"{ctx}: edge_prod_sha256 does not match expected digest"
-            )
+    _check_machine_edge_sha(edge_sha, expected_edge_sha256, schema, ctx)
 
-    parsed_block_dev = None
-    logical_block_size = None
     if runner == "unifi-arm64":
-        raw_dev = kv["storage_block_dev"][0].strip()
-        if not raw_dev.startswith("/dev/"):
-            raise ValidationError(f"{ctx}: storage_block_dev must start with '/dev/'")
-        parsed_block_dev = _check_block_dev_name(raw_dev[len("/dev/"):], f"{ctx}:storage_block_dev")
-        if schema == "current":
-            _check_physical_whole_disk_name(parsed_block_dev, f"{ctx}:storage_block_dev")
-        if expected_block_dev is not None and parsed_block_dev != expected_block_dev:
-            raise ValidationError(
-                f"{ctx}: storage_block_dev does not match expected '/dev/{expected_block_dev}'"
-            )
-        if schema == "current":
-            if "storage_size_gib" in kv:
-                size_raw = kv["storage_size_gib"][0].strip()
-                if size_raw != "unknown" and not STORAGE_SIZE_GIB_RE.match(size_raw):
-                    raise ValidationError(f"{ctx}: invalid storage_size_gib")
-            lbs_raw = kv["storage_logical_block_size"][0].strip()
-            try:
-                logical_block_size = int(lbs_raw)
-            except ValueError as exc:
-                raise ValidationError(
-                    f"{ctx}: storage_logical_block_size must be integer"
-                ) from exc
-            if not _is_valid_logical_block_size(logical_block_size):
-                raise ValidationError(
-                    f"{ctx}: storage_logical_block_size must be a power of two >= {SECTOR_BYTES}, "
-                    f"got {logical_block_size}"
-                )
-            block_bus = kv["storage_block_bus"][0].strip()
-            block_controller = kv["storage_block_controller"][0].strip()
-            mount_src = kv["storage_mount_source"][0].strip()
-            mount_fs = kv["storage_mount_fstype"][0].strip()
-            mount_resolved = (
-                kv["storage_mount_resolved"][0].strip()
-                if kv.get("storage_mount_resolved") and kv["storage_mount_resolved"][0].strip()
-                else None
-            )
-            mount_source_kind = (
-                kv["storage_mount_source_kind"][0].strip()
-                if kv.get("storage_mount_source_kind") and kv["storage_mount_source_kind"][0].strip()
-                else None
-            )
-            fs_evidence = (
-                kv["storage_fs_evidence"][0].strip()
-                if kv.get("storage_fs_evidence") and kv["storage_fs_evidence"][0].strip()
-                else None
-            )
-            block_lineage = (
-                kv["storage_block_lineage"][0].strip()
-                if kv.get("storage_block_lineage") and kv["storage_block_lineage"][0].strip()
-                else None
-            )
-            fs_members = (
-                kv["storage_fs_members"][0].strip()
-                if kv.get("storage_fs_members") and kv["storage_fs_members"][0].strip()
-                else None
-            )
-            _validate_offline_storage_lineage(
-                mount_src,
-                mount_fs,
-                parsed_block_dev,
-                mount_resolved,
-                block_lineage,
-                ctx,
-                fs_members=fs_members,
-                mount_source_kind=mount_source_kind,
-                fs_evidence=fs_evidence,
-                block_bus=block_bus,
-                block_controller=block_controller,
-            )
+        parsed_block_dev, logical_block_size = _validate_machine_storage_section(
+            kv, expected_block_dev, schema, ctx
+        )
+    else:
+        parsed_block_dev, logical_block_size = None, None
     return edge_sha, parsed_block_dev, logical_block_size
+
+
+def _validate_stage_inputs(stage_dir, runner, schema, expected_block_dev, expected_edge_sha256):
+    _check_schema(schema)
+    stage = _validate_path_input(stage_dir, "stage directory", "stage")
+    if not stage.is_dir():
+        raise ValidationError(f"stage directory does not exist: {stage}")
+    if runner not in RUNNER_EXPECTED_ARCH:
+        raise ValidationError(f"unknown runner kind: {runner!r}")
+    if expected_block_dev is not None:
+        if schema == "current":
+            _check_physical_whole_disk_name(expected_block_dev, str(stage))
+        else:
+            _check_block_dev_name(expected_block_dev, str(stage))
+    _check_edge_sha_arg(expected_edge_sha256)
+    need_cold_probe = runner in ("hosted-arm64", "unifi-arm64")
+    return stage, RUNNER_EXPECTED_ARCH[runner], need_cold_probe
+
+
+def _collect_contained_stage_files(stage, runner, need_cold_probe):
+    required = list(BASE_STAGE_FILES)
+    if need_cold_probe:
+        required.append(ARM_COLD_PROBE_FILENAME)
+    missing = [name for name in required if not (stage / name).is_file()]
+    if missing:
+        raise ValidationError(f"{stage}: missing required staged artifacts: {missing!r}")
+    if not need_cold_probe and (stage / ARM_COLD_PROBE_FILENAME).exists():
+        raise ValidationError(
+            f"{stage}: runner {runner!r} must not include {ARM_COLD_PROBE_FILENAME}"
+        )
+    return {
+        name: _resolve_contained_path(stage, name, name, str(stage))
+        for name in required
+    }
 
 
 def validate_stage(
@@ -4748,36 +5350,13 @@ def validate_stage(
     expected_block_dev=None,
     expected_edge_sha256=None,
 ):
-    _check_schema(schema)
-    stage = Path(stage_dir)
-    if not stage.is_dir():
-        raise ValidationError(f"stage directory does not exist: {stage}")
-    if runner not in RUNNER_EXPECTED_ARCH:
-        raise ValidationError(f"unknown runner kind: {runner!r}")
-    if expected_block_dev is not None:
-        if schema == "current":
-            _check_physical_whole_disk_name(expected_block_dev, str(stage))
-        else:
-            _check_block_dev_name(expected_block_dev, str(stage))
-    _check_edge_sha_arg(expected_edge_sha256)
-
-    expected_arch = RUNNER_EXPECTED_ARCH[runner]
-    required = list(BASE_STAGE_FILES)
-    need_cold_probe = runner in ("hosted-arm64", "unifi-arm64")
-    if need_cold_probe:
-        required.append("arm_cold_probe.json")
-
-    missing = [name for name in required if not (stage / name).is_file()]
-    if missing:
-        raise ValidationError(f"{stage}: missing required staged artifacts: {missing!r}")
-
-    if not need_cold_probe and (stage / "arm_cold_probe.json").exists():
-        raise ValidationError(
-            f"{stage}: runner {runner!r} must not include arm_cold_probe.json"
-        )
+    stage, expected_arch, need_cold_probe = _validate_stage_inputs(
+        stage_dir, runner, schema, expected_block_dev, expected_edge_sha256
+    )
+    staged = _collect_contained_stage_files(stage, runner, need_cold_probe)
 
     machine_edge_sha, parsed_block_dev, logical_block_size = validate_machine_txt(
-        stage / "machine.txt",
+        staged["machine.txt"],
         runner,
         schema=schema,
         expected_block_dev=expected_block_dev,
@@ -4789,19 +5368,19 @@ def validate_stage(
     effective_edge_sha = machine_edge_sha if schema == "current" else expected_edge_sha256
 
     validate_ip_deltas(
-        stage / "ip_deltas.json",
+        staged["ip_deltas.json"],
         expected_rounds=expected_rounds,
         schema=schema,
         expected_arch=expected_arch,
     )
     validate_rich_and_overrides(
-        stage / "rich_and_overrides.json",
+        staged["rich_and_overrides.json"],
         expected_rounds=expected_rounds,
         schema=schema,
         expected_arch=expected_arch,
     )
     validate_compaction_ssd(
-        stage / "compaction_ssd_x86.json",
+        staged["compaction_ssd_x86.json"],
         schema=schema,
         expected_arch=expected_arch,
         expected_block_dev=effective_block_dev if schema == "current" else expected_block_dev,
@@ -4809,45 +5388,45 @@ def validate_stage(
     )
     if need_cold_probe:
         validate_arm_cold_probe(
-            stage / "arm_cold_probe.json",
+            staged[ARM_COLD_PROBE_FILENAME],
             expected_inpage_rounds=expected_inpage_rounds,
             expected_cold_rounds=expected_cold_rounds,
             schema=schema,
             expected_arch=expected_arch,
         )
     validate_rich_activation_cpu(
-        stage / "rich_activation_cpu.log",
+        staged["rich_activation_cpu.log"],
         expected_repeats=expected_repeats,
         schema=schema,
         expected_arch=expected_arch,
         expected_edge_sha256=effective_edge_sha,
     )
     validate_heap_verify(
-        stage / "heap_verify.log",
+        staged["heap_verify.log"],
         schema=schema,
         expected_arch=expected_arch,
     )
     validate_revert_verify(
-        stage / "revert_verify.log",
+        staged["revert_verify.log"],
         schema=schema,
         expected_arch=expected_arch,
     )
     validate_live_window(
-        stage / "live_window.log",
+        staged["live_window.log"],
         expected_repeats=expected_repeats,
         schema=schema,
         expected_arch=expected_arch,
         expected_edge_sha256=effective_edge_sha,
     )
     validate_overrides_revert(
-        stage / "overrides_revert.log",
+        staged["overrides_revert.log"],
         expected_repeats=expected_repeats,
         schema=schema,
         expected_arch=expected_arch,
         expected_edge_sha256=effective_edge_sha,
     )
     validate_activations_counts(
-        stage / "activations_counts.log",
+        staged["activations_counts.log"],
         schema=schema,
         expected_arch=expected_arch,
         expected_edge_sha256=effective_edge_sha,
@@ -4990,14 +5569,14 @@ def main(argv=None):
     p_stor.add_argument("mount_source")
     p_stor.add_argument("mount_fstype")
     p_stor.add_argument("block_dev")
-    p_stor.add_argument("--sys-block", default="/sys/block")
-    p_stor.add_argument("--dev-root", default="/dev")
-    p_stor.add_argument("--sys-fs-btrfs", default="/sys/fs/btrfs")
+    p_stor.add_argument("--sys-block", default=SYS_BLOCK_DEFAULT)
+    p_stor.add_argument("--dev-root", default=DEV_ROOT_DEFAULT)
+    p_stor.add_argument("--sys-fs-btrfs", default=SYS_FS_BTRFS_DEFAULT)
     p_stor.add_argument("--fs-uuid", default=None)
     p_stor.add_argument("--mount-options", default=None)
     p_stor.add_argument("--target-path", default=None)
-    p_stor.add_argument("--mountinfo", default="/proc/self/mountinfo")
-    p_stor.add_argument("--sys-dev-block", default="/sys/dev/block")
+    p_stor.add_argument("--mountinfo", default=MOUNTINFO_DEFAULT)
+    p_stor.add_argument("--sys-dev-block", default=SYS_DEV_BLOCK_DEFAULT)
     p_stor.add_argument("--target-st-dev", default=None)
     p_stor.add_argument("--target-mount-id", type=int, default=None)
     p_stor.add_argument("--btrfs-fs-info", default=None)
@@ -5040,6 +5619,19 @@ def main(argv=None):
                 expected_edge_sha256=args.edge_sha256,
             )
         else:
+            fixture_identity = (
+                FixtureMountIdentity(
+                    target_st_dev=args.target_st_dev,
+                    target_mount_id=args.target_mount_id,
+                    btrfs_fs_info=args.btrfs_fs_info,
+                )
+                if (
+                    args.target_st_dev is not None
+                    or args.target_mount_id is not None
+                    or args.btrfs_fs_info is not None
+                )
+                else None
+            )
             info = resolve_storage_lineage(
                 args.mount_source,
                 args.mount_fstype,
@@ -5052,9 +5644,7 @@ def main(argv=None):
                 target_path=args.target_path,
                 mountinfo_path=args.mountinfo,
                 sys_dev_block_dir=args.sys_dev_block,
-                target_st_dev=args.target_st_dev,
-                target_mount_id=args.target_mount_id,
-                btrfs_fs_info=args.btrfs_fs_info,
+                fixture_identity=fixture_identity,
                 allow_fixture_roots=args.allow_fixture_roots,
             )
             print(f"storage_block_bus={info['block_bus']}")
