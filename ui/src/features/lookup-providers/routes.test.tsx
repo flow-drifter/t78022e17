@@ -36,6 +36,18 @@ describe("an HTTP lookup provider's routes", () => {
     // Set here, with Reset back to direct.
     await user.click(within(form).getByRole("button", { name: /^Reset Proxy/ }));
     expect(within(form).getByRole("button", { name: "Proxy" })).toHaveTextContent("Direct connection (no proxy)");
+    // Choosing the dns module drops the HTTP routes set here (core refuses them on it); back on
+    // an HTTP module they start direct again.
+    await user.click(within(form).getByRole("button", { name: "Proxy" }));
+    const again = within(await screen.findByRole("dialog", { name: "Choose a proxy" }, T));
+    await user.click(again.getByRole("button", { name: /Egress/ }));
+    expect(within(form).getByRole("button", { name: "Proxy" })).toHaveTextContent("Egress");
+    await user.click(within(form).getByRole("combobox", { name: "Module" }));
+    await user.click(await screen.findByRole("option", { name: "dns" }));
+    expect(within(form).queryByRole("button", { name: "Proxy" })).toBeNull();
+    await user.click(within(form).getByRole("combobox", { name: "Module" }));
+    await user.click(await screen.findByRole("option", { name: "http_json" }));
+    expect(await within(form).findByRole("button", { name: "Proxy" }, T)).toHaveTextContent("Direct connection (no proxy)");
     // What a save sends: the route as set here, never a managed field.
     expect(LOOKUP_LAYERS.managed).not.toContain("proxy");
     expect(intentOf({ id: "risk", name: "Risk", module: "http_json", proxy: "egress", preset: null }, ["proxy"], LOOKUP_LAYERS)).toMatchObject({ proxy: "egress" });

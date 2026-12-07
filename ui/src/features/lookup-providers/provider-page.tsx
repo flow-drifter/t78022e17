@@ -446,6 +446,14 @@ function NewProviderForm({ modules, unavailable }: { modules: LookupModule[]; un
   const now = { module: api.v.module ?? "", preset: presetRefOf(api.v) };
   if (!sameJson(now, choice)) setChoice(now);
   const setPreset = (preset: PresetRef | null) => api.set("preset", preset);
+  // What a dns provider doesn't take, set while another module was chosen: a trust store (its
+  // servers carry their own) and the HTTP routes (#66: its queries follow its servers' group).
+  // Core refuses each; between HTTP modules they stay.
+  const clearForDns = () => {
+    api.set("trust_store", null);
+    api.reset("proxy");
+    api.reset("dns_group");
+  };
   return (
     <FormShell form={api.form} unshown={api.unshown} label="New lookup provider" labels={api.labels} saveLabel="Create lookup provider" savingLabel="Creating…" guard={api.guard}>
       {api.held.scope(
@@ -466,7 +474,7 @@ function NewProviderForm({ modules, unavailable }: { modules: LookupModule[]; un
                       api.set("module", v ?? "");
                       api.set("preset", null);
                       // A dns provider's servers carry their own trust: core refuses a store on it.
-                      if (v === "dns") api.set("trust_store", null);
+                      if (v === "dns") clearForDns();
                       // Another module's settings set here mean nothing to this one.
                       api.reset("config");
                     }}
@@ -478,7 +486,7 @@ function NewProviderForm({ modules, unavailable }: { modules: LookupModule[]; un
                     value={api.v.module ?? ""}
                     onChange={(e) => {
                       api.set("module", e.target.value);
-                      if (e.target.value === "dns") api.set("trust_store", null);
+                      if (e.target.value === "dns") clearForDns();
                     }}
                     placeholder="http_json"
                     autoComplete="off"

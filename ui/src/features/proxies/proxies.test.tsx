@@ -187,3 +187,16 @@ it("saves where a proxy can be reached from, and lists every consumer under Used
   await user.click(dialog.getByRole("button", { name: "Save proxy" }));
   await waitFor(() => expect(store.list()[0]).toMatchObject({ reachable_from: { core: true, edges: ["e-02"] } }));
 });
+
+it("doesn't count a dns provider's kept proxy as a use, so an otherwise unused proxy can be deleted (#66)", async () => {
+  const store = entityStore("proxies", [{ id: "relay", name: "Egress", address: "192.0.2.12:1080" }]);
+  mockApi([
+    ...store.routes,
+    { method: "GET", path: "/feed-providers", body: { items: [] } },
+    { method: "GET", path: "/upstream-groups", body: { items: [] } },
+    { method: "GET", path: "/lookup-providers", body: { items: [{ id: "q9", name: "Quad9", module: "dns", proxy: "relay" }] } },
+  ]);
+  renderApp("/proxies");
+  expect(await screen.findByRole("button", { name: "Delete" })).toBeEnabled();
+  expect(screen.queryByRole("link", { name: "Quad9" })).toBeNull();
+});

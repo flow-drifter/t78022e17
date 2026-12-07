@@ -28,7 +28,18 @@ pub struct Proxy {
     pub require: Arc<Mutex<Option<String>>>,
     /// TCP connections accepted (a tunnel, or a check of the proxy itself).
     accepted: Arc<std::sync::atomic::AtomicUsize>,
-    task: tokio::task::JoinHandle<()>,
+    stop: tokio_util::sync::CancellationToken,
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        // Best effort: `offline` is the way to wait for it.
+        self.stop.cancel();
+        if let Some(t) = self.task.lock().unwrap().take() {
+            t.abort();
+        }
+    }
 }
 
 /// The TLS name on an HTTPS proxy's certificate.
@@ -66,10 +77,18 @@ impl Proxy {
         let (alog, req) = (Arc::clone(&auths), Arc::clone(&require));
         let accepted: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
         let count = Arc::clone(&accepted);
+        let stop = tokio_util::sync::CancellationToken::new();
+        let stopping = stop.clone();
         let task = tokio::spawn(async move {
-            // Dropped with the task: every tunnel ends when the proxy goes offline.
             let mut held = tokio::task::JoinSet::new();
-            while let Ok((tcp, _)) = listener.accept().await {
+            loop {
+                let tcp = tokio::select! {
+                    () = stopping.cancelled() => break,
+                    accepted = listener.accept() => match accepted {
+                        Ok((tcp, _)) => tcp,
+                        Err(_) => break,
+                    },
+                };
                 count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let (log, tls, alog, req) =
                     (Arc::clone(&log), tls.clone(), Arc::clone(&alog), Arc::clone(&req));
@@ -99,6 +118,10 @@ impl Proxy {
                     }
                 });
             }
+            // Offline: no new connection, and every tunnel it holds ended before `offline`
+            // returns.
+            drop(listener);
+            held.shutdown().await;
         });
         Self {
             addr,
@@ -107,7 +130,8 @@ impl Proxy {
             auths,
             require,
             accepted,
-            task,
+            stop,
+            task: Mutex::new(Some(task)),
         }
     }
 
@@ -131,9 +155,13 @@ impl Proxy {
         self.tunnels.lock().unwrap().clone()
     }
 
-    /// Stops accepting and drops every tunnel it holds.
-    pub fn offline(&self) {
-        self.task.abort();
+    /// Stops accepting and ends every tunnel it holds, returning once all have ended.
+    pub async fn offline(&self) {
+        self.stop.cancel();
+        let task = self.task.lock().unwrap().take();
+        if let Some(t) = task {
+            t.await.unwrap();
+        }
     }
 }
 

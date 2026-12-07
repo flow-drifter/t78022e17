@@ -82,7 +82,9 @@ export function ProxiesPage() {
       return [
         ...feeds.data.filter((p) => p.proxy === id).map((p): ProxyUser => ({ kind: "feed_provider", id: p.id ?? "", name: p.name ?? "" })),
         ...groups.data.filter((g) => g.proxy === id).map((g): ProxyUser => ({ kind: "upstream_group", id: g.id ?? "", name: g.name ?? "" })),
-        ...lookups.data.filter((l) => l.proxy === id).map((l): ProxyUser => ({ kind: "lookup_provider", id: l.id ?? "", name: l.name ?? "" })),
+        // A `dns` provider's queries follow its servers' group: a `proxy` it kept from an
+        // earlier release routes nothing, and doesn't hold the proxy (#66).
+        ...lookups.data.filter((l) => l.module !== "dns" && l.proxy === id).map((l): ProxyUser => ({ kind: "lookup_provider", id: l.id ?? "", name: l.name ?? "" })),
       ];
     },
     usageUnavailable: feeds.isError || groups.isError || lookups.isError,

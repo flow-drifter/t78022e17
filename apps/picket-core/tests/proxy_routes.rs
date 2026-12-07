@@ -151,7 +151,7 @@ async fn cores_resolver_dials_its_group_through_the_groups_proxy() {
     );
 
     // The proxy goes offline; the member stays reachable directly.
-    socks.offline();
+    socks.offline().await;
     let before = member.seen().len();
     provider(&c, "p2", "other.example").await;
     assert!(eventually(|| async { checks(&c, "p2").await >= 1 && !c.state.feeds.is_checking("p2") }).await);
@@ -243,7 +243,7 @@ async fn lookup_providers_route_their_dns_and_http_through_proxies_on_core() {
     assert_eq!(http.tunnels(), [format!("api.example:{}", api.addr.port())], "by name, never an address");
 
     // Its proxy goes offline: the lookup fails, and nothing reaches the API directly.
-    http.offline();
+    http.offline().await;
     let a = client.lookup_async("other.example", AsyncOptions::default()).await;
     assert!(!matches!(a.result, AsyncResult::Answer { .. }), "{a:?}");
     assert_eq!(api.seen().len(), 1, "nothing reached the API directly");
@@ -358,7 +358,7 @@ async fn feed_downloads_tell_core_whether_their_proxy_is_reached() {
 
     // Offline: the download can't reach it.
     let seen = lists.seen().len();
-    relay.offline();
+    relay.offline().await;
     check_again(&c, "f1").await;
     assert!(eventually(|| async { failing(&c, "relay") == Some(true) }).await);
     picket_core::run::proxy_watch_pass(&c.state).await;
@@ -391,6 +391,8 @@ async fn proxy_alerts_left_open_are_reconciled_with_what_core_finds() {
     send(&c, Method::POST, "/proxies", json!({"id": "quiet", "name": "Quiet", "protocol": "socks5",
         "address": quiet.addr.to_string()}))
     .await;
+    // Before the alerts: core's own watch may reconcile them before the pass below does.
+    let before = quiet.connections();
     // As an earlier run left them: open for a proxy that's reachable now, and for one deleted.
     for id in ["quiet", "gone"] {
         let spec = picket_core::alerts::RaiseSpec::new(
@@ -403,9 +405,11 @@ async fn proxy_alerts_left_open_are_reconciled_with_what_core_finds() {
         c.state.alerts.raise(spec).await.unwrap();
         assert!(alert_open(&c, &format!("proxy_unreachable:{id}")).await);
     }
-    let before = quiet.connections();
     picket_core::run::proxy_watch_pass(&c.state).await;
-    assert!(quiet.connections() > before, "the proxy itself was checked");
+    assert!(
+        eventually(|| async { quiet.connections() > before }).await,
+        "the proxy itself was checked"
+    );
     assert!(!alert_open(&c, "proxy_unreachable:quiet").await);
     assert!(!alert_open(&c, "proxy_unreachable:gone").await);
 }
