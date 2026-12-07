@@ -1819,27 +1819,47 @@ describe("manual file recovery on GET /file failure", () => {
       unmount();
     }
 
-    // 4. [15] Delayed import POST reply after instance recovery must not apply stale reconciliation
-    //    onto a reopened page in the new dataset.
+    // 4. [15] Delayed import POST reply (committed BEFORE instance recovery) arriving after
+    //    dataset replacement must not overwrite Core or reconcile onto a reopened page.
     {
       const postGate = deferred();
-      let postDispatched = false;
-      const { core } = setupRecoveryMock({
-        damaged: false,
-        content: "||old-dataset.example^\n",
-        withImport: true,
-        checkImportBase: false,
-        onPost: () => {
-          postDispatched = true;
+      let postCommitted = false;
+      const core = manualCore("manual-block", { content: "||old-dataset.example^\n" });
+      mockApi([
+        {
+          method: "POST",
+          path: IMPORT_PATH,
+          refuses: true,
+          body: async (c: Call) => {
+            const base = c.query.get("base_version");
+            if (base && base !== core.st.version) {
+              return reply(409, { error: { code: "conflict", message: "stale" } });
+            }
+            const text = typeof c.body === "string" ? c.body : "";
+            const v = core.save(text);
+            const replyBody = {
+              feed: "manual-block",
+              created: false,
+              version: v,
+              saved_at: core.st.savedAt,
+              changed: true,
+              run_queued: true,
+              entries: 1,
+            };
+            postCommitted = true;
+            await postGate.promise;
+            return replyBody;
+          },
         },
-        beforePost: () => postGate.promise,
-      });
+        ...core.routes.filter((r) => r.path !== IMPORT_PATH),
+      ]);
       const { router, queryClient, unmount } = renderApp("/feeds/manual-block");
       await waitFor(() => expect(editorView().state.doc.toString()).toBe("||old-dataset.example^\n"), T);
 
       const dialog = await openImportWithFile(user, "||old-import.example^\n", "old.txt");
       await user.click(within(dialog).getByRole("button", { name: "Import" }));
-      await waitFor(() => expect(postDispatched).toBe(true), T);
+      await waitFor(() => expect(postCommitted).toBe(true), T);
+      expect(core.st.content).toBe("||old-import.example^\n");
 
       await act(async () => {
         await router.navigate({ to: "/feeds" });
@@ -1852,8 +1872,55 @@ describe("manual file recovery on GET /file failure", () => {
       await waitFor(() => expect(editorView().state.doc.toString()).toBe("||new-dataset.example^\n"), T);
 
       await act(async () => postGate.resolve());
-      // New page keeps new dataset's file without stale import overwriting or banners.
+      expect(core.st.content).toBe("||new-dataset.example^\n");
       expect(editorView().state.doc.toString()).toBe("||new-dataset.example^\n");
+      unmount();
+    }
+
+    // 5. [7] & [8] Newer pinned unreadable version C prevents a delayed older recovery PUT reply B
+    //    from caching B, and keeps a live recovery draft intact when overtaken while mounted.
+    {
+      const putGate = deferred();
+      const core = manualCore("manual-block", { content: "||broken-a.example^\n" });
+      let putCommitted = false;
+      mockApi([
+        {
+          method: "GET",
+          path: FILE_PATH,
+          refuses: true,
+          body: () => unreadableReply(core.st.version, core.st.savedAt, core.st.content.length),
+        },
+        {
+          method: "PUT",
+          path: FILE_PATH,
+          body: async (c: Call) => {
+            const vB = core.save(typeof c.body === "string" ? c.body : "");
+            const replyB = { version: vB, saved_at: core.st.savedAt, changed: true, run_queued: true };
+            putCommitted = true;
+            await putGate.promise;
+            return replyB;
+          },
+        },
+        ...core.routes.filter((r) => r.path !== FILE_PATH),
+      ]);
+      const { queryClient, unmount } = renderApp("/feeds/manual-block");
+      expect(await screen.findByTestId("file-recovery-alert", undefined, T)).toBeInTheDocument();
+      await setEditorText("||saved-b.example^\n");
+      await user.click(screen.getByRole("button", { name: "Replace file" }));
+      await waitFor(() => expect(putCommitted).toBe(true), T);
+
+      // While B's reply is held, another writer saves newer unreadable C, user retries and pins C,
+      // and types a live recovery draft.
+      const vC = core.save("||unreadable-c.example^\n");
+      await user.click(screen.getByRole("button", { name: /Retry reading/ }));
+      await waitFor(() => expect(screen.getByTestId("file-recovery-alert")).toHaveTextContent(vC), T);
+      await setEditorText("||live-draft-overtaken.example^\n");
+
+      await act(async () => putGate.resolve());
+      // Must NOT publish older B to the File cache and must preserve both the recovery pin and draft.
+      expect(queryClient.getQueryData(qk.manualFile("manual-block"))).toBeUndefined();
+      await waitFor(() => expect(screen.getByTestId("file-recovery-alert")).toHaveTextContent(vC), T);
+      expect(editorView().state.doc.toString()).toBe("||live-draft-overtaken.example^\n");
       unmount();
     }
   });

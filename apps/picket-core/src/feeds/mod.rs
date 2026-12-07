@@ -1881,7 +1881,9 @@ impl Feeds {
             };
             match outcome {
                 OmittedWakeOutcome::Marked => {
-                    let handled = self.want_rebuild_inner(state, feed, Some(Some(verified_digest)));
+                    // Use `Some(None)` so a running rebuild retains the general omitted-replay
+                    // follow-up for any other restored omissions even if it replays this digest.
+                    let handled = self.want_rebuild_inner(state, feed, Some(None));
                     state.entries.registry().notify_damage();
                     if handled {
                         self.clear_omitted_replay_retry_if_gen(feed, before_gen);

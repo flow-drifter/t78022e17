@@ -208,14 +208,20 @@ export function subscribeFeedRepaired(feedId: string, line: Line, fn: (ev: FeedR
   };
 }
 
-/** True when `origin` or any mounted page of `feedId` has already observed a save strictly newer than `savedAt`. */
+function lineHasNewerObservation(l: Line, savedAt: string): boolean {
+  if (movedPast(l, savedAt)) return true;
+  const pinnedAt = getRecoveryBase(l)?.saved_at;
+  return Boolean(pinnedAt && timeOrder(pinnedAt, savedAt) > 0);
+}
+
+/** True when `origin` or any mounted page of `feedId` has already observed a save (verified or pinned unreadable) strictly newer than `savedAt`. */
 export function hasNewerFeedObservation(feedId: string, origin: Line, savedAt: string | null | undefined): boolean {
   if (!savedAt) return false;
-  if (movedPast(origin, savedAt)) return true;
+  if (lineHasNewerObservation(origin, savedAt)) return true;
   const lines = activeFeedLines.get(feedId);
   if (!lines) return false;
   for (const l of lines) {
-    if (movedPast(l, savedAt)) return true;
+    if (lineHasNewerObservation(l, savedAt)) return true;
   }
   return false;
 }

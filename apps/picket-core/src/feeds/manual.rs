@@ -1068,29 +1068,26 @@ async fn repair_identical_manual_blob(
     )))
 }
 
-async fn finish_identical_manual_save(
+async fn handoff_identical_manual_repair(
     state: &SharedState,
     feed: &str,
-    file: StagedFile,
-    current: &FileInfo,
-    base: &Base,
-) -> Result<SaveResult, SaveError> {
-    let b3 = current.blake3.clone();
+    b3: &str,
+    version: &str,
+    source_gen: Option<i64>,
+    repaired_blob: bool,
+) {
     let repairs = state.feeds.repair_tracker();
-    let (result, repaired_blob) =
-        repair_identical_manual_blob(&state.db, &state.data_dir, &repairs, feed, file, current, base).await?;
     let f = feed.to_string();
     let omitted_probe = match state
         .db
         .read(move |conn| Ok::<_, anyhow::Error>(super::store::active_omitted_replays(conn, &f)?))
         .await
     {
-        Ok(active_omitted) => super::any_omitted_blob_readable(state, &active_omitted, Some(&b3)).await,
+        Ok(active_omitted) => super::any_omitted_blob_readable(state, &active_omitted, Some(b3)).await,
         Err(e) => Err(e),
     };
-    // Hand off any owed rebuild wake and clear the pending obligation synchronously with no
-    // suspension in between. If reading or probing omissions fails after a durable repair, still
-    // hand off the repair wake, clear its obligation, and schedule an omitted-replay retry.
+    // Hand off any owed rebuild wake and clear the pending obligation without leaving a repair
+    // stranded if probing omissions fails or a running rebuild omits the repaired digest.
     match omitted_probe {
         Ok(Some(verified_b3)) => {
             let woke = state
@@ -1100,35 +1097,35 @@ async fn finish_identical_manual_save(
             if woke {
                 tracing::warn!(
                     feed = %feed,
-                    version = %result.version,
+                    version = %version,
                     "restored an omitted manual replay source; scheduling rebuild"
                 );
-                let _ = repairs.take_pending_blob_repair(feed, base.source_gen, &b3);
+                let _ = repairs.take_pending_blob_repair(feed, source_gen, b3);
             } else if repaired_blob {
                 tracing::warn!(
                     feed = %feed,
-                    version = %result.version,
+                    version = %version,
                     "repaired a damaged or unregistered manual feed file from an identical replacement"
                 );
-                state.feeds.wake_after_blob_repair(state, feed, true, Some(&b3));
-                let _ = repairs.take_pending_blob_repair(feed, base.source_gen, &b3);
+                state.feeds.wake_after_blob_repair(state, feed, true, Some(b3));
+                let _ = repairs.take_pending_blob_repair(feed, source_gen, b3);
             }
         }
         Ok(None) => {
             if repaired_blob {
                 tracing::warn!(
                     feed = %feed,
-                    version = %result.version,
+                    version = %version,
                     "repaired a damaged or unregistered manual feed file from an identical replacement"
                 );
-                state.feeds.wake_after_blob_repair(state, feed, true, Some(&b3));
-                let _ = repairs.take_pending_blob_repair(feed, base.source_gen, &b3);
+                state.feeds.wake_after_blob_repair(state, feed, true, Some(b3));
+                let _ = repairs.take_pending_blob_repair(feed, source_gen, b3);
             }
         }
         Err(e) => {
             tracing::warn!(
                 feed = %feed,
-                version = %result.version,
+                version = %version,
                 error = %format!("{e:#}"),
                 "cannot verify omitted manual replay blobs after identical save; scheduling retry"
             );
@@ -1136,12 +1133,36 @@ async fn finish_identical_manual_save(
                 .feeds
                 .retry_omitted_replay(feed, state.clock.now() + super::OMITTED_REPLAY_RETRY);
             if repaired_blob {
-                state.feeds.wake_after_blob_repair(state, feed, true, Some(&b3));
-                let _ = repairs.take_pending_blob_repair(feed, base.source_gen, &b3);
+                state.feeds.wake_after_blob_repair(state, feed, true, Some(b3));
+                let _ = repairs.take_pending_blob_repair(feed, source_gen, b3);
             }
         }
     }
-    Ok(result)
+}
+
+async fn finish_identical_manual_save(
+    state: &SharedState,
+    feed: &str,
+    file: StagedFile,
+    current: &FileInfo,
+    base: &Base,
+) -> Result<SaveResult, SaveError> {
+    // Run the repair commit and its post-commit omission/wake handoff on a Core-owned task so
+    // HTTP request cancellation after SQLite commit cannot drop the replay wake or retry arming.
+    let s = state.clone();
+    let f = feed.to_string();
+    let cur = current.clone();
+    let b = base.clone();
+    tokio::spawn(async move {
+        let b3 = cur.blake3.clone();
+        let repairs = s.feeds.repair_tracker();
+        let (result, repaired_blob) =
+            repair_identical_manual_blob(&s.db, &s.data_dir, &repairs, &f, file, &cur, &b).await?;
+        handoff_identical_manual_repair(&s, &f, &b3, &result.version, b.source_gen, repaired_blob).await;
+        Ok(result)
+    })
+    .await
+    .map_err(|e| SaveError::Other(anyhow::anyhow!("identical manual feed repair stopped: {e}")))?
 }
 
 enum PresetReadability {

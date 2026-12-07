@@ -453,8 +453,9 @@ function applyRecoverySaveResult(opts: {
   fallbackSavedAt: string | null;
   mounted: boolean;
   onRecovered: (carry: RecoveryCarry) => void;
+  onOvertaken: () => void;
 }): SaveResult {
-  const { qc, id, feedEnabled, line, startEra, startDatasetGen, r, stored, snapshot, currentDoc, fallbackSavedAt, mounted, onRecovered } = opts;
+  const { qc, id, feedEnabled, line, startEra, startDatasetGen, r, stored, snapshot, currentDoc, fallbackSavedAt, mounted, onRecovered, onOvertaken } = opts;
   const datasetChanged = getDatasetGeneration() !== startDatasetGen;
   if (line.era !== startEra || datasetChanged) {
     if (datasetChanged) {
@@ -464,8 +465,9 @@ function applyRecoverySaveResult(opts: {
   }
   if (isOlderThanLatestObservation(qc, id, line, r.saved_at ?? null, r.version)) {
     if (mounted) {
-      replaceRecoveryBase(line, null);
-      void qc.invalidateQueries({ queryKey: qk.manualFile(id), exact: true, refetchType: "active" });
+      // Keep the recovery pin until the draft-preserving reload handles the newer file so a live
+      // recovery draft is never unmounted and lost.
+      onOvertaken();
     }
     return r;
   }
@@ -658,6 +660,7 @@ function ManualFileRecovery({
             fallbackSavedAt: metaRef.current.saved_at,
             mounted: mountedRef.current,
             onRecovered,
+            onOvertaken: () => onRepairedRef.current(),
           }),
       );
     },

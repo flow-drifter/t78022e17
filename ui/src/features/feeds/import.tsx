@@ -296,6 +296,7 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
           boundReplace.current === startReplace;
         assertImportNotReplaced(manual, useFresh, replaced, boundBeforeReplace);
       };
+      let postDatasetGen = getDatasetGeneration();
       const post = async (observed?: string | null) => {
         signal.throwIfAborted();
         const { body, kind: sent } = await importBody(src, signal);
@@ -303,16 +304,16 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
         checkReplacement();
         // The first displayed version can arrive while status or the upload body is being read.
         const base = manual && !useFresh && boundBase.current ? boundBase.current.version : observed;
-        // Record the instance era when the POST is actually dispatched so a 409 from an attempt
-        // sent after replacement can authorize a fresh retry, while a delayed pre-replacement 409
-        // arriving after replacement cannot.
+        // Record the instance era and dataset generation when the POST is actually dispatched so
+        // a pinned import that validly proceeds after pre-dispatch recovery keeps its reply, while
+        // any recovery landing after dispatch suppresses stale reconciliation and fresh-retry 409s.
         lastAttempt.current = { replace: replaceCount.current, era: line.era, seq: attemptSeq };
+        postDatasetGen = getDatasetGeneration();
         return request<Imported>("POST", `/feeds/${encodeURIComponent(id)}/import`, { query: { mode, base_version: base ?? undefined, ...importIntoQuery(sent, feed) }, body });
       };
-      const startDatasetGen = getDatasetGeneration();
       if (!manual) {
         const result = await post();
-        return { result, repaired: false, staleDataset: getDatasetGeneration() !== startDatasetGen };
+        return { result, repaired: false, staleDataset: getDatasetGeneration() !== postDatasetGen };
       }
       // A save of the page (manual-line.ts): as it lands, the line takes it and an open editor
       // reloads (or warns while it holds edits) and shows its update; one opened later reads the
@@ -326,7 +327,7 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
           return post(observed);
         },
         (r) => {
-          if (getDatasetGeneration() !== startDatasetGen) {
+          if (getDatasetGeneration() !== postDatasetGen) {
             void qc.invalidateQueries({ queryKey: qk.manualFile(id), exact: true, refetchType: "active" });
             return { result: r, repaired: false, staleDataset: true };
           }
