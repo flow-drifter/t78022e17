@@ -1277,24 +1277,31 @@ async function replyOrder(check: typeof SESSION | "offline", later: "B" | "offli
   act(() => void queryClient.invalidateQueries({ queryKey: qk.session }));
   await waitFor(() => expect(held.read).toBeDefined(), T);
   phase = "after";
-  // Whether the sign-in dialog is showing, each time that changes (its mounts and unmounts as the
-  // page's DOM changes), from now on.
+  // Whether the sign-in dialog is showing, each time that changes, from now on: every mount and
+  // unmount, in the order the DOM's records tell them (a batch can hold a close and a reopen).
   const shown: boolean[] = [];
   const dialog = () => screen.queryByRole("dialog", { name: "Your session ended" });
-  const record = () => {
-    const now = document.querySelector("[role=dialog]") !== null;
+  const note = (now: boolean) => {
     if (shown.at(-1) !== now) shown.push(now);
   };
-  record();
-  const watch = new MutationObserver(record);
-  watch.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["role"] });
+  const holdsDialog = (nodes: NodeList) => [...nodes].some((n) => n instanceof Element && (n.matches("[role=dialog]") || n.querySelector("[role=dialog]") !== null));
+  const take = (records: MutationRecord[]) => {
+    for (const r of records) {
+      if (holdsDialog(r.removedNodes)) note(false);
+      if (holdsDialog(r.addedNodes)) note(true);
+    }
+  };
+  note(document.querySelector("[role=dialog]") !== null);
+  const watch = new MutationObserver(take);
+  watch.observe(document.body, { childList: true, subtree: true });
   return {
     queryClient,
     SESSION_B,
-    /** The dialog's states so far, the one now last; the watch ends. */
+    /** The dialog's states so far (the records still pending included), the one now last; the watch ends. */
     trace: () => {
+      take(watch.takeRecords());
       watch.disconnect();
-      record();
+      note(document.querySelector("[role=dialog]") !== null);
       return shown;
     },
     dialog,
