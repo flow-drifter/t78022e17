@@ -3296,7 +3296,7 @@ fn read_runs(dir: &Path) -> Result<Vec<RunResult>> {
     read_runs_excluding(dir, &std::collections::HashSet::new())
 }
 
-fn settled_core_is_valid(s: &SettledCore) -> bool {
+fn settled_core_is_valid(s: &SettledMemory) -> bool {
     !s.drain_deadline_hit
         && s.drain_quiet_met
         && s.drain_heartbeat_seen
@@ -4205,10 +4205,8 @@ mod tests {
         assert!(!bad_pid.drain_quiet_met);
 
         let mut run = RunResult::default();
-        run.phases.push(PhaseResult {
+        run.phases.push(Phase {
             name: "settle".into(),
-            duration_s: 0.5,
-            dns: None,
             resources: procstat::Window {
                 procs: BTreeMap::from([(
                     "core".into(),
@@ -4219,6 +4217,7 @@ mod tests {
                 )]),
                 ..procstat::Window::default()
             },
+            ..Phase::default()
         });
         assert!(!metrics(&run).contains_key("settle.core.rss_median"));
         assert!(!metrics(&run).contains_key("settle.core.rss_peak"));
@@ -4532,7 +4531,7 @@ mod tests {
         // Changed profile fails.
         let mut bad_prof = ok_run;
         bad_prof.meta.as_mut().unwrap().profile = profile("fanout").unwrap();
-        assert!(verify_run_binding(&base_meta, &[bad_prof]).is_err());
+        assert!(verify_run_binding(&base_meta, &[bad_prof], false).is_err());
     }
 
     #[test]
