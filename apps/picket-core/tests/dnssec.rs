@@ -431,19 +431,19 @@ async fn signed_answers_through_aliases_are_judged_part_by_part() {
         // The fixture answers as the case says, so each verdict is about that shape: the aliases
         // (a CNAME question's own CNAME is its answer, not followed), the end's name, and data of
         // the question's type there or not.
-        let mut at = name(&format!("{qname}."));
+        let mut owner = name(&format!("{qname}."));
         let mut followed = 0;
         while rtype != RecordType::CNAME
             && let Some(next) = m.answers.iter().find_map(|r| match &r.data {
-                RData::CNAME(c) if r.name == at => Some(c.0.clone()),
+                RData::CNAME(c) if r.name == owner => Some(c.0.clone()),
                 _ => None,
             })
         {
-            at = next;
+            owner = next;
             followed += 1;
         }
-        assert_eq!((followed, at.clone()), (*hops, name(&format!("{end}."))), "{what}: {m:?}");
-        let data = m.answers.iter().any(|r| r.record_type() == rtype && r.name == at);
+        assert_eq!((followed, owner.clone()), (*hops, name(&format!("{end}."))), "{what}: {m:?}");
+        let data = m.answers.iter().any(|r| r.record_type() == rtype && r.name == owner);
         let got = match (rcode.as_str(), data) {
             ("NXDOMAIN", false) => "NXDOMAIN",
             ("NOERROR", false) => "NODATA",

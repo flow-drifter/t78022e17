@@ -59,7 +59,7 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::candidate::{ConfigParts, sinkhole_ip};
+use super::candidate::{ConfigParts, negative_candidate, sinkhole_ip};
 use super::group::{Asking, Failure};
 use super::queue::{Answered, Context as DnssecContext, Item as DnssecItem, Observed, RecRef};
 use super::validator::Limiter;
@@ -1304,10 +1304,14 @@ fn raise_disagreement(
             .collect();
         // What this group's upstreams answered (issue #138): the first rcode stands for the
         // group, every one is listed with the upstream that answered it.
+        // Only the answers of this check's records: a negative check's are negative candidates
+        // (NXDOMAIN, SERVFAIL, NODATA to A), a sinkhole check's are not (issue #138: one group
+        // can flag a name for both).
         let observed: Vec<&Observed> = ctx
             .observed
             .iter()
             .filter(|o| o.group.as_deref().unwrap_or("") == g)
+            .filter(|o| (it.check == Check::Negative) == negative_candidate(&o.rcode, &it.qtype, o.nodata))
             .collect();
         let rcode = observed.first().map(|o| o.rcode.as_str()).or_else(|| {
             // Older queue entries keep only the first record's rcode.
