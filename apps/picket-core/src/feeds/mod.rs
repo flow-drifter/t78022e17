@@ -1843,6 +1843,16 @@ impl Feeds {
         handled
     }
 
+    fn clear_omitted_replay_retry_if_gen(&self, feed: &str, expected_gen: Option<u64>) {
+        self.with(|i| {
+            if let Some(f) = i.feeds.get_mut(feed)
+                && Some(f.omitted_replay_retry_gen) == expected_gen
+            {
+                f.omitted_replay_retry = None;
+            }
+        });
+    }
+
     /// Marks `feed`'s live store for rebuild and wakes the rebuild scheduler ONLY after confirming
     /// inside SQLite that `verified_digest` is still an active omission of `feed`. Returns `true`
     /// when the live store was marked and a rebuild was queued; if `verified_digest` was released
@@ -1853,37 +1863,11 @@ impl Feeds {
         feed: &str,
         verified_digest: &str,
     ) -> bool {
-        enum WakeOutcome {
-            Marked,
-            RetryOtherOmissions,
-            Inactive,
-        }
         for attempt in 0..2 {
             let before_gen = self
                 .with(|i| i.feeds.get(feed).map(|f| f.omitted_replay_retry_gen))
                 .flatten();
-            let f = feed.to_string();
-            let b3 = verified_digest.to_string();
-            let reg = state.entries.registry().clone();
-            let outcome = match state
-                .db
-                .write(move |c| {
-                    let active = store::active_omitted_replays(c, &f)?;
-                    if !active.contains(&b3) {
-                        return Ok::<_, anyhow::Error>(if active.is_empty() {
-                            WakeOutcome::Inactive
-                        } else {
-                            WakeOutcome::RetryOtherOmissions
-                        });
-                    }
-                    if let Some(view) = reg.live(&f) {
-                        reg.mark_damaged(view.dir, "replaying restored download");
-                        return Ok(WakeOutcome::Marked);
-                    }
-                    Ok(WakeOutcome::Inactive)
-                })
-                .await
-            {
+            let outcome = match mark_active_omitted_replay(state, feed, verified_digest).await {
                 Ok(outcome) => outcome,
                 Err(e) => {
                     tracing::warn!(
@@ -1896,17 +1880,11 @@ impl Feeds {
                 }
             };
             match outcome {
-                WakeOutcome::Marked => {
+                OmittedWakeOutcome::Marked => {
                     let handled = self.want_rebuild_inner(state, feed, Some(Some(verified_digest)));
                     state.entries.registry().notify_damage();
                     if handled {
-                        self.with(|i| {
-                            if let Some(f) = i.feeds.get_mut(feed)
-                                && Some(f.omitted_replay_retry_gen) == before_gen
-                            {
-                                f.omitted_replay_retry = None;
-                            }
-                        });
+                        self.clear_omitted_replay_retry_if_gen(feed, before_gen);
                         return true;
                     }
                     // An in-flight rebuild may have published and released the live store as
@@ -1919,11 +1897,11 @@ impl Feeds {
                     self.retry_omitted_replay(feed, state.clock.now() + OMITTED_REPLAY_RETRY);
                     return false;
                 }
-                WakeOutcome::RetryOtherOmissions => {
+                OmittedWakeOutcome::RetryOtherOmissions => {
                     self.retry_omitted_replay(feed, state.clock.now() + OMITTED_REPLAY_RETRY);
                     return false;
                 }
-                WakeOutcome::Inactive => return false,
+                OmittedWakeOutcome::Inactive => return false,
             }
         }
         false
@@ -3814,6 +3792,80 @@ pub async fn resume_imports_now(state: &SharedState) {
 pub(super) const HISTORICAL_REPLAY_FALLBACK_BYTES: u64 = 256 * 1024 * 1024;
 const OMITTED_REPLAY_RETRY: jiff::SignedDuration = jiff::SignedDuration::from_secs(60);
 
+enum OmittedWakeOutcome {
+    Marked,
+    RetryOtherOmissions,
+    Inactive,
+}
+
+async fn mark_active_omitted_replay(
+    state: &SharedState,
+    feed: &str,
+    verified_digest: &str,
+) -> anyhow::Result<OmittedWakeOutcome> {
+    let f = feed.to_string();
+    let b3 = verified_digest.to_string();
+    let reg = state.entries.registry().clone();
+    state
+        .db
+        .write(move |c| {
+            let active = store::active_omitted_replays(c, &f)?;
+            if !active.contains(&b3) {
+                return Ok::<_, anyhow::Error>(if active.is_empty() {
+                    OmittedWakeOutcome::Inactive
+                } else {
+                    OmittedWakeOutcome::RetryOtherOmissions
+                });
+            }
+            if let Some(view) = reg.live(&f) {
+                reg.mark_damaged(view.dir, "replaying restored download");
+                return Ok(OmittedWakeOutcome::Marked);
+            }
+            Ok(OmittedWakeOutcome::Inactive)
+        })
+        .await
+}
+
+fn load_omitted_blob_caps(
+    c: &rusqlite::Connection,
+    digests: Vec<String>,
+    current_cap: u64,
+    fallback_cap: u64,
+) -> anyhow::Result<(Vec<(String, u64)>, Option<anyhow::Error>)> {
+    use rusqlite::OptionalExtension;
+    let mut st = c.prepare_cached("SELECT size FROM blobs WHERE blake3 = ?1")?;
+    let mut out = Vec::with_capacity(digests.len());
+    let mut first_err: Option<anyhow::Error> = None;
+    for b3 in digests {
+        match st.query_row([&b3], |r| r.get::<_, u64>(0)).optional() {
+            Ok(Some(size)) => out.push((b3, size.max(current_cap))),
+            Ok(None) => out.push((b3, fallback_cap)),
+            Err(e) => {
+                first_err.get_or_insert_with(|| e.into());
+            }
+        }
+    }
+    Ok((out, first_err))
+}
+
+fn verify_omitted_blob_with_fallback(
+    data_dir: &std::path::Path,
+    b3: &str,
+    cap: u64,
+    fallback_cap: u64,
+) -> anyhow::Result<bool> {
+    match crate::blobs::verify_text_outcome(data_dir, b3, cap)? {
+        crate::blobs::VerifyTextOutcome::Verified => Ok(true),
+        // A stale `blobs.size` below the real decoded length (under a lowered `max_download_mib`)
+        // must not hide a valid historical blob that fits the bounded historical fallback.
+        crate::blobs::VerifyTextOutcome::TooLarge if cap < fallback_cap => Ok(matches!(
+            crate::blobs::verify_text_outcome(data_dir, b3, fallback_cap)?,
+            crate::blobs::VerifyTextOutcome::Verified
+        )),
+        crate::blobs::VerifyTextOutcome::Unreadable | crate::blobs::VerifyTextOutcome::TooLarge => Ok(false),
+    }
+}
+
 /// Returns a verified readable digest from `omitted` (preferring `known_readable` if present) so
 /// callers can confirm the same digest is still an active omission before marking the live store
 /// damaged. Uses each retained blob's recorded decoded size (or a bounded fallback when metadata
@@ -3836,52 +3888,19 @@ pub(crate) async fn any_omitted_blob_readable(
     let current_cap = u64::from(state.settings().feeds.max_download_mib) * 1024 * 1024;
     let fallback_cap = HISTORICAL_REPLAY_FALLBACK_BYTES.max(current_cap);
     let digests: Vec<String> = omitted.iter().cloned().collect();
-    let (targets, first_db_err): (Vec<(String, u64)>, Option<anyhow::Error>) = state
+    let (targets, first_db_err) = state
         .db
-        .read(move |c| {
-            use rusqlite::OptionalExtension;
-            let mut st = c.prepare_cached("SELECT size FROM blobs WHERE blake3 = ?1")?;
-            let mut out = Vec::with_capacity(digests.len());
-            let mut first_err: Option<anyhow::Error> = None;
-            for b3 in digests {
-                match st.query_row([&b3], |r| r.get::<_, u64>(0)).optional() {
-                    Ok(Some(size)) => out.push((b3, size.max(current_cap))),
-                    Ok(None) => out.push((b3, fallback_cap)),
-                    Err(e) => {
-                        if first_err.is_none() {
-                            first_err = Some(e.into());
-                        }
-                    }
-                }
-            }
-            Ok::<_, anyhow::Error>((out, first_err))
-        })
+        .read(move |c| load_omitted_blob_caps(c, digests, current_cap, fallback_cap))
         .await?;
     let data_dir = state.data_dir.clone();
     tokio::task::spawn_blocking(move || {
         let mut first_err: Option<anyhow::Error> = first_db_err;
         for (b3, cap) in &targets {
-            match crate::blobs::verify_text_outcome(&data_dir, b3, *cap) {
-                Ok(crate::blobs::VerifyTextOutcome::Verified) => return Ok(Some(b3.clone())),
-                Ok(crate::blobs::VerifyTextOutcome::TooLarge) if *cap < fallback_cap => {
-                    // A stale `blobs.size` below the real decoded length (under a lowered
-                    // `max_download_mib`) must not hide a valid historical blob that fits the
-                    // bounded historical fallback.
-                    match crate::blobs::verify_text_outcome(&data_dir, b3, fallback_cap) {
-                        Ok(crate::blobs::VerifyTextOutcome::Verified) => return Ok(Some(b3.clone())),
-                        Ok(_) => {}
-                        Err(e) => {
-                            if first_err.is_none() {
-                                first_err = Some(e);
-                            }
-                        }
-                    }
-                }
-                Ok(_) => {}
+            match verify_omitted_blob_with_fallback(&data_dir, b3, *cap, fallback_cap) {
+                Ok(true) => return Ok(Some(b3.clone())),
+                Ok(false) => {}
                 Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
+                    first_err.get_or_insert(e);
                 }
             }
         }
