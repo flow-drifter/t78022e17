@@ -4217,13 +4217,16 @@ mod tests {
             "50 40 8:4 / /mnt/sub rw - ext4 /dev/sda4 rw\n",
             "30 20 8:5 / /mnt/sub rw - ext4 /dev/sda5 rw\n",
         );
-        let entry = find_visible_mount(mountinfo.as_bytes(), 50, Path::new("/mnt/sub/work"))
+        let tmp = RunScratchDir::new_in(&std::env::temp_dir(), "hidden-dup-mi");
+        let mi_path = tmp.path().join("mountinfo");
+        fs::write(&mi_path, mountinfo).unwrap();
+        let entry = find_visible_mount(Path::new("/mnt/sub/work"), 50, &mi_path)
             .expect("hidden duplicate child mount 30 must not cover visible mount 50");
         assert_eq!(entry.mount_id, 50);
         assert_eq!(entry.major, 8);
         assert_eq!(entry.minor, 4);
 
-        let hidden_err = find_visible_mount(mountinfo.as_bytes(), 30, Path::new("/mnt/sub/work"))
+        let hidden_err = find_visible_mount(Path::new("/mnt/sub/work"), 30, &mi_path)
             .expect_err("hidden mount 30 beneath covered parent 20 must be rejected");
         assert!(
             hidden_err.contains("hidden") || hidden_err.contains("overmount"),

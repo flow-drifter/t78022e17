@@ -53,10 +53,6 @@ if [[ $offline_fixture_mode == 1 ]]; then
   sys_fs_btrfs=$(realpath -m -s -- "$PLAN153_SYS_FS_BTRFS_DIR")
   mountinfo_path=$(realpath -m -s -- "$PLAN153_MOUNTINFO_PATH")
   sys_dev_block=$(realpath -m -s -- "$PLAN153_SYS_DEV_BLOCK_DIR")
-  btrfs_fs_info_path=""
-  if [[ -n ${PLAN153_BTRFS_FS_INFO:-} ]]; then
-    btrfs_fs_info_path=$(realpath -m -s -- "$PLAN153_BTRFS_FS_INFO")
-  fi
 else
   for var in PLAN153_SYS_BLOCK_DIR PLAN153_DEV_DIR PLAN153_SYS_FS_BTRFS_DIR PLAN153_MOUNTINFO_PATH PLAN153_SYS_DEV_BLOCK_DIR PLAN153_TARGET_ST_DEV PLAN153_TARGET_MOUNT_ID PLAN153_BTRFS_FS_INFO; do
     if [[ -n ${!var:-} ]]; then
@@ -160,8 +156,8 @@ run_check_storage() {
     if [[ -n ${PLAN153_TARGET_MOUNT_ID:-} ]]; then
       check_storage_args+=(--target-mount-id "$PLAN153_TARGET_MOUNT_ID")
     fi
-    if [[ -n ${btrfs_fs_info_path:-} ]]; then
-      check_storage_args+=(--btrfs-fs-info "$btrfs_fs_info_path")
+    if [[ -n ${PLAN153_BTRFS_FS_INFO:-} ]]; then
+      check_storage_args+=(--btrfs-fs-info "$PLAN153_BTRFS_FS_INFO")
     fi
   fi
   (

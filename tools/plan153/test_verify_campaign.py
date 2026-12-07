@@ -6452,10 +6452,12 @@ fi
                 "50 40 8:4 / /mnt/sub rw - ext4 /dev/sda4 rw\n"
                 "30 20 8:5 / /mnt/sub rw - ext4 /dev/sda5 rw\n"
             )
-            vis_entry = vc._find_visible_mount(mi_path, 50, "/mnt/sub/work", "dup-test")
+            vis_entry = vc._find_visible_mount(
+                "/mnt/sub/work", mi_path, "dup-test", target_mount_id=50
+            )
             self.assertEqual(vis_entry["mount_id"], 50)
             with self.assertRaisesRegex(vc.ValidationError, "hidden|overmount"):
-                vc._find_visible_mount(mi_path, 30, "/mnt/sub/work", "dup-test")
+                vc._find_visible_mount("/mnt/sub/work", mi_path, "dup-test", target_mount_id=30)
 
             # 3. `arm_cold_probe.json` min_page_spacing == max(8, read_ahead_kib // 4 + 1).
             arm_obj = json.loads((stage / "arm_cold_probe.json").read_text())
