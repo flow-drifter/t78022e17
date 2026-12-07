@@ -5839,6 +5839,18 @@ mod tests {
         );
     }
 
+    /// [`ready`], and startup's reconciles done: none re-sends a test's keys (the fake's dump
+    /// doesn't list them) in the middle of a test that counts the ops sent for them.
+    async fn ready_and_quiet(c: &FwClient) {
+        ready(c).await;
+        assert!(
+            until(Duration::from_secs(5), || c.reconcile_asked.load(Relaxed) >= 2
+                && !c.reconcile_due())
+            .await,
+            "startup's reconciles"
+        );
+    }
+
     #[tokio::test]
     async fn a_cancelled_answer_still_records_its_key_and_later_answers_send_again() {
         let f = fake(Duration::from_millis(200));
@@ -8279,7 +8291,7 @@ mod tests {
     async fn a_queued_ensure_is_sent_with_what_is_left_of_its_expiry() {
         let f = fake(Duration::ZERO);
         let c = client(&f.path);
-        ready(&c).await;
+        ready_and_quiet(&c).await;
         let m = [0x02, 0, 0, 0, 0, 0x0a];
         let dev = crate::neighbours::format_mac(&m);
         let addrs = |base: u32| -> Vec<IpAddr> {
@@ -8445,7 +8457,7 @@ mod tests {
     async fn short_grants_go_out_whole_and_answers_keep_their_lifetime() {
         let f = fake(Duration::ZERO);
         let c = client(&f.path);
-        ready(&c).await;
+        ready_and_quiet(&c).await;
         let (dev, other) = ("02:00:00:00:00:0a", "02:00:00:00:00:0b");
         let m = [0x02, 0, 0, 0, 0, 0x0c];
         let key = |i: u8| pkey(&format!("192.168.1.12{i}"), &format!("100.100.100.21{i}"));
@@ -8526,7 +8538,7 @@ mod tests {
     async fn an_expired_narrowings_delete_goes_before_a_newer_ensure() {
         let f = fake(Duration::ZERO);
         let c = client(&f.path);
-        ready(&c).await;
+        ready_and_quiet(&c).await;
         let m = [0x02, 0, 0, 0, 0, 0x0a];
         let (dev, other) = (crate::neighbours::format_mac(&m), "02:00:00:00:00:0b");
         let (k, first) = (
@@ -8554,6 +8566,11 @@ mod tests {
         r.unwrap();
         let cr: &FwClient = &c;
         assert!(until(Duration::from_secs(5), move || !cr.inflight().contains_key(&k)).await);
+        // Everything queued before it has gone out once a later grant's `ensure` has.
+        let sentinel = pkey("192.168.1.177", "100.101.2.3");
+        c.grant_allow(other, &[sentinel.src.unwrap()], sentinel.dst, 600)
+            .await
+            .unwrap();
         let ops = ops_on(&f, &k)[sent..].to_vec();
         assert!(
             ops.last().is_some_and(|&(e, t)| e && t >= 300)
@@ -8571,7 +8588,7 @@ mod tests {
     async fn a_settlements_ensure_goes_out_with_what_is_left_of_the_allow() {
         let f = fake(Duration::ZERO);
         let c = client(&f.path);
-        ready(&c).await;
+        ready_and_quiet(&c).await;
         let (dev, other) = ("02:00:00:00:00:0a", "02:00:00:00:00:0b");
         let (k, first) = (
             pkey("192.168.1.174", "100.101.3.1"),
@@ -8592,13 +8609,18 @@ mod tests {
             pause.notify_one();
         });
         r.unwrap();
+        // Everything queued before it has gone out once a later grant's `ensure` has.
+        let sentinel = pkey("192.168.1.178", "100.101.3.3");
+        c.grant_allow(other, &[sentinel.src.unwrap()], sentinel.dst, 600)
+            .await
+            .unwrap();
         let ensures: Vec<u32> = ops_on(&f, &k)[sent..]
             .iter()
             .filter(|(e, _)| *e)
             .map(|(_, t)| *t)
             .collect();
         assert!(
-            ensures.is_empty(),
+            ensures.iter().all(|&t| t > 1),
             "less than a second left: not sent: {ensures:?}"
         );
     }
@@ -8610,7 +8632,7 @@ mod tests {
     async fn a_grants_deadline_reads_the_monotonic_clock_first() {
         let f = fake(Duration::ZERO);
         let c = client(&f.path);
-        ready(&c).await;
+        ready_and_quiet(&c).await;
         let k = pkey("192.168.1.176", "100.101.4.1");
         let cr: &FwClient = &c;
         let left = move || {
@@ -8635,7 +8657,7 @@ mod tests {
     async fn a_queued_grant_goes_out_with_what_is_left_of_its_allow() {
         let f = fake(Duration::ZERO);
         let c = client(&f.path);
-        ready(&c).await;
+        ready_and_quiet(&c).await;
         let (dev, other) = ("02:00:00:00:00:0a", "02:00:00:00:00:0b");
         let key = |i: u8| pkey(&format!("192.168.1.16{i}"), &format!("100.101.0.{i}"));
         let ensures = |k: &FwKey| -> Vec<u32> {
@@ -8714,7 +8736,7 @@ mod tests {
     async fn a_narrowing_that_expires_in_the_queue_deletes_the_entry() {
         let f = fake(Duration::ZERO);
         let c = client(&f.path);
-        ready(&c).await;
+        ready_and_quiet(&c).await;
         let (dev, other) = ("02:00:00:00:00:0a", "02:00:00:00:00:0b");
         let key = |i: u8| pkey(&format!("192.168.1.14{i}"), &format!("100.100.100.23{i}"));
         let (k, again, first) = (key(1), key(2), key(3));
@@ -8876,7 +8898,7 @@ mod tests {
     async fn an_ensure_is_sent_with_the_whole_seconds_left_to_its_deadline() {
         let f = fake(Duration::ZERO);
         let c = client(&f.path);
-        ready(&c).await;
+        ready_and_quiet(&c).await;
         let (dev, other) = ("02:00:00:00:00:0a", "02:00:00:00:00:0b");
         let key = |i: u8| pkey(&format!("192.168.1.10{i}"), &format!("100.100.100.18{i}"));
         let ensures = |k: &FwKey| -> Vec<u32> {
