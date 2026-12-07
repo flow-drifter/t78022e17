@@ -142,6 +142,8 @@ pub fn flush(timeout: Duration) {
     let Some(Some(g)) = GLOBAL.get() else {
         return;
     };
+    // Lines from now on go straight to stderr, so none can land behind the barrier unwritten.
+    ACTIVE.store(false, Ordering::Release);
     let deadline = Instant::now() + timeout;
     let (tx, rx) = mpsc::channel();
     // A full queue is waited on within the budget: the lines in it are still to be written.
@@ -422,22 +424,45 @@ fn open_append(dir: &Path, path: &Path) -> io::Result<File> {
         }
         check_dir(dir)
     })?;
-    OpenOptions::new()
+    let f = OpenOptions::new()
         .read(true)
         .append(true)
         .create(true)
         .mode(0o640)
         .custom_flags(fsutil::o_nofollow())
-        .open(path)
+        .open(path)?;
+    // An existing file keeps its own owner and mode: refuse one that would widen who can read
+    // the service's diagnostics (left as it is for the operator).
+    let m = f.metadata()?;
+    if !m.is_file() {
+        return Err(io::Error::other("edge.log isn't a regular file"));
+    }
+    check_owner_mode(&m, "edge.log")?;
+    Ok(f)
 }
 
-fn check_dir(dir: &Path) -> io::Result<()> {
+/// Group and others may at most read the logs (`0750` / `0640`, as created).
+const LOOSE_BITS: u32 = 0o027;
+
+/// `dir` is a real directory owned by the service's user that no one else can write or enter
+/// beyond the group's read access.
+pub(crate) fn check_dir(dir: &Path) -> io::Result<()> {
     let m = fs::symlink_metadata(dir)?;
     if !m.is_dir() {
         return Err(io::Error::other("not a directory (a symlink or a file)"));
     }
+    check_owner_mode(&m, "the directory")
+}
+
+fn check_owner_mode(m: &fs::Metadata, what: &str) -> io::Result<()> {
     if m.uid() != rustix::process::geteuid().as_raw() {
-        return Err(io::Error::other("owned by another user"));
+        return Err(io::Error::other(format!("{what} is owned by another user")));
+    }
+    if m.mode() & LOOSE_BITS != 0 {
+        return Err(io::Error::other(format!(
+            "{what} is open to others (mode {:o})",
+            m.mode() & 0o7777
+        )));
     }
     Ok(())
 }
@@ -515,6 +540,14 @@ mod tests {
         FileLog::with_space(limits, roomy)
     }
 
+    /// A `logs` directory as the edge creates it (the temp directory's own mode may be looser).
+    fn logs_in(d: &tempfile::TempDir) -> PathBuf {
+        let dir = d.path().join("logs");
+        DirBuilder::new().mode(0o750).create(&dir).unwrap();
+        fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o750)).unwrap();
+        dir
+    }
+
     fn names(dir: &Path) -> Vec<String> {
         let mut v: Vec<String> = fs::read_dir(dir)
             .unwrap()
@@ -544,7 +577,7 @@ mod tests {
     #[test]
     fn rotates_by_size_and_age() {
         let d = tempfile::tempdir().unwrap();
-        let dir = d.path();
+        let dir = &logs_in(&d);
         let mut log = log_with(small());
         let t0 = ts("2026-12-07T00:00:00Z");
         let line = [b'x'; 60];
@@ -568,7 +601,7 @@ mod tests {
     #[test]
     fn prunes_by_age_and_total() {
         let d = tempfile::tempdir().unwrap();
-        let dir = d.path();
+        let dir = &logs_in(&d);
         for n in 1..=4 {
             fs::write(dir.join(format!("edge.log.{n}")), [b'x'; 300]).unwrap();
         }
@@ -592,7 +625,7 @@ mod tests {
             Some((10, 100))
         }
         let d = tempfile::tempdir().unwrap();
-        let dir = d.path();
+        let dir = &logs_in(&d);
         let now = ts("2026-12-07T05:00:00Z");
         // No rotated files to give back: the line isn't written here.
         let mut log = FileLog::with_space(small(), tight);
@@ -619,7 +652,7 @@ mod tests {
             Some((210 - left, 100))
         }
         let d = tempfile::tempdir().unwrap();
-        let dir = d.path();
+        let dir = &logs_in(&d);
         let now = ts("2026-12-07T05:00:00Z");
         for n in 1..=4 {
             fs::write(dir.join(format!("edge.log.{n}")), [b'x'; 50]).unwrap();
@@ -629,6 +662,29 @@ mod tests {
             .write(dir, b"a", now, true)
             .unwrap();
         assert_eq!(names(dir), ["edge.log", "edge.log.4"]);
+    }
+
+    #[test]
+    fn refuses_loose_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("logs");
+        let now = ts("2026-12-07T05:00:00Z");
+        let mut log = log_with(small());
+        log.write(&dir, b"a", now, true).unwrap();
+        // A world-readable edge.log is left as it is and not written to.
+        let file = dir.join(FILE);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        let before = fs::metadata(&file).unwrap().len();
+        assert!(log.write(&dir, b"b", now, true).is_err());
+        assert_eq!(fs::metadata(&file).unwrap().len(), before);
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o644);
+        // Likewise a directory others can enter.
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(log.write(&dir, b"c", now, true).is_err());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o750)).unwrap();
+        log.write(&dir, b"d", now, true).unwrap();
     }
 
     #[test]

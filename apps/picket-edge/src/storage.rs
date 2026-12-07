@@ -691,13 +691,13 @@ impl Storage {
     /// Recounts Picket's files on the SSD.
     fn recount_ssd(&self) {
         if let Some(s) = &self.ssd {
-            let ssd = count_bytes(&[
-                s.bundles_dir(),
-                s.spool_dir(),
-                s.verdicts_dir(),
-                s.logs_dir(),
-                s.marker(),
-            ]);
+            let mut roots = vec![s.bundles_dir(), s.spool_dir(), s.verdicts_dir(), s.marker()];
+            // Only a logs directory the service would write to (and prune) counts as Picket's.
+            let logs = s.logs_dir();
+            if crate::diag_log::check_dir(&logs).is_ok() {
+                roots.push(logs);
+            }
+            let ssd = count_bytes(&roots);
             self.disk.ssd_dir.store(ssd, Relaxed);
         }
     }
