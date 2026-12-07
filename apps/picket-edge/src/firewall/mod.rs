@@ -337,9 +337,24 @@ struct Record {
     owner: u64,
     /// The expiry the `ensure` carries (seconds, monotonic).
     sent_exp: u64,
+    /// Minimum timeout (seconds) this DNS answer needs from dispatch time (`ttl + grace`; 0 for
+    /// non-answer ops), so queuing never shortens the confirmed entry below the served DNS TTL.
+    dns_timeout_s: u32,
     /// The key counts against `owner`'s share and the set's room until settled
     /// ([`Shadow::reserve`]).
     reserved: bool,
+}
+
+/// One queued maintenance/reconcile operation fed to [`FwClient::send_bulk`].
+#[derive(Clone, Copy, Debug)]
+enum BulkOp {
+    /// Refill a missing or short-lived key (skip if expired before send).
+    Ensure(FwKey),
+    /// Shorten an overly long kernel entry down to shadow's expiry (`<= max_exp`); if the
+    /// deadline passes before or while queued, convert to `Delete` in FIFO order.
+    Shorten { key: FwKey, max_exp: u64 },
+    /// Remove an unknown or expired kernel entry.
+    Delete(FwKey),
 }
 
 /// An answer's `ensure` on its way: later answers for the key wait on the same ack.
@@ -697,6 +712,12 @@ impl AllowGrantUndo {
         self.keys = kept_keys;
         self.prev = kept_prev;
         dropped
+    }
+
+    /// True when this grant installed at least one firewall pair that was absent (or expired) in
+    /// the shadow map immediately before the grant.
+    pub(crate) fn installed_new_pair(&self) -> bool {
+        self.prev.iter().any(Option::is_none)
     }
 }
 
@@ -1195,11 +1216,12 @@ impl FwClient {
         } else if g.len() < MAX_SHARE_BLOCKED {
             g.insert((owner, set), share_used);
         }
-        self.has_share_blocked.store(!g.is_empty(), Relaxed);
+        self.has_share_blocked
+            .store(!g.is_empty(), std::sync::atomic::Ordering::Release);
     }
 
     fn check_share_recovery(&self) {
-        if !self.has_share_blocked.load(Relaxed) {
+        if !self.has_share_blocked.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
         let tracked: Vec<(u64, SetId, u32)> = {
@@ -1207,14 +1229,15 @@ impl FwClient {
                 .share_blocked
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if g.is_empty() {
+                self.has_share_blocked
+                    .store(false, std::sync::atomic::Ordering::Release);
+                return;
+            }
             g.iter()
                 .map(|(&(owner, set), &used)| (owner, set, used))
                 .collect()
         };
-        if tracked.is_empty() {
-            self.has_share_blocked.store(false, Relaxed);
-            return;
-        }
         let opened: Vec<(u64, SetId)> = {
             let sh = self.shadow();
             tracked
@@ -1237,7 +1260,8 @@ impl FwClient {
             for key in opened {
                 any |= g.remove(&key).is_some();
             }
-            self.has_share_blocked.store(!g.is_empty(), Relaxed);
+            self.has_share_blocked
+                .store(!g.is_empty(), std::sync::atomic::Ordering::Release);
             any
         };
         if recovered && self.helper_grant_ready() {
@@ -1268,11 +1292,15 @@ impl FwClient {
                 }
                 self.conditions.clear(condition_kind::FW_DRIFT, None);
                 *self.set_capacity() = [SetCapacityState::default(); 4];
-                self.share_blocked
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clear();
-                self.has_share_blocked.store(false, Relaxed);
+                {
+                    let mut g = self
+                        .share_blocked
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    g.clear();
+                    self.has_share_blocked
+                        .store(false, std::sync::atomic::Ordering::Release);
+                }
             }
             self.wake.notify_waiters();
         }
@@ -1493,7 +1521,7 @@ impl FwClient {
             }
             let mut confirmed = *res == OpResult::Ok;
             if confirmed && let Some(r) = op.record {
-                let want = flight.as_ref().map_or(r.dns_exp, |f| f.want);
+                let want = flight.as_ref().map_or(r.dns_exp, |f| f.want.max(r.dns_exp));
                 let mut dns_owner = flight.as_ref().map_or(r.dns_owner, |f| f.dns_owner);
                 let revoked = flight.as_ref().is_some_and(|f| f.revoked);
                 let seen = flight.as_ref().and_then(|f| f.seen);
@@ -1593,12 +1621,16 @@ impl FwClient {
                         f.want = want;
                         f.dns_owner = dns_owner;
                         let mut fix = Self::op(OpKind::Ensure, op.key, timeout_s(secs), None);
-                        fix.until = exp;
                         fix.record = Some(Record {
                             dns_exp: want,
                             dns_owner,
                             owner: f.owner,
                             sent_exp: exp,
+                            dns_timeout_s: if want > now {
+                                timeout_s(want.saturating_sub(now))
+                            } else {
+                                0
+                            },
                             reserved: false,
                         });
                         self.inflight().insert(op.key, f);
@@ -1679,7 +1711,54 @@ impl FwClient {
     /// lapsed since, so a later chunk never shortens what an answer extended or reopens what a
     /// revoke closed; a `delete` is skipped when the key is live again or an answer's `ensure`
     /// for it is out. Returns the ops sent that weren't acked.
-    async fn send_bulk(&self, ops: Vec<(OpKind, FwKey)>) -> usize {
+    fn build_bulk_op(
+        &self,
+        sh: &mut Shadow,
+        inf: &Flights,
+        bulk: BulkOp,
+        now: u64,
+    ) -> Option<(Op, oneshot::Receiver<OpResult>)> {
+        let (kind_, key, t, until, shortening) = match bulk {
+            BulkOp::Ensure(key) => {
+                let e = sh.live(&key, now)?;
+                (
+                    OpKind::Ensure,
+                    key,
+                    timeout_s((e.exp() - now).max(1)),
+                    e.exp(),
+                    false,
+                )
+            }
+            BulkOp::Shorten { key, max_exp } => match sh.live(&key, now) {
+                Some(e) => (
+                    OpKind::Ensure,
+                    key,
+                    timeout_s((e.exp() - now).max(1)),
+                    e.exp(),
+                    e.exp() <= max_exp,
+                ),
+                None if !inf.contains_key(&key) => (OpKind::Delete, key, 1, 0, false),
+                None => return None,
+            },
+            BulkOp::Delete(key) => {
+                if sh.live(&key, now).is_some() || inf.contains_key(&key) {
+                    return None;
+                }
+                (OpKind::Delete, key, 1, 0, false)
+            }
+        };
+        let (tx, rx) = oneshot::channel();
+        let mut op = Self::op(kind_, key, t, Some(tx));
+        if kind_ == OpKind::Ensure {
+            op.tag = sh.tag(&key);
+            op.epoch = self.repairs(key.set);
+            op.until = until;
+            op.shortening = shortening;
+        }
+        Some((op, rx))
+    }
+
+    async fn send_bulk(&self, ops: Vec<BulkOp>) -> usize {
         let mut failed = 0usize;
         for chunk in ops.chunks(RESEND_CHUNK) {
             let Ok(permits) = self.fast_tx.reserve_many(chunk.len()).await else {
@@ -1690,28 +1769,11 @@ impl FwClient {
                 let now = self.now_s();
                 let mut sh = self.shadow();
                 let inf = self.inflight();
-                for (&(kind_, key), permit) in chunk.iter().zip(permits) {
-                    let (t, until) = match kind_ {
-                        OpKind::Ensure => match sh.live(&key, now) {
-                            Some(e) => (timeout_s((e.exp() - now).max(1)), e.exp()),
-                            None => continue,
-                        },
-                        OpKind::Delete => {
-                            if sh.live(&key, now).is_some() || inf.contains_key(&key) {
-                                continue;
-                            }
-                            (1, 0)
-                        }
-                    };
-                    let (tx, rx) = oneshot::channel();
-                    let mut op = Self::op(kind_, key, t, Some(tx));
-                    if kind_ == OpKind::Ensure {
-                        op.tag = sh.tag(&key);
-                        op.epoch = self.repairs(key.set);
-                        op.until = until;
+                for (&bulk, permit) in chunk.iter().zip(permits) {
+                    if let Some((op, rx)) = self.build_bulk_op(&mut sh, &inf, bulk, now) {
+                        permit.send(op);
+                        rxs.push(rx);
                     }
-                    permit.send(op);
-                    rxs.push(rx);
                 }
             }
             for rx in rxs {
@@ -1987,13 +2049,16 @@ impl FwClient {
                 if fresh {
                     sh.reserve(rec_owner, k.set);
                 }
+                // No absolute `until` deadline on DNS answer ops: the client caches the served TTL
+                // starting when the confirmed answer is released, so dispatch sends full DNS
+                // coverage from send time rather than shortening it by queue delay.
                 let mut op = Self::op(OpKind::Ensure, k, t, None);
-                op.until = exp;
                 op.record = Some(Record {
                     dns_exp: desired,
                     dns_owner,
                     owner: rec_owner,
                     sent_exp: exp,
+                    dns_timeout_s: timeout_s(fw_timeout),
                     reserved: fresh,
                 });
                 q.push(sh, op);
@@ -2069,7 +2134,10 @@ impl FwClient {
             }
             match r.result {
                 OpResult::Ok => {
-                    if r.acked < a.until(w.ttl) && a.requires(self, w.ip) {
+                    // Check remaining coverage at response time against the TTL about to be
+                    // served to the client, not the earlier answer-start timestamp.
+                    let need_until = self.now_s() + u64::from(w.ttl) + 1;
+                    if r.acked < need_until && a.requires(self, w.ip) {
                         match again.as_deref_mut() {
                             Some(again) => again.push((w.key, w.ip, w.ttl)),
                             None => a.failed.push((w.ip, FwRefusal::AckTimeout)),
@@ -2079,13 +2147,6 @@ impl FwClient {
                     }
                 }
                 OpResult::Failed(reason) => {
-                    if reason == "expired before it was sent"
-                        && a.until(w.ttl) > self.now_s()
-                        && let Some(again) = again.as_deref_mut()
-                    {
-                        again.push((w.key, w.ip, w.ttl));
-                        continue;
-                    }
                     let why = match reason.as_str() {
                         "set_full" => FwRefusal::SetFull,
                         "address_changed" => FwRefusal::AddressChanged,
@@ -2160,6 +2221,7 @@ impl FwClient {
                 // extension that follows its ack is no answer's to wait on: each key is looked
                 // at once more (held by now, or sent and awaited), within the same deadline.
                 {
+                    a.now = self.now_s();
                     let mut q = Outbox::new(self);
                     let mut sh = self.shadow();
                     let mut inf = self.inflight();
@@ -3380,7 +3442,7 @@ impl FwClient {
                 // Every live key of a recreated set counts as absent until its own re-send is
                 // acked (edge-firewall.md §3 "Set being refilled"); each re-send takes the key's
                 // expiry when its chunk goes out ([`Self::send_bulk`]).
-                let ops: Vec<(OpKind, FwKey)> = {
+                let ops: Vec<BulkOp> = {
                     let mut sh = self.shadow();
                     let now = self.now_s();
                     let mut v = Vec::new();
@@ -3390,7 +3452,7 @@ impl FwClient {
                         self.repairs[s.index()].fetch_add(1, Relaxed);
                         for (k, _) in sh.live_keys(*s, now) {
                             sh.unconfirm(&k);
-                            v.push((OpKind::Ensure, k));
+                            v.push(BulkOp::Ensure(k));
                         }
                     }
                     v
@@ -3563,9 +3625,15 @@ impl FwClient {
             sh.prune(now.saturating_sub(RECONCILE_SLACK));
             d
         };
-        // The ops carry no expiry: each takes the key's when its chunk goes out.
-        let mut ops: Vec<(OpKind, FwKey)> = d.deletes.iter().map(|k| (OpKind::Delete, *k)).collect();
-        ops.extend(d.ensures.iter().map(|(k, _)| (OpKind::Ensure, *k)));
+        // The ops carry no expiry: each takes the key's when its chunk goes out, preserving
+        // shortening intent so expired reconcile shortenings convert to deletes.
+        let mut ops: Vec<BulkOp> = d.deletes.iter().copied().map(BulkOp::Delete).collect();
+        ops.extend(
+            d.shortenings
+                .iter()
+                .map(|&(key, max_exp)| BulkOp::Shorten { key, max_exp }),
+        );
+        ops.extend(d.short.iter().copied().map(BulkOp::Ensure));
         if !ops.is_empty() {
             // With backpressure, off the control connection (it keeps serving events).
             let me = Arc::clone(self);
@@ -3986,17 +4054,31 @@ impl FwClient {
         }
     }
 
-    /// Rebases queued `Ensure` ops to remaining whole seconds until `op.until`. Expired
-    /// non-shortening grants are dropped and failed without sending; an expired shortening
-    /// correction is converted to `Delete` in place, pushing itself and any trailing ops back onto
-    /// `held` in FIFO order so earlier ops go out first and the delete still lands before any
-    /// later op.
+    fn rebase_answer_op(op: &mut Op, now: u64) {
+        if let Some(rec) = op.record.as_mut()
+            && rec.dns_timeout_s > 0
+        {
+            let dns_send_exp = now + u64::from(rec.dns_timeout_s);
+            let new_sent_exp = rec.sent_exp.max(dns_send_exp);
+            op.timeout_s = timeout_s(new_sent_exp.saturating_sub(now));
+            rec.dns_exp = rec.dns_exp.max(dns_send_exp);
+            rec.sent_exp = new_sent_exp;
+        }
+    }
+
+    /// Rebases queued `Ensure` ops at dispatch time:
+    /// - DNS answer ops (`until == 0`) carry full DNS lifetime from dispatch time without extending
+    ///   any longer temporary allow past its deadline.
+    /// - Deadline-bound grants (`until > 0`) rebase to remaining whole seconds; expired
+    ///   non-shortening grants drop and fail without sending, whereas expired shortening
+    ///   corrections convert to `Delete` in place in FIFO order ahead of trailing ops.
     fn prepare_ensure_batch(&self, batch: Vec<Op>, held: &mut VecDeque<Op>) -> Vec<Op> {
         let now = self.now_s();
         let mut sent = Vec::with_capacity(batch.len());
         let mut iter = batch.into_iter();
         while let Some(mut op) = iter.next() {
             if op.until == 0 {
+                Self::rebase_answer_op(&mut op, now);
                 sent.push(op);
                 continue;
             }
@@ -4132,6 +4214,8 @@ struct Diff {
     deletes: Vec<FwKey>,
     /// The keys counted in `missing`.
     short: Vec<FwKey>,
+    /// The keys counted in `longer`, with their shadow expiry when diffed (shortenings).
+    shortenings: Vec<(FwKey, u64)>,
 }
 
 /// Compares a dump of the timed sets (`kernel`: remaining timeouts at `now`) with the shadow map
@@ -4163,6 +4247,7 @@ fn reconcile_diff(
                     if *t != 0 && k_exp > e.exp() + RECONCILE_SLACK {
                         d.longer += 1;
                         d.ensures.push((*k, timeout_s((e.exp() - now).max(1))));
+                        d.shortenings.push((*k, e.exp()));
                     }
                 }
                 // Lapsed in the shadow map moments ago: the kernel's whole-second timeout
@@ -9322,11 +9407,14 @@ mod tests {
         assert!(c.holds_allow(&dev, &k2));
     }
 
-    /// A longer-lived confirmed DNS answer sharing a flight with a short-lived answer whose
-    /// queued `Ensure` expires before send retries via `again` within its ack deadline instead of
-    /// returning SERVFAIL.
+    /// Confirmed DNS answers keep full served-TTL coverage from response time:
+    /// 1) An answer delayed in the fast queue dispatches with its full DNS lifetime (not shortened
+    ///    by queue delay), and a longer-TTL waiter sharing that flight retries for its full TTL.
+    /// 2) An answer whose helper ack arrives after clock advance leaves insufficient remaining
+    ///    coverage retries within the ack deadline (succeeding if fresh coverage acks in time, or
+    ///    refusing with `AckTimeout` when fresh coverage also falls short).
     #[tokio::test]
-    async fn longer_dns_waiter_retries_when_shorter_flight_expires_before_send() {
+    async fn confirmed_dns_answer_matches_served_ttl_across_queue_and_ack_delays() {
         let f = fake(Duration::ZERO);
         let c = client(&f.path);
         ready(&c).await;
@@ -9335,9 +9423,16 @@ mod tests {
         let src: IpAddr = "192.168.1.43".parse().unwrap();
         let blocker_src: IpAddr = "192.168.1.44".parse().unwrap();
         let blocker_dst: IpAddr = "100.100.100.183".parse().unwrap();
-        let dst: IpAddr = "100.100.100.184".parse().unwrap();
+        let dst1: IpAddr = "100.100.100.184".parse().unwrap();
+        let dst2: IpAddr = "100.100.100.185".parse().unwrap();
+        let dst3: IpAddr = "100.100.100.186".parse().unwrap();
         c.neighbours.replace(&[(src, m), (blocker_src, m)]);
-        let k = FwKey {
+        let fw_cfg = ProfileFirewall {
+            grace_s: 0,
+            confirm_before_answer: true,
+            ..ProfileFirewall::default()
+        };
+        let key_of = |dst: IpAddr| FwKey {
             set: SetId::P4,
             src: Some(src),
             dst,
@@ -9348,25 +9443,24 @@ mod tests {
             dst: blocker_dst,
         };
 
-        let pause = Arc::new(Notify::new());
-        f.st().pause_ensure = Some(Arc::clone(&pause));
+        // 1. Queued behind paused batch (3s delay): short (5s) answer dispatches full 6s timeout
+        //    from send time and succeeds; longer (300s) shared-flight waiter retries for full 301s.
+        let k1 = key_of(dst1);
+        let pause1 = Arc::new(Notify::new());
+        f.st().pause_ensure = Some(Arc::clone(&pause1));
         let blocker = tokio::spawn({
             let c = Arc::clone(&c);
+            let dev = dev.clone();
             async move { c.grant_allow(&dev, &[blocker_src], blocker_dst, 60).await }
         });
         assert!(until(Duration::from_secs(3), || !ops_on(&f, &blocker_key).is_empty()).await);
 
-        let fw_cfg = ProfileFirewall {
-            grace_s: 0,
-            confirm_before_answer: true,
-            ..ProfileFirewall::default()
-        };
         let short_task = tokio::spawn({
             let c = Arc::clone(&c);
             async move {
                 let dk = DeviceKey::Mac(m);
                 let addrs = [FwAddr {
-                    ip: dst,
+                    ip: dst1,
                     client_ttl: 5,
                 }];
                 c.ensure(&FwRequest {
@@ -9379,14 +9473,14 @@ mod tests {
                 .await
             }
         });
-        assert!(until(Duration::from_secs(3), || c.inflight().contains_key(&k)).await);
+        assert!(until(Duration::from_secs(3), || c.inflight().contains_key(&k1)).await);
 
         let long_task = tokio::spawn({
             let c = Arc::clone(&c);
             async move {
                 let dk = DeviceKey::Mac(m);
                 let addrs = [FwAddr {
-                    ip: dst,
+                    ip: dst1,
                     client_ttl: 300,
                 }];
                 c.ensure(&FwRequest {
@@ -9401,26 +9495,236 @@ mod tests {
         });
         assert!(
             until(Duration::from_secs(3), || {
-                c.inflight().get(&k).is_some_and(|fl| fl.want >= c.now_s() + 250)
+                c.inflight().get(&k1).is_some_and(|fl| fl.want >= c.now_s() + 250)
             })
             .await
         );
 
-        // Expire the short-lived flight (6s) while leaving the 300s waiter live (~290s remaining).
-        c.skew_s.fetch_add(12, Relaxed);
-        pause.notify_one();
+        c.skew_s.fetch_add(3, Relaxed);
+        pause1.notify_one();
         blocker.await.unwrap().unwrap();
 
         let short_out = short_task.await.unwrap();
         let long_out = long_task.await.unwrap();
-        assert_eq!(short_out.refusal, Some(FwRefusal::HelperError));
+        assert_eq!(short_out.refusal, None, "queued 5s answer must dispatch full 6s");
+        assert_eq!(long_out.refusal, None, "longer waiter must retry for full 301s");
+        let ops1 = ops_on(&f, &k1);
+        assert!(
+            ops1[0].0 && ops1[0].1 == 6,
+            "queued answer must send full 6s timeout, got {ops1:?}"
+        );
+        assert!(c.live_exp(&k1).is_some_and(|exp| exp >= c.now_s() + 300));
+
+        // 2. Slow helper ack AFTER dispatch (3s elapsed between dispatch and ack): first ack leaves
+        //    only 3s < 6s needed -> retries via `again`, receives prompt 6s ack, and succeeds.
+        let k2 = key_of(dst2);
+        let pause2 = Arc::new(Notify::new());
+        f.st().pause_ensure = Some(Arc::clone(&pause2));
+        let retry_task = tokio::spawn({
+            let c = Arc::clone(&c);
+            async move {
+                let dk = DeviceKey::Mac(m);
+                let addrs = [FwAddr {
+                    ip: dst2,
+                    client_ttl: 5,
+                }];
+                c.ensure(&FwRequest {
+                    client: src,
+                    device: &dk,
+                    profile: "p",
+                    firewall: &fw_cfg,
+                    addrs: &addrs,
+                })
+                .await
+            }
+        });
+        assert!(until(Duration::from_secs(3), || !ops_on(&f, &k2).is_empty()).await);
+        c.skew_s.fetch_add(3, Relaxed);
+        pause2.notify_one();
+        let out2 = retry_task.await.unwrap();
+        assert_eq!(out2.refusal, None, "retry within ack deadline must succeed");
+        assert!(
+            ops_on(&f, &k2).len() >= 2,
+            "insufficient remaining TTL at ack time must trigger fresh ensure: {:?}",
+            ops_on(&f, &k2)
+        );
+        assert!(c.live_exp(&k2).is_some_and(|exp| exp >= c.now_s() + 6));
+
+        // 3. Both initial ack and retry ack lag by 3s -> refused with AckTimeout (never serves a
+        //    5s TTL with only 3s of firewall coverage remaining).
+        let k3 = key_of(dst3);
+        let pause3a = Arc::new(Notify::new());
+        let pause3b = Arc::new(Notify::new());
+        f.st().pause_ensure = Some(Arc::clone(&pause3a));
+        let refuse_task = tokio::spawn({
+            let c = Arc::clone(&c);
+            async move {
+                let dk = DeviceKey::Mac(m);
+                let addrs = [FwAddr {
+                    ip: dst3,
+                    client_ttl: 5,
+                }];
+                c.ensure(&FwRequest {
+                    client: src,
+                    device: &dk,
+                    profile: "p",
+                    firewall: &fw_cfg,
+                    addrs: &addrs,
+                })
+                .await
+            }
+        });
+        assert!(until(Duration::from_secs(3), || ops_on(&f, &k3).len() == 1).await);
+        f.st().pause_ensure = Some(Arc::clone(&pause3b));
+        c.skew_s.fetch_add(3, Relaxed);
+        pause3a.notify_one();
+        assert!(until(Duration::from_secs(3), || ops_on(&f, &k3).len() == 2).await);
+        c.skew_s.fetch_add(3, Relaxed);
+        pause3b.notify_one();
+        let out3 = refuse_task.await.unwrap();
         assert_eq!(
-            long_out.refusal, None,
-            "still-live DNS waiter must retry after shorter flight expires before send"
+            out3.refusal,
+            Some(FwRefusal::AckTimeout),
+            "cannot serve 5s TTL when remaining acked coverage is only 3s"
+        );
+    }
+
+    /// Reconciliation shortenings (`reconcile_diff` -> `send_bulk` -> `prepare_ensure_batch`)
+    /// convert to `Delete` in FIFO order if their deadline expires while queued, whereas expired
+    /// missing-entry resends are dropped without sending.
+    #[tokio::test]
+    async fn reconcile_shortening_converts_to_delete_while_expired_resend_drops() {
+        use picket_api::helper::SetEntry;
+
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let m = [0x02, 0, 0, 0, 0, 0x25];
+        let dev = crate::neighbours::format_mac(&m);
+        let owner = owner_of(&dev);
+        let src: IpAddr = "192.168.1.71".parse().unwrap();
+        let blocker_src: IpAddr = "192.168.1.72".parse().unwrap();
+        let blocker_dst: IpAddr = "100.100.100.190".parse().unwrap();
+        let dst_shorten: IpAddr = "100.100.100.191".parse().unwrap();
+        let dst_resend: IpAddr = "100.100.100.192".parse().unwrap();
+        c.neighbours.replace(&[(src, m), (blocker_src, m)]);
+        let k_shorten = FwKey {
+            set: SetId::P4,
+            src: Some(src),
+            dst: dst_shorten,
+        };
+        let k_resend = FwKey {
+            set: SetId::P4,
+            src: Some(src),
+            dst: dst_resend,
+        };
+        let blocker_key = FwKey {
+            set: SetId::P4,
+            src: Some(blocker_src),
+            dst: blocker_dst,
+        };
+
+        // Kernel holds `k_shorten` for 90s while shadow holds only 3s (`d.longer`); `k_resend` is
+        // in shadow for 10s but missing from kernel (`d.missing`, `> RECONCILE_SLACK`).
+        let now = c.now_s();
+        {
+            let mut sh = c.shadow();
+            sh.upsert(k_shorten, 0, Some(now + 3), owner, now.saturating_sub(10));
+            sh.upsert(k_resend, 0, Some(now + 10), owner, now.saturating_sub(10));
+        }
+        f.st().dump.insert(
+            "picket4".into(),
+            vec![SetEntry {
+                set: "picket4".into(),
+                src: Some(src),
+                dst: dst_shorten,
+                timeout_s: 90,
+            }],
+        );
+        // Pause fast queue so reconcile's `send_bulk` enqueues both ops behind the paused batch.
+        let pause = Arc::new(Notify::new());
+        f.st().pause_ensure = Some(Arc::clone(&pause));
+        let blocker = tokio::spawn({
+            let c = Arc::clone(&c);
+            let dev = dev.clone();
+            async move { c.grant_allow(&dev, &[blocker_src], blocker_dst, 60).await }
+        });
+        assert!(until(Duration::from_secs(3), || !ops_on(&f, &blocker_key).is_empty()).await);
+
+        // Trigger reconcile; wait until reconcile served (send_bulk task spawned and queued ops).
+        let served_before = c.reconcile_served.load(Relaxed);
+        c.reconcile_soon();
+        assert!(
+            until(Duration::from_secs(3), || c.reconcile_served.load(Relaxed)
+                > served_before)
+            .await
+        );
+        // Allow `send_bulk` to push into `fast_tx` while still live, then expire BOTH before send.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        c.skew_s.fetch_add(15, Relaxed);
+        pause.notify_one();
+        blocker.await.unwrap().unwrap();
+
+        assert!(
+            until(Duration::from_secs(3), || {
+                ops_on(&f, &k_shorten).iter().any(|(is_e, _)| !*is_e)
+            })
+            .await,
+            "expired reconcile shortening must convert to Delete: {:?}",
+            ops_on(&f, &k_shorten)
         );
         assert!(
-            c.live_exp(&k).is_some_and(|exp| exp > c.now_s() + 250),
-            "retried DNS waiter must install and confirm its entry"
+            ops_on(&f, &k_resend).is_empty(),
+            "expired reconcile missing-entry resend must be dropped without sending: {:?}",
+            ops_on(&f, &k_resend)
+        );
+    }
+
+    /// Clearing `has_share_blocked` happens under `share_blocked`'s mutex so a concurrent share
+    /// refusal can never be hidden behind a false flag.
+    #[tokio::test]
+    async fn share_blocked_flag_stays_consistent_with_concurrent_refusal() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+
+        let owner = owner_of("aa:bb:cc:dd:ee:99");
+        // Arm the flag with an empty map (simulating an observer racing against empty map),
+        // then check recovery: clears flag atomically under lock.
+        c.has_share_blocked
+            .store(true, std::sync::atomic::Ordering::Release);
+        c.check_share_recovery();
+        assert!(!c.has_share_blocked.load(std::sync::atomic::Ordering::Acquire));
+
+        // Recording a refusal sets both the map entry and flag under lock; recovery wakes when
+        // current share (0) < blocked_used (10).
+        let ep_before = c.helper_ready_epoch();
+        c.note_share_capacity_blocked(owner, SetId::P4, 10);
+        assert!(c.has_share_blocked.load(std::sync::atomic::Ordering::Acquire));
+        c.check_share_recovery();
+        assert_ne!(c.helper_ready_epoch(), ep_before);
+        assert!(!c.has_share_blocked.load(std::sync::atomic::Ordering::Acquire));
+
+        // Concurrent `note_share_capacity_blocked` and `check_share_recovery` must never leave a
+        // non-empty `share_blocked` map behind a `false` `has_share_blocked` flag.
+        let c_ref = Arc::clone(&c);
+        let writer = std::thread::spawn(move || {
+            for i in 1..=200u64 {
+                c_ref.note_share_capacity_blocked(owner.wrapping_add(i % 4), SetId::P4, 10);
+            }
+        });
+        for _ in 0..200 {
+            c.check_share_recovery();
+        }
+        writer.join().unwrap();
+        let non_empty = !c
+            .share_blocked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty();
+        assert!(
+            !non_empty || c.has_share_blocked.load(std::sync::atomic::Ordering::Acquire),
+            "non-empty share_blocked must never have has_share_blocked == false"
         );
     }
 

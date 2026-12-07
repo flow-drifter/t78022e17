@@ -225,6 +225,14 @@ struct ProvisionalExpansion {
     added_keys: Vec<FwKey>,
 }
 
+/// Cached governing-policy evaluation for one allow expansion pass, reused across per-source
+/// checks as long as neither the active DNS runtime nor the neighbour table snapshot changed.
+struct CachedPolicy<'a> {
+    rt: &'a Arc<DnsRuntime>,
+    snap: &'a Arc<crate::neighbours::NeighbourMap>,
+    lim: Limits,
+}
+
 /// Accumulated state across one `recheck_with_source_hook` scan.
 #[derive(Default)]
 struct RecheckAcc {
@@ -913,10 +921,17 @@ impl Bypass {
         })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "target/expiry gate needs live edge, ring key, plan, grant snapshots, limits, and entry index"
+    )]
     fn recheck_plan_target_and_expiry(
+        &self,
         edge: &Edge,
+        key: &DeviceKey,
         a: &mut StoredAllow,
         prev: Option<&StoredAllow>,
+        granted: &[BatchGrant],
         lim: Limits,
         check_now: Timestamp,
         entry: Option<usize>,
@@ -924,11 +939,19 @@ impl Bypass {
         let max_end = ends_by(check_now, lim.max_duration);
         a.expires_at = a.expires_at.min(max_end);
         if a.kind == AllowKind::Dns {
-            if let Some(earliest) = earliest_end(a.block_time, a.block_ttl, check_now)
-                && a.expires_at < earliest
-            {
-                let ttl = a.block_ttl.unwrap_or(0);
-                return Err(too_short(earliest, max_end, ttl, check_now, entry.unwrap_or(0)));
+            let others = WireName::from_text(&a.target)
+                .map(|w| self.ring.name_blocks(key, w.wire()))
+                .unwrap_or_default();
+            let governing = std::iter::once((a.block_time, a.block_ttl))
+                .chain(others.into_iter().map(|(t, l)| (Some(t), Some(l))))
+                .filter_map(|(bt, ttl)| Some((earliest_end(bt, ttl, check_now)?, bt?, ttl?)))
+                .max_by_key(|(e, _, _)| *e);
+            if let Some((earliest, bt, ttl)) = governing {
+                a.block_time = Some(bt);
+                a.block_ttl = Some(ttl);
+                if a.expires_at < earliest {
+                    return Err(too_short(earliest, max_end, ttl, check_now, entry.unwrap_or(0)));
+                }
             }
             return Ok(());
         }
@@ -936,9 +959,14 @@ impl Bypass {
             return Ok(());
         };
         let ip = ip.to_canonical();
+        let installed_new = granted
+            .iter()
+            .any(|g| g.allow_id == a.allow_id && g.undo.installed_new_pair());
         let allowed = match prev {
-            Some(old) => retime_ip_allowed(old.expires_at, a.expires_at, ip, &edge.dns.interfaces),
-            None => allowable_ip(ip, &edge.dns.interfaces),
+            Some(old) if !installed_new => {
+                retime_ip_allowed(old.expires_at, a.expires_at, ip, &edge.dns.interfaces)
+            }
+            _ => allowable_ip(ip, &edge.dns.interfaces),
         };
         if !allowed {
             return Err(Refusal::new(
@@ -1031,6 +1059,7 @@ impl Bypass {
         src: IpAddr,
         plans: &mut [Plan],
         plan_entries: &[Option<usize>],
+        granted: &[BatchGrant],
         entries_len: usize,
         counted: usize,
         fallback_entry: Option<usize>,
@@ -1070,7 +1099,7 @@ impl Bypass {
                     rate_per_hour: l.rate_per_hour.min(lim.rate_per_hour),
                 },
             });
-            Self::recheck_plan_target_and_expiry(edge, a, prev, lim, check_now, entry)?;
+            self.recheck_plan_target_and_expiry(edge, key, a, prev, granted, lim, check_now, entry)?;
         }
         if let Some(lim) = live_lim_all {
             self.recheck_batch_quotas(edge, text, plans, entries_len, counted, lim, check_now)?;
@@ -1490,6 +1519,7 @@ impl Bypass {
                 src,
                 &mut plans,
                 &plan_entries,
+                &granted,
                 entries.len(),
                 counted,
                 entry,
@@ -1566,6 +1596,7 @@ impl Bypass {
                 src,
                 &mut plans,
                 &plan_entries,
+                &granted,
                 entries.len(),
                 counted,
                 None,
@@ -2086,6 +2117,7 @@ impl Bypass {
         src: Option<IpAddr>,
         dst: IpAddr,
         x: IpAddr,
+        cached: &CachedPolicy<'_>,
         on_before_source_grant: &impl Fn(&str, IpAddr),
     ) -> SourceGrantOutcome {
         on_before_source_grant(&allow.allow_id, x);
@@ -2099,9 +2131,14 @@ impl Bypass {
         if !live_snap.by_mac.get(&mac).is_some_and(|s| s.contains(&x)) {
             return SourceGrantOutcome::Refused(x, "the device's address changed owner".to_owned());
         }
-        let (_, Some(live_lim)) = evaluate_allow_policy(&live_rt, allow, key, Some(mac), src, &live_snap)
-        else {
-            return SourceGrantOutcome::PolicyDisabled;
+        let live_lim = if Arc::ptr_eq(&live_rt, cached.rt) && Arc::ptr_eq(&live_snap, cached.snap) {
+            cached.lim
+        } else {
+            let (_, Some(lim)) = evaluate_allow_policy(&live_rt, allow, key, Some(mac), src, &live_snap)
+            else {
+                return SourceGrantOutcome::PolicyDisabled;
+            };
+            lim
         };
         let live_now = self.now();
         let live_end = allow.expires_at.min(ends_by(live_now, live_lim.max_duration));
@@ -2345,14 +2382,14 @@ impl Bypass {
         mac: crate::neighbours::Mac,
         src: Option<IpAddr>,
         current: &[IpAddr],
-        snap: &crate::neighbours::NeighbourMap,
+        cached: &CachedPolicy<'_>,
         shortened: &mut bool,
         expanded: &mut bool,
         granted: &mut DeviceKeys,
         any_timeout: &mut bool,
         on_before_source_grant: &impl Fn(&str, IpAddr),
     ) -> SettlementAction {
-        drop_others_addresses(edge, n, &mac, snap);
+        drop_others_addresses(edge, n, &mac, cached.snap);
         match expand_ip_allow_eligibility(&n.target, &edge.dns.interfaces) {
             ExpandEligibility::Allowed(ip) => {
                 let added = Self::expand_candidates(edge, n, current, ip);
@@ -2369,6 +2406,7 @@ impl Bypass {
                         src,
                         ip,
                         x,
+                        cached,
                         on_before_source_grant,
                     )
                 }))
@@ -2621,6 +2659,11 @@ impl Bypass {
             && scope != Scope::All
             && let Some(m) = mac
         {
+            let cached = CachedPolicy {
+                rt: &rt,
+                snap: &snap,
+                lim: l,
+            };
             match self
                 .expand_ip_allow(
                     edge,
@@ -2629,7 +2672,7 @@ impl Bypass {
                     m,
                     src,
                     &current,
-                    &snap,
+                    &cached,
                     &mut shortened,
                     &mut expanded,
                     &mut acc.granted,
@@ -4590,7 +4633,15 @@ pub(crate) mod tests {
             });
 
             // `src_a` (checked before the flip) emits its `Ensure`; `src_b` must emit NONE.
-            let op_a = backend.recv().await.unwrap();
+            let op_a = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "{label}: timed out waiting for first source grant Ensure for {:?}",
+                        pair_key(src_a)
+                    )
+                })
+                .unwrap();
             assert!(op_a.is_ensure());
             assert_eq!(op_a.key(), pair_key(src_a));
             op_a.ack_ok();
@@ -7839,5 +7890,239 @@ pub(crate) mod tests {
                 assert!(!bypass.deferred_expansion.load(Ordering::SeqCst));
             }
         }
+    }
+
+    /// The final batch gate re-reads `self.ring` for DNS plans:
+    /// 1) If a newer block with a longer hold is recorded while awaiting an IP allow's helper ack
+    ///    and `max_duration` tightens so the capped expiry no longer covers it, the batch refuses
+    ///    `403 too_short` and rolls back the acknowledged IP grant.
+    /// 2) If the capped expiry still covers the newer block's hold, the committed DNS allow updates
+    ///    its stored `block_time`/`block_ttl` (and `retry_after_s`) to match the newer block.
+    #[tokio::test]
+    async fn final_batch_gate_rereads_ring_for_newer_longer_dns_block() {
+        use crate::dns::BlockSource;
+        use crate::edge::ActiveState;
+        use picket_api::edge_config::BlockResponse;
+        use picket_api::logs::Stage;
+        use picket_wire::QName;
+
+        let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:75").unwrap();
+        let dev = "aa:bb:cc:dd:ee:75";
+        let key = DeviceKey::Mac(mac1);
+        let src1: IpAddr = "192.168.1.10".parse().unwrap();
+        let dst1: IpAddr = "93.184.216.185".parse().unwrap();
+        let name = QName::from_text("blocked.example").unwrap();
+        let bundle: Arc<str> = "b".into();
+        let head: Arc<str> = "0".repeat(64).into();
+        let prof: Arc<str> = "lan".into();
+
+        for tighten_too_short in [true, false] {
+            let cfg = test_bypass_cfg(true, true);
+            let (_dir, edge, bypass, rt_on) = build_offline_test_edge(&cfg);
+            let mut backend = edge
+                .fw
+                .enable_manual_backend_for_test(&cfg)
+                .expect("manual backend available");
+            edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+            edge.neighbours.replace(&[(src1, mac1)]);
+
+            // Initial block with short 10s TTL.
+            let br_short = BlockResponse {
+                ttl: 10,
+                ..BlockResponse::default()
+            };
+            bypass.ring.record(
+                &key,
+                &BlockNote {
+                    block_id: "blk00001",
+                    name: name.as_name(),
+                    stage: Stage::Query,
+                    target: None,
+                    source: BlockSource::Bundle {
+                        bundle: &bundle,
+                        head: &head,
+                    },
+                    response: &br_short,
+                    profile: &prof,
+                },
+            );
+            let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+            let entries = vec![
+                AllowEntry {
+                    allow_id: None,
+                    block_id: None,
+                    ip: Some(dst1.to_string()),
+                    expires_at: now.as_second() + 1800,
+                    subdomains: None,
+                },
+                AllowEntry {
+                    allow_id: None,
+                    block_id: Some("blk00001".into()),
+                    ip: None,
+                    expires_at: now.as_second() + 1800,
+                    subdomains: Some(false),
+                },
+            ];
+
+            let (b, e, rt, k) = (
+                Arc::clone(&bypass),
+                Arc::clone(&edge),
+                Arc::clone(&rt_on),
+                key.clone(),
+            );
+            let req =
+                tokio::spawn(async move { b.change(&e, &rt, &k, src1, entries, false, "extension").await });
+
+            let op = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                .await
+                .expect("IP entry Ensure")
+                .unwrap();
+            assert!(op.is_ensure() && op.key() == v4_pair_key(src1, dst1));
+
+            // While IP ack is held: record a newer block for the same name with 400s TTL, and
+            // optionally tighten `max_duration` to 300s (too short for the 400s block hold!).
+            let br_long = BlockResponse {
+                ttl: 400,
+                ..BlockResponse::default()
+            };
+            bypass.ring.record(
+                &key,
+                &BlockNote {
+                    block_id: "blk00002",
+                    name: name.as_name(),
+                    stage: Stage::Query,
+                    target: None,
+                    source: BlockSource::Bundle {
+                        bundle: &bundle,
+                        head: &head,
+                    },
+                    response: &br_long,
+                    profile: &prof,
+                },
+            );
+            if tighten_too_short {
+                let mut tight = test_bypass_cfg(true, true);
+                tight
+                    .profiles
+                    .get_mut("lan")
+                    .unwrap()
+                    .temporary_allows
+                    .max_duration = picket_api::duration::DurationStr::secs(300);
+                edge.active.store(Arc::new(ActiveState {
+                    dns: Some(Arc::new(DnsRuntime::build(Arc::new(tight)).unwrap())),
+                    ..Default::default()
+                }));
+            }
+            op.ack_ok();
+
+            let res = req.await.unwrap();
+            if tighten_too_short {
+                let err = res.expect_err("newer longer block must refuse batch as too_short");
+                assert_eq!(err.status, StatusCode::FORBIDDEN);
+                assert_eq!(err.code, "too_short");
+                let undo = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                    .await
+                    .expect("rollback Delete for acknowledged IP allow")
+                    .unwrap();
+                assert!(undo.is_delete() && undo.key() == v4_pair_key(src1, dst1));
+                undo.ack_ok();
+                assert!(edge.allows.list().is_empty());
+            } else {
+                let views = res.expect("batch still covers newer 400s hold");
+                assert_eq!(views.len(), 2);
+                let dns_allow = edge
+                    .allows
+                    .list()
+                    .into_iter()
+                    .find(|a| a.kind == AllowKind::Dns)
+                    .unwrap();
+                assert_eq!(
+                    dns_allow.block_ttl,
+                    Some(400),
+                    "stored block_ttl must refresh to newer governing block"
+                );
+            }
+        }
+    }
+
+    /// Extending a stored IP allow whose shadow pair was missing installs that pair; if inventory
+    /// turns uncertain AND `max_duration` tightens below `old.expires_at` while awaiting the ack,
+    /// the final gate must NOT treat it as a locality-exempt shortening — it refuses `409` and
+    /// deletes the newly installed pair.
+    #[tokio::test]
+    async fn shortened_retime_that_installed_missing_pair_refuses_and_deletes_under_uncertain_inventory() {
+        use crate::edge::ActiveState;
+
+        let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:76").unwrap();
+        let dev = "aa:bb:cc:dd:ee:76";
+        let key = DeviceKey::Mac(mac1);
+        let src1: IpAddr = "192.168.1.10".parse().unwrap();
+        let dst1: IpAddr = "93.184.216.186".parse().unwrap();
+
+        let cfg = test_bypass_cfg(true, true);
+        let (_dir, edge, bypass, rt_on) = build_offline_test_edge(&cfg);
+        let mut backend = edge
+            .fw
+            .enable_manual_backend_for_test(&cfg)
+            .expect("manual backend available");
+        edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+        edge.neighbours.replace(&[(src1, mac1)]);
+
+        // Stored allow expires in 1800s, with NO live shadow pair.
+        let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+        edge.allows
+            .upsert(test_ip_allow("a-missing-shorten", dev, src1, dst1, now, 1800))
+            .unwrap();
+        assert!(!edge.fw.holds_allow(dev, &v4_pair_key(src1, dst1)));
+
+        let entry = AllowEntry {
+            allow_id: Some("a-missing-shorten".into()),
+            block_id: None,
+            ip: None,
+            expires_at: now.as_second() + 2400,
+            subdomains: None,
+        };
+        let (b, e, rt, k) = (
+            Arc::clone(&bypass),
+            Arc::clone(&edge),
+            Arc::clone(&rt_on),
+            key.clone(),
+        );
+        let req =
+            tokio::spawn(async move { b.change(&e, &rt, &k, src1, vec![entry], false, "extension").await });
+
+        let op = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+            .await
+            .expect("extension Ensure installs missing pair")
+            .unwrap();
+        assert!(op.is_ensure() && op.key() == v4_pair_key(src1, dst1));
+
+        // While ack held: inventory turns uncertain AND max_duration tightens to 600s (< 1800s).
+        edge.dns.interfaces.mark_unavailable();
+        let mut tight = test_bypass_cfg(true, true);
+        tight
+            .profiles
+            .get_mut("lan")
+            .unwrap()
+            .temporary_allows
+            .max_duration = picket_api::duration::DurationStr::secs(600);
+        edge.active.store(Arc::new(ActiveState {
+            dns: Some(Arc::new(DnsRuntime::build(Arc::new(tight)).unwrap())),
+            ..Default::default()
+        }));
+        op.ack_ok();
+
+        let err = req.await.unwrap().expect_err(
+            "newly installed pair under uncertain inventory must refuse even when capped below old expiry",
+        );
+        assert_eq!(err.status, StatusCode::CONFLICT);
+        assert_eq!(err.code, "not_blocked");
+        let undo = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+            .await
+            .expect("rollback Delete for newly installed pair")
+            .unwrap();
+        assert!(undo.is_delete() && undo.key() == v4_pair_key(src1, dst1));
+        undo.ack_ok();
+        assert!(!edge.fw.holds_allow(dev, &v4_pair_key(src1, dst1)));
     }
 }
