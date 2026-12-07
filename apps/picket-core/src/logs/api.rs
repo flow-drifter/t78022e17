@@ -329,12 +329,6 @@ async fn summary(
         _ => return Err(ApiError::bad_request("name one device or one profile")),
     };
     let (sc, mut used) = scope(&s, q.window.as_deref(), &q.range, q.edge.as_deref())?;
-    if sc.secs() > crate::util::sat_i64(query::SUMMARY_MAX_PARTITIONS - 1) * 3600 {
-        used.cut(format!(
-            "a summary reads at most {} hourly partitions: the oldest hours are left out",
-            query::SUMMARY_MAX_PARTITIONS
-        ));
-    }
     // core.db first, its reader released before the partitions are read (README §2 Bounded: the
     // read pool is small and shared).
     let allows = {
@@ -345,10 +339,17 @@ async fn summary(
     };
     let store = s.logs.writer().store().clone();
     let (sub, sc2) = (subject.clone(), sc.clone());
-    let (mut out, devices) = tokio::task::spawn_blocking(move || query::summary(&store, &sub, &sc2, allows))
-        .await
-        .map_err(|e| ApiError::from(anyhow::anyhow!("summary task: {e}")))?
-        .map_err(map_err)?;
+    let (mut out, devices, truncated) =
+        tokio::task::spawn_blocking(move || query::summary_with_truncation(&store, &sub, &sc2, allows))
+            .await
+            .map_err(|e| ApiError::from(anyhow::anyhow!("summary task: {e}")))?
+            .map_err(map_err)?;
+    if truncated || sc.secs() > crate::util::sat_i64(query::SUMMARY_MAX_PARTITIONS - 1) * 3600 {
+        used.cut(format!(
+            "a summary reads at most {} hourly partitions: the oldest hours are left out",
+            query::SUMMARY_MAX_PARTITIONS
+        ));
+    }
     // A profile's devices are known once the partitions are read: their allows come after, in a
     // read of their own (core.md §12 per-profile view).
     if matches!(subject, Subject::Profile(_)) {
@@ -409,8 +410,13 @@ async fn trial_results(
     let mut out = tokio::task::spawn_blocking(move || {
         let mut out = query::trial_results(&store, &q.profile, &q.bundle, &sc, device.as_deref(), log)?;
         let behind = super::trial::unanalysed(&store, &q.profile, &rows.progress, sc.from, sc.to)?;
-        let extra_waiting =
-            super::trial::extra_pending_in_range(&store, rows.extra_pending.as_ref(), sc.from, sc.to)?;
+        let extra_waiting = super::trial::extra_pending_in_range(
+            &store,
+            &q.profile,
+            rows.extra_pending.as_ref(),
+            sc.from,
+            sc.to,
+        )?;
         out.coverage.records_pending = behind + rows.waiting_for_build + extra_waiting;
         out.coverage.state = if !rows.has_build {
             "unavailable"

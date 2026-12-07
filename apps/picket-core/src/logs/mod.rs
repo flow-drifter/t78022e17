@@ -77,7 +77,42 @@ impl RetentionHook for LogRetention {
                 // A partition holds an hour's records; it goes once that whole hour is past the
                 // window (ingest drops records older than the window on arrival).
                 if partition::hour_end(&hour) <= cutoff {
-                    writer.delete(hour).await?;
+                    let store_for_check = writer.store().clone();
+                    let needs_handoff = tokio::task::spawn_blocking(move || {
+                        writer::has_pre_epoch_neighbor_on_disk(&store_for_check, hour)
+                    })
+                    .await??;
+                    if needs_handoff {
+                        // Persist the expiring partition's transition-only counts into `core.db`
+                        // before `writer.delete` records overlap deductions on the surviving
+                        // neighbor and unlinks the file, so unmerged kept keys stay counted.
+                        let pre_res = async {
+                            writer.flush().await.map_err(anyhow::Error::from)?;
+                            transition_check::reconcile_partition_before_delete(
+                                &self.db,
+                                writer.store(),
+                                hour,
+                            )
+                            .await
+                        }
+                        .await;
+                        if let Err(e) = pre_res {
+                            tracing::warn!(
+                                hour = %hour,
+                                error = %format!("{e:#}"),
+                                "deferring expired pre-epoch partition delete; continuing retention"
+                            );
+                            continue;
+                        }
+                    }
+                    if let Err(e) = writer.delete(hour).await {
+                        tracing::warn!(
+                            hour = %hour,
+                            error = %format!("{e:#}"),
+                            "deferring expired log partition delete; continuing retention"
+                        );
+                        continue;
+                    }
                     // The progress kept for the partition goes with it (logs::analysis,
                     // logs::retro, logs::trial).
                     analysis::forget_hour(&self.db, hour).await?;

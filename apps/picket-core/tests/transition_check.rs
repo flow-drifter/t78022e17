@@ -1777,8 +1777,34 @@ async fn incomplete_reconciliation_on_unreadable_partition_holds_cap_and_recover
     std::fs::write(&db_path, b"not-a-sqlite-database").unwrap();
 
     // Post a batch to `t0`: delivery must succeed (no 503 stall), but 0 transition-only rows may
-    // be admitted while `t_prev` is unreadable (`not_kept == 1`, `transition_only == 0` in `t0`).
+    // be admitted for `aid` while `t_prev` is unreadable (`not_kept == 1`, `transition_only == 0`
+    // in `t0`). Meanwhile an unrelated healthy attempt (`aid_other`) whose own partitions and
+    // core.db counts are healthy must NOT be blocked from admitting transition-only evidence.
     s.c.state.logs.set_transition_only_cap(3);
+    let aid_other = "8888888888888890";
+    let [start_other, end_other] = window_events("boot-1", 180, 182, t0, aid_other, &obj_o, &obj_t);
+    s.post(vec![
+        start_other,
+        t_only(
+            &s,
+            "boot-1",
+            181,
+            ms(2),
+            "p-none",
+            "healthy-window.example",
+            "allow",
+            Value::Null,
+            aid_other,
+        ),
+        end_other,
+    ])
+    .await;
+    assert_eq!(
+        part_rows(&s, t0, "transition_only", aid_other),
+        1,
+        "unrelated healthy window must keep admitting while another window's t_prev is unreadable"
+    );
+
     let [start, end] = window_events("boot-1", 80, 86, t0, aid, &obj_o, &obj_t);
     s.post(vec![
         start,
@@ -1818,6 +1844,155 @@ async fn incomplete_reconciliation_on_unreadable_partition_holds_cap_and_recover
     let w_recovered = window_row(&s, aid).await;
     assert_eq!(w_recovered["transition_only"], 3, "{w_recovered}");
     assert_eq!(w_recovered["not_kept"], 2, "{w_recovered}");
+}
+
+/// #130/#144: When pre-epoch predecessor T22 is unreadable, a transition-only batch targeting
+/// healthy T23 must NOT fail delivery with 503 during post-commit overlap checks: it commits the
+/// key as `not_kept` on T23 (0 room -> strict cap), withholds unchecked authoritative totals, keeps
+/// reconciliation dirty, lets unrelated healthy post-epoch windows admit normally, and recovers
+/// exact overlap-aware counts and remaining room once T22 becomes readable again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unreadable_pre_epoch_predecessor_does_not_block_healthy_partition_or_exceed_cap() {
+    let s = Setup::new(None).await;
+    let (obj_o, obj_t) = two_revisions(&s, "p-none", "none").await;
+    let h22: Timestamp = "1969-12-31T22:00:00Z".parse().unwrap();
+    let h23: Timestamp = "1969-12-31T23:00:00Z".parse().unwrap();
+    let t22_ts = |ms: i64| h22 + jiff::SignedDuration::from_millis(ms);
+    let t23_ts = |ms: i64| h23 + jiff::SignedDuration::from_millis(ms);
+    let aid_pre = "7777777777777771";
+    let aid_post = "7777777777777772";
+    let post_t0 = in_one_hour();
+    let post_ms = |n: i64| post_t0 + jiff::SignedDuration::from_millis(n);
+
+    // 1. Complete clean startup reconciliation on an empty store via a healthy post-epoch batch so
+    //    we exercise runtime unreadable-predecessor isolation.
+    s.c.state.logs.set_transition_only_cap(3);
+    let [p_start, p_end] = window_events("boot-p", 10, 12, post_t0, aid_post, &obj_o, &obj_t);
+    s.post(vec![
+        p_start,
+        t_only(&s, "boot-p", 11, post_ms(1), "p-none", "post1.example", "allow", Value::Null, aid_post),
+    ])
+    .await;
+    assert_eq!(part_rows(&s, post_t0, "transition_only", aid_post), 1);
+
+    // 2. Seed pre-epoch T22 with 2 durable kept transition-only rows for `aid_pre` (unmerged in
+    //    core.db) and then make T22 unreadable on disk.
+    let store = s.c.state.logs.writer().store().clone();
+    {
+        let p22 = store.open(&h22, true).unwrap().unwrap();
+        for (seq, ts_t) in [(1i64, t22_ts(10)), (2i64, t22_ts(20))] {
+            p22.conn
+                .execute(
+                    "INSERT INTO transition_only(edge_id, boot, seq, ts, profile, qname, qtype, rcode, decision, attempt_id)
+                     VALUES (?1, 'boot-pre', ?2, ?3, 'p-none', 'pre.example', 'A', 'NOERROR', 'allow', ?4)",
+                    rusqlite::params![s.edge.id, seq, picket_core::util::ts(&ts_t), aid_pre],
+                )
+                .unwrap();
+            p22.conn
+                .execute(
+                    "INSERT INTO transition_only_seen(edge_id, boot, seq, attempt_id, kept)
+                     VALUES (?1, 'boot-pre', ?2, ?3, 1)",
+                    rusqlite::params![s.edge.id, seq, aid_pre],
+                )
+                .unwrap();
+        }
+        p22.conn
+            .execute(
+                "INSERT INTO transition_only_totals(edge_id, attempt_id, kept, not_kept)
+                 VALUES (?1, ?2, 2, 0)",
+                rusqlite::params![s.edge.id, aid_pre],
+            )
+            .unwrap();
+    }
+    let p22_path = store.path_for(&h22);
+    let bak = tempfile::tempdir().unwrap();
+    let suffixes = ["", "-wal", "-shm"];
+    for suf in suffixes {
+        let src = std::path::PathBuf::from(format!("{}{suf}", p22_path.display()));
+        if src.exists() {
+            std::fs::rename(&src, bak.path().join(format!("t22.db{suf}"))).unwrap();
+        }
+    }
+    std::fs::write(&p22_path, b"corrupt-t22-partition").unwrap();
+
+    // 3. Deliver a transition-only batch targeting healthy T23 directly via `store_batch` (using a
+    //    pre-epoch decode clock so T23 is inside the log window): must return Ok (NO 503 stall!),
+    //    record key 3 as not_kept in T23 (0 kept), and withhold unchecked totals from core.db.
+    let send_pre_batch = |records: Vec<Value>| {
+        let now_pre = t23_ts(5_000);
+        let log_window = s.c.state.settings().retention.query_logs.as_duration();
+        let ctx = picket_core::logs::decode::Context {
+            now: now_pre,
+            oldest: picket_core::util::window_start(now_pre, log_window),
+        };
+        let body = records
+            .into_iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let batch = picket_core::logs::decode::decode_lines(
+            body.as_bytes(),
+            &ctx,
+            &picket_core::logs::decode::LIMITS,
+        )
+        .unwrap();
+        let state = s.c.state.clone();
+        let eid = s.edge.id.clone();
+        let fp = s.edge.fingerprint.clone();
+        async move { state.logs.store_batch(&state, &eid, &fp, batch).await }
+    };
+
+    let [pre_start, pre_end] = window_events("boot-pre", 1, 6, h23, aid_pre, &obj_o, &obj_t);
+    let r_fault = send_pre_batch(vec![
+        pre_start,
+        t_only(&s, "boot-pre", 3, t23_ts(100), "p-none", "during-t22-fault.example", "allow", Value::Null, aid_pre),
+    ])
+    .await
+    .expect("unreadable predecessor T22 must not return 503 for healthy T23 delivery");
+    assert_eq!(r_fault.transition_only, 0, "0 room during T22 fault");
+    assert_eq!(part_rows(&s, h23, "transition_only", aid_pre), 0);
+    // Retrying the same key while T22 is still unreadable must also succeed cleanly (no 503 loop).
+    let r_retry = send_pre_batch(vec![
+        t_only(&s, "boot-pre", 3, t23_ts(100), "p-none", "during-t22-fault.example", "allow", Value::Null, aid_pre),
+    ])
+    .await
+    .expect("retry while T22 is unreadable must not 503");
+    assert_eq!(r_retry.duplicates, 1);
+
+    // 4. While T22 is still unreadable, unrelated post-epoch `aid_post` must keep admitting!
+    s.post(vec![
+        t_only(&s, "boot-p", 12, post_ms(2), "p-none", "post2.example", "allow", Value::Null, aid_post),
+        p_end,
+    ])
+    .await;
+    assert_eq!(
+        part_rows(&s, post_t0, "transition_only", aid_post),
+        2,
+        "healthy post-epoch window must remain verifiable and admit while T22 is unreadable"
+    );
+
+    // 5. Restore T22 and send 2 new keys into T23: automatic reconciliation recovers T22's 2 kept
+    //    keys + T23's durable not_kept key, admits exactly 1 more key at cap = 3, and drops the 2nd.
+    std::fs::remove_file(&p22_path).unwrap();
+    for suf in suffixes {
+        let src = bak.path().join(format!("t22.db{suf}"));
+        if src.exists() {
+            let dst = std::path::PathBuf::from(format!("{}{suf}", p22_path.display()));
+            std::fs::rename(&src, &dst).unwrap();
+        }
+    }
+    let r_rec = send_pre_batch(vec![
+        t_only(&s, "boot-pre", 4, t23_ts(200), "p-none", "rec-keep.example", "allow", Value::Null, aid_pre),
+        t_only(&s, "boot-pre", 5, t23_ts(300), "p-none", "rec-drop.example", "allow", Value::Null, aid_pre),
+        pre_end,
+    ])
+    .await
+    .expect("post-recovery T23 delivery must succeed");
+    assert_eq!(r_rec.transition_only, 1);
+    assert_eq!(part_rows(&s, h23, "transition_only", aid_pre), 1);
+    let w_pre = window_row(&s, aid_pre).await;
+    assert_eq!(w_pre["transition_only"], 3, "T22 (2) + T23 (1) = 3: {w_pre}");
+    assert_eq!(w_pre["not_kept"], 2, "seq 3 (during fault) + seq 5 (over cap) = 2: {w_pre}");
 }
 
 /// #32: once a final window's transition-only rows are set to go, its scan is never reset, so an

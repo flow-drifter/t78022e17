@@ -5354,6 +5354,40 @@ async fn pre_epoch_overlap_deduction_survives_retention_reopen_and_subsequent_wr
                 "deletion-first LogRetention must persist kept_deduct = 1 before any ingest or reconciliation"
             );
         }
+        // T13: Deletion-first LogRetention must durably reconcile `23.db`'s kept contribution into
+        // `core.db` before persisting `kept_deduct = 1` on `00.db` and unlinking `23.db`, so
+        // admission retains the kept count (`2`, not `0`) for the replayable keys.
+        assert_eq!(
+            read_counts(c_del.state.clone(), edge.id.clone()).await,
+            (2, 0),
+            "deletion-first LogRetention must preserve expiring 23.db kept counts in core.db before unlink"
+        );
+        // Arch #2: A single expired pre-epoch partition whose neighbor is unreadable must defer
+        // only itself without blocking deletion of unrelated expired partitions.
+        let h_22: Timestamp = "1969-12-31T22:00:00Z".parse().unwrap();
+        let h_old_indep: Timestamp = "1969-12-31T20:00:00Z".parse().unwrap();
+        {
+            let store_del = c_del.state.logs.writer().store().clone();
+            let _ = store_del.open(&h_22, true).unwrap().unwrap();
+            let _ = store_del.open(&h_old_indep, true).unwrap().unwrap();
+            let p23_path = store_del.path_for(&h_23);
+            std::fs::write(&p23_path, b"corrupt-neighbor").unwrap();
+        }
+        assert_eq!(
+            LogRetention::of(&c_del.state).step(&cx_del).await.unwrap(),
+            Step::Done
+        );
+        {
+            let store_del = c_del.state.logs.writer().store().clone();
+            assert!(
+                store_del.open(&h_old_indep, false).unwrap().is_none(),
+                "independent expired partition must still be deleted even when another expired partition defers"
+            );
+            assert!(
+                store_del.path_for(&h_22).exists(),
+                "expired partition with unreadable neighbor must remain deferred on disk"
+            );
+        }
         c_del.stop.cancel();
     }
 

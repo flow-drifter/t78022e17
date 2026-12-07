@@ -689,15 +689,15 @@ fn time(field: &str, v: &Option<String>) -> Result<Option<Timestamp>> {
     }
 }
 
-/// The partitions in `[from, to]`, newest first (including the pre-epoch legacy neighbour hour
-/// only when `to` reaches its final second, so rows filed there by pre-fix `hour_start` remain
-/// visible without opening an unreachable next file).
+/// The partitions in `[from, to)`, newest first (including the pre-epoch legacy neighbour hour
+/// only when `to` reaches past its final-second boundary, so rows filed there by pre-fix
+/// `hour_start` remain visible without opening an unreachable next file).
 pub(crate) fn partitions_between(store: &LogStore, from: Timestamp, to: Timestamp) -> Result<Vec<Timestamp>> {
     let lo = hour_start(&from);
     let to_hour = hour_start(&to);
     let next_hi = super::partition::hour_end(&to_hour);
     let hi = if to < Timestamp::UNIX_EPOCH
-        && to >= picket_api::time::saturating_sub(next_hi, SignedDuration::from_secs(1))
+        && to > picket_api::time::saturating_sub(next_hi, SignedDuration::from_secs(1))
     {
         next_hi
     } else {
@@ -1857,7 +1857,7 @@ fn aggregate_into(
     key_expr: &str,
     extra: &[&dyn rusqlite::ToSql],
 ) -> Result<()> {
-    let mut clause = format!("WHERE ts >= ?1 AND ts <= ?2 {sql_where}");
+    let mut clause = format!("WHERE ts >= ?1 AND ts < ?2 {sql_where}");
     let mut args: Vec<&dyn rusqlite::ToSql> = Vec::new();
     let from = crate::util::ts(&scope.from);
     let to = crate::util::ts(&scope.to);
@@ -1958,7 +1958,7 @@ fn aggregate_into_dedup(
         let Some(parsed) = crate::util::parse_stored_ts(&ts) else {
             continue;
         };
-        if parsed < scope.from || parsed > scope.to {
+        if parsed < scope.from || parsed >= scope.to {
             continue;
         }
         if shadow.is_shadowed_event(&edge, &boot, seq, &ts)? {
@@ -2151,32 +2151,25 @@ pub fn devices(
         args.push(e.clone());
         clause.push_str(&format!(" AND edge_id = ?{}", args.len()));
     }
-    // A profile filter keeps the devices with a record naming it (any record of theirs counts).
-    let profile_keys: Option<std::collections::HashSet<String>> = match &f.profile {
+    let needs_temporal = f
+        .from
+        .is_some_and(|a| crate::blobs::parse_negative_year_ts(&crate::util::ts(&a)).is_some())
+        || f.to
+            .is_some_and(|b| crate::blobs::parse_negative_year_ts(&crate::util::ts(&b)).is_some());
+    // A profile filter keeps the devices with a visible record naming it (any visible record of
+    // theirs counts), applying canonical-wins shadow checks and temporal bounds on pre-epoch/signed
+    // partitions so a shadowed legacy copy cannot qualify a device for the wrong profile.
+    let profile_keys = match &f.profile {
         None => None,
-        Some(p) => {
-            let mut keys = std::collections::HashSet::new();
-            for hour in &hours {
-                let Some(part) = store.open(hour, false)? else {
-                    continue;
-                };
-                let mut a = args.clone();
-                a.push(p.clone());
-                let sql = format!(
-                    "SELECT DISTINCT coalesce(device, client_ip) FROM events {clause} AND profile = ?{}",
-                    a.len()
-                );
-                let mut st = part.conn.prepare(&sql)?;
-                let params: Vec<&dyn rusqlite::ToSql> = a.iter().map(|x| x as &dyn rusqlite::ToSql).collect();
-                let mut rows = st.query(params.as_slice())?;
-                while let Some(r) = rows.next()? {
-                    if let Some(k) = r.get::<_, Option<String>>(0)? {
-                        keys.insert(k);
-                    }
-                }
-            }
-            Some(keys)
-        }
+        Some(p) => Some(devices_profile_keys(
+            store,
+            &hours,
+            f,
+            &clause,
+            &args,
+            p,
+            needs_temporal,
+        )?),
     };
     let mut acc: HashMap<String, Acc> = HashMap::new();
     // (edge, address) → (MAC, newest time) from MAC-keyed records (bounded like the devices).
@@ -2185,7 +2178,9 @@ pub fn devices(
         let Some(p) = store.open(&hour, false)? else {
             continue;
         };
-        let grouped_rows: Vec<DeviceGroupRow> = if super::record::prev_pre_epoch_hour(hour).is_some() {
+        let grouped_rows: Vec<DeviceGroupRow> = if needs_temporal
+            || super::record::prev_pre_epoch_hour(hour).is_some()
+        {
             devices_dedup_rows(store, hour, &p, &clause, &args, f.from, f.to)?
         } else {
             let mut st = p.conn.prepare(&format!(
@@ -2557,6 +2552,82 @@ fn floor_epoch_secs(t: Timestamp) -> i64 {
 }
 
 type DeviceGroupKey = (Option<String>, Option<String>, String);
+fn devices_profile_keys_dedup(
+    store: &LogStore,
+    hour: Timestamp,
+    part: &Partition,
+    f: &DeviceFilter,
+    profile: &str,
+    keys: &mut std::collections::HashSet<String>,
+) -> Result<()> {
+    let mut dedup_clause = String::from("WHERE profile = ?1");
+    let mut dedup_args: Vec<&dyn rusqlite::ToSql> = vec![&profile];
+    if let Some(e) = &f.edge {
+        dedup_args.push(e);
+        dedup_clause.push_str(" AND edge_id = ?2");
+    }
+    let mut st = part.conn.prepare(&format!(
+        "SELECT edge_id, boot, seq, ts, coalesce(device, client_ip) FROM events {dedup_clause}"
+    ))?;
+    let mut rows = st.query(dedup_args.as_slice())?;
+    let mut shadow = super::record::LegacyShadowCheck::new(store, hour);
+    while let Some(r) = rows.next()? {
+        let edge: String = r.get(0)?;
+        let boot: String = r.get(1)?;
+        let seq: i64 = r.get(2)?;
+        let ts: String = r.get(3)?;
+        let Some(parsed) = crate::util::parse_stored_ts(&ts) else {
+            continue;
+        };
+        if f.from.is_some_and(|a| parsed < a) || f.to.is_some_and(|b| parsed >= b) {
+            continue;
+        }
+        if shadow.is_shadowed_event(&edge, &boot, seq, &ts)? {
+            continue;
+        }
+        if let Some(k) = r.get::<_, Option<String>>(4)? {
+            keys.insert(k);
+        }
+    }
+    Ok(())
+}
+
+fn devices_profile_keys(
+    store: &LogStore,
+    hours: &[Timestamp],
+    f: &DeviceFilter,
+    clause: &str,
+    args: &[String],
+    profile: &str,
+    needs_temporal: bool,
+) -> Result<std::collections::HashSet<String>> {
+    let mut keys = std::collections::HashSet::new();
+    for &hour in hours {
+        let Some(part) = store.open(&hour, false)? else {
+            continue;
+        };
+        if needs_temporal || super::record::prev_pre_epoch_hour(hour).is_some() {
+            devices_profile_keys_dedup(store, hour, &part, f, profile, &mut keys)?;
+            continue;
+        }
+        let mut a = args.to_vec();
+        a.push(profile.to_string());
+        let sql = format!(
+            "SELECT DISTINCT coalesce(device, client_ip) FROM events {clause} AND profile = ?{}",
+            a.len()
+        );
+        let mut st = part.conn.prepare(&sql)?;
+        let params: Vec<&dyn rusqlite::ToSql> = a.iter().map(|x| x as &dyn rusqlite::ToSql).collect();
+        let mut rows = st.query(params.as_slice())?;
+        while let Some(r) = rows.next()? {
+            if let Some(k) = r.get::<_, Option<String>>(0)? {
+                keys.insert(k);
+            }
+        }
+    }
+    Ok(keys)
+}
+
 type DeviceGroupAcc = (String, i64, i64);
 type DeviceGroupRow = (Option<String>, Option<String>, String, String, i64, i64);
 
@@ -2650,7 +2721,7 @@ fn summary_scan_partition_dedup(
         let Some(parsed) = crate::util::parse_stored_ts(&ts) else {
             continue;
         };
-        if parsed < scope.from || parsed > scope.to || shadow.is_shadowed_event(&edge, &boot, seq, &ts)? {
+        if parsed < scope.from || parsed >= scope.to || shadow.is_shadowed_event(&edge, &boot, seq, &ts)? {
             continue;
         }
         let d: String = r.get::<_, Option<String>>(4)?.unwrap_or_default();
@@ -2669,7 +2740,7 @@ fn summary_scan_partition_fast(
     val: &str,
     acc: &mut SummaryAcc,
 ) -> Result<()> {
-    let mut clause = format!("WHERE ts >= ?1 AND ts <= ?2 {cond}");
+    let mut clause = format!("WHERE ts >= ?1 AND ts < ?2 {cond}");
     let from = crate::util::ts(&scope.from);
     let to = crate::util::ts(&scope.to);
     let mut args: Vec<&dyn rusqlite::ToSql> = vec![&from, &to, &val];
@@ -2710,6 +2781,16 @@ pub fn summary(
     scope: &Scope,
     temporary_allows: Vec<AllowView>,
 ) -> Result<(Summary, Vec<EdgeDevice>)> {
+    let (sum, keys, _) = summary_with_truncation(store, subject, scope, temporary_allows)?;
+    Ok((sum, keys))
+}
+
+pub(crate) fn summary_with_truncation(
+    store: &LogStore,
+    subject: &Subject,
+    scope: &Scope,
+    temporary_allows: Vec<AllowView>,
+) -> Result<(Summary, Vec<EdgeDevice>, bool)> {
     let (cond, val) = match subject {
         Subject::Device(d) => ("AND coalesce(device, client_ip) = ?3", d.clone()),
         Subject::Profile(p) => ("AND profile = ?3", p.clone()),
@@ -2730,10 +2811,9 @@ pub fn summary(
     let top_tmp = agg_table()?;
     let blocked_tmp = agg_table()?;
     let blocked_cond = format!("{cond} AND decision = 'block'");
-    for hour in partitions_between(store, scope.from, scope.to)?
-        .into_iter()
-        .take(SUMMARY_MAX_PARTITIONS)
-    {
+    let all_hours = partitions_between(store, scope.from, scope.to)?;
+    let truncated = all_hours.len() > SUMMARY_MAX_PARTITIONS;
+    for hour in all_hours.into_iter().take(SUMMARY_MAX_PARTITIONS) {
         let Some(p) = store.open(&hour, false)? else {
             continue;
         };
@@ -2806,6 +2886,7 @@ pub fn summary(
             range: None,
         },
         keys,
+        truncated,
     ))
 }
 
@@ -2963,7 +3044,7 @@ fn trial_partition_dedup_rows(
         let Some(parsed) = crate::util::parse_stored_ts(&ts) else {
             continue;
         };
-        if parsed < scope.from || parsed > scope.to || shadow.is_shadowed_event(&edge, &boot, seq, &ts)? {
+        if parsed < scope.from || parsed >= scope.to || shadow.is_shadowed_event(&edge, &boot, seq, &ts)? {
             continue;
         }
         in_hour += 1;
@@ -2996,7 +3077,7 @@ fn trial_partition_rows(
 ) -> Result<(i64, Vec<TrialMatchRow>)> {
     let (profile, bundle, device) = target;
     let dev_key = device.map(str::to_string);
-    if super::record::prev_pre_epoch_hour(hour).is_some() {
+    if is_pre_epoch_or_signed(hour, scope) {
         return trial_partition_dedup_rows(
             store,
             hour,
@@ -3014,7 +3095,7 @@ fn trial_partition_rows(
     let mut filter = String::from(
         " FROM would_blocks w
          JOIN events e ON e.edge_id = w.edge_id AND e.boot = w.boot AND e.seq = w.seq
-         WHERE e.ts >= ?1 AND e.ts <= ?2 AND e.profile = ?3 AND w.bundle_id = ?4",
+         WHERE e.ts >= ?1 AND e.ts < ?2 AND e.profile = ?3 AND w.bundle_id = ?4",
     );
     if let Some(e) = &scope.edge {
         args.push(e);
@@ -4880,6 +4961,141 @@ mod legacy_overlap_tests {
         assert_eq!(
             sum.decisions[1].points,
             vec![(-120, Some(0.0)), (-60, Some(1.0)), (0, Some(0.0))]
+        );
+    }
+
+    #[test]
+    fn devices_profile_filter_applies_canonical_shadow_and_keeps_legacy_only_rows() {
+        let d = tempfile::tempdir().unwrap();
+        let store = LogStore::new(d.path());
+        let h23: Timestamp = "1969-12-31T23:00:00Z".parse().unwrap();
+        let h00: Timestamp = "1970-01-01T00:00:00Z".parse().unwrap();
+        let ts_in = "1969-12-31T23:59:59.500000Z";
+        let ts_at_end = "1969-12-31T23:59:59.750000Z";
+        {
+            let p23 = store.open(&h23, true).unwrap().unwrap();
+            // Canonical row for dev-conflict under profile p2.
+            p23.conn
+                .execute(
+                    "INSERT INTO events(edge_id, boot, seq, ts, profile, qname, qtype, rcode, decision, device, client_ip)
+                     VALUES ('e1', 'b1', 1, ?1, 'p2', 'a.example', 'A', 'NOERROR', 'allow', 'dev-conflict', '10.0.0.1')",
+                    [ts_in],
+                )
+                .unwrap();
+        }
+        {
+            let p00 = store.open(&h00, true).unwrap().unwrap();
+            // Shadowed legacy duplicate of seq 1 with conflicting profile p1 -> must NOT qualify dev-conflict for p1.
+            p00.conn
+                .execute(
+                    "INSERT INTO events(edge_id, boot, seq, ts, profile, qname, qtype, rcode, decision, device, client_ip)
+                     VALUES ('e1', 'b1', 1, ?1, 'p1', 'a.example', 'A', 'NOERROR', 'allow', 'dev-conflict', '10.0.0.1')",
+                    [ts_in],
+                )
+                .unwrap();
+            // Genuine legacy-only row in T00 for dev-legacy under profile p1 -> MUST qualify dev-legacy for p1.
+            p00.conn
+                .execute(
+                    "INSERT INTO events(edge_id, boot, seq, ts, profile, qname, qtype, rcode, decision, device, client_ip)
+                     VALUES ('e1', 'b1', 2, ?1, 'p1', 'b.example', 'A', 'NOERROR', 'block', 'dev-legacy', '10.0.0.2')",
+                    [ts_in],
+                )
+                .unwrap();
+            // Legacy-only row at exact upper endpoint `to` -> must be excluded by half-open `[from, to)`.
+            p00.conn
+                .execute(
+                    "INSERT INTO events(edge_id, boot, seq, ts, profile, qname, qtype, rcode, decision, device, client_ip)
+                     VALUES ('e1', 'b1', 3, ?1, 'p1', 'end.example', 'A', 'NOERROR', 'block', 'dev-end', '10.0.0.3')",
+                    [ts_at_end],
+                )
+                .unwrap();
+            p00.conn
+                .execute(
+                    "INSERT INTO would_blocks(edge_id, boot, seq, bundle_id, head_id, stage)
+                     VALUES ('e1', 'b1', 2, 'tb', 'h1', 'query'), ('e1', 'b1', 3, 'tb', 'h1', 'query')",
+                    [],
+                )
+                .unwrap();
+        }
+
+        let from: Timestamp = "1969-12-31T23:00:00Z".parse().unwrap();
+        let to: Timestamp = ts_at_end.parse().unwrap();
+        let model = crate::config::Model::default();
+        let (devs_p1, _) = devices(
+            &store,
+            &model,
+            &DeviceFilter {
+                profile: Some("p1".into()),
+                from: Some(from),
+                to: Some(to),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let keys_p1: Vec<&str> = devs_p1.iter().map(|d| d.key.as_str()).collect();
+        assert_eq!(
+            keys_p1,
+            vec!["dev-legacy"],
+            "shadowed p1 duplicate must not qualify dev-conflict and half-open upper bound must exclude dev-end"
+        );
+
+        let (devs_p2, _) = devices(
+            &store,
+            &model,
+            &DeviceFilter {
+                profile: Some("p2".into()),
+                from: Some(from),
+                to: Some(to),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let keys_p2: Vec<&str> = devs_p2.iter().map(|d| d.key.as_str()).collect();
+        assert_eq!(keys_p2, vec!["dev-conflict"]);
+
+        // Aggregate scans (top, summary, trial_results) must all exclude the exact upper endpoint `to`.
+        let scope = Scope {
+            from,
+            to,
+            step_s: 60,
+            edge: None,
+        };
+        let top_blk = top(&store, "blocked", &scope, 10).unwrap();
+        assert_eq!(top_blk.items.len(), 1);
+        assert_eq!(top_blk.items[0].key, "b.example");
+        let (sum, _, _) =
+            summary_with_truncation(&store, &Subject::Profile("p1".into()), &scope, Vec::new()).unwrap();
+        assert_eq!(sum.queries, 1);
+        let tr = trial_results(&store, "p1", "tb", &scope, None, None).unwrap();
+        assert_eq!(tr.total, 1);
+        assert_eq!(tr.names.len(), 1);
+        assert_eq!(tr.names[0].name, "b.example");
+    }
+
+    #[test]
+    fn summary_reports_truncation_when_legacy_neighbor_exceeds_partition_cap() {
+        let d = tempfile::tempdir().unwrap();
+        let store = LogStore::new(d.path());
+        let to: Timestamp = "1969-12-31T23:59:59.500000Z".parse().unwrap();
+        let from = to - SignedDuration::from_hours(73);
+        let start_h = hour_start(&from);
+        // Create all 74 in-range hourly files plus the 75th T00 legacy neighbour.
+        for i in 0..=SUMMARY_MAX_PARTITIONS {
+            let h = start_h + SignedDuration::from_hours(i as i64);
+            let _ = store.open(&h, true).unwrap().unwrap();
+        }
+        let scope = Scope {
+            from,
+            to,
+            step_s: 3600,
+            edge: None,
+        };
+        assert_eq!(scope.secs(), (SUMMARY_MAX_PARTITIONS as i64 - 1) * 3600);
+        let (_, _, truncated) =
+            summary_with_truncation(&store, &Subject::Profile("p1".into()), &scope, Vec::new()).unwrap();
+        assert!(
+            truncated,
+            "73h pre-epoch range plus T00 legacy neighbour (75 partitions > 74) must report truncation"
         );
     }
 }

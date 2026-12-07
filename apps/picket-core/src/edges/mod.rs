@@ -358,24 +358,38 @@ impl crate::retention::RetentionHook for EdgesRetention {
                     // `started_at` for an open window whose close event was lost) and their newest
                     // retained query record have passed `query_logs` retention (#153 §4). Also
                     // check `first_query_at` so unmigrated rows whose negative-year query bounds
-                    // were reversed by earlier lexical min/max keep live pins until expired.
+                    // were reversed by earlier lexical min/max keep live pins until expired, and
+                    // skip any attempt with an in-flight ingest batch not yet committed to core.db.
+                    let inflight_json = serde_json::to_string(&crate::logs::transition_check::inflight_attempts())
+                        .unwrap_or_else(|_| "[]".into());
                     if let Some((year, rest)) = crate::blobs::parse_negative_year_ts(&cutoff) {
                         let win_sql = format!(
                             "DELETE FROM activation_windows
-                             WHERE {} AND {} AND (first_query_at IS NULL OR {}) AND NOT {}",
+                             WHERE {} AND {} AND (first_query_at IS NULL OR {}) AND NOT {}
+                               AND NOT EXISTS (
+                                   SELECT 1 FROM json_each(?3) j
+                                   WHERE json_extract(j.value, '$[0]') = edge_id
+                                     AND json_extract(j.value, '$[1]') = attempt_id
+                               )",
                             crate::blobs::negative_year_before_sql("coalesce(closed_at, started_at)", "?1", "?2"),
                             crate::blobs::negative_year_before_sql("coalesce(last_query_at, started_at)", "?1", "?2"),
                             crate::blobs::negative_year_before_sql("first_query_at", "?1", "?2"),
                             crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
                         );
-                        tx.prepare_cached(&win_sql)?.execute(params![year, rest])?;
+                        tx.prepare_cached(&win_sql)?.execute(params![year, rest, inflight_json])?;
                         let bounds_sql = format!(
-                            "DELETE FROM activation_query_bounds WHERE {} AND {} AND NOT {}",
+                            "DELETE FROM activation_query_bounds
+                             WHERE {} AND {} AND NOT {}
+                               AND NOT EXISTS (
+                                   SELECT 1 FROM json_each(?3) j
+                                   WHERE json_extract(j.value, '$[0]') = edge_id
+                                     AND json_extract(j.value, '$[1]') = attempt_id
+                               )",
                             crate::blobs::negative_year_before_sql("last_query_at", "?1", "?2"),
                             crate::blobs::negative_year_before_sql("first_query_at", "?1", "?2"),
                             crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
                         );
-                        tx.prepare_cached(&bounds_sql)?.execute(params![year, rest])?;
+                        tx.prepare_cached(&bounds_sql)?.execute(params![year, rest, inflight_json])?;
                     } else {
                         // Keep every unresolved reversed negative-year candidate intact at any
                         // non-negative cutoff (including >= UNIX_EPOCH) until repair completes.
@@ -384,16 +398,26 @@ impl crate::retention::RetentionHook for EdgesRetention {
                              WHERE coalesce(closed_at, started_at) < ?1
                                AND coalesce(last_query_at, started_at) < ?1
                                AND (first_query_at IS NULL OR first_query_at < ?1)
-                               AND NOT {}",
+                               AND NOT {}
+                               AND NOT EXISTS (
+                                   SELECT 1 FROM json_each(?2) j
+                                   WHERE json_extract(j.value, '$[0]') = edge_id
+                                     AND json_extract(j.value, '$[1]') = attempt_id
+                               )",
                             crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
                         );
-                        tx.prepare_cached(&win_sql)?.execute([&cutoff])?;
+                        tx.prepare_cached(&win_sql)?.execute(params![cutoff, inflight_json])?;
                         let bounds_sql = format!(
                             "DELETE FROM activation_query_bounds
-                             WHERE last_query_at < ?1 AND first_query_at < ?1 AND NOT {}",
+                             WHERE last_query_at < ?1 AND first_query_at < ?1 AND NOT {}
+                               AND NOT EXISTS (
+                                   SELECT 1 FROM json_each(?2) j
+                                   WHERE json_extract(j.value, '$[0]') = edge_id
+                                     AND json_extract(j.value, '$[1]') = attempt_id
+                               )",
                             crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
                         );
-                        tx.prepare_cached(&bounds_sql)?.execute([&cutoff])?;
+                        tx.prepare_cached(&bounds_sql)?.execute(params![cutoff, inflight_json])?;
                     }
                     // Pin manifests and configs referenced by open/pending activation windows
                     // (pins release once a closed window reaches `checked`; a late record arriving

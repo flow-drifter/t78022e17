@@ -131,6 +131,10 @@ pub struct StoreOutcome {
     /// must replace any stale inflated hour count in `core.db`, keyed by `(hour_key, attempt_id)`.
     /// Empty for post-epoch jobs and whenever no cross-partition overlap exists.
     pub authoritative_totals: std::collections::BTreeMap<(String, String), (i64, i64)>,
+    /// True when an adjacent pre-epoch partition was unreadable during post-commit overlap
+    /// reconciliation so `core.db` reconciliation must stay dirty and unchecked raw totals were
+    /// withheld rather than failing delivery after commit.
+    pub overlap_incomplete: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1015,15 +1019,60 @@ fn persist_pair_overlaps(cur: &mut Partition, prev: &mut Partition) -> anyhow::R
     Ok(())
 }
 
+/// True when an adjacent pre-epoch/epoch partition exists on disk (or in the writer cache) that
+/// could share overlap keys with `hour`.
+pub(crate) fn has_pre_epoch_neighbor_on_disk(store: &LogStore, hour: Timestamp) -> anyhow::Result<bool> {
+    if hour > Timestamp::UNIX_EPOCH {
+        return Ok(false);
+    }
+    if hour < Timestamp::UNIX_EPOCH {
+        let next_h = super::partition::hour_end(&hour);
+        if store.path_for(&next_h).try_exists()? {
+            return Ok(true);
+        }
+    }
+    if let Some(prev_h) = super::record::prev_pre_epoch_hour(hour)
+        && store.path_for(&prev_h).try_exists()?
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn has_surviving_pre_epoch_neighbor(
+    store: &LogStore,
+    open: &VecDeque<Open>,
+    hour: Timestamp,
+) -> anyhow::Result<bool> {
+    if hour > Timestamp::UNIX_EPOCH {
+        return Ok(false);
+    }
+    if hour < Timestamp::UNIX_EPOCH {
+        let next_h = super::partition::hour_end(&hour);
+        if open.iter().any(|o| o.hour == next_h) || store.path_for(&next_h).try_exists()? {
+            return Ok(true);
+        }
+    }
+    if let Some(prev_h) = super::record::prev_pre_epoch_hour(hour)
+        && (open.iter().any(|o| o.hour == prev_h) || store.path_for(&prev_h).try_exists()?)
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 /// Before retention deletes a partition at or before the Unix epoch, persists any cross-partition
 /// overlap deductions onto its surviving pre-epoch neighbour(s) so subsequent writes, reopen
 /// reconciliation, and replay never double-count duplicates after either file is removed.
+/// Skips opening `hour` when no adjacent neighbour exists so an unreadable isolated expired file
+/// can still be deleted cleanly.
 fn persist_overlap_before_delete(
     store: &LogStore,
     open: &mut VecDeque<Open>,
     hour: Timestamp,
 ) -> anyhow::Result<()> {
-    if hour > Timestamp::UNIX_EPOCH {
+    if !has_surviving_pre_epoch_neighbor(store, open, hour)? {
+        open.retain(|o| o.hour != hour);
         return Ok(());
     }
     open.retain(|o| o.hour != hour);
@@ -1093,6 +1142,24 @@ fn find_two_open_mut(
     (p1, p2)
 }
 
+fn withhold_unchecked_totals(
+    attempts: &std::collections::BTreeSet<(&str, &str)>,
+    hk: &str,
+    neighbor_hk: &str,
+    out: &mut StoreOutcome,
+) {
+    out.overlap_incomplete = true;
+    for &(_, aid) in attempts {
+        out.totals.remove(aid);
+        out.authoritative_totals
+            .remove(&(hk.to_string(), aid.to_string()));
+        out.authoritative_totals
+            .remove(&(neighbor_hk.to_string(), aid.to_string()));
+        out.legacy_totals
+            .remove(&(neighbor_hk.to_string(), aid.to_string()));
+    }
+}
+
 fn deduct_store_job_prev_overlap(
     store: &LogStore,
     open: &mut VecDeque<Open>,
@@ -1105,23 +1172,50 @@ fn deduct_store_job_prev_overlap(
     let Some(cur_part) = cur_cached else {
         return Ok(());
     };
+    let hk = super::partition::hour_key(&hour);
+    let prev_hk = super::partition::hour_key(&prev_hour);
     let mut prev_opened = if prev_cached.is_none() {
-        store
-            .open(&prev_hour, false)
-            .map_err(|e| StoreError::System(e.to_string()))?
+        match store.open(&prev_hour, false) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(
+                    hour = %hk,
+                    prev_hour = %prev_hk,
+                    error = %format!("{e:#}"),
+                    "predecessor partition unreadable after commit; withholding unchecked totals and keeping reconciliation dirty"
+                );
+                withhold_unchecked_totals(attempts, &hk, &prev_hk, out);
+                return Ok(());
+            }
+        }
     } else {
         None
     };
     let mut prev_ref = prev_cached.or(prev_opened.as_mut());
-    let hk = super::partition::hour_key(&hour);
-    let prev_hk = super::partition::hour_key(&prev_hour);
     for (edge, aid) in attempts {
         let Some(&raw) = out.totals.get(*aid) else {
             continue;
         };
-        let (eff, prev_override) =
-            effective_totals_with_overlap(cur_part, prev_ref.as_deref_mut(), edge, aid, raw)
-                .map_err(|e| StoreError::System(e.to_string()))?;
+        let (eff, prev_override) = match effective_totals_with_overlap(
+            cur_part,
+            prev_ref.as_deref_mut(),
+            edge,
+            aid,
+            raw,
+        ) {
+            Ok(v) => v,
+            Err(e) if prev_ref.is_some() => {
+                tracing::warn!(
+                    hour = %hk,
+                    prev_hour = %prev_hk,
+                    error = %format!("{e:#}"),
+                    "predecessor overlap read failed after commit; withholding unchecked totals and keeping reconciliation dirty"
+                );
+                withhold_unchecked_totals(attempts, &hk, &prev_hk, out);
+                return Ok(());
+            }
+            Err(e) => return Err(StoreError::System(e.to_string())),
+        };
         if eff != raw {
             out.totals.insert((*aid).to_string(), eff);
             out.authoritative_totals
@@ -1143,11 +1237,23 @@ fn recover_legacy_neighbour_totals(
     out: &mut StoreOutcome,
 ) -> Result<(), StoreError> {
     let legacy = super::partition::hour_end(&hour);
+    let cur_key = super::partition::hour_key(&hour);
+    let legacy_key = super::partition::hour_key(&legacy);
     let (legacy_cached, cur_cached) = find_two_open_mut(open, legacy, hour);
     let mut legacy_opened = if legacy_cached.is_none() {
-        store
-            .open(&legacy, false)
-            .map_err(|e| StoreError::System(e.to_string()))?
+        match store.open(&legacy, false) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(
+                    hour = %cur_key,
+                    legacy_hour = %legacy_key,
+                    error = %format!("{e:#}"),
+                    "legacy neighbour partition unreadable after commit; withholding unchecked totals and keeping reconciliation dirty"
+                );
+                withhold_unchecked_totals(attempts, &cur_key, &legacy_key, out);
+                return Ok(());
+            }
+        }
     } else {
         None
     };
@@ -1165,26 +1271,51 @@ fn recover_legacy_neighbour_totals(
         None
     };
     let mut cur_ref = cur_cached.or(cur_opened.as_mut());
-    let cur_key = super::partition::hour_key(&hour);
-    let legacy_key = super::partition::hour_key(&legacy);
     for (edge, aid) in attempts {
-        let Some(raw) = part
+        let raw_opt = part
             .conn
             .prepare_cached(
                 "SELECT kept, not_kept FROM transition_only_totals WHERE edge_id = ?1 AND attempt_id = ?2",
             )
-            .map_err(sys)?
-            .query_row(rusqlite::params![edge, aid], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
-            })
-            .optional()
-            .map_err(sys)?
-            .filter(|(k, nk)| *k > 0 || *nk > 0)
-        else {
-            continue;
+            .and_then(|mut st| {
+                st.query_row(rusqlite::params![edge, aid], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                })
+                .optional()
+            });
+        let raw = match raw_opt {
+            Ok(Some((k, nk))) if k > 0 || nk > 0 => (k, nk),
+            Ok(_) => continue,
+            Err(e) => {
+                tracing::warn!(
+                    hour = %cur_key,
+                    legacy_hour = %legacy_key,
+                    error = %e,
+                    "legacy neighbour totals read failed after commit; withholding unchecked totals and keeping reconciliation dirty"
+                );
+                withhold_unchecked_totals(attempts, &cur_key, &legacy_key, out);
+                return Ok(());
+            }
         };
-        let (eff, cur_override) = effective_totals_with_overlap(part, cur_ref.as_deref_mut(), edge, aid, raw)
-            .map_err(|e| StoreError::System(e.to_string()))?;
+        let (eff, cur_override) = match effective_totals_with_overlap(
+            part,
+            cur_ref.as_deref_mut(),
+            edge,
+            aid,
+            raw,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(
+                    hour = %cur_key,
+                    legacy_hour = %legacy_key,
+                    error = %format!("{e:#}"),
+                    "legacy neighbour overlap check failed after commit; withholding unchecked totals and keeping reconciliation dirty"
+                );
+                withhold_unchecked_totals(attempts, &cur_key, &legacy_key, out);
+                return Ok(());
+            }
+        };
         if let Some(cur_eff) = cur_override {
             if let Some(cur_counts) = out.totals.get_mut(*aid) {
                 *cur_counts = cur_eff;
@@ -1208,6 +1339,14 @@ fn store_job(store: &LogStore, open: &mut VecDeque<Open>, job: StoreJob) -> Resu
     let hour = job.hour;
     let mut out = store_rows(store, open, &job)?;
     if let Some(o) = open.iter().find(|o| o.hour == hour) {
+        out.totals = transition_totals(&o.part, &job.rows, &out).map_err(sys)?;
+    } else if let Some(part) = store
+        .open(&hour, false)
+        .map_err(|e| StoreError::System(e.to_string()))?
+    {
+        // Recover durable current-hour totals even when an all-duplicate legacy retry skipped
+        // creating/opening `hour` in `store_rows`, while preserving no-create when `hour` is absent.
+        let o = push_open(open, hour, part);
         out.totals = transition_totals(&o.part, &job.rows, &out).map_err(sys)?;
     }
     if hour > Timestamp::UNIX_EPOCH {
@@ -1463,32 +1602,155 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let writer = LogWriter::start(LogStore::new(dir.path())).unwrap();
         let hour = Timestamp::now();
-        let (release, gate) = std::sync::mpsc::channel::<()>();
-        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let done2 = std::sync::Arc::clone(&done);
+        let (release_exec, gate_exec) = std::sync::mpsc::channel::<()>();
+        let (delivery_started_tx, delivery_started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_delivery, gate_delivery) = std::sync::mpsc::channel::<()>();
         writer
             .tx
-            .send(Job::Exec(hour, Box::new(move |_| gate.recv().unwrap())))
+            .send(Job::Exec(hour, Box::new(move |_| gate_exec.recv().unwrap())))
             .await
             .unwrap();
         writer
             .tx
             .send(Job::Delivery(
                 hour,
-                Box::new(move |_| done2.store(true, std::sync::atomic::Ordering::SeqCst)),
+                Box::new(move |_| {
+                    delivery_started_tx.send(()).unwrap();
+                    gate_delivery.recv().unwrap();
+                }),
             ))
             .await
             .unwrap();
-        let flush = tokio::spawn({
-            let w = writer.clone();
-            async move { w.flush().await.unwrap() }
-        });
-        tokio::task::yield_now().await;
-        release.send(()).unwrap();
-        flush.await.unwrap();
+        let (barrier_tx, mut barrier_rx) = oneshot::channel();
+        writer.tx.send(Job::Barrier(barrier_tx)).await.unwrap();
+        release_exec.send(()).unwrap();
+        delivery_started_rx.recv().unwrap();
         assert!(
-            done.load(std::sync::atomic::Ordering::SeqCst),
-            "FIFO flush barrier must not acknowledge before an earlier deferred Delivery finishes"
+            matches!(barrier_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+            "FIFO flush barrier must stay pending while earlier deferred Delivery is still running"
+        );
+        release_delivery.send(()).unwrap();
+        barrier_rx.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_removes_unreadable_expired_partition_when_no_neighbor_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LogStore::new(dir.path());
+        let h23: Timestamp = "1969-12-31T23:00:00Z".parse().unwrap();
+        let path = store.path_for(&h23);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"corrupt-sqlite-bytes").unwrap();
+
+        let writer = LogWriter::start(store.clone()).unwrap();
+        writer
+            .delete(h23)
+            .await
+            .expect("isolated unreadable expired pre-epoch partition with no neighbor must delete");
+        assert!(!path.exists(), "expired corrupt file must be unlinked");
+    }
+
+    #[tokio::test]
+    async fn all_duplicate_legacy_retry_recovers_uncached_current_hour_totals() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LogStore::new(dir.path());
+        let h23: Timestamp = "1969-12-31T23:00:00Z".parse().unwrap();
+        let h00: Timestamp = "1970-01-01T00:00:00Z".parse().unwrap();
+        {
+            let p23 = store.open(&h23, true).unwrap().unwrap();
+            for seq in [1i64, 2] {
+                p23.conn
+                    .execute(
+                        "INSERT INTO transition_only_seen(edge_id, boot, seq, attempt_id, kept)
+                         VALUES ('e1', 'b1', ?1, 'a1', 1)",
+                        [seq],
+                    )
+                    .unwrap();
+            }
+            p23.conn
+                .execute(
+                    "INSERT INTO transition_only_totals(edge_id, attempt_id, kept, not_kept)
+                     VALUES ('e1', 'a1', 2, 0)",
+                    [],
+                )
+                .unwrap();
+            let p00 = store.open(&h00, true).unwrap().unwrap();
+            p00.conn
+                .execute(
+                    "INSERT INTO transition_only_seen(edge_id, boot, seq, attempt_id, kept)
+                     VALUES ('e1', 'b1', 1, 'a1', 1)",
+                    [],
+                )
+                .unwrap();
+            p00.conn
+                .execute(
+                    "INSERT INTO transition_only_totals(edge_id, attempt_id, kept, not_kept)
+                     VALUES ('e1', 'a1', 1, 0)",
+                    [],
+                )
+                .unwrap();
+        }
+        let writer = LogWriter::start(store).unwrap();
+        let row = EventRow {
+            edge_id: "e1".into(),
+            boot: "b1".into(),
+            seq: 1,
+            ts: "1969-12-31T23:59:59.500000Z".into(),
+            versions_json: "{}".into(),
+            versions_blake3: String::new(),
+            listener: "dns".into(),
+            proto: "udp".into(),
+            client_ip: "127.0.0.1".into(),
+            device: None,
+            profile: None,
+            qname: "dup.example".into(),
+            qtype: "A".into(),
+            rcode: "NOERROR".into(),
+            decision: "allow".into(),
+            step: None,
+            bundle: None,
+            rule_key: None,
+            match_kind: None,
+            stage: None,
+            block_id: None,
+            reason_json: None,
+            answers_json: "[]".into(),
+            targets_json: "[]".into(),
+            truncated: false,
+            response: None,
+            tc: false,
+            answer_id: None,
+            received_at: None,
+            age_s: None,
+            client_do: false,
+            cname_json: "[]".into(),
+            lookups_json: "[]".into(),
+            cold_unchecked_json: None,
+            upstream_json: None,
+            fw_json: None,
+            timings_json: "{}".into(),
+            trace_json: None,
+            edns_json: None,
+            selected: None,
+            attempt_id: Some("a1".into()),
+            publication_id: None,
+            temp_allowed: false,
+            transition_only: true,
+        };
+        let out = writer
+            .write(StoreJob {
+                hour: h23,
+                rows: vec![row],
+                answers: Arc::new(HashMap::new()),
+                room: HashMap::from([("a1".into(), 5)]),
+            })
+            .await
+            .unwrap();
+        assert_eq!(out.duplicates, 1);
+        assert_eq!(
+            out.totals.get("a1"),
+            Some(&(2, 0)),
+            "all-duplicate retry must recover uncached T23 durable totals (2, 0): {out:?}"
         );
     }
 

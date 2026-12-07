@@ -2496,18 +2496,26 @@ impl Feeds {
     }
 
     fn mark_reload_failed(&self, state: &SharedState) {
-        if state.shutdown.is_cancelled() {
-            self.clear_reload_retry_on_shutdown();
-            return;
-        }
         let retry_at = picket_api::time::saturating_add(self.clock.now(), jiff::SignedDuration::from_secs(5));
-        self.with(|i| {
-            i.reload_retry_at = Some(retry_at);
-            i.reload_retry_inflight = false;
-            i.reload_retry_guard
-                .get_or_insert_with(|| self.submissions.begin());
-        });
-        self.claims.wake.notify_one();
+        let scheduled = self
+            .with(|i| {
+                if state.shutdown.is_cancelled() {
+                    i.reload_retry_at = None;
+                    i.reload_retry_inflight = false;
+                    i.reload_retry_guard = None;
+                    false
+                } else {
+                    i.reload_retry_at = Some(retry_at);
+                    i.reload_retry_inflight = false;
+                    i.reload_retry_guard
+                        .get_or_insert_with(|| self.submissions.begin());
+                    true
+                }
+            })
+            .unwrap_or(false);
+        if scheduled {
+            self.claims.wake.notify_one();
+        }
     }
 
     fn take_reload_retry_guard(&self) -> Option<SubmissionGuard> {

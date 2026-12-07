@@ -155,26 +155,67 @@ pub struct Ingest {
     /// ([`super::transition_check::MAX_TRANSITION_ONLY_PER_WINDOW`]; lower in tests).
     transition_only_cap: std::sync::atomic::AtomicI64,
     /// Bumped on startup (starts at `1`) and whenever `core.db` fails or cancels after a
-    /// transition-only partition commit; when `reconcile_clean < reconcile_dirty`, the next
-    /// transition-only ingest reconciles durable partition `transition_only_totals` into `core.db`.
+    /// transition-only partition commit (or an adjacent pre-epoch neighbor was unreadable after
+    /// commit); when `reconcile_clean < reconcile_dirty`, the next transition-only ingest
+    /// reconciles durable partition `transition_only_totals` into `core.db`.
     reconcile_dirty: std::sync::atomic::AtomicU64,
     reconcile_clean: std::sync::atomic::AtomicU64,
     reconcile_lock: tokio::sync::Mutex<()>,
+    reconcile_state: std::sync::Mutex<ReconcileState>,
     pub seams: IngestSeams,
     pauses: std::sync::Mutex<HashMap<IngestPoint, Arc<super::analysis::Pause>>>,
 }
 
-/// Marks transition-only reconciliation dirty if an ingest is cancelled or errors between
-/// committing transition-only partition rows and committing `core.db`.
+type DirtyAttemptMap = HashMap<(String, String), HashMap<Timestamp, u64>>;
+
+struct ReconcileState {
+    startup_unverified: bool,
+    dirty_attempts: DirtyAttemptMap,
+    unreadable_hours: BTreeSet<Timestamp>,
+}
+
+impl Default for ReconcileState {
+    fn default() -> Self {
+        Self {
+            startup_unverified: true,
+            dirty_attempts: HashMap::new(),
+            unreadable_hours: BTreeSet::new(),
+        }
+    }
+}
+
+struct ReconcileSnapshot {
+    startup_unverified: bool,
+    dirty_attempts: BTreeSet<String>,
+    unreadable_hours: BTreeSet<Timestamp>,
+}
+
+/// Marks transition-only reconciliation dirty for the batch's affected attempts/hours if an ingest
+/// is cancelled, errors between committing transition-only partition rows and committing `core.db`,
+/// or encounters an unreadable pre-epoch neighbor after commit.
 struct DirtyReconcileOnDrop<'a> {
     dirty: &'a std::sync::atomic::AtomicU64,
+    state: &'a std::sync::Mutex<ReconcileState>,
+    edge: String,
+    attempt_hours: Vec<(String, BTreeSet<Timestamp>)>,
     armed: bool,
 }
 
 impl Drop for DirtyReconcileOnDrop<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.dirty.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let epoch = self.dirty.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+            if let Ok(mut st) = self.state.lock() {
+                for (aid, hours) in &self.attempt_hours {
+                    let entry = st
+                        .dirty_attempts
+                        .entry((self.edge.clone(), aid.clone()))
+                        .or_default();
+                    for &h in hours {
+                        entry.insert(h, epoch);
+                    }
+                }
+            }
         }
     }
 }
@@ -213,6 +254,7 @@ impl Ingest {
             reconcile_dirty: std::sync::atomic::AtomicU64::new(1),
             reconcile_clean: std::sync::atomic::AtomicU64::new(0),
             reconcile_lock: tokio::sync::Mutex::new(()),
+            reconcile_state: std::sync::Mutex::new(ReconcileState::default()),
             seams: IngestSeams::default(),
             pauses: Default::default(),
         }
@@ -390,6 +432,11 @@ impl Ingest {
             t_by_hour,
             batch_boots,
         } = Sorted::of(edge, std::mem::take(&mut batch.records));
+        let mut inflight_guard = super::transition_check::begin_inflight_attempts(
+            edge,
+            collect_batch_attempt_bounds(&by_hour, &t_by_hour),
+        );
+        let t_attempt_hours = collect_attempt_hours(&t_by_hour);
         let answers = Arc::new(answers);
         let queries = QueryMeta {
             attempts: &q_attempts,
@@ -408,20 +455,25 @@ impl Ingest {
         // per window.
         let mut reconcile_guard = DirtyReconcileOnDrop {
             dirty: &self.reconcile_dirty,
+            state: &self.reconcile_state,
+            edge: edge.to_string(),
+            attempt_hours: t_attempt_hours,
             armed: false,
         };
+        let mut transition_overlap_incomplete = false;
         if !t_by_hour.is_empty() {
             reconcile_guard.armed = true;
-            self.store_transition_only(
-                state,
-                edge,
-                t_by_hour,
-                &answers,
-                &mut report,
-                &mut batch.dropped,
-                &mut attempts,
-            )
-            .await?;
+            transition_overlap_incomplete = self
+                .store_transition_only(
+                    state,
+                    edge,
+                    t_by_hour,
+                    &answers,
+                    &mut report,
+                    &mut batch.dropped,
+                    &mut attempts,
+                )
+                .await?;
         }
 
         self.paused_at(IngestPoint::AfterPartitions).await;
@@ -464,7 +516,9 @@ impl Ingest {
             .await
             .map_err(|e| unavailable(&e))?
             .ok_or(IngestError::KeyGone)?;
-        if effects.window_effects_committed {
+        inflight_guard.mark_committed();
+        drop(inflight_guard);
+        if effects.window_effects_committed && !transition_overlap_incomplete {
             reconcile_guard.armed = false;
         }
         report.events = effects.stored;
@@ -558,14 +612,65 @@ impl Ingest {
     /// bound per window: the writer keeps each new one while its window has room, recognising a
     /// duplicate first (so a batch sent again takes none), and keeps only the key of one past it
     /// (so it is counted once).
+    fn snapshot_reconcile_state(&self, edge: &str, wanted: &BTreeSet<String>) -> ReconcileSnapshot {
+        let Ok(st) = self.reconcile_state.lock() else {
+            return ReconcileSnapshot {
+                startup_unverified: true,
+                dirty_attempts: wanted.clone(),
+                unreadable_hours: BTreeSet::new(),
+            };
+        };
+        let dirty_attempts = wanted
+            .iter()
+            .filter(|aid| {
+                st.dirty_attempts
+                    .contains_key(&(edge.to_string(), (*aid).clone()))
+            })
+            .cloned()
+            .collect();
+        ReconcileSnapshot {
+            startup_unverified: st.startup_unverified,
+            dirty_attempts,
+            unreadable_hours: st.unreadable_hours.clone(),
+        }
+    }
+
+    fn note_local_unreadable(&self, edge: &str, affected: &[String], hours: &BTreeSet<Timestamp>) {
+        if hours.is_empty() {
+            return;
+        }
+        let epoch = self
+            .reconcile_dirty
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        if let Ok(mut st) = self.reconcile_state.lock() {
+            st.unreadable_hours.extend(hours.iter().copied());
+            for aid in affected {
+                let entry = st
+                    .dirty_attempts
+                    .entry((edge.to_string(), aid.clone()))
+                    .or_default();
+                for &h in hours {
+                    entry.insert(h, epoch);
+                }
+            }
+        }
+    }
+
     /// Reconciles durable partition `transition_only_totals` into `core.db` once after startup or
     /// any failed/cancelled `core.db` update following a transition-only partition commit. Flushes
     /// the writer queue before scanning so any already-accepted cancelled batch has committed first.
-    /// Returns `Ok(true)` when an unreadable partition left historical totals incomplete.
-    async fn ensure_transition_totals_reconciled(&self, state: &AppState) -> Result<bool, IngestError> {
+    /// Returns a per-edge/attempt verification snapshot so only unverified windows fail closed
+    /// while independently verifiable windows keep normal admission.
+    async fn ensure_transition_totals_reconciled(
+        &self,
+        state: &AppState,
+        edge: &str,
+        wanted: &BTreeSet<String>,
+    ) -> Result<ReconcileSnapshot, IngestError> {
         let dirty_epoch = self.reconcile_dirty.load(std::sync::atomic::Ordering::Acquire);
         if self.reconcile_clean.load(std::sync::atomic::Ordering::Acquire) >= dirty_epoch {
-            return Ok(false);
+            return Ok(self.snapshot_reconcile_state(edge, wanted));
         }
         let _lock = self.reconcile_lock.lock().await;
         let dirty_epoch = self.reconcile_dirty.load(std::sync::atomic::Ordering::Acquire);
@@ -578,20 +683,33 @@ impl Ingest {
                 super::transition_check::reconcile_transition_only_totals(&state.db, self.writer.store())
                     .await
                     .map_err(|e| unavailable(&e))?;
+            if let Ok(mut st) = self.reconcile_state.lock() {
+                st.unreadable_hours = outcome.unreadable_hours.clone();
+                if !outcome.stale {
+                    st.dirty_attempts.retain(|_, hours| {
+                        hours.retain(|h, g| {
+                            *g > dirty_epoch || hour_touches_unreadable(*h, &outcome.unreadable_hours)
+                        });
+                        !hours.is_empty()
+                    });
+                    if outcome.unreadable_hours.is_empty() {
+                        st.startup_unverified = false;
+                    }
+                }
+            }
             if !outcome.incomplete() {
                 self.reconcile_clean
                     .fetch_max(dirty_epoch, std::sync::atomic::Ordering::AcqRel);
             } else {
                 tracing::warn!(
                     dirty_epoch,
-                    unreadable = outcome.unreadable,
+                    unreadable_count = outcome.unreadable_hours.len(),
                     stale = outcome.stale,
                     "transition-only reconciliation incomplete; keeping reconcile dirty for retry"
                 );
             }
-            return Ok(outcome.unreadable);
         }
-        Ok(false)
+        Ok(self.snapshot_reconcile_state(edge, wanted))
     }
 
     async fn compute_post_epoch_room(
@@ -626,6 +744,7 @@ impl Ingest {
         state: &AppState,
         edge: &str,
         wanted: &BTreeSet<String>,
+        attempt_hours: &BTreeMap<String, BTreeSet<Timestamp>>,
         t_by_hour: &BTreeMap<Timestamp, Vec<EventRow>>,
         cap: i64,
     ) -> Result<(HashMap<String, i64>, HourCountsByAttempt, HourCountsByAttempt), IngestError> {
@@ -644,6 +763,7 @@ impl Ingest {
             .map_err(|e| unavailable(&e))?;
         let mut recovered_hours: HourCountsByAttempt = BTreeMap::new();
         let mut authoritative_hours: HourCountsByAttempt = BTreeMap::new();
+        let mut unreadable_attempts: BTreeSet<String> = BTreeSet::new();
         // On pre-epoch hours, reconcile durable `transition_only_totals` across target and
         // adjacent pre-epoch partitions with canonical-neighbour overlap deducted, so neither a
         // missed core.db update nor duplicate copies of one key across adjacent partitions can
@@ -653,7 +773,7 @@ impl Ingest {
             let store = self.writer.store().clone();
             let edge_q = edge.to_string();
             let attempts_list: Vec<String> = db_counts.keys().cloned().collect();
-            let scanned = tokio::task::spawn_blocking(move || {
+            let (scanned, local_unreadable) = tokio::task::spawn_blocking(move || {
                 scan_pre_epoch_hour_totals(&store, check_hours, &edge_q, &attempts_list)
             })
             .await
@@ -665,10 +785,27 @@ impl Ingest {
                 &mut recovered_hours,
                 &mut authoritative_hours,
             );
+            if !local_unreadable.is_empty() {
+                for aid in wanted {
+                    if attempt_hours
+                        .get(aid)
+                        .is_some_and(|hs| hours_touch_unreadable(hs, &local_unreadable))
+                    {
+                        unreadable_attempts.insert(aid.clone());
+                        recovered_hours.remove(aid);
+                        authoritative_hours.remove(aid);
+                    }
+                }
+                let affected: Vec<String> = unreadable_attempts.iter().cloned().collect();
+                self.note_local_unreadable(edge, &affected, &local_unreadable);
+            }
         }
         let room = db_counts
             .into_iter()
             .map(|(aid, (db_total, hours))| {
+                if unreadable_attempts.contains(&aid) {
+                    return (aid, 0);
+                }
                 let from_hours: i64 = hours.values().map(|v| v.0).sum();
                 let effective_kept = if authoritative_hours.contains_key(&aid) {
                     from_hours
@@ -694,37 +831,38 @@ impl Ingest {
         report: &mut IngestReport,
         dropped: &mut BTreeMap<DropReason, u64>,
         stored_attempts: &mut BTreeMap<String, super::transition_check::AttemptQueries>,
-    ) -> Result<(), IngestError> {
+    ) -> Result<bool, IngestError> {
         let cap = self.transition_only_cap();
-        let wanted: BTreeSet<String> = t_by_hour
-            .values()
-            .flatten()
-            .filter_map(|r| r.attempt_id.clone())
-            .collect();
-        let reconcile_unreadable = self.ensure_transition_totals_reconciled(state).await?;
-        let has_pre_epoch = t_by_hour.keys().any(|h| *h <= Timestamp::UNIX_EPOCH);
-        let (mut room, recovered_hours, authoritative_hours) = if reconcile_unreadable {
-            // Strict per-window cap protection without stalling edge delivery: while an
-            // unreadable partition leaves historical durable counts unknown, grant 0 transition-
-            // only room (recording incoming transition-only keys as `not_kept` while ordinary
-            // events and boundary updates still commit). `reconcile_clean` stays behind
-            // `reconcile_dirty` so reconciliation retries automatically and restores admission as
-            // soon as the partition is readable again.
+        let attempt_hours = map_attempt_hours(&t_by_hour);
+        let wanted: BTreeSet<String> = attempt_hours.keys().cloned().collect();
+        let snap = self
+            .ensure_transition_totals_reconciled(state, edge, &wanted)
+            .await?;
+        let (verifiable, unverified) = partition_verifiable_attempts(&attempt_hours, &snap);
+        let has_pre_epoch_verifiable = verifiable.iter().any(|aid| {
+            attempt_hours
+                .get(aid)
+                .is_some_and(|hs| hs.iter().any(|h| *h <= Timestamp::UNIX_EPOCH))
+        });
+        let (mut room, recovered_hours, authoritative_hours) = if verifiable.is_empty() {
+            (HashMap::new(), BTreeMap::new(), BTreeMap::new())
+        } else if !has_pre_epoch_verifiable {
             (
-                wanted.iter().map(|aid| (aid.clone(), 0i64)).collect(),
-                BTreeMap::new(),
-                BTreeMap::new(),
-            )
-        } else if !has_pre_epoch {
-            (
-                Self::compute_post_epoch_room(state, edge, &wanted, cap).await?,
+                Self::compute_post_epoch_room(state, edge, &verifiable, cap).await?,
                 BTreeMap::new(),
                 BTreeMap::new(),
             )
         } else {
-            self.compute_pre_epoch_room(state, edge, &wanted, &t_by_hour, cap)
+            self.compute_pre_epoch_room(state, edge, &verifiable, &attempt_hours, &t_by_hour, cap)
                 .await?
         };
+        // Strict fail-closed per-window cap without stalling delivery or discarding evidence from
+        // independently verifiable windows: only unverified attempts get 0 room while healthy
+        // windows retain their verified remaining cap.
+        for aid in unverified {
+            room.insert(aid, 0);
+        }
+        let mut any_overlap_incomplete = false;
         for (hour, rows) in t_by_hour {
             let of_row: Vec<(Option<String>, String)> = rows
                 .iter()
@@ -740,6 +878,9 @@ impl Ingest {
                 })
                 .await
                 .map_err(|StoreError::System(e)| IngestError::Unavailable(e))?;
+            if out.overlap_incomplete {
+                any_overlap_incomplete = true;
+            }
             report.transition_only += out.stored.len();
             report.duplicates += out.duplicates;
             if out.failed > 0 {
@@ -748,13 +889,102 @@ impl Ingest {
             note_transition_only(edge, &hour, out, &of_row, &mut room, stored_attempts);
         }
         merge_recovered_attempt_hours(stored_attempts, recovered_hours, authoritative_hours);
-        Ok(())
+        Ok(any_overlap_incomplete)
     }
 }
 
 type HourCountsByAttempt = BTreeMap<String, BTreeMap<String, (i64, i64)>>;
 type ScannedHourTotals = Vec<(Timestamp, BTreeMap<String, ((i64, i64), (i64, i64))>)>;
 type DbAttemptHourCounts = BTreeMap<String, (i64, BTreeMap<String, (i64, i64)>)>;
+
+fn collect_batch_attempt_bounds(
+    by_hour: &BTreeMap<Timestamp, Vec<EventRow>>,
+    t_by_hour: &BTreeMap<Timestamp, Vec<EventRow>>,
+) -> BTreeMap<String, (String, String)> {
+    let mut bounds: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for row in by_hour.values().flatten().chain(t_by_hour.values().flatten()) {
+        let Some(aid) = row.attempt_id.as_ref() else {
+            continue;
+        };
+        bounds
+            .entry(aid.clone())
+            .and_modify(|(lo, hi)| {
+                if crate::blobs::cmp_ts(&row.ts, lo).is_lt() {
+                    *lo = row.ts.clone();
+                }
+                if crate::blobs::cmp_ts(&row.ts, hi).is_gt() {
+                    *hi = row.ts.clone();
+                }
+            })
+            .or_insert_with(|| (row.ts.clone(), row.ts.clone()));
+    }
+    bounds
+}
+
+fn map_attempt_hours(
+    t_by_hour: &BTreeMap<Timestamp, Vec<EventRow>>,
+) -> BTreeMap<String, BTreeSet<Timestamp>> {
+    let mut out: BTreeMap<String, BTreeSet<Timestamp>> = BTreeMap::new();
+    for (&hour, rows) in t_by_hour {
+        for r in rows {
+            if let Some(aid) = r.attempt_id.as_ref() {
+                out.entry(aid.clone()).or_default().insert(hour);
+            }
+        }
+    }
+    out
+}
+
+fn collect_attempt_hours(
+    t_by_hour: &BTreeMap<Timestamp, Vec<EventRow>>,
+) -> Vec<(String, BTreeSet<Timestamp>)> {
+    map_attempt_hours(t_by_hour).into_iter().collect()
+}
+
+fn hour_touches_unreadable(h: Timestamp, unreadable: &BTreeSet<Timestamp>) -> bool {
+    if unreadable.is_empty() {
+        return false;
+    }
+    if unreadable.contains(&h) {
+        return true;
+    }
+    if let Some(prev) = super::record::prev_pre_epoch_hour(h)
+        && unreadable.contains(&prev)
+    {
+        return true;
+    }
+    h < Timestamp::UNIX_EPOCH && unreadable.contains(&super::partition::hour_end(&h))
+}
+
+fn hours_touch_unreadable(hours: &BTreeSet<Timestamp>, unreadable: &BTreeSet<Timestamp>) -> bool {
+    hours.iter().any(|&h| hour_touches_unreadable(h, unreadable))
+}
+
+fn partition_verifiable_attempts(
+    attempt_hours: &BTreeMap<String, BTreeSet<Timestamp>>,
+    snap: &ReconcileSnapshot,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let startup_post_epoch_unreadable =
+        snap.startup_unverified && snap.unreadable_hours.iter().any(|h| *h > Timestamp::UNIX_EPOCH);
+    let startup_pre_epoch_unreadable =
+        snap.startup_unverified && snap.unreadable_hours.iter().any(|h| *h <= Timestamp::UNIX_EPOCH);
+    let epoch_margin = Timestamp::UNIX_EPOCH + jiff::SignedDuration::from_hours(24);
+    let mut verifiable = BTreeSet::new();
+    let mut unverified = BTreeSet::new();
+    for (aid, hours) in attempt_hours {
+        let startup_affected = startup_post_epoch_unreadable
+            || (startup_pre_epoch_unreadable && hours.iter().any(|h| *h <= epoch_margin));
+        if startup_affected
+            || snap.dirty_attempts.contains(aid)
+            || hours_touch_unreadable(hours, &snap.unreadable_hours)
+        {
+            unverified.insert(aid.clone());
+        } else {
+            verifiable.insert(aid.clone());
+        }
+    }
+    (verifiable, unverified)
+}
 
 fn pre_epoch_check_hours(t_by_hour: &BTreeMap<Timestamp, Vec<EventRow>>) -> BTreeSet<Timestamp> {
     let mut check_hours = BTreeSet::new();
@@ -773,46 +1003,120 @@ fn pre_epoch_check_hours(t_by_hour: &BTreeMap<Timestamp, Vec<EventRow>>) -> BTre
     check_hours
 }
 
+fn mark_pre_epoch_unreadable(ch: Timestamp, unreadable: &mut BTreeSet<Timestamp>) {
+    unreadable.insert(ch);
+    if ch < Timestamp::UNIX_EPOCH {
+        unreadable.insert(super::partition::hour_end(&ch));
+    }
+}
+
+type AttemptRawEffMap = BTreeMap<String, ((i64, i64), (i64, i64))>;
+
+fn resolve_pre_epoch_hour_totals(
+    store: &super::LogStore,
+    ch: Timestamp,
+    part: &mut super::Partition,
+    prev: &mut Option<(Timestamp, super::Partition)>,
+    edge: &str,
+    raw_map: BTreeMap<String, (i64, i64)>,
+    unreadable: &mut BTreeSet<Timestamp>,
+) -> Option<AttemptRawEffMap> {
+    let prev_h = super::record::prev_pre_epoch_hour(ch);
+    let prev_cached = prev_h.and_then(|ph| prev.as_mut().and_then(|(h, p)| (*h == ph).then_some(p)));
+    // Also open a fringe hour's own preceding partition on disk when not already in `prev`
+    // so `ch - 1h` never restores an overlap-corrected count as unchecked raw.
+    let mut prev_opened = match (&prev_cached, prev_h) {
+        (None, Some(ph)) => match store.open(&ph, false) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(
+                    hour = %super::partition::hour_key(&ph),
+                    error = %format!("{e:#}"),
+                    "pre-epoch predecessor partition unreadable during room calculation; failing closed for affected hours"
+                );
+                mark_pre_epoch_unreadable(ph, unreadable);
+                return None;
+            }
+        },
+        _ => None,
+    };
+    let mut prev_match = prev_cached.or(prev_opened.as_mut());
+    let mut per_hour = BTreeMap::new();
+    for (aid, raw) in raw_map {
+        match super::writer::effective_totals_with_overlap(part, prev_match.as_deref_mut(), edge, &aid, raw) {
+            Ok((eff, _)) => {
+                per_hour.insert(aid, (raw, eff));
+            }
+            Err(e) => {
+                tracing::warn!(
+                    hour = %super::partition::hour_key(&ch),
+                    error = %format!("{e:#}"),
+                    "pre-epoch overlap check failed during room calculation; failing closed for affected hours"
+                );
+                mark_pre_epoch_unreadable(ch, unreadable);
+                if let Some(ph) = prev_h {
+                    mark_pre_epoch_unreadable(ph, unreadable);
+                }
+                return None;
+            }
+        }
+    }
+    Some(per_hour)
+}
+
 fn scan_pre_epoch_hour_totals(
     store: &super::LogStore,
     check_hours: BTreeSet<Timestamp>,
     edge: &str,
     attempts: &[String],
-) -> anyhow::Result<ScannedHourTotals> {
+) -> anyhow::Result<(ScannedHourTotals, BTreeSet<Timestamp>)> {
     let mut out = Vec::new();
+    let mut unreadable = BTreeSet::new();
     let mut prev: Option<(Timestamp, super::Partition)> = None;
     for ch in check_hours {
-        let Some(mut part) = store.open(&ch, false)? else {
-            prev = None;
-            continue;
-        };
-        let raw_map = super::writer::transition_only_totals_for_attempts(&part, edge, attempts)?;
-        if !raw_map.is_empty() {
-            let prev_h = super::record::prev_pre_epoch_hour(ch);
-            let prev_cached = prev_h.and_then(|ph| prev.as_mut().and_then(|(h, p)| (*h == ph).then_some(p)));
-            // Also open a fringe hour's own preceding partition on disk when not already in `prev`
-            // so `ch - 1h` never restores an overlap-corrected count as unchecked raw.
-            let mut prev_opened = match (&prev_cached, prev_h) {
-                (None, Some(ph)) => store.open(&ph, false)?,
-                _ => None,
-            };
-            let mut prev_match = prev_cached.or(prev_opened.as_mut());
-            let mut per_hour = BTreeMap::new();
-            for (aid, raw) in raw_map {
-                let (eff, _) = super::writer::effective_totals_with_overlap(
-                    &mut part,
-                    prev_match.as_deref_mut(),
-                    edge,
-                    &aid,
-                    raw,
-                )?;
-                per_hour.insert(aid, (raw, eff));
+        let mut part = match store.open(&ch, false) {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                prev = None;
+                continue;
             }
+            Err(e) => {
+                tracing::warn!(
+                    hour = %super::partition::hour_key(&ch),
+                    error = %format!("{e:#}"),
+                    "pre-epoch partition unreadable during room calculation; failing closed for affected hours"
+                );
+                prev = None;
+                mark_pre_epoch_unreadable(ch, &mut unreadable);
+                continue;
+            }
+        };
+        if unreadable.contains(&ch) {
+            prev = (ch < Timestamp::UNIX_EPOCH).then_some((ch, part));
+            continue;
+        }
+        let raw_map = match super::writer::transition_only_totals_for_attempts(&part, edge, attempts) {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!(
+                    hour = %super::partition::hour_key(&ch),
+                    error = %e,
+                    "failed reading pre-epoch transition_only_totals; failing closed for affected hours"
+                );
+                prev = None;
+                mark_pre_epoch_unreadable(ch, &mut unreadable);
+                continue;
+            }
+        };
+        if !raw_map.is_empty()
+            && let Some(per_hour) =
+                resolve_pre_epoch_hour_totals(store, ch, &mut part, &mut prev, edge, raw_map, &mut unreadable)
+        {
             out.push((ch, per_hour));
         }
         prev = (ch < Timestamp::UNIX_EPOCH).then_some((ch, part));
     }
-    Ok(out)
+    Ok((out, unreadable))
 }
 
 fn merge_scanned_attempt_hour(

@@ -162,9 +162,11 @@ pub fn coverage_rows(
 }
 
 /// Counts `trial_pending` rows in an extended pre-epoch legacy neighbour partition whose event
-/// timestamps fall within `[from, to)` (excluding copies shadowed by the canonical partition).
+/// belongs to `profile` and has a timestamp within `[from, to)` (excluding copies shadowed by the
+/// canonical partition).
 pub fn extra_pending_in_range(
     store: &super::LogStore,
+    profile: &str,
     extra: Option<&(jiff::Timestamp, Vec<i64>)>,
     from: jiff::Timestamp,
     to: jiff::Timestamp,
@@ -177,12 +179,12 @@ pub fn extra_pending_in_range(
     };
     let mut st = p
         .conn
-        .prepare("SELECT edge_id, boot, seq, ts FROM events WHERE rowid = ?1")?;
+        .prepare("SELECT edge_id, boot, seq, ts FROM events WHERE rowid = ?1 AND profile = ?2")?;
     let mut shadow = super::record::LegacyShadowCheck::new(store, *hour);
     let mut count = 0i64;
     for &rowid in rowids {
         let Some((edge, boot, seq, ts)) = st
-            .query_row([rowid], |r| {
+            .query_row(params![rowid, profile], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -930,5 +932,48 @@ mod tests {
         assert!(eligible(&r), "a clean lookup at step 4");
         r.decision = "block".into();
         assert!(!eligible(&r));
+    }
+
+    #[test]
+    fn extra_pending_in_range_counts_only_requested_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = super::super::LogStore::new(dir.path());
+        let h00: jiff::Timestamp = "1970-01-01T00:00:00Z".parse().unwrap();
+        let ts_in = "1969-12-31T23:59:59.500000Z";
+        let (row_a, row_b) = {
+            let p00 = store.open(&h00, true).unwrap().unwrap();
+            p00.conn
+                .execute(
+                    "INSERT INTO events(edge_id, boot, seq, ts, profile, qname, decision)
+                     VALUES ('e1', 'b1', 1, ?1, 'prof-a', 'a.example', 'allow')",
+                    [ts_in],
+                )
+                .unwrap();
+            let ra = p00.conn.last_insert_rowid();
+            p00.conn
+                .execute(
+                    "INSERT INTO events(edge_id, boot, seq, ts, profile, qname, decision)
+                     VALUES ('e1', 'b1', 2, ?1, 'prof-b', 'b.example', 'allow')",
+                    [ts_in],
+                )
+                .unwrap();
+            let rb = p00.conn.last_insert_rowid();
+            (ra, rb)
+        };
+        let from: jiff::Timestamp = "1969-12-31T23:00:00Z".parse().unwrap();
+        let to: jiff::Timestamp = "1969-12-31T23:59:59.900000Z".parse().unwrap();
+        let extra = (h00, vec![row_a, row_b]);
+        assert_eq!(
+            extra_pending_in_range(&store, "prof-a", Some(&extra), from, to).unwrap(),
+            1
+        );
+        assert_eq!(
+            extra_pending_in_range(&store, "prof-b", Some(&extra), from, to).unwrap(),
+            1
+        );
+        assert_eq!(
+            extra_pending_in_range(&store, "prof-c", Some(&extra), from, to).unwrap(),
+            0
+        );
     }
 }

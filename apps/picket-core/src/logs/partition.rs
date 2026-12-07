@@ -372,8 +372,10 @@ impl Partition {
         Self::finish_open(path, conn, true)
     }
 
-    /// Opens an existing partition file without `SQLITE_OPEN_CREATE` so a concurrent retention
-    /// delete cannot be defeated by recreating an empty partition file on disk.
+    /// Opens an existing initialized partition file without `SQLITE_OPEN_CREATE` so a concurrent
+    /// retention delete cannot be defeated by recreating an empty partition file on disk, and an
+    /// interrupted zero-table creation is treated as absent by read-only paths until the creating
+    /// open path initializes `LOG_SCHEMA`.
     pub fn open_existing(path: &Path) -> Result<Option<Self>> {
         let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = match Connection::open_with_flags(path, flags) {
@@ -385,7 +387,11 @@ impl Partition {
             }
             Err(e) => return Err(e).with_context(|| format!("open {}", path.display())),
         };
-        Self::finish_open(path, conn, false).map(Some)
+        let p = Self::finish_open(path, conn, false)?;
+        if !p.has_table("events") {
+            return Ok(None);
+        }
+        Ok(Some(p))
     }
 
     fn finish_open(path: &Path, conn: Connection, init_if_empty: bool) -> Result<Self> {
@@ -731,5 +737,33 @@ mod tests {
             let want = want.map(|s| s.parse::<Timestamp>().unwrap());
             assert_eq!(possible_legacy_hour(&t), want, "possible_legacy_hour({input})");
         }
+    }
+
+    #[test]
+    fn open_existing_treats_uninitialized_zero_table_file_as_absent_until_created() {
+        let d = tempfile::tempdir().unwrap();
+        let store = LogStore::new(d.path());
+        let hour: Timestamp = "1969-12-31T23:00:00Z".parse().unwrap();
+        let path = store.path_for(&hour);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Simulate a process crash after SQLite created the file but before LOG_SCHEMA committed.
+        let raw = Connection::open(&path).unwrap();
+        raw.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+        drop(raw);
+
+        assert!(
+            store.open(&hour, false).unwrap().is_none(),
+            "non-creating open must treat an uninitialized zero-table partition as absent"
+        );
+        let initialized = store
+            .open(&hour, true)
+            .unwrap()
+            .expect("creating open must still initialize LOG_SCHEMA on an empty file");
+        assert!(initialized.has_table("events"));
+        drop(initialized);
+        assert!(
+            store.open(&hour, false).unwrap().is_some(),
+            "once initialized, non-creating open must return the partition"
+        );
     }
 }
