@@ -2603,7 +2603,7 @@ async fn tampered_denials_behind_a_cname_are_never_secure() {
     let mut unsigned_nsec = nx();
     unsigned_nsec
         .authorities
-        .retain(|r| r.record_type() != RecordType::RRSIG);
+        .retain(|r| r.record_type() != RecordType::RRSIG || !is_nsec(r));
     let mut no_authority = nx();
     no_authority.authorities.clear();
     let mut claims_type = w.answer_message(&name("alias-www.test."), RecordType::AAAA);

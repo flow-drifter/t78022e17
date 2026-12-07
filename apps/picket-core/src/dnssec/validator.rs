@@ -1181,9 +1181,15 @@ fn authority_for(m: &Message, name: &Name, soa: bool) -> Vec<Record> {
     let Some(zone) = zone_for(m, name) else {
         return Vec::new();
     };
-    // The zone that signed a record: the signer of the RRSIGs over its owner and type. Two zones
-    // sign an NSEC at a delegation point (the parent's, without SOA, and the child's apex NSEC,
-    // with SOA): each NSEC goes with its own zone, whatever the order of the section.
+    // Whether an NSEC is its zone's apex NSEC (SOA in its types). Two zones have an NSEC at a
+    // delegation point (the parent's, without SOA, and the child's apex NSEC, with SOA): each
+    // goes with its own zone, whatever the order of the section or the signatures present.
+    let apex = |r: &Record| match &r.data {
+        RData::DNSSEC(DNSSECRData::NSEC(n)) => Some(n.type_set().contains(RecordType::SOA)),
+        _ => None,
+    };
+    // The zone that signed a record: the signer of the RRSIGs over its owner and type (for an
+    // NSEC, one on the right side of its owner).
     let signer = |r: &Record, covered: RecordType| {
         let owner = r.name.to_lowercase();
         let signers: Vec<Name> = m
@@ -1198,12 +1204,9 @@ fn authority_for(m: &Message, name: &Name, soa: bool) -> Vec<Record> {
                 _ => None,
             })
             .collect();
-        match (&r.data, signers.iter().any(|s| *s != signers[0])) {
-            (RData::DNSSEC(DNSSECRData::NSEC(n)), true) => {
-                let apex = n.type_set().contains(RecordType::SOA);
-                signers.into_iter().find(|s| (*s == owner) == apex)
-            }
-            _ => signers.into_iter().next(),
+        match apex(r) {
+            Some(apex) => signers.into_iter().find(|s| (*s == owner) == apex),
+            None => signers.into_iter().next(),
         }
     };
     m.authorities
@@ -1219,9 +1222,10 @@ fn authority_for(m: &Message, name: &Name, soa: bool) -> Vec<Record> {
             if covered == RecordType::SOA && !soa {
                 return false;
             }
-            match signer(r, covered) {
-                Some(s) => s == zone,
-                None => zone.zone_of(&r.name),
+            match (signer(r, covered), apex(r)) {
+                (Some(s), _) => s == zone,
+                (None, Some(apex)) => zone.zone_of(&r.name) && (zone == r.name.to_lowercase()) == apex,
+                (None, None) => zone.zone_of(&r.name),
             }
         })
         .cloned()
@@ -2196,17 +2200,30 @@ mod tests {
             child.clone(),
             sig("c.p.test.", RecordType::NSEC, "c.p.test.", 3),
         ];
+        // The child's apex NSEC without its own signature stays with the child (unsigned there),
+        // even beside the parent's signature at that owner.
+        let (_, mut m) = msg("a.d.p.test.", RecordType::A, ResponseCode::NXDomain, vec![]);
+        m.authorities = records[..4].to_vec();
+        m.authorities.push(child.clone());
+        let nsecs = |rs: Vec<Record>| {
+            rs.into_iter()
+                .filter(|r| r.record_type() == RecordType::NSEC)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            nsecs(authority_for(&m, &n("gone.c.p.test."), true)),
+            vec![child.clone()]
+        );
+        assert_eq!(
+            nsecs(authority_for(&m, &n("a.d.p.test."), false)),
+            vec![parent.clone()]
+        );
         for reversed in [false, true] {
             let (_, mut m) = msg("a.d.p.test.", RecordType::A, ResponseCode::NXDomain, vec![]);
             m.authorities = records.clone();
             if reversed {
                 m.authorities.reverse();
             }
-            let nsecs = |rs: Vec<Record>| {
-                rs.into_iter()
-                    .filter(|r| r.record_type() == RecordType::NSEC)
-                    .collect::<Vec<_>>()
-            };
             assert_eq!(
                 nsecs(authority_for(&m, &n("gone.c.p.test."), true)),
                 vec![child.clone()],
