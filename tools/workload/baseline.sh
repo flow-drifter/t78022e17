@@ -68,6 +68,8 @@ fi
 # Each long-running child runs in its own session/process group via `setsid` so TERM/INT cleans
 # up the child and ALL descendants without ever signaling the caller's process group.
 active_child_pgid=""
+cancel_requested=0
+cancel_sig=15
 terminate_child_pgid() {
   local pgid="$1"
   local grace_tenths="${2:-100}"
@@ -96,6 +98,8 @@ cleanup_baseline() {
 }
 on_signal_baseline() {
   local sig="$1"
+  cancel_requested=1
+  cancel_sig="$sig"
   if [[ -n "$active_child_pgid" ]]; then
     terminate_child_pgid "$active_child_pgid" 100
     active_child_pgid=""
@@ -107,8 +111,16 @@ trap 'on_signal_baseline 2' INT
 trap 'cleanup_baseline' EXIT
 
 run_child() {
+  if (( cancel_requested )); then
+    exit $((128 + cancel_sig))
+  fi
   setsid "$@" &
   active_child_pgid=$!
+  if (( cancel_requested )); then
+    terminate_child_pgid "$active_child_pgid" 100
+    active_child_pgid=""
+    exit $((128 + cancel_sig))
+  fi
   local rc=0
   wait "$active_child_pgid" || rc=$?
   # Ensure no stranded descendant outlives the child leader in its isolated group.
@@ -126,9 +138,15 @@ if [[ -z "$harness_rev" ]]; then
 fi
 
 labels=()
+declare -A seen_prefix_sha=()
 for c in "${commits[@]}"; do
   sha=$(git -C "$repo" rev-parse --verify "$c^{commit}")
   short=${sha:0:7}
+  if [[ -n "${seen_prefix_sha[$short]:-}" && "${seen_prefix_sha[$short]}" != "$sha" ]]; then
+    echo "error: distinct commits ${seen_prefix_sha[$short]} and $sha share prefix $short" >&2
+    exit 2
+  fi
+  seen_prefix_sha["$short"]="$sha"
   labels+=("$short")
   dest="$scratch/bins/$short"
   if [[ -n "$bins" && -x "$bins/$short/picket-core" && -x "$bins/$short/picket-edge" ]]; then

@@ -120,10 +120,11 @@ fn run_compare(base: &std::path::Path, new: &std::path::Path, out: Option<&std::
     if b.meta.harness != n.meta.harness
         || b.meta.profile.name != n.meta.profile.name
         || b.meta.inputs != n.meta.inputs
+        || (b.meta.settle_s - n.meta.settle_s).abs() > 1e-6
     {
         md.push_str(&format!(
-            "**Warning:** the two summaries used different harness versions ({} and {}), profiles or inputs; differences may not be the build's.\n\n",
-            b.meta.harness, n.meta.harness
+            "**Warning:** the two summaries used different harness versions ({} and {}), profiles, inputs, or settle durations ({:.3}s and {:.3}s); differences may not be the build's.\n\n",
+            b.meta.harness, n.meta.harness, b.meta.settle_s, n.meta.settle_s
         ));
     }
     for (name, s) in [(&b.meta.label, &b), (&n.meta.label, &n)] {

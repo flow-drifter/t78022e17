@@ -821,8 +821,9 @@ struct Instance {
     core: Option<Child>,
     /// Armed process-group guard for `core` (and any launcher/recorder descendants).
     core_guard: ProcessGroupGuard,
-    /// Verified `picket-core` PID (differs from `core.id()` when launched under a profiler wrapper).
-    core_target_pid: Option<u32>,
+    /// Verified `picket-core` `(pid, start_ticks)` identity (differs from `core.id()` when launched
+    /// under a profiler wrapper; `start_ticks` prevents signaling or sampling a reused PID).
+    core_target_pid: Option<(u32, u64)>,
     /// Sampler timestamp (ms) verified against the actual `picket-core` child's kernel start time.
     core_started_at_ms: Option<u64>,
     api: Core,
@@ -920,7 +921,7 @@ impl Instance {
         // or launcher clock if `picket-core` cannot be identified.
         let actual_pid = spawned_pid.and_then(|root| procstat::resolve_descendant_pid(root, "picket-core"));
         if let Some(pid) = actual_pid {
-            self.core_target_pid = Some(pid);
+            self.core_target_pid = procstat::proc_start_ticks(pid).map(|ticks| (pid, ticks));
             if Some(pid) != spawned_pid {
                 sampler.track("core", pid);
             }
@@ -952,7 +953,8 @@ impl Instance {
             .and_then(|root| procstat::resolve_descendant_pid(root, "picket-core"))
             .or_else(|| {
                 self.core_target_pid
-                    .filter(|pid| procstat::pid_is_live_exe(*pid, "picket-core"))
+                    .filter(|(pid, ticks)| procstat::pid_matches_instance(*pid, *ticks, "picket-core"))
+                    .map(|(pid, _)| pid)
             })
     }
 
@@ -965,7 +967,8 @@ impl Instance {
         let cached_pid = self
             .core_target_pid
             .take()
-            .filter(|pid| procstat::pid_is_live_exe(*pid, "picket-core"));
+            .filter(|(pid, ticks)| procstat::pid_matches_instance(*pid, *ticks, "picket-core"))
+            .map(|(pid, _)| pid);
         let target_pid = launcher_pid
             .and_then(|root| procstat::resolve_descendant_pid(root, "picket-core"))
             .or(cached_pid)
@@ -1793,9 +1796,10 @@ async fn run_drain(
         if let Some(done) = drain_tracker.done(before_scrape) {
             break done;
         }
+        let scrape_sent_at = Instant::now();
         let (logs, queries) = drain_counters_before(core, deadline).await;
         let logs_at = Instant::now();
-        drain_tracker.observe(logs_at, logs, queries);
+        drain_tracker.observe(scrape_sent_at, logs_at, logs, queries);
     };
     (t, drain_tracker, drain_quiet_met, drain_deadline_hit)
 }
@@ -2606,14 +2610,23 @@ impl DrainTracker {
         }
     }
 
-    fn observe(&mut self, now: Instant, log_sample: Option<f64>, query_sample: Option<f64>) {
+    /// Records one scrape whose request was sent at `sent_at` and whose response arrived at `recv_at`.
+    /// Quiet start is anchored at `recv_at` when a value first appears; confirming unchanged samples
+    /// advance `quiet_last_ok` only to `sent_at` so a delayed HTTP response cannot inflate quiet time.
+    fn observe(
+        &mut self,
+        sent_at: Instant,
+        recv_at: Instant,
+        log_sample: Option<f64>,
+        query_sample: Option<f64>,
+    ) {
         match valid_counter(log_sample) {
             Some(v) => match self.last_log_records {
                 None => {
                     self.last_log_records = Some(v);
-                    self.last_change = now;
-                    self.quiet_start = Some(now);
-                    self.quiet_last_ok = Some(now);
+                    self.last_change = recv_at;
+                    self.quiet_start = Some(recv_at);
+                    self.quiet_last_ok = Some(recv_at);
                     self.quiet_ok_samples = 1;
                 }
                 Some(prev) if v != prev => {
@@ -2621,18 +2634,18 @@ impl DrainTracker {
                         self.log_resets += 1;
                     }
                     self.last_log_records = Some(v);
-                    self.last_change = now;
-                    self.quiet_start = Some(now);
-                    self.quiet_last_ok = Some(now);
+                    self.last_change = recv_at;
+                    self.quiet_start = Some(recv_at);
+                    self.quiet_last_ok = Some(recv_at);
                     self.quiet_ok_samples = 1;
                 }
                 Some(_) => {
                     if self.quiet_start.is_none() {
-                        self.quiet_start = Some(now);
-                        self.quiet_last_ok = Some(now);
+                        self.quiet_start = Some(recv_at);
+                        self.quiet_last_ok = Some(recv_at);
                         self.quiet_ok_samples = 1;
                     } else {
-                        self.quiet_last_ok = Some(now);
+                        self.quiet_last_ok = Some(sent_at);
                         self.quiet_ok_samples += 1;
                     }
                 }
@@ -2910,9 +2923,13 @@ pub fn metrics(r: &RunResult) -> RunMetrics {
             "queries",
         );
     }
+    let settled_valid = r.settled_core.as_ref().is_some_and(settled_core_is_valid);
     for name in [
         "import", "steady", "tls", "churn", "restart", "saturate", "drain", "settle",
     ] {
+        if name == "settle" && !settled_valid {
+            continue;
+        }
         let Some(p) = ph(name) else { continue };
         // Core and every edge (`edge`, `edge-2`, …).
         for (proc, w) in p
@@ -3004,11 +3021,7 @@ pub fn metrics(r: &RunResult) -> RunMetrics {
             );
         }
     }
-    if let Some(s) = r
-        .settled_core
-        .as_ref()
-        .filter(|s| !s.drain_deadline_hit && s.pid_matches_expected)
-    {
+    if let Some(s) = r.settled_core.as_ref().filter(|s| settled_core_is_valid(s)) {
         add(&mut m, "settle.core.rss_median", s.rss_median_mib, Lower, "MiB");
         add(&mut m, "settle.core.rss_min", s.rss_min_mib, Info, "MiB");
         add(&mut m, "settle.core.rss_max", s.rss_max_mib, Info, "MiB");
@@ -3265,11 +3278,11 @@ fn write_summary(dir: &Path, s: &Summary, runs: &[RunResult]) -> Result<()> {
     Ok(())
 }
 
-fn read_runs(dir: &Path) -> Result<Vec<RunResult>> {
+fn read_runs_excluding(dir: &Path, exclude: &std::collections::HashSet<String>) -> Result<Vec<RunResult>> {
     let mut runs = Vec::new();
     for e in std::fs::read_dir(dir)?.filter_map(Result::ok) {
         let n = e.file_name().to_string_lossy().into_owned();
-        if n.starts_with("run-") && n.ends_with(".json") {
+        if n.starts_with("run-") && n.ends_with(".json") && !exclude.contains(&n) {
             runs.push(serde_json::from_str::<RunResult>(&std::fs::read_to_string(
                 e.path(),
             )?)?);
@@ -3279,10 +3292,29 @@ fn read_runs(dir: &Path) -> Result<Vec<RunResult>> {
     Ok(runs)
 }
 
-/// Verifies that every repeat carrying provenance metadata matches the expected binaries,
-/// harness, commit, seed, ordered input files, and profile before aggregating.
-fn verify_run_binding(expected: &Meta, runs: &[RunResult]) -> Result<()> {
+fn read_runs(dir: &Path) -> Result<Vec<RunResult>> {
+    read_runs_excluding(dir, &std::collections::HashSet::new())
+}
+
+fn settled_core_is_valid(s: &SettledCore) -> bool {
+    !s.drain_deadline_hit
+        && s.drain_quiet_met
+        && s.drain_heartbeat_seen
+        && s.drain_log_resets == 0
+        && s.pid_matches_expected
+}
+
+/// Verifies that every repeat matches the expected provenance metadata before aggregating.
+/// Rejects mixing unbound legacy repeats (`meta == None`) with verified repeats (`meta == Some`).
+/// When `allow_all_legacy` is true (read-only summarization of legacy directories), a wholly
+/// unbound dataset is still permitted.
+fn verify_run_binding(expected: &Meta, runs: &[RunResult], allow_all_legacy: bool) -> Result<()> {
     let expected_profile = serde_json::to_value(&expected.profile)?;
+    let any_bound = runs.iter().any(|r| r.meta.is_some());
+    let any_unbound = runs.iter().any(|r| r.meta.is_none());
+    if any_unbound && (any_bound || !allow_all_legacy) {
+        bail!("cannot mix unbound legacy repeats with verified repeats");
+    }
     for r in runs {
         let Some(rm) = &r.meta else {
             continue;
@@ -3309,10 +3341,17 @@ fn verify_run_binding(expected: &Meta, runs: &[RunResult]) -> Result<()> {
     Ok(())
 }
 
+struct RemoveDirOnDrop(PathBuf);
+impl Drop for RemoveDirOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 pub fn summarize_dir(dir: &Path) -> Result<()> {
     let s: Summary = serde_json::from_str(&std::fs::read_to_string(dir.join("summary.json"))?)?;
     let runs = read_runs(dir)?;
-    verify_run_binding(&s.meta, &runs)?;
+    verify_run_binding(&s.meta, &runs, true)?;
     let s = summary_of(s.meta, &runs);
     write_summary(dir, &s, &runs)
 }
@@ -3365,11 +3404,19 @@ pub async fn run(args: RunArgs) -> Result<()> {
         machine: procstat::machine(),
     };
     let replace_range = args.repeat_start..args.repeat_start + args.repeat;
-    let retained: Vec<RunResult> = read_runs(&args.out)?
-        .into_iter()
-        .filter(|r| !replace_range.contains(&r.repeat))
+    let replace_files: std::collections::HashSet<String> = replace_range
+        .clone()
+        .map(|rep| format!("run-{rep}.json"))
         .collect();
-    verify_run_binding(&meta, &retained)?;
+    let retained = read_runs_excluding(&args.out, &replace_files)?;
+    verify_run_binding(&meta, &retained, false)?;
+
+    let stage_dir = args.out.join(format!(".staging-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    std::fs::create_dir_all(&stage_dir)?;
+    let _stage_guard = RemoveDirOnDrop(stage_dir.clone());
+    let mut staged_runs: Vec<(usize, RunResult)> = Vec::new();
+
     for rep in replace_range {
         let work = work_root.join(format!("run-{rep}"));
         let _ = std::fs::remove_dir_all(&work);
@@ -3395,7 +3442,8 @@ pub async fn run(args: RunArgs) -> Result<()> {
                         format!(", {} error(s)", r.errors.len())
                     }
                 );
-                std::fs::write(args.out.join(format!("run-{rep}.json")), serde_json::to_vec(&r)?)?;
+                std::fs::write(stage_dir.join(format!("run-{rep}.json")), serde_json::to_vec(&r)?)?;
+                staged_runs.push((rep, r));
             }
             Err(e) => {
                 eprintln!("run {rep} failed: {e:#}");
@@ -3409,12 +3457,18 @@ pub async fn run(args: RunArgs) -> Result<()> {
     if !args.keep_work {
         let _ = std::fs::remove_dir(&work_root);
     }
-    // Every run in the directory, earlier invocations' included.
-    let all = read_runs(&args.out)?;
-    verify_run_binding(&meta, &all)?;
-    let s = summary_of(meta, &all);
-    write_summary(&args.out, &s, &all)?;
-    eprintln!("wrote summary.md ({} runs)", all.len());
+    // Validate the complete combined set (retained + newly staged) before committing any file.
+    let mut combined = retained;
+    combined.extend(staged_runs.iter().map(|(_, r)| r.clone()));
+    combined.sort_by_key(|r| r.repeat);
+    verify_run_binding(&meta, &combined, false)?;
+    for (rep, _) in &staged_runs {
+        let fname = format!("run-{rep}.json");
+        std::fs::rename(stage_dir.join(&fname), args.out.join(&fname))?;
+    }
+    let s = summary_of(meta, &combined);
+    write_summary(&args.out, &s, &combined)?;
+    eprintln!("wrote summary.md ({} runs)", combined.len());
     Ok(())
 }
 
@@ -4151,10 +4205,37 @@ mod tests {
         assert!(!bad_pid.drain_quiet_met);
 
         let mut run = RunResult::default();
+        run.phases.push(PhaseResult {
+            name: "settle".into(),
+            duration_s: 0.5,
+            dns: None,
+            resources: procstat::Window {
+                procs: BTreeMap::from([(
+                    "core".into(),
+                    procstat::ProcWindow {
+                        rss_peak_mib: 88.0,
+                        ..procstat::ProcWindow::default()
+                    },
+                )]),
+                ..procstat::Window::default()
+            },
+        });
         assert!(!metrics(&run).contains_key("settle.core.rss_median"));
+        assert!(!metrics(&run).contains_key("settle.core.rss_peak"));
+        // Unverified drain (missing heartbeat or deadline hit) must suppress ALL graded settle metrics.
+        run.settled_core = Some(bad_pid);
+        assert!(!metrics(&run).contains_key("settle.core.rss_median"));
+        assert!(!metrics(&run).contains_key("settle.core.rss_peak"));
+        let mut no_hb = settled.clone();
+        no_hb.drain_heartbeat_seen = false;
+        run.settled_core = Some(no_hb);
+        assert!(!metrics(&run).contains_key("settle.core.rss_median"));
+        assert!(!metrics(&run).contains_key("settle.core.rss_peak"));
+
         run.settled_core = Some(settled);
         let m = metrics(&run);
         assert!((m["settle.core.rss_median"].0 - 87.0).abs() < 1e-9);
+        assert!((m["settle.core.rss_peak"].0 - 88.0).abs() < 1e-9);
         assert!((m["settle.core.hwm"].0 - 91.0).abs() < 1e-9);
     }
 
@@ -4163,10 +4244,20 @@ mod tests {
         let t0 = Instant::now();
         let mut tr = DrainTracker::new(t0, 5.0, 40.0, 60.0, Some(100.0), Some(50.0), t0);
         // Scrape failures must never count as a heartbeat or allow quiet_met to become true.
-        tr.observe(t0 + Duration::from_secs(3), None, None);
+        tr.observe(
+            t0 + Duration::from_secs(3),
+            t0 + Duration::from_secs(3),
+            None,
+            None,
+        );
         assert!(!tr.heartbeat_seen);
         assert_eq!(tr.quiet_ok_samples, 0);
-        tr.observe(t0 + Duration::from_secs(6), None, None);
+        tr.observe(
+            t0 + Duration::from_secs(6),
+            t0 + Duration::from_secs(6),
+            None,
+            None,
+        );
         assert!(!tr.heartbeat_seen);
         assert!(!tr.quiet_met());
         assert_eq!(tr.done(t0 + Duration::from_secs(6)), None);
@@ -4181,9 +4272,30 @@ mod tests {
             Some(50.0),
             t0 + Duration::from_secs(2),
         );
-        tr_init.observe(t0 + Duration::from_secs(6), Some(50.0), Some(125.0));
+        tr_init.observe(
+            t0 + Duration::from_secs(6),
+            t0 + Duration::from_secs(6),
+            Some(50.0),
+            Some(125.0),
+        );
         assert!(!tr_init.quiet_met(), "6s - 2s = 4s < 5s must not satisfy quiet");
-        tr_init.observe(t0 + Duration::from_secs(7), Some(50.0), None);
+        // Delayed response sent at t0 + 2.25s and received at t0 + 8s must NOT complete quiet.
+        tr_init.observe(
+            t0 + Duration::from_millis(2250),
+            t0 + Duration::from_secs(8),
+            Some(50.0),
+            Some(125.0),
+        );
+        assert!(
+            !tr_init.quiet_met(),
+            "late-received response sent only 0.25s after quiet_start must not complete drain"
+        );
+        tr_init.observe(
+            t0 + Duration::from_secs(7),
+            t0 + Duration::from_secs(7),
+            Some(50.0),
+            None,
+        );
         assert!(tr_init.quiet_met(), "7s - 2s = 5s satisfies quiet");
 
         // Deadline must be enforced BEFORE accepting quiet/heartbeat success.
@@ -4197,43 +4309,83 @@ mod tests {
         let mut tr_bad = DrainTracker::new(t0, 5.0, 40.0, 60.0, Some(f64::NAN), Some(-1.0), t0);
         assert_eq!(tr_bad.quiet_ok_samples, 0);
         assert_eq!(tr_bad.scrape_failures, 2);
-        tr_bad.observe(t0 + Duration::from_secs(1), Some(f64::INFINITY), Some(-5.0));
+        tr_bad.observe(
+            t0 + Duration::from_secs(1),
+            t0 + Duration::from_secs(1),
+            Some(f64::INFINITY),
+            Some(-5.0),
+        );
         assert!(!tr_bad.quiet_met());
         assert!(!tr_bad.heartbeat_seen);
         assert_eq!(tr_bad.scrape_failures, 4);
 
         // If baseline was initially missing, first successful query scrape only sets baseline.
         let mut tr2 = DrainTracker::new(t0, 5.0, 40.0, 60.0, None, None, t0);
-        tr2.observe(t0 + Duration::from_secs(1), Some(50.0), Some(100.0));
+        tr2.observe(
+            t0 + Duration::from_secs(1),
+            t0 + Duration::from_secs(1),
+            Some(50.0),
+            Some(100.0),
+        );
         assert!(!tr2.heartbeat_seen);
         assert!(!tr2.quiet_met());
         // Two samples only 1 s apart must NOT become quiet merely because wall time later advances.
-        tr2.observe(t0 + Duration::from_secs(2), Some(50.0), Some(100.0));
+        tr2.observe(
+            t0 + Duration::from_secs(2),
+            t0 + Duration::from_secs(2),
+            Some(50.0),
+            Some(100.0),
+        );
         assert_eq!(tr2.quiet_ok_samples, 2);
         assert!(!tr2.quiet_met());
         assert_eq!(tr2.done(t0 + Duration::from_secs(10)), None);
         // A confirmed observation at >= 5 s after quiet_start confirms quiet; > baseline confirms heartbeat.
-        tr2.observe(t0 + Duration::from_secs(6), Some(50.0), Some(100.0));
+        tr2.observe(
+            t0 + Duration::from_secs(6),
+            t0 + Duration::from_secs(6),
+            Some(50.0),
+            Some(100.0),
+        );
         assert!(tr2.quiet_met());
         assert!(!tr2.heartbeat_seen);
-        tr2.observe(t0 + Duration::from_secs(7), Some(50.0), Some(125.0));
+        tr2.observe(
+            t0 + Duration::from_secs(7),
+            t0 + Duration::from_secs(7),
+            Some(50.0),
+            Some(125.0),
+        );
         assert!(tr2.heartbeat_seen);
         assert_eq!(tr2.done(t0 + Duration::from_secs(7)), Some((true, false)));
 
         // Counter reset (100 -> 5 -> 9) must reset quiet at every change and record log_resets.
         let mut tr_reset = DrainTracker::new(t0, 5.0, 40.0, 60.0, Some(100.0), Some(100.0), t0);
-        tr_reset.observe(t0 + Duration::from_secs(2), Some(5.0), Some(20.0));
+        tr_reset.observe(
+            t0 + Duration::from_secs(2),
+            t0 + Duration::from_secs(2),
+            Some(5.0),
+            Some(20.0),
+        );
         assert_eq!(tr_reset.log_resets, 1);
         assert_eq!(tr_reset.quiet_ok_samples, 1);
         assert!(!tr_reset.quiet_met());
-        tr_reset.observe(t0 + Duration::from_secs(6), Some(9.0), Some(25.0));
+        tr_reset.observe(
+            t0 + Duration::from_secs(6),
+            t0 + Duration::from_secs(6),
+            Some(9.0),
+            Some(25.0),
+        );
         assert_eq!(tr_reset.log_resets, 1);
         assert_eq!(tr_reset.quiet_ok_samples, 1);
         assert!(!tr_reset.quiet_met());
         // Query counter drop rebased q_baseline to 20, so 25 confirms a new heartbeat.
         assert!(tr_reset.heartbeat_seen);
         // Only an unbroken unchanged span from t=6 -> t=11 satisfies quiet.
-        tr_reset.observe(t0 + Duration::from_secs(11), Some(9.0), None);
+        tr_reset.observe(
+            t0 + Duration::from_secs(11),
+            t0 + Duration::from_secs(11),
+            Some(9.0),
+            None,
+        );
         assert!(tr_reset.quiet_met());
     }
 
@@ -4339,32 +4491,43 @@ mod tests {
             meta: Some(base_meta.clone()),
             ..RunResult::default()
         };
-        assert!(verify_run_binding(&base_meta, std::slice::from_ref(&ok_run)).is_ok());
+        assert!(verify_run_binding(&base_meta, std::slice::from_ref(&ok_run), false).is_ok());
 
         // Mismatched binary hash fails.
         let mut bad_bin = ok_run.clone();
         bad_bin.meta.as_mut().unwrap().core.sha256 = "f".repeat(64);
-        assert!(verify_run_binding(&base_meta, &[bad_bin]).is_err());
+        assert!(verify_run_binding(&base_meta, &[bad_bin], false).is_err());
 
         // Swapped input order fails.
         let mut bad_order = ok_run.clone();
         bad_order.meta.as_mut().unwrap().inputs.reverse();
-        assert!(verify_run_binding(&base_meta, &[bad_order]).is_err());
+        assert!(verify_run_binding(&base_meta, &[bad_order], false).is_err());
 
         // Changed seed fails.
         let mut bad_seed = ok_run.clone();
         bad_seed.meta.as_mut().unwrap().seed = 2;
-        assert!(verify_run_binding(&base_meta, &[bad_seed]).is_err());
+        assert!(verify_run_binding(&base_meta, &[bad_seed], false).is_err());
 
         // Changed effective rate_qps fails.
         let mut bad_rate = ok_run.clone();
         bad_rate.meta.as_mut().unwrap().profile.rate_qps += 100.0;
-        assert!(verify_run_binding(&base_meta, &[bad_rate]).is_err());
+        assert!(verify_run_binding(&base_meta, &[bad_rate], false).is_err());
 
         // Changed settle_s fails.
         let mut bad_settle = ok_run.clone();
         bad_settle.meta.as_mut().unwrap().settle_s = 10.0;
-        assert!(verify_run_binding(&base_meta, &[bad_settle]).is_err());
+        assert!(verify_run_binding(&base_meta, &[bad_settle], false).is_err());
+
+        // Mixing unbound legacy repeats with verified repeats fails; wholly legacy is allowed only
+        // for read-only summarization.
+        let legacy_run = RunResult {
+            repeat: 2,
+            meta: None,
+            ..RunResult::default()
+        };
+        assert!(verify_run_binding(&base_meta, &[ok_run.clone(), legacy_run.clone()], true).is_err());
+        assert!(verify_run_binding(&base_meta, std::slice::from_ref(&legacy_run), false).is_err());
+        assert!(verify_run_binding(&base_meta, &[legacy_run], true).is_ok());
 
         // Changed profile fails.
         let mut bad_prof = ok_run;
@@ -4467,15 +4630,18 @@ mod tests {
         let ready = dir.0.join("core.ready");
         let trace_out = dir.0.join("flushed.trace");
         let fake_core = dir.0.join("picket-core");
+        let core_body = dir.0.join("core-body.sh");
         let launcher = dir.0.join("launcher.sh");
 
-        // Fake picket-core child (comm == "picket-core"): opens FIFO, installs TERM trap, signals
-        // readiness, then waits for SIGTERM, writes clean shutdown marker, and exits 0.
+        // Native executable named `picket-core` (real binary copy of `/bin/sh`) so `/proc/<pid>/exe`
+        // genuinely resolves to `picket-core` rather than relying on a `comm` fallback.
+        let real_sh = std::fs::canonicalize("/bin/sh").unwrap();
+        std::fs::copy(&real_sh, &fake_core).unwrap();
+        std::fs::set_permissions(&fake_core, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(
-            &fake_core,
+            &core_body,
             format!(
-                "#!/bin/sh\n\
-                 exec 3>\"{fifo}\"\n\
+                "exec 3>\"{fifo}\"\n\
                  echo \"started $$\" >&3\n\
                  sp=\"\"\n\
                  trap 'echo \"clean-shutdown $$\" >&3; exec 3>&-; [ -n \"$sp\" ] && kill \"$sp\" 2>/dev/null; exit 0' TERM\n\
@@ -4486,7 +4652,6 @@ mod tests {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&fake_core, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         // Fake heaptrack-like launcher: creates FIFO, spawns background recorder reading FIFO and
         // flushing after EOF, spawns fake picket-core as child, and waits for BOTH child and
@@ -4500,13 +4665,14 @@ mod tests {
                  mkfifo \"{fifo}\"\n\
                  ( cat \"{fifo}\" > \"{out}.tmp\"; sleep 0.2; echo \"recorder-flushed\" >> \"{out}.tmp\"; mv \"{out}.tmp\" \"{out}\" ) &\n\
                  rec_pid=$!\n\
-                 \"{core}\" &\n\
+                 \"{core}\" \"{body}\" &\n\
                  core_pid=$!\n\
                  wait \"$core_pid\"\n\
                  wait \"$rec_pid\"\n",
                 fifo = fifo.display(),
                 out = trace_out.display(),
                 core = fake_core.display(),
+                body = core_body.display(),
             ),
         )
         .unwrap();
@@ -4647,7 +4813,7 @@ mod tests {
                     core_dir: dir.0.join("core"),
                     core: Some(c3),
                     core_guard: ProcessGroupGuard::new(Some(pg3)),
-                    core_target_pid: Some(pg3),
+                    core_target_pid: procstat::proc_start_ticks(pg3).map(|t| (pg3, t)),
                     core_started_at_ms: None,
                     api: Core::new(free_port().unwrap(), "test").unwrap(),
                     edges: Vec::new(),
@@ -4680,7 +4846,7 @@ mod tests {
                 core_dir: dir.0.join("core"),
                 core: Some(c4),
                 core_guard: ProcessGroupGuard::new(Some(pg4)),
-                core_target_pid: Some(pg4),
+                core_target_pid: procstat::proc_start_ticks(pg4).map(|t| (pg4, t)),
                 core_started_at_ms: None,
                 api: Core::new(free_port().unwrap(), "test").unwrap(),
                 edges: Vec::new(),

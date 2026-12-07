@@ -739,27 +739,30 @@ pub fn proc_exe_name(pid: u32) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn pid_is_live(pid: u32) -> bool {
-    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-        return false;
-    };
-    let Some((_, rest)) = stat.rsplit_once(')') else {
-        return false;
-    };
-    rest.split_whitespace().next().is_some_and(|state| state != "Z")
+/// Returns the kernel start time (`starttime` ticks from `/proc/<pid>/stat`) if `pid` is live
+/// (non-zombie). The `(pid, start_ticks)` pair uniquely identifies a process instance on Linux.
+pub fn proc_start_ticks(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (state, _, _, starttime) = parse_stat_meta(&stat)?;
+    (state != "Z").then_some(starttime)
 }
 
-/// Returns true iff `pid` is a live (non-zombie) process whose exe basename or comm matches `target_exe`.
+/// Returns true iff `pid` is a live (non-zombie) process whose executable matches `target_exe`.
 pub fn pid_is_live_exe(pid: u32, target_exe: &str) -> bool {
-    pid_is_live(pid) && pid_matches_exe(pid, target_exe)
+    proc_start_ticks(pid).is_some() && pid_matches_exe(pid, target_exe)
+}
+
+/// Returns true iff `pid` is the exact live process instance with `expected_start_ticks` whose
+/// executable matches `target_exe`, preventing signals to a reused PID.
+pub fn pid_matches_instance(pid: u32, expected_start_ticks: u64, target_exe: &str) -> bool {
+    proc_start_ticks(pid) == Some(expected_start_ticks) && pid_matches_exe(pid, target_exe)
 }
 
 fn pid_matches_exe(pid: u32, target_exe: &str) -> bool {
     if let Ok(link) = std::fs::read_link(format!("/proc/{pid}/exe"))
         && let Some(name) = link.file_name().and_then(std::ffi::OsStr::to_str)
-        && name.strip_suffix(" (deleted)").unwrap_or(name) == target_exe
     {
-        return true;
+        return name.strip_suffix(" (deleted)").unwrap_or(name) == target_exe;
     }
     std::fs::read_to_string(format!("/proc/{pid}/comm"))
         .ok()

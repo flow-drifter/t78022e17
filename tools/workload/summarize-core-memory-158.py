@@ -525,7 +525,18 @@ def _resolve_system_path(raw: str) -> Path | None:
     return None
 
 
-def _resolve_safe_path(raw: str, *, allow_system: bool = False) -> Path:
+def _resolve_tmp_parent_path(raw: str) -> Path | None:
+    tmp_base = Path(tempfile.gettempdir()).resolve()
+    tmp_parent = tmp_base.parent
+    if tmp_parent == Path(os.sep):
+        return None
+    target = (tmp_parent / raw).resolve()
+    if target.is_relative_to(tmp_parent):
+        return target
+    return None
+
+
+def _resolve_safe_path(raw: str, *, allow_system: bool = False, allow_tmp_parent: bool = False) -> Path:
     if not raw or "\x00" in raw:
         raise ValueError("invalid path argument")
     cwd_base = Path.cwd().resolve()
@@ -548,6 +559,10 @@ def _resolve_safe_path(raw: str, *, allow_system: bool = False) -> Path:
     var_tmp_target = (var_tmp_base / raw).resolve()
     if var_tmp_target.is_relative_to(var_tmp_base):
         return var_tmp_target
+    if allow_tmp_parent:
+        parent_target = _resolve_tmp_parent_path(raw)
+        if parent_target is not None:
+            return parent_target
     if allow_system:
         sys_target = _resolve_system_path(raw)
         if sys_target is not None:
@@ -768,6 +783,7 @@ class _HeaptrackSupervisor:
         self.comp_rc: int | None = None
         self.flushed = False
         self.sig_received = False
+        self.sig_num = 0
 
         self.hasher = hashlib.sha256()
         self.raw_bytes = 0
@@ -776,8 +792,10 @@ class _HeaptrackSupervisor:
         self.pending = bytearray()
         self.max_pending = 262_144
 
-    def _forward_term(self, _signum: int, _frame: Any) -> None:
+    def _forward_term(self, signum: int, _frame: Any) -> None:
         self.sig_received = True
+        if self.sig_num == 0:
+            self.sig_num = signum
         if self.core_proc is not None and self.core_proc.poll() is None:
             try:
                 self.core_proc.terminate()
@@ -995,6 +1013,8 @@ class _HeaptrackSupervisor:
             signal.signal(signal.SIGINT, prev_int)
             self._cleanup_and_record()
 
+        if self.sig_received:
+            return 128 + (self.sig_num or 15)
         if self.comp_rc is not None and self.comp_rc != 0:
             return self.comp_rc if self.comp_rc > 0 else 128 + abs(self.comp_rc)
         if self.core_rc is not None and self.core_rc != 0:
@@ -1016,9 +1036,27 @@ def supervise_heaptrack(
     return _HeaptrackSupervisor(prof_dir, preload_lib, raw_comp_bin, core_cmd, comp_flush_timeout_s).run()
 
 
+def _resolve_under_campaign(raw: str, campaign_root: Path | None, *, fallback_safe: bool = False) -> Path:
+    if not raw or "\x00" in raw:
+        raise ValueError("invalid path argument")
+    if campaign_root is not None:
+        cand = (campaign_root / raw).resolve()
+        if cand.is_relative_to(campaign_root):
+            return cand
+        if not fallback_safe:
+            raise ValueError("refusing path outside campaign root")
+    return _resolve_safe_path(raw)
+
+
 def cmd_supervise_heaptrack(args: argparse.Namespace) -> int:
     """CLI entrypoint for supervising restarted picket-core with an allowlisted compressor."""
-    prof_dir = _resolve_safe_path(args.prof_dir)
+    campaign_root: Path | None = None
+    if getattr(args, "campaign_root", None):
+        campaign_root = _resolve_safe_path(args.campaign_root, allow_tmp_parent=True)
+        if not campaign_root.is_dir():
+            print("error: campaign root must be an existing directory", file=sys.stderr)
+            return 2
+    prof_dir = _resolve_under_campaign(args.prof_dir, campaign_root)
     preload_lib = str(_resolve_safe_path(args.preload_lib, allow_system=True)) if args.preload_lib else ""
     comp_bin = _resolve_compressor_choice(args.compressor)
     if not comp_bin:
@@ -1028,11 +1066,11 @@ def cmd_supervise_heaptrack(args: argparse.Namespace) -> int:
     if not core_bin_env:
         print("error: REAL_CORE_BIN environment variable is required", file=sys.stderr)
         return 2
-    core_bin = _resolve_safe_path(core_bin_env)
+    core_bin = _resolve_under_campaign(core_bin_env, campaign_root, fallback_safe=True)
     if core_bin.name != CORE_EXE_NAME or not core_bin.is_file() or not os.access(core_bin, os.X_OK):
         print("error: REAL_CORE_BIN must point to an executable picket-core binary", file=sys.stderr)
         return 2
-    data_dir = _resolve_safe_path(args.data_dir)
+    data_dir = _resolve_under_campaign(args.data_dir, campaign_root, fallback_safe=True)
     core_cmd = [str(core_bin), "run", "--data-dir", str(data_dir)]
     return supervise_heaptrack(prof_dir, preload_lib, comp_bin, core_cmd, float(args.comp_flush_timeout_s))
 
@@ -1495,10 +1533,13 @@ def _parse_massif_cmd_header(s: str) -> str | None:
     return first_tok if first_tok == CORE_BIN_TOKEN else Path(first_tok).name
 
 
+MASSIF_KV_KEYS = ("snapshot", "time", "mem_heap_B", "mem_heap_extra_B", "mem_stacks_B", "heap_tree")
+
+
 def _process_massif_body_line(raw_line: str, s: str, cur: dict[str, Any] | None) -> None:
     if cur is None:
         return
-    if "=" in s:
+    if "=" in s and s.split("=", 1)[0] in MASSIF_KV_KEYS:
         _apply_massif_kv(s, cur)
     else:
         _record_massif_node(raw_line, cur)
@@ -2105,8 +2146,8 @@ def _ht_validate_settled_core(
             "duration_s": round(dur, 3),
             "samples": nsamp,
             "sample_interval_ms": iv_ms,
-            "window_start_since_core_start_s": round(ws, 3),
-            "window_end_since_core_start_s": round(we, 3),
+            "window_start_since_core_start_s": ws,
+            "window_end_since_core_start_s": we,
             "drain_quiet_samples": quiet_samples,
             "drain_scrape_failures": scrape_failures,
             "drain_log_resets": log_resets,
@@ -2478,7 +2519,39 @@ def _validate_smaps_categories(
     return clean_cats
 
 
-def _validate_smaps_top_mappings(raw_top: Any, ctx: str, errors: list[str]) -> list[dict[str, Any]] | None:
+SMAPS_TOP_KIB_FIELDS = ("size_kib", "rss_kib", "pss_kib", "private_dirty_kib", "anonymous_kib")
+
+
+def _check_smaps_top_within_categories(
+    clean_top: list[dict[str, Any]],
+    clean_cats: dict[str, dict[str, int]],
+    ctx: str,
+    errors: list[str],
+) -> bool:
+    per_cat: dict[str, dict[str, int]] = {}
+    for entry in clean_top:
+        cname = entry["category"]
+        if cname not in clean_cats:
+            errors.append(f"{ctx}: smaps top_mapping category {cname} missing from categories")
+            return False
+        acc = per_cat.setdefault(cname, {"mappings": 0, **dict.fromkeys(SMAPS_TOP_KIB_FIELDS, 0)})
+        acc["mappings"] += 1
+        for fk in SMAPS_TOP_KIB_FIELDS:
+            acc[fk] += entry[fk]
+    for cname, acc in per_cat.items():
+        cat_tot = clean_cats[cname]
+        if acc["mappings"] > cat_tot["mappings"] or any(acc[fk] > cat_tot[fk] for fk in SMAPS_TOP_KIB_FIELDS):
+            errors.append(f"{ctx}: smaps top_mappings exceed category totals for {cname}")
+            return False
+    return True
+
+
+def _validate_smaps_top_mappings(
+    raw_top: Any,
+    clean_cats: dict[str, dict[str, int]],
+    ctx: str,
+    errors: list[str],
+) -> list[dict[str, Any]] | None:
     if not isinstance(raw_top, list):
         errors.append(f"{ctx}: invalid smaps top_mappings")
         return None
@@ -2501,6 +2574,8 @@ def _validate_smaps_top_mappings(raw_top: Any, ctx: str, errors: list[str]) -> l
         if kib is None:
             return None
         clean_top.append({"category": mcat, "perms": mperms, "name": mname, **kib})
+    if not _check_smaps_top_within_categories(clean_top, clean_cats, ctx, errors):
+        return None
     return clean_top
 
 
@@ -2520,7 +2595,7 @@ def validate_and_select_smaps(sm: dict[str, Any] | None, ctx: str, errors: list[
     clean_cats = _validate_smaps_categories(sm.get("categories"), total_clean, ctx, errors)
     if clean_cats is None:
         return None
-    clean_top = _validate_smaps_top_mappings(sm.get("top_mappings", []), ctx, errors)
+    clean_top = _validate_smaps_top_mappings(sm.get("top_mappings", []), clean_cats, ctx, errors)
     if clean_top is None:
         return None
     return {"total": total_clean, "categories": clean_cats, "top_mappings": clean_top}
@@ -3154,17 +3229,16 @@ def _render_canonical_summary_md(
 
 def _compare_verdict(
     bm: dict[str, Any],
-    b_vals: list[float],
-    t_vals: list[float],
+    tm: dict[str, Any],
 ) -> tuple[str, float, float, float]:
-    """Match Rust report::verdict on the published summary values (spread band, non-overlap, min repeats)."""
+    """Match Rust report::verdict directly on published median/min/max/spread_pct fields."""
     better = bm.get("better", "lower")
-    b_med = statistics.median(b_vals)
-    t_med = statistics.median(t_vals)
-    b_min, b_max = min(b_vals), max(b_vals)
-    t_min, t_max = min(t_vals), max(t_vals)
-    b_sp = ((b_max - b_min) / abs(b_med) * 100.0) if abs(b_med) > 1e-12 else 0.0
-    t_sp = ((t_max - t_min) / abs(t_med) * 100.0) if abs(t_med) > 1e-12 else 0.0
+    b_med, t_med = float(bm["median"]), float(tm["median"])
+    b_min, b_max = float(bm["min"]), float(bm["max"])
+    t_min, t_max = float(tm["min"]), float(tm["max"])
+    b_sp, t_sp = float(bm["spread_pct"]), float(tm["spread_pct"])
+    b_n = len(bm.get("values") or [])
+    t_n = len(tm.get("values") or [])
     delta = t_med - b_med
     zero_base = abs(b_med) <= 1e-12
     if not zero_base:
@@ -3177,7 +3251,7 @@ def _compare_verdict(
 
     if better == "info":
         return "info", delta, delta_pct, band
-    if len(b_vals) < MIN_COMPARE_RUNS or len(t_vals) < MIN_COMPARE_RUNS:
+    if b_n < MIN_COMPARE_RUNS or t_n < MIN_COMPARE_RUNS:
         return "too few runs", delta, delta_pct, band
     overlap = (t_min <= b_max) and (b_min <= t_max)
     if overlap or (not zero_base and abs(delta_pct) <= band) or abs(delta_pct) <= 1e-12:
@@ -3206,9 +3280,7 @@ def _render_canonical_compare_md(
         bm = base_summary["metrics"][mname]
         tm = target_summary["metrics"][mname]
         unit = bm["unit"]
-        b_vals = [float(x) for x in (bm.get("values") or [bm["median"]])]
-        t_vals = [float(x) for x in (tm.get("values") or [tm["median"]])]
-        verdict, delta, delta_pct, band = _compare_verdict(bm, b_vals, t_vals)
+        verdict, delta, delta_pct, band = _compare_verdict(bm, tm)
         pct_s = f"{delta_pct:+.2f}%" if math.isfinite(delta_pct) else "n/a (from 0)"
         delta_s = f"{delta:+.1f}" if unit == "samples" else f"{delta:+.2f}"
         lines.append(
@@ -4201,8 +4273,9 @@ def _sum_validate_ht_outputs(
     if not sum_path.is_file():
         errors.append("heaptrack: missing sanitized restarted-core-summary.txt")
     else:
-        sum_text = sum_path.read_text(encoding="utf-8", errors="replace")
-        actual_sum_sha = hashlib.sha256(sum_path.read_bytes()).hexdigest()
+        sum_bytes = sum_path.read_bytes()
+        actual_sum_sha = hashlib.sha256(sum_bytes).hexdigest()
+        sum_text = sum_bytes.decode("utf-8", errors="replace")
         privacy_errors.extend(check_privacy_text(sum_text, str(ht_sum_rel)))
         parsed_ht_sum, reason = parse_heaptrack_summary_typed(sum_text)
         if parsed_ht_sum is None:
@@ -4215,8 +4288,9 @@ def _sum_validate_ht_outputs(
     if not mas_path.is_file():
         errors.append("heaptrack: missing sanitized restarted-core-massif.txt")
     else:
-        massif_text = mas_path.read_text(encoding="utf-8", errors="replace")
-        actual_mas_sha = hashlib.sha256(mas_path.read_bytes()).hexdigest()
+        mas_bytes = mas_path.read_bytes()
+        actual_mas_sha = hashlib.sha256(mas_bytes).hexdigest()
+        massif_text = mas_bytes.decode("utf-8", errors="replace")
         privacy_errors.extend(check_privacy_text(massif_text, str(ht_mas_rel)))
         try:
             cmd_exe, m_unit, m_snaps = parse_massif_snapshots_typed(massif_text)
@@ -4352,8 +4426,8 @@ def _sum_validate_heaptrack(
         "core_pid": pids["core_pid"],
         "launcher_pid": pids["launcher_pid"],
         "core_start_clock_verified": True,
-        "window_start_since_core_start_s": round(float(win["ws"]), 3),
-        "window_end_since_core_start_s": round(float(win["we"]), 3),
+        "window_start_since_core_start_s": win["ws"],
+        "window_end_since_core_start_s": win["we"],
         "drain_quiet_samples": pids["drain_quiet_samples"],
         "drain_scrape_failures": pids["drain_scrape_failures"],
         "drain_log_resets": 0,
@@ -4428,10 +4502,13 @@ def _sum_render_heaptrack_report(lines: list[str], ht_requested: bool, ht_info: 
             f"pipeline_verified={ht_info.get('pipeline_verified')}).\n"
         )
         return
+    ws_disp = ht_info.get("window_start_since_core_start_s")
+    we_disp = ht_info.get("window_end_since_core_start_s")
+    ws_s = f"{ws_disp:.3f}" if isinstance(ws_disp, (int, float)) else str(ws_disp)
+    we_s = f"{we_disp:.3f}" if isinstance(we_disp, (int, float)) else str(we_disp)
     lines.append(
         f"- **Status**: collected and verified for restarted `{ht_info.get('core_exe_name')}` "
-        f"(settled window {ht_info.get('window_start_since_core_start_s')}–"
-        f"{ht_info.get('window_end_since_core_start_s')} s since core start)."
+        f"(settled window {ws_s}–{we_s} s since core start)."
     )
     ma = ht_info.get("massif_alignment")
     if not isinstance(ma, dict):
@@ -4557,6 +4634,8 @@ def cmd_summarize(args: argparse.Namespace) -> int:
     publish_files: dict[Path, str] = {}
 
     base_short, target_short = args.base_sha[:7], args.target_sha[:7]
+    if args.base_sha != args.target_sha and base_short == target_short:
+        errors.append("base_sha and target_sha share the same 7-character prefix")
     commit_pairs = (
         [(base_short, args.base_sha)]
         if base_short == target_short
@@ -4640,6 +4719,7 @@ def main() -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_sup = sub.add_parser("supervise-heaptrack")
+    p_sup.add_argument("--campaign-root", default=None)
     p_sup.add_argument("--prof-dir", required=True)
     p_sup.add_argument("--preload-lib", required=True)
     p_sup.add_argument("--compressor", choices=("auto", "zstd", "gzip"), default="auto")

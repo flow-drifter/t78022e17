@@ -51,6 +51,8 @@ chmod 700 "$diag_dir"
 # Each spawned stage runs in its own session/process group via `setsid` so TERM/INT cleans up
 # the entire owned subtree without ever signaling the caller's process group.
 active_child_pgid=""
+cancel_requested=0
+cancel_sig=15
 terminate_child_pgid() {
   local pgid="$1"
   local grace_tenths="${2:-150}"
@@ -77,6 +79,8 @@ cleanup_all() {
 }
 on_signal() {
   local sig="$1"
+  cancel_requested=1
+  cancel_sig="$sig"
   if [[ -n "$active_child_pgid" ]]; then
     terminate_child_pgid "$active_child_pgid" 150
     active_child_pgid=""
@@ -89,8 +93,16 @@ trap 'cleanup_all' EXIT
 
 run_logged() {
   local log_file="$1"; shift
+  if (( cancel_requested )); then
+    exit $((128 + cancel_sig))
+  fi
   setsid "$@" >"$log_file" 2>&1 &
   active_child_pgid=$!
+  if (( cancel_requested )); then
+    terminate_child_pgid "$active_child_pgid" 150
+    active_child_pgid=""
+    exit $((128 + cancel_sig))
+  fi
   local rc=0
   wait "$active_child_pgid" || rc=$?
   if [[ -n "$active_child_pgid" ]] && kill -0 -- "-$active_child_pgid" 2>/dev/null; then
@@ -101,8 +113,16 @@ run_logged() {
 }
 
 run_isolated() {
+  if (( cancel_requested )); then
+    exit $((128 + cancel_sig))
+  fi
   setsid "$@" &
   active_child_pgid=$!
+  if (( cancel_requested )); then
+    terminate_child_pgid "$active_child_pgid" 150
+    active_child_pgid=""
+    exit $((128 + cancel_sig))
+  fi
   local rc=0
   wait "$active_child_pgid" || rc=$?
   if [[ -n "$active_child_pgid" ]] && kill -0 -- "-$active_child_pgid" 2>/dev/null; then
@@ -181,10 +201,11 @@ try:
     v = float(sys.argv[1])
 except Exception:
     sys.exit(1)
-sys.exit(0 if math.isfinite(v) and v > 0.0 else 1)
+# Harness samples every 250 ms; summarizer requires dur >= 0.8*settle_s >= 0.25 s and >= 2 samples.
+sys.exit(0 if math.isfinite(v) and v >= 0.5 else 1)
 PYCHK
 then
-  echo "error: SETTLE_S must be a finite number > 0" >&2
+  echo "error: SETTLE_S must be a finite number >= 0.5 (for 250 ms sampling and summarizer validation)" >&2
   exit 2
 fi
 
@@ -193,6 +214,10 @@ target_sha=$(git -C "$repo" rev-parse --verify "${target_ref}^{commit}")
 harness_sha=$(git -C "$repo" rev-parse --verify HEAD^{commit})
 base_short=${base_sha:0:7}
 target_short=${target_sha:0:7}
+if [[ "$target_sha" != "$base_sha" && "$target_short" == "$base_short" ]]; then
+  echo "error: distinct base and target commits share the same 7-character prefix ($base_short)" >&2
+  exit 2
+fi
 
 commits=("$base_sha")
 run_commits=("$target_sha")
@@ -238,7 +263,8 @@ for sha in "${commits[@]}"; do
   git -C "$repo" archive "$sha" | tar -x -C "$src"
   if ! run_logged "$diag_dir/build-$short.log" \
     env CARGO_TARGET_DIR="$run_scratch/target-$short" \
-      cargo build --manifest-path "$src/Cargo.toml" --release --locked -p picket-core -p picket-edge; then
+      bash -c 'cd "$1" && shift && exec "$@"' _ "$src" \
+        cargo build --manifest-path "$src/Cargo.toml" --release --locked -p picket-core -p picket-edge; then
     echo "error: release build failed for $short" >&2
     exit 1
   fi
@@ -251,7 +277,8 @@ done
 echo "== building picket-workload harness once ($harness_sha)"
 if ! run_logged "$diag_dir/build-harness.log" \
   env CARGO_TARGET_DIR="$run_scratch/target-harness" \
-    cargo build --manifest-path "$tool/Cargo.toml" --release --locked; then
+    bash -c 'cd "$1" && shift && exec "$@"' _ "$tool" \
+      cargo build --manifest-path "$tool/Cargo.toml" --release --locked; then
   echo "error: harness build failed" >&2
   exit 1
 fi
@@ -342,6 +369,7 @@ if [[ "$run_heaptrack" == "1" ]]; then
 set -euo pipefail
 real_core="${REAL_CORE_BIN:?}"
 prof_dir="${HEAPTRACK_OUT_DIR:?}"
+campaign_root="${HEAPTRACK_CAMPAIGN_ROOT:?}"
 preload_lib="${HEAPTRACK_PRELOAD_LIB:?}"
 raw_comp_choice="${HEAPTRACK_RAW_COMP_CHOICE:?}"
 helper_py="${HEAPTRACK_HELPER_PY:?}"
@@ -357,6 +385,7 @@ if [[ "${1:-}" == "run" && "${2:-}" == "--data-dir" && "$#" -eq 3 ]]; then
   if [[ "$n" -eq 2 ]]; then
     echo "$$" > "$prof_dir/restarted-wrapper-pid"
     exec python3 -B "$helper_py" supervise-heaptrack \
+      --campaign-root "$campaign_root" \
       --prof-dir "$prof_dir" \
       --preload-lib "$preload_lib" \
       --compressor "$raw_comp_choice" \
@@ -372,6 +401,7 @@ WRAPPER
       env TMPDIR="$rt_scratch" \
         REAL_CORE_BIN="$bins_dir/$target_short/picket-core" \
         HEAPTRACK_OUT_DIR="$ht_work" \
+        HEAPTRACK_CAMPAIGN_ROOT="$run_scratch" \
         HEAPTRACK_PRELOAD_LIB="$preload_lib" \
         HEAPTRACK_RAW_COMP_CHOICE="$raw_comp_choice" \
         HEAPTRACK_HELPER_PY="$tool/summarize-core-memory-158.py" \

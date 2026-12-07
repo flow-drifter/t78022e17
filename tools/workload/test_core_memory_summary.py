@@ -46,19 +46,20 @@ def _make_smaps(rss_mib: float, anon_mib: float, file_mib: float, shared_data_ki
         k: sum(c[k] for c in cats.values())
         for k in ("mappings", "size_kib", "rss_kib", "pss_kib", "private_clean_kib", "private_dirty_kib", "shared_clean_kib", "shared_dirty_kib", "anonymous_kib", "swap_kib")
     }
+    top_heap_rss = c_heap["rss_kib"] // 2
     return {
         "total": total,
         "categories": cats,
         "top_mappings": [
             {
-                "category": "binary_text",
-                "name": "<core-bin>",
-                "perms": "r-xp",
-                "size_kib": 4096,
-                "rss_kib": 2048,
-                "pss_kib": 2048,
-                "private_dirty_kib": 0,
-                "anonymous_kib": 0,
+                "category": "heap",
+                "name": "[heap]",
+                "perms": "rw-p",
+                "size_kib": top_heap_rss + 32,
+                "rss_kib": top_heap_rss,
+                "pss_kib": top_heap_rss,
+                "private_dirty_kib": top_heap_rss,
+                "anonymous_kib": top_heap_rss,
             },
         ],
     }
@@ -502,6 +503,86 @@ class CommitSummaryTests(unittest.TestCase):
                     ], capture_output=True, text=True)
                     self.assertNotEqual(r_bad.returncode, 0)
                     self.assertFalse(pub_bad.exists())
+
+    def test_massif_equals_site_smaps_top_bounds_verdict_and_campaign_root(self):
+        # 1. Massif site description containing '=' must not be dropped by KV dispatch.
+        massif_eq = (
+            "desc: heaptrack\n"
+            "cmd: <core-bin>\n"
+            "time_unit: s\n"
+            "snapshot=0\n"
+            "time=1.0\n"
+            "mem_heap_B=4096\n"
+            "mem_heap_extra_B=0\n"
+            "mem_stacks_B=0\n"
+            "heap_tree=detailed\n"
+            "n1: 4096 (heap allocation functions) malloc\n"
+            " n0: 4096 0x100: Foo::operator=(Bar const&) (foo.rs:10)\n"
+        )
+        _, _, snaps = MOD["parse_massif_snapshots_typed"](massif_eq)
+        self.assertEqual(len(snaps), 1)
+        self.assertEqual(len(snaps[0]["sites"]), 1)
+        self.assertEqual(snaps[0]["sites"][0]["bytes"], 4096)
+
+        # 2. Top mapping exceeding its category KiB total must be rejected.
+        sm_bad = _make_smaps(100.0, 60.0, 40.0)
+        sm_bad["top_mappings"][0]["rss_kib"] = sm_bad["categories"]["heap"]["rss_kib"] + 1024
+        sm_bad["top_mappings"][0]["size_kib"] = sm_bad["top_mappings"][0]["rss_kib"] + 64
+        sm_bad["top_mappings"][0]["pss_kib"] = sm_bad["top_mappings"][0]["rss_kib"]
+        errs: list[str] = []
+        self.assertIsNone(MOD["validate_and_select_smaps"](sm_bad, "ctx", errs))
+        self.assertTrue(any("exceed category totals" in e for e in errs), errs)
+
+        # 3. _compare_verdict reads published median/min/max/spread_pct (matching Rust report::verdict).
+        bm = {
+            "better": "lower",
+            "median": 100.001,
+            "min": 100.0,
+            "max": 100.001,
+            "spread_pct": 0.001,
+            "values": [100.0, 100.0, 100.001, 100.001],
+        }
+        tm = {
+            "better": "lower",
+            "median": 105.001,
+            "min": 105.001,
+            "max": 105.001,
+            "spread_pct": 0.0,
+            "values": [105.001, 105.001, 105.001, 105.001],
+        }
+        verdict, _, _, _ = MOD["_compare_verdict"](bm, tm)
+        self.assertEqual(verdict, "within noise")
+
+        # 4. supervise-heaptrack CLI accepts sibling campaign-root when TMPDIR points elsewhere.
+        with tempfile.TemporaryDirectory() as parent:
+            parent_p = Path(parent)
+            camp = parent_p / "core-mem-158.camp"
+            rt_tmp = parent_p / "p158.rt"
+            prof_dir = camp / "heaptrack"
+            data_dir = prof_dir / "run-work"
+            camp.mkdir()
+            rt_tmp.mkdir()
+            prof_dir.mkdir()
+            data_dir.mkdir()
+            fake_core = camp / "picket-core"
+            fake_core.write_text("#!/bin/sh\nexit 0\n")
+            fake_core.chmod(0o755)
+            env = dict(os.environ, TMPDIR=str(rt_tmp), REAL_CORE_BIN=str(fake_core))
+            res = subprocess.run(
+                [
+                    sys.executable, "-B", str(SCRIPT), "supervise-heaptrack",
+                    "--campaign-root", str(camp),
+                    "--prof-dir", str(prof_dir),
+                    "--preload-lib", "",
+                    "--compressor", "gzip",
+                    "--data-dir", str(data_dir),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual((prof_dir / "raw-eof.ok").read_text().strip(), "1")
 
 
 if __name__ == "__main__":
