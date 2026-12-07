@@ -617,21 +617,44 @@ fn open_managed_dir_under_lock(
 }
 
 #[cfg(unix)]
-fn open_standalone_dir_handle(path: &Path, expected_dev_ino: (u64, u64)) -> DirHandle {
+fn open_standalone_dir_handle(
+    path: &Path,
+    expected_dev_ino: (u64, u64),
+) -> Result<Option<DirHandle>, String> {
     use rustix::fs::{Mode, OFlags};
+    use rustix::io::Errno;
+    use std::os::unix::fs::MetadataExt;
 
-    let Ok(fd) = rustix::fs::open(
+    match rustix::fs::open(
         path,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
-    ) else {
-        return DirHandle::Path;
-    };
-    let file = std::fs::File::from(fd);
-    if file_matches_dir_dev_ino(&file, expected_dev_ino) {
-        DirHandle::Fd(file)
-    } else {
-        DirHandle::Path
+    ) {
+        Ok(fd) => {
+            let file = std::fs::File::from(fd);
+            if file_matches_dir_dev_ino(&file, expected_dev_ino) {
+                Ok(Some(DirHandle::Fd(file)))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(Errno::ACCESS) => {
+            // Execute-only standalone directory (e.g., 0111): verify pathname still resolves to
+            // the same non-symlink directory inode before falling back to pathname-based reads.
+            let Ok(meta) = std::fs::symlink_metadata(path) else {
+                return Ok(None);
+            };
+            if !meta.file_type().is_symlink()
+                && meta.file_type().is_dir()
+                && (meta.dev(), meta.ino()) == expected_dev_ino
+            {
+                Ok(Some(DirHandle::Path))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::MLINK) => Ok(None),
+        Err(e) => Err(format!("opening {}: {}", path.display(), std::io::Error::from(e))),
     }
 }
 
@@ -660,7 +683,9 @@ fn anchor_resolved_target(
                     handle: DirHandle::Fd(dir_file),
                 })));
             }
-            let handle = open_standalone_dir_handle(&path, dev_ino);
+            let Some(handle) = open_standalone_dir_handle(&path, dev_ino)? else {
+                return Ok(None);
+            };
             Ok(Some(AnchoredTarget::Existing(AnchoredDir {
                 display_dir: path,
                 handle,
@@ -1194,6 +1219,20 @@ fn acquire_converged_snapshot_lock_with(
     ))
 }
 
+fn is_managed_snapshot_target(display_dir: &Path, held_lock: Option<&SharedLockChain>) -> bool {
+    if let Some(chain) = held_lock {
+        let snaps = &chain.innermost().dir;
+        return display_dir.starts_with(snaps) && display_dir != snaps;
+    }
+    collect_enclosing_managed_snapshots(display_dir)
+        .map(|chain| {
+            chain
+                .last()
+                .is_some_and(|snaps| display_dir.starts_with(snaps) && display_dir != snaps)
+        })
+        .unwrap_or(false)
+}
+
 fn open_snapshot_with_mode_and_hooks(
     root_or_dir: &Path,
     resolve_current: bool,
@@ -1220,6 +1259,12 @@ fn open_snapshot_with_mode_and_hooks(
         let manifest = load_manifest(&anchored_dir)?;
         let (files, unmanifested_errors) = match &manifest {
             Some(m) => (open_manifested_files(&anchored_dir, m)?, BTreeMap::new()),
+            None if is_managed_snapshot_target(&anchored_dir.display_dir, held_lock.as_ref()) => {
+                return Err(format!(
+                    "{}/{MANIFEST_NAME} is missing in managed snapshot",
+                    anchored_dir.display_dir.display()
+                ));
+            }
             None => open_unmanifested_files(&anchored_dir),
         };
         (anchored_dir.display_dir, manifest, files, unmanifested_errors)
@@ -13047,6 +13092,74 @@ fi
                 .status
                 .success()
         );
+
+        // G) Replacement has NEITHER old `.hold.<id_A>.*` NOR `snapshots/A`, only a verified
+        //    `.replacing.<id_A>.*/old` backup: rollback preserves the canonical dangling
+        //    `snapshots/<id_A>` link (still reporting detachment and failing `verify`), so the
+        //    next `reproduce current/MANIFEST.tsv` recovers A cleanly from the backup.
+        let c_bk = seed_damaged_a("bkonly");
+        let r_bk = rig.tmp.path().join(format!("fh-bkonly-repl-{label}"));
+        assert!(
+            rig.run_with_shell(
+                shell_bin,
+                &r_bk,
+                Some(&rig.bin),
+                &[],
+                &["reproduce", manifests[0].to_str().unwrap()]
+            )
+            .status
+            .success()
+        );
+        let r_bk_rep = r_bk
+            .join("snapshots")
+            .join(format!(".replacing.{}.bkonly", ids[0]));
+        std::fs::create_dir_all(&r_bk_rep).unwrap();
+        std::fs::rename(r_bk.join("snapshots").join(&ids[0]), r_bk_rep.join("old")).unwrap();
+        let hit_bk = rig.tmp.path().join(format!("fh-bkonly-hit-{label}"));
+        let out_bk = rig.run_with_shell(
+            shell_bin,
+            &c_bk,
+            Some(&final_mv_bin),
+            &[
+                ("FINAL_SWAP_HIT", hit_bk.to_str().unwrap()),
+                ("LIVE_SNAPS", c_bk.join("snapshots").to_str().unwrap()),
+                ("ORIG_SNAPS_DST", c_bk.join("snapshots.orig").to_str().unwrap()),
+                ("REPL_SNAPS_SRC", r_bk.join("snapshots").to_str().unwrap()),
+            ],
+            &["reproduce", manifests[0].to_str().unwrap()],
+        );
+        assert!(hit_bk.exists(), "[{label}] bkonly swap hook did not fire");
+        assert!(!out_bk.status.success());
+        assert!(
+            String::from_utf8_lossy(&out_bk.stderr)
+                .contains("snapshots directory detached from original cache root")
+        );
+        assert_eq!(
+            std::fs::read_link(c_bk.join("current")).unwrap(),
+            PathBuf::from(format!("snapshots/{}", ids[0])),
+            "[{label}] restored missing .hold over canonical dangling snapshots/A, blocking recovery"
+        );
+        assert!(
+            !rig.run_with_shell(shell_bin, &c_bk, None, &[], &["verify"])
+                .status
+                .success()
+        );
+        let retry_bk = rig.run_with_shell(
+            shell_bin,
+            &c_bk,
+            Some(&rig.bin),
+            &[],
+            &[
+                "reproduce",
+                c_bk.join("current").join(MANIFEST_NAME).to_str().unwrap(),
+            ],
+        );
+        assert!(
+            retry_bk.status.success(),
+            "[{label}] recovery retry after missing-hold detachment failed: {}",
+            String::from_utf8_lossy(&retry_bk.stderr)
+        );
+        assert_rust_and_shell_verify_ok(rig, shell_bin, label, &c_bk.join("current"), &ids[0]);
     }
 
     #[cfg(target_os = "linux")]
@@ -13548,16 +13661,22 @@ fi
         );
         for (sha_tag, fail_on_list) in [("manifest", false), ("list", true)] {
             let c_sha = rig.tmp.path().join(format!("pub-inc-sha-{sha_tag}-{label}"));
-            assert!(
-                rig.run_with_shell(
-                    shell_bin,
-                    &c_sha,
-                    Some(&rig.bin),
-                    &[],
-                    &["reproduce", manifests[0].to_str().unwrap()]
-                )
-                .status
-                .success()
+            for m in [&manifests[0], &manifests[1]] {
+                assert!(
+                    rig.run_with_shell(
+                        shell_bin,
+                        &c_sha,
+                        Some(&rig.bin),
+                        &[],
+                        &["reproduce", m.to_str().unwrap()]
+                    )
+                    .status
+                    .success()
+                );
+            }
+            assert_eq!(
+                std::fs::read_link(c_sha.join("current")).unwrap(),
+                PathBuf::from(format!("snapshots/{}", ids[1]))
             );
             let snap_sha = c_sha.join("snapshots").join(&ids[0]);
             let orig_sha_meta = std::fs::symlink_metadata(&snap_sha).unwrap();
@@ -13596,6 +13715,11 @@ fi
                 "[{label}/{sha_tag}] unexpected stderr on inconclusive sha256sum: {}",
                 String::from_utf8_lossy(&out_sha.stderr)
             );
+            assert_eq!(
+                std::fs::read_link(c_sha.join("current")).unwrap(),
+                PathBuf::from(format!("snapshots/{}", ids[1])),
+                "[{label}/{sha_tag}] current switched away from B despite inconclusive verification of A"
+            );
             let after_sha_meta = std::fs::symlink_metadata(&snap_sha).unwrap();
             assert_eq!(
                 (after_sha_meta.dev(), after_sha_meta.ino()),
@@ -13610,21 +13734,50 @@ fi
             assert!(matching_entries(&c_sha.join("snapshots"), ".hold.").is_empty());
             assert!(matching_entries(&c_sha.join("snapshots"), ".replacing.").is_empty());
             assert!(matching_entries(&c_sha.join("snapshots"), ".staging.").is_empty());
+            assert_rust_and_shell_verify_ok(rig, shell_bin, label, &c_sha.join("current"), &ids[1]);
+
+            let retry_sha = rig.run_with_shell(
+                shell_bin,
+                &c_sha,
+                Some(&rig.bin),
+                &[],
+                &["reproduce", alt_manifest.to_str().unwrap()],
+            );
+            assert!(
+                retry_sha.status.success(),
+                "[{label}/{sha_tag}] clean retry after inconclusive sha256sum failed: {}",
+                String::from_utf8_lossy(&retry_sha.stderr)
+            );
+            assert_eq!(
+                std::fs::read_link(c_sha.join("current")).unwrap(),
+                PathBuf::from(format!("snapshots/{}", ids[0]))
+            );
+            assert_eq!(
+                std::fs::read_to_string(snap_sha.join(MANIFEST_NAME)).unwrap(),
+                orig_sha_manifest
+            );
             assert_rust_and_shell_verify_ok(rig, shell_bin, label, &c_sha.join("current"), &ids[0]);
         }
 
-        // 4b) Unreadable `0000` list file inside existing destination `snapshots/<id_A>`.
+        // 4b) Unreadable `0000` list file inside existing destination `snapshots/<id_A>` while B
+        //     is current.
         let c_perm = rig.tmp.path().join(format!("pub-inc-perm-{label}"));
-        assert!(
-            rig.run_with_shell(
-                shell_bin,
-                &c_perm,
-                Some(&rig.bin),
-                &[],
-                &["reproduce", manifests[0].to_str().unwrap()]
-            )
-            .status
-            .success()
+        for m in [&manifests[0], &manifests[1]] {
+            assert!(
+                rig.run_with_shell(
+                    shell_bin,
+                    &c_perm,
+                    Some(&rig.bin),
+                    &[],
+                    &["reproduce", m.to_str().unwrap()]
+                )
+                .status
+                .success()
+            );
+        }
+        assert_eq!(
+            std::fs::read_link(c_perm.join("current")).unwrap(),
+            PathBuf::from(format!("snapshots/{}", ids[1]))
         );
         let snap_perm = c_perm.join("snapshots").join(&ids[0]);
         let perm_list = snap_perm.join("easylist.txt");
@@ -13649,6 +13802,11 @@ fi
                 "[{label}] unexpected stderr on unreadable existing list: {}",
                 String::from_utf8_lossy(&out_perm.stderr)
             );
+            assert_eq!(
+                std::fs::read_link(c_perm.join("current")).unwrap(),
+                PathBuf::from(format!("snapshots/{}", ids[1])),
+                "[{label}] current switched away from B despite EACCES verifying A"
+            );
             let after_perm_meta = std::fs::symlink_metadata(&snap_perm).unwrap();
             assert_eq!(
                 (after_perm_meta.dev(), after_perm_meta.ino()),
@@ -13664,7 +13822,8 @@ fi
             assert!(matching_entries(&c_perm.join("snapshots"), ".replacing.").is_empty());
             assert!(matching_entries(&c_perm.join("snapshots"), ".staging.").is_empty());
 
-            // Once readable again, publishing succeeds as `same bytes` keeping original metadata.
+            // Once readable again, publishing succeeds as `same bytes` selecting A and keeping
+            // A's original manifest metadata.
             let retry_perm = rig.run_with_shell(
                 shell_bin,
                 &c_perm,
@@ -13682,6 +13841,10 @@ fi
                     .contains(&format!("same bytes as snapshot {}", ids[0]))
             );
             assert_eq!(
+                std::fs::read_link(c_perm.join("current")).unwrap(),
+                PathBuf::from(format!("snapshots/{}", ids[0]))
+            );
+            assert_eq!(
                 std::fs::read_to_string(snap_perm.join(MANIFEST_NAME)).unwrap(),
                 orig_perm_manifest
             );
@@ -13689,6 +13852,110 @@ fi
         } else {
             std::fs::set_permissions(&perm_list, std::fs::Permissions::from_mode(0o644)).unwrap();
         }
+
+        // 5) Cross-cache `reproduce`: when `PICKET_TOP_LISTS_DIR` points to a separate output
+        //    cache, reproducing a dangling `current/MANIFEST.tsv` from a source cache reads its
+        //    verified backup manifest read-only without mutating or repairing the source cache.
+        let (c_src, snaps_src, bk_src) = seed_dangling_backup("crosssrc");
+        let c_out = rig.tmp.path().join(format!("ack-crossout-{label}"));
+        let out_cross = rig.run_with_shell(
+            shell_bin,
+            &c_out,
+            Some(&rig.bin),
+            &[],
+            &[
+                "reproduce",
+                c_src.join("current").join(MANIFEST_NAME).to_str().unwrap(),
+            ],
+        );
+        assert!(
+            out_cross.status.success(),
+            "[{label}] cross-cache reproduce from dangling source backup failed: {}",
+            String::from_utf8_lossy(&out_cross.stderr)
+        );
+        assert_rust_and_shell_verify_ok(rig, shell_bin, label, &c_out.join("current"), &ids[0]);
+        assert!(
+            !snaps_src.join(&ids[0]).exists(),
+            "[{label}] cross-cache reproduce mutated foreign source cache"
+        );
+        assert!(
+            snaps_src.join(&bk_src).is_dir(),
+            "[{label}] cross-cache reproduce consumed foreign source backup"
+        );
+        assert!(!c_src.join("current").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_standalone_inode_mismatch_and_managed_missing_manifest_regressions(
+        rig: &ShellRig,
+        ids: &[String],
+        manifests: &[PathBuf],
+    ) {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        // 1) `open_standalone_dir_handle` never falls back to `DirHandle::Path` on an observed
+        //    inode mismatch, while preserving matching Fd and matching execute-only `0111` reads.
+        let dir_a = rig.tmp.path().join("standalone-ino-a");
+        let dir_b = rig.tmp.path().join("standalone-ino-b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let meta_a = std::fs::symlink_metadata(&dir_a).unwrap();
+        let meta_b = std::fs::symlink_metadata(&dir_b).unwrap();
+        let ino_a = (meta_a.dev(), meta_a.ino());
+        let ino_b = (meta_b.dev(), meta_b.ino());
+        assert_ne!(ino_a, ino_b);
+        assert!(matches!(open_standalone_dir_handle(&dir_b, ino_a), Ok(None)));
+        assert!(matches!(
+            open_standalone_dir_handle(&dir_b, ino_b),
+            Ok(Some(DirHandle::Fd(_)))
+        ));
+        std::fs::set_permissions(&dir_b, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let _dir_b_guard = ModeGuard(vec![dir_b.clone()]);
+        if std::fs::read_dir(&dir_b).is_err() {
+            assert!(matches!(open_standalone_dir_handle(&dir_b, ino_a), Ok(None)));
+            assert!(matches!(
+                open_standalone_dir_handle(&dir_b, ino_b),
+                Ok(Some(DirHandle::Path))
+            ));
+        }
+        std::fs::set_permissions(&dir_b, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 2) Managed snapshots without `MANIFEST.tsv` fail closed instead of falling back to
+        //    unverified `open_unmanifested_files` (both Unix and non-Unix lock modes), while a
+        //    flat legacy directory without `MANIFEST.tsv` still opens cleanly.
+        let managed = rig.tmp.path().join("managed-missing-manifest");
+        assert!(rig.repro(&managed, &manifests[0]).status.success());
+        let managed_snap = managed.join("snapshots").join(&ids[0]);
+        std::fs::remove_file(managed_snap.join(MANIFEST_NAME)).unwrap();
+        assert!(
+            open_snapshot(&managed, true).is_err(),
+            "managed cache root with missing manifest fell back to unmanifested reads"
+        );
+        assert!(
+            open_snapshot(&managed.join("current"), false).is_err(),
+            "managed current symlink with missing manifest fell back to unmanifested reads"
+        );
+        assert!(
+            open_snapshot(&managed_snap, false).is_err(),
+            "direct managed snapshot with missing manifest fell back to unmanifested reads"
+        );
+        assert!(
+            verify_snapshot_checked(&managed_snap).is_err(),
+            "verify_snapshot_checked returned Ok(None) for managed snapshot missing manifest"
+        );
+        assert!(
+            open_snapshot_with_mode_and_hooks(&managed, true, false, |_, _| {}, || {}).is_err(),
+            "non-Unix lock mode skipped manifest check for managed snapshot"
+        );
+        let flat = rig.tmp.path().join("flat-legacy-unmanifested");
+        std::fs::create_dir_all(&flat).unwrap();
+        std::fs::write(flat.join("easylist.txt"), b"||legacy.example^\n").unwrap();
+        let mut opened_flat = open_snapshot(&flat, true).unwrap();
+        assert!(opened_flat.manifest.is_none());
+        assert_eq!(
+            opened_flat.take_list_text("easylist.txt", false).unwrap(),
+            LoadedList::Text("||legacy.example^\n".to_string())
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -13713,5 +13980,6 @@ fi
                 &rig, shell_bin, label, &ids, &manifests,
             );
         }
+        run_standalone_inode_mismatch_and_managed_missing_manifest_regressions(&rig, &ids, &manifests);
     }
 }

@@ -311,8 +311,19 @@ validate_manifest_snapshot() { # captured-file display-path require-https [expec
 		return 2
 	fi
 
-	vms_line_no=0; vms_header=""; vms_seen=" "; vms_id_input=""
-	while IFS= read -r vms_line || [ -n "$vms_line" ]; do
+	[ -r "$vms_copy" ] || { err "cannot read manifest $vms_display"; return 2; }
+	vms_line_no=0; vms_header=""; vms_seen=" "; vms_id_input=""; vms_read_bytes=0
+	while :; do
+		vms_got_nl=1
+		if ! IFS= read -r vms_line; then
+			vms_got_nl=0
+			[ -n "$vms_line" ] || break
+		fi
+		vms_read_bytes=$((vms_read_bytes + ${#vms_line} + vms_got_nl))
+		if [ "$vms_got_nl" -eq 0 ] && [ "$vms_read_bytes" -ne "$vms_raw_bytes" ]; then
+			err "cannot read manifest $vms_display"
+			return 2
+		fi
 		vms_line_no=$((vms_line_no + 1))
 		case "$vms_line" in *"$cr"*) err "carriage return in manifest: $vms_display"; return 1 ;; *) ;; esac
 		if [ "$vms_line_no" -eq 1 ]; then
@@ -340,6 +351,7 @@ validate_manifest_snapshot() { # captured-file display-path require-https [expec
 		validated_rows="${validated_rows}${vms_line}${nl}"
 	done < "$vms_copy"
 
+	[ "$vms_read_bytes" -eq "$vms_raw_bytes" ] || { err "cannot read manifest $vms_display"; return 2; }
 	[ "$vms_line_no" -gt 0 ] || { err "empty manifest: $vms_display"; return 1; }
 	vms_missing=""
 	while IFS= read -r vms_entry || [ -n "$vms_entry" ]; do
@@ -948,6 +960,19 @@ rollback_detached_current_switch() { # expected-inode prev-kind prev-target tmp-
 					[ "$(stat_id "./$CURRENT_LINK" || true)" = "$rdcs_new_id" ] &&
 					[ "$(stat -L -c "$STAT_ID_FMT" -- "./$CURRENT_LINK" 2>/dev/null || true)" = "$rdcs_target_id" ]; then
 					return 1
+				elif [ -n "$rdcs_snaps_id" ] && [ -z "$rdcs_target_id" ] && [ "$rdcs_hold_id" = "$rdcs_named_id" ]; then
+					# When the previous `.hold.<id>.*` is missing/unverified and the canonical
+					# `snapshots/<id>` target is absent, keep the canonical dangling link (still
+					# failing closed on detachment) so a later invocation can recover `<id>` from
+					# a verified backup in the replacement `snapshots/` directory.
+					rdcs_miss_rc=0
+					inspect_child_entry "./$SNAPSHOTS_DIR" "$rdcs_named_id" dir || rdcs_miss_rc=$?
+					if [ "$rdcs_miss_rc" -eq 1 ] && [ ! -e "./$rdcs_new_target" ] && [ ! -L "./$rdcs_new_target" ] &&
+						[ ! -L "./$SNAPSHOTS_DIR" ] &&
+						[ "$(stat_id "./$SNAPSHOTS_DIR" || true)" = "$rdcs_snaps_id" ] &&
+						[ "$(stat_id "./$CURRENT_LINK" || true)" = "$rdcs_new_id" ]; then
+						return 1
+					fi
 				fi
 			fi
 			;;
@@ -1495,6 +1520,7 @@ capture_recovery_backup_manifest_anchored() { # missing-kind arg-base out-copy d
 		"$CURRENT_LINK")
 			if parent_snapshots_matches_fd 8 && [ -L "../$CURRENT_LINK" ] && [ ! -e "../$CURRENT_LINK" ]; then
 				readlink_to "../$CURRENT_LINK" || return 1
+				parent_snapshots_matches_fd 8 || return 1
 				case "$link_target" in "$SNAPSHOTS_DIR"/*) crma_target_id="${link_target#"$SNAPSHOTS_DIR"/}" ;; *) ;; esac
 			fi
 			;;
@@ -3075,27 +3101,38 @@ reproduce() { # manifest
 		if [ -n "$rep_recover_lock" ]; then
 			dirname_to "$rep_recover_lock" || exit 1
 			rep_recover_root="$path_dir"
+			rep_same_cache=0
+			if [ -d "$dir" ] && canon_dir_to "$dir"; then
+				rep_out_canon="$canon_dir"
+				if canon_dir_to "$rep_recover_root" && [ "$canon_dir" = "$rep_out_canon" ]; then
+					rep_same_cache=1
+				fi
+			fi
 			if targets_dangling_current_manifest "$rep_arg" "$rep_recover_root"; then
 				rep_required_id="$requested_dangling_id"
-				captured_manifest=$(mktemp_manifest) || exit 1
-				captured_manifest_id=$(stat_id "$captured_manifest" || true)
-				trap cleanup_work EXIT
-				recover_dangling_current "$rep_recover_root" "$captured_manifest" "$rep_required_id" 1 || exit 1
-				if [ -n "$recovered_snapshot_id" ]; then
-					rep_recovered_id="$recovered_snapshot_id"
-				fi
-				if [ "$recovered_snapshot_id" = "$rep_required_id" ]; then
-					rep_promoted_id="$recovered_snapshot_id"
-				else
-					remove_owned_file "$captured_manifest" "$captured_manifest_id"
-					captured_manifest=""
-					captured_manifest_id=""
+				if [ "$rep_same_cache" -eq 1 ]; then
+					captured_manifest=$(mktemp_manifest) || exit 1
+					captured_manifest_id=$(stat_id "$captured_manifest" || true)
+					trap cleanup_work EXIT
+					recover_dangling_current "$rep_recover_root" "$captured_manifest" "$rep_required_id" 1 || exit 1
+					if [ -n "$recovered_snapshot_id" ]; then
+						rep_recovered_id="$recovered_snapshot_id"
+					fi
+					if [ "$recovered_snapshot_id" = "$rep_required_id" ]; then
+						rep_promoted_id="$recovered_snapshot_id"
+					else
+						remove_owned_file "$captured_manifest" "$captured_manifest_id"
+						captured_manifest=""
+						captured_manifest_id=""
+					fi
 				fi
 			elif explicit_missing_snapshot_id "$rep_arg" "$rep_recover_lock"; then
 				rep_required_id="$requested_dangling_id"
-				recover_dangling_current "$rep_recover_root" "" "$rep_required_id" 1 || exit 1
-				if [ -n "$recovered_snapshot_id" ]; then
-					rep_recovered_id="$recovered_snapshot_id"
+				if [ "$rep_same_cache" -eq 1 ]; then
+					recover_dangling_current "$rep_recover_root" "" "$rep_required_id" 1 || exit 1
+					if [ -n "$recovered_snapshot_id" ]; then
+						rep_recovered_id="$recovered_snapshot_id"
+					fi
 				fi
 			fi
 		fi
