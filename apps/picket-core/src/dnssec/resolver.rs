@@ -81,7 +81,6 @@ fn replies_to(answer: &[u8], query: &[u8]) -> bool {
     answer.len() >= 12 && answer.get(..2) == query.get(..2) && answer[2] & 0x80 != 0
 }
 
-#[async_trait]
 /// Whether no member of `group` can be reached now. Before saying so, the proxies its members
 /// are reached through are read again: an edit or a rotation since they failed asks them again
 /// at once (#66).
@@ -102,6 +101,7 @@ async fn unreachable(state: &crate::state::AppState, group: &CoreGroup) -> bool 
     gc.all_unreachable(group)
 }
 
+#[async_trait]
 impl ChainResolver for GroupResolver {
     async fn available(&self) -> bool {
         let Some(state) = self.state.upgrade() else {

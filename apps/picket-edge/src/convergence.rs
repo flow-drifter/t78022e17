@@ -658,7 +658,7 @@ pub async fn secrets_from_disk(edge: &Edge) {
         Ok(held) => {
             // Routes first: the lookup clients take their proxies' revisions from them.
             edge.dns.pool.routes.set_secrets(Arc::clone(&held.values));
-            reroute(&edge, Arc::clone(&held.values));
+            reroute(edge, Arc::clone(&held.values));
             edge.secrets.install(held);
         }
         Err(e) => {
