@@ -376,7 +376,8 @@ fn read_password_tty() -> Result<String, ExitError> {
 fn passwd(data_dir: &Path, generate: bool) -> Result<(), ExitError> {
     crate::instance::require_marker(data_dir)?;
     let _lock = crate::instance::lock_data_dir(data_dir)?;
-    crate::db::schema::check_databases(data_dir)?;
+    // core.db only: metrics.db's publication and sync are start's, and must not block this.
+    crate::db::schema::check_core(data_dir)?;
     let pw = if generate {
         crate::util::random_password(crate::instance::PASSWORD_LEN)
     } else if std::io::stdin().is_terminal() {
@@ -557,7 +558,8 @@ fn edges_add(
 ) -> Result<(), ExitError> {
     crate::instance::require_marker(data_dir)?;
     let _lock = crate::instance::lock_data_dir(data_dir)?;
-    crate::db::schema::check_databases(data_dir)?;
+    // core.db only, as for `passwd`.
+    crate::db::schema::check_core(data_dir)?;
     let platform: picket_api::edge_config::Platform =
         serde_json::from_value(serde_json::Value::String(platform.into()))
             .map_err(|_| ExitError::new(2, "--platform is unifi or debian"))?;

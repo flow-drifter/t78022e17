@@ -241,6 +241,17 @@ fn remember_durable(dir: &Path) {
     }
 }
 
+/// Forgets what [`make_durable`] knew of `data_dir`'s store: called at every start, before
+/// anything writes blobs, since a start may have replaced `blobs/` (an instance recovery
+/// installs its own) with directories this process never synced. Their entries are synced again
+/// before any row names a file in them.
+pub fn forget_durable(data_dir: &Path) {
+    let root = data_dir.join(BLOBS_DIR);
+    if let Ok(mut s) = DURABLE_DIRS.lock() {
+        s.retain(|d| !d.starts_with(&root));
+    }
+}
+
 fn sync_dir(dir: &Path) -> Result<()> {
     #[cfg(test)]
     fsync_hook::observe(dir)?;
@@ -948,6 +959,21 @@ mod tests {
         std::fs::write(&src, text).unwrap();
         copy_in_text(d.path(), &src, &t3, 1 << 20).unwrap();
         assert_eq!(fsync_hook::take(), expect(&t3), "copy_in_text");
+    }
+
+    /// CodeRabbit review: a store replaced under the same path (a second start in this process
+    /// after a recovery installed another `blobs/`) has its entries synced again once forgotten.
+    #[test]
+    fn a_replaced_store_is_synced_again_after_a_start_forgets_it() {
+        let d = tempfile::tempdir().unwrap();
+        let first = b"first store";
+        let id = write_file(d.path(), first).unwrap();
+        fsync_hook::take();
+        // Replaced, as an installation replaces it, the same prefix directory recreated.
+        std::fs::remove_dir_all(d.path().join(BLOBS_DIR)).unwrap();
+        forget_durable(d.path());
+        assert_eq!(write_file(d.path(), first).unwrap(), id);
+        assert_eq!(fsync_hook::take(), chain(d.path(), &id), "the whole chain again");
     }
 
     /// A sync that fails after the rename fails the write; the retry finds the file in place and

@@ -182,7 +182,8 @@ pub async fn open_headless_locked(
 /// runtime, with the data directory's lock moved into the blocking task and handed back when it
 /// ends. A caller that is cancelled while it waits (its future dropped) detaches the task but
 /// cannot release the lock under it: the lock goes only when the check, its side files and its
-/// rename included, has finished.
+/// rename included, has finished. A check that panics hands the lock back too, so the caller
+/// still holds it while it records the failure.
 async fn check_databases_holding<F>(
     data_dir: &Path,
     dir_lock: &mut Option<instance::DataDirLock>,
@@ -194,11 +195,12 @@ where
     let dir = data_dir.to_path_buf();
     let held = dir_lock.take();
     let (held, r) = tokio::task::spawn_blocking(move || {
-        let r = check(&dir);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(&dir)))
+            .unwrap_or_else(|_| Err(ExitError::failed("the database check panicked")));
         (held, r)
     })
     .await
-    .map_err(|e| ExitError::config(format!("the database check failed: {e}")))?;
+    .map_err(|e| ExitError::failed(format!("the database check failed: {e}")))?;
     *dir_lock = held;
     r
 }
@@ -211,6 +213,8 @@ async fn open_after_recovery(
     at: crate::recovery::AtStart,
 ) -> Result<Headless, ExitError> {
     let marker = instance::require_marker(data_dir)?;
+    // `blobs/` may be another directory than this process last synced (an installed recovery).
+    crate::blobs::forget_durable(data_dir);
     instance::clean_at_start(data_dir)
         .map_err(|e| failed(format!("cannot clean {}: {e:#}", data_dir.display())))?;
     check_databases_holding(data_dir, dir_lock, schema::check_databases).await?;
@@ -824,6 +828,16 @@ mod tests {
         }
         assert!(free.is_some(), "the lock goes once the check has ended");
         drop(free);
+
+        // A check that panics: the caller holds the lock again, and gets a retryable failure.
+        let mut held = Some(instance::lock_data_dir(d.path()).unwrap());
+        let e = check_databases_holding(d.path(), &mut held, |_| panic!("injected"))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, 1);
+        assert!(held.is_some(), "the lock is handed back");
+        assert!(instance::lock_data_dir(d.path()).is_err());
+        drop(held);
 
         // Not cancelled: the caller holds the lock again.
         let mut held = Some(instance::lock_data_dir(d.path()).unwrap());

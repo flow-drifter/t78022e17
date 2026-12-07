@@ -146,8 +146,9 @@ pub fn create_fresh(opts: &DbOptions, s: &Schema) -> Result<()> {
 /// as ambiguous: SQLite would delete that WAL on opening a file of no pages.
 pub fn check(opts: &DbOptions, s: &Schema) -> Result<(), ExitError> {
     let path = opts.path.display();
+    // An I/O failure is retryable (exit 1); what the files say is a refusal (exit 78).
     let found = match evidence::committed(&opts.path)
-        .map_err(|e| ExitError::config(format!("cannot read {path}: {e:#}")))?
+        .map_err(|e| ExitError::failed(format!("cannot read {path}: {e:#}")))?
     {
         evidence::Committed::Version(v) => v,
         evidence::Committed::Ambiguous(why) => {
@@ -181,8 +182,10 @@ pub fn check(opts: &DbOptions, s: &Schema) -> Result<(), ExitError> {
 pub fn check_databases(data_dir: &Path) -> Result<(), ExitError> {
     check_core(data_dir)?;
     let metrics = DbOptions::metrics(data_dir);
+    // An I/O failure reading, publishing or syncing the file is retryable (exit 1, so a
+    // supervisor starts core again); ambiguous files and other versions are refusals (exit 78).
     let cannot = |what: &str, e: anyhow::Error| {
-        ExitError::config(format!("cannot {what} {}: {e:#}", metrics.path.display()))
+        ExitError::failed(format!("cannot {what} {}: {e:#}", metrics.path.display()))
     };
     match classify_metrics(&metrics.path).map_err(|e| cannot("read", e))? {
         MetricsFile::Replace(why) => {
@@ -309,10 +312,11 @@ fn classify_metrics(path: &Path) -> Result<MetricsFile> {
 }
 
 /// A `file:` URI that opens `path` as immutable: SQLite takes no lock and reads no journal or
-/// WAL, and writes nothing.
+/// WAL, and writes nothing. An absolute path gets an empty authority (`file://` then the path),
+/// so one that starts with `//` isn't read as naming a host.
 fn immutable_uri(path: &Path) -> String {
     use std::os::unix::ffi::OsStrExt;
-    let mut uri = String::from("file:");
+    let mut uri = String::from(if path.is_absolute() { "file://" } else { "file:" });
     for &b in path.as_os_str().as_bytes() {
         if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
             uri.push(char::from(b));
@@ -2599,8 +2603,23 @@ mod tests {
     fn the_immutable_uri_escapes_the_path() {
         assert_eq!(
             immutable_uri(Path::new("/a b/m?#%.db")),
-            "file:/a%20b/m%3F%23%25.db?immutable=1"
+            "file:///a%20b/m%3F%23%25.db?immutable=1"
         );
+        assert_eq!(
+            immutable_uri(Path::new("//var/lib/m.db")),
+            "file:////var/lib/m.db?immutable=1"
+        );
+        assert_eq!(immutable_uri(Path::new("m.db")), "file:m.db?immutable=1");
+        // It opens the file: a path that starts with `//` names the same file as with `/`.
+        let d = tempfile::tempdir().unwrap();
+        let (_, metrics) = fresh(d.path());
+        let doubled = format!("/{}", metrics.path.display());
+        let c = Connection::open_with_flags(
+            immutable_uri(Path::new(&doubled)),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+        )
+        .unwrap();
+        assert_eq!(user_version(&c).unwrap(), METRICS.version);
     }
 
     /// Every file named `<name>*` in `dir` with its bytes, sorted.
@@ -2808,6 +2827,7 @@ mod tests {
         sync_hook::fail_next(1);
         let e = check_databases(d.path()).unwrap_err();
         assert!(e.message.contains("injected fsync failure"), "{}", e.message);
+        assert_eq!(e.code, 1, "retryable: a supervisor starts core again");
         assert!(
             metrics.path.try_exists().unwrap(),
             "renamed in before the sync failed"
@@ -2816,6 +2836,7 @@ mod tests {
             sync_hook::fail_next(1);
             let e = check_databases(d.path()).unwrap_err();
             assert!(e.message.contains("cannot sync"), "{}", e.message);
+            assert_eq!(e.code, 1, "retryable");
         }
         check_databases(d.path()).unwrap();
         assert_eq!(sync_hook::take(), vec![d.path().to_path_buf()]);
@@ -3193,5 +3214,89 @@ mod tests {
         lay_files(&metrics, &main, None, Some(&journal));
         eprintln!("hot journal: {} bytes, main {} bytes", journal.len(), main.len());
         measure("hot journal", &metrics.path, 5);
+    }
+
+    /// CodeRabbit review: a FIFO where the WAL or journal goes is refused before anything opens
+    /// it (a read would block startup while it holds the data directory lock), and kept.
+    #[test]
+    fn a_fifo_beside_a_database_is_refused_without_blocking() {
+        use std::os::unix::fs::FileTypeExt;
+        for side in [0, 2] {
+            let d = tempfile::tempdir().unwrap();
+            let (core, _) = fresh(d.path());
+            let fifo = side_files(&core.path)[side].clone();
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                &fifo,
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::from_raw_mode(0o600),
+                0,
+            )
+            .unwrap();
+            let e = check_databases(d.path()).unwrap_err();
+            assert_eq!(e.code, 78);
+            assert!(e.message.contains("not a regular file"), "{}", e.message);
+            assert!(std::fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
+        }
+    }
+
+    /// CodeRabbit review: a symlinked database is checked with the WAL and journal SQLite uses,
+    /// those beside the file it links to; a WAL beside the link isn't SQLite's.
+    #[test]
+    fn a_symlinked_database_is_checked_where_sqlite_finds_its_wal() {
+        let d = tempfile::tempdir().unwrap();
+        let (core, metrics) = fresh(d.path());
+        let elsewhere = tempfile::tempdir().unwrap();
+        let target = elsewhere.path().join("metrics.db");
+        std::fs::rename(&metrics.path, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &metrics.path).unwrap();
+        // Ambiguous evidence beside the link only: not SQLite's, the target is read.
+        std::fs::write(&side_files(&metrics.path)[0], b"not the writer's WAL").unwrap();
+        assert_eq!(
+            evidence::committed(&metrics.path).unwrap(),
+            evidence::Committed::Version(METRICS.version)
+        );
+        check_databases(d.path()).unwrap();
+        // A WAL beside the target is: the version its committed frames say.
+        let (main, wal) = wal_fixture(&metrics, "CREATE TABLE t(x); PRAGMA user_version = 99;");
+        std::fs::write(&target, main).unwrap();
+        std::fs::write(&side_files(&target)[0], wal).unwrap();
+        assert_eq!(
+            evidence::committed(&metrics.path).unwrap(),
+            evidence::Committed::Version(99)
+        );
+        assert_eq!(check_databases(d.path()).unwrap_err().code, 78);
+        // As SQLite reads it through the link.
+        let c = Connection::open(&metrics.path).unwrap();
+        assert_eq!(user_version(&c).unwrap(), 99);
+        drop((c, core));
+    }
+
+    /// CodeRabbit review: header fields SQLite refuses to read with are refused without opening
+    /// the file: a read version past 2, payload fractions other than 64, 32, 32. A write version
+    /// past 2 (read-only to this SQLite) is not.
+    #[test]
+    fn header_fields_sqlite_refuses_are_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let (core, _) = fresh(d.path());
+        let good = std::fs::read(&core.path).unwrap();
+        for (at, value, refused) in [
+            (19, 3u8, true),
+            (21, 63, true),
+            (22, 31, true),
+            (23, 33, true),
+            (18, 3, false),
+        ] {
+            let mut bytes = good.clone();
+            bytes[at] = value;
+            std::fs::write(&core.path, &bytes).unwrap();
+            let got = evidence::committed(&core.path).unwrap();
+            assert_eq!(
+                matches!(got, evidence::Committed::NotDatabase(_)),
+                refused,
+                "byte {at} = {value}: {got:?}"
+            );
+            assert_eq!(std::fs::read(&core.path).unwrap(), bytes);
+        }
     }
 }

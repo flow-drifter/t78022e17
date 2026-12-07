@@ -57,11 +57,26 @@ pub enum Committed {
 }
 
 /// Reads [`Committed`] for the database at `path`. Writes nothing beside it and creates no file
-/// there; see the module docs for what each case reads.
+/// there; see the module docs for what each case reads. A symlinked path is resolved first, as
+/// SQLite resolves it: the journal and WAL the writer uses are beside the file it links to. A
+/// WAL or journal that isn't a regular file (a FIFO would block a read) is refused before
+/// anything opens it.
 pub fn committed(path: &Path) -> Result<Committed> {
+    let resolved = match std::fs::canonicalize(path) {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(e) => return Err(e).with_context(|| format!("resolve {}", path.display())),
+    };
+    let path = resolved.as_path();
     let [wal, _shm, journal] = side_files(path);
-    let wal = side_len(&wal)?.is_some_and(|n| n > 0).then_some(wal);
-    let journal = side_len(&journal)?.is_some_and(|n| n > 0).then_some(journal);
+    let (wal_len, journal_len) = (side_len(&wal)?, side_len(&journal)?);
+    if wal_len == Some(u64::MAX) || journal_len == Some(u64::MAX) {
+        return Ok(Committed::NotDatabase(
+            "has a WAL or journal beside it that is not a regular file".into(),
+        ));
+    }
+    let wal = wal_len.is_some_and(|n| n > 0).then_some(wal);
+    let journal = journal_len.is_some_and(|n| n > 0).then_some(journal);
     let evidence = wal.is_some() || journal.is_some();
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
@@ -100,6 +115,16 @@ pub fn committed(path: &Path) -> Result<Committed> {
     let Some(page_size) = page_size(u16::from_be_bytes([head[16], head[17]])) else {
         return Ok(Committed::NotDatabase("has an invalid page size".into()));
     };
+    // What SQLite refuses to read: a read version past 2 (a newer file format), or payload
+    // fractions other than 64, 32 and 32. A write version past 2 only makes it read-only.
+    if head[19] > 2 {
+        return Ok(Committed::NotDatabase(
+            "needs a newer SQLite to read (file format read version above 2)".into(),
+        ));
+    }
+    if head[21..24] != [64, 32, 32] {
+        return Ok(Committed::NotDatabase("has invalid payload fractions".into()));
+    }
     if meta.len() < page_size {
         return Ok(Committed::NotDatabase(
             "does not contain a complete first database page".into(),
