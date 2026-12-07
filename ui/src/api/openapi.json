@@ -7318,6 +7318,16 @@
             "minimum": 0,
             "type": "integer"
           },
+          "snapshot_epoch": {
+            "description": "Identifies this running scheduler instance (changes on core restart or instance recovery),\nscoping `snapshot_seq` so snapshots from different processes are never ordered together.",
+            "type": "string"
+          },
+          "snapshot_seq": {
+            "description": "Monotonic snapshot sequence within `snapshot_epoch`, updated atomically with every field of\n`JobsView` so `GET jobs` and `job` WebSocket frames compare cleanly.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "target": {
             "type": "string"
           }
@@ -7330,6 +7340,8 @@
           "target",
           "coalesced",
           "dropped",
+          "snapshot_epoch",
+          "snapshot_seq",
           "light_depth",
           "light_dropped",
           "heavy_depth",
@@ -7376,9 +7388,21 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "snapshot_epoch": {
+            "description": "Identifies this running scheduler instance (changes on core restart or instance recovery),\nscoping `snapshot_seq` so snapshots from different processes are never ordered together.",
+            "type": "string"
+          },
+          "snapshot_seq": {
+            "description": "Monotonic snapshot sequence within `snapshot_epoch`, updated atomically with every field of\n`JobsView` so `GET jobs` and `job` WebSocket frames compare cleanly.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
+          "snapshot_epoch",
+          "snapshot_seq",
           "light_depth",
           "light_dropped",
           "heavy_depth",
@@ -19853,7 +19877,7 @@
                 }
               }
             },
-            "description": "`busy`: too many password checks at once (`Retry-After`)."
+            "description": "Too many concurrent password checks (`busy`) or a session policy update (`unavailable`). Both responses include `Retry-After`."
           },
           "default": {
             "content": {
@@ -30308,6 +30332,16 @@
           "204": {
             "description": "Success"
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`bad_request`: the request carried more than 32 matching session cookies; sessions within the first 32 were ended, but complete sign-out could not be confirmed."
+          },
           "default": {
             "content": {
               "application/json": {
@@ -30389,6 +30423,16 @@
             },
             "description": "Success"
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`bad_request`: the request carried more than 32 matching session cookies; nothing changed."
+          },
           "401": {
             "content": {
               "application/json": {
@@ -30427,7 +30471,7 @@
                 }
               }
             },
-            "description": "`busy`: too many password checks at once (`Retry-After`)."
+            "description": "Too many concurrent password checks (`busy`) or a session policy update (`unavailable`). Both responses include `Retry-After`."
           },
           "default": {
             "content": {

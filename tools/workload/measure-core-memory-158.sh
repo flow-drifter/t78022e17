@@ -221,7 +221,7 @@ fi
 
 base_sha=$(git -C "$repo" rev-parse --verify "${base_ref}^{commit}")
 target_sha=$(git -C "$repo" rev-parse --verify "${target_ref}^{commit}")
-harness_sha=$(git -C "$repo" rev-parse --verify HEAD^{commit})
+harness_sha=$(git -C "$repo" rev-parse --verify "HEAD^{commit}")
 base_short=${base_sha:0:7}
 target_short=${target_sha:0:7}
 if [[ "$target_sha" != "$base_sha" && "$target_short" == "$base_short" ]]; then
@@ -272,9 +272,8 @@ for sha in "${commits[@]}"; do
   echo "== building release binaries for $short ($sha)"
   git -C "$repo" archive "$sha" | tar -x -C "$src"
   if ! run_logged "$diag_dir/build-$short.log" \
-    env CARGO_TARGET_DIR="$run_scratch/target-$short" \
-      bash -c 'cd "$1" && shift && exec "$@"' _ "$src" \
-        cargo build --manifest-path "$src/Cargo.toml" --release --locked -p picket-core -p picket-edge; then
+    env -C "$src" CARGO_TARGET_DIR="$run_scratch/target-$short" \
+      cargo build --manifest-path "$src/Cargo.toml" --release --locked -p picket-core -p picket-edge; then
     echo "error: release build failed for $short" >&2
     exit 1
   fi
@@ -286,9 +285,8 @@ done
 # Build the workload harness ONCE and reuse across standard, fanout, and heaptrack runs.
 echo "== building picket-workload harness once ($harness_sha)"
 if ! run_logged "$diag_dir/build-harness.log" \
-  env CARGO_TARGET_DIR="$run_scratch/target-harness" \
-    bash -c 'cd "$1" && shift && exec "$@"' _ "$tool" \
-      cargo build --manifest-path "$tool/Cargo.toml" --release --locked; then
+  env -C "$tool" CARGO_TARGET_DIR="$run_scratch/target-harness" \
+    cargo build --manifest-path "$tool/Cargo.toml" --release --locked; then
   echo "error: harness build failed" >&2
   exit 1
 fi
