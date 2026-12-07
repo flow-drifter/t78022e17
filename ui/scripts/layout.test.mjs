@@ -7,6 +7,13 @@ let demo;
 let browser;
 let baseURL;
 
+/** Opens a path once the page takes input: <main> stays inert until core's identity is read, and
+ * focusing or typing before that is a silent no-op. */
+async function open(page, path) {
+  await page.goto(path);
+  await page.locator("main:not([inert])").waitFor();
+}
+
 before(async () => {
   demo = await createServer({ mode: "demo", logLevel: "error", server: { host: "127.0.0.1", port: 0 } });
   await demo.listen();
@@ -21,7 +28,7 @@ after(async () => {
 
 test("registered pages and their linked tabs share the desktop shell gutters and title typography", async t => {
   const page = await browser.newPage({ baseURL, viewport: { width: 1920, height: 1080 } });
-  await page.goto("/queries");
+  await open(page, "/queries");
   const record = new URL(await page.locator('main a[href*="record="]').first().getAttribute("href"), baseURL).searchParams.get("record");
   assert.ok(record);
   const detailPages = {
@@ -60,7 +67,7 @@ test("registered pages and their linked tabs share the desktop shell gutters and
   const routeCount = pages.size;
   assert.equal((await page.locator("main").boundingBox()).width, 1600);
   for (const route of pages) {
-    await page.goto(route);
+    await open(page, route);
     await page.locator("main h1").waitFor();
     if (new URL(route, baseURL).searchParams.has("tab")) {
       await page.getByRole("tabpanel").first().waitFor();
@@ -91,7 +98,7 @@ test("registered pages and their linked tabs share the desktop shell gutters and
   assert.ok(pages.has("/edges/e-home?tab=settings"), "Visited Edge Settings");
   t.diagnostic(`Checked ${routeCount} pages and ${pages.size - routeCount} linked tabs`);
 
-  await page.goto("/profiles");
+  await open(page, "/profiles");
   const table = page.getByRole("table", { name: "Profiles", exact: true });
   const gaps = await table.evaluate(el => {
     const panel = el.closest("section");
@@ -110,27 +117,27 @@ test("chart headings, technical text and standalone status messages use the shar
     return [style.fontSize, style.lineHeight, style.fontWeight];
   });
 
-  await page.goto("/lookup-providers/q9?tab=activity");
+  await open(page, "/lookup-providers/q9?tab=activity");
   for (const [name, level] of [["On the edges", 2], ["Calls, timeouts and errors", 3]]) {
     assert.deepEqual(await typography(page.getByRole("heading", { name, level, exact: true })), ["15px", "22px", "600"], name);
   }
   const tick = page.locator(".recharts-cartesian-axis-tick-value").first();
   assert.equal((await typography(tick))[0], "12px", "chart caption");
 
-  await page.goto("/browser-extension");
+  await open(page, "/browser-extension");
   assert.deepEqual(await typography(page.getByText("sha256sum", { exact: true })), ["12px", "16px", "400"]);
-  await page.goto("/queries");
+  await open(page, "/queries");
   const domain = page.locator("main td .font-mono").first();
   assert.ok(await domain.evaluate(el => getComputedStyle(el).fontSize === getComputedStyle(el.parentElement).fontSize), "inline domain inherits its size");
 
-  await page.goto("/dnssec");
+  await open(page, "/dnssec");
   assert.deepEqual(await typography(page.getByText("The audit is on.", { exact: true })), ["14px", "20px", "400"]);
   await page.close();
 });
 
 test("panel tables meet the border while filters, empty states and nested grids keep their gutters", async () => {
   const page = await browser.newPage({ baseURL, viewport: { width: 1440, height: 900 } });
-  await page.goto("/feeds");
+  await open(page, "/feeds");
   const table = page.getByRole("table", { name: "Feeds", exact: true });
   const leftInset = locator => locator.evaluate(el => el.getBoundingClientRect().left - el.closest("section").getBoundingClientRect().left);
   assert.equal(await leftInset(table), 1);
@@ -140,7 +147,7 @@ test("panel tables meet the border while filters, empty states and nested grids 
   const empty = page.getByText("No feed matches.", { exact: true }).locator("..");
   assert.equal(await leftInset(empty), 17);
 
-  await page.goto("/alerts/102");
+  await open(page, "/alerts/102");
   const counts = page.getByRole("table", { name: "Evidence counts per client", exact: true });
   const copies = page.getByRole("table", { name: "Evidence copies", exact: true });
   assert.ok(await leftInset(counts) > 1);
@@ -155,7 +162,7 @@ test("dense tables fit on either side of the sidebar breakpoint and expose their
     ["/upstreams", "Upstreams", "TLS name"],
     ["/safety-checks", "Findings against warn-common", "Block entry"],
   ]) {
-    await page.goto(route);
+    await open(page, route);
     const table = page.getByRole("table", { name, exact: true });
     for (const width of [640, 768, 1024]) {
       await page.setViewportSize({ width, height: 900 });
@@ -167,7 +174,7 @@ test("dense tables fit on either side of the sidebar breakpoint and expose their
   }
   for (const [route, width] of [["/lookup-providers", 640], ["/queries", 1024], ["/devices", 1280]]) {
     await page.setViewportSize({ width, height: 900 });
-    await page.goto(route);
+    await open(page, route);
     const table = page.locator("main table").first();
     assert.ok(await table.evaluate(el => {
       const parent = el.parentElement.getBoundingClientRect();
@@ -179,7 +186,7 @@ test("dense tables fit on either side of the sidebar breakpoint and expose their
 
 test("the profile selector, its popup and row actions stay within a phone viewport", async () => {
   const page = await browser.newPage({ baseURL, viewport: { width: 320, height: 720 } });
-  await page.goto("/new/client");
+  await open(page, "/new/client");
   const select = page.getByRole("combobox", { name: "Profile", exact: true });
   const trigger = await select.boundingBox();
   const value = await select.locator("[data-slot=select-value]").boundingBox();
@@ -190,7 +197,7 @@ test("the profile selector, its popup and row actions stay within a phone viewpo
   assert.ok(popup.x >= 0 && popup.x + popup.width <= 320);
   await page.keyboard.press("Escape");
 
-  await page.goto("/secrets");
+  await open(page, "/secrets");
   const replace = page.getByRole("button", { name: "Replace the value of github_token" });
   assert.ok(await replace.evaluate(button => {
     const cell = button.closest("td").getBoundingClientRect();
@@ -205,7 +212,7 @@ test("the profile selector, its popup and row actions stay within a phone viewpo
     data.items[0].source_ip = address;
     await route.fulfill({ response, json: data });
   });
-  await page.goto("/history");
+  await open(page, "/history");
   const show = page.getByRole("button", { name: "Show the change", exact: true }).first();
   assert.ok(await show.evaluate(button => button.getBoundingClientRect().right <= button.closest("td").getBoundingClientRect().right));
   await show.click();
@@ -225,22 +232,22 @@ test("presets, a group's preset members and the new-group dialog fit a phone vie
   const page = await browser.newPage({ baseURL, viewport: { width: 400, height: 800 } });
   const fits = async what => assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 400, what);
   for (const tab of ["groups", "upstreams", "lookup", "feeds"]) {
-    await page.goto(`/presets?tab=${tab}`);
+    await open(page, `/presets?tab=${tab}`);
     await page.getByRole("tabpanel").locator("[id]").first().waitFor();
     await fits(`/presets?tab=${tab}`);
   }
-  await page.goto("/presets?tab=groups");
+  await open(page, "/presets?tab=groups");
   await page.getByRole("list", { name: "Members it gives" }).first().getByText("one.one.one.one").first().waitFor();
   await fits("group preset members");
-  await page.goto("/upstream-groups/quad9");
+  await open(page, "/upstream-groups/quad9");
   const members = page.getByRole("list", { name: "Members from the preset" });
   await members.getByRole("button", { name: /^Include / }).first().waitFor();
   assert.ok(await members.evaluate(list => [...list.querySelectorAll("button")].every(b => b.getBoundingClientRect().right <= list.getBoundingClientRect().right)), "Leave out and Include stay inside their rows");
   await fits("group page");
-  await page.goto("/upstreams/quad9-ecs");
+  await open(page, "/upstreams/quad9-ecs");
   await page.getByRole("button", { name: /^Reset IP address/ }).waitFor();
   await fits("upstream page");
-  await page.goto("/lookup-providers/q9?tab=settings");
+  await open(page, "/lookup-providers/q9?tab=settings");
   await page.getByRole("button", { name: "Upstream group", exact: true }).click();
   await page.getByRole("dialog", { name: "Choose an upstream group" }).getByRole("button", { name: "New upstream group" }).click();
   const dialog = page.getByRole("dialog", { name: "New upstream group" });
@@ -268,7 +275,7 @@ test("presets, a group's preset members and the new-group dialog fit a phone vie
 
 test("the secret picker is a dialog on a desktop and a full-height sheet at phone width, its long list scrolling (#122)", async () => {
   let page = await browser.newPage({ baseURL, viewport: { width: 1280, height: 900 } });
-  await page.goto("/feed-providers/hagezi?tab=settings");
+  await open(page, "/feed-providers/hagezi?tab=settings");
   await page.getByRole("button", { name: "Change the secret for Token" }).click();
   let dialog = page.getByRole("dialog", { name: "Choose a secret" });
   await dialog.getByRole("button", { name: /^github_token/ }).waitFor();
@@ -277,7 +284,7 @@ test("the secret picker is a dialog on a desktop and a full-height sheet at phon
   assert.ok(await dialog.getByRole("textbox", { name: "Search secrets" }).evaluate(el => el === document.activeElement), "the search box has the focus");
   await page.close();
   page = await browser.newPage({ baseURL, viewport: { width: 400, height: 800 } });
-  await page.goto("/feed-providers/hagezi?tab=settings");
+  await open(page, "/feed-providers/hagezi?tab=settings");
   await page.getByRole("button", { name: "Change the secret for Token" }).click();
   dialog = page.getByRole("dialog", { name: "Choose a secret" });
   await dialog.getByRole("button", { name: /^github_token/ }).waitFor();
@@ -304,7 +311,7 @@ test("a long edge name fits the page header and the expanded Query Log filter gr
     edge.name = name;
     await route.fulfill({ response, json: data });
   });
-  await page.goto("/temporary-allows?edge=e-home");
+  await open(page, "/temporary-allows?edge=e-home");
   const edge = page.getByRole("combobox", { name: "Edge", exact: true });
   await edge.getByText(name, { exact: true }).waitFor();
   assert.ok(await edge.evaluate(el => {
@@ -314,7 +321,7 @@ test("a long edge name fits the page header and the expanded Query Log filter gr
   }));
 
   await page.setViewportSize({ width: 1024, height: 900 });
-  await page.goto("/queries");
+  await open(page, "/queries");
   await page.locator("summary").filter({ hasText: "More filters" }).click();
   assert.ok(await edge.evaluate(el => el.getBoundingClientRect().right <= el.parentElement.getBoundingClientRect().right));
   await page.close();
@@ -326,7 +333,7 @@ test("feed collection filters survive reload and Back, and clearing restores the
     ["/feeds", "Filter feeds by name, id or provider"],
     ["/feed-providers", "Filter providers by name, id, module or URL"],
   ]) {
-    await page.goto(path);
+    await open(page, path);
     const input = page.getByRole("textbox", { name });
     await page.evaluate(() => {
       window.filterWrites = 0;
@@ -357,7 +364,7 @@ test("feed collection filters survive reload and Back, and clearing restores the
     await input.fill(" ");
     await page.waitForURL(url => !url.searchParams.has("q"));
   }
-  await page.goto("/feeds");
+  await open(page, "/feeds");
   const feedText = page.getByRole("textbox", { name: "Filter feeds by name, id or provider" });
   await feedText.fill("manual");
   const show = page.getByRole("combobox", { name: "Which feeds to show" });
@@ -375,7 +382,7 @@ test("feed collection filters survive reload and Back, and clearing restores the
 
 test("Back discards a pending feed filter when only the list view changes", async () => {
   const page = await browser.newPage({ baseURL });
-  await page.goto("/feeds");
+  await open(page, "/feeds");
   const table = page.getByRole("table", { name: "Feeds", exact: true });
   await table.getByRole("link", { name: "HaGeZi Light", exact: true }).waitFor();
   const rows = table.getByRole("row");
@@ -401,9 +408,7 @@ test("Back discards a pending feed filter when only the list view changes", asyn
 
 test("feed filters wait for IME composition to finish", async () => {
   const page = await browser.newPage({ baseURL });
-  await page.goto("/feeds");
-  // The page stays inert until core's identity is read; focusing it before that is a no-op.
-  await page.locator("main:not([inert])").waitFor();
+  await open(page, "/feeds");
   const input = page.getByRole("textbox", { name: "Filter feeds by name, id or provider" });
   await input.focus();
   const ime = await page.context().newCDPSession(page);
@@ -421,7 +426,7 @@ test("feed filters wait for IME composition to finish", async () => {
 
 test("Back abandons an active IME composition and restores the previous feed filter", async () => {
   const page = await browser.newPage({ baseURL });
-  await page.goto("/feeds?q=manual");
+  await open(page, "/feeds?q=manual");
   const show = page.getByRole("combobox", { name: "Which feeds to show" });
   await show.click();
   await page.getByRole("option", { name: "Manual lists" }).click();
@@ -445,7 +450,7 @@ test("Back abandons an active IME composition and restores the previous feed fil
 test("desktop object links, numeric columns and primary actions use the same presentation", async () => {
   const page = await browser.newPage({ baseURL, viewport: { width: 1440, height: 900 } });
   for (const [path, tableName] of [["/feeds", "Feeds"], ["/bundles/block-common", "Bundle feeds"]]) {
-    await page.goto(path);
+    await open(page, path);
     const table = page.getByRole("table", { name: tableName, exact: true });
     const link = table.getByRole("link", { name: "Manual block", exact: true });
     assert.equal(await link.evaluate(el => getComputedStyle(el).textDecorationLine), "underline");
@@ -453,7 +458,7 @@ test("desktop object links, numeric columns and primary actions use the same pre
     assert.equal(await heading.evaluate(el => getComputedStyle(el.closest("table").tBodies[0].rows[0].cells[el.cellIndex]).textAlign), "right");
   }
   for (const [path, name] of [["/edges", "Add edge"], ["/listeners", "New listener"], ["/profiles", "New profile"]]) {
-    await page.goto(path);
+    await open(page, path);
     const action = page.locator("main header").getByRole("link", { name, exact: true });
     assert.equal((await action.boundingBox()).height, 36, name);
   }
@@ -461,7 +466,7 @@ test("desktop object links, numeric columns and primary actions use the same pre
     ["/devices/emma-tablet", "Decisions over time"],
     ["/profiles/default/trials/block-social-trial", "Would have blocked over time"],
   ]) {
-    await page.goto(path);
+    await open(page, path);
     const heading = page.getByRole("heading", { name: title, level: 2, exact: true });
     assert.deepEqual(await heading.evaluate(el => {
       const frame = el.closest("section"), header = el.getBoundingClientRect(), panel = frame.getBoundingClientRect();
@@ -476,7 +481,7 @@ test("linked Settings tabs stay visible and the resolver choice labels both its 
   const page = await browser.newPage({ baseURL });
   for (const width of [1024, 390]) {
     await page.setViewportSize({ width, height: 850 });
-    await page.goto("/settings?tab=export");
+    await open(page, "/settings?tab=export");
     await page.getByRole("heading", { name: "Back up this instance", exact: true }).waitFor();
     const active = page.getByRole("tab", { selected: true });
     assert.equal(await active.innerText(), "Backup and recovery");
@@ -495,7 +500,7 @@ test("linked Settings tabs stay visible and the resolver choice labels both its 
   });
   // A choice with a field under it (core's resolver, #11): the summary's link lands on the field
   // under the choice, which keeps its own description; a draft survives leaving the tab.
-  await page.goto("/settings?tab=feeds");
+  await open(page, "/settings?tab=feeds");
   const mode = page.getByRole("combobox", { name: "Resolver for Picket's own lookups", exact: true });
   assert.ok(await mode.getAttribute("aria-describedby"));
   await mode.click();
@@ -530,7 +535,7 @@ test("phone actions, badges and provider timestamps stay in their own table cell
       ["/profiles", "Profiles", 'td [data-tone], td a[aria-label^="Duplicate"]'],
       ["/feed-providers/hagezi?tab=activity", "Provider checks", "td:first-child > span, td [data-tone], td button, tr[data-slot=row-detail] dd"],
     ]) {
-      await page.goto(path);
+      await open(page, path);
       const table = page.getByRole("table", { name, exact: true });
       const targets = table.locator(selector);
       await targets.first().waitFor();
@@ -580,7 +585,7 @@ test("phone actions, badges and provider timestamps stay in their own table cell
 
 test("the Queues demo opens a queue detail using the selected drop window", async () => {
   const page = await browser.newPage({ baseURL });
-  await page.goto("/system/queues?window=6h");
+  await open(page, "/system/queues?window=6h");
   const table = page.getByRole("table", { name: "Background queues" });
   const ready = table.getByRole("columnheader", { name: "Ready", exact: true });
   assert.deepEqual(await ready.evaluate(el => {
