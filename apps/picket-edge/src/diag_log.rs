@@ -19,8 +19,10 @@
 //!   line is [`Limits::rotate_age`] old. Rotated files whose last line is older than
 //!   [`Limits::keep_age`] are deleted, then the oldest while all of them, `edge.log` included, are
 //!   over [`Limits::max_total`]. Ages need a synchronised clock (README §2 Clocks): until then only
-//!   sizes count, and a file written without one is marked undated (an mtime far ahead, which
-//!   survives a restart) until the first synchronised prune dates it from then. Files are pruned at rotation and at the first write of each run.
+//!   sizes count. Before any line is written without one, the flag file [`UNDATED`] is made (or
+//!   the line goes to stderr); while it's there no file is deleted by age, since their mtimes
+//!   may come from a wrong clock. The first synchronised prune dates every rotated file from
+//!   then and only then removes the flag, so a restart or a failure in between keeps it. Files are pruned at rotation and at the first write of each run.
 //! - Only the service routes here ([`route_to`]), and not when stderr is a terminal (an interactive
 //!   run keeps its lines there). Other subcommands, the helper and the updater use stderr.
 
@@ -39,6 +41,8 @@ use crate::fsutil;
 
 /// The file lines are appended to, inside the log directory.
 pub const FILE: &str = "edge.log";
+/// The flag file: some file in the directory may have been written without a trusted clock.
+pub const UNDATED: &str = "edge.log.undated";
 /// The allocation unit [`FileLog::keep_floor`] reserves in (the usual filesystem block).
 const BLOCK: u64 = 4096;
 /// Lines the writer thread's queue holds before they go to stderr instead.
@@ -404,17 +408,16 @@ impl FileLog {
             .saturating_add(1)
             .saturating_mul(BLOCK);
         self.keep_floor(dir, need)?;
-        f.write_all(&rec)?;
         if !synced {
-            // The clock can't date this line: mark the file undated (module docs), on disk so a
-            // restart keeps the mark. A failed mark leaves the untrusted time; nothing better.
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "the line is written; only its file's date is in doubt"
-            )]
-            let _ = f.set_modified(undated());
+            // The clock can't date this line: the flag first (module docs), else not here.
+            OpenOptions::new()
+                .write(true)
+                .create(true)
+                .mode(0o640)
+                .custom_flags(fsutil::o_nofollow())
+                .open(dir.join(UNDATED))?;
         }
-        Ok(())
+        f.write_all(&rec)
     }
 
     /// Leaves the SSD's free-space floor free (the spool's rule, so diagnostics never push it
@@ -446,26 +449,30 @@ impl FileLog {
         let Ok(mut files) = rotated(dir) else {
             return;
         };
-        if synced {
-            let at = std::time::SystemTime::try_from(now).ok();
+        let flag = dir.join(UNDATED);
+        if synced && fs::symlink_metadata(&flag).is_ok() {
+            // Some files may carry a wrong clock's time: date them all from now, then drop the
+            // flag. Nothing goes by age this time, nor while any of them can't be dated.
+            let dated = std::time::SystemTime::try_from(now).is_ok_and(|at| {
+                files.iter().all(|(_, p, _)| {
+                    OpenOptions::new()
+                        .read(true)
+                        .custom_flags(fsutil::o_nofollow())
+                        .open(p)
+                        .and_then(|f| f.set_modified(at))
+                        .is_ok()
+                })
+            });
+            if dated {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "a flag left behind only delays age pruning by one more dating"
+                )]
+                let _ = fs::remove_file(&flag);
+            }
+        } else if synced {
             files.retain(|(_, p, m)| {
                 let mtime = m.modified().ok();
-                if mtime == Some(undated()) {
-                    // Last written without a trusted clock: dated from now, kept this time
-                    // (and again, still undated, if dating it fails).
-                    if let Some(at) = at {
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "an undated file stays undated and is kept; sizes still prune it"
-                        )]
-                        let _ = OpenOptions::new()
-                            .read(true)
-                            .custom_flags(fsutil::o_nofollow())
-                            .open(p)
-                            .and_then(|f| f.set_modified(at));
-                    }
-                    return true;
-                }
                 let old = mtime
                     .and_then(|t| Timestamp::try_from(t).ok())
                     .is_some_and(|t| now.duration_since(t) >= self.limits.keep_age);
@@ -525,6 +532,24 @@ fn open_append(dir: &Path, path: &Path) -> io::Result<File> {
 /// Group and others may at most read the logs (`0750` / `0640`, as created).
 const LOOSE_BITS: u32 = 0o027;
 
+/// The bytes the service's own log files take in `dir` (what its retention can give back), or
+/// 0 for a directory it wouldn't write to: Picket's share of the SSD ([`crate::storage`]).
+pub(crate) fn own_bytes(dir: &Path) -> u64 {
+    if check_dir(dir).is_err() {
+        return 0;
+    }
+    let euid = rustix::process::geteuid().as_raw();
+    let current = [FILE, UNDATED].into_iter().filter_map(|n| {
+        fs::symlink_metadata(dir.join(n))
+            .ok()
+            .filter(|m| m.is_file() && m.uid() == euid)
+    });
+    let rotated = rotated(dir).unwrap_or_default().into_iter().map(|(_, _, m)| m);
+    current
+        .chain(rotated)
+        .fold(0u64, |acc, m| acc.saturating_add(fsutil::allocated_bytes(&m)))
+}
+
 /// `dir` is a real directory owned by the service's user that no one else can write or enter
 /// beyond the group's read access.
 pub(crate) fn check_dir(dir: &Path) -> io::Result<()> {
@@ -566,12 +591,6 @@ fn first_stamp(f: &File) -> Option<Timestamp> {
 
 /// Renames `edge.log` to `edge.log.<n>`, `n` one past the highest there. A listing that fails
 /// fails the rotation, and an existing target is never replaced: either would lose a file.
-/// The mtime that marks a file whose last line was written without a trusted clock: far ahead,
-/// so no age decision deletes it before [`FileLog::prune`] dates it from a trusted `now`.
-fn undated() -> std::time::SystemTime {
-    std::time::UNIX_EPOCH + Duration::from_secs(4_102_444_800) // 2100-01-01T00:00:00Z
-}
-
 fn rotate(dir: &Path, path: &Path) -> io::Result<PathBuf> {
     let next = numbered(dir, false)?
         .last()
@@ -695,7 +714,7 @@ mod tests {
         let mut log = log_with(small());
         let late = ts("2026-12-08T00:00:01Z");
         log.write(dir, b"a", late, false).unwrap();
-        assert_eq!(names(dir), ["edge.log", "edge.log.1"]);
+        assert_eq!(names(dir), ["edge.log", "edge.log.1", "edge.log.undated"]);
         log.write(dir, b"b", late, true).unwrap();
         assert_eq!(names(dir), ["edge.log", "edge.log.1", "edge.log.2"]);
         assert_eq!(
@@ -712,22 +731,35 @@ mod tests {
         // A clock four days behind: lines stamped (and files dated) now, the real time later.
         let behind = Timestamp::now();
         log.write(dir, b"a", behind, false).unwrap();
-        assert_eq!(
-            fs::metadata(dir.join(FILE)).unwrap().modified().unwrap(),
-            undated()
-        );
+        assert!(dir.join(UNDATED).exists());
         let real = behind + SignedDuration::from_hours(96);
         // A restart in between: the mark is on disk. The first synced line rotates the file by
         // its first stamp's age; by the real clock it would look four days old.
         drop(log);
         let mut log = log_with(small());
         log.write(dir, b"b", real, true).unwrap();
-        assert_eq!(names(dir), ["edge.log", "edge.log.1"]);
+        assert_eq!(names(dir), ["edge.log", "edge.log.1"], "dated, the flag gone");
         log.prune(dir, real, true);
         assert_eq!(names(dir), ["edge.log", "edge.log.1"]);
         // A full keep_age from the sync, it goes.
         log.prune(dir, real + SignedDuration::from_hours(73), true);
         assert_eq!(names(dir), ["edge.log"]);
+    }
+
+    #[test]
+    fn writes_nothing_undated_without_the_flag() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let dir = &logs_in(&d);
+        let mut log = log_with(small());
+        let now = Timestamp::now();
+        log.write(dir, b"a", now, true).unwrap();
+        // The flag can't be made: the unsynced line isn't written here.
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o550)).unwrap();
+        let before = fs::read(dir.join(FILE)).unwrap();
+        assert!(log.write(dir, b"b", now, false).is_err());
+        assert_eq!(fs::read(dir.join(FILE)).unwrap(), before);
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o750)).unwrap();
     }
 
     #[test]
@@ -812,6 +844,24 @@ mod tests {
             .write(dir, b"a", now, true)
             .unwrap();
         assert_eq!(names(dir), ["edge.log", "edge.log.4"]);
+    }
+
+    #[test]
+    fn counts_only_its_own_log_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let dir = &logs_in(&d);
+        let mut log = log_with(small());
+        log.write(dir, b"a", Timestamp::now(), true).unwrap();
+        let own = own_bytes(dir);
+        assert!(own > 0);
+        // Files retention would never delete don't count.
+        fs::write(dir.join("other"), vec![b'x'; 64 << 10]).unwrap();
+        fs::create_dir(dir.join("edge.log.7")).unwrap();
+        assert_eq!(own_bytes(dir), own);
+        // Nor anything in a directory the logger refuses.
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(own_bytes(dir), 0);
     }
 
     #[test]

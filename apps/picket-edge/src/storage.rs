@@ -691,13 +691,9 @@ impl Storage {
     /// Recounts Picket's files on the SSD.
     fn recount_ssd(&self) {
         if let Some(s) = &self.ssd {
-            let mut roots = vec![s.bundles_dir(), s.spool_dir(), s.verdicts_dir(), s.marker()];
-            // Only a logs directory the service would write to (and prune) counts as Picket's.
-            let logs = s.logs_dir();
-            if crate::diag_log::check_dir(&logs).is_ok() {
-                roots.push(logs);
-            }
-            let ssd = count_bytes(&roots);
+            let roots = [s.bundles_dir(), s.spool_dir(), s.verdicts_dir(), s.marker()];
+            // Of `logs/`, only the service's own log files count: what its retention can free.
+            let ssd = count_bytes(&roots).saturating_add(crate::diag_log::own_bytes(&s.logs_dir()));
             self.disk.ssd_dir.store(ssd, Relaxed);
         }
     }
