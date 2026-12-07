@@ -91,6 +91,21 @@ interface SystemState {
 }
 
 const states = new WeakMap<DemoState, SystemState>();
+const capListeners = new WeakMap<DemoState, (cap: number) => void>();
+
+/** Registers a callback invoked immediately when `PUT /settings` changes `alerts.evidence_per_alert`. */
+export function onEvidenceCapChange(s: DemoState, fn: (cap: number) => void): void {
+  capListeners.set(s, fn);
+}
+
+/** Effective `alerts.evidence_per_alert` setting for `s` (Core default: 1000, min: 2). */
+export function getEvidencePerAlert(s: DemoState): number {
+  const st = states.get(s);
+  const rawSettings = st ? st.settings : (s.fixtures["/settings"] as { settings?: Rec } | undefined)?.settings;
+  const alerts = rawSettings?.alerts as Rec | undefined;
+  const limit = alerts?.evidence_per_alert;
+  return typeof limit === "number" && Number.isFinite(limit) && limit >= 2 ? Math.floor(limit) : 1000;
+}
 
 function system(s: DemoState): SystemState {
   let st = states.get(s);
@@ -318,6 +333,7 @@ export function withSystem(inner: Inner): Inner {
       const issues = settingsIssues(patch);
       if (issues.length > 0) return refuse(422, "invalid", "the settings were refused", issues);
       applyPatch(st, patch);
+      capListeners.get(s)?.(getEvidencePerAlert(s));
       return settingsView();
     }
 
