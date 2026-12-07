@@ -180,6 +180,23 @@ impl Setup {
             .unwrap()
     }
 
+    /// The outcome and detail of a logged answer's result.
+    async fn result_of(&self, answer_id: &str) -> (String, String) {
+        let id = answer_id.to_string();
+        self.c
+            .state
+            .db
+            .read(move |db| {
+                Ok::<_, anyhow::Error>(db.query_row(
+                    "SELECT outcome, detail FROM dnssec_results WHERE answer_id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .await
+            .unwrap()
+    }
+
     async fn outcome(&self, qname: &str) -> String {
         let r = self.results(qname).await;
         assert_eq!(r.len(), 1, "{qname}: {r:?}");
@@ -2472,4 +2489,487 @@ async fn a_waiting_reschedule_moves_next_at_in_the_queue_view() {
     assert!(again > due && again != first, "{due} → {again} (first {first})");
     queued_until(&mut events, &mut sums, |m| n(m, "waiting") >= 2).await;
     assert_eq!(n(&sums, "waiting"), 2, "{sums:?}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Issue #138: CNAME chains, follow-up on reused results, the root
+
+/// Issue #138 item 76 (core.md §8): ordinary signed answers through CNAMEs, validated through
+/// the audit. Each CNAME is judged at its own owner, the target's data or denial with its own
+/// zone's records: single and multi-hop chains, chains that leave their zone (the target zone's
+/// SOA beside the CNAME), wildcard-expanded CNAMEs, an empty non-terminal, and NSEC type bitmaps
+/// spanning windows 0, 4 and 255. Every signature is valid: the verdicts are the bitmaps' and
+/// proofs'.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signed_answers_through_aliases_are_judged_part_by_part() {
+    let s = Setup::new(None).await;
+    let w = s.world.clone();
+    let at = Timestamp::now() - jiff::SignedDuration::from_mins(5);
+    // (what, qname, qtype, the answer's shape: NXDOMAIN, NODATA or data at the chain's end,
+    // CNAMEs followed, the chain's end, the verdict)
+    let cases: &[(&str, &str, &str, &str, usize, &str, &str)] = &[
+        ("a wildcard CNAME from a parent zone into its child's denial", "a.d.pz.test", "A", "NXDOMAIN", 1, "gone.cz.pz.test", "secure"),
+        ("an NXDOMAIN behind a CNAME", "alias-nx.test", "A", "NXDOMAIN", 1, "gone.test", "secure"),
+        ("a NODATA behind a CNAME", "alias-www.test", "AAAA", "NODATA", 1, "www.test", "secure"),
+        ("data behind a CNAME", "alias-www.test", "A", "data", 1, "www.test", "secure"),
+        ("a denial in an unsigned zone behind a signed CNAME", "alias-unsigned.test", "A", "NXDOMAIN", 1, "gone.unsigned.test", "insecure"),
+        ("a denial in another signed zone (its SOA)", "alias-other.test", "A", "NXDOMAIN", 1, "gone.other.test", "secure"),
+        ("a denial in the CNAME's parent zone", "alias.other.test", "A", "NXDOMAIN", 1, "gone.test", "secure"),
+        ("three CNAMEs across two zones", "hop1.test", "A", "NXDOMAIN", 3, "gone.test", "secure"),
+        ("a wildcard-expanded CNAME to an NXDOMAIN", "a.b.wild.test", "A", "NXDOMAIN", 1, "gone.test", "secure"),
+        // hickory 0.26.4's NSEC check of a wildcard expanded one label below its parent wants an
+        // NSEC covering the wildcard itself, which exists, so the CNAME fails closed (Bogus,
+        // EDE 6), as any such expansion does without a CNAME.
+        ("a wildcard expanded one label down (hickory: fails closed)", "x.wild.test", "A", "NXDOMAIN", 1, "gone.test", "bogus"),
+        ("a CNAME question", "alias-nx.test", "CNAME", "data", 0, "alias-nx.test", "secure"),
+        ("a CNAME question a wildcard answers", "a.b.wild.test", "CNAME", "data", 0, "a.b.wild.test", "secure"),
+        ("an empty non-terminal's NODATA", "ent.test", "A", "NODATA", 0, "ent.test", "secure"),
+        ("an empty non-terminal's NODATA behind a CNAME", "alias-ent.test", "A", "NODATA", 1, "ent.test", "secure"),
+        ("a NODATA whose bitmap spans windows 0, 4 and 255", "bits.test", "AAAA", "NODATA", 0, "bits.test", "secure"),
+        ("a NODATA for a type in no window", "alias-bits.test", "TYPE999", "NODATA", 1, "bits.test", "secure"),
+        ("data of a window 4 type behind a CNAME", "alias-bits.test", "TYPE1234", "data", 1, "bits.test", "secure"),
+        ("data of a window 255 type", "bits.test", "TYPE65280", "data", 0, "bits.test", "secure"),
+    ];
+    let mut lines = Vec::new();
+    let mut ids = Vec::new();
+    for (what, qname, qtype, shape, hops, end, _) in cases {
+        let rtype = picket_core::dnssec::validator::parse_qtype(qtype).unwrap();
+        let wire = w.answer(&name(&format!("{qname}.")), rtype);
+        let m = Message::from_vec(&wire).unwrap();
+        let rcode = picket_wire::types::rcode_mnemonic(u16::from(m.metadata.response_code))
+            .unwrap()
+            .to_string();
+        // The fixture answers as the case says, so each verdict is about that shape: the CNAMEs
+        // (a CNAME question's own CNAME is its answer, not followed), the end's name, and data of
+        // the question's type there or not.
+        let mut owner = name(&format!("{qname}."));
+        let mut followed = 0;
+        while rtype != RecordType::CNAME
+            && let Some(next) = m.answers.iter().find_map(|r| match &r.data {
+                RData::CNAME(c) if r.name == owner => Some(c.0.clone()),
+                _ => None,
+            })
+        {
+            owner = next;
+            followed += 1;
+        }
+        assert_eq!((followed, owner.clone()), (*hops, name(&format!("{end}."))), "{what}: {m:?}");
+        let data = m.answers.iter().any(|r| r.record_type() == rtype && r.name == owner);
+        let got = match (rcode.as_str(), data) {
+            ("NXDOMAIN", false) => "NXDOMAIN",
+            ("NOERROR", false) => "NODATA",
+            ("NOERROR", true) => "data",
+            _ => "unexpected",
+        };
+        assert_eq!(got, *shape, "{what}: {m:?}");
+        let (a, id) = s.answer(&wire);
+        assert!(!ids.contains(&id), "{what}: each case is its own answer");
+        lines.push(a);
+        lines.push(s.q(qname, qtype, &rcode, "allow", Some((&id, at)), &[], json!({})));
+        ids.push(id);
+    }
+    s.post(lines).await;
+    s.run().await;
+    let mut seen = Vec::new();
+    let mut wrong = 0;
+    for ((what, _, _, _, _, _, want), id) in cases.iter().zip(&ids) {
+        let (got, detail) = s.result_of(id).await;
+        if got != *want {
+            wrong += 1;
+        }
+        seen.push(format!("{what}: {got} (want {want}) {detail}"));
+    }
+    assert_eq!(wrong, 0, "verdicts:\n{}", seen.join("\n"));
+}
+
+/// Issue #138 item 76: a denial behind a signed CNAME is judged by its own proof. With its
+/// NSEC records taken out, their signatures taken out, the whole authority section taken out,
+/// or an NSEC that claims the type exists, it is never Secure (each was Secure before: hickory
+/// checked the target's NSEC records against the question's name, and the verdict ignored the
+/// authority section beside answers).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tampered_denials_behind_a_cname_are_never_secure() {
+    use hickory_proto::dnssec::rdata::{DNSSECRData, NSEC};
+    let s = Setup::new(None).await;
+    let w = s.world.clone();
+    let at = Timestamp::now() - jiff::SignedDuration::from_mins(5);
+    let nx = || w.answer_message(&name("alias-nx.test."), RecordType::A);
+    let is_nsec = |r: &Record| match &r.data {
+        RData::DNSSEC(DNSSECRData::RRSIG(g)) => g.input().type_covered == RecordType::NSEC,
+        _ => r.record_type() == RecordType::NSEC,
+    };
+    let mut no_nsec = nx();
+    no_nsec.authorities.retain(|r| !is_nsec(r));
+    let mut unsigned_nsec = nx();
+    unsigned_nsec
+        .authorities
+        .retain(|r| r.record_type() != RecordType::RRSIG);
+    let mut no_authority = nx();
+    no_authority.authorities.clear();
+    let mut claims_type = w.answer_message(&name("alias-www.test."), RecordType::AAAA);
+    for r in claims_type.authorities.iter_mut() {
+        if let RData::DNSSEC(DNSSECRData::NSEC(n)) = &r.data {
+            let mut types: Vec<RecordType> = n.type_bit_maps().collect();
+            types.push(RecordType::AAAA);
+            r.data = RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(n.next_domain_name().clone(), types)));
+        }
+    }
+    let cases = [
+        ("NSEC records taken out", "alias-nx.test", "A", no_nsec),
+        ("NSEC signatures taken out", "alias-nx.test", "A", unsigned_nsec),
+        ("the authority section taken out", "alias-nx.test", "A", no_authority),
+        ("an NSEC that claims the type", "alias-www.test", "AAAA", claims_type),
+    ];
+    let mut lines = Vec::new();
+    let mut ids = Vec::new();
+    for (_, qname, qtype, m) in &cases {
+        let rcode = picket_wire::types::rcode_mnemonic(u16::from(m.metadata.response_code)).unwrap();
+        let (a, id) = s.answer(&m.to_vec().unwrap());
+        lines.push(a);
+        lines.push(s.q(qname, qtype, rcode, "allow", Some((&id, at)), &[], json!({})));
+        ids.push(id);
+    }
+    s.post(lines).await;
+    s.run().await;
+    for ((what, ..), id) in cases.iter().zip(&ids) {
+        let (got, detail) = s.result_of(id).await;
+        assert_eq!(got, "bogus", "{what}: {detail}");
+    }
+}
+
+/// Issue #138 item 76: core's own query takes the same path, every part checked as of when the
+/// answer came.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fallback_answers_through_aliases_are_judged_part_by_part() {
+    let s = Setup::new(None).await;
+    let mut lines = Vec::new();
+    for qname in ["alias-nx.test", "alias-unsigned.test", "a.b.wild.test"] {
+        lines.push(s.q(qname, "A", "NXDOMAIN", "allow", None, &[], json!({"truncated": true})));
+    }
+    s.post(lines).await;
+    s.run().await;
+    for (qname, want) in [
+        ("alias-nx.test", "secure"),
+        ("alias-unsigned.test", "insecure"),
+        ("a.b.wild.test", "secure"),
+    ] {
+        let r = s.results(qname).await;
+        assert_eq!(r.len(), 1, "{qname}: {r:?}");
+        assert_eq!(r[0].0, want, "{qname}: {r:?}");
+        assert_eq!(r[0].1["kind"], json!("fallback"), "{qname}: {r:?}");
+        assert_eq!(s.world.asked(&format!("{qname}."), "A"), 1, "{qname}: one query");
+    }
+}
+
+/// Issue #138 item 76: an aliased denial is judged as of its receive time, like any logged
+/// answer: `alias.past.test.`'s data signatures (its CNAME and its target's NSEC) expired an
+/// hour ago. Received before that it is Secure, and another receive time inside the same
+/// signature window reuses the verdict; received after, its signatures had expired (EDE 7).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aliased_denials_are_judged_as_of_their_receive_time() {
+    let s = Setup::new(None).await;
+    let wire = s.world.answer(&name("alias.past.test."), RecordType::A);
+    let (a, id) = s.answer(&wire);
+    let ago = |mins: i64| Timestamp::now() - jiff::SignedDuration::from_mins(mins);
+    let q = |at: Timestamp| s.q("alias.past.test", "A", "NXDOMAIN", "allow", Some((&id, at)), &[], json!({}));
+    s.post(vec![a, q(ago(120))]).await;
+    s.run().await;
+    s.post(vec![q(ago(118))]).await;
+    s.run().await;
+    s.post(vec![q(ago(1))]).await;
+    s.run().await;
+    let r = s.results("alias.past.test").await;
+    assert_eq!(r.len(), 3, "{r:?}");
+    assert_eq!(r[0].0, "secure", "{r:?}");
+    assert_eq!(r[1].0, "secure", "{r:?}");
+    assert_eq!(r[1].1["reused"], json!(true), "the same signature window: {r:?}");
+    assert_eq!(r[2].0, "bogus", "{r:?}");
+    assert_eq!(r[2].1["ede"], json!(7), "Signature Expired: {r:?}");
+}
+
+/// Issue #138 item 76: the verdict's details are those of the part that decided it.
+/// `alias-past.test.` (in `test.`, signed throughout) CNAMEs to `gone.past.test.`, whose data
+/// signatures expired an hour ago: received after that it is Bogus for the target's expired
+/// denial (EDE 7, `past.test`), not for the CNAME.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_deciding_part_names_the_failure() {
+    let s = Setup::new(None).await;
+    let wire = s.world.answer(&name("alias-past.test."), RecordType::A);
+    let (a, id) = s.answer(&wire);
+    let ago = |mins: i64| Timestamp::now() - jiff::SignedDuration::from_mins(mins);
+    let q = |at: Timestamp| s.q("alias-past.test", "A", "NXDOMAIN", "allow", Some((&id, at)), &[], json!({}));
+    s.post(vec![a, q(ago(120)), q(ago(1))]).await;
+    s.run().await;
+    let r = s.results("alias-past.test").await;
+    assert_eq!(r.len(), 2, "{r:?}");
+    let by = |o: &str| r.iter().find(|(x, _)| x == o).unwrap_or_else(|| panic!("{r:?}"));
+    assert_eq!(by("secure").1["ede"], json!(null), "before the expiry: {r:?}");
+    let bogus = &by("bogus").1;
+    assert_eq!(bogus["ede"], json!(7), "Signature Expired, from the target's denial: {r:?}");
+    assert_eq!(bogus["zone"], json!("past.test"), "{r:?}");
+}
+
+/// Issue #138 item 76: an EDE's timing comes from the deciding part's signatures only.
+/// `x.wp.test.` is a wildcard expanded one label below its parent (hickory 0.26.4 can't prove
+/// it: Bogus, EDE 6) to `gone.past.test.`, whose data signatures expired an hour ago. The
+/// wildcard decides either way; the target's expired signatures never turn its EDE into 7.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ede_is_timed_by_the_deciding_parts_signatures() {
+    let s = Setup::new(None).await;
+    let wire = s.world.answer(&name("x.wp.test."), RecordType::A);
+    let (a, id) = s.answer(&wire);
+    let ago = |mins: i64| Timestamp::now() - jiff::SignedDuration::from_mins(mins);
+    let q = |at: Timestamp| s.q("x.wp.test", "A", "NXDOMAIN", "allow", Some((&id, at)), &[], json!({}));
+    s.post(vec![a, q(ago(120)), q(ago(1))]).await;
+    s.run().await;
+    let r = s.results("x.wp.test").await;
+    assert_eq!(r.len(), 2, "{r:?}");
+    for (outcome, detail) in &r {
+        assert_eq!(outcome, "bogus", "{r:?}");
+        assert_eq!(detail["ede"], json!(6), "the wildcard's own EDE: {r:?}");
+        assert_ne!(detail["zone"], json!("past.test"), "{r:?}");
+    }
+}
+
+/// Issue #138 item 76: through a wildcard CNAME from `pz.test.` into a denial in its signed
+/// child `cz.pz.test.`, the parent's NSEC at the delegation point (the wildcard's proof) and the
+/// child's apex NSEC (the denial's) share owner and type; each part keeps its own zone's, in
+/// either order of the authority section: Secure both ways.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nsec_records_at_a_delegation_stay_with_their_zones() {
+    let s = Setup::new(None).await;
+    let at = Timestamp::now() - jiff::SignedDuration::from_mins(5);
+    let m = s.world.answer_message(&name("a.d.pz.test."), RecordType::A);
+    let parent_first = m.authorities.first().map(|r| match &r.data {
+        RData::DNSSEC(hickory_proto::dnssec::rdata::DNSSECRData::NSEC(_)) => r.name == name("cz.pz.test."),
+        _ => false,
+    });
+    assert_eq!(parent_first, Some(true), "the parent's NSEC comes first: {m:?}");
+    let mut reversed = m.clone();
+    reversed.authorities.reverse();
+    let mut lines = Vec::new();
+    let mut ids = Vec::new();
+    for m in [&m, &reversed] {
+        let (a, id) = s.answer(&m.to_vec().unwrap());
+        lines.push(a);
+        lines.push(s.q("a.d.pz.test", "A", "NXDOMAIN", "allow", Some((&id, at)), &[], json!({})));
+        ids.push(id);
+    }
+    s.post(lines).await;
+    s.run().await;
+    for id in &ids {
+        assert_eq!(s.result_of(id).await.0, "secure");
+    }
+}
+
+/// Issue #138 item 95: an inconclusive fallback or SERVFAIL result isn't reused within the
+/// dedupe window. A SERVFAIL item is never retried, so the next record checks the name again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_indeterminate_servfail_result_is_checked_again() {
+    let s = Setup::new(None).await;
+    s.world
+        .servfail
+        .lock()
+        .unwrap()
+        .insert("www.expired.test.".into());
+    let servfail = || s.q("www.expired.test", "A", "SERVFAIL", "servfail", None, &[], json!({}));
+    s.post(vec![servfail()]).await;
+    s.run().await;
+    assert_eq!(s.results("www.expired.test").await[0].0, "indeterminate");
+    // The core resolver's SERVFAIL was transient; the name is checked again for the next record.
+    s.world.servfail.lock().unwrap().clear();
+    s.post(vec![servfail()]).await;
+    s.run().await;
+    let r = s.results("www.expired.test").await;
+    assert_eq!(r.len(), 2, "{r:?}");
+    assert_eq!(r[1].0, "bogus", "{r:?}");
+    assert_eq!(s.world.asked("www.expired.test.", "A"), 2);
+    // A conclusive result is reused within the window (equivalent work).
+    s.post(vec![servfail()]).await;
+    s.run().await;
+    assert_eq!(s.results("www.expired.test").await.len(), 2);
+    assert_eq!(s.world.asked("www.expired.test.", "A"), 2);
+}
+
+/// Issue #138 item 95: a record that takes a known Insecure result is still offered to the
+/// negative cross-check. A SERVFAIL record that takes the Insecure result of a NOERROR answer's
+/// fallback query is cross-checked; the cross-check's own window still checks the name once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_negative_record_taking_an_insecure_result_is_cross_checked() {
+    let (s, f) = crosscheck_setup(true).await;
+    f.answers.lock().unwrap().insert(
+        "www.unsigned.test".into(),
+        (0, vec![Ipv4Addr::new(192, 0, 2, 77)], None, None),
+    );
+    let noerror = s.q("www.unsigned.test", "A", "NOERROR", "allow", None, &["192.0.2.2"], json!({"truncated": true}));
+    let servfail = || s.q("www.unsigned.test", "A", "SERVFAIL", "servfail", None, &[], json!({}));
+    s.post(vec![noerror]).await;
+    run_all(&s).await;
+    assert_eq!(s.outcome("www.unsigned.test").await, "insecure");
+    assert!(f.asked.lock().unwrap().is_empty(), "NOERROR with data isn't a negative candidate");
+    s.post(vec![servfail()]).await;
+    run_all(&s).await;
+    assert_eq!(s.results("www.unsigned.test").await.len(), 1, "the result is reused");
+    assert_eq!(f.asked.lock().unwrap().as_slice(), ["www.unsigned.test"]);
+    assert_eq!(
+        s.metric("crosscheck", &[("check", "negative"), ("result", "disagree")])
+            .await,
+        1.0
+    );
+    // Once per cross-check window.
+    s.post(vec![servfail()]).await;
+    run_all(&s).await;
+    assert_eq!(f.asked.lock().unwrap().len(), 1);
+}
+
+/// The world as core's chain resolver, which signals when `name` is asked and waits for the
+/// test before it answers (a record can join the item while its check runs).
+struct Pausing {
+    world: ZoneResolver,
+    name: hickory_proto::rr::Name,
+    asked: tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>,
+}
+
+#[async_trait::async_trait]
+impl picket_core::dnssec::validator::ChainResolver for Pausing {
+    async fn query(
+        &self,
+        qname: &hickory_proto::rr::Name,
+        qtype: RecordType,
+    ) -> Result<Vec<u8>, picket_core::dnssec::validator::ResolveError> {
+        if *qname == self.name {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            if self.asked.send(tx).is_ok() {
+                rx.await.ok();
+            }
+        }
+        self.world.query(qname, qtype).await
+    }
+}
+
+/// Issue #138 item 95: a SERVFAIL item is never retried, but a fallback record that joins it
+/// while its check runs keeps its retries: the item is a fallback item when its verdict is
+/// applied, and the joining record is counted with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fallback_record_joining_a_servfail_item_keeps_its_retries() {
+    let s = Setup::new(None).await;
+    s.world.servfail.lock().unwrap().insert("www.test.".into());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    s.c.state.dnssec.set_resolver(Arc::new(Pausing {
+        world: ZoneResolver(s.world.clone()),
+        name: name("www.test."),
+        asked: tx,
+    }));
+    s.post(vec![s.q("www.test", "A", "SERVFAIL", "servfail", None, &[], json!({}))])
+        .await;
+    picket_core::logs::analysis::drain(&s.c.state).await.unwrap();
+    let st = s.c.state.clone();
+    let checking = tokio::spawn(async move { picket_core::dnssec::drain(&st).await.unwrap() });
+    // The check is asking: a fallback record for the name joins now.
+    let resume = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    s.post(vec![s.q("www.test", "A", "NOERROR", "allow", None, &["192.0.2.1"], json!({"truncated": true}))])
+        .await;
+    picket_core::logs::analysis::drain(&s.c.state).await.unwrap();
+    resume.send(()).unwrap();
+    checking.await.unwrap();
+    // The core resolver's SERVFAIL is retried, as a fallback item's would be.
+    assert!(s.results("www.test").await.is_empty());
+    let (kind, attempts, n): (String, i64, i64) = s
+        .c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT kind, attempts, json_extract(context_json, '$.n') FROM dnssec_queue WHERE qname = 'www.test'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!((kind.as_str(), attempts, n), ("fallback", 1, 2));
+}
+
+/// Issue #138 item 96: the root, as log text spells it (`""`), is validated like any name, not
+/// left Indeterminate as a name that can't be queried; a record that spells it `.` shares its
+/// check and result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn root_queries_are_validated() {
+    let s = Setup::new(None).await;
+    let wire = s.world.answer(&hickory_proto::rr::Name::root(), RecordType::NS);
+    let at = Timestamp::now();
+    s.post(s.logged("", "NS", wire, at)).await;
+    let fallback = |qname: &str| s.q(qname, "SOA", "NOERROR", "allow", None, &[], json!({"truncated": true}));
+    s.post(vec![fallback(""), fallback(".")]).await;
+    s.run().await;
+    let r = s.results("").await;
+    assert_eq!(r.len(), 2, "{r:?}");
+    for (outcome, detail) in &r {
+        assert_eq!(outcome, "secure", "{r:?}");
+        assert_eq!(detail["attempts"], json!(0), "{r:?}");
+    }
+    assert!(s.results(".").await.is_empty());
+    assert_eq!(s.world.asked(".", "SOA"), 1, "one fallback query for both spellings");
+    // The result is reused for either spelling.
+    s.post(vec![fallback(".")]).await;
+    s.run().await;
+    assert_eq!(s.results("").await.len(), 2);
+    assert_eq!(s.world.asked(".", "SOA"), 1);
+}
+
+/// Issue #138 item 96: the cross-check asks about the root like any name and judges the answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_root_is_cross_checked() {
+    use picket_core::dnssec::crosscheck;
+    let (s, f) = crosscheck_setup(true).await;
+    f.answers
+        .lock()
+        .unwrap()
+        .insert(String::new(), (0, vec![Ipv4Addr::new(192, 0, 2, 77)], None, None));
+    let edge = s.edge.id.clone();
+    s.c.state
+        .db
+        .write(move |c| {
+            let tx = c.transaction()?;
+            let mut sizes = crosscheck::Sizes::load(&tx)?;
+            let now = picket_api::time::format_micros(&Timestamp::now());
+            let rec = picket_core::dnssec::queue::RecRef {
+                edge,
+                boot: BOOT.into(),
+                seq: 1,
+                client: "tablet".into(),
+                group: Some("cloudflare".into()),
+                answered: Some(picket_core::config::shared::Identity::logged(
+                    "cf-dot-1",
+                    "1.1.1.1".parse().unwrap(),
+                    Some("one.one.one.one"),
+                    Some("cloudflare"),
+                )),
+                ..Default::default()
+            };
+            let flag = crosscheck::Flag {
+                check: crosscheck::Check::Negative,
+                qname: "",
+                qtype: "A",
+                rcode: "NXDOMAIN",
+                addrs: vec![],
+                rec,
+                carried: None,
+            };
+            crosscheck::admit_in(&tx, &flag, &now, Some(""), &mut sizes)?;
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    crosscheck::drain(&s.c.state).await.unwrap();
+    assert_eq!(f.asked.lock().unwrap().as_slice(), [""]);
+    assert_eq!(
+        s.metric("crosscheck", &[("check", "negative"), ("result", "disagree")])
+            .await,
+        1.0
+    );
 }
