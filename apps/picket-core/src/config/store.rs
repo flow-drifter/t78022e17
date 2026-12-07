@@ -92,6 +92,46 @@ pub fn load_kind(conn: &Connection, kind: EntityKind) -> Result<Model> {
     load_parts(conn, Some(kind))
 }
 
+/// One feed's definition as [`load_selected`] resolves it (its live defaults, `feed_live`), read
+/// by its id alone: for a caller that needs only that feed (a write of a manual feed's file).
+pub fn load_feed(conn: &Connection, id: &str) -> Result<Option<FeedDef>> {
+    let f = conn
+        .query_row(
+            &format!("SELECT {FEED_COLUMNS} FROM feeds WHERE id = ?1"),
+            [id],
+            feed_row,
+        )
+        .optional()?;
+    Ok(f.map(super::feed_live::refreshed_feed))
+}
+
+/// The `feeds` columns [`feed_row`] reads.
+const FEED_COLUMNS: &str = "id, name, category, enabled, provider_id, file, format, format_options_json,
+    modes_json, rule_policy_json, update_gates_json, safety_check_against_json, intent_json";
+
+/// A feed as its `feeds` row stores it ([`FEED_COLUMNS`]), before its live defaults.
+fn feed_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<FeedDef> {
+    let id: String = r.get(0)?;
+    Ok(FeedDef {
+        system: system::is_system(EntityKind::Feed, &id),
+        id,
+        name: r.get(1)?,
+        category: parse_enum(&r.get::<_, String>(2)?),
+        enabled: r.get::<_, i64>(3)? != 0,
+        provider: r.get(4)?,
+        file: r.get(5)?,
+        format: parse_enum(&r.get::<_, String>(6)?),
+        format_options: json("feed format_options", r.get(7)?),
+        modes: json("feed modes", r.get(8)?),
+        rule_policy: json("feed rule_policy", r.get(9)?),
+        update_gates: json("feed update_gates", r.get(10)?),
+        safety_check_against: r
+            .get::<_, Option<String>>(11)?
+            .and_then(|s| serde_json::from_str(&s).ok()),
+        stored: intent_json(r.get(12)?),
+    })
+}
+
 pub fn load_selected(
     conn: &Connection,
     only: Option<EntityKind>,
@@ -486,31 +526,8 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
     }
 
     if want(EntityKind::Feed) {
-        let mut st = conn.prepare(
-            "SELECT id, name, category, enabled, provider_id, file, format, format_options_json,
-                    modes_json, rule_policy_json, update_gates_json, safety_check_against_json, intent_json FROM feeds",
-        )?;
-        let rows = st.query_map([], |r| {
-            let id: String = r.get(0)?;
-            Ok(FeedDef {
-                system: system::is_system(EntityKind::Feed, &id),
-                id,
-                name: r.get(1)?,
-                category: parse_enum(&r.get::<_, String>(2)?),
-                enabled: r.get::<_, i64>(3)? != 0,
-                provider: r.get(4)?,
-                file: r.get(5)?,
-                format: parse_enum(&r.get::<_, String>(6)?),
-                format_options: json("feed format_options", r.get(7)?),
-                modes: json("feed modes", r.get(8)?),
-                rule_policy: json("feed rule_policy", r.get(9)?),
-                update_gates: json("feed update_gates", r.get(10)?),
-                safety_check_against: r
-                    .get::<_, Option<String>>(11)?
-                    .and_then(|s| serde_json::from_str(&s).ok()),
-                stored: intent_json(r.get(12)?),
-            })
-        })?;
+        let mut st = conn.prepare(&format!("SELECT {FEED_COLUMNS} FROM feeds"))?;
+        let rows = st.query_map([], feed_row)?;
         for f in rows {
             let f = f?;
             m.feeds.insert(f.id.clone(), f);
