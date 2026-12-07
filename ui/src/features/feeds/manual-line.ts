@@ -284,7 +284,7 @@ export function setEditorBase(l: Line, owner: symbol, base: { version: string | 
 /** Clears the displayed base only if `owner` is still the active mounted editor on `l`. */
 export function clearEditorBase(l: Line, owner: symbol): void {
   const slot = recoverySlots.get(l);
-  if (!slot || slot.editorOwner !== owner) return;
+  if (slot?.editorOwner !== owner) return;
   slot.editorOwner = null;
   slot.editorBase = null;
   notifyDisplayed(slot);

@@ -174,6 +174,26 @@ function importDoneMessage(manual: boolean, repaired: boolean, changed: boolean,
   return enabled ? "Imported: the update's result follows." : "Imported. No update follows while the feed is off.";
 }
 
+function refreshUnmountedManualFile(
+  qc: ReturnType<typeof useQueryClient>,
+  id: string,
+  hadRecovery: boolean,
+  hadError: boolean,
+  changed: boolean,
+): void {
+  if (hadRecovery) {
+    void qc.resetQueries({ queryKey: qk.manualFile(id), exact: true });
+    return;
+  }
+  if (changed) {
+    void qc.invalidateQueries({ queryKey: qk.manualFile(id), refetchType: hadError ? "active" : "none" });
+    return;
+  }
+  if (hadError) {
+    void qc.invalidateQueries({ queryKey: qk.manualFile(id), refetchType: "active" });
+  }
+}
+
 function reconcileManualImport(qc: ReturnType<typeof useQueryClient>, id: string, line: Line, r: Imported): { result: Imported; repaired: boolean } {
   const state = qc.getQueryState<FeedFile | null>(qk.manualFile(id));
   const hadRecovery = getRecoveryBase(line) !== null || hasAnyPinnedRecovery(id) || (state?.data == null && !!state?.error);
@@ -182,11 +202,7 @@ function reconcileManualImport(qc: ReturnType<typeof useQueryClient>, id: string
   if (r.version) {
     const { handledByMounted } = notifyFeedRepaired(id, line, { version: r.version, savedAt: r.saved_at ?? null, changed: r.changed });
     if (r.changed) recordSave(line, { version: r.version, at: r.saved_at ?? null, content: null });
-    if (!handledByMounted) {
-      if (hadRecovery) void qc.resetQueries({ queryKey: qk.manualFile(id), exact: true });
-      else if (r.changed) void qc.invalidateQueries({ queryKey: qk.manualFile(id), refetchType: hadError ? "active" : "none" });
-      else if (hadError) void qc.invalidateQueries({ queryKey: qk.manualFile(id), refetchType: "active" });
-    }
+    if (!handledByMounted) refreshUnmountedManualFile(qc, id, hadRecovery, hadError, r.changed);
   }
   return { result: r, repaired: hadError && !r.changed };
 }

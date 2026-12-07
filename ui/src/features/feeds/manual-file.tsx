@@ -537,7 +537,7 @@ function ManualFileRecovery({
                 if (e.target.checked) setSaid(null);
               }}
             />
-            Replace with an empty file
+            <span>Replace with an empty file</span>
           </label>
         )}
         <output data-slot="editor-note" data-tone={said?.tone} className={said?.tone === "failed" ? "mt-2 block text-small text-critical-foreground" : "mt-2 block text-small text-muted-foreground"}>
