@@ -263,7 +263,10 @@ impl Db {
     }
 
     /// Queues a writer job and returns its reply separately from queue admission.
-    pub(crate) async fn enqueue_write<T, E, F>(&self, f: F) -> Result<impl Future<Output = Result<T, E>>, E>
+    pub(crate) async fn enqueue_write<T, E, F>(
+        &self,
+        f: F,
+    ) -> Result<impl Future<Output = Result<T, E>> + use<T, E, F>, E>
     where
         F: FnOnce(&mut Connection) -> Result<T, E> + Send + 'static,
         T: Send + 'static,
@@ -287,7 +290,7 @@ impl Db {
         &self,
         timer: Option<Arc<WriteTimer>>,
         f: F,
-    ) -> Result<impl Future<Output = Result<T, E>>, E>
+    ) -> Result<impl Future<Output = Result<T, E>> + use<T, E, F>, E>
     where
         F: FnOnce(&mut Connection) -> Result<T, E> + Send + 'static,
         T: Send + 'static,

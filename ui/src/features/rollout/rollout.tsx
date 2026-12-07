@@ -120,10 +120,14 @@ function sameConfigEpoch(follow: Follow, status: EdgeStatusView): boolean {
 }
 
 function targetConfigRelation(follow: Follow, targetConfig: string, item: RolloutItem, status: EdgeStatusView): "exact" | "superseded" | "waiting" {
+  const sameEpoch = sameConfigEpoch(follow, status);
+  const targetGen = follow.effects?.config_generation;
+  const publishedGen = status.config_generation;
+  if (sameEpoch && typeof targetGen === "number" && typeof publishedGen === "number" && publishedGen < targetGen) {
+    return "waiting";
+  }
   if (item.published === targetConfig) return "exact";
-  if (sameConfigEpoch(follow, status)) {
-    const targetGen = follow.effects?.config_generation;
-    const publishedGen = status.config_generation;
+  if (sameEpoch) {
     const newerGen = typeof targetGen === "number" && typeof publishedGen === "number" && publishedGen >= targetGen;
     return newerGen ? "superseded" : "waiting";
   }
@@ -153,17 +157,16 @@ function configRelation(follow: Follow | null | undefined, edge: string, item: R
   return Number.isFinite(at) && at >= follow.since - 2_000 ? "exact" : "waiting";
 }
 
-/** Core's hold reason for `edge` when evaluated at or after `follow`'s configuration generation. */
+/** Core's hold reason for `edge` when positively tied to `follow`'s epoch and generation. */
 function heldForFollow(follow: Follow | null | undefined, status: EdgeStatusView) {
   if (!follow || !status.config_held) return null;
-  if (sameConfigEpoch(follow, status)) {
-    const targetGen = follow.effects?.config_generation;
-    const heldGen = status.config_held_generation;
-    if (typeof targetGen === "number" && typeof heldGen === "number" && heldGen < targetGen) {
-      return null;
-    }
-  }
-  return status.config_held;
+  const followEpoch = follow.effects?.config_epoch ?? null;
+  const statusEpoch = status.config_epoch ?? null;
+  if (followEpoch !== statusEpoch) return null;
+  const targetGen = follow.effects?.config_generation;
+  const heldGen = status.config_held_generation;
+  if (typeof targetGen !== "number" || typeof heldGen !== "number") return null;
+  return heldGen >= targetGen ? status.config_held : null;
 }
 
 function waitingConfigReason(follow: Follow, late: boolean): string {
@@ -225,9 +228,9 @@ export function configRollout(s: EdgeStatuses, follow?: Follow | null, late = fa
   return (s.edges ?? []).map((e) => edgeConfigRollout(e, s, follow, late));
 }
 
-/** Nothing more will happen soon: every edge applied, or the only ones left are offline. */
+/** Nothing more will happen soon: every edge applied, terminal edge failure, or offline. Recoverable Core holds stay unsettled so polling can confirm recovery. */
 export function rolloutSettled(list: EdgeRollout[]): boolean {
-  return list.length > 0 && list.every((e) => e.state === "applied" || e.state === "failed" || (e.state === "pending" && e.offline === true));
+  return list.length > 0 && list.every((e) => e.state === "applied" || (e.state === "failed" && !e.held) || (e.state === "pending" && e.offline === true));
 }
 
 /**

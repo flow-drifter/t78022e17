@@ -983,14 +983,24 @@ describe("adding feeds to a bundle", () => {
         attempt: 2,
         attempt_definition_hash: "def-2",
       });
-      holdPostEnd = true;
-      act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 700, outcome: "ok" })));
-      await waitFor(() => expect(postEndStarted).toBe(true), T);
-      expect(within(chain()).getByText("Built").closest("li")).not.toHaveAttribute("data-state", "done");
+      // Block follow-poll intervals while verifying the scheduler `end/ok` event itself triggers the refetch.
+      const realSetInterval = window.setInterval.bind(window);
+      const intervalSpy = vi.spyOn(window, "setInterval").mockImplementation(((fn: TimerHandler, ms?: number, ...args: unknown[]) => {
+        if (ms === FOLLOW_POLL_MS) return 0 as unknown as number;
+        return realSetInterval(fn, ms, ...args);
+      }) as typeof window.setInterval);
+      try {
+        holdPostEnd = true;
+        act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 700, outcome: "ok" })));
+        await waitFor(() => expect(postEndStarted).toBe(true), { timeout: 2_000 });
+        expect(within(chain()).getByText("Built").closest("li")).not.toHaveAttribute("data-state", "done");
 
-      await act(async () => releasePostEnd());
-      await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "failed"), T);
-      expect(screen.getByText("budget exceeded")).toBeInTheDocument();
+        await act(async () => releasePostEnd());
+        await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "failed"), T);
+        expect(screen.getByText("budget exceeded")).toBeInTheDocument();
+      } finally {
+        intervalSpy.mockRestore();
+      }
     } finally {
       vi.stubGlobal("fetch", env.fetchMock);
     }
@@ -1419,8 +1429,9 @@ describe("adding feeds to a bundle", () => {
     expect(await screen.findByText("unattributed error", undefined, T)).toBeInTheDocument();
     expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting");
 
-    // 2. Fresh success commits `def-2`: Built settles to `done`, and a late WS `end`/`failed`
-    //    must NOT override that fresh success back to `failed`.
+    // 2. Fresh success commits `def-2`: render `Built` as `done` first, then hold the next status
+    //    read while emitting a late WS `end`/`failed` and verify `Built` stays `done` both while
+    //    the read is pending and after it completes.
     env.setStatus({
       building: false,
       status: "ok",
@@ -1433,8 +1444,31 @@ describe("adding feeds to a bundle", () => {
       attempt_definition_hash: "def-2",
       attempt_saved_definition_hash: "def-2",
     });
-    await emitBuildEndAndWaitRead(env.statusReads, { ms: 500, outcome: "failed" });
+    await emitBuildEndAndWaitRead(env.statusReads, { ms: 450, outcome: "ok" });
     await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
+
+    let holdLateStatus = true;
+    let lateStatusStarted = false;
+    let releaseLateStatus!: () => void;
+    const lateStatusGate = new Promise<void>((r) => (releaseLateStatus = r));
+    vi.stubGlobal("fetch", async (req: Request) => {
+      if (holdLateStatus && req.method === "GET" && new URL(req.url).pathname.endsWith("/bundles/b-ads/status")) {
+        holdLateStatus = false;
+        lateStatusStarted = true;
+        await lateStatusGate;
+      }
+      return env.fetchMock(req);
+    });
+    try {
+      act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 500, outcome: "failed" })));
+      await waitFor(() => expect(lateStatusStarted).toBe(true), T);
+      expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done");
+      await act(async () => releaseLateStatus());
+      await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
+    } finally {
+      releaseLateStatus();
+      vi.stubGlobal("fetch", env.fetchMock);
+    }
   });
 
   it("uses durable build_revisions to block old failures and old successes of reusable cold-tier definitions when the first status read is delayed or baseline is stale", async () => {
@@ -1582,6 +1616,49 @@ describe("adding feeds to a bundle", () => {
     const preserved = checkCausal(laterTabFailed);
     expect(preserved).toEqual({ waiting: false, done: true });
     expect(builtStage(coldBundle, laterTabFailed, preserved)).toMatchObject({ id: "built", state: "done" });
+
+    // A held ok build whose saved definition (`attempt_saved_definition_hash`) differs from the
+    // follow target must NOT settle even if `built_config_seq >= 4` and effective hash matches.
+    expect(
+      checkCausal({
+        ...oldSuccessSameHash,
+        status: "ok",
+        attempt: 6,
+        attempt_config_seq: 5,
+        built_config_seq: 4,
+        built_definition_hash: "H_cold",
+        attempt_definition_hash: "H_cold",
+        attempt_saved_definition_hash: "H_different_saved",
+      }),
+    ).toEqual({ waiting: true });
+
+    // Once rev 4 is already satisfied, a subsequent Build now running (`d.building: true` / active
+    // build progress) must keep the saved rollout's Built stage `done` instead of demoting it.
+    const buildingAgain: BundleDetail = {
+      ...oldSuccessSameHash,
+      status: "ok",
+      building: true,
+      attempt: 5,
+      attempt_config_seq: 4,
+      built_config_seq: 4,
+    };
+    const duringBuildNow = followBuildState({
+      id: "b-ads",
+      bundle: coldBundle,
+      d: buildingAgain,
+      follow: causalFollow,
+      baseline: null,
+      fromPreSave: false,
+      sawBuilding: true,
+      buildingSeenAt: 1,
+      report: undefined,
+      build: {
+        ask: { at: Date.now() + 1_000, answered: 1, requestId: `${inc}:9` },
+        progress: { state: "running" },
+      },
+    });
+    expect(duringBuildNow).toEqual({ waiting: false, done: true });
+    expect(builtStage(coldBundle, buildingAgain, duringBuildNow)).toMatchObject({ id: "built", state: "done" });
 
     // Routed Settings flow (1): delayed first `GET /bundles/b-ads/status` + resaving previously
     // FAILED cold-tier definition (`attempt: 3`, same hash `H_cold`, `attempt_config_seq: 2 < 4`),
@@ -2652,6 +2729,7 @@ describe("adding feeds to a bundle", () => {
   it("does not count a Core-held edge configuration as Published on an edge-only bundle save", async () => {
     const base = mockApi().fixtures;
     const baseStatus = base["/bundles/block-common/status"] as Record<string, unknown>;
+    let isHeld = true;
     const bundleDef = {
       id: "b-ads",
       name: "Ads",
@@ -2689,27 +2767,189 @@ describe("adding feeds to a bundle", () => {
       {
         method: "GET",
         path: "/edges/edge-1/status",
+        body: () =>
+          isHeld
+            ? {
+                edge: "edge-1",
+                name: "edge-1",
+                online: true,
+                last_seen: "2026-11-23T10:15:06Z",
+                config_epoch: "epoch-1",
+                config_generation: 9,
+                config_held: { reason: "over_budget", message: "Bundle b-ads doesn't fit the edge's memory budgets." },
+                config_held_generation: 10,
+                activation: null,
+                rollout: {
+                  config: {
+                    kind: "config",
+                    target: "",
+                    published: "cfg-old",
+                    published_at: "2026-11-23T10:15:00Z",
+                    applied: "cfg-old",
+                    applied_at: "2026-11-23T10:15:01Z",
+                    state: "applied",
+                    reason: null,
+                    detail: null,
+                    mixed: false,
+                  },
+                  bundles: [],
+                  verdict_sets: [],
+                  secrets: null,
+                },
+              }
+            : {
+                edge: "edge-1",
+                name: "edge-1",
+                online: true,
+                last_seen: "2026-11-23T10:15:10Z",
+                config_epoch: "epoch-1",
+                config_generation: 10,
+                activation: null,
+                rollout: {
+                  config: {
+                    kind: "config",
+                    target: "",
+                    published: "cfg-new",
+                    published_at: "2026-11-23T10:15:09Z",
+                    applied: "cfg-new",
+                    applied_at: "2026-11-23T10:15:10Z",
+                    state: "applied",
+                    reason: null,
+                    detail: null,
+                    mixed: false,
+                  },
+                  bundles: [],
+                  verdict_sets: [],
+                  secrets: null,
+                },
+              },
+      },
+    ]);
+
+    clearFollows();
+    const activePolls = new Set<number>();
+    const realSetInterval = window.setInterval.bind(window);
+    const realClearInterval = window.clearInterval.bind(window);
+    const setSpy = vi.spyOn(window, "setInterval").mockImplementation(((fn: TimerHandler, ms?: number, ...args: unknown[]) => {
+      const handle = realSetInterval(fn, ms, ...args);
+      if (ms === FOLLOW_POLL_MS) activePolls.add(handle);
+      return handle;
+    }) as typeof window.setInterval);
+    const clearSpy = vi.spyOn(window, "clearInterval").mockImplementation(((handle?: number) => {
+      if (typeof handle === "number") activePolls.delete(handle);
+      return realClearInterval(handle);
+    }) as typeof window.clearInterval);
+    try {
+      startFollow("bundle:b-ads", {
+        what: "Bundle saved",
+        baseline: new Map([["edge-1", "cfg-old"]]),
+        effects: {
+          builds: [],
+          config_epoch: "epoch-1",
+          config_generation: 10,
+          edge_configs: { "edge-1": "cfg-new" },
+          edges: ["edge-1"],
+          none: false,
+        },
+      });
+      const { unmount, queryClient } = renderApp("/bundles/b-ads");
+      const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
+      await waitFor(() => {
+        expect(screen.getByText(/Bundle b-ads doesn't fit the edge's memory budgets\./i)).toBeInTheDocument();
+        expect(screen.getByText("Held by core")).toBeInTheDocument();
+        expect(screen.queryByText("Failed to apply")).not.toBeInTheDocument();
+        const publishedLi = within(chain()).getByText("Published").closest("li");
+        expect(publishedLi).toHaveAttribute("data-state", "failed");
+        expect(publishedLi).toHaveTextContent("To 0 of 1 edge");
+        expect(within(chain()).getByText("Applied").closest("li")).toHaveAttribute("data-state", "waiting");
+        // Recoverable Core hold keeps follow polling active to observe recovery.
+        expect(activePolls.size).toBeGreaterThanOrEqual(1);
+      }, T);
+
+      // Once Core clears the hold and publishes `cfg-new`, polling confirms recovery and stops.
+      isHeld = false;
+      await act(async () => {
+        await queryClient.invalidateQueries({ queryKey: ["edges"] });
+      });
+      await waitFor(() => {
+        expect(within(chain()).getByText("Published").closest("li")).toHaveAttribute("data-state", "done");
+        expect(within(chain()).getByText("Applied").closest("li")).toHaveAttribute("data-state", "done");
+        expect(activePolls.size).toBe(0);
+      }, T);
+      unmount();
+    } finally {
+      clearSpy.mockRestore();
+      setSpy.mockRestore();
+    }
+  });
+
+  it("reports an edge configuration rejection on a mixed bundle+config save instead of marking every stage done", async () => {
+    const base = mockApi().fixtures;
+    const baseStatus = base["/bundles/block-common/status"] as Record<string, unknown>;
+    const bundleDef = {
+      id: "b-ads",
+      name: "Ads",
+      purpose: "block",
+      feeds: [{ feed: "manual-block", rule_types: null, tier: null }],
+      max_shard_keys: 1_000_000,
+      hot_max_mib: null,
+    };
+    mockApi([
+      { method: "GET", path: "/edges", pure: true, body: { items: [{ id: "edge-1", name: "edge-1" }], next_cursor: null } },
+      { method: "GET", path: "/bundles/b-ads", pure: true, body: bundleDef },
+      {
+        method: "GET",
+        path: "/bundles/b-ads/status",
+        body: {
+          ...baseStatus,
+          bundle: "b-ads",
+          status: "ok",
+          building: false,
+          incarnation: "1",
+          attempt: 2,
+          built_config_seq: 2,
+          attempt_config_seq: 2,
+          built_definition_hash: "def-2",
+          attempt_definition_hash: "def-2",
+          attempt_saved_definition_hash: "def-2",
+          head: "h-2",
+          built_at: "2026-11-23T10:15:01Z",
+          edges: {
+            "edge-1": {
+              published: "h-2",
+              published_at: "2026-11-23T10:15:01Z",
+              applied: "h-2",
+              applied_at: "2026-11-23T10:15:02Z",
+              state: "applied",
+              reason: null,
+              detail: null,
+              mixed: false,
+            },
+          },
+        },
+      },
+      {
+        method: "GET",
+        path: "/edges/edge-1/status",
         body: {
           edge: "edge-1",
           name: "edge-1",
           online: true,
           last_seen: "2026-11-23T10:15:06Z",
           config_epoch: "epoch-1",
-          config_generation: 9,
-          config_held: { reason: "over_budget", message: "Bundle b-ads doesn't fit the edge's memory budgets." },
-          config_held_generation: 10,
+          config_generation: 10,
           activation: null,
           rollout: {
             config: {
               kind: "config",
               target: "",
-              published: "cfg-old",
-              published_at: "2026-11-23T10:15:00Z",
-              applied: "cfg-old",
-              applied_at: "2026-11-23T10:15:01Z",
-              state: "applied",
-              reason: null,
-              detail: null,
+              published: "cfg-new",
+              published_at: "2026-11-23T10:15:05Z",
+              applied: null,
+              applied_at: null,
+              state: "failed",
+              reason: "rejected",
+              detail: "config validation failed",
               mixed: false,
             },
             bundles: [],
@@ -2725,7 +2965,9 @@ describe("adding feeds to a bundle", () => {
       what: "Bundle saved",
       baseline: new Map([["edge-1", "cfg-old"]]),
       effects: {
-        builds: [],
+        builds: ["b-ads"],
+        build_definitions: { "b-ads": "def-2" },
+        build_revisions: { "b-ads": "1:2" },
         config_epoch: "epoch-1",
         config_generation: 10,
         edge_configs: { "edge-1": "cfg-new" },
@@ -2736,13 +2978,11 @@ describe("adding feeds to a bundle", () => {
     const { unmount } = renderApp("/bundles/b-ads");
     const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
     await waitFor(() => {
-      expect(screen.getByText(/Bundle b-ads doesn't fit the edge's memory budgets\./i)).toBeInTheDocument();
-      expect(screen.getByText("Held by core")).toBeInTheDocument();
-      expect(screen.queryByText("Failed to apply")).not.toBeInTheDocument();
-      const publishedLi = within(chain()).getByText("Published").closest("li");
-      expect(publishedLi).toHaveAttribute("data-state", "failed");
-      expect(publishedLi).toHaveTextContent("To 0 of 1 edge");
-      expect(within(chain()).getByText("Applied").closest("li")).toHaveAttribute("data-state", "waiting");
+      expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done");
+      expect(within(chain()).getByText("Published").closest("li")).toHaveAttribute("data-state", "done");
+      expect(within(chain()).getByText("Applied").closest("li")).toHaveAttribute("data-state", "failed");
+      expect(screen.getByText("Failed to apply")).toBeInTheDocument();
+      expect(screen.getByText(/config validation failed/i)).toBeInTheDocument();
     }, T);
     unmount();
   });

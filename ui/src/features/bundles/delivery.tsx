@@ -5,7 +5,7 @@ import { SafeText } from "@/components/patterns/text";
 import { AttentionCallout } from "@/components/patterns/attention";
 import { Explain, Panel } from "@/components/patterns/page";
 import { PairBadge, PairBadges } from "@/components/patterns/pair-badge";
-import { EdgeRolloutList, RolloutChain, appliedStage, type Stage } from "@/components/patterns/rollout";
+import { EdgeRolloutList, RolloutChain, appliedStage, type EdgeRollout, type Stage } from "@/components/patterns/rollout";
 import { ModeBadge } from "@/components/patterns/status";
 import { JOB_KIND, reportOver, useJobReports, type JobReport } from "@/api/events";
 import { readOrder } from "@/api/order";
@@ -284,6 +284,7 @@ function hasSatisfiedBuiltRevision(
   target: FollowTargetCheck,
 ): boolean {
   if (target.targetRev === null || !target.revBuilt || !d.built_at || unbuilt) return false;
+  if (d.status === "ok" && hasWrongDefinitionHash(d, target.targetDefHash)) return false;
   return target.targetDefHash === null || (d.built_definition_hash ?? null) === target.targetDefHash;
 }
 
@@ -344,10 +345,16 @@ export function followBuildState(opts: {
   const { id, bundle, d, follow, hasPendingWrite, baseline, fromPreSave, sawBuilding, buildingSeenAt, report, build } = opts;
   const target = buildTargetCheck(id, d, follow);
   const unbuilt = feedsUnbuilt(bundle, d);
+  const waitingWrite = hasPendingWrite ?? follow?.pendingWrite;
+  const followsThisBuild = follow !== null && !waitingWrite && (!follow.effects || follow.effects.builds.includes(id));
+  if (followsThisBuild && hasSatisfiedBuiltRevision(d, unbuilt, target)) {
+    const keepDone = d.status === "failed" || d.building || build?.progress?.state === "running" || build?.progress?.state === "queued";
+    return keepDone ? { waiting: false, done: true } : { waiting: false };
+  }
   const fromAsk = followStateFromBuildAsk(build, follow, d, unbuilt, target);
   if (fromAsk) return fromAsk;
   if (!follow) return undefined;
-  if (hasPendingWrite ?? follow.pendingWrite) return { waiting: true };
+  if (waitingWrite) return { waiting: true };
   if (follow.effects && !follow.effects.builds.includes(id)) return undefined;
   if (d.building) return { waiting: true, running: true };
 
@@ -369,6 +376,7 @@ export function followBuildState(opts: {
 
 /** The built stage of a bundle, from its status, whether the saved feeds are in the built version, and any newly requested build being followed. */
 export function builtStage(bundle: BundleDef, d: BundleDetail, following?: BuildFollowState): Stage {
+  if (following?.done && d.built_at) return { id: "built", state: "done", detail: formatRelative(d.built_at) };
   if (d.building || following?.running) return { id: "built", state: "active", detail: "Building now" };
   const unbuilt = feedsUnbuilt(bundle, d);
   if (following?.failed) return { id: "built", state: "failed", detail: "The last build failed" };
@@ -377,7 +385,6 @@ export function builtStage(bundle: BundleDef, d: BundleDetail, following?: Build
     if (d.status === "never" || !d.built_at) return { id: "built", state: "waiting", detail: "Not built yet" };
     return { id: "built", state: "waiting", detail: "Waiting for the new build" };
   }
-  if (following?.done && d.built_at) return { id: "built", state: "done", detail: formatRelative(d.built_at) };
   if (d.status === "failed") return { id: "built", state: "failed", detail: "The last build failed" };
   if (d.status === "never" || !d.built_at) return { id: "built", state: "waiting", detail: "Not built yet" };
   if (unbuilt) return { id: "built", state: "waiting", detail: "The saved feeds are not in a built version yet" };
@@ -493,15 +500,46 @@ function buildConfigEdges(
   );
 }
 
+function mergeMixedEdge(bundleRow: EdgeRollout, configRow: EdgeRollout): EdgeRollout {
+  if (configRow.held || configRow.state === "failed") return configRow;
+  if (bundleRow.state === "failed") return bundleRow;
+  if (configRow.published !== true) return configRow;
+  if (bundleRow.state !== "applied") return bundleRow;
+  return configRow;
+}
+
 function mergeVisibleEdges(
   edgeOnlyFollow: boolean,
   edges: ReturnType<typeof bundleRollout>,
   configEdges: ReturnType<typeof configRollout>,
 ): ReturnType<typeof bundleRollout> {
-  if (!edgeOnlyFollow) return edges;
+  if (configEdges.length === 0) return edges;
   const configByEdge = new Map(configEdges.map((e) => [e.edge, e] as const));
   const extra = configEdges.filter((e) => !edges.some((b) => b.edge === e.edge));
-  return [...edges.map((e) => configByEdge.get(e.edge) ?? e), ...extra];
+  if (edgeOnlyFollow) {
+    return [...edges.map((e) => configByEdge.get(e.edge) ?? e), ...extra];
+  }
+  return [
+    ...edges.map((e) => {
+      const cfg = configByEdge.get(e.edge);
+      return cfg ? mergeMixedEdge(e, cfg) : e;
+    }),
+    ...extra,
+  ];
+}
+
+function countMixedPublished(
+  d: BundleDetail,
+  visibleEdges: ReturnType<typeof bundleRollout>,
+  configEdges: ReturnType<typeof configRollout>,
+): number {
+  const configByEdge = new Map(configEdges.map((e) => [e.edge, e] as const));
+  return visibleEdges.filter((e) => {
+    const bundleOk = !Object.hasOwn(d.edges, e.edge) || (Boolean(d.head) && d.edges[e.edge]?.published === d.head);
+    const configRow = configByEdge.get(e.edge);
+    const configOk = configRow === undefined || configRow.published === true;
+    return bundleOk && configOk;
+  }).length;
 }
 
 function isBundleDeliveryDone(
@@ -568,17 +606,21 @@ function computeDeliveryView(opts: {
   const edgeConfigSettled = configEffectEdges.length === 0 || rolloutSettled(configEdges);
   const done = isBundleDeliveryDone(delivered, expectsBuild, built.state, total, publishedTo, edges, edgeConfigSettled);
   const through = noDelivery || (!hasPendingWrite && done);
-  const showEdgeStages = delivered || edgeOnlyFollow;
+  const showEdgeStages = delivered || edgeOnlyFollow || configEdges.length > 0;
   const visibleEdges = mergeVisibleEdges(edgeOnlyFollow, edges, configEdges);
+  const hasMixedConfig = !edgeOnlyFollow && configEdges.length > 0;
+  const stageEdges = hasMixedConfig ? visibleEdges : edges;
+  const stageTotal = hasMixedConfig ? visibleEdges.length : total;
+  const stagePublished = hasMixedConfig ? countMixedPublished(d, visibleEdges, configEdges) : publishedTo;
   const stages = buildDeliveryStages({
     feedCount: (bundle.feeds ?? []).length,
     built,
     showEdgeStages,
     edgeOnlyFollow,
     settledBuild: built.state === "done",
-    total,
-    publishedTo,
-    edges,
+    total: stageTotal,
+    publishedTo: stagePublished,
+    edges: stageEdges,
     configEdges,
     configPublished,
   });

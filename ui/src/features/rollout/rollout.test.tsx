@@ -654,8 +654,39 @@ describe("following a change", () => {
       edgeStatuses({ id: "cfg-b", named_at: before, active_at: before }, { config_epoch: "epoch-1", config_generation: 9 }),
       f,
     );
-    expect(preSave[0]).toMatchObject({ state: "unconfirmed" });
+    expect(preSave[0]).toMatchObject({ state: "unconfirmed", published: false });
     expect(rolloutSettled(preSave)).toBe(false);
+
+    // Reused config ID: cached status already names exact `cfg-c`, but from an older generation
+    // (gen 8 < 10) before a B -> C revert; MUST stay waiting until gen >= 10 publishes.
+    const reusedOlderGen = configRollout(
+      edgeStatuses({ id: "cfg-c", named_at: before, active_at: before }, { config_epoch: "epoch-1", config_generation: 8 }),
+      f,
+    );
+    expect(reusedOlderGen[0]).toMatchObject({ state: "unconfirmed", published: false });
+    expect(rolloutSettled(reusedOlderGen)).toBe(false);
+
+    // A hold cannot be attributed to a follow without numeric target generation or across epochs.
+    const holdPayload = {
+      config_epoch: "epoch-1",
+      config_generation: 9,
+      config_held: { reason: "over_budget" as const, message: "Bundle b doesn't fit." },
+      config_held_generation: 10,
+    };
+    const followNoEffects: Follow = { what: "Default profile saved", since: SAVED, baseline: new Map([["e1", "cfg-b"]]) };
+    expect(configRollout(edgeStatuses({ id: "cfg-b", named_at: before, active_at: before }, holdPayload), followNoEffects)[0]).toMatchObject({
+      state: "unconfirmed",
+      published: false,
+    });
+    expect(
+      configRollout(edgeStatuses({ id: "cfg-b", named_at: before, active_at: before }, { ...holdPayload, config_epoch: "epoch-2" }), f)[0],
+    ).toMatchObject({ state: "unconfirmed", published: false });
+    expect(
+      configRollout(
+        edgeStatuses({ id: "cfg-b", named_at: before, active_at: before }, { ...holdPayload, config_held_generation: null }),
+        f,
+      )[0],
+    ).toMatchObject({ state: "unconfirmed", published: false });
 
     // A stale hold from gen 9 (< 10) must NOT fail a newer save (e.g. raising budgets to clear the hold).
     const staleHold = configRollout(
@@ -687,11 +718,14 @@ describe("following a change", () => {
       f,
     );
     expect(activeHold[0]).toMatchObject({ state: "failed", held: true, published: false, reason: "Bundle b doesn't fit." });
-    expect(rolloutSettled(activeHold)).toBe(true);
+    // A recoverable Core hold stays unsettled so follow polling can confirm recovery once cleared.
+    expect(rolloutSettled(activeHold)).toBe(false);
     expect(activeHold.filter((e) => e.published === true)).toHaveLength(0);
-    // A Core hold does not mark the Applied stage failed (it was never published) and renders a hold label.
+    // A Core hold fails the Published stage while keeping Applied waiting (not failed) and rendering a hold label.
+    expect(publishedStage(activeHold, 0)).toMatchObject({ id: "published", state: "failed", detail: "To 0 of 1 edge" });
     expect(appliedStage(activeHold)).toMatchObject({ id: "applied", state: "waiting" });
     const applyFailure = { edge: "e2", name: "e2", state: "failed" as const, published: true, reason: "Rejected." };
+    expect(rolloutSettled([applyFailure])).toBe(true);
     expect(appliedStage([applyFailure])).toMatchObject({ id: "applied", state: "failed" });
     const rendered = render(<EdgeRolloutList edges={[{ ...activeHold[0]!, link: undefined }, applyFailure]} />);
     expect(within(rendered.container).getByText("Held by core")).toBeInTheDocument();

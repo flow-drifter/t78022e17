@@ -19,7 +19,7 @@ import { ModeBadge, StatusBadge, StatusText } from "@/components/patterns/status
 import { SafeText } from "@/components/patterns/text";
 import { TimeRangeBar } from "@/components/patterns/time-range";
 import { Button } from "@/components/ui/button";
-import { errorMessage } from "@/api/errors";
+import { ApiError, errorMessage } from "@/api/errors";
 import { nextOrder } from "@/api/order";
 import { deepEqual } from "@/lib/merge";
 import { StaleEntity, latestEntityReadOrder, queryReadOrder, useBundleStatuses, useEntity, useSaveEntity } from "@/api/queries";
@@ -101,7 +101,7 @@ function ensureCacheWatch(qc: QueryClient, s: ConflictStore) {
   });
 }
 
-function setProfileConflict(qc: QueryClient, id: string, entry: PendingProfileConflict) {
+export function setProfileConflict(qc: QueryClient, id: string, entry: PendingProfileConflict) {
   const s = storeOf(qc);
   const existing = s.entries.get(id);
   if (existing && entry.conflictAt < existing.conflictAt) return;
@@ -110,7 +110,7 @@ function setProfileConflict(qc: QueryClient, id: string, entry: PendingProfileCo
   s.listeners.forEach((fn) => fn());
 }
 
-function clearProfileConflictIfSatisfied(qc: QueryClient, id: string, readOrder: number): boolean {
+export function clearProfileConflictIfSatisfied(qc: QueryClient, id: string, readOrder: number): boolean {
   const s = conflictStores.get(qc);
   const pending = s?.entries.get(id);
   if (!s || !pending) return true;
@@ -226,8 +226,9 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
           return null;
         } catch (e) {
           endFollow(key, followId);
-          if (!(e instanceof StaleEntity)) throw e;
-          return e.at;
+          if (e instanceof StaleEntity) return e.at;
+          if (e instanceof ApiError && e.status === 409 && e.code === "intent_changed") return nextOrder();
+          throw e;
         }
       },
     );
@@ -258,6 +259,9 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
   const conflictFailed = unresolvedConflict && !reloading;
   const conflictError = fresh.error ?? pendingConflict?.error ?? new Error("The profile could not be read again.");
   const blocked = action.busy || unresolvedConflict || reloadingNow;
+  React.useEffect(() => {
+    if (blocked || !onTrial) setAsking(null);
+  }, [blocked, onTrial]);
   const changedNote = reloaded ? "The profile was changed elsewhere after this page read it, so nothing was saved. It has been read again, and this asks again for the profile as it is now. " : "";
   const who = reach ? reachLines(reach) : [failed ? "Who gets this profile could not be read." : "Who gets this profile is still being read."];
   return (
@@ -328,7 +332,7 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
         </p>
       </div>
       <ConfirmImpact
-        open={asking === "enforce" && !blocked}
+        open={asking === "enforce" && onTrial && !blocked}
         onOpenChange={(o) => !o && setAsking(null)}
         title={`Enforce ${bundleId} for the whole profile ${profile.name || id}?`}
         effect={`${changedNote}The bundle leaves the trial list and joins the end of the block list. Names it matches are blocked for every device that gets this profile, once the edges apply the change. ${endpointLine(reach?.endpoint)}`}
@@ -341,7 +345,7 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
         }}
       />
       <ConfirmImpact
-        open={asking === "stop" && !blocked}
+        open={asking === "stop" && onTrial && !blocked}
         onOpenChange={(o) => !o && setAsking(null)}
         title={`Stop the trial of ${bundleId} in ${profile.name || id}?`}
         effect={`${changedNote}Core stops checking this profile's queries against the bundle. The results counted so far stay until the query log's retention removes them. A trial started again later counts from then; it does not look back.`}

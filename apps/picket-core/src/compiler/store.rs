@@ -112,6 +112,11 @@ pub struct BuildState {
     /// build whose effective definition matched the saved originating definition (not bumped while
     /// a tiering dry-run hold builds an older split).
     pub built_config_seq: u64,
+    /// Saved definition hash paired with [`Self::built_config_seq`] for the currently retained
+    /// build, cleared if a held build replaces the retained artifact with a different effective
+    /// split so `built_config_seq` and `definition_hash` can never describe different builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub built_saved_definition_hash: Option<String>,
     /// Monotonic per-incarnation sequence bumped atomically in SQLite whenever a configuration
     /// save changes a block bundle's tiering proposal (`hot_max_mib` or feed tiers), distinguishing
     /// repeated equal proposals (e.g. `1 MiB -> 2 MiB -> 1 MiB`) even at equal timestamps and
@@ -580,6 +585,7 @@ pub fn record_up_to_date(
     st.attempt_config_seq = st.attempt_config_seq.max(observed_config_seq);
     if definition_hash == saved_definition_hash {
         st.built_config_seq = st.built_config_seq.max(observed_config_seq);
+        st.built_saved_definition_hash = Some(saved_definition_hash.to_string());
     }
     if let Some(target_seq) = target_request_seq {
         apply_request_outcome(&mut st, expected_incarnation, target_seq, "ok", duration_ms);

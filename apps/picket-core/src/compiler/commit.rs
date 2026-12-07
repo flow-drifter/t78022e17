@@ -375,11 +375,19 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
             next_state.config_seq = cur_state.config_seq;
             next_state.tier_proposal_seq = cur_state.tier_proposal_seq;
             next_state.attempt_config_seq = cur_state.attempt_config_seq.max(observed_config_seq);
-            next_state.built_config_seq = if def_hash == saved_def_hash {
-                cur_state.built_config_seq.max(observed_config_seq)
+            if def_hash == saved_def_hash {
+                next_state.built_config_seq = cur_state.built_config_seq.max(observed_config_seq);
+                next_state.built_saved_definition_hash = Some(saved_def_hash.clone());
+            } else if cur_state.built_saved_definition_hash.as_deref() == Some(def_hash.as_str()) {
+                next_state.built_config_seq = cur_state.built_config_seq;
+                next_state.built_saved_definition_hash = cur_state.built_saved_definition_hash.clone();
             } else {
-                cur_state.built_config_seq
-            };
+                // A held build replaced the retained artifact with a different effective split that
+                // did not satisfy its own saved definition: clear the prior qualifying watermark so
+                // `built_config_seq` and `definition_hash` never describe two different builds.
+                next_state.built_config_seq = 0;
+                next_state.built_saved_definition_hash = None;
+            }
             next_state.next_request_id = cur_state.next_request_id;
             next_state.served_request_id = cur_state.served_request_id;
             next_state.request_outcomes = cur_state.request_outcomes;

@@ -8,6 +8,7 @@ import { createMemoryHistory } from "@tanstack/react-router";
 import { App } from "@/app";
 import { createAppRouter } from "@/router";
 import { latestEntityReadOrder, qk } from "@/api/queries";
+import { clearProfileConflictIfSatisfied, setProfileConflict } from "./trial-page";
 import { W5 } from "@/test/core-w5";
 import { reply, type Call } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
@@ -316,9 +317,14 @@ describe("deciding a trial", () => {
   it("resets outcome banners and open confirmations when navigating between cached trials", async () => {
     const user = userEvent.setup();
     const kids = { ...KIDS, trial_bundles: ["block-new", "block-extra"] };
-    const def = { ...DEFAULT, trial_bundles: ["block-new"] };
+    const def = { ...DEFAULT, trial_bundles: ["block-new", "block-extra"] };
     core([def, VALIDATOR, kids], [{ method: "PUT", path: "/profiles/kids", refuses: true, body: () => reply(503, { error: { code: "unavailable", message: "core is busy" } }) }]);
-    const { router } = renderApp(TRIAL);
+    // Preload `default` so the cross-profile navigation below tests Decide's reset key rather than a cold mount.
+    const { router } = renderApp("/profiles/default/trials/block-extra");
+    await screen.findByRole("button", { name: "Enforce…" }, T);
+    await act(() => router.navigate({ to: "/profiles/$profileId/trials/$bundleId", params: { profileId: "kids", bundleId: "block-new" } }));
+    await waitFor(() => expect(screen.getByRole("link", { name: "Profile: kids" })).toBeInTheDocument(), T);
+
     await user.click(await screen.findByRole("button", { name: "Enforce…" }, T));
     await user.click(within(await screen.findByRole("alertdialog", undefined, T)).getByRole("button", { name: "Enforce for the whole profile" }));
     const failed = await screen.findByText("Not enforced", undefined, T);
@@ -332,13 +338,16 @@ describe("deciding a trial", () => {
     expect(document.querySelector("[data-slot=outcome]")).toBeNull();
     expect(screen.queryByRole("alertdialog")).toBeNull();
 
-    // Navigating to a trial on another cached profile also clears action state.
+    // Navigating to the SAME bundle (`block-extra`) on another preloaded profile (`default`)
+    // changes only `profileId` and must clear both the failure banner and open confirmation dialog.
     await user.click(screen.getByRole("button", { name: "Enforce…" }));
     await user.click(within(await screen.findByRole("alertdialog", undefined, T)).getByRole("button", { name: "Enforce for the whole profile" }));
     expect(await screen.findByText("Not enforced", undefined, T)).toBeInTheDocument();
-    await act(() => router.navigate({ to: "/profiles/$profileId/trials/$bundleId", params: { profileId: "default", bundleId: "block-new" } }));
-    expect(await screen.findByRole("heading", { name: "Trial of block-new", level: 1 }, T)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Stop trial…" }));
+    expect(await screen.findByRole("alertdialog", { name: "Stop the trial of block-extra in Kids?" }, T)).toBeInTheDocument();
+    await act(() => router.navigate({ to: "/profiles/$profileId/trials/$bundleId", params: { profileId: "default", bundleId: "block-extra" } }));
     await waitFor(() => expect(screen.getByRole("link", { name: "Profile: default" })).toBeInTheDocument(), T);
+    expect(screen.getByRole("heading", { name: "Trial of block-extra", level: 1 })).toBeInTheDocument();
     expect(document.querySelector("[data-slot=outcome]")).toBeNull();
     expect(screen.queryByRole("alertdialog")).toBeNull();
   });
@@ -466,7 +475,6 @@ describe("deciding a trial", () => {
     let releasePreConflict!: () => void;
     const preConflictGate = new Promise<void>((r) => (releasePreConflict = r));
     const { c, setFailRefetch, mutateKidsElsewhere } = setupKidsConflictCore();
-    let releasePreConflictOnCheck = false;
     vi.stubGlobal("fetch", async (req: Request) => {
       if (holdPreConflict && req.method === "GET" && new URL(req.url).pathname.endsWith("/profiles/kids")) {
         holdPreConflict = false;
@@ -475,14 +483,7 @@ describe("deciding a trial", () => {
         await preConflictGate;
         return new Response(JSON.stringify(staleSnapshot), { status: 200, headers: { "content-type": "application/json" } });
       }
-      const res = await c.fetchMock(req);
-      if (releasePreConflictOnCheck && req.method === "GET" && new URL(req.url).pathname.endsWith("/profiles/kids/resolved")) {
-        releasePreConflictOnCheck = false;
-        // Release after compose's resolved check GET returns (and StaleEntity constructs `conflictAt`),
-        // allowing the earlier GET (started before the conflict) to publish into the QueryCache.
-        queueMicrotask(() => queueMicrotask(() => releasePreConflict()));
-      }
-      return res;
+      return c.fetchMock(req);
     });
     try {
       const { router, queryClient } = renderApp(TRIAL);
@@ -501,17 +502,19 @@ describe("deciding a trial", () => {
       await user.click(screen.getByRole("button", { name: "Enforce…" }));
       const dialog = await screen.findByRole("alertdialog", { name: "Enforce block-new for the whole profile Kids?" }, T);
 
-      // Profile changed elsewhere and post-conflict refetches fail; let the pre-conflict GET
-      // actually publish its payload into the QueryCache after conflict detection.
+      // Profile changed elsewhere and post-conflict refetches fail: wait for the conflict alert to
+      // appear FIRST, then release the pre-conflict GET so it definitively completes AFTER the
+      // conflict is recorded.
       mutateKidsElsewhere({ name: "Children", block: ["block-extra", "block-common"] });
       setFailRefetch(true);
-      releasePreConflictOnCheck = true;
       await user.click(within(dialog).getByRole("button", { name: "Enforce for the whole profile" }));
       expect(await screen.findByRole("alert", undefined, T)).toHaveTextContent(/It could not be read again, so this decision waits until a fresh read succeeds\./);
 
-      // Verify the pre-conflict GET genuinely published its payload into the QueryCache, yet
-      // because it started before StaleEntity, both decisions stay disabled.
-      expect(queryClient.getQueryData<Record<string, unknown>>(qk.entity("profiles", "kids"))?.name).toBe("Kids pre-conflict");
+      await act(async () => releasePreConflict());
+      await waitFor(
+        () => expect(queryClient.getQueryData<Record<string, unknown>>(qk.entity("profiles", "kids"))?.name).toBe("Kids pre-conflict"),
+        T,
+      );
       expect(screen.getByRole("alert")).toHaveTextContent(/It could not be read again, so this decision waits until a fresh read succeeds\./);
       expect(screen.getByRole("button", { name: "Enforce…" })).toBeDisabled();
       expect(screen.getByRole("button", { name: "Stop trial…" })).toBeDisabled();
@@ -695,6 +698,20 @@ describe("deciding a trial", () => {
         expect(within(app2.container).getByRole("button", { name: "Enforce…" })).toBeDisabled();
         expect(screen.queryByRole("alertdialog")).toBeNull();
 
+        // Directly verify the conflict helper itself rejects an older read order (`r1 <= t2`) and
+        // ignores an older conflict overwrite (`t1 < t2`) without query invalidation cancelling it.
+        const t1 = 100;
+        const r1 = 101;
+        const t2 = 102;
+        act(() => {
+          setProfileConflict(app1.queryClient, "kids-order-unit", { conflictAt: t1, error: new Error("older") });
+          setProfileConflict(app1.queryClient, "kids-order-unit", { conflictAt: t2, error: new Error("newer") });
+          setProfileConflict(app1.queryClient, "kids-order-unit", { conflictAt: t1, error: new Error("stale overwrite") });
+        });
+        expect(clearProfileConflictIfSatisfied(app1.queryClient, "kids-order-unit", r1)).toBe(false);
+        expect(clearProfileConflictIfSatisfied(app1.queryClient, "kids-order-unit", t2)).toBe(false);
+        expect(clearProfileConflictIfSatisfied(app1.queryClient, "kids-order-unit", t2 + 1)).toBe(true);
+
         // A subsequent read started strictly after conflict2 cleanly releases the guard.
         allowRecover = true;
         await user.click(within(app2.container).getByRole("button", { name: "Read profile again" }));
@@ -708,5 +725,45 @@ describe("deciding a trial", () => {
         app1.unmount();
       }
     }
+  });
+
+  it("requires a fresh read after terminal 409 intent_changed and clears a blocked Stop confirmation", async () => {
+    const user = userEvent.setup();
+    let failGet = false;
+    const kidsInit: Rec = { ...KIDS, trial_bundles: ["block-new", "block-extra"] };
+    const c = core([DEFAULT, VALIDATOR, kidsInit], [
+      {
+        method: "GET",
+        path: "/profiles/kids",
+        body: () => (failGet ? reply(503, { error: { code: "unavailable", message: "core is busy" } }) : c.profile("kids")),
+      },
+      {
+        method: "PUT",
+        path: "/profiles/kids",
+        refuses: true,
+        body: () => reply(409, { error: { code: "intent_changed", message: "profile changed concurrently" } }),
+      },
+    ]);
+    const { queryClient } = renderApp(TRIAL);
+    await user.click(await screen.findByRole("button", { name: "Stop trial…" }, T));
+    const stopDialog = await screen.findByRole("alertdialog", { name: "Stop the trial of block-new in Kids?" }, T);
+
+    // Terminal 409 intent_changed (after composedWrite exhausts retries) with failing reread must
+    // engage the same fresh-read conflict guard and never leave Stop open when the conflict clears.
+    failGet = true;
+    await user.click(within(stopDialog).getByRole("button", { name: "Stop trial" }));
+    expect(await screen.findByRole("alert", undefined, T)).toHaveTextContent(
+      /It could not be read again, so this decision waits until a fresh read succeeds\./,
+    );
+    expect(screen.getByRole("button", { name: "Enforce…" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Stop trial…" })).toBeDisabled();
+
+    // Even if a fresh read later removes the bundle from trial, no stale Stop dialog reopens.
+    c.elsewhere("kids", (p) => ({ ...p, trial_bundles: ["block-extra"] }));
+    failGet = false;
+    await user.click(screen.getByRole("button", { name: "Read profile again" }));
+    await waitFor(() => expect(screen.getByText(/This bundle is not on trial in this profile now/i)).toBeInTheDocument(), T);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(queryClient.getQueryData(qk.entity("profiles", "kids"))).toBeDefined();
   });
 });

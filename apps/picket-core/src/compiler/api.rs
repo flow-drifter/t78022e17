@@ -706,35 +706,30 @@ async fn build_now(
     State(s): State<SharedState>,
     ApiPath(id): ApiPath<String>,
 ) -> ApiResult<impl IntoResponse> {
-    // Run durable acceptance and compiler wake-up in a detached task that retains `dir_lock`
-    // through the SQLite write so cancelling or dropping the HTTP handler after queueing the write
-    // can neither release the directory lock early nor strand an accepted request unqueued.
+    // Await SQLite writer-queue admission in the HTTP handler so a full writer queue stays
+    // cancellable if the caller disconnects before admission. Only once the writer admits the job
+    // do we detach completion and compiler wake-up (retaining `dir_lock` inside the write closure)
+    // so a post-admission disconnect cannot drop the wake-up or release `dir_lock` early.
     // Omit `force: true` on the wake-up: `BuildJob::setup` already forces a build whenever the
     // live incarnation has an unserved durable request, avoiding forced rebuilds of replacements.
+    let b = id.clone();
+    let lock = std::sync::Arc::clone(&s.dir_lock);
+    let queued_fut =
+        s.db.enqueue_write(move |c| {
+            let _held = &lock;
+            let tx = c.transaction()?;
+            let req = super::store::accept_build_request(&tx, &b)?;
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(req)
+        })
+        .await?;
+    #[cfg(feature = "testkit")]
+    s.compiler.signal_build_accept_queued();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let s_bg = s.clone();
     let id_bg = id.clone();
     tokio::spawn(async move {
-        let b = id_bg.clone();
-        let lock = std::sync::Arc::clone(&s_bg.dir_lock);
-        let queued = s_bg
-            .db
-            .enqueue_write(move |c| {
-                let _held = &lock;
-                let tx = c.transaction()?;
-                let req = super::store::accept_build_request(&tx, &b)?;
-                tx.commit()?;
-                Ok::<_, anyhow::Error>(req)
-            })
-            .await;
-        #[cfg(feature = "testkit")]
-        if queued.is_ok() {
-            s_bg.compiler.signal_build_accept_queued();
-        }
-        let accepted = match queued {
-            Ok(fut) => fut.await,
-            Err(e) => Err(e),
-        };
+        let accepted = queued_fut.await;
         if let Ok(Some(_)) = accepted {
             s_bg.compiler.request(
                 &super::BuildCx::of(&s_bg),

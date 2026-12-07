@@ -1048,7 +1048,12 @@ pub(crate) async fn fail_attempt(
             let purpose: Option<String> = tx
                 .query_row("SELECT purpose FROM bundles WHERE id = ?1", [&b], |r| r.get(0))
                 .optional()?;
-            let has_published_version = row_after.as_ref().is_some_and(|r| r.head_id.is_some());
+            let legacy_edge_head = row_after
+                .as_ref()
+                .is_some_and(|r| r.head_id.is_none() && r.state.legacy_continuity)
+                && any_edge_serves_restored_head(&tx, &b)?;
+            let has_published_version =
+                legacy_edge_head || row_after.as_ref().is_some_and(|r| r.head_id.is_some());
             let has_previous_version =
                 has_published_version || row_after.as_ref().is_some_and(|r| r.built_at.is_some());
             let title = if has_published_version {
@@ -1134,6 +1139,48 @@ pub(crate) async fn fail_attempt(
         bundle: bundle.to_string(),
         error: error.to_string(),
     });
+}
+
+/// True when at least one live edge's latest persisted manifest names a head of `bundle` whose
+/// `bundle_versions` artifact is still present on disk/DB (used to avoid reporting a first-build
+/// failure when a post-upgrade rebuild fails while an edge keeps serving a pre-upgrade head).
+fn any_edge_serves_restored_head(tx: &rusqlite::Transaction<'_>, bundle: &str) -> rusqlite::Result<bool> {
+    let mut st = tx.prepare(
+        "SELECT m.body_json
+         FROM edge_manifests m
+         JOIN edges e ON e.id = m.edge_id
+         WHERE m.pub_seq = (
+             SELECT max(m2.pub_seq) FROM edge_manifests m2 WHERE m2.edge_id = m.edge_id
+         )",
+    )?;
+    let bodies: Vec<String> = st
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(st);
+    for body in bodies {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) else {
+            continue;
+        };
+        let Some(head) = v
+            .get("bundles")
+            .and_then(|b| b.get(bundle))
+            .and_then(|x| x.as_str())
+        else {
+            continue;
+        };
+        let exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM bundle_versions WHERE bundle_id = ?1 AND head_id = ?2 LIMIT 1",
+                rusqlite::params![bundle, head],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if exists {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// A deleted bundle: its compiled state goes (its versions age out with retention, while edges
@@ -1266,7 +1313,18 @@ async fn retire_inner(cx: &BuildCx, bundle: &str, mode: RetireMode) -> anyhow::R
             let published = crate::store::publish::publish(c, Vec::new(), |tx, swaps| {
                 retire_in_tx(tx, swaps, &alerts, &keys, &b, retiring_inc, force)
             })?;
-            if let RetireOutcome::Retired { ref changes, .. } = published.value {
+            if let RetireOutcome::Retired {
+                ref changes,
+                absent_at_commit,
+                ..
+            } = published.value
+            {
+                // Drop scratch work while still holding the SQLite writer lock (only when no live
+                // replacement exists at commit time, or on explicit `force`) so a late retirement
+                // cannot discard a replacement build's active scratch work.
+                if absent_at_commit || force {
+                    keys.end_build(&b);
+                }
                 alerts.committed(changes);
             }
             // Snapshot the retry generation while still holding the SQLite writer lock so no
@@ -1297,7 +1355,6 @@ async fn retire_inner(cx: &BuildCx, bundle: &str, mode: RetireMode) -> anyhow::R
             retired_inc,
             absent_at_commit,
         } => {
-            cx.keys.end_build(bundle);
             let max_unowned_seq = absent_at_commit.then_some(commit_retry_seq);
             let scope = if force {
                 Some(ClearScope::All)
