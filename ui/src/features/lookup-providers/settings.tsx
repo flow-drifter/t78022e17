@@ -8,8 +8,9 @@ import { AttentionCallout } from "@/components/patterns/attention";
 import { FormSection } from "@/components/patterns/form";
 import { ProvenanceAside, SettingField, liveClass, liveState } from "@/components/patterns/setting-field";
 import { cn } from "@/lib/utils";
+import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
-import { useEntities } from "@/api/queries";
+import { useEntities, useSettings } from "@/api/queries";
 import type { BundleDef, LookupProviderDef } from "@/api/types";
 import { nextRuns, parseCron } from "@/lib/cron";
 import { formatTime, humanize } from "@/lib/format";
@@ -190,9 +191,12 @@ function ServersField({ p, module, suggest }: { p: FieldRenderProps; module?: Lo
       problem={lookupGroupProblem}
       suggest={suggest}
     >
-      {(g, upstreams) =>
-        groupTransport(g.upstreams ?? [], upstreams) === "plain" ? <AttentionCallout item={{ tone: "attention", title: "This group is plain DNS", effect: plainDnsWarning(module) }} /> : null
-      }
+      {(g, upstreams) => (
+        <>
+          <GroupRoute group={g.id} lead="Its verdict queries go to the group's upstreams" />
+          {groupTransport(g.upstreams ?? [], upstreams) === "plain" ? <AttentionCallout item={{ tone: "attention", title: "This group is plain DNS", effect: plainDnsWarning(module) }} /> : null}
+        </>
+      )}
     </GroupPicker>
   );
 }
@@ -422,6 +426,7 @@ function LookupRoutes({ api, live }: { api: LookupForm; live: boolean }) {
           />
         )}
       </SettingField>
+      {proxy !== null && <p className="text-small text-muted-foreground" data-slot="effective-route">Its names: resolved by proxy {proxy}, never by a DNS group.</p>}
       {proxy === null && (
         <GroupPicker
           label={LOOKUP_LABELS.dns_group ?? "Names resolve through"}
@@ -436,9 +441,63 @@ function LookupRoutes({ api, live }: { api: LookupForm; live: boolean }) {
           onChange={(id) => (id === null ? api.reset("dns_group") : api.set("dns_group", id))}
           problem={encryptedGroupProblem}
           noneLabel="Inherited (core's resolver, the default profile's group on an edge)"
-        />
+        >
+          {(g) => (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+              <GroupRoute group={g.id} lead="Its names resolve through the group's upstreams" />
+              <Button type="button" variant="outline" size="sm" onClick={() => api.reset("dns_group")}>
+                Inherit again
+              </Button>
+            </div>
+          )}
+        </GroupPicker>
       )}
+      {proxy === null && group === null && <InheritedRoutes />}
     </>
+  );
+}
+
+/** A group's effective route in words: its proxy, or direct (#66). */
+function routeWords(groupId: string | null, groups: { id: string; proxy?: string | null }[] | undefined, proxies: { id: string; name: string }[] | undefined): string {
+  if (groupId === null) return "directly, by the host's resolver";
+  const g = groups?.find((x) => x.id === groupId);
+  if (!g) return groups ? `through group ${groupId}, which doesn't exist` : "…";
+  const p = typeof g.proxy === "string" ? g.proxy : null;
+  if (p === null) return "directly";
+  const named = proxies?.find((x) => x.id === p);
+  return `through proxy ${named ? `${named.name} (${p})` : p}`;
+}
+
+/** The chosen group's effective route (#66): what its connections go through. */
+function GroupRoute({ group, lead }: { group: string; lead: string }) {
+  const groups = useEntities("upstream-groups");
+  const proxies = useEntities("proxies");
+  return (
+    <p className="text-small text-muted-foreground" data-slot="effective-route">
+      {lead} {routeWords(group, groups.data, proxies.data)}.
+    </p>
+  );
+}
+
+/**
+ * Where an inheriting provider's names resolve, with each group's route (#66): core's resolver
+ * on core, the default profile's group on an edge.
+ */
+function InheritedRoutes() {
+  const settings = useSettings();
+  const profiles = useEntities("profiles");
+  const groups = useEntities("upstream-groups");
+  const proxies = useEntities("proxies");
+  const s = settings.data?.settings;
+  if (!s) return null;
+  const resolver = s.resolver === "system" ? null : s.resolver.group;
+  const defaultProfile = profiles.data?.find((p) => p.id === s.default_profile);
+  const edgeGroup = defaultProfile?.upstream_group ?? null;
+  return (
+    <p className="text-small text-muted-foreground" data-slot="effective-route">
+      On core its names resolve {resolver === null ? "through the host's resolver, directly" : `through core's resolver group ${resolver}, ${routeWords(resolver, groups.data, proxies.data)}`}. On an edge they resolve{" "}
+      {edgeGroup === null ? "through the edge's default group" : `through the default profile's group ${edgeGroup}, ${routeWords(edgeGroup, groups.data, proxies.data)}`}.
+    </p>
   );
 }
 
