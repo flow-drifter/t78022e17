@@ -2446,33 +2446,40 @@ impl FwClient {
     // ------------------------------------------------------------------------------------------
     // Temporary IP allows (edge.md §12)
 
-    /// Whether `ip` counts as blocked for `client` (edge.md §12 "IP allow"): its interface is in
-    /// `enforce`, it isn't exempt, the IP isn't in `always_reachable`, and the shadow map has neither a
-    /// (client, IP) nor a global entry for it.
-    pub fn ip_blocked(&self, client: IpAddr, ip: IpAddr) -> bool {
+    /// Whether `ip` counts as blocked for a device with addresses `clients` (edge.md §12 "IP
+    /// allow"): for one of its addresses in `ip`'s family (the ones an IP allow grants), its
+    /// interface is in `enforce`, it isn't exempt, the IP isn't in `always_reachable`, and the
+    /// shadow map has neither a (client, IP) nor a global entry for it. A device with no address
+    /// in `ip`'s family has nothing an allow could lift (#134 item 84).
+    pub fn ip_blocked(&self, clients: &[IpAddr], ip: IpAddr) -> bool {
         let v = self.view.load();
-        let Some(iface) = self.enforced_path(&v, client) else {
-            return false;
-        };
-        if self.open_dst(&v, &iface, ip, false) {
-            return false;
-        }
-        let client = client.to_canonical();
         let ip = ip.to_canonical();
         let now = self.now_s();
         let v4 = ip.is_ipv4();
-        let sh = self.shadow();
-        let pair = FwKey {
-            set: SetId::pair(v4),
-            src: Some(client),
-            dst: ip,
-        };
         let global = FwKey {
             set: SetId::global(v4),
             src: None,
             dst: ip,
         };
-        sh.live(&pair, now).is_none() && sh.live(&global, now).is_none()
+        let sh = self.shadow();
+        if sh.live(&global, now).is_some() {
+            return false;
+        }
+        clients
+            .iter()
+            .map(IpAddr::to_canonical)
+            .filter(|c| c.is_ipv4() == v4)
+            .any(|client| {
+                let Some(iface) = self.enforced_path(&v, client) else {
+                    return false;
+                };
+                let pair = FwKey {
+                    set: SetId::pair(v4),
+                    src: Some(client),
+                    dst: ip,
+                };
+                !self.open_dst(&v, &iface, ip, false) && sh.live(&pair, now).is_none()
+            })
     }
 
     /// Grants an IP allow: a per-client pair in `picket4`/`picket6` for each of `addrs` in `ip`'s

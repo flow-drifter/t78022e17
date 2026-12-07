@@ -379,6 +379,7 @@ pub async fn start(opts: Options, tuning: Tuning, install: impl FnOnce(&Hooks)) 
         .store(Arc::new(Box::new(crate::bypass::RingHook {
             bypass: Arc::clone(&edge.bypass),
             fw: Arc::clone(&edge.fw),
+            neighbours: Arc::clone(&edge.neighbours),
             interfaces: Arc::clone(&edge.dns.interfaces),
             allows: Arc::clone(&edge.allows),
             clock: Arc::clone(&edge.clock),
