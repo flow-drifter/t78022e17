@@ -2180,6 +2180,69 @@ async fn a_root_disagreement_keeps_the_roots_records() {
     );
 }
 
+/// Issue #138: when one answer judges a sinkhole check flagged by group A and a negative check
+/// owed to group B, each disagreement is raised for its own group only: A's alert is the
+/// sinkhole check's, B's the negative check's, neither replaced by the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn owed_checks_raise_only_for_their_own_groups() {
+    use picket_core::dnssec::crosscheck;
+    let (s, f) = crosscheck_setup(true).await;
+    f.answers.lock().unwrap().insert(
+        "split.unsigned.test".into(),
+        (0, vec![Ipv4Addr::new(192, 0, 2, 77)], None, None),
+    );
+    let edge = s.edge.id.clone();
+    let admit = |check: crosscheck::Check, group: &'static str, rcode: &'static str, seq: i64| {
+        let edge = edge.clone();
+        s.c.state.db.write(move |c| {
+            let tx = c.transaction()?;
+            let mut sizes = crosscheck::Sizes::load(&tx)?;
+            let now = picket_api::time::format_micros(&Timestamp::now());
+            let rec = picket_core::dnssec::queue::RecRef {
+                edge,
+                boot: BOOT.into(),
+                seq,
+                client: format!("c{seq}"),
+                group: Some(group.into()),
+                answered: Some(picket_core::config::shared::Identity::logged(
+                    "cf-dot-1",
+                    "1.1.1.1".parse().unwrap(),
+                    Some("one.one.one.one"),
+                    Some("cloudflare"),
+                )),
+                rcode: Some(rcode.into()),
+                ..Default::default()
+            };
+            let flag = crosscheck::Flag {
+                check,
+                qname: "split.unsigned.test",
+                qtype: "A",
+                rcode,
+                addrs: vec!["10.0.0.1".parse().unwrap()],
+                rec,
+                carried: None,
+            };
+            crosscheck::admit_in(&tx, &flag, &now, Some(""), &mut sizes)?;
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(())
+        })
+    };
+    admit(crosscheck::Check::Sinkhole, "group-a", "NOERROR", 1).await.unwrap();
+    admit(crosscheck::Check::Negative, "group-b", "NXDOMAIN", 2).await.unwrap();
+    run_all(&s).await;
+    assert_eq!(f.asked.lock().unwrap().as_slice(), ["split.unsigned.test"], "one query");
+    for (group, check, client) in [("group-a", "sinkhole", "c1"), ("group-b", "negative", "c2")] {
+        let details: String = s
+            .sql(&format!(
+                "SELECT details_json FROM alerts WHERE dedupe_key = 'upstream_disagrees:unsigned.test:{group}'"
+            ))
+            .await;
+        let d: Value = serde_json::from_str(&details).unwrap();
+        assert_eq!(d["check"], json!(check), "{group}: {d}");
+        assert_eq!(d["clients"], json!([client]), "{group}: {d}");
+    }
+}
+
 /// A cross-check resolver that signals when the root is asked and waits for the test before it
 /// answers as `inner` does.
 struct PauseRoot {
