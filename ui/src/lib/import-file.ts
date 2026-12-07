@@ -449,6 +449,31 @@ function* slices(text: string, size = 64 * 1024): Generator<string> {
   }
 }
 
+function slicedDecoded(file: Blob, signal?: AbortSignal): AsyncIterable<string> {
+  return {
+    [Symbol.asyncIterator]() {
+      const decoder = new TextDecoder();
+      let offset = 0;
+      let flushed = false;
+      return {
+        async next(): Promise<IteratorResult<string>> {
+          if (flushed) return { done: true, value: undefined };
+          if (offset >= file.size) {
+            flushed = true;
+            return { done: false, value: decoder.decode() };
+          }
+          signal?.throwIfAborted();
+          const start = offset;
+          offset += HEAD_BYTES;
+          const bytes = await file.slice(start, offset).arrayBuffer();
+          signal?.throwIfAborted();
+          return { done: false, value: decoder.decode(bytes, { stream: true }) };
+        },
+      };
+    },
+  };
+}
+
 /** A file's text decoded as UTF-8 as it streams (a leading BOM dropped, as `Blob.text()` does). */
 async function* decoded(file: Blob, signal?: AbortSignal): AsyncGenerator<string> {
   if (typeof file.stream === "function" && typeof TextDecoderStream === "function") {
@@ -459,14 +484,7 @@ async function* decoded(file: Blob, signal?: AbortSignal): AsyncGenerator<string
       yield value;
     }
   }
-  const decoder = new TextDecoder();
-  for (let offset = 0; offset < file.size; offset += HEAD_BYTES) {
-    signal?.throwIfAborted();
-    const bytes = await file.slice(offset, offset + HEAD_BYTES).arrayBuffer();
-    signal?.throwIfAborted();
-    yield decoder.decode(bytes, { stream: true });
-  }
-  yield decoder.decode();
+  yield* slicedDecoded(file, signal);
 }
 
 const BOM = [0xef, 0xbb, 0xbf];

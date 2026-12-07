@@ -259,11 +259,11 @@ export function lineId(l: Line): number {
 }
 
 function notifyDisplayed(slot: RecoverySlot): void {
-  for (const f of [...slot.displayedListeners]) f();
+  for (const f of slot.displayedListeners) f();
 }
 
 function notifyRecovery(slot: RecoverySlot): void {
-  for (const f of [...slot.listeners]) f();
+  for (const f of slot.listeners) f();
   notifyDisplayed(slot);
 }
 

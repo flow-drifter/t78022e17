@@ -137,6 +137,55 @@ function resolveFallbackRecovery(
   };
 }
 
+function needsStatusFallback(
+  pinnedRecovery: RecoveryBase | null,
+  file: { isFetching: boolean; data: FeedFile | null | undefined; error: unknown },
+  directRecovery: RecoveryBase | null,
+): boolean {
+  return (
+    pinnedRecovery === null &&
+    !file.isFetching &&
+    file.data == null &&
+    Boolean(file.error) &&
+    !directRecovery &&
+    isRecoverableReadError(file.error)
+  );
+}
+
+function classifyRecovery(
+  fileData: FeedFile | null | undefined,
+  candidate: RecoveryBase | null,
+  normalDirty: boolean,
+): { observedRecovery: RecoveryBase | null; dirtyUnreadable: RecoveryBase | null } {
+  // A cached verified file blocks recovery only when it matches the unreadable version (offering
+  // same-version Restore). A different unreadable version opens recovery immediately when clean,
+  // or surfaces an explicit recovery action while preserving any dirty draft.
+  if (candidate === null || (fileData != null && fileData.version === candidate.version)) {
+    return { observedRecovery: null, dirtyUnreadable: null };
+  }
+  return normalDirty
+    ? { observedRecovery: null, dirtyUnreadable: candidate }
+    : { observedRecovery: candidate, dirtyUnreadable: null };
+}
+
+function renderInitialFileState(
+  file: { error: unknown; isFetching: boolean; refetch: () => Promise<unknown> },
+  needsFallback: boolean,
+  fallbackStatus: { isPending: boolean; refetch: () => Promise<unknown> },
+): React.ReactElement {
+  if (!file.error || file.isFetching) return <LoadingState rows={8} />;
+  if (needsFallback && fallbackStatus.isPending) return <LoadingState rows={8} />;
+  return (
+    <ErrorState
+      error={file.error}
+      onRetry={() => {
+        void file.refetch();
+        if (needsFallback) void fallbackStatus.refetch();
+      }}
+    />
+  );
+}
+
 export function ManualFileEditor({ feed, line }: Readonly<{ feed: FeedDef; line: Line }>) {
   const id = feed.id ?? "";
   const page = lineId(line);
@@ -159,13 +208,7 @@ export function ManualFileEditor({ feed, line }: Readonly<{ feed: FeedDef; line:
     refetchOnReconnect: false,
   });
   const directRecovery = file.error ? unreadableMetaOf(file.error) : null;
-  const needsFallback =
-    pinnedRecovery === null &&
-    !file.isFetching &&
-    file.data == null &&
-    !!file.error &&
-    !directRecovery &&
-    isRecoverableReadError(file.error);
+  const needsFallback = needsStatusFallback(pinnedRecovery, file, directRecovery);
   const fallbackStatus = useQuery<FeedStatus>({
     queryKey: [...qk.manualFileRecovery(id), page],
     queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/feeds/{id}/status", { params: { path: { id } }, signal })),
@@ -184,12 +227,7 @@ export function ManualFileEditor({ feed, line }: Readonly<{ feed: FeedDef; line:
     if (directRecovery) return directRecovery;
     return resolveFallbackRecovery(needsFallback, file.error, { isFetching: fallbackFetching, error: fallbackError, data: fallbackData });
   }, [file.error, file.isFetching, directRecovery, needsFallback, fallbackFetching, fallbackError, fallbackData]);
-  // A cached verified file blocks recovery only when it matches the unreadable version (offering
-  // same-version Restore). A different unreadable version opens recovery immediately when clean,
-  // or surfaces an explicit recovery action while preserving any dirty draft.
-  const sameCachedVersion = file.data != null && candidateRecovery !== null && file.data.version === candidateRecovery.version;
-  const observedRecovery = !sameCachedVersion && !normalDirty ? candidateRecovery : null;
-  const dirtyUnreadable = !sameCachedVersion && normalDirty ? candidateRecovery : null;
+  const { observedRecovery, dirtyUnreadable } = classifyRecovery(file.data, candidateRecovery, normalDirty);
 
   React.useEffect(() => {
     if (pinnedRecovery === null && observedRecovery !== null) {
@@ -215,17 +253,7 @@ export function ManualFileEditor({ feed, line }: Readonly<{ feed: FeedDef; line:
     );
   }
   if (file.data === undefined) {
-    if (!file.error || file.isFetching) return <LoadingState rows={8} />;
-    if (needsFallback && fallbackStatus.isPending) return <LoadingState rows={8} />;
-    return (
-      <ErrorState
-        error={file.error}
-        onRetry={() => {
-          void file.refetch();
-          if (needsFallback) void fallbackStatus.refetch();
-        }}
-      />
-    );
+    return renderInitialFileState(file, needsFallback, fallbackStatus);
   }
   // Once open, a failed read never closes the editor (its text may be a draft): it says so above it.
   return (
