@@ -114,6 +114,9 @@ pub const UNITS_TIMEOUT: Duration = Duration::from_secs(10);
 pub const UNITS_OUTPUT_CAP: usize = 1024 * 1024;
 const OUTPUT_CAP: usize = 1024 * 1024;
 const STDERR_CAP: usize = 64 * 1024;
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+const INITIAL_EXIT_BACKOFF: Duration = Duration::from_millis(1);
+const MAX_EXIT_BACKOFF: Duration = Duration::from_millis(50);
 /// The mount table is the kernel's, but every read is bounded (README §2).
 const MOUNTINFO_CAP: u64 = 16 * 1024 * 1024;
 
@@ -343,11 +346,45 @@ fn read_pipe(mut r: impl Read, cap: usize, stop_at_cap: bool) -> io::Result<(Vec
     Ok((out, over))
 }
 
+/// Waits for one pipe reader, then collects any other result already queued.
+fn collect_pipe_output(
+    rx: &mpsc::Receiver<Msg>,
+    mut wait: Duration,
+    stdout: &mut Option<Vec<u8>>,
+    stderr: &mut Option<Vec<u8>>,
+) -> Result<(), RunError> {
+    while stdout.is_none() || stderr.is_none() {
+        match rx.recv_timeout(wait) {
+            Ok(Msg::Out(Ok((_, true)))) => return Err(RunError::OutputTooLarge),
+            Ok(Msg::Out(Ok((buf, false)))) => *stdout = Some(buf),
+            Ok(Msg::Err(Ok((buf, _)))) => *stderr = Some(buf),
+            Ok(Msg::Out(Err(e)) | Msg::Err(Err(e))) => return Err(RunError::Io(e)),
+            Err(mpsc::RecvTimeoutError::Timeout) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(RunError::Io(io::Error::other(
+                    "output reader terminated before EOF",
+                )));
+            }
+        }
+        wait = Duration::ZERO;
+    }
+    Ok(())
+}
+
 /// Runs a command with stdin closed, a timeout and a stdout cap. On timeout or overflow the child
 /// is killed. std can't signal a process group, so a grandchild the child left behind survives
 /// until the updater's oneshot ends and systemd stops its control group (`KillMode=` default);
 /// a grandchild holding the pipe open only makes this call time out.
-pub fn run_bounded(mut cmd: Command, timeout: Duration, cap: usize) -> Result<Bounded, RunError> {
+pub fn run_bounded(cmd: Command, timeout: Duration, cap: usize) -> Result<Bounded, RunError> {
+    run_bounded_with_observer(cmd, timeout, cap, |_| {})
+}
+
+fn run_bounded_with_observer(
+    mut cmd: Command,
+    timeout: Duration,
+    cap: usize,
+    mut on_wait: impl FnMut(Option<Duration>),
+) -> Result<Bounded, RunError> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -379,6 +416,7 @@ pub fn run_bounded(mut cmd: Command, timeout: Duration, cap: usize) -> Result<Bo
     let mut stdout = None;
     let mut stderr = None;
     let mut status = None;
+    let mut exit_backoff = INITIAL_EXIT_BACKOFF;
     let fail = |child: &mut std::process::Child, e: RunError| {
         #[expect(clippy::let_underscore_must_use, reason = "best-effort child process cleanup")]
         let _ = child.kill();
@@ -387,19 +425,18 @@ pub fn run_bounded(mut cmd: Command, timeout: Duration, cap: usize) -> Result<Bo
         Err(e)
     };
     loop {
-        match rx.recv_timeout(Duration::from_millis(10)) {
-            Ok(Msg::Out(Ok((buf, over)))) => {
-                if over {
-                    return fail(&mut child, RunError::OutputTooLarge);
-                }
-                stdout = Some(buf);
+        if stdout.is_none() || stderr.is_none() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            on_wait(None);
+            if let Err(e) = collect_pipe_output(&rx, POLL_INTERVAL.min(remaining), &mut stdout, &mut stderr) {
+                return fail(&mut child, e);
             }
-            Ok(Msg::Err(Ok((buf, _)))) => stderr = Some(buf),
-            Ok(Msg::Out(Err(e)) | Msg::Err(Err(e))) => return fail(&mut child, RunError::Io(e)),
-            Err(mpsc::RecvTimeoutError::Timeout) | Err(mpsc::RecvTimeoutError::Disconnected) => {}
         }
         if status.is_none() {
-            status = child.try_wait().map_err(RunError::Io)?;
+            status = match child.try_wait() {
+                Ok(s) => s,
+                Err(e) => return fail(&mut child, RunError::Io(e)),
+            };
         }
         if let (Some(s), Some(_), Some(_)) = (status, &stdout, &stderr) {
             return Ok(Bounded {
@@ -408,8 +445,17 @@ pub fn run_bounded(mut cmd: Command, timeout: Duration, cap: usize) -> Result<Bo
                 stderr: stderr.unwrap_or_default(),
             });
         }
-        if Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return fail(&mut child, RunError::Timeout);
+        }
+        // Both output streams reached EOF while the child is still running: back off until exit
+        // or the original deadline rather than busy-spinning on a disconnected channel.
+        if stdout.is_some() && stderr.is_some() {
+            let sleep_for = exit_backoff.min(remaining);
+            on_wait(Some(sleep_for));
+            thread::sleep(sleep_for);
+            exit_backoff = exit_backoff.saturating_mul(2).min(MAX_EXIT_BACKOFF);
         }
     }
 }
@@ -452,6 +498,81 @@ mod tests {
         let r = run_bounded(sh("exec sleep 30"), Duration::from_millis(300), 100);
         assert!(matches!(r, Err(RunError::Timeout)));
         assert!(t.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn bounded_closed_output_waits_with_backoff_until_exit() {
+        for exit_code in [0, 7] {
+            let tmp = tempfile::tempdir().unwrap();
+            let release = tmp.path().join("release");
+            let mut cmd = sh(r#"printf final-out; printf final-err >&2; exec 1>&- 2>&-
+                   while [ ! -f "$RELEASE_FILE" ]; do sleep 0.01; done
+                   exit "$EXIT_CODE""#);
+            cmd.env("RELEASE_FILE", &release)
+                .env("EXIT_CODE", exit_code.to_string());
+
+            let mut waits = Vec::new();
+            let out = run_bounded_with_observer(cmd, Duration::from_secs(10), 100, |wait| {
+                if waits.is_empty() && wait.is_some() {
+                    std::fs::write(&release, []).unwrap();
+                }
+                if wait.is_some() || !waits.is_empty() {
+                    waits.push(wait);
+                }
+            })
+            .unwrap();
+            assert_eq!(out.status.code(), Some(exit_code));
+            assert_eq!(out.stdout, b"final-out");
+            assert_eq!(out.stderr, b"final-err");
+            assert_eq!(waits.first(), Some(&Some(INITIAL_EXIT_BACKOFF)));
+            assert!(
+                waits
+                    .iter()
+                    .all(|w| w.is_some_and(|d| !d.is_zero() && d <= MAX_EXIT_BACKOFF))
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_closed_output_preserves_deadline_and_cleans_up_on_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stat_path = tmp.path().join("child.stat");
+        let mut cmd = sh(
+            r#"IFS= read -r stat < "/proc/$$/stat" && printf '%s\n' "$stat" > "$STAT_FILE" || exit 1
+               exec 1>&- 2>&-
+               exec sleep 30"#,
+        );
+        cmd.env("STAT_FILE", &stat_path);
+
+        let timeout = Duration::from_secs(1);
+        let start = Instant::now();
+        let result = run_bounded(cmd, timeout, 100);
+        assert!(matches!(result, Err(RunError::Timeout)), "{:?}", result.err());
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= timeout && elapsed < Duration::from_secs(10),
+            "{elapsed:?}"
+        );
+
+        // /proc keeps a zombie's stat (including its start time) until its parent reaps it.
+        let before = std::fs::read_to_string(stat_path).unwrap();
+        let pid: u32 = before.split_once(' ').unwrap().0.parse().unwrap();
+        fn start_time(stat: &str) -> &str {
+            stat.rsplit_once(')')
+                .unwrap()
+                .1
+                .split_whitespace()
+                .nth(19)
+                .unwrap()
+        }
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(after) => assert_ne!(
+                start_time(&before),
+                start_time(&after),
+                "child {pid} was not reaped"
+            ),
+            Err(e) => assert_eq!(e.kind(), io::ErrorKind::NotFound),
+        }
     }
 
     /// The real `units` runner: a release whose `units` prints too much, hangs or fails is
