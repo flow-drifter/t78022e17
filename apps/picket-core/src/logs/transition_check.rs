@@ -1169,9 +1169,17 @@ fn merge_transition_counts(json: &str, add: &BTreeMap<String, (i64, i64)>) -> (S
 /// Outcome of [`reconcile_transition_only_totals`].
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ReconcileOutcome {
-    /// True if any partition/overlap check could not be read or any authoritative hour count
-    /// changed concurrently while scanning, so callers keep reconciliation dirty for retry.
-    pub incomplete: bool,
+    /// True if any partition or predecessor overlap check could not be read, so recovered counts
+    /// may omit durable keys from unreadable files on disk.
+    pub unreadable: bool,
+    /// True if any authoritative overwrite was skipped due to a concurrent ingest increment.
+    pub stale: bool,
+}
+
+impl ReconcileOutcome {
+    pub(crate) fn incomplete(self) -> bool {
+        self.unreadable || self.stale
+    }
 }
 
 struct RecoveredAttempt {
@@ -1350,14 +1358,14 @@ pub(crate) async fn reconcile_transition_only_totals(
         .read(|c| Ok::<_, anyhow::Error>(snapshot_transition_counts_in(c)?))
         .await?;
     let store = logs.clone();
-    let (recovered, mut incomplete): (BTreeMap<(String, String), RecoveredAttempt>, bool) =
+    let (recovered, unreadable): (BTreeMap<(String, String), RecoveredAttempt>, bool) =
         tokio::task::spawn_blocking(move || -> Result<_> {
             let mut hours: Vec<Timestamp> = store.list()?.into_iter().map(|(h, _)| h).collect();
             hours.sort();
             let mut out: BTreeMap<(String, String), RecoveredAttempt> = BTreeMap::new();
             let mut prev: Option<(Timestamp, super::Partition)> = None;
             let mut failed_hour: Option<Timestamp> = None;
-            let mut incomplete = false;
+            let mut unreadable = false;
             for hour in hours {
                 let mut part = match store.open(&hour, false) {
                     Ok(Some(part)) => part,
@@ -1373,7 +1381,7 @@ pub(crate) async fn reconcile_transition_only_totals(
                         );
                         prev = None;
                         failed_hour = Some(hour);
-                        incomplete = true;
+                        unreadable = true;
                         continue;
                     }
                 };
@@ -1381,7 +1389,7 @@ pub(crate) async fn reconcile_transition_only_totals(
                 // If this pre-epoch/epoch hour's canonical predecessor failed to open, skip
                 // committing raw counts for it so we never inflate counts without overlap dedup.
                 if prev_h.is_some() && prev_h == failed_hour {
-                    incomplete = true;
+                    unreadable = true;
                     prev = (hour < Timestamp::UNIX_EPOCH).then_some((hour, part));
                     continue;
                 }
@@ -1393,17 +1401,20 @@ pub(crate) async fn reconcile_transition_only_totals(
                         error = %format!("{e:#}"),
                         "failed reading transition_only_totals during reconciliation; continuing"
                     );
-                    incomplete = true;
+                    unreadable = true;
                 }
                 prev = (hour < Timestamp::UNIX_EPOCH).then_some((hour, part));
             }
-            Ok((out, incomplete))
+            Ok((out, unreadable))
         })
         .await??;
     if recovered.is_empty() {
-        return Ok(ReconcileOutcome { incomplete });
+        return Ok(ReconcileOutcome {
+            unreadable,
+            stale: false,
+        });
     }
-    let stale_any = db
+    let stale = db
         .write(move |c| {
             let tx = c.transaction()?;
             let mut stale_any = false;
@@ -1417,8 +1428,7 @@ pub(crate) async fn reconcile_transition_only_totals(
             Ok::<_, anyhow::Error>(stale_any)
         })
         .await?;
-    incomplete |= stale_any;
-    Ok(ReconcileOutcome { incomplete })
+    Ok(ReconcileOutcome { unreadable, stale })
 }
 
 impl AttemptQueries {

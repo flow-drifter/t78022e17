@@ -561,10 +561,11 @@ impl Ingest {
     /// Reconciles durable partition `transition_only_totals` into `core.db` once after startup or
     /// any failed/cancelled `core.db` update following a transition-only partition commit. Flushes
     /// the writer queue before scanning so any already-accepted cancelled batch has committed first.
-    async fn ensure_transition_totals_reconciled(&self, state: &AppState) -> Result<(), IngestError> {
+    /// Returns `Ok(true)` when an unreadable partition left historical totals incomplete.
+    async fn ensure_transition_totals_reconciled(&self, state: &AppState) -> Result<bool, IngestError> {
         let dirty_epoch = self.reconcile_dirty.load(std::sync::atomic::Ordering::Acquire);
         if self.reconcile_clean.load(std::sync::atomic::Ordering::Acquire) >= dirty_epoch {
-            return Ok(());
+            return Ok(false);
         }
         let _lock = self.reconcile_lock.lock().await;
         let dirty_epoch = self.reconcile_dirty.load(std::sync::atomic::Ordering::Acquire);
@@ -577,22 +578,20 @@ impl Ingest {
                 super::transition_check::reconcile_transition_only_totals(&state.db, self.writer.store())
                     .await
                     .map_err(|e| unavailable(&e))?;
-            if !outcome.incomplete {
+            if !outcome.incomplete() {
                 self.reconcile_clean
                     .fetch_max(dirty_epoch, std::sync::atomic::Ordering::AcqRel);
             } else {
-                // Deliberate availability trade-off (matching `store_others` and targeted repair):
-                // keep `reconcile_clean` behind `reconcile_dirty` so the next transition-only
-                // ingest retries reconciliation, but continue best-effort admission against
-                // `core.db` counts rather than stalling edge delivery with 503 because of an
-                // unrelated unreadable historical partition or concurrent-ingest snapshot skip.
                 tracing::warn!(
                     dirty_epoch,
-                    "transition-only reconciliation incomplete; keeping reconcile dirty for retry while allowing non-stalling admission"
+                    unreadable = outcome.unreadable,
+                    stale = outcome.stale,
+                    "transition-only reconciliation incomplete; keeping reconcile dirty for retry"
                 );
             }
+            return Ok(outcome.unreadable);
         }
-        Ok(())
+        Ok(false)
     }
 
     async fn compute_post_epoch_room(
@@ -702,9 +701,21 @@ impl Ingest {
             .flatten()
             .filter_map(|r| r.attempt_id.clone())
             .collect();
-        self.ensure_transition_totals_reconciled(state).await?;
+        let reconcile_unreadable = self.ensure_transition_totals_reconciled(state).await?;
         let has_pre_epoch = t_by_hour.keys().any(|h| *h <= Timestamp::UNIX_EPOCH);
-        let (mut room, recovered_hours, authoritative_hours) = if !has_pre_epoch {
+        let (mut room, recovered_hours, authoritative_hours) = if reconcile_unreadable {
+            // Strict per-window cap protection without stalling edge delivery: while an
+            // unreadable partition leaves historical durable counts unknown, grant 0 transition-
+            // only room (recording incoming transition-only keys as `not_kept` while ordinary
+            // events and boundary updates still commit). `reconcile_clean` stays behind
+            // `reconcile_dirty` so reconciliation retries automatically and restores admission as
+            // soon as the partition is readable again.
+            (
+                wanted.iter().map(|aid| (aid.clone(), 0i64)).collect(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+            )
+        } else if !has_pre_epoch {
             (
                 Self::compute_post_epoch_room(state, edge, &wanted, cap).await?,
                 BTreeMap::new(),

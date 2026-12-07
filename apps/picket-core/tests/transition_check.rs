@@ -1705,15 +1705,119 @@ async fn transition_only_counts_recover_after_core_db_failed_to_record_them() {
         "subsequent transition-only ingest reconciles missed core.db counts immediately: {w_before}"
     );
     assert_eq!(
-        w_before["transition_only_not_kept"], 1,
-        "2nd key in t1 must be dropped past reconciled cap = 3: {w_before}"
+        w_before["not_kept"], 1,
+        "2nd key in t0 must be dropped past reconciled cap = 3: {w_before}"
     );
     s.drain().await;
     let w = window_row(&s, aid).await;
     assert_eq!(w["transition_only"], 3, "the partitions' totals: {w}");
-    assert_eq!(w["transition_only_not_kept"], 1, "{w}");
+    assert_eq!(w["not_kept"], 1, "{w}");
     assert_eq!(w["checked_count"], 3, "{w}");
     assert_eq!(w["false_allows"], 1, "{w}");
+}
+
+/// #130/#144: When an unreadable historical partition makes startup/recovery reconciliation
+/// incomplete, ingest holds transition-only admission at 0 room (never exceeding the per-window cap
+/// and never stalling edge delivery with 503), keeps reconciliation dirty, and restores exact
+/// remaining room on the first batch after the partition becomes readable again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn incomplete_reconciliation_on_unreadable_partition_holds_cap_and_recovers() {
+    let s = Setup::new(None).await;
+    let (obj_o, obj_t) = two_revisions(&s, "p-none", "none").await;
+    let t0 = in_one_hour();
+    let t_prev = t0 - jiff::SignedDuration::from_hours(1);
+    let aid = "8888888888888889";
+    let ms_prev = |n: i64| t_prev + jiff::SignedDuration::from_millis(n);
+    let ms = |n: i64| t0 + jiff::SignedDuration::from_millis(n);
+
+    // 1. Commit 2 transition-only rows into `t_prev` while `core.db` refuses bounds updates.
+    s.c.state
+        .db
+        .write({
+            let sql = format!(
+                "CREATE TRIGGER refuse_bounds_unreadable BEFORE INSERT ON activation_query_bounds
+                 WHEN NEW.attempt_id = '{aid}'
+                 BEGIN SELECT RAISE(ABORT, 'core.db refuses the counts'); END;"
+            );
+            move |c| {
+                c.execute_batch(&sql)?;
+                Ok::<_, anyhow::Error>(())
+            }
+        })
+        .await
+        .unwrap();
+    s.post(vec![
+        t_only(&s, "boot-1", 81, ms_prev(1), "p-none", "ads.example", "allow", Value::Null, aid),
+        t_only(&s, "boot-1", 82, ms_prev(2), "p-none", "fine.example", "allow", Value::Null, aid),
+    ])
+    .await;
+    assert_eq!(part_rows(&s, t_prev, "transition_only", aid), 2);
+    s.c.state
+        .db
+        .write(|c| {
+            c.execute_batch("DROP TRIGGER refuse_bounds_unreadable")?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
+    // 2. Make `t_prev`'s partition file temporarily unreadable while setting cap = 3.
+    let store = s.c.state.logs.writer().store().clone();
+    let h_prev = picket_core::logs::partition::hour_start(&t_prev);
+    let db_path = store.path_for(&h_prev);
+    let bak_dir = tempfile::tempdir().unwrap();
+    let suffixes = ["", "-wal", "-shm"];
+    for suf in suffixes {
+        let src = std::path::PathBuf::from(format!("{}{suf}", db_path.display()));
+        if src.exists() {
+            let dst = bak_dir.path().join(format!("prev.db{suf}"));
+            std::fs::rename(&src, &dst).unwrap();
+        }
+    }
+    std::fs::write(&db_path, b"not-a-sqlite-database").unwrap();
+
+    // Post a batch to `t0`: delivery must succeed (no 503 stall), but 0 transition-only rows may
+    // be admitted while `t_prev` is unreadable (`not_kept == 1`, `transition_only == 0` in `t0`).
+    s.c.state.logs.set_transition_only_cap(3);
+    let [start, end] = window_events("boot-1", 80, 86, t0, aid, &obj_o, &obj_t);
+    s.post(vec![
+        start,
+        t_only(&s, "boot-1", 83, ms(3), "p-none", "during-fault.example", "allow", Value::Null, aid),
+    ])
+    .await;
+    assert_eq!(
+        part_rows(&s, t0, "transition_only", aid),
+        0,
+        "incomplete reconciliation on unreadable partition must hold admission at 0 room"
+    );
+    let w_fault = window_row(&s, aid).await;
+    assert_eq!(w_fault["transition_only"], 0, "{w_fault}");
+    assert_eq!(w_fault["not_kept"], 1, "{w_fault}");
+
+    // 3. Restore `t_prev`'s partition files and post 2 new keys into `t0`: automatic retry must
+    // recover `t_prev`'s 2 kept keys, admit exactly 1 more key at cap = 3, and drop the 2nd.
+    std::fs::remove_file(&db_path).unwrap();
+    for suf in suffixes {
+        let src = bak_dir.path().join(format!("prev.db{suf}"));
+        if src.exists() {
+            let dst = std::path::PathBuf::from(format!("{}{suf}", db_path.display()));
+            std::fs::rename(&src, &dst).unwrap();
+        }
+    }
+    s.post(vec![
+        t_only(&s, "boot-1", 84, ms(4), "p-none", "recovered-keep.example", "allow", Value::Null, aid),
+        t_only(&s, "boot-1", 85, ms(5), "p-none", "recovered-drop.example", "allow", Value::Null, aid),
+        end,
+    ])
+    .await;
+    assert_eq!(
+        part_rows(&s, t0, "transition_only", aid),
+        1,
+        "after recovery, reconciled t_prev count (2) must leave exactly 1 slot in t0 at cap = 3"
+    );
+    let w_recovered = window_row(&s, aid).await;
+    assert_eq!(w_recovered["transition_only"], 3, "{w_recovered}");
+    assert_eq!(w_recovered["not_kept"], 2, "{w_recovered}");
 }
 
 /// #32: once a final window's transition-only rows are set to go, its scan is never reset, so an
