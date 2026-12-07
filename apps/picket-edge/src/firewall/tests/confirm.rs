@@ -930,8 +930,19 @@ async fn only_answers_on_a_path_the_rules_decide_must_be_confirmed() {
     );
     assert_eq!(c.enforced_path(&v, "169.254.7.7".parse().unwrap()), Some(None));
     assert_eq!(c.enforced_path(&v, "192.168.2.10".parse().unwrap()), None);
-    assert!(c.ip_blocked("192.168.1.10".parse().unwrap(), "192.168.50.9".parse().unwrap()));
-    assert!(!c.ip_blocked("192.168.1.10".parse().unwrap(), "203.0.113.9".parse().unwrap()));
+    assert!(c.ip_blocked(
+        &["192.168.1.10".parse().unwrap()],
+        "192.168.50.9".parse().unwrap()
+    ));
+    assert!(!c.ip_blocked(&["192.168.1.10".parse().unwrap()], "203.0.113.9".parse().unwrap()));
+    // A dual-stack device: its addresses in the destination's family decide, and one with none
+    // there has nothing to lift (#134 item 84).
+    let (v4c, v6c): (IpAddr, IpAddr) = ("192.168.1.10".parse().unwrap(), "fe80::10".parse().unwrap());
+    let dst6: IpAddr = "2001:db8:99::9".parse().unwrap();
+    assert!(!c.ip_blocked(&[v4c], dst6));
+    assert!(c.ip_blocked(&[v4c, v6c], dst6));
+    assert!(c.ip_blocked(&[v6c, v4c], "192.168.50.9".parse().unwrap()));
+    assert!(!c.ip_blocked(&[v6c], "192.168.50.9".parse().unwrap()));
     // A profile that adds no entries, and a config without the firewall: nothing happens.
     let off = ProfileFirewall {
         add_entries: false,

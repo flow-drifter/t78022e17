@@ -969,8 +969,8 @@ async fn a_failed_batch_leaves_existing_ip_allows_as_they_were() {
         .await;
     assert_eq!(st, 200, "{v}");
     let before = edge.allows.list();
-    // Extend one, shorten the other, then an entry the firewall can't take (this IPv4-only
-    // device has no IPv6 address to pair it with): 503, and nothing changes.
+    // Extend one, shorten the other, then an entry this IPv4-only device can't be blocked from
+    // (it has no IPv6 address to pair it with): 409 at that entry, and nothing changes.
     let (st, v) = e
         .ext(
             "PATCH",
@@ -981,7 +981,7 @@ async fn a_failed_batch_leaves_existing_ip_allows_as_they_were() {
             ])),
         )
         .await;
-    assert_eq!(st, 503, "{v}");
+    assert_eq!((st, &v["error"]["index"]), (409, &json!(2)), "{v}");
     let mut after = edge.allows.list();
     let mut b = before.clone();
     after.sort_by(|x, y| x.allow_id.cmp(&y.allow_id));
@@ -1137,7 +1137,7 @@ async fn a_cancelled_ip_allow_request_still_ends_cleanly() {
     assert!(
         wait_until(T, || edge
             .fw
-            .ip_blocked("127.0.0.1".parse().unwrap(), "1.2.3.4".parse().unwrap()))
+            .ip_blocked(&["127.0.0.1".parse().unwrap()], "1.2.3.4".parse().unwrap()))
         .await,
         "the shadow map gave the key back"
     );
@@ -1603,7 +1603,7 @@ async fn an_address_that_moves_during_the_ack_wait_is_not_stored_with_the_allow(
                 assert!(
                     wait_until(Duration::from_secs(1), || edge
                         .fw
-                        .ip_blocked(x, "1.2.3.4".parse().unwrap()))
+                        .ip_blocked(&[x], "1.2.3.4".parse().unwrap()))
                     .await,
                     "the move went through before the ack"
                 );
@@ -2019,7 +2019,7 @@ async fn unifi_local_networks_get_no_firewall_block_and_no_ip_allow() {
     let client: IpAddr = "127.0.0.1".parse().unwrap();
     let ip = |s: &str| s.parse::<IpAddr>().unwrap();
     assert!(
-        wait_until(T, || !edge.fw.ip_blocked(client, ip("198.51.100.10"))).await,
+        wait_until(T, || !edge.fw.ip_blocked(&[client], ip("198.51.100.10"))).await,
         "the helper's local networks reach the edge: {:?}",
         edge.fw.state.load().conditions.local_dst
     );
@@ -2035,12 +2035,15 @@ async fn unifi_local_networks_get_no_firewall_block_and_no_ip_allow() {
     }
     assert!(edge.allows.list().is_empty());
     assert!(h.members("picket4").is_empty(), "{:?}", h.members("picket4"));
-    // IPv6 has its own set; an IPv4 member doesn't make the same bits local in IPv6.
-    assert!(!edge.fw.ip_blocked(client, ip("2001:db8:20::10")));
-    assert!(edge.fw.ip_blocked(client, ip("2001:db8:99::10")));
+    // IPv6 has its own set; an IPv4 member doesn't make the same bits local in IPv6. Only the
+    // device's IPv6 address counts there.
+    let dual = [client, ip("::1")];
+    assert!(!edge.fw.ip_blocked(&dual, ip("2001:db8:20::10")));
+    assert!(edge.fw.ip_blocked(&dual, ip("2001:db8:99::10")));
+    assert!(!edge.fw.ip_blocked(&[client], ip("2001:db8:99::10")));
     // Outside the set (the WAN side, or the rest of a routed /24): blocked, and allowable with the
     // one allow the limits leave (the refusals above spent none of them).
-    assert!(edge.fw.ip_blocked(client, ip("203.0.113.70")));
+    assert!(edge.fw.ip_blocked(&[client], ip("203.0.113.70")));
     let p = e.probe(&ptr_name(ip("192.0.2.5")), 12).await;
     assert_eq!(p.rcode, 3);
     assert_eq!(p.ede(), vec![(15, "cause=firewall".to_owned())]);
@@ -2055,24 +2058,24 @@ async fn unifi_local_networks_get_no_firewall_block_and_no_ip_allow() {
     // A network edit on the gateway shows at the helper's next pass.
     local4(&["203.0.113.0/26"]);
     assert!(
-        wait_until(T, || edge.fw.ip_blocked(client, ip("198.51.100.10"))).await,
+        wait_until(T, || edge.fw.ip_blocked(&[client], ip("198.51.100.10"))).await,
         "the NAS VLAN left UniFi's local networks"
     );
-    assert!(!edge.fw.ip_blocked(client, ip("203.0.113.5")));
+    assert!(!edge.fw.ip_blocked(&[client], ip("203.0.113.5")));
     // A heartbeat's status poll applies the conditions it brings and keeps them.
     local4(&["198.51.100.0/24"]);
     let _ = edge.fw.snapshot().await;
     assert!(
-        wait_until(T, || !edge.fw.ip_blocked(client, ip("198.51.100.10"))).await,
+        wait_until(T, || !edge.fw.ip_blocked(&[client], ip("198.51.100.10"))).await,
         "{:?}",
         edge.fw.state.load().conditions.local_dst
     );
     for _ in 0..3 {
         let _ = edge.fw.snapshot().await;
-        assert!(!edge.fw.ip_blocked(client, ip("198.51.100.10")));
+        assert!(!edge.fw.ip_blocked(&[client], ip("198.51.100.10")));
     }
     local4(&["203.0.113.0/26"]);
-    assert!(wait_until(T, || edge.fw.ip_blocked(client, ip("198.51.100.10"))).await);
+    assert!(wait_until(T, || edge.fw.ip_blocked(&[client], ip("198.51.100.10"))).await);
     // A set the helper can't fully read is not used at all.
     h.b.put_set(
         "UBIOS_local_zoned_subnets",
@@ -2080,14 +2083,14 @@ async fn unifi_local_networks_get_no_firewall_block_and_no_ip_allow() {
         SetFamily::Inet,
         &[net("203.0.113.0/24"), (net("203.0.113.64/26").0, true)],
     );
-    assert!(wait_until(T, || edge.fw.ip_blocked(client, ip("203.0.113.5"))).await);
+    assert!(wait_until(T, || edge.fw.ip_blocked(&[client], ip("203.0.113.5"))).await);
     // The snapshot counts only while the helper is connected.
     local4(&["203.0.113.0/26"]);
-    assert!(wait_until(T, || !edge.fw.ip_blocked(client, ip("203.0.113.5"))).await);
+    assert!(wait_until(T, || !edge.fw.ip_blocked(&[client], ip("203.0.113.5"))).await);
     let mut st = picket_edge::firewall::HelperState::clone(&edge.fw.state.load());
     st.connected = false;
     edge.fw.state.store(Arc::new(st));
-    assert!(edge.fw.ip_blocked(client, ip("203.0.113.5")));
+    assert!(edge.fw.ip_blocked(&[client], ip("203.0.113.5")));
     e.r.shutdown().await;
 }
 

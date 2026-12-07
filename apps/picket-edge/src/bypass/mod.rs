@@ -82,6 +82,7 @@ use crate::dns::{BlockNote, RecentBlocks};
 use crate::edge::Edge;
 use crate::firewall::FwClient;
 use crate::firewall::shadow::{FwKey, SetId};
+use crate::neighbours::Neighbours;
 use ring::{Entry, Ring, Source};
 
 /// The bypass API's path.
@@ -462,9 +463,9 @@ pub fn reverse_ip(labels: &[&[u8]]) -> Option<IpAddr> {
 }
 
 /// The device's addresses: every address its MAC holds, plus the source address.
-fn device_addrs(edge: &Edge, key: &DeviceKey, src: IpAddr) -> Vec<IpAddr> {
+fn device_addrs(neighbours: &Neighbours, key: &DeviceKey, src: IpAddr) -> Vec<IpAddr> {
     let mut v = match key {
-        DeviceKey::Mac(m) => edge.neighbours.addresses_of(m),
+        DeviceKey::Mac(m) => neighbours.addresses_of(m),
         _ => vec![],
     };
     let s = src.to_canonical();
@@ -1084,7 +1085,7 @@ impl Bypass {
             ));
         };
         let check_now = self.now();
-        let live_addrs = device_addrs(edge, key, src);
+        let live_addrs = device_addrs(&edge.neighbours, key, src);
         let live_gov = governing(&live_rt, key, &live_addrs);
         let mut live_lim_all: Option<Limits> = None;
         for (p, &entry) in plans.iter_mut().zip(plan_entries) {
@@ -1163,7 +1164,7 @@ impl Bypass {
         }
         let now = self.now();
         let text = key.text();
-        let addrs = device_addrs(edge, key, src);
+        let addrs = device_addrs(&edge.neighbours, key, src);
         let mine: Vec<StoredAllow> = edge
             .allows
             .list()
@@ -1437,7 +1438,7 @@ impl Bypass {
                                     Some(i),
                                 ));
                             }
-                            if !edge.fw.ip_blocked(src, ip) {
+                            if !edge.fw.ip_blocked(&addrs, ip) {
                                 return Err(Refusal::new(
                                     StatusCode::CONFLICT,
                                     "not_blocked",
@@ -1814,7 +1815,7 @@ impl Bypass {
                 continue;
             }
             let text = key.text();
-            let addrs = device_addrs(edge, &key, src);
+            let addrs = device_addrs(&edge.neighbours, &key, src);
             let Some(gov) = governing(&rt, &key, &addrs) else {
                 out.push(refuse("bypass_off"));
                 continue;
@@ -3255,6 +3256,8 @@ pub fn parse_entries(body: &[u8]) -> Result<Vec<AllowEntry>, Refusal> {
 pub struct RingHook {
     pub bypass: Arc<Bypass>,
     pub fw: Arc<FwClient>,
+    /// The device's other addresses, for a PTR probe from a dual-stack device.
+    pub neighbours: Arc<Neighbours>,
     /// The edge's own addresses: no IP allow names them, so no PTR probe reports them.
     pub interfaces: Arc<Interfaces>,
     pub allows: Arc<AllowsStore>,
@@ -3302,7 +3305,9 @@ impl RecentBlocks for RingHook {
         } else if query.qtype == rtype::PTR
             && let Some(ip) = reverse_ip(&qn.labels().collect::<Vec<_>>())
             && allowable_ip(ip, &self.interfaces)
-            && self.fw.ip_blocked(client, ip)
+            && self
+                .fw
+                .ip_blocked(&device_addrs(&self.neighbours, device, client), ip)
         {
             // Only an IP a `PATCH` would accept (edge.md §12): the extension then never shows a
             // firewall block page for a loopback, multicast or edge address it can't lift.
