@@ -20,8 +20,9 @@ use picket_bundle::verdict::{VerdictHead, VerdictKind};
 use picket_edge::bundles::PublicationObserver;
 use picket_edge::dns::pipeline::{self, Admitted, Inbound};
 use picket_edge::edge::{ActiveState, Edge};
+use picket_rules::QueryCtx;
 use picket_rules::compile::Part;
-use picket_rules::matcher::BundlePurpose;
+use picket_rules::matcher::{BundleMatcher, BundlePurpose, Outcome};
 use picket_rules::name::reverse_dotted;
 
 use crate::bundlekit::Store;
@@ -620,6 +621,87 @@ impl ObjectRevision {
     }
 }
 
+/// The name [`shield_by_transitional_lists`] gives the case the transitional runtime is for: a
+/// queried name with an answer of its own and no other queried name under it.
+pub const SHIELDED: &str = "track.demo";
+
+/// Rewrites `old` and `new` into the case only the transitional runtime keeps unblocked (#120,
+/// #153 §3.9): the target's `default` profile adds the allow bundle `x`, which allows
+/// [`SHIELDED`] and is the same in both revisions, while the block bundle `a`, first in
+/// `default`'s block list in both, blocks it in the target only. The list change taints
+/// `default`, so `a` stages, and a degraded split swaps it part by part: once its part holding
+/// the name is the target's, only `x` in the served allow list keeps the name unblocked while
+/// the running client table still sends a client to `default`. No other bundle of either
+/// revision writes a rule for the name, so each revision leaves it unblocked (the target by
+/// `x`), and the source no client entry holds is on `default` in both. `a` holds no scope role,
+/// so the split swaps it under a layer or the fast path. The rest of both revisions is as drawn.
+pub fn shield_by_transitional_lists(old: &mut ObjectRevision, new: &mut ObjectRevision) {
+    let rule = format!("||{SHIELDED}^");
+    let drop_name = |spec: &mut BundleSpec| {
+        spec.rules
+            .retain(|r| !(r.contains(&format!("||{SHIELDED}^")) || r.ends_with(&format!(" {SHIELDED}"))));
+        spec.decides.remove(SHIELDED);
+        spec.cold.remove(&reverse_dotted(SHIELDED));
+    };
+    for rev in [&mut *old, &mut *new] {
+        rev.bundles.values_mut().for_each(drop_name);
+    }
+    let blank = |name: &str, purpose| BundleSpec {
+        purpose,
+        rules: vec![format!("||filler-{name}.demo^")],
+        cold: BTreeSet::new(),
+        cap: 1,
+        decides: BTreeSet::new(),
+    };
+    // `x`: one spec in both revisions, allowing the name.
+    let mut x = new
+        .bundles
+        .get("x")
+        .or_else(|| old.bundles.get("x"))
+        .cloned()
+        .unwrap_or_else(|| blank("x", BundlePurpose::Allow));
+    x.rules.push(rule.clone());
+    x.decides.insert(SHIELDED.to_owned());
+    // `a`: the running version without a rule for the name, the target's blocking it.
+    let base = old
+        .bundles
+        .get("a")
+        .or_else(|| new.bundles.get("a"))
+        .cloned()
+        .unwrap_or_else(|| blank("a", BundlePurpose::Block));
+    let mut a = new.bundles.get("a").cloned().unwrap_or_else(|| base.clone());
+    a.rules.push(rule);
+    a.decides.insert(SHIELDED.to_owned());
+    old.bundles.insert("a".to_owned(), base);
+    new.bundles.insert("a".to_owned(), a);
+    for rev in [&mut *old, &mut *new] {
+        rev.bundles.insert("x".to_owned(), x.clone());
+        // `a` in a block role only: in an exclude scope a split gives it union mode, and in an
+        // include scope it would decide whether the provider runs (§3.3, `split_mode`).
+        for s in rev.profiles.values_mut() {
+            if let Some((include, exclude)) = s.attach.as_mut() {
+                include.retain(|b| b != "a");
+                exclude.retain(|b| b != "a");
+            }
+        }
+        if let Some(pr) = rev.provider.as_mut() {
+            pr.include.retain(|b| b != "a");
+            pr.exclude.retain(|b| b != "a");
+        }
+        let p = rev.profiles.entry(PROFILES[0].to_owned()).or_default();
+        p.block.retain(|b| b != "a");
+        p.block.insert(0, "a".to_owned());
+    }
+    if let Some(p) = old.profiles.get_mut(PROFILES[0]) {
+        p.allow.retain(|b| b != "x");
+    }
+    if let Some(p) = new.profiles.get_mut(PROFILES[0])
+        && !p.allow.iter().any(|b| b == "x")
+    {
+        p.allow.push("x".to_owned());
+    }
+}
+
 /// The upstream the gate's edges share: an address for every name, and for a [`CNAMED`] name a
 /// chain through its alias, so the response stage has a name of its own to decide.
 pub fn upstream() -> impl Fn(&Msg, &[u8]) -> Act + Send + Sync + 'static {
@@ -830,9 +912,65 @@ fn read_unshielded(rev: &ObjectRevision, profiles: &BTreeSet<String>) -> BTreeSe
     out
 }
 
-/// The queries a degraded transition leaves alone (#153 §3.9), and, of those, the ones held only
-/// because union mode keeps them unblocked. `split` is the staged group the transition splits
-/// part by part and `modes` each bundle's mode in the plan, both from the attempt's record.
+/// The naming client supplies rule names and tags even when another entry supplies the profile.
+/// The most specific matching range wins, with ties going to the first listed entry.
+/// `None`: no entry, so no client name or tag.
+fn entry_of(rev: &ObjectRevision, source: IpAddr) -> Option<usize> {
+    let mut holding: Vec<(u32, usize)> = CLIENTS
+        .iter()
+        .zip(&rev.clients)
+        .enumerate()
+        .filter(|(_, ((_, range, _), _))| holds(range, source))
+        .map(|(i, ((_, range, _), _))| (range.split_once('/').map_or(32, |(_, b)| b.parse().unwrap()), i))
+        .collect();
+    holding.sort_by_key(|(bits, i)| (std::cmp::Reverse(*bits), *i));
+    holding.first().map(|(_, i)| *i)
+}
+
+/// What `spec`'s rules decide for `name` asked by client entry `entry` (an A query), by
+/// `picket_rules`' matcher, the reference the within-bundle gates hold a full load to: the
+/// gate's expectation of a rule's effect comes from the rules, not from the edge.
+fn outcome_of(spec: &BundleSpec, name: &str, entry: Option<usize>) -> Outcome {
+    let refs: Vec<&str> = spec.rules.iter().map(String::as_str).collect();
+    let m = BundleMatcher::new(spec.purpose, crate::bundlekit::parse_rules(&refs));
+    let (names, tags): (Vec<&str>, Vec<&str>) = match entry {
+        Some(i) => (vec![CLIENTS[i].0], CLIENTS[i].2.to_vec()),
+        None => (Vec::new(), Vec::new()),
+    };
+    let ctx = QueryCtx {
+        qtype: 1,
+        client_ip: None,
+        client_names: &names,
+        client_tags: &tags,
+    };
+    m.match_dotted(name, &ctx).outcome
+}
+
+/// The queries a degraded transition's intermediate assertion holds (#153 §3.9), as
+/// [`untouched`] gives them.
+#[derive(Debug)]
+pub struct Untouched {
+    /// Every query held.
+    pub all: Vec<bool>,
+    /// Those held only because union mode keeps them unblocked (#86).
+    pub unions: Vec<bool>,
+    /// Those held only because the transitional runtime's allow lists keep them unblocked
+    /// (#120): a split bundle that swaps under a layer or the fast path decides them, and an
+    /// allow bundle the transitional lists add allows them.
+    pub transitional: Vec<bool>,
+    /// Of `transitional`, the candidates the lists are what keeps unblocked, by the rules: the
+    /// split bundle named here, in the running profile's block list, blocks the name for the
+    /// client asking in its target version and decides nothing of it in the running one, while
+    /// nothing before it in that ladder can decide the query ([`shield_of`]). Whether a
+    /// publication serves that bundle at its target, where the name would then be blocked
+    /// without the lists, is the publication's to say.
+    pub shielded: Vec<Option<String>>,
+}
+
+/// The queries a degraded transition leaves alone (#153 §3.9): those union mode keeps unblocked,
+/// those the transitional runtime keeps unblocked, and those no unprotected split bundle can
+/// decide. `split` is the staged group the transition splits part by part and `modes` each
+/// bundle's mode in the plan, both from the attempt's record.
 ///
 /// A split bundle can decide a query when a profile serving it ([`profile_of`] each revision)
 /// reads that bundle — in its ladder, in its attachment's scope lists or, for an attached
@@ -842,29 +980,46 @@ fn read_unshielded(rev: &ObjectRevision, profiles: &BTreeSet<String>) -> BTreeSe
 /// unless such a bundle swaps unprotected for it: one in union mode protects it, because the
 /// edge reads the parts it replaced beside the new ones, unless a serving profile also reads it
 /// in a role union mode doesn't cover ([`read_unshielded`]). Those queries are held, and they
-/// hold union mode itself to the assertion; the second return value marks them.
+/// hold union mode itself to the assertion; `Untouched::unions` marks them.
 ///
-/// That union mode protects an allow list relies on what this generator writes. A step-2 allow
-/// isn't monotone in general: under `response_checks: all` it takes a query past a step-3 answer
-/// to the response stage, where a block on the alias or an address can block it, and a union's
-/// retained parts or the transitional allow lists can grow step 2 in a state neither revision
-/// has. Here no bundle writes a rule for a [`CNAMED`] name or an address, and the provider fails
-/// open, so that can't happen. A generator that writes such rules needs this to drop a query
-/// whose serving profile checks every response beside a block bundle with an answer, wherever
-/// step 2 can grow.
+/// The transitional runtime protects a query too (#120). Until the config swap the edge serves
+/// the running revision's client table, so the profile `p` the running revision gives the client,
+/// with `p`'s running allow list followed by the bundles only the target's `p` lists (§3.9). An
+/// allow match at ladder step 2 answers before step 3 and turns the lookup off, so a query an
+/// allow bundle of that list allows is unblocked whatever the block bundles' parts are. That
+/// holds for an added allow bundle whose rules are the same in both revisions, or which the
+/// running revision lacks (loaded whole before the transitional runtime is published): its
+/// state is then one the rules decide, by [`outcome_of`]. A query is held this way where such a
+/// bundle allows it and every split bundle deciding it swaps under a layer or the fast path,
+/// which keep each of its own names to an answer of one revision or the other; the profile list
+/// is then the only difference the split exposes. `Untouched::transitional` marks them.
+///
+/// That union mode and the transitional lists protect an allow list relies on what this
+/// generator writes. A step-2 allow isn't monotone in general: under `response_checks: all` it
+/// takes a query past a step-3 answer to the response stage, where a block on the alias or an
+/// address can block it, and a union's retained parts or the transitional allow lists can grow
+/// step 2 in a state neither revision has. Here no bundle writes a rule for a [`CNAMED`] name or
+/// an address, and the provider fails open, so that can't happen. A generator that writes such
+/// rules needs this to drop a query whose serving profile checks every response beside a block
+/// bundle with an answer, wherever step 2 can grow.
 ///
 /// Before #54 a query was dropped as soon as a serving profile listed any split bundle, which
 /// dropped every query of a profile whose ladder held one. Until #86, every query a split bundle
-/// in union mode decided was dropped too.
+/// in union mode decided was dropped too, and until #120 every one a split block bundle decided.
 pub fn untouched(
     old: &ObjectRevision,
     new: &ObjectRevision,
     split: &[String],
     modes: &BTreeMap<String, String>,
     queries: &[ObjectQuery],
-) -> (Vec<bool>, Vec<bool>) {
-    // Which split bundles run in union mode.
+) -> Untouched {
+    // Which split bundles run in union mode, and which swap under a layer or the fast path.
     let union = |b: &String| modes.get(b).is_some_and(|m| m.starts_with("Union"));
+    let kept = |b: &String| {
+        modes
+            .get(b)
+            .is_some_and(|m| m == "FastPath" || m.starts_with("Layer("))
+    };
     // The corpus asks every name from each of five addresses, so the profiles serving an address
     // and the split bundles they read are settled once per address.
     // Each split bundle they read, and whether union mode protects every role they read it in.
@@ -896,18 +1051,121 @@ pub fn untouched(
             .iter()
             .any(|rev| rev.bundles.get(b).is_some_and(|s| decides(s, name)))
     };
-    queries
+    // The allow bundles the transitional lists add to each profile the running revision has and
+    // the target keeps, with a state the rules decide: the same in both revisions, or new.
+    let added: BTreeMap<&String, Vec<&BundleSpec>> = old
+        .profiles
         .iter()
-        .map(|q| {
-            let deciding: Vec<bool> = read[&q.client]
+        .filter_map(|(p, s)| {
+            let t = new.profiles.get(p)?;
+            let specs = t
+                .allow
                 .iter()
-                .filter(|(b, _)| decided(b, &q.name))
-                .map(|(_, shielded)| *shielded)
+                .filter(|b| !s.allow.contains(b))
+                .filter_map(|b| {
+                    let spec = new.bundles.get(b)?;
+                    old.bundles.get(b).is_none_or(|o| o == spec).then_some(spec)
+                })
                 .collect();
-            let held = deciding.iter().all(|s| *s);
-            (held, held && !deciding.is_empty())
+            Some((p, specs))
         })
-        .collect()
+        .collect();
+    // Whether a bundle's rules allow a name, settled once per (bundle, name): allow bundles hold
+    // no client-dependent rule.
+    let mut allowed: BTreeMap<(*const BundleSpec, String), bool> = BTreeMap::new();
+    let mut allows = |spec: &BundleSpec, name: &str| -> bool {
+        *allowed
+            .entry((std::ptr::from_ref(spec), name.to_owned()))
+            .or_insert_with(|| outcome_of(spec, name, None) == Outcome::Allow)
+    };
+    let mut out = Untouched {
+        all: Vec::with_capacity(queries.len()),
+        unions: Vec::with_capacity(queries.len()),
+        transitional: Vec::with_capacity(queries.len()),
+        shielded: Vec::with_capacity(queries.len()),
+    };
+    for q in queries {
+        let deciding: Vec<(&String, bool)> = read[&q.client]
+            .iter()
+            .filter(|(b, _)| decided(b, &q.name))
+            .map(|(b, shielded)| (*b, *shielded))
+            .collect();
+        let by_unions = deciding.iter().all(|(_, s)| *s);
+        let p = profile_of(old, q.client);
+        let by_lists = !by_unions
+            && deciding.iter().all(|(b, _)| kept(b))
+            && added
+                .get(&p)
+                .is_some_and(|specs| specs.iter().any(|s| allows(s, &q.name)));
+        let shielded = by_lists
+            .then(|| shield_of(old, new, &p, split, modes, q, &mut allows))
+            .flatten();
+        out.all.push(by_unions || by_lists);
+        out.unions.push(by_unions && !deciding.is_empty());
+        out.transitional.push(by_lists);
+        out.shielded.push(shielded);
+    }
+    out
+}
+
+/// The split bundle that, by the rules, blocks query `q` in its target version once the running
+/// profile `p`'s ladder reaches it with the transitional allow lists absent (#120): the first
+/// terminal decision of that ladder as the running config orders it, for the naming client
+/// ([`entry_of`]). `None` when the ladder can end elsewhere first.
+///
+/// Step 2, the running allow list: no bundle of it may allow the name in some state. A bundle
+/// the same in both revisions decides as its rules do; a changing one may serve parts of each
+/// (union mode retains the old beside the new), so it must write no rule bearing on the name.
+/// Step 3, the running block list in order: a bundle before the candidate must be unable to end
+/// the ladder (a block, a rewrite or a host mapping) in either revision, and one that can mix
+/// beyond them (union mode, unprotected) must write no rule bearing on the name; under a layer
+/// or the fast path, as a whole step or unchanged, its state blocks nothing both versions leave
+/// unblocked and answers as both do (§3.2). The candidate is split, swaps under a layer or the
+/// fast path, decides nothing of the name in the running version and blocks it in the target's:
+/// with every part at the target's, its layer holds no allow item of the running version for the
+/// name, so the target's block decides.
+fn shield_of(
+    old: &ObjectRevision,
+    new: &ObjectRevision,
+    p: &str,
+    split: &[String],
+    modes: &BTreeMap<String, String>,
+    q: &ObjectQuery,
+    allows: &mut impl FnMut(&BundleSpec, &str) -> bool,
+) -> Option<String> {
+    let running = old.profiles.get(p)?;
+    let entry = entry_of(old, q.client);
+    let versions =
+        |b: &String| -> Vec<&BundleSpec> { [old, new].iter().filter_map(|r| r.bundles.get(b)).collect() };
+    let bears = |b: &String| versions(b).iter().any(|s| decides(s, &q.name));
+    for b in &running.allow {
+        let v = versions(b);
+        let fixed = v.windows(2).all(|w| w[0] == w[1]);
+        if (fixed && v.iter().any(|s| allows(s, &q.name))) || (!fixed && bears(b)) {
+            return None;
+        }
+    }
+    let mode = |b: &String| modes.get(b).map_or("", String::as_str);
+    for b in &running.block {
+        let kept = mode(b) == "FastPath" || mode(b).starts_with("Layer(");
+        let outcome = |r: &ObjectRevision| r.bundles.get(b).map(|s| outcome_of(s, &q.name, entry));
+        if split.contains(b)
+            && kept
+            && outcome(old) == Some(Outcome::None)
+            && outcome(new) == Some(Outcome::Block)
+        {
+            return Some(b.clone());
+        }
+        let terminal = [old, new]
+            .iter()
+            .filter_map(|r| outcome(r))
+            .any(|o| !matches!(o, Outcome::None | Outcome::Exception));
+        let mixes = mode(b).starts_with("Union") || mode(b).starts_with("Unprotected");
+        if terminal || (mixes && bears(b)) {
+            return None;
+        }
+    }
+    None
 }
 
 /// True when `rev` blocks a CNAMED query although no bundle its profile reads writes a rule for
