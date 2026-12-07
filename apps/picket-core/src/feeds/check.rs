@@ -1882,7 +1882,15 @@ pub(super) async fn retry_local_pending_repairs(
     let cap = u64::from(state.settings().feeds.max_download_mib) * 1024 * 1024;
     let fallback_cap = super::HISTORICAL_REPLAY_FALLBACK_BYTES.max(cap);
     for b3 in digests {
-        match reconcile_local_blob_core(state, &repairs, feed, sgen, &b3, fallback_cap, true).await {
+        let target = LocalRepairTarget {
+            state,
+            repairs: &repairs,
+            feed,
+            sgen,
+            b3: &b3,
+            wake_on_ready: true,
+        };
+        match reconcile_local_blob_core(&target, fallback_cap).await {
             Ok(
                 LocalReconcileOutcome::Ready
                 | LocalReconcileOutcome::Unretained
@@ -1930,40 +1938,53 @@ pub(super) async fn reconcile_retained_blob_for_replay(
     let cap = u64::from(state.settings().feeds.max_download_mib) * 1024 * 1024;
     let fallback_cap = super::HISTORICAL_REPLAY_FALLBACK_BYTES.max(cap);
     let repairs = state.feeds.repair_tracker();
-    reconcile_local_blob_core(state, &repairs, feed, sgen, b3, fallback_cap, false).await
+    let target = LocalRepairTarget {
+        state,
+        repairs: &repairs,
+        feed,
+        sgen,
+        b3,
+        wake_on_ready: false,
+    };
+    reconcile_local_blob_core(&target, fallback_cap).await
 }
 
-fn discharge_local_repair_wake(
-    state: &SharedState,
-    repairs: &super::RepairTracker,
-    feed: &str,
+struct LocalRepairTarget<'a> {
+    state: &'a SharedState,
+    repairs: &'a super::RepairTracker,
+    feed: &'a str,
     sgen: Option<i64>,
-    b3: &str,
-    is_manual: bool,
-) {
-    repairs.clear_pending_metadata_repair(feed, sgen, b3);
-    if repairs.has_pending_blob_repair_for_gen(feed, sgen, b3) {
-        state
+    b3: &'a str,
+    wake_on_ready: bool,
+}
+
+fn discharge_local_repair_wake(target: &LocalRepairTarget<'_>, is_manual: bool) {
+    target
+        .repairs
+        .clear_pending_metadata_repair(target.feed, target.sgen, target.b3);
+    if target
+        .repairs
+        .has_pending_blob_repair_for_gen(target.feed, target.sgen, target.b3)
+    {
+        target
+            .state
             .feeds
-            .wake_after_blob_repair(state, feed, is_manual, Some(b3));
-        let _ = repairs.take_pending_blob_repair(feed, sgen, b3);
+            .wake_after_blob_repair(target.state, target.feed, is_manual, Some(target.b3));
+        let _ = target
+            .repairs
+            .take_pending_blob_repair(target.feed, target.sgen, target.b3);
     }
 }
 
 async fn finish_partial_local_repair(
-    state: &SharedState,
-    repairs: &super::RepairTracker,
-    feed: &str,
-    sgen: Option<i64>,
-    b3: &str,
+    target: &LocalRepairTarget<'_>,
     plan: crate::blobs::TextPlan,
     verify_cap: u64,
-    wake_on_ready: bool,
 ) -> Result<Option<LocalReconcileOutcome>> {
-    let dir = state.data_dir.clone();
-    let staging = state.data_dir.join("staging");
-    let f = feed.to_string();
-    let b3_s = b3.to_string();
+    let dir = target.state.data_dir.clone();
+    let staging = target.state.data_dir.join("staging");
+    let f = target.feed.to_string();
+    let b3_s = target.b3.to_string();
     let staged = tokio::task::spawn_blocking(move || {
         crate::util::ensure_dir(&staging)?;
         crate::blobs::stage_verified_from_surviving(&dir, &staging, &f, &b3_s, &plan, verify_cap)
@@ -1974,11 +1995,11 @@ async fn finish_partial_local_repair(
         return Ok(None);
     };
     let outcome = repair_retained_blob_with_kind(
-        &state.db,
-        &state.data_dir,
-        repairs,
-        feed,
-        sgen,
+        &target.state.db,
+        &target.state.data_dir,
+        target.repairs,
+        target.feed,
+        target.sgen,
         file,
         true,
         |_| {},
@@ -1987,9 +2008,9 @@ async fn finish_partial_local_repair(
     if outcome == RepairOutcome::Skipped {
         return Ok(Some(LocalReconcileOutcome::Unretained));
     }
-    if wake_on_ready {
-        let is_manual = state.feeds.def(feed).is_some_and(|d| d.is_manual());
-        discharge_local_repair_wake(state, repairs, feed, sgen, b3, is_manual);
+    if target.wake_on_ready {
+        let is_manual = target.state.feeds.def(target.feed).is_some_and(|d| d.is_manual());
+        discharge_local_repair_wake(target, is_manual);
     }
     Ok(Some(LocalReconcileOutcome::Ready))
 }
@@ -2002,18 +2023,17 @@ enum LocalCommitStatus {
 }
 
 async fn commit_local_repair_metadata(
-    state: &SharedState,
-    feed: &str,
-    sgen: Option<i64>,
-    b3: &str,
+    target: &LocalRepairTarget<'_>,
     plan: crate::blobs::TextPlan,
     size: u64,
 ) -> Result<LocalCommitStatus> {
-    let f_r = feed.to_string();
-    let b3_r = b3.to_string();
-    let dir_r = state.data_dir.clone();
+    let f_r = target.feed.to_string();
+    let b3_r = target.b3.to_string();
+    let dir_r = target.state.data_dir.clone();
+    let sgen = target.sgen;
     // Fast read path when metadata is already registered with the verified size.
-    let fast = state
+    let fast = target
+        .state
         .db
         .read(move |conn| {
             if !store::source_current(conn, &f_r, sgen)? {
@@ -2036,10 +2056,11 @@ async fn commit_local_repair_metadata(
     if let Some(done) = fast {
         return Ok(done);
     }
-    let f = feed.to_string();
-    let b3_w = b3.to_string();
-    let dir_w = state.data_dir.clone();
-    state
+    let f = target.feed.to_string();
+    let b3_w = target.b3.to_string();
+    let dir_w = target.state.data_dir.clone();
+    target
+        .state
         .db
         .write(move |conn| {
             let tx = conn.transaction()?;
@@ -2081,16 +2102,11 @@ async fn local_repair_verify_cap(state: &SharedState, b3: &str, fallback_cap: u6
 }
 
 async fn reconcile_local_blob_attempt(
-    state: &SharedState,
-    repairs: &super::RepairTracker,
-    feed: &str,
-    sgen: Option<i64>,
-    b3: &str,
+    target: &LocalRepairTarget<'_>,
     verify_cap: u64,
-    wake_on_ready: bool,
 ) -> Result<Option<LocalReconcileOutcome>> {
-    let dir = state.data_dir.clone();
-    let b3_i = b3.to_string();
+    let dir = target.state.data_dir.clone();
+    let b3_i = target.b3.to_string();
     let plan =
         tokio::task::spawn_blocking(move || crate::blobs::inspect_text_plan(&dir, &b3_i, Some(verify_cap)))
             .await
@@ -2103,20 +2119,10 @@ async fn reconcile_local_blob_attempt(
         }));
     };
     if plan.needs_write() {
-        return finish_partial_local_repair(
-            state,
-            repairs,
-            feed,
-            sgen,
-            b3,
-            plan,
-            verify_cap.max(size),
-            wake_on_ready,
-        )
-        .await;
+        return finish_partial_local_repair(target, plan, verify_cap.max(size)).await;
     }
-    let dir = state.data_dir.clone();
-    let b3_d = b3.to_string();
+    let dir = target.state.data_dir.clone();
+    let b3_d = target.b3.to_string();
     match tokio::task::spawn_blocking(move || crate::blobs::ensure_durable_unchanged(&dir, &b3_d, plan))
         .await
         .context("syncing pending repair blob stopped")?
@@ -2125,18 +2131,20 @@ async fn reconcile_local_blob_attempt(
         Err(crate::blobs::AdoptError::Changed) => return Ok(None),
         Err(crate::blobs::AdoptError::Other(e)) => return Err(e),
     }
-    match commit_local_repair_metadata(state, feed, sgen, b3, plan, size).await? {
+    match commit_local_repair_metadata(target, plan, size).await? {
         LocalCommitStatus::Stale => Ok(Some(LocalReconcileOutcome::Stale)),
         LocalCommitStatus::Unretained => {
-            if wake_on_ready {
-                repairs.prune_blob_repair(feed, sgen, b3);
+            if target.wake_on_ready {
+                target
+                    .repairs
+                    .prune_blob_repair(target.feed, target.sgen, target.b3);
             }
             Ok(Some(LocalReconcileOutcome::Unretained))
         }
         LocalCommitStatus::Changed => Ok(None),
         LocalCommitStatus::Ready { is_manual } => {
-            if wake_on_ready {
-                discharge_local_repair_wake(state, repairs, feed, sgen, b3, is_manual);
+            if target.wake_on_ready {
+                discharge_local_repair_wake(target, is_manual);
             }
             Ok(Some(LocalReconcileOutcome::Ready))
         }
@@ -2144,24 +2152,18 @@ async fn reconcile_local_blob_attempt(
 }
 
 async fn reconcile_local_blob_core(
-    state: &SharedState,
-    repairs: &super::RepairTracker,
-    feed: &str,
-    sgen: Option<i64>,
-    b3: &str,
+    target: &LocalRepairTarget<'_>,
     fallback_cap: u64,
-    wake_on_ready: bool,
 ) -> Result<LocalReconcileOutcome> {
-    let verify_cap = local_repair_verify_cap(state, b3, fallback_cap).await?;
+    let verify_cap = local_repair_verify_cap(target.state, target.b3, fallback_cap).await?;
     for _ in 0..crate::blobs::MAX_ADOPT_RETRIES {
-        if let Some(outcome) =
-            reconcile_local_blob_attempt(state, repairs, feed, sgen, b3, verify_cap, wake_on_ready).await?
-        {
+        if let Some(outcome) = reconcile_local_blob_attempt(target, verify_cap).await? {
             return Ok(outcome);
         }
     }
     anyhow::bail!(
-        "retained feed blob {b3} changed concurrently during local durability/metadata reconciliation after {} attempts",
+        "retained feed blob {} changed concurrently during local durability/metadata reconciliation after {} attempts",
+        target.b3,
         crate::blobs::MAX_ADOPT_RETRIES
     )
 }
@@ -4351,7 +4353,7 @@ mod repair_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn local_pending_repair_uses_recorded_size_and_flags_over_limit_inconclusive() {
-        use super::{LocalReconcileOutcome, reconcile_local_blob_core};
+        use super::{LocalReconcileOutcome, LocalRepairTarget, reconcile_local_blob_core};
         use crate::blobs::{self, fsync_hook};
         use crate::config::{Actor, EntityKind, store::Op};
         use crate::instance::{InitOptions, init};
@@ -4443,10 +4445,15 @@ mod repair_tests {
             .await
             .unwrap();
         let tiny_fallback = 32u64;
-        let out_inconclusive =
-            reconcile_local_blob_core(&state, &repairs, "m-hist", sgen, &b3, tiny_fallback, true)
-                .await
-                .unwrap();
+        let target = LocalRepairTarget {
+            state: &state,
+            repairs: &repairs,
+            feed: "m-hist",
+            sgen,
+            b3: &b3,
+            wake_on_ready: true,
+        };
+        let out_inconclusive = reconcile_local_blob_core(&target, tiny_fallback).await.unwrap();
         assert_eq!(out_inconclusive, LocalReconcileOutcome::Inconclusive);
         assert!(
             repairs.has_pending_for_gen_digest("m-hist", sgen, &b3),
@@ -4476,9 +4483,7 @@ mod repair_tests {
         let log = fsync_hook::ScopedRootLog::new(dir.path().to_path_buf());
         blobs::forget_durable(dir.path());
         let _ = log.take();
-        let out_ready = reconcile_local_blob_core(&state, &repairs, "m-hist", sgen, &b3, tiny_fallback, true)
-            .await
-            .unwrap();
+        let out_ready = reconcile_local_blob_core(&target, tiny_fallback).await.unwrap();
         assert_eq!(out_ready, LocalReconcileOutcome::Ready);
         assert!(log.take().contains(&prefix));
         assert!(

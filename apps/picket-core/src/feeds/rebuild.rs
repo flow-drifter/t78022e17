@@ -1315,6 +1315,54 @@ impl RebuildJob {
         Ok(())
     }
 
+    async fn step_parse(&mut self, mut p: Parser) -> Result<()> {
+        match ingest::parse_step(&mut p).await {
+            Ok(None) => self.phase = Phase::Parse(p),
+            Ok(Some(parsed)) => {
+                let run = self.run.as_mut().context("no rebuild")?;
+                if let (Some(replay), Some(size)) = (run.replaying.as_ref(), parsed.verified_size) {
+                    run.replayed_blobs.push((replay.blob.clone(), size));
+                }
+                if run.replaying.as_ref().is_some_and(|r| r.listing) {
+                    run.parse = ParseSummary::from_stats(&parsed.stats);
+                    run.parse.misp_type = parsed.misp_type;
+                }
+                self.phase = Phase::Collapse(Box::new(parsed.collapse));
+            }
+            Err(e) if e.downcast_ref::<ingest::Unreadable>().is_some() => {
+                // A download that cannot be read gives nothing back; the rest still does.
+                tracing::warn!(feed = %self.feed, error = %format!("{e:#}"),
+                    "a kept download cannot be read; the rebuild goes on without it");
+                if let Some(run) = self.run.as_mut()
+                    && let Some(replay) = run.replaying.take()
+                {
+                    run.omitted_replays.insert(replay.blob);
+                }
+                self.phase = Phase::Next;
+            }
+            // A digest mismatch fails the rebuild without publishing and records a pending
+            // repair obligation under the live-source guard so the next provider check
+            // bypasses conditional 304 validators and downloads fresh bytes to repair it.
+            Err(e) if e.downcast_ref::<ingest::DigestMismatchError>().is_some() => {
+                if let Some(blob) = self
+                    .run
+                    .as_ref()
+                    .and_then(|r| r.replaying.as_ref())
+                    .map(|r| r.blob.clone())
+                {
+                    self.note_digest_mismatch_repair(&blob).await;
+                }
+                return Err(e.context("the replay of a kept download failed"));
+            }
+            // A failure of the moment (including access/permission or resource errors per
+            // `store::StoreError::is_damage`) fails the rebuild without publishing so
+            // neither tampered rules nor a partial recovery omitting intact blobs is
+            // accepted, and the feed stays visibly damaged until resolved.
+            Err(e) => return Err(e.context("the replay of a kept download failed")),
+        }
+        Ok(())
+    }
+
     async fn step_inner(&mut self) -> Result<Step> {
         match std::mem::replace(&mut self.phase, Phase::Done) {
             Phase::Setup => {
@@ -1345,51 +1393,8 @@ impl RebuildJob {
                 self.phase = self.next().await?;
                 Ok(Step::More)
             }
-            Phase::Parse(mut p) => {
-                match ingest::parse_step(&mut p).await {
-                    Ok(None) => self.phase = Phase::Parse(p),
-                    Ok(Some(parsed)) => {
-                        let run = self.run.as_mut().context("no rebuild")?;
-                        if let (Some(replay), Some(size)) = (run.replaying.as_ref(), parsed.verified_size) {
-                            run.replayed_blobs.push((replay.blob.clone(), size));
-                        }
-                        if run.replaying.as_ref().is_some_and(|r| r.listing) {
-                            run.parse = ParseSummary::from_stats(&parsed.stats);
-                            run.parse.misp_type = parsed.misp_type;
-                        }
-                        self.phase = Phase::Collapse(Box::new(parsed.collapse));
-                    }
-                    Err(e) if e.downcast_ref::<ingest::Unreadable>().is_some() => {
-                        // A download that cannot be read gives nothing back; the rest still does.
-                        tracing::warn!(feed = %self.feed, error = %format!("{e:#}"),
-                            "a kept download cannot be read; the rebuild goes on without it");
-                        if let Some(run) = self.run.as_mut()
-                            && let Some(replay) = run.replaying.take()
-                        {
-                            run.omitted_replays.insert(replay.blob);
-                        }
-                        self.phase = Phase::Next;
-                    }
-                    // A digest mismatch fails the rebuild without publishing and records a pending
-                    // repair obligation under the live-source guard so the next provider check
-                    // bypasses conditional 304 validators and downloads fresh bytes to repair it.
-                    Err(e) if e.downcast_ref::<ingest::DigestMismatchError>().is_some() => {
-                        if let Some(blob) = self
-                            .run
-                            .as_ref()
-                            .and_then(|r| r.replaying.as_ref())
-                            .map(|r| r.blob.clone())
-                        {
-                            self.note_digest_mismatch_repair(&blob).await;
-                        }
-                        return Err(e.context("the replay of a kept download failed"));
-                    }
-                    // A failure of the moment (including access/permission or resource errors per
-                    // `store::StoreError::is_damage`) fails the rebuild without publishing so
-                    // neither tampered rules nor a partial recovery omitting intact blobs is
-                    // accepted, and the feed stays visibly damaged until resolved.
-                    Err(e) => return Err(e.context("the replay of a kept download failed")),
-                }
+            Phase::Parse(p) => {
+                self.step_parse(p).await?;
                 Ok(Step::More)
             }
             Phase::Collapse(c) => {
