@@ -165,6 +165,28 @@ struct Inner {
     reader_permits: Arc<Semaphore>,
     /// [`Db::time_writes`]' timer: read without a lock by every write.
     timer: arc_swap::ArcSwapOption<WriteTimer>,
+    /// Declared after `writer`, so it drops once the queue is closed.
+    _writer_thread: WriterThread,
+}
+
+/// Joins the writer's thread when dropped: the last handle's drop returns only once the writer
+/// connection is closed (and SQLite has removed the WAL), so whatever is dropped after it, the
+/// data directory's lock included, comes after the files are settled.
+struct WriterThread(Option<std::thread::JoinHandle<()>>);
+
+impl Drop for WriterThread {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take()
+            // A job dropping the last handle runs on the writer itself.
+            && h.thread().id() != std::thread::current().id()
+        {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "jobs' panics are caught on the writer"
+            )]
+            let _ = h.join();
+        }
+    }
 }
 
 /// A database handle: cheap to clone, shared by every module.
@@ -198,7 +220,7 @@ impl Db {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default()
         );
-        std::thread::Builder::new()
+        let writer_thread = std::thread::Builder::new()
             .name(name)
             .spawn(move || {
                 while let Some(job) = rx.blocking_recv() {
@@ -221,6 +243,7 @@ impl Db {
                 readers: Mutex::new(readers),
                 reader_permits: Arc::new(Semaphore::new(n)),
                 timer: arc_swap::ArcSwapOption::empty(),
+                _writer_thread: WriterThread(Some(writer_thread)),
             }),
         })
     }
