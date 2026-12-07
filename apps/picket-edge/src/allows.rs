@@ -375,13 +375,21 @@ impl AllowsStore {
     /// and `via`; unknown ids are ignored. Returns the ended allows (their firewall entries are
     /// the caller's to remove).
     pub fn end(&self, ids: &[String], action: AllowAction, via: &str) -> Result<Vec<StoredAllow>> {
+        self.end_where(|a| ids.contains(&a.allow_id), action, via)
+    }
+
+    /// Ends the allows `pick` chooses, choosing them under the write lock, so an allow changed
+    /// by a concurrent write is judged as that write left it.
+    fn end_where(
+        &self,
+        pick: impl Fn(&StoredAllow) -> bool,
+        action: AllowAction,
+        via: &str,
+    ) -> Result<Vec<StoredAllow>> {
         let _g = self.write.lock().unwrap_or_else(|p| p.into_inner());
         let cur = self.current.load();
-        let (ended, kept): (Vec<StoredAllow>, Vec<StoredAllow>) = cur
-            .allows
-            .iter()
-            .cloned()
-            .partition(|a| ids.contains(&a.allow_id));
+        let (ended, kept): (Vec<StoredAllow>, Vec<StoredAllow>) =
+            cur.allows.iter().cloned().partition(|a| pick(a));
         if ended.is_empty() {
             return Ok(vec![]);
         }
@@ -397,20 +405,10 @@ impl AllowsStore {
     }
 
     /// Ends the allows whose expiry has passed (`action: expired`, `via: expiry`). Callers run it
-    /// only once the wall clock is synchronised (README §2 Clocks).
+    /// only once the wall clock is synchronised (README §2 Clocks). The expiry is checked in the
+    /// same locked step that ends the allow, so one extended meanwhile is kept (#134).
     pub fn expire(&self, now: Timestamp) -> Result<Vec<StoredAllow>> {
-        let ids: Vec<String> = self
-            .current
-            .load()
-            .allows
-            .iter()
-            .filter(|a| a.expires_at <= now)
-            .map(|a| a.allow_id.clone())
-            .collect();
-        if ids.is_empty() {
-            return Ok(vec![]);
-        }
-        self.end(&ids, AllowAction::Expired, "expiry")
+        self.end_where(|a| a.expires_at <= now, AllowAction::Expired, "expiry")
     }
 
     fn log(&self, a: &StoredAllow, action: AllowAction, via: &str) {
@@ -539,6 +537,34 @@ pub(crate) mod tests {
             addrs(&list),
             "the retried write lands the memory"
         );
+    }
+
+    /// An allow extended while expiry runs is judged as extended: expiry never ends an allow
+    /// whose stored end is still ahead (#134 item 97). The race is timing-dependent, so this
+    /// repeats it; before the fix it ended the extended allow within a few rounds.
+    #[test]
+    fn expiry_never_ends_an_allow_extended_meanwhile() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("allows.json");
+        let (logs, _rx) = LogProducer::new("b".into(), Arc::default());
+        let s = AllowsStore::load(&p, logs);
+        let lapsed = allow("a-1", AllowKind::Ip, -1);
+        let extended = allow("a-1", AllowKind::Ip, 3600);
+        let now = Timestamp::now();
+        std::thread::scope(|t| {
+            let writer = t.spawn(|| {
+                for _ in 0..500 {
+                    s.upsert(lapsed.clone()).unwrap();
+                    s.upsert(extended.clone()).unwrap();
+                }
+            });
+            while !writer.is_finished() {
+                for a in s.expire(now).unwrap() {
+                    assert!(a.expires_at <= now, "ended an allow extended to {}", a.expires_at);
+                }
+            }
+        });
+        assert_eq!(s.list().len(), 1, "the last extension stands");
     }
 
     #[test]
