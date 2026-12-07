@@ -252,6 +252,14 @@ fn key_of(token: &str) -> Option<Key> {
     Some(*blake3::hash(&raw).as_bytes())
 }
 
+/// Result of read-only token inspection used while resolving multiple cookies before any mutation.
+enum ReadonlyCheck {
+    Valid(Authenticated),
+    Expired(Key),
+    Absent,
+    Inconclusive,
+}
+
 impl Sessions {
     /// An empty store whose ages `clock` measures.
     pub fn new(clock: Arc<Clock>) -> Self {
@@ -507,6 +515,45 @@ impl Sessions {
             });
         }
         Check::Inconclusive
+    }
+
+    /// Read-only inspection of `token` under a coherent `(clock, limits)` observation: never
+    /// touches `last_used` and never removes an expired entry from `store`, so a multi-cookie
+    /// resolver can abort with `503` without mutating earlier entries, or revoke every resolved
+    /// key (including currently expired ones) once resolution succeeds.
+    fn inspect_readonly(&self, token: &str, mut snapshot: impl FnMut() -> PolicySnapshot) -> ReadonlyCheck {
+        let Some(key) = key_of(token) else {
+            return ReadonlyCheck::Absent;
+        };
+        for _ in 0..MAX_POLICY_OBSERVATION_ATTEMPTS {
+            let Ok(s) = self.store.lock() else {
+                return ReadonlyCheck::Absent;
+            };
+            let Some(e) = s.map.get(&key) else {
+                return ReadonlyCheck::Absent;
+            };
+            let before = snapshot();
+            let now = self.clock.instant();
+            let after = snapshot();
+            if !before.same_publication(&after) {
+                drop(s);
+                #[cfg(test)]
+                if let Some(hook) = &self.on_policy_retry {
+                    hook();
+                }
+                std::thread::yield_now();
+                continue;
+            }
+            if !live(e, now, before.limits()) {
+                return ReadonlyCheck::Expired(key);
+            }
+            return ReadonlyCheck::Valid(Authenticated {
+                identity: e.identity.clone(),
+                key,
+                created_at: e.created_at,
+            });
+        }
+        ReadonlyCheck::Inconclusive
     }
 
     /// Runs `f` while holding the session store lock if `key` is still current under a coherent
@@ -920,12 +967,12 @@ fn presented_for_login(
 ) -> LoginSession {
     let mut replacing = None;
     for t in tokens(headers, tls) {
-        match sessions.check_with(&t, &mut snapshot, false) {
-            Check::Valid(a) => {
+        match sessions.inspect_readonly(&t, &mut snapshot) {
+            ReadonlyCheck::Valid(a) => {
                 replacing.get_or_insert(a.key);
             }
-            Check::Ended => {}
-            Check::Inconclusive => return LoginSession::Inconclusive,
+            ReadonlyCheck::Expired(_) | ReadonlyCheck::Absent => {}
+            ReadonlyCheck::Inconclusive => return LoginSession::Inconclusive,
         }
     }
     LoginSession::Resolved(replacing)
@@ -935,9 +982,13 @@ fn presented_for_login(
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum LogoutSessions {
     /// Every matching session cookie was collected completely (at most [`MAX_PRESENTED`]) and
-    /// checked coherently; holds the deduplicated live sessions to end (empty when missing,
-    /// unknown, or already ended).
-    Resolved(Vec<Authenticated>),
+    /// checked coherently without mutating the store; holds the deduplicated live sessions to log
+    /// and every presented stored key (including currently expired ones) to revoke before
+    /// returning `204` so a later policy extension cannot resurrect an expired session.
+    Resolved {
+        live: Vec<Authenticated>,
+        revoke_keys: Vec<Key>,
+    },
     /// More than [`MAX_PRESENTED`] matching session cookies were sent, so logout cannot verify
     /// that every presented session would be ended; refuse with `400 bad_request` before mutating.
     TooManyCookies,
@@ -946,12 +997,12 @@ enum LogoutSessions {
     Inconclusive,
 }
 
-/// Resolves the live sessions presented to `DELETE session`. Validates that at most
-/// [`MAX_PRESENTED`] matching cookies were presented BEFORE checking or ending any session, and
-/// refuses if any presented cookie is [`Check::Inconclusive`], so `logout` never confirms `204`
-/// or performs a partial sign-out on incomplete or inconclusive inspection. Missing, unrelated,
-/// unknown, and already-ended cookies (within the bound) return `Resolved(vec![])` so definite
-/// idempotent sign-out continues to return `204`.
+/// Resolves the sessions presented to `DELETE session` read-only. Validates that at most
+/// [`MAX_PRESENTED`] matching cookies were presented BEFORE checking any session, never removes
+/// entries during resolution, and refuses if any presented cookie is inconclusive, so `logout`
+/// never confirms `204` or mutates any session on incomplete or inconclusive inspection. Missing,
+/// unrelated, unknown, and already-ended cookies (within the bound) return `Resolved` so definite
+/// idempotent sign-out continues to return `204` while revoking any stored expired keys.
 fn presented_for_logout(
     sessions: &Sessions,
     mut snapshot: impl FnMut() -> PolicySnapshot,
@@ -962,18 +1013,27 @@ fn presented_for_logout(
         return LogoutSessions::TooManyCookies;
     };
     let mut live = Vec::new();
+    let mut revoke_keys = Vec::new();
     for t in presented {
-        match sessions.check_with(&t, &mut snapshot, false) {
-            Check::Valid(a) => {
+        match sessions.inspect_readonly(&t, &mut snapshot) {
+            ReadonlyCheck::Valid(a) => {
+                if !revoke_keys.contains(&a.key) {
+                    revoke_keys.push(a.key);
+                }
                 if !live.iter().any(|existing: &Authenticated| existing.key == a.key) {
                     live.push(a);
                 }
             }
-            Check::Ended => {}
-            Check::Inconclusive => return LogoutSessions::Inconclusive,
+            ReadonlyCheck::Expired(key) => {
+                if !revoke_keys.contains(&key) {
+                    revoke_keys.push(key);
+                }
+            }
+            ReadonlyCheck::Absent => {}
+            ReadonlyCheck::Inconclusive => return LogoutSessions::Inconclusive,
         }
     }
-    LogoutSessions::Resolved(live)
+    LogoutSessions::Resolved { live, revoke_keys }
 }
 
 /// `POST session`: signs in. A session the request presented ends once the password is
@@ -1039,19 +1099,21 @@ pub async fn logout(
     headers: HeaderMap,
 ) -> Response {
     let tls = conn_tls(&s, conn.as_ref().map(|c| &c.0));
-    let to_end = match presented_for_logout(
+    let (live, revoke_keys) = match presented_for_logout(
         &s.auth.sessions,
         || PolicySnapshot::from_settings(s.settings()),
         &headers,
         tls,
     ) {
-        LogoutSessions::Resolved(to_end) => to_end,
+        LogoutSessions::Resolved { live, revoke_keys } => (live, revoke_keys),
         LogoutSessions::TooManyCookies => return too_many_session_cookies(),
         LogoutSessions::Inconclusive => return policy_unavailable(),
     };
     let ip = peer_ip(peer);
-    for a in to_end {
-        s.auth.sessions.end(&a.key);
+    for key in revoke_keys {
+        s.auth.sessions.end(&key);
+    }
+    for a in live {
         tracing::info!(peer = %ip, user = %a.identity.subject, "signed out of the UI");
     }
     let mut r = StatusCode::NO_CONTENT.into_response();
@@ -1675,11 +1737,17 @@ mod tests {
         //    missing/ended cookies even during churn; deduplicates repeated valid cookies.
         assert_eq!(
             presented_for_logout(&s, &mut churn, &HeaderMap::new(), false),
-            LogoutSessions::Resolved(vec![])
+            LogoutSessions::Resolved {
+                live: vec![],
+                revoke_keys: vec![],
+            }
         );
         assert_eq!(
             presented_for_logout(&s, &mut churn, &cookies(&["bogus", &tok_ended]), false),
-            LogoutSessions::Resolved(vec![])
+            LogoutSessions::Resolved {
+                live: vec![],
+                revoke_keys: vec![],
+            }
         );
         assert_eq!(
             presented_for_logout(&s, &mut churn, &cookies(&[&tok_a]), false),
@@ -1716,7 +1784,10 @@ mod tests {
                 &cookies(&[&tok_a, &tok_a, &tok_b]),
                 false
             ),
-            LogoutSessions::Resolved(vec![auth_a, auth_b])
+            LogoutSessions::Resolved {
+                revoke_keys: vec![auth_a.key, auth_b.key],
+                live: vec![auth_a, auth_b],
+            }
         );
     }
 
@@ -1765,7 +1836,10 @@ mod tests {
         );
         assert_eq!(
             presented_for_logout(&s, || PolicySnapshot::fixed(LIMITS), &at_bound, false),
-            LogoutSessions::Resolved(vec![auth_first.clone(), auth_last.clone()])
+            LogoutSessions::Resolved {
+                revoke_keys: vec![auth_first.key, auth_last.key],
+                live: vec![auth_first.clone(), auth_last.clone()],
+            }
         );
 
         // 3. Beyond the bound (`MAX_PRESENTED + 1 == 33`) across multiple Cookie headers (with
@@ -2001,5 +2075,106 @@ mod tests {
             s_churn.check(&replacement_tok, thirty_min, false),
             Check::Valid(_)
         ));
+    }
+
+    #[test]
+    fn logout_resolution_is_readonly_and_revokes_expired_keys_on_success() {
+        let manual = crate::clock::ManualTime::new();
+        let s = Sessions::new(Arc::new(Clock::with_time(Some(manual.clone()))));
+        let five_min = Limits {
+            idle: Duration::from_secs(5 * 60),
+            lifetime: Duration::from_secs(12 * 3600),
+        };
+        let thirty_min = Limits {
+            idle: Duration::from_secs(30 * 60),
+            lifetime: Duration::from_secs(12 * 3600),
+        };
+
+        let (tok_a, auth_a) = s.create(admin(), s.generation(), thirty_min).unwrap();
+        manual.advance(Duration::from_secs(10 * 60));
+        let (tok_b, auth_b) = s.create(admin(), s.generation(), thirty_min).unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            format!("{PLAIN_COOKIE}={tok_a}; {PLAIN_COOKIE}={tok_b}")
+                .parse()
+                .unwrap(),
+        );
+
+        // 1. Cookie A exceeds the 5-min idle limit, while Cookie B hits inconclusive policy churn:
+        //    neither `presented_for_logout` nor `presented_for_login` may remove A from the store.
+        let mut calls = 0usize;
+        assert_eq!(
+            presented_for_logout(
+                &s,
+                || {
+                    calls += 1;
+                    if calls <= 2 {
+                        PolicySnapshot::versioned(1, five_min)
+                    } else {
+                        PolicySnapshot::versioned(calls as u64, thirty_min)
+                    }
+                },
+                &headers,
+                false,
+            ),
+            LogoutSessions::Inconclusive
+        );
+        assert_eq!(
+            s.count(),
+            2,
+            "inconclusive logout must not delete expired cookie A"
+        );
+
+        let mut login_calls = 0usize;
+        assert_eq!(
+            presented_for_login(
+                &s,
+                || {
+                    login_calls += 1;
+                    if login_calls <= 2 {
+                        PolicySnapshot::versioned(1, five_min)
+                    } else {
+                        PolicySnapshot::versioned(login_calls as u64, thirty_min)
+                    }
+                },
+                &headers,
+                false,
+            ),
+            LoginSession::Inconclusive
+        );
+        assert_eq!(
+            s.count(),
+            2,
+            "inconclusive login inspection must not delete cookie A"
+        );
+        // Extending limits to 30 min still finds A live because failed logout never deleted it.
+        assert!(matches!(s.check(&tok_a, thirty_min, false), Check::Valid(_)));
+
+        // Re-age A past 5 min (keep B fresh), then resolve logout coherently under 5 min:
+        // A is classified expired (not in `live`), B is live, and BOTH keys appear in
+        // `revoke_keys` so revoking them prevents a later 30-min extension from resurrecting A.
+        manual.advance(Duration::from_secs(10 * 60));
+        assert!(matches!(s.check(&tok_b, thirty_min, true), Check::Valid(_)));
+        let LogoutSessions::Resolved { live, revoke_keys } =
+            presented_for_logout(&s, || PolicySnapshot::fixed(five_min), &headers, false)
+        else {
+            panic!("expected coherent logout resolution");
+        };
+        assert_eq!(live, vec![auth_b.clone()]);
+        assert_eq!(revoke_keys, vec![auth_a.key, auth_b.key]);
+        // Resolution itself stayed read-only until logout commits revocation.
+        assert_eq!(s.count(), 2);
+        for key in revoke_keys {
+            s.end(&key);
+        }
+        assert_eq!(s.count(), 0);
+        assert_eq!(
+            s.check(&tok_a, thirty_min, false),
+            Check::Ended,
+            "a later policy extension must not resurrect an expired cookie after successful logout"
+        );
+        assert_eq!(s.check(&tok_b, thirty_min, false), Check::Ended);
     }
 }

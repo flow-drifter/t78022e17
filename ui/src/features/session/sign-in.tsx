@@ -112,15 +112,80 @@ export function SignInDialog() {
   );
 }
 
+/** What a refused or failed sign-out says: core did not confirm revocation, so the session may still be active. */
+export function signOutError(e: unknown): string {
+  const prefix = "Sign-out was not confirmed; this browser may still be signed in:";
+  if (e instanceof ApiError) {
+    if (e.status === 503 && e.retryAfter) {
+      return `${prefix} ${e.message} (try again in ${e.retryAfter} s)`;
+    }
+    if (e.status === 400) {
+      return `${prefix} ${e.message}. Clear this site's cookies or try again.`;
+    }
+    return `${prefix} ${e.message}`;
+  }
+  return `${prefix} ${errorMessage(e)}`;
+}
+
+/**
+ * Signs out with `DELETE /session`. Clears cached data and transitions to `signed_out` ONLY after
+ * core confirms revocation; on refusal (400 cookie overflow, 503 policy update) or network error,
+ * retains the signed-in state and exposes the failure so the user can retry.
+ */
+export function useSignOut() {
+  const state = useSessionState();
+  const queryClient = useQueryClient();
+  const [busy, setBusy] = React.useState(false);
+  const [error, setError] = React.useState<string | null>(null);
+  const inFlight = React.useRef(false);
+
+  React.useEffect(
+    () =>
+      session.subscribe(() => {
+        if (session.get() !== "ok") setError(null);
+      }),
+    [],
+  );
+
+  const signOut = React.useCallback(async () => {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setBusy(true);
+    setError(null);
+    try {
+      await request("DELETE", "/session");
+      // What was read belongs to the session that ended.
+      queryClient.clear();
+      session.set("signed_out");
+    } catch (err) {
+      setError(signOutError(err));
+    } finally {
+      inFlight.current = false;
+      setBusy(false);
+    }
+  }, [queryClient]);
+
+  const dismiss = React.useCallback(() => setError(null), []);
+  return { busy, error: state === "ok" ? error : null, signOut, dismiss };
+}
+
 /**
  * This browser's session in the top bar, shown while core says it holds one (GET /session): the
  * way to the password (Settings, Password; only a session checked against Picket's own password
  * has one to change) and the sign-out.
  */
-export function SignOutButton() {
+export function SignOutButton({
+  busy,
+  onSignOut,
+}: {
+  busy?: boolean;
+  onSignOut?: () => void | Promise<void>;
+} = {}) {
   const state = useSessionState();
   const current = useSession();
-  const queryClient = useQueryClient();
+  const fallback = useSignOut();
+  const handleSignOut = onSignOut ?? fallback.signOut;
+  const isBusy = busy ?? fallback.busy;
   if (state !== "ok" || !current.data) return null;
   return (
     <>
@@ -136,15 +201,8 @@ export function SignOutButton() {
         size="icon-sm"
         aria-label="Sign out"
         title="Sign out"
-        onClick={() => {
-          void request("DELETE", "/session")
-            .catch(() => undefined)
-            .finally(() => {
-              // What was read belongs to the session that ended.
-              queryClient.clear();
-              session.set("signed_out");
-            });
-        }}
+        disabled={isBusy}
+        onClick={() => void handleSignOut()}
       >
         <LogOutIcon />
       </Button>

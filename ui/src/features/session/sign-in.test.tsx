@@ -1,7 +1,7 @@
 // #142: core's sessions as the page sees them (api/session.ts, features/session/sign-in.tsx),
 // beyond the shell's own tests (components/layout/shell.test.tsx): the event socket's 4401, what
 // the sign-in sends, core's limit on attempts, and a session that ended staying so.
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { mockApi, reply, type Call } from "@/test/mock-api";
@@ -100,5 +100,89 @@ describe("sign-in", () => {
     expect(await screen.findByRole("dialog", ended, T)).toBeInTheDocument();
     await waitFor(() => expect(n).toBeGreaterThan(1), T);
     expect(screen.getByRole("dialog", ended)).toBeInTheDocument();
+  });
+
+  it("keeps signed-in state and shows a retryable error when DELETE /session is refused or fails", async () => {
+    let signedIn = true;
+    let deleteMode: "503" | "400" | "network" | "ok" = "503";
+    const { fetchMock } = mockApi([
+      {
+        method: "GET",
+        path: "/session",
+        refuses: true,
+        body: () =>
+          signedIn
+            ? SESSION
+            : reply(401, { error: { code: "unauthenticated", message: "sign in first" } }),
+      },
+      {
+        method: "DELETE",
+        path: "/session",
+        refuses: true,
+        headers: { "retry-after": "2" },
+        body: () => {
+          if (deleteMode === "503") {
+            return reply(503, { error: { code: "unavailable", message: "session policy updating; try again" } });
+          }
+          if (deleteMode === "400") {
+            return reply(400, { error: { code: "bad_request", message: "too many session cookies presented" } });
+          }
+          signedIn = false;
+          return reply(204, undefined);
+        },
+      },
+    ]);
+    vi.stubGlobal("fetch", async (req: Request) => {
+      if (req.method === "DELETE" && new URL(req.url).pathname.endsWith("/session") && deleteMode === "network") {
+        throw new TypeError("network down");
+      }
+      return fetchMock(req);
+    });
+    try {
+      const user = userEvent.setup();
+      const { queryClient } = renderApp("/system");
+      const clearSpy = vi.spyOn(queryClient, "clear");
+      const signOutBtn = await screen.findByRole("button", { name: "Sign out" }, T);
+
+      // 1. 503 unavailable: stays signed in, keeps cache and Sign out button, shows retryable alert.
+      await user.click(signOutBtn);
+      const alert503 = await screen.findByRole("alert", {}, T);
+      expect(alert503).toHaveTextContent(/Sign-out was not confirmed/);
+      expect(alert503).toHaveTextContent("session policy updating; try again (try again in 2 s)");
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(screen.getByRole("button", { name: "Sign out" })).toBeEnabled();
+      expect(clearSpy).not.toHaveBeenCalled();
+
+      // 2. 400 too many session cookies: stays signed in and shows cookie guidance.
+      deleteMode = "400";
+      await user.click(within(alert503).getByRole("button", { name: "Retry sign out" }));
+      await waitFor(
+        () => expect(screen.getByRole("alert")).toHaveTextContent(/too many session cookies presented.*Clear this site's cookies/i),
+        T,
+      );
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(screen.getByRole("button", { name: "Sign out" })).toBeEnabled();
+      expect(clearSpy).not.toHaveBeenCalled();
+
+      // 3. Network failure: stays signed in and keeps error visible.
+      deleteMode = "network";
+      await user.click(screen.getByRole("button", { name: "Retry sign out" }));
+      await waitFor(
+        () => expect(screen.getByRole("alert")).toHaveTextContent(/Core can't be reached/i),
+        T,
+      );
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(clearSpy).not.toHaveBeenCalled();
+
+      // 4. Retry succeeds (204): clears cache, removes error banner, opens Sign in dialog.
+      deleteMode = "ok";
+      await user.click(screen.getByRole("button", { name: "Retry sign out" }));
+      expect(await screen.findByRole("dialog", { name: "Sign in to Picket" }, T)).toBeInTheDocument();
+      expect(clearSpy).toHaveBeenCalledTimes(1);
+      expect(queryClient.getQueryData(["session"])).toBeUndefined();
+      expect(document.querySelector('[data-slot="sign-out-error"]')).toBeNull();
+    } finally {
+      vi.stubGlobal("fetch", fetchMock);
+    }
   });
 });

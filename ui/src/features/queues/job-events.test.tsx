@@ -9,7 +9,13 @@ import { jobFrame } from "@/test/events";
 import { renderApp } from "@/test/render";
 import { applyEvent, resync, useEventStream, useJobReports } from "@/api/events";
 import { qk, useJobs } from "@/api/queries";
-import { acceptJobsHttpRead, applyJobsEvent } from "@/api/jobs-order";
+import {
+  acceptJobsHttpRead,
+  advanceJobsResyncFence,
+  applyJobsEvent,
+  beginJobsHttpRead,
+  endJobsHttpRead,
+} from "@/api/jobs-order";
 import { nextOrder } from "@/api/order";
 import type { JobsView } from "@/api/types";
 import { jobState } from "@/components/common/job-progress";
@@ -307,7 +313,7 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
       socket().emit(job("bundle_build", "warn-common", "end", { ...view("epoch-a", 19, { light_depth: 2, heavy_depth: 1, heavy_running: "bundle_build:warn-common" }) }));
     });
     expect(qc.getQueryData<JobsView>(qk.jobs)).toEqual(jobsReply);
-    expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsAtFirstOpen);
+    expect(calls.filter((c) => c.path === "/jobs")).toHaveLength(readsAtFirstOpen);
     expect(result.current.reports.map((r) => r.job)).toEqual([
       "bundle_build:block-common",
       "bundle_build:allow-common",
@@ -326,7 +332,7 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
     );
     expect(qc.getQueryData<JobsView>(qk.jobs)?.snapshot_seq).toBe(21);
     expect(qc.getQueryData<JobsView>(qk.jobs)?.heavy_running).toBe("bundle_build:live-one");
-    expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsAtFirstOpen);
+    expect(calls.filter((c) => c.path === "/jobs")).toHaveLength(readsAtFirstOpen);
 
     // 3. Reconnect settles at seq 40 -> multiple delayed frames (lower-counter seq 30 AND
     //    equal-counter seq 38, 39) are all skipped with 0 extra reads; newer equal-counter seq 41
@@ -343,7 +349,7 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
       socket().emit(job("bundle_build", "old-eq-2", "start", { ...view("epoch-a", 39, { heavy_completed: 35, heavy_failed: 2, heavy_dropped: 1, light_dropped: 1, light_depth: 4, heavy_running: "bundle_build:old-eq-2" }) }));
     });
     expect(qc.getQueryData<JobsView>(qk.jobs)).toEqual(jobsReply);
-    expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsAfterReconnect);
+    expect(calls.filter((c) => c.path === "/jobs")).toHaveLength(readsAfterReconnect);
 
     act(() => {
       socket().emit(job("bundle_build", "fresh", "start", { ...view("epoch-a", 41, { heavy_completed: 35, heavy_failed: 2, heavy_dropped: 1, light_dropped: 1, heavy_depth: 1, heavy_running: "bundle_build:fresh" }) }));
@@ -352,7 +358,7 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
     expect(qc.getQueryData<JobsView>(qk.jobs)?.snapshot_seq).toBe(42);
     expect(qc.getQueryData<JobsView>(qk.jobs)?.heavy_completed).toBe(36);
     expect(qc.getQueryData<JobsView>(qk.jobs)?.heavy_running).toBeNull();
-    expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsAfterReconnect);
+    expect(calls.filter((c) => c.path === "/jobs")).toHaveLength(readsAfterReconnect);
   });
 
   it("prevents a slow in-flight passive poll GET /jobs from rolling back newer WS frames, and rejects delayed frames after a passive poll settles", async () => {
@@ -417,7 +423,7 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
         socket().emit(job("bundle_build", "stale-2", "start", { ...view("epoch-a", 19, { heavy_completed: 32, light_depth: 3, heavy_running: "bundle_build:stale-2" }) }));
       });
       expect(qc.getQueryData<JobsView>(qk.jobs)).toEqual(jobsReply);
-      expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsAfterPoll);
+      expect(calls.filter((c) => c.path === "/jobs")).toHaveLength(readsAfterPoll);
     } finally {
       vi.stubGlobal("fetch", fetchMock);
     }
@@ -443,7 +449,7 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
     jobsReply = view("epoch-a", 25, { heavy_completed: 30, heavy_running: null, heavy_depth: 0 });
     await reconnect();
     expect(qc.getQueryState(qk.jobs)?.isInvalidated).toBe(true);
-    expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsWhileInactive);
+    expect(calls.filter((c) => c.path === "/jobs")).toHaveLength(readsWhileInactive);
 
     // Delayed frames (seq 8, 12) arrive while inactive: must NOT clear `isInvalidated` or fetch.
     act(() => {
@@ -451,7 +457,7 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
       socket().emit(job("bundle_build", "old-inactive-2", "start", { ...view("epoch-a", 12, { heavy_running: "bundle_build:old-inactive-2" }) }));
     });
     expect(qc.getQueryState(qk.jobs)?.isInvalidated).toBe(true);
-    expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsWhileInactive);
+    expect(calls.filter((c) => c.path === "/jobs")).toHaveLength(readsWhileInactive);
 
     // Reactivate `useJobs`: fetches fresh seq 25.
     const secondMount = renderHook(() => useJobs(), { wrapper });
@@ -468,7 +474,7 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
       socket().emit(job("bundle_build", "late-3", "start", { ...view("epoch-a", 24, { heavy_depth: 1, heavy_running: "bundle_build:late-3" }) }));
     });
     expect(qc.getQueryData<JobsView>(qk.jobs)).toEqual(jobsReply);
-    expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsAfterReactivate);
+    expect(calls.filter((c) => c.path === "/jobs")).toHaveLength(readsAfterReactivate);
 
     act(() =>
       socket().emit(
@@ -479,7 +485,7 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
     );
     expect(qc.getQueryData<JobsView>(qk.jobs)?.snapshot_seq).toBe(26);
     expect(qc.getQueryData<JobsView>(qk.jobs)?.heavy_running).toBe("bundle_build:live-after-reactivate");
-    expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsAfterReactivate);
+    expect(calls.filter((c) => c.path === "/jobs")).toHaveLength(readsAfterReactivate);
   });
 
   it("handles restart, rollover, and instance replacement without letting pre-rollover high counters overwrite post-rollover zero", async () => {
@@ -514,7 +520,7 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
       socket().emit(job("bundle_build", "pre-restart-2", "end", { ...view("epoch-old", 505, { heavy_completed: 105, heavy_failed: 3 }) }));
     });
     expect(qc.getQueryData<JobsView>(qk.jobs)).toEqual(jobsReply);
-    expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsAfterReplace);
+    expect(calls.filter((c) => c.path === "/jobs")).toHaveLength(readsAfterReplace);
     expect(result.current.reports.map((r) => r.job)).toEqual([
       "bundle_build:pre-restart-1",
       "bundle_build:pre-restart-2",
@@ -529,7 +535,7 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
       ),
     );
     expect(qc.getQueryData<JobsView>(qk.jobs)?.heavy_running).toBe("bundle_build:post-restart");
-    expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsAfterReplace);
+    expect(calls.filter((c) => c.path === "/jobs")).toHaveLength(readsAfterReplace);
 
     // 2. Restart / sequence rollover WITHOUT `resync`: core switches to `epoch-rollover` at seq 1,
     //    heavy_completed 0. A WS frame from `epoch-rollover` reconciles with 1 bounded GET /jobs,
@@ -546,7 +552,7 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
     );
     await waitFor(() => expect(result.current.jobs.data?.snapshot_epoch).toBe("epoch-rollover"), T);
     await waitFor(() => expect(qc.getQueryState(qk.jobs)?.fetchStatus).toBe("idle"), T);
-    expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsBeforeRollover + 1);
+    expect(calls.filter((c) => c.path === "/jobs")).toHaveLength(readsBeforeRollover + 1);
     expect(qc.getQueryData<JobsView>(qk.jobs)).toEqual(jobsReply);
 
     const readsAfterRollover = calls.filter((c) => c.path === "/jobs").length;
@@ -559,7 +565,7 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
     expect(qc.getQueryData<JobsView>(qk.jobs)?.snapshot_epoch).toBe("epoch-rollover");
     expect(qc.getQueryData<JobsView>(qk.jobs)?.snapshot_seq).toBe(2);
     expect(qc.getQueryData<JobsView>(qk.jobs)?.heavy_completed).toBe(1);
-    expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsAfterRollover);
+    expect(calls.filter((c) => c.path === "/jobs")).toHaveLength(readsAfterRollover);
 
     // 3. Unseen foreign old epoch (`epoch-ancient`, high counters 999) arriving when cache is on
     //    `epoch-rollover`: does NOT overwrite `epoch-rollover`, reconciles once via GET /jobs
@@ -576,7 +582,7 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
     );
     expect(qc.getQueryData<JobsView>(qk.jobs)?.snapshot_epoch).toBe("epoch-rollover");
     expect(qc.getQueryData<JobsView>(qk.jobs)?.heavy_completed).toBe(1);
-    await waitFor(() => expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsBeforeAncient + 1), T);
+    await waitFor(() => expect(calls.filter((c) => c.path === "/jobs")).toHaveLength(readsBeforeAncient + 1), T);
     await waitFor(() => expect(qc.getQueryState(qk.jobs)?.fetchStatus).toBe("idle"), T);
     expect(qc.getQueryData<JobsView>(qk.jobs)?.snapshot_epoch).toBe("epoch-rollover");
 
@@ -591,7 +597,7 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
     );
     expect(qc.getQueryData<JobsView>(qk.jobs)?.snapshot_epoch).toBe("epoch-rollover");
     expect(qc.getQueryData<JobsView>(qk.jobs)?.heavy_completed).toBe(1);
-    expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsAfterAncient);
+    expect(calls.filter((c) => c.path === "/jobs")).toHaveLength(readsAfterAncient);
   });
 
   it("bounds mounted foreign-epoch bursts to one HTTP read across idle, in-flight GET, and error retry while preserving lifecycle reports and invalidations", async () => {
@@ -840,7 +846,7 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
           gates.shift()?.();
         });
         await waitFor(() => expect(gates).toHaveLength(1), T);
-        expect(calls.filter((c) => c.path === "/jobs").length).toBe(2);
+        expect(calls.filter((c) => c.path === "/jobs")).toHaveLength(2);
         expect(qc.getQueryData<JobsView>(qk.jobs)?.snapshot_epoch).toBe("epoch-new");
         expect(qc.getQueryData<JobsView>(qk.jobs)?.snapshot_seq).toBe(1);
 
@@ -863,7 +869,7 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
         });
         await waitFor(() => expect(qc.getQueryState(qk.jobs)?.fetchStatus).toBe("idle"), T);
         await sleep(30);
-        expect(calls.filter((c) => c.path === "/jobs").length).toBe(2);
+        expect(calls.filter((c) => c.path === "/jobs")).toHaveLength(2);
         expect(qc.getQueryData<JobsView>(qk.jobs)?.snapshot_epoch).toBe("epoch-new");
         expect(qc.getQueryData<JobsView>(qk.jobs)?.snapshot_seq).toBe(2);
 
@@ -874,7 +880,7 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
         });
         expect(qc.getQueryData<JobsView>(qk.jobs)?.snapshot_epoch).toBe("epoch-new");
         expect(qc.getQueryData<JobsView>(qk.jobs)?.snapshot_seq).toBe(3);
-        expect(calls.filter((c) => c.path === "/jobs").length).toBe(2);
+        expect(calls.filter((c) => c.path === "/jobs")).toHaveLength(2);
         expect(result.current.reports.map((r) => r.job)).toEqual([
           "bundle_build:live-1",
           "bundle_build:late-old",
@@ -998,7 +1004,7 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
       const jobsHook = renderHook(() => useJobs(), { wrapper });
       await waitFor(() => expect(jobsHook.result.current.data?.snapshot_epoch).toBe("epoch-live"), T);
       await waitFor(() => expect(qc.getQueryState(qk.jobs)?.fetchStatus).toBe("idle"), T);
-      expect(calls.filter((c) => c.path === "/jobs").length).toBe(1);
+      expect(calls.filter((c) => c.path === "/jobs")).toHaveLength(1);
 
       act(() => {
         socket().emit(
@@ -1008,7 +1014,7 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
         );
       });
       expect(qc.getQueryData<JobsView>(qk.jobs)?.snapshot_epoch).toBe("epoch-live");
-      expect(calls.filter((c) => c.path === "/jobs").length).toBe(1);
+      expect(calls.filter((c) => c.path === "/jobs")).toHaveLength(1);
     }
   });
 
@@ -1383,6 +1389,180 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
       expect(queryClient.getQueryData<JobsView>(qk.jobs)?.snapshot_seq).toBe(5);
       expect(queryClient.getQueryData<JobsView>(qk.jobs)?.heavy_completed).toBe(2);
       expect(within(figures).getByText("None")).toBeInTheDocument();
+    } finally {
+      vi.stubGlobal("fetch", fetchMock);
+    }
+  });
+
+  it("enforces resyncFence directly without cancellation and excludes fenced reads from coverage", () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const initial = view("epoch-a", 10, { heavy_completed: 10, heavy_running: null });
+    const firstRead = beginJobsHttpRead(qc);
+    qc.setQueryData<JobsView>(qk.jobs, acceptJobsHttpRead(qc, firstRead, initial));
+    endJobsHttpRead(qc, firstRead);
+
+    // Start a pre-fence read, then advance the resync fence BEFORE it settles (no AbortSignal).
+    const preFenceRead = beginJobsHttpRead(qc);
+    advanceJobsResyncFence(qc);
+
+    // 1. A pre-fence read carrying a higher same-epoch sequence leaves the cached view unchanged.
+    const staleHigher = view("epoch-a", 25, { heavy_completed: 25, heavy_running: "bundle_build:stale" });
+    expect(acceptJobsHttpRead(qc, preFenceRead, staleHigher)).toEqual(initial);
+    expect(qc.getQueryData<JobsView>(qk.jobs)).toEqual(initial);
+
+    // 2. While `preFenceRead` is still in `inFlightReads`, a foreign frame is NOT skipped because
+    //    a fenced read can never confirm it.
+    const foreign1 = view("epoch-b", 1, { heavy_completed: 0, heavy_running: "bundle_build:b1" });
+    expect(applyJobsEvent(qc, foreign1)).toBe("reconcile");
+
+    // 3. Starting a post-fence read DOES coalesce subsequent foreign frames and advances the cache.
+    const postFenceRead = beginJobsHttpRead(qc);
+    const foreign2 = view("epoch-b", 2, { heavy_completed: 0, heavy_running: "bundle_build:b2" });
+    expect(applyJobsEvent(qc, foreign2)).toBe("skipped");
+
+    const postFenceView = view("epoch-a", 15, { heavy_completed: 15, heavy_running: null });
+    const accepted = acceptJobsHttpRead(qc, postFenceRead, postFenceView);
+    qc.setQueryData<JobsView>(qk.jobs, accepted);
+    endJobsHttpRead(qc, postFenceRead);
+    endJobsHttpRead(qc, preFenceRead);
+    expect(accepted).toEqual(postFenceView);
+    expect(qc.getQueryData<JobsView>(qk.jobs)?.snapshot_seq).toBe(15);
+    // `epoch-b` was retired by the post-fence read.
+    expect(applyJobsEvent(qc, view("epoch-b", 3, { heavy_completed: 1 }))).toBe("skipped");
+  });
+
+  it("skips queued follow-up GET when a 503 retry already reconciled the epoch, and retains it when retries fail", async () => {
+    let jobsReply = view("epoch-a", 10, { heavy_completed: 10, heavy_running: null });
+    let jobsRequests = 0;
+    const plannedStatuses: number[] = [];
+    const { fetchMock } = mockApi([{ method: "GET", path: "/jobs", body: () => jobsReply }]);
+    vi.stubGlobal("fetch", async (req: Request) => {
+      if (req.method === "GET" && new URL(req.url).pathname.endsWith("/jobs")) {
+        jobsRequests += 1;
+        const status = plannedStatuses.shift() ?? 200;
+        if (status !== 200) {
+          return new Response(
+            JSON.stringify({ error: { code: "unavailable", message: "try again" } }),
+            { status, headers: { "content-type": "application/json" } },
+          );
+        }
+      }
+      return fetchMock(req);
+    });
+    try {
+      const qc = new QueryClient({
+        defaultOptions: { queries: { retry: 1, retryDelay: 60 } },
+      });
+      const { result } = renderHook(
+        () => {
+          useEventStream();
+          return useJobs();
+        },
+        { wrapper: ({ children }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider> },
+      );
+      openSocket();
+      await waitFor(() => expect(result.current.data?.snapshot_seq).toBe(10), T);
+      await waitFor(() => expect(qc.getQueryState(qk.jobs)?.fetchStatus).toBe("idle"), T);
+      const readsAtSteady = jobsRequests;
+
+      // 1. Attempt 1 returns 503; during the retry delay, Frame 2 of `epoch-b` arrives and queues
+      //    a deferred follow-up on `q.promise`. Attempt 2 succeeds with `epoch-b` seq 1 -> adopts
+      //    buffered seq 2 and MUST NOT fire a redundant 3rd GET.
+      jobsReply = view("epoch-b", 1, { heavy_completed: 0, heavy_running: "bundle_build:b1" });
+      plannedStatuses.push(503, 200);
+      act(() => {
+        socket().emit(job("bundle_build", "b1", "start", jobsReply));
+      });
+      await waitFor(() => expect(jobsRequests).toBe(readsAtSteady + 1), T);
+      // Emit Frame 2 while TanStack Query is waiting in its 60ms retry delay.
+      act(() => {
+        socket().emit(
+          job("bundle_build", "b1", "end", {
+            outcome: "ok",
+            ms: 50,
+            ...view("epoch-b", 2, { heavy_completed: 1, heavy_running: null }),
+          }),
+        );
+      });
+      await waitFor(() => expect(result.current.data?.snapshot_epoch).toBe("epoch-b"), T);
+      await waitFor(() => expect(qc.getQueryState(qk.jobs)?.fetchStatus).toBe("idle"), T);
+      await sleep(90);
+      expect(jobsRequests).toBe(readsAtSteady + 2);
+      expect(qc.getQueryData<JobsView>(qk.jobs)?.snapshot_seq).toBe(2);
+
+      // 2. When BOTH Attempt 1 and Attempt 2 fail (503) while a frame queued a follow-up during
+      //    the retry delay, the deferred follow-up DOES fire after the retryer settles and adopts
+      //    `epoch-c` once core answers 200.
+      const readsBeforeExhausted = jobsRequests;
+      jobsReply = view("epoch-c", 1, { heavy_completed: 0, heavy_running: "bundle_build:c1" });
+      plannedStatuses.push(503, 503, 200);
+      act(() => {
+        socket().emit(job("bundle_build", "c1", "start", jobsReply));
+      });
+      await waitFor(() => expect(jobsRequests).toBe(readsBeforeExhausted + 1), T);
+      act(() => {
+        socket().emit(
+          job("bundle_build", "c1", "end", {
+            outcome: "ok",
+            ms: 25,
+            ...view("epoch-c", 2, { heavy_completed: 1, heavy_running: null }),
+          }),
+        );
+      });
+      await waitFor(() => expect(result.current.data?.snapshot_epoch).toBe("epoch-c"), T);
+      await waitFor(() => expect(qc.getQueryState(qk.jobs)?.fetchStatus).toBe("idle"), T);
+      expect(jobsRequests).toBe(readsBeforeExhausted + 3);
+      expect(qc.getQueryData<JobsView>(qk.jobs)?.snapshot_seq).toBe(2);
+    } finally {
+      vi.stubGlobal("fetch", fetchMock);
+    }
+  });
+
+  it("shows pending recovery state on StatusPage and lets Retry replace a stalled post-replacement confirmation GET", async () => {
+    let jobsReply = view("epoch-old", 10, { heavy_completed: 10, heavy_running: null });
+    let holdJobs = false;
+    const jobsGates: Array<() => void> = [];
+    const { fetchMock } = mockApi([{ method: "GET", path: "/jobs", body: () => jobsReply }]);
+    vi.stubGlobal("fetch", async (req: Request) => {
+      if (req.method === "GET" && new URL(req.url).pathname.endsWith("/jobs") && holdJobs) {
+        holdJobs = false;
+        const resp = await fetchMock(req);
+        await new Promise<void>((r) => jobsGates.push(r));
+        return resp;
+      }
+      return fetchMock(req);
+    });
+    try {
+      const user = userEvent.setup();
+      const { queryClient } = renderApp("/system");
+      const figures = await screen.findByRole("group", { name: "Job queues now" }, T);
+      await waitFor(() => expect(queryClient.getQueryData<JobsView>(qk.jobs)?.snapshot_epoch).toBe("epoch-old"), T);
+      openSocket();
+      await waitFor(() => expect(queryClient.isFetching()).toBe(0), T);
+
+      // Dataset replacement starts a confirming GET /jobs that stalls indefinitely.
+      holdJobs = true;
+      act(() => resync(queryClient, true));
+      await waitFor(() => expect(jobsGates).toHaveLength(1), T);
+
+      const noticeText = await screen.findByText(/Confirming job queues with recovered core/i, undefined, T);
+      const banner = noticeText.closest<HTMLElement>('[data-slot="jobs-confirming"]');
+      expect(banner).not.toBeNull();
+      expect(banner).toHaveAttribute("role", "status");
+
+      // Clicking Retry fences off the stalled GET and starts a fresh confirming GET.
+      jobsReply = view("epoch-new", 1, { heavy_completed: 0, heavy_running: "bundle_build:recovered" });
+      await user.click(within(banner!).getByRole("button", { name: "Retry" }));
+
+      await waitFor(() => expect(queryClient.getQueryData<JobsView>(qk.jobs)?.snapshot_epoch).toBe("epoch-new"), T);
+      expect(within(figures).getByText("bundle_build:recovered")).toBeInTheDocument();
+      await waitFor(() => expect(document.querySelector('[data-slot="jobs-confirming"]')).toBeNull(), T);
+
+      // Even if the stalled old transport finally resolves, the fence ignores it.
+      await act(async () => {
+        jobsGates.shift()?.();
+      });
+      expect(queryClient.getQueryData<JobsView>(qk.jobs)?.snapshot_epoch).toBe("epoch-new");
     } finally {
       vi.stubGlobal("fetch", fetchMock);
     }

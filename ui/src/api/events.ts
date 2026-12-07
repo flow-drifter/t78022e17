@@ -12,7 +12,7 @@ import { nextOrder } from "./order";
 import { WS_SESSION_ENDED, session } from "./session";
 import type { AlertEvent, AlertEventItem, DnssecEvent, FeedRunEvent, FeedRunItem, JobEvent, JobsView, LancaEvent, TempAllowEvent, UiEventFrame } from "./types";
 import { timeOrder } from "@/lib/format";
-import { advanceJobsResyncFence, applyJobsEvent, prepareJobsReplacement } from "./jobs-order";
+import { advanceJobsResyncFence, applyJobsEvent, hasJobsSnapshotOrder, prepareJobsReplacement, reconcileJobsQuery } from "./jobs-order";
 
 /**
  * The UI events core sends (its OpenAPI `UiEventFrame`: api.md §7's five, and core's
@@ -356,8 +356,9 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       // and `dropped > 0` invalidations always run independently of snapshot skipping.
       const j = ev.data as JobEvent | null;
       if (!j || typeof j !== "object" || typeof j.kind !== "string") break;
-      if (applyJobsEvent(qc, jobsOf(j)) === "reconcile") {
-        inv(qk.jobs);
+      const snapshot = jobsOf(j);
+      if (applyJobsEvent(qc, snapshot) === "reconcile") {
+        reconcileJobsQuery(qc, !hasJobsSnapshotOrder(snapshot));
       }
       if (j.kind === JOB_KIND.build) {
         inv(qk.bundleStatus);

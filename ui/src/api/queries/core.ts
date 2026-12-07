@@ -1,4 +1,5 @@
 // Core itself: identity, settings, the LAN CA rotation, config issues, secrets, jobs. (System area.)
+import * as React from "react";
 import { CancelledError, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { client, request, unwrap } from "../http";
 import { ApiError } from "../errors";
@@ -7,7 +8,13 @@ import { fetchAllPages } from "../entities";
 import type { Issue, Page, SecretView, SettingsView } from "../types";
 import { qk, READ_ON_OPEN } from "./keys";
 import { serialised } from "./entities";
-import { acceptJobsHttpRead, beginJobsHttpRead, endJobsHttpRead } from "../jobs-order";
+import {
+  acceptJobsHttpRead,
+  beginJobsHttpRead,
+  endJobsHttpRead,
+  isJobsConfirmationPending,
+  subscribeJobsConfirmation,
+} from "../jobs-order";
 
 /** Core's identity; read again whenever the event socket opens, for its version (READ_ON_OPEN, app-shell.tsx). */
 export function useIdentity() {
@@ -255,13 +262,51 @@ export function useSecrets() {
   });
 }
 
+/** Maximum time a post-replacement confirming `GET /jobs` may hang before aborting for retry. */
+export const JOBS_CONFIRM_TIMEOUT_MS = 15_000;
+
+async function fetchJobsWithDeadline(signal: AbortSignal, timeoutMs: number | null) {
+  if (timeoutMs === null) {
+    return unwrap(client.GET("/api/ui/v1/jobs", { signal }));
+  }
+  const controller = new AbortController();
+  const timeoutReason = Symbol("jobs-confirm-timeout");
+  const onAbort = () => controller.abort();
+  if (signal.aborted) controller.abort();
+  else signal.addEventListener("abort", onAbort, { once: true });
+  const timer = setTimeout(() => {
+    controller.abort(timeoutReason);
+  }, timeoutMs);
+  try {
+    return await unwrap(client.GET("/api/ui/v1/jobs", { signal: controller.signal }));
+  } catch (err) {
+    if (controller.signal.reason === timeoutReason && !signal.aborted) {
+      throw new ApiError(408, "timeout", "Timed out confirming job queues with core; try again.");
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
+export function useJobsConfirmationPending(): boolean {
+  const qc = useQueryClient();
+  return React.useSyncExternalStore(
+    (cb) => subscribeJobsConfirmation(qc, cb),
+    () => isJobsConfirmationPending(qc),
+    () => false,
+  );
+}
+
 export function useJobs(refetchInterval?: number) {
   return useQuery({
     queryKey: qk.jobs,
     queryFn: async ({ client: qc, signal }) => {
       const readAt = beginJobsHttpRead(qc);
+      const timeoutMs = isJobsConfirmationPending(qc) ? JOBS_CONFIRM_TIMEOUT_MS : null;
       try {
-        const data = await unwrap(client.GET("/api/ui/v1/jobs", { signal }));
+        const data = await fetchJobsWithDeadline(signal, timeoutMs);
         if (signal.aborted) return data;
         return acceptJobsHttpRead(qc, readAt, data);
       } finally {

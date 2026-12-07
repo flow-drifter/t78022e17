@@ -23,7 +23,7 @@
 //   and replacement marks the prior epoch as unverified rather than prematurely retiring it so a
 //   late `GET /identity` arriving after `GET /jobs` already adopted the replacement epoch cannot
 //   retire the live replacement process.
-import type { QueryClient } from "@tanstack/react-query";
+import type { Query, QueryClient } from "@tanstack/react-query";
 import { nextOrder } from "./order";
 import { qk } from "./queries/keys";
 import type { JobsView } from "./types";
@@ -79,8 +79,10 @@ interface JobsTrack {
   pendingForeign: Map<string, PendingForeignEpoch>;
   /** `readAt` orders of currently executing `GET /jobs` HTTP requests. */
   inFlightReads: Set<number>;
-  /** In-flight query promises that already have a post-settlement authoritative re-read queued. */
-  scheduledFollowUpFor: WeakSet<Promise<unknown>>;
+  /** In-flight query promises that already have a post-settlement reconciliation queued. */
+  scheduledFollowUpFor: WeakMap<Promise<unknown>, { unordered: boolean }>;
+  /** Subscribers notified when `unverifiedReplacedEpoch` transitions between pending and settled. */
+  confirmationListeners: Set<() => void>;
 }
 
 const trackByClient = new WeakMap<QueryClient, JobsTrack>();
@@ -99,7 +101,8 @@ function jobsTrack(qc: QueryClient): JobsTrack {
       retiredEpochs: new Map(),
       pendingForeign: new Map(),
       inFlightReads: new Set(),
-      scheduledFollowUpFor: new WeakSet(),
+      scheduledFollowUpFor: new WeakMap(),
+      confirmationListeners: new Set(),
     };
     trackByClient.set(qc, t);
   }
@@ -135,16 +138,27 @@ function notePendingForeign(track: JobsTrack, view: OrderedJobsView): number {
   return observedAt;
 }
 
+function setUnverifiedReplacedEpoch(track: JobsTrack, epoch: string | null) {
+  const wasPending = track.unverifiedReplacedEpoch !== null;
+  const nowPending = epoch !== null;
+  track.unverifiedReplacedEpoch = epoch;
+  if (epoch === null) track.pendingReplacedLatest = null;
+  if (wasPending !== nowPending) {
+    for (const l of track.confirmationListeners) l();
+  }
+}
+
 function hasCoveringInFlightRead(track: JobsTrack, sinceOrder: number, excludeReadAt?: number): boolean {
+  const minOrder = Math.max(sinceOrder, track.resyncFence);
   for (const r of track.inFlightReads) {
-    if (r !== excludeReadAt && r >= sinceOrder) return true;
+    if (r !== excludeReadAt && r >= minOrder) return true;
   }
   return false;
 }
 
 function resolvePendingForeign(track: JobsTrack, readAt: number, acceptedEpoch: string) {
   let retiredAt: number | null = null;
-  for (const [foreign, entry] of [...track.pendingForeign.entries()]) {
+  for (const [foreign, entry] of track.pendingForeign) {
     if (readAt >= entry.observedAt) {
       track.pendingForeign.delete(foreign);
       if (foreign !== acceptedEpoch) {
@@ -172,28 +186,99 @@ function takeNewestForConfirmedEpoch(track: JobsTrack, next: OrderedJobsView): O
   return chosen;
 }
 
+function hasUnsettledReconciliation(
+  q: { state: { isInvalidated: boolean; status: string } },
+  track: JobsTrack,
+  unordered: boolean,
+): boolean {
+  if (unordered) return true;
+  return (
+    track.unverifiedReplacedEpoch !== null ||
+    track.pendingForeign.size > 0 ||
+    q.state.isInvalidated ||
+    q.state.status === "error"
+  );
+}
+
+function attachFollowUpRead(
+  qc: QueryClient,
+  track: JobsTrack,
+  q: Query<JobsView>,
+  read: Promise<unknown>,
+  unordered: boolean,
+) {
+  const existing = track.scheduledFollowUpFor.get(read);
+  if (existing) {
+    if (unordered) existing.unordered = true;
+    return;
+  }
+  const entry = { unordered };
+  track.scheduledFollowUpFor.set(read, entry);
+  const after = () => {
+    if (q.state.fetchStatus === "idle" && hasUnsettledReconciliation(q, track, entry.unordered)) {
+      void qc.invalidateQueries({ predicate: (x) => x === q });
+    }
+  };
+  void read.then(after, after);
+}
+
 function scheduleAuthoritativeRead(qc: QueryClient, track: JobsTrack) {
   const q = qc.getQueryCache().find<JobsView>({ queryKey: qk.jobs, exact: true });
   if (!q) return;
   const read = q.promise;
   if (read) {
-    if (track.scheduledFollowUpFor.has(read)) return;
-    track.scheduledFollowUpFor.add(read);
-    const after = () => {
-      if (q.state.fetchStatus === "idle") {
-        void qc.invalidateQueries({ predicate: (x) => x === q });
-      }
-    };
-    void read.then(after, after);
+    attachFollowUpRead(qc, track, q, read, false);
     return;
   }
   if (q.getObserversCount() > 0) {
     queueMicrotask(() => {
-      if (q.state.fetchStatus === "idle") {
+      if (q.state.fetchStatus === "idle" && hasUnsettledReconciliation(q, track, false)) {
         void qc.invalidateQueries({ predicate: (x) => x === q });
       }
     });
   }
+}
+
+/**
+ * Schedules a `GET /jobs` reconciliation when `applyJobsEvent` returns `"reconcile"`. If a fetch
+ * or retryer is already in flight (`q.promise`), defers the follow-up until it settles and skips
+ * the extra GET when that settled read (e.g. a TanStack Query retry) already reconciled the epoch.
+ */
+export function reconcileJobsQuery(qc: QueryClient, unordered = false): void {
+  const track = jobsTrack(qc);
+  const q = qc.getQueryCache().find<JobsView>({ queryKey: qk.jobs, exact: true });
+  if (!q) return;
+  const read = q.promise;
+  if (read) {
+    attachFollowUpRead(qc, track, q, read, unordered);
+    return;
+  }
+  void qc.invalidateQueries({ predicate: (x) => x === q });
+}
+
+/** True while waiting for a post-replacement `GET /jobs` to confirm or retire the prior epoch. */
+export function isJobsConfirmationPending(qc: QueryClient): boolean {
+  return Boolean(trackByClient.get(qc)?.unverifiedReplacedEpoch);
+}
+
+/** Subscribes to changes in [`isJobsConfirmationPending`] for this `QueryClient`. */
+export function subscribeJobsConfirmation(qc: QueryClient, listener: () => void): () => void {
+  const track = jobsTrack(qc);
+  track.confirmationListeners.add(listener);
+  return () => {
+    track.confirmationListeners.delete(listener);
+  };
+}
+
+/**
+ * Replaces a stalled post-replacement confirmation `GET /jobs`: advances the resync fence so any
+ * non-aborting prior transport is ignored and excluded from coverage, cancels the in-flight query,
+ * and starts a fresh `GET /jobs`.
+ */
+export function retryJobsConfirmation(qc: QueryClient): Promise<void> {
+  advanceJobsResyncFence(qc);
+  void qc.cancelQueries({ queryKey: qk.jobs, exact: true }, { silent: true });
+  return qc.refetchQueries({ queryKey: qk.jobs, exact: true }, { cancelRefetch: true });
 }
 
 /** Records the start of a `GET /api/ui/v1/jobs` HTTP request and returns its `readAt` order. */
@@ -261,8 +346,8 @@ export function prepareJobsReplacement(qc: QueryClient) {
   const track = jobsTrack(qc);
   track.resyncFence = nextOrder();
   if (track.epoch !== null) {
-    track.unverifiedReplacedEpoch = track.epoch;
     track.pendingReplacedLatest = null;
+    setUnverifiedReplacedEpoch(track, track.epoch);
   }
 }
 
@@ -307,8 +392,7 @@ export function acceptJobsHttpRead(qc: QueryClient, readAt: number, next: JobsVi
     const chosen = takeNewestForConfirmedEpoch(track, next);
     const observedAt = nextOrder();
     track.retiredEpochs.delete(chosen.snapshot_epoch);
-    track.unverifiedReplacedEpoch = null;
-    track.pendingReplacedLatest = null;
+    setUnverifiedReplacedEpoch(track, null);
     track.epoch = chosen.snapshot_epoch;
     track.seq = chosen.snapshot_seq;
     track.epochObservedAt = observedAt;
@@ -321,8 +405,7 @@ export function acceptJobsHttpRead(qc: QueryClient, readAt: number, next: JobsVi
   if (track.epoch === next.snapshot_epoch) {
     const chosen = takeNewestForConfirmedEpoch(track, next);
     track.retiredEpochs.delete(chosen.snapshot_epoch);
-    track.unverifiedReplacedEpoch = null;
-    track.pendingReplacedLatest = null;
+    setUnverifiedReplacedEpoch(track, null);
     track.httpConfirmedAt = Math.max(track.httpConfirmedAt, readAt);
     resolvePendingForeign(track, readAt, chosen.snapshot_epoch);
     if (
@@ -357,14 +440,136 @@ export function acceptJobsHttpRead(qc: QueryClient, readAt: number, next: JobsVi
   const nowOrder = nextOrder();
   retireEpoch(track, track.epoch, nowOrder);
   track.retiredEpochs.delete(chosen.snapshot_epoch);
-  track.unverifiedReplacedEpoch = null;
-  track.pendingReplacedLatest = null;
+  setUnverifiedReplacedEpoch(track, null);
   track.epoch = chosen.snapshot_epoch;
   track.seq = chosen.snapshot_seq;
   track.epochObservedAt = nowOrder;
   track.httpConfirmedAt = readAt;
   resolvePendingForeign(track, readAt, chosen.snapshot_epoch);
   return chosen;
+}
+
+function seedTrackFromCache(track: JobsTrack, cur: JobsView | undefined) {
+  // Pick up directly seeded ordered snapshots (e.g. unit tests using `qc.setQueryData`).
+  if (track.epoch === null && cur && hasJobsSnapshotOrder(cur)) {
+    track.epoch = cur.snapshot_epoch;
+    track.seq = cur.snapshot_seq;
+    track.epochObservedAt = nextOrder();
+  }
+}
+
+function applyUnorderedJobsEvent(
+  qc: QueryClient,
+  next: JobsView,
+  cur: JobsView | undefined,
+  isInvalidated: boolean,
+): "applied" | "reconcile" {
+  // Defensive fallback for legacy/partial frames lacking snapshot order: never overwrite an
+  // ordered snapshot or clear an invalidated cache.
+  if (cur && (isInvalidated || hasJobsSnapshotOrder(cur))) {
+    return "reconcile";
+  }
+  qc.setQueryData<JobsView>(qk.jobs, next);
+  return "applied";
+}
+
+function isStaleOrRetiredFrame(track: JobsTrack, next: OrderedJobsView): boolean {
+  // Definitively retired epoch, or same epoch with `snapshot_seq <= track.seq` (older/identical),
+  // even if `qk.jobs` is currently invalidated or awaiting replacement confirmation.
+  if (track.retiredEpochs.has(next.snapshot_epoch)) {
+    return true;
+  }
+  return track.epoch === next.snapshot_epoch && next.snapshot_seq <= track.seq;
+}
+
+function recordUnverifiedReplacedFrame(
+  track: JobsTrack,
+  next: OrderedJobsView,
+): "skipped" | "reconcile" {
+  // Epoch under pending replacement verification (`resync(qc, true)`): do not overwrite `cur` or
+  // repopulate a removed inactive cache until a post-resync GET confirms whether this epoch is
+  // still live or replaced; retain its highest-seq snapshot in case it is confirmed live, and
+  // coalesce onto any post-fence in-flight `GET /jobs`.
+  if (
+    !track.pendingReplacedLatest ||
+    next.snapshot_seq > track.pendingReplacedLatest.snapshot_seq
+  ) {
+    track.pendingReplacedLatest = next;
+  }
+  return hasCoveringInFlightRead(track, track.resyncFence) ? "skipped" : "reconcile";
+}
+
+function recordForeignJobsFrame(
+  track: JobsTrack,
+  next: OrderedJobsView,
+): "skipped" | "reconcile" {
+  // Unseen foreign epoch: never overwrite `cur` blindly (prevents pre-restart/pre-rollover high
+  // counters from overwriting post-restart zero) and never clear `isInvalidated` on an inactive
+  // cache. Retain the newest snapshot within bounded memory and coalesce onto any covering
+  // in-flight `GET /jobs`.
+  const observedAt = notePendingForeign(track, next);
+  return hasCoveringInFlightRead(track, observedAt) ? "skipped" : "reconcile";
+}
+
+function isInactiveInvalidated(
+  isInvalidated: boolean,
+  cur: JobsView | undefined,
+  observers: number,
+): boolean {
+  return isInvalidated && cur !== undefined && observers === 0;
+}
+
+function isActiveInvalidatedIdle(
+  isInvalidated: boolean,
+  cur: JobsView | undefined,
+  fetchStatus: string | undefined,
+): boolean {
+  return isInvalidated && cur !== undefined && fetchStatus !== "fetching";
+}
+
+function applyFirstOrderedEvent(
+  qc: QueryClient,
+  track: JobsTrack,
+  next: OrderedJobsView,
+): "applied" {
+  track.epoch = next.snapshot_epoch;
+  track.seq = next.snapshot_seq;
+  track.epochObservedAt = nextOrder();
+  track.httpConfirmedAt = 0;
+  qc.setQueryData<JobsView>(qk.jobs, next);
+  return "applied";
+}
+
+function needsPendingForeignRetry(
+  track: JobsTrack,
+  activePromise: Promise<unknown> | undefined,
+): boolean {
+  if (track.httpConfirmedAt !== 0 || track.pendingForeign.size === 0) {
+    return false;
+  }
+  if (activePromise && track.scheduledFollowUpFor.has(activePromise)) {
+    return false;
+  }
+  let neededOrder = track.epochObservedAt;
+  for (const entry of track.pendingForeign.values()) {
+    if (entry.observedAt > neededOrder) neededOrder = entry.observedAt;
+  }
+  return !hasCoveringInFlightRead(track, neededOrder);
+}
+
+function applyNewerSameEpochEvent(
+  qc: QueryClient,
+  track: JobsTrack,
+  next: OrderedJobsView,
+  activeInvalidatedIdle: boolean,
+  activePromise: Promise<unknown> | undefined,
+): "applied" | "reconcile" {
+  track.seq = next.snapshot_seq;
+  qc.setQueryData<JobsView>(qk.jobs, next);
+  if (activeInvalidatedIdle || needsPendingForeignRetry(track, activePromise)) {
+    return "reconcile";
+  }
+  return "applied";
 }
 
 /**
@@ -378,101 +583,39 @@ export function applyJobsEvent(qc: QueryClient, next: JobsView): "applied" | "sk
   const track = jobsTrack(qc);
   const q = qc.getQueryCache().find<JobsView>({ queryKey: qk.jobs, exact: true });
   const cur = isJobsView(q?.state.data) ? q.state.data : undefined;
+  const isInvalidated = Boolean(q?.state.isInvalidated);
 
-  // Pick up directly seeded ordered snapshots (e.g. unit tests using `qc.setQueryData`).
-  if (cur && hasJobsSnapshotOrder(cur) && track.epoch === null) {
-    track.epoch = cur.snapshot_epoch;
-    track.seq = cur.snapshot_seq;
-    track.epochObservedAt = nextOrder();
-  }
+  seedTrackFromCache(track, cur);
 
   if (!hasJobsSnapshotOrder(next)) {
-    // Defensive fallback for legacy/partial frames lacking snapshot order: never overwrite an
-    // ordered snapshot or clear an invalidated cache.
-    if ((q?.state.isInvalidated && cur) || (cur && hasJobsSnapshotOrder(cur))) {
-      return "reconcile";
-    }
-    qc.setQueryData<JobsView>(qk.jobs, next);
-    return "applied";
+    return applyUnorderedJobsEvent(qc, next, cur, isInvalidated);
   }
-
-  // 1. Frame from a definitively retired epoch: skip immediately (0 reads).
-  if (track.retiredEpochs.has(next.snapshot_epoch)) {
+  if (isStaleOrRetiredFrame(track, next)) {
     return "skipped";
   }
-
-  // 2. Same epoch with `snapshot_seq <= track.seq`: strictly older or identical -> skip (0 reads),
-  //    even if `qk.jobs` is currently invalidated or awaiting replacement confirmation.
-  if (track.epoch === next.snapshot_epoch && next.snapshot_seq <= track.seq) {
-    return "skipped";
-  }
-
-  // 3. Epoch under pending replacement verification (`resync(qc, true)`): do not overwrite `cur`
-  //    or repopulate a removed inactive cache until a post-resync GET confirms whether this epoch
-  //    is still live or replaced; retain its highest-seq snapshot in case it is confirmed live,
-  //    and coalesce onto any post-fence in-flight GET /jobs.
   if (track.unverifiedReplacedEpoch === next.snapshot_epoch) {
-    if (
-      !track.pendingReplacedLatest ||
-      next.snapshot_seq > track.pendingReplacedLatest.snapshot_seq
-    ) {
-      track.pendingReplacedLatest = next;
-    }
-    if (hasCoveringInFlightRead(track, track.resyncFence)) {
-      return "skipped";
-    }
-    return "reconcile";
+    return recordUnverifiedReplacedFrame(track, next);
   }
-
-  // 4. Unseen foreign epoch (`next.snapshot_epoch !== track.epoch`): never overwrite `cur` blindly
-  //    (prevents pre-restart/pre-rollover high counters from overwriting post-restart zero) and
-  //    never clear `isInvalidated` on an inactive cache. Retain the newest snapshot for this epoch
-  //    within bounded memory and coalesce onto any in-flight `GET /jobs` sent after it first
-  //    appeared; otherwise request reconciliation.
   if (track.epoch !== null && next.snapshot_epoch !== track.epoch) {
-    const observedAt = notePendingForeign(track, next);
-    if (hasCoveringInFlightRead(track, observedAt)) {
-      return "skipped";
-    }
+    return recordForeignJobsFrame(track, next);
+  }
+  // Do not let a WS frame clear `isInvalidated` on an inactive cache awaiting `GET /jobs`
+  // (e.g. after `resync`/`lagged` while `useJobs` is unmounted).
+  if (isInactiveInvalidated(isInvalidated, cur, q?.getObserversCount() ?? 0)) {
     return "reconcile";
   }
-
-  // 5. Do not let a WS frame clear `isInvalidated` on an inactive cache awaiting `GET /jobs`
-  //    (e.g. after `resync`/`lagged` while `useJobs` is unmounted).
-  if (q?.state.isInvalidated && cur && q.getObserversCount() === 0) {
-    return "reconcile";
-  }
-
-  // 6. First ordered snapshot in this QueryClient (empty cache or `{}` test placeholder).
+  // First ordered snapshot in this QueryClient (empty cache or `{}` test placeholder).
   if (track.epoch === null) {
-    track.epoch = next.snapshot_epoch;
-    track.seq = next.snapshot_seq;
-    track.epochObservedAt = nextOrder();
-    track.httpConfirmedAt = 0;
-    qc.setQueryData<JobsView>(qk.jobs, next);
-    return "applied";
+    return applyFirstOrderedEvent(qc, track, next);
   }
-
-  // 7. Same epoch with strictly newer `snapshot_seq > track.seq`: apply immediately. If a prior
-  //    reconciliation failed (active invalidated idle query, or unconfirmed epoch with unresolved
-  //    competing epochs and no covering read in flight), also ask for a retry read.
-  const activeInvalidatedIdle =
-    Boolean(q?.state.isInvalidated) && cur !== undefined && q?.state.fetchStatus !== "fetching";
-  track.seq = next.snapshot_seq;
-  qc.setQueryData<JobsView>(qk.jobs, next);
-
-  if (activeInvalidatedIdle) {
-    return "reconcile";
-  }
-  if (track.httpConfirmedAt === 0 && track.pendingForeign.size > 0) {
-    let neededOrder = track.epochObservedAt;
-    for (const entry of track.pendingForeign.values()) {
-      if (entry.observedAt > neededOrder) neededOrder = entry.observedAt;
-    }
-    const followUpScheduled = Boolean(q?.promise && track.scheduledFollowUpFor.has(q.promise));
-    if (!followUpScheduled && !hasCoveringInFlightRead(track, neededOrder)) {
-      return "reconcile";
-    }
-  }
-  return "applied";
+  // Same epoch with strictly newer `snapshot_seq > track.seq`: apply immediately, and ask for a
+  // retry read if a prior reconciliation failed (active invalidated idle query, or unconfirmed
+  // epoch with unresolved competing epochs and no covering read in flight).
+  return applyNewerSameEpochEvent(
+    qc,
+    track,
+    next,
+    isActiveInvalidatedIdle(isInvalidated, cur, q?.state.fetchStatus),
+    q?.promise,
+  );
 }

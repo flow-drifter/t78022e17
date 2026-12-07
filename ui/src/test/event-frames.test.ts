@@ -42,7 +42,9 @@ describe("the frames tests emit are ones core sends", () => {
     expect([alone.data.coalesced, alone.data.run === start.data.run]).toEqual([1, false]);
     const { run: _r, dropped: _d, ...old } = start.data;
     expect(eventViolations({ type: "job", data: old })).toEqual([expect.stringMatching(/matches no variant/)]);
-    const { snapshot_epoch: _e, snapshot_seq: _s, ...unordered } = start.data;
-    expect(eventViolations({ type: "job", data: unordered })).toEqual([expect.stringMatching(/matches no variant/)]);
+    const { snapshot_epoch: _e, ...noEpoch } = start.data;
+    expect(eventViolations({ type: "job", data: noEpoch })).toEqual([expect.stringMatching(/matches no variant/)]);
+    const { snapshot_seq: _s, ...noSeq } = start.data;
+    expect(eventViolations({ type: "job", data: noSeq })).toEqual([expect.stringMatching(/matches no variant/)]);
   });
 });

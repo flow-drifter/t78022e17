@@ -480,8 +480,9 @@ impl AuthState {
 
     /// [`Self::login`], reading the latest coherent session policy under `credentials -> store`
     /// after password verification completes so a concurrent limits extension (e.g. 5 min -> 30
-    /// min during Argon2) never prunes healthy unrelated sessions or stamps a stale [`SessionView`],
-    /// and `replacing` is removed only once generation and policy checks succeed.
+    /// min during Argon2) never prunes healthy unrelated sessions or stamps a stale
+    /// [`super::session::SessionView`], and `replacing` is removed only once generation and policy
+    /// checks succeed.
     pub async fn login_with(
         &self,
         ip: IpAddr,

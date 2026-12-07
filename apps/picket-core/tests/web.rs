@@ -759,8 +759,8 @@ async fn websocket_origin_and_events() {
     );
     let (mut ws, resp) = connect(Some(own), true).await.unwrap();
     assert_eq!(resp.status().as_u16(), 101);
-    // An alert reaches the socket as {type: "alert", data}: coalesced, listing it (api.md §7).
-    raise_and_flush_alert(&c, "feed_held:unrelated").await;
+    // An alert raised immediately after HTTP 101 reaches the socket as {type: "alert", data}:
+    // coalesced, listing it (api.md §7).
     let expected_id = c
         .state
         .alerts
