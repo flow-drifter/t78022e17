@@ -334,16 +334,17 @@ pub fn last_address(store: &LogStore, key: &str, scope: &Scope) -> Result<Option
     Ok(None)
 }
 
+type ObservedGroupKey = (Option<String>, Option<String>, String, String);
+type ObservedDedupResult = (Vec<(ObservedGroupKey, i64, String)>, Option<String>);
+type ReachGroupRow = ((String, Option<String>), i64, String);
+
 fn observed_dedup_rows(
     store: &LogStore,
     hour: Timestamp,
     p: &Partition,
     key: &str,
     scope: &Scope,
-) -> Result<(
-    Vec<((Option<String>, Option<String>, String, String), i64, String)>,
-    Option<String>,
-)> {
+) -> Result<ObservedDedupResult> {
     let sql = format!(
         "SELECT edge_id, boot, seq, ts, profile, {} AS selected, listener, client_ip
          FROM events
@@ -403,7 +404,7 @@ fn reach_dedup_rows(
     p: &Partition,
     profile: &str,
     scope: &Scope,
-) -> Result<Vec<((String, Option<String>), i64, String)>> {
+) -> Result<Vec<ReachGroupRow>> {
     let sql = format!(
         "SELECT edge_id, boot, seq, ts, coalesce(device, client_ip), {}
          FROM events WHERE profile = ?1 AND (?2 IS NULL OR edge_id = ?2)",

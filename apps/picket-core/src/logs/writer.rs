@@ -890,13 +890,17 @@ pub(crate) fn persist_stored_deduct(
     Ok(())
 }
 
+type TransitionCounts = (i64, i64);
+type LivePairOverlap = (i64, i64, i64, Option<TransitionCounts>);
+type EffectiveOverlap = (TransitionCounts, Option<TransitionCounts>);
+
 fn live_pair_overlap(
     part: &Partition,
     prev: &Partition,
     edge: &str,
     attempt_id: &str,
-    raw: (i64, i64),
-) -> rusqlite::Result<(i64, i64, i64, Option<(i64, i64)>)> {
+    raw: TransitionCounts,
+) -> rusqlite::Result<LivePairOverlap> {
     if !part.has_table("transition_only_seen") || !prev.has_table("transition_only_seen") {
         return Ok((0, 0, 0, None));
     }
@@ -922,8 +926,8 @@ pub(crate) fn effective_totals_with_overlap(
     prev_part: Option<&mut Partition>,
     edge: &str,
     attempt_id: &str,
-    raw: (i64, i64),
-) -> anyhow::Result<((i64, i64), Option<(i64, i64)>)> {
+    raw: TransitionCounts,
+) -> anyhow::Result<EffectiveOverlap> {
     if raw.0 <= 0 && raw.1 <= 0 {
         return Ok((raw, None));
     }
