@@ -39,6 +39,8 @@ export interface EntityStore {
   elsewhereIntent: (id: string, change: (intent: Rec) => Rec) => void;
   /** The intent such an entity stores now. */
   intent: (id: string) => Rec | undefined;
+  /** Runs `change` once, as the next write arrives: a write landing after a save read what it composes from. */
+  beforeNextWrite: (change: () => void) => void;
 }
 
 /**
@@ -85,12 +87,19 @@ export function entityStore(kind: string, initial: Rec[], live?: LiveKind): Enti
   const idOf = (c: Call) => decodeURIComponent(c.path.split("/")[2] ?? "");
   const find = (c: Call) => items.find((e) => e.id === idOf(c));
   const missing = () => reply(404, { error: { code: "not_found", message: `no such ${kind}` } });
+  // A live kind's revision (core's `View.revision`): it moves on every write of the entity, and a
+  // write sent with an older `base_revision` is refused as core refuses it.
+  const revisions = new Map<string, number>();
+  const bump = (id: string) => revisions.set(id, (revisions.get(id) ?? 0) + 1);
+  const revisionOf = (id: string) => `r${revisions.get(id) ?? 0}`;
+  let pending: (() => void) | null = null;
   /** Stores what a write sends: the intent of a live kind, the entity of another. */
   const written = (id: string, body: Rec): Rec => {
     if (!live) return body;
     const before = items.find((e) => e.id === id);
     const kept = Object.fromEntries((live.kept ?? []).map((k) => [k, before?.[k] ?? (k === "system" ? false : undefined)]));
     intents.set(id, { ...body, ...kept, id });
+    bump(id);
     return effective({ id });
   };
   return {
@@ -105,7 +114,7 @@ export function entityStore(kind: string, initial: Rec[], live?: LiveKind): Enti
               pure: true,
               body: (c: Call) => {
                 const e = find(c);
-                return e ? live.view(intents.get(String(e.id)) ?? live.intentOf(e)) : missing();
+                return e ? { ...live.view(intents.get(String(e.id)) ?? live.intentOf(e)), revision: revisionOf(String(e.id)) } : missing();
               },
             } satisfies Route,
           ]
@@ -114,8 +123,15 @@ export function entityStore(kind: string, initial: Rec[], live?: LiveKind): Enti
         method: "PUT",
         path: one,
         body: (c: Call) => {
+          if (pending) {
+            const run = pending;
+            pending = null;
+            run();
+          }
           if (!find(c)) return missing();
           const id = idOf(c);
+          const base = c.query.get("base_revision");
+          if (base !== null && base !== revisionOf(id)) return reply(409, { error: { code: "intent_changed", message: `this ${kind} changed since its settings were read` } });
           const entity = written(id, c.body as Rec);
           items = items.map((e) => (e.id === id ? entity : e));
           return { id, entity, warnings: [] };
@@ -154,6 +170,7 @@ export function entityStore(kind: string, initial: Rec[], live?: LiveKind): Enti
         let intent = intents.get(id) ?? live.intentOf(e);
         for (const p of differing(e, next)) intent = putPath(intent, p, atPath(next, p));
         intents.set(id, intent);
+        bump(id);
         return effective(next);
       });
     },
@@ -165,8 +182,12 @@ export function entityStore(kind: string, initial: Rec[], live?: LiveKind): Enti
       const e = items.find((x) => x.id === id);
       if (!live || !e) return;
       intents.set(id, change(intents.get(id) ?? live.intentOf(e)));
+      bump(id);
       items = items.map((x) => (x.id === id ? effective(x) : x));
     },
     intent: (id) => intents.get(id),
+    beforeNextWrite: (change) => {
+      pending = change;
+    },
   };
 }

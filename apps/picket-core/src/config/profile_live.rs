@@ -184,6 +184,12 @@ fn new_problem(old: &ProfileDef, new: &ProfileDef) -> Option<String> {
         .map(|i| i.message)
 }
 
+/// The revision of a profile's stored intent and definition, as one read gives them: what a save
+/// conditional on that read compares (`SaveOpts::base_revision`, `View.revision`).
+pub fn revision(p: &ProfileDef) -> [u8; 16] {
+    layers::revision(&stored_of(p), &serde_json::to_value(p).unwrap_or_default())
+}
+
 /// [`running_definition`] for a load: kept as it is when it can't be resolved.
 pub fn refreshed(p: ProfileDef) -> ProfileDef {
     match running_definition(&p) {
@@ -228,6 +234,7 @@ pub fn view(managed: &Map<String, Value>, stored: &Value) -> View {
             },
         ],
         preset_problem: None,
+        revision: None,
     }
 }
 

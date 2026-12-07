@@ -40,7 +40,7 @@ export function core(initial: Rec[] = [DEFAULT, VALIDATOR, KIDS], extra: Route[]
   // each runs with.
   const profiles = entityStore("profiles", initial, { view: profileIntentView, intentOf: (e) => profileView(e).stored, kept: ["system"] });
   const api = mockApi([...extra, ...profiles.routes, { method: "GET", path: "/bundles", body: page(BUNDLES) }, { method: "GET", path: "/clients", body: page(CLIENTS) }]);
-  return { ...api, elsewhere: profiles.elsewhere, elsewhereIntent: profiles.elsewhereIntent, intent: profiles.intent, profile: profiles.get };
+  return { ...api, elsewhere: profiles.elsewhere, elsewhereIntent: profiles.elsewhereIntent, beforeNextWrite: profiles.beforeNextWrite, intent: profiles.intent, profile: profiles.get };
 }
 
 export const puts = (calls: Call[]) => mutations(calls).filter((c) => c.method === "PUT" && c.path.startsWith("/profiles/"));

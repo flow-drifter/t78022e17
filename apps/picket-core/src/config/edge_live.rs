@@ -166,6 +166,12 @@ fn new_problem(old: &EdgeDef, new: &EdgeDef) -> Option<String> {
         .map(|i| i.message)
 }
 
+/// The revision of an edge's stored intent and settings, as one read gives them: what a save
+/// conditional on that read compares (`SaveOpts::base_revision`, `View.revision`).
+pub fn revision(e: &EdgeDef) -> [u8; 16] {
+    layers::revision(&stored_of(e), &serde_json::to_value(e).unwrap_or_default())
+}
+
 /// [`running_definition`] for a load: kept as it is when it can't be resolved.
 pub fn refreshed(e: EdgeDef) -> EdgeDef {
     match running_definition(&e) {
@@ -212,6 +218,7 @@ pub fn view(managed: &Value, stored: &Value) -> View {
             },
         ],
         preset_problem: None,
+        revision: None,
     }
 }
 

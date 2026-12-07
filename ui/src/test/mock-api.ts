@@ -3,7 +3,7 @@ import fixtures from "./fixtures/core.json";
 import alertKinds from "./fixtures/alert-kinds.json";
 import { resolveIntent } from "./lookup-core";
 import { feedIntentView, feedView, providerIntentView, providerView } from "./feed-core";
-import { edgeIntentView, edgeView, profileIntentView, profileView } from "./local-core";
+import { edgeIntentView, edgeRetentionH, edgeView, profileIntentView, profileView } from "./local-core";
 import { NetStore, viewOf } from "./net-model";
 import { answerViolations, contractViolations, isJsonType, refusalViolations } from "./contract";
 import { protectionAnswer, reachAnswer, withConfigured } from "./devices";
@@ -202,7 +202,11 @@ export function mockApi(routes: Route[] = []) {
     // Profiles and edges with live defaults (#71) by a core with this release's layers
     // (test/local-core.ts): a draft's view, and the view of one a test serves.
     if (req.method === "POST" && path === "/profile-drafts/resolve") return respond(200, profileIntentView((body as Record<string, unknown> | undefined) ?? {}));
-    if (req.method === "POST" && path === "/edge-drafts/resolve") return respond(200, edgeIntentView((body as Record<string, unknown> | undefined) ?? {}));
+    if (req.method === "POST" && path === "/edge-drafts/resolve") {
+      // The installation's retention as the settings served here hold it (the capture's otherwise).
+      const retention = (lookup("/settings") as { settings?: { retention?: { query_logs?: string } } } | undefined)?.settings?.retention?.query_logs;
+      return respond(200, edgeIntentView((body as Record<string, unknown> | undefined) ?? {}, retention === undefined ? undefined : edgeRetentionH(retention)));
+    }
     const localViewOf = req.method === "GET" ? /^\/(profiles|edges)\/([^/]+)\/resolved$/.exec(path) : null;
     if (localViewOf) {
       // The entity as a GET of it answers now (a route's, else the fixture's): its refusal is the view's too.

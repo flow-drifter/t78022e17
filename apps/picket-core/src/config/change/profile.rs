@@ -36,6 +36,10 @@ impl Handler for Profile {
             .0)
     }
 
+    fn revision(m: &Model, id: &str) -> Option<[u8; 16]> {
+        m.profiles.get(id).map(profile_live::revision)
+    }
+
     fn id(def: &mut ProfileDef) -> &mut String {
         &mut def.id
     }

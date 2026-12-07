@@ -166,6 +166,17 @@ describe("creating a profile", () => {
     await waitFor(() => expect(screen.getByLabelText("Name")).toHaveValue("Teens copy"), T);
   });
 
+  it("reads the source again when the copy comes back to it after leaving it (#71)", async () => {
+    const c = core([{ ...KIDS, query_log: "none" }]);
+    const { router } = renderApp("/new/profile?from=kids");
+    expect(await screen.findByLabelText("Name", undefined, T)).toHaveValue("Kids copy");
+    await act(() => router.navigate({ to: "/new/profile", search: {} }));
+    await waitFor(() => expect(screen.getByLabelText("Name")).toHaveValue(""), T);
+    c.elsewhere("kids", (p) => ({ ...p, name: "Kiddos" }));
+    await act(() => router.navigate({ to: "/new/profile", search: { from: "kids" } }));
+    await waitFor(() => expect(screen.getByLabelText("Name")).toHaveValue("Kiddos copy"), T);
+  });
+
   it("offers no copy while core cannot read what the source sets here (#71)", async () => {
     core([{ ...KIDS, query_log: "none" }], [
       { method: "GET", path: "/profiles/kids/resolved", refuses: true, body: () => reply(409, { error: { code: "intent_unreadable", message: "this profile's stored settings can't be read" } }) },

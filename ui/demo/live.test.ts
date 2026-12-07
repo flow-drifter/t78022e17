@@ -10,8 +10,9 @@ import { seed } from "./seed";
 type Rec = Record<string, unknown>;
 type View = { stored: Rec; effective: Rec; provenance: Record<string, { source: string }> };
 
-function demo() {
-  const state = seed({ ...wave5, ...core });
+function demo(stored?: string[]) {
+  const settings = (core as Record<string, unknown>)["/settings"] as Rec;
+  const state = seed({ ...wave5, ...core, ...(stored ? { "/settings": { ...settings, stored } } : {}) });
   return { state, request: (method: string, path: string, body?: unknown) => handle(state, method, path, new URLSearchParams(), body) };
 }
 
@@ -53,13 +54,13 @@ describe("the demo's profiles and edges (#71)", () => {
     expect(((request("GET", `/edges/${id}/resolved`).body as View).effective.logging as Rec).retention_h).toBe(48);
     expect(request("PUT", "/settings", { web: null }).status).toBe(422);
     expect(request("PUT", "/settings", { crosscheck: { max_per_minute: 30 } }).status).toBe(200);
-    const cc = (request("GET", "/settings").body as { settings: { crosscheck: Rec }; stored: string[] });
+    const cc = request("GET", "/settings").body as { settings: { crosscheck: Rec }; stored?: string[] };
     // The cross-check's other fields stay as they were.
     expect(cc.settings.crosscheck).toMatchObject({ max_per_minute: 30, negative: true, sinkhole: true });
-    expect(cc.stored).toContain("crosscheck.max_per_minute");
+    // The captured settings don't say which keys they store: the view leaves the list out rather
+    // than calling every setting inherited.
+    expect(cc).not.toHaveProperty("stored");
     expect(request("PUT", "/settings", { crosscheck: null }).status).toBe(200);
-    // The reset takes every stored field of the cross-check with it.
-    expect((request("GET", "/settings").body as { stored: string[] }).stored.filter((k) => k.startsWith("crosscheck"))).toEqual([]);
   });
 
   it("give an edge draft and an edge's save the installation's log retention, and answer a save without runtime status", () => {
@@ -104,5 +105,24 @@ describe("the demo's profiles and edges (#71)", () => {
     const entity = (put.body as { entity: Rec }).entity;
     expect(entity).not.toHaveProperty("listeners");
     expect(entity).not.toHaveProperty("status");
+  });
+
+  it("track the stored settings by the keys core declares, when the captured settings list them", () => {
+    const { request } = demo(["web.port"]);
+    const stored = () => (request("GET", "/settings").body as { stored: string[] }).stored;
+    expect(stored()).toEqual(["web.port"]);
+    expect(request("PUT", "/settings", { crosscheck: { max_per_minute: 30 }, dnssec: { audit: { enabled: true } }, alerts: { delays: { edge_offline: "10m" } } }).status).toBe(200);
+    // Nested keys whole (`dnssec.audit.enabled`), a key stored whole as one (`alerts.delays`).
+    expect(stored()).toEqual(["alerts.delays", "crosscheck.max_per_minute", "dnssec.audit.enabled", "web.port"]);
+    expect(request("PUT", "/settings", { crosscheck: null }).status).toBe(200);
+    // The reset takes every stored field of the cross-check with it.
+    expect(stored().filter((k) => k.startsWith("crosscheck"))).toEqual([]);
+    // The default profile, written by the profiles' part of the demo, is stored too once it is taken.
+    expect(request("PUT", "/settings", { default_profile: "default" }).status).toBe(200);
+    expect(stored()).toContain("default_profile");
+    expect(request("PUT", "/settings", { default_profile: null }).status).toBe(200);
+    expect(stored()).not.toContain("default_profile");
+    expect(request("PUT", "/settings", { web: { port: null } }).status).toBe(200);
+    expect(stored()).not.toContain("web.port");
   });
 });

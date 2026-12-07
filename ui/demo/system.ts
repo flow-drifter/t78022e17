@@ -88,8 +88,12 @@ interface SystemState {
   settings: Rec;
   /** The captured settings, for a key that is reset. */
   fresh: Rec;
-  /** The keys stored (`SettingsView.stored`): a key not listed follows its default. */
-  stored: Set<string>;
+  /**
+   * The keys stored (`SettingsView.stored`): a key not listed follows its default. Null while the
+   * captured settings don't say which they store: the view then leaves the list out, as an older
+   * core does, rather than calling every setting inherited.
+   */
+  stored: Set<string> | null;
   secrets: { name: string; has_value: boolean }[];
 }
 
@@ -102,7 +106,7 @@ function system(s: DemoState): SystemState {
     st = {
       fresh,
       settings: structuredClone(fresh),
-      stored: new Set((s.fixtures["/settings"] as { stored?: string[] }).stored ?? []),
+      stored: storedOf(s.fixtures["/settings"]),
       secrets: DEMO_SECRETS.map((name) => ({ name, has_value: name !== "quad9_key" })),
     };
     states.set(s, st);
@@ -141,6 +145,15 @@ export const DEMO_SECRETS = [
 /** The settings core stores as one value each although they are objects (settings.rs `KEYS`). The cross-check is stored per field (#71). */
 const WHOLE = new Set(["resolver", "default_profile"]);
 
+/** Keys deeper in a section that core stores whole although they may be objects (settings.rs `KEYS`). */
+const WHOLE_PATHS = new Set(["alerts.delays", "web.tls"]);
+
+/** The stored keys a captured settings view lists, if it lists them. */
+function storedOf(view: unknown): Set<string> | null {
+  const list = (view as { stored?: unknown } | undefined)?.stored;
+  return Array.isArray(list) ? new Set(list as string[]) : null;
+}
+
 /** Applies a nested partial settings object the way core does: each named key replaced, `null` back to the default (`{"crosscheck": null}`: each of its fields). */
 function applyPatch(st: SystemState, patch: Rec) {
   for (const [section, v] of Object.entries(patch)) {
@@ -152,21 +165,34 @@ function applyPatch(st: SystemState, patch: Rec) {
 /** A key stored whole, or a section reset (`null`): its value replaced, its stored keys with it. */
 function replaceSection(st: SystemState, section: string, v: unknown) {
   st.settings[section] = v === null ? structuredClone(st.fresh[section]) : v;
-  for (const k of st.stored) if (k === section || k.startsWith(`${section}.`)) st.stored.delete(k);
-  if (v !== null) st.stored.add(section);
+  markStored(st, section, v !== null);
 }
 
-/** A section's fields, each stored or (`null`) back to its default. */
+/** Records a key as stored, or (with every key under it) as following its default. */
+function markStored(st: SystemState, key: string, stored: boolean) {
+  if (!st.stored) return;
+  for (const k of st.stored) if (k === key || k.startsWith(`${key}.`)) st.stored.delete(k);
+  if (stored) st.stored.add(key);
+}
+
+/** A section's fields, each stored or (`null`) back to its default: nested groups down to the keys core declares (`dnssec.audit.enabled`), a key stored whole (`alerts.delays`) as one. */
 function patchSection(st: SystemState, section: string, fields: Rec) {
-  const fresh = st.fresh[section] as Rec | undefined;
-  const now = { ...(st.settings[section] as Rec | undefined) };
+  st.settings[section] = patched(st, section, st.settings[section] as Rec | undefined, st.fresh[section] as Rec | undefined, fields);
+}
+
+function patched(st: SystemState, path: string, current: Rec | undefined, fresh: Rec | undefined, fields: Rec): Rec {
+  const now = { ...current };
   for (const [field, value] of Object.entries(fields)) {
-    const key = `${section}.${field}`;
+    const key = `${path}.${field}`;
+    // A group of keys (`dnssec.audit`) is walked to the keys in it.
+    if (value !== null && typeof value === "object" && !Array.isArray(value) && !WHOLE_PATHS.has(key)) {
+      now[field] = patched(st, key, now[field] as Rec | undefined, fresh?.[field] as Rec | undefined, value as Rec);
+      continue;
+    }
     now[field] = value === null ? structuredClone(fresh?.[field]) : value;
-    if (value === null) st.stored.delete(key);
-    else st.stored.add(key);
+    markStored(st, key, value !== null);
   }
-  st.settings[section] = now;
+  return now;
 }
 
 /** What core refuses of a settings patch, as far as the demo checks: a port out of range. */
@@ -288,7 +314,7 @@ export function withSystem(inner: Inner): Inner {
       const a = inner(s, "GET", "/settings", new URLSearchParams(), undefined, now);
       if (a.status !== 200) return a;
       const v = a.body as { settings: Rec };
-      return ok({ ...v, settings: { ...st.settings, default_profile: v.settings.default_profile, lanca: v.settings.lanca }, stored: [...st.stored].sort((a, b) => a.localeCompare(b)) });
+      return ok({ ...v, settings: { ...st.settings, default_profile: v.settings.default_profile, lanca: v.settings.lanca }, ...(st.stored ? { stored: [...st.stored].sort((a, b) => a.localeCompare(b)) } : {}) });
     };
 
     if (method === "GET") {
@@ -342,7 +368,12 @@ export function withSystem(inner: Inner): Inner {
       const nulled = Object.entries(patch).filter(([k, v]) => v === null && !WHOLE.has(k) && k !== "crosscheck" && typeof st.fresh[k] === "object" && st.fresh[k] !== null);
       if (nulled.length > 0) return refuse(422, "invalid", `${nulled.map(([k]) => k).join(", ")}: a section can't be reset whole; reset its settings one by one`);
       // The default profile and the LAN CA's zones are changed on their own pages (demo/api.ts, demo/network.ts).
-      if ("default_profile" in patch || "lanca" in patch) return inner(s, method, rawPath, q, body, now);
+      if ("default_profile" in patch || "lanca" in patch) {
+        const a = inner(s, method, rawPath, q, body, now);
+        // The default profile is a stored key like any other, once the delegated write took it.
+        if (a.status === 200 && "default_profile" in patch) markStored(st, "default_profile", patch.default_profile !== null);
+        return a;
+      }
       const issues = settingsIssues(patch);
       if (issues.length > 0) return refuse(422, "invalid", "the settings were refused", issues);
       applyPatch(st, patch);

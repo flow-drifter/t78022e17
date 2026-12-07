@@ -77,7 +77,7 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
             const compose = async () => {
               const now = await getProfileResolved(id);
               if (!deepEqual(now.effective, profile)) throw new StaleEntity(now.effective);
-              return intentOf(next, now.stored);
+              return { body: intentOf(next, now.stored), revision: now.revision };
             };
             await save.mutateAsync({ id, body: next, compose });
             return false;

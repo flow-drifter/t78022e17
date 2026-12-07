@@ -402,6 +402,35 @@ describe("a profile's intent changed elsewhere (#71)", () => {
     expect(puts(c.calls)[0]!.body).not.toHaveProperty("query_log");
   });
 
+  it("does not write over a change that lands between the read a save composes from and its write", async () => {
+    const user = userEvent.setup();
+    const c = core();
+    renderApp("/profiles/kids?tab=settings");
+    await user.type(await screen.findByLabelText("Name", undefined, T), " two");
+    // Another editor's write lands after the save read core's view: core refuses the save sent on that read.
+    c.beforeNextWrite(() => c.elsewhereIntent("kids", (i) => ({ ...i, query_log: "all" })));
+    await user.click(screen.getByRole("button", { name: "Save profile" }));
+    expect(await screen.findByText("Not saved: this was changed elsewhere after you opened it.", undefined, T)).toBeInTheDocument();
+    expect(puts(c.calls)).toHaveLength(1);
+    expect(puts(c.calls)[0]!.query.get("base_revision")).toMatch(/^r/);
+    expect(c.intent("kids")).toMatchObject({ query_log: "all" });
+    expect(c.profile("kids")).toMatchObject({ name: "Kids" });
+  });
+
+  it("composes again on what core has when a write lands under a save of mine over it", async () => {
+    const user = userEvent.setup();
+    const c = core();
+    renderApp("/profiles/kids?tab=settings");
+    await user.type(await screen.findByLabelText("Name", undefined, T), " two");
+    c.elsewhereIntent("kids", (i) => ({ ...i, query_log: "all" }));
+    await user.click(screen.getByRole("button", { name: "Save profile" }));
+    // Between the read of "Save mine over it" and its write, another setting is set elsewhere.
+    c.beforeNextWrite(() => c.elsewhereIntent("kids", (i) => ({ ...i, response_checks: "skip_after_allow" })));
+    await user.click(await screen.findByRole("button", { name: "Save mine over it" }, T));
+    await waitFor(() => expect(puts(c.calls)).toHaveLength(2), T);
+    expect(c.intent("kids")).toMatchObject({ name: "Kids two", query_log: "all", response_checks: "skip_after_allow" });
+  });
+
   it("takes its values and where they come from from one read of core's view, not from an older read of the profile", async () => {
     const user = userEvent.setup();
     // Core's view holds the query log set here to none; the profile's own read is older.
@@ -535,6 +564,8 @@ describe("a profile's history", () => {
   it("reads the profile's own changes from the journal (A-32), in words, and says when it holds them all", async () => {
     const sent: Call[] = [];
     const rows = [
+      // Set here at what it inherits: nothing that runs changed, the journal still says so (#71).
+      profileChange(34, "2026-11-22T09:00:00Z", "kids", { intent: { before: {}, after: { query_log: "all" } } }),
       profileChange(33, "2026-11-21T09:00:00Z", "kids", { block_response: { before: { type: "null_ip", ttl: 10 }, after: { type: "null_ip", ttl: 60 } }, name: { before: "Kid", after: "Kids" } }),
       profileChange(32, "2026-11-20T09:00:00Z", "default", { query_log: { before: "all", after: "blocked_and_problems" } }),
       profileChange(31, "2026-11-20T08:15:00Z", "kids", { trial_bundles: { before: [], after: ["block-new"] } }),
@@ -553,9 +584,10 @@ describe("a profile's history", () => {
     renderApp("/profiles/kids?tab=history");
     const table = await screen.findByRole("table", { name: "Changes to this profile" }, T);
     const shown = within(table).getAllByRole("row").slice(1);
-    expect(shown).toHaveLength(2);
-    expect(shown[0]).toHaveTextContent("Changed blocked replies, name");
-    expect(shown[1]).toHaveTextContent("Changed bundles on trial");
+    expect(shown).toHaveLength(3);
+    expect(shown[0]).toHaveTextContent("Changed which settings follow the defaults");
+    expect(shown[1]).toHaveTextContent("Changed blocked replies, name");
+    expect(shown[2]).toHaveTextContent("Changed bundles on trial");
     expect(Object.fromEntries(sent[0]!.query)).toMatchObject({ entity: "profile", entity_id: "kids" });
     expect(screen.getByText(/These are all the changes to this profile the journal holds\./)).toBeInTheDocument();
     expect(within(screen.getByRole("tabpanel")).getByRole("link", { name: "History" })).toHaveAttribute("href", "/history");

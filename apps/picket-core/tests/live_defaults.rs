@@ -437,3 +437,46 @@ async fn an_edge_intent_that_isn_t_an_object_gives_no_view_and_survives_a_restar
     let v = ok(&c, Method::GET, &format!("/edges/{id}/resolved"), Value::Null).await;
     assert_eq!(v["provenance"]["cache.size_mib"]["source"], "override", "{v}");
 }
+
+/// #71 review: a read-modify-write is conditional on the revision it read. A save sent with a
+/// resolved view's `revision` is refused (`409 intent_changed`) once anything changed the profile
+/// or edge since, one that only sets a value equal to its default included, and changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_composed_from_a_read_is_refused_once_the_entity_changed() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    ok(&c, Method::POST, "/profiles", json!({"id": "kids", "name": "Kids"})).await;
+    let read = ok(&c, Method::GET, "/profiles/kids/resolved", Value::Null).await;
+    let rev = read["revision"].as_str().unwrap().to_string();
+    assert_eq!(rev.len(), 32);
+    // Another editor pins the query log at its default: nothing a read of the profile shows.
+    ok(&c, Method::PUT, "/profiles/kids", json!({"id": "kids", "name": "Kids", "query_log": "all"})).await;
+    let (st, v) = send(&c, Method::PUT, &format!("/profiles/kids?base_revision={rev}"), json!({"id": "kids", "name": "Renamed"})).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"]["code"], "intent_changed");
+    let (_, p) = get(&c, "/profiles/kids").await;
+    assert_eq!(p["name"], "Kids", "nothing changed: {p}");
+    // The journal tells the pin from inheritance although what runs is the same.
+    let (_, page) = get(&c, "/config-changes?entity=profile&entity_id=kids").await;
+    let pin = &page["items"][0]["diff"]["changes"];
+    assert_eq!(pin.as_object().unwrap().keys().collect::<Vec<_>>(), ["intent"], "{page}");
+    assert_eq!(pin["intent"]["after"]["query_log"], "all", "{page}");
+    assert!(pin["intent"]["before"].get("query_log").is_none(), "{page}");
+    // Composed again from what it holds now, it goes through.
+    let now = ok(&c, Method::GET, "/profiles/kids/resolved", Value::Null).await;
+    assert_ne!(now["revision"], read["revision"]);
+    let rev = now["revision"].as_str().unwrap().to_string();
+    ok(&c, Method::PUT, &format!("/profiles/kids?base_revision={rev}"), json!({"id": "kids", "name": "Renamed", "query_log": "all"})).await;
+    let (st, _) = send(&c, Method::PUT, "/profiles/kids?base_revision=nope", json!({"id": "kids", "name": "Renamed"})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let key = format!("SHA256:{}A", "D".repeat(42));
+    let out = ok(&c, Method::POST, "/edges", json!({"name": "e1", "key": key, "platform": "debian"})).await;
+    let id = out["id"].as_str().unwrap().to_string();
+    let rev = ok(&c, Method::GET, &format!("/edges/{id}/resolved"), Value::Null).await["revision"].as_str().unwrap().to_string();
+    ok(&c, Method::PUT, &format!("/edges/{id}"), json!({"name": "e1", "key": key, "platform": "debian", "cache": {"size_mib": 8}})).await;
+    let (st, v) = send(&c, Method::PUT, &format!("/edges/{id}?base_revision={rev}"), json!({"name": "e2", "key": key, "platform": "debian"})).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"]["code"], "intent_changed");
+    let (_, e) = get(&c, &format!("/edges/{id}")).await;
+    assert_eq!(e["name"], "e1");
+}

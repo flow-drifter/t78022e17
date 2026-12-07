@@ -512,6 +512,7 @@ pub fn provider_view(
         provenance: r.provenance,
         chain,
         preset_problem,
+        revision: None,
     }
 }
 
@@ -725,6 +726,7 @@ pub fn feed_view(managed: &Map<String, Value>, stored: &Value) -> View {
             },
         ],
         preset_problem: None,
+        revision: None,
     }
 }
 

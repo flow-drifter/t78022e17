@@ -12,6 +12,7 @@ import { useFormState, type FormApi } from "@/components/patterns/form-shell";
 import type { Provenance } from "@/components/patterns/setting-field";
 import { qk, useEntities, useSaveEntity } from "@/api/queries";
 import { StaleEntity } from "@/api/errors";
+import type { Composed } from "@/api/queries/entities";
 import type { Issue, ProfileDef, ResolvedView } from "@/api/types";
 import { COUPLED_FIELDS, deepEqual } from "@/lib/merge";
 import { at, mergeIntents, overlapsOf, sameJson } from "@/features/lists/inherit";
@@ -105,6 +106,12 @@ export function useProfileForm({
 }): ProfileFormApi {
   const profiles = useEntities("profiles");
   const edges = useEdgeStatuses();
+  // The edges' statuses as last read: a save that waited for a question starts its rollout from
+  // these, not from the ones read when it was asked (#71).
+  const latestEdges = React.useRef(edges);
+  React.useEffect(() => {
+    latestEdges.current = edges;
+  });
   const save = useSaveEntity("profiles");
   const qc = useQueryClient();
   const navigate = useNavigate();
@@ -153,7 +160,7 @@ export function useProfileForm({
       const key = profileFollowKey(values.id);
       const write = async (args: Parameters<typeof save.mutateAsync>[0], what: string) => {
         // What each edge is served now, to tell the configuration this save produces from it.
-        followConfigChange(key, what, edges);
+        followConfigChange(key, what, latestEdges.current);
         try {
           const outcome = await save.mutateAsync(args);
           followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects);
@@ -179,10 +186,11 @@ export function useProfileForm({
       // between is missed: its intent and what it runs with, together.
       // Paths both sides changed that the reader confirmed, each with what both sides held then.
       const confirmed = new Map<string, string>();
-      const compose = async (): Promise<ProfileDef> => {
+      const compose = async (): Promise<Composed<ProfileDef>> => {
         const now = await getProfileResolved(id);
         const moved = !sameJson(withoutSystem(now.stored), withoutSystem(from.view?.stored)) || !deepEqual(now.effective, from.view?.effective);
-        if (!moved) return mine;
+        // The write is conditional on this read (`revision`): nothing written after it is lost.
+        if (!moved) return { body: mine, revision: now.revision };
         if (!overwrite) throw new StaleEntity(now.effective);
         // "Save mine over it", path by path: what this draft did not change is taken as core has
         // it now (a value set or reset elsewhere stays so), what it changed is its own. The block
@@ -201,7 +209,7 @@ export function useProfileForm({
           ];
           throw new NeedsConfirmation(lines, coupled.length > 0, signature);
         }
-        return mergeIntents(ancestor, mine, now.stored, PROFILE_LAYERS);
+        return { body: mergeIntents(ancestor, mine, now.stored, PROFILE_LAYERS), revision: now.revision };
       };
       const attempt = async (): Promise<void> => {
         try {

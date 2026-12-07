@@ -38,6 +38,10 @@ impl Handler for Edge {
         Ok(e)
     }
 
+    fn revision(m: &Model, id: &str) -> Option<[u8; 16]> {
+        m.edges.get(id).map(edge_live::revision)
+    }
+
     fn id(def: &mut EdgeDef) -> &mut String {
         &mut def.id
     }

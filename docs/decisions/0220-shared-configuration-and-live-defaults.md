@@ -451,7 +451,7 @@ override nobody made, and an admin who explicitly set the default value was show
   activates it as for an edit. Memory budget defaults need the care decision record 0230 asks for:
   a release that raises one raises it on every edge that doesn't set it, so its release notes
   say so and size it against the smallest platform that inherits it.
-- **Adding an edge:** `POST edges`, the approval of a pending key and `picket-core add-edge` store
+- **Adding an edge:** `POST edges`, the approval of a pending key and `picket-core edges add` store
   what they name (name, key, platform) and nothing else, so a new edge inherits every setting.
 
 **API** (both kinds): `POST` and `PUT profiles` and `edges` take the intent. A field left out

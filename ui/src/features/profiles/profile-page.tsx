@@ -253,7 +253,9 @@ export function NewProfilePage() {
   // read (a reconnect, a refusal) never replaces it under the reader's edits. Another source, or
   // leaving the page, starts over.
   const [held, setHeld] = React.useState<{ from: string; view: ResolvedView } | null>(null);
-  if (search.from && copy.data && !copy.error && held?.from !== search.from) setHeld({ from: search.from, view: copy.data });
+  // Another source, or none, ends the held read: coming back to a source reads it again.
+  if (held && held.from !== search.from) setHeld(null);
+  else if (search.from && copy.data && !copy.error && !held) setHeld({ from: search.from, view: copy.data });
   const source = held && held.from === search.from ? held.view : undefined;
   const initial = React.useMemo(() => (source ? copyOf(source.effective as ProfileDef) : undefined), [source]);
   const initialOverrides = React.useMemo(() => (source ? overridesOf(source.stored) : undefined), [source]);

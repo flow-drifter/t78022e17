@@ -10198,6 +10198,12 @@ export interface components {
                 [key: string]: components["schemas"]["Provenance"];
             };
             /**
+             * @description Profiles and edges (#71): the revision of what this view was read from, its stored intent
+             *     and its definition together. A save sent with it (`base_revision`) is refused with
+             *     `409 intent_changed` if the entity changed since, so nothing written in between is lost.
+             */
+            revision?: string | null;
+            /**
              * @description What the provider stores: its managed fields (`id`, `name`, `module`, `preset`, …) and
              *     its overrides. A save sends this form: a field it leaves out inherits; a field it holds
              *     is set here, even when its value equals the inherited one.
@@ -12302,7 +12308,14 @@ export interface operations {
     };
     putEdge: {
         parameters: {
-            query?: never;
+            query?: {
+                /**
+                 * @description The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from: the
+                 *     save is refused with `409 intent_changed` unless the entity still has it, so nothing
+                 *     written since that read is lost. Left out, the save is unconditional.
+                 */
+                base_revision?: string | null;
+            };
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
             };
@@ -12327,6 +12340,15 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            /** @description `intent_changed`: base_revision no longer matches the edge; read its resolved view again. Nothing changed. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             /** @description Error */
             default: {
                 headers: {
@@ -16214,7 +16236,14 @@ export interface operations {
     };
     putProfiles: {
         parameters: {
-            query?: never;
+            query?: {
+                /**
+                 * @description The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from: the
+                 *     save is refused with `409 intent_changed` unless the entity still has it, so nothing
+                 *     written since that read is lost. Left out, the save is unconditional.
+                 */
+                base_revision?: string | null;
+            };
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
             };
@@ -16239,6 +16268,15 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            /** @description `intent_changed`: base_revision no longer matches the profile; read its resolved view again. Nothing changed. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             /** @description Error */
             default: {
                 headers: {

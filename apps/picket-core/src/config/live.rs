@@ -250,6 +250,11 @@ pub struct View {
     /// Why the preset it names isn't applied (no such preset, parameters that don't build), if so.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preset_problem: Option<String>,
+    /// Profiles and edges (#71): the revision of what this view was read from, its stored intent
+    /// and its definition together. A save sent with it (`base_revision`) is refused with
+    /// `409 intent_changed` if the entity changed since, so nothing written in between is lost.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
 }
 
 fn masked_config(v: &Value) -> Value {
@@ -315,6 +320,7 @@ pub fn view(modules: &crate::modules::Catalogues, managed: &Map<String, Value>, 
         provenance: r.provenance,
         chain,
         preset_problem,
+        revision: None,
     }
 }
 

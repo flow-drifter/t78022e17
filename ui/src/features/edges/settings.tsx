@@ -16,6 +16,7 @@ import { Input } from "@/components/ui/input";
 import { client, unwrap } from "@/api/http";
 import { qk, saveEdgeComposed, useEdgeInterfaceCheck, useEdgeMutation, useEntities } from "@/api/queries";
 import { StaleEntity } from "@/api/errors";
+import type { Composed } from "@/api/queries/entities";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { deepEqual } from "@/lib/merge";
 import { at, mergeIntents, overlapsOf, sameJson } from "@/features/lists/inherit";
@@ -269,9 +270,11 @@ export function edgeProvenance(path: InheritedField, v: Pick<EdgeValues, "$overr
 }
 
 /** An edge's intent as "Save mine over it" merges it (features/lists/inherit.ts `mergeIntents`). */
-const EDGE_LAYERS = {
+export const EDGE_LAYERS = {
   managed: ["id", "name", "key", "platform", "created_at", "unifi"],
   sent: ["name", "key", "platform", "unifi"],
+  // The UniFi redirect check exists on UniFi only: the platform and it are taken from one side.
+  together: ["platform", "unifi"],
   presetGives: () => false,
 } as const;
 
@@ -395,9 +398,69 @@ function edgeImpact(v: EdgeValues, edge: EdgeView) {
 export function EdgeSettings(props: Readonly<{ edge: EdgeView; status: EdgeStatusView | undefined; statusLoading?: boolean; active: boolean; guard: ReturnType<typeof usePageDraftGuard>; onDeleted: () => void }>) {
   const resolved = useEdgeResolved(props.edge.id ?? "");
   return (
-    <QueryView query={resolved} what="Where the edge's settings come from" rows={8}>
-      {(view) => <EdgeSettingsForm {...props} view={view} />}
-    </QueryView>
+    <>
+      <QueryView query={resolved} what="Where the edge's settings come from" rows={8}>
+        {(view) => <EdgeSettingsForm {...props} view={view} />}
+      </QueryView>
+      {/* Without core's view (its intent can't be read: 409), editing waits, but deleting the edge
+          needs only the edge itself. */}
+      {resolved.data === undefined && resolved.error ? <DeleteEdgeOnly edge={props.edge} guard={props.guard} onDeleted={props.onDeleted} /> : null}
+    </>
+  );
+}
+
+/** Delete edge, alone: while the settings can't be edited, the edge can still be removed. */
+function DeleteEdgeOnly({ edge, guard, onDeleted }: Readonly<{ edge: EdgeView; guard: ReturnType<typeof usePageDraftGuard>; onDeleted: () => void }>) {
+  const id = edge.id ?? "";
+  const listeners = useEntities("listeners");
+  const remove = useEdgeMutation(() => unwrap(client.DELETE("/api/ui/v1/edges/{id}", { params: { path: { id } } })), { removes: true });
+  const out = useOutcome();
+  const [deleting, setDeleting] = React.useState(false);
+  const assigned = consumersOf(id, listeners.data);
+  return (
+    <>
+      <Button type="button" variant="outline" className="text-critical-foreground" onClick={() => setDeleting(true)} disabled={out.busy}>
+        <Trash2Icon /> Delete edge
+      </Button>
+      <OutcomeNote outcome={out.outcome} onDismiss={out.clear} />
+      <DeleteEdgeConfirm edge={edge} open={deleting} onOpenChange={setDeleting} listeners={listeners} assigned={assigned} onConfirm={() => {
+        void out.run({ doing: "Deleting the edge…", done: "The edge was deleted", failed: "The edge was not deleted" }, () => remove.mutateAsync(undefined)).then((ok) => {
+          if (ok === undefined) return;
+          guard.allowNext();
+          onDeleted();
+        });
+      }} />
+    </>
+  );
+}
+
+/** The listeners that lose an edge when it is deleted. */
+function consumersOf(id: string, listeners: ListenerDef[] | undefined): Consumer[] {
+  return (listeners ?? [])
+    .filter((l) => (l.edges ?? []).includes(id))
+    .map((l) => ({
+      kind: "Listener",
+      label: l.name || l.id || "",
+      to: "/listeners/$listenerId" as const,
+      params: { listenerId: l.id ?? "" },
+      effect: (l.edges ?? []).length === 1 ? "no edge runs it afterwards" : "stays on its other edges",
+    }));
+}
+
+/** What deleting an edge does, asked before it is done. */
+function DeleteEdgeConfirm({ edge, open, onOpenChange, listeners, assigned, onConfirm }: Readonly<{ edge: EdgeView; open: boolean; onOpenChange: (o: boolean) => void; listeners: { data?: unknown; error: unknown }; assigned: Consumer[]; onConfirm: () => void }>) {
+  return (
+    <ConfirmImpact
+      open={open}
+      onOpenChange={onOpenChange}
+      title={`Delete the edge ${edge.name || (edge.id ?? "")}?`}
+      effect="Core forgets its key, so the machine can no longer connect and gets no more changes. The machine itself is not touched: while picket-edge keeps running there it answers from the last configuration it got. The edge is also removed from every listener that runs on it."
+      consumers={listeners.data ? { state: "known", items: assigned } : listeners.error ? { state: "unknown", why: "the listeners could not be read" } : { state: "loading" }}
+      none="No listener runs on this edge."
+      confirmLabel="Delete edge"
+      destructive
+      onConfirm={onConfirm}
+    />
   );
 }
 
@@ -419,7 +482,13 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
   const profiles = useEntities("profiles");
   const providers = useEntities("lookup-providers");
   const statuses = useEdgeStatuses();
-  const save = useEdgeMutation(({ compose }: { compose: () => Promise<EdgeDef> }) => saveEdgeComposed(id, compose));
+  // The edges' statuses as last read: a save that waited for a question starts its rollout from
+  // these, not from the ones read when it was asked (#71).
+  const latestStatuses = React.useRef(statuses);
+  React.useEffect(() => {
+    latestStatuses.current = statuses;
+  });
+  const save = useEdgeMutation(({ compose }: { compose: () => Promise<Composed<EdgeDef>> }) => saveEdgeComposed(id, compose));
   const [asking, setAsking] = React.useState<{ lines: string[]; answer: (ok: boolean) => void } | null>(null);
   // The form starts from core's view alone: the settings the edge runs with and what it sets here,
   // read together (#71); the list's read adds only its status and listeners.
@@ -462,10 +531,11 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
       const mine = bodyOf(v);
       // Paths both sides changed that the reader confirmed, each with what both sides held then.
       const confirmed = new Map<string, string>();
-      const compose = async (): Promise<EdgeDef> => {
+      const compose = async (): Promise<Composed<EdgeDef>> => {
         const now = usableIntent(await unwrap(client.GET("/api/ui/v1/edges/{id}/resolved", { params: { path: { id } } })));
         const moved = !sameJson(now.stored, from.view.stored) || !deepEqual(now.effective, from.view.effective);
-        if (!moved) return mine;
+        // The write is conditional on this read (`revision`): nothing written after it is lost.
+        if (!moved) return { body: mine, revision: now.revision };
         if (!overwrite) throw new StaleEntity(now.effective);
         // "Save mine over it", path by path: what this draft did not change is taken as core has
         // it now (a value set or reset elsewhere stays so); where both changed a setting, it is
@@ -476,10 +546,10 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
         if (signature.some(([p, sig]) => confirmed.get(p) !== sig)) {
           throw new NeedsConfirmation(overlap.map((p) => `${Object.hasOwn(LABELS, p) ? LABELS[p] : p}: yours replaces what was set elsewhere.`), signature);
         }
-        return mergeIntents(ancestor, mine, now.stored, EDGE_LAYERS);
+        return { body: mergeIntents(ancestor, mine, now.stored, EDGE_LAYERS), revision: now.revision };
       };
       const attempt = async (): Promise<void> => {
-        followConfigChange(key, "Edge settings saved", statuses);
+        followConfigChange(key, "Edge settings saved", latestStatuses.current);
         try {
           const outcome = await save.mutateAsync({ compose });
           followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects);
@@ -537,13 +607,7 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
   const total = verdictTotal(profiles.data, providers.data);
   const budget = wholeNumber(v.verdict_budget_mib, 1, 4096);
   const over = total !== null && budget !== null && total > budget;
-  const assigned: Consumer[] = mine.map((l) => ({
-    kind: "Listener",
-    label: l.name || l.id || "",
-    to: "/listeners/$listenerId" as const,
-    params: { listenerId: l.id ?? "" },
-    effect: (l.edges ?? []).length === 1 ? "no edge runs it afterwards" : "stays on its other edges",
-  }));
+  const assigned = consumersOf(id, listeners.data);
   const setFw = (names: string[]) =>
     form.set(
       "firewall.interfaces",
@@ -802,7 +866,7 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
           </Field>
         </FormSection>
 
-        <ImpactNote lines={edgeImpact(v, edge)} />
+        <ImpactNote lines={edgeImpact(v, current)} />
       </FormShell>
       <OutcomeNote outcome={out.outcome} onDismiss={out.clear} />
       <AlertDialog open={asking !== null} onOpenChange={(o) => !o && asking?.answer(false)}>
@@ -827,23 +891,13 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-      <ConfirmImpact
-        open={deleting}
-        onOpenChange={setDeleting}
-        title={`Delete the edge ${edge.name || id}?`}
-        effect="Core forgets its key, so the machine can no longer connect and gets no more changes. The machine itself is not touched: while picket-edge keeps running there it answers from the last configuration it got. The edge is also removed from every listener that runs on it."
-        consumers={listeners.data ? { state: "known", items: assigned } : listeners.error ? { state: "unknown", why: "the listeners could not be read" } : { state: "loading" }}
-        none="No listener runs on this edge."
-        confirmLabel="Delete edge"
-        destructive
-        onConfirm={() => {
-          void out.run({ doing: "Deleting the edge…", done: "The edge was deleted", failed: "The edge was not deleted" }, () => remove.mutateAsync(undefined)).then((ok) => {
-            if (ok === undefined) return;
-            guard.allowNext();
-            onDeleted();
-          });
-        }}
-      />
+      <DeleteEdgeConfirm edge={current} open={deleting} onOpenChange={setDeleting} listeners={listeners} assigned={assigned} onConfirm={() => {
+        void out.run({ doing: "Deleting the edge…", done: "The edge was deleted", failed: "The edge was not deleted" }, () => remove.mutateAsync(undefined)).then((ok) => {
+          if (ok === undefined) return;
+          guard.allowNext();
+          onDeleted();
+        });
+      }} />
     </>
   );
 }

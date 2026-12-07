@@ -16,7 +16,8 @@ import { inventoryWords } from "@/features/network/interface-inventory";
 import { cpuPercent, firewallFill, spoolAge } from "./charts";
 import { KEY_RE, conditionTone, conditionWords, conditionsOf, connectionWords, detailText, eventWords, overlayDefault, verdictTotal } from "./facts";
 import { parseEdgeSearch, parseEdgesSearch, parseNewEdgeSearch } from "./search";
-import { edgeProvenance, redirectCovered, validateEdge } from "./settings";
+import { EDGE_LAYERS, edgeProvenance, redirectCovered, validateEdge } from "./settings";
+import { mergeIntents, overlapsOf } from "@/features/lists/inherit";
 
 const T = { timeout: 8000 };
 afterEach(() => clearFollows());
@@ -1080,7 +1081,7 @@ describe("an edge's settings", () => {
     // The edge's intent (#71): what it is and covers, and the settings set here only.
     expect(put.body).toEqual({
       name: NAME,
-      key: (put.body as { key?: string }).key,
+      key: EDGE.key,
       platform: "unifi",
       bundle_budget_mib: 512,
       firewall: { interfaces: [{ name: "br0", mode: "monitor" }], always_reachable: [], exempt_sources: [] },
@@ -1220,6 +1221,77 @@ describe("an edge's settings", () => {
     expect(mutations(calls)[0]!.body).toMatchObject({ overlay_budget_mib: 8 });
   });
 
+  it("take the platform and its UniFi redirect check from one side when both sides changed one of them (#71)", () => {
+    const base = { name: "e", platform: "unifi", unifi: { redirect: false } };
+    // Mine moves the edge to Debian; elsewhere the redirect check was turned on.
+    const mine = { name: "e", platform: "debian" };
+    const theirs = { name: "e", platform: "unifi", unifi: { redirect: true } };
+    expect(overlapsOf(base, mine, theirs, EDGE_LAYERS)).toEqual(["platform", "unifi"]);
+    expect(mergeIntents(base, mine, theirs, EDGE_LAYERS)).toEqual({ name: "e", platform: "debian" });
+    // Only one side changed the pair: nothing to ask, that side's is taken.
+    expect(overlapsOf(base, { ...base, name: "f" }, theirs, EDGE_LAYERS)).toEqual([]);
+    expect(mergeIntents(base, { ...base, name: "f" }, theirs, EDGE_LAYERS)).toEqual({ name: "f", platform: "unifi", unifi: { redirect: true } });
+  });
+
+  /** Core's view of the edge with a revision that moves on every write, and a PUT refused on an older one, as core refuses it (#71). */
+  const revisedCore = () => {
+    const base = edgeView(EDGE);
+    const st = { stored: { ...base.stored } as Record<string, unknown>, revision: 0, landing: null as null | (() => void) };
+    const view = () => ({ ...base, stored: st.stored, revision: `r${st.revision}`, effective: { ...base.effective, overlay_budget_mib: st.stored.overlay_budget_mib ?? 16, auto_update: st.stored.auto_update ?? base.effective.auto_update } });
+    const { calls } = networkCore({ statuses: { [EDGE_ID]: edgeStatus() } }, [
+      { method: "GET", path: `/edges/${EDGE_ID}/resolved`, body: view },
+      {
+        method: "PUT",
+        path: `/edges/${EDGE_ID}`,
+        body: (c: Call) => {
+          const land = st.landing;
+          st.landing = null;
+          land?.();
+          if (c.query.get("base_revision") !== `r${st.revision}`) return reply(409, { error: { code: "intent_changed", message: "this edge changed since its settings were read" } });
+          st.stored = c.body as Record<string, unknown>;
+          st.revision += 1;
+          return { id: EDGE_ID, entity: { ...EDGE, ...st.stored }, warnings: [] };
+        },
+      },
+    ]);
+    const elsewhere = (change: (s: Record<string, unknown>) => Record<string, unknown>) => {
+      st.stored = change(st.stored);
+      st.revision += 1;
+    };
+    return { calls, st, elsewhere };
+  };
+
+  it("do not write over a change that lands between the read a save composes from and its write (#71)", async () => {
+    const user = userEvent.setup();
+    const { calls, st, elsewhere } = revisedCore();
+    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    const form = await screen.findByRole("form", { name: "Edge settings" }, T);
+    await user.clear(within(form).getByLabelText(/^Name/));
+    await user.type(within(form).getByLabelText(/^Name/), "Mine");
+    st.landing = () => elsewhere((s) => ({ ...s, overlay_budget_mib: 12 }));
+    await user.click(within(form).getByRole("button", { name: "Save settings" }));
+    expect(await within(form).findByText("Not saved: this was changed elsewhere after you opened it.", undefined, T)).toBeInTheDocument();
+    expect(mutations(calls)).toHaveLength(1);
+    expect(mutations(calls)[0]!.query.get("base_revision")).toBe("r0");
+    expect(st.stored).toMatchObject({ overlay_budget_mib: 12 });
+    expect(st.stored).not.toMatchObject({ name: "Mine" });
+  });
+
+  it("compose again on what core has when a write lands under a save of mine over it (#71)", async () => {
+    const user = userEvent.setup();
+    const { calls, st, elsewhere } = revisedCore();
+    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    const form = await screen.findByRole("form", { name: "Edge settings" }, T);
+    await user.clear(within(form).getByLabelText(/^Name/));
+    await user.type(within(form).getByLabelText(/^Name/), "Mine");
+    elsewhere((s) => ({ ...s, overlay_budget_mib: 12 }));
+    await user.click(within(form).getByRole("button", { name: "Save settings" }));
+    st.landing = () => elsewhere((s) => ({ ...s, auto_update: false }));
+    await user.click(await within(form).findByRole("button", { name: "Save mine over it" }, T));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(2), T);
+    expect(st.stored).toMatchObject({ name: "Mine", overlay_budget_mib: 12, auto_update: false });
+  });
+
   it("leave nothing waiting when the page goes while the question is open (#71)", async () => {
     const user = userEvent.setup();
     const base = edgeView(EDGE);
@@ -1312,6 +1384,18 @@ describe("an edge's settings", () => {
     await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
     expect(mutations(calls)[0]!.body).toMatchObject({ name: "Mine" });
     expect(form.querySelector("[data-slot=form-conflict]")).toBeNull();
+  });
+
+  it("can still be deleted while core can't read what the edge sets (#71)", async () => {
+    const user = userEvent.setup();
+    const { calls } = networkCore({}, [{ method: "GET", path: `/edges/${EDGE_ID}/resolved`, body: () => reply(409, { error: { code: "intent_unreadable", message: "this edge's stored intent can't be read" } }) }]);
+    const { router } = renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    await user.click(await screen.findByRole("button", { name: "Delete edge" }, T));
+    const dialog = await screen.findByRole("alertdialog", { name: `Delete the edge ${NAME}?` }, T);
+    expect(await within(dialog).findByRole("list", { name: "Affected objects" }, T)).toHaveTextContent("DoH LAN");
+    await user.click(within(dialog).getByRole("button", { name: "Delete edge" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/edges"), T);
+    expect(mutations(calls).map((c) => `${c.method} ${c.path}`)).toEqual([`DELETE /edges/${EDGE_ID}`]);
   });
 
   it("deleting says which listeners lose the edge, then deletes it", async () => {

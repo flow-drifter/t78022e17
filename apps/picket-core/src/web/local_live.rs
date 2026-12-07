@@ -14,7 +14,7 @@ use axum::http::StatusCode;
 use serde_json::Value;
 
 use crate::config::live::View;
-use crate::config::{EntityKind, edge_live, profile_live};
+use crate::config::{EntityKind, edge_live, layers, profile_live};
 use crate::state::SharedState;
 use crate::web::error::{ApiError, ApiJson, ApiPath, ApiResult};
 use crate::web::openapi::{Components, Op, Routes};
@@ -35,6 +35,7 @@ async fn profile_resolved(
     if profile_live::running_definition(p).is_err() {
         v.effective = serde_json::to_value(p).unwrap_or_default();
     }
+    v.revision = Some(layers::revision_hex(profile_live::revision(p)));
     Ok(Json(v))
 }
 
@@ -49,6 +50,7 @@ async fn edge_resolved(State(s): State<SharedState>, ApiPath(id): ApiPath<String
     if edge_live::running_definition(e).is_err() {
         v.effective = serde_json::to_value(e).unwrap_or_default();
     }
+    v.revision = Some(layers::revision_hex(edge_live::revision(e)));
     Ok(Json(v))
 }
 

@@ -19506,6 +19506,13 @@
             "description": "Each leaf field's source, by dotted path (`cache.block_ttl_s`, `config.servers`); lists\nare leaves. A key's `~` is written `~0` and its `.` `~1` (`config.headers.X~1Api~1Key`).\nManaged fields are left out.",
             "type": "object"
           },
+          "revision": {
+            "description": "Profiles and edges (#71): the revision of what this view was read from, its stored intent\nand its definition together. A save sent with it (`base_revision`) is refused with\n`409 intent_changed` if the entity changed since, so nothing written in between is lost.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "stored": {
             "description": "What the provider stores: its managed fields (`id`, `name`, `module`, `preset`, …) and\nits overrides. A save sends this form: a field it leaves out inherits; a field it holds\nis set here, even when its value equals the inherited one."
           }
@@ -23147,6 +23154,18 @@
             }
           },
           {
+            "description": "The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from: the\nsave is refused with `409 intent_changed` unless the entity still has it, so nothing\nwritten since that read is lost. Left out, the save is unconditional.",
+            "in": "query",
+            "name": "base_revision",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
             "$ref": "#/components/parameters/UiMutationHeader"
           }
         ],
@@ -23173,6 +23192,16 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`intent_changed`: base_revision no longer matches the edge; read its resolved view again. Nothing changed."
           },
           "default": {
             "content": {
@@ -29488,6 +29517,18 @@
             }
           },
           {
+            "description": "The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from: the\nsave is refused with `409 intent_changed` unless the entity still has it, so nothing\nwritten since that read is lost. Left out, the save is unconditional.",
+            "in": "query",
+            "name": "base_revision",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
             "$ref": "#/components/parameters/UiMutationHeader"
           }
         ],
@@ -29514,6 +29555,16 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`intent_changed`: base_revision no longer matches the profile; read its resolved view again. Nothing changed."
           },
           "default": {
             "content": {
