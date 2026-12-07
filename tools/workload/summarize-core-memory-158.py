@@ -1047,7 +1047,7 @@ def _resolve_under_campaign(
     if not raw or "\x00" in raw:
         raise ValueError("invalid path argument")
     if campaign_root is not None:
-        cand = (campaign_root / raw).resolve()
+        cand = (Path.cwd().resolve() / raw).resolve()
         if cand.is_relative_to(campaign_root):
             return cand
         if not fallback_safe:
@@ -2224,13 +2224,19 @@ def _ht_verify_and_decompress_raw(
 
 
 def _ht_verify_raw_exe(
-    raw_uncompressed: Path, core_bin: Path | None, core_sha256: str | None, doc: dict[str, Any]
+    raw_uncompressed: Path,
+    core_bin: Path | None,
+    core_sha256: str | None,
+    scratch_root: Path | None,
+    doc: dict[str, Any],
 ) -> str | None:
     raw_exe_path, raw_exe_err = extract_raw_exe_identity(raw_uncompressed)
     if raw_exe_err or not raw_exe_path:
         return raw_exe_err or ERR_RAW_EXE_MISSING
     try:
-        raw_exe_p = _resolve_safe_path(raw_exe_path, allow_system=True)
+        raw_exe_p = _resolve_under_campaign(
+            raw_exe_path, scratch_root, fallback_safe=True, allow_system=True, allow_tmp_parent=True
+        )
     except (OSError, ValueError):
         return "raw lowercase x executable path cannot be resolved"
     if raw_exe_p.name != CORE_EXE_NAME:
@@ -2420,7 +2426,8 @@ def _ht_run_trace_stages(
     raw_uncompressed, err = _ht_verify_and_decompress_raw(ht_work, stream_pair[0], stream_pair[1], doc)
     if err or raw_uncompressed is None:
         return err or ERR_HT_RAW_DECOMP
-    err = _ht_verify_raw_exe(raw_uncompressed, core_bin, args.core_sha256, doc)
+    scratch_root = _resolve_safe_path(args.scratch_root, allow_tmp_parent=True) if args.scratch_root else None
+    err = _ht_verify_raw_exe(raw_uncompressed, core_bin, args.core_sha256, scratch_root, doc)
     if err:
         return err
     final_prof, err = _ht_interpret_and_compress(ht_work, raw_uncompressed, args.compressor, doc)

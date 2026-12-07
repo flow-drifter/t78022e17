@@ -3348,59 +3348,89 @@ fn verify_run_binding(expected: &Meta, runs: &[RunResult], allow_all_legacy: boo
     Ok(())
 }
 
-struct RemoveDirOnDrop(PathBuf);
-impl Drop for RemoveDirOnDrop {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+struct StageDirGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl StageDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
     }
 }
 
-struct OutDirLock(PathBuf);
-impl Drop for OutDirLock {
+impl Drop for StageDirGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if self.active {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
     }
 }
 
-async fn acquire_out_dir_lock(dir: &Path) -> Result<OutDirLock> {
+/// Exclusive advisory OS lock (`flock`) on `<out_dir>/.run.lock`.
+/// Acquired synchronously with no `.await` points so future cancellation cannot leak ownership,
+/// and released automatically by the kernel when the file descriptor closes or the process exits.
+struct OutDirLock {
+    _file: std::fs::File,
+}
+
+fn acquire_out_dir_lock(dir: &Path) -> Result<OutDirLock> {
     let lock_path = dir.join(".run.lock");
-    let mut f = tokio::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
         .write(true)
-        .create_new(true)
         .open(&lock_path)
-        .await
-        .with_context(|| {
-            format!(
-                "another picket-workload writer holds {} (concurrent runs into the same --out are not allowed)",
-                lock_path.display()
-            )
-        })?;
-    let _ = tokio::io::AsyncWriteExt::write_all(&mut f, format!("{}\n", std::process::id()).as_bytes()).await;
-    Ok(OutDirLock(lock_path))
+        .with_context(|| format!("opening lock file {}", lock_path.display()))?;
+    file.try_lock().with_context(|| {
+        format!(
+            "another picket-workload writer holds {} (concurrent operations on the same --out are not allowed)",
+            lock_path.display()
+        )
+    })?;
+    Ok(OutDirLock { _file: file })
 }
 
-async fn rollback_staged_publish(
+fn rollback_staged_publish(
     out_dir: &Path,
     backup_dir: &Path,
     installed: &[String],
     backed_up: &[String],
-) {
+) -> Result<(), Vec<String>> {
     for fname in installed.iter().rev() {
-        let _ = tokio::fs::remove_file(out_dir.join(fname)).await;
+        let _ = std::fs::remove_file(out_dir.join(fname));
     }
+    let mut failed_restores = Vec::new();
     for fname in backed_up.iter().rev() {
-        let _ = tokio::fs::rename(backup_dir.join(fname), out_dir.join(fname)).await;
+        if std::fs::rename(backup_dir.join(fname), out_dir.join(fname)).is_err() {
+            failed_restores.push(fname.clone());
+        }
+    }
+    if failed_restores.is_empty() {
+        Ok(())
+    } else {
+        Err(failed_restores)
     }
 }
 
-/// Atomically installs a staged generation (`run-*.json`, `summary.json`, `summary.md`) into
-/// `out_dir`, backing up any replaced files first and rolling back completely on any failure so
-/// the previous campaign remains intact and readable.
-async fn publish_staged_generation(out_dir: &Path, stage_dir: &Path, filenames: &[String]) -> Result<()> {
+/// Synchronously installs a staged generation (`run-*.json`, `summary.json`, `summary.md`) into
+/// `out_dir` with no `.await` points so async cancellation (`SIGINT`/`SIGTERM`) cannot drop the
+/// future mid-commit. If rollback itself cannot restore any backed-up file, `stage_guard` is
+/// disarmed so the backup directory is preserved for manual recovery and its path is reported.
+fn publish_staged_generation(
+    out_dir: &Path,
+    stage_dir: &Path,
+    filenames: &[String],
+    stage_guard: &mut StageDirGuard,
+) -> Result<()> {
     let mut existing: Vec<String> = Vec::new();
     for fname in filenames {
         let dst = out_dir.join(fname);
-        match tokio::fs::symlink_metadata(&dst).await {
+        match std::fs::symlink_metadata(&dst) {
             Ok(meta) => {
                 if meta.is_dir() {
                     bail!("refusing to publish over directory {}", dst.display());
@@ -3412,19 +3442,33 @@ async fn publish_staged_generation(out_dir: &Path, stage_dir: &Path, filenames: 
         }
     }
     let backup_dir = stage_dir.join("backup");
-    tokio::fs::create_dir_all(&backup_dir).await?;
+    std::fs::create_dir_all(&backup_dir)?;
     let mut backed_up: Vec<String> = Vec::new();
     for fname in &existing {
-        if let Err(e) = tokio::fs::rename(out_dir.join(fname), backup_dir.join(fname)).await {
-            rollback_staged_publish(out_dir, &backup_dir, &[], &backed_up).await;
+        if let Err(e) = std::fs::rename(out_dir.join(fname), backup_dir.join(fname)) {
+            if let Err(failed) = rollback_staged_publish(out_dir, &backup_dir, &[], &backed_up) {
+                stage_guard.disarm();
+                bail!(
+                    "backing up {fname} failed ({e}); rollback also failed for {} — backups preserved in {}",
+                    failed.join(", "),
+                    backup_dir.display()
+                );
+            }
             return Err(e).with_context(|| format!("backing up {fname}"));
         }
         backed_up.push(fname.clone());
     }
     let mut installed: Vec<String> = Vec::new();
     for fname in filenames {
-        if let Err(e) = tokio::fs::rename(stage_dir.join(fname), out_dir.join(fname)).await {
-            rollback_staged_publish(out_dir, &backup_dir, &installed, &backed_up).await;
+        if let Err(e) = std::fs::rename(stage_dir.join(fname), out_dir.join(fname)) {
+            if let Err(failed) = rollback_staged_publish(out_dir, &backup_dir, &installed, &backed_up) {
+                stage_guard.disarm();
+                bail!(
+                    "publishing {fname} failed ({e}); rollback also failed for {} — backups preserved in {}",
+                    failed.join(", "),
+                    backup_dir.display()
+                );
+            }
             return Err(e).with_context(|| format!("publishing {fname}"));
         }
         installed.push(fname.clone());
@@ -3433,6 +3477,7 @@ async fn publish_staged_generation(out_dir: &Path, stage_dir: &Path, filenames: 
 }
 
 pub fn summarize_dir(dir: &Path) -> Result<()> {
+    let _out_lock = acquire_out_dir_lock(dir)?;
     let s: Summary = serde_json::from_str(&std::fs::read_to_string(dir.join("summary.json"))?)?;
     let runs = read_runs(dir)?;
     verify_run_binding(&s.meta, &runs, true)?;
@@ -3446,7 +3491,7 @@ pub async fn run(args: RunArgs) -> Result<()> {
         p.rate_qps = rate;
     }
     tokio::fs::create_dir_all(&args.out).await?;
-    let _out_lock = acquire_out_dir_lock(&args.out).await?;
+    let _out_lock = acquire_out_dir_lock(&args.out)?;
     let work_root = args.work_dir.clone().unwrap_or_else(|| args.out.join("work"));
     let mix = Mix::default();
     let churn = p.churn_changes * p.churn_rules;
@@ -3499,7 +3544,7 @@ pub async fn run(args: RunArgs) -> Result<()> {
     let stage_dir = args.out.join(format!(".staging-{}", std::process::id()));
     let _ = tokio::fs::remove_dir_all(&stage_dir).await;
     tokio::fs::create_dir_all(&stage_dir).await?;
-    let _stage_guard = RemoveDirOnDrop(stage_dir.clone());
+    let mut stage_guard = StageDirGuard::new(stage_dir.clone());
     let mut staged_runs: Vec<(usize, RunResult)> = Vec::new();
 
     for rep in replace_range {
@@ -3556,7 +3601,7 @@ pub async fn run(args: RunArgs) -> Result<()> {
         .collect();
     publish_names.push("summary.json".into());
     publish_names.push("summary.md".into());
-    publish_staged_generation(&args.out, &stage_dir, &publish_names).await?;
+    publish_staged_generation(&args.out, &stage_dir, &publish_names, &mut stage_guard)?;
     eprintln!("wrote summary.md ({} runs)", combined.len());
     Ok(())
 }
@@ -4962,92 +5007,66 @@ mod tests {
         std::fs::write(out_dir.join("run-1.json"), "old-run-1").unwrap();
         std::fs::write(out_dir.join("summary.json"), "old-summary").unwrap();
 
-        let rt = test_runtime();
-        rt.block_on(async {
-            // Concurrent lock acquisition fails while first lock is held, then succeeds after drop.
-            let lock = acquire_out_dir_lock(&out_dir).await.unwrap();
-            assert!(acquire_out_dir_lock(&out_dir).await.is_err());
-            drop(lock);
-            let _lock2 = acquire_out_dir_lock(&out_dir).await.unwrap();
+        // Concurrent lock acquisition fails while first lock is held (including summarize_dir),
+        // then succeeds once the first lock drops.
+        let lock = acquire_out_dir_lock(&out_dir).unwrap();
+        assert!(acquire_out_dir_lock(&out_dir).is_err());
+        assert!(summarize_dir(&out_dir).is_err());
+        drop(lock);
+        let _lock2 = acquire_out_dir_lock(&out_dir).unwrap();
 
-            // Mid-commit failure (missing 2nd staged file) rolls back already-renamed run-1.json.
-            tokio::fs::write(stage_dir.join("run-1.json"), "new-run-1")
-                .await
-                .unwrap();
-            let names = vec!["run-1.json".into(), "summary.json".into()];
-            assert!(
-                publish_staged_generation(&out_dir, &stage_dir, &names)
-                    .await
-                    .is_err()
-            );
-            assert_eq!(
-                tokio::fs::read_to_string(out_dir.join("run-1.json"))
-                    .await
-                    .unwrap(),
-                "old-run-1"
-            );
-            assert_eq!(
-                tokio::fs::read_to_string(out_dir.join("summary.json"))
-                    .await
-                    .unwrap(),
-                "old-summary"
-            );
+        // Mid-commit failure (missing 2nd staged file) rolls back already-renamed run-1.json
+        // and keeps stage_guard armed because restoration succeeded.
+        std::fs::write(stage_dir.join("run-1.json"), "new-run-1").unwrap();
+        let names = vec!["run-1.json".into(), "summary.json".into()];
+        let mut guard1 = StageDirGuard::new(stage_dir.clone());
+        assert!(publish_staged_generation(&out_dir, &stage_dir, &names, &mut guard1).is_err());
+        assert!(guard1.active);
+        guard1.disarm();
+        assert_eq!(
+            std::fs::read_to_string(out_dir.join("run-1.json")).unwrap(),
+            "old-run-1"
+        );
+        assert_eq!(
+            std::fs::read_to_string(out_dir.join("summary.json")).unwrap(),
+            "old-summary"
+        );
 
-            // Destination directory causes pre-flight rejection without altering existing files.
-            tokio::fs::create_dir_all(out_dir.join("run-2.json"))
-                .await
-                .unwrap();
-            tokio::fs::write(stage_dir.join("run-1.json"), "new-run-1")
-                .await
-                .unwrap();
-            tokio::fs::write(stage_dir.join("run-2.json"), "new-run-2")
-                .await
-                .unwrap();
-            tokio::fs::write(stage_dir.join("summary.json"), "new-summary")
-                .await
-                .unwrap();
-            let names2 = vec!["run-1.json".into(), "run-2.json".into(), "summary.json".into()];
-            assert!(
-                publish_staged_generation(&out_dir, &stage_dir, &names2)
-                    .await
-                    .is_err()
-            );
-            assert_eq!(
-                tokio::fs::read_to_string(out_dir.join("run-1.json"))
-                    .await
-                    .unwrap(),
-                "old-run-1"
-            );
-            assert_eq!(
-                tokio::fs::read_to_string(out_dir.join("summary.json"))
-                    .await
-                    .unwrap(),
-                "old-summary"
-            );
+        // Destination directory causes pre-flight rejection without altering existing files.
+        std::fs::create_dir_all(out_dir.join("run-2.json")).unwrap();
+        std::fs::write(stage_dir.join("run-1.json"), "new-run-1").unwrap();
+        std::fs::write(stage_dir.join("run-2.json"), "new-run-2").unwrap();
+        std::fs::write(stage_dir.join("summary.json"), "new-summary").unwrap();
+        let names2 = vec!["run-1.json".into(), "run-2.json".into(), "summary.json".into()];
+        let mut guard2 = StageDirGuard::new(stage_dir.clone());
+        assert!(publish_staged_generation(&out_dir, &stage_dir, &names2, &mut guard2).is_err());
+        assert!(guard2.active);
+        guard2.disarm();
+        assert_eq!(
+            std::fs::read_to_string(out_dir.join("run-1.json")).unwrap(),
+            "old-run-1"
+        );
+        assert_eq!(
+            std::fs::read_to_string(out_dir.join("summary.json")).unwrap(),
+            "old-summary"
+        );
 
-            // Clean generation publish succeeds atomically.
-            tokio::fs::remove_dir(out_dir.join("run-2.json")).await.unwrap();
-            publish_staged_generation(&out_dir, &stage_dir, &names2)
-                .await
-                .unwrap();
-            assert_eq!(
-                tokio::fs::read_to_string(out_dir.join("run-1.json"))
-                    .await
-                    .unwrap(),
-                "new-run-1"
-            );
-            assert_eq!(
-                tokio::fs::read_to_string(out_dir.join("run-2.json"))
-                    .await
-                    .unwrap(),
-                "new-run-2"
-            );
-            assert_eq!(
-                tokio::fs::read_to_string(out_dir.join("summary.json"))
-                    .await
-                    .unwrap(),
-                "new-summary"
-            );
-        });
+        // Clean generation publish succeeds and replaces all files.
+        std::fs::remove_dir(out_dir.join("run-2.json")).unwrap();
+        let mut guard3 = StageDirGuard::new(stage_dir.clone());
+        publish_staged_generation(&out_dir, &stage_dir, &names2, &mut guard3).unwrap();
+        assert!(guard3.active);
+        assert_eq!(
+            std::fs::read_to_string(out_dir.join("run-1.json")).unwrap(),
+            "new-run-1"
+        );
+        assert_eq!(
+            std::fs::read_to_string(out_dir.join("run-2.json")).unwrap(),
+            "new-run-2"
+        );
+        assert_eq!(
+            std::fs::read_to_string(out_dir.join("summary.json")).unwrap(),
+            "new-summary"
+        );
     }
 }
