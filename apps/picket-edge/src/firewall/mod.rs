@@ -9834,8 +9834,8 @@ mod tests {
                     .share_blocked
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let _ = locked_tx.send(());
-                let _ = unlock_rx.recv();
+                locked_tx.send(()).unwrap();
+                unlock_rx.recv().unwrap();
             }
         });
         locked_rx.await.unwrap();
@@ -9855,14 +9855,14 @@ mod tests {
         let release_task = tokio::task::spawn_blocking({
             let c = Arc::clone(&c);
             move || {
-                let _ = rel_started_tx.send(());
+                rel_started_tx.send(()).unwrap();
                 c.shadow().release(owner, SetId::P4);
                 c.check_share_recovery();
             }
         });
         rel_started_rx.await.unwrap();
         tokio::time::sleep(Duration::from_millis(15)).await;
-        let _ = unlock_tx.send(());
+        unlock_tx.send(()).unwrap();
         holder.join().unwrap();
 
         let err = grant_task.await.unwrap().expect_err("share-full grant must fail");
