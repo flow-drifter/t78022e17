@@ -2310,12 +2310,12 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** The session this request used: who, since when, and when it ends at the latest (401 when signed out) */
+        /** The session this request used: who, since when, and when it ends at the latest (401 when signed out). With activity=false the read doesn't renew the session's idle time */
         get: operations["getSession"];
         put?: never;
         /** Sign in (needs no session): checks the password and starts a session, whose token comes only in the HttpOnly session cookie (`__Host-picket-session` over TLS, `picket-session` with web.tls off; SameSite=Strict). A session the request presented ends */
         post: operations["signIn"];
-        /** Sign out (needs no session): ends the session the request presents, if any, and clears its cookie */
+        /** Sign out (needs no session): ends every session the request presents, if any, and clears its cookie. Only this 204 confirms the sign-out. With session, nothing is ended unless every current session presented is the one it names */
         delete: operations["signOut"];
         options?: never;
         head?: never;
@@ -8957,6 +8957,12 @@ export interface components {
             /** @description When it ends however active it is: `created_at` plus `web.session_lifetime` as set now. */
             expires_at: string;
             /**
+             * @description This session's identifier: not a credential (derived one way from the session's key, it
+             *     signs in as nothing and reveals nothing of the token), so a page can name the session a
+             *     sign-out is for (`DELETE session?session=`). Two sessions don't share one.
+             */
+            id: string;
+            /**
              * Format: uint64
              * @description `web.session_idle` in seconds: the session ends this long after its last request.
              */
@@ -10354,7 +10360,7 @@ export interface components {
         ZoneFallback: "none" | "default";
     };
     responses: {
-        /** @description No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart); the response clears the cookie. Sign in again (`POST session`). */
+        /** @description No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`). */
         Unauthenticated: {
             headers: {
                 [name: string]: unknown;
@@ -17035,7 +17041,15 @@ export interface operations {
     };
     getSession: {
         parameters: {
-            query?: never;
+            query?: {
+                /**
+                 * @description `false`: this read doesn't count as a use of the session, so its idle time isn't renewed
+                 *     (the UI's check of its session while its event socket can't connect, which an idle page
+                 *     would otherwise repeat for as long as it stays open). Left out or `true`: a request like
+                 *     any other.
+                 */
+                activity?: boolean;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -17145,7 +17159,16 @@ export interface operations {
     };
     signOut: {
         parameters: {
-            query?: never;
+            query?: {
+                /**
+                 * @description The session this sign-out is for (`SessionView::id`), when it retries one that wasn't
+                 *     confirmed: core then ends only that session. When the request presents any other current
+                 *     session (another tab signed in since, replacing the browser's cookie, or beside it), nothing
+                 *     is ended and no cookie is set: `409 session_mismatch`. Left out: every session the request
+                 *     presents.
+                 */
+                session?: string;
+            };
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
             };
@@ -17163,6 +17186,24 @@ export interface operations {
             };
             /** @description `bad_request`: the request carried more than 32 matching session cookies; sessions within the first 32 were ended, but complete sign-out could not be confirmed. */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `session_mismatch`: the request presents a current session other than the one `session` names (another tab signed in since, replacing or beside it); nothing was signed out and no cookie was set. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `unavailable`: with `session`, a session policy update kept core from telling whether another presented session is current. Nothing was signed out; includes `Retry-After`. */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

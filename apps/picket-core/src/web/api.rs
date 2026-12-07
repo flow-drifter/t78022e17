@@ -1800,9 +1800,10 @@ pub fn routes() -> Routes {
             Op::get(
                 "/session",
                 "getSession",
-                "The session this request used: who, since when, and when it ends at the latest (401 when signed out)",
+                "The session this request used: who, since when, and when it ends at the latest (401 when signed out). With activity=false the read doesn't renew the session's idle time",
                 "session",
             )
+            .query::<session::SessionQuery>()
             .ok::<session::SessionView>(),
             session::current,
         )
@@ -1810,14 +1811,20 @@ pub fn routes() -> Routes {
             Op::delete(
                 "/session",
                 "signOut",
-                "Sign out (needs no session): ends the session the request presents, if any, and clears its cookie",
+                "Sign out (needs no session): ends every session the request presents, if any, and clears its cookie. Only this 204 confirms the sign-out. With session, nothing is ended unless every current session presented is the one it names",
                 "session",
             )
             .public()
+            .query::<session::SignOutQuery>()
             .no_content()
             .err(
                 "400",
                 "`bad_request`: the request carried more than 32 matching session cookies; sessions within the first 32 were ended, but complete sign-out could not be confirmed.",
+            )
+            .err("409", "`session_mismatch`: the request presents a current session other than the one `session` names (another tab signed in since, replacing or beside it); nothing was signed out and no cookie was set.")
+            .err(
+                "503",
+                "`unavailable`: with `session`, a session policy update kept core from telling whether another presented session is current. Nothing was signed out; includes `Retry-After`.",
             ),
             session::logout,
         )
