@@ -293,6 +293,8 @@ async fn non_2xx_and_malformed_replies_fail_the_tunnel() {
         (b"HTTP/2 200\r\n\r\n", "malformed"),
         (b"HTTP/1.1 2000 OK\r\n\r\n", "malformed"),
         (b"SSH-2.0-OpenSSH\r\n\r\n", "malformed"),
+        (b"HTTP/1.1 200\rX\r\n\r\n", "malformed"),
+        (b"HTTP/1.1 200\nX\r\n\r\n", "malformed"),
         (b"HTTP/1.1 200 OK\r\n", "closed the connection"),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -406,7 +408,7 @@ async fn a_timeout_counts_against_the_proxy_only_before_its_tls_finished() {
     let route = |addr: SocketAddr, credentials: Option<(&str, &str)>| {
         HttpConnect::new(
             addr,
-            Some(ProxyTls::new(addr, Some("proxy.test"), &tls_config).unwrap()),
+            Some(ProxyTls::new(Some("proxy.test"), &tls_config).unwrap()),
             credentials.map(|(u, p)| (u.to_owned(), p.to_owned())),
         )
         .unwrap()
@@ -563,7 +565,7 @@ async fn an_https_proxy_is_verified_against_its_own_trust_and_name_and_never_vou
         }
     });
     let route = |name: Option<&str>, root: &CertificateDer<'static>| {
-        let tls = ProxyTls::new(proxy, name, &client(root)).unwrap();
+        let tls = ProxyTls::new(name, &client(root)).unwrap();
         StreamRoute::Connect(HttpConnect::new(proxy, Some(tls), None).unwrap())
     };
     let dest_client =
@@ -608,7 +610,7 @@ async fn an_https_proxy_is_verified_against_its_own_trust_and_name_and_never_vou
         assert!(matches!(err, ProxyError::ProxyTls { .. }), "{err}");
         assert!(err.proxy_unreachable());
     }
-    assert!(ProxyTls::new(proxy, Some("127.0.0.1"), &client(&proxy_root)).is_err());
+    assert!(ProxyTls::new(Some("127.0.0.1"), &client(&proxy_root)).is_err());
 }
 
 #[test]

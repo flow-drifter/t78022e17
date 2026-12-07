@@ -209,12 +209,12 @@ impl AsyncWrite for Tunnel {
     }
 }
 
-/// The TLS hop to an HTTPS proxy: its certificate identity (the TLS name, else its IP) and the
-/// client config built from the proxy's trust store (or the public roots). ALPN is always
-/// `http/1.1`: CONNECT is an HTTP/1.1 request.
+/// The TLS hop to an HTTPS proxy: its certificate's DNS name, if configured (else the IP
+/// [`HttpConnect`] dials is verified), and the client config built from the proxy's trust store
+/// (or the public roots). ALPN is always `http/1.1`: CONNECT is an HTTP/1.1 request.
 #[derive(Clone)]
 pub struct ProxyTls {
-    name: ServerName<'static>,
+    name: Option<ServerName<'static>>,
     config: Arc<ClientConfig>,
 }
 
@@ -228,17 +228,19 @@ impl fmt::Debug for ProxyTls {
 
 impl ProxyTls {
     /// `tls_name`: the DNS name on the proxy's certificate (sent as SNI, never looked up); `None`
-    /// to verify `address`'s IP.
-    pub fn new(address: SocketAddr, tls_name: Option<&str>, config: &ClientConfig) -> anyhow::Result<Self> {
+    /// to verify the IP the proxy is dialed at.
+    pub fn new(tls_name: Option<&str>, config: &ClientConfig) -> anyhow::Result<Self> {
         let name = match tls_name {
             Some(n) => {
                 anyhow::ensure!(
                     n.parse::<IpAddr>().is_err(),
                     "an HTTPS proxy's TLS name must be a DNS name; omit it to verify the address"
                 );
-                ServerName::DnsName(rustls_pki_types::DnsName::try_from(n.to_owned())?)
+                Some(ServerName::DnsName(rustls_pki_types::DnsName::try_from(
+                    n.to_owned(),
+                )?))
             }
-            None => ServerName::IpAddress(address.ip().into()),
+            None => None,
         };
         let mut config = config.clone();
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -246,10 +248,6 @@ impl ProxyTls {
             name,
             config: Arc::new(config),
         })
-    }
-
-    pub fn name(&self) -> &ServerName<'static> {
-        &self.name
     }
 }
 
@@ -367,8 +365,11 @@ impl HttpConnect {
         tcp: TcpStream,
         deadline: Instant,
     ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, ProxyError> {
-        let handshake =
-            tokio_rustls::TlsConnector::from(Arc::clone(&tls.config)).connect(tls.name.clone(), tcp);
+        let name = tls
+            .name
+            .clone()
+            .unwrap_or_else(|| ServerName::IpAddress(self.address.ip().into()));
+        let handshake = tokio_rustls::TlsConnector::from(Arc::clone(&tls.config)).connect(name, tcp);
         match tokio::time::timeout_at(deadline, handshake).await {
             Ok(Ok(s)) => Ok(s),
             Ok(Err(e)) => Err(ProxyError::ProxyTls {
@@ -464,9 +465,14 @@ const MAX_INFORMATIONAL: usize = 4;
 /// version and code are read as ASCII; the reason phrase, which may be any bytes, is never
 /// read: the proxy received the credentials, so no text it sends is part of an error.
 fn check_reply(head: &[u8], port: u16, authenticated: bool) -> Result<Reply, ProxyError> {
-    let line = head.split(|&b| b == b'\r').next().unwrap_or_default();
     // Fixed text: the proxy received the credentials, so nothing it sends back is repeated.
     let malformed = || ProxyError::Protocol("malformed CONNECT reply status line".into());
+    // The status line ends at the first CRLF; a bare CR or LF inside it is malformed.
+    let end = head.windows(2).position(|w| w == b"\r\n").ok_or_else(malformed)?;
+    let line = &head[..end];
+    if line.iter().any(|&b| b == b'\r' || b == b'\n') {
+        return Err(malformed());
+    }
     let (version, rest) = match line.iter().position(|&b| b == b' ') {
         Some(i) => (&line[..i], &line[i + 1..]),
         None => return Err(malformed()),
