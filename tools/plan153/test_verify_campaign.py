@@ -6300,7 +6300,11 @@ fi
             #    and FAIL causal bounds when declared HWM+500us.
             orig_heap = (stage / "heap_verify.log").read_text()
             heap_obj = vc._extract_single_summary(
-                orig_heap, "verify_layers_batches_and_reserve", "HEAP_VERIFY_SUMMARY", "heap_verify", "t"
+                orig_heap,
+                "verify_layers_batches_and_reserve",
+                "HEAP_VERIFY_SUMMARY",
+                "layer_batch_reserve_verification",
+                "t",
             )
 
             def _write_heap(tag: str, mut_fn) -> Path:
@@ -6464,8 +6468,12 @@ fi
                 _libtest_wrap("rich_activation_cpu", ["RICH_ACTIVATION_SUMMARY " + json.dumps(rcpu_obj)])
             )
             vc.validate_rich_activation_cpu(rcpu_path, schema="legacy-archive")
-            rendered = summarise.item5(legacy_dir)
-            self.assertIn("| - | - | - |", rendered)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                summarise.item5(legacy_dir)
+            rendered = buf.getvalue()
+            self.assertIn("| - | - |", rendered)
+            self.assertIn("adguard_dns_filter_plus_1_rich", rendered)
 
 
 if __name__ == "__main__":
