@@ -12,7 +12,7 @@ import { makeQueryClient } from "@/lib/query-client";
 import { reply } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { enforceTrial } from "./model";
-import { KIDS, T, core, puts } from "./testing";
+import { T, core, puts } from "./testing";
 
 afterEach(() => clearFollows());
 
@@ -39,7 +39,8 @@ describe("writes to one profile", () => {
     const hold = holdFirst(c.fetchMock, (req) => req.method === "PUT" && new URL(req.url).pathname.endsWith("/profiles/kids"));
     const queryClient = makeQueryClient({ retry: false });
     const { result } = renderHook(() => useSaveEntity("profiles"), { wrapper: ({ children }) => <QueryClientProvider client={queryClient}>{children}</QueryClientProvider> });
-    const base = KIDS as ProfileDef;
+    // What a read of it answers: the profile as it runs (#71).
+    const base = c.profile("kids") as ProfileDef;
     let rename!: Promise<unknown>;
     let enforce!: Promise<unknown>;
     act(() => {

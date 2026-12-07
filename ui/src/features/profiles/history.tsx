@@ -18,6 +18,8 @@ const GROUP_LABEL: Record<string, string> = {
   firewall: "edge firewall",
   ttl: "answer lifetimes",
   browser_list: "browser lists",
+  // Which settings the profile sets itself and which follow the defaults (decision record 0220).
+  intent: "which settings follow the defaults",
 };
 
 /** What a journal row changed, in words. */

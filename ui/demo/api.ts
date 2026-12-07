@@ -9,11 +9,13 @@ import { withNetworks } from "./networks";
 import { lists, safetyChecks } from "./lists";
 import { protect, wouldBlocks } from "./protect";
 import { withSession } from "./session";
-import { withSettingsVersion, withSystem } from "./system";
+import { demoRetentionH, withRevisions, withSettingsVersion, withSystem } from "./system";
 import { LISTED, hex, iso, logCursorKey, pageByKey, type DemoBundle, type DemoState } from "./seed";
 import { rolloutFromNamed, rolloutItem } from "../src/test/rollout";
 import { deviceAnswers, type EntryFor } from "../src/test/device-answers";
 import { resolveLayers } from "../src/test/layers";
+import { intents } from "./intents";
+import { edgeIntentView, edgeView as edgeResolvedView, profileIntentView, profileView } from "../src/test/local-core";
 
 /** The demo's client matcher: a MAC, else an IPv4 address in an entry's range (the app's own matcher has IPv6 too). */
 const demoEntryFor: EntryFor = (d, clients) => {
@@ -179,8 +181,9 @@ function edgeStatus(s: DemoState, id: string, template: Record<string, unknown>)
   return { ...template, edge: id, name: e.def.name, online: e.online, last_seen: iso(e.online ? Date.now() - 15_000 : e.lastSeen), config: c.id, config_published_at: iso(c.namedAt), named, rollout: rolloutFromNamed(named, e.online) };
 }
 
-function edgeView(e: DemoState["edges"][number]) {
-  return { ...e.def, status: { conditions: [], edge: e.def.id, last_seen: iso(e.online ? Date.now() - 15_000 : e.lastSeen), online: e.online } };
+function edgeView(e: DemoState["edges"][number], s: DemoState) {
+  // The log retention is core's, as the renderer sends it from the settings (#71).
+  return { ...e.def, logging: { ...e.def.logging, retention_h: demoRetentionH(s) }, status: { conditions: [], edge: e.def.id, last_seen: iso(e.online ? Date.now() - 15_000 : e.lastSeen), online: e.online } };
 }
 
 function detailOf(s: DemoState, r: LogRecord) {
@@ -328,7 +331,7 @@ function fixture(s: DemoState, path: string, q: URLSearchParams): Answer | null 
  * area's (demo/system.ts) around everything else. Each answers what is its own and passes on the rest.
  */
 export function handle(s: DemoState, method: string, rawPath: string, q: URLSearchParams, body: unknown, now = Date.now()): Answer {
-  return withSession(withInvestigate(withSettingsVersion(withNetworks(withNetwork(withSystem(rest), publishConfig), publishConfig))))(s, method, rawPath, q, body, now);
+  return withSession(withInvestigate(withRevisions(withSettingsVersion(withNetworks(withNetwork(withSystem(rest), publishConfig), publishConfig)))))(s, method, rawPath, q, body, now);
 }
 
 function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams, body: unknown, now: number): Answer {
@@ -350,15 +353,32 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
       const v = s.fixtures["/settings"] as { settings: Record<string, unknown> };
       return ok({ ...v, settings: { ...v.settings, default_profile: s.defaultProfile } });
     }
-    if (path === "/edges") return ok(page(s.edges.map((e) => edgeView(e))));
+    if (path === "/edges") return ok(page(s.edges.map((e) => edgeView(e, s))));
     if (path === "/edges/pending") return ok(page([]));
     if (seg[0] === "edges" && seg.length === 2) {
       const e = s.edges.find((x) => x.def.id === seg[1]);
-      return e ? ok(edgeView(e)) : notFound("edge");
+      return e ? ok(edgeView(e, s)) : notFound("edge");
     }
     if (seg[0] === "edges" && seg[2] === "status") {
       const st = edgeStatus(s, seg[1], s.fixtures["/edges/e-cacc845b/status"] as Record<string, unknown>);
       return st ? ok(st) : notFound("edge");
+    }
+    // Profiles and edges with live defaults (#71): what each sets here, what it inherits.
+    if (seg[0] === "profiles" && seg[2] === "resolved") {
+      const p = s.profiles.find((x) => x.id === seg[1]);
+      const intent = intents(s, "profiles").get(seg[1]);
+      if (!p) return notFound("profile");
+      // What it runs with is what a read of it answers (its `system` included).
+      if (intent) return ok({ ...profileIntentView({ ...intent, system: p.system }), effective: p });
+      return ok(profileView(p as Record<string, unknown>));
+    }
+    if (seg[0] === "edges" && seg[2] === "resolved") {
+      const e = s.edges.find((x) => x.def.id === seg[1]);
+      if (!e) return notFound("edge");
+      const intent = intents(s, "edges").get(seg[1]);
+      const runs = edgeView(e, s) as Record<string, unknown>;
+      const { status: _status, listeners: _listeners, ...def } = runs;
+      return ok(intent ? { ...edgeIntentView(intent, demoRetentionH(s)), effective: def } : edgeResolvedView(runs));
     }
     if (path === "/profiles") return ok(page(s.profiles));
     if (seg[0] === "profiles" && seg.length === 2) {
@@ -500,6 +520,9 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
   }
   // A `dns` draft's view (#12): its overrides applied over what it inherits. Saving a provider is
   // not part of the demo; a preset the demo cannot build is not supported (the answer at the end).
+  if (method === "POST" && path === "/profile-drafts/resolve") return ok(profileIntentView((body ?? {}) as Record<string, unknown>));
+  // A draft's view has the installation's log retention, as core gives it (#71).
+  if (method === "POST" && path === "/edge-drafts/resolve") return ok(edgeIntentView((body ?? {}) as Record<string, unknown>, demoRetentionH(s)));
   if (method === "POST" && path === "/lookup-modules/dns/resolve") {
     const view = dnsDraft(s.fixtures, body);
     if (view) return ok(view);

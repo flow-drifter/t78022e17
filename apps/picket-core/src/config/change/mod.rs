@@ -94,6 +94,10 @@ pub struct SaveOpts {
     /// Feed providers: the admin confirmed deleting the feeds an edit to `files` or `exclude`
     /// stops selecting (feeds.md §1 "asks first, then deletes them").
     pub delete_unselected: bool,
+    /// Profiles and edges (#71): the intent revision a read-modify-write was composed from
+    /// (`View.revision`); the save is refused (`409 intent_changed`) unless the entity still has
+    /// it, so nothing written between that read and this save is lost.
+    pub base_revision: Option<[u8; 16]>,
 }
 
 /// What a change produced.
@@ -274,6 +278,12 @@ pub(crate) trait Handler {
     const EDGE_MODULES: bool = false;
     /// Saves are checked against the preset they name ([`validate::preset_issues`]).
     const PRESETS: bool = false;
+
+    /// The revision of the entity's stored intent and definition, for a save conditional on it
+    /// ([`SaveOpts::base_revision`]); none for a kind that doesn't keep an intent this way.
+    fn revision(_m: &Model, _id: &str) -> Option<[u8; 16]> {
+        None
+    }
 
     /// The definition a create or replace body asks for: the wire shape, live-default
     /// resolution and normalization that doesn't depend on the stored entity. `m` is the model
@@ -589,10 +599,26 @@ fn journal_diff(
     id: &str,
 ) -> Result<()> {
     let diff = journal::diff(
-        before.entity_value(kind, id).as_ref(),
-        after.entity_value(kind, id).as_ref(),
+        journal_value(before, kind, id).as_ref(),
+        journal_value(after, kind, id).as_ref(),
     );
     journal(tx, actor, kind, id, &diff)
+}
+
+/// What the change journal records of one entity: its serialised form and, for a kind that
+/// keeps an intent (decision record 0220), that intent as `intent`, so pinning a setting to its
+/// current default, or unpinning it, is recorded although nothing that runs changes.
+fn journal_value(m: &Model, kind: EntityKind, id: &str) -> Option<Value> {
+    let mut v = m.entity_value(kind, id)?;
+    let intent = match kind {
+        EntityKind::Profile => m.profiles.get(id).map(super::profile_live::stored_of),
+        EntityKind::Edge => m.edges.get(id).map(super::edge_live::stored_of),
+        _ => None,
+    };
+    if let (Some(intent), Some(o)) = (intent, v.as_object_mut()) {
+        o.insert("intent".into(), intent);
+    }
+    Some(v)
 }
 
 /// Checks model-wide errors and any additional validation required by this kind of change.
@@ -665,6 +691,17 @@ fn apply_kind<H: Handler>(
             if before.entity_value(kind, &id).is_none() {
                 return Err(CoreError::NotFound(format!("no {} {id:?}", kind.as_str())));
             }
+            if let Some(base) = opts.base_revision
+                && H::revision(&before, &id) != Some(base)
+            {
+                return Err(CoreError::ConflictCode(
+                    "intent_changed",
+                    format!(
+                        "this {} changed since its settings were read: read it again and save on what it holds now",
+                        kind.as_str().replace('_', " ")
+                    ),
+                ));
+            }
             cx.path_id = Some(id);
             save::<H>(&mut after, body, &mut cx)?
         }
@@ -696,14 +733,8 @@ fn apply_kind<H: Handler>(
             &serde_json::json!({"op": "delete", "by": "provider files no longer select it", "provider": id}),
         )?;
     }
+    journal_diff(tx, actor, &before, &after, kind, &id)?;
     let entity = after.entity_value(kind, &id);
-    journal(
-        tx,
-        actor,
-        kind,
-        &id,
-        &journal::diff(before.entity_value(kind, &id).as_ref(), entity.as_ref()),
-    )?;
     let selected = if saves {
         H::after_journal(tx, &mut after, &id)?
     } else {

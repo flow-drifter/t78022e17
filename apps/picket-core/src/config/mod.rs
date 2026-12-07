@@ -4,6 +4,7 @@
 pub mod applies;
 pub mod change;
 pub mod credentials;
+pub mod edge_live;
 pub mod feed_live;
 pub mod journal;
 pub mod layers;
@@ -12,6 +13,7 @@ pub mod model;
 pub mod net_live;
 pub mod networks;
 pub mod presets;
+pub mod profile_live;
 pub mod refs;
 pub mod secrets;
 pub mod shared;

@@ -241,6 +241,33 @@ describe("deciding a trial", () => {
     expect(screen.queryByRole("button", { name: "Enforce…" })).toBeNull();
   });
 
+  it("enforces on the profile's intent as core has it then, keeping what was set elsewhere (#71)", async () => {
+    const user = userEvent.setup();
+    const c = core();
+    renderApp(TRIAL);
+    await user.click(await screen.findByRole("button", { name: "Enforce…" }, T));
+    const dialog = await screen.findByRole("alertdialog", undefined, T);
+    // Set elsewhere to what it inherits: nothing the page shows changes.
+    c.elsewhereIntent("kids", (i) => ({ ...i, query_log: "all" }));
+    await user.click(within(dialog).getByRole("button", { name: "Enforce for the whole profile" }));
+    await waitFor(() => expect(puts(c.calls)).toHaveLength(1), T);
+    expect(puts(c.calls)[0]!.body).toMatchObject({ block: ["block-common", "block-new"], trial_bundles: [], query_log: "all" });
+    expect(puts(c.calls)[0]!.body).not.toHaveProperty("before_answer_budget_ms");
+  });
+
+  it("stops nothing while core cannot read what the profile sets here, so nothing it sets is dropped (#71)", async () => {
+    const user = userEvent.setup();
+    const c = core([DEFAULT, VALIDATOR, { ...KIDS, query_log: "none" }], [
+      { method: "GET", path: "/profiles/kids/resolved", refuses: true, body: () => reply(409, { error: { code: "intent_unreadable", message: "this profile's stored settings can't be read" } }) },
+    ]);
+    renderApp(TRIAL);
+    await user.click(await screen.findByRole("button", { name: "Stop trial…" }, T));
+    const dialog = await screen.findByRole("alertdialog", undefined, T);
+    await user.click(within(dialog).getByRole("button", { name: "Stop trial" }));
+    expect(await screen.findByText(/The trial was not stopped/, undefined, T)).toBeInTheDocument();
+    expect(puts(c.calls)).toHaveLength(0);
+  });
+
   it("saves nothing over a profile changed elsewhere: it reads it again and asks again", async () => {
     const user = userEvent.setup();
     const c = core();
@@ -321,23 +348,15 @@ describe("deciding a trial", () => {
     defInit: Rec = { ...DEFAULT, trial_bundles: ["block-new"] },
   ) {
     let failRefetch = false;
-    let conflictReadSeen = false;
-    let currentKids: Rec = { ...kidsInit };
-    const c = core([defInit, VALIDATOR, currentKids], [
+    const c = core([defInit, VALIDATOR, kidsInit], [
       {
         method: "GET",
         path: "/profiles/kids",
         body: () => {
           if (failRefetch) {
-            // The first GET after the conflict trigger is useSaveEntity's freshness check (which throws StaleEntity);
-            // subsequent refetches fail until the server recovers.
-            if (!conflictReadSeen) {
-              conflictReadSeen = true;
-              return currentKids;
-            }
             return reply(503, { error: { code: "unavailable", message: "core is busy" } });
           }
-          return currentKids;
+          return c.profile("kids");
         },
       },
     ]);
@@ -347,8 +366,7 @@ describe("deciding a trial", () => {
         failRefetch = v;
       },
       mutateKidsElsewhere: (patch: Rec) => {
-        currentKids = { ...currentKids, ...patch };
-        c.elsewhere("kids", () => currentKids);
+        c.elsewhere("kids", (p) => ({ ...p, ...patch }));
       },
     };
   }
@@ -458,9 +476,9 @@ describe("deciding a trial", () => {
         return new Response(JSON.stringify(staleSnapshot), { status: 200, headers: { "content-type": "application/json" } });
       }
       const res = await c.fetchMock(req);
-      if (releasePreConflictOnCheck && req.method === "GET" && new URL(req.url).pathname.endsWith("/profiles/kids")) {
+      if (releasePreConflictOnCheck && req.method === "GET" && new URL(req.url).pathname.endsWith("/profiles/kids/resolved")) {
         releasePreConflictOnCheck = false;
-        // Release after useSaveEntity's check GET returns (and StaleEntity constructs `conflictAt`),
+        // Release after compose's resolved check GET returns (and StaleEntity constructs `conflictAt`),
         // allowing the earlier GET (started before the conflict) to publish into the QueryCache.
         queueMicrotask(() => queueMicrotask(() => releasePreConflict()));
       }
@@ -583,6 +601,7 @@ describe("deciding a trial", () => {
     for (const olderFails of [false, true]) {
       const user = userEvent.setup();
       let getCount = 0;
+      let resolvedCount = 0;
       let releaseCheck1!: () => void;
       const check1Gate = new Promise<void>((r) => (releaseCheck1 = r));
       let check1Started = false;
@@ -605,19 +624,6 @@ describe("deciding a trial", () => {
             if (getCount === 1) return currentKids;
             if (allowRecover) return currentKids;
             if (getCount === 2) {
-              // Action 1's useSaveEntity freshness check: hold so Action 2 can submit concurrently.
-              check1Started = true;
-              await check1Gate;
-              return currentKids;
-            }
-            if (getCount === 3) {
-              // Action 2's useSaveEntity freshness check (starts right after Action 1 throws StaleEntity):
-              // hold until Action 1's reread1 has started (`r1`), so Action 2's StaleEntity gets `t2 > r1`.
-              check2Started = true;
-              await check2Gate;
-              return currentKids;
-            }
-            if (getCount === 4) {
               // Action 1's reread1 (`r1 > t1`): hold until Action 2 records `t2 > r1` and its reread fails.
               reread1Started = true;
               await reread1Gate;
@@ -631,6 +637,22 @@ describe("deciding a trial", () => {
           },
         },
       ]);
+      vi.stubGlobal("fetch", async (req: Request) => {
+        if (req.method === "GET" && new URL(req.url).pathname.endsWith("/profiles/kids/resolved")) {
+          resolvedCount += 1;
+          if (resolvedCount === 1) {
+            // Action 1's compose freshness check: hold so Action 2 can submit concurrently.
+            check1Started = true;
+            await check1Gate;
+          } else if (resolvedCount === 2) {
+            // Action 2's compose freshness check (starts right after Action 1 throws StaleEntity):
+            // hold until Action 1's reread1 has started (`r1`), so Action 2's StaleEntity gets `t2 > r1`.
+            check2Started = true;
+            await check2Gate;
+          }
+        }
+        return c.fetchMock(req);
+      });
 
       // Mount two trial views of the same profile sharing one QueryClient and open both dialogs before the change.
       const app1 = renderApp(TRIAL);
@@ -681,6 +703,7 @@ describe("deciding a trial", () => {
         releaseCheck1();
         releaseCheck2();
         releaseReread1();
+        vi.stubGlobal("fetch", c.fetchMock);
         app2.unmount();
         app1.unmount();
       }

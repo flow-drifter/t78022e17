@@ -4178,6 +4178,11 @@
         },
         "type": "object"
       },
+      "EdgeDraft": {
+        "additionalProperties": true,
+        "description": "An edge as a save would send it: its identity, platform and host fields, and the settings it sets only.",
+        "type": "object"
+      },
       "EdgeFirewall": {
         "description": "An edge's firewall settings: the edge's `FirewallConfig`, with its address lists as references\nto networks. Rendering an edge's config expands them to the networks' address ranges\n(`config::networks`), so the edge receives the same strings as before.",
         "properties": {
@@ -13353,6 +13358,11 @@
         ],
         "type": "object"
       },
+      "ProfileDraft": {
+        "additionalProperties": true,
+        "description": "A profile as a save would send it: its identity and relationships, and the behaviour it sets only.",
+        "type": "object"
+      },
       "ProfileFirewall": {
         "properties": {
           "add_entries": {
@@ -16963,15 +16973,85 @@
           "crosscheck": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/Crosscheck",
-                "default": {
-                  "dedupe_window": "1d",
-                  "enabled": false,
-                  "group": null,
-                  "max_per_minute": 60,
-                  "negative": true,
-                  "sinkhole": true
-                }
+                "description": "The cross-check of unsigned answers (core.md §8). Off by default: the resolver sees every\nname checked.",
+                "properties": {
+                  "dedupe_window": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/Duration",
+                        "default": "1d"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "A duration such as 30s, 2m, 24h, 7d or 1w"
+                  },
+                  "enabled": {
+                    "anyOf": [
+                      {
+                        "default": false,
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "group": {
+                    "anyOf": [
+                      {
+                        "default": null,
+                        "description": "The upstream group that answers the cross-check: all DoT or DoH members, asked in the\ngroup's order. Each member must be independent of every upstream that forwards queries\n(a profile's or a forward zone's group): another operator, IP and registrable TLS domain,\nand not one of them (core.md §8).",
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "x-picket-ref": "upstream_group"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The upstream group that answers the cross-check: all DoT or DoH members, asked in the\ngroup's order. Each member must be independent of every upstream that forwards queries\n(a profile's or a forward zone's group): another operator, IP and registrable TLS domain,\nand not one of them (core.md §8)."
+                  },
+                  "max_per_minute": {
+                    "anyOf": [
+                      {
+                        "default": 60,
+                        "format": "uint32",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "negative": {
+                    "anyOf": [
+                      {
+                        "default": true,
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "sinkhole": {
+                    "anyOf": [
+                      {
+                        "default": true,
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "type": "object"
               },
               {
                 "type": "null"
@@ -19712,6 +19792,13 @@
             },
             "description": "Each leaf field's source, by dotted path (`cache.block_ttl_s`, `config.servers`); lists\nare leaves. A key's `~` is written `~0` and its `.` `~1` (`config.headers.X~1Api~1Key`).\nManaged fields are left out.",
             "type": "object"
+          },
+          "revision": {
+            "description": "Profiles and edges (#71): the revision of what this view was read from, its stored intent\nand its definition together. A save sent with it (`base_revision`) is refused with\n`409 intent_changed` if the entity changed since, so nothing written in between is lost.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "stored": {
             "description": "What the provider stores: its managed fields (`id`, `name`, `module`, `preset`, …) and\nits overrides. A save sends this form: a field it leaves out inherits; a field it holds\nis set here, even when its value equals the inherited one."
@@ -22899,6 +22986,65 @@
         ]
       }
     },
+    "/api/ui/v1/edge-drafts/resolve": {
+      "post": {
+        "operationId": "resolveEdgeDraft",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EdgeDraft"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/View"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "The view of a draft edge (its identity, platform, host fields and the settings it sets only); changes nothing",
+        "tags": [
+          "edges"
+        ]
+      }
+    },
     "/api/ui/v1/edges": {
       "get": {
         "operationId": "listEdges",
@@ -23295,6 +23441,15 @@
             }
           },
           {
+            "description": "The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from: the\nsave is refused with `409 intent_changed` unless the entity still has it, so nothing\nwritten since that read is lost. Left out, the save is unconditional.",
+            "in": "query",
+            "name": "base_revision",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "$ref": "#/components/parameters/UiMutationHeader"
           }
         ],
@@ -23321,6 +23476,16 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`intent_changed`: base_revision no longer matches the edge; read its resolved view again. Nothing changed."
           },
           "default": {
             "content": {
@@ -23714,6 +23879,60 @@
           }
         ],
         "summary": "Check the firewall and redirect interface names in saved or draft settings against this edge's report",
+        "tags": [
+          "edges"
+        ]
+      }
+    },
+    "/api/ui/v1/edges/{id}/resolved": {
+      "get": {
+        "operationId": "getEdgeResolved",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/View"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`intent_unreadable`: the stored settings can't be read, so no view is given; `GET` still serves the definition it runs with."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "The edge's stored intent, what it inherits from the code defaults and its platform, the settings it runs with, each setting's source, and the layers (#71)",
         "tags": [
           "edges"
         ]
@@ -29380,6 +29599,65 @@
         ]
       }
     },
+    "/api/ui/v1/profile-drafts/resolve": {
+      "post": {
+        "operationId": "resolveProfileDraft",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProfileDraft"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/View"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "The view of a draft profile (its identity, relationships and the behaviour it sets only); changes nothing",
+        "tags": [
+          "profiles"
+        ]
+      }
+    },
     "/api/ui/v1/profiles": {
       "get": {
         "operationId": "listProfiles",
@@ -29603,6 +29881,15 @@
             }
           },
           {
+            "description": "The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from: the\nsave is refused with `409 intent_changed` unless the entity still has it, so nothing\nwritten since that read is lost. Left out, the save is unconditional.",
+            "in": "query",
+            "name": "base_revision",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "$ref": "#/components/parameters/UiMutationHeader"
           }
         ],
@@ -29629,6 +29916,16 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`intent_changed`: base_revision no longer matches the profile; read its resolved view again. Nothing changed."
           },
           "default": {
             "content": {
@@ -29784,6 +30081,60 @@
         "summary": "The devices whose records name the profile in the range, by how the edge chose it (A-4), with the client entries and default that give it now",
         "tags": [
           "logs"
+        ]
+      }
+    },
+    "/api/ui/v1/profiles/{id}/resolved": {
+      "get": {
+        "operationId": "getProfileResolved",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/View"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`intent_unreadable`: the stored settings can't be read, so no view is given; `GET` still serves the definition it runs with."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "The profile's stored intent, what it inherits from the code defaults, the definition it runs with, each field's source, and the layers (#71)",
+        "tags": [
+          "profiles"
         ]
       }
     },

@@ -68,6 +68,12 @@ pub struct EdgeDef {
     pub settings: EdgeSettings,
     /// When the edge was added (read-only).
     pub created_at: Option<String>,
+    /// What it stores (#71, `config::edge_live`): the settings the admin set, without what it
+    /// inherits from the code defaults and its platform. Not part of the entity's JSON (`GET
+    /// edges/{id}/resolved` serves it).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub stored: Option<serde_json::Value>,
 }
 
 /// Per-edge settings rendered into its `EdgeConfig` (core.md §4, api.md §4).
@@ -296,6 +302,11 @@ pub struct ProfileDef {
     /// Traffic alert rules include blocked queries and answered requests found bad later.
     pub traffic_alerts: TrafficAlerts,
     pub browser_list: BrowserList,
+    /// What it stores (#71, `config::profile_live`): the behaviour the admin set, without what it
+    /// inherits. Not part of the entity's JSON (`GET profiles/{id}/resolved` serves it).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub stored: Option<serde_json::Value>,
 }
 
 impl Default for ProfileDef {
@@ -312,6 +323,7 @@ impl Default for ProfileDef {
             trial_bundles: vec![],
             traffic_alerts: TrafficAlerts::default(),
             browser_list: BrowserList::default(),
+            stored: None,
         }
     }
 }
