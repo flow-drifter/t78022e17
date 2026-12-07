@@ -200,6 +200,29 @@ describe("a draft and the root it was edited against", () => {
     expect(screen.getByRole("button", { name: /Change zones/ })).toBeDisabled();
   });
 
+  it("Undo after another change replaced the root drops the draft and its base: nothing is left unsaved", async () => {
+    // #132: Undo took the zones core has now but kept the replaced root as the draft's base, so
+    // the page still said the root changed under a draft and asked before it was left.
+    const user = userEvent.setup();
+    const file = { tls: "file", cert_file: "/etc/picket/web.crt", key_file: "/etc/picket/web.key" };
+    let state: SettingsView = withWeb(FRESH, file);
+    mockApi([{ method: "GET", path: "/settings", body: () => state }]);
+    const { queryClient, router } = renderApp("/lan-ca");
+    const zones = await screen.findByLabelText("Zones", undefined, T);
+    await user.type(zones, "x.example{Enter}");
+    state = withWeb(ROTATED, file);
+    await act(() => queryClient.invalidateQueries({ queryKey: qk.settings }));
+    await screen.findByTestId("lanca-moved", undefined, T);
+    await user.click(screen.getByRole("button", { name: "Undo" }));
+    expect(screen.queryByTestId("lanca-moved")).toBeNull();
+    expect(within(zones.parentElement!).getByText("lan.example")).toBeInTheDocument();
+    expect(within(zones.parentElement!).queryByText("x.example")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
+    await user.click(screen.getByRole("link", { name: "Edges" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/edges"), T);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
+
   it("a root replaced while the confirmation is open: the change still names the root the admin decided on", async () => {
     const user = userEvent.setup();
     let state: SettingsView = FRESH;
