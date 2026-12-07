@@ -81,20 +81,21 @@ pub trait Backend: Send + Sync + 'static {
     }
     fn ipset_list_sets(&self, name: &str, sink: &mut dyn FnMut(SetMember)) -> Result<SetHeader, IpsetError>;
     fn ipset_add_ctl(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>>;
-    /// Adds timed entries on the control socket, computing each entry's TTL via
+    /// Adds timed entries on the control socket, computing each entry's remaining lifetime via
     /// `timeout_at(index, mono())` right before its outgoing datagram chunk is sent (after socket
-    /// setup/negotiation and earlier chunk ACK waits). Entries returning `None` are skipped.
+    /// setup/negotiation and earlier chunk ACK waits). Entries returning `None` or `< 1 s` are
+    /// skipped.
     fn ipset_add_ctl_aged(
         &self,
         ops: &[AgedAddOp],
-        timeout_at: &mut dyn FnMut(usize, Duration) -> Option<u32>,
+        timeout_at: &mut dyn FnMut(usize, Duration) -> Option<Duration>,
     ) -> Vec<AgedAddResult>;
     /// Adds timed entries on the control socket within an optional absolute monotonic `deadline`.
     fn ipset_add_ctl_aged_before(
         &self,
         ops: &[AgedAddOp],
         deadline: Option<Duration>,
-        timeout_at: &mut dyn FnMut(usize, Duration) -> Option<u32>,
+        timeout_at: &mut dyn FnMut(usize, Duration) -> Option<Duration>,
     ) -> Vec<AgedAddResult> {
         if deadline.is_some_and(|d| self.mono() >= d) {
             return vec![AgedAddResult::Err(IpsetError::Timeout); ops.len()];
@@ -503,7 +504,7 @@ impl Backend for RealBackend {
     fn ipset_add_ctl_aged(
         &self,
         ops: &[AgedAddOp],
-        timeout_at: &mut dyn FnMut(usize, Duration) -> Option<u32>,
+        timeout_at: &mut dyn FnMut(usize, Duration) -> Option<Duration>,
     ) -> Vec<AgedAddResult> {
         self.ipset_add_ctl_aged_before(ops, None, timeout_at)
     }
@@ -511,7 +512,7 @@ impl Backend for RealBackend {
         &self,
         ops: &[AgedAddOp],
         deadline: Option<Duration>,
-        timeout_at: &mut dyn FnMut(usize, Duration) -> Option<u32>,
+        timeout_at: &mut dyn FnMut(usize, Duration) -> Option<Duration>,
     ) -> Vec<AgedAddResult> {
         if ops.is_empty() {
             return Vec::new();

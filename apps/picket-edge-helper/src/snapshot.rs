@@ -149,11 +149,20 @@ impl<B: Backend + ?Sized> Ctx<'_, B> {
     /// if strictly less than 1 second remains. Preserves full `Duration` precision through the
     /// subtraction so sub-millisecond elapsed time (e.g. `2 s - 1.0005 s = 999.5 ms`) never
     /// rounds up into a live 1-second entry.
-    fn remaining_secs(mono_start: Duration, elapsed_start: Duration, t_s: u32, now: Duration) -> Option<u32> {
+    fn remaining_dur(
+        mono_start: Duration,
+        elapsed_start: Duration,
+        t_s: u32,
+        now: Duration,
+    ) -> Option<Duration> {
         let elapsed = elapsed_start.saturating_add(now.saturating_sub(mono_start));
         let left = Duration::from_secs(u64::from(t_s)).checked_sub(elapsed)?;
-        let secs = u32::try_from(left.as_secs()).unwrap_or(MAX_TIMEOUT_S);
-        (secs >= 1).then_some(secs)
+        (left >= Duration::from_secs(1)).then_some(left)
+    }
+
+    fn remaining_secs(mono_start: Duration, elapsed_start: Duration, t_s: u32, now: Duration) -> Option<u32> {
+        let left = Self::remaining_dur(mono_start, elapsed_start, t_s, now)?;
+        Some(u32::try_from(left.as_secs()).unwrap_or(MAX_TIMEOUT_S))
     }
 
     fn remaining_now(&self, start: Duration, t_s: u32) -> Option<u32> {
@@ -318,7 +327,7 @@ impl<B: Backend + ?Sized> Ctx<'_, B> {
                         last_chunk_max_idx = Some(idx);
                         last_chunk_start = Some(chunk_now);
                     }
-                    Self::remaining_secs(mono_start, start, live[idx].2, chunk_now)
+                    Self::remaining_dur(mono_start, start, live[idx].2, chunk_now)
                 });
             let attempt_end = self.b.mono();
             let socket_resolved = self.apply_aged_results(&mut live, results, &mut pending);
@@ -1556,7 +1565,7 @@ mod tests {
             fn ipset_add_ctl_aged(
                 &self,
                 ops: &[AgedAddOp],
-                timeout_at: &mut dyn FnMut(usize, Duration) -> Option<u32>,
+                timeout_at: &mut dyn FnMut(usize, Duration) -> Option<Duration>,
             ) -> Vec<AgedAddResult> {
                 self.ipset_add_ctl_aged_before(ops, None, timeout_at)
             }
@@ -1564,7 +1573,7 @@ mod tests {
                 &self,
                 ops: &[AgedAddOp],
                 _deadline: Option<Duration>,
-                timeout_at: &mut dyn FnMut(usize, Duration) -> Option<u32>,
+                timeout_at: &mut dyn FnMut(usize, Duration) -> Option<Duration>,
             ) -> Vec<AgedAddResult> {
                 self.calls.fetch_add(1, Ordering::Relaxed);
                 let mut out = vec![AgedAddResult::Skipped; ops.len()];

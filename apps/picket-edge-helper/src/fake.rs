@@ -1048,7 +1048,7 @@ impl FakeBackend {
         ops: &[AgedAddOp],
         cursor: &mut usize,
         send_at: Duration,
-        timeout_at: &mut dyn FnMut(usize, Duration) -> Option<u32>,
+        timeout_at: &mut dyn FnMut(usize, Duration) -> Option<Duration>,
         out: &mut [AgedAddResult],
         logged_set: &mut Option<&'static str>,
         logged_elems: &mut Vec<Elem>,
@@ -1059,10 +1059,11 @@ impl FakeBackend {
         while *cursor < ops.len() && chunk_ops.len() < CHUNK {
             let idx = *cursor;
             *cursor += 1;
-            let Some(t) = timeout_at(idx, send_at) else {
+            let Some(left) = timeout_at(idx, send_at).filter(|d| *d >= Duration::from_secs(1)) else {
                 out[idx] = AgedAddResult::Skipped;
                 continue;
             };
+            let t = u32::try_from(left.as_secs()).unwrap_or(u32::MAX);
             let op = ops[idx];
             logged_set.get_or_insert(op.set);
             logged_elems.push(op.elem);
@@ -1372,7 +1373,7 @@ impl Backend for FakeBackend {
     fn ipset_add_ctl_aged(
         &self,
         ops: &[AgedAddOp],
-        timeout_at: &mut dyn FnMut(usize, Duration) -> Option<u32>,
+        timeout_at: &mut dyn FnMut(usize, Duration) -> Option<Duration>,
     ) -> Vec<AgedAddResult> {
         self.ipset_add_ctl_aged_before(ops, None, timeout_at)
     }
@@ -1381,7 +1382,7 @@ impl Backend for FakeBackend {
         &self,
         ops: &[AgedAddOp],
         deadline: Option<Duration>,
-        timeout_at: &mut dyn FnMut(usize, Duration) -> Option<u32>,
+        timeout_at: &mut dyn FnMut(usize, Duration) -> Option<Duration>,
     ) -> Vec<AgedAddResult> {
         if ops.is_empty() {
             return Vec::new();

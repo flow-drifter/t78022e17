@@ -447,6 +447,7 @@ struct ForeignCleanup {
 fn apply_foreign_del_results(
     ops: &mut Vec<SetOp>,
     results: Vec<Result<(), IpsetError>>,
+    is_retry: bool,
     cleanup: &mut ForeignCleanup,
 ) -> (usize, Option<String>) {
     let mut iter = results.into_iter();
@@ -454,6 +455,13 @@ fn apply_foreign_del_results(
     let mut transport_err: Option<String> = None;
     ops.retain(|_| match iter.next() {
         Some(Ok(())) => {
+            cleanup.deleted += 1;
+            resolved += 1;
+            false
+        }
+        Some(Err(e)) if is_retry && e.is_not_exist() => {
+            // The initial send removed the member before its ACK was lost; member-absent on
+            // retry means the wide-prefix entry is already gone.
             cleanup.deleted += 1;
             resolved += 1;
             false
@@ -502,7 +510,8 @@ fn delete_foreign_with(
             break;
         }
         let results = del(&ops);
-        let (resolved, transport_err) = apply_foreign_del_results(&mut ops, results, &mut cleanup);
+        let (resolved, transport_err) =
+            apply_foreign_del_results(&mut ops, results, retries > 0, &mut cleanup);
         if ops.is_empty() {
             break;
         }
@@ -667,9 +676,11 @@ impl ListAcc {
 }
 
 /// Lists `set` from the kernel into compact rows, encoding each row's exact expiry from the
-/// observation timestamp captured when its kernel reply datagram was received (before user-space
-/// decode and callback fan-out) so delays before receipt (header reads, kernel/network wait) never
-/// over-age rows while decode, callback, and post-list delays never overstate remaining lifetime.
+/// pre-syscall monotonic observation lower bound stamped by the netlink transport (tightly
+/// bracketed against syscall return within `MAX_OBSERVATION_SKEW`, rejecting stalled captures
+/// instead of returning mis-aged snapshots) so post-encode dequeue, decode, callback, and paging
+/// delays never overstate remaining lifetime while header reads and other prior waits never
+/// over-age rows.
 /// Members with a wider prefix (added by hand) are left out and deleted: they would allow whole
 /// ranges, the edge can't express them in a `delete`, and the reconcile never adopts what it
 /// didn't add (edge-firewall.md §3).
@@ -3270,5 +3281,74 @@ mod tests {
         .unwrap();
         assert_eq!(ok.set_incarnation, Some(inc_after));
         assert!(ok.entries.is_empty());
+    }
+
+    #[test]
+    fn retried_foreign_delete_treats_not_exist_as_resolved_but_keeps_other_errors() {
+        let make_ops = || {
+            vec![
+                SetOp {
+                    set: sets::PICKET4,
+                    elem: Elem {
+                        ip: Ipv4Addr::new(10, 0, 0, 0).into(),
+                        cidr: Some(24),
+                        ip2: Some(Ipv4Addr::new(1, 1, 1, 1).into()),
+                        cidr2: Some(32),
+                    },
+                    timeout: None,
+                },
+                SetOp {
+                    set: sets::PICKET4,
+                    elem: Elem {
+                        ip: Ipv4Addr::new(10, 0, 1, 0).into(),
+                        cidr: Some(24),
+                        ip2: Some(Ipv4Addr::new(1, 1, 1, 2).into()),
+                        cidr2: Some(32),
+                    },
+                    timeout: None,
+                },
+            ]
+        };
+
+        // Attempt 0 hits Timeout (lost ACK after kernel deleted member 0); retry gets
+        // IPSET_ERR_EXIST for member 0 and Ok for member 1 -> both resolved cleanly.
+        let mut attempts = 0usize;
+        let ok = delete_foreign_with(
+            make_ops(),
+            || false,
+            |batch| {
+                attempts += 1;
+                if attempts == 1 {
+                    vec![Err(IpsetError::Timeout); batch.len()]
+                } else {
+                    vec![
+                        Err(IpsetError::Kernel(crate::ipset::proto::IPSET_ERR_EXIST)),
+                        Ok(()),
+                    ]
+                }
+            },
+        );
+        assert_eq!(ok.deleted, 2);
+        assert_eq!(ok.failed, 0);
+        assert_eq!(ok.first_error, None);
+
+        // Permission and missing-set errors on retry still fail cleanup.
+        let mut perm_attempts = 0usize;
+        let perm = delete_foreign_with(
+            make_ops(),
+            || false,
+            |batch| {
+                perm_attempts += 1;
+                if perm_attempts == 1 {
+                    vec![Err(IpsetError::Timeout); batch.len()]
+                } else {
+                    vec![Err(IpsetError::Kernel(1)), Err(IpsetError::Kernel(2))]
+                }
+            },
+        );
+        assert_eq!(perm.deleted, 0);
+        assert_eq!(perm.failed, 2);
+        assert!(!perm.only_missing_set);
+        assert_eq!(perm.first_error.as_deref(), Some("permission"));
     }
 }

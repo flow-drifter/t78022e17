@@ -41,6 +41,10 @@ impl IpsetError {
     pub fn is_no_set(&self) -> bool {
         matches!(self, IpsetError::Kernel(2))
     }
+    /// Element already absent on delete (or already present on exclusive add: `IPSET_ERR_EXIST`).
+    pub fn is_not_exist(&self) -> bool {
+        matches!(self, IpsetError::Kernel(proto::IPSET_ERR_EXIST))
+    }
     /// Transport-level failure after which the netlink socket is dropped and reopened.
     pub fn is_transport(&self) -> bool {
         matches!(

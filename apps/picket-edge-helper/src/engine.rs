@@ -647,6 +647,12 @@ impl SubAddDelIndex {
     }
 }
 
+struct RestoreGroup {
+    rem: usize,
+    rollback_only: bool,
+    pending_ids: Vec<usize>,
+}
+
 struct StaticSyncPlanner {
     set: &'static str,
     adds: Vec<Option<(IpAddr, u8)>>,
@@ -666,22 +672,27 @@ struct StaticSyncPlanner {
     add_has_overlap: Vec<bool>,
     /// Tier 1: installing this add immediately makes at least one overlapping old member safe to delete.
     direct_unlock_adds: BTreeSet<u32>,
+    /// Same active `DirectUnlock` adds indexed by `(Reverse(unlock_count), add_id)` for `O(1)`
+    /// best-swap selection with deterministic CIDR ordering on ties.
+    direct_unlock_by_count: BTreeSet<(std::cmp::Reverse<u32>, u32)>,
     /// Tier 2: installing this add reduces remaining overlap blockers on an old member.
     progress_adds: BTreeSet<u32>,
     /// Tier 3: unrelated addition overlapping no pending deletion.
     unrelated_adds: BTreeSet<u32>,
-    /// Replacements associated with retained pending swap restores; always prioritized ahead of
-    /// unrelated additions and exempt from `reserved_slots` gating.
+    /// Replacements associated with recoverable retained pending swap restores; always prioritized
+    /// ahead of unrelated additions while respecting slots reserved for other groups.
     priority_adds: BTreeSet<u32>,
-    /// Free slots reserved for retained pending swap restores so non-priority additions (including
-    /// other replacement groups) cannot consume capacity needed to install a pending replacement
-    /// or restore its deleted predecessor.
+    /// Free slots reserved across all retained pending swap restores (recoverable + rollback-only).
     reserved_slots: usize,
-    /// Remaining unresolved replacement count per retained restore group; when a group reaches 0,
-    /// its single reserved slot is released immediately for subsequent refill rounds.
-    restore_group_rem: Vec<usize>,
+    /// Subset of `reserved_slots` belonging to rollback-only groups (at least one blocked/rejected
+    /// replacement); never consumed by any add so `settle_one_pending_restore` can restore `old`.
+    rollback_reserved: usize,
+    /// Per retained restore group state (`rem`, `rollback_only`, active `pending_ids`).
+    restore_groups: Vec<RestoreGroup>,
     /// Maps active planner add index `a` to the restore groups it helps resolve.
     add_restore_groups: HashMap<usize, Vec<usize>>,
+    /// Lazy CIDR-to-add-ID index populated on first swap-restore reservation lookup (`O(1)` lookup).
+    add_index: HashMap<NetCidr, usize>,
     pending_adds: usize,
     /// Reusable DFS stack for downward lazy-pruned propagation (bounded by `K`, zero per-op alloc).
     walk_stack: Vec<u32>,
@@ -804,12 +815,20 @@ fn init_planner_deps(forest: &PrefixForest, anc: &ForestAncestors, n_a: usize) -
     }
 }
 
+struct InitialAddTiers {
+    direct_unlock_adds: BTreeSet<u32>,
+    direct_unlock_by_count: BTreeSet<(std::cmp::Reverse<u32>, u32)>,
+    progress_adds: BTreeSet<u32>,
+    unrelated_adds: BTreeSet<u32>,
+}
+
 fn init_add_tiers(
     forest: &mut PrefixForest,
     add_unlock_count: &[u32],
     add_has_overlap: &[bool],
-) -> (BTreeSet<u32>, BTreeSet<u32>, BTreeSet<u32>) {
+) -> InitialAddTiers {
     let mut direct_unlock_adds = BTreeSet::new();
+    let mut direct_unlock_by_count = BTreeSet::new();
     let mut progress_adds = BTreeSet::new();
     let mut unrelated_adds = BTreeSet::new();
     for a in 0..add_unlock_count.len() {
@@ -817,6 +836,7 @@ fn init_add_tiers(
         match add_tier(add_unlock_count[a], add_has_overlap[a]) {
             AddTier::DirectUnlock => {
                 direct_unlock_adds.insert(a_u32);
+                direct_unlock_by_count.insert((std::cmp::Reverse(add_unlock_count[a]), a_u32));
                 forest.sub_direct[forest.add_node[a] as usize] = 1;
             }
             AddTier::Progress => {
@@ -833,7 +853,12 @@ fn init_add_tiers(
             forest.sub_direct[p as usize] += forest.sub_direct[u];
         }
     }
-    (direct_unlock_adds, progress_adds, unrelated_adds)
+    InitialAddTiers {
+        direct_unlock_adds,
+        direct_unlock_by_count,
+        progress_adds,
+        unrelated_adds,
+    }
 }
 
 impl StaticSyncPlanner {
@@ -848,8 +873,7 @@ impl StaticSyncPlanner {
         let mut forest = PrefixForest::build(&refill_adds, &dels);
         let anc = compute_forest_ancestors(&forest);
         let deps = init_planner_deps(&forest, &anc, n_a);
-        let (direct_unlock_adds, progress_adds, unrelated_adds) =
-            init_add_tiers(&mut forest, &deps.add_unlock_count, &deps.add_has_overlap);
+        let tiers = init_add_tiers(&mut forest, &deps.add_unlock_count, &deps.add_has_overlap);
 
         Self {
             set,
@@ -863,13 +887,16 @@ impl StaticSyncPlanner {
             active_anc_groups: deps.active_anc_groups,
             add_unlock_count: deps.add_unlock_count,
             add_has_overlap: deps.add_has_overlap,
-            direct_unlock_adds,
-            progress_adds,
-            unrelated_adds,
+            direct_unlock_adds: tiers.direct_unlock_adds,
+            direct_unlock_by_count: tiers.direct_unlock_by_count,
+            progress_adds: tiers.progress_adds,
+            unrelated_adds: tiers.unrelated_adds,
             priority_adds: BTreeSet::new(),
             reserved_slots: 0,
-            restore_group_rem: Vec::new(),
+            rollback_reserved: 0,
+            restore_groups: Vec::new(),
             add_restore_groups: HashMap::new(),
+            add_index: HashMap::new(),
             pending_adds: n_a,
             walk_stack: Vec::new(),
             #[cfg(test)]
@@ -912,9 +939,22 @@ impl StaticSyncPlanner {
         if self.adds[a].is_none() {
             return;
         }
-        let old = add_tier(self.add_unlock_count[a], self.add_has_overlap[a]);
-        self.add_unlock_count[a] = self.add_unlock_count[a].saturating_add_signed(delta);
-        let new = add_tier(self.add_unlock_count[a], self.add_has_overlap[a]);
+        let old_cnt = self.add_unlock_count[a];
+        let old = add_tier(old_cnt, self.add_has_overlap[a]);
+        let new_cnt = old_cnt.saturating_add_signed(delta);
+        if old_cnt != new_cnt {
+            let a_u32 = to_u32(a);
+            if old_cnt > 0 {
+                self.direct_unlock_by_count
+                    .remove(&(std::cmp::Reverse(old_cnt), a_u32));
+            }
+            self.add_unlock_count[a] = new_cnt;
+            if new_cnt > 0 {
+                self.direct_unlock_by_count
+                    .insert((std::cmp::Reverse(new_cnt), a_u32));
+            }
+        }
+        let new = add_tier(new_cnt, self.add_has_overlap[a]);
         self.apply_tier_change(a, old, new);
     }
 
@@ -928,7 +968,20 @@ impl StaticSyncPlanner {
         self.apply_tier_change(a, old, new);
     }
 
-    fn add_restore_reservation(&mut self, replacements: &[NetCidr], blocked_adds: &[NetCidr]) {
+    fn ensure_add_index(&mut self) {
+        if !self.add_index.is_empty() || self.pending_adds == 0 {
+            return;
+        }
+        self.add_index.reserve(self.pending_adds);
+        for (a, cidr) in self.adds.iter().enumerate() {
+            if let Some(c) = *cidr {
+                self.add_index.insert(c, a);
+            }
+        }
+    }
+
+    fn add_restore_reservation(&mut self, replacements: &[NetCidr], blocked_adds: &HashSet<NetCidr>) {
+        self.ensure_add_index();
         let mut blocked_cnt = 0usize;
         let mut pending_ids = Vec::new();
         for &cidr in replacements {
@@ -936,7 +989,9 @@ impl StaticSyncPlanner {
                 blocked_cnt += 1;
                 continue;
             }
-            if let Some(a) = self.adds.iter().position(|c| *c == Some(cidr)) {
+            if let Some(&a) = self.add_index.get(&cidr)
+                && self.adds[a] == Some(cidr)
+            {
                 pending_ids.push(a);
             }
         }
@@ -944,26 +999,67 @@ impl StaticSyncPlanner {
         if rem == 0 {
             return;
         }
-        let group = self.restore_group_rem.len();
-        self.restore_group_rem.push(rem);
+        let rollback_only = blocked_cnt > 0;
+        let group = self.restore_groups.len();
         self.reserved_slots += 1;
-        for a in pending_ids {
+        if rollback_only {
+            self.rollback_reserved += 1;
+            self.restore_groups.push(RestoreGroup {
+                rem,
+                rollback_only: true,
+                pending_ids: Vec::new(),
+            });
+            return;
+        }
+        for &a in &pending_ids {
             self.priority_adds.insert(to_u32(a));
             self.add_restore_groups.entry(a).or_default().push(group);
         }
+        self.restore_groups.push(RestoreGroup {
+            rem,
+            rollback_only: false,
+            pending_ids,
+        });
     }
 
     fn configure_restore_reservations(
         &mut self,
         still_pending: &[PendingSwapRestore],
-        blocked_adds: &[NetCidr],
+        blocked_adds: &HashSet<NetCidr>,
     ) {
         self.reserved_slots = 0;
+        self.rollback_reserved = 0;
         self.priority_adds.clear();
-        self.restore_group_rem.clear();
+        self.restore_groups.clear();
         self.add_restore_groups.clear();
         for r in still_pending {
             self.add_restore_reservation(&r.replacements, blocked_adds);
+        }
+    }
+
+    fn demote_restore_groups_for_blocked_add(&mut self, a: usize) {
+        let Some(groups) = self.add_restore_groups.remove(&a) else {
+            return;
+        };
+        for g in groups {
+            if self.restore_groups[g].rollback_only || self.restore_groups[g].rem == 0 {
+                continue;
+            }
+            self.restore_groups[g].rollback_only = true;
+            self.rollback_reserved += 1;
+            let members = std::mem::take(&mut self.restore_groups[g].pending_ids);
+            for m in members {
+                if m == a {
+                    continue;
+                }
+                let still_priority = self.add_restore_groups.get(&m).is_some_and(|gs| {
+                    gs.iter()
+                        .any(|&og| !self.restore_groups[og].rollback_only && self.restore_groups[og].rem > 0)
+                });
+                if !still_priority {
+                    self.priority_adds.remove(&to_u32(m));
+                }
+            }
         }
     }
 
@@ -973,8 +1069,13 @@ impl StaticSyncPlanner {
         }
         self.pending_adds = self.pending_adds.saturating_sub(1);
         let a_u32 = to_u32(a);
-        let tier = add_tier(self.add_unlock_count[a], self.add_has_overlap[a]);
+        let old_cnt = self.add_unlock_count[a];
+        let tier = add_tier(old_cnt, self.add_has_overlap[a]);
         self.tier_set_mut(tier).remove(&a_u32);
+        if old_cnt > 0 {
+            self.direct_unlock_by_count
+                .remove(&(std::cmp::Reverse(old_cnt), a_u32));
+        }
         self.priority_adds.remove(&a_u32);
         let u = self.forest.add_node[a];
         if tier == AddTier::DirectUnlock {
@@ -1070,19 +1171,13 @@ impl StaticSyncPlanner {
     /// `DirectUnlock` replacement whose first refill unlocks the most additional deletions (freeing
     /// slots for safe replacements), with deterministic CIDR ordering on ties.
     fn best_swap_del(&self) -> Option<(usize, SetOp, Option<usize>)> {
-        let mut best_add: Option<(u32, usize)> = None;
-        for &a_u32 in &self.direct_unlock_adds {
+        if let Some(&(_, a_u32)) = self.direct_unlock_by_count.first() {
             let a = a_u32 as usize;
-            let count = self.add_unlock_count[a];
-            if best_add.is_none_or(|(best_cnt, _)| count > best_cnt) {
-                best_add = Some((count, a));
+            if let Some(di) = self.sole_blocked_del_for_add(a)
+                && let Some(cidr) = self.dels[di]
+            {
+                return Some((di, self.make_op(cidr), Some(a)));
             }
-        }
-        if let Some((_, a)) = best_add
-            && let Some(di) = self.sole_blocked_del_for_add(a)
-            && let Some(cidr) = self.dels[di]
-        {
-            return Some((di, self.make_op(cidr), Some(a)));
         }
         let &d = self.overlapping_dels.first()?;
         let di = d as usize;
@@ -1438,6 +1533,41 @@ impl StaticSyncPlanner {
         ids
     }
 
+    /// Selects a priority refill batch for the smallest recoverable restore group, spending only
+    /// that group's own slot plus unreserved capacity and never touching any rollback-only slot.
+    fn take_priority_refill_batch(&self, available_slots: usize, budget_left: usize) -> Vec<usize> {
+        let others = self.reserved_slots.saturating_sub(1);
+        let slot_cap = if available_slots >= self.reserved_slots {
+            available_slots - others
+        } else if available_slots > self.rollback_reserved {
+            1
+        } else {
+            0
+        };
+        let limit = slot_cap.min(budget_left);
+        if limit == 0 {
+            return Vec::new();
+        }
+        let Some(group) = self
+            .restore_groups
+            .iter()
+            .filter(|g| !g.rollback_only && g.rem > 0)
+            .min_by_key(|g| g.rem)
+        else {
+            return Vec::new();
+        };
+        let mut ids = Vec::with_capacity(limit.min(group.rem));
+        for &a in &group.pending_ids {
+            if ids.len() >= limit {
+                break;
+            }
+            if self.adds[a].is_some() {
+                ids.push(a);
+            }
+        }
+        ids
+    }
+
     /// Selects the next refill batch: batches all independent work within the highest active tier
     /// while stopping immediately before spending spare slots past an ACK that can promote a new
     /// `DirectUnlock` add.
@@ -1455,10 +1585,7 @@ impl StaticSyncPlanner {
         let ids = if let Some(a) = preferred.filter(|&a| self.adds[a].is_some()) {
             vec![a]
         } else if !self.priority_adds.is_empty() {
-            let n = available_slots.min(self.priority_adds.len()).min(budget_left);
-            let mut ids = Vec::with_capacity(n);
-            Self::extend_from_tier(&self.priority_adds, n, None, &mut ids);
-            ids
+            self.take_priority_refill_batch(available_slots, budget_left)
         } else if dels_empty {
             let limit = if self.reserved_slots > 0 {
                 non_priority_slots.min(self.pending_adds).min(budget_left)
@@ -1612,11 +1739,13 @@ impl StaticSyncPlanner {
         }
         if let Some(groups) = self.add_restore_groups.remove(&a) {
             for g in groups {
-                if self.restore_group_rem[g] > 0 {
-                    self.restore_group_rem[g] -= 1;
-                    if self.restore_group_rem[g] == 0 {
-                        self.reserved_slots = self.reserved_slots.saturating_sub(1);
-                    }
+                let grp = &mut self.restore_groups[g];
+                if grp.rollback_only || grp.rem == 0 {
+                    continue;
+                }
+                grp.rem -= 1;
+                if grp.rem == 0 {
+                    self.reserved_slots = self.reserved_slots.saturating_sub(1);
                 }
             }
         }
@@ -1770,6 +1899,7 @@ impl StaticSyncPlanner {
         if !self.remove_add(a) {
             return;
         }
+        self.demote_restore_groups_for_blocked_add(a);
         let a_u32 = to_u32(a);
         let mut cur = to_u32(u);
         while cur != NO_NODE {
@@ -1836,6 +1966,7 @@ struct StaticUpdateOutcome {
 struct StaticSyncState<'a> {
     refill_adds: Vec<(IpAddr, u8)>,
     blocked_adds: Vec<(IpAddr, u8)>,
+    blocked_set: HashSet<NetCidr>,
     definitive_rejected_adds: HashSet<NetCidr>,
     restore_attempted_olds: HashSet<NetCidr>,
     failed_swap_restores: Vec<PendingSwapRestore>,
@@ -1855,6 +1986,12 @@ struct StaticSyncState<'a> {
 }
 
 impl StaticSyncState<'_> {
+    fn push_blocked(&mut self, cidr: NetCidr) {
+        if self.blocked_set.insert(cidr) {
+            self.blocked_adds.push(cidr);
+        }
+    }
+
     fn del_retries_exhausted(&self) -> bool {
         self.budget.del_retries_exhausted()
     }
@@ -1942,17 +2079,20 @@ fn split_reserved_non_priority_adds(
     priority: &HashSet<NetCidr>,
     spare_slots: usize,
     reserved_slots: usize,
+    rollback_reserved: usize,
 ) -> (Vec<NetCidr>, Vec<NetCidr>) {
     if reserved_slots == 0 || add_cidrs.is_empty() {
         return (add_cidrs, Vec::new());
     }
+    let mut allowed_priority = spare_slots.saturating_sub(rollback_reserved);
     let mut allowed_non_priority = spare_slots.saturating_sub(reserved_slots);
     let mut initial = Vec::with_capacity(add_cidrs.len());
     let mut deferred = Vec::new();
     for cidr in add_cidrs {
-        if priority.contains(&cidr) {
+        if priority.contains(&cidr) && allowed_priority > 0 {
+            allowed_priority -= 1;
             initial.push(cidr);
-        } else if allowed_non_priority > 0 {
+        } else if !priority.contains(&cidr) && allowed_non_priority > 0 {
             allowed_non_priority -= 1;
             initial.push(cidr);
         } else {
@@ -2593,16 +2733,12 @@ impl<B: Backend> Engine<B> {
         &self,
         set: &'static str,
         mut r: PendingSwapRestore,
+        unresolved: &HashSet<NetCidr>,
         pre: &PreSwapSettle,
         outcome: &StaticUpdateOutcome,
         error: &mut Option<String>,
     ) -> Option<PendingSwapRestore> {
-        r.replacements.retain(|c| {
-            pre.blocked_adds.contains(c)
-                || outcome.blocked_adds.contains(c)
-                || outcome.definitive_rejected_adds.contains(c)
-                || outcome.pending_adds.contains(c)
-        });
+        r.replacements.retain(|c| unresolved.contains(c));
         if r.replacements.is_empty() {
             return None;
         }
@@ -2626,6 +2762,17 @@ impl<B: Backend> Engine<B> {
         outcome: &StaticUpdateOutcome,
         error: &mut Option<String>,
     ) {
+        if pre.still_pending.is_empty() && outcome.failed_restores.is_empty() {
+            return;
+        }
+        let unresolved: HashSet<NetCidr> = pre
+            .blocked_adds
+            .iter()
+            .copied()
+            .chain(outcome.blocked_adds.iter().copied())
+            .chain(outcome.definitive_rejected_adds.iter().copied())
+            .chain(outcome.pending_adds.iter().copied())
+            .collect();
         let cap = STATIC_MAX as usize;
         let mut retained: Vec<PendingSwapRestore> = Vec::new();
         let mut seen_old: HashSet<NetCidr> = HashSet::new();
@@ -2638,7 +2785,7 @@ impl<B: Backend> Engine<B> {
             if retained.len() >= cap || seen_old.contains(&r.old) {
                 continue;
             }
-            if let Some(keep) = self.settle_one_pending_restore(set, r, &pre, outcome, error) {
+            if let Some(keep) = self.settle_one_pending_restore(set, r, &unresolved, &pre, outcome, error) {
                 seen_old.insert(keep.old);
                 retained.push(keep);
             }
@@ -2739,10 +2886,17 @@ impl<B: Backend> Engine<B> {
         pre: &PreSwapSettle,
         budget: &mut StaticPassBudget,
     ) -> StaticUpdateOutcome {
+        let pre_blocked: HashSet<NetCidr> = pre.blocked_adds.iter().copied().collect();
         let reserved_slots = pre.still_pending.len();
+        let rollback_reserved = pre
+            .still_pending
+            .iter()
+            .filter(|r| r.replacements.iter().any(|c| pre_blocked.contains(c)))
+            .count();
         let priority: HashSet<NetCidr> = pre
             .still_pending
             .iter()
+            .filter(|r| !r.replacements.iter().any(|c| pre_blocked.contains(c)))
             .flat_map(|r| r.replacements.iter().copied())
             .collect();
         let ordered = order_initial_static_adds(
@@ -2752,8 +2906,13 @@ impl<B: Backend> Engine<B> {
             spare_slots.saturating_sub(reserved_slots),
             &priority,
         );
-        let (initial_adds, deferred_adds) =
-            split_reserved_non_priority_adds(ordered, &priority, spare_slots, reserved_slots);
+        let (initial_adds, deferred_adds) = split_reserved_non_priority_adds(
+            ordered,
+            &priority,
+            spare_slots,
+            reserved_slots,
+            rollback_reserved,
+        );
         let mut st = self.run_initial_static_adds(set, &initial_adds, pre, budget);
         drop(initial_adds);
         st.refill_adds.extend(deferred_adds);
@@ -2767,12 +2926,15 @@ impl<B: Backend> Engine<B> {
                 del_cidrs,
                 &st.blocked_adds,
             );
-            planner.configure_restore_reservations(&pre.still_pending, &st.blocked_adds);
+            planner.configure_restore_reservations(&pre.still_pending, &st.blocked_set);
             self.run_static_dels_and_refill(&mut planner, &mut st);
             planner.adds.into_iter().flatten().collect()
         };
         let error = if !pending_adds.is_empty() {
-            st.failed.or(st.refill_transport_error).or(st.capacity_error)
+            st.failed
+                .or(st.refill_transport_error)
+                .or(st.capacity_error)
+                .or_else(|| Some("deferred_adds".into()))
         } else {
             st.failed
         };
@@ -2796,6 +2958,7 @@ impl<B: Backend> Engine<B> {
     ) -> StaticSyncState<'a> {
         let mut st = StaticSyncState {
             refill_adds: Vec::new(),
+            blocked_set: pre.blocked_adds.iter().copied().collect(),
             blocked_adds: pre.blocked_adds.clone(),
             definitive_rejected_adds: HashSet::new(),
             restore_attempted_olds: HashSet::new(),
@@ -2837,12 +3000,12 @@ impl<B: Backend> Engine<B> {
                         st.definitive_rejected_adds.insert(cidr);
                     }
                     st.failed.get_or_insert_with(|| e.reason());
-                    st.blocked_adds.push(cidr);
+                    st.push_blocked(cidr);
                 }
                 None => {
                     st.transport_failed = true;
                     st.failed.get_or_insert_with(|| "short_batch".into());
-                    st.blocked_adds.push(cidr);
+                    st.push_blocked(cidr);
                 }
             }
         }
@@ -2965,7 +3128,7 @@ impl<B: Backend> Engine<B> {
             covered.retain(|c| *c != cidr);
         }
         if !covered.is_empty() {
-            planner.add_restore_reservation(&covered, &st.blocked_adds);
+            planner.add_restore_reservation(&covered, &st.blocked_set);
             Self::record_pending_swap_restore(st, old, covered);
         }
     }
@@ -3193,7 +3356,7 @@ impl<B: Backend> Engine<B> {
                 }
                 Some(Err(e)) if !e.is_transport() => {
                     if let Some(cidr) = planner.adds[a] {
-                        st.blocked_adds.push(cidr);
+                        st.push_blocked(cidr);
                         st.definitive_rejected_adds.insert(cidr);
                     }
                     st.failed.get_or_insert_with(|| e.reason());

@@ -4600,3 +4600,171 @@ fn swap_retains_recovery_for_unknown_delete_partial_split_and_priority_refill_co
         "refill must continue after priority batch frees remaining slot when dels_empty"
     );
 }
+
+#[test]
+fn rollback_slot_reservations_protect_rejected_groups_and_report_deferred_adds() {
+    use picket_edge_helper::ipset::IpsetError;
+    use picket_edge_helper::ipset::proto::IPSET_ERR_HASH_FULL;
+
+    // 1. Rollback-only group (definitive rejection + timed-out rollback) must keep its 1 free slot
+    //    reserved against its own remaining sibling replacement.
+    let filler3 = fill_static4(3);
+    let mut g1 = unifi("filter-block-all-reject.rules");
+    let mut r1 = lan();
+    r1.always_reachable = filler3.clone();
+    r1.always_reachable.push("10.71.0.0/24".into());
+    r1.always_reachable.push("10.71.8.1/32".into());
+    r1.always_reachable.push("10.71.8.2/32".into());
+    assert!(g1.apply(&r1).rules_ok);
+    assert_eq!(g1.b.members(sets::STATIC4).len(), STATIC_MAX as usize);
+    // Pass 1: fail the 2 disjoint deletes (`10.71.8.1/32`, `10.71.8.2/32`) with Kernel(1) so the
+    // set stays full at 65,536 while the 1-for-3 swap replaces `10.71.0.0/24` with `10.71.0.1/32`
+    // and leaves `[10.71.0.128/25, 10.71.0.160/28]` pending in `pending_swap_restores`.
+    g1.b.st().del_ctl_faults.push_back((0, IpsetError::Kernel(1)));
+    r1.always_reachable = filler3.clone();
+    r1.always_reachable.push("10.71.0.1/32".into());
+    r1.always_reachable.push("10.71.0.128/25".into());
+    r1.always_reachable.push("10.71.0.160/28".into());
+    assert!(!g1.apply(&r1).rules_ok);
+    assert_eq!(g1.b.members(sets::STATIC4).len(), STATIC_MAX as usize);
+    // Remove `10.71.8.1/32` externally and keep `10.71.8.2/32` in desired (dropping 1 filler) so
+    // Pass 2 starts with `spare_slots == 1` and zero deletions.
+    assert!(
+        g1.b.ipset_del_ctl(&[picket_edge_helper::backend::SetOp {
+            set: sets::STATIC4,
+            elem: net("10.71.8.1/32"),
+            timeout: None,
+        }])[0]
+            .is_ok()
+    );
+    r1.always_reachable = filler3[..filler3.len() - 1].to_vec();
+    r1.always_reachable.push("10.71.8.2/32".into());
+    r1.always_reachable.push("10.71.0.1/32".into());
+    r1.always_reachable.push("10.71.0.128/25".into());
+    r1.always_reachable.push("10.71.0.160/28".into());
+    // Pass 2: `10.71.0.128/25` is definitively rejected (`Kernel(22)`) and rollback of
+    // `10.71.0.0/24` times out; also fail deletion of the dropped filler so spare_slots stays 1.
+    // Sibling `10.71.0.160/28` must NOT steal the 1 reserved free slot!
+    {
+        let mut st = g1.b.st();
+        st.add_ctl_faults.push_back((0, IpsetError::Kernel(22)));
+        st.add_ctl_faults.push_back((0, IpsetError::Timeout));
+        st.del_ctl_faults.push_back((0, IpsetError::Kernel(1)));
+    }
+    assert!(!g1.apply(&r1).rules_ok);
+    let m1: std::collections::HashSet<_> = g1.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
+    assert!(
+        !m1.contains(&net("10.71.0.160/28")),
+        "sibling replacement of a definitively rejected group must not consume its rollback slot"
+    );
+    assert_eq!(m1.len(), STATIC_MAX as usize - 1, "rollback slot must stay free");
+    // Pass 3: `10.71.0.128/25` still rejected, transport recovered -> `10.71.0.0/24` restores!
+    g1.b.st().add_ctl_faults.push_back((0, IpsetError::Kernel(22)));
+    assert!(!g1.e.pass(Mode::Reassert).rules_ok);
+    let m1_after: std::collections::HashSet<_> =
+        g1.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
+    assert!(
+        m1_after.contains(&net("10.71.0.0/24")),
+        "old prefix must restore into its preserved rollback slot once transport recovers"
+    );
+
+    // 2. Priority refill for group A (`[10.72.0.2/32, 10.72.0.3/32]`) must never consume group B's
+    //    reserved rollback slot when 2 disjoint deletions free 2 slots.
+    let filler5 = fill_static4(5);
+    let mut g2 = unifi("filter-block-all-reject.rules");
+    let mut r2 = lan();
+    r2.always_reachable = filler5.clone();
+    r2.always_reachable.push("10.72.0.0/24".into());
+    r2.always_reachable.push("10.72.1.0/24".into());
+    r2.always_reachable.push("10.72.9.1/32".into());
+    r2.always_reachable.push("10.72.9.2/32".into());
+    r2.always_reachable.push("10.72.9.3/32".into());
+    assert!(g2.apply(&r2).rules_ok);
+    assert_eq!(g2.b.members(sets::STATIC4).len(), STATIC_MAX as usize);
+    // Pass 1: fail the 3 disjoint deletes (`10.72.9.1..=3`) with Kernel(1) so the set stays full
+    // at 65,536 while partial swaps replace `10.72.0.0/24` -> `10.72.0.1/32` (leaving 2 hosts
+    // pending) and `10.72.1.0/24` -> `10.72.1.1/32` (leaving `10.72.1.2/32` pending).
+    g2.b.st().del_ctl_faults.push_back((0, IpsetError::Kernel(1)));
+    r2.always_reachable = filler5;
+    r2.always_reachable.push("10.72.0.1/32".into());
+    r2.always_reachable.push("10.72.0.2/32".into());
+    r2.always_reachable.push("10.72.0.3/32".into());
+    r2.always_reachable.push("10.72.1.1/32".into());
+    r2.always_reachable.push("10.72.1.2/32".into());
+    assert!(!g2.apply(&r2).rules_ok);
+    assert_eq!(g2.b.members(sets::STATIC4).len(), STATIC_MAX as usize);
+    // Pass 2: let ONLY 2 of the 3 disjoint deletes succeed (`10.72.9.1/32` & `10.72.9.2/32`; index
+    // 2 `10.72.9.3/32` fails with Kernel(1)). In `pre_settle`: calls 0 & 1 (`10.72.0.2/32`,
+    // `10.72.0.3/32`) hit real `set_full`; call 2 (`10.72.1.2/32`) gets definitive `Kernel(22)`,
+    // and call 3 (immediate rollback of `10.72.1.0/24`) hits real `set_full`. Then 2 disjoint
+    // deletes free 2 slots: group A may consume at most 1 slot, leaving the 2nd slot for
+    // `settle_one_pending_restore` to restore `10.72.1.0/24`!
+    {
+        let mut st = g2.b.st();
+        st.add_ctl_faults.push_back((usize::MAX, IpsetError::Timeout));
+        st.add_ctl_faults.push_back((usize::MAX, IpsetError::Timeout));
+        st.add_ctl_faults.push_back((0, IpsetError::Kernel(22)));
+        st.del_ctl_faults.push_back((2, IpsetError::Kernel(1)));
+    }
+    assert!(!g2.e.pass(Mode::Reassert).rules_ok);
+    let m2: std::collections::HashSet<_> = g2.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
+    assert!(
+        m2.contains(&net("10.72.1.0/24")),
+        "group A priority refill must leave group B's reserved rollback slot so 10.72.1.0/24 restores"
+    );
+    assert!(
+        m2.contains(&net("10.72.0.2/32")) ^ m2.contains(&net("10.72.0.3/32")),
+        "group A should advance by only its own 1 slot"
+    );
+
+    // 3. Deferred ordinary adds with no deletions must never report `rules_ok == true` even when
+    //    `set_full` occurred only in `pre_settle` (e.g. concurrent writer) and `update_static_members`
+    //    itself saw no write error.
+    let filler2 = fill_static4(2);
+    let mut g3 = unifi("filter-block-all-reject.rules");
+    let mut r3 = lan();
+    r3.always_reachable = filler2.clone();
+    r3.always_reachable.push("10.73.0.0/24".into());
+    r3.always_reachable.push("10.73.9.1/32".into());
+    assert!(g3.apply(&r3).rules_ok);
+    // Pass 1: fail disjoint delete of `10.73.9.1/32` so 1-for-2 swap replaces `10.73.0.0/24` with
+    // `10.73.0.1/32` and leaves `10.73.0.2/32` pending in `pending_swap_restores`.
+    g3.b.st().del_ctl_faults.push_back((0, IpsetError::Kernel(1)));
+    r3.always_reachable = filler2.clone();
+    r3.always_reachable.push("10.73.0.1/32".into());
+    r3.always_reachable.push("10.73.0.2/32".into());
+    assert!(!g3.apply(&r3).rules_ok);
+    // Remove `10.73.9.1/32` and 1 filler externally so `have` has 65,534 entries (`del_cidrs` is
+    // empty!) while `want` has `10.73.0.2/32` (retained) + `10.73.8.1/32` (ordinary).
+    assert!(
+        g3.b.ipset_del_ctl(&[
+            picket_edge_helper::backend::SetOp {
+                set: sets::STATIC4,
+                elem: net("10.73.9.1/32"),
+                timeout: None,
+            },
+            picket_edge_helper::backend::SetOp {
+                set: sets::STATIC4,
+                elem: net(filler2.last().unwrap()),
+                timeout: None,
+            },
+        ])
+        .into_iter()
+        .all(|r| r.is_ok())
+    );
+    // Pass 2: inject `set_full` ONLY on `pre_settle`'s recovery add (`10.73.0.2/32`), simulating a
+    // concurrent writer filling the set right after listing; `spare_slots` drops to 0, ordinary add
+    // `10.73.8.1/32` is deferred with zero deletions and zero errors in `update_static_members`.
+    g3.b.st()
+        .add_ctl_faults
+        .push_back((0, IpsetError::Kernel(IPSET_ERR_HASH_FULL)));
+    r3.always_reachable = filler2[..filler2.len() - 1].to_vec();
+    r3.always_reachable.push("10.73.0.1/32".into());
+    r3.always_reachable.push("10.73.0.2/32".into());
+    r3.always_reachable.push("10.73.8.1/32".into());
+    let p3 = g3.apply(&r3);
+    assert!(
+        !p3.rules_ok && p3.pending.iter().any(|p| p.contains("deferred_adds")),
+        "deferred ordinary additions must keep rules_ok false: {p3:?}"
+    );
+}

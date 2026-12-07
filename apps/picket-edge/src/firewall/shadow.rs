@@ -451,6 +451,15 @@ impl Shadow {
         }
     }
 
+    /// A clean, unmutated reconcile dump with no outstanding fast ops verified the kernel holds
+    /// `k`'s desired coverage: settle both any completed-but-unacked tag and confirmation together.
+    pub fn settle_from_verified_dump(&mut self, k: &FwKey) {
+        if let Some(e) = self.map.get_mut(k) {
+            e.ext = 0;
+            e.unconfirmed = false;
+        }
+    }
+
     /// The kernel may lack `k` (its set was recreated, or an `ensure` for it failed).
     pub fn unconfirm(&mut self, k: &FwKey) {
         if let Some(e) = self.map.get_mut(k) {

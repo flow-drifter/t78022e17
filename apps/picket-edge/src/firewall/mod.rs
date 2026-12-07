@@ -3551,12 +3551,9 @@ impl FwClient {
         let new_allow = secs.map(|s| now + s).unwrap_or(0);
         let guard = device.map(owner_of);
         for k in keys {
-            if secs.is_none() {
-                self.note_unseeded_revocation(k.set);
-            }
             let Some(e) = sh.get(k).copied() else {
-                // A re-time for a key absent from an unseeded shadow map must prevent a delayed
-                // dump from adopting a stale longer kernel TTL.
+                // A re-time or revoke for a key absent from an unseeded shadow map must prevent a
+                // delayed dump from adopting a stale longer kernel TTL.
                 self.note_unseeded_revocation(k.set);
                 continue;
             };
@@ -3569,6 +3566,9 @@ impl FwClient {
                 if e.allow_owner != Some(owner) || moved {
                     continue;
                 }
+            }
+            if secs.is_none() {
+                self.note_unseeded_revocation(k.set);
             }
             let old = e.exp();
             let new = e.dns_exp.max(new_allow);
@@ -3616,12 +3616,43 @@ impl FwClient {
         }
     }
 
+    /// True when at least one set whose allow replay was deferred while `SEED_UNSEEDED` has
+    /// transitioned out of `SEED_UNSEEDED` and needs a policy-checked replay.
+    pub fn has_ready_deferred_replay(&self) -> bool {
+        SetId::ALL
+            .iter()
+            .any(|&s| self.set_seed_state(s) != SEED_UNSEEDED && self.replay_deferred[s.index()].load(SeqCst))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_empty_for_test(&self, set: SetId) -> bool {
+        let dump = SetDump {
+            incarnation: Some(1),
+            entries: Vec::new(),
+        };
+        self.seed_entries(set, &dump, self.repairs(set))
+    }
+
     /// Replays stored allows and requests reconciliation. Returns false if replay must wait for readiness.
     pub fn replay(&self) -> bool {
         // Claim this request only once the worker can run it synchronously. A request arriving
         // during replay stays pending for another pass, even if this pass succeeds.
         self.replay_due.store(false, std::sync::atomic::Ordering::SeqCst);
-        if !self.replay_allows() {
+        let mut claimed_deferred = [false; 4];
+        let mut any_deferred = false;
+        for s in SetId::ALL {
+            if self.set_seed_state(s) != SEED_UNSEEDED && self.replay_deferred[s.index()].swap(false, SeqCst)
+            {
+                claimed_deferred[s.index()] = true;
+                any_deferred = true;
+            }
+        }
+        if !self.replay_allows_inner(any_deferred) {
+            for s in SetId::ALL {
+                if claimed_deferred[s.index()] {
+                    self.replay_deferred[s.index()].store(true, SeqCst);
+                }
+            }
             self.request_replay();
             return false;
         }
@@ -4551,7 +4582,31 @@ impl FwClient {
         };
         let now = now_ms / 1000;
         let k_exp = now.saturating_add(rem_s);
-        k_exp.saturating_add(RECONCILE_SLACK) >= exp && k_exp <= exp.saturating_add(RECONCILE_SLACK)
+        // Never use downward RECONCILE_SLACK to confirm a longer shadow lifetime: confirmation
+        // requires the kernel row to cover at least the full shadow deadline `exp`.
+        k_exp >= exp && k_exp <= exp.saturating_add(RECONCILE_SLACK)
+    }
+
+    fn kernel_short_within_slack(
+        kernel: &HashMap<FwKey, KernelExpiry>,
+        k: &FwKey,
+        exp: u64,
+        now_ms: u64,
+        d: &Diff,
+    ) -> bool {
+        if d.short.contains(k) || d.deletes.contains(k) || d.shortenings.iter().any(|(sk, _)| sk == k) {
+            return false;
+        }
+        match kernel.get(k) {
+            Some(&KernelExpiry::FiniteMs(exp_ms)) => {
+                let now = now_ms / 1000;
+                let k_exp =
+                    KernelExpiry::remaining_s(exp_ms, now_ms).map_or(0, |rem_s| now.saturating_add(rem_s));
+                k_exp < exp
+            }
+            None => true,
+            Some(KernelExpiry::Permanent) => false,
+        }
     }
 
     fn prune_one_deferred_replay_set(
@@ -4559,7 +4614,7 @@ impl FwClient {
         s: SetId,
         sh: &mut Shadow,
         dumps: &ReconcileDumps,
-        d: &Diff,
+        d: &mut Diff,
         now_ms: u64,
     ) -> bool {
         let mut set = self.deferred_replay_pending[s.index()]
@@ -4569,7 +4624,12 @@ impl FwClient {
             return false;
         }
         let now = now_ms / 1000;
-        let clean_kernel: Option<HashMap<FwKey, KernelExpiry>> = (!d.skipped_incomplete[s.index()])
+        // `!d.skipped_incomplete[s] && pending_fast_count(s) == 0` guarantees zero outstanding fast
+        // or bulk operations before, during, or after the dump and zero intervening shadow writes.
+        // Any remaining non-zero `Entry::ext` on a confirmed key is therefore a completed-but-
+        // unacked tag (e.g., lost ACK on disconnect) and settles together with confirmation.
+        let clean_kernel: Option<HashMap<FwKey, KernelExpiry>> = (!d.skipped_incomplete[s.index()]
+            && self.pending_fast_count(s) == 0)
             .then(|| {
                 dumps
                     .kernel
@@ -4579,6 +4639,7 @@ impl FwClient {
             })
             .flatten();
         let mut confirmed = Vec::new();
+        let mut refill_short = Vec::new();
         set.retain(|k| {
             let Some(e) = sh.live(k, now).copied() else {
                 return false;
@@ -4586,18 +4647,22 @@ impl FwClient {
             if !e.unconfirmed {
                 return false;
             }
-            if e.ext == 0
-                && clean_kernel
-                    .as_ref()
-                    .is_some_and(|km| Self::kernel_confirms_deferred_key(km, k, e.exp(), now_ms, d))
-            {
-                confirmed.push(*k);
-                return false;
+            if let Some(km) = clean_kernel.as_ref() {
+                if Self::kernel_confirms_deferred_key(km, k, e.exp(), now_ms, d) {
+                    confirmed.push(*k);
+                    return false;
+                }
+                if Self::kernel_short_within_slack(km, k, e.exp(), now_ms, d) {
+                    refill_short.push(*k);
+                }
             }
             true
         });
         for k in confirmed {
-            sh.confirm(&k);
+            sh.settle_from_verified_dump(&k);
+        }
+        for k in refill_short {
+            d.short.push(k);
         }
         !set.is_empty()
     }
@@ -4606,7 +4671,7 @@ impl FwClient {
         &self,
         sh: &mut Shadow,
         dumps: &ReconcileDumps,
-        d: &Diff,
+        d: &mut Diff,
         now_ms: u64,
         retry: &mut Vec<SetId>,
     ) {
@@ -4617,25 +4682,12 @@ impl FwClient {
         }
     }
 
-    /// Replays allows that were deferred while their set was `SEED_UNSEEDED` (or at the
-    /// provenance cap) once the set leaves `SEED_UNSEEDED`. Must only be called with `shadow` and
-    /// `inflight` locks released.
+    /// Requests a policy-checked replay through [`crate::bypass::Bypass::run_rechecks`] once any
+    /// set with deferred allows leaves `SEED_UNSEEDED`. Never submits `Ensure` directly from the
+    /// firewall control task so active policy changes (e.g., disabling IP allows) are enforced
+    /// before any deferred allow is installed.
     fn flush_deferred_replays(&self) {
-        let mut flushed = [false; 4];
-        let mut any = false;
-        for s in SetId::ALL {
-            if self.set_seed_state(s) != SEED_UNSEEDED && self.replay_deferred[s.index()].swap(false, SeqCst)
-            {
-                flushed[s.index()] = true;
-                any = true;
-            }
-        }
-        if any && !self.replay_allows_inner(true) {
-            for s in SetId::ALL {
-                if flushed[s.index()] {
-                    self.replay_deferred[s.index()].store(true, SeqCst);
-                }
-            }
+        if self.has_ready_deferred_replay() {
             self.request_replay();
         }
     }
@@ -5247,7 +5299,7 @@ impl FwClient {
             // Recreation and shadow-path producers update generation and incarnations under this
             // lock; publish readiness under the same guard and re-check at commit time.
             let (verify, mut deferred) = self.settle_revoked_sets(&dumps.awaiting_clean, &gen_before, &d);
-            self.prune_deferred_replay_pending(&mut sh, &dumps, &d, now_ms, &mut deferred);
+            self.prune_deferred_replay_pending(&mut sh, &dumps, &mut d, now_ms, &mut deferred);
             (d, stale_sets, (verify, deferred))
         };
         self.flush_deferred_replays();
@@ -13583,6 +13635,16 @@ mod tests {
         };
         assert!(c.seed_entries(SetId::P4, &dump, c.repairs(SetId::P4)));
         assert_eq!(c.set_seed_state(SetId::P4), SEED_READY);
+        // `seed_entries` / `flush_deferred_replays` must request a policy-checked replay through
+        // `Bypass::run_rechecks` rather than submitting `Ensure` directly from the control task.
+        assert!(c.replay_due.load(SeqCst));
+        assert!(c.has_ready_deferred_replay());
+        assert_eq!(
+            c.pending_fast_count(SetId::P4),
+            0,
+            "control task must wait for Bypass policy-checked replay before enqueueing Ensure"
+        );
+        assert!(c.replay());
         assert!(c.live_exp(&k_dns).is_some());
         {
             let sh = c.shadow();
@@ -13654,6 +13716,8 @@ mod tests {
         c_tick.note_deferred_replay_waiting(k_tick);
         c_tick.note_deferred_replay_waiting(k_tick_dns);
         c_tick.flush_deferred_replays();
+        assert!(c_tick.replay_due.load(SeqCst));
+        assert!(c_tick.replay());
         {
             let mut rx = c_tick.fast_rx.lock().unwrap();
             let rx = rx.as_mut().unwrap();
@@ -13783,8 +13847,8 @@ mod tests {
 
         // 1. Stale/incomplete dump (skipped_incomplete[P4] == true) keeps k_ok pending and retries P4.
         let now_ms = c.now_ms();
-        let dumps_ok = ReconcileDumps {
-            kernel: vec![(SetId::P4, vec![(k_ok, KernelExpiry::FiniteMs(now_ms + 119_000))])],
+        let dumps_exact = ReconcileDumps {
+            kernel: vec![(SetId::P4, vec![(k_ok, KernelExpiry::FiniteMs(now_ms + 120_000))])],
             ..ReconcileDumps::default()
         };
         let mut d_stale = Diff::default();
@@ -13792,35 +13856,65 @@ mod tests {
         let mut retry_stale = Vec::new();
         {
             let mut sh = c.shadow();
-            c.prune_deferred_replay_pending(&mut sh, &dumps_ok, &d_stale, now_ms, &mut retry_stale);
+            c.prune_deferred_replay_pending(&mut sh, &dumps_exact, &mut d_stale, now_ms, &mut retry_stale);
             assert!(sh.live(&k_ok, now).unwrap().unconfirmed);
         }
         assert_eq!(retry_stale, vec![SetId::P4]);
 
-        // 2. Clean dump where k_ok is missing keeps k_ok pending and retries P4.
+        // 2. Clean dump where k_ok is missing keeps k_ok pending, schedules refill, and retries P4.
         let dumps_missing = ReconcileDumps {
             kernel: vec![(SetId::P4, Vec::new())],
             ..ReconcileDumps::default()
         };
+        let mut d_missing = Diff::default();
         let mut retry_missing = Vec::new();
         {
             let mut sh = c.shadow();
             c.prune_deferred_replay_pending(
                 &mut sh,
                 &dumps_missing,
-                &Diff::default(),
+                &mut d_missing,
                 now_ms,
                 &mut retry_missing,
             );
             assert!(sh.live(&k_ok, now).unwrap().unconfirmed);
         }
         assert_eq!(retry_missing, vec![SetId::P4]);
+        assert!(d_missing.short.contains(&k_ok));
 
-        // 3. Fresh, clean, unmutated dump verifying k_ok's lifetime confirms k_ok and clears retry.
+        // 2b. Clean dump where k_ok is shorter than the shadow deadline (115 s vs 120 s, within
+        //     RECONCILE_SLACK) MUST NOT confirm k_ok; it keeps k_ok unconfirmed, schedules refill
+        //     in `d.short`, and keeps retrying P4.
+        let dumps_short = ReconcileDumps {
+            kernel: vec![(SetId::P4, vec![(k_ok, KernelExpiry::FiniteMs(now_ms + 115_000))])],
+            ..ReconcileDumps::default()
+        };
+        let mut d_short = Diff::default();
+        let mut retry_short = Vec::new();
+        {
+            let mut sh = c.shadow();
+            c.prune_deferred_replay_pending(&mut sh, &dumps_short, &mut d_short, now_ms, &mut retry_short);
+            assert!(
+                sh.live(&k_ok, now).unwrap().unconfirmed,
+                "drift slack must never confirm a shorter kernel lifetime"
+            );
+        }
+        assert_eq!(retry_short, vec![SetId::P4]);
+        assert!(
+            d_short.short.contains(&k_ok),
+            "shorter kernel row within RECONCILE_SLACK must stay on the refill schedule"
+        );
+        assert_eq!(
+            d_short.missing, 0,
+            "5 s drift reporting tolerance stays unchanged"
+        );
+
+        // 3. Fresh, clean, unmutated dump covering the full shadow lifetime confirms k_ok and stops retries.
+        let mut d_clean = Diff::default();
         let mut retry_clean = Vec::new();
         {
             let mut sh = c.shadow();
-            c.prune_deferred_replay_pending(&mut sh, &dumps_ok, &Diff::default(), now_ms, &mut retry_clean);
+            c.prune_deferred_replay_pending(&mut sh, &dumps_exact, &mut d_clean, now_ms, &mut retry_clean);
             assert!(
                 !sh.live(&k_ok, now).unwrap().unconfirmed,
                 "clean verified dump must confirm unconfirmed deferred replay key"
@@ -13830,11 +13924,144 @@ mod tests {
             retry_clean.is_empty(),
             "settled deferred replay must stop retrying P4: {retry_clean:?}"
         );
+        assert!(d_clean.short.is_empty());
         assert!(
             c.deferred_replay_pending[SetId::P4.index()]
                 .lock()
                 .unwrap()
                 .is_empty()
+        );
+
+        // 4. Admitted deferred replay (`e.ext != 0`) whose ACK is lost on disconnect (`Unreachable`)
+        //    must NOT settle while a fast op is still outstanding (`pending_fast_count > 0`), and
+        //    MUST settle BOTH `e.ext == 0` and `e.unconfirmed == false` once `pending_fast_count == 0`
+        //    and a clean exact-match dump verifies kernel coverage.
+        let k_lost = pkey("192.168.1.210", "4.4.21.2");
+        let mut op = FwClient::op(OpKind::Ensure, k_lost, 120, None);
+        op.abs_exp = Some(now + 120);
+        op.deferred_replay = true;
+        {
+            let mut sh = c.shadow();
+            sh.upsert(k_lost, 0, Some(now + 120), owner_of("192.168.1.210"), now);
+            sh.unconfirm(&k_lost);
+            op.tag = sh.tag(&k_lost);
+        }
+        assert_ne!(op.tag, 0);
+        op.pending = Some(c.track_fast_op(k_lost));
+        c.note_deferred_replay_pending(k_lost);
+
+        let dumps_lost = ReconcileDumps {
+            kernel: vec![(
+                SetId::P4,
+                vec![(k_lost, KernelExpiry::FiniteMs(now_ms + 120_000))],
+            )],
+            ..ReconcileDumps::default()
+        };
+        // While the fast op is still in flight, even `Diff::default()` must not clear `ext`.
+        let mut retry_inflight = Vec::new();
+        {
+            let mut sh = c.shadow();
+            c.prune_deferred_replay_pending(
+                &mut sh,
+                &dumps_lost,
+                &mut Diff::default(),
+                now_ms,
+                &mut retry_inflight,
+            );
+            let e = sh.live(&k_lost, now).unwrap();
+            assert_ne!(e.ext, 0);
+            assert!(e.unconfirmed);
+        }
+        assert_eq!(retry_inflight, vec![SetId::P4]);
+
+        // Drop the ACK via `OpResult::Unreachable` (op completes so `pending_fast_count == 0`,
+        // while `e.ext` stays non-zero and `k_lost` remains in `deferred_replay_pending`).
+        c.complete(op, &OpResult::Unreachable);
+        assert_eq!(c.pending_fast_count(SetId::P4), 0);
+        {
+            let sh = c.shadow();
+            let e = sh.live(&k_lost, now).unwrap();
+            assert_ne!(e.ext, 0, "Unreachable leaves unsettled tag in shadow");
+            assert!(e.unconfirmed);
+        }
+        // Now a clean exact-match dump must settle both `e.ext == 0` and `unconfirmed == false`
+        // and stop retrying P4!
+        let mut d_lost = Diff::default();
+        let mut retry_lost = Vec::new();
+        {
+            let mut sh = c.shadow();
+            c.prune_deferred_replay_pending(&mut sh, &dumps_lost, &mut d_lost, now_ms, &mut retry_lost);
+            let e = sh.live(&k_lost, now).unwrap();
+            assert_eq!(e.ext, 0, "clean verified dump must settle lost-ACK tag");
+            assert!(!e.unconfirmed, "clean verified dump must confirm lost-ACK replay");
+        }
+        assert!(
+            retry_lost.is_empty(),
+            "settled lost-ACK replay must stop retrying P4"
+        );
+        assert!(
+            c.deferred_replay_pending[SetId::P4.index()]
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_owner_revoke_on_unseeded_set_keeps_adoption_enabled() {
+        let f = fake(Duration::ZERO);
+        let (c, _ctl) = client_t(&f.path, |t| {
+            t.seed_wait = Duration::from_secs(2);
+            t.reconnect = (Duration::from_millis(40), Duration::from_millis(80));
+        });
+        c.view.store(Arc::new(View::of(&cfg(1000))));
+        assert_eq!(c.set_seed_state(SetId::P4), SEED_UNSEEDED);
+
+        let k_shared = pkey("192.168.1.220", "198.19.9.1");
+        let k_dns = pkey("192.168.1.221", "8.8.4.4");
+        let k_absent = pkey("192.168.1.222", "198.19.9.2");
+        let now = c.now_s();
+        {
+            let mut sh = c.shadow();
+            sh.upsert(k_shared, 0, Some(now + 120), owner_of("device-b"), now);
+            sh.confirm(&k_shared);
+        }
+
+        // Revoking device A's stale record for a key owned by device B must be ignored BEFORE
+        // marking P4 `SEED_REVOKED_UNSEEDED`.
+        c.revoke_allow("device-a", &[k_shared]);
+        assert_eq!(
+            c.set_seed_state(SetId::P4),
+            SEED_UNSEEDED,
+            "rejected stale-owner revoke must not disable adoption for the whole set"
+        );
+        assert!(c.live_exp(&k_shared).is_some());
+
+        // When P4's dump arrives, unrelated cached DNS rows are still adopted cleanly.
+        let now_ms = c.now_ms();
+        let dump = SetDump {
+            incarnation: Some(1),
+            entries: vec![(k_dns, KernelExpiry::FiniteMs(now_ms + 180_000))],
+        };
+        assert!(c.seed_entries(SetId::P4, &dump, c.repairs(SetId::P4)));
+        assert_eq!(c.set_seed_state(SetId::P4), SEED_READY);
+        assert!(
+            c.live_exp(&k_dns).is_some(),
+            "unrelated cached DNS row must still be adopted when stale-owner revoke was rejected"
+        );
+
+        // Conversely, revoking an ABSENT key on an unseeded set has no shadow owner to verify and
+        // still marks the set `SEED_REVOKED_UNSEEDED`.
+        let (c2, _ctl2) = client_t(&f.path, |t| {
+            t.seed_wait = Duration::from_secs(2);
+            t.reconnect = (Duration::from_millis(40), Duration::from_millis(80));
+        });
+        assert_eq!(c2.set_seed_state(SetId::P4), SEED_UNSEEDED);
+        c2.revoke_allow("device-a", &[k_absent]);
+        assert_eq!(
+            c2.set_seed_state(SetId::P4),
+            SEED_REVOKED_UNSEEDED,
+            "absent-key revoke on an unseeded set must still prevent stale adoption"
         );
     }
 

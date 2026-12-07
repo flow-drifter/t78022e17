@@ -2590,10 +2590,10 @@ impl Bypass {
         mut changes: Vec<(StoredAllow, Option<AllowAction>)>,
         mut granted: DeviceKeys,
         provisional: Vec<ProvisionalExpansion>,
-    ) {
+    ) -> bool {
         self.revalidate_provisional_expansions(edge, &mut revoke, &mut changes, &mut granted, provisional);
         if revoke.is_empty() && changes.is_empty() {
-            return;
+            return true;
         }
         // An address that moved while grants were awaited isn't listed again (the firewall took
         // it off the stored allow as it moved), and a key just granted to it goes again, so its
@@ -2638,7 +2638,7 @@ impl Bypass {
             tracing::warn!("re-checking temporary allows: {e}");
             // Nothing recorded: the new addresses' entries go again.
             revoke_each(edge, &granted);
-            return;
+            return false;
         }
         drop_moved_after_write(edge, changes.iter_mut().map(|(a, _)| a));
         for a in &revoke {
@@ -2652,6 +2652,7 @@ impl Bypass {
                 retime_to(edge, &a.device, &allow_keys(a), a.expires_at, now_retime);
             }
         }
+        true
     }
 
     /// Evaluates one allow during `recheck_with_source_hook`; returns `false` when the scan must
@@ -2752,23 +2753,35 @@ impl Bypass {
         scope: Scope<'_>,
         on_before_source_grant: impl Fn(&str, IpAddr),
     ) {
+        // Take `ops` FIRST so clock sync and active policy are read once this re-check has its
+        // turn rather than reused from before queuing behind an earlier change or helper ack wait.
+        let _g = self.ops.lock().await;
+        let _ = self.recheck_locked(edge, scope, on_before_source_grant).await;
+    }
+
+    /// Runs a policy re-check while the caller already holds `self.ops`. Returns `true` iff the
+    /// scan completed cleanly against a synced clock and active DNS policy and committed any
+    /// required revocations/shortenings.
+    async fn recheck_locked(
+        &self,
+        edge: &Edge,
+        scope: Scope<'_>,
+        on_before_source_grant: impl Fn(&str, IpAddr),
+    ) -> bool {
         let only = match scope {
             Scope::Device(d) => Some(d),
             Scope::All | Scope::CatchUp => None,
         };
-        // Take `ops` FIRST so clock sync and active policy are read once this re-check has its
-        // turn rather than reused from before queuing behind an earlier change or helper ack wait.
-        let _g = self.ops.lock().await;
         // README §2 Clocks: expiries are wall-clock times. Remembered, so the task that follows
         // the clock runs a full re-check once it syncs.
         if !self.ensure_clock_synced_or_mark_skipped(edge) {
-            return;
+            return false;
         }
         if edge.active().dns.is_none() {
             if scope != Scope::All {
                 self.record_deferred_expansion(edge);
             }
-            return;
+            return false;
         }
         if scope == Scope::CatchUp {
             // A full catch-up visits every active allow at the current helper epoch; clear any
@@ -2794,10 +2807,12 @@ impl Bypass {
             *self.deferred_timeout_retry() = None;
         }
         if acc.revoke.is_empty() && acc.changes.is_empty() {
-            return;
+            return completed_full_scan;
         }
-        self.commit_recheck_changes(edge, acc.revoke, acc.changes, acc.granted, acc.provisional)
+        let committed = self
+            .commit_recheck_changes(edge, acc.revoke, acc.changes, acc.granted, acc.provisional)
             .await;
+        completed_full_scan && committed
     }
 
     fn take_skipped_or_ready(&self, edge: &Edge) -> bool {
@@ -2867,6 +2882,12 @@ impl Bypass {
             || self.startup_catch_up.load(Ordering::SeqCst)
             || self.skipped.load(Ordering::SeqCst)
         {
+            return false;
+        }
+        // When a previously unseeded set just transitioned out of `SEED_UNSEEDED` with a deferred
+        // replay pending, re-check stored allows against the current active policy under `self.ops`
+        // before submitting any `Ensure` so allows disallowed by policy are revoked first.
+        if edge.fw.has_ready_deferred_replay() && !self.recheck_locked(edge, Scope::All, |_, _| {}).await {
             return false;
         }
         if !edge.fw.replay() {
@@ -8503,5 +8524,119 @@ pub(crate) mod tests {
         req2.await
             .unwrap()
             .expect("true shortening of confirmed live same-owner temporary allow must stay permitted");
+    }
+
+    #[tokio::test]
+    async fn deferred_replay_runs_policy_recheck_before_submitting_ensure() {
+        use crate::edge::ActiveState;
+        use crate::firewall::shadow::SetId;
+
+        let mac_disabled = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:88").unwrap();
+        let dev_disabled = "aa:bb:cc:dd:ee:88";
+        let src_disabled: IpAddr = "192.168.1.88".parse().unwrap();
+        let dst_disabled: IpAddr = "93.184.216.189".parse().unwrap();
+
+        let mac_allowed = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:89").unwrap();
+        let dev_allowed = "aa:bb:cc:dd:ee:89";
+        let src_allowed: IpAddr = "192.168.1.89".parse().unwrap();
+        let dst_allowed: IpAddr = "93.184.216.190".parse().unwrap();
+
+        let mut cfg = test_bypass_cfg(true, true);
+        let allowed_prof = cfg.profiles.get("lan").unwrap().clone();
+        cfg.profiles.insert("kept".into(), allowed_prof);
+        cfg.clients.push(picket_api::edge_config::Client {
+            name: "disabled-dev".into(),
+            macs: vec![dev_disabled.into()],
+            source_ips: Vec::new(),
+            profile: Some("lan".into()),
+            tags: Vec::new(),
+        });
+        cfg.clients.push(picket_api::edge_config::Client {
+            name: "kept-dev".into(),
+            macs: vec![dev_allowed.into()],
+            source_ips: Vec::new(),
+            profile: Some("kept".into()),
+            tags: Vec::new(),
+        });
+        let (_dir, edge, bypass, _rt_on) = build_offline_test_edge(&cfg);
+        let mut backend = edge
+            .fw
+            .enable_manual_backend_for_test(&cfg)
+            .expect("manual backend available");
+        edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+        edge.neighbours
+            .replace(&[(src_disabled, mac_disabled), (src_allowed, mac_allowed)]);
+        // Clear startup catch-up so the test isolates deferred replay recovery.
+        bypass.startup_catch_up.store(false, Ordering::SeqCst);
+
+        let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+        edge.allows
+            .upsert(test_ip_allow(
+                "a-disabled",
+                dev_disabled,
+                src_disabled,
+                dst_disabled,
+                now,
+                1800,
+            ))
+            .unwrap();
+        edge.allows
+            .upsert(test_ip_allow(
+                "a-allowed",
+                dev_allowed,
+                src_allowed,
+                dst_allowed,
+                now,
+                1800,
+            ))
+            .unwrap();
+
+        // While P4 is still SEED_UNSEEDED, startup replay defers both P4 allows without sending Ensure.
+        assert!(bypass.replay_in_turn(&edge).await);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), backend.recv())
+                .await
+                .is_err(),
+            "unseeded P4 must defer replay without submitting Ensure"
+        );
+
+        // Now active policy disables IP temporary allows for `lan` (`dev_disabled`) while keeping
+        // them enabled for `kept` (`dev_allowed`), BEFORE `recheck_all` removes `a-disabled`.
+        let mut updated = cfg.clone();
+        updated.profiles.get_mut("lan").unwrap().temporary_allows.ips = false;
+        let rt_updated = Arc::new(DnsRuntime::build(Arc::new(updated)).unwrap());
+        edge.active.store(Arc::new(ActiveState {
+            dns: Some(rt_updated),
+            ..Default::default()
+        }));
+
+        // Start `run_rechecks` so `seed_entries` -> `flush_deferred_replays` -> `request_replay`
+        // wakes `Bypass::run_rechecks` -> `replay_in_turn`.
+        let task = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
+        assert!(edge.fw.seed_empty_for_test(SetId::P4));
+
+        // Only `dev_allowed`'s allow must be submitted as Ensure; `dev_disabled` must be revoked
+        // by policy recheck without ever receiving an Ensure!
+        let op = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+            .await
+            .expect("permitted allow replays after P4 seeds")
+            .unwrap();
+        assert!(op.is_ensure() && op.key() == v4_pair_key(src_allowed, dst_allowed));
+        op.ack_ok();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), backend.recv())
+                .await
+                .is_err(),
+            "policy-disabled allow must never receive Ensure when deferred replay flushes"
+        );
+        assert!(
+            edge.allows.list().iter().all(|a| a.allow_id != "a-disabled"),
+            "policy-disabled allow must be removed from storage during deferred replay recheck"
+        );
+        assert!(
+            edge.allows.list().iter().any(|a| a.allow_id == "a-allowed"),
+            "still-permitted allow must remain stored and active"
+        );
+        task.abort();
     }
 }
