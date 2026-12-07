@@ -1959,6 +1959,12 @@ impl FwClient {
         }
         sh.upsert_dns(k, r.desired, e.owner, r.dns_owner, a.now);
         if r.desired > e.exp() {
+            if !matches!(a.confirm, Confirm::Off) && !e.unconfirmed && e.ext == 0 {
+                a.confirmed
+                    .entry(k)
+                    .and_modify(|x| *x = (*x).max(e.exp()))
+                    .or_insert(e.exp());
+            }
             q.ensure(sh, k, r.desired, a.now);
         }
         true
@@ -2028,12 +2034,6 @@ impl FwClient {
                         || e.held(a.until(ttl))
                         || !a.requires(self, ip)) =>
             {
-                if e.held(a.until(ttl)) {
-                    a.confirmed
-                        .entry(k)
-                        .and_modify(|x| *x = (*x).max(e.exp()))
-                        .or_insert(e.exp());
-                }
                 let refresh = Refresh {
                     desired,
                     hyst,
@@ -2232,6 +2232,41 @@ impl FwClient {
         }
     }
 
+    /// Records already-held confirmed expiries for `req` before releasing the shadow lock when
+    /// this answer has sibling keys to wait on, so a concurrent background refresh cannot mask a
+    /// key's confirmed expiry during [`Self::recheck_confirmed_coverage`] without allocating on
+    /// the zero-wait held-key fast path.
+    fn snapshot_confirmed_if_waiting(
+        &self,
+        sh: &Shadow,
+        inf: &Flights,
+        a: &mut Answer<'_>,
+        req: &FwRequest<'_>,
+    ) {
+        if a.waits.is_empty() || matches!(a.confirm, Confirm::Off) {
+            return;
+        }
+        let now = self.now_s();
+        for addr in req.addrs {
+            let ip = addr.ip.to_canonical();
+            if picket_api::is_unspecified(ip) || ip.is_multicast() {
+                continue;
+            }
+            for k in self.keys(req, ip) {
+                if let Some(e) = sh.live(&k, now)
+                    && !inf.contains_key(&k)
+                    && !e.unconfirmed
+                    && e.ext == 0
+                {
+                    a.confirmed
+                        .entry(k)
+                        .and_modify(|x| *x = (*x).max(e.exp()))
+                        .or_insert(e.exp());
+                }
+            }
+        }
+    }
+
     /// Verifies after waiting on flights that every required key of `req` still holds confirmed
     /// kernel coverage through `now + client_ttl + 1` at response time. Catches both earlier keys
     /// that acked before a delayed sibling key and keys accepted on the covered-entry fast path
@@ -2317,6 +2352,7 @@ impl FwClient {
                     sh.grant(m, SetId::pair(ip.is_ipv4()), ip, desired);
                 }
             }
+            self.snapshot_confirmed_if_waiting(&sh, &inf, &mut a, req);
         }
         if !a.waits.is_empty() {
             let wait = Duration::from_millis(u64::from(self.view.load().ack_wait()));
@@ -2336,6 +2372,7 @@ impl FwClient {
                     for (k, ip, ttl) in again {
                         self.key_step(&mut sh, &mut inf, &mut q, &mut a, k, ip, ttl);
                     }
+                    self.snapshot_confirmed_if_waiting(&sh, &inf, &mut a, req);
                 }
                 self.await_flights(&mut a, deadline, None).await;
                 self.recheck_confirmed_coverage(&mut a, req, None);
