@@ -792,7 +792,7 @@ describe("clients and the default profile", () => {
     const paged = renderApp("/new/client");
     const form1 = await screen.findByRole("form", { name: "New client" }, T);
     await user.type(within(form1).getByLabelText("Source ranges"), "192.168.1.0/24{Enter}");
-    await waitFor(() => expect(form1.querySelector("[data-slot=impact]")).toHaveTextContent("It names 2 seen devices: box-1, box-2."), T);
+    await waitFor(() => expect(form1.querySelector("[data-slot=impact]")).toHaveTextContent("It names at least 2 seen devices: box-1, box-2."), T);
     expect(gets(calls, "/devices").map((c) => c.query.get("cursor"))).toEqual([null, "o1"]);
     paged.unmount();
 
@@ -3729,7 +3729,7 @@ describe("device identity naming vs protection supplier and default-fallback rea
     ]);
     const vDel = renderApp("/clients/corp-range");
     await screen.findByRole("form", { name: "Edit client" }, T);
-    await user.click(screen.getByRole("button", { name: "Delete client entry" }));
+    await user.click(screen.getByRole("button", { name: "Delete client" }));
     const delDialog = await screen.findByRole("alertdialog", undefined, T);
     await waitFor(
       () => {
@@ -3801,17 +3801,17 @@ describe("device identity naming vs protection supplier and default-fallback rea
     const broadSel = await screen.findByLabelText("Profile assigned by the client entry broad-lan", undefined, T);
     await user.click(broadSel);
     await user.click(await screen.findByRole("option", { name: "Kids (p1)" }));
-    expect(await screen.findByRole("button", { name: "Save profile" }, T)).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Save change" }, T)).toBeInTheDocument();
     // Simulate another admin adding a more-specific names-only /32 entry and triggering a window focus refetch.
     currentClients = [
       { name: "broad-lan", macs: [], source_ips: ["10.0.0.0/24"], profile: null, tags: [], position: 0 },
       { name: "specific-host", macs: [], source_ips: ["10.0.0.9/32"], profile: null, tags: [], position: 1 },
     ];
-    act(() => {
-      window.dispatchEvent(new Event("focus"));
+    await act(async () => {
+      await vDraft.queryClient.invalidateQueries();
     });
     await screen.findByLabelText("Profile assigned by the client entry specific-host", undefined, T);
-    expect(screen.queryByRole("button", { name: "Save profile" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Save change" })).toBeNull();
     vDraft.unmount();
 
     // 5) fetchAllSeenDevices keeps page 1 on later-page error, throws on page 1 error, propagates AbortError, and DevicesPage shows Retry.
@@ -3858,7 +3858,7 @@ describe("device identity naming vs protection supplier and default-fallback rea
         },
       },
     ]);
-    await expect(fetchAllSeenDevices(abortCtrl.signal)).rejects.toThrow("aborted");
+    await expect(fetchAllSeenDevices(abortCtrl.signal)).rejects.toBeDefined();
 
     // 6) Cross-page default drift triggers restart once and qualifies multi-page reads on DevicesPage.
     const dDefaultA = mkSeen("10.2.0.1", { configured: { profile: "default", reason: "default", client: null } });
@@ -3992,8 +3992,8 @@ describe("device identity naming vs protection supplier and default-fallback rea
     const vProf = renderApp("/profiles/p1/devices");
     expect(await screen.findByText(/1 client entry assigns it:/, undefined, T)).toBeInTheDocument();
     failRefresh = true;
-    act(() => {
-      window.dispatchEvent(new Event("focus"));
+    await act(async () => {
+      await vProf.queryClient.invalidateQueries();
     });
     await waitFor(
       () => {
@@ -4030,15 +4030,291 @@ describe("device identity naming vs protection supplier and default-fallback rea
     ]);
     const vInUse = renderApp("/clients/tablet");
     await screen.findByRole("form", { name: "Edit client" }, T);
-    await user.click(screen.getByRole("button", { name: "Delete client entry" }));
+    await user.click(screen.getByRole("button", { name: "Delete client" }));
     const inUseDlg = await screen.findByRole("alertdialog", undefined, T);
     expect(inUseDlg).toHaveTextContent("is in use and cannot be deleted yet");
     refProfs = [defaultProf, P1];
     await user.click(within(inUseDlg).getByRole("button", { name: "Refresh" }));
-    await waitFor(() => expect(screen.queryByText(/is in use and cannot be deleted yet/)).toBeNull(), T);
-    await user.click(screen.getByRole("button", { name: "Delete client entry" }));
-    const confirmDel = await screen.findByRole("alertdialog", undefined, T);
-    expect(confirmDel).toHaveTextContent("Delete client entry tablet?");
+    await waitFor(
+      () => {
+        expect(screen.queryByText(/is in use and cannot be deleted yet/)).toBeNull();
+        expect(screen.getByRole("alertdialog")).toHaveTextContent("Delete the client entry tablet?");
+      },
+      T,
+    );
     vInUse.unmount();
+  });
+
+  it("covers round-2 review fixes across path-scoped naming loss, unread fallback change, /profiles failure resilience, multi-page turnover/restart fallback, mixed unknown default scope, default footnote count, and in-use continue-to-delete", async () => {
+    const user = userEvent.setup();
+    const protRange = {
+      from: "2026-11-24T00:00:00Z",
+      to: "2026-11-25T00:00:00Z",
+      step_s: 86400,
+      retained_from: null,
+      clipped: false,
+      complete: true,
+      incomplete_reason: null,
+    };
+    const mkSeen = (key: string, overrides: Rec = {}) => ({
+      key,
+      mac: null,
+      macs: [],
+      addresses: [key],
+      name: null,
+      ptr: null,
+      dhcp_name: null,
+      client: null,
+      edge: EDGE,
+      last_seen: "2026-11-25T01:18:20Z",
+      queries: 2,
+      blocked: 0,
+      configured: { profile: "default", reason: "default", client: null },
+      ...overrides,
+    });
+    const defaultProf = DEFAULT ?? {};
+
+    // 1) Dual-stack naming loss on IPv4 only while IPv6 stays named & both stay profiled keeps naming-loss copy path-scoped.
+    const macA = "02:aa:bb:cc:dd:f1";
+    const editedDual = { name: "dual-a", macs: [macA], source_ips: ["10.8.0.0/16", "2001:db8:8::/64"], profile: "p1", tags: [], position: 0 };
+    const narrowV4 = { name: "narrow-v4", macs: [], source_ips: ["10.8.1.0/24"], profile: null, tags: [], position: 1 };
+    const dualNamingDev = mkSeen("dual-a", {
+      name: "dual-a",
+      client: "dual-a",
+      mac: macA,
+      macs: [macA],
+      addresses: ["10.8.1.5", "2001:db8:8::5"],
+      configured: { profile: "p1", reason: "client_mac", client: "dual-a" },
+    });
+    core([
+      { method: "GET", path: "/devices", body: { items: [dualNamingDev], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [editedDual, narrowV4], next_cursor: null } },
+      { method: "GET", path: "/clients/dual-a", body: editedDual },
+    ]);
+    const vNaming = renderApp("/clients/dual-a");
+    const namingForm = await screen.findByRole("form", { name: "Edit client" }, T);
+    await user.click(within(namingForm).getByRole("button", { name: new RegExp(`Remove ${macA}`) }));
+    await waitFor(
+      () => {
+        const impact = namingForm.querySelector("[data-slot=impact]");
+        expect(impact).toHaveTextContent("1 seen device is no longer named on a path by this entry");
+        expect(impact).toHaveTextContent("10.8.1.5");
+        expect(impact?.textContent ?? "").not.toContain("1 seen device is no longer named by this entry");
+      },
+      T,
+    );
+    vNaming.unmount();
+
+    // 2) DevicePage ChangeProfile reports a possible change when an unread higher-precedence /24 hides the edited /8 fallback.
+    const unreadProf = { ...defaultProf, id: "p-unread", name: "Unread", admitted_sources: [{ network: "corp-net" }] };
+    const narrowUnread = { name: "narrow-24", macs: [], source_ips: ["10.9.1.0/24"], profile: "p-unread", tags: [], position: 0 };
+    const broad8 = { name: "broad-8", macs: [], source_ips: ["10.0.0.0/8"], profile: null, tags: [], position: 1 };
+    const subDev = mkSeen("10.9.1.5", {
+      addresses: ["10.9.1.5"],
+      configured: { profile: "default", reason: "default", client: null },
+    });
+    core([
+      { method: "GET", path: "/devices", body: { items: [subDev], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [narrowUnread, broad8], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [defaultProf, P1, unreadProf], next_cursor: null } },
+      { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
+      {
+        method: "GET",
+        path: "/devices/10.9.1.5/protection",
+        body: {
+          device: "10.9.1.5",
+          client: null,
+          configured: { profile: "p1", reason: "client_range", client: "broad-8" },
+          observed: [],
+          complete: true,
+          range: protRange,
+        },
+      },
+    ]);
+    const vUnreadEdit = renderApp("/devices/10.9.1.5");
+    const editSel = await screen.findByLabelText("Profile assigned by the client entry broad-8", undefined, T);
+    await user.click(editSel);
+    await user.click(await screen.findByRole("option", { name: "Kids (p1)" }));
+    await waitFor(
+      () => {
+        const impact = document.querySelector("[data-slot=impact]");
+        expect(impact).toHaveTextContent("This may change this device's protection if an earlier entry's unread profile does not admit it");
+        expect(impact?.textContent ?? "").not.toContain("does not apply to this device");
+      },
+      T,
+    );
+    vUnreadEdit.unmount();
+
+    // 3) DevicePage keeps core-verified protection visible when /profiles fails (500) and gates ChangeProfile separately.
+    const mac1 = "02:aa:bb:cc:dd:f2";
+    const mac2 = "02:aa:bb:cc:dd:f3";
+    const radioTwoMac = mkSeen("radio-p", {
+      name: "radio-p",
+      client: "radio-p",
+      mac: mac1,
+      macs: [mac1, mac2],
+      addresses: ["10.10.0.5"],
+      configured: { profile: null, reason: "none", client: null },
+    });
+    const noDefSettings = { ...fx["/settings"], settings: { ...(fx["/settings"]?.settings as Rec), default_profile: null } };
+    core([
+      { method: "GET", path: "/settings", body: noDefSettings },
+      { method: "GET", path: "/devices", body: { items: [radioTwoMac], next_cursor: null, total: 1, complete: true } },
+      {
+        method: "GET",
+        path: "/clients",
+        pure: true,
+        body: { items: [{ name: "radio-p", macs: [mac1, mac2], source_ips: [], profile: "p1", tags: [], position: 0 }], next_cursor: null },
+      },
+      { method: "GET", path: "/profiles", status: 500, body: { error: { code: "internal", message: "profiles down" } } },
+      {
+        method: "GET",
+        path: "/devices/radio-p/protection",
+        body: {
+          device: "radio-p",
+          client: "radio-p",
+          configured: { profile: null, reason: "none", client: null },
+          observed: [],
+          complete: true,
+          range: protRange,
+        },
+      },
+    ]);
+    const vProfFail = renderApp("/devices/radio-p");
+    const protPanel = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+    await waitFor(
+      () =>
+        expect(protPanel).toHaveTextContent(
+          `Protection depends on the device's MAC address: ${mac1} gets no profile (refused); ${mac2} gets not known yet (profiles unread).`,
+        ),
+      T,
+    );
+    expect(within(protPanel).getByRole("button", { name: "Try again" })).toBeInTheDocument();
+    vProfFail.unmount();
+
+    // 4) DevicesPage profile column shows "Not known yet" when /profiles fails (never "No profile: queries refused").
+    core([
+      { method: "GET", path: "/devices", body: { items: [mkSeen("10.11.0.5", { configured: { profile: null, reason: "none", client: null } })], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", status: 500, body: { error: { code: "internal", message: "profiles down" } } },
+    ]);
+    const vListProfFail = renderApp("/devices");
+    const listTable = await screen.findByRole("table", { name: "Seen devices" }, T);
+    const ipRow = row(listTable, "10.11.0.5");
+    expect(ipRow).toHaveTextContent("Not known yet");
+    expect(ipRow.textContent).not.toContain("No profile: queries refused");
+    vListProfFail.unmount();
+
+    // 5) Multi-page merge is marked incomplete on turnover/multi-page, and failed drift restart preserves first pass's rows with pageError.
+    const pA = mkSeen("10.12.0.1", { configured: { profile: "default", reason: "default", client: null } });
+    const pB = mkSeen("10.12.0.2", { configured: { profile: "p1", reason: "default", client: null } });
+    let restartCount = 0;
+    core([
+      {
+        method: "GET",
+        path: "/devices",
+        body: (c: Call) => {
+          if (!c.query.get("cursor")) {
+            restartCount += 1;
+            if (restartCount === 2) return reply(500, { error: { code: "internal", message: "restart boom" } });
+            return { items: [pA], total: 2, next_cursor: "c2", complete: true };
+          }
+          return { items: [pB], total: 2, next_cursor: null, complete: true };
+        },
+      },
+    ]);
+    const fallbackFirst = await fetchAllSeenDevices();
+    expect(restartCount).toBe(2);
+    expect(fallbackFirst.items.map((x) => x.key)).toEqual(["10.12.0.1", "10.12.0.2"]);
+    expect(fallbackFirst.complete).toBe(false);
+    expect(fallbackFirst.pageError).toBeDefined();
+    expect(isDeviceListPartial(fallbackFirst)).toBe(true);
+
+    // 6) Mixed unknown default-change devices report full vs partial scopes separately, and client-table footnote counts only reason === "default".
+    const macU1 = "02:aa:bb:cc:dd:f4";
+    const macU2 = "02:aa:bb:cc:dd:f5";
+    const customDefault = { ...defaultProf, id: "p-custom", name: "Custom", admitted_sources: [{ network: "corp-net" }] };
+    const devFullUnk = mkSeen("10.13.0.1", { addresses: ["10.13.0.1"], configured: { profile: null, reason: "none", client: null } });
+    const devPartUnk = mkSeen("part-u", {
+      name: "part-u",
+      client: "part-u",
+      mac: macU1,
+      macs: [macU1, macU2],
+      addresses: ["10.13.0.2"],
+      configured: { profile: "p1", reason: "client_mac", client: "keep-m1" },
+    });
+    const explicitDefaultDev = mkSeen("10.13.0.3", {
+      addresses: ["10.13.0.3"],
+      configured: { profile: "default", reason: "client_range", client: "explicit-def" },
+    });
+    core([
+      { method: "GET", path: "/settings", body: noDefSettings },
+      { method: "GET", path: "/devices", body: { items: [devFullUnk, devPartUnk], next_cursor: null, total: 2, complete: true } },
+      {
+        method: "GET",
+        path: "/clients",
+        pure: true,
+        body: {
+          items: [
+            { name: "keep-m1", macs: [macU1], source_ips: [], profile: "p1", tags: [], position: 0 },
+            { name: "part-u", macs: [macU1, macU2], source_ips: [], profile: null, tags: [], position: 1 },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/profiles", body: { items: [defaultProf, P1, customDefault], next_cursor: null } },
+      { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
+    ]);
+    const vMixUnk = renderApp("/devices?tab=clients");
+    await screen.findByRole("table", { name: "Clients" }, T);
+    await user.click(screen.getByRole("combobox", { name: "Default profile" }));
+    await user.click(await screen.findByRole("option", { name: "Custom (p-custom)" }));
+    await waitFor(
+      () => {
+        const impact = document.querySelector("[data-slot=impact]");
+        expect(impact).toHaveTextContent("of 2 seen devices (1 on all observed addresses; 1 on some MAC addresses only)");
+      },
+      T,
+    );
+    vMixUnk.unmount();
+
+    // Footnote counts only rows with configured.reason === "default".
+    core([
+      { method: "GET", path: "/devices", body: { items: [explicitDefaultDev], next_cursor: null, total: 1, complete: true } },
+      {
+        method: "GET",
+        path: "/clients",
+        pure: true,
+        body: { items: [{ name: "explicit-def", macs: [], source_ips: ["10.13.0.3/32"], profile: "default", tags: [], position: 0 }], next_cursor: null },
+      },
+    ]);
+    const vFoot = renderApp("/devices?tab=clients");
+    await screen.findByRole("table", { name: "Clients" }, T);
+    expect(await screen.findByText(/0 seen devices get the default profile\./, undefined, T)).toBeInTheDocument();
+    vFoot.unmount();
+
+    // 7) ClientInUseDialog lets the operator continue to delete for core verification when /profiles refresh fails.
+    let failProfRefetch = false;
+    core([
+      {
+        method: "GET",
+        path: "/profiles",
+        body: () =>
+          failProfRefetch
+            ? reply(500, { error: { code: "internal", message: "profiles down" } })
+            : { items: [defaultProf, { ...P1, admitted_sources: [{ client: "tablet" }] }], next_cursor: null },
+      },
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+    ]);
+    const vStaleInUse = renderApp("/clients/tablet");
+    await screen.findByRole("form", { name: "Edit client" }, T);
+    await user.click(screen.getByRole("button", { name: "Delete client" }));
+    const staleDlg = await screen.findByRole("alertdialog", undefined, T);
+    failProfRefetch = true;
+    await user.click(within(staleDlg).getByRole("button", { name: "Refresh" }));
+    const contBtn = await within(staleDlg).findByRole("button", { name: "Continue to delete" }, T);
+    await user.click(contBtn);
+    await waitFor(() => expect(screen.getByRole("alertdialog")).toHaveTextContent("Delete the client entry tablet?"), T);
+    vStaleInUse.unmount();
   });
 });

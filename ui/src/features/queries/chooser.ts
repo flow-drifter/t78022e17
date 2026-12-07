@@ -84,10 +84,14 @@ export interface ProfileChoice {
     /** For `hidden_mac`: the configured MAC client entry whose MAC could match, distinct from `entry` on fallthrough. */
     macClient?: string;
     reason?: "partial_macs" | "mac_or_range" | "mac_or_shadowed_range" | "unconfigured_mac" | "hidden_mac";
-    /** For `mac_or_shadowed_range`: the profile a range-only match now yields (or null if refused). */
+    /** For `mac_or_shadowed_range`: the profile a range-only match now yields (or null if refused or unknown). */
     altProfile?: string | null;
     /** For `mac_or_shadowed_range`: the range client entry now preferred over `entry`, if any. */
     altEntry?: string;
+    /** For `mac_or_shadowed_range`: true when the MAC path stopped at an unread admission rather than refusing. */
+    macUnknown?: boolean;
+    /** For `mac_or_shadowed_range`: true when the range path stopped at an unread admission rather than refusing. */
+    altUnknown?: boolean;
   };
   /**
    * Set when a hidden MAC from this historical query could now be listed on another client entry
@@ -132,11 +136,11 @@ export interface ProfileChoice {
 
 type CandidateCheckResult =
   | { status: "admitted" | "denied" | "unknown" }
-  | { status: "depends_on_mac"; reason: "partial_macs" | "mac_or_range" | "unconfigured_mac" };
+  | { status: "depends_on_mac"; reason: "partial_macs" | "mac_or_range" | "unconfigured_mac"; hasUnknownNetworks?: boolean };
 
 type TryEntryResult =
   | { profile: string }
-  | { dependsOnMac: string; reason: "partial_macs" | "mac_or_range" | "unconfigured_mac" }
+  | { dependsOnMac: string; reason: "partial_macs" | "mac_or_range" | "unconfigured_mac"; hasUnknownNetworks?: boolean }
   | { unknown: true }
   | null;
 
@@ -394,9 +398,19 @@ function evaluateCandidateProfile(
     macSet && pieceOverlapsCache && rule.macPieces.length > 0
       ? collectHitMacPieces(rule, macSet, pieceOverlapsCache, macPresenceUncertain)
       : null;
-  if (hitPieces && macSet) return classifyMacHits(macSet, hitPieces, macPresenceUncertain);
+  if (hitPieces && macSet) {
+    const res = classifyMacHits(macSet, hitPieces, macPresenceUncertain);
+    if (res.status === "depends_on_mac" && rule.hasUnknownNetworks) {
+      return { ...res, hasUnknownNetworks: true };
+    }
+    return res;
+  }
   if (pathAllowUnconf && env.admissions.hasUnconfiguredAdmittedMac(rule)) {
-    return { status: "depends_on_mac", reason: "unconfigured_mac" };
+    return {
+      status: "depends_on_mac",
+      reason: "unconfigured_mac",
+      ...(rule.hasUnknownNetworks ? { hasUnknownNetworks: true } : {}),
+    };
   }
   return rule.hasUnknownNetworks ? { status: "unknown" } : { status: "denied" };
 }
@@ -438,7 +452,13 @@ function tryProfileCandidate(
   }
   const a = checker(entry.profile);
   if (a.status === "admitted") return { profile: entry.profile };
-  if (a.status === "depends_on_mac") return { dependsOnMac: entry.profile, reason: a.reason };
+  if (a.status === "depends_on_mac") {
+    return {
+      dependsOnMac: entry.profile,
+      reason: a.reason,
+      ...(a.hasUnknownNetworks ? { hasUnknownNetworks: true } : {}),
+    };
+  }
   if (a.status === "unknown") return { unknown: true };
   passedOver.push({ entry: entry.name ?? "", why: "not_admitted", profile: entry.profile });
   return null;
@@ -938,10 +958,11 @@ function pushUniqueOutcome(
 function appendDefaultRangeReachable(
   env: ChooserEnv,
   tracker: UnconfCoverageTracker,
+  earlierUnknown: boolean,
   push: (o: PathOutcome) => void,
 ): boolean {
   if (!env.defaultProfile || env.admissions.isMissing(env.defaultProfile)) {
-    push({ profile: null, through: { kind: "none" } });
+    if (!earlierUnknown) push({ profile: null, through: { kind: "none" } });
     return false;
   }
   const a = env.macLessChecker(env.defaultProfile);
@@ -954,11 +975,11 @@ function appendDefaultRangeReachable(
     if (rule && tracker.hasUncovered(rule)) {
       push({ profile: env.defaultProfile, through: { kind: "default" }, byUnconfiguredMac: true });
     }
-    push({ profile: null, through: { kind: "none" } });
-    return false;
+    if (!earlierUnknown && !a.hasUnknownNetworks) push({ profile: null, through: { kind: "none" } });
+    return Boolean(a.hasUnknownNetworks);
   }
   if (a.status === "unknown") return true;
-  push({ profile: null, through: { kind: "none" } });
+  if (!earlierUnknown) push({ profile: null, through: { kind: "none" } });
   return false;
 }
 
@@ -980,7 +1001,7 @@ function visitRangeReachableCandidate(
     if (rule && tracker.hasUncovered(rule)) {
       push({ profile: entry.profile, through: { kind: "range_entry", entry: entry.name ?? "", range }, byUnconfiguredMac: true });
     }
-    return "continue";
+    return a.hasUnknownNetworks ? "unknown" : "continue";
   }
   return a.status === "unknown" ? "unknown" : "continue";
 }
@@ -1001,7 +1022,7 @@ function collectRangeReachableProfiles(env: ChooserEnv): { profiles: string[]; o
     if (step === "unknown") hasUnknown = true;
   }
 
-  if (appendDefaultRangeReachable(env, tracker, push)) hasUnknown = true;
+  if (appendDefaultRangeReachable(env, tracker, hasUnknown, push)) hasUnknown = true;
   return { profiles: [...out], outcomes, hasUnknown };
 }
 
@@ -1265,6 +1286,7 @@ function evalMacLessDefaultFallback(
       through: { kind: "none" },
       passedOver: rangePassed,
       dependsOnMac: { profile: env.defaultProfile, entry: entryNameForUncertain, reason: "unconfigured_mac" },
+      ...(a.hasUnknownNetworks ? { hasUnknown: true } : {}),
     };
   }
   return { profile: null, through: { kind: "none" }, passedOver: rangePassed, defaultPassedOver: "not_admitted" };
@@ -1291,6 +1313,7 @@ function evalMacLessRangePath(
       through: { kind: "none" },
       passedOver: rangePassed,
       dependsOnMac: { profile: t.dependsOnMac, entry: entryNameForUncertain, reason: "unconfigured_mac" },
+      ...(t.hasUnknownNetworks ? { hasUnknown: true } : {}),
     };
   }
   return evalMacLessDefaultFallback(env, entryNameForUncertain, rangePassed);
@@ -1483,6 +1506,7 @@ function evalShadowedPathDefault(
       through: { kind: "none" },
       passedOver: pathPassed,
       dependsOnMac: { profile: env.defaultProfile, entry: dependsEntry, reason: a.reason },
+      ...(a.hasUnknownNetworks ? { hasUnknownFeasibleProfile: true } : {}),
     };
   }
   return { profileId: null, through: { kind: "none" }, passedOver: pathPassed, defaultPassedOver: "not_admitted" };
@@ -1501,6 +1525,7 @@ function outcomeFromTryResult(
     through: { kind: "none" },
     passedOver: pathPassed,
     dependsOnMac: { profile: t.dependsOnMac, entry: dependsEntry, reason: t.reason },
+    ...(t.hasUnknownNetworks ? { hasUnknownFeasibleProfile: true } : {}),
   };
 }
 
@@ -1580,7 +1605,9 @@ function chooseShadowedRangePath(env: ChooserEnv, namedClient: ClientDef): Profi
 
   if (macChoice.dependsOnMac) return { ...macChoice, ...sharedMeta };
   if (rangeChoice.dependsOnMac) return { ...rangeChoice, ...sharedMeta };
-  if (macChoice.profileId !== rangeChoice.profileId) {
+  const macUnknown = macChoice.profileId === null && Boolean(macChoice.hasUnknownFeasibleProfile);
+  const altUnknown = rangeChoice.profileId === null && Boolean(rangeChoice.hasUnknownFeasibleProfile);
+  if (macChoice.profileId !== rangeChoice.profileId || macUnknown || altUnknown) {
     const rangeEntryName = rangeChoice.through.kind === "range_entry" ? rangeChoice.through.entry : "";
     return {
       profileId: null,
@@ -1592,6 +1619,8 @@ function chooseShadowedRangePath(env: ChooserEnv, namedClient: ClientDef): Profi
         reason: "mac_or_shadowed_range",
         altProfile: rangeChoice.profileId,
         altEntry: rangeEntryName,
+        ...(macUnknown ? { macUnknown: true } : {}),
+        ...(altUnknown ? { altUnknown: true } : {}),
       },
     };
   }
@@ -1739,6 +1768,7 @@ function chooseDefaultChoice(env: ChooserEnv, passedOver: PassedOver[]): Profile
       through: { kind: "none" },
       passedOver,
       dependsOnMac: { profile: env.defaultProfile, entry: env.dependsEntryName, reason: a.reason },
+      ...(a.hasUnknownNetworks ? { hasUnknownFeasibleProfile: true } : {}),
     });
   }
   return finishChoice(env, { profileId: null, through: { kind: "none" }, passedOver, defaultPassedOver: "not_admitted" });

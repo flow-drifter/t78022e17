@@ -167,6 +167,7 @@ function describeVariationSlotOutcome(o: SelectionOutcome): React.ReactNode {
     );
   }
   if (o.source === "unknown") {
+    if (o.unknownCause === "profiles") return <>not known yet (profiles unread)</>;
     if (o.unknownCause === "networks") return <>not known yet (networks unread)</>;
     if (o.unknownCause === "address") return <>depends on source address</>;
     if (o.unknownCause === "mac") return <>depends on MAC address</>;
@@ -198,23 +199,34 @@ function DescribeVariationClause({ variation }: { variation: ProtectionVariation
   );
 }
 
-type NonUseReason = "missing" | "denied" | "mismatch" | "unknown_address" | "unknown_networks" | "unknown_mac" | "unknown";
+type NonUseReason =
+  | "missing"
+  | "denied"
+  | "mismatch"
+  | "unknown_address"
+  | "unknown_profiles"
+  | "unknown_networks"
+  | "unknown_mac"
+  | "unknown";
 
 interface NonUseContext {
-  profileIds: ReadonlySet<string>;
+  profileIds: ReadonlySet<string> | null;
   admissions: CompiledAdmissions | null;
   primaryMac: string | null;
   lastIp: ReturnType<typeof lastIpOf>;
   allowUnconfiguredMac: boolean;
+  profilesFailed: boolean;
   networksFailed: boolean;
 }
 
 function checkNonUse(profileId: string, ctx: NonUseContext): NonUseReason {
+  if (ctx.profileIds === null) return "unknown_profiles";
   if (!ctx.profileIds.has(profileId)) return "missing";
   if (!ctx.admissions) return "denied";
   const res = ctx.admissions.check(profileId, ctx.primaryMac, ctx.lastIp, { allowUnconfiguredMac: ctx.allowUnconfiguredMac });
   if (res.status === "denied") return "denied";
   if (res.status === "unknown") {
+    if (res.cause === "profiles") return "unknown_profiles";
     if (res.cause === "networks") return "unknown_networks";
     if (res.cause === "address") return "unknown_address";
     if (res.cause === "mac") return "unknown_mac";
@@ -227,11 +239,16 @@ function isConditionalReason(reason: NonUseReason): boolean {
   return reason !== "missing" && reason !== "denied";
 }
 
-function renderReasonText(reason: NonUseReason, networksFailed: boolean): string {
+function renderReasonText(reason: NonUseReason, networksFailed: boolean, profilesFailed: boolean): string {
   if (reason === "missing") return "does not exist";
   if (reason === "denied") return "does not admit this device";
   if (reason === "mismatch") return "admits this device by the current configuration preview, which differs from core's last protection snapshot";
   if (reason === "unknown_address") return "depends on the device's source address (not yet seen)";
+  if (reason === "unknown_profiles") {
+    return profilesFailed
+      ? "is not known yet because profiles could not be read"
+      : "is not known yet while profiles are loading";
+  }
   if (reason === "unknown_networks") {
     return networksFailed
       ? "is not known yet because network definitions could not be read"
@@ -273,7 +290,7 @@ function describeAssignedReason(entry: ClientDef, ctx: NonUseContext) {
       reason,
       node: (
         <>
-          names this device and assigns the profile <ProfileLink id={assigned} />, which {renderReasonText(reason, ctx.networksFailed)}
+          names this device and assigns the profile <ProfileLink id={assigned} />, which {renderReasonText(reason, ctx.networksFailed, ctx.profilesFailed)}
         </>
       ),
     };
@@ -283,7 +300,7 @@ function describeAssignedReason(entry: ClientDef, ctx: NonUseContext) {
     reason,
     node: (
       <>
-        names this device and assigns the profile <ProfileLink id={assigned} />, whose admission {renderReasonText(reason, ctx.networksFailed)}
+        names this device and assigns the profile <ProfileLink id={assigned} />, whose admission {renderReasonText(reason, ctx.networksFailed, ctx.profilesFailed)}
       </>
     ),
   };
@@ -309,13 +326,13 @@ function describePassedRange(entry: ClientDef, ctx: NonUseContext): React.ReactN
   if (reason === "mismatch") {
     return (
       <>
-        <ClientLink name={entry.name ?? ""} /> assigns <ProfileLink id={assigned} />, which {renderReasonText(reason, ctx.networksFailed)}
+        <ClientLink name={entry.name ?? ""} /> assigns <ProfileLink id={assigned} />, which {renderReasonText(reason, ctx.networksFailed, ctx.profilesFailed)}
       </>
     );
   }
   return (
     <>
-      <ClientLink name={entry.name ?? ""} /> assigns <ProfileLink id={assigned} />, whose admission {renderReasonText(reason, ctx.networksFailed)}
+      <ClientLink name={entry.name ?? ""} /> assigns <ProfileLink id={assigned} />, whose admission {renderReasonText(reason, ctx.networksFailed, ctx.profilesFailed)}
     </>
   );
 }
@@ -430,10 +447,12 @@ function DefaultNonUseClause({
   defaultProfile,
   defaultReason,
   networksFailed,
+  profilesFailed,
 }: {
   defaultProfile: string | null | undefined;
   defaultReason: NonUseReason | null;
   networksFailed: boolean;
+  profilesFailed: boolean;
 }) {
   if (!defaultProfile) return <>and no default profile is set</>;
   if (defaultReason === "missing") {
@@ -453,13 +472,13 @@ function DefaultNonUseClause({
   if (defaultReason === "mismatch") {
     return (
       <>
-        and the default profile <ProfileLink id={defaultProfile} /> {renderReasonText(defaultReason, networksFailed)}
+        and the default profile <ProfileLink id={defaultProfile} /> {renderReasonText(defaultReason, networksFailed, profilesFailed)}
       </>
     );
   }
   return (
     <>
-      and admission for the default profile <ProfileLink id={defaultProfile} /> {renderReasonText(defaultReason ?? "unknown", networksFailed)}
+      and admission for the default profile <ProfileLink id={defaultProfile} /> {renderReasonText(defaultReason ?? "unknown", networksFailed, profilesFailed)}
     </>
   );
 }
@@ -490,7 +509,7 @@ function WhyNoProfileWithCandidate({
       ) : (
         <>no client entry names this device</>
       )}
-      , <DefaultNonUseClause defaultProfile={defaultProfile} defaultReason={defaultReason} networksFailed={ctx.networksFailed} />.
+      , <DefaultNonUseClause defaultProfile={defaultProfile} defaultReason={defaultReason} networksFailed={ctx.networksFailed} profilesFailed={ctx.profilesFailed} />.
       {!anyConditional && " Its queries are refused."}
     </p>
   );
@@ -504,6 +523,7 @@ function Why({
   primaryMac,
   lastIp,
   allowUnconfiguredMac,
+  profilesFailed,
   networksFailed,
   defaultProfile,
   noAddress,
@@ -512,11 +532,12 @@ function Why({
   passedOverRangeEntries,
 }: {
   p: Protection;
-  profiles: readonly ProfileDef[];
+  profiles: readonly ProfileDef[] | undefined;
   admissions: CompiledAdmissions | null;
   primaryMac: string | null;
   lastIp: ReturnType<typeof lastIpOf>;
   allowUnconfiguredMac: boolean;
+  profilesFailed: boolean;
   networksFailed: boolean;
   defaultProfile: string | null | undefined;
   noAddress: boolean;
@@ -524,8 +545,11 @@ function Why({
   variation: ProtectionVariation | undefined;
   passedOverRangeEntries: readonly ClientDef[];
 }) {
-  const profileIds = React.useMemo(() => new Set(profiles.map((x) => x.id ?? "")), [profiles]);
-  const ctx: NonUseContext = { profileIds, admissions, primaryMac, lastIp, allowUnconfiguredMac, networksFailed };
+  const profileIds = React.useMemo(
+    () => (profiles ? new Set(profiles.map((x) => x.id ?? "")) : null),
+    [profiles],
+  );
+  const ctx: NonUseContext = { profileIds, admissions, primaryMac, lastIp, allowUnconfiguredMac, profilesFailed, networksFailed };
 
   if (p.source === "client" && p.entry && p.profileId) {
     return (
@@ -662,11 +686,15 @@ function buildOwnChangeLine(
   ownSlots: ReturnType<typeof evaluateEntryChangeWithSubject>["subject"],
   next: string | null,
   entryName: string | undefined,
+  subjectAffectedCount: number,
 ): string {
   if (!ownSlots || ownSlots.length === 0) return "";
   const anyChanged = ownSlots.some((s) => outcomeChanged(s.before, s.after));
   const afterSummary = formatOwnSlots(ownSlots.map((s) => ({ address: s.address, text: describeDeviceOutcome(s.after, entryName, !anyChanged) })));
   if (!anyChanged) {
+    if (subjectAffectedCount > 0) {
+      return `This may change this device's protection if an earlier entry's unread profile does not admit it: currently ${afterSummary}.`;
+    }
     const nextUnused =
       next !== null &&
       ownSlots.every(
@@ -792,8 +820,9 @@ function ChangeProfileImpactSection({
   onCancel: () => void;
 }) {
   const otherChanges = (evaluation?.changes ?? []).filter((c) => c.device.key !== device.key);
+  const subjectAffectedCount = evaluation?.changes.find((c) => c.device.key === device.key)?.addresses.length ?? 0;
   const otherNamedCount = evaluation?.otherNamedCount ?? 0;
-  const ownLine = buildOwnChangeLine(evaluation?.subject ?? [], next, entry.name);
+  const ownLine = buildOwnChangeLine(evaluation?.subject ?? [], next, entry.name, subjectAffectedCount);
   const otherLabels = otherChanges.map((c) => formatOtherChangeLabel(c, compiledClientsForSlots));
   const otherLine = buildOtherDevicesImpactLine(entry.name, otherChanges, otherNamedCount, devicesCount, partial, otherLabels);
   return (
@@ -958,8 +987,9 @@ export function DevicePage() {
       configured: prot.data?.configured ?? { reason: "none" },
     };
   }, [seen, deviceKey, clients.data, prot.data?.configured]);
-  const ready = clients.data !== undefined && profiles.data !== undefined && settings.data !== undefined && devices.data !== undefined;
-  const failed = clients.error ?? profiles.error ?? settings.error ?? devices.error ?? prot.error;
+  const coreReady = clients.data !== undefined && settings.data !== undefined && devices.data !== undefined;
+  const coreFailed = clients.error ?? settings.error ?? devices.error ?? prot.error;
+  const profilesLoaded = profiles.data !== undefined;
   const compiledClients = React.useMemo(() => (clients.data ? compileClients(clients.data) : null), [clients.data]);
   const namingEntry = React.useMemo((): { entry: ClientDef; matchedBy: "mac" | "source_range" } | null => {
     if (!compiledClients) return null;
@@ -967,7 +997,7 @@ export function DevicePage() {
     // Protection.client name whose original source range may have moved away.
     return namingForCompiled(device, compiledClients);
   }, [compiledClients, device]);
-  const p = ready && prot.data ? protectionOf(prot.data.configured, retainedLoggedClient(device.key), clients.data, profiles.data, namingEntry) : null;
+  const p = coreReady && prot.data ? protectionOf(prot.data.configured, retainedLoggedClient(device.key), clients.data, profiles.data ?? [], namingEntry) : null;
   const identityNaming = React.useMemo((): DeviceIdentityNaming | null => {
     if (!seen || !compiledClients) return null;
     const configuredClient = p?.source === "client" && p.entry && p.matchedBy ? { entry: p.entry, matchedBy: p.matchedBy } : null;
@@ -995,13 +1025,13 @@ export function DevicePage() {
   const defaultProfile = settings.data !== undefined ? (settings.data.settings.default_profile ?? null) : undefined;
   const compiledAdmissions = React.useMemo(
     () =>
-      compiledClients && ready
+      compiledClients && coreReady
         ? new CompiledAdmissions(compiledClients, {
             profiles: profiles.data,
             networks: networks.data,
           })
         : null,
-    [compiledClients, ready, profiles.data, networks.data],
+    [compiledClients, coreReady, profiles.data, networks.data],
   );
   const primaryMac = deviceMac(device);
   const lastIp = lastIpOf(device);
@@ -1027,6 +1057,7 @@ export function DevicePage() {
     }
     if (
       seen?.configured &&
+      seen.addresses.length < 32 &&
       (seen.configured.profile ?? null) === (prot.data.configured.profile ?? null) &&
       seen.configured.reason === prot.data.configured.reason &&
       (seen.configured.client ?? null) === (prot.data.configured.client ?? null)
@@ -1082,8 +1113,8 @@ export function DevicePage() {
         />
       )}
       <Panel title="Protection" description="Which profile this device's queries get, and why.">
-        {failed ? (
-          <RefetchError error={failed} onRetry={() => void Promise.all([clients.refetch(), profiles.refetch(), settings.refetch(), devices.refetch(), prot.refetch()])} />
+        {coreFailed ? (
+          <RefetchError error={coreFailed} onRetry={() => void Promise.all([clients.refetch(), profiles.refetch(), settings.refetch(), devices.refetch(), prot.refetch()])} />
         ) : !p ? (
           <LoadingState rows={3} />
         ) : (
@@ -1091,11 +1122,12 @@ export function DevicePage() {
             <div className="space-y-2">
               <Why
                 p={p}
-                profiles={profiles.data ?? []}
+                profiles={profiles.data}
                 admissions={compiledAdmissions}
                 primaryMac={primaryMac}
                 lastIp={lastIp}
                 allowUnconfiguredMac={allowUnconfiguredMac}
+                profilesFailed={Boolean(profiles.error)}
                 networksFailed={Boolean(networks.error)}
                 defaultProfile={defaultProfile}
                 noAddress={noAddress}
@@ -1104,20 +1136,32 @@ export function DevicePage() {
                 passedOverRangeEntries={passedOverRangeEntries}
               />
               {prot.data && <Observed answer={prot.data} p={p} />}
-              {p.profile ? <ProfileSummary profile={p.profile} device={device.key} /> : p.profileId ? <p className="text-small text-critical-foreground">The profile {p.profileId} does not exist.</p> : null}
+              {p.profile && <ProfileSummary profile={p.profile} device={device.key} />}
+              {!p.profile && p.profileId && profilesLoaded && (
+                <p className="text-small text-critical-foreground">The profile {p.profileId} does not exist.</p>
+              )}
+              {!p.profile && p.profileId && !profilesLoaded && Boolean(profiles.error) && (
+                <p className="text-small text-muted-foreground">Profile details could not be read.</p>
+              )}
               <Explain>A listener endpoint that names a profile (a DNS-over-HTTPS path or a DNS-over-TLS name) takes precedence for queries sent to it; what its queries got says where that happened.</Explain>
             </div>
             <div className="border-t pt-3">
               <h3 className="mb-2 text-body font-semibold">Change the profile</h3>
-              <ChangeProfile
-                key={`${device.key}:${p.entry?.name ?? ""}`}
-                device={device}
-                p={p}
-                clients={clients.data ?? []}
-                profiles={profiles.data ?? []}
-                devices={devices.data?.items ?? []}
-                partial={partial}
-              />
+              {profiles.error && !profilesLoaded && (
+                <RefetchError error={profiles.error} onRetry={() => void profiles.refetch()} />
+              )}
+              {!profiles.error && !profilesLoaded && <LoadingState rows={2} />}
+              {profiles.data !== undefined && (
+                <ChangeProfile
+                  key={`${device.key}:${p.entry?.name ?? ""}`}
+                  device={device}
+                  p={p}
+                  clients={clients.data ?? []}
+                  profiles={profiles.data}
+                  devices={devices.data?.items ?? []}
+                  partial={partial}
+                />
+              )}
             </div>
           </div>
         )}

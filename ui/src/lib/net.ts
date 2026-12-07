@@ -116,9 +116,16 @@ export function parseIpExact(address: string): ParsedIp | null {
   return raw;
 }
 
+/** Matches Rust `str::trim()` (`char::is_whitespace`, i.e. Unicode `White_Space`, including U+0085 and excluding U+FEFF). */
+const RUST_WHITE_SPACE_TRIM = /^\p{White_Space}+|\p{White_Space}+$/gu;
+
+function trimRustWhitespace(s: string): string {
+  return s.replace(RUST_WHITE_SPACE_TRIM, "");
+}
+
 /** Parses an IPv4 or IPv6 address (trimmed), folding IPv4-mapped IPv6 (`::ffff:a.b.c.d`) to IPv4. */
 export function parseIp(address: string): ParsedIp | null {
-  return parseIpExact(address.trim());
+  return parseIpExact(trimRustWhitespace(address));
 }
 
 function parseV4RangeRaw(v4: number, len: string | undefined): ParsedRange | null {
@@ -164,7 +171,7 @@ export function parseRangeRaw(range: string): ParsedRange | null {
  * (IPv4 `/024`, `/000`; IPv6 `/0064`, `/0000`), extra `/` components, and malformed/octal IPv4 octets.
  */
 export function parseRange(range: string): ParsedRange | null {
-  const raw = parseRangeRaw(range.trim());
+  const raw = parseRangeRaw(trimRustWhitespace(range));
   if (raw === null) return null;
   if (raw.family === 6 && raw.prefixLen >= 96 && typeof raw.network === "bigint" && raw.network >> 32n === 0xffffn) {
     const v4Net = Number(raw.network & 0xffffffffn);

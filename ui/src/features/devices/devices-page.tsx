@@ -26,7 +26,6 @@ import {
   canonicalDeviceIps,
   compileClients,
   deviceKnownMacs,
-  devicesUsingProfile,
   evaluateDefaultChange,
   protectionMapFor,
   retainedLoggedClient,
@@ -92,6 +91,8 @@ interface PageFetchAcc {
   seenKeys: Set<string>;
   seenCursors: Set<string>;
   defaultProfilesSeen: Set<string>;
+  firstTotal: number | null;
+  totalChanged: boolean;
   total: number;
   complete: boolean;
   sawDuplicate: boolean;
@@ -104,7 +105,11 @@ interface PageFetchAcc {
 function applyFetchedDevicePage(page: DeviceList, acc: PageFetchAcc): string | null {
   acc.pagesFetched += 1;
   if (mergeDevicePageItems(page.items, acc.items, acc.seenKeys, acc.defaultProfilesSeen)) acc.sawDuplicate = true;
-  if (typeof page.total === "number" && page.total > acc.total) acc.total = page.total;
+  if (typeof page.total === "number") {
+    if (acc.firstTotal === null) acc.firstTotal = page.total;
+    else if (page.total !== acc.firstTotal) acc.totalChanged = true;
+    if (page.total > acc.total) acc.total = page.total;
+  }
   if (Object.is(page.complete, false)) acc.complete = false;
   acc.range ??= page.range;
   const next = page.next_cursor ?? null;
@@ -124,6 +129,8 @@ async function fetchSeenDevicePagesOnce(signal?: AbortSignal): Promise<SeenDevic
     seenKeys: new Set(),
     seenCursors: new Set(),
     defaultProfilesSeen: new Set(),
+    firstTotal: null,
+    totalChanged: false,
     total: 0,
     complete: true,
     sawDuplicate: false,
@@ -148,7 +155,11 @@ async function fetchSeenDevicePagesOnce(signal?: AbortSignal): Promise<SeenDevic
     cursor = next;
   }
   const configDrifted = acc.pagesFetched > 1 && acc.defaultProfilesSeen.size > 1;
-  if (acc.nextCursor || acc.sawDuplicate || acc.items.length < acc.total || configDrifted) acc.complete = false;
+  // Core does not bind /devices cursor reads to a shared log/config snapshot, so a multi-page
+  // merge cannot prove exhaustiveness across log turnover and is always marked incomplete.
+  if (acc.nextCursor || acc.sawDuplicate || acc.totalChanged || acc.pagesFetched > 1 || acc.items.length < acc.total || configDrifted) {
+    acc.complete = false;
+  }
   return {
     items: acc.items,
     next_cursor: acc.nextCursor,
@@ -164,9 +175,15 @@ async function fetchSeenDevicePagesOnce(signal?: AbortSignal): Promise<SeenDevic
 export async function fetchAllSeenDevices(signal?: AbortSignal): Promise<SeenDeviceList> {
   const first = await fetchSeenDevicePagesOnce(signal);
   // Core reads configuration separately per page; if conflicting default profiles appeared across
-  // pages without a page error, restart once to try reading a consistent snapshot.
+  // pages without a page error, restart once to try reading a consistent snapshot. If the restart
+  // fails without cancellation, keep the first pass's rows and expose the failure for retry.
   if (first.configDrifted && first.pageError === undefined) {
-    return fetchSeenDevicePagesOnce(signal);
+    try {
+      return await fetchSeenDevicePagesOnce(signal);
+    } catch (err) {
+      if (isAbortError(err, signal)) throw err;
+      return { ...first, complete: false, pageError: err };
+    }
   }
   return first;
 }
@@ -399,17 +416,17 @@ function SeenDevicesFooterNotice({
       </div>
     );
   }
+  if (data.multiPage && !data.next_cursor && data.items.length >= data.total) {
+    return (
+      <Explain>
+        Loaded across multiple pages from core without a shared snapshot; rows may be incomplete or reflect different snapshots if activity or configuration changed between pages.
+      </Explain>
+    );
+  }
   if (partial) {
     return (
       <Explain>
         Showing the first {formatCompact(data.items.length)} seen devices loaded from core; more exist in the retained query log.
-      </Explain>
-    );
-  }
-  if (data.multiPage) {
-    return (
-      <Explain>
-        Loaded across multiple pages from core; each page reflects the configuration when that page was read.
       </Explain>
     );
   }
@@ -422,8 +439,8 @@ function SeenDevices() {
   const profiles = useEntities("profiles");
   const networks = useEntities("networks");
   const settings = useSettings();
-  // Without the client list or the settings the profile column would be a guess: it says so.
-  const known = clients.data !== undefined && settings.data !== undefined;
+  // Without the client list, profiles, or settings the profile column cannot confirm admission: it says so.
+  const known = clients.data !== undefined && settings.data !== undefined && profiles.data !== undefined;
   const deviceItems = devices.data?.items;
   const defaultProfile = settings.data?.settings.default_profile;
   // Compile client ranges once per list and calculate each row's protection once, not per cell.
@@ -755,10 +772,17 @@ function buildDefaultSummaryLine(input: DefaultSummaryLineInput): string | false
   if (!defaultImpact) return false;
   if (defaultImpact.changed.length === 0 && defaultImpact.unknown.length > 0) {
     const partialUnk = defaultImpact.unknown.filter((c) => c.retained.length > 0);
-    const scopePrefix = partialUnk.length > 0 ? `on ${partialScopeLabel(partialUnk, compiled)} of ` : "of ";
+    const fullUnkCount = defaultImpact.unknown.length - partialUnk.length;
     const atLeastPrefix = partial ? "at least " : "";
     const count = defaultImpact.unknown.length;
-    return `Whether this changes the profile ${scopePrefix}${atLeastPrefix}${count} seen ${seenDeviceNoun(count)} is not known yet (${unknownCauseSummary}).`;
+    if (partialUnk.length === 0) {
+      return `Whether this changes the profile of ${atLeastPrefix}${count} seen ${seenDeviceNoun(count)} is not known yet (${unknownCauseSummary}).`;
+    }
+    const scope = partialScopeLabel(partialUnk, compiled);
+    if (fullUnkCount === 0) {
+      return `Whether this changes the profile on ${scope} of ${atLeastPrefix}${count} seen ${seenDeviceNoun(count)} is not known yet (${unknownCauseSummary}).`;
+    }
+    return `Whether this changes the profile of ${atLeastPrefix}${count} seen ${seenDeviceNoun(count)} (${fullUnkCount} on all observed addresses; ${partialUnk.length} on ${scope} only) is not known yet (${unknownCauseSummary}).`;
   }
   const atLeast = partial || defaultImpact.unknown.length > 0 ? "at least " : "";
   const totalCount = defaultImpact.changed.length;
@@ -947,10 +971,12 @@ function DefaultProfile() {
 function formatDefaultProfileFootnote(defaultProfile: string | null | undefined, data: DeviceList): string {
   if (!defaultProfile) return "No default profile is set.";
   const partial = isDeviceListPartial(data);
-  const count = devicesUsingProfile(defaultProfile, data.items).length;
+  const count = data.items.filter(
+    (d) => d.configured.profile === defaultProfile && d.configured.reason === "default",
+  ).length;
   const atLeast = partial ? "At least " : "";
   const loadedNote = partial ? ` (of the first ${data.items.length} loaded)` : "";
-  return `${atLeast}${count} seen devices${loadedNote} get the default profile.`;
+  return `${atLeast}${count} seen ${seenDeviceNoun(count)}${loadedNote} get the default profile.`;
 }
 
 function ClientTable({ clients }: { clients: ClientDef[] }) {

@@ -471,7 +471,16 @@ function MacOrRangeDependsClause({
   );
 }
 
-function ShadowedRangeAltClause({ altProfile, altEntry }: { altProfile?: string | null; altEntry?: string | null }) {
+function ShadowedRangeAltClause({
+  altProfile,
+  altEntry,
+  altUnknown,
+}: {
+  altProfile?: string | null;
+  altEntry?: string | null;
+  altUnknown?: boolean;
+}) {
+  if (altUnknown) return <>not be known yet (admission depends on unread network definitions).</>;
   if (!altProfile) return <>refuse queries.</>;
   if (altEntry) {
     return (
@@ -590,17 +599,23 @@ function DependsOnMacBody({
     );
   }
   if (dep.reason === "mac_or_shadowed_range") {
+    let macOutcomeNode: React.ReactNode;
+    if (dep.profile) {
+      macOutcomeNode = (
+        <>
+          give profile <SafeText mono>{dep.profile}</SafeText>
+        </>
+      );
+    } else if (dep.macUnknown) {
+      macOutcomeNode = "not be known yet (admission depends on unread network definitions)";
+    } else {
+      macOutcomeNode = "refuse queries";
+    }
     return (
       <>
         Depends on the device&apos;s MAC, which the record does not hold: <SafeText mono>{dep.entry}</SafeText> lists both MACs and a source range covering this address, so a MAC match would{" "}
-        {dep.profile ? (
-          <>
-            give profile <SafeText mono>{dep.profile}</SafeText>
-          </>
-        ) : (
-          "refuse queries"
-        )}{" "}
-        while a range match would now <ShadowedRangeAltClause altProfile={dep.altProfile} altEntry={dep.altEntry} />
+        {macOutcomeNode} while a range match would now{" "}
+        <ShadowedRangeAltClause altProfile={dep.altProfile} altEntry={dep.altEntry} altUnknown={dep.altUnknown} />
       </>
     );
   }
@@ -916,15 +931,25 @@ export function WhyProfile({ r }: { r: LogDetail }) {
   const networks = useEntities("networks");
   const settings = useSettings();
   if (!r.profile) return null;
-  const ready = Boolean(clients.data && profiles.data && networks.data && settings.data);
+  const clientsData = clients.data;
+  const profilesData = profiles.data;
+  const settingsData = settings.data;
+  const networksData = networks.data;
+  const coreReady = clientsData !== undefined && profilesData !== undefined && settingsData !== undefined;
+  const networksResolved = networksData !== undefined || Boolean(networks.error);
   const failed = Boolean(clients.error || profiles.error || networks.error || settings.error);
   const notReadyText = failed ? "could not be read" : "reading…";
-  const entryByName: ClientDef | undefined = r.device ? clients.data?.find((c) => c.name === r.device) : undefined;
+  const entryByName: ClientDef | undefined = r.device ? clientsData?.find((c) => c.name === r.device) : undefined;
   // From the record's own source address and the name the edge logged, in the edge's order.
+  // When /networks fails, still run the chooser so profiles decidable without the network catalog
+  // (e.g. `everyone` or client-ref admissions) stay visible instead of dropping to "could not be read".
   const now =
-    clients.data && profiles.data && networks.data && settings.data
-      ? chooseProfile({ device: r.device, address: r.source_addr }, clients.data, profiles.data, settings.data.settings.default_profile ?? null, networks.data)
+    coreReady && networksResolved
+      ? chooseProfile({ device: r.device, address: r.source_addr }, clientsData, profilesData, settingsData.settings.default_profile ?? null, networksData)
       : null;
+  const decidedWithoutNetworks =
+    now !== null && !now.hasUnknownFeasibleProfile && (now.profileId !== null || now.dependsOnMac !== undefined);
+  const ready = coreReady && (networksData !== undefined || decidedWithoutNetworks);
   const derived = computeWhyProfileDerived(now, r.profile);
   const encrypted = r.proto === "doh" || r.proto === "dot";
   const deviceStatusSuffix = deviceNameStatusSuffix(entryByName, ready);

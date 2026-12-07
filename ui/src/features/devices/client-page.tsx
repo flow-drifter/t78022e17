@@ -339,12 +339,20 @@ interface SplitLabeler {
   labelFor: (d: SeenDevice, address: string | null, split: boolean) => string;
 }
 
-function createSplitLabeler(impact: DraftImpact, beforeCompiled: ReturnType<typeof compileClients> | null): SplitLabeler {
+function createSplitLabeler(
+  impact: DraftImpact,
+  beforeCompiled: ReturnType<typeof compileClients> | null,
+  afterCompiled?: ReturnType<typeof compileClients> | null,
+): SplitLabeler {
   const bucketCount = new Map<string, number>();
   const totalSlotsByKey = new Map<string, number>();
   const recordDevice = (d: SeenDevice) => {
     bucketCount.set(d.key, (bucketCount.get(d.key) ?? 0) + 1);
-    if (!totalSlotsByKey.has(d.key)) totalSlotsByKey.set(d.key, deviceEvalSlots(d, beforeCompiled ?? undefined).slots.length);
+    if (!totalSlotsByKey.has(d.key)) {
+      const beforeCount = deviceEvalSlots(d, beforeCompiled ?? undefined).slots.length;
+      const afterCount = afterCompiled ? deviceEvalSlots(d, afterCompiled).slots.length : beforeCount;
+      totalSlotsByKey.set(d.key, Math.max(beforeCount, afterCount));
+    }
   };
   for (const list of [impact.named, impact.profileOnly, impact.lost, impact.indirect, impact.shadowed, impact.unknown]) {
     for (const x of list) recordDevice(x.device);
@@ -543,6 +551,8 @@ function summarizeGroupedEffects<A extends { address: string | null }>(
 
 function lostLineVerb(count: number, hasFullLoss: boolean, hasPartialLoss: boolean, allNamingOnlyStillProfiled: boolean): string {
   if (allNamingOnlyStillProfiled) {
+    if (hasFullLoss && hasPartialLoss) return "devices lose naming on";
+    if (hasPartialLoss) return count === 1 ? "device is no longer named on a path by" : "devices are no longer named on paths by";
     return count === 1 ? "device is no longer named by" : "devices are no longer named by";
   }
   if (hasFullLoss && hasPartialLoss) return "devices leave or lose paths on";
@@ -926,6 +936,7 @@ interface ImpactPresentationInput {
   saved: ClientDef | undefined;
   impact: DraftImpact;
   beforeCompiled: ReturnType<typeof compileClients> | null;
+  afterCompiled?: ReturnType<typeof compileClients> | null;
   referencedByProfiles: readonly { id?: string; name?: string }[];
   profilesLoaded: boolean;
   def: string | null | undefined;
@@ -934,9 +945,9 @@ interface ImpactPresentationInput {
 }
 
 function buildImpactLines(input: ImpactPresentationInput): (string | false)[] {
-  const { draft, saved, impact, beforeCompiled, referencedByProfiles, profilesLoaded, def, partial, loadedCount } = input;
+  const { draft, saved, impact, beforeCompiled, afterCompiled, referencedByProfiles, profilesLoaded, def, partial, loadedCount } = input;
   const atLeast = partial ? "at least " : "";
-  const labeler = createSplitLabeler(impact, beforeCompiled);
+  const labeler = createSplitLabeler(impact, beforeCompiled, afterCompiled);
   const namedSlots = collectNamedSlots(impact, labeler);
   const profileChanged = saved !== undefined && (saved.profile ?? null) !== (draft.profile ?? null);
   const beforeLabel = buildBeforeLabel(profileChanged, impact, saved, def, labeler);
@@ -1003,6 +1014,12 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
   );
   const deviceItems = devices.data?.items;
   const beforeCompiled = React.useMemo(() => (clients.data ? compileClients(clients.data) : null), [clients.data]);
+  const afterCompiled = React.useMemo(() => {
+    if (!clients.data) return null;
+    const savedIdx = saved?.name ? clients.data.findIndex((c) => c.name === saved.name) : -1;
+    const nextList = savedIdx >= 0 ? clients.data.map((c, i) => (i === savedIdx ? clientBody : c)) : [...clients.data, clientBody];
+    return compileClients(nextList);
+  }, [clients.data, saved, clientBody]);
   const impact = React.useMemo(() => {
     if (!deviceItems || !clients.data) return null;
     return evaluateClientDraft(clientBody, saved, clients.data, deviceItems, def, {
@@ -1025,6 +1042,7 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
     saved,
     impact,
     beforeCompiled,
+    afterCompiled,
     referencedByProfiles,
     profilesLoaded: profiles.data !== undefined,
     def,
@@ -1146,6 +1164,7 @@ function ClientInUseDialog({
   refreshing,
   refreshFailed,
   onRefresh,
+  onProceedAnyway,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -1154,6 +1173,7 @@ function ClientInUseDialog({
   refreshing: boolean;
   refreshFailed: boolean;
   onRefresh: () => void;
+  onProceedAnyway?: () => void;
 }) {
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
@@ -1176,7 +1196,7 @@ function ClientInUseDialog({
               </ul>
               {refreshFailed && (
                 <p className="rounded-md border border-attention/50 bg-attention-surface p-2 text-small text-attention-foreground">
-                  The profile list could not be refreshed, so these references may be out of date.
+                  The profile list could not be refreshed, so these references may be out of date. You can still continue to delete and let core verify live references.
                 </p>
               )}
             </div>
@@ -1186,6 +1206,11 @@ function ClientInUseDialog({
           <Button type="button" variant="outline" disabled={refreshing} onClick={onRefresh}>
             {refreshing ? "Refreshing…" : "Refresh"}
           </Button>
+          {refreshFailed && onProceedAnyway && (
+            <Button type="button" variant="destructive" onClick={onProceedAnyway}>
+              Continue to delete
+            </Button>
+          )}
           <AlertDialogCancel>Close</AlertDialogCancel>
         </AlertDialogFooter>
       </AlertDialogContent>
@@ -1210,6 +1235,11 @@ function ClientForm({ saved, initial, onSaved, onDeleted }: { saved?: ClientDef;
   const removal = useOutcome();
   const guard = usePageDraftGuard();
   const [confirming, setConfirming] = React.useState(false);
+  const [bypassInUseCheck, setBypassInUseCheck] = React.useState(false);
+  const handleConfirmOpenChange = (open: boolean) => {
+    setConfirming(open);
+    if (!open) setBypassInUseCheck(false);
+  };
   const defaultProfile = settings.data !== undefined ? (settings.data.settings.default_profile ?? null) : undefined;
   const start = React.useMemo(() => valuesOf(saved ?? initial), [saved, initial]);
   const form = useFormState<ClientValues, ClientDef | undefined>({
@@ -1335,20 +1365,21 @@ function ClientForm({ saved, initial, onSaved, onDeleted }: { saved?: ClientDef;
       </FormShell>
       <OutcomeNote outcome={removal.outcome} onDismiss={removal.clear} className="mt-3" />
       {saved &&
-        (referencingProfiles.length > 0 ? (
+        (referencingProfiles.length > 0 && !bypassInUseCheck ? (
           <ClientInUseDialog
             open={confirming}
-            onOpenChange={setConfirming}
+            onOpenChange={handleConfirmOpenChange}
             clientName={saved.name}
             referencingProfiles={referencingProfiles}
             refreshing={profiles.isFetching}
             refreshFailed={Boolean(profiles.error)}
             onRefresh={() => void profiles.refetch()}
+            onProceedAnyway={profiles.error ? () => setBypassInUseCheck(true) : undefined}
           />
         ) : (
           <ConfirmImpact
             open={confirming}
-            onOpenChange={setConfirming}
+            onOpenChange={handleConfirmOpenChange}
             title={`Delete the client entry ${saved.name}?`}
             effect={deletePreview.effect}
             consumers={deletePreview.consumers}

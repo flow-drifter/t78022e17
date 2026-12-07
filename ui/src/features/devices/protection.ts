@@ -1518,7 +1518,7 @@ function protectionOfMaps(
   varies?: ProtectionVariation,
 ): Protection {
   const configuredEntry = c.client ? (clientByName.get(c.client) ?? null) : null;
-  const entry = configuredEntry ?? namingEntry?.entry ?? null;
+  const entry = c.client ? configuredEntry : (namingEntry?.entry ?? null);
   const profileId = c.profile ?? null;
   return {
     entry,
@@ -1561,6 +1561,9 @@ function profileSourceOf(source: SelectionOutcome["source"]): ProfileSource {
   return source === "default" ? "default" : "none";
 }
 
+/** Core caps per-device `addresses` at 32 while still computing `configured` at `last_addr`. */
+const MAX_CORE_DEVICE_ADDRESSES = 32;
+
 function protectionForCompiled(
   device: DeviceLike & { configured?: Configured },
   compiled: CompiledClients,
@@ -1574,7 +1577,10 @@ function protectionForCompiled(
   const lastIp = cache.resolveLastIp(device);
   if (device.configured) {
     const naming = cache.namingForDevice(device);
-    const configuredInputs: ConfiguredSlotInputs = { mac: deviceMac(device), ip: lastIp?.ip ?? null };
+    const addressCapped = device.addresses.length >= MAX_CORE_DEVICE_ADDRESSES && parseIpExact(device.key) === null;
+    const configuredInputs: ConfiguredSlotInputs | null = addressCapped
+      ? null
+      : { mac: deviceMac(device), ip: lastIp?.ip ?? null };
     const varies = computeProtectionVariationWithCache(device, device.configured, cache, defaultProfile, configuredInputs);
     return protectionOfMaps(device.configured, loggedClient, clientByName, profileById, naming, varies);
   }
@@ -5138,13 +5144,34 @@ export function evaluateClientDraft(
       shadowedSlots: [],
       unknownSlots: [],
     };
-    for (const slot of deviceEvalSlots(device, beforeCompiled).slots) {
+    for (const slot of collectTransitionEvalSlots(device, beforeCompiled, afterCompiled)) {
       classifySingleDraftSlot(slot, env, buckets);
     }
     flushDraftDeviceBuckets(device, buckets, impact);
   }
 
   return impact;
+}
+
+function collectTransitionEvalSlots(
+  device: SeenDevice,
+  beforeCompiled: CompiledClients,
+  afterCompiled: CompiledClients,
+): DeviceEvalSlot[] {
+  const beforeRes = deviceEvalSlots(device, beforeCompiled);
+  const afterRes = deviceEvalSlots(device, afterCompiled);
+  const existingRangeOnlyKeys = new Set(
+    beforeRes.slots.filter((s) => s.rangeOnly).map((s) => s.ipLabel ?? ""),
+  );
+  const addedRangeOnly = afterRes.slots.filter((s) => s.rangeOnly && !existingRangeOnlyKeys.has(s.ipLabel ?? ""));
+  if (addedRangeOnly.length === 0) return beforeRes.slots;
+  const multiIp = beforeRes.slots.some((s) => s.ipLabel !== null) && new Set(beforeRes.slots.map((s) => s.ipLabel)).size > 1;
+  const relabeledBefore = beforeRes.slots.map((s) => {
+    if (s.rangeOnly || !s.mac) return s;
+    const label = multiIp && s.ipLabel ? `${s.mac} at ${s.ipLabel}` : s.mac;
+    return label === s.slotLabel ? s : { ...s, slotLabel: label };
+  });
+  return [...relabeledBefore, ...addedRangeOnly];
 }
 
 export interface EntryAddressChange {
@@ -5205,7 +5232,7 @@ interface EvaluatedSlotTransition {
 }
 
 function evaluateDeviceSlotTransitions(device: SeenDevice, ctx: EntryTransitionContext): EvaluatedSlotTransition[] {
-  return deviceEvalSlots(device, ctx.beforeCompiled).slots.map((slot) => {
+  return collectTransitionEvalSlots(device, ctx.beforeCompiled, ctx.afterCompiled).map((slot) => {
     const { before, after, newMacAlt } = evaluateSlotOutcomePair(slot, ctx);
     return {
       mac: slot.mac,
