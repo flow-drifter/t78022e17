@@ -4178,7 +4178,7 @@ fn static_sync_retains_and_retries_failed_swap_rollback_until_recovered_or_polic
     let p1 = g.apply(&r);
     assert!(!p1.rules_ok, "{p1:?}");
     assert!(
-        p1.pending.iter().any(|p| p.contains("swap_restore:timeout")),
+        p1.pending.iter().any(|p| p.contains("swap_restore:netlink_timeout")),
         "failed rollback must be reported in pending: {:?}",
         p1.pending
     );
