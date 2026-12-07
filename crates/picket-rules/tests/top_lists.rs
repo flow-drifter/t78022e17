@@ -1221,14 +1221,16 @@ fn acquire_converged_snapshot_lock_with(
 
 fn is_managed_snapshot_target(display_dir: &Path, held_lock: Option<&SharedLockChain>) -> bool {
     if let Some(chain) = held_lock {
-        let snaps = &chain.innermost().dir;
-        return display_dir.starts_with(snaps) && display_dir != snaps;
+        return chain
+            .locks
+            .iter()
+            .any(|lock| display_dir.starts_with(&lock.dir) && display_dir != lock.dir);
     }
     collect_enclosing_managed_snapshots(display_dir)
         .map(|chain| {
             chain
-                .last()
-                .is_some_and(|snaps| display_dir.starts_with(snaps) && display_dir != snaps)
+                .iter()
+                .any(|snaps| display_dir.starts_with(snaps) && display_dir != snaps)
         })
         .unwrap_or(false)
 }
@@ -13854,35 +13856,89 @@ fi
         }
 
         // 5) Cross-cache `reproduce`: when `PICKET_TOP_LISTS_DIR` points to a separate output
-        //    cache, reproducing a dangling `current/MANIFEST.tsv` from a source cache reads its
-        //    verified backup manifest read-only without mutating or repairing the source cache.
+        //    cache, reproducing a dangling `current/MANIFEST.tsv` (or direct missing
+        //    `snapshots/<id>/MANIFEST.tsv`) from a source cache prefers a fully verified backup
+        //    over a bad-size hold, reads it read-only without mutating the source cache, and
+        //    rejects a source cache that has only an unverified manifest-only backup.
         let (c_src, snaps_src, bk_src) = seed_dangling_backup("crosssrc");
-        let c_out = rig.tmp.path().join(format!("ack-crossout-{label}"));
-        let out_cross = rig.run_with_shell(
+        let bad_hold = snaps_src.join(format!(".hold.{}.badsize", ids[0]));
+        std::fs::create_dir_all(&bad_hold).unwrap();
+        for entry in std::fs::read_dir(&seed_a_dir).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), bad_hold.join(entry.file_name())).unwrap();
+        }
+        let orig_m = std::fs::read_to_string(bad_hold.join(MANIFEST_NAME)).unwrap();
+        let bad_size_m = orig_m
+            .lines()
+            .map(|l| {
+                if l.starts_with("easylist.txt\t") {
+                    let mut cols: Vec<&str> = l.split('\t').collect();
+                    cols[1] = "999999";
+                    cols.join("\t")
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(bad_hold.join(MANIFEST_NAME), &bad_size_m).unwrap();
+        for (tag, arg) in [
+            ("via-current", c_src.join("current").join(MANIFEST_NAME)),
+            ("via-named", snaps_src.join(&ids[0]).join(MANIFEST_NAME)),
+        ] {
+            let c_out = rig.tmp.path().join(format!("ack-crossout-{tag}-{label}"));
+            let out_cross = rig.run_with_shell(
+                shell_bin,
+                &c_out,
+                Some(&rig.bin),
+                &[],
+                &["reproduce", arg.to_str().unwrap()],
+            );
+            assert!(
+                out_cross.status.success(),
+                "[{label}/{tag}] cross-cache reproduce did not prefer verified backup over bad-size hold: {}",
+                String::from_utf8_lossy(&out_cross.stderr)
+            );
+            assert_rust_and_shell_verify_ok(rig, shell_bin, label, &c_out.join("current"), &ids[0]);
+            assert!(
+                !snaps_src.join(&ids[0]).exists(),
+                "[{label}/{tag}] cross-cache reproduce mutated foreign source cache"
+            );
+            assert!(
+                snaps_src.join(&bk_src).is_dir(),
+                "[{label}/{tag}] cross-cache reproduce consumed foreign source backup"
+            );
+            assert!(!c_src.join("current").exists());
+        }
+
+        // Cross-cache reproduce refuses a manifest-only backup lacking verified list files.
+        let c_monly_src = rig.tmp.path().join(format!("ack-crossmonly-src-{label}"));
+        let snaps_monly = c_monly_src.join("snapshots");
+        let monly_hold = snaps_monly.join(format!(".hold.{}.monly", ids[0]));
+        std::fs::create_dir_all(&monly_hold).unwrap();
+        std::fs::copy(seed_a_dir.join(MANIFEST_NAME), monly_hold.join(MANIFEST_NAME)).unwrap();
+        symlink(format!("snapshots/{}", ids[0]), c_monly_src.join("current")).unwrap();
+        let c_monly_out = rig.tmp.path().join(format!("ack-crossmonly-out-{label}"));
+        std::fs::write(&rig.curl_log, b"").unwrap();
+        let out_monly = rig.run_with_shell(
             shell_bin,
-            &c_out,
+            &c_monly_out,
             Some(&rig.bin),
             &[],
             &[
                 "reproduce",
-                c_src.join("current").join(MANIFEST_NAME).to_str().unwrap(),
+                c_monly_src.join("current").join(MANIFEST_NAME).to_str().unwrap(),
             ],
         );
         assert!(
-            out_cross.status.success(),
-            "[{label}] cross-cache reproduce from dangling source backup failed: {}",
-            String::from_utf8_lossy(&out_cross.stderr)
-        );
-        assert_rust_and_shell_verify_ok(rig, shell_bin, label, &c_out.join("current"), &ids[0]);
-        assert!(
-            !snaps_src.join(&ids[0]).exists(),
-            "[{label}] cross-cache reproduce mutated foreign source cache"
+            !out_monly.status.success(),
+            "[{label}] cross-cache reproduce accepted unverified manifest-only hidden backup"
         );
         assert!(
-            snaps_src.join(&bk_src).is_dir(),
-            "[{label}] cross-cache reproduce consumed foreign source backup"
+            std::fs::read_to_string(&rig.curl_log).unwrap().is_empty(),
+            "[{label}] cross-cache reproduce contacted upstream from unverified manifest-only backup"
         );
-        assert!(!c_src.join("current").exists());
     }
 
     #[cfg(target_os = "linux")]
@@ -13946,6 +14002,21 @@ fi
         assert!(
             open_snapshot_with_mode_and_hooks(&managed, true, false, |_, _| {}, || {}).is_err(),
             "non-Unix lock mode skipped manifest check for managed snapshot"
+        );
+        // Even when a managed snapshot hosts a nested inner `snapshots/` directory (so the
+        // innermost lock is below `managed_snap`), missing `MANIFEST.tsv` must still fail closed.
+        std::fs::create_dir_all(managed_snap.join("snapshots")).unwrap();
+        assert!(
+            open_snapshot(&managed, true).is_err(),
+            "managed snapshot hosting nested snapshots/ skipped manifest verification"
+        );
+        assert!(
+            open_snapshot(&managed_snap, false).is_err(),
+            "direct managed snapshot hosting nested snapshots/ skipped manifest verification"
+        );
+        assert!(
+            open_snapshot_with_mode_and_hooks(&managed, true, false, |_, _| {}, || {}).is_err(),
+            "non-Unix lock mode skipped manifest verification when managed snapshot hosts nested snapshots/"
         );
         let flat = rig.tmp.path().join("flat-legacy-unmanifested");
         std::fs::create_dir_all(&flat).unwrap();

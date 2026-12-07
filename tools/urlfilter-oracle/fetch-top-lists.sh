@@ -1462,24 +1462,14 @@ explicit_missing_snapshot_id() { # manifest-arg snapshots-lock-dir
 	return 1
 }
 
-capture_recovery_backup_manifest_for_id() { # target-id snapshots-dir out-copy display-arg
-	fbi_target_id="$1"; fbi_snaps_dir="$2"; fbi_out="$3"; fbi_display="$4"
+capture_recovery_backup_manifest_for_id() { # target-id snapshots-dir out-copy display-arg [allow-manifest-only]
+	fbi_target_id="$1"; fbi_snaps_dir="$2"; fbi_out="$3"; fbi_display="$4"; fbi_allow_manifest_only="${5:-1}"
 	if is_hex_len "$fbi_target_id" 16 && [ ! -e "$fbi_snaps_dir/$fbi_target_id" ] && [ ! -L "$fbi_snaps_dir/$fbi_target_id" ]; then
 		if ! list_safe_dir_entries "$fbi_snaps_dir" ".hold.$fbi_target_id.*"; then
 			err "could not list $fbi_snaps_dir"
 			return 1
 		fi
 		fbi_hold_entries="$listed_entries"
-		while IFS= read -r fbi_name || [ -n "$fbi_name" ]; do
-			[ -n "$fbi_name" ] || continue
-			fbi_cand="$fbi_snaps_dir/$fbi_name"
-			[ -d "$fbi_cand" ] && [ ! -L "$fbi_cand" ] || continue
-			if capture_and_validate_manifest "$fbi_cand/$MANIFEST_NAME" 1 "$fbi_target_id" "$fbi_out" "$fbi_display" 2>/dev/null; then
-				return 0
-			fi
-		done <<-EOF
-			$fbi_hold_entries
-		EOF
 		if ! list_safe_dir_entries "$fbi_snaps_dir" '.replacing.*'; then
 			err "could not list $fbi_snaps_dir"
 			return 1
@@ -1495,31 +1485,76 @@ capture_recovery_backup_manifest_for_id() { # target-id snapshots-dir out-copy d
 			$listed_entries
 		EOF
 		fbi_rep_entries="${fbi_rep_exact}${fbi_rep_other}"
+
+		# Pass 1: prefer a fully verified backup (all list files match manifest sizes and hashes)
+		# before considering manifest-only backups, keeping the source directory read-only.
+		while IFS= read -r fbi_name || [ -n "$fbi_name" ]; do
+			[ -n "$fbi_name" ] || continue
+			fbi_cand="$fbi_snaps_dir/$fbi_name"
+			[ -d "$fbi_cand" ] && [ ! -L "$fbi_cand" ] || continue
+			if ( verify_dir "$fbi_cand" "$fbi_target_id" ) >/dev/null 2>&1 &&
+				capture_and_validate_manifest "$fbi_cand/$MANIFEST_NAME" 1 "$fbi_target_id" "$fbi_out" "$fbi_display" 2>/dev/null; then
+				return 0
+			fi
+		done <<-EOF
+			$fbi_hold_entries
+		EOF
 		while IFS= read -r fbi_name || [ -n "$fbi_name" ]; do
 			[ -n "$fbi_name" ] || continue
 			fbi_cand="$fbi_snaps_dir/$fbi_name"
 			[ -d "$fbi_cand" ] && [ ! -L "$fbi_cand" ] && [ -d "$fbi_cand/old" ] && [ ! -L "$fbi_cand/old" ] || continue
-			if capture_and_validate_manifest "$fbi_cand/old/$MANIFEST_NAME" 1 "$fbi_target_id" "$fbi_out" "$fbi_display" 2>/dev/null; then
+			if ( verify_dir "$fbi_cand/old" "$fbi_target_id" ) >/dev/null 2>&1 &&
+				capture_and_validate_manifest "$fbi_cand/old/$MANIFEST_NAME" 1 "$fbi_target_id" "$fbi_out" "$fbi_display" 2>/dev/null; then
 				return 0
 			fi
 		done <<-EOF
 			$fbi_rep_entries
 		EOF
+
+		# Pass 2: manifest-only fallback (enabled for same-cache repair; disabled for foreign
+		# cross-cache inputs so unverified hidden backups cannot drive upstream HTTPS requests).
+		if [ "$fbi_allow_manifest_only" -eq 1 ]; then
+			while IFS= read -r fbi_name || [ -n "$fbi_name" ]; do
+				[ -n "$fbi_name" ] || continue
+				fbi_cand="$fbi_snaps_dir/$fbi_name"
+				[ -d "$fbi_cand" ] && [ ! -L "$fbi_cand" ] || continue
+				if capture_and_validate_manifest "$fbi_cand/$MANIFEST_NAME" 1 "$fbi_target_id" "$fbi_out" "$fbi_display" 2>/dev/null; then
+					return 0
+				fi
+			done <<-EOF
+				$fbi_hold_entries
+			EOF
+			while IFS= read -r fbi_name || [ -n "$fbi_name" ]; do
+				[ -n "$fbi_name" ] || continue
+				fbi_cand="$fbi_snaps_dir/$fbi_name"
+				[ -d "$fbi_cand" ] && [ ! -L "$fbi_cand" ] && [ -d "$fbi_cand/old" ] && [ ! -L "$fbi_cand/old" ] || continue
+				if capture_and_validate_manifest "$fbi_cand/old/$MANIFEST_NAME" 1 "$fbi_target_id" "$fbi_out" "$fbi_display" 2>/dev/null; then
+					return 0
+				fi
+			done <<-EOF
+				$fbi_rep_entries
+			EOF
+		fi
 	fi
 	err "manifest is missing or not a regular file: $fbi_display"
 	return 1
 }
 
 # Resolves a missing snapshot manifest against `.` / `..` (anchored to FD 8) without reopening the
-# cache pathname, then captures and validates a matching HTTPS MANIFEST.tsv into `out-copy`.
-capture_recovery_backup_manifest_anchored() { # missing-kind arg-base out-copy display-arg
-	crma_kind="$1"; crma_base="$2"; crma_out="$3"; crma_display="$4"
+# cache pathname, validating both the recorded cache root inode and the FD 8 `snapshots/` inode,
+# then captures and validates a matching HTTPS MANIFEST.tsv into `out-copy`.
+capture_recovery_backup_manifest_anchored() { # missing-kind arg-base out-copy display-arg [allow-manifest-only]
+	crma_kind="$1"; crma_base="$2"; crma_out="$3"; crma_display="$4"; crma_allow_manifest_only="${5:-1}"
 	crma_target_id=""
 	if [ "$crma_base" = "$MANIFEST_NAME" ]; then
 		case "$crma_kind" in
 		"$CURRENT_LINK")
-			if parent_snapshots_matches_fd 8 && [ -L "../$CURRENT_LINK" ] && [ ! -e "../$CURRENT_LINK" ]; then
+			if [ -n "${locked_snapshots_parent_id:-}" ] &&
+				[ "$(stat_id ".." || true)" = "$locked_snapshots_parent_id" ] &&
+				parent_snapshots_matches_fd 8 &&
+				[ -L "../$CURRENT_LINK" ] && [ ! -e "../$CURRENT_LINK" ]; then
 				readlink_to "../$CURRENT_LINK" || return 1
+				[ "$(stat_id ".." || true)" = "$locked_snapshots_parent_id" ] || return 1
 				parent_snapshots_matches_fd 8 || return 1
 				case "$link_target" in "$SNAPSHOTS_DIR"/*) crma_target_id="${link_target#"$SNAPSHOTS_DIR"/}" ;; *) ;; esac
 			fi
@@ -1533,7 +1568,7 @@ capture_recovery_backup_manifest_anchored() { # missing-kind arg-base out-copy d
 		*) ;;
 		esac
 	fi
-	capture_recovery_backup_manifest_for_id "$crma_target_id" "." "$crma_out" "$crma_display"
+	capture_recovery_backup_manifest_for_id "$crma_target_id" "." "$crma_out" "$crma_display" "$crma_allow_manifest_only"
 }
 
 make_hold_copy() { # src-dir hold-dir
@@ -2903,7 +2938,13 @@ held_locks_match_cand_chain() {
 	hlmc_fd_id=$(fd_stat_id 8) || return 1
 	hlmc_dot_id=$(stat_id .) || return 1
 	hlmc_path_id=$(stat_id "$locked_snapshots_dir") || return 1
-	[ "$hlmc_fd_id" = "$hlmc_dot_id" ] && [ "$hlmc_fd_id" = "$hlmc_path_id" ]
+	[ "$hlmc_fd_id" = "$hlmc_dot_id" ] && [ "$hlmc_fd_id" = "$hlmc_path_id" ] || return 1
+	hlmc_parent_dir="${locked_snapshots_dir%/*}"
+	[ -n "$hlmc_parent_dir" ] || hlmc_parent_dir="/"
+	hlmc_parent_id=$(stat_id "$hlmc_parent_dir") || return 1
+	hlmc_dotdot_id=$(stat_id "..") || return 1
+	[ "$hlmc_parent_id" = "$hlmc_dotdot_id" ] || return 1
+	locked_snapshots_parent_id="$hlmc_parent_id"
 }
 
 resolve_target_for_lock() { # dir-arg -> sets locked_resolved_dir, locked_resolved_id
@@ -2997,6 +3038,7 @@ lock_and_resolve_dir() { # dir-arg
 	absolutize_path_to "$lrd_arg" || return 1
 	lrd_abs_arg="$abs_path"
 	locked_snapshots_dir=""
+	locked_snapshots_parent_id=""
 	locked_resolved_dir=""
 	locked_resolved_id=""
 	locked_target_rel=""
@@ -3168,11 +3210,19 @@ reproduce() { # manifest
 			}
 			rep_status=0
 			if [ -n "$locked_snapshots_dir" ]; then
+				rep_allow_manifest_only=0
+				if [ -d "$dir" ] && canon_dir_to "$dir"; then
+					rep_sub_out_canon="$canon_dir"
+					if dirname_to "$locked_snapshots_dir" && canon_dir_to "$path_dir" &&
+						[ "$canon_dir" = "$rep_sub_out_canon" ]; then
+						rep_allow_manifest_only=1
+					fi
+				fi
 				if [ -n "$rep_required_id" ]; then
 					if [ -d "./$rep_required_id" ] && [ ! -L "./$rep_required_id" ]; then
 						capture_and_validate_manifest "./$rep_required_id/$MANIFEST_NAME" 1 "$rep_required_id" "$rep_sub_manifest" "$rep_arg" || rep_status=$?
 					else
-						capture_recovery_backup_manifest_for_id "$rep_required_id" "." "$rep_sub_manifest" "$rep_arg" || rep_status=$?
+						capture_recovery_backup_manifest_for_id "$rep_required_id" "." "$rep_sub_manifest" "$rep_arg" "$rep_allow_manifest_only" || rep_status=$?
 					fi
 				elif [ -n "$locked_resolved_dir" ]; then
 					rep_want_id=""
@@ -3193,7 +3243,7 @@ reproduce() { # manifest
 						capture_and_validate_manifest "./$rep_arg_base" 1 "$rep_want_id" "$rep_sub_manifest" "$rep_arg"
 					) || rep_status=$?
 				else
-					capture_recovery_backup_manifest_anchored "$locked_missing_kind" "$rep_arg_base" "$rep_sub_manifest" "$rep_arg" || rep_status=$?
+					capture_recovery_backup_manifest_anchored "$locked_missing_kind" "$rep_arg_base" "$rep_sub_manifest" "$rep_arg" "$rep_allow_manifest_only" || rep_status=$?
 				fi
 				release_reader_locks
 			else
