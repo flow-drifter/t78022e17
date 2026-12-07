@@ -160,7 +160,21 @@ pub struct Shadow {
     by_src: HashMap<IpAddr, std::collections::HashSet<FwKey>>,
     /// The last tag given out ([`Shadow::tag`]).
     last_tag: u16,
+    /// Monotonic counter incremented whenever any entry in the shadow map is shortened, removed
+    /// (other than already-expired pruning), or marked unconfirmed.
+    shorten_seq: u64,
+    /// Highest `shorten_seq` whose key-specific record was evicted when [`Self::key_shorten_seq`]
+    /// reached [`MAX_KEY_SHORTEN_SEQ`]; keys absent from the map inherit this floor so eviction
+    /// never resurrects a pre-invalidation confirmation.
+    shorten_floor: u64,
+    /// Per-key invalidation sequence for recently shortened, live-removed, or unconfirmed keys
+    /// (bounded by [`MAX_KEY_SHORTEN_SEQ`]).
+    key_shorten_seq: HashMap<FwKey, u64>,
 }
+
+/// Maximum per-key invalidation markers retained simultaneously before advancing `shorten_floor`
+/// (README §2 Bounded).
+const MAX_KEY_SHORTEN_SEQ: usize = 4_096;
 
 /// Most devices whose grants are tracked (README §2 Bounded).
 pub const MAX_GRANT_DEVICES: usize = 65_536;
@@ -262,6 +276,22 @@ impl Shadow {
         self.pending.get(&(owner, set)).copied().unwrap_or(0)
     }
 
+    /// Monotonically non-decreasing invalidation sequence for `k`, advancing whenever `k` is
+    /// shortened, live-removed, or marked unconfirmed (unaffected by unrelated keys unless the
+    /// bounded marker table rolls its floor).
+    pub fn key_shorten_seq(&self, k: &FwKey) -> u64 {
+        self.key_shorten_seq.get(k).copied().unwrap_or(self.shorten_floor)
+    }
+
+    fn note_key_invalidation(&mut self, k: &FwKey) {
+        if !self.key_shorten_seq.contains_key(k) && self.key_shorten_seq.len() >= MAX_KEY_SHORTEN_SEQ {
+            self.shorten_floor = self.shorten_seq;
+            self.key_shorten_seq.clear();
+        }
+        self.shorten_seq = self.shorten_seq.wrapping_add(1);
+        self.key_shorten_seq.insert(*k, self.shorten_seq);
+    }
+
     /// Inserts or updates `k`. Returns true when it was new (absent or expired). An expired
     /// entry taken up again is confirmed (the caller sends or has sent its `ensure`).
     pub fn upsert(&mut self, k: FwKey, dns_exp: u64, allow_exp: Option<u64>, owner: u64, now: u64) -> bool {
@@ -290,7 +320,8 @@ impl Shadow {
     ) -> bool {
         match self.map.get_mut(&k) {
             Some(e) => {
-                let was_live = e.exp() > now;
+                let old_exp = e.exp();
+                let was_live = old_exp > now;
                 if !was_live {
                     e.unconfirmed = false;
                 }
@@ -307,11 +338,15 @@ impl Shadow {
                     e.allow_owner = (a > 0).then_some(owner);
                 }
                 e.changed = stamp(now);
+                let new_exp = e.exp();
                 let prev_owner = e.owner;
                 if !was_live && prev_owner != owner {
                     e.owner = owner;
                     self.dec_share(prev_owner, k.set);
                     *self.share.entry((owner, k.set)).or_default() += 1;
+                }
+                if new_exp < old_exp {
+                    self.note_key_invalidation(&k);
                 }
                 !was_live
             }
@@ -350,11 +385,15 @@ impl Shadow {
         now: u64,
     ) {
         if let Some(e) = self.map.get_mut(k) {
+            let old_exp = e.exp();
             e.dns_exp = dns_exp;
             e.dns_owner = dns_owner.filter(|_| dns_exp > 0);
             e.allow_exp = allow_exp;
             e.allow_owner = allow_owner.filter(|_| allow_exp > 0);
             e.changed = stamp(now);
+            if e.exp() < old_exp {
+                self.note_key_invalidation(k);
+            }
         }
     }
 
@@ -416,6 +455,7 @@ impl Shadow {
     pub fn unconfirm(&mut self, k: &FwKey) {
         if let Some(e) = self.map.get_mut(k) {
             e.unconfirmed = true;
+            self.note_key_invalidation(k);
         }
     }
 
@@ -438,6 +478,10 @@ impl Shadow {
 
     /// Removes `k`.
     pub fn remove(&mut self, k: &FwKey) -> Option<Entry> {
+        self.remove_inner(k, true)
+    }
+
+    fn remove_inner(&mut self, k: &FwKey, bump_seq: bool) -> Option<Entry> {
         let e = self.map.remove(k)?;
         if let Some(src) = k.src
             && let Some(keys) = self.by_src.get_mut(&src)
@@ -449,6 +493,9 @@ impl Shadow {
         }
         self.fill[k.set.index()] = self.fill[k.set.index()].saturating_sub(1);
         self.dec_share(e.owner, k.set);
+        if bump_seq {
+            self.note_key_invalidation(k);
+        }
         Some(e)
     }
 
@@ -464,7 +511,7 @@ impl Shadow {
             .map(|(k, _)| *k)
             .collect();
         for k in dead {
-            self.remove(&k);
+            self.remove_inner(&k, false);
         }
         let mut count = 0usize;
         self.grants.retain(|_, g| {
