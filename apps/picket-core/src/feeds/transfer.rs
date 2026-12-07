@@ -1389,14 +1389,22 @@ pub async fn import(
             Some(def),
         ) => {
             same_format(&def, &made, target_type.as_deref())?;
+            if !def.is_manual() {
+                let binding = super::store::ImportBinding {
+                    format: def.format,
+                    format_options: def.format_options.clone(),
+                    misp_type: target_type,
+                };
+                return merge_provider(state, &def, source_gen, binding, made, upload).await;
+            }
+            // What a manual feed must still read alike when the import is stored: its format and
+            // options, and the import's own MISP list type, held against the feed's applied one
+            // as at its acceptance ([`same_format`], [`reads_alike_for_import`]).
             let binding = super::store::ImportBinding {
                 format: def.format,
                 format_options: def.format_options.clone(),
-                misp_type: target_type,
+                misp_type: made.settings.as_ref().and_then(|s| s.misp_type.clone()),
             };
-            if !def.is_manual() {
-                return merge_provider(state, &def, source_gen, binding, made, upload).await;
-            }
             let lock = state.feeds.save_lock(&feed);
             let _g = lock.lock().await;
             // The feed the import was checked against, still reading files alike, before its
@@ -1646,11 +1654,45 @@ async fn merge_provider(
     })
 }
 
-/// True while `feed` reads files as an import was checked against (`b`): the same format and
-/// effective `format_options`, and for a MISP warninglist the list type of its applied run. In
-/// the caller's transaction: a provider-feed merge's acceptance, a manual feed's write
-/// (`manual::Needs::Reads`).
+/// True while `feed` reads files as a provider-feed merge was checked against (`b`): the same
+/// format and effective `format_options`, and for a MISP warninglist the list type its applied
+/// run had then. In the caller's transaction (the merge's acceptance).
 pub(super) fn reads_as(
+    c: &rusqlite::Connection,
+    feed: &str,
+    b: &super::store::ImportBinding,
+) -> rusqlite::Result<bool> {
+    Ok(reads_format_as(c, feed, b)?
+        && (b.format != FeedFormat::MispWarninglist
+            || super::store::applied_misp_type(c, feed)? == b.misp_type))
+}
+
+/// True while manual feed `feed` still takes an import checked as `b` says (`manual::Needs::Reads`):
+/// the same format and effective `format_options`, and, `b.misp_type` being the import's own MISP
+/// list type, the feed's applied list type the same when both are known, as at the import's
+/// acceptance ([`same_format`]). A feed whose first run gives it its type meanwhile still takes
+/// an import of that type.
+pub(super) fn reads_alike_for_import(
+    c: &rusqlite::Connection,
+    feed: &str,
+    b: &super::store::ImportBinding,
+) -> rusqlite::Result<bool> {
+    if !reads_format_as(c, feed, b)? {
+        return Ok(false);
+    }
+    if b.format != FeedFormat::MispWarninglist {
+        return Ok(true);
+    }
+    Ok(
+        match (b.misp_type.as_deref(), super::store::applied_misp_type(c, feed)?) {
+            (Some(import), Some(applied)) => import == applied,
+            _ => true,
+        },
+    )
+}
+
+/// The format and effective `format_options` of `feed`'s stored row read files as `b`'s do.
+fn reads_format_as(
     c: &rusqlite::Connection,
     feed: &str,
     b: &super::store::ImportBinding,
@@ -1662,7 +1704,7 @@ pub(super) fn reads_as(
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let same_format = fmt.is_some_and(|(f, o)| {
+    Ok(fmt.is_some_and(|(f, o)| {
         match (
             serde_json::from_value::<FeedFormat>(Value::String(f)).ok(),
             serde_json::from_str::<FormatOptions>(&o).ok(),
@@ -1670,10 +1712,7 @@ pub(super) fn reads_as(
             (Some(f), Some(o)) => FormatOptions::reads_alike(f, &o, b.format, &b.format_options),
             _ => false,
         }
-    });
-    Ok(same_format
-        && (b.format != FeedFormat::MispWarninglist
-            || super::store::applied_misp_type(c, feed)? == b.misp_type))
+    }))
 }
 
 /// Frees a feed an import took busy, unless its run took it over.

@@ -1681,6 +1681,56 @@ async fn waiting_imports_are_bounded_in_bytes() {
     gate.notify_one();
 }
 
+/// A raw MISP list merged into a manual MISP feed whose first run gives it its list type only
+/// after the merge was accepted (the heavy lane held until the merge's body is arriving) is still
+/// taken: as at its acceptance, the import's own list type is held against the feed's applied
+/// one only when both are known, and here they are the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_accepted_before_the_feeds_first_run_still_takes_its_list() {
+    let c = core_with(None).await;
+    let gate = block_heavy_lane_with(&c, false).await;
+    let (st, v) = import(
+        &c,
+        "/feeds/import?id=bare",
+        br#"{"name": "n", "type": "string", "list": ["x.example"]}"#.to_vec(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    let version = v["version"].as_str().unwrap().to_string();
+    assert_eq!(runs(&c, "bare").await, 0, "its first run waits");
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
+    let parts = futures_util::stream::unfold(rx, |mut rx| async move {
+        let part = rx.recv().await?;
+        Some((Ok::<_, std::io::Error>(bytes::Bytes::from_static(part.as_bytes())), rx))
+    });
+    tx.send(r#"{"name": "n", "type": "string", "#).unwrap();
+    let merge = ui(&c, Method::POST, &format!("/feeds/bare/import?mode=merge&base_version={version}"))
+        .header("content-type", "text/plain")
+        .body(reqwest::Body::wrap_stream(parts))
+        .send();
+    let first_run = async {
+        wait_until("the merge accepted, its body arriving", || async {
+            std::fs::read_dir(c.state.data_dir.join("staging")).map_or(0, |d| d.count()) > 0
+        })
+        .await;
+        gate.notify_one();
+        wait_until("the feed's first run", || async {
+            runs(&c, "bare").await >= 1 && !c.state.feeds.is_busy("bare")
+        })
+        .await;
+        tx.send(r#""list": ["y.example"]}"#).unwrap();
+        drop(tx);
+    };
+    let (r, ()) = tokio::join!(merge, first_run);
+    let r = r.unwrap();
+    let st = r.status();
+    let v: Value = r.json().await.unwrap_or(Value::Null);
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let file = get_json(&c, "/feeds/bare/file").await;
+    let content = file["content"].as_str().unwrap();
+    assert!(content.contains("x.example") && content.contains("y.example"), "{content}");
+}
+
 async fn import_ids(c: &Core) -> Vec<(i64, String)> {
     c.state
         .db
