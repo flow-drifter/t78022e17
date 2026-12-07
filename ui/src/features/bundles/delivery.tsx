@@ -13,7 +13,7 @@ import { qk, useEntities } from "@/api/queries";
 import type { BundleDef, BundleDetail, ProfileDef } from "@/api/types";
 import { formatRelative } from "@/lib/format";
 import { BUNDLE_PURPOSE, label } from "@/lib/terms";
-import { FOLLOW_MAX_MS, endFollow, useFollow, useFollowClock, useFollowPending, type BundleBuildBaseline, type Follow } from "@/features/rollout/follow";
+import { FOLLOW_MAX_MS, dismissFollow, useFollow, useFollowClock, useFollowPending, type BundleBuildBaseline, type Follow } from "@/features/rollout/follow";
 import { bundleBaseline, bundleRollout, configRollout, publishedStage, rolloutSettled, useEdgeStatuses } from "@/features/rollout/rollout";
 import { parseBuildRequestId, type BuildAsk, type BuildProgress } from "./data";
 
@@ -172,7 +172,7 @@ function followStateFromReport(
   // never overrides a fresh matching status (or misattributes another build's failure).
   const freshMatchingOk =
     d.status === "ok" &&
-    !unbuilt &&
+    (target.targetDefHash !== null || !unbuilt) &&
     d.built_at != null &&
     !hasWrongDefinitionHash(d, target.targetDefHash) &&
     !isSamePreSaveOk(d, baseline, fromPreSave) &&
@@ -284,12 +284,30 @@ function isPreSaveStatusRead(target: FollowTargetCheck, baseline: BundleBuildBas
   return target.targetRev === null && baseline !== null && baseline.readAt > 0 && read > 0 && read <= baseline.readAt;
 }
 
+function parseIncarnation(v: string | null | undefined): bigint | null {
+  return v && /^\d+$/.test(v) ? BigInt(v) : null;
+}
+
+function isReplacedIncarnation(
+  d: BundleDetail,
+  target: FollowTargetCheck,
+  read: number,
+  baseline: BundleBuildBaseline | null,
+): boolean {
+  if (target.targetRev === null || !d.incarnation || d.incarnation === target.targetRev.inc) return false;
+  const cur = parseIncarnation(d.incarnation);
+  const want = parseIncarnation(target.targetRev.inc);
+  if (cur !== null && want !== null) return cur > want;
+  return baseline === null || baseline.readAt === 0 || read === 0 || read > baseline.readAt;
+}
+
 function hasSatisfiedBuiltRevision(
   d: BundleDetail,
   unbuilt: boolean,
   target: FollowTargetCheck,
 ): boolean {
-  if (target.targetRev === null || !target.revBuilt || !d.built_at || unbuilt) return false;
+  const liveFeedMissing = target.targetDefHash === null && unbuilt;
+  if (target.targetRev === null || !target.revBuilt || !d.built_at || liveFeedMissing) return false;
   if (d.status === "ok" && hasWrongDefinitionHash(d, target.targetDefHash)) return false;
   return target.targetDefHash === null || (d.built_definition_hash ?? null) === target.targetDefHash;
 }
@@ -303,7 +321,7 @@ function postReportFollowState(
   deltas: AttemptDeltas,
 ): BuildFollowState {
   if (hasSatisfiedBuiltRevision(d, unbuilt, target)) {
-    return d.status === "failed" ? { waiting: false, done: true } : { waiting: false };
+    return d.status === "failed" || unbuilt ? { waiting: false, done: true } : { waiting: false };
   }
   if (d.status === "failed") {
     return failedBuildFollowState(
@@ -316,7 +334,8 @@ function postReportFollowState(
       deltas.endedFromRunning,
     );
   }
-  if (d.status === "never" || !d.built_at || unbuilt || hasWrongDefinitionHash(d, target.targetDefHash)) {
+  const followUnbuilt = target.targetDefHash === null && unbuilt;
+  if (d.status === "never" || !d.built_at || followUnbuilt || hasWrongDefinitionHash(d, target.targetDefHash)) {
     return { waiting: true };
   }
   if (target.targetRev !== null) {
@@ -327,21 +346,39 @@ function postReportFollowState(
   }
   const unchangedAttempt = !deltas.attemptAdvanced && (!deltas.endedFromRunning || deltas.sameAttempt);
   const samePreviousOk = unchangedAttempt && isSamePreSaveOk(d, baseline, fromPreSave);
-  return samePreviousOk ? { waiting: true } : { waiting: false };
+  if (samePreviousOk) return { waiting: true };
+  return unbuilt ? { waiting: false, done: true } : { waiting: false };
 }
 
 function satisfiedFollowState(
   d: BundleDetail,
+  unbuilt: boolean,
   build: { ask: BuildAsk | null; progress: BuildProgress | null } | undefined,
 ): BuildFollowState {
   const keepDone =
-    d.status === "failed" || d.building || build?.progress?.state === "running" || build?.progress?.state === "queued";
+    unbuilt || d.status === "failed" || d.building || build?.progress?.state === "running" || build?.progress?.state === "queued";
   return keepDone ? { waiting: false, done: true } : { waiting: false };
 }
 
 function preSaveWaitingState(report: JobReport | undefined, read: number, building: boolean): BuildFollowState {
   const running = report?.phase === "start" && !reportOver(report, read, building);
   return running ? { waiting: true, running: true } : { waiting: true };
+}
+
+function resolveActiveFollowTarget(
+  id: string,
+  d: BundleDetail,
+  follow: Follow | null,
+  waitingWrite: boolean | undefined,
+  read: number,
+  baseline: BundleBuildBaseline | null,
+) {
+  const rawTarget = buildTargetCheck(id, d, follow);
+  const replaced = !waitingWrite && isReplacedIncarnation(d, rawTarget, read, baseline);
+  const activeFollow = replaced ? null : follow;
+  const target = replaced ? buildTargetCheck(id, d, null) : rawTarget;
+  const tracksThisBuild = activeFollow !== null && (!activeFollow.effects || activeFollow.effects.builds.includes(id));
+  return { activeFollow, target, tracksThisBuild };
 }
 
 /**
@@ -363,21 +400,20 @@ export function followBuildState(opts: {
   build?: { ask: BuildAsk | null; progress: BuildProgress | null };
 }): BuildFollowState | undefined {
   const { id, bundle, d, follow, hasPendingWrite, baseline, fromPreSave, sawBuilding, buildingSeenAt, report, build } = opts;
-  const target = buildTargetCheck(id, d, follow);
   const unbuilt = feedsUnbuilt(bundle, d);
   const waitingWrite = hasPendingWrite ?? follow?.pendingWrite;
-  const tracksThisBuild = follow !== null && (!follow.effects || follow.effects.builds.includes(id));
+  const read = readOrder(d);
+  const { activeFollow, target, tracksThisBuild } = resolveActiveFollowTarget(id, d, follow, waitingWrite, read, baseline);
   if (tracksThisBuild && !waitingWrite && hasSatisfiedBuiltRevision(d, unbuilt, target)) {
-    return satisfiedFollowState(d, build);
+    return satisfiedFollowState(d, unbuilt, build);
   }
-  const fromAsk = followStateFromBuildAsk(build, follow, d, unbuilt, target);
+  const fromAsk = followStateFromBuildAsk(build, activeFollow, d, unbuilt, target);
   if (fromAsk) return fromAsk;
-  if (!follow) return undefined;
+  if (!activeFollow) return undefined;
   if (waitingWrite) return { waiting: true };
   if (!tracksThisBuild) return undefined;
   if (d.building) return { waiting: true, running: true };
 
-  const read = readOrder(d);
   // Without a save-bound causal revision (`build_revisions`), a status read sent before (or at)
   // the pre-save baseline cannot report the new build's outcome. With `build_revisions`, any
   // pre-save read already fails the `attempt_config_seq` / `built_config_seq` floor.
@@ -570,11 +606,31 @@ function isBundleDeliveryDone(
   edgeConfigSettled: boolean,
 ): boolean {
   if (!expectsBuild) return edgeConfigSettled;
-  if (builtState === "failed") return true;
+  if (builtState === "failed") return edgeConfigSettled;
   if (builtState !== "done") return false;
   if (!delivered) return edgeConfigSettled;
   if (total === 0) return edgeConfigSettled;
   return publishedTo === total && rolloutSettled(edges) && edgeConfigSettled;
+}
+
+function bundleDeliveryEdges(
+  statuses: ReturnType<typeof useEdgeStatuses>,
+  head: string | null | undefined,
+  items: BundleDetail["edges"],
+): ReturnType<typeof bundleRollout> {
+  const rows = bundleRollout(statuses, head, items);
+  const present = new Set(rows.map((e) => e.edge));
+  for (const [edgeId, item] of Object.entries(items)) {
+    if (present.has(edgeId)) continue;
+    rows.push({
+      edge: edgeId,
+      name: edgeId,
+      state: "unconfirmed",
+      published: Boolean(head) && item.published === head,
+      reason: "Reading its status…",
+    });
+  }
+  return rows;
 }
 
 function computeDeliveryView(opts: {
@@ -609,7 +665,7 @@ function computeDeliveryView(opts: {
     build,
   });
   const built = builtStage(bundle, d, following);
-  const edges = bundleRollout(statuses, d.head, d.edges);
+  const edges = bundleDeliveryEdges(statuses, d.head, d.edges);
   const total = Object.keys(d.edges).length;
   const publishedTo = Object.values(d.edges).filter((h) => Boolean(d.head) && h.published === d.head).length;
   const expectsBuild = follow?.effects ? follow.effects.builds.includes(id) : true;
@@ -657,6 +713,38 @@ function isPostBaselineStatusRead(baseline: BundleBuildBaseline | null, read: nu
   return baseline === null || baseline.readAt === 0 || read === 0 || read > baseline.readAt;
 }
 
+function resolveBundleFollowLifecycle(opts: {
+  id: string;
+  d: BundleDetail;
+  follow: Follow | null;
+  hasPendingWrite: boolean;
+  reset: boolean;
+  track: { settled: boolean; sawBuilding: boolean; buildingSeenAt: number; fallbackBaseline: BundleBuildBaseline | null };
+}) {
+  const { id, d, follow, hasPendingWrite, reset, track } = opts;
+  const noDelivery = isNoDeliveryFollow(id, follow, hasPendingWrite);
+  const target = buildTargetCheck(id, d, follow);
+  const fallbackBaseline = computeFallbackBaseline(reset, track.fallbackBaseline, follow, d, target);
+  const baseline = follow?.bundle ?? fallbackBaseline;
+  const read = readOrder(d);
+  const followReplaced = follow !== null && !hasPendingWrite && isReplacedIncarnation(d, target, read, baseline);
+  const obsoleteFollow = noDelivery || followReplaced;
+  const activeFollow = followReplaced ? null : follow;
+  const postBaseline = isPostBaselineStatusRead(baseline, read);
+  const sawBuilding = (!reset && track.sawBuilding) || (activeFollow !== null && d.building && postBaseline);
+  const buildingSeenAt = computeBuildingSeenAt(activeFollow, d, postBaseline, reset, track.buildingSeenAt, read);
+  return {
+    noDelivery,
+    activeFollow,
+    baseline,
+    fallbackBaseline,
+    sawBuilding,
+    buildingSeenAt,
+    settled: obsoleteFollow || (!reset && track.settled),
+    obsoleteFollowId: obsoleteFollow ? follow?.id : undefined,
+  };
+}
+
 /**
  * Where the bundle is on its way to the edges (DESIGN §6.4): saved, built, published, applied,
  * with each edge's state. While a change made to the bundle is followed, the bundle's status and
@@ -687,21 +775,12 @@ export function BundleDelivery({
     fallbackBaseline: BundleBuildBaseline | null;
   }>({ followId: null, settled: false, sawBuilding: false, buildingSeenAt: 0, fallbackBaseline: null });
   const reset = track.followId !== followId;
-  const noDelivery = isNoDeliveryFollow(id, follow, hasPendingWrite);
-  const settled = noDelivery || (!reset && track.settled);
-  const noDeliveryFollowId = noDelivery ? follow?.id : undefined;
+  const life = resolveBundleFollowLifecycle({ id, d, follow, hasPendingWrite, reset, track });
   React.useEffect(() => {
-    if (noDeliveryFollowId !== undefined) endFollow(followKey, noDeliveryFollowId);
-  }, [followKey, noDeliveryFollowId]);
+    if (life.obsoleteFollowId !== undefined) dismissFollow(followKey, life.obsoleteFollowId);
+  }, [followKey, life.obsoleteFollowId]);
 
-  const target = buildTargetCheck(id, d, follow);
-  const fallbackBaseline = computeFallbackBaseline(reset, track.fallbackBaseline, follow, d, target);
-  const baseline = follow?.bundle ?? fallbackBaseline;
-  const read = readOrder(d);
-  const postBaseline = isPostBaselineStatusRead(baseline, read);
-  const sawBuilding = (!reset && track.sawBuilding) || (follow !== null && d.building && postBaseline);
-  const buildingSeenAt = computeBuildingSeenAt(follow, d, postBaseline, reset, track.buildingSeenAt, read);
-  const clock = useFollowClock(follow, settled);
+  const clock = useFollowClock(life.activeFollow, life.settled);
   const statuses = useEdgeStatuses(clock.interval);
   useStatusPollEffect(clock.interval, id, qc);
 
@@ -709,21 +788,27 @@ export function BundleDelivery({
     id,
     bundle,
     d,
-    follow,
+    follow: life.activeFollow,
     hasPendingWrite,
-    noDelivery,
-    baseline,
-    sawBuilding,
-    buildingSeenAt,
+    noDelivery: life.noDelivery,
+    baseline: life.baseline,
+    sawBuilding: life.sawBuilding,
+    buildingSeenAt: life.buildingSeenAt,
     report,
     build,
     statuses,
     late: clock.late,
   });
   const trackChanged =
-    reset || view.nextSettled !== track.settled || sawBuilding !== track.sawBuilding || buildingSeenAt !== track.buildingSeenAt;
+    reset || view.nextSettled !== track.settled || life.sawBuilding !== track.sawBuilding || life.buildingSeenAt !== track.buildingSeenAt;
   if (trackChanged) {
-    setTrack({ followId, settled: view.nextSettled, sawBuilding, buildingSeenAt, fallbackBaseline });
+    setTrack({
+      followId,
+      settled: view.nextSettled,
+      sawBuilding: life.sawBuilding,
+      buildingSeenAt: life.buildingSeenAt,
+      fallbackBaseline: life.fallbackBaseline,
+    });
   }
   const purpose = bundle.purpose ?? "block";
   const hiddenEdgesCount = statuses.edges ? Math.max(0, statuses.edges.length - view.visibleEdges.length) : 0;

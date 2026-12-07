@@ -795,9 +795,12 @@ describe("following a change", () => {
     const midPredecessor = "2026-11-29T10:00:01Z";
     const writeCommitted = "2026-11-29T10:00:02Z";
     const postCommitSuccessor = "2026-11-29T10:00:03Z";
+    const clientReceivedAfterPublish = "2026-11-29T10:00:04Z";
     const fWithCommit: Follow = {
       ...f,
-      acceptedAt: Date.parse(writeCommitted),
+      // Client receipt is strictly after `postCommitSuccessor` so the assertion below proves
+      // `targetConfigRelation` trusts Core's `config_committed_at` over browser receipt time.
+      acceptedAt: Date.parse(clientReceivedAfterPublish),
       effects: { ...f.effects!, config_committed_at: writeCommitted },
     };
     const restartedMidPredecessor = configRollout(
@@ -805,6 +808,18 @@ describe("following a change", () => {
       fWithCommit,
     );
     expect(restartedMidPredecessor[0]).toMatchObject({ state: "unconfirmed", published: false });
+    // Cached reused target config ID (`cfg-c`) from an earlier epoch published BEFORE the write
+    // must NOT confirm the follow until Core republishes `cfg-c` at or after commit time.
+    const cachedEarlierEpochMatch = configRollout(
+      edgeStatuses({ id: "cfg-c", named_at: midPredecessor, active_at: midPredecessor }, { config_epoch: "epoch-2", config_generation: 1 }),
+      fWithCommit,
+    );
+    expect(cachedEarlierEpochMatch[0]).toMatchObject({ state: "unconfirmed", published: false });
+    const postCommitEarlierEpochMatch = configRollout(
+      edgeStatuses({ id: "cfg-c", named_at: postCommitSuccessor, active_at: postCommitSuccessor }, { config_epoch: "epoch-2", config_generation: 1 }),
+      fWithCommit,
+    );
+    expect(postCommitEarlierEpochMatch[0]).toMatchObject({ state: "applied", published: true });
     // Even without server `config_committed_at`, client `acceptedAt` rejects the mid-flight predecessor.
     const fAcceptedOnly: Follow = { ...f, acceptedAt: Date.parse(writeCommitted) };
     expect(

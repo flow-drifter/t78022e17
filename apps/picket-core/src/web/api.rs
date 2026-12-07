@@ -329,6 +329,8 @@ async fn delete_entity(
                             &mut ch,
                         )
                         .map_err(crate::error::CoreError::from)?;
+                    crate::compiler::guard::retire_public_suffix(tx, &alerts_in, &bundle_id, &mut ch)
+                        .map_err(crate::error::CoreError::from)?;
                     Ok(ch)
                 },
                 move |ch| alerts_post.committed(ch),

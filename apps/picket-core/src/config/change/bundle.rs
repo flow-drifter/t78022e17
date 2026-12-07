@@ -72,6 +72,7 @@ impl Handler for Bundle {
         crate::compiler::store::seal_incarnation_before_delete(tx, id)?;
         tx.execute("DELETE FROM bundles WHERE id = ?1", [id])?;
         tx.execute("DELETE FROM bundle_feeds WHERE bundle_id = ?1", [id])?;
+        tx.execute("DELETE FROM bundle_psl_hits WHERE bundle_id = ?1", [id])?;
         tx.execute("DELETE FROM tier_dry_runs WHERE bundle_id = ?1", [id])?;
         // A preset install waiting to attach feeds to it ends here, visibly: a bundle made
         // again with this id is not the one the install meant.

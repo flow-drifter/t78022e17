@@ -2674,7 +2674,7 @@ async fn retry_retains_owned_compaction_across_queued_rerank_setup_failure_and_r
         "preserved rerank flag must execute Phase::Rank and recompute tier cutoffs (before={tier_before:?}, after={tier_after:?})"
     );
     assert!(
-        tier_after.as_ref().is_none_or(|t| !t.hot_tier_over),
+        tier_after.as_ref().is_some_and(|t| !t.hot_tier_over),
         "recomputed cutoffs must clear sentinel hot_tier_over: {tier_after:?}"
     );
 

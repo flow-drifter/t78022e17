@@ -1581,12 +1581,41 @@ describe("adding feeds to a bundle", () => {
     ).toEqual({ waiting: true });
 
     // Fresh failure (`attempt_config_seq = 4 >= 4`) and fresh completion (`built_config_seq = 4 >= 4`)
-    // both settle even without a pre-save baseline; a different incarnation stays waiting.
+    // both settle even without a pre-save baseline; a stale older incarnation stays waiting, while
+    // a newer replacement incarnation stops applying the obsolete follow.
     expect(checkCausal({ ...oldFailureSameHash, attempt: 4, attempt_config_seq: 4 })).toEqual({ waiting: false, failed: true });
     expect(checkCausal({ ...oldSuccessSameHash, attempt: 5, attempt_config_seq: 4, built_config_seq: 4 })).toEqual({ waiting: false });
     expect(
-      checkCausal({ ...oldSuccessSameHash, incarnation: "9007199254740994", attempt: 5, attempt_config_seq: 4, built_config_seq: 4 }),
+      checkCausal({ ...oldSuccessSameHash, incarnation: "9007199254740992", attempt: 5, attempt_config_seq: 4, built_config_seq: 4 }),
     ).toEqual({ waiting: true });
+    expect(
+      checkCausal({ ...oldSuccessSameHash, incarnation: "9007199254740994", attempt: 5, attempt_config_seq: 4, built_config_seq: 4 }),
+    ).toBeUndefined();
+    // Adding a second feed in another tab after revision 4 committed must NOT regress revision 4's
+    // matching retained build back to `waiting`.
+    const bundleWithLaterFeed: BundleDef = {
+      ...coldBundle,
+      feeds: [
+        { feed: "manual-block", tier: "cold" },
+        { feed: "manual-extra", tier: "hot" },
+      ],
+    };
+    const rev4Done = { ...oldSuccessSameHash, attempt: 5, attempt_config_seq: 4, built_config_seq: 4 };
+    const rev4FollowState = followBuildState({
+      id: "b-ads",
+      bundle: bundleWithLaterFeed,
+      d: rev4Done,
+      follow: causalFollow,
+      baseline: null,
+      fromPreSave: false,
+      sawBuilding: false,
+      buildingSeenAt: 0,
+      report: undefined,
+    });
+    expect(rev4FollowState).toEqual({ waiting: false, done: true });
+    expect(builtStage(bundleWithLaterFeed, rev4Done, rev4FollowState).state).toBe("done");
+    // Without a follow, live bundle view still reports waiting when the saved feed is not yet built.
+    expect(builtStage(bundleWithLaterFeed, rev4Done, undefined).state).toBe("waiting");
     // Fresh matching status after an unrelated `end/superseded` report settles instead of hanging in waiting.
     const postSuperseded = { ...oldSuccessSameHash, attempt: 5, attempt_config_seq: 4, built_config_seq: 4 };
     expect(
@@ -1684,10 +1713,12 @@ describe("adding feeds to a bundle", () => {
     await saveManualFeedTierToOverview(user, env.calls, "On disk", 1);
 
     // Now release the delayed first status read carrying old pre-save failure (`attempt: 3`,
-    // matching reusable hash `H_cold`, `attempt_config_seq: 2 < 4`): MUST stay waiting!
+    // matching reusable hash `H_cold`, `attempt_config_seq: 2 < 4`): wait until the page observes
+    // the old failure payload, then confirm Built stays waiting!
     env.releaseFirstStatus();
+    expect(await screen.findByText("old cold failure", undefined, T)).toBeInTheDocument();
     const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
-    await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting"), T);
+    expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting");
     expect(within(chain()).getByText("Waiting for the new build")).toBeInTheDocument();
 
     // Simulate restart completing `attempt: 5` (`built_config_seq: 4`, `built_definition_hash: H_cold`).
@@ -1749,14 +1780,19 @@ describe("adding feeds to a bundle", () => {
       },
     });
 
-    renderApp("/bundles/b-ads?tab=settings");
+    const { queryClient } = renderApp("/bundles/b-ads?tab=settings");
     await saveManualFeedTierToOverview(user, env.calls, "On disk", 1);
 
     // Delayed first status read arrives with OLD pre-save success (`attempt: 3`, matching reusable
-    // `H_cold`, `built_config_seq: 2 < 4`): MUST stay waiting rather than settling done!
+    // `H_cold`, `built_config_seq: 2 < 4`): wait until that exact old status lands in QueryCache,
+    // then verify Built stays waiting rather than settling done!
     env.releaseFirstStatus();
+    await waitFor(
+      () => expect(queryClient.getQueryData(qk.bundle("b-ads", "status"))).toMatchObject({ attempt: 3, head: "h-cold-prev" }),
+      T,
+    );
     const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
-    await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting"), T);
+    expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting");
 
     // Fresh completion (`attempt: 5`, `built_config_seq: 4`) settles Built cleanly to `done`.
     openSocket();
@@ -3088,5 +3124,367 @@ describe("adding feeds to a bundle", () => {
       expect(appliedLi).toHaveTextContent("On 0 of 1 edge");
     }, T);
     unmount();
+  });
+
+  it("keeps polling edge configuration on a mixed save when the build fails before the edge confirms config", async () => {
+    const base = mockApi().fixtures;
+    const baseStatus = base["/bundles/block-common/status"] as Record<string, unknown>;
+    let configRejected = false;
+    const bundleDef = {
+      id: "b-ads",
+      name: "Ads",
+      purpose: "block",
+      feeds: [{ feed: "manual-block", rule_types: null, tier: null }],
+      max_shard_keys: 1_000_000,
+      hot_max_mib: null,
+    };
+    mockApi([
+      { method: "GET", path: "/edges", pure: true, body: { items: [{ id: "edge-1", name: "edge-1" }], next_cursor: null } },
+      { method: "GET", path: "/bundles/b-ads", pure: true, body: bundleDef },
+      {
+        method: "GET",
+        path: "/bundles/b-ads/status",
+        body: {
+          ...baseStatus,
+          bundle: "b-ads",
+          status: "failed",
+          error: "build failed",
+          failed_at: "2026-11-23T10:15:01Z",
+          building: false,
+          incarnation: "1",
+          attempt: 2,
+          attempt_config_seq: 2,
+          built_config_seq: 1,
+          built_definition_hash: "def-1",
+          attempt_definition_hash: "def-2",
+          attempt_saved_definition_hash: "def-2",
+          head: "h-1",
+          built_at: "2026-11-23T10:10:00Z",
+          feed_runs: { "manual-block": 1 },
+          edges: {
+            "edge-1": {
+              published: "h-1",
+              published_at: "2026-11-23T10:10:01Z",
+              applied: "h-1",
+              applied_at: "2026-11-23T10:10:02Z",
+              state: "applied",
+              reason: null,
+              detail: null,
+              mixed: false,
+            },
+          },
+        },
+      },
+      {
+        method: "GET",
+        path: "/edges/edge-1/status",
+        body: () =>
+          configRejected
+            ? {
+                edge: "edge-1",
+                name: "edge-1",
+                online: true,
+                last_seen: "2026-11-23T10:15:08Z",
+                config_epoch: "epoch-1",
+                config_generation: 10,
+                activation: null,
+                rollout: {
+                  config: {
+                    kind: "config",
+                    target: "",
+                    published: "cfg-new",
+                    published_at: "2026-11-23T10:15:06Z",
+                    applied: null,
+                    applied_at: null,
+                    state: "failed",
+                    reason: "rejected",
+                    detail: "edge rejected config",
+                    mixed: false,
+                  },
+                  bundles: [],
+                  verdict_sets: [],
+                  secrets: null,
+                },
+              }
+            : {
+                edge: "edge-1",
+                name: "edge-1",
+                online: true,
+                last_seen: "2026-11-23T10:15:03Z",
+                config_epoch: "epoch-1",
+                config_generation: 9,
+                activation: null,
+                rollout: {
+                  config: {
+                    kind: "config",
+                    target: "",
+                    published: "cfg-old",
+                    published_at: "2026-11-23T10:10:00Z",
+                    applied: "cfg-old",
+                    applied_at: "2026-11-23T10:10:01Z",
+                    state: "applied",
+                    reason: null,
+                    detail: null,
+                    mixed: false,
+                  },
+                  bundles: [],
+                  verdict_sets: [],
+                  secrets: null,
+                },
+              },
+      },
+    ]);
+
+    clearFollows();
+    const activePolls = new Set<unknown>();
+    const realSetInterval = window.setInterval.bind(window);
+    const realClearInterval = window.clearInterval.bind(window);
+    const setSpy = vi.spyOn(window, "setInterval").mockImplementation(((fn: TimerHandler, ms?: number, ...args: unknown[]) => {
+      const handle = realSetInterval(fn, ms, ...args);
+      if (ms === FOLLOW_POLL_MS) activePolls.add(handle);
+      return handle;
+    }) as typeof window.setInterval);
+    const clearSpy = vi.spyOn(window, "clearInterval").mockImplementation(((handle?: number) => {
+      activePolls.delete(handle);
+      realClearInterval(handle);
+    }) as typeof window.clearInterval);
+    try {
+      startFollow("bundle:b-ads", {
+        what: "Bundle saved",
+        baseline: new Map([["edge-1", "cfg-old"]]),
+        effects: {
+          builds: ["b-ads"],
+          build_definitions: { "b-ads": "def-2" },
+          build_revisions: { "b-ads": "1:2" },
+          config_epoch: "epoch-1",
+          config_generation: 10,
+          edge_configs: { "edge-1": "cfg-new" },
+          edges: ["edge-1"],
+          none: false,
+        },
+      });
+      const { unmount, queryClient } = renderApp("/bundles/b-ads");
+      const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
+      await waitFor(() => {
+        expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "failed");
+        expect(activePolls.size).toBeGreaterThanOrEqual(1);
+      }, T);
+
+      configRejected = true;
+      await act(async () => {
+        await queryClient.invalidateQueries({ queryKey: ["edges"] });
+      });
+      await waitFor(() => {
+        expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "failed");
+        expect(screen.getByText("Failed to apply")).toBeInTheDocument();
+        expect(screen.getByText(/edge rejected config/i)).toBeInTheDocument();
+        expect(activePolls.size).toBe(0);
+      }, T);
+      unmount();
+    } finally {
+      clearSpy.mockRestore();
+      setSpy.mockRestore();
+    }
+  });
+
+  it("keeps Applied waiting and polling active when an edge in d.edges is missing from the edge list", async () => {
+    const base = mockApi().fixtures;
+    const baseStatus = base["/bundles/block-common/status"] as Record<string, unknown>;
+    let includeEdge2 = false;
+    const bundleDef = {
+      id: "b-ads",
+      name: "Ads",
+      purpose: "block",
+      feeds: [{ feed: "manual-block", rule_types: null, tier: null }],
+      max_shard_keys: 1_000_000,
+      hot_max_mib: null,
+    };
+    mockApi([
+      {
+        method: "GET",
+        path: "/edges",
+        body: () => ({
+          items: includeEdge2
+            ? [
+                { id: "edge-1", name: "edge-1" },
+                { id: "edge-2", name: "edge-2" },
+              ]
+            : [{ id: "edge-1", name: "edge-1" }],
+          next_cursor: null,
+        }),
+      },
+      { method: "GET", path: "/bundles/b-ads", pure: true, body: bundleDef },
+      {
+        method: "GET",
+        path: "/bundles/b-ads/status",
+        body: {
+          ...baseStatus,
+          bundle: "b-ads",
+          status: "ok",
+          building: false,
+          incarnation: "1",
+          attempt: 2,
+          attempt_config_seq: 2,
+          built_config_seq: 2,
+          built_definition_hash: "def-2",
+          attempt_definition_hash: "def-2",
+          attempt_saved_definition_hash: "def-2",
+          head: "h-2",
+          built_at: "2026-11-23T10:15:01Z",
+          feed_runs: { "manual-block": 1 },
+          edges: {
+            "edge-1": {
+              published: "h-2",
+              published_at: "2026-11-23T10:15:01Z",
+              applied: "h-2",
+              applied_at: "2026-11-23T10:15:02Z",
+              state: "applied",
+              reason: null,
+              detail: null,
+              mixed: false,
+            },
+            "edge-2": {
+              published: "h-2",
+              published_at: "2026-11-23T10:15:01Z",
+              applied: "h-2",
+              applied_at: "2026-11-23T10:15:02Z",
+              state: "applied",
+              reason: null,
+              detail: null,
+              mixed: false,
+            },
+          },
+        },
+      },
+    ]);
+
+    clearFollows();
+    const activePolls = new Set<unknown>();
+    const realSetInterval = window.setInterval.bind(window);
+    const realClearInterval = window.clearInterval.bind(window);
+    const setSpy = vi.spyOn(window, "setInterval").mockImplementation(((fn: TimerHandler, ms?: number, ...args: unknown[]) => {
+      const handle = realSetInterval(fn, ms, ...args);
+      if (ms === FOLLOW_POLL_MS) activePolls.add(handle);
+      return handle;
+    }) as typeof window.setInterval);
+    const clearSpy = vi.spyOn(window, "clearInterval").mockImplementation(((handle?: number) => {
+      activePolls.delete(handle);
+      realClearInterval(handle);
+    }) as typeof window.clearInterval);
+    try {
+      startFollow("bundle:b-ads", {
+        what: "Bundle saved",
+        effects: {
+          builds: ["b-ads"],
+          build_definitions: { "b-ads": "def-2" },
+          build_revisions: { "b-ads": "1:2" },
+          edges: ["edge-1", "edge-2"],
+          none: false,
+        },
+      });
+      const { unmount, queryClient } = renderApp("/bundles/b-ads");
+      const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
+      await waitFor(() => {
+        expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done");
+        expect(within(chain()).getByText("Published").closest("li")).toHaveAttribute("data-state", "done");
+        const appliedLi = within(chain()).getByText("Applied").closest("li");
+        expect(appliedLi).not.toHaveAttribute("data-state", "done");
+        expect(appliedLi).toHaveTextContent("On 1 of 2 edges");
+        expect(activePolls.size).toBeGreaterThanOrEqual(1);
+      }, T);
+
+      includeEdge2 = true;
+      await act(async () => {
+        await queryClient.invalidateQueries({ queryKey: ["edges"] });
+      });
+      await waitFor(() => {
+        expect(within(chain()).getByText("Applied").closest("li")).toHaveAttribute("data-state", "done");
+        expect(activePolls.size).toBe(0);
+      }, T);
+      unmount();
+    } finally {
+      clearSpy.mockRestore();
+      setSpy.mockRestore();
+    }
+  });
+
+  it("clears obsolete follows on incarnation reuse and does not restore earlier rollouts after a no-delivery save", async () => {
+    const base = mockApi().fixtures;
+    const baseStatus = base["/bundles/block-common/status"] as Record<string, unknown>;
+    const bundleDef = {
+      id: "b-ads",
+      name: "Ads",
+      purpose: "block",
+      feeds: [{ feed: "manual-block", rule_types: null, tier: null }],
+      max_shard_keys: 1_000_000,
+      hot_max_mib: null,
+    };
+    mockApi([
+      { method: "GET", path: "/edges", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/bundles/b-ads", pure: true, body: bundleDef },
+      {
+        method: "GET",
+        path: "/bundles/b-ads/status",
+        body: {
+          ...baseStatus,
+          bundle: "b-ads",
+          status: "ok",
+          building: false,
+          incarnation: "200",
+          attempt: 1,
+          attempt_config_seq: 1,
+          built_config_seq: 1,
+          built_definition_hash: "def-new-inc",
+          attempt_definition_hash: "def-new-inc",
+          attempt_saved_definition_hash: "def-new-inc",
+          head: "h-new-inc",
+          built_at: "2026-11-23T10:20:00Z",
+          feed_runs: { "manual-block": 1 },
+          edges: {},
+        },
+      },
+    ]);
+
+    clearFollows();
+    const followKey = "bundle:b-ads";
+    const { result: followSnap, unmount: unmountSnap } = renderHook(() => useFollow(followKey));
+    try {
+      // 1. Reused bundle ID (incarnation 200 replaces 100): obsolete follow clears and replacement's Built shows done.
+      const oldId = startFollow(followKey, {
+        what: "Old incarnation save",
+        effects: {
+          builds: ["b-ads"],
+          build_definitions: { "b-ads": "def-old-inc" },
+          build_revisions: { "b-ads": "100:4" },
+          edges: [],
+          none: false,
+        },
+      });
+      expect(oldId).toBeGreaterThan(0);
+      const { unmount } = renderApp("/bundles/b-ads");
+      const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
+      await waitFor(() => {
+        expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done");
+        expect(followSnap.current).toBeNull();
+      }, T);
+
+      // 2. Confirmed delivery follow superseded by a no-delivery save: dismissing the no-delivery
+      //    follow must NOT restore the earlier delivery follow.
+      act(() => {
+        const earlierId = startFollow(followKey, { what: "Earlier delivery save", pendingWrite: true });
+        followEffects(
+          followKey,
+          { builds: ["b-ads"], build_definitions: { "b-ads": "def-earlier" }, build_revisions: { "b-ads": "200:2" }, edges: [], none: false },
+          earlierId,
+        );
+        const noDeliveryId = startFollow(followKey, { what: "Name-only save", pendingWrite: true });
+        followEffects(followKey, { builds: [], edges: [], none: true }, noDeliveryId);
+      });
+      await waitFor(() => expect(followSnap.current).toBeNull(), T);
+      expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done");
+      unmount();
+    } finally {
+      unmountSnap();
+    }
   });
 });

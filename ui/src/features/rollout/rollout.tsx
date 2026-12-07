@@ -119,22 +119,27 @@ function sameConfigEpoch(follow: Follow, status: EdgeStatusView): boolean {
   return !followEpoch || !statusEpoch || followEpoch === statusEpoch;
 }
 
+function isPublishedAtOrAfterWrite(follow: Follow, item: RolloutItem): boolean {
+  const committedAt = follow.effects?.config_committed_at ? Date.parse(follow.effects.config_committed_at) : Number.NaN;
+  const acceptedAt = Number.isFinite(committedAt) ? committedAt : (follow.acceptedAt ?? follow.since);
+  const at = Date.parse(item.published_at);
+  return Number.isFinite(at) && at >= acceptedAt;
+}
+
 function targetConfigRelation(follow: Follow, targetConfig: string, item: RolloutItem, status: EdgeStatusView): "exact" | "superseded" | "waiting" {
   const sameEpoch = sameConfigEpoch(follow, status);
   const targetGen = follow.effects?.config_generation;
   const publishedGen = status.config_generation;
-  if (sameEpoch && typeof targetGen === "number" && typeof publishedGen === "number" && publishedGen < targetGen) {
-    return "waiting";
-  }
-  if (item.published === targetConfig) return "exact";
   if (sameEpoch) {
+    if (typeof targetGen === "number" && typeof publishedGen === "number" && publishedGen < targetGen) {
+      return "waiting";
+    }
+    if (item.published === targetConfig) return "exact";
     const newerGen = typeof targetGen === "number" && typeof publishedGen === "number" && publishedGen >= targetGen;
     return newerGen ? "superseded" : "waiting";
   }
-  const committedAt = follow.effects?.config_committed_at ? Date.parse(follow.effects.config_committed_at) : Number.NaN;
-  const acceptedAt = Number.isFinite(committedAt) ? committedAt : (follow.acceptedAt ?? follow.since);
-  const at = Date.parse(item.published_at);
-  return Number.isFinite(at) && at >= acceptedAt ? "superseded" : "waiting";
+  if (!isPublishedAtOrAfterWrite(follow, item)) return "waiting";
+  return item.published === targetConfig ? "exact" : "superseded";
 }
 
 /** How the configuration core names for an edge relates to the followed save. */
