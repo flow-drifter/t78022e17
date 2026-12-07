@@ -434,6 +434,42 @@ fn a_compared_set_is_listed_again_only_at_the_full_check() {
     assert_eq!(nets(&g.b, sets::EXEMPT4), ["192.168.1.50/32"]);
 }
 
+/// #153: in a full static or exempt set the adds of a replacement are refused until its deletes
+/// free room. They are retried after the deletes, in the same `apply`.
+#[test]
+fn replacing_entries_in_full_static_and_exempt_sets_lands_in_one_apply() {
+    let mut g = unifi("filter-block-all-reject.rules");
+    let mut statics: Vec<String> = (0..STATIC_MAX)
+        .map(|i| format!("10.{}.{}.{}/32", (i >> 16) & 255, (i >> 8) & 255, i & 255))
+        .collect();
+    let mut exempts: Vec<String> = (0..STATIC_MAX)
+        .map(|i| format!("100.64.{}.{}/32", (i >> 8) & 255, i & 255))
+        .collect();
+    let mut r = lan();
+    r.always_reachable = statics.clone();
+    r.exempt = exempts.clone();
+    let resp = g.apply(&r);
+    assert!(resp.rules_ok && resp.pending.is_empty(), "{resp:?}");
+    assert_eq!(g.b.members(sets::STATIC4).len(), STATIC_MAX as usize);
+    assert_eq!(g.b.members(sets::EXEMPT4).len(), STATIC_MAX as usize);
+
+    statics[0] = "198.51.100.1/32".into();
+    for (i, e) in exempts.iter_mut().take(5).enumerate() {
+        *e = format!("203.0.113.{}/32", i + 1);
+    }
+    r.always_reachable = statics;
+    r.exempt = exempts;
+    let resp = g.apply(&r);
+    assert!(resp.rules_ok && resp.pending.is_empty(), "{resp:?}");
+    for (set, want) in [(sets::STATIC4, &r.always_reachable), (sets::EXEMPT4, &r.exempt)] {
+        let mut want: Vec<String> = want.clone();
+        want.sort_unstable();
+        let mut have = nets(&g.b, set);
+        have.sort_unstable();
+        assert_eq!(have, want, "{set}");
+    }
+}
+
 #[test]
 fn invalid_apply_is_rejected_and_not_persisted() {
     let mut g = unifi("filter-block-all-reject.rules");
