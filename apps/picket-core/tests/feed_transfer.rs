@@ -6,9 +6,11 @@
 use crate::common;
 use crate::common::FileSave;
 
-use common::feeds::{create_feed, ui, wait_until};
+use common::feeds::{create_feed, ui, update_feed, wait_until};
 use common::{Core, client};
 use jiff::Timestamp;
+use picket_core::config::model::FeedFormat;
+use picket_core::feeds::sqs::PausePoint;
 use picket_core::modules::download::testkit::{Reply, Seen, TestServer};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -111,6 +113,193 @@ async fn import_as(c: &Core, path: &str, content_type: &str, body: Vec<u8>) -> (
         .unwrap();
     let st = r.status();
     (st, r.json().await.unwrap_or(Value::Null))
+}
+
+/// `SELECT count(*)` of `sql` with one parameter.
+async fn count(c: &Core, sql: &'static str, arg: &str) -> i64 {
+    let a = arg.to_string();
+    c.state
+        .db
+        .read(move |db| Ok::<_, anyhow::Error>(db.query_row(sql, [a], |r| r.get(0))?))
+        .await
+        .unwrap()
+}
+
+/// #136: an import into a new manual feed stores its file only into the feed it created. The
+/// feed's source generation is read in the transaction that creates it, so a deletion (`404`),
+/// or a deletion and re-creation with its id (`409`), after the feed was created and before its
+/// file is stored refuses the import: the feed created again gets no file, and the import's file
+/// is never registered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_feeds_import_stores_only_into_the_feed_it_created() {
+    let c = core_with(None).await;
+    let text = b"a.example\n".to_vec();
+    let b3 = blake3::hash(&text).to_hex().to_string();
+    for again in [false, true] {
+        let id = if again { "made-again" } else { "made-gone" };
+        let (created, resume) = c.state.feeds.sqs_pause_once(PausePoint::ImportCreatedFeed);
+        let path = format!("/feeds/import?id={id}&format=plain");
+        let write = import(&c, &path, text.clone());
+        let race = async {
+            created.await.unwrap();
+            let r = ui(&c, Method::DELETE, &format!("/feeds/{id}"))
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap();
+            assert!(r.status().is_success(), "{id}: {}", r.text().await.unwrap());
+            if again {
+                create_feed(
+                    &c,
+                    json!({"id": id, "name": "Again", "provider": "manual", "format": "plain"}),
+                )
+                .await;
+            }
+            resume.send(()).unwrap();
+        };
+        let ((st, v), ()) = tokio::join!(write, race);
+        let want = if again { StatusCode::CONFLICT } else { StatusCode::NOT_FOUND };
+        assert_eq!(st, want, "{id}: {v}");
+        assert_eq!(
+            count(&c, "SELECT count(*) FROM manual_files WHERE feed_id = ?1", id).await,
+            0,
+            "{id}"
+        );
+        assert_eq!(
+            count(&c, "SELECT count(*) FROM blobs WHERE blake3 = ?1", &b3).await,
+            0,
+            "{id}: the import's file is never registered"
+        );
+        if again {
+            assert_eq!(
+                get(&c, &format!("/feeds/{id}/file")).await.status(),
+                StatusCode::NOT_FOUND,
+                "the feed created again has no file"
+            );
+        }
+    }
+}
+
+/// #136: an import into a new manual feed stores its file only while the feed it created reads
+/// files as created: an edit of its format after it was created and before its file is stored
+/// refuses the import (`409`), storing nothing; a rename meanwhile is fine.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_feeds_import_stores_only_while_its_feed_reads_it() {
+    let c = core_with(None).await;
+    let text = b"a.example\n".to_vec();
+    let b3 = blake3::hash(&text).to_hex().to_string();
+    for edit in ["hosts", "plain"] {
+        let ok = edit == "plain";
+        let id = format!("made-{edit}");
+        let (created, resume) = c.state.feeds.sqs_pause_once(PausePoint::ImportCreatedFeed);
+        let path = format!("/feeds/import?id={id}&format=plain");
+        let write = import(&c, &path, text.clone());
+        let race = async {
+            created.await.unwrap();
+            update_feed(
+                &c,
+                &id,
+                json!({"name": "Edited", "provider": "manual", "format": edit}),
+            )
+            .await;
+            resume.send(()).unwrap();
+        };
+        let ((st, v), ()) = tokio::join!(write, race);
+        if ok {
+            assert_eq!(st, StatusCode::CREATED, "{id}: {v}");
+            assert_eq!(get_json(&c, &format!("/feeds/{id}/file")).await["content"], "a.example\n");
+        } else {
+            assert_eq!((st, &v["error"]["code"]), (StatusCode::CONFLICT, &json!("conflict")), "{id}: {v}");
+            assert_eq!(
+                count(&c, "SELECT count(*) FROM manual_files WHERE feed_id = ?1", &id).await,
+                0,
+                "{id}"
+            );
+            assert_eq!(
+                count(&c, "SELECT count(*) FROM blobs WHERE blake3 = ?1", &b3).await,
+                0,
+                "{id}: the import's file is never registered"
+            );
+        }
+    }
+}
+
+/// #136: a write into an existing manual feed is checked against the feed it is stored into:
+/// the definition it is checked against and the source generation it is stored under come from
+/// one read, while the runtime still holds a feed deleted since (its reload is held here, so
+/// the deleted feed's purge waits too). The feed created again with the id in another format
+/// refuses an import of the old format and an append to its MISP list (`422`), and gets no
+/// file; a save to it (in the same format) is stored, the purge still waiting.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_is_checked_against_the_feed_it_is_stored_into() {
+    let c = core_with(None).await;
+    let export = br#"{"picket_feed_export": 1, "feed": {"id": "e", "format": "plain"}, "entries": [{"raw": "a.example"}]}"#;
+    for (id, format) in [("imp", "hosts"), ("app", "misp-warninglist"), ("save", "plain")] {
+        create_feed(
+            &c,
+            json!({"id": id, "name": "Old", "provider": "manual", "format": "plain"}),
+        )
+        .await;
+        // The runtime keeps the deleted feed: its next reload stops once it read the configuration.
+        let (read, publish) = c.state.feeds.sqs_pause_once(PausePoint::ReloadRead);
+        let r = ui(&c, Method::DELETE, &format!("/feeds/{id}"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success(), "{id}: {}", r.text().await.unwrap());
+        read.await.unwrap();
+        let r = ui(&c, Method::POST, "/feeds")
+            .json(&json!({"id": id, "name": "New", "format": format}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CREATED, "{id}: {}", r.text().await.unwrap());
+        assert_eq!(
+            c.state.feeds.def(id).map(|d| d.format),
+            Some(FeedFormat::Plain),
+            "{id}: the runtime still holds the deleted feed"
+        );
+        assert_eq!(
+            count(&c, "SELECT count(*) FROM feed_purges WHERE feed_id = ?1", id).await,
+            1,
+            "{id}: the deleted feed's purge waits"
+        );
+        let saved = format == "plain";
+        let (st, v) = if format == "hosts" {
+            import(&c, &format!("/feeds/{id}/import?mode=merge"), export.to_vec()).await
+        } else {
+            let r = if saved {
+                ui(&c, Method::PUT, &format!("/feeds/{id}/file"))
+                    .header("content-type", "text/plain")
+                    .body("x.example\n")
+            } else {
+                ui(&c, Method::POST, &format!("/feeds/{id}/file/lines")).json(&json!({"lines": ["x.example"]}))
+            }
+            .send()
+            .await
+            .unwrap();
+            (r.status(), r.json().await.unwrap_or(Value::Null))
+        };
+        let want = if saved { StatusCode::OK } else { StatusCode::UNPROCESSABLE_ENTITY };
+        assert_eq!(st, want, "{id}: {v}");
+        assert_eq!(
+            count(&c, "SELECT count(*) FROM manual_files WHERE feed_id = ?1", id).await,
+            i64::from(saved),
+            "{id}: only the save gives the feed created again a file"
+        );
+        publish.send(()).unwrap();
+        wait_until("the runtime to load the feed created again", || async {
+            c.state.feeds.def(id).is_some_and(|d| d.name == "New")
+        })
+        .await;
+        if saved {
+            assert_eq!(
+                get_json(&c, &format!("/feeds/{id}/file")).await["content"],
+                "x.example\n"
+            );
+        }
+    }
 }
 
 fn day(s: &str) -> String {
@@ -800,6 +989,466 @@ async fn import_attempts(c: &Core) -> i64 {
         .unwrap()
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_caller_still_hands_a_published_import_to_its_run() {
+    use picket_core::feeds::transfer::{self, ImportBody, Target};
+    let srv = TestServer::start(&[HOST], |_s: &Seen| Reply::ok("live.example\n")).await;
+    let c = core_with(Some(&srv)).await;
+    agg_feed(&c).await;
+    let (publishing, resume) = c.state.feeds.sqs_pause_once(PausePoint::ImportPublishing);
+    let state = c.state.clone();
+    let caller = tokio::spawn(async move {
+        transfer::import(
+            &state,
+            Target::Existing {
+                feed: "agg".into(),
+                replace: false,
+                base_version: None,
+                settings: Default::default(),
+            },
+            ImportBody::File,
+            axum::body::Body::from("after-cancel.example\n"),
+            None,
+            picket_core::config::Actor::ui(None),
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), publishing)
+        .await
+        .unwrap()
+        .unwrap();
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    assert!(c.state.feeds.is_busy("agg"));
+    resume.send(()).unwrap();
+    runs_done(&c, "agg", 2).await;
+    assert_eq!(pending_imports(&c).await, 0);
+    assert!(entries(&c, "agg").iter().any(|e| e.1 == "after-cancel.example"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_misp_merge_uses_list_type_even_with_an_unreadable_download_version() {
+    let srv = TestServer::start(&[HOST], |_s: &Seen| {
+        Reply::ok(r#"{"type":"string","list":["live.example"]}"#)
+    })
+    .await;
+    let c = core_with(Some(&srv)).await;
+    create_feed(&c, json!({"id":"agg","name":"Agg","provider":"http","provider_config":{"url":format!("https://{HOST}/agg.json")},
+        "format":"misp-warninglist","modes":{"dns":{"mode":"aggregate"}}})).await;
+    runs_done(&c, "agg", 1).await;
+    c.state.db.write(|db| {
+        let changed = db.execute("UPDATE feed_runs SET version = CAST(x'80' AS TEXT) WHERE feed_id = 'agg' AND status = 'accepted'", [])?;
+        assert_eq!(changed, 1);
+        Ok::<_, anyhow::Error>(())
+    }).await.unwrap();
+    let (status, body) = import(
+        &c,
+        "/feeds/agg/import?mode=merge",
+        br#"{"type":"string","list":["new.example"]}"#.to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    runs_done(&c, "agg", 2).await;
+    assert_eq!(pending_imports(&c).await, 0);
+    assert!(entries(&c, "agg").iter().any(|e| e.1 == "new.example"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_plain_import_is_refused_before_decoding_an_unrelated_misp_summary() {
+    let edit = "UPDATE feed_runs SET parse_json = '[]', version = CAST(x'81' AS TEXT)
+                WHERE feed_id = 'agg' AND status = 'accepted';
+                UPDATE feeds SET format = 'misp-warninglist' WHERE id = 'agg'";
+    queued_import_with_unreadable_evidence(false, edit).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_misp_import_rejects_unreadable_type_evidence_and_releases_the_slot() {
+    queued_import_with_unreadable_evidence(
+        true,
+        "UPDATE feed_runs SET parse_json = CAST(x'80' AS TEXT) WHERE feed_id = 'agg' AND status = 'accepted'",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_import_ignores_a_discarded_downloads_resolution() {
+    let edit = r#"UPDATE feed_runs SET status = 'rejected', gate = 'discarded',
+                      resolution_json = CAST(x'80' AS TEXT) WHERE feed_id = 'agg';
+                  UPDATE feeds SET intent_json = json_set(intent_json, '$.format_options.domains_as', 'subdomains') WHERE id = 'agg'"#;
+    queued_import_with_unreadable_evidence(false, edit).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_import_ignores_the_hold_clock_for_a_rejected_download() {
+    queued_import_with_unreadable_evidence(
+        false,
+        r#"UPDATE feed_runs SET status = 'rejected', gate = 'entries' WHERE feed_id = 'agg';
+        UPDATE feed_state SET held_since = CAST(x'80' AS TEXT) WHERE feed_id = 'agg';
+        UPDATE feeds SET intent_json = json_set(intent_json, '$.format_options.domains_as', 'subdomains') WHERE id = 'agg'"#,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_import_rejection_keeps_readable_held_details_and_omits_unreadable_ones() {
+    for (clock, expected_details) in [
+        ("'2020-01-01T00:00:00.000000Z'", Some("held")),
+        ("CAST(x'80' AS TEXT)", None),
+    ] {
+        let edit = format!(
+            "UPDATE feed_runs SET status = 'held', gate = 'change_ratio' WHERE feed_id = 'agg';
+             UPDATE feed_state SET held_since = {clock} WHERE feed_id = 'agg';
+             UPDATE feeds SET intent_json = json_set(intent_json, '$.format_options.domains_as', 'subdomains') WHERE id = 'agg'"
+        );
+        let c = queued_import_with_unreadable_evidence(false, &edit).await;
+        let details: String = c
+            .state
+            .db
+            .read(|db| {
+                Ok::<_, anyhow::Error>(db.query_row(
+                    "SELECT details_json FROM alerts WHERE dedupe_key = 'feed_held:agg'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        let details: Value = serde_json::from_str(&details).unwrap();
+        let pending = details.get("pending_update");
+        assert_eq!(pending.is_some(), expected_details.is_some());
+        assert_eq!(pending.and_then(|p| p["status"].as_str()), expected_details);
+    }
+}
+
+async fn queued_import_with_unreadable_evidence(misp: bool, edit: &str) -> Core {
+    let srv = TestServer::start(&[HOST], move |_s: &Seen| {
+        if misp {
+            Reply::ok(r#"{"type":"string","list":["live.example"]}"#)
+        } else {
+            Reply::ok("live.example\n")
+        }
+    })
+    .await;
+    let c = core_with(Some(&srv)).await;
+    let content = if misp {
+        create_feed(&c, json!({"id":"agg","name":"Agg","provider":"http","provider_config":{"url":format!("https://{HOST}/agg.json")},
+            "format":"misp-warninglist","modes":{"dns":{"mode":"aggregate"}}})).await;
+        runs_done(&c, "agg", 1).await;
+        br#"{"type":"string","list":["stale-format.example"]}"#.to_vec()
+    } else {
+        agg_feed(&c).await;
+        b"stale-format.example\n".to_vec()
+    };
+    let gate = block_heavy_lane(&c).await;
+    let (status, body) = import(&c, "/feeds/agg/import?mode=merge", content).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    wait_until("the accepted import's run was refused", || async {
+        !c.state.feeds.is_busy("agg")
+    })
+    .await;
+    let edit = edit.to_owned();
+    c.state
+        .db
+        .write(move |db| {
+            db.execute_batch(&edit)?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    gate.notify_one();
+    wait_until("heavy lane is free", || async {
+        let s = c.state.scheduler.heavy.stats();
+        s.queued == 0 && s.running.is_none()
+    })
+    .await;
+    picket_core::feeds::resume_imports_now(&c.state).await;
+    runs_done(&c, "agg", 2).await;
+    assert_eq!(
+        count(
+            &c,
+            "SELECT count(*) FROM feed_runs WHERE feed_id = ?1 AND kind = 'import' AND gate = 'import_stale'",
+            "agg"
+        )
+        .await,
+        1
+    );
+    let alert = "SELECT count(*) FROM alerts WHERE feed_id = ?1 AND dedupe_key = 'feed_held:agg'
+                 AND json_extract(details_json, '$.gate') = 'import_stale'";
+    assert_eq!(count(&c, alert, "agg").await, 1);
+    assert_eq!(pending_imports(&c).await, 0);
+    c
+}
+
+/// Files under the feed stores and their staging directory.
+fn store_files(c: &Core) -> usize {
+    fn walk(p: &std::path::Path) -> usize {
+        std::fs::read_dir(p).map_or(0, |d| {
+            d.flatten()
+                .map(|e| {
+                    let p = e.path();
+                    if p.is_dir() { walk(&p) } else { 1 }
+                })
+                .sum()
+        })
+    }
+    let reg = c.state.entries.registry();
+    walk(&reg.feeds_root()) + walk(&reg.staging())
+}
+
+/// An `aggregate` provider feed `agg` (a MISP warninglist of type `string`, or a plain list)
+/// after its first run, and the body of an import into it.
+async fn import_target(misp: bool) -> (TestServer, Core, Vec<u8>) {
+    let srv = TestServer::start(&[HOST], move |_s: &Seen| {
+        if misp {
+            Reply::ok(r#"{"type":"string","list":["live.example"]}"#)
+        } else {
+            Reply::ok("live.example\n")
+        }
+    })
+    .await;
+    let c = core_with(Some(&srv)).await;
+    let content = if misp {
+        create_feed(&c, json!({"id":"agg","name":"Agg","provider":"http","provider_config":{"url":format!("https://{HOST}/agg.json")},
+            "format":"misp-warninglist","modes":{"dns":{"mode":"aggregate"}}})).await;
+        runs_done(&c, "agg", 1).await;
+        br#"{"type":"string","list":["imported.example"]}"#.to_vec()
+    } else {
+        agg_feed(&c).await;
+        b"imported.example\n".to_vec()
+    };
+    (srv, c, content)
+}
+
+/// An import into `agg` accepted and queued (its run waits behind the heavy lane, held), and a
+/// job that runs it here instead.
+async fn queued_import_job(
+    c: &Core,
+    body: Vec<u8>,
+) -> (picket_core::feeds::ingest::IngestJob, std::sync::Arc<tokio::sync::Notify>) {
+    let gate = block_heavy_lane_with(c, false).await;
+    let (st, v) = import(c, "/feeds/agg/import?mode=merge", body).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (import, source_gen): (i64, Option<i64>) = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT id, source_gen FROM feed_imports WHERE feed_id = 'agg'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    let guard = picket_core::feeds::JobGuard::new(c.state.clone(), "agg");
+    let job = picket_core::feeds::ingest::IngestJob::new(
+        c.state.clone(),
+        "agg",
+        picket_core::feeds::ingest::Work::Import { import, source_gen },
+        guard,
+    );
+    (job, gate)
+}
+
+/// The feed's newest import run: status, gate, blob and its settings' `domains_as`.
+async fn import_run(c: &Core) -> (String, Option<String>, Option<String>, Option<String>) {
+    c.state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT status, gate, blob, json_extract(params_json, '$.domains_as') FROM feed_runs
+                 WHERE feed_id = 'agg' AND kind = 'import' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?)
+        })
+        .await
+        .unwrap()
+}
+
+/// The `feed_run` event item of the feed's import run (an event may carry other runs too).
+async fn import_event(rx: &mut tokio::sync::broadcast::Receiver<picket_core::state::UiEvent>) -> Value {
+    loop {
+        let ev = next_event(rx, "feed_run").await;
+        if let Some(r) = ev["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["feed"] == "agg" && r["kind"] == "import")
+        {
+            return r.clone();
+        }
+    }
+}
+
+/// #136: an import's run is published only while its feed reads files as the import was checked
+/// against, as the transaction that would publish it reads the stored configuration. An edit
+/// while the run parsed and joined (here once its segment is written, just before its final
+/// transaction) of the format, of the effective `format_options` (the stored intent alone), or
+/// of a MISP warninglist's list type, or that type's evidence becoming unreadable, stores the run
+/// rejected (`import_stale`) instead, once: nothing published, its segment removed, its record
+/// gone, the rejection's alert and event. An edit that leaves the feed reading files alike
+/// publishes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_is_published_only_while_its_feed_reads_it() {
+    use picket_core::scheduler::{HeavyJob, Step};
+    let accepted = "UPDATE feed_runs SET parse_json = {} WHERE feed_id = 'agg' AND status = 'accepted'";
+    for (case, misp, edit, rejected) in [
+        ("format", false, "UPDATE feeds SET format = 'hosts' WHERE id = 'agg'".to_string(), true),
+        (
+            "effective format_options",
+            false,
+            "UPDATE feeds SET intent_json = json_set(intent_json, '$.format_options.domains_as', 'subdomains') WHERE id = 'agg'".into(),
+            true,
+        ),
+        ("MISP list type", true, accepted.replace("{}", "json_set(parse_json, '$.misp_type', 'cidr')"), true),
+        ("unreadable MISP list type", true, accepted.replace("{}", "CAST(x'80' AS TEXT)"), true),
+        ("a rename", false, "UPDATE feeds SET name = 'Renamed' WHERE id = 'agg'".into(), false),
+    ] {
+        let (_srv, c, content) = import_target(misp).await;
+        let (mut job, gate) = queued_import_job(&c, content).await;
+        let (files, entries_before) = (store_files(&c), entries(&c, "agg"));
+        while !job.applied() {
+            assert_eq!(job.step().await.unwrap(), Step::More, "{case}");
+        }
+        assert!(store_files(&c) > files, "{case}: the run's segment is placed");
+        c.state
+            .db
+            .write(move |db| {
+                db.execute_batch(&edit)?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        let mut rx = c.state.events.subscribe();
+        assert_eq!(job.step().await.unwrap(), Step::Done, "{case}");
+        drop(job);
+        let (status, gate_name, blob, _) = import_run(&c).await;
+        let event = import_event(&mut rx).await;
+        if rejected {
+            assert_eq!(
+                (status.as_str(), gate_name.as_deref(), blob),
+                ("rejected", Some("import_stale"), None),
+                "{case}"
+            );
+            assert_eq!((&event["status"], &event["gate"]), (&json!("rejected"), &json!("import_stale")), "{case}: {event}");
+            assert_eq!(entries(&c, "agg"), entries_before, "{case}: nothing published");
+            assert_eq!(store_files(&c), files, "{case}: its segment removed");
+            let alert = "SELECT count(*) FROM alerts WHERE feed_id = ?1 AND dedupe_key = 'feed_held:agg'
+                         AND json_extract(details_json, '$.gate') = 'import_stale'";
+            assert_eq!(count(&c, alert, "agg").await, 1, "{case}");
+        } else {
+            assert_eq!((status.as_str(), gate_name), ("accepted", None), "{case}");
+            assert_eq!(event["status"], "accepted", "{case}: {event}");
+            assert!(entries(&c, "agg").iter().any(|e| e.1.contains("imported")), "{case}");
+        }
+        assert_eq!(
+            count(&c, "SELECT count(*) FROM feed_runs WHERE feed_id = ?1 AND kind = 'import'", "agg").await,
+            1,
+            "{case}: one outcome"
+        );
+        assert_eq!(pending_imports(&c).await, 0, "{case}: its record is gone");
+        gate.notify_one();
+    }
+}
+
+/// #136: an import's run is set up for its feed as the transaction that registers the run reads
+/// it. An edit of the effective `format_options` committed after the run's first read of the
+/// feed and before that transaction (the core database's writer held, so the edit is queued
+/// first) rejects the import (`import_stale`) under the settings that transaction read, never
+/// parsing it under the earlier ones.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_run_is_set_up_for_its_feed_as_registered() {
+    use picket_core::scheduler::{HeavyJob, Step};
+    let (_srv, c, content) = import_target(false).await;
+    let (mut job, gate) = queued_import_job(&c, content).await;
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (started_tx, started) = std::sync::mpsc::channel::<()>();
+    let db = c.state.db.clone();
+    let writer = tokio::spawn(async move {
+        db.write(move |_| {
+            started_tx.send(()).unwrap();
+            held.recv().unwrap();
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+    });
+    while started.try_recv().is_err() {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    let db = c.state.db.clone();
+    let edit = tokio::spawn(async move {
+        db.write(|db| {
+            db.execute(
+                "UPDATE feeds SET intent_json = json_set(intent_json, '$.format_options.domains_as', 'subdomains') WHERE id = 'agg'",
+                [],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+    });
+    wait_until("the edit queued", || async { c.state.db.pending_writes() >= 1 }).await;
+    let queued = c.state.db.pending_writes();
+    // The run's first read sees the feed before the edit; its registration, queued after the
+    // edit, sees it after.
+    let setup = job.step();
+    let registering = async {
+        wait_until("the run's registration queued", || async {
+            c.state.db.pending_writes() > queued
+        })
+        .await;
+        release.send(()).unwrap();
+    };
+    let (step, ()) = tokio::join!(setup, registering);
+    assert_eq!(step.unwrap(), Step::More);
+    writer.await.unwrap().unwrap();
+    edit.await.unwrap().unwrap();
+    while job.step().await.unwrap() == Step::More {}
+    drop(job);
+    let (status, gate_name, blob, domains_as) = import_run(&c).await;
+    assert_eq!(
+        (status.as_str(), gate_name.as_deref(), blob, domains_as.as_deref()),
+        ("rejected", Some("import_stale"), None, Some("subdomains"))
+    );
+    assert!(!entries(&c, "agg").iter().any(|e| e.1.contains("imported")));
+    assert_eq!(pending_imports(&c).await, 0);
+    gate.notify_one();
+}
+
+/// The early import check does not authorize registration after a concurrent format edit.
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_import_rechecks_its_binding_after_preparing_the_file() {
+    let srv = TestServer::start(&[HOST], |_s: &Seen| Reply::ok("live.example\n")).await;
+    let c = core_with(Some(&srv)).await;
+    agg_feed(&c).await;
+    let data = b"pending.example\n".to_vec();
+    let digest = blake3::hash(&data).to_hex().to_string();
+    let (checked, resume) = c.state.feeds.sqs_pause_once(PausePoint::ImportBeforeCompression);
+    let change = async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), checked)
+            .await
+            .expect("import reached the compression checkpoint")
+            .unwrap();
+        c.state
+            .db
+            .write(|db| {
+                db.execute("UPDATE feeds SET format = 'hosts' WHERE id = 'agg'", [])?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        resume.send(()).unwrap();
+    };
+    let ((status, body), ()) = tokio::join!(import(&c, "/feeds/agg/import?mode=merge", data), change);
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(pending_imports(&c).await, 0);
+    assert_eq!(
+        count(&c, "SELECT count(*) FROM blobs WHERE blake3 = ?1", &digest).await,
+        0
+    );
+    assert!(!c.state.feeds.is_busy("agg"));
+}
+
 /// Q7 (README §2 Bounded; feeds.md §4; storage.md §4): a provider feed holds at most one
 /// accepted import waiting for its run: while one waits (here refused by a full heavy lane, its
 /// retry a minute away and the feed free), another is refused (`503`, nothing stored) instead of
@@ -823,6 +1472,8 @@ async fn a_provider_feed_holds_one_waiting_import_and_deleting_it_drops_that_imp
     })
     .await;
     wait_until("the refusal counted", || async { import_attempts(&c).await >= 1 }).await;
+    let (mut compress, resume) = c.state.feeds.sqs_pause_once(PausePoint::ImportBeforeCompression);
+    drop(resume);
     let (st, v) = import(
         &c,
         "/feeds/agg/import?mode=merge",
@@ -832,6 +1483,11 @@ async fn a_provider_feed_holds_one_waiting_import_and_deleting_it_drops_that_imp
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{v}");
     assert_eq!(v["error"]["code"], "busy", "{v}");
     assert_eq!(pending_imports(&c).await, 1, "the second import isn't stored");
+    assert_eq!(
+        compress.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty),
+        "a known-full feed must be refused before compression"
+    );
     let blob: String = c
         .state
         .db
@@ -865,6 +1521,15 @@ async fn a_provider_feed_holds_one_waiting_import_and_deleting_it_drops_that_imp
         .unwrap();
     assert_eq!(pinned, 0, "nothing pins its blob for retention");
     gate.notify_one();
+}
+
+async fn set_download_limit(c: &Core, mib: u32) {
+    let reply = ui(c, Method::PUT, "/settings")
+        .json(&json!({"feeds": {"max_download_mib": mib}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::OK, "{}", reply.text().await.unwrap());
 }
 
 /// Q7 (README §2 Bounded): accepted imports waiting for their runs hold at most four download
@@ -908,9 +1573,111 @@ async fn waiting_imports_are_bounded_in_bytes() {
         } else {
             assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "import {i}: {v}");
             assert_eq!(v["error"]["code"], "busy", "{v}");
+
+            // A higher limit admits the same upload to compression. Lowering it before
+            // publication must preserve the four queued rows and release the new upload.
+            set_download_limit(&c, 4).await;
+            let (admitted, resume) = c.state.feeds.sqs_pause_once(PausePoint::ImportBeforeCompression);
+            let lower_limit = async {
+                tokio::time::timeout(std::time::Duration::from_secs(10), admitted)
+                    .await
+                    .expect("the higher limit admitted the import")
+                    .unwrap();
+                set_download_limit(&c, 1).await;
+                resume.send(()).unwrap();
+            };
+            let ((st, body), ()) = tokio::join!(
+                import(&c, "/feeds/agg5/import?mode=merge", file.into_bytes()),
+                lower_limit
+            );
+            assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert_eq!(body["error"]["code"], "busy", "{body}");
         }
     }
     assert_eq!(pending_imports(&c).await, 4);
+    // A waiting import can outlive its registry row. Until its size is known, even a
+    // small new upload cannot be admitted on the strength of a partial total.
+    let removed = c
+        .state
+        .db
+        .write(|db| {
+            Ok::<_, anyhow::Error>(db.execute(
+                "DELETE FROM blobs WHERE blake3 = (SELECT blob FROM feed_imports WHERE feed_id = 'agg1')",
+                [],
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(removed, 1);
+    let (st, body) = import(&c, "/feeds/agg5/import?mode=merge", b"x.example\n".to_vec()).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], "busy");
+    assert_eq!(pending_imports(&c).await, 4);
+    // A refusal, early or late, holds nothing: the feed is free and its upload's staging files
+    // are gone; once the size is known again, an import is admitted, once.
+    async fn let_go(c: &Core) {
+        wait_until("the refused upload to let go", || async {
+            !c.state.feeds.is_busy("agg5")
+                && std::fs::read_dir(c.state.data_dir.join("staging")).map_or(0, |d| d.count()) == 0
+        })
+        .await;
+    }
+    /// The registry row of agg1's waiting import, as its stored file says.
+    async fn restore(c: &Core) {
+        let data_dir = c.state.data_dir.clone();
+        c.state
+            .db
+            .write(move |db| {
+                let b3: String =
+                    db.query_row("SELECT blob FROM feed_imports WHERE feed_id = 'agg1'", [], |r| r.get(0))?;
+                let size = std::io::copy(&mut picket_core::blobs::open_text(&data_dir, &b3)?, &mut std::io::sink())?;
+                let tx = db.transaction()?;
+                picket_core::blobs::register(&tx, &b3, "download", size)?;
+                tx.commit()?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+    }
+    let_go(&c).await;
+    // Late: the size is known when the upload is admitted, and lost before it is published.
+    restore(&c).await;
+    let (admitted, resume) = c.state.feeds.sqs_pause_once(PausePoint::ImportBeforeCompression);
+    let lose_size = async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), admitted)
+            .await
+            .expect("the known size admitted the import")
+            .unwrap();
+        let removed = c
+            .state
+            .db
+            .write(|db| {
+                Ok::<_, anyhow::Error>(db.execute(
+                    "DELETE FROM blobs WHERE blake3 = (SELECT blob FROM feed_imports WHERE feed_id = 'agg1')",
+                    [],
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(removed, 1);
+        resume.send(()).unwrap();
+    };
+    let ((st, body), ()) = tokio::join!(
+        import(&c, "/feeds/agg5/import?mode=merge", b"x.example\n".to_vec()),
+        lose_size
+    );
+    assert_eq!((st, &body["error"]["code"]), (StatusCode::SERVICE_UNAVAILABLE, &json!("busy")), "{body}");
+    assert_eq!(pending_imports(&c).await, 4);
+    let_go(&c).await;
+    let digest = blake3::hash(b"x.example\n").to_hex().to_string();
+    assert_eq!(count(&c, "SELECT count(*) FROM blobs WHERE blake3 = ?1", &digest).await, 0);
+    // Known again: admitted, once.
+    restore(&c).await;
+    let (st, body) = import(&c, "/feeds/agg5/import?mode=merge", b"x.example\n".to_vec()).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(pending_imports(&c).await, 5);
+    assert_eq!(count(&c, "SELECT count(*) FROM feed_imports WHERE feed_id = ?1", "agg5").await, 1);
+    assert_eq!(count(&c, "SELECT count(*) FROM blobs WHERE blake3 = ?1", &digest).await, 1);
     gate.notify_one();
 }
 

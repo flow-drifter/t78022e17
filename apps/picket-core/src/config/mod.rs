@@ -402,6 +402,22 @@ impl ConfigStore {
         opts: store::SaveOpts,
         edit: impl FnOnce(&Model) -> CoreResult<Op> + Send + 'static,
     ) -> CoreResult<Outcome> {
+        let (out, ()) = self.apply_reading(kind, actor, opts, edit, |_, _| Ok(())).await?;
+        Ok(out)
+    }
+
+    /// [`Self::apply_from`], and `read` in the same transaction right after the change: what
+    /// the caller needs of the entity exactly as this change left it, which a later read could
+    /// find replaced (a manual feed's import reads the source generation of the feed it created,
+    /// `feeds::transfer`).
+    pub(crate) async fn apply_reading<T: Send + 'static>(
+        &self,
+        kind: EntityKind,
+        actor: Actor,
+        opts: store::SaveOpts,
+        edit: impl FnOnce(&Model) -> CoreResult<Op> + Send + 'static,
+        read: impl FnOnce(&rusqlite::Transaction<'_>, &Outcome) -> CoreResult<T> + Send + 'static,
+    ) -> CoreResult<(Outcome, T)> {
         let p = self.publisher();
         let modules = self.modules.clone();
         self.db
@@ -413,10 +429,11 @@ impl ConfigStore {
                 let op = edit(&before)?;
                 let mut out = store::apply_selected(&tx, kind, op, &actor, opts, &modules)?;
                 let after = store::load_selected(&tx, None, &modules).map_err(CoreError::Other)?;
+                let read = read(&tx, &out)?;
                 tx.commit()?;
                 p.publish(c, None);
                 out.models = Some(std::sync::Arc::new((before, after)));
-                Ok::<_, CoreError>(out)
+                Ok::<_, CoreError>((out, read))
             })
             .await
     }
