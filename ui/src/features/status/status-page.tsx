@@ -7,10 +7,11 @@
 // open and how long its condition must hold.
 import * as React from "react";
 import { Link } from "@tanstack/react-router";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useConnection, useJobReports } from "@/api/events";
 import { client, unwrap } from "@/api/http";
-import { qk, useJobs, useMetrics, useOpenAlerts, useSettings } from "@/api/queries";
+import { retryJobsConfirmation } from "@/api/jobs-order";
+import { qk, useJobs, useJobsConfirmationPending, useMetrics, useOpenAlerts, useSettings } from "@/api/queries";
 import type { Alert, ChartLine, Window } from "@/api/types";
 import { MetricPanel } from "@/components/charts/metric-panel";
 import { shownAttr, sumSeries } from "@/components/charts/series";
@@ -22,6 +23,7 @@ import { ErrorState } from "@/components/patterns/states";
 import { StatusText } from "@/components/patterns/status";
 import { SafeText } from "@/components/patterns/text";
 import { TimeRangeBar } from "@/components/patterns/time-range";
+import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cpuPercent, ratioPercent, spoolAge, swapBackingLabel } from "@/features/edges/charts";
 import { statedDelays } from "@/features/settings/alert-delays";
@@ -103,13 +105,22 @@ function AlertState({ kind, what, alerts, delays }: { kind: string; what: string
 }
 
 function JobsNow() {
+  const qc = useQueryClient();
   const live = useConnection() === "open";
   // `job` events report heavy jobs as they start and end; light jobs and waiting heavy jobs send
   // none, so the lanes are still read every 30 s, and every 5 s while the event connection is down.
   const q = useJobs(live ? 30_000 : 5000);
+  const confirming = useJobsConfirmationPending();
   const recent = useJobReports(0, () => true);
   const v = (pick: (j: NonNullable<typeof q.data>) => number): DataValue => fromQuery(q, (j) => ok(pick(j)));
   const ended = recent.filter((r) => r.phase === "end").slice(-10).reverse();
+  const retryJobs = () => {
+    if (confirming) {
+      void retryJobsConfirmation(qc);
+    } else {
+      void q.refetch();
+    }
+  };
   return (
     <div className="space-y-3">
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5" role="group" aria-label="Job queues now">
@@ -119,7 +130,21 @@ function JobsNow() {
         <Figure label="Long jobs finished" value={<Value value={v((j) => j.heavy_completed)} format={formatCompact} />} hint="Since picket-core started." />
         <Figure label="Long jobs failed" value={<Value value={v((j) => j.heavy_failed)} format={formatCompact} />} hint="Since picket-core started." />
       </div>
-      {q.error ? <ErrorState error={q.error} onRetry={() => void q.refetch()} /> : null}
+      {confirming ? (
+        <output data-slot="jobs-confirming" className="flex flex-wrap items-center gap-2 rounded-md border border-attention/50 bg-attention-surface px-3 py-2 text-body">
+          <span>
+            {q.error
+              ? "Job queues could not be confirmed with core; live updates are held until a read succeeds."
+              : "Confirming job queues with core; live updates are held until this read completes."}
+          </span>
+          {!q.error && (
+            <Button size="sm" variant="outline" className="ml-auto" onClick={retryJobs}>
+              Retry
+            </Button>
+          )}
+        </output>
+      ) : null}
+      {q.error ? <ErrorState error={q.error} onRetry={retryJobs} /> : null}
       {ended.length > 0 && (
         <Panel headingLevel={3} title="Long jobs finished since this page opened" description="The newest ten, as core reported them.">
           <table aria-label="Recently finished long jobs" className="w-full text-body">

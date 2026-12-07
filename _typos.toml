@@ -55,3 +55,5 @@ serie = "serie"
 
 [default.extend-identifiers]
 WRONLY = "WRONLY"
+# Upstream `netlink-packet-core` trait (re-exported by `rtnetlink::packet_core`).
+Emitable = "Emitable"

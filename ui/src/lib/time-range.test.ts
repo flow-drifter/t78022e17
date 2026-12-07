@@ -195,6 +195,23 @@ describe("words", () => {
   it("writes durations for range lengths and bucket sizes", () => {
     expect([spanText(258), spanText(300), spanText(45), spanText(7200), spanText(5400), spanText(86_400)]).toEqual(["4 min 18 s", "5 min", "45 s", "2 h", "1 h 30 min", "1 d"]);
   });
+
+  it("carries rounded minutes and hours into the next unit and omits zero trailing units", () => {
+    expect([
+      spanText(3601),
+      spanText(3629),
+      spanText(3630),
+      spanText(7169),
+      spanText(7170),
+      spanText(86_369),
+      spanText(86_370),
+      spanText(86_401),
+      spanText(88_199),
+      spanText(88_200),
+      spanText(170_999),
+      spanText(171_000),
+    ]).toEqual(["1 h", "1 h", "1 h 1 min", "1 h 59 min", "2 h", "23 h 59 min", "1 d", "1 d", "1 d", "1 d 1 h", "1 d 23 h", "2 d"]);
+  });
 });
 
 describe("retention", () => {

@@ -15,6 +15,13 @@ members = [
     "apps/picket-edge-update",
     "apps/picket-core",
 ]
+# Standalone measurement helpers used only as dev-dependencies by tools/plan153 harnesses.
+# Excluded explicitly so path dev-dependencies never pull them into default workspace membership
+# or root workspace lint checks.
+exclude = [
+    "tools/plan153/peak-alloc",
+    "tools/plan153/proc-cpu",
+]
 
 [workspace.package]
 version = "0.1.0"

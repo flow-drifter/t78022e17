@@ -1168,7 +1168,9 @@ mod tests {
     }
 }
 
-/// Adopt a verified feed file in the same writer turn that registers its blob.
+/// Adopt a verified feed file in the same writer turn that registers its blob. A staged file
+/// is compressed before that turn ([`picket_download::StagedFile::compressed`]): the writer
+/// only renames, and refuses one that wasn't.
 pub fn store_staged(data_dir: &Path, file: &mut picket_download::StagedFile) -> Result<()> {
     file.publish(|id, path| {
         if try_has_text(data_dir, id)? {
@@ -1181,8 +1183,9 @@ pub fn store_staged(data_dir: &Path, file: &mut picket_download::StagedFile) -> 
 #[cfg(test)]
 mod staging_tests {
     use picket_download::ctx::stage_sync_in;
-    /// A staged feed file becomes the store's gzip form, compressed ahead or not, and leaves
-    /// nothing in `staging/`; one that is dropped takes its gzip form along.
+    /// A staged feed file, compressed ahead, becomes the store's gzip form and leaves nothing
+    /// in `staging/`; one that is dropped takes its gzip form along. One not compressed ahead is
+    /// refused (the writer never compresses, #136): nothing is placed.
     #[tokio::test]
     async fn a_staged_file_is_stored_gzip() {
         use std::io::Read;
@@ -1216,10 +1219,12 @@ mod staging_tests {
         super::store_staged(d.path(), &mut again).unwrap();
         assert_eq!(left(), 0);
 
-        // Not compressed ahead: the store does it.
+        // Not compressed ahead: refused, and nothing reaches the store.
         let mut g = stage("||b.example^\n");
-        super::store_staged(d.path(), &mut g).unwrap();
-        assert_eq!(read(g.blake3()), "||b.example^\n");
+        assert!(super::store_staged(d.path(), &mut g).is_err());
+        assert!(!crate::blobs::try_has_text(d.path(), g.blake3()).unwrap());
+        assert_eq!(left(), 1, "only the staged file, never its gzip form");
+        drop(g);
         assert_eq!(left(), 0);
 
         let h = stage("||c.example^\n").compressed().await.unwrap();
