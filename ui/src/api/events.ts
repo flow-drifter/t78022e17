@@ -7,7 +7,7 @@
 import * as React from "react";
 import { useQueryClient, type Query, type QueryClient, type QueryFilters } from "@tanstack/react-query";
 import { API_BASE, request } from "./http";
-import { pagesLoaded, qk, refreshPagedLists } from "./queries";
+import { pagesLoaded, qk, refreshPagedLists, resyncPagedLists } from "./queries";
 import { nextOrder } from "./order";
 import { WS_SESSION_ENDED, session } from "./session";
 import type { AlertEvent, AlertEventItem, DnssecEvent, FeedRunEvent, FeedRunItem, JobEvent, JobsView, LancaEvent, TempAllowEvent, UiEventFrame } from "./types";
@@ -96,11 +96,14 @@ export function parseEvent(raw: unknown): UiEvent | null {
  * at once, so whoever awaits a cancelled read of an active query gets the new one; an inactive
  * one keeps its earlier state, marked stale.
  */
-export function invalidateAll(qc: QueryClient) {
-  const notManualFile = (q: { queryKey: readonly unknown[] }) =>
-    q.queryKey[0] !== qk.manualFile("")[0] && q.queryKey[0] !== qk.manualFileRecovery("")[0];
-  void qc.cancelQueries({ predicate: notManualFile }, { silent: true });
-  void qc.invalidateQueries({ predicate: notManualFile });
+export function invalidateAll(qc: QueryClient, replaced = false) {
+  const handled = resyncPagedLists(qc, replaced);
+  const target = (q: { queryKey: readonly unknown[]; queryHash: string }) =>
+    q.queryKey[0] !== qk.manualFile("")[0] &&
+    q.queryKey[0] !== qk.manualFileRecovery("")[0] &&
+    !handled.has(q.queryHash);
+  void qc.cancelQueries({ predicate: target }, { silent: true });
+  void qc.invalidateQueries({ predicate: target });
   markClosedFilesStale(qc);
 }
 
@@ -157,7 +160,7 @@ export function invalidateFresh(qc: QueryClient, filters: QueryFilters | QueryFi
  * file again (manual-line.ts `replaced`).
  */
 export function resync(qc: QueryClient, replaced = false) {
-  invalidateAll(qc);
+  invalidateAll(qc, replaced);
   if (replaced) {
     qc.removeQueries({ queryKey: qk.manualFile("").slice(0, 1), type: "inactive" });
     qc.removeQueries({ queryKey: qk.manualFileRecovery("").slice(0, 1), type: "inactive" });

@@ -1,7 +1,7 @@
 import * as React from "react";
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import type { Window } from "@/api/types";
-import { DEFAULT_RANGE, contextSearch, legacyWindow, parseRange, rangeSearch, toUrlInstant, type Resolved, type Scope, type TimeRange, type Zone } from "@/lib/time-range";
+import { DEFAULT_RANGE, contextSearch, legacyWindow, parseRange, presetSeconds, rangeSearch, resolveRange, toUrlInstant, type Resolved, type Scope, type TimeRange, type Zone } from "@/lib/time-range";
 import { useRetention, type HistorySource, type Retention } from "./scope";
 import { LIVE_TICK_MS, useResolvedRange, useZone, type TimeRangeBarProps } from "./time-range";
 
@@ -31,8 +31,9 @@ export interface Investigation {
   /** True while the interval moves forward with time and new data is read. */
   following: boolean;
   /**
-   * The interval as a read sends it. While following, `to` is left out: what arrives during the
-   * read belongs to the window. Paused or exact, `to` is sent, so nothing newer is read.
+   * The interval as a read sends it. Followed rolling windows leave `to` out so new records arrive
+   * during the read; followed calendar windows send their captured exclusive day end so delayed
+   * reads cannot cross midnight; paused and exact ranges send `to` so nothing newer is read.
    */
   bounds: () => { from: string; to: string | undefined };
   /** The preset window, for a read that takes nothing else; null when the range is not one. */
@@ -72,34 +73,62 @@ export function useInvestigation({ sources, windowsOnly = false, fallback = DEFA
   }, [sRange, from, to, legacy, fallback, windowsOnly]);
   const [wantsFollow, setWantsFollow] = React.useState(true);
   const following = range.kind === "relative" && (windowsOnly || wantsFollow);
-  const { resolved } = useResolvedRange(range, zone, following);
+  const { resolved, dayEnd, dayChanged, refresh } = useResolvedRange(range, zone, following);
   const retention = useRetention(sources);
   const edge = typeof sEdge === "string" && sEdge ? sEdge : "all";
 
   const patch = React.useCallback((next: Record<string, unknown>) => void navigate({ to: ".", search: ((prev: Record<string, unknown>) => ({ ...prev, ...next })) as never }), [navigate]);
-  const setRange = React.useCallback((r: TimeRange) => patch({ window: undefined, ...rangeSearch(r) }), [patch]);
+  const setRange = React.useCallback(
+    (r: TimeRange) => {
+      refresh();
+      patch({ window: undefined, ...rangeSearch(r) });
+    },
+    [patch, refresh],
+  );
+  const setFollowing = React.useCallback(
+    (next: boolean) => {
+      setWantsFollow(next);
+      if (next) refresh();
+    },
+    [refresh],
+  );
   const setEdge = React.useCallback((e: string) => patch({ edge: e === "all" ? undefined : e }), [patch]);
   const setZone = React.useCallback(
     (z: Zone) => {
+      if (following && presetSeconds(range.preset) === null) refresh();
       setStored(z);
       // A zone the link carried is replaced, not left to override the choice just made.
       if (tz !== undefined) patch({ tz: z === "utc" ? "utc" : undefined });
     },
-    [setStored, tz, patch],
+    [following, range, refresh, setStored, tz, patch],
   );
 
-  // Reads take the interval at the moment they are sent: a followed window has moved since render.
-  const latest = React.useRef({ resolved, range, following });
-  React.useEffect(() => {
-    latest.current = { resolved, range, following };
-  });
-  const bounds = React.useCallback(() => {
-    const { resolved: r, range: g, following: f } = latest.current;
-    const open = f && g.kind === "relative" && g.preset !== "yesterday";
-    return { from: toUrlInstant(r.from), to: open ? undefined : toUrlInstant(r.to) };
-  }, []);
+  const calendar = following && presetSeconds(range.preset) === null;
 
-  const key = following ? range.preset : `${toUrlInstant(resolved.from)}/${toUrlInstant(resolved.to)}`;
+  // Reads take the interval at the moment they are sent: a followed rolling window resolves at
+  // now with an open upper bound, while a followed calendar window stays aligned with its keyed
+  // half-open day [from, dayEnd) so delayed reads cannot cross midnight, and triggers a rollover
+  // refresh if midnight has already passed before the next live tick.
+  const bounds = React.useCallback(() => {
+    if (calendar) {
+      if (dayChanged(Date.now())) refresh();
+      return { from: toUrlInstant(resolved.from), to: toUrlInstant(new Date(dayEnd)) };
+    }
+    const r = following ? resolveRange(range, Date.now(), zone) : resolved;
+    return { from: toUrlInstant(r.from), to: following ? undefined : toUrlInstant(r.to) };
+  }, [resolved, dayEnd, dayChanged, range, following, calendar, zone, refresh]);
+
+  // A followed calendar window's day boundaries depend on both the effective timezone and the
+  // calendar day, so timezone changes and midnight rollovers key and fetch it separately; rolling
+  // windows have timezone-independent bounds.
+  let key: string;
+  if (!following) {
+    key = `${toUrlInstant(resolved.from)}/${toUrlInstant(resolved.to)}`;
+  } else if (calendar) {
+    key = `${range.preset}:${zone}:${toUrlInstant(resolved.from)}/${toUrlInstant(new Date(dayEnd))}`;
+  } else {
+    key = range.preset;
+  }
   const linkSearch = React.useCallback((scope: Scope = {}) => contextSearch(range, { edge: edge === "all" ? undefined : edge, ...scope }, zone), [range, edge, zone]);
   const selectSpan = React.useCallback((a: Date, b: Date) => setRange({ kind: "absolute", from: toUrlInstant(a), to: toUrlInstant(b) }), [setRange]);
 
@@ -110,7 +139,7 @@ export function useInvestigation({ sources, windowsOnly = false, fallback = DEFA
     onZoneChange: setZone,
     resolved,
     following,
-    onFollowingChange: windowsOnly ? undefined : setWantsFollow,
+    onFollowingChange: windowsOnly ? undefined : setFollowing,
     retention,
     linkSearch: (r) => ({ ...rangeSearch(r), tz: zone === "utc" ? "utc" : undefined }),
     presets: windowsOnly ? WINDOW_PRESETS : undefined,
