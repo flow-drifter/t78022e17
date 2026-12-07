@@ -380,6 +380,236 @@ async fn a_bases_age_counts_on_the_builds_own_clock() {
     assert!(!head.shards[0].deltas.is_empty(), "the change is a delta, not a rebuilt base");
 }
 
+async fn ip_shard_meta(c: &Core, bundle: &str, shard: &str) -> (String, i64, i64) {
+    let b = bundle.to_string();
+    let s = shard.to_string();
+    c.state
+        .db
+        .read(move |db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT created_at, deltas, overlay_entries FROM bundle_ip_shards
+                 WHERE bundle_id = ?1 AND ip_shard = ?2",
+                rusqlite::params![b, s],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        })
+        .await
+        .unwrap()
+}
+
+async fn run_daily_compaction(c: &Core, bundle: &str) -> String {
+    c.state.compiler.request(
+        &picket_core::compiler::BuildCx::of(&c.state),
+        bundle,
+        picket_core::compiler::Request {
+            reasons: ["daily compaction and re-rank".to_string()].into(),
+            force: true,
+            ..Default::default()
+        },
+        picket_core::scheduler::Priority::P2,
+    );
+    common::idle(c).await;
+    settle(c, bundle).await.unwrap()
+}
+
+fn assert_ip_decisions(c: &Core, head_id: &str, expected: &[(&str, &str)]) {
+    let (bundle, pages, _) = load(c, head_id);
+    for &(ip, want) in expected {
+        assert_eq!(decide(&bundle, &pages, &Q::ip(ip)), want, "decision for {ip}");
+    }
+}
+
+/// Issue #128: IP shard bases age on the build's own clock with the same `MAX_BASE_AGE_DAYS`
+/// cutoff as domain shards. Untouched expired IP shards with existing delta chains rebase on daily
+/// compaction with no feed edit, changed expired IP shards rebase on edit, and untouched shards
+/// within the age limit keep their base and delta chain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ip_shard_bases_rebuild_by_age_on_the_builds_own_clock() {
+    use picket_bundle::ips::IpShardId;
+    use picket_core::compiler::assemble::MAX_BASE_AGE_DAYS;
+
+    let c = core().await;
+    let base_ts = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24 * (MAX_BASE_AGE_DAYS + 60));
+    let at_day =
+        |days: i64| picket_api::time::format_micros(&(base_ts + jiff::SignedDuration::from_hours(24 * days)));
+    let pin = |days: i64| {
+        let ts = at_day(days);
+        c.state.compiler.set_fixed_time(Some(ts.clone()));
+        ts
+    };
+
+    // Creating the bundle can start its first build.
+    let t0 = pin(0);
+    manual_feed(&c, "ip-age", json!({"format": "plain"})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "ip-age-b",
+        json!({"id": "ip-age-b", "name": "ip-age-b", "feeds": [{"feed": "ip-age"}]}),
+    )
+    .await;
+
+    // Day 0: create initial bases for v4/20 and v6 (our untouched-old shards).
+    let mut rules = String::from("20.0.0.0/24\n2001:db8::/48\n");
+    save(&c, "ip-age", &rules).await;
+    let _ = build(&c, "ip-age-b").await.unwrap();
+
+    // Day 1: append a delta to v4/20 and v6 (still well before real wall clock -> stays a delta).
+    pin(1);
+    rules.push_str("20.0.1.0/24\n2001:db8:1::/48\n");
+    save(&c, "ip-age", &rules).await;
+    let h_d1 = build(&c, "ip-age-b").await.unwrap();
+    let (_, _, head_d1) = load(&c, &h_d1);
+    assert_eq!(head_d1.ip_shard(IpShardId::V4(20)).unwrap().deltas.len(), 1);
+    assert_eq!(head_d1.ip_shard(IpShardId::V6).unwrap().deltas.len(), 1);
+    assert_eq!(ip_shard_meta(&c, "ip-age-b", "v4/20").await.0, t0);
+    assert_eq!(ip_shard_meta(&c, "ip-age-b", "v6").await.0, t0);
+
+    // Day 2 & 3: create v4/10 (our changed-old shard: expires at day 33, still young at day 31).
+    let t2 = pin(2);
+    rules.push_str("10.0.0.0/24\n");
+    save(&c, "ip-age", &rules).await;
+    let _ = build(&c, "ip-age-b").await.unwrap();
+    pin(3);
+    rules.push_str("10.0.1.0/24\n");
+    save(&c, "ip-age", &rules).await;
+    let _ = build(&c, "ip-age-b").await.unwrap();
+
+    // Day 15 & 16: create v4/30 (our untouched-young shard: still within 30 days at day 31 & 33).
+    let t15 = pin(15);
+    rules.push_str("30.0.0.0/24\n");
+    save(&c, "ip-age", &rules).await;
+    let _ = build(&c, "ip-age-b").await.unwrap();
+    pin(16);
+    rules.push_str("30.0.1.0/24\n");
+    save(&c, "ip-age", &rules).await;
+    let h_d16 = build(&c, "ip-age-b").await.unwrap();
+    let (_, _, head_d16) = load(&c, &h_d16);
+    let old_v20_before = head_d16.ip_shard(IpShardId::V4(20)).unwrap().clone();
+    let old_v6_before = head_d16.ip_shard(IpShardId::V6).unwrap().clone();
+    let old_v10_before = head_d16.ip_shard(IpShardId::V4(10)).unwrap().clone();
+    let young_v30_before = head_d16.ip_shard(IpShardId::V4(30)).unwrap().clone();
+    let v10_meta_before = ip_shard_meta(&c, "ip-age-b", "v4/10").await;
+    let v30_meta_before = ip_shard_meta(&c, "ip-age-b", "v4/30").await;
+    assert_eq!(old_v20_before.deltas.len(), 1);
+    assert_eq!(old_v6_before.deltas.len(), 1);
+    assert_eq!(old_v10_before.deltas.len(), 1);
+    assert_eq!(young_v30_before.deltas.len(), 1);
+    assert_eq!(v10_meta_before.0, t2);
+    assert_eq!(v10_meta_before.1, 1);
+    assert_eq!(v30_meta_before.0, t15);
+    assert_eq!(v30_meta_before.1, 1);
+    assert!(v30_meta_before.2 > 0);
+
+    // Day 30 (exact cutoff for t0): created_at == old_cutoff is within limit -> nothing rebases.
+    pin(MAX_BASE_AGE_DAYS);
+    let h_d30 = run_daily_compaction(&c, "ip-age-b").await;
+    assert_eq!(
+        h_d30, h_d16,
+        "exact age-limit boundary keeps existing bases and chains"
+    );
+
+    // Day 31: daily compaction with no feed edit rebases untouched expired v4/20 & v6 while
+    // keeping untouched young v4/10 (29d) and v4/30 (16d) intact.
+    let t31 = pin(MAX_BASE_AGE_DAYS + 1);
+    let h_d31 = run_daily_compaction(&c, "ip-age-b").await;
+    assert_ne!(
+        h_d31, h_d16,
+        "daily compaction publishes a new head for expired IP bases"
+    );
+    let (_, _, head_d31) = load(&c, &h_d31);
+
+    for (id, name, before) in [
+        (IpShardId::V4(20), "v4/20", &old_v20_before),
+        (IpShardId::V6, "v6", &old_v6_before),
+    ] {
+        let after = head_d31.ip_shard(id).unwrap();
+        assert!(
+            after.deltas.is_empty(),
+            "{name}: delta chain must clear on rebase"
+        );
+        assert_eq!(
+            after.base_seq, after.seq,
+            "{name}: base_seq matches seq after rebase"
+        );
+        assert_ne!(
+            after.base, before.base,
+            "{name}: new base folds former delta runs"
+        );
+        assert_eq!(after.checksum, before.checksum, "{name}: checksum preserved");
+        assert_eq!(
+            ip_shard_meta(&c, "ip-age-b", name).await,
+            (t31.clone(), 0, 0),
+            "{name}: fresh base timestamp and cleared bookkeeping"
+        );
+    }
+    assert_eq!(head_d31.ip_shard(IpShardId::V4(10)).unwrap(), &old_v10_before);
+    assert_eq!(head_d31.ip_shard(IpShardId::V4(30)).unwrap(), &young_v30_before);
+    assert_eq!(ip_shard_meta(&c, "ip-age-b", "v4/10").await, v10_meta_before);
+    assert_eq!(ip_shard_meta(&c, "ip-age-b", "v4/30").await, v30_meta_before);
+    assert_eq!(
+        runs_by_shard(canonical_bundle_state(&c, "ip-age-b", &h_d31).1),
+        full_fold_ip_runs(&c, "ip-age-b").await,
+        "daily compaction preserves complete IP coverage"
+    );
+    assert_ip_decisions(
+        &c,
+        &h_d31,
+        &[
+            ("20.0.0.1", "block"),
+            ("20.0.1.1", "block"),
+            ("20.0.2.1", "none"),
+            ("2001:db8::1", "block"),
+            ("2001:db8:1::1", "block"),
+            ("2001:db8:2::1", "none"),
+            ("30.0.0.1", "block"),
+            ("30.0.1.1", "block"),
+        ],
+    );
+
+    // Day 33: small edit to expired v4/10 (age 31d) rebases it instead of appending another delta;
+    // untouched young v4/30 (age 18d) keeps its base and chain, and freshly rebased v4/20 & v6 stay put.
+    let v20_at_d31 = head_d31.ip_shard(IpShardId::V4(20)).unwrap().clone();
+    let v6_at_d31 = head_d31.ip_shard(IpShardId::V6).unwrap().clone();
+    let t33 = pin(MAX_BASE_AGE_DAYS + 3);
+    rules.push_str("10.0.2.0/24\n");
+    save(&c, "ip-age", &rules).await;
+    let h_d33 = build(&c, "ip-age-b").await.unwrap();
+    let (_, _, head_d33) = load(&c, &h_d33);
+
+    let v10_after = head_d33.ip_shard(IpShardId::V4(10)).unwrap();
+    assert!(
+        v10_after.deltas.is_empty(),
+        "changed old v4/10 must rebase, not append delta"
+    );
+    assert_eq!(v10_after.base_seq, v10_after.seq);
+    assert_ne!(v10_after.base, old_v10_before.base);
+    assert_eq!(ip_shard_meta(&c, "ip-age-b", "v4/10").await, (t33, 0, 0));
+
+    assert_eq!(head_d33.ip_shard(IpShardId::V4(30)).unwrap(), &young_v30_before);
+    assert_eq!(ip_shard_meta(&c, "ip-age-b", "v4/30").await, v30_meta_before);
+    assert_eq!(head_d33.ip_shard(IpShardId::V4(20)).unwrap(), &v20_at_d31);
+    assert_eq!(head_d33.ip_shard(IpShardId::V6).unwrap(), &v6_at_d31);
+    assert_eq!(
+        runs_by_shard(canonical_bundle_state(&c, "ip-age-b", &h_d33).1),
+        full_fold_ip_runs(&c, "ip-age-b").await,
+        "changed old IP shard rebase preserves complete IP coverage"
+    );
+    assert_ip_decisions(
+        &c,
+        &h_d33,
+        &[
+            ("10.0.0.1", "block"),
+            ("10.0.1.1", "block"),
+            ("10.0.2.1", "block"),
+            ("10.0.3.1", "none"),
+            ("20.0.1.1", "block"),
+            ("30.0.1.1", "block"),
+            ("2001:db8:1::1", "block"),
+        ],
+    );
+}
+
 /// The overlay budget weighs every overlay on the edge, largest first (review round 1, CP6;
 /// bundles.md §5): another bundle's larger overlay is requested as its compaction build, and the
 /// build in hand rebuilds its own shard so it never publishes past the budget.
@@ -2185,4 +2415,237 @@ async fn fold_while_ordered_entries_held_preserves_snapshot() {
     // The held reader still sees the exact pinned snapshot per key cleanly.
     let actual = capture_ids(&mut reader, &before);
     assert_eq!(actual, expected, "pinned snapshot entries must match per key");
+}
+
+/// Complete IP range output of `picket_bundle::runs::fold_runs` over the bundle's current raw
+/// rules, grouped by shard so it compares directly against a core build's stored IP runs.
+async fn full_fold_ip_runs(
+    c: &Core,
+    bundle: &str,
+) -> BTreeMap<picket_bundle::ips::IpShardId, Vec<CanonicalRun>> {
+    use picket_bundle::compile::{CompileOptions, compile_rules};
+    use picket_bundle::rich::{RichBuilder, RichSegment};
+    use picket_bundle::runs::fold_runs;
+    use picket_core::compiler::source::View;
+    use picket_core::compiler::spec::{self, Spec};
+
+    let model = c.state.config.model().await.unwrap();
+    let def = model.bundles.get(bundle).unwrap().clone();
+    let spec = Spec::of(&def, &model);
+    let action = spec.rules_action();
+    let entries = c.state.entries.clone();
+    let rules = c
+        .state
+        .db
+        .read(move |db| {
+            let snap = spec::snapshot(&entries, &spec);
+            let view = View::new(&entries, &spec, &snap.runs);
+            let mut out = Vec::new();
+            let mut bad = 0u64;
+            view.for_each_in_order(db, &mut bad, |r| out.push(r.rule.clone()))?;
+            Ok::<_, anyhow::Error>(out)
+        })
+        .await
+        .unwrap();
+    let opts = CompileOptions::new(action, Some(picket_core::psl::rules_list()));
+    let compiled = compile_rules(&rules, &opts);
+    let ip_inputs: Vec<_> = compiled.ip_rules.into_iter().map(|(_, r)| r).collect();
+    let mut rich_builder = RichBuilder::new();
+    let folded = fold_runs(&ip_inputs, &mut rich_builder);
+    let rich = RichSegment::from_bytes(&rich_builder.to_bytes().unwrap()).unwrap();
+    let resolve_rich = |v: picket_bundle::value::Value| -> Option<String> {
+        let idx = v.rich_idx()?;
+        let mut items: Vec<String> = rich
+            .set(idx)
+            .iter()
+            .map(|&r| serde_json::to_string(&rich.rule(r).unwrap().to_rich_rule()).unwrap())
+            .collect();
+        items.sort();
+        Some(serde_json::to_string(&items).unwrap())
+    };
+    let mut by_shard: BTreeMap<picket_bundle::ips::IpShardId, Vec<CanonicalRun>> = BTreeMap::new();
+    for (shard, shard_runs) in folded {
+        let out = by_shard.entry(shard).or_default();
+        for run in shard_runs {
+            out.push((
+                shard,
+                run.first,
+                run.last,
+                run.value.flags().bits(),
+                resolve_rich(run.value),
+            ));
+        }
+    }
+    by_shard
+}
+
+fn runs_by_shard(runs: Vec<CanonicalRun>) -> BTreeMap<picket_bundle::ips::IpShardId, Vec<CanonicalRun>> {
+    let mut by_shard: BTreeMap<picket_bundle::ips::IpShardId, Vec<CanonicalRun>> = BTreeMap::new();
+    for run in runs {
+        by_shard.entry(run.0).or_default().push(run);
+    }
+    by_shard
+}
+
+/// Issue #137 (item 73): an encompassing IPv4/IPv6 CIDR clipped at a page horizon must preserve
+/// coverage past the boundary even when subsequent staged range groups compile to zero rules
+/// (standalone `$badfilter` and `$badfilter`-cancelled pairs), under both fresh and incremental
+/// paged builds with tiny step/work budgets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn paged_ip_fold_preserves_coverage_across_empty_compiled_groups() {
+    let paged = core().await;
+    let unpaged = core().await;
+    paged.state.compiler.set_step_rows(Some(1));
+
+    let cidrs = "\
+10.0.0.0/8
+20.0.0.0/7
+2001:db8::/32
+::/0
+";
+    let adblock_v1 = "\
+||10.1.0.1^$badfilter
+||10.2.0.1^
+||10.2.0.1^$badfilter
+||20.128.0.1^$badfilter
+||21.0.0.1^
+||21.0.0.1^$badfilter
+@@||21.2.0.5^
+||21.3.0.5^$dnstype=A
+|https://[2001:db8::1]^$badfilter
+|https://[2001:db8:1::1]^
+|https://[2001:db8:1::1]^$badfilter
+|https://[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]^$badfilter
+";
+
+    for c in [&paged, &unpaged] {
+        manual_feed(c, "ip-cidrs", json!({"format": "plain"})).await;
+        manual_feed(c, "ip-adblock", json!({})).await;
+        save(c, "ip-cidrs", cidrs).await;
+        save(c, "ip-adblock", adblock_v1).await;
+        put_entity(
+            c,
+            "bundles",
+            "ip-paged",
+            json!({
+                "id": "ip-paged",
+                "name": "ip-paged",
+                "feeds": [
+                    {"feed": "ip-cidrs"},
+                    {"feed": "ip-adblock"},
+                ]
+            }),
+        )
+        .await;
+    }
+
+    // 1. Fresh build under step_rows=1 vs default unpaged build.
+    let h_unpaged_1 = build(&unpaged, "ip-paged").await.unwrap();
+    let h_paged_1 = build(&paged, "ip-paged").await.unwrap();
+    assert_eq!(
+        h_paged_1, h_unpaged_1,
+        "fresh paged build must match unpaged head"
+    );
+
+    let want_runs_1 = full_fold_ip_runs(&unpaged, "ip-paged").await;
+    let (_, paged_runs_1, _) = canonical_bundle_state(&paged, "ip-paged", &h_paged_1);
+    assert_eq!(
+        runs_by_shard(paged_runs_1),
+        want_runs_1,
+        "fresh paged IP ranges must match full fold_runs"
+    );
+
+    // Probe decisions before, at, and past every clipped empty-group horizon.
+    let (bundle_1, pages_1, _) = load(&paged, &h_paged_1);
+    let ref_1 = reference(&paged, "ip-paged").await;
+    for ip in [
+        "10.0.0.1",
+        "10.1.0.1",
+        "10.2.0.1",
+        "10.255.255.254",
+        "20.0.0.1",
+        "20.128.0.1",
+        "20.255.255.254",
+        "21.0.0.1",
+        "21.2.0.5",
+        "21.3.0.5",
+        "21.255.255.254",
+        "2001:db8::1",
+        "2001:db8:1::1",
+        "2001:db8:ffff::1",
+        "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+    ] {
+        let q = Q::ip(ip);
+        assert_eq!(
+            decide(&bundle_1, &pages_1, &q),
+            decide_ref(&ref_1, &q),
+            "fresh decision mismatch at {ip}"
+        );
+    }
+
+    // 2. Incremental build: add more empty groups and a surviving exception inside the CIDRs,
+    //    suppressing auto-dispatch on `paged` so we can drive `BuildJob` step by step and assert
+    //    multi-page `ipfold` execution deterministically.
+    let adblock_v2 = format!(
+        "{adblock_v1}\
+||10.3.0.1^$badfilter
+@@||10.4.0.1^
+|https://[2001:db8:2::1]^$badfilter
+"
+    );
+    save(&unpaged, "ip-adblock", &adblock_v2).await;
+    save_only(&paged, "ip-adblock", &adblock_v2, &["ip-paged"]).await;
+    let h_unpaged_2 = build(&unpaged, "ip-paged").await.unwrap();
+    let mut job = picket_core::compiler::build::BuildJob::new(
+        picket_core::compiler::BuildCx::of(&paged.state),
+        "ip-paged",
+    );
+    let mut ipfold_steps = 0usize;
+    loop {
+        let phase = job.phase_name();
+        if phase == "done" {
+            break;
+        }
+        if phase == "ipfold" {
+            ipfold_steps += 1;
+        }
+        job.step().await.unwrap();
+    }
+    drop(job);
+    let h_paged_2 = settle(&paged, "ip-paged").await.unwrap();
+    assert!(
+        ipfold_steps >= 10,
+        "expected many ipfold steps under step_rows=1, got {ipfold_steps}"
+    );
+    assert_eq!(last_build(&paged, "ip-paged").await.1, "incremental");
+    assert_eq!(
+        h_paged_2, h_unpaged_2,
+        "incremental paged build must match unpaged head"
+    );
+
+    let want_runs_2 = full_fold_ip_runs(&unpaged, "ip-paged").await;
+    let (_, paged_runs_2, _) = canonical_bundle_state(&paged, "ip-paged", &h_paged_2);
+    assert_eq!(
+        runs_by_shard(paged_runs_2),
+        want_runs_2,
+        "incremental paged IP ranges must match full fold_runs"
+    );
+
+    let (bundle_2, pages_2, _) = load(&paged, &h_paged_2);
+    let ref_2 = reference(&paged, "ip-paged").await;
+    for ip in [
+        "10.1.0.1",
+        "10.3.0.1",
+        "10.4.0.1",
+        "10.255.255.254",
+        "2001:db8:2::1",
+        "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+    ] {
+        let q = Q::ip(ip);
+        assert_eq!(
+            decide(&bundle_2, &pages_2, &q),
+            decide_ref(&ref_2, &q),
+            "incremental decision mismatch at {ip}"
+        );
+    }
 }

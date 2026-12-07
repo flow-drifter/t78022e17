@@ -27,6 +27,10 @@
 //! 3. **Encode.** hickory encodes the kept records, so compression pointers point only at names it
 //!    wrote, never at record data such as a TTL (edge.md §8). Each applied DNAME is followed by the
 //!    CNAME synthesised from it when the answer lacked that CNAME (RFC 6672 §3.1), in every copy.
+//!    An answer whose encoded answer section, synthesised CNAMEs included, would hold more than
+//!    [`MAX_SECTION_RECORDS`] records is invalid ([`Invalid::TooManyRecords`]), so every copy
+//!    and the logged wire pass the structure check of a later re-check (core's rebuild, a cache
+//!    restore).
 //!    The DO=0 copy is encoded separately from its own record list when there is something to
 //!    strip ([`crate::dnssec`]).
 
@@ -889,6 +893,21 @@ pub(crate) fn analyze(msg: &[u8], sent: &SentQuery<'_>, limits: &AnswerLimits) -
                 rec: r.rec.clone(),
             });
         }
+    }
+
+    // The encoded answer section is the kept answer records plus the CNAMEs synthesised from
+    // DNAMEs (`push_synthesised_cnames`: one per chain link a DNAME reached without a CNAME). It
+    // stays within the bound every re-check of the logged wire or a restored copy applies to the
+    // header: a section the upstream filled to the bound can't grow past it. The authority
+    // section only loses records; the additional section holds at most the OPT.
+    let synthesised = chain.iter().filter(|l| l.dname.is_some() && !l.has_cname).count();
+    let answer_out = kept
+        .iter()
+        .filter(|k| k.section == Section::Answer)
+        .count()
+        .saturating_add(synthesised);
+    if answer_out > usize::from(MAX_SECTION_RECORDS) {
+        return Err(Invalid::TooManyRecords);
     }
 
     // Facts. A cache entry keeps `addrs` for its lifetime, so it is sized exactly: one
