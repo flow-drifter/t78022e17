@@ -296,7 +296,7 @@ export function withSystem(inner: Inner): Inner {
       if (path === "/config/issues") {
         return ok(page([{ severity: "warning", entity: "profile", id: "guests", field: null, code: "unused", message: "no client entry uses this profile, so it filters nothing" }]));
       }
-      if (path === "/jobs") return ok({ light_depth: 2, light_dropped: 0, heavy_depth: 1, heavy_dropped: 0, heavy_completed: 214, heavy_failed: 1, heavy_running: `${RUNNING_JOB.kind}:${RUNNING_JOB.target}` });
+      if (path === "/jobs") return ok({ snapshot_epoch: "demo-jobs-epoch", snapshot_seq: 1, light_depth: 2, light_dropped: 0, heavy_depth: 1, heavy_dropped: 0, heavy_completed: 214, heavy_failed: 1, heavy_running: `${RUNNING_JOB.kind}:${RUNNING_JOB.target}` });
       if (path === "/dnssec/queue") return ok({ items: [], depth: 6, crosscheck_depth: 0, crosscheck_items: [] });
       // No recovery ever ran here (decision record 0240); a backup is refused.
       if (path === "/instance/recovery") {

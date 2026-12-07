@@ -32,6 +32,7 @@ use picket_api::logs::Proto;
 
 use super::SharedSpec;
 use crate::dns::certs::CertSlot;
+use crate::dns::interfaces::Interfaces;
 use crate::dns::pipeline::{self, Admitted, Inbound};
 use crate::edge::Edge;
 
@@ -150,15 +151,21 @@ pub fn admit_conn(
     })
 }
 
-/// True when a connection to `local` is accepted under the listener's `interfaces`.
-pub fn interface_ok(edge: &Edge, spec: &crate::dns::runtime::ListenerSpec, local: SocketAddr) -> bool {
-    if spec.interfaces.is_empty() {
+/// True when a connection to `local` is accepted under `listed` and `interfaces`. When `listed`
+/// is non-empty and the latest interface refresh failed, this fails closed until a later refresh
+/// succeeds.
+fn interface_allowed(local: SocketAddr, listed: &[String], interfaces: &Interfaces) -> bool {
+    if listed.is_empty() {
         return true;
     }
-    edge.dns
-        .interfaces
+    interfaces
         .interface_of(local.ip())
-        .is_some_and(|n| spec.interfaces.iter().any(|x| x.as_str() == &*n))
+        .is_some_and(|n| listed.iter().any(|x| x.as_str() == &*n))
+}
+
+/// True when a connection to `local` is accepted under the listener's `interfaces`.
+pub fn interface_ok(edge: &Edge, spec: &crate::dns::runtime::ListenerSpec, local: SocketAddr) -> bool {
+    interface_allowed(local, &spec.interfaces, &edge.dns.interfaces)
 }
 
 pub fn spawn_accept(
@@ -488,5 +495,50 @@ mod tests {
             profile_prefix("strict.dns.home.arpa.", &names).as_deref(),
             Some("strict")
         );
+    }
+
+    #[test]
+    fn restricted_stream_listener_fails_closed_after_refresh_failure_and_recovers() {
+        let ifs = Interfaces::with_manual_clock();
+        let mut t = crate::dns::interfaces::Table::default();
+        t.names.insert(2, "br0".into());
+        t.names.insert(3, "wg0".into());
+        t.addrs.insert("192.168.1.1".parse().unwrap(), 2);
+        t.addrs.insert("10.10.0.1".parse().unwrap(), 3);
+        ifs.set(t);
+
+        let br0 = vec!["br0".to_owned()];
+        let none: Vec<String> = Vec::new();
+        let br0_v4: SocketAddr = "192.168.1.1:853".parse().unwrap();
+        let br0_mapped: SocketAddr = "[::ffff:192.168.1.1]:853".parse().unwrap();
+        let wg0_v4: SocketAddr = "10.10.0.1:853".parse().unwrap();
+
+        assert!(interface_allowed(br0_v4, &br0, &ifs));
+        assert!(interface_allowed(br0_mapped, &br0, &ifs));
+        assert!(!interface_allowed(wg0_v4, &br0, &ifs));
+
+        // Independent admission expiry by deadline: restricted stream listeners fail closed past
+        // 35s even without `mark_unavailable()`, while unrestricted listeners continue accepting.
+        ifs.advance_clock(Duration::from_secs(35) + Duration::from_millis(1));
+        assert!(!interface_allowed(br0_v4, &br0, &ifs));
+        assert!(!interface_allowed(br0_mapped, &br0, &ifs));
+        assert!(interface_allowed(br0_v4, &none, &ifs));
+
+        // After a failed refresh, restricted TCP/DoT/DoH listeners stay fail-closed while
+        // unrestricted listeners continue accepting connections.
+        ifs.mark_unavailable();
+        assert!(!interface_allowed(br0_v4, &br0, &ifs));
+        assert!(!interface_allowed(br0_mapped, &br0, &ifs));
+        assert!(interface_allowed(br0_v4, &none, &ifs));
+
+        // Recovery with 192.168.1.1 reassigned to `wan0` and 192.168.2.1 on `br0`.
+        let mut recovered = crate::dns::interfaces::Table::default();
+        recovered.names.insert(2, "wan0".into());
+        recovered.names.insert(5, "br0".into());
+        recovered.addrs.insert("192.168.1.1".parse().unwrap(), 2);
+        recovered.addrs.insert("192.168.2.1".parse().unwrap(), 5);
+        ifs.set(recovered);
+        assert!(!interface_allowed(br0_v4, &br0, &ifs));
+        assert!(interface_allowed("192.168.2.1:853".parse().unwrap(), &br0, &ifs));
     }
 }

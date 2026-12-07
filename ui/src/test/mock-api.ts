@@ -107,8 +107,7 @@ export function mockApi(routes: Route[] = []) {
         body = text;
       }
     }
-    const testSignal = (req as { testSignal?: AbortSignal }).testSignal;
-    const call: Call = { method: req.method, path, query: url.searchParams, headers: req.headers, body, signal: init?.signal ?? testSignal ?? req.signal };
+    const call: Call = { method: req.method, path, query: url.searchParams, headers: req.headers, body, signal: init?.signal ?? req.signal };
     calls.push(call);
     const refused = url.pathname.startsWith(PREFIX) ? contractViolations(req.method, path, url.searchParams, body, lookup, text ? type : undefined) : [];
     const respond = (status: number, b: unknown, headers: Record<string, string> = {}) =>

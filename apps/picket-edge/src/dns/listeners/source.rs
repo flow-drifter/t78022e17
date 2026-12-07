@@ -23,7 +23,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-use crate::dns::interfaces::Interfaces;
+use crate::dns::interfaces::{Interfaces, Snapshot};
 
 /// Why a datagram's source was rejected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +36,12 @@ pub enum BadSource {
 
 /// The policy for a datagram from `src`. `Ok` when the source may be a unicast DNS client.
 pub fn check(src: SocketAddr, interfaces: &Interfaces) -> Result<(), BadSource> {
+    check_in(src, &interfaces.snapshot())
+}
+
+/// [`check`] evaluated against a pre-captured interface [`Snapshot`] so callers combining source
+/// validation with another interface lookup observe one consistent generation.
+pub fn check_in(src: SocketAddr, interfaces: &Snapshot) -> Result<(), BadSource> {
     classify(src, |v4| interfaces.is_local_broadcast(v4))
 }
 

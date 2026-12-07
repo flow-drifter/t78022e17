@@ -40,7 +40,7 @@ use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
-use super::session::{Authenticated, Limits, Sessions};
+use super::session::{Authenticated, Created, Limits, PolicySnapshot, Sessions};
 use crate::db::Db;
 use crate::error::CoreError;
 use crate::instance::ADMIN;
@@ -294,6 +294,8 @@ struct Inner {
     waiting: Mutex<Waiting>,
     /// Raises `ui_auth_failures` (None in tests that don't need it).
     alerts: Option<crate::alerts::Alerts>,
+    #[cfg(test)]
+    on_verify: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// Shared auth state: the verifier and the session store.
@@ -371,6 +373,15 @@ impl Inner {
     }
 }
 
+/// Why [`AuthState::login_with`] did not create a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginRefused {
+    Refused(Refused),
+    /// Settings policy kept changing across all bounded observation attempts while pruning
+    /// existing sessions; no session was created, replaced, pruned, or evicted.
+    PolicyUnavailable,
+}
+
 impl AuthState {
     /// `clock` measures the sessions' ages (`web::session`).
     pub fn new(db: Db, alerts: Option<crate::alerts::Alerts>, clock: Arc<crate::clock::Clock>) -> Self {
@@ -381,6 +392,8 @@ impl AuthState {
                 permits: Arc::new(Semaphore::new(ARGON2_SLOTS)),
                 waiting: Mutex::new(Waiting::default()),
                 alerts,
+                #[cfg(test)]
+                on_verify: Mutex::new(None),
             }),
             sessions: Sessions::new(clock),
         }
@@ -420,6 +433,16 @@ impl AuthState {
         let joined = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _ticket = ticket;
+            #[cfg(test)]
+            let hook = inner
+                .on_verify
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            #[cfg(test)]
+            if let Some(hook) = hook {
+                hook();
+            }
             if verify_password(&pw, &hash) {
                 Ok(hash)
             } else {
@@ -459,14 +482,45 @@ impl AuthState {
         limits: Limits,
         replacing: Option<&crate::web::session::Key>,
     ) -> Result<(String, Authenticated), Refused> {
-        let generation = self.sessions.generation();
-        let v = self.verify(ip, user, pw).await?;
-        if let Some(key) = replacing {
-            self.sessions.end(key);
+        match self
+            .login_with(
+                ip,
+                user,
+                pw,
+                || PolicySnapshot::fixed(limits),
+                replacing.map_or(&[][..], std::slice::from_ref),
+            )
+            .await
+        {
+            Ok((token, auth, _)) => Ok((token, auth)),
+            Err(LoginRefused::Refused(r)) => Err(r),
+            Err(LoginRefused::PolicyUnavailable) => Err(Refused::Busy),
         }
-        self.sessions
-            .create(v.identity, generation, limits)
-            .ok_or(Refused::Failed)
+    }
+
+    /// [`Self::login`], reading the latest coherent session policy under `credentials -> store`
+    /// after password verification completes so a concurrent limits extension (e.g. 5 min -> 30
+    /// min during Argon2) never prunes healthy unrelated sessions or stamps a stale
+    /// [`super::session::SessionView`], and every key in `replacing` is removed only once
+    /// generation and policy checks succeed.
+    pub async fn login_with(
+        &self,
+        ip: IpAddr,
+        user: &str,
+        pw: &str,
+        snapshot: impl FnMut() -> PolicySnapshot,
+        replacing: &[crate::web::session::Key],
+    ) -> Result<(String, Authenticated, Limits), LoginRefused> {
+        let generation = self.sessions.generation();
+        let v = self.verify(ip, user, pw).await.map_err(LoginRefused::Refused)?;
+        match self
+            .sessions
+            .create_replacing_with(v.identity, generation, replacing, snapshot)
+        {
+            Created::Created(token, auth, limits) => Ok((token, auth, limits)),
+            Created::StaleGeneration => Err(LoginRefused::Refused(Refused::Failed)),
+            Created::Inconclusive => Err(LoginRefused::PolicyUnavailable),
+        }
     }
 
     /// Counts a failed sign-in at a given time (tests replay spread-out failures with it).
@@ -492,6 +546,26 @@ impl AuthState {
         current: Verified,
         new: &str,
         limits: Limits,
+        source_ip: Option<String>,
+    ) -> Result<(String, Authenticated), CoreError> {
+        self.set_password_with(
+            data_dir,
+            current,
+            new,
+            move || PolicySnapshot::fixed(limits),
+            source_ip,
+        )
+        .await
+    }
+
+    /// [`Self::set_password`], validating the latest coherent policy under `credentials -> store`
+    /// when creating the replacement session after commit.
+    pub async fn set_password_with(
+        &self,
+        data_dir: &std::path::Path,
+        current: Verified,
+        new: &str,
+        mut snapshot: impl FnMut() -> PolicySnapshot + Send + 'static,
         source_ip: Option<String>,
     ) -> Result<(String, Authenticated), CoreError> {
         check_new_password(new).map_err(CoreError::Invalid)?;
@@ -526,9 +600,16 @@ impl AuthState {
                 // against the old password creates no session after it (`web::session`).
                 sessions.change_credentials(move || tx.commit())?;
                 remove_initial_password(&data_dir);
-                sessions
-                    .create(current.identity, sessions.generation(), limits)
-                    .ok_or_else(|| CoreError::Other(anyhow!("the session store is unavailable")))
+                let generation = sessions.generation();
+                match sessions.create_with(current.identity.clone(), generation, &mut snapshot) {
+                    Created::Created(token, auth, _) => Ok((token, auth)),
+                    Created::Inconclusive => sessions
+                        .create_without_pruning(current.identity, generation)
+                        .ok_or_else(|| CoreError::Other(anyhow!("the session store is unavailable"))),
+                    Created::StaleGeneration => {
+                        Err(CoreError::Other(anyhow!("the session store is unavailable")))
+                    }
+                }
             })
             .await
     }
@@ -935,6 +1016,160 @@ mod tests {
             .unwrap();
         assert_eq!(s.identity, Identity::local_admin());
         assert_eq!(auth.sessions.check(&token, LIMITS, true), Check::Valid(s));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn login_with_uses_latest_policy_after_verification_and_surfaces_inconclusive() {
+        let d = tempfile::tempdir().unwrap();
+        let opts = crate::db::DbOptions::core(d.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let db = Db::open(opts).unwrap();
+        let hash = hash_password("the right password").unwrap();
+        db.write(move |c| {
+            c.execute(
+                "INSERT INTO ui_account(name, password_argon2id, changed_at) VALUES (?1, ?2, ?3)",
+                rusqlite::params![ADMIN, hash, "2026-01-01T00:00:00Z"],
+            )
+            .map(|_| ())
+            .map_err(CoreError::from)
+        })
+        .await
+        .unwrap();
+
+        let manual = crate::clock::ManualTime::new();
+        let clock = Arc::new(crate::clock::Clock::with_time(Some(manual.clone())));
+        let auth = Arc::new(AuthState::new(db, None, clock));
+        let ip: IpAddr = "192.0.2.21".parse().unwrap();
+
+        let make_settings = |idle_mins: u64| {
+            let mut st = crate::settings::Settings::default();
+            st.web.session_idle = picket_api::DurationStr::minutes(idle_mins);
+            st.web.session_lifetime = picket_api::DurationStr::hours(12);
+            Arc::new(st)
+        };
+        let five_min = Limits {
+            idle: Duration::from_secs(5 * 60),
+            lifetime: Duration::from_secs(12 * 3600),
+        };
+        let thirty_min = Limits {
+            idle: Duration::from_secs(30 * 60),
+            lifetime: Duration::from_secs(12 * 3600),
+        };
+        let published = Arc::new(arc_swap::ArcSwap::new(make_settings(5)));
+
+        // Unrelated session created under 5m idle.
+        let (unrelated_tok, _) = auth
+            .sessions
+            .create(Identity::local_admin(), auth.sessions.generation(), five_min)
+            .unwrap();
+        // Also a session the second login will attempt to replace.
+        let (replacing_tok, replacing_auth) = auth
+            .sessions
+            .create(Identity::local_admin(), auth.sessions.generation(), five_min)
+            .unwrap();
+
+        // Pause password verification at a deterministic gate while policy is still 5m; publish
+        // the 30m extension during verification, then release the gate.
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(0);
+        let entered_tx = Mutex::new(Some(entered_tx));
+        let release_rx = Mutex::new(release_rx);
+        *auth
+            .inner
+            .on_verify
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(move || {
+            if let Some(tx) = entered_tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                tx.send(()).unwrap();
+            }
+            release_rx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .recv()
+                .unwrap();
+        }));
+
+        let policy_extended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let auth_ref = Arc::clone(&auth);
+        let snap_ref = Arc::clone(&published);
+        let extended_ref = Arc::clone(&policy_extended);
+        let login_task = tokio::spawn(async move {
+            auth_ref
+                .login_with(
+                    ip,
+                    ADMIN,
+                    "the right password",
+                    move || {
+                        assert!(
+                            extended_ref.load(std::sync::atomic::Ordering::Acquire),
+                            "login_with must read policy only after password verification finishes"
+                        );
+                        PolicySnapshot::from_settings(snap_ref.load_full())
+                    },
+                    &[],
+                )
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("password verification did not reach deterministic gate")
+            .unwrap();
+        assert_eq!(Limits::of(&published.load_full()), five_min);
+        manual.advance(Duration::from_secs(6 * 60));
+        published.store(make_settings(30));
+        policy_extended.store(true, std::sync::atomic::Ordering::Release);
+        release_tx.send(()).unwrap();
+
+        let (new_tok, _, used_limits) = login_task.await.unwrap().unwrap();
+        *auth
+            .inner
+            .on_verify
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        assert_eq!(used_limits, thirty_min);
+        assert!(
+            matches!(
+                auth.sessions.check(&unrelated_tok, thirty_min, false),
+                Check::Valid(_)
+            ),
+            "healthy unrelated session at minute 6 must not be pruned after 5m -> 30m extension"
+        );
+        assert!(matches!(
+            auth.sessions.check(&new_tok, thirty_min, false),
+            Check::Valid(_)
+        ));
+
+        // Persistent policy churn during login_with returns PolicyUnavailable without ending
+        // `replacing` or pruning unrelated sessions.
+        let mut ver = 0u64;
+        assert_eq!(
+            auth.login_with(
+                ip,
+                ADMIN,
+                "the right password",
+                || {
+                    ver += 1;
+                    PolicySnapshot::versioned(ver, five_min)
+                },
+                std::slice::from_ref(&replacing_auth.key),
+            )
+            .await
+            .err(),
+            Some(LoginRefused::PolicyUnavailable)
+        );
+        assert!(matches!(
+            auth.sessions.check(&replacing_tok, thirty_min, false),
+            Check::Valid(_)
+        ));
+        assert!(matches!(
+            auth.sessions.check(&unrelated_tok, thirty_min, false),
+            Check::Valid(_)
+        ));
     }
 
     #[test]

@@ -759,8 +759,10 @@ async fn websocket_origin_and_events() {
     );
     let (mut ws, resp) = connect(Some(own), true).await.unwrap();
     assert_eq!(resp.status().as_u16(), 101);
-    // An alert reaches the socket as {type: "alert", data}: coalesced, listing it (api.md §7).
-    c.state
+    // An alert raised immediately after HTTP 101 reaches the socket as {type: "alert", data}:
+    // coalesced, listing it (api.md §7).
+    let expected_id = c
+        .state
         .alerts
         .raise(picket_core::alerts::RaiseSpec::new(
             "feed_held",
@@ -770,28 +772,12 @@ async fn websocket_origin_and_events() {
             json!({}),
         ))
         .await
-        .unwrap();
-    // Other events (e.g. `job` reports from background work started with core) may come first.
-    let v: Value = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            match ws.next().await {
-                Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t))) => {
-                    let v: Value = serde_json::from_str(&t).unwrap();
-                    if v["type"] == "alert" {
-                        return v;
-                    }
-                }
-                Some(Ok(_)) => continue,
-                other => panic!("{other:?}"),
-            }
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(v["type"], "alert");
-    assert_eq!(v["data"]["alerts"][0]["kind"], "feed_held", "{v}");
-    assert_eq!(v["data"]["alerts"][0]["state"], "open", "{v}");
-    assert_eq!(v["data"]["alerts"][0]["deleted"], false, "{v}");
+        .unwrap()
+        .id;
+    let alert = wait_for_alert(&mut ws, expected_id, Duration::from_secs(10)).await;
+    assert_eq!(alert["kind"], "feed_held", "{alert}");
+    assert_eq!(alert["state"], "open", "{alert}");
+    assert_eq!(alert["deleted"], false, "{alert}");
     drop(ws);
 
     // A web.tls change takes effect at restart: until then the Origin must match the scheme
@@ -811,6 +797,459 @@ async fn websocket_origin_and_events() {
         101,
         "the server still speaks plain HTTP"
     );
+}
+
+/// Starts a UI WebSocket upgrade over a 16-byte pipe and stops after reading the 101 status line,
+/// holding the rest of the 101 headers in flight so `pump` has not started yet.
+async fn start_held_ws_upgrade(
+    c: &Core,
+    cookie: &str,
+) -> (
+    tokio::io::DuplexStream,
+    tokio::task::JoinHandle<hyper::Result<()>>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tower::ServiceExt;
+    let port = c.web().port();
+    let peer: std::net::SocketAddr = "127.0.0.1:40000".parse().unwrap();
+    let (mut client_end, server_end) = tokio::io::duplex(16);
+    let router = picket_core::web::router(c.state.clone());
+    let svc = hyper::service::service_fn(move |mut r: hyper::Request<hyper::body::Incoming>| {
+        r.extensions_mut()
+            .insert(picket_core::web::protect::PeerAddr(peer));
+        r.extensions_mut().insert(picket_core::web::ConnTls(false));
+        let router = router.clone();
+        async move { router.oneshot(r.map(axum::body::Body::new)).await }
+    });
+    let conn = tokio::spawn(
+        hyper::server::conn::http1::Builder::new()
+            .serve_connection(hyper_util::rt::TokioIo::new(server_end), svc)
+            .with_upgrades(),
+    );
+    let req = format!(
+        "GET /api/ui/v1/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\n\
+         Cookie: {cookie}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    );
+    tokio::time::timeout(Duration::from_secs(5), client_end.write_all(req.as_bytes()))
+        .await
+        .expect("timed out writing WebSocket upgrade request")
+        .unwrap();
+    let mut status = [0u8; 12];
+    tokio::time::timeout(Duration::from_secs(5), client_end.read_exact(&mut status))
+        .await
+        .expect("timed out reading WebSocket 101 status line")
+        .unwrap();
+    assert_eq!(&status, b"HTTP/1.1 101", "the upgrade accepted the request");
+    (client_end, conn)
+}
+
+/// Drains the remaining 101 headers one byte at a time so no WebSocket frame byte is consumed,
+/// then waits for hyper's HTTP/1.1 connection task to hand the upgraded stream to `pump`.
+async fn drain_101_headers(
+    mut client_end: tokio::io::DuplexStream,
+    conn: tokio::task::JoinHandle<hyper::Result<()>>,
+) -> tokio::io::DuplexStream {
+    use tokio::io::AsyncReadExt;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut tail = [0u8; 4];
+        while &tail != b"\r\n\r\n" {
+            tail.rotate_left(1);
+            tail[3] = client_end.read_u8().await.unwrap();
+        }
+    })
+    .await
+    .expect("timed out draining WebSocket 101 response headers");
+    tokio::time::timeout(Duration::from_secs(5), conn)
+        .await
+        .expect("timed out waiting for HTTP/1.1 upgrade handoff")
+        .unwrap()
+        .unwrap();
+    client_end
+}
+
+async fn finish_ws_upgrade(
+    client_end: tokio::io::DuplexStream,
+    conn: tokio::task::JoinHandle<hyper::Result<()>>,
+) -> tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream> {
+    let client_end = drain_101_headers(client_end, conn).await;
+    tokio_tungstenite::WebSocketStream::from_raw_socket(
+        client_end,
+        tokio_tungstenite::tungstenite::protocol::Role::Client,
+        None,
+    )
+    .await
+}
+
+async fn raise_and_flush_alert(c: &Core, dedupe_key: &str) -> i64 {
+    let a = c
+        .state
+        .alerts
+        .raise(picket_core::alerts::RaiseSpec::new(
+            "feed_held",
+            picket_core::alerts::Severity::Warning,
+            dedupe_key,
+            "held",
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    c.state.events.flush_coalesced();
+    a.id
+}
+
+async fn wait_for_alert<S>(
+    ws: &mut tokio_tungstenite::WebSocketStream<S>,
+    expected_id: i64,
+    timeout: Duration,
+) -> Value
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    tokio::time::timeout(timeout, async {
+        loop {
+            match ws.next().await {
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t))) => {
+                    let v: Value = serde_json::from_str(&t).unwrap();
+                    if v["type"] == "alert"
+                        && let Some(item) = v["data"]["alerts"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .find(|item| item["id"].as_i64() == Some(expected_id))
+                    {
+                        return item.clone();
+                    }
+                }
+                Some(Ok(_)) => continue,
+                other => panic!("{other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the raised alert should reach the socket")
+}
+
+async fn revoke_session(c: &Core, cookie: &str) {
+    let r = client()
+        .delete(format!("{}/api/ui/v1/session", c.base("http")))
+        .header("cookie", cookie)
+        .header("X-Picket-UI", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+}
+
+/// An alert emitted while a UI WebSocket upgrades reaches the socket once the upgrade finishes
+/// (#159), unless the session ended in the same window, and lag during the upgrade still reports
+/// `lagged` for a valid session. The router is driven over a 16-byte pipe so hyper cannot finish
+/// writing its 101, and the upgraded connection's pump cannot start, until the client reads the
+/// rest of the headers.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_alert_emitted_during_the_upgrade_reaches_the_websocket() {
+    let c = start_core(plain()).await;
+
+    // Valid session: an alert broadcast before `pump` starts is still delivered.
+    let (client_end, conn) = start_held_ws_upgrade(&c, &c.cookie()).await;
+    raise_and_flush_alert(&c, "feed_held:unrelated").await;
+    let expected_id = raise_and_flush_alert(&c, "feed_held:x").await;
+    let mut ws = finish_ws_upgrade(client_end, conn).await;
+    let alert = wait_for_alert(&mut ws, expected_id, Duration::from_secs(5)).await;
+    assert_eq!(alert["kind"], "feed_held", "{alert}");
+    assert_eq!(alert["state"], "open", "{alert}");
+    assert_eq!(alert["deleted"], false, "{alert}");
+    drop(ws);
+
+    // Revoked session: even with an alert already buffered in the pre-subscribed receiver, the
+    // pump checks the session first and closes with 4401 without forwarding the buffered alert.
+    let revoked = cookie_for(&new_session(&c.state));
+    let (client_end, conn) = start_held_ws_upgrade(&c, &revoked).await;
+    raise_and_flush_alert(&c, "feed_held:revoked").await;
+    revoke_session(&c, &revoked).await;
+    let mut ws = finish_ws_upgrade(client_end, conn).await;
+    match tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("revoked socket should close promptly")
+    {
+        Some(Ok(tokio_tungstenite::tungstenite::Message::Close(Some(frame)))) => {
+            assert_eq!(u16::from(frame.code), picket_core::web::session::WS_SESSION_ENDED);
+        }
+        other => panic!("expected 4401 close without buffered event, got {other:?}"),
+    }
+    drop(ws);
+
+    // Valid session lagging during the upgrade still receives a `lagged` frame and closes cleanly
+    // (not 4401) so the UI refetches and reconnects.
+    let (client_end, conn) = start_held_ws_upgrade(&c, &c.cookie()).await;
+    for _ in 0..picket_core::state::UiEvents::CAPACITY + 5 {
+        c.state
+            .events
+            .send("edge_status", json!({"edge": "e", "event": "heartbeat"}));
+    }
+    let mut ws = finish_ws_upgrade(client_end, conn).await;
+    let lagged = match tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("lagged socket should report lag promptly")
+    {
+        Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t))) => {
+            serde_json::from_str::<Value>(&t).unwrap()
+        }
+        other => panic!("expected lagged text frame, got {other:?}"),
+    };
+    assert_eq!(lagged["type"], "lagged", "{lagged}");
+    assert!(
+        lagged["data"]["missed"].as_u64().unwrap_or(0) >= 5,
+        "{lagged}"
+    );
+    match tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("lagged socket should close after reporting lag")
+    {
+        Some(Ok(tokio_tungstenite::tungstenite::Message::Close(Some(frame)))) => {
+            assert_ne!(u16::from(frame.code), picket_core::web::session::WS_SESSION_ENDED);
+        }
+        Some(Ok(tokio_tungstenite::tungstenite::Message::Close(None))) | None => {}
+        other => panic!("expected normal close after lagged frame, got {other:?}"),
+    }
+}
+
+/// After `pump` has passed its startup check, revoking or idling out a session prevents buffered
+/// UI events (and lag frames) from being enqueued (#159):
+/// - queued events competing with revocation in `select!`,
+/// - an event waiting on socket readiness backpressure while the session is revoked,
+/// - idle expiry reached before the next `PING` when a new event arrives, and
+/// - a lagged receiver whose session was revoked.
+#[tokio::test(flavor = "multi_thread")]
+async fn revoked_or_expired_websocket_stops_before_buffered_events() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let time = picket_core::clock::ManualTime::new();
+    let c = start_core_at(
+        Some(json!({"web": {"tls": "off", "session_idle": "5m"}})),
+        &time,
+    )
+    .await;
+    settled(&c).await;
+    c.state.events.flush_coalesced();
+
+    // 1. Post-startup revocation competing with multiple buffered alerts: reading one byte of the
+    //    first frame proves `pump` is past startup and parked flushing that frame on the 16-byte
+    //    pipe. Buffered alerts emitted before revocation completes must never be enqueued.
+    let s1 = cookie_for(&new_session(&c.state));
+    let (client_end, conn) = start_held_ws_upgrade(&c, &s1).await;
+    let mut client_end = drain_101_headers(client_end, conn).await;
+    raise_and_flush_alert(&c, "feed_held:before-revoke").await;
+    let mut first = [0u8; 1];
+    tokio::time::timeout(Duration::from_secs(5), client_end.read_exact(&mut first))
+        .await
+        .expect("timed out reading first byte of pre-revocation frame")
+        .unwrap();
+    let forbidden = [
+        raise_and_flush_alert(&c, "feed_held:after-1").await,
+        raise_and_flush_alert(&c, "feed_held:after-2").await,
+        raise_and_flush_alert(&c, "feed_held:after-3").await,
+    ];
+    revoke_session(&c, &s1).await;
+    let mut ws = tokio_tungstenite::WebSocketStream::from_partially_read(
+        client_end,
+        first.to_vec(),
+        tokio_tungstenite::tungstenite::protocol::Role::Client,
+        None,
+    )
+    .await;
+    let in_flight = match tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("in-flight frame should finish draining")
+    {
+        Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t))) => {
+            serde_json::from_str::<Value>(&t).unwrap()
+        }
+        other => panic!("expected single pre-revocation frame, got {other:?}"),
+    };
+    if in_flight["type"] == "alert" {
+        for item in in_flight["data"]["alerts"].as_array().into_iter().flatten() {
+            let id = item["id"].as_i64().unwrap();
+            assert!(!forbidden.contains(&id), "post-revocation alert leaked: {in_flight}");
+        }
+    }
+    match tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("revoked socket should close with 4401 immediately after in-flight frame")
+    {
+        Some(Ok(tokio_tungstenite::tungstenite::Message::Close(Some(frame)))) => {
+            assert_eq!(u16::from(frame.code), picket_core::web::session::WS_SESSION_ENDED);
+        }
+        other => panic!("expected 4401 close without buffered post-revocation events, got {other:?}"),
+    }
+    drop(ws);
+
+    // 2. Backpressure before frame enqueue: a client Ping triggers a 66-byte automatic Pong that
+    //    fills the 16-byte pipe. Stopping after its 2-byte header leaves 48 bytes unflushed in
+    //    tungstenite's out buffer, forcing the next event to wait on socket readiness. Revoking
+    //    the session in that window must prevent enqueueing the event and close with 4401 right
+    //    after the Pong finishes draining.
+    let s2 = cookie_for(&new_session(&c.state));
+    let (client_end, conn) = start_held_ws_upgrade(&c, &s2).await;
+    let client_end = drain_101_headers(client_end, conn).await;
+    let mut wait_rx = c.state.events.subscribe_readiness_wait();
+    let start_seq = wait_rx.borrow().0;
+    let (mut reader, mut writer) = tokio::io::split(client_end);
+    let mut ping_frame = Vec::with_capacity(70);
+    ping_frame.extend_from_slice(&[0x89, 0x80 | 64, 0, 0, 0, 0]);
+    ping_frame.extend_from_slice(&[b'p'; 64]);
+    // Read existing server frames while sending the Ping: neither end can fit a complete frame
+    // in the pipe if both try to write at once. Stop draining as soon as the Pong header arrives.
+    let read_pong_header = async {
+        loop {
+            let mut hdr = [0u8; 2];
+            reader.read_exact(&mut hdr).await?;
+            if hdr[0] == 0x8a {
+                return Ok::<_, std::io::Error>(hdr);
+            }
+            let len = match hdr[1] & 0x7f {
+                126 => usize::from(reader.read_u16().await?),
+                127 => usize::try_from(reader.read_u64().await?).unwrap(),
+                n => usize::from(n),
+            };
+            let mut discard = vec![0u8; len];
+            reader.read_exact(&mut discard).await?;
+        }
+    };
+    let (_, pong_hdr) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(writer.write_all(&ping_frame), read_pong_header)
+    })
+    .await
+    .expect("timed out waiting for automatic pong header")
+    .unwrap();
+    let client_end = reader.unsplit(writer);
+    // Queue two event kinds before revocation. Whichever event reaches the blocked writer first
+    // must be discarded, along with the still-queued events.
+    c.state.events.send("edge_status", json!({"edge": "e", "event": "heartbeat"}));
+    raise_and_flush_alert(&c, "feed_held:while-backpressured").await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_rx.wait_for(|(seq, _)| *seq > start_seq),
+    )
+    .await
+    .expect("an outbound event should reach the pre-enqueue wait while the Pong blocks the pipe")
+    .unwrap();
+    revoke_session(&c, &s2).await;
+    let mut ws = tokio_tungstenite::WebSocketStream::from_partially_read(
+        client_end,
+        pong_hdr.to_vec(),
+        tokio_tungstenite::tungstenite::protocol::Role::Client,
+        None,
+    )
+    .await;
+    match tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("backpressured pong should drain")
+    {
+        Some(Ok(tokio_tungstenite::tungstenite::Message::Pong(p))) => {
+            assert_eq!(p.as_ref(), &[b'p'; 64]);
+        }
+        other => panic!("expected automatic pong, got {other:?}"),
+    }
+    match tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("revoked socket should close with 4401 after pong")
+    {
+        Some(Ok(tokio_tungstenite::tungstenite::Message::Close(Some(frame)))) => {
+            assert_eq!(u16::from(frame.code), picket_core::web::session::WS_SESSION_ENDED);
+        }
+        other => panic!("expected 4401 close without backpressured alert, got {other:?}"),
+    }
+    drop(ws);
+
+    // 3. Idle expiry between PING ticks: first observe a warmup alert so `pump` is guaranteed to
+    //    have initialized `next_ping = t0 + 20s` at `t0`. Advancing to +290s triggers that ping
+    //    and moves `next_ping` to +310s; advancing to +305s then expires the 5m idle session
+    //    without firing `next_ping` or `ended`. Emitting an alert then must close with 4401
+    //    instead of forwarding the alert.
+    let s3 = cookie_for(&new_session(&c.state));
+    let (client_end, conn) = start_held_ws_upgrade(&c, &s3).await;
+    let mut ws = finish_ws_upgrade(client_end, conn).await;
+    raise_and_flush_alert(&c, "feed_held:warmup-before-idle").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t))) => {
+                    let v: Value = serde_json::from_str(&t).unwrap();
+                    if v["type"] == "alert" {
+                        return;
+                    }
+                }
+                Some(Ok(_)) => continue,
+                other => panic!("expected warmup alert before advancing clock, got {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("warmup alert should prove pump initialized next_ping at t0");
+    time.advance(Duration::from_secs(290));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(_))) => return,
+                Some(Ok(_)) => continue,
+                other => panic!("expected ping before idle expiry, got {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("ping at +290s should arrive");
+    time.advance(Duration::from_secs(15));
+    raise_and_flush_alert(&c, "feed_held:after-idle-expiry").await;
+    match tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("idle-expired socket should close on alert enqueue")
+    {
+        Some(Ok(tokio_tungstenite::tungstenite::Message::Close(Some(frame)))) => {
+            assert_eq!(u16::from(frame.code), picket_core::web::session::WS_SESSION_ENDED);
+        }
+        other => panic!("expected 4401 close on idle expiry, got {other:?}"),
+    }
+    drop(ws);
+
+    // 4. Lagged receiver after revocation: must close with 4401 instead of sending `lagged`.
+    let s4 = cookie_for(&new_session(&c.state));
+    let (client_end, conn) = start_held_ws_upgrade(&c, &s4).await;
+    let mut client_end = drain_101_headers(client_end, conn).await;
+    raise_and_flush_alert(&c, "feed_held:before-lag-revoke").await;
+    let mut first = [0u8; 1];
+    tokio::time::timeout(Duration::from_secs(5), client_end.read_exact(&mut first))
+        .await
+        .expect("timed out reading first byte of pre-lag frame")
+        .unwrap();
+    for _ in 0..picket_core::state::UiEvents::CAPACITY + 5 {
+        c.state
+            .events
+            .send("edge_status", json!({"edge": "e", "event": "heartbeat"}));
+    }
+    revoke_session(&c, &s4).await;
+    let mut ws = tokio_tungstenite::WebSocketStream::from_partially_read(
+        client_end,
+        first.to_vec(),
+        tokio_tungstenite::tungstenite::protocol::Role::Client,
+        None,
+    )
+    .await;
+    match tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("in-flight frame before lag should drain")
+    {
+        Some(Ok(tokio_tungstenite::tungstenite::Message::Text(_))) => {}
+        other => panic!("expected in-flight frame before lag, got {other:?}"),
+    }
+    match tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("revoked lagged socket should close with 4401")
+    {
+        Some(Ok(tokio_tungstenite::tungstenite::Message::Close(Some(frame)))) => {
+            assert_eq!(u16::from(frame.code), picket_core::web::session::WS_SESSION_ENDED);
+        }
+        other => panic!("expected 4401 close instead of lagged frame, got {other:?}"),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1280,7 +1719,22 @@ async fn job_events_report_heavy_jobs_paced_and_coalesced() {
         "{start}"
     );
     assert_eq!(start["heavy_running"], "test:one", "{start}");
+    let start_epoch = start["snapshot_epoch"]
+        .as_str()
+        .expect("job start frame carries snapshot_epoch");
+    let start_seq = start["snapshot_seq"]
+        .as_u64()
+        .expect("job start frame carries snapshot_seq");
+    let mid_resp = get(&c, "/api/ui/v1/jobs", Some(&c.cookie())).await;
+    assert_eq!(mid_resp.status(), StatusCode::OK);
+    let mid_http: Value = mid_resp.json().await.unwrap();
+    assert_eq!(mid_http["snapshot_epoch"].as_str(), Some(start_epoch));
+    assert!(
+        mid_http["snapshot_seq"].as_u64().unwrap() >= start_seq,
+        "GET /jobs shares comparable monotonic snapshot_seq with job WS frames: http={mid_http} ws={start}"
+    );
     for k in [
+        "snapshot_seq",
         "light_depth",
         "light_dropped",
         "heavy_depth",
@@ -1301,6 +1755,17 @@ async fn job_events_report_heavy_jobs_paced_and_coalesced() {
         (Some("end"), Some("test:one"), Some("ok")),
         "{end}"
     );
+    assert_eq!(end["snapshot_epoch"].as_str(), Some(start_epoch));
+    let end_seq = end["snapshot_seq"].as_u64().unwrap();
+    assert!(
+        end_seq > start_seq,
+        "end frame snapshot_seq must advance past start: {start_seq} -> {end_seq}"
+    );
+    let after_resp = get(&c, "/api/ui/v1/jobs", Some(&c.cookie())).await;
+    assert_eq!(after_resp.status(), StatusCode::OK);
+    let after_http: Value = after_resp.json().await.unwrap();
+    assert_eq!(after_http["snapshot_epoch"].as_str(), Some(start_epoch));
+    assert!(after_http["snapshot_seq"].as_u64().unwrap() >= end_seq);
     assert!(end["ms"].is_u64(), "{end}");
     assert!(start["run"].is_u64(), "{start}");
     assert_eq!(end["run"], start["run"], "a run's start and end carry its id");
