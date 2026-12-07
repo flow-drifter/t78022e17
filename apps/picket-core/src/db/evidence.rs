@@ -125,6 +125,12 @@ pub fn committed(path: &Path) -> Result<Committed> {
     if head[21..24] != [64, 32, 32] {
         return Ok(Committed::NotDatabase("has invalid payload fractions".into()));
     }
+    // SQLite needs at least 480 usable bytes a page (its size less the reserved space).
+    if page_size - u64::from(head[20]) < 480 {
+        return Ok(Committed::NotDatabase(
+            "has a reserved space too large for its page size".into(),
+        ));
+    }
     if meta.len() < page_size {
         return Ok(Committed::NotDatabase(
             "does not contain a complete first database page".into(),
@@ -195,59 +201,85 @@ pub fn is_corruption(e: &rusqlite::Error) -> bool {
 /// page. Costs, all explicit and only after a crash: 64 KiB written; the journal read and
 /// written; the WAL read once by SQLite's recovery (as `Db::open` reads it again afterwards).
 fn recovered(path: &Path, main_len: u64, wal: Option<&Path>, journal: Option<&Path>) -> Result<Committed> {
-    let scratch = Scratch::prepare(path, main_len, wal, journal)?;
-    let stand_in = scratch.dir.join("db");
+    // A workspace is used only if both the stand-ins and SQLite's recovery of them work there:
+    // any failure other than SQLite's verdict on the files (a full disk or quota, a path longer
+    // than SQLite takes) removes it and the next is tried.
+    let mut last = None;
+    for base in Scratch::workspaces(path) {
+        let scratch = match Scratch::prepare_in(&base, path, main_len, wal, journal) {
+            Ok(scratch) => scratch,
+            Err(e) => {
+                last = Some(e);
+                continue;
+            }
+        };
+        #[cfg(test)]
+        if let Err(e) = fail_hook::check_recovery(&base) {
+            last = Some(e);
+            continue;
+        }
+        match read_version(&scratch.dir.join("db"), journal.is_some()) {
+            Ok(v) => {
+                return Ok(match u32::try_from(v) {
+                    Ok(v) => Committed::Version(v),
+                    Err(_) => Committed::NotDatabase(format!("has an invalid schema version {v}")),
+                });
+            }
+            Err(e) if is_corruption(&e) => {
+                return Ok(Committed::NotDatabase(format!(
+                    "cannot be recovered by SQLite: {e}"
+                )));
+            }
+            Err(e) => {
+                last = Some(anyhow::Error::from(e).context(format!(
+                    "recover a copy of {} in {}",
+                    path.display(),
+                    base.display()
+                )));
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("no workspace for the stand-ins")))
+}
+
+/// `PRAGMA user_version` of the stand-in at `stand_in`, which SQLite recovers as it opens it:
+/// read-write when a journal is to be rolled back, read-only otherwise (the WAL may be a link to
+/// the original's).
+fn read_version(stand_in: &Path, journal: bool) -> rusqlite::Result<i64> {
     use rusqlite::OpenFlags;
-    let mode = if journal.is_some() {
+    let mode = if journal {
         OpenFlags::SQLITE_OPEN_READ_WRITE
     } else {
         OpenFlags::SQLITE_OPEN_READ_ONLY
     };
-    let read = (|| -> rusqlite::Result<i64> {
-        let conn = rusqlite::Connection::open_with_flags(&stand_in, mode | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
-        conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
-        let v = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        conn.close().map_err(|(_, e)| e)?;
-        Ok(v)
-    })();
-    Ok(match read {
-        Ok(v) => match u32::try_from(v) {
-            Ok(v) => Committed::Version(v),
-            Err(_) => Committed::NotDatabase(format!("has an invalid schema version {v}")),
-        },
-        Err(e) if is_corruption(&e) => Committed::NotDatabase(format!("cannot be recovered by SQLite: {e}")),
-        Err(e) => return Err(e).with_context(|| format!("recover a copy of {}", path.display())),
-    })
+    let conn = rusqlite::Connection::open_with_flags(stand_in, mode | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    let v = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    conn.close().map_err(|(_, e)| e)?;
+    Ok(v)
 }
 
 /// A private directory (0700) holding [`recovered`]'s stand-ins, removed with what it holds
 /// when dropped: in `tmp/` beside the database when there is one (the data directory's, emptied
 /// at every start, on the same filesystem so the WAL can be linked), else, or when the
-/// stand-ins can't all be made there (a read-only `tmp/`, a full disk, a quota), in the
-/// system's.
+/// stand-ins can't all be made or recovered there (a read-only `tmp/`, a full disk, a quota, a
+/// path longer than SQLite takes), in the system's ([`recovered`]).
 struct Scratch {
     dir: PathBuf,
 }
 
 impl Scratch {
-    /// Makes the stand-ins of the database at `db` in the first workspace where all of them can
-    /// be made; a workspace that fails part way is removed before the next is tried.
-    fn prepare(db: &Path, main_len: u64, wal: Option<&Path>, journal: Option<&Path>) -> Result<Self> {
+    /// Where stand-ins of the database at `db` may go, in order: `tmp/` beside it when it is a
+    /// directory, then the system's temporary directory.
+    fn workspaces(db: &Path) -> Vec<PathBuf> {
         let beside = db
             .parent()
             .map(|p| p.join("tmp"))
             .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_dir()));
-        let mut last = None;
-        for base in beside.into_iter().chain([std::env::temp_dir()]) {
-            match Self::prepare_in(&base, db, main_len, wal, journal) {
-                Ok(scratch) => return Ok(scratch),
-                Err(e) => last = Some(e),
-            }
-        }
-        Err(last.unwrap_or_else(|| anyhow::anyhow!("no workspace for the stand-ins")))
+        beside.into_iter().chain([std::env::temp_dir()]).collect()
     }
 
-    /// [`Self::prepare`] in the workspace `base`: the main file's stand-in (a sparse file of its
+    /// Makes the stand-ins in the workspace `base`: the main file's stand-in (a sparse file of its
     /// length holding its first 64 KiB), the journal copied, the WAL hard-linked when there is
     /// no journal and a link can be made, else copied.
     fn prepare_in(
@@ -310,6 +342,7 @@ pub(crate) mod fail_hook {
 
     thread_local! {
         static FAIL_IN: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+        static RECOVERY_FAILS_IN: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     }
 
     pub(crate) fn check(base: &Path) -> anyhow::Result<()> {
@@ -319,8 +352,20 @@ pub(crate) mod fail_hook {
         Ok(())
     }
 
+    pub(crate) fn check_recovery(base: &Path) -> anyhow::Result<()> {
+        if RECOVERY_FAILS_IN.with(|f| f.borrow().as_deref() == Some(base)) {
+            anyhow::bail!("injected failure recovering stand-ins in {}", base.display());
+        }
+        Ok(())
+    }
+
     /// Stand-ins made in `base` fail on this thread, until `None`.
     pub(crate) fn fail_in(base: Option<PathBuf>) {
         FAIL_IN.with(|f| *f.borrow_mut() = base);
+    }
+
+    /// SQLite's recovery of stand-ins in `base` fails on this thread, until `None`.
+    pub(crate) fn fail_recovery_in(base: Option<PathBuf>) {
+        RECOVERY_FAILS_IN.with(|f| *f.borrow_mut() = base);
     }
 }

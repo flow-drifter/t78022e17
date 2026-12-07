@@ -3444,4 +3444,94 @@ mod tests {
             "the failed workspace is removed"
         );
     }
+
+    /// CodeRabbit review: a page whose reserved space leaves fewer than 480 usable bytes is
+    /// refused by the header gate, before a missing `metrics.db` is created.
+    #[test]
+    fn a_reserved_space_sqlite_refuses_is_refused_before_publication() {
+        let d = tempfile::tempdir().unwrap();
+        let (core, metrics) = fresh(d.path());
+        let mut bytes = std::fs::read(&core.path).unwrap();
+        bytes[16..18].copy_from_slice(&512u16.to_be_bytes());
+        bytes[20] = 255;
+        std::fs::write(&core.path, &bytes).unwrap();
+        std::fs::remove_file(&metrics.path).unwrap();
+        let got = evidence::committed(&core.path).unwrap();
+        assert!(
+            matches!(&got, evidence::Committed::NotDatabase(why) if why.contains("reserved space")),
+            "{got:?}"
+        );
+        assert_eq!(check_databases(d.path()).unwrap_err().code, 78);
+        assert!(!metrics.path.try_exists().unwrap(), "no metrics.db created");
+        // 480 usable bytes is enough.
+        bytes[20] = 32;
+        std::fs::write(&core.path, &bytes).unwrap();
+        assert!(!matches!(
+            evidence::committed(&core.path).unwrap(),
+            evidence::Committed::NotDatabase(why) if why.contains("reserved space")
+        ));
+    }
+
+    /// CodeRabbit review: a workspace where the stand-ins are made but SQLite can't recover them
+    /// (a quota reached by the WAL index, a page rolled back) is removed, and the system's
+    /// temporary directory is used.
+    #[test]
+    fn a_workspace_whose_recovery_fails_falls_back_to_the_systems() {
+        let d = tempfile::tempdir().unwrap();
+        let (_, metrics) = fresh(d.path());
+        let tmp = d.path().join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let (main, wal) = wal_fixture(
+            &metrics,
+            &format!("{METRICS_SQL}; PRAGMA user_version = {};", METRICS.version),
+        );
+        lay_files(&metrics, &main, Some(&wal), None);
+        evidence::fail_hook::fail_recovery_in(Some(tmp.clone()));
+        let got = evidence::committed(&metrics.path);
+        evidence::fail_hook::fail_recovery_in(None);
+        assert_eq!(got.unwrap(), evidence::Committed::Version(METRICS.version));
+        assert_eq!(
+            std::fs::read_dir(&tmp).unwrap().count(),
+            0,
+            "the failed workspace is removed"
+        );
+    }
+
+    /// CodeRabbit review: a data directory long enough that SQLite opens its databases but not
+    /// stand-ins in its `tmp/` (SQLite refuses a path whose length plus 8 is over 512 bytes):
+    /// the check recovers in the system's temporary directory instead of failing every start.
+    #[test]
+    fn a_data_directory_too_long_for_stand_ins_beside_it_falls_back() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = tempfile::tempdir().unwrap();
+        let mut dir = root.path().to_path_buf();
+        // A data directory of 480 bytes: `metrics.db` beside it fits, a stand-in in its `tmp/`
+        // (34 bytes longer) doesn't.
+        let target = 480;
+        while dir.as_os_str().as_bytes().len() + 101 < target {
+            dir.push("d".repeat(100));
+        }
+        let rest = target - dir.as_os_str().as_bytes().len() - 1;
+        dir.push("e".repeat(rest));
+        assert_eq!(dir.as_os_str().as_bytes().len(), target);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (_, metrics) = fresh(&dir);
+        std::fs::create_dir(dir.join("tmp")).unwrap();
+        let (main, wal) = wal_fixture(
+            &metrics,
+            &format!("{METRICS_SQL}; PRAGMA user_version = {};", METRICS.version),
+        );
+        lay_files(&metrics, &main, Some(&wal), None);
+        let stand_in_len = dir.join("tmp").join(".db-check-0123456789abcdef").join("db");
+        assert!(
+            stand_in_len.as_os_str().as_bytes().len() + 8 > 512,
+            "the fixture is long enough"
+        );
+        assert_eq!(
+            evidence::committed(&metrics.path).unwrap(),
+            evidence::Committed::Version(METRICS.version)
+        );
+        assert_eq!(std::fs::read_dir(dir.join("tmp")).unwrap().count(), 0);
+        check_databases(&dir).unwrap();
+    }
 }
