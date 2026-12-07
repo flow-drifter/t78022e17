@@ -515,6 +515,10 @@ pub struct Storage {
     ever_passed: std::sync::atomic::AtomicBool,
     start_window: std::sync::Mutex<Duration>,
     check_override: std::sync::Mutex<Option<SsdCheckFn>>,
+    /// Why the diagnostic writer's lines go to stderr, as it last said ([`crate::diag_log::Target::off_ssd`]).
+    diag_failure: std::sync::Mutex<Option<&'static str>>,
+    /// The writer's full queue sent lines to stderr since the check before the last one.
+    diag_backlog: std::sync::atomic::AtomicBool,
 }
 
 impl Storage {
@@ -552,6 +556,8 @@ impl Storage {
             ever_passed: std::sync::atomic::AtomicBool::new(false),
             start_window: std::sync::Mutex::new(START_WINDOW),
             check_override: std::sync::Mutex::new(None),
+            diag_failure: std::sync::Mutex::new(None),
+            diag_backlog: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -651,7 +657,30 @@ impl Storage {
         };
         self.last_check.store(Arc::new(Some(Instant::now())));
         self.apply(st);
+        // Lines the full queue turned away since the last check: `backlog` until a check
+        // interval passes without any.
+        self.diag_backlog
+            .store(crate::diag_log::take_overflowed(), Relaxed);
+        self.publish_diag();
         st
+    }
+
+    /// `diag_off_ssd` while the SSD passes but diagnostics go to stderr: a failed write's reason
+    /// first, else [`crate::diag_log::BACKLOG`]. Not while the SSD fails (`ssd_unavailable`).
+    fn publish_diag(&self) {
+        let failure = *self.diag_failure.lock().unwrap_or_else(|p| p.into_inner());
+        let backlog = self
+            .diag_backlog
+            .load(Relaxed)
+            .then_some(crate::diag_log::BACKLOG);
+        match failure.or(backlog).filter(|_| self.ssd_passing()) {
+            Some(r) => self.conditions.set(
+                condition_kind::DIAG_OFF_SSD,
+                None,
+                Some(serde_json::json!({ "reason": r })),
+            ),
+            None => self.conditions.clear(condition_kind::DIAG_OFF_SSD, None),
+        }
     }
 
     /// Publishes a check result: the condition, the state, and what follows a change.
@@ -800,14 +829,8 @@ impl crate::diag_log::Target for Storage {
     }
 
     fn off_ssd(&self, reason: Option<&'static str>) {
-        match reason {
-            Some(r) => self.conditions.set(
-                condition_kind::DIAG_OFF_SSD,
-                None,
-                Some(serde_json::json!({ "reason": r })),
-            ),
-            None => self.conditions.clear(condition_kind::DIAG_OFF_SSD, None),
-        }
+        *self.diag_failure.lock().unwrap_or_else(|p| p.into_inner()) = reason;
+        self.publish_diag();
     }
 }
 
@@ -1234,12 +1257,41 @@ mod tests {
             Arc::clone(&conds),
             Clock::fixed(true),
         );
+        let ok: SsdCheckFn = Arc::new(|| Ok(()));
+        s.tune(&StorageTuning {
+            ssd_check: Some(ok),
+            ..StorageTuning::default()
+        });
+        assert_eq!(s.check_now(), SsdState::Passing);
+        let reason = |c: &Conditions| {
+            c.snapshot()
+                .into_iter()
+                .find(|c| c.kind == condition_kind::DIAG_OFF_SSD)
+                .map(|c| c.detail.unwrap()["reason"].as_str().unwrap().to_owned())
+        };
         s.off_ssd(Some("dir_refused"));
-        let held = conds.snapshot();
-        assert_eq!(held[0].kind, condition_kind::DIAG_OFF_SSD);
-        assert_eq!(held[0].detail, Some(serde_json::json!({"reason": "dir_refused"})));
+        assert_eq!(reason(&conds).as_deref(), Some("dir_refused"));
         s.off_ssd(None);
-        assert!(!conds.is_set(condition_kind::DIAG_OFF_SSD, None));
+        assert_eq!(reason(&conds), None);
+        // A backlog seen by a check holds until a check sees none; a write failure's reason wins.
+        s.diag_backlog.store(true, Relaxed);
+        s.publish_diag();
+        assert_eq!(reason(&conds).as_deref(), Some(crate::diag_log::BACKLOG));
+        s.off_ssd(Some("floor"));
+        assert_eq!(reason(&conds).as_deref(), Some("floor"));
+        s.off_ssd(None);
+        assert_eq!(reason(&conds).as_deref(), Some(crate::diag_log::BACKLOG));
+        s.check_now(); // no lines turned away since
+        assert_eq!(reason(&conds), None);
+        // Not while the SSD fails: ssd_unavailable says so.
+        s.off_ssd(Some("write_error"));
+        let bad: SsdCheckFn = Arc::new(|| Err(SsdFailure::Unmounted));
+        s.tune(&StorageTuning {
+            ssd_check: Some(bad),
+            ..StorageTuning::default()
+        });
+        s.check_now();
+        assert_eq!(reason(&conds), None);
     }
 
     #[tokio::test]
