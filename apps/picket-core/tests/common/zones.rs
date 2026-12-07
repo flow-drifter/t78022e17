@@ -170,6 +170,8 @@ impl World {
     ///   `ent.test.` (an empty non-terminal: `x.ent.test.` A); in `other.test.` (signed),
     ///   `www` A and `alias` CNAME `gone.test.`; in `past.test.`, `alias` CNAME
     ///   `gone.past.test.`;
+    /// - `lk.test.`, whose zone-signing key is trusted only through its key-signing key's
+    ///   signature over the DNSKEY RRset, made half an hour ago (`www` A, signed throughout);
     /// - `late.test.`, signed with signatures that start half an hour ago, and its signed child
     ///   `kid.late.test.` (`www` A), which `alias-ds.test.` CNAMEs to;
     /// - `pz.test.` (signed) with `*.pz` CNAME `gone.cz.pz.test.`, and its signed child
@@ -307,6 +309,23 @@ impl World {
             records: vec![rec(
                 &name("www.kid.late.test."),
                 RData::A(A(Ipv4Addr::new(192, 0, 2, 12))),
+            )],
+        });
+        // A zone whose zone-signing key is trusted only through its DNSKEY RRset's signature by
+        // the key-signing key its DS names, a signature made half an hour ago; its data
+        // signatures are valid throughout.
+        let lk_zsk = Key::generate();
+        let lk_ksk = Key::generate();
+        zones.push(Zone {
+            apex: name("lk.test."),
+            key: Some(lk_zsk.clone()),
+            published: Some(vec![lk_ksk.clone(), lk_zsk]),
+            ds_key: Some(lk_ksk),
+            window: (t - 1800, t + 30 * 86_400),
+            data_window: Some(good),
+            records: vec![rec(
+                &name("www.lk.test."),
+                RData::A(A(Ipv4Addr::new(192, 0, 2, 13))),
             )],
         });
         zones.push(Zone {
@@ -454,8 +473,17 @@ impl World {
     }
 
     fn sign(z: &Zone, owner: &Name, records: &[Record]) -> Option<Record> {
-        let key = z.key.as_ref()?;
         let first = records.first()?;
+        // A zone whose DS names a published key other than its signing key signs its DNSKEY
+        // RRset with that key-signing key; its other keys are trusted through that signature.
+        let ksk = z.ds_key.as_ref().filter(|k| {
+            first.record_type() == RecordType::DNSKEY
+                && z.key.as_ref().is_some_and(|zsk| zsk.tag != k.tag)
+                && z.published
+                    .as_ref()
+                    .is_some_and(|p| p.iter().any(|x| x.tag == k.tag))
+        });
+        let key = ksk.or(z.key.as_ref())?;
         let chain = matches!(
             first.record_type(),
             RecordType::DNSKEY | RecordType::SOA | RecordType::NS | RecordType::DS

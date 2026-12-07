@@ -1543,20 +1543,22 @@ async fn parts_never_take_proofs_judged_at_another_time() {
     assert_eq!(by("secure").1["ede"], json!(null), "{r:?}");
 }
 
-/// Issue #138 item 76: the same for a DNSKEY RRset. Beside a valid aliased NXDOMAIN, a logged
-/// answer carries `late.test.`'s DNSKEY RRset (signed half an hour ago) and a record signed by
-/// its child, whose validation checks `late.test.`'s keys as of now. The DNSKEY RRset is judged
-/// as of the receive time: two hours ago its signature wasn't valid yet (EDE 8); ten minutes
-/// ago it is Secure.
+/// Issue #138 item 76: the same for a DNSKEY RRset. hickory trusts a DNSKEY its parent's DS
+/// names through that DS (judged with the chain, as of now), and any other key only through the
+/// RRset's signature by a trusted key. Beside a valid aliased NXDOMAIN, a logged answer carries
+/// `lk.test.`'s DNSKEY RRset, whose zone-signing key rests on a signature made half an hour ago,
+/// and a record that key signed, whose validation checks `lk.test.`'s keys as of now. The
+/// logged DNSKEY RRset is judged as of the receive time: two hours ago its signature wasn't
+/// valid yet (EDE 8); ten minutes ago it is Secure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_logged_dnskey_rrset_is_judged_as_of_its_receive_time() {
     let s = Setup::new(None).await;
     let w = s.world.clone();
     let mut m = w.answer_message(&name("alias-nx.test."), RecordType::A);
     m.answers
-        .extend(w.answer_message(&name("late.test."), RecordType::DNSKEY).answers);
+        .extend(w.answer_message(&name("lk.test."), RecordType::DNSKEY).answers);
     m.answers
-        .extend(w.answer_message(&name("www.kid.late.test."), RecordType::A).answers);
+        .extend(w.answer_message(&name("www.lk.test."), RecordType::A).answers);
     let (a, id) = s.answer(&m.to_vec().unwrap());
     let ago = |mins: i64| Timestamp::now() - jiff::SignedDuration::from_mins(mins);
     let q = |at: Timestamp| s.q("alias-nx.test", "A", "NXDOMAIN", "allow", Some((&id, at)), &[], json!({}));
@@ -1566,7 +1568,7 @@ async fn a_logged_dnskey_rrset_is_judged_as_of_its_receive_time() {
     assert_eq!(r.len(), 2, "{r:?}");
     let by = |o: &str| r.iter().find(|(x, _)| x == o).unwrap_or_else(|| panic!("{r:?}"));
     assert_eq!(by("bogus").1["ede"], json!(8), "Signature Not Yet Valid: {r:?}");
-    assert_eq!(by("bogus").1["zone"], json!("late.test"), "{r:?}");
+    assert_eq!(by("bogus").1["zone"], json!("lk.test"), "{r:?}");
     assert_eq!(by("secure").1["ede"], json!(null), "{r:?}");
 }
 

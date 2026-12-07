@@ -254,8 +254,15 @@ impl Context {
     /// record's observation (issue #138), before anything joins or merges: the rcode the item
     /// was flagged with is that record's, and no other record's.
     fn materialize_legacy(&mut self, own: Check) {
+        // Every check the item already owes keeps the conservative requirement it had: a
+        // resolver independent of all the item's answering upstreams.
         if self.answered_by.is_empty() {
             self.answered_by.push((own, self.answered.clone()));
+            for c in self.also.clone() {
+                if c != own {
+                    self.answered_by.push((c, self.answered.clone()));
+                }
+            }
         }
         if self.flagged.is_empty() {
             for g in self.groups.clone() {
@@ -1570,6 +1577,24 @@ mod tests {
         nodata.materialize_legacy(Check::Negative);
         nodata.join(&rec("b", 2, Some("SERVFAIL")));
         assert!(nodata.observed[0].nodata, "{:?}", nodata.observed);
+        // A row stored between revisions, owing a check but without each check's answering
+        // upstreams, keeps the combined set for every check it owes.
+        let mut between = Context {
+            rcode: "NOERROR".into(),
+            also: vec![Check::Negative],
+            ..Context::default()
+        };
+        let mut r = rec("a", 1, Some("NOERROR"));
+        r.answered = Some(crate::config::shared::Identity::logged(
+            "u1",
+            "192.0.2.1".parse().unwrap(),
+            None,
+            Some("lan"),
+        ));
+        between.join(&r);
+        between.materialize_legacy(Check::Sinkhole);
+        assert_eq!(between.answered_for(Check::Negative), between.answered);
+        assert_eq!(between.answered_for(Check::Sinkhole), between.answered);
         assert!(negative_candidate(
             &nodata.observed[0].rcode,
             "A",
