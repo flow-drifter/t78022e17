@@ -1897,15 +1897,10 @@ mod tests {
         ended_rx.borrow_and_update();
         let mut ver = 0u64;
         assert_eq!(
-            s_churn.create_replacing_with(
-                admin(),
-                g,
-                replacing_key.as_ref().map_or(&[][..], std::slice::from_ref),
-                || {
-                    ver += 1;
-                    PolicySnapshot::versioned(ver, five_min)
-                }
-            ),
+            s_churn.create_replacing_with(admin(), g, replacing_key.as_slice(), || {
+                ver += 1;
+                PolicySnapshot::versioned(ver, five_min)
+            }),
             Created::Inconclusive
         );
         assert_eq!(ver as usize, MAX_POLICY_OBSERVATION_ATTEMPTS * 2);
@@ -1917,12 +1912,11 @@ mod tests {
 
         // 6. Coherent `create_replacing_with` at `MAX_SESSIONS` atomically removes `replacing`
         //    without evicting any unrelated healthy session, and signals `ended`.
-        let Created::Created(replacement_tok, _, l) = s_churn.create_replacing_with(
-            admin(),
-            g,
-            replacing_key.as_ref().map_or(&[][..], std::slice::from_ref),
-            || PolicySnapshot::versioned(999, thirty_min),
-        ) else {
+        let Created::Created(replacement_tok, _, l) =
+            s_churn.create_replacing_with(admin(), g, replacing_key.as_slice(), || {
+                PolicySnapshot::versioned(999, thirty_min)
+            })
+        else {
             panic!("expected coherent replacement");
         };
         assert_eq!(l, thirty_min);
