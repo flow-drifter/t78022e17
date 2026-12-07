@@ -450,18 +450,23 @@ impl FileLog {
             return;
         };
         let flag = dir.join(UNDATED);
-        if synced && fs::symlink_metadata(&flag).is_ok() {
-            // Some files may carry a wrong clock's time: date them all from now, then drop the
-            // flag. Nothing goes by age this time, nor while any of them can't be dated.
+        // A flag that can't be looked at counts as there.
+        let flagged = !matches!(fs::symlink_metadata(&flag), Err(e) if e.kind() == io::ErrorKind::NotFound);
+        if synced && flagged {
+            // Some files may carry a wrong clock's time: date them all from now, `edge.log`
+            // included, then drop the flag. Nothing goes by age this time, nor while any of them
+            // can't be dated.
+            let current = dir.join(FILE);
             let dated = std::time::SystemTime::try_from(now).is_ok_and(|at| {
-                files.iter().all(|(_, p, _)| {
-                    OpenOptions::new()
-                        .read(true)
-                        .custom_flags(fsutil::o_nofollow())
-                        .open(p)
-                        .and_then(|f| f.set_modified(at))
-                        .is_ok()
-                })
+                let date = |p: &Path| match OpenOptions::new()
+                    .read(true)
+                    .custom_flags(fsutil::o_nofollow())
+                    .open(p)
+                {
+                    Ok(f) => f.set_modified(at).is_ok(),
+                    Err(e) => e.kind() == io::ErrorKind::NotFound,
+                };
+                date(&current) && files.iter().all(|(_, p, _)| date(p))
             });
             if dated {
                 #[expect(
@@ -760,6 +765,33 @@ mod tests {
         assert!(log.write(dir, b"b", now, false).is_err());
         assert_eq!(fs::read(dir.join(FILE)).unwrap(), before);
         fs::set_permissions(dir, fs::Permissions::from_mode(0o750)).unwrap();
+    }
+
+    #[test]
+    fn dates_the_current_file_too_before_dropping_the_flag() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = &logs_in(&d);
+        let behind = Timestamp::now();
+        // Unsynced lines, then the process stops before any synced line.
+        log_with(small()).write(dir, b"a", behind, false).unwrap();
+        let real = behind + SignedDuration::from_hours(96);
+        // A synced prune (a new run's first) dates edge.log from now and drops the flag.
+        log_with(small()).prune(dir, real, true);
+        assert!(!dir.join(UNDATED).exists());
+        let mtime = Timestamp::try_from(fs::metadata(dir.join(FILE)).unwrap().modified().unwrap()).unwrap();
+        assert_eq!(mtime, real);
+    }
+
+    #[test]
+    fn any_flag_entry_counts_as_there() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = &logs_in(&d);
+        fs::write(dir.join("edge.log.1"), b"x").unwrap();
+        // Not a regular file (a dangling symlink): still a flag, so nothing goes by age.
+        std::os::unix::fs::symlink("nowhere", dir.join(UNDATED)).unwrap();
+        let later = Timestamp::now() + SignedDuration::from_hours(100);
+        log_with(small()).prune(dir, later, true);
+        assert!(dir.join("edge.log.1").exists(), "nothing by age");
     }
 
     #[test]
