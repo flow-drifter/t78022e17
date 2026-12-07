@@ -4823,9 +4823,10 @@ async fn a_failure_after_the_preflight_reverts_the_swaps_made_and_names_the_stuc
         ("bundle", Some("z"), Some(t.z2.as_str()))
     );
     assert_ne!(f.stage, "budget", "{f:?}");
-    // Each failed attempt went back to the old object, which still runs; z never moved.
+    // Each failed attempt went back to the old object, which still runs; z never moved. The
+    // event ships on the log shipper's tick, not with the heartbeat, so it can arrive later.
     assert!(
-        !events(&t.core, "activation_reverted").is_empty(),
+        wait_until(T, || !events(&t.core, "activation_reverted").is_empty()).await,
         "the swap of a is undone"
     );
     let v = h.versions.clone().expect("versions");
