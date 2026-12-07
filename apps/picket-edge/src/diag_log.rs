@@ -19,7 +19,8 @@
 //!   line is [`Limits::rotate_age`] old. Rotated files whose last line is older than
 //!   [`Limits::keep_age`] are deleted, then the oldest while all of them, `edge.log` included, are
 //!   over [`Limits::max_total`]. Ages need a synchronised clock (README §2 Clocks): until then only
-//!   sizes count. Files are pruned at rotation and at the first write of each run.
+//!   sizes count, and a file written without one is marked undated (an mtime far ahead, which
+//!   survives a restart) until the first synchronised prune dates it from then. Files are pruned at rotation and at the first write of each run.
 //! - Only the service routes here ([`route_to`]), and not when stderr is a terminal (an interactive
 //!   run keeps its lines there). Other subcommands, the helper and the updater use stderr.
 
@@ -339,12 +340,6 @@ pub struct FileLog {
     pruned: bool,
     /// The last write failed, and why ([`off_reason`]).
     failing: Option<&'static str>,
-    /// `edge.log`'s last line was appended before the clock could be trusted, so its mtime
-    /// can't date it.
-    last_unsynced: bool,
-    /// Rotated files whose mtime came from an untrusted clock: given the trusted time once there
-    /// is one, before any age decision, so a clock that was days behind can't age them out.
-    untrusted: Vec<PathBuf>,
 }
 
 impl FileLog {
@@ -359,8 +354,6 @@ impl FileLog {
             current: None,
             pruned: false,
             failing: None,
-            last_unsynced: false,
-            untrusted: Vec::new(),
         }
     }
 
@@ -393,11 +386,7 @@ impl FileLog {
             let too_old = synced && now.duration_since(started) >= self.limits.rotate_age;
             if too_big || too_old {
                 drop(f);
-                let to = rotate(dir, &path)?;
-                if std::mem::take(&mut self.last_unsynced) {
-                    self.untrusted.push(to);
-                }
-                self.retrust(now, synced);
+                rotate(dir, &path)?;
                 self.prune(dir, now, synced);
                 self.pruned = true;
                 f = open_append(dir, &path)?;
@@ -416,30 +405,16 @@ impl FileLog {
             .saturating_mul(BLOCK);
         self.keep_floor(dir, need)?;
         f.write_all(&rec)?;
-        self.last_unsynced = !synced;
-        Ok(())
-    }
-
-    /// Once the clock is trusted, dates the rotated files written without it as of `now`: they
-    /// are kept a full [`Limits::keep_age`] from here (sizes still prune them meanwhile).
-    fn retrust(&mut self, now: Timestamp, synced: bool) {
         if !synced {
-            return;
-        }
-        let Ok(at) = std::time::SystemTime::try_from(now) else {
-            return;
-        };
-        for p in self.untrusted.drain(..) {
+            // The clock can't date this line: mark the file undated (module docs), on disk so a
+            // restart keeps the mark. A failed mark leaves the untrusted time; nothing better.
             #[expect(
                 clippy::let_underscore_must_use,
-                reason = "a file gone or refused is pruned by size, or not ours to date"
+                reason = "the line is written; only its file's date is in doubt"
             )]
-            let _ = OpenOptions::new()
-                .read(true)
-                .custom_flags(fsutil::o_nofollow())
-                .open(&p)
-                .and_then(|f| f.set_modified(at));
+            let _ = f.set_modified(undated());
         }
+        Ok(())
     }
 
     /// Leaves the SSD's free-space floor free (the spool's rule, so diagnostics never push it
@@ -472,10 +447,26 @@ impl FileLog {
             return;
         };
         if synced {
+            let at = std::time::SystemTime::try_from(now).ok();
             files.retain(|(_, p, m)| {
-                let old = m
-                    .modified()
-                    .ok()
+                let mtime = m.modified().ok();
+                if mtime == Some(undated()) {
+                    // Last written without a trusted clock: dated from now, kept this time
+                    // (and again, still undated, if dating it fails).
+                    if let Some(at) = at {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "an undated file stays undated and is kept; sizes still prune it"
+                        )]
+                        let _ = OpenOptions::new()
+                            .read(true)
+                            .custom_flags(fsutil::o_nofollow())
+                            .open(p)
+                            .and_then(|f| f.set_modified(at));
+                    }
+                    return true;
+                }
+                let old = mtime
                     .and_then(|t| Timestamp::try_from(t).ok())
                     .is_some_and(|t| now.duration_since(t) >= self.limits.keep_age);
                 !(old && fs::remove_file(p).is_ok())
@@ -575,6 +566,12 @@ fn first_stamp(f: &File) -> Option<Timestamp> {
 
 /// Renames `edge.log` to `edge.log.<n>`, `n` one past the highest there. A listing that fails
 /// fails the rotation, and an existing target is never replaced: either would lose a file.
+/// The mtime that marks a file whose last line was written without a trusted clock: far ahead,
+/// so no age decision deletes it before [`FileLog::prune`] dates it from a trusted `now`.
+fn undated() -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + Duration::from_secs(4_102_444_800) // 2100-01-01T00:00:00Z
+}
+
 fn rotate(dir: &Path, path: &Path) -> io::Result<PathBuf> {
     let next = numbered(dir, false)?
         .last()
@@ -715,9 +712,15 @@ mod tests {
         // A clock four days behind: lines stamped (and files dated) now, the real time later.
         let behind = Timestamp::now();
         log.write(dir, b"a", behind, false).unwrap();
+        assert_eq!(
+            fs::metadata(dir.join(FILE)).unwrap().modified().unwrap(),
+            undated()
+        );
         let real = behind + SignedDuration::from_hours(96);
-        // The first synced line rotates the file by its first stamp's age; its mtime is four
-        // days old by the real clock, but it was written just now.
+        // A restart in between: the mark is on disk. The first synced line rotates the file by
+        // its first stamp's age; by the real clock it would look four days old.
+        drop(log);
+        let mut log = log_with(small());
         log.write(dir, b"b", real, true).unwrap();
         assert_eq!(names(dir), ["edge.log", "edge.log.1"]);
         log.prune(dir, real, true);
