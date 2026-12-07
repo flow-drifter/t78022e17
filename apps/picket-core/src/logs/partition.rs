@@ -307,8 +307,11 @@ impl LogStore {
     /// set and it doesn't exist. `None` when it doesn't exist and `create` is off.
     pub fn open(&self, hour: &Timestamp, create: bool) -> Result<Option<Partition>> {
         let path = self.path_for(hour);
-        if !create && !path.try_exists()? {
-            return Ok(None);
+        if !create {
+            if !path.try_exists()? {
+                return Ok(None);
+            }
+            return Partition::open_existing(&path);
         }
         crate::util::ensure_dir(&self.dir)?;
         Partition::open(&path).map(Some)
@@ -364,22 +367,44 @@ impl Partition {
     /// it is acked, storage.md §2). A new file gets [`LOG_SCHEMA`].
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
+        Self::finish_open(path, conn, true)
+    }
+
+    /// Opens an existing partition file without `SQLITE_OPEN_CREATE` so a concurrent retention
+    /// delete cannot be defeated by recreating an empty partition file on disk.
+    pub fn open_existing(path: &Path) -> Result<Option<Self>> {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = match Connection::open_with_flags(path, flags) {
+            Ok(c) => c,
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if err.code == rusqlite::ErrorCode::CannotOpen && !path.try_exists().unwrap_or(true) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e).with_context(|| format!("open {}", path.display())),
+        };
+        Self::finish_open(path, conn, false).map(Some)
+    }
+
+    fn finish_open(path: &Path, conn: Connection, init_if_empty: bool) -> Result<Self> {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
         if !mode.eq_ignore_ascii_case("wal") {
             bail!("{} refused WAL mode", path.display());
         }
         conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA cache_size = -4096;")?;
-        let tables: i64 = conn.query_row(
-            "SELECT count(*) FROM sqlite_master WHERE type = 'table'",
-            [],
-            |r| r.get(0),
-        )?;
-        if tables == 0 {
-            let tx = conn.unchecked_transaction()?;
-            tx.execute_batch(LOG_SCHEMA)?;
-            tx.pragma_update(None, "user_version", LOG_SCHEMA_VERSION)?;
-            tx.commit()?;
+        if init_if_empty {
+            let tables: i64 = conn.query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table'",
+                [],
+                |r| r.get(0),
+            )?;
+            if tables == 0 {
+                let tx = conn.unchecked_transaction()?;
+                tx.execute_batch(LOG_SCHEMA)?;
+                tx.pragma_update(None, "user_version", LOG_SCHEMA_VERSION)?;
+                tx.commit()?;
+            }
         }
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         let mut p = Self {

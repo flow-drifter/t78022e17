@@ -5339,6 +5339,7 @@ async fn pre_epoch_overlap_deduction_survives_retention_reopen_and_subsequent_wr
         (2, 0),
         "initial reconciliation must count 2 distinct kept keys across 23.db and 00.db"
     );
+    common::settled(&c1).await;
 
     // 2. Run `LogRetention` with cutoff `1970-01-01T00:30:00Z`: deletes `1969-12-31T23.db` while
     // retaining `1970-01-01T00.db`, migrating `00.db` in place to schema 8 and persisting

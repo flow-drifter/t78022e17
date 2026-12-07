@@ -4873,7 +4873,13 @@ mod legacy_overlap_tests {
         assert_eq!(sum.queries, 2);
         assert_eq!(sum.blocked, 1);
         assert_eq!(sum.decisions.len(), 2);
-        assert_eq!(sum.decisions[0].points, vec![(-120, Some(1.0)), (-60, Some(0.0))]);
-        assert_eq!(sum.decisions[1].points, vec![(-120, Some(0.0)), (-60, Some(1.0))]);
+        assert_eq!(
+            sum.decisions[0].points,
+            vec![(-120, Some(1.0)), (-60, Some(0.0)), (0, Some(0.0))]
+        );
+        assert_eq!(
+            sum.decisions[1].points,
+            vec![(-120, Some(0.0)), (-60, Some(1.0)), (0, Some(0.0))]
+        );
     }
 }
