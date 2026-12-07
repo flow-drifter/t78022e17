@@ -321,6 +321,9 @@ async function sendChange<T>(send: () => Promise<T>, started: number): Promise<T
   } catch (e) {
     if (e instanceof OutcomeUnknown && started === lifetime) {
       cookieReplacedHere();
+      // Held out by a 401 (a sign-in answered too late, say): the check is the lock's, sent after
+      // the deadline, so a session the change did make signs the page in.
+      if (stillLocked()) lockCheckWanted = true;
       void session.confirm();
     }
     throw e;

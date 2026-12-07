@@ -1757,7 +1757,7 @@ pub fn routes() -> Routes {
             .public()
             .query::<session::SignOutQuery>()
             .no_content()
-            .err("409", "`session_mismatch`: the request presents another current session than the one `session` names (another tab signed in since); nothing was signed out and no cookie was set."),
+            .err("409", "`session_mismatch`: the request presents a current session other than the one `session` names (another tab signed in since, replacing or beside it); nothing was signed out and no cookie was set."),
             session::logout,
         )
         .route_with(

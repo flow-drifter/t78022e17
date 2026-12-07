@@ -1157,18 +1157,21 @@ end.
   they were, the changes queued after it go, and a late answer is ignored. Try again names the
   session the failed sign-out was for (`DELETE /session?session=<id>`, the `id` of `GET
   /session`), and is offered only when the page knew it: core ends only that session, and answers
-  `409 session_mismatch` without ending anything when the browser holds another tab's sign-in now.
+  `409 session_mismatch` without ending anything when the browser presents any other session too.
   The page then says it wasn't signed out and checks its session.
 - Sign-in, password change and sign-out change the session cookie. A tab sends them one at a time,
   in the order asked. The tab applies the outcome to the page before sending the next request
-  (`api/session.ts` `changeCookie`). A password change waits up to 30 s for core's whole answer.
-  A timeout, a lost response, a gateway timeout (504), or a successful HTTP response other than
+  (`api/session.ts` `changeCookie`). A password change waits up to 30 s for core's whole answer. A
+  timeout, a lost response, a gateway timeout (504), or a successful HTTP response other than
   core's 204 leaves the outcome unknown. The tab discards its previous session view, checks the
   current session, releases the queue, and ignores a late response. Core can still commit the
-  password change after the tab times out. That commit ends every session, including one
-  created by a sign-in between the timeout and the commit. Until the page receives its first session
-  view after a local cookie change, it cannot identify the session a sign-out used. It retires that
-  sign-out's Try again button. Sign out sends a new request.
+  password change after the tab times out. That commit ends every session, including one created
+  by a sign-in between the timeout and the commit. Until the page receives its first session view
+  after a local cookie change, it cannot identify the session a sign-out used. It retires that
+  sign-out's Try again button. Sign out sends a new request. A sign-in waits up to 30 s for core's
+  whole answer. Past that its outcome is unknown: the dialog stays and says so, the queue goes on,
+  and while a 401 still holds the page out one check of the session follows, so a sign-in core did
+  make signs the page in.
 - While signed out the page stays mounted (drafts kept) but hidden and inert, and cached
   answers no open page shows are dropped.
 - The event socket closes with 4401 when its session ends. The shell then asks `GET /session`

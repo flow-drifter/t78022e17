@@ -318,15 +318,26 @@ async fn a_retried_sign_out_ends_only_the_session_it_names() {
     assert_eq!(get_session(&base, &cookie(&a)).await.status(), StatusCode::OK);
     assert_eq!(get_session(&base, &cookie(&b)).await.status(), StatusCode::OK);
 
-    // Both cookies presented at once: only the named session ends.
-    let r = retry(format!("{}; {}", cookie(&b), cookie(&a)), id_a.clone()).await;
+    // Both cookies presented at once, in either order: the cookie can't be cleared for A alone, so
+    // nothing is ended and none is set.
+    for cookies in [format!("{}; {}", cookie(&b), cookie(&a)), format!("{}; {}", cookie(&a), cookie(&b))] {
+        let r = retry(cookies, id_a.clone()).await;
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        assert!(r.headers().get("set-cookie").is_none());
+        assert_eq!(code(r).await, "session_mismatch");
+        assert_eq!(get_session(&base, &cookie(&a)).await.status(), StatusCode::OK);
+        assert_eq!(get_session(&base, &cookie(&b)).await.status(), StatusCode::OK);
+    }
+
+    // A retry for A with A's cookie alone ends A.
+    let r = retry(cookie(&a), id_a.clone()).await;
     assert_eq!(r.status(), StatusCode::NO_CONTENT);
     assert!(set_cookie(&r).contains("Max-Age=0"));
     assert_eq!(code(get_session(&base, &cookie(&a)).await).await, "session_expired");
     assert_eq!(get_session(&base, &cookie(&b)).await.status(), StatusCode::OK);
 
-    // A retry for A, already ended, while the browser still presents A's cookie: true of A, the
-    // stale cookie is cleared.
+    // Again for A, already ended, while the browser still presents A's cookie: true of A, the stale
+    // cookie is cleared.
     let r = retry(cookie(&a), id_a.clone()).await;
     assert_eq!(r.status(), StatusCode::NO_CONTENT);
     assert!(set_cookie(&r).contains("Max-Age=0"));

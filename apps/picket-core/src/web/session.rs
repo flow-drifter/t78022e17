@@ -597,9 +597,10 @@ pub async fn current(
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct SignOutQuery {
     /// The session this sign-out is for (`SessionView::id`), when it retries one that wasn't
-    /// confirmed: core then ends only that session. When the request presents another current
-    /// session (another tab signed in since, replacing the browser's cookie), nothing is ended and
-    /// no cookie is set: `409 session_mismatch`. Left out: the session the request presents.
+    /// confirmed: core then ends only that session. When the request presents any other current
+    /// session (another tab signed in since, replacing the browser's cookie, or beside it), nothing
+    /// is ended and no cookie is set: `409 session_mismatch`. Left out: the session the request
+    /// presents.
     pub session: Option<String>,
 }
 
@@ -628,19 +629,18 @@ pub async fn logout(
         .collect();
     let ending = match q.session.as_deref() {
         None => live.first(),
-        Some(id) => match live.iter().find(|a| session_id(&a.key) == id) {
-            Some(a) => Some(a),
-            None if live.is_empty() => None,
-            // The browser holds another session than the one named: it is left alone, cookie and all.
-            None => {
-                return ApiError::new(
-                    StatusCode::CONFLICT,
-                    "session_mismatch",
-                    "this browser's session is not the one the sign-out names; nothing was signed out",
-                )
-                .into_response();
-            }
-        },
+        // The browser presents another current session than the one named (alone, or beside it):
+        // clearing the cookie, which goes by name and path, could expire that one's. Nothing is
+        // ended and no cookie is set.
+        Some(id) if live.iter().any(|a| session_id(&a.key) != id) => {
+            return ApiError::new(
+                StatusCode::CONFLICT,
+                "session_mismatch",
+                "this browser holds another session than the one the sign-out names; nothing was signed out",
+            )
+            .into_response();
+        }
+        Some(_) => live.first(),
     };
     if let Some(a) = ending {
         s.auth.sessions.end(&a.key);

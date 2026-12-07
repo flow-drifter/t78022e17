@@ -9,7 +9,7 @@ import { Input } from "@/components/ui/input";
 import { ApiError, errorMessage } from "@/api/errors";
 import { request } from "@/api/http";
 import { qk, useSession } from "@/api/queries";
-import { isSessionView, noteSessionView, session, SKIPPED, withDeadline, type SessionMark, type SessionState } from "@/api/session";
+import { isSessionView, noteSessionView, OutcomeUnknown, session, SKIPPED, withDeadline, type SessionMark, type SessionState } from "@/api/session";
 
 // Signing in and out with core's cookie session (API-NEEDS A-21, docs/decisions/0009):
 // POST /session {user, password}, DELETE /session, and GET /session once at startup, which tells
@@ -69,7 +69,15 @@ export function SignInDialog() {
       // the page is signed in before any later cookie change is sent (api/session.ts).
       await session.changeCookie(
         async () => {
-          const view = await request("POST", "/session", { body: { user: "admin", password } });
+          // The whole answer within the deadline (`signInDeadline`): a sign-in that stalls has an
+          // unknown outcome, and the changes and checks queued after it go on.
+          const abort = new AbortController();
+          const view = await withDeadline(
+            request("POST", "/session", { body: { user: "admin", password }, signal: abort.signal }),
+            signInDeadline.timeoutMs,
+            () => new OutcomeUnknown("Core did not answer the sign-in in time, so this browser may or may not be signed in. Try again."),
+            () => abort.abort(),
+          );
           if (!isSessionView(view)) throw new Error("Core returned an unreadable session. Try signing in again.");
           return view;
         },
@@ -192,6 +200,9 @@ export async function signOutConfirmed(sessionId?: string): Promise<void> {
   // Something other than core's own answer (a proxy's page, say): what happened is unknown.
   throw new Error(`The answer to the sign-out was not core's confirmation (HTTP ${r.status}).`);
 }
+
+/** How long a sign-in waits for core's whole answer before its outcome counts as unknown (policy). */
+export const signInDeadline = { timeoutMs: 30_000 };
 
 /** How long a sign-out waits for core's whole answer before it counts as unconfirmed (policy). */
 export const signOutDeadline = { timeoutMs: 15_000 };

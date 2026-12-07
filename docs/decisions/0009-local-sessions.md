@@ -69,8 +69,9 @@ there. The page never holding the token keeps it out of reach of script running 
   TLS. `GET session` shows the current session. `DELETE session` ends it and clears the cookie. Each session has an `id` (in `GET session` and
   the sign-in's answer): 128 bits derived one way from its key, no credential. A sign-out retried
   by the UI names it (`DELETE session?session=<id>`): core then ends only that session, and when
-  the request presents another current one (another tab signed in since, replacing the shared
-  cookie) it ends nothing and sets no cookie (`409 session_mismatch`). A request that presents no
+  the request presents any other current one (another tab signed in since, replacing the shared
+  cookie or beside it: the cookie can't be cleared for one of them alone) it ends nothing and sets
+  no cookie (`409 session_mismatch`). A request that presents no
   current session gets `204` and the stale cookie cleared.
 - Behind a proxy that ends TLS, core runs with `web.tls = off` and the browser's page is
   `https://`. The `Origin` rule accepts that page, and the cookie keeps the plain name (the one

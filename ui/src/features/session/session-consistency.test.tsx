@@ -13,7 +13,7 @@ import fixtures from "@/test/fixtures/core.json";
 import { formatTime } from "@/lib/format";
 import { sessionCheck } from "@/api/events";
 import { passwordChange } from "@/features/settings/password";
-import { signOutDeadline } from "@/features/session/sign-in";
+import { signInDeadline, signOutDeadline } from "@/features/session/sign-in";
 
 /**
  * A read of the attention summary (sent first) and a read of the session (sent after it), both
@@ -1785,6 +1785,60 @@ describe("a sign-out whose answer stalls", () => {
       expect(document.querySelector("[data-slot=sign-out-unconfirmed]")).not.toBeNull();
     } finally {
       signOutDeadline.timeoutMs = before;
+    }
+  });
+});
+
+describe("a sign-in whose answer stalls", () => {
+  it.each([
+    ["core didn't sign the browser in: the check finds no session, the dialog stays, and signing in again works", false],
+    ["core did sign the browser in: the check after the deadline finds the session, and the page is signed in", true],
+  ])("its outcome is unknown at the deadline and the queue goes on; %s", async (_, made) => {
+    const user = userEvent.setup();
+    const before = signInDeadline.timeoutMs;
+    signInDeadline.timeoutMs = 300;
+    let posts = 0;
+    let signedIn = false;
+    try {
+      const { calls } = mockApi([
+        {
+          method: "GET",
+          path: "/session",
+          refuses: true,
+          body: () => (signedIn ? SESSION : expired()),
+        },
+        {
+          method: "POST",
+          path: "/session",
+          refuses: true,
+          body: () => {
+            if (posts++ > 0) {
+              signedIn = true;
+              return SESSION;
+            }
+            // The first: core makes the session (or not), and its answer never comes.
+            if (made) signedIn = true;
+            return new Promise(() => undefined);
+          },
+        },
+      ]);
+      renderApp("/system");
+      const dialog = await screen.findByRole("dialog", { name: "Your session ended" }, T);
+      await user.type(within(dialog).getByLabelText("Admin password"), "the admin password");
+      await user.click(within(dialog).getByRole("button", { name: "Sign in" }));
+      // Checked after the deadline: the check goes, the sign-in's queue released.
+      await waitFor(() => expect(gets(calls, "/session").some((c) => c.query.get("activity") === "false")).toBe(true), T);
+      if (made) {
+        await waitFor(() => expect(screen.queryByRole("dialog", { name: /Sign in to Picket|Your session ended/ })).toBeNull(), T);
+        expect(session.view()).toEqual(SESSION);
+      } else {
+        expect(await within(dialog).findByRole("alert")).toHaveTextContent("did not answer the sign-in in time");
+        await user.click(within(dialog).getByRole("button", { name: "Sign in" }));
+        await waitFor(() => expect(screen.queryByRole("dialog", { name: /Sign in to Picket|Your session ended/ })).toBeNull(), T);
+        expect(calls.filter((c) => c.method === "POST" && c.path === "/session")).toHaveLength(2);
+      }
+    } finally {
+      signInDeadline.timeoutMs = before;
     }
   });
 });
