@@ -234,11 +234,13 @@ fn joined_trial(diff: &serde_json::Value, bundle: &str) -> bool {
             .is_some_and(|t| has(Some(t)) && diff.get("before").is_none_or(serde_json::Value::is_null))
 }
 
-/// Records of `profile` in `[from, to)` that the analysis hasn't reached yet, per the hours'
-/// progress (`progress`): rowids above it, in each partition the range covers.
+/// Records of `profile` (and `edge_filter`, when set) in `[from, to)` that the analysis hasn't
+/// reached yet, per the hours' progress (`progress`): rowids above it, in each partition the range
+/// covers.
 pub fn unanalysed(
     store: &super::LogStore,
     profile: &str,
+    edge_filter: Option<&str>,
     progress: &[(String, i64)],
     from: jiff::Timestamp,
     to: jiff::Timestamp,
@@ -263,16 +265,19 @@ pub fn unanalysed(
             .unwrap_or(0);
         if super::record::prev_pre_epoch_hour(hour).is_none() {
             n += p.conn.query_row(
-                "SELECT count(*) FROM events WHERE rowid > ?1 AND profile = ?2 AND ts >= ?3 AND ts < ?4",
-                params![after, profile, f, t],
+                "SELECT count(*) FROM events
+                 WHERE rowid > ?1 AND profile = ?2 AND (?3 IS NULL OR edge_id = ?3)
+                   AND ts >= ?4 AND ts < ?5",
+                params![after, profile, edge_filter, f, t],
                 |r| r.get::<_, i64>(0),
             )?;
         } else {
             let mut shadow = super::record::LegacyShadowCheck::new(store, hour);
-            let mut st = p
-                .conn
-                .prepare("SELECT edge_id, boot, seq, ts FROM events WHERE rowid > ?1 AND profile = ?2")?;
-            let mut rows = st.query(params![after, profile])?;
+            let mut st = p.conn.prepare(
+                "SELECT edge_id, boot, seq, ts FROM events
+                 WHERE rowid > ?1 AND profile = ?2 AND (?3 IS NULL OR edge_id = ?3)",
+            )?;
+            let mut rows = st.query(params![after, profile, edge_filter])?;
             while let Some(r) = rows.next()? {
                 let edge: String = r.get(0)?;
                 let boot: String = r.get(1)?;
@@ -986,6 +991,73 @@ mod tests {
         assert_eq!(
             extra_pending_in_range(&store, "prof-c", None, Some(&extra), from, to).unwrap(),
             0
+        );
+    }
+
+    #[test]
+    fn unanalysed_applies_edge_filter_on_both_fast_and_legacy_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = super::super::LogStore::new(dir.path());
+        let h00: jiff::Timestamp = "1970-01-01T00:00:00Z".parse().unwrap();
+        let h01: jiff::Timestamp = "1970-01-01T01:00:00Z".parse().unwrap();
+        {
+            // Legacy T00 partition holding an unanalysed e2 record with pre-epoch timestamp.
+            let p00 = store.open(&h00, true).unwrap().unwrap();
+            p00.conn
+                .execute(
+                    "INSERT INTO events(edge_id, boot, seq, ts, profile, qname, decision)
+                     VALUES ('e2', 'b2', 1, '1969-12-31T23:59:59.500000Z', 'prof-a', 'legacy.example', 'allow')",
+                    [],
+                )
+                .unwrap();
+            // Regular fast-path T01 partition holding one e1 and one e2 unanalysed record.
+            let p01 = store.open(&h01, true).unwrap().unwrap();
+            p01.conn
+                .execute(
+                    "INSERT INTO events(edge_id, boot, seq, ts, profile, qname, decision)
+                     VALUES ('e1', 'b1', 1, '1970-01-01T01:10:00.000000Z', 'prof-a', 'e1.example', 'allow')",
+                    [],
+                )
+                .unwrap();
+            p01.conn
+                .execute(
+                    "INSERT INTO events(edge_id, boot, seq, ts, profile, qname, decision)
+                     VALUES ('e2', 'b2', 2, '1970-01-01T01:10:00.000000Z', 'prof-a', 'e2.example', 'allow')",
+                    [],
+                )
+                .unwrap();
+        }
+
+        // Legacy T00 pre-epoch range: e1-only must ignore e2's record while e2 and None see it.
+        let pre_from: jiff::Timestamp = "1969-12-31T23:00:00Z".parse().unwrap();
+        let pre_to: jiff::Timestamp = "1969-12-31T23:59:59.900000Z".parse().unwrap();
+        assert_eq!(
+            unanalysed(&store, "prof-a", Some("e1"), &[], pre_from, pre_to).unwrap(),
+            0
+        );
+        assert_eq!(
+            unanalysed(&store, "prof-a", Some("e2"), &[], pre_from, pre_to).unwrap(),
+            1
+        );
+        assert_eq!(
+            unanalysed(&store, "prof-a", None, &[], pre_from, pre_to).unwrap(),
+            1
+        );
+
+        // Regular fast-path partition: edge filter isolates each edge and None counts both.
+        let post_from: jiff::Timestamp = "1970-01-01T01:00:00Z".parse().unwrap();
+        let post_to: jiff::Timestamp = "1970-01-01T02:00:00Z".parse().unwrap();
+        assert_eq!(
+            unanalysed(&store, "prof-a", Some("e1"), &[], post_from, post_to).unwrap(),
+            1
+        );
+        assert_eq!(
+            unanalysed(&store, "prof-a", Some("e2"), &[], post_from, post_to).unwrap(),
+            1
+        );
+        assert_eq!(
+            unanalysed(&store, "prof-a", None, &[], post_from, post_to).unwrap(),
+            2
         );
     }
 }

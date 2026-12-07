@@ -409,7 +409,14 @@ async fn trial_results(
     let store = s.logs.writer().store().clone();
     let mut out = tokio::task::spawn_blocking(move || {
         let mut out = query::trial_results(&store, &q.profile, &q.bundle, &sc, device.as_deref(), log)?;
-        let behind = super::trial::unanalysed(&store, &q.profile, &rows.progress, sc.from, sc.to)?;
+        let behind = super::trial::unanalysed(
+            &store,
+            &q.profile,
+            sc.edge.as_deref(),
+            &rows.progress,
+            sc.from,
+            sc.to,
+        )?;
         let extra_waiting = super::trial::extra_pending_in_range(
             &store,
             &q.profile,

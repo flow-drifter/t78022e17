@@ -3516,13 +3516,26 @@ async fn legacy_reversed_bounds_recovers_schema6_transition_counts_json_and_pres
         }
     }
 
-    // Seed current-schema partition at `-005-01-01T05.db`:
+    // Seed genuine schema-7 partition at `-005-01-01T05.db` (`transition_only_totals` without
+    // deduction columns and `PRAGMA user_version = 7`):
     // - `aid_s7_precise`: 1 kept `transition_only` row at `05:10:00` + matching totals `(1, 0)`
     // - `aid_s7_dropped`: totals `(1, 0)` with NO retained `transition_only` row (simulating rows
     //   already dropped or absent -> must conservatively use the `05` hour bucket).
     {
         let p7 = store0.open(&s7_hour, true).unwrap().unwrap();
-        assert_eq!(p7.schema_version, picket_core::logs::partition::LOG_SCHEMA_VERSION);
+        p7.conn
+            .execute_batch(
+                "DROP TABLE transition_only_totals;
+                 CREATE TABLE transition_only_totals (
+                     edge_id TEXT NOT NULL,
+                     attempt_id TEXT NOT NULL,
+                     kept INTEGER NOT NULL,
+                     not_kept INTEGER NOT NULL,
+                     PRIMARY KEY (edge_id, attempt_id)
+                 );
+                 PRAGMA user_version = 7;",
+            )
+            .unwrap();
         p7.conn
             .execute(
                 "INSERT INTO transition_only(edge_id, boot, seq, ts, qname, decision, attempt_id)
@@ -3552,6 +3565,10 @@ async fn legacy_reversed_bounds_recovers_schema6_transition_counts_json_and_pres
             )
             .unwrap();
     }
+    let reopened_p7 = store0.open(&s7_hour, false).unwrap().unwrap();
+    assert_eq!(reopened_p7.schema_version, 7);
+    assert!(!reopened_p7.has_column("transition_only_totals", "kept_deduct"));
+    drop(reopened_p7);
 
     // Seed pre-upgrade reversed rows in `core.db` (`first = -5 02:00`, `last = -6 23:00`) with
     // `transition_counts_json` capturing the `06:10` schema-6 transition-only query as `[0, 1]`.
@@ -4058,6 +4075,14 @@ async fn legacy_reversed_bounds_beyond_64_chunk_protects_final_candidate_and_man
                  ) VALUES (?1, ?2, ?3, 'attempt', ?4, 65, 65, ?5, ?6, ?7, ?8, 'open', 0)",
                 rusqlite::params![edge_id, aid_65_db, boot, mid65_db, neg2_s, close_s, neg1_s, neg2_s],
             )?;
+            for i in 1..=64u32 {
+                let bid = format!("dd0000000000{:04x}", i);
+                tx.execute(
+                    "INSERT INTO activation_query_bounds(edge_id, attempt_id, first_query_at, last_query_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![edge_id, bid, neg1_s, neg2_s],
+                )?;
+            }
             tx.execute(
                 "INSERT INTO activation_query_bounds(edge_id, attempt_id, first_query_at, last_query_at)
                  VALUES (?1, ?2, ?3, ?4)",
@@ -4123,8 +4148,12 @@ async fn legacy_reversed_bounds_beyond_64_chunk_protects_final_candidate_and_man
         "65th unresolved window must survive step 1 while expired 1..64 are cleaned up"
     );
     assert_eq!(
-        bound_ids,
-        BTreeSet::from([bound_65.clone()]),
+        bound_ids.len(),
+        65,
+        "all 65 unresolved pending bounds must survive step 1 while windows 1..64 are processed"
+    );
+    assert!(
+        bound_ids.contains(&bound_65),
         "65th unresolved pending bound must survive step 1"
     );
     assert_eq!(
@@ -4217,10 +4246,59 @@ async fn legacy_reversed_bounds_beyond_64_chunk_protects_final_candidate_and_man
     let edges_hook2 = EdgesRetention::of(&c2.state);
     let bundle_hook2 = BundleRetention::of(&c2.state);
     let vs_hook2 = SetRetention::of(&c2.state);
-    while edges_hook2.step(&cx2_0010).await.unwrap() == Step::More {}
+    // Step 2 repairs `aid_65` (1 window) + 63 pending bounds (1..=63) = 64 candidates, hitting
+    // the batch limit and deferring pending bounds 64 and `bound_65` still reversed.
+    assert_eq!(edges_hook2.step(&cx2_0010).await.unwrap(), Step::More);
+    let (win65_step2, bound_ids_step2, bound65_step2) = {
+        let eid = edge.id.clone();
+        let a_q = aid_65.clone();
+        let b_q = bound_65.clone();
+        c2.state
+            .db
+            .read(move |conn| {
+                let wp: (String, String) = conn.query_row(
+                    "SELECT first_query_at, last_query_at FROM activation_windows
+                     WHERE edge_id = ?1 AND attempt_id = ?2",
+                    rusqlite::params![eid, a_q],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let bounds: BTreeSet<String> = conn
+                    .prepare("SELECT attempt_id FROM activation_query_bounds WHERE edge_id = ?1")?
+                    .query_map([&eid], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                let bp: (String, String) = conn.query_row(
+                    "SELECT first_query_at, last_query_at FROM activation_query_bounds
+                     WHERE edge_id = ?1 AND attempt_id = ?2",
+                    rusqlite::params![eid, b_q],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                Ok::<_, anyhow::Error>((wp, bounds, bp))
+            })
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        win65_step2,
+        (fmt(&t_neg2), fmt(&t_live_0120)),
+        "65th window must be repaired in step 2"
+    );
+    assert_eq!(
+        bound_ids_step2,
+        BTreeSet::from([format!("dd0000000000{:04x}", 64u32), bound_65.clone()]),
+        "pending-candidate batch limit must defer overflow pending bounds to step 3"
+    );
+    assert_eq!(
+        bound65_step2,
+        (fmt(&t_neg1), fmt(&t_neg2)),
+        "65th pending bound must stay reversed after step 2 hits the pending-candidate limit"
+    );
+
+    // Step 3 repairs the remaining overflow pending bounds (expiring bound 64 and recovering
+    // `bound_65` to live `01:20`).
+    assert_eq!(edges_hook2.step(&cx2_0010).await.unwrap(), Step::Done);
     while bundle_hook2.step(&cx2_0010).await.unwrap() == Step::More {}
     while vs_hook2.step(&cx2_0010).await.unwrap() == Step::More {}
-    let (win_pair, bound_pair, has_mid65_p2, has_h65_p2, has_v65_p2) = {
+    let (win_pair, bound_ids_step3, bound_pair, has_mid65_p2, has_h65_p2, has_v65_p2) = {
         let eid = edge.id.clone();
         let a_q = aid_65.clone();
         let b_q = bound_65.clone();
@@ -4236,6 +4314,10 @@ async fn legacy_reversed_bounds_beyond_64_chunk_protects_final_candidate_and_man
                     rusqlite::params![eid, a_q],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
+                let bounds: BTreeSet<String> = conn
+                    .prepare("SELECT attempt_id FROM activation_query_bounds WHERE edge_id = ?1")?
+                    .query_map([&eid], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
                 let bp: (String, String) = conn.query_row(
                     "SELECT first_query_at, last_query_at FROM activation_query_bounds
                      WHERE edge_id = ?1 AND attempt_id = ?2",
@@ -4251,12 +4333,13 @@ async fn legacy_reversed_bounds_beyond_64_chunk_protects_final_candidate_and_man
                 let v = conn
                     .prepare("SELECT 1 FROM verdict_sets WHERE head_id = ?1")?
                     .exists([&v_q])?;
-                Ok::<_, anyhow::Error>((wp, bp, m, h, v))
+                Ok::<_, anyhow::Error>((wp, bounds, bp, m, h, v))
             })
             .await
             .unwrap()
     };
     assert_eq!(win_pair, (fmt(&t_neg2), fmt(&t_live_0120)));
+    assert_eq!(bound_ids_step3, BTreeSet::from([bound_65.clone()]));
     assert_eq!(bound_pair, (fmt(&t_neg2), fmt(&t_live_0120)));
     assert!(
         has_mid65_p2 && has_h65_p2 && has_v65_p2,
@@ -5406,15 +5489,18 @@ async fn pre_epoch_overlap_deduction_survives_retention_reopen_and_subsequent_wr
             "deletion-first LogRetention must preserve expiring 23.db kept counts in core.db before unlink"
         );
         // Arch #2: A single expired pre-epoch partition whose neighbor is unreadable must defer
-        // only itself without blocking deletion of unrelated expired partitions.
-        let h_22: Timestamp = "1969-12-31T22:00:00Z".parse().unwrap();
-        let h_old_indep: Timestamp = "1969-12-31T20:00:00Z".parse().unwrap();
+        // only itself without blocking deletion of later unrelated expired partitions (`LogStore::list`
+        // sorts oldest-first, so place the corrupt pair T19/T20 earlier than independent T22 with an
+        // empty T21 gap and already-deleted T23).
+        let h_fail: Timestamp = "1969-12-31T19:00:00Z".parse().unwrap();
+        let h_corrupt: Timestamp = "1969-12-31T20:00:00Z".parse().unwrap();
+        let h_later_indep: Timestamp = "1969-12-31T22:00:00Z".parse().unwrap();
         {
             let store_del = c_del.state.logs.writer().store().clone();
-            let _ = store_del.open(&h_22, true).unwrap().unwrap();
-            let _ = store_del.open(&h_old_indep, true).unwrap().unwrap();
-            let p23_path = store_del.path_for(&h_23);
-            std::fs::write(&p23_path, b"corrupt-neighbor").unwrap();
+            let _ = store_del.open(&h_fail, true).unwrap().unwrap();
+            let _ = store_del.open(&h_later_indep, true).unwrap().unwrap();
+            let p_corrupt_path = store_del.path_for(&h_corrupt);
+            std::fs::write(&p_corrupt_path, b"corrupt-neighbor").unwrap();
         }
         assert_eq!(
             LogRetention::of(&c_del.state).step(&cx_del).await.unwrap(),
@@ -5423,11 +5509,11 @@ async fn pre_epoch_overlap_deduction_survives_retention_reopen_and_subsequent_wr
         {
             let store_del = c_del.state.logs.writer().store().clone();
             assert!(
-                store_del.open(&h_old_indep, false).unwrap().is_none(),
-                "independent expired partition must still be deleted even when another expired partition defers"
+                store_del.open(&h_later_indep, false).unwrap().is_none(),
+                "independent expired partition sorting after the corrupt pair must still be deleted"
             );
             assert!(
-                store_del.path_for(&h_22).exists(),
+                store_del.path_for(&h_fail).exists(),
                 "expired partition with unreadable neighbor must remain deferred on disk"
             );
         }
@@ -5624,4 +5710,80 @@ async fn pre_epoch_overlap_deduction_survives_retention_reopen_and_subsequent_wr
             "00.db must retain raw (2, 1) with persisted deduction (1, 0)"
         );
     }
+}
+
+#[tokio::test]
+async fn http_log_ingest_uses_core_clock_for_retention_window() {
+    use picket_core::clock::ManualTime;
+    use picket_core::logs::LogRetention;
+    use picket_core::retention::{RetentionCx, RetentionHook};
+    use picket_core::scheduler::Step;
+    use serde_json::json;
+
+    let host_now = Timestamp::now();
+    let core_now = host_now
+        .checked_add(jiff::SignedDuration::from_hours(96))
+        .unwrap();
+    let time = ManualTime::starting_at(core_now);
+    let c = common::start_core_at(Some(json!({"web": {"tls": "off"}})), &time).await;
+    c.state.clock.pin(true);
+    common::settled(&c).await;
+    let edge = common::edge::FakeEdge::registered(&c, "edge-http-clock").await;
+    let boot = "0123456789abcdef";
+
+    // With Core's manual clock 4 days ahead of host time and the default 72h query-log window:
+    // 1. A host-time query posted via `POST /v1/logs` is outside Core's 72h window and must be
+    //    dropped as `too_old` (no host-time partition created).
+    let q_host = common::edge::query(boot, 1, &picket_core::util::ts(&host_now), "host.example", None);
+    let resp_host = edge.post_logs(&[q_host]).await;
+    assert_eq!(resp_host.status(), 200, "{}", resp_host.text().await.unwrap());
+
+    let store = c.state.logs.writer().store().clone();
+    let host_hour = picket_core::logs::partition::hour_start(&host_now);
+    assert!(
+        store.open(&host_hour, false).unwrap().is_none(),
+        "host-time query 4 days behind Core's clock must be dropped by POST /v1/logs"
+    );
+
+    // 2. A Core-clock query posted via `POST /v1/logs` must be stored in Core's clock hour (not
+    //    clamped to host time) and survive a retention pass without advancing either clock.
+    let q_core = common::edge::query(boot, 2, &picket_core::util::ts(&core_now), "core.example", None);
+    let resp_core = edge.post_logs(&[q_core]).await;
+    assert_eq!(resp_core.status(), 200, "{}", resp_core.text().await.unwrap());
+
+    let core_hour = picket_core::logs::partition::hour_start(&core_now);
+    let stored_before: i64 = store
+        .open(&core_hour, false)
+        .unwrap()
+        .expect("POST /v1/logs must store Core-clock query in Core's clock hour")
+        .conn
+        .query_row(
+            "SELECT count(*) FROM events WHERE edge_id = ?1 AND qname = 'core.example'",
+            [&edge.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_before, 1);
+    assert!(
+        store.open(&host_hour, false).unwrap().is_none(),
+        "Core-clock query must not be clamped back to host time"
+    );
+
+    let cx = RetentionCx {
+        clock: c.state.clock.clone(),
+        settings: c.state.settings(),
+    };
+    assert_eq!(LogRetention::of(&c.state).step(&cx).await.unwrap(), Step::Done);
+    let stored_after: i64 = store
+        .open(&core_hour, false)
+        .unwrap()
+        .expect("LogRetention using Core's clock must preserve the POST /v1/logs partition")
+        .conn
+        .query_row(
+            "SELECT count(*) FROM events WHERE edge_id = ?1 AND qname = 'core.example'",
+            [&edge.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_after, 1);
 }

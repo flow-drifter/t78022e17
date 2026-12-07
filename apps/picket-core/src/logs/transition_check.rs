@@ -599,23 +599,23 @@ impl Drop for ExpiryTxGuard {
     }
 }
 
-pub(crate) fn begin_expiry_tx() -> ExpiryTxGuard {
-    if let Ok(mut g) = INFLIGHT_ATTEMPTS.lock() {
-        g.active_expiry_txs = g.active_expiry_txs.saturating_add(1);
-    }
-    ExpiryTxGuard
+pub(crate) fn begin_expiry_tx() -> (ExpiryTxGuard, Vec<(String, String)>) {
+    let inflight = match INFLIGHT_ATTEMPTS.lock() {
+        Ok(mut g) => {
+            g.active_expiry_txs = g.active_expiry_txs.saturating_add(1);
+            g.counts.keys().cloned().collect()
+        }
+        Err(_) => Vec::new(),
+    };
+    (ExpiryTxGuard, inflight)
 }
 
-/// True if any attempt registered after `snapshot` (while an expiry transaction was open) collides
-/// with `deleted_attempts`, or if revisions were deleted while a new post-snapshot batch arrived.
-pub(crate) fn expiry_tx_raced(
+fn tracker_raced(
+    g: &InflightTracker,
     deleted_attempts: &[(String, String)],
     snapshot: &HashSet<(String, String)>,
     deleted_revisions: bool,
 ) -> bool {
-    let Ok(g) = INFLIGHT_ATTEMPTS.lock() else {
-        return true;
-    };
     if deleted_attempts
         .iter()
         .any(|k| g.counts.contains_key(k) || g.seen_during_expiry.contains(k))
@@ -629,6 +629,30 @@ pub(crate) fn expiry_tx_raced(
         return true;
     }
     false
+}
+
+/// Atomically checks for post-snapshot collisions and commits `tx` while holding the in-flight
+/// tracker lock so late attempt registration cannot race between the final check and commit.
+/// Returns `Ok(true)` when committed, or `Ok(false)` after rolling back `tx` on collision.
+pub(crate) fn commit_expiry_tx_if_unraced(
+    tx: rusqlite::Transaction<'_>,
+    deleted_attempts: &[(String, String)],
+    snapshot: &HashSet<(String, String)>,
+    deleted_revisions: bool,
+) -> rusqlite::Result<bool> {
+    let Ok(g) = INFLIGHT_ATTEMPTS.lock() else {
+        drop(tx);
+        return Ok(false);
+    };
+    if tracker_raced(&g, deleted_attempts, snapshot, deleted_revisions) {
+        drop(g);
+        drop(tx);
+        return Ok(false);
+    }
+    let res = tx.commit();
+    drop(g);
+    res?;
+    Ok(true)
 }
 
 pub(crate) struct InflightAttemptGuard {
@@ -1535,6 +1559,29 @@ fn snapshot_transition_counts_in(c: &Connection) -> rusqlite::Result<BTreeMap<(S
     Ok(snap)
 }
 
+async fn apply_pre_delete_recovered(
+    db: &crate::db::Db,
+    recovered: BTreeMap<(String, String), RecoveredAttempt>,
+    snap: BTreeMap<(String, String), String>,
+) -> Result<()> {
+    if recovered.is_empty() {
+        return Ok(());
+    }
+    db.write(move |c| {
+        let tx = c.transaction()?;
+        for ((edge, aid), rec) in &recovered {
+            let snap_json = snap.get(&(edge.clone(), aid.clone())).map(String::as_str);
+            if apply_recovered_attempt_in(&tx, edge, aid, rec, snap_json)? {
+                anyhow::bail!("stale transition-only snapshot; defer partition delete and retry");
+            }
+        }
+        tx.commit()?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?;
+    Ok(())
+}
+
 /// Reconciles durable `transition_only_totals` of one expiring pre-epoch/epoch partition into
 /// `core.db` before retention persists overlap deductions onto its surviving neighbor and unlinks
 /// the file, ensuring unmerged kept keys are never lost from admission counts.
@@ -1581,20 +1628,7 @@ pub(crate) async fn reconcile_partition_before_delete(
             Ok(out)
         })
         .await??;
-    if recovered.is_empty() {
-        return Ok(());
-    }
-    db.write(move |c| {
-        let tx = c.transaction()?;
-        for ((edge, aid), rec) in &recovered {
-            let snap_json = snap.get(&(edge.clone(), aid.clone())).map(String::as_str);
-            apply_recovered_attempt_in(&tx, edge, aid, rec, snap_json)?;
-        }
-        tx.commit()?;
-        Ok::<_, anyhow::Error>(())
-    })
-    .await?;
-    Ok(())
+    apply_pre_delete_recovered(db, recovered, snap).await
 }
 
 /// Reconciles durable `transition_only_totals` across all retained partitions on disk into
@@ -7241,17 +7275,17 @@ mod tests {
         let neg2 = "-000002-12-31T23:00:00.000000Z";
         let neg1 = "-000001-12-31T22:00:00.000000Z";
         let mid = "feedface01234567";
-        let m_body = serde_json::json!({
-            "schema": 1,
-            "id": mid,
-            "published_at": t_old,
-            "pub_seq": 1,
-            "config_id": "cfg-inflight",
-            "bundles": {},
-            "verdict_sets": {},
-            "edge": {"id": "e1", "name": "e1"}
-        })
-        .to_string();
+        let mut manifest = Manifest {
+            config: "cfg-inflight".into(),
+            ..Default::default()
+        };
+        manifest
+            .bundles
+            .insert("b-inflight".into(), "head-inflight".into());
+        manifest
+            .verdict_sets
+            .insert("vp-inflight".into(), "vs-inflight".into());
+        let m_body = serde_json::to_string(&manifest).unwrap();
         db.write(move |c| {
             c.execute(
                 "INSERT INTO edges(id, name, key_sha256, platform, settings_json, created_at)
@@ -7283,12 +7317,23 @@ mod tests {
         .unwrap();
 
         // T2: Without an in-flight guard, the old checked window is not pinned; with an active
-        // guard, `pinned_revisions` keeps its manifest/config pinned.
+        // guard, `pinned_revisions` keeps its manifest, config, bundle, and verdict-set pins.
         let unpinned = db
             .read(move |c| Ok::<_, anyhow::Error>(pinned_revisions(c, t_cutoff)?))
             .await
             .unwrap();
         assert!(!unpinned.manifests.contains(mid));
+        assert!(!unpinned.configs.contains("cfg-inflight"));
+        assert!(
+            !unpinned
+                .bundles
+                .contains(&("b-inflight".into(), "head-inflight".into()))
+        );
+        assert!(
+            !unpinned
+                .verdict_sets
+                .contains(&("vp-inflight".into(), "vs-inflight".into()))
+        );
         let guard_pin = begin_inflight_attempts(
             "e1",
             BTreeMap::from([("a-pin".into(), (t_old.into(), t_cutoff.into()))]),
@@ -7298,6 +7343,17 @@ mod tests {
             .await
             .unwrap();
         assert!(pinned.manifests.contains(mid));
+        assert!(pinned.configs.contains("cfg-inflight"));
+        assert!(
+            pinned
+                .bundles
+                .contains(&("b-inflight".into(), "head-inflight".into()))
+        );
+        assert!(
+            pinned
+                .verdict_sets
+                .contains(&("vp-inflight".into(), "vs-inflight".into()))
+        );
         drop(guard_pin);
 
         // T8: Replay (`exempt_inflight = None`) must NOT clear a reversed window while ingest holds
@@ -7452,6 +7508,209 @@ mod tests {
             (k9, nk9),
             (1, 0),
             "T9: reconcile_partition_before_delete must apply following T00 reverse deduction before T23 unlink"
+        );
+    }
+
+    #[tokio::test]
+    async fn commit_expiry_tx_if_unraced_rolls_back_on_race_and_commits_cleanly_otherwise() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = crate::db::DbOptions::core(dir.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let db = crate::db::Db::open(opts).unwrap();
+        let t_old = "1970-01-01T00:10:00.000000Z";
+        db.write(move |c| {
+            c.execute(
+                "INSERT INTO edges(id, name, key_sha256, platform, settings_json, created_at)
+                 VALUES ('e-atomic', 'e-atomic', 'fp-atomic', 'debian', '{}', ?1)",
+                [t_old],
+            )?;
+            c.execute(
+                "INSERT INTO activation_windows(
+                     edge_id, attempt_id, boot, kind, start_seq, started_at, closed_at,
+                     first_query_at, last_query_at, status, dirty
+                 ) VALUES ('e-atomic', 'a-atomic', 'b1', 'attempt', 1, ?1, ?1, ?1, ?1, 'checked', 0)",
+                [t_old],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
+        // 1. Registration wins before final check+commit: transaction must roll back and keep row.
+        let committed_on_race = db
+            .write(move |c| {
+                let (_expiry_guard, inflight) = begin_expiry_tx();
+                let snap: HashSet<(String, String)> = inflight.into_iter().collect();
+                let tx = c.transaction()?;
+                tx.execute(
+                    "DELETE FROM activation_windows WHERE edge_id = 'e-atomic' AND attempt_id = 'a-atomic'",
+                    [],
+                )?;
+                let mut g = begin_inflight_attempts(
+                    "e-atomic",
+                    BTreeMap::from([("a-atomic".into(), (t_old.into(), t_old.into()))]),
+                );
+                g.mark_committed();
+                drop(g);
+                Ok::<_, anyhow::Error>(commit_expiry_tx_if_unraced(
+                    tx,
+                    &[("e-atomic".into(), "a-atomic".into())],
+                    &snap,
+                    false,
+                )?)
+            })
+            .await
+            .unwrap();
+        assert!(!committed_on_race, "raced expiry commit must roll back");
+        let kept_after_race: i64 = db
+            .read(|c| {
+                Ok::<_, anyhow::Error>(c.query_row(
+                    "SELECT count(*) FROM activation_windows WHERE edge_id = 'e-atomic' AND attempt_id = 'a-atomic'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(kept_after_race, 1, "rolled-back window must remain intact");
+
+        // 2. Expiry wins without collision: commit succeeds and releases lock cleanly afterwards.
+        let committed_clean = db
+            .write(move |c| {
+                let (_expiry_guard, inflight) = begin_expiry_tx();
+                let snap: HashSet<(String, String)> = inflight.into_iter().collect();
+                let tx = c.transaction()?;
+                tx.execute(
+                    "DELETE FROM activation_windows WHERE edge_id = 'e-atomic' AND attempt_id = 'a-atomic'",
+                    [],
+                )?;
+                Ok::<_, anyhow::Error>(commit_expiry_tx_if_unraced(
+                    tx,
+                    &[("e-atomic".into(), "a-atomic".into())],
+                    &snap,
+                    false,
+                )?)
+            })
+            .await
+            .unwrap();
+        assert!(committed_clean, "unraced expiry must commit");
+        let after_commit: i64 = db
+            .read(|c| {
+                Ok::<_, anyhow::Error>(c.query_row(
+                    "SELECT count(*) FROM activation_windows WHERE edge_id = 'e-atomic' AND attempt_id = 'a-atomic'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(after_commit, 0, "committed expiry must delete the window");
+        let mut post_guard = begin_inflight_attempts(
+            "e-atomic",
+            BTreeMap::from([("a-post".into(), (t_old.into(), t_old.into()))]),
+        );
+        post_guard.mark_committed();
+        drop(post_guard);
+    }
+
+    #[tokio::test]
+    async fn pre_delete_handoff_fails_and_rolls_back_on_stale_authoritative_bucket() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = crate::db::DbOptions::core(dir.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let db = crate::db::Db::open(opts).unwrap();
+        let t_old = "1969-12-31T23:10:00.000000Z";
+        let h23: Timestamp = "1969-12-31T23:00:00Z".parse().unwrap();
+        let hk23 = super::super::partition::hour_key(&h23);
+        let cur_json = format!("{{\"{hk23}\":[2,1]}}");
+        let stale_snap_json = format!("{{\"{hk23}\":[1,1]}}");
+        let cur_json_db = cur_json.clone();
+        db.write(move |c| {
+            c.execute(
+                "INSERT INTO edges(id, name, key_sha256, platform, settings_json, created_at)
+                 VALUES ('e-stale', 'e-stale', 'fp-stale', 'debian', '{}', ?1)",
+                [t_old],
+            )?;
+            c.execute(
+                "INSERT INTO activation_windows(
+                     edge_id, attempt_id, boot, kind, start_seq, started_at, closed_at,
+                     first_query_at, last_query_at, status, dirty,
+                     transition_counts_json, transition_only_count, transition_only_not_kept
+                 ) VALUES ('e-stale', 'a-clean', 'b1', 'attempt', 1, ?1, ?1, ?1, ?1, 'open', 0, '{}', 0, 0)",
+                [t_old],
+            )?;
+            c.execute(
+                "INSERT INTO activation_windows(
+                     edge_id, attempt_id, boot, kind, start_seq, started_at, closed_at,
+                     first_query_at, last_query_at, status, dirty,
+                     transition_counts_json, transition_only_count, transition_only_not_kept
+                 ) VALUES ('e-stale', 'a-stale', 'b1', 'attempt', 2, ?1, ?1, ?1, ?1, 'open', 0, ?2, 2, 1)",
+                params![t_old, cur_json_db],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
+        let mut recovered = BTreeMap::new();
+        recovered.insert(
+            ("e-stale".into(), "a-clean".into()),
+            RecoveredAttempt {
+                hours: BTreeMap::from([(hk23.clone(), (1, 0))]),
+                authoritative: BTreeMap::new(),
+                first_hour: h23,
+                last_hour: h23,
+            },
+        );
+        recovered.insert(
+            ("e-stale".into(), "a-stale".into()),
+            RecoveredAttempt {
+                hours: BTreeMap::from([(hk23.clone(), (1, 0))]),
+                authoritative: BTreeMap::from([(hk23.clone(), (1, 0))]),
+                first_hour: h23,
+                last_hour: h23,
+            },
+        );
+        let snap = BTreeMap::from([
+            (("e-stale".into(), "a-clean".into()), "{}".into()),
+            (("e-stale".into(), "a-stale".into()), stale_snap_json),
+        ]);
+
+        let err = apply_pre_delete_recovered(&db, recovered, snap)
+            .await
+            .expect_err("stale authoritative bucket must fail pre-delete handoff before commit");
+        assert!(
+            err.to_string().contains("stale transition-only snapshot"),
+            "unexpected error: {err:#}"
+        );
+
+        let (clean_counts, stale_row): ((i64, i64), (String, i64, i64)) = db
+            .read(|c| {
+                let c1 = c.query_row(
+                    "SELECT transition_only_count, transition_only_not_kept FROM activation_windows
+                     WHERE edge_id = 'e-stale' AND attempt_id = 'a-clean'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let c2 = c.query_row(
+                    "SELECT transition_counts_json, transition_only_count, transition_only_not_kept
+                     FROM activation_windows WHERE edge_id = 'e-stale' AND attempt_id = 'a-stale'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+                Ok::<_, anyhow::Error>((c1, c2))
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            clean_counts,
+            (0, 0),
+            "earlier updates in the same handoff transaction must roll back on stale bucket"
+        );
+        assert_eq!(
+            stale_row,
+            (cur_json, 2, 1),
+            "stale row must remain untouched after rollback so retention keeps the partition for retry"
         );
     }
 }

@@ -573,8 +573,7 @@ fn run_edges_expiry_tx(
 ) -> anyhow::Result<(usize, bool)> {
     const MAX_ATTEMPTS: usize = 4;
     for _ in 0..MAX_ATTEMPTS {
-        let _expiry_guard = crate::logs::transition_check::begin_expiry_tx();
-        let inflight = crate::logs::transition_check::inflight_attempts();
+        let (_expiry_guard, inflight) = crate::logs::transition_check::begin_expiry_tx();
         let inflight_set: std::collections::HashSet<(String, String)> = inflight.iter().cloned().collect();
         let inflight_json = serde_json::to_string(&inflight).unwrap_or_else(|_| "[]".into());
         let tx = c.transaction()?;
@@ -616,14 +615,16 @@ fn run_edges_expiry_tx(
                LIMIT 5000)",
             params![cutoff, current_json],
         )?;
-        // Roll back and re-snapshot if a new ingest batch registered after `inflight` collided
-        // with any deleted window or could pin a deleted revision before `store_others` commits.
-        if crate::logs::transition_check::expiry_tx_raced(&deleted_attempts, &inflight_set, n > 0) {
-            drop(tx);
-            continue;
+        // Atomically check for post-snapshot collisions and commit under the tracker lock so
+        // late attempt registration cannot race between the final check and commit.
+        if crate::logs::transition_check::commit_expiry_tx_if_unraced(
+            tx,
+            &deleted_attempts,
+            &inflight_set,
+            n > 0,
+        )? {
+            return Ok((n, false));
         }
-        tx.commit()?;
-        return Ok((n, false));
     }
     Ok((0, true))
 }

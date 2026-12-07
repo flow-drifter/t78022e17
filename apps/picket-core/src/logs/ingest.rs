@@ -355,7 +355,7 @@ impl Ingest {
             .map_err(|_| IngestError::Busy)?
             .map_err(|_| IngestError::Busy)?;
 
-        let now = Timestamp::now();
+        let now = state.clock.now();
         let window = state.settings().retention.query_logs.as_duration();
         let ctx = decode::Context {
             now,

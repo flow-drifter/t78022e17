@@ -2517,9 +2517,8 @@ fn is_pre_epoch_or_signed(hour: Timestamp, scope: &Scope) -> bool {
 }
 
 struct SummaryAcc {
-    steps: i64,
-    start: i64,
-    step_s: i64,
+    slots: usize,
+    start_bucket: i64,
     track_seen_on: bool,
     per: BTreeMap<String, Vec<f64>>,
     queries: i64,
@@ -2540,13 +2539,11 @@ impl SummaryAcc {
     ) {
         self.queries += n;
         self.blocked += nb;
-        let idx = bucket * self.step_s - self.start;
-        if idx >= 0 {
-            let i = usize::try_from(idx / self.step_s).unwrap_or(usize::MAX);
-            let line = self
-                .per
-                .entry(decision)
-                .or_insert_with(|| vec![0.0; usize::try_from(self.steps + 1).unwrap_or(1)]);
+        if let Some(i) = bucket
+            .checked_sub(self.start_bucket)
+            .and_then(|d| usize::try_from(d).ok())
+        {
+            let line = self.per.entry(decision).or_insert_with(|| vec![0.0; self.slots]);
             if let Some(slot) = line.get_mut(i) {
                 *slot += n as f64;
             }
@@ -2816,12 +2813,20 @@ pub(crate) fn summary_with_truncation(
         Subject::Device(d) => ("AND coalesce(device, client_ip) = ?3", d.clone()),
         Subject::Profile(p) => ("AND profile = ?3", p.clone()),
     };
-    let steps = (scope.secs() / scope.step_s).max(1);
-    let start = floor_epoch_secs(scope.from).div_euclid(scope.step_s) * scope.step_s;
+    let step_s = scope.step_s.max(1);
+    let start_bucket = floor_epoch_secs(scope.from).div_euclid(step_s);
+    let last_sec = if scope.to.subsec_nanosecond() == 0 {
+        scope.to.as_second().saturating_sub(1)
+    } else {
+        floor_epoch_secs(scope.to)
+    };
+    let end_bucket = last_sec.div_euclid(step_s);
+    let slots =
+        usize::try_from(end_bucket.saturating_sub(start_bucket).saturating_add(1).max(1)).unwrap_or(1);
+    let start = start_bucket.saturating_mul(step_s);
     let mut acc = SummaryAcc {
-        steps,
-        start,
-        step_s: scope.step_s,
+        slots,
+        start_bucket,
         track_seen_on: matches!(subject, Subject::Profile(_)),
         per: BTreeMap::new(),
         queries: 0,
@@ -4976,13 +4981,49 @@ mod legacy_overlap_tests {
         assert_eq!(sum.queries, 2);
         assert_eq!(sum.blocked, 1);
         assert_eq!(sum.decisions.len(), 2);
+        assert_eq!(sum.decisions[0].points, vec![(-120, Some(1.0)), (-60, Some(0.0))]);
+        assert_eq!(sum.decisions[1].points, vec![(-120, Some(0.0)), (-60, Some(1.0))]);
+
+        // Regression: spanning the epoch with sub-second bounds (`[23:59:29.500Z, 00:00:00.100Z)`
+        // at 30s step) aligns origin to `23:59:00Z` (-60) and must size through `00:00:00Z` (0)
+        // so an event at the epoch receives its chart point rather than being dropped.
+        let h00: Timestamp = "1970-01-01T00:00:00Z".parse().unwrap();
+        {
+            let p23 = store.open(&h23, false).unwrap().unwrap();
+            p23.conn
+                .execute(
+                    "INSERT INTO events(edge_id, boot, seq, ts, profile, qname, qtype, rcode, decision)
+                     VALUES ('e1', 'b1', 3, '1969-12-31T23:59:29.500000Z', 'p-span', 'pre.example', 'A', 'NOERROR', 'allow')",
+                    [],
+                )
+                .unwrap();
+            let p00 = store.open(&h00, true).unwrap().unwrap();
+            p00.conn
+                .execute(
+                    "INSERT INTO events(edge_id, boot, seq, ts, profile, qname, qtype, rcode, decision)
+                     VALUES ('e1', 'b1', 4, '1970-01-01T00:00:00.000000Z', 'p-span', 'epoch.example', 'A', 'NOERROR', 'allow')",
+                    [],
+                )
+                .unwrap();
+        }
+        let span_scope = Scope {
+            from: "1969-12-31T23:59:29.500Z".parse().unwrap(),
+            to: "1970-01-01T00:00:00.100Z".parse().unwrap(),
+            step_s: 30,
+            edge: None,
+        };
+        let (span_sum, _) = summary(
+            &store,
+            &Subject::Profile("p-span".into()),
+            &span_scope,
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(span_sum.queries, 2);
+        assert_eq!(span_sum.decisions.len(), 1);
         assert_eq!(
-            sum.decisions[0].points,
-            vec![(-120, Some(1.0)), (-60, Some(0.0)), (0, Some(0.0))]
-        );
-        assert_eq!(
-            sum.decisions[1].points,
-            vec![(-120, Some(0.0)), (-60, Some(1.0)), (0, Some(0.0))]
+            span_sum.decisions[0].points,
+            vec![(-60, Some(1.0)), (-30, Some(0.0)), (0, Some(1.0))]
         );
     }
 
