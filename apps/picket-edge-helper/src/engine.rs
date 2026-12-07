@@ -573,32 +573,7 @@ impl<B: Backend> Engine<B> {
                     timeout: None,
                 })
                 .collect();
-            // Adds go first, so a replaced entry stays covered until its replacement is in. In a
-            // full set they are refused until the deletes free room, so those are retried after.
-            // A transport failure left later adds unsent: nothing is deleted then, and the set
-            // stays pending for the next pass.
-            let mut failed = None;
-            let mut broken = false;
-            let mut full = Vec::new();
-            for (op, r) in adds.iter().zip(self.b.ipset_add_ctl(&adds)) {
-                match r {
-                    Err(e) if e.is_set_full() && !dels.is_empty() => full.push(*op),
-                    Err(e) => {
-                        broken |= e.is_transport();
-                        failed = Some(e.reason());
-                    }
-                    Ok(()) => {}
-                }
-            }
-            if !broken {
-                let mut rest = self.b.ipset_del_ctl(&dels);
-                if !full.is_empty() {
-                    rest.extend(self.b.ipset_add_ctl(&full));
-                }
-                for e in rest.into_iter().filter_map(Result::err) {
-                    failed = Some(e.reason());
-                }
-            }
+            let failed = self.write_static(&adds, &dels);
             if let Some(r) = failed {
                 pending.push(format!("entries:{set}:{r}"));
             } else if cut {
@@ -608,6 +583,38 @@ impl<B: Backend> Engine<B> {
                 self.static_checked.insert(set, now);
             }
         }
+    }
+
+    /// Applies one set's adds and deletes; the reason of the last failure, if any. Adds go first,
+    /// so a replaced entry stays covered until its replacement is in. In a full set they are
+    /// refused until the deletes free room, so those are retried after. A transport failure left
+    /// later adds unsent: nothing is deleted then, and the set stays pending for the next pass.
+    fn write_static(&self, adds: &[SetOp], dels: &[SetOp]) -> Option<String> {
+        let mut failed = None;
+        let mut broken = false;
+        let mut full = Vec::new();
+        for (op, r) in adds.iter().zip(self.b.ipset_add_ctl(adds)) {
+            match r {
+                Err(e) if e.is_set_full() && !dels.is_empty() => full.push(*op),
+                Err(e) => {
+                    broken |= e.is_transport();
+                    failed = Some(e.reason());
+                }
+                Ok(()) => {}
+            }
+        }
+        if broken {
+            return failed;
+        }
+        let mut rest = self.b.ipset_del_ctl(dels);
+        if !full.is_empty() {
+            rest.extend(self.b.ipset_add_ctl(&full));
+        }
+        rest.into_iter()
+            .filter_map(Result::err)
+            .next_back()
+            .map(|e| e.reason())
+            .or(failed)
     }
 
     fn check_nat(&mut self, now: Duration, force: bool, pending: &mut Vec<String>) {
