@@ -516,6 +516,15 @@ impl Shadow {
         }
     }
 
+    /// `k`'s allow is back to the write a grant made on its own staged (`mark`, finished): it
+    /// stands again, as [`Self::finish_standalone`] left it. Only for a key the map holds.
+    pub fn restore_standalone(&mut self, k: &FwKey, mark: u64) {
+        if self.map.contains_key(k) {
+            self.allow_marks.insert(*k, mark);
+            self.standalone.insert(*k, mark);
+        }
+    }
+
     /// The mark of the grant made on its own whose write `k`'s allow still is, or that a stage
     /// in progress sits on top of ([`Self::finish_standalone`]).
     pub fn standalone_mark(&self, k: &FwKey) -> Option<u64> {

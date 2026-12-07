@@ -328,6 +328,9 @@ struct Op {
     /// counted from before it waited. An answer's has none: the client holds the answer from the
     /// `ensure`'s ack, so its timeout counts from when it goes out.
     until: u64,
+    /// A grant's precise deadline ([`FwClient::mono_ms`]; 0: none): the allow's own end, to the
+    /// millisecond, which [`FwClient::rebase`] rounds down from rather than from `until`.
+    deadline_ms: u64,
 }
 
 /// What an answer's `ensure` records once acked.
@@ -882,23 +885,35 @@ fn predecessor_allow(
     confirmed: Option<u64>,
     claims: &HashMap<(FwKey, u64), u64>,
     now: u64,
-) -> (Option<(u64, u64)>, Option<u64>) {
-    let mut remark = None;
+) -> (Option<(u64, u64)>, Back) {
+    let mut back = Back::Committed;
     let restore = run
         .pred
         .and_then(|e| e.allow_owner.map(|o| (o, e.allow_exp)))
         .filter(|&(o, _)| confirmed.is_none_or(|c| c == o))
         .and_then(|(o, exp)| match run.pred_mark {
             Some(m) if sh.stage_active(m) => {
-                remark = Some(m);
+                back = Back::Staged(m);
                 Some((exp, o))
             }
             // A grant made on its own that stands: as it was, while it lasts.
-            Some(m) if sh.standalone_mark(&run.key) == Some(m) => Some((exp, o)),
+            Some(m) if sh.standalone_mark(&run.key) == Some(m) => {
+                back = Back::Standing(m);
+                Some((exp, o))
+            }
             _ => claims.get(&(run.key, o)).map(|&end| (end, o)),
         })
         .filter(|&(exp, _)| exp > now);
-    (restore, remark)
+    (restore, back)
+}
+
+/// What a key [`FwClient::put_back`] gives back its predecessor's allow is back to: a staged write
+/// still in progress, a grant made on its own that stands (each with its mark), or the allows as
+/// committed.
+enum Back {
+    Staged(u64),
+    Standing(u64),
+    Committed,
 }
 
 /// What a test runs after the seed reads the table for a dumped key.
@@ -1402,6 +1417,7 @@ impl FwClient {
             tag: 0,
             epoch: 0,
             until: 0,
+            deadline_ms: 0,
         }
     }
 
@@ -2276,6 +2292,39 @@ impl FwClient {
         ip: IpAddr,
         secs: u64,
     ) -> Result<Granted, String> {
+        self.grant_staged_at(owner_text, addrs, ip, secs, 0).await
+    }
+
+    /// [`Self::grant_staged`] for an allow `left` from its end, to the millisecond: its `ensure`s
+    /// go out with the whole seconds left to that end when they do ([`Self::rebase`]), not with a
+    /// lifetime rounded down before they waited. Less than a second left is refused.
+    pub async fn grant_staged_for(
+        &self,
+        owner_text: &str,
+        addrs: &[IpAddr],
+        ip: IpAddr,
+        left: Duration,
+    ) -> Result<Granted, String> {
+        let deadline_ms = self
+            .mono_ms()
+            .saturating_add(picket_api::duration::as_millis_u64(left));
+        if left.as_secs() < 1 {
+            return Err("its end came before the firewall could take it".into());
+        }
+        self.grant_staged_at(owner_text, addrs, ip, left.as_secs(), deadline_ms)
+            .await
+    }
+
+    /// [`Self::grant_staged`], its `ensure`s with the precise deadline `deadline_ms` (0: none, the
+    /// whole seconds from now).
+    async fn grant_staged_at(
+        &self,
+        owner_text: &str,
+        addrs: &[IpAddr],
+        ip: IpAddr,
+        secs: u64,
+        deadline_ms: u64,
+    ) -> Result<Granted, String> {
         if !self.needed() {
             return Err("the firewall isn't in use".into());
         }
@@ -2350,6 +2399,7 @@ impl FwClient {
                     let own = old
                         .filter(|e| e.allow_owner == Some(owner))
                         .map_or(0, |e| e.allow_exp);
+                    let asked = allow_exp;
                     let allow_exp = allow_exp.max(own);
                     let t = timeout_s(cur.max(allow_exp).saturating_sub(now));
                     let old_mark = sh.allow_mark(k);
@@ -2358,6 +2408,11 @@ impl FwClient {
                     let (tx, rx) = oneshot::channel();
                     let mut op = Self::op(OpKind::Ensure, *k, t, Some(tx));
                     op.until = cur.max(allow_exp);
+                    // Where this grant's allow is what sets the timeout (not the device's own longer
+                    // allow, nor a longer DNS grant), its precise end is the deadline.
+                    if allow_exp == asked && asked >= cur {
+                        op.deadline_ms = deadline_ms;
+                    }
                     out.push(&mut sh, op);
                     rxs.push(rx);
                     Staged { old, old_mark, mark }
@@ -2503,18 +2558,25 @@ impl FwClient {
         let confirmed = self.confirmed_owner(&k);
         let dns = departed_dns_cleared(cur, confirmed);
         let ended = cur.is_none_or(|e| e.allow_owner.is_none());
-        let (allow, remark) = if ended || (ours && !released_only) {
+        let (allow, back) = if ended || (ours && !released_only) {
             predecessor_allow(sh, run, confirmed, claims, now)
         } else {
-            (cur.and_then(|e| e.allow_owner.map(|o| (e.allow_exp, o))), None)
+            (
+                cur.and_then(|e| e.allow_owner.map(|o| (e.allow_exp, o))),
+                Back::Committed,
+            )
         };
-        if !self.write_back(sh, out, k, dns, allow, now) {
+        if !self.write_back(sh, out, k, dns, allow, now) || allow.is_none() {
             return;
         }
-        // Back to an earlier staged write of the change: its own undo or finish knows it by its
-        // mark.
-        if let Some(m) = remark.filter(|_| allow.is_some()) {
-            sh.remark(&k, m);
+        match back {
+            // Back to an earlier staged write of the change: its own undo or finish knows it by
+            // its mark.
+            Back::Staged(m) => sh.remark(&k, m),
+            // Back to a grant made on its own that stands: it stands again, so a later undo puts
+            // it back too.
+            Back::Standing(m) => sh.restore_standalone(&k, m),
+            Back::Committed => {}
         }
     }
 
@@ -2887,6 +2949,29 @@ impl FwClient {
     /// `delete` once it has passed (edge-firewall.md §3).
     pub fn revoke_allow(&self, device: &str, keys: &[FwKey]) {
         self.write_allow(keys, None, Some(device), false);
+    }
+
+    /// Settles `device`'s IP allow on `k` in one step under the shadow lock: with `left` (the whole
+    /// seconds left of the latest committed allow of the device covering the key, read when
+    /// called), re-timed to that where the address is still the device's or no device's the
+    /// table confirms (a dispute is no proof of a move), with the DNS permission there of a device
+    /// the address left dropped ([`Self::clear_departed_dns`]); released otherwise
+    /// ([`Self::release_allow`]): no committed allow covers the key, less than a second of it is
+    /// left, or the address is another device's now.
+    pub fn settle_allow_key(&self, device: &str, k: FwKey, left: Option<&dyn Fn() -> Option<u64>>) {
+        let mut out = Outbox::new(self);
+        {
+            let mut sh = self.shadow();
+            let keeps = k.src.is_none_or(|ip| self.device_keeps(device, &ip));
+            match left.filter(|_| keeps).and_then(|left| left()) {
+                Some(secs) => {
+                    self.write_allow_in(&mut sh, &mut out, &[k], Some(secs), Some(device), true);
+                    self.settle_departed_in(&mut sh, &mut out, device, &[k], false);
+                }
+                None => self.settle_departed_in(&mut sh, &mut out, device, &[k], true),
+            }
+        }
+        out.finish();
     }
 
     /// Ends `device`'s IP allow on `keys` ([`Self::revoke_allow`]), and, apart from the allow,
@@ -4262,14 +4347,19 @@ impl FwClient {
 
     /// The `ensure`s of a batch about to go out, each with the whole seconds left to its deadline
     /// ([`Op::until`]) on the clock read last, and those with less than a second left failed (see
-    /// [`Self::run_fast`]). A deadline `until` (in [`Self::now_s`] seconds) lasts to the end of the
+    /// [`Self::run_fast`]; a key the map no longer holds live then loses its kernel entry,
+    /// [`Self::clear_expired`]). A deadline `until` (in [`Self::now_s`] seconds) lasts to the end of the
     /// second before it: an `ensure` sent in the second its timeout was worked out goes with that
     /// timeout, one sent seconds later with as many less.
     fn rebase(&self, mut batch: Vec<Op>) -> Vec<Op> {
         loop {
             let now = self.mono_ms();
             let left = |op: &Op| {
-                (op.until > 0).then(|| op.until.saturating_mul(1000).saturating_sub(now + 1) / 1000)
+                if op.deadline_ms > 0 {
+                    Some(op.deadline_ms.saturating_sub(now) / 1000)
+                } else {
+                    (op.until > 0).then(|| op.until.saturating_mul(1000).saturating_sub(now + 1) / 1000)
+                }
             };
             let (expired, mut sent): (Vec<Op>, Vec<Op>) =
                 batch.into_iter().partition(|op| left(op).is_some_and(|t| t < 1));
@@ -4282,10 +4372,26 @@ impl FwClient {
                 return sent;
             }
             for op in expired {
+                let k = op.key;
                 self.complete(op, &OpResult::Failed("expired before it was sent".into()));
+                self.clear_expired(k);
             }
             batch = sent;
         }
+    }
+
+    /// After an `ensure` for `k` expired in the queue ([`Self::rebase`]): where the map holds no
+    /// live entry for the key any more, the kernel mustn't keep what it had (the `ensure` may have
+    /// been the one to narrow it), so a `delete` follows. Where the map holds it live, a later
+    /// change made it so and queued its own `ensure`, which sets the kernel's entry after this.
+    fn clear_expired(&self, k: FwKey) {
+        let now = self.now_s();
+        if self.shadow().live(&k, now).is_some() {
+            return;
+        }
+        let mut out = Outbox::new(self);
+        out.delete(k);
+        out.finish();
     }
 
     /// Prunes the shadow map and keeps `helper_unreachable` current.
@@ -7755,7 +7861,7 @@ mod tests {
         other.target = ks[3].dst.to_string();
         other.addresses = vec![xs[3].to_string()];
         let keys = [ks[0], ks[1], ks[3]];
-        crate::bypass::settle_allow_keys(&c, &a_text, &keys, &[other], Timestamp::now());
+        crate::bypass::settle_allow_keys(&c, &a_text, &keys, &[other], &Timestamp::now);
         // Where the address left: neither the allow nor a's DNS permission stays.
         assert!(c.live_exp(&ks[0]).is_none(), "{:?}", c.shadow().get(&ks[0]));
         assert!(
@@ -7784,7 +7890,7 @@ mod tests {
             ]);
         }
         assert!(c.owner_mac(&xs[2]).is_some_and(|o| is_disputed(&o)));
-        crate::bypass::settle_allow_keys(&c, &a_text, &ks[2..3], &[], Timestamp::now());
+        crate::bypass::settle_allow_keys(&c, &a_text, &ks[2..3], &[], &Timestamp::now);
         assert!(!c.holds_allow(&a_text, &ks[2]));
         assert_eq!(
             dns_of(&ks[2]),
@@ -8343,8 +8449,140 @@ mod tests {
         );
     }
 
+    /// A grant's `ensure`s go out with the whole seconds left to the allow's precise end when they
+    /// are sent (#134), not with a lifetime rounded down before they waited: with 1.1 s left and
+    /// 200 ms spent behind a slow batch, less than a second is left and it isn't sent (the grant
+    /// fails); with 1.9 s left and the same wait, it goes out with one second.
+    #[tokio::test]
+    async fn a_queued_grant_goes_out_with_what_is_left_of_its_allow() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let (dev, other) = ("02:00:00:00:00:0a", "02:00:00:00:00:0b");
+        let key = |i: u8| pkey(&format!("192.168.1.16{i}"), &format!("100.101.0.{i}"));
+        let ensures = |k: &FwKey| -> Vec<u32> {
+            ops_on(&f, k)
+                .into_iter()
+                .filter(|(e, _)| *e)
+                .map(|(_, t)| t)
+                .collect()
+        };
+        for (i, left_ms, sent) in [(1u8, 1100u64, None), (2, 1900, Some(1u32))] {
+            let (first, k) = (key(i), key(i + 4));
+            let pause = Arc::new(Notify::new());
+            f.st().pause_ensure = Some(Arc::clone(&pause));
+            let (xs, ks) = ([first.src.unwrap()], [k.src.unwrap()]);
+            let (r1, r2) = tokio::join!(c.grant_allow(other, &xs, first.dst, 600), async {
+                assert!(until(Duration::from_secs(5), || !ops_on(&f, &first).is_empty()).await);
+                let (r, ()) = tokio::join!(
+                    c.grant_staged_for(dev, &ks, k.dst, Duration::from_millis(left_ms)),
+                    async {
+                        assert!(until(Duration::from_secs(5), || c.shadow().allow_mark(&k).is_some()).await);
+                        c.skew_ms.fetch_add(200, Relaxed);
+                        pause.notify_one();
+                    }
+                );
+                r
+            });
+            r1.unwrap();
+            match sent {
+                None => {
+                    assert!(r2.is_err(), "less than a second left by then: refused");
+                    assert!(ensures(&k).is_empty(), "never sent: {:?}", ops_on(&f, &k));
+                }
+                Some(t) => {
+                    c.finish_grants(&[r2.unwrap()]);
+                    assert_eq!(ensures(&k), [t]);
+                }
+            }
+        }
+    }
+
+    /// A settlement decides each key in one step under the shadow lock, reading the address's
+    /// owner and the seconds left there (#134): a key whose address the table names another device
+    /// now is released, one whose address is the device's again is re-timed to what is left of
+    /// its committed allow, and one with less than a second left is released.
+    #[tokio::test]
+    async fn a_settlement_reads_owner_and_clock_when_it_writes() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let (a, b) = ([0x02, 0, 0, 0, 0, 0x0a], [0x02, 0, 0, 0, 0, 0x0b]);
+        let a_text = crate::neighbours::format_mac(&a);
+        let k = pkey("192.168.1.150", "100.100.100.240");
+        let x = k.src.unwrap();
+        let left = |k: &FwKey| c.shadow().get(k).map(|e| e.allow_exp.saturating_sub(c.now_s()));
+        c.neighbours.replace(&[(x, a)]);
+        c.grant_allow(&a_text, &[x], k.dst, 600).await.unwrap();
+        c.neighbours.replace(&[(x, b)]);
+        c.settle_allow_key(&a_text, k, Some(&|| Some(300)));
+        assert!(!c.holds_allow(&a_text, &k), "moved: released");
+        c.neighbours.replace(&[(x, a)]);
+        c.grant_allow(&a_text, &[x], k.dst, 600).await.unwrap();
+        c.settle_allow_key(&a_text, k, Some(&|| Some(300)));
+        assert!(c.holds_allow(&a_text, &k));
+        assert!(
+            left(&k).is_some_and(|s| (299..=300).contains(&s)),
+            "{:?}",
+            left(&k)
+        );
+        c.settle_allow_key(&a_text, k, Some(&|| None));
+        assert!(!c.holds_allow(&a_text, &k), "less than a second left: released");
+    }
+
+    /// An `ensure` that would narrow an installed entry and expires in the queue isn't sent; the
+    /// map no longer holds the key live, so a `delete` takes the kernel's entry off (#134): the
+    /// longer timeout installed before doesn't stay. A key the map holds live again by then (a
+    /// later extension, with its own `ensure` queued after) is left to that `ensure`.
+    #[tokio::test]
+    async fn a_narrowing_that_expires_in_the_queue_deletes_the_entry() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let (dev, other) = ("02:00:00:00:00:0a", "02:00:00:00:00:0b");
+        let key = |i: u8| pkey(&format!("192.168.1.14{i}"), &format!("100.100.100.23{i}"));
+        let (k, again, first) = (key(1), key(2), key(3));
+        for x in [k, again] {
+            c.grant_allow(dev, &[x.src.unwrap()], x.dst, 600).await.unwrap();
+        }
+        let (k_sent, again_sent) = (ops_on(&f, &k).len(), ops_on(&f, &again).len());
+        let pause = Arc::new(Notify::new());
+        f.st().pause_ensure = Some(Arc::clone(&pause));
+        let xs = [first.src.unwrap()];
+        let (r, ()) = tokio::join!(c.grant_allow(other, &xs, first.dst, 600), async {
+            assert!(until(Duration::from_secs(5), || !ops_on(&f, &first).is_empty()).await);
+            // Both narrowed to 4 s behind the held batch; 10 s on, `again` is extended again.
+            c.retime_allow(dev, &[k, again], 4);
+            c.skew_ms.fetch_add(10_000, Relaxed);
+            c.retime_allow(dev, &[again], 600);
+            pause.notify_one();
+        });
+        r.unwrap();
+        assert!(
+            until(Duration::from_secs(5), || ops_on(&f, &k)
+                .last()
+                .is_some_and(|(e, _)| !e))
+            .await,
+            "{:?}",
+            ops_on(&f, &k)
+        );
+        assert_eq!(
+            ops_on(&f, &k)[k_sent..],
+            [(false, 1)],
+            "the narrowing never went out"
+        );
+        assert!(until(Duration::from_secs(5), || ops_on(&f, &again).len() > again_sent).await);
+        let sent = ops_on(&f, &again)[again_sent..].to_vec();
+        assert!(
+            sent.iter().all(|&(e, t)| e && t > 500),
+            "left to the extension: {sent:?}"
+        );
+        assert!(c.live_exp(&again).is_some());
+    }
+
     /// A grant made on its own that stands is put back when a later grant on its key fails (#134:
-    /// a grant is all or nothing), while it lasts, though no allow as committed covers it.
+    /// a grant is all or nothing), while it lasts, though no allow as committed covers it, and it
+    /// stands again after: a second failed grant puts it back too.
     #[tokio::test]
     async fn a_failed_grant_puts_back_a_standing_grant_made_on_its_own() {
         let f = fake(Duration::ZERO);
@@ -8369,6 +8607,17 @@ mod tests {
             (before.allow_owner, before.allow_exp)
         );
         assert!(c.live_exp(&k2).is_none());
+        // Put back, it still stands: a second failed grant puts it back again.
+        assert!(
+            c.grant_allow(a, &[k1.src.unwrap(), k2.src.unwrap()], k1.dst, 900)
+                .await
+                .is_err()
+        );
+        let e = c.shadow().get(&k1).copied().unwrap();
+        assert_eq!(
+            (e.allow_owner, e.allow_exp),
+            (before.allow_owner, before.allow_exp)
+        );
         // Written since by anything else: not a grant that stands any more.
         f.st().fail_src.clear();
         c.set_allow(&[k1], Some(300));

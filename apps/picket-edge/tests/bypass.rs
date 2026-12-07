@@ -2298,6 +2298,16 @@ async fn a_recheck_gives_a_shared_absent_key_the_latest_end() {
     .await;
     let edge = Arc::clone(&e.r.edge);
     assert!(wait_until(T, || edge.fw.state.load().connected).await);
+    // Startup's replay has run, with the store empty: it can't give a key the re-check is to.
+    assert!(
+        wait_until(T, || edge
+            .fw
+            .replays_done
+            .load(std::sync::atomic::Ordering::SeqCst)
+            >= 1)
+        .await,
+        "no startup replay"
+    );
     let a = [0x02, 0, 0, 0, 0, 0x0a];
     // The fixture's own address event, handled while the store is still empty: no re-check it
     // causes can grant a key before the one this test runs.
@@ -2733,6 +2743,7 @@ async fn a_rechecks_expansion_reckons_each_grant_when_it_is_made() {
     // The first allow's grants wait for their acks while the clock moves on.
     gate.held.store(0, Ordering::SeqCst);
     gate.hold.send_replace(true);
+    let before = handled();
     edge.neighbours.apply(&[Change::Upsert { ip: y, mac: a }]);
     assert!(wait_until(T, || gate.held.load(Ordering::SeqCst) > 0).await);
     assert!(
@@ -2756,6 +2767,11 @@ async fn a_rechecks_expansion_reckons_each_grant_when_it_is_made() {
     assert!(
         next.first().is_some_and(|t| (540..=570).contains(t)),
         "made 30 s on: {next:?}"
+    );
+    // Once the event's re-check is done with every allow, nothing went out for the third.
+    assert!(
+        wait_until(T, || handled() > before).await,
+        "the event's re-check ran"
     );
     assert!(gate.sent_for("203.0.113.93").is_empty(), "ended by then");
     // Written and settled: what is left of each allow 30 s on.

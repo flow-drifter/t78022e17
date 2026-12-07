@@ -481,51 +481,49 @@ fn secs_left(end: Timestamp, now: Timestamp) -> Option<u64> {
     u64::try_from((end - now).as_secs()).ok().filter(|&s| s >= 1)
 }
 
+/// The time from `now` to `end`, to the millisecond, or `None` when less than a second is left: a
+/// grant's precise lifetime, rounded down to whole seconds only when its `ensure` goes out
+/// ([`FwClient::grant_staged_for`]).
+fn left_of(end: Timestamp, now: Timestamp) -> Option<std::time::Duration> {
+    std::time::Duration::try_from(end - now)
+        .ok()
+        .filter(|d| d.as_secs() >= 1)
+}
+
 /// Sets `device`'s IP allow on each of `keys` (keys a committed change touched: a revoke, a
 /// shortening, a re-check) to what the allows that stand give it (`standing`: the store as
-/// committed): the latest end among `device`'s IP allows that cover the key, reckoned on
-/// `now` (the caller's clock read just before, not when the change was decided: grants, acks and
-/// a store write can come between); none (released, [`FwClient::release_allow`]) where none does
-/// or less than a second of it is left, or where the key's address isn't the device's any more.
-/// Two allows of one device for one IP share its keys (a store can hold both): ending or
-/// shortening one leaves the other's end. A change that fails puts back what its grants staged
-/// instead ([`undo_grants`]).
+/// committed): the latest end among `device`'s IP allows that cover the key; none (released,
+/// [`FwClient::release_allow`]) where none does. Each key is settled in one step under the shadow
+/// lock ([`FwClient::settle_allow_key`]): its seconds left are read off `now` there, not before
+/// the step waits for the lock (less than a second left releases it), and whether its address is
+/// still the device's is read there too, so a key isn't released for a move its address has come
+/// back from by then. Two allows of one device for one IP share its keys (a store can hold both):
+/// ending or shortening one leaves the other's end. A change that fails puts back what its grants
+/// staged instead ([`undo_grants`]).
 pub(crate) fn settle_allow_keys(
     fw: &FwClient,
     device: &str,
     keys: &[FwKey],
     standing: &[StoredAllow],
-    now: Timestamp,
+    now: &dyn Fn() -> Timestamp,
 ) {
     let covers: Vec<(Timestamp, Vec<FwKey>)> = standing
         .iter()
-        .filter(|a| a.device == device && a.kind == AllowKind::Ip && a.expires_at > now)
+        .filter(|a| a.device == device && a.kind == AllowKind::Ip)
         .map(|a| (a.expires_at, allow_keys(a)))
         .collect();
     let mut seen: std::collections::HashSet<FwKey> = std::collections::HashSet::new();
-    let mut gone: Vec<FwKey> = Vec::new();
-    let mut kept: Vec<FwKey> = Vec::new();
     for k in keys.iter().filter(|k| seen.insert(**k)) {
-        let held = k.src.is_none_or(|ip| fw.device_keeps(device, &ip));
         let end = covers
             .iter()
-            .filter(|(_, ks)| held && ks.contains(k))
+            .filter(|(_, ks)| ks.contains(k))
             .map(|(end, _)| *end)
             .max();
-        // An entry for less than a second would outlive the allow: it ends ([`secs_left`]).
-        match end.and_then(|end| secs_left(end, now)) {
-            Some(secs) => {
-                fw.retime_allow(device, std::slice::from_ref(k), secs);
-                kept.push(*k);
-            }
-            None => gone.push(*k),
+        match end {
+            Some(end) => fw.settle_allow_key(device, *k, Some(&|| secs_left(end, now()))),
+            None => fw.settle_allow_key(device, *k, None),
         }
     }
-    // As a failed grant's undo does: where the table confirms another device holds a key's
-    // address, the DNS permission there of a device it left goes too ([`FwClient::release_allow`],
-    // [`FwClient::clear_departed_dns`]).
-    fw.release_allow(device, &gone);
-    fw.clear_departed_dns(device, &kept);
 }
 
 /// The firewall keys of a stored IP allow: a pair per device address it lists (its source
@@ -1244,8 +1242,8 @@ impl Bypass {
             addrs,
         } in grants
         {
-            let result = match secs_left(a.expires_at, self.now()) {
-                Some(secs) => edge.fw.grant_staged(&text, &addrs, ip, secs).await,
+            let result = match left_of(a.expires_at, self.now()) {
+                Some(left) => edge.fw.grant_staged_for(&text, &addrs, ip, left).await,
                 None => Err("its end came before the firewall could take it".to_owned()),
             };
             match result {
@@ -1333,7 +1331,7 @@ impl Bypass {
             .flat_map(allow_keys)
             .chain(granted.iter().flat_map(|g| g.keys().iter().copied()))
             .collect();
-        settle_allow_keys(&edge.fw, &text, &touched, &edge.allows.list(), self.now());
+        settle_allow_keys(&edge.fw, &text, &touched, &edge.allows.list(), &|| self.now());
         edge.fw.finish_grants(&granted);
         self.rate_add(&text, counted);
         let now = self.now();
@@ -1369,7 +1367,7 @@ impl Bypass {
                 .filter(|a| a.kind == AllowKind::Ip)
                 .flat_map(|a| allow_keys(a).into_iter().map(|k| (a.device.clone(), k)))
                 .collect();
-            settle_each(&fw, &touched, &allows.list(), wall_now(skew_s));
+            settle_each(&fw, &touched, &allows.list(), &|| wall_now(skew_s));
             Ok(ended)
         })
         .await?
@@ -1702,8 +1700,8 @@ impl Bypass {
         // and none is made for an allow that has ended meanwhile.
         let (device, expires_at) = (n.device.as_str(), n.expires_at);
         let results = futures_util::future::join_all(added.iter().map(|&x| async move {
-            let grant = match secs_left(expires_at, self.now()) {
-                Some(secs) => edge.fw.grant_staged(device, &[x], ip, secs).await,
+            let grant = match left_of(expires_at, self.now()) {
+                Some(left) => edge.fw.grant_staged_for(device, &[x], ip, left).await,
                 None => Err("its end came before the firewall could take it".to_owned()),
             };
             (x, grant)
@@ -1800,7 +1798,7 @@ impl Bypass {
             .flat_map(|a| allow_keys(a).into_iter().map(|k| (a.device.clone(), k)))
             .chain(granted.iter().cloned())
             .collect();
-        settle_each(&edge.fw, &touched, &edge.allows.list(), self.now());
+        settle_each(&edge.fw, &touched, &edge.allows.list(), &|| self.now());
         edge.fw.finish_grants(&stagings);
     }
 
@@ -1981,7 +1979,12 @@ fn allow_limits(
 }
 
 /// [`settle_allow_keys`] for keys of several devices, each with its device.
-fn settle_each(fw: &FwClient, keys: &[(String, FwKey)], standing: &[StoredAllow], now: Timestamp) {
+fn settle_each(
+    fw: &FwClient,
+    keys: &[(String, FwKey)],
+    standing: &[StoredAllow],
+    now: &dyn Fn() -> Timestamp,
+) {
     let mut by_device: HashMap<&str, Vec<FwKey>> = HashMap::new();
     for (device, k) in keys {
         by_device.entry(device.as_str()).or_default().push(*k);
