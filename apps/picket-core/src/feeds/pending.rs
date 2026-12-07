@@ -21,8 +21,10 @@
 //!   feed keeps what it had and its `feed_held` alert is resolved. It takes the feed for the
 //!   write, so while a run of the feed is in progress or queued it is `409 busy`. Once a
 //!   discard has committed, a retry answers the row it saved, even then (a read: it neither
-//!   waits for nor takes the feed); a request overlapping one not yet committed is still
-//!   `409 busy`.
+//!   waits for nor takes the feed), for as long as that discard stands: a later judgement of
+//!   the run (an `update_gates` edit re-gating it) or the feed's deletion ends it, and a run
+//!   held again by a re-gate is discarded again like any. A request overlapping a discard not
+//!   yet committed, or one whose lookup fails, is still `409 busy`.
 //!
 //! Every end of a wait is recorded on the run's row ([`Resolution`]), and a waiting run that is
 //! applied moves to a new id with `source_run` naming the old one, which `GET
@@ -400,15 +402,24 @@ pub async fn accept(s: &SharedState, feed: &str, run: i64, blob: String) -> ApiR
     })
 }
 
-/// The feed's run `run` when a committed discard ended its wait: what a retried discard answers
-/// while the feed is busy. A read, so a run of the feed in progress doesn't hold it up. Only the
-/// row of this feed with this id is read, and only its resolution is decoded before it is known
-/// to be discarded: another feed's run, or one not discarded (whatever else its row holds),
-/// leaves the answer `409 busy`.
-async fn discarded(s: &SharedState, feed: &str, run: i64) -> ApiResult<Option<RunRow>> {
+/// True while a committed discard of the run stands: the run is rejected and its resolution is
+/// the discard. A later judgement of the run (an `update_gates` edit re-gating it) replaces that
+/// resolution, holds the run again or moves it to a new id; then it no longer does.
+fn discard_stands(r: &RunRow) -> bool {
+    r.status == Some(RunStatus::Rejected) && r.resolution.as_ref().is_some_and(|x| x.how == "discarded")
+}
+
+/// The feed's run `run` while a committed discard of it stands ([`discard_stands`]): what a
+/// retried discard answers while the feed is busy. A read, so a run of the feed in progress
+/// doesn't hold it up. Only a row of this feed's current life is read (none of a deleted feed
+/// with its id whose purge waits: its runs are older than the purge's), only a rejected one,
+/// and only its resolution is decoded before it is known to be the discard: any other row,
+/// whatever else it holds, leaves the answer `409 busy`.
+async fn discarded(s: &SharedState, feed: &str, run: i64) -> anyhow::Result<Option<RunRow>> {
     let f = feed.to_string();
     let sql = format!(
-        "SELECT {} FROM feed_runs WHERE id = ?1 AND feed_id = ?2",
+        "SELECT {} FROM feed_runs WHERE id = ?1 AND feed_id = ?2 AND status = 'rejected'
+           AND id > coalesce((SELECT p.run_id FROM feed_purges p WHERE p.feed_id = ?2), 0)",
         store::RUN_COLUMNS
     );
     let row =
@@ -435,11 +446,15 @@ pub async fn discard(s: &SharedState, feed: &str, run: i64) -> ApiResult<RunRow>
     // The feed is taken for the write, so no run of it (an accept, a confirmation) judges the
     // update while it is discarded.
     if !s.feeds.try_take(feed) {
-        // A retried discard writes nothing: once a discard committed, it answers the row that
-        // discard saved even while a run holds the feed (#115), as it does below when the feed
-        // is free. Before that commit, an overlapping request is busy.
-        if let Some(row) = discarded(s, feed, run).await? {
-            return Ok(row);
+        // A retried discard writes nothing: while a committed discard stands, it answers the
+        // row that discard saved even while a run holds the feed (#115), as it does below when
+        // the feed is free. Before that commit, an overlapping request is busy; so is one whose
+        // lookup fails, which says nothing about the discard.
+        match discarded(s, feed, run).await {
+            Ok(Some(row)) => return Ok(row),
+            Ok(None) => {}
+            Err(e) => tracing::warn!(feed, run, error = %format!("{e:#}"),
+                "cannot read the run a discard names while its feed is busy; answering busy"),
         }
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -462,7 +477,7 @@ pub async fn discard(s: &SharedState, feed: &str, run: i64) -> ApiResult<RunRow>
                     None => ApiError::not_found("no such run"),
                 }));
             };
-            if row.resolution.as_ref().is_some_and(|r| r.how == "discarded") {
+            if discard_stands(&row) {
                 // A retried discard: the row as it is.
                 return Ok(Ok((row, None)));
             }

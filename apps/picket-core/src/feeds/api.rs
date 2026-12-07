@@ -1329,11 +1329,14 @@ pub fn routes() -> Routes {
             Op::post(
                 "/feeds/{id}/runs/{run}/discard",
                 "discardFeedRun",
-                "Discard the held or rejected update. The feed keeps its current content and resolves feed_held. Once the discard commits, a retry returns the saved run even while the feed is busy. An overlapping request before commit can return 409 busy. A newer download can return superseded, and a run that is no longer waiting can return not_waiting.",
+                "Discard the held or rejected update. The feed keeps its current content and resolves feed_held. Once the discard commits, a retry returns the saved run even while the feed is busy, for as long as that discard stands: a later re-judgement of the run (an update_gates edit) or the feed's deletion ends it. An overlapping request before commit, or one whose saved run can't be confirmed, can return 409 busy. A newer download can return superseded, and a run that is no longer waiting can return not_waiting.",
                 "feeds",
             )
             .ok::<RunRow>()
-            .err("409", "busy before the discard commits, superseded or not_waiting"),
+            .err(
+                "409",
+                "busy (before the discard commits, once it no longer stands, or when it can't be confirmed), superseded or not_waiting",
+            ),
             discard_run,
         )
         .route(

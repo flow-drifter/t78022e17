@@ -802,6 +802,126 @@ async fn an_overlapping_discard_before_the_commit_is_busy() {
     assert_eq!(changes.iter().filter(|c| *c == "resolved").count(), 1, "{changes:?}");
 }
 
+/// #115: a busy discard answers only a discard of the feed's current life. A feed deleted after
+/// its update was discarded and created again with its id before the deleted feed's purge
+/// commits (the heavy lane held, so the purge waits and keeps the id busy) still has that run
+/// under its id; a discard naming it is `409 busy`, never the deleted feed's discard.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_discard_never_answers_a_deleted_feeds_run() {
+    let (srv, h) = held_list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    let id = held_update(&c, &h, "rd").await;
+    let path = format!("/feeds/rd/runs/{id}/discard");
+    let (st, first) = post(&c, &path, Value::Null).await;
+    assert_eq!((st, first["resolution"]["how"].as_str()), (StatusCode::OK, Some("discarded")), "{first}");
+    feed_free(&c, "rd").await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let g = gate.clone();
+    c.state
+        .scheduler
+        .heavy
+        .submit_fn("test", "block", picket_core::scheduler::Priority::P0, move || async move {
+            g.notified().await;
+            Ok(())
+        });
+    wait_until("the heavy lane held", || async {
+        c.state.scheduler.heavy.stats().running.as_deref() == Some("test:block")
+    })
+    .await;
+    for p in ["/feeds/rd", "/feed-providers/rd"] {
+        let r = ui(&c, Method::DELETE, p).json(&json!({})).send().await.unwrap();
+        assert!(r.status().is_success(), "{p}: {}", r.text().await.unwrap());
+    }
+    create_feed(&c, json!({"id": "rd", "name": "Again", "provider": "manual", "format": "plain"})).await;
+    wait_until("the purge to keep the id busy", || async { c.state.feeds.is_busy("rd") }).await;
+    let (old, purges): (i64, i64) = c
+        .state
+        .db
+        .read(move |db| {
+            Ok::<_, anyhow::Error>((
+                db.query_row("SELECT count(*) FROM feed_runs WHERE id = ?1 AND feed_id = 'rd'", [id], |r| r.get(0))?,
+                db.query_row("SELECT count(*) FROM feed_purges WHERE feed_id = 'rd'", [], |r| r.get(0))?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!((old, purges), (1, 1), "the deleted feed's run is still under its id, its purge waiting");
+    let (st, e) = post(&c, &path, Value::Null).await;
+    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("busy")), "{e}");
+    gate.notify_one();
+}
+
+/// #115: a busy retry answers a discard only while it stands. An `update_gates` edit re-gates
+/// the discarded update as before (judged under the new gates, it is held again), so a retry
+/// while the feed is busy is `409 busy` rather than the earlier discard, and a discard once the
+/// feed is free discards it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_retry_answers_a_discard_only_while_it_stands() {
+    let (srv, h) = held_list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    let id = held_update(&c, &h, "rd").await;
+    let path = format!("/feeds/rd/runs/{id}/discard");
+    let (st, first) = post(&c, &path, Value::Null).await;
+    assert_eq!(
+        (st, first["status"].as_str(), first["resolution"]["how"].as_str()),
+        (StatusCode::OK, Some("rejected"), Some("discarded")),
+        "{first}"
+    );
+    feed_free(&c, "rd").await;
+    update_feed(
+        &c,
+        "rd",
+        json!({"name": "Held", "provider": "http", "provider_config": {"url": format!("https://{HOST}/rd.txt")},
+               "format": "plain", "update_gates": {"max_change_ratio": 0.2, "min_change_allowance": 5, "reject_drop_ratio": null}}),
+    )
+    .await;
+    let run_path = format!("/feeds/rd/runs/{id}");
+    wait_until("the re-gate to hold the update again", || async {
+        get_json(&c, &run_path).await["run"]["status"] == "held"
+    })
+    .await;
+    let release = hold_check(&c, &h, "rd").await;
+    let (st, e) = post(&c, &path, Value::Null).await;
+    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("busy")), "{e}");
+    release_check(&c, &h, release, "rd").await;
+    let (st, again) = post(&c, &path, Value::Null).await;
+    assert_eq!(
+        (st, again["status"].as_str(), again["gate"].as_str(), again["resolution"]["how"].as_str()),
+        (StatusCode::OK, Some("rejected"), Some("discarded"), Some("discarded")),
+        "discarded again: {again}"
+    );
+}
+
+/// #115: a busy discard whose lookup fails is `409 busy`, as without the lookup, never a 500:
+/// here the core database's runs table can't be read (renamed away for the request) while a
+/// check holds the feed. Once it reads again, the discard works as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_discard_whose_lookup_fails_is_busy() {
+    let (srv, h) = held_list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    let id = held_update(&c, &h, "rd").await;
+    let path = format!("/feeds/rd/runs/{id}/discard");
+    let rename = |from: &'static str, to: &'static str| {
+        let db = c.state.db.clone();
+        async move {
+            db.write(move |db| {
+                db.execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        }
+    };
+    let release = hold_check(&c, &h, "rd").await;
+    rename("feed_runs", "feed_runs_away").await;
+    let (st, e) = post(&c, &path, Value::Null).await;
+    rename("feed_runs_away", "feed_runs").await;
+    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("busy")), "{e}");
+    release_check(&c, &h, release, "rd").await;
+    let (st, row) = post(&c, &path, Value::Null).await;
+    assert_eq!((st, row["resolution"]["how"].as_str()), (StatusCode::OK, Some("discarded")), "{row}");
+}
+
 /// #126: a rejected update is not accepted by hand.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rejected_update_is_not_overridable() {
