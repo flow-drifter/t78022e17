@@ -1548,7 +1548,7 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
       const noticeText = await screen.findByText(/Confirming job queues with recovered core/i, undefined, T);
       const banner = noticeText.closest<HTMLElement>('[data-slot="jobs-confirming"]');
       expect(banner).not.toBeNull();
-      expect(banner).toHaveAttribute("role", "status");
+      expect(banner?.tagName).toBe("OUTPUT");
 
       // Clicking Retry fences off the stalled GET and starts a fresh confirming GET.
       jobsReply = view("epoch-new", 1, { heavy_completed: 0, heavy_running: "bundle_build:recovered" });

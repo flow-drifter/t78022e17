@@ -114,7 +114,13 @@ function JobsNow() {
   const recent = useJobReports(0, () => true);
   const v = (pick: (j: NonNullable<typeof q.data>) => number): DataValue => fromQuery(q, (j) => ok(pick(j)));
   const ended = recent.filter((r) => r.phase === "end").slice(-10).reverse();
-  const retryJobs = () => void (confirming ? retryJobsConfirmation(qc) : q.refetch());
+  const retryJobs = () => {
+    if (confirming) {
+      void retryJobsConfirmation(qc);
+    } else {
+      void q.refetch();
+    }
+  };
   return (
     <div className="space-y-3">
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5" role="group" aria-label="Job queues now">
@@ -125,12 +131,12 @@ function JobsNow() {
         <Figure label="Long jobs failed" value={<Value value={v((j) => j.heavy_failed)} format={formatCompact} />} hint="Since picket-core started." />
       </div>
       {confirming && !q.error ? (
-        <div role="status" data-slot="jobs-confirming" className="flex flex-wrap items-center gap-2 rounded-md border border-attention/50 bg-attention-surface px-3 py-2 text-body">
+        <output data-slot="jobs-confirming" className="flex flex-wrap items-center gap-2 rounded-md border border-attention/50 bg-attention-surface px-3 py-2 text-body">
           <span>Confirming job queues with recovered core; live updates are held until this read completes.</span>
           <Button size="sm" variant="outline" className="ml-auto" onClick={retryJobs}>
             Retry
           </Button>
-        </div>
+        </output>
       ) : null}
       {q.error ? <ErrorState error={q.error} onRetry={retryJobs} /> : null}
       {ended.length > 0 && (
