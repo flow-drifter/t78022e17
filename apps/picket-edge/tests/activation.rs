@@ -7678,10 +7678,13 @@ async fn reverted_attempt_emits_boundary_fields_and_clears_attempt_id() {
     assert!(q_post.get("attempt_id").is_none(), "{q_post}");
     // The follower, deferred while the journal was pending, may publish again once the revert
     // ends (a cold part loaded, say): the query is served by the revert's publication or a later
-    // one.
+    // one, none after what is live once it was logged.
+    let pub_now = case.r.edge.active().publication_id.unwrap();
     assert!(
-        q_post["publication_id"].as_u64().is_some_and(|p| p >= pub_after),
-        "{pub_after}: {q_post}"
+        q_post["publication_id"]
+            .as_u64()
+            .is_some_and(|p| (pub_after..=pub_now).contains(&p)),
+        "{pub_after}..={pub_now}: {q_post}"
     );
     case.r.shutdown().await;
 }
