@@ -150,8 +150,12 @@ pub fn unanalysed(
 ) -> anyhow::Result<i64> {
     let done: std::collections::HashMap<&str, i64> = progress.iter().map(|(h, v)| (h.as_str(), *v)).collect();
     let (f, t) = (crate::util::ts(&from), crate::util::ts(&to));
-    let scan_hi = if to < jiff::Timestamp::UNIX_EPOCH {
-        super::partition::hour_end(&super::partition::hour_start(&to))
+    let hi = super::partition::hour_start(&to);
+    let next_hi = super::partition::hour_end(&hi);
+    let scan_hi = if to < jiff::Timestamp::UNIX_EPOCH
+        && to > picket_api::time::saturating_sub(next_hi, jiff::SignedDuration::from_secs(1))
+    {
+        next_hi
     } else {
         to
     };

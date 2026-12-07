@@ -94,7 +94,7 @@ pub struct PurgeJob {
 }
 
 /// How long a failed purge waits before it is tried again (the feed id stays busy meanwhile).
-const RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+pub(super) const RETRY: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl PurgeJob {
     pub fn new(state: SharedState, feed: &str, run: i64) -> Self {
@@ -185,18 +185,29 @@ impl Drop for PurgeJob {
         }
         // Hold a submission guard across the retry sleep and requeue attempt so idle waiters
         // observe the pending purge retry until it re-enters the heavy lane, finishes early, or
-        // shutdown clears it.
+        // shutdown / heavy-lane closure clears it.
         let Some((retry_cancel, guard)) = state.feeds.schedule_purge_retry(&feed, run) else {
             return;
         };
+        // Wake the retry task immediately if the heavy lane closes without cancelling
+        // `state.shutdown` (including if closure raced with `schedule_purge_retry`).
+        state.scheduler.heavy.on_close({
+            let tok = retry_cancel.clone();
+            move || tok.cancel()
+        });
+        let delay = state.feeds.purge_retry_delay();
         h.spawn(async move {
             let _guard = guard;
             // Failed (or dropped by a full queue): the feed id stays busy and the purge is tried
             // again, never skipped (a feed created again must not inherit a partial set).
             tokio::select! {
                 _ = state.shutdown.cancelled() => state.feeds.clear_on_shutdown(&feed),
-                _ = retry_cancel.cancelled() => {}
-                _ = tokio::time::sleep(RETRY) => super::queue_purge(&state, &feed, run),
+                _ = retry_cancel.cancelled() => {
+                    if state.scheduler.heavy.is_closed() || state.shutdown.is_cancelled() {
+                        state.feeds.clear_on_shutdown(&feed);
+                    }
+                }
+                _ = tokio::time::sleep(delay) => super::queue_purge(&state, &feed, run),
             }
         });
     }

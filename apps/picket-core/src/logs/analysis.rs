@@ -1691,14 +1691,19 @@ pub(crate) fn skipped_item(work: &str, n: usize) -> Item {
 /// `bundle_key_hits`: the later of the stored and `at` (bundles.md §2 Tiering), with the key, so
 /// retention finds hits whose key left the bundle (`compiler::retention::KeyHitRetention`).
 fn key_hit_in(tx: &rusqlite::Transaction<'_>, bundle: &str, key: &str, at: &str) -> rusqlite::Result<()> {
+    static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "INSERT INTO bundle_key_hits(bundle_id, hash128, last_hit_at, key) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(bundle_id, hash128) DO UPDATE SET
+               last_hit_at = CASE WHEN {} THEN last_hit_at ELSE excluded.last_hit_at END,
+               key = excluded.key",
+            crate::blobs::ts_ge_sql("last_hit_at", "excluded.last_hit_at"),
+        )
+    });
     let seed = picket_bundle::hash::bundle_hash_seed(bundle);
     let h = picket_bundle::hash::KeyHash::of(seed, key.as_bytes());
-    tx.execute(
-        "INSERT INTO bundle_key_hits(bundle_id, hash128, last_hit_at, key) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(bundle_id, hash128) DO UPDATE SET last_hit_at = max(last_hit_at, excluded.last_hit_at),
-            key = excluded.key",
-        params![bundle, &h.0.to_be_bytes()[..], at, key],
-    )?;
+    tx.prepare_cached(&SQL)?
+        .execute(params![bundle, &h.0.to_be_bytes()[..], at, key])?;
     Ok(())
 }
 

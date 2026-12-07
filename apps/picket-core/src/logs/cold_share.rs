@@ -120,6 +120,82 @@ pub fn tally_partition(
     Ok(())
 }
 
+/// Tallies decisive feed attribution for one cold-blocked event into `t`.
+fn tally_cold_attribution(
+    p: &super::Partition,
+    edge: &str,
+    boot: &str,
+    seq: i64,
+    bundle: &str,
+    t: &mut Tally,
+) -> anyhow::Result<()> {
+    let mut feed_st = p.conn.prepare_cached(&format!(
+        "SELECT DISTINCT json_extract(m.value, '$.feed') AS f
+         FROM attribution a, {DECISIVE}
+         WHERE a.edge_id = ?1 AND a.boot = ?2 AND a.seq = ?3
+           AND json_extract(m.value, '$.role') = 'decisive'
+           AND json_extract(m.value, '$.bundle') = ?4"
+    ))?;
+    let mut feed_rows = feed_st.query(params![edge, boot, seq, bundle])?;
+    let mut any_attr = false;
+    while let Some(fr) = feed_rows.next()? {
+        any_attr = true;
+        if let Some(f) = fr.get::<_, Option<String>>(0)?
+            && (t.feeds.contains_key(&f) || crate::util::sat_i64(t.feeds.len()) < MAX_FEEDS)
+        {
+            *t.feeds.entry(f).or_default() += 1;
+        }
+    }
+    if any_attr {
+        t.attributed += 1;
+    }
+    Ok(())
+}
+
+/// Tallies one bundle's blocks in `p` within `[from_ts, to_ts]`, skipping canonical-shadowed
+/// legacy pre-epoch rows.
+fn tally_bundle_checked(
+    p: &super::Partition,
+    bundle: &str,
+    from_ts: Timestamp,
+    to_ts: Timestamp,
+    attribution: bool,
+    shadow: &mut super::record::LegacyShadowCheck<'_>,
+    out: &mut BTreeMap<String, Tally>,
+) -> anyhow::Result<()> {
+    let mut st = p.conn.prepare(&format!(
+        "SELECT e.edge_id, e.boot, e.seq, e.ts, ({COLD}) AS is_cold FROM events e
+         WHERE e.bundle = ?1 AND e.decision = 'block'"
+    ))?;
+    let mut rows = st.query([bundle])?;
+    while let Some(r) = rows.next()? {
+        let edge: String = r.get(0)?;
+        let boot: String = r.get(1)?;
+        let seq: i64 = r.get(2)?;
+        let ts: String = r.get(3)?;
+        let Some(parsed) = crate::util::parse_stored_ts(&ts) else {
+            continue;
+        };
+        if parsed < from_ts || parsed > to_ts {
+            continue;
+        }
+        if shadow.is_shadowed_event(&edge, &boot, seq, &ts)? {
+            continue;
+        }
+        let is_cold = r.get::<_, Option<i64>>(4)?.unwrap_or(0) != 0;
+        let t = out.entry(bundle.to_string()).or_default();
+        t.blocks += 1;
+        if !is_cold {
+            continue;
+        }
+        t.cold += 1;
+        if attribution {
+            tally_cold_attribution(p, &edge, &boot, seq, bundle, t)?;
+        }
+    }
+    Ok(())
+}
+
 /// Like [`tally_partition`], skipping pre-epoch legacy rows shadowed by their canonical preceding
 /// partition (`hour - 1h`) and comparing negative-year bounds temporally. Delegates directly to
 /// [`tally_partition`] on ordinary post-epoch partitions (`hour > UNIX_EPOCH`).
@@ -151,56 +227,7 @@ fn tally_partition_checked(
     let attribution = p.has_table("attribution");
     let mut shadow = super::record::LegacyShadowCheck::new(store, hour);
     for b in bundles {
-        let mut st = p.conn.prepare(&format!(
-            "SELECT e.edge_id, e.boot, e.seq, e.ts, ({COLD}) AS is_cold FROM events e
-             WHERE e.bundle = ?1 AND e.decision = 'block'"
-        ))?;
-        let mut rows = st.query([b])?;
-        while let Some(r) = rows.next()? {
-            let edge: String = r.get(0)?;
-            let boot: String = r.get(1)?;
-            let seq: i64 = r.get(2)?;
-            let ts: String = r.get(3)?;
-            let Some(parsed) = crate::util::parse_stored_ts(&ts) else {
-                continue;
-            };
-            if parsed < from_ts || parsed > to_ts {
-                continue;
-            }
-            if shadow.is_shadowed_event(&edge, &boot, seq, &ts)? {
-                continue;
-            }
-            let is_cold = r.get::<_, Option<i64>>(4)?.unwrap_or(0) != 0;
-            let t = out.entry(b.clone()).or_default();
-            t.blocks += 1;
-            if !is_cold {
-                continue;
-            }
-            t.cold += 1;
-            if !attribution {
-                continue;
-            }
-            let mut feed_st = p.conn.prepare_cached(&format!(
-                "SELECT DISTINCT json_extract(m.value, '$.feed') AS f
-                 FROM attribution a, {DECISIVE}
-                 WHERE a.edge_id = ?1 AND a.boot = ?2 AND a.seq = ?3
-                   AND json_extract(m.value, '$.role') = 'decisive'
-                   AND json_extract(m.value, '$.bundle') = ?4"
-            ))?;
-            let mut feed_rows = feed_st.query(params![edge, boot, seq, b])?;
-            let mut any_attr = false;
-            while let Some(fr) = feed_rows.next()? {
-                any_attr = true;
-                if let Some(f) = fr.get::<_, Option<String>>(0)?
-                    && (t.feeds.contains_key(&f) || crate::util::sat_i64(t.feeds.len()) < MAX_FEEDS)
-                {
-                    *t.feeds.entry(f).or_default() += 1;
-                }
-            }
-            if any_attr {
-                t.attributed += 1;
-            }
-        }
+        tally_bundle_checked(p, b, from_ts, to_ts, attribution, &mut shadow, out)?;
     }
     Ok(())
 }
@@ -331,7 +358,7 @@ impl ColdShareJob {
                 // A stored time, never after now (README §2 Clocks), else now.
                 let since_of = |t: &Option<String>| {
                     t.as_deref()
-                        .and_then(crate::util::parse_ts)
+                        .and_then(crate::util::parse_stored_ts)
                         .map_or(now, |t| picket_api::time::clamp_to_now(t, now))
                 };
                 let empty = Tally::default();

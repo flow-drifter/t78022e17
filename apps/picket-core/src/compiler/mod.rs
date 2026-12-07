@@ -571,7 +571,7 @@ impl Compiler {
                 && let Ok(mut g) = self.inner.lock()
             {
                 g.queued.remove(bundle);
-                if g.closed || cx.heavy.is_closed() {
+                if (g.closed || cx.heavy.is_closed()) && !g.running.contains(bundle) {
                     g.requests.remove(bundle);
                     g.priorities.remove(bundle);
                 }
@@ -647,13 +647,16 @@ impl Compiler {
     }
 
     /// Clears a bundle's queued and requested bookkeeping when its queued [`build::BuildJob`] is
-    /// discarded during shutdown (`heavy.is_closed()`), so `Compiler::idle` is not left wedged on
-    /// an undrainable request.
+    /// discarded by [`crate::scheduler::HeavyLane::close`] during shutdown, so `Compiler::idle` is
+    /// not left wedged on an undrainable request. Never called for coalesced replacements, and
+    /// never clears a request while a build for `bundle` is running.
     pub(crate) fn discard_on_shutdown(&self, bundle: &str) {
         if let Ok(mut g) = self.inner.lock() {
             g.queued.remove(bundle);
-            g.requests.remove(bundle);
-            g.priorities.remove(bundle);
+            if !g.running.contains(bundle) {
+                g.requests.remove(bundle);
+                g.priorities.remove(bundle);
+            }
         }
         self.touch();
     }
@@ -679,14 +682,18 @@ impl Compiler {
     }
 
     /// True when no build runs or waits and no key-damage callback awaits rebuild admission
-    /// (tests).
+    /// (tests). Checks both under `inner` so a damage callback cannot move its rebuild into the
+    /// maps between the two reads.
     pub fn idle(&self) -> bool {
-        self.pending_damage.load(std::sync::atomic::Ordering::SeqCst) == 0
-            && self
-                .inner
-                .lock()
-                .map(|g| g.running.is_empty() && g.queued.is_empty() && g.requests.is_empty())
-                .unwrap_or(true)
+        self.inner
+            .lock()
+            .map(|g| {
+                g.running.is_empty()
+                    && g.queued.is_empty()
+                    && g.requests.is_empty()
+                    && self.pending_damage.load(std::sync::atomic::Ordering::SeqCst) == 0
+            })
+            .unwrap_or(true)
     }
 }
 
@@ -711,7 +718,7 @@ impl Drop for RunGuard {
                 && let Ok(mut g) = cx.compiler.inner.lock()
             {
                 g.queued.remove(&self.bundle);
-                if g.closed || cx.heavy.is_closed() {
+                if (g.closed || cx.heavy.is_closed()) && !g.running.contains(&self.bundle) {
                     g.requests.remove(&self.bundle);
                     g.priorities.remove(&self.bundle);
                 }

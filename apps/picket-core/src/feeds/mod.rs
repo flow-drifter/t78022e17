@@ -234,6 +234,36 @@ pub struct AcceptReq {
     pub running: bool,
 }
 
+enum ReleaseNext {
+    None,
+    Purge {
+        run: i64,
+        guard: SubmissionGuard,
+    },
+    Rebuild {
+        guard: SubmissionGuard,
+    },
+    Accept {
+        run: i64,
+        blob: String,
+        guard: Option<SubmissionGuard>,
+    },
+    ResumeImport {
+        retry: bool,
+        guard: SubmissionGuard,
+    },
+    Manual {
+        owed: Option<(String, Cause)>,
+        guard: SubmissionGuard,
+    },
+    Free {
+        owed: Option<(String, Cause)>,
+        save: Option<SubmissionGuard>,
+        reingest: Option<SubmissionGuard>,
+        regate: Option<SubmissionGuard>,
+    },
+}
+
 #[derive(Debug, Default)]
 struct FeedRt {
     def: Option<FeedDef>,
@@ -501,24 +531,34 @@ struct PendingSubmissions(Arc<PendingSubmissionsInner>);
 #[cfg(any(test, feature = "testkit"))]
 #[derive(Default)]
 struct PendingSubmissionsInner {
-    count: std::sync::atomic::AtomicUsize,
+    /// Low 32 bits: active guard count; high 32 bits: monotonic mutation counter, updated atomically.
+    state: std::sync::atomic::AtomicU64,
     activity: tokio::sync::watch::Sender<u64>,
 }
 
 #[cfg(any(test, feature = "testkit"))]
 impl PendingSubmissions {
+    const VERSION_INC: u64 = 1u64 << 32;
+    const COUNT_MASK: u64 = 0xffff_ffff;
+
     fn new() -> Self {
         Self::default()
     }
 
     fn begin(&self) -> SubmissionGuard {
-        self.0.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.0
+            .state
+            .fetch_add(Self::VERSION_INC | 1, std::sync::atomic::Ordering::SeqCst);
         self.0.activity.send_modify(|n| *n = n.wrapping_add(1));
         SubmissionGuard(Arc::clone(&self.0))
     }
 
     fn idle(&self) -> bool {
-        self.0.count.load(std::sync::atomic::Ordering::SeqCst) == 0
+        (self.0.state.load(std::sync::atomic::Ordering::SeqCst) & Self::COUNT_MASK) == 0
+    }
+
+    fn version(&self) -> u64 {
+        self.0.state.load(std::sync::atomic::Ordering::SeqCst) >> 32
     }
 
     fn activity(&self) -> tokio::sync::watch::Receiver<u64> {
@@ -539,7 +579,10 @@ impl std::fmt::Debug for SubmissionGuard {
 #[cfg(any(test, feature = "testkit"))]
 impl Drop for SubmissionGuard {
     fn drop(&mut self) {
-        self.0.count.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.state.fetch_add(
+            PendingSubmissions::VERSION_INC.wrapping_sub(1),
+            std::sync::atomic::Ordering::SeqCst,
+        );
         self.0.activity.send_modify(|n| *n = n.wrapping_add(1));
     }
 }
@@ -594,6 +637,8 @@ pub struct Feeds {
     /// Held by [`Feeds::reload`] from its read of the definitions to its last step: reloads run
     /// one at a time, in the order they read the configuration.
     reloading: Arc<tokio::sync::Mutex<()>>,
+    /// Delay before a failed purge retries (configurable in tests).
+    purge_retry_ms: std::sync::atomic::AtomicU64,
     /// Awaited by the next successful [`purge::PurgeJob`] after `purge_done` and before marking
     /// dependent bundles dirty (tests).
     #[cfg(feature = "testkit")]
@@ -662,6 +707,9 @@ impl Feeds {
             sqs: sqs::Tasks::default(),
             maintain: Arc::default(),
             reloading: Arc::default(),
+            purge_retry_ms: std::sync::atomic::AtomicU64::new(
+                u64::try_from(purge::RETRY.as_millis()).unwrap_or(60_000),
+            ),
             #[cfg(feature = "testkit")]
             purge_handoff_pause: Mutex::new(None),
             #[cfg(feature = "testkit")]
@@ -861,12 +909,33 @@ impl Feeds {
         self.sqs.pause_once(point)
     }
 
+    /// Delay before a failed purge retries.
+    pub(crate) fn purge_retry_delay(&self) -> Duration {
+        Duration::from_millis(self.purge_retry_ms.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Overrides the failed-purge retry delay (tests).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn set_purge_retry_delay(&self, delay: Duration) {
+        let ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+        self.purge_retry_ms
+            .store(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// True when no deferred feed obligation or spawned submission task is pending admission to
     /// the heavy lane (tests).
     #[doc(hidden)]
     #[cfg(any(test, feature = "testkit"))]
     pub fn submissions_idle(&self) -> bool {
         self.submissions.idle()
+    }
+
+    /// Monotonic mutation counter updated atomically with [`Feeds::submissions_idle`] (tests).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn submissions_version(&self) -> u64 {
+        self.submissions.version()
     }
 
     /// Changes whenever what [`Feeds::submissions_idle`] reports may have changed (tests).
@@ -1562,6 +1631,115 @@ impl Feeds {
 
     /// Frees a busy feed and starts what waited for it: a purge, a rebuild, an admin accept, a
     /// pending import, a queued save, and a re-ingest or re-gate an edit asked for meanwhile
+    fn pick_release_next(&self, i: &mut Inner, feed: &str) -> ReleaseNext {
+        let Some(f) = i.feeds.get_mut(feed) else {
+            return ReleaseNext::None;
+        };
+        f.rebuilding = false;
+        if f.accept.as_ref().is_some_and(|a| a.running) {
+            f.accept = None;
+            f.pending_accept = None;
+        }
+        if let Some((run, guard)) = f.pending_purge.take() {
+            f.busy = true;
+            f.purging = Some(run);
+            return ReleaseNext::Purge { run, guard };
+        }
+        // A damaged store is rebuilt before anything else of the feed runs: until then its
+        // runs fail. The feed stays busy.
+        if let Some(guard) = f.pending_rebuild.take().filter(|_| f.def.is_some()) {
+            f.busy = true;
+            f.rebuilding = true;
+            return ReleaseNext::Rebuild { guard };
+        }
+        if let Some(a) = f.accept.as_mut() {
+            if f.def.is_some() {
+                a.running = true;
+                let run = a.run;
+                let blob = a.blob.clone();
+                let guard = f.pending_accept.take();
+                f.busy = true;
+                return ReleaseNext::Accept { run, blob, guard };
+            }
+            f.accept = None;
+            f.pending_accept = None;
+        }
+        if f.def.is_none() {
+            // A deleted feed: nothing waits for it any more.
+            f.busy = false;
+            i.feeds.remove(feed);
+            return ReleaseNext::None;
+        }
+        if let Some((retry, guard)) = f.pending_import.take() {
+            f.busy = true;
+            return ReleaseNext::ResumeImport { retry, guard };
+        }
+        if f.imports && f.import_retry.is_none() {
+            f.busy = true;
+            let guard = self.submissions.begin();
+            return ReleaseNext::ResumeImport { retry: false, guard };
+        }
+        let owed = f
+            .owed
+            .take()
+            .and_then(|c| Some((f.def.as_ref()?.provider.clone()?, c)));
+        let save = f.queued_save.take();
+        let reingest = f.pending_reingest.take();
+        let regate = f.pending_regate.take();
+        if reingest.is_none()
+            && regate.is_none()
+            && let Some(guard) = save
+        {
+            if f.def.as_ref().is_some_and(|d| d.is_manual() && d.enabled) {
+                f.busy = true;
+                f.manual_retry = None;
+                return ReleaseNext::Manual { owed, guard };
+            }
+            f.busy = false;
+            return ReleaseNext::Free {
+                owed,
+                save: None,
+                reingest: None,
+                regate: None,
+            };
+        }
+        f.busy = false;
+        ReleaseNext::Free {
+            owed,
+            save,
+            reingest,
+            regate,
+        }
+    }
+
+    fn spawn_free_followups(
+        state: &SharedState,
+        feed: &str,
+        save: Option<SubmissionGuard>,
+        reingest: Option<SubmissionGuard>,
+        regate: Option<SubmissionGuard>,
+    ) {
+        if (reingest.is_none() && regate.is_none()) || state.scheduler.heavy.is_closed() {
+            return;
+        }
+        let Ok(h) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (s, f) = (state.clone(), feed.to_string());
+        h.spawn(async move {
+            let (_g_reingest, _g_regate, _g_save) = (reingest, regate, save);
+            if _g_reingest.is_some() {
+                s.feeds.maybe_reingest(&s, &f).await;
+            }
+            if _g_regate.is_some() {
+                s.feeds.maybe_regate(&s, &f).await;
+            }
+            if _g_save.is_some() {
+                let _ = s.feeds.trigger_manual(&s, &f);
+            }
+        });
+    }
+
     /// (re-derived from the stored runs, so a run that already used the new parameters isn't
     /// repeated). Choosing the next obligation and updating `busy` happen under one lock so no
     /// concurrent caller can observe a free gap or steal the feed before the chosen follow-up
@@ -1571,128 +1749,20 @@ impl Feeds {
             self.clear_on_shutdown(feed);
             return;
         }
-        enum Next {
-            None,
-            Purge {
-                run: i64,
-                guard: SubmissionGuard,
-            },
-            Rebuild {
-                guard: SubmissionGuard,
-            },
-            Accept {
-                run: i64,
-                blob: String,
-                guard: Option<SubmissionGuard>,
-            },
-            ResumeImport {
-                retry: bool,
-                guard: SubmissionGuard,
-            },
-            Manual {
-                owed: Option<(String, Cause)>,
-                guard: SubmissionGuard,
-            },
-            Free {
-                owed: Option<(String, Cause)>,
-                save: Option<SubmissionGuard>,
-                reingest: Option<SubmissionGuard>,
-                regate: Option<SubmissionGuard>,
-            },
-        }
         let next = self
-            .with(|i| {
-                let Some(f) = i.feeds.get_mut(feed) else {
-                    return Next::None;
-                };
-                f.rebuilding = false;
-                if f.accept.as_ref().is_some_and(|a| a.running) {
-                    f.accept = None;
-                    f.pending_accept = None;
-                }
-                if let Some((run, guard)) = f.pending_purge.take() {
-                    f.busy = true;
-                    f.purging = Some(run);
-                    return Next::Purge { run, guard };
-                }
-                // A damaged store is rebuilt before anything else of the feed runs: until then its
-                // runs fail. The feed stays busy.
-                if let Some(guard) = f.pending_rebuild.take().filter(|_| f.def.is_some()) {
-                    f.busy = true;
-                    f.rebuilding = true;
-                    return Next::Rebuild { guard };
-                }
-                if let Some(a) = f.accept.as_mut() {
-                    if f.def.is_some() {
-                        a.running = true;
-                        let run = a.run;
-                        let blob = a.blob.clone();
-                        let guard = f.pending_accept.take();
-                        f.busy = true;
-                        return Next::Accept { run, blob, guard };
-                    }
-                    f.accept = None;
-                    f.pending_accept = None;
-                }
-                if f.def.is_none() {
-                    // A deleted feed: nothing waits for it any more.
-                    f.busy = false;
-                    i.feeds.remove(feed);
-                    return Next::None;
-                }
-                if let Some((retry, guard)) = f.pending_import.take() {
-                    f.busy = true;
-                    return Next::ResumeImport { retry, guard };
-                }
-                if f.imports && f.import_retry.is_none() {
-                    f.busy = true;
-                    let guard = self.submissions.begin();
-                    return Next::ResumeImport { retry: false, guard };
-                }
-                let owed = f
-                    .owed
-                    .take()
-                    .and_then(|c| Some((f.def.as_ref()?.provider.clone()?, c)));
-                let save = f.queued_save.take();
-                let reingest = f.pending_reingest.take();
-                let regate = f.pending_regate.take();
-                if reingest.is_none()
-                    && regate.is_none()
-                    && let Some(guard) = save
-                {
-                    if f.def.as_ref().is_some_and(|d| d.is_manual() && d.enabled) {
-                        f.busy = true;
-                        f.manual_retry = None;
-                        return Next::Manual { owed, guard };
-                    }
-                    f.busy = false;
-                    return Next::Free {
-                        owed,
-                        save: None,
-                        reingest: None,
-                        regate: None,
-                    };
-                }
-                f.busy = false;
-                Next::Free {
-                    owed,
-                    save,
-                    reingest,
-                    regate,
-                }
-            })
-            .unwrap_or(Next::None);
+            .with(|i| self.pick_release_next(i, feed))
+            .unwrap_or(ReleaseNext::None);
         match next {
-            Next::None => {}
-            Next::Purge { run, guard: _guard } => {
+            ReleaseNext::None => {}
+            ReleaseNext::Purge { run, guard: _guard } => {
                 queue_purge(state, feed, run);
                 return;
             }
-            Next::Rebuild { guard: _guard } => {
+            ReleaseNext::Rebuild { guard: _guard } => {
                 rebuild::submit(state, feed);
                 return;
             }
-            Next::Accept {
+            ReleaseNext::Accept {
                 run,
                 blob,
                 guard: _guard,
@@ -1700,17 +1770,17 @@ impl Feeds {
                 self.submit(state, feed, Work::Accept { run_id: run, blob });
                 return;
             }
-            Next::ResumeImport { retry, guard } => {
+            ReleaseNext::ResumeImport { retry, guard } => {
                 self.spawn_resume_import_held(state, feed.to_string(), retry, guard);
                 return;
             }
-            Next::Manual { owed, guard } => {
+            ReleaseNext::Manual { owed, guard } => {
                 if let Some((provider, cause)) = owed {
                     self.want_now(&provider, cause);
                 }
                 self.spawn_manual_held(state, feed.to_string(), guard);
             }
-            Next::Free {
+            ReleaseNext::Free {
                 owed,
                 save,
                 reingest,
@@ -1720,24 +1790,7 @@ impl Feeds {
                     // Its run is stored: the check that left it out catches it up (feeds.md §3 step 1).
                     self.want_now(&provider, cause);
                 }
-                if (reingest.is_some() || regate.is_some())
-                    && !state.scheduler.heavy.is_closed()
-                    && let Ok(h) = tokio::runtime::Handle::try_current()
-                {
-                    let (s, f) = (state.clone(), feed.to_string());
-                    h.spawn(async move {
-                        let (_g_reingest, _g_regate, _g_save) = (reingest, regate, save);
-                        if _g_reingest.is_some() {
-                            s.feeds.maybe_reingest(&s, &f).await;
-                        }
-                        if _g_regate.is_some() {
-                            s.feeds.maybe_regate(&s, &f).await;
-                        }
-                        if _g_save.is_some() {
-                            let _ = s.feeds.trigger_manual(&s, &f);
-                        }
-                    });
-                }
+                Self::spawn_free_followups(state, feed, save, reingest, regate);
             }
         }
         self.claims.wake.notify_one();
@@ -2423,6 +2476,7 @@ impl Feeds {
             }
         }
         let mut start_purges = Vec::new();
+        let mut start_imports = Vec::new();
         let mut reingest = Vec::new();
         let mut regate = Vec::new();
         let mut start_manual = Vec::new();
@@ -2600,6 +2654,10 @@ impl Feeds {
                 match f.def.replace(def.clone()) {
                     None => {
                         let restored = std::mem::take(&mut f.restored);
+                        if f.imports && !f.busy && f.import_retry.is_none() {
+                            f.busy = true;
+                            start_imports.push((id.clone(), self.submissions.begin()));
+                        }
                         if def.is_manual() {
                             start_manual.push(id.clone());
                         } else if !restored && let Some(p) = &def.provider {
@@ -2652,6 +2710,9 @@ impl Feeds {
         });
         for (feed, run) in start_purges {
             queue_purge(state, &feed, run);
+        }
+        for (feed, guard) in start_imports {
+            self.spawn_resume_import_held(state, feed, false, guard);
         }
         // The SQS tasks follow the definitions first: a task stopped here is cancelled before the
         // alerts below resolve and its trigger state ends, so a result of a request it still had
@@ -3458,12 +3519,13 @@ async fn resume_imports(state: &SharedState) {
         let start = state
             .feeds
             .with(|i| {
-                let f = i.feeds.get_mut(&feed)?;
-                f.def.as_ref()?;
-                // As at a start: nothing in memory about earlier attempts.
+                // Record durable pending imports even if an earlier startup reload failed so the
+                // next successful reload resumes them once the feed definition is loaded.
+                let f = i.feeds.entry(feed.clone()).or_default();
                 f.imports = true;
                 f.import_last = None;
                 f.import_retry = None;
+                f.def.as_ref()?;
                 if f.busy {
                     // Retain the resumed-import obligation while a provider check or running job
                     // holds the feed so `release` starts it and waiters observe it continuously.

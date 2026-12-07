@@ -310,16 +310,26 @@ impl crate::retention::RetentionHook for EdgesRetention {
             let margin = jiff::SignedDuration::try_from(BOOT_ARRIVAL_MARGIN)
                 .unwrap_or(jiff::SignedDuration::from_hours(1));
             let boots_cutoff = crate::util::ts(&picket_api::time::saturating_sub(cutoff_at, margin));
-            let repair_more = if cutoff_at < jiff::Timestamp::UNIX_EPOCH {
-                crate::logs::transition_check::repair_legacy_reversed_bounds_step(
-                    &self.db,
-                    &self.logs,
-                    &self.legacy_repair,
-                    LEGACY_BOUNDS_REPAIR_CHUNK,
-                )
-                .await?
-            } else {
-                false
+            // Always run or continue bounded legacy reversed-bounds repair even when the cutoff
+            // reaches or crosses the Unix epoch (zero partition work when no reversed rows exist).
+            // A partition read error keeps unresolved candidates reversed and pinned so unrelated
+            // edge cleanup still makes progress and repair retries on the next pass.
+            let repair_more = match crate::logs::transition_check::repair_legacy_reversed_bounds_step(
+                &self.db,
+                &self.logs,
+                &self.legacy_repair,
+                LEGACY_BOUNDS_REPAIR_CHUNK,
+            )
+            .await
+            {
+                Ok(more) => more,
+                Err(e) => {
+                    tracing::warn!(
+                        error = %format!("{e:#}"),
+                        "legacy reversed-bounds repair failed; keeping unresolved candidates pinned until next retention pass"
+                    );
+                    false
+                }
             };
             // What each edge is served now: its manifest, config and envelope stay.
             let mut current: Vec<String> = Vec::new();
@@ -356,10 +366,9 @@ impl crate::retention::RetentionHook for EdgesRetention {
                             crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
                         );
                         tx.prepare_cached(&bounds_sql)?.execute(params![year, rest])?;
-                    } else if cutoff_at < jiff::Timestamp::UNIX_EPOCH {
-                        // Pre-epoch non-negative cutoffs (including year `0000`): keep every
-                        // unresolved reversed negative-year candidate intact while repair batches
-                        // remain, so later batches can still recover live year-0 evidence.
+                    } else {
+                        // Keep every unresolved reversed negative-year candidate intact at any
+                        // non-negative cutoff (including >= UNIX_EPOCH) until repair completes.
                         let win_sql = format!(
                             "DELETE FROM activation_windows
                              WHERE coalesce(closed_at, started_at) < ?1
@@ -375,19 +384,6 @@ impl crate::retention::RetentionHook for EdgesRetention {
                             crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
                         );
                         tx.prepare_cached(&bounds_sql)?.execute([&cutoff])?;
-                    } else {
-                        tx.execute(
-                            "DELETE FROM activation_windows
-                             WHERE coalesce(closed_at, started_at) < ?1
-                               AND coalesce(last_query_at, started_at) < ?1
-                               AND (first_query_at IS NULL OR first_query_at < ?1)",
-                            [&cutoff],
-                        )?;
-                        tx.execute(
-                            "DELETE FROM activation_query_bounds
-                             WHERE last_query_at < ?1 AND first_query_at < ?1",
-                            [&cutoff],
-                        )?;
                     }
                     // Pin manifests and configs referenced by open/pending activation windows
                     // (pins release once a closed window reaches `checked`; a late record arriving

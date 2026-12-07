@@ -1124,10 +1124,13 @@ async fn replay_chunk(
         let lo = crate::logs::partition::hour_start(&from);
         let hi = crate::logs::partition::hour_start(&to);
         // Pre-fix `hour_start` filed pre-epoch fractional last-second rows into `hour_end(hour)`;
-        // include that legacy neighbour partition for pre-epoch windows (SQL `ts` bounds still
-        // restrict counted rows strictly to `[from, to]`).
-        let scan_hi = if to < jiff::Timestamp::UNIX_EPOCH {
-            crate::logs::partition::hour_end(&hi)
+        // extend into that legacy neighbour only when `[from, to]` actually reaches that final
+        // second (`[hour_end(hi) - 1s, hour_end(hi))`), avoiding touching an unrelated next file.
+        let next_hi = crate::logs::partition::hour_end(&hi);
+        let scan_hi = if to < jiff::Timestamp::UNIX_EPOCH
+            && to >= picket_api::time::saturating_sub(next_hi, jiff::SignedDuration::from_secs(1))
+        {
+            next_hi
         } else {
             hi
         };
@@ -1281,87 +1284,78 @@ async fn replay_chunk(
                 "AND 0"
             };
             let (_, shadowed_by_key) = legacy_shadowed(&p, h_ts, true, has_match_kind)?;
-            let mut after = cur.key_after.clone().unwrap_or_default();
-            loop {
-                let remaining = per_step.saturating_sub(keys.len());
-                let limit = remaining + 1;
-                let mut batch: Vec<(String, i64)> = Vec::new();
-                if same_signed_order {
-                    let mut st = p.conn.prepare(&format!(
-                        "SELECT rule_key, count(*) FROM events
-                         WHERE bundle = ?1 AND decision = 'block' AND ts >= ?2 AND ts <= ?3 {kind_ok}
-                           AND rule_key IS NOT NULL AND rule_key > ?4
-                         GROUP BY rule_key ORDER BY rule_key LIMIT ?5"
-                    ))?;
-                    let mut rows = st.query(params![bundle, from_s, to_s, after, limit])?;
-                    while let Some(r) = rows.next()? {
-                        batch.push((r.get::<_, String>(0)?, r.get::<_, i64>(1)?));
-                    }
-                } else {
-                    match (from_neg, to_neg) {
-                        (Some((fy, fr)), Some((ty, tr))) => {
-                            let mut st = p.conn.prepare(&format!(
-                                "SELECT rule_key, count(*) FROM events
-                                 WHERE bundle = ?1 AND decision = 'block' AND {} AND {} {kind_ok}
-                                   AND rule_key IS NOT NULL AND rule_key > ?6
-                                 GROUP BY rule_key ORDER BY rule_key LIMIT ?7",
-                                crate::blobs::negative_year_at_or_after_sql("ts", "?2", "?3"),
-                                crate::blobs::negative_year_at_or_before_sql("ts", "?4", "?5"),
-                            ))?;
-                            let mut rows = st.query(params![bundle, fy, fr, ty, tr, after, limit])?;
-                            while let Some(r) = rows.next()? {
-                                batch.push((r.get::<_, String>(0)?, r.get::<_, i64>(1)?));
-                            }
-                        }
-                        (Some((fy, fr)), None) => {
-                            let mut st = p.conn.prepare(&format!(
-                                "SELECT rule_key, count(*) FROM events
-                                 WHERE bundle = ?1 AND decision = 'block' AND {} AND ts <= ?4 {kind_ok}
-                                   AND rule_key IS NOT NULL AND rule_key > ?5
-                                 GROUP BY rule_key ORDER BY rule_key LIMIT ?6",
-                                crate::blobs::negative_year_at_or_after_sql("ts", "?2", "?3"),
-                            ))?;
-                            let mut rows = st.query(params![bundle, fy, fr, to_s, after, limit])?;
-                            while let Some(r) = rows.next()? {
-                                batch.push((r.get::<_, String>(0)?, r.get::<_, i64>(1)?));
-                            }
-                        }
-                        (None, Some((ty, tr))) => {
-                            let mut st = p.conn.prepare(&format!(
-                                "SELECT rule_key, count(*) FROM events
-                                 WHERE bundle = ?1 AND decision = 'block' AND ts >= ?2 AND {} {kind_ok}
-                                   AND rule_key IS NOT NULL AND rule_key > ?5
-                                 GROUP BY rule_key ORDER BY rule_key LIMIT ?6",
-                                crate::blobs::negative_year_at_or_before_sql("ts", "?3", "?4"),
-                            ))?;
-                            let mut rows = st.query(params![bundle, from_s, ty, tr, after, limit])?;
-                            while let Some(r) = rows.next()? {
-                                batch.push((r.get::<_, String>(0)?, r.get::<_, i64>(1)?));
-                            }
-                        }
-                        (None, None) => unreachable!(),
-                    }
+            let after = cur.key_after.clone().unwrap_or_default();
+            // Cap raw grouped keys scanned per step (not only emitted keys) so a run of shadowed
+            // legacy groups cannot spin unbounded grouped queries inside one heavy-lane step.
+            let limit = per_step + 1;
+            let mut batch: Vec<(String, i64)> = Vec::new();
+            if same_signed_order {
+                let mut st = p.conn.prepare(&format!(
+                    "SELECT rule_key, count(*) FROM events
+                     WHERE bundle = ?1 AND decision = 'block' AND ts >= ?2 AND ts <= ?3 {kind_ok}
+                       AND rule_key IS NOT NULL AND rule_key > ?4
+                     GROUP BY rule_key ORDER BY rule_key LIMIT ?5"
+                ))?;
+                let mut rows = st.query(params![bundle, from_s, to_s, after, limit])?;
+                while let Some(r) = rows.next()? {
+                    batch.push((r.get::<_, String>(0)?, r.get::<_, i64>(1)?));
                 }
-                let got_len = batch.len();
-                for (rk, raw_n) in batch {
-                    let net = raw_n
-                        .saturating_sub(shadowed_by_key.get(&rk).copied().unwrap_or(0))
-                        .max(0);
-                    if net == 0 {
-                        after = rk.clone();
-                        last_seen_key = Some(rk);
-                        continue;
+            } else {
+                match (from_neg, to_neg) {
+                    (Some((fy, fr)), Some((ty, tr))) => {
+                        let mut st = p.conn.prepare(&format!(
+                            "SELECT rule_key, count(*) FROM events
+                             WHERE bundle = ?1 AND decision = 'block' AND {} AND {} {kind_ok}
+                               AND rule_key IS NOT NULL AND rule_key > ?6
+                             GROUP BY rule_key ORDER BY rule_key LIMIT ?7",
+                            crate::blobs::negative_year_at_or_after_sql("ts", "?2", "?3"),
+                            crate::blobs::negative_year_at_or_before_sql("ts", "?4", "?5"),
+                        ))?;
+                        let mut rows = st.query(params![bundle, fy, fr, ty, tr, after, limit])?;
+                        while let Some(r) = rows.next()? {
+                            batch.push((r.get::<_, String>(0)?, r.get::<_, i64>(1)?));
+                        }
                     }
-                    if keys.len() >= per_step {
-                        more = true;
-                        break;
+                    (Some((fy, fr)), None) => {
+                        let mut st = p.conn.prepare(&format!(
+                            "SELECT rule_key, count(*) FROM events
+                             WHERE bundle = ?1 AND decision = 'block' AND {} AND ts <= ?4 {kind_ok}
+                               AND rule_key IS NOT NULL AND rule_key > ?5
+                             GROUP BY rule_key ORDER BY rule_key LIMIT ?6",
+                            crate::blobs::negative_year_at_or_after_sql("ts", "?2", "?3"),
+                        ))?;
+                        let mut rows = st.query(params![bundle, fy, fr, to_s, after, limit])?;
+                        while let Some(r) = rows.next()? {
+                            batch.push((r.get::<_, String>(0)?, r.get::<_, i64>(1)?));
+                        }
                     }
-                    after = rk.clone();
-                    last_seen_key = Some(rk.clone());
+                    (None, Some((ty, tr))) => {
+                        let mut st = p.conn.prepare(&format!(
+                            "SELECT rule_key, count(*) FROM events
+                             WHERE bundle = ?1 AND decision = 'block' AND ts >= ?2 AND {} {kind_ok}
+                               AND rule_key IS NOT NULL AND rule_key > ?5
+                             GROUP BY rule_key ORDER BY rule_key LIMIT ?6",
+                            crate::blobs::negative_year_at_or_before_sql("ts", "?3", "?4"),
+                        ))?;
+                        let mut rows = st.query(params![bundle, from_s, ty, tr, after, limit])?;
+                        while let Some(r) = rows.next()? {
+                            batch.push((r.get::<_, String>(0)?, r.get::<_, i64>(1)?));
+                        }
+                    }
+                    (None, None) => unreachable!(),
+                }
+            }
+            if batch.len() > per_step {
+                more = true;
+                batch.truncate(per_step);
+            }
+            for (rk, raw_n) in batch {
+                last_seen_key = Some(rk.clone());
+                let net = raw_n
+                    .saturating_sub(shadowed_by_key.get(&rk).copied().unwrap_or(0))
+                    .max(0);
+                if net > 0 {
                     keys.push((rk, net));
-                }
-                if more || got_len < limit {
-                    break;
                 }
             }
         }

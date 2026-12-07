@@ -77,6 +77,9 @@ pub trait HeavyJob: Send + 'static {
     fn supersedable(&self) -> bool {
         false
     }
+    /// Called outside the queue lock on each pending job genuinely discarded by [`HeavyLane::close`].
+    /// Never called when a job is displaced by coalescing with a replacement submission.
+    fn on_discard(&mut self) {}
 }
 
 /// A one-step heavy job from a closure.
@@ -220,6 +223,9 @@ pub struct HeavyStats {
     /// Number of out-of-lock job destructors or close hooks currently executing.
     #[serde(skip)]
     dropping: usize,
+    /// Monotonic mutation counter updated atomically under `stats` with every state change.
+    #[serde(skip)]
+    version: u64,
 }
 
 /// Decrements [`HeavyStats::dropping`] (and wakes activity observers) when out-of-lock job
@@ -427,7 +433,11 @@ impl HeavyLane {
     /// immediately if the lane is already closed).
     pub fn on_close(&self, f: impl FnOnce() + Send + 'static) {
         let run_now = {
-            let _q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
+            let _q = self
+                .inner
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if self.inner.closed.load(Ordering::Acquire) {
                 self.bump(|s| s.dropping += 1);
                 Some((f, DropActivityGuard(self)))
@@ -435,7 +445,7 @@ impl HeavyLane {
                 self.inner
                     .on_close
                     .lock()
-                    .unwrap_or_else(|p| p.into_inner())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .push(Box::new(f));
                 None
             }
@@ -454,10 +464,20 @@ impl HeavyLane {
     /// The worker calls it when it stops; calling it again does nothing more.
     pub fn close(&self) {
         let (pending, hooks, guard) = {
-            let mut q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
+            let mut q = self
+                .inner
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.inner.closed.store(true, Ordering::Release);
             let pending = std::mem::take(&mut *q);
-            let hooks = std::mem::take(&mut *self.inner.on_close.lock().unwrap_or_else(|p| p.into_inner()));
+            let hooks = std::mem::take(
+                &mut *self
+                    .inner
+                    .on_close
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
             let has_cleanup = !pending.is_empty() || !hooks.is_empty();
             self.bump(|s| {
                 s.queued = 0;
@@ -465,12 +485,14 @@ impl HeavyLane {
                     s.dropping += 1;
                 }
             });
-            (pending, hooks, has_cleanup.then_some(DropActivityGuard(self)))
+            (pending, hooks, has_cleanup.then(|| DropActivityGuard(self)))
         };
         if !pending.is_empty() {
             tracing::debug!(jobs = pending.len(), "heavy lane closed; queued jobs dropped");
         }
-        drop(pending);
+        for mut entry in pending {
+            entry.job.on_discard();
+        }
         for hook in hooks {
             hook();
         }
@@ -553,6 +575,11 @@ impl HeavyLane {
         }
     }
 
+    /// Monotonic version counter incremented under `stats` atomically with every lane state change.
+    pub fn version(&self) -> u64 {
+        self.inner.stats.lock().map(|s| s.version).unwrap_or_default()
+    }
+
     /// Changes after every change to what [`HeavyLane::stats`] and [`HeavyLane::depth`] report: a
     /// job queued, coalesced, picked, put back between steps or ended (tests wait on it instead of
     /// polling).
@@ -592,6 +619,7 @@ impl HeavyLane {
     fn bump(&self, f: impl FnOnce(&mut HeavyStats)) {
         if let Ok(mut s) = self.inner.stats.lock() {
             f(&mut s);
+            s.version = s.version.wrapping_add(1);
         }
         self.inner.activity.send_modify(|n| *n = n.wrapping_add(1));
     }
@@ -2234,6 +2262,13 @@ mod tests {
             !lane.idle(),
             "lane must not report idle while a queued job destructor is blocked in close()"
         );
+        // A concurrent/redundant close() while the first close() is blocked in a destructor must
+        // not decrement the first call's `dropping` guard.
+        lane.close();
+        assert!(
+            !lane.idle(),
+            "second close() while destructor is still blocked must keep lane non-idle"
+        );
 
         drop_rel_tx.send(()).unwrap();
         hook_in_rx
@@ -2257,5 +2292,75 @@ mod tests {
         })
         .await
         .expect("lane becomes idle once close() drops and hooks finish");
+    }
+
+    #[test]
+    fn heavy_lane_on_discard_runs_only_for_close_not_coalesced_replacement() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct DiscardProbe {
+            id: usize,
+            discarded: Arc<Mutex<Vec<usize>>>,
+            dropped: Arc<AtomicUsize>,
+        }
+
+        impl Drop for DiscardProbe {
+            fn drop(&mut self) {
+                self.dropped.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        impl HeavyJob for DiscardProbe {
+            fn kind(&self) -> &str {
+                "probe"
+            }
+            fn target(&self) -> &str {
+                "same"
+            }
+            fn step(&mut self) -> BoxFuture<'_, anyhow::Result<Step>> {
+                Box::pin(async { Ok(Step::Done) })
+            }
+            fn on_discard(&mut self) {
+                self.discarded.lock().unwrap().push(self.id);
+            }
+        }
+
+        let lane = HeavyLane::new(8, Duration::from_secs(60));
+        let discarded = Arc::new(Mutex::new(Vec::new()));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        assert_eq!(
+            lane.submit(
+                Priority::P2,
+                Box::new(DiscardProbe {
+                    id: 1,
+                    discarded: Arc::clone(&discarded),
+                    dropped: Arc::clone(&dropped),
+                }),
+            ),
+            Submitted::Queued
+        );
+        assert_eq!(
+            lane.submit(
+                Priority::P1,
+                Box::new(DiscardProbe {
+                    id: 2,
+                    discarded: Arc::clone(&discarded),
+                    dropped: Arc::clone(&dropped),
+                }),
+            ),
+            Submitted::Coalesced
+        );
+        assert_eq!(dropped.load(Ordering::SeqCst), 1, "coalesced job dropped");
+        assert!(
+            discarded.lock().unwrap().is_empty(),
+            "coalesced replacement must not trigger on_discard"
+        );
+        lane.close();
+        assert_eq!(
+            *discarded.lock().unwrap(),
+            vec![2],
+            "only the queue entry actually discarded by close() runs on_discard"
+        );
+        assert_eq!(dropped.load(Ordering::SeqCst), 2);
     }
 }

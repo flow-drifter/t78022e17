@@ -66,7 +66,7 @@ pub struct Rank {
 impl Rank {
     /// True when `self` ranks at or above `other` (more recent, or as recent with a smaller hash).
     pub fn at_or_above(&self, other: &Rank) -> bool {
-        match self.at.cmp(&other.at) {
+        match crate::blobs::cmp_ts(&self.at, &other.at) {
             std::cmp::Ordering::Greater => true,
             std::cmp::Ordering::Less => false,
             std::cmp::Ordering::Equal => self.hash <= other.hash,
@@ -429,5 +429,16 @@ mod tests {
             hash: "ab".into(),
         };
         assert!(a.at_or_above(&c) && !c.at_or_above(&a) && a.at_or_above(&a));
+
+        // Negative years order chronologically (`-000005` is newer than `-000006`).
+        let newer_neg = Rank {
+            at: "-000005-01-01T00:00:00.000000Z".into(),
+            hash: "00".into(),
+        };
+        let older_neg = Rank {
+            at: "-000006-12-31T23:59:59.000000Z".into(),
+            hash: "ff".into(),
+        };
+        assert!(newer_neg.at_or_above(&older_neg) && !older_neg.at_or_above(&newer_neg));
     }
 }

@@ -2551,9 +2551,70 @@ async fn unmigrated_reversed_negative_year_bounds_and_windows_preserve_pins_and_
         .await
         .unwrap();
 
-    // 3. New earlier-timestamp ingestion into BOTH reversed `activation_query_bounds` (`aid_bound_ing`)
-    // and reversed `activation_windows` (`aid_win_ing`), plus transfer of reversed `aid_bound_ro`
-    // via real `decode_lines` + `store_batch`.
+    let read_pair = |table: &'static str, aid: &'static str| {
+        let st = c.state.clone();
+        let edge_id = edge.id.clone();
+        async move {
+            st.db
+                .read(move |conn| {
+                    Ok::<_, anyhow::Error>(conn.query_row(
+                        &format!(
+                            "SELECT first_query_at, last_query_at FROM {table} WHERE edge_id = ?1 AND attempt_id = ?2"
+                        ),
+                        rusqlite::params![edge_id, aid],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                    )?)
+                })
+                .await
+                .unwrap()
+        }
+    };
+
+    // 3. Re-seed `aid_bound_ing`, `aid_win_ing`, and `aid_bound_ro` back into their unmigrated
+    // reversed state (since step 2's `EdgesRetention` already repaired them) so step 3 genuinely
+    // verifies new earlier-timestamp ingestion and transfer healing unmigrated reversed rows via
+    // real `decode_lines` + `store_batch`.
+    {
+        let eid = edge.id.clone();
+        let neg5_s = fmt(&t_neg5_live);
+        let neg6_s = fmt(&t_neg6_q);
+        c.state
+            .db
+            .write(move |conn| {
+                let tx = conn.transaction()?;
+                tx.execute(
+                    "UPDATE activation_windows
+                     SET first_query_at = ?1, last_query_at = ?2
+                     WHERE edge_id = ?3 AND attempt_id = ?4",
+                    rusqlite::params![neg5_s, neg6_s, eid, aid_win_ing],
+                )?;
+                for aid in [aid_bound_ing, aid_bound_ro] {
+                    tx.execute(
+                        "UPDATE activation_query_bounds
+                         SET first_query_at = ?1, last_query_at = ?2
+                         WHERE edge_id = ?3 AND attempt_id = ?4",
+                        rusqlite::params![neg5_s, neg6_s, eid, aid],
+                    )?;
+                }
+                tx.commit()?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        read_pair("activation_query_bounds", aid_bound_ing).await,
+        (fmt(&t_neg5_live), fmt(&t_neg6_q))
+    );
+    assert_eq!(
+        read_pair("activation_windows", aid_win_ing).await,
+        (fmt(&t_neg5_live), fmt(&t_neg6_q))
+    );
+    assert_eq!(
+        read_pair("activation_query_bounds", aid_bound_ro).await,
+        (fmt(&t_neg5_live), fmt(&t_neg6_q))
+    );
+
     let decode_one = |at: Timestamp, line: String| {
         let ctx = picket_core::logs::decode::Context {
             now: at,
@@ -2599,25 +2660,6 @@ async fn unmigrated_reversed_negative_year_bounds_and_windows_preserve_pins_and_
             .await
             .unwrap();
     }
-
-    let read_pair = |table: &'static str, aid: &'static str| {
-        let st = c.state.clone();
-        let edge_id = edge.id.clone();
-        async move {
-            st.db
-                .read(move |conn| {
-                    Ok::<_, anyhow::Error>(conn.query_row(
-                        &format!(
-                            "SELECT first_query_at, last_query_at FROM {table} WHERE edge_id = ?1 AND attempt_id = ?2"
-                        ),
-                        rusqlite::params![edge_id, aid],
-                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-                    )?)
-                })
-                .await
-                .unwrap()
-        }
-    };
     assert_eq!(
         read_pair("activation_query_bounds", aid_bound_ing).await,
         (fmt(&t_older_q), fmt(&t_neg5_live)),
@@ -2830,6 +2872,53 @@ async fn clamped_signed_year_retry_preserves_partition_dedup_and_bounds_across_r
         bounds_y0,
         (fmt(&t_neg1_first), "-000001-12-31T23:59:59.999999Z".into()),
         "retry stays pinned inside -000001-12-31T23 and never advances bounds into year 0"
+    );
+
+    // Case 3: negative-year `log_clamped` retention cutoff at year `-5` deletes a year `-6` pin
+    // while keeping a newer year `-4` pin (catching lexical negative-year reversal in cleanup).
+    let t_neg4 = parse("-000004-01-01T00:00:00Z");
+    let t_cutoff_neg5 = parse("-000005-06-01T00:00:00Z");
+    {
+        let eid = edge.id.clone();
+        let neg4_s = fmt(&t_neg4);
+        c.state
+            .db
+            .write(move |conn| {
+                conn.execute(
+                    "INSERT INTO log_clamped(edge_id, boot, lo, hi, hour)
+                     VALUES (?1, ?2, 99, 99, ?3)",
+                    rusqlite::params![eid, boot, neg4_s],
+                )?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+    }
+    let at_cutoff_neg5 = t_cutoff_neg5.checked_add(log_window).unwrap();
+    time.step_wall(at_cutoff_neg5 - time.now());
+    let mut ret_neg5 = RetentionJob::of(&c.state, false);
+    while ret_neg5.step().await.unwrap() == Step::More {}
+    let remaining_seqs: Vec<i64> = c
+        .state
+        .db
+        .read({
+            let eid = edge.id.clone();
+            move |conn| {
+                let mut st = conn.prepare(
+                    "SELECT lo FROM log_clamped WHERE edge_id = ?1 AND boot = ?2 ORDER BY lo",
+                )?;
+                let v = st
+                    .query_map(rusqlite::params![eid, boot], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok::<_, anyhow::Error>(v)
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        remaining_seqs,
+        vec![8, 99],
+        "year -5 retention cutoff deletes year -6 pin (seq 7) and keeps newer year -4 (seq 99) and -1 (seq 8) pins"
     );
 }
 
@@ -3522,7 +3611,7 @@ async fn legacy_reversed_bounds_recovers_schema6_transition_counts_json_and_pres
                          start_seq, end_seq, started_at, closed_at,
                          first_query_at, last_query_at, status, dirty,
                          transition_counts_json, transition_only_count, transition_only_not_kept
-                     ) VALUES (?1, ?2, ?3, 'attempt', ?4, ?5, ?5, ?6, ?7, ?8, ?9, 'pending', 0, ?10, ?11, ?12)",
+                     ) VALUES (?1, ?2, ?3, 'attempt', ?4, ?5, ?5, ?6, ?7, ?8, ?9, 'open', 0, ?10, ?11, ?12)",
                     rusqlite::params![
                         edge_id,
                         aid,
@@ -3992,9 +4081,11 @@ async fn legacy_reversed_bounds_beyond_64_chunk_protects_final_candidate_and_man
     let edges_hook = EdgesRetention::of(&c.state);
     assert_eq!(edges_hook.step(&cx_0010).await.unwrap(), Step::More);
 
-    let (win_ids, bound_ids, has_mid65) = {
+    let (win_ids, bound_ids, win65_pair_mid, bound65_pair_mid, has_mid65) = {
         let eid = edge.id.clone();
         let mid_q = mid65.clone();
+        let a_q = aid_65.clone();
+        let b_q = bound_65.clone();
         c.state
             .db
             .read(move |conn| {
@@ -4006,10 +4097,22 @@ async fn legacy_reversed_bounds_beyond_64_chunk_protects_final_candidate_and_man
                     .prepare("SELECT attempt_id FROM activation_query_bounds WHERE edge_id = ?1")?
                     .query_map([&eid], |r| r.get(0))?
                     .collect::<rusqlite::Result<_>>()?;
+                let wp: (String, String) = conn.query_row(
+                    "SELECT first_query_at, last_query_at FROM activation_windows
+                     WHERE edge_id = ?1 AND attempt_id = ?2",
+                    rusqlite::params![eid, a_q],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let bp: (String, String) = conn.query_row(
+                    "SELECT first_query_at, last_query_at FROM activation_query_bounds
+                     WHERE edge_id = ?1 AND attempt_id = ?2",
+                    rusqlite::params![eid, b_q],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
                 let has_m = conn
                     .prepare("SELECT 1 FROM edge_manifests WHERE manifest_id = ?1")?
                     .exists([&mid_q])?;
-                Ok::<_, anyhow::Error>((wins, bounds, has_m))
+                Ok::<_, anyhow::Error>((wins, bounds, wp, bp, has_m))
             })
             .await
             .unwrap()
@@ -4023,6 +4126,16 @@ async fn legacy_reversed_bounds_beyond_64_chunk_protects_final_candidate_and_man
         bound_ids,
         BTreeSet::from([bound_65.clone()]),
         "65th unresolved pending bound must survive step 1"
+    );
+    assert_eq!(
+        win65_pair_mid,
+        (fmt(&t_neg1), fmt(&t_neg2)),
+        "65th window must stay reversed after step 1 until repaired in step 2"
+    );
+    assert_eq!(
+        bound65_pair_mid,
+        (fmt(&t_neg1), fmt(&t_neg2)),
+        "65th pending bound must stay reversed after step 1 until repaired in step 2"
     );
     assert!(
         has_mid65,
@@ -4208,6 +4321,72 @@ async fn legacy_reversed_bounds_beyond_64_chunk_protects_final_candidate_and_man
         ),
         (0, 0, false, false, false)
     );
+
+    // 5. Post-epoch cutoff (`1970-01-01T01:00:00Z`): an unmigrated reversed negative-year window
+    // whose retained live query is at `1970-01-01T02:00:00Z` must STILL be repaired and preserved
+    // (not deleted by `EdgesRetention`) after the cutoff crosses the Unix epoch.
+    let t_post_cutoff: Timestamp = "1970-01-01T01:00:00Z".parse().unwrap();
+    let t_post_live: Timestamp = "1970-01-01T02:00:00Z".parse().unwrap();
+    let aid_post = "cc00000000000099";
+    {
+        let store2 = c2.state.logs.writer().store().clone();
+        let h_post = picket_core::logs::partition::hour_start(&t_post_live);
+        let p_post = store2.open(&h_post, true).unwrap().unwrap();
+        p_post
+            .conn
+            .execute(
+                "INSERT INTO events(edge_id, boot, seq, ts, qname, decision, attempt_id)
+                 VALUES (?1, ?2, 777, ?3, 'post-epoch-live.example', 'allow', ?4)",
+                rusqlite::params![edge.id, boot, fmt(&t_post_live), aid_post],
+            )
+            .unwrap();
+        let eid = edge.id.clone();
+        let neg2_s = fmt(&t_neg2);
+        let neg1_s = fmt(&t_neg1);
+        let close_s = fmt(&t_close);
+        c2.state
+            .db
+            .write(move |conn| {
+                conn.execute(
+                    "INSERT INTO activation_windows(
+                         edge_id, attempt_id, boot, kind,
+                         start_seq, end_seq, started_at, closed_at,
+                         first_query_at, last_query_at, status, dirty
+                     ) VALUES (?1, ?2, ?3, 'attempt', 99, 99, ?4, ?5, ?6, ?7, 'open', 0)",
+                    rusqlite::params![eid, aid_post, boot, neg2_s, close_s, neg1_s, neg2_s],
+                )?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+    }
+    let at_post = t_post_cutoff.checked_add(log_window).unwrap();
+    let cx_post = RetentionCx {
+        clock: picket_core::clock::Clock::with_time(Some(ManualTime::starting_at(at_post))).into(),
+        settings: c2.state.settings(),
+    };
+    while edges_hook2.step(&cx_post).await.unwrap() == Step::More {}
+    let post_pair: (String, String) = c2
+        .state
+        .db
+        .read({
+            let eid = edge.id.clone();
+            move |conn| {
+                Ok::<_, anyhow::Error>(conn.query_row(
+                    "SELECT first_query_at, last_query_at FROM activation_windows
+                     WHERE edge_id = ?1 AND attempt_id = ?2",
+                    rusqlite::params![eid, aid_post],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        post_pair,
+        (fmt(&t_neg2), fmt(&t_post_live)),
+        "post-epoch EdgesRetention must repair reversed negative-year row and keep live 1970-01-01T02:00:00Z"
+    );
 }
 
 /// #130: Legacy reversed-bounds repair bounds BOTH partitions opened and matching rows read per
@@ -4223,6 +4402,10 @@ async fn legacy_reversed_bounds_repair_bounds_partitions_and_matching_rows_per_s
 
     let fmt = picket_core::util::ts;
     let t_neg2: Timestamp = "-000002-12-31T23:00:00Z".parse().unwrap();
+    let t_neg1_10: Timestamp = "-000001-12-31T10:00:00Z".parse().unwrap();
+    let t_close_1030: Timestamp = "-000001-12-31T10:30:00Z".parse().unwrap();
+    let t_cutoff_1130: Timestamp = "-000001-12-31T11:30:00Z".parse().unwrap();
+    let t_probe_bucket_end: Timestamp = "-000001-12-31T11:59:59.999999Z".parse().unwrap();
     let t_neg1: Timestamp = "-000001-12-31T22:00:00Z".parse().unwrap();
     let t_close: Timestamp = "-000001-12-31T22:30:00Z".parse().unwrap();
     let t_cutoff_0010: Timestamp = "0000-01-01T00:10:00Z".parse().unwrap();
@@ -4234,12 +4417,16 @@ async fn legacy_reversed_bounds_repair_bounds_partitions_and_matching_rows_per_s
     let edge = common::edge::FakeEdge::registered(&c, "edge-repair-bounded").await;
     let boot = "feedface12345678";
     let aid = "ee00000000000001";
+    let aid_probe = "ee00000000000002";
     let log_window = c.state.settings().retention.query_logs.as_duration();
 
-    // Seed 20 retained hourly partitions (`-000001-12-31T06` through `0000-01-01T01`), exceeding
-    // the 16-partition per-step repair budget:
-    // - Partition #5 (`-000001-12-31T11.db`) holds 120 matching rows (> 64-row probe cap).
-    // - Partition #19 (`0000-01-01T01.db`) holds the durable `01:20` live row.
+    // Part 1: 20 retained hourly partitions (`-000001-12-31T06` through `0000-01-01T01`),
+    // exceeding the 16-partition per-step repair budget:
+    // - Partition #5 (`-000001-12-31T11.db`) holds 120 matching rows (> 64-row probe cap) at
+    //   `11:00:01..=11:02:00` for BOTH `aid` and `aid_probe`.
+    // - Partition #19 (`0000-01-01T01.db`) holds the durable `01:20` live row for `aid` only,
+    //   so `aid_probe` proves the 64-row probe cap conservatively expands to `11:59:59.999999Z`
+    //   and survives cutoff `11:30:00`.
     let store = c.state.logs.writer().store().clone();
     let first_h: Timestamp = "-000001-12-31T06:00:00Z".parse().unwrap();
     for i in 0..20i64 {
@@ -4253,6 +4440,12 @@ async fn legacy_reversed_bounds_repair_bounds_partitions_and_matching_rows_per_s
                     "INSERT INTO events(edge_id, boot, seq, ts, qname, decision, attempt_id)
                      VALUES (?1, ?2, ?3, ?4, 'many.example', 'allow', ?5)",
                     rusqlite::params![edge.id, boot, seq, ts, aid],
+                )
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO events(edge_id, boot, seq, ts, qname, decision, attempt_id)
+                     VALUES (?1, ?2, ?3, ?4, 'probe.example', 'allow', ?5)",
+                    rusqlite::params![edge.id, boot, 1000 + seq, ts, aid_probe],
                 )
                 .unwrap();
             }
@@ -4271,75 +4464,173 @@ async fn legacy_reversed_bounds_repair_bounds_partitions_and_matching_rows_per_s
     {
         let eid = edge.id.clone();
         let neg2_s = fmt(&t_neg2);
+        let neg1_10_s = fmt(&t_neg1_10);
+        let close_1030_s = fmt(&t_close_1030);
         let neg1_s = fmt(&t_neg1);
         let close_s = fmt(&t_close);
         c.state
             .db
             .write(move |conn| {
-                conn.execute(
+                let tx = conn.transaction()?;
+                tx.execute(
                     "INSERT INTO activation_windows(
                          edge_id, attempt_id, boot, kind,
                          start_seq, end_seq, started_at, closed_at,
                          first_query_at, last_query_at, status, dirty
-                     ) VALUES (?1, ?2, ?3, 'attempt', 1, 1, ?4, ?5, ?6, ?7, 'pending', 0)",
+                     ) VALUES (?1, ?2, ?3, 'attempt', 1, 1, ?4, ?5, ?6, ?7, 'open', 0)",
                     rusqlite::params![eid, aid, boot, neg2_s, close_s, neg1_s, neg2_s],
                 )?;
+                tx.execute(
+                    "INSERT INTO activation_windows(
+                         edge_id, attempt_id, boot, kind,
+                         start_seq, end_seq, started_at, closed_at,
+                         first_query_at, last_query_at, status, dirty
+                     ) VALUES (?1, ?2, ?3, 'attempt', 2, 2, ?4, ?5, ?6, ?7, 'open', 0)",
+                    rusqlite::params![eid, aid_probe, boot, neg2_s, close_1030_s, neg1_10_s, neg2_s],
+                )?;
+                tx.commit()?;
                 Ok::<_, anyhow::Error>(())
             })
             .await
             .unwrap();
     }
 
-    let at_0010 = t_cutoff_0010.checked_add(log_window).unwrap();
+    let at_1130 = t_cutoff_1130.checked_add(log_window).unwrap();
     let cx = RetentionCx {
-        clock: picket_core::clock::Clock::with_time(Some(ManualTime::starting_at(at_0010))).into(),
+        clock: picket_core::clock::Clock::with_time(Some(ManualTime::starting_at(at_1130))).into(),
         settings: c.state.settings(),
     };
     let edges_hook = EdgesRetention::of(&c.state);
 
-    // Step 1 stops at the 16-partition cap: returns `Step::More`, leaves the candidate reversed
-    // and protected in `core.db` rather than prematurely committing partial bounds.
-    assert_eq!(edges_hook.step(&cx).await.unwrap(), Step::More);
-    let pair_mid: (String, String) = {
-        let eid = edge.id.clone();
-        c.state
-            .db
+    async fn read_win(st: &picket_core::state::AppState, eid: &str, a: &str) -> (String, String) {
+        let eid = eid.to_string();
+        let a = a.to_string();
+        st.db
             .read(move |conn| {
                 Ok::<_, anyhow::Error>(conn.query_row(
                     "SELECT first_query_at, last_query_at FROM activation_windows
                      WHERE edge_id = ?1 AND attempt_id = ?2",
-                    rusqlite::params![eid, aid],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    rusqlite::params![eid, a],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
                 )?)
             })
             .await
             .unwrap()
-    };
+    }
+
+    // Step 1 stops at the 16-partition cap: returns `Step::More`, leaves both candidates reversed
+    // and protected in `core.db` rather than prematurely committing partial bounds.
+    assert_eq!(edges_hook.step(&cx).await.unwrap(), Step::More);
     assert_eq!(
-        pair_mid,
+        read_win(&c.state, &edge.id, aid).await,
         (fmt(&t_neg1), fmt(&t_neg2)),
         "partial repair step must keep candidate reversed and protected until all partitions are scanned"
     );
+    assert_eq!(
+        read_win(&c.state, &edge.id, aid_probe).await,
+        (fmt(&t_neg1_10), fmt(&t_neg2)),
+        "partial repair step must keep probe candidate reversed until all partitions are scanned"
+    );
 
     // Step 2 scans the remaining 4 partitions (including #19 at `01:20`), commits repaired bounds,
-    // and preserves the live window.
+    // preserves `aid` at `01:20`, and preserves `aid_probe` via conservative `11:59:59.999999Z`
+    // expansion past the `11:30:00` cutoff.
     assert_eq!(edges_hook.step(&cx).await.unwrap(), Step::Done);
-    let pair_done: (String, String) = {
-        let eid = edge.id.clone();
-        c.state
+    assert_eq!(
+        read_win(&c.state, &edge.id, aid).await,
+        (fmt(&t_neg2), fmt(&t_live_0120))
+    );
+    assert_eq!(
+        read_win(&c.state, &edge.id, aid_probe).await,
+        (fmt(&t_neg2), fmt(&t_probe_bucket_end)),
+        "exceeding 64-row per-probe cap must conservatively expand to end of hour bucket (11:59:59.999999Z)"
+    );
+
+    // Part 2: 2,048-row per-step budget triggers `Step::More` with ONLY 2 partitions (< 16):
+    // 32 reversed candidates x 65 matching rows in partition 0 = 2,080 rows read before partition 1.
+    let c2 = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    c2.state.clock.pin(true);
+    common::settled(&c2).await;
+    let edge2 = common::edge::FakeEdge::registered(&c2, "edge-repair-rowcap").await;
+    let store2 = c2.state.logs.writer().store().clone();
+    let h_part0: Timestamp = "-000001-12-31T22:00:00Z".parse().unwrap();
+    let h_part1: Timestamp = "0000-01-01T01:00:00Z".parse().unwrap();
+    let aid_rowcap_last = "ff00000000000020";
+    {
+        let p0 = store2.open(&h_part0, true).unwrap().unwrap();
+        let tx = p0.conn.unchecked_transaction().unwrap();
+        let mut seq = 1i64;
+        for c_idx in 1..=32u32 {
+            let a = format!("ff0000000000{:04x}", c_idx);
+            for s in 1..=65i64 {
+                let ts = fmt(&h_part0.checked_add(jiff::SignedDuration::from_secs(s)).unwrap());
+                tx.execute(
+                    "INSERT INTO events(edge_id, boot, seq, ts, qname, decision, attempt_id)
+                     VALUES (?1, ?2, ?3, ?4, 'rowcap.example', 'allow', ?5)",
+                    rusqlite::params![edge2.id, boot, seq, ts, a],
+                )
+                .unwrap();
+                seq += 1;
+            }
+        }
+        tx.commit().unwrap();
+        let p1 = store2.open(&h_part1, true).unwrap().unwrap();
+        p1.conn
+            .execute(
+                "INSERT INTO events(edge_id, boot, seq, ts, qname, decision, attempt_id)
+                 VALUES (?1, ?2, 9999, ?3, 'live-rowcap.example', 'allow', ?4)",
+                rusqlite::params![edge2.id, boot, fmt(&t_live_0120), aid_rowcap_last],
+            )
+            .unwrap();
+    }
+    {
+        let eid = edge2.id.clone();
+        let neg2_s = fmt(&t_neg2);
+        let neg1_s = fmt(&t_neg1);
+        let close_s = fmt(&t_close);
+        c2.state
             .db
-            .read(move |conn| {
-                Ok::<_, anyhow::Error>(conn.query_row(
-                    "SELECT first_query_at, last_query_at FROM activation_windows
-                     WHERE edge_id = ?1 AND attempt_id = ?2",
-                    rusqlite::params![eid, aid],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?)
+            .write(move |conn| {
+                let tx = conn.transaction()?;
+                for c_idx in 1..=32u32 {
+                    let a = format!("ff0000000000{:04x}", c_idx);
+                    tx.execute(
+                        "INSERT INTO activation_windows(
+                             edge_id, attempt_id, boot, kind,
+                             start_seq, end_seq, started_at, closed_at,
+                             first_query_at, last_query_at, status, dirty
+                         ) VALUES (?1, ?2, ?3, 'attempt', ?4, ?4, ?5, ?6, ?7, ?8, 'open', 0)",
+                        rusqlite::params![eid, a, boot, i64::from(c_idx), neg2_s, close_s, neg1_s, neg2_s],
+                    )?;
+                }
+                tx.commit()?;
+                Ok::<_, anyhow::Error>(())
             })
             .await
-            .unwrap()
+            .unwrap();
+    }
+    let at_0010 = t_cutoff_0010.checked_add(log_window).unwrap();
+    let cx2 = RetentionCx {
+        clock: picket_core::clock::Clock::with_time(Some(ManualTime::starting_at(at_0010))).into(),
+        settings: c2.state.settings(),
     };
-    assert_eq!(pair_done, (fmt(&t_neg2), fmt(&t_live_0120)));
+    let edges_hook2 = EdgesRetention::of(&c2.state);
+    assert_eq!(
+        edges_hook2.step(&cx2).await.unwrap(),
+        Step::More,
+        "2,048-row per-step budget must pause after partition 0 even with only 2 partitions (< 16)"
+    );
+    assert_eq!(
+        read_win(&c2.state, &edge2.id, aid_rowcap_last).await,
+        (fmt(&t_neg1), fmt(&t_neg2)),
+        "row-cap partial step must keep candidate reversed until partition 1 is scanned"
+    );
+    assert_eq!(edges_hook2.step(&cx2).await.unwrap(), Step::Done);
+    assert_eq!(
+        read_win(&c2.state, &edge2.id, aid_rowcap_last).await,
+        (fmt(&t_neg2), fmt(&t_live_0120)),
+        "second step completes partition 1 and repairs candidate to 01:20"
+    );
 }
 
 /// #130/#144: After a pre-epoch legacy partition commit (`1970-01-01T00.db`) whose `core.db`

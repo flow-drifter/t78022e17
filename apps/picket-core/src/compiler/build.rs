@@ -315,16 +315,6 @@ pub struct BuildJob {
     guard: Option<super::RunGuard>,
 }
 
-impl Drop for BuildJob {
-    fn drop(&mut self) {
-        if self.guard.is_none() && self.cx.heavy.is_closed() {
-            // Queued build dropped before its first step during shutdown: clear its queued and
-            // request entries so `Compiler::idle` does not remain wedged on an undrainable job.
-            self.cx.compiler.discard_on_shutdown(&self.bundle);
-        }
-    }
-}
-
 impl BuildJob {
     pub fn new(cx: BuildCx, bundle: &str) -> Self {
         Self {
@@ -1937,6 +1927,12 @@ impl HeavyJob for BuildJob {
 
     fn target(&self) -> &str {
         &self.bundle
+    }
+
+    fn on_discard(&mut self) {
+        if self.guard.is_none() {
+            self.cx.compiler.discard_on_shutdown(&self.bundle);
+        }
     }
 
     fn step(&mut self) -> BoxFuture<'_, Result<Step>> {

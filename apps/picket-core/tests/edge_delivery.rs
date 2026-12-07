@@ -994,7 +994,9 @@ async fn publisher_retry_backoff_shutdown_wakes_waiters_and_preserves_live_retry
         })
         .await
         .unwrap();
-    common::settled(&c_live).await;
+    tokio::time::timeout(Duration::from_secs(15), common::settled(&c_live))
+        .await
+        .expect("live retry recovered via retry backoff well before the 60s periodic tick");
     assert!(
         c_live.state.edges.publisher.current("live-retry-edge").is_some(),
         "live retry recovered and published manifest"
@@ -1062,17 +1064,31 @@ async fn publisher_retry_backoff_shutdown_wakes_waiters_and_preserves_live_retry
     assert_eq!(c_retry.state.edges.publisher.stop_outcome(), None);
     assert!(c_retry.state.edges.publisher.current("bad-retry-edge").is_none());
 
-    // Spawn an active waiter on `is_settled` BEFORE cancelling shutdown.
+    // Spawn an active waiter on `is_settled` BEFORE cancelling shutdown and synchronize on its
+    // first `!is_settled` observation after subscribing to signals.
+    let (waiter_b_ready_tx, waiter_b_ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let waiter_b_ready = std::sync::Mutex::new(Some(waiter_b_ready_tx));
     let st_retry = c_retry.state.clone();
     let waiter = tokio::spawn(async move {
         common::wait::Signals::of(&st_retry)
             .until("publisher retry backoff drains on shutdown", || {
                 let s = st_retry.clone();
-                async move { common::wait::is_settled(&s) }
+                let ready = common::wait::is_settled(&s);
+                if !ready && let Some(tx) = waiter_b_ready.lock().unwrap().take() {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "test readiness signal where receiver may already have dropped"
+                    )]
+                    let _ = tx.send(());
+                }
+                async move { ready }
             })
             .await;
     });
-    tokio::task::yield_now().await;
+    tokio::time::timeout(Duration::from_secs(5), waiter_b_ready_rx)
+        .await
+        .expect("waiter B subscribed and observed !is_settled before cancel")
+        .unwrap();
     c_retry.state.shutdown.cancel();
 
     tokio::time::timeout(Duration::from_secs(5), waiter)
@@ -1127,16 +1143,35 @@ async fn publisher_retry_backoff_shutdown_wakes_waiters_and_preserves_live_retry
         "terminal stop_outcome must not be reported before in-flight render finishes"
     );
 
+    let (waiter_c_ready_tx, waiter_c_ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let waiter_c_ready = std::sync::Mutex::new(Some(waiter_c_ready_tx));
+    let st_inflight = c_inflight.state.clone();
+    let waiter_c = tokio::spawn(async move {
+        common::wait::Signals::of(&st_inflight)
+            .until("in-flight render finishes and stops", || {
+                let s = st_inflight.clone();
+                let ready = common::wait::is_settled(&s);
+                if !ready && let Some(tx) = waiter_c_ready.lock().unwrap().take() {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "test readiness signal where receiver may already have dropped"
+                    )]
+                    let _ = tx.send(());
+                }
+                async move { ready }
+            })
+            .await;
+    });
+    tokio::time::timeout(Duration::from_secs(5), waiter_c_ready_rx)
+        .await
+        .expect("waiter C subscribed and observed !is_settled while render is in flight")
+        .unwrap();
+
     release_c_tx.send(()).unwrap();
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        common::wait::Signals::of(&c_inflight.state).until("in-flight render finishes and stops", || {
-            let s = c_inflight.state.clone();
-            async move { common::wait::is_settled(&s) }
-        }),
-    )
-    .await
-    .expect("waiter wakes once in-flight render finishes");
+    tokio::time::timeout(Duration::from_secs(10), waiter_c)
+        .await
+        .expect("waiter wakes once in-flight render finishes")
+        .unwrap();
     assert!(c_inflight.state.edges.publisher.idle());
     assert_eq!(
         c_inflight.state.edges.publisher.stop_outcome(),

@@ -169,6 +169,89 @@ struct WindowRow {
     mixed_state_revisions: BTreeSet<String>,
     /// Transition-only records ingest didn't keep (`transition_only_not_kept`).
     not_kept: i64,
+    /// Snapshot of `transition_counts_json` loaded at the start of the replay turn.
+    transition_counts_json: String,
+}
+
+struct PinnedRow {
+    edge_id: String,
+    boot: String,
+    prev: Option<String>,
+    target: Option<String>,
+    leftover_json: String,
+}
+
+fn query_pinned_window_rows(c: &Connection, log_cutoff: &str) -> rusqlite::Result<Vec<PinnedRow>> {
+    const BOUNDARY_EXPR: &str = "coalesce(closed_at, started_at)";
+    const QUERY_EXPR: &str = "coalesce(last_query_at, started_at)";
+    let map_row = |r: &rusqlite::Row<'_>| {
+        Ok(PinnedRow {
+            edge_id: r.get(0)?,
+            boot: r.get(1)?,
+            prev: r.get(2)?,
+            target: r.get(3)?,
+            leftover_json: r.get(4)?,
+        })
+    };
+    if let Some((year, rest)) = crate::blobs::parse_negative_year_ts(log_cutoff) {
+        let mut st = c.prepare_cached(&format!(
+            "SELECT edge_id, boot, prev_object_id, target_object_id, leftover_objects_json
+             FROM activation_windows
+             WHERE status IN ('open', 'pending')
+               AND ({} OR {} OR (first_query_at IS NOT NULL AND {}) OR {})",
+            crate::blobs::negative_year_at_or_after_sql(BOUNDARY_EXPR, "?1", "?2"),
+            crate::blobs::negative_year_at_or_after_sql(QUERY_EXPR, "?1", "?2"),
+            crate::blobs::negative_year_at_or_after_sql("first_query_at", "?1", "?2"),
+            crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
+        ))?;
+        st.query_map(params![year, rest], map_row)?
+            .collect::<rusqlite::Result<_>>()
+    } else {
+        // Protect every unresolved reversed negative-year candidate at any non-negative cutoff
+        // (including >= UNIX_EPOCH) until repair completes.
+        let mut st = c.prepare_cached(&format!(
+            "SELECT edge_id, boot, prev_object_id, target_object_id, leftover_objects_json
+             FROM activation_windows
+             WHERE status IN ('open', 'pending')
+               AND (coalesce(closed_at, started_at) >= ?1
+                    OR coalesce(last_query_at, started_at) >= ?1
+                    OR (first_query_at IS NOT NULL AND first_query_at >= ?1)
+                    OR {})",
+            crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
+        ))?;
+        st.query_map([log_cutoff], map_row)?
+            .collect::<rusqlite::Result<_>>()
+    }
+}
+
+fn collect_window_objects(prev: Option<String>, target: Option<String>, leftover_json: &str) -> Vec<String> {
+    let mut objs = Vec::new();
+    if let Some(p) = prev.filter(|s| !s.is_empty()) {
+        objs.push(p);
+    }
+    if let Some(t) = target.filter(|s| !s.is_empty()) {
+        objs.push(t);
+    }
+    if let Ok(extra) = serde_json::from_str::<Vec<String>>(leftover_json) {
+        for id in extra.into_iter().take(MAX_LEFTOVERS) {
+            if !id.is_empty() {
+                objs.push(id);
+            }
+        }
+    }
+    objs
+}
+
+fn add_manifest_pins(manifest: Manifest, out: &mut PinnedRevisions) {
+    if !manifest.config.is_empty() {
+        out.configs.insert(manifest.config);
+    }
+    for (b, h) in manifest.bundles {
+        out.bundles.insert((b, h));
+    }
+    for (p, h) in manifest.verdict_sets {
+        out.verdict_sets.insert((p, h));
+    }
 }
 
 /// Collects every manifest, config, bundle head, verdict-set head and boot referenced by an open
@@ -179,118 +262,29 @@ struct WindowRow {
 /// non-current revision ages past `log_cutoff` moves the window to `unavailable` without raising
 /// a false alert).
 pub fn pinned_revisions(c: &Connection, log_cutoff: &str) -> rusqlite::Result<PinnedRevisions> {
-    struct PinnedRow {
-        edge_id: String,
-        boot: String,
-        prev: Option<String>,
-        target: Option<String>,
-        leftover_json: String,
-    }
     let mut out = PinnedRevisions::default();
-    let rows: Vec<PinnedRow> = {
-        const BOUNDARY_EXPR: &str = "coalesce(closed_at, started_at)";
-        const QUERY_EXPR: &str = "coalesce(last_query_at, started_at)";
-        let map_row = |r: &rusqlite::Row<'_>| {
-            Ok(PinnedRow {
-                edge_id: r.get(0)?,
-                boot: r.get(1)?,
-                prev: r.get(2)?,
-                target: r.get(3)?,
-                leftover_json: r.get(4)?,
-            })
-        };
-        if let Some((year, rest)) = crate::blobs::parse_negative_year_ts(log_cutoff) {
-            let mut st = c.prepare_cached(&format!(
-                "SELECT edge_id, boot, prev_object_id, target_object_id, leftover_objects_json
-                 FROM activation_windows
-                 WHERE status IN ('open', 'pending')
-                   AND ({} OR {} OR (first_query_at IS NOT NULL AND {}) OR {})",
-                crate::blobs::negative_year_at_or_after_sql(BOUNDARY_EXPR, "?1", "?2"),
-                crate::blobs::negative_year_at_or_after_sql(QUERY_EXPR, "?1", "?2"),
-                crate::blobs::negative_year_at_or_after_sql("first_query_at", "?1", "?2"),
-                crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
-            ))?;
-            st.query_map(params![year, rest], map_row)?
-                .collect::<rusqlite::Result<_>>()?
-        } else if crate::util::parse_stored_ts(log_cutoff).is_some_and(|t| t < Timestamp::UNIX_EPOCH) {
-            // Pre-epoch non-negative cutoffs (including year `0000`): conservatively protect
-            // every unresolved reversed negative-year candidate until all repair batches finish.
-            let mut st = c.prepare_cached(&format!(
-                "SELECT edge_id, boot, prev_object_id, target_object_id, leftover_objects_json
-                 FROM activation_windows
-                 WHERE status IN ('open', 'pending')
-                   AND (coalesce(closed_at, started_at) >= ?1
-                        OR coalesce(last_query_at, started_at) >= ?1
-                        OR (first_query_at IS NOT NULL AND first_query_at >= ?1)
-                        OR {})",
-                crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
-            ))?;
-            st.query_map([log_cutoff], map_row)?
-                .collect::<rusqlite::Result<_>>()?
-        } else {
-            let mut st = c.prepare_cached(
-                "SELECT edge_id, boot, prev_object_id, target_object_id, leftover_objects_json
-                 FROM activation_windows
-                 WHERE status IN ('open', 'pending')
-                   AND (coalesce(closed_at, started_at) >= ?1
-                        OR coalesce(last_query_at, started_at) >= ?1
-                        OR (first_query_at IS NOT NULL AND first_query_at >= ?1))",
-            )?;
-            st.query_map([log_cutoff], map_row)?
-                .collect::<rusqlite::Result<_>>()?
-        }
-    };
+    let rows = query_pinned_window_rows(c, log_cutoff)?;
     let mut lookup = c.prepare_cached(
         "SELECT manifest_id, body_json FROM edge_manifests
          WHERE manifest_id >= ?1 AND manifest_id < ?1 || 'g' AND edge_id = ?2
          ORDER BY pub_seq DESC LIMIT 1",
     )?;
-    for PinnedRow {
-        edge_id,
-        boot,
-        prev,
-        target,
-        leftover_json,
-    } in rows
-    {
-        out.boots.insert((edge_id.clone(), boot));
-        let mut objs: Vec<String> = Vec::new();
-        if let Some(p) = prev.filter(|s| !s.is_empty()) {
-            objs.push(p);
-        }
-        if let Some(t) = target.filter(|s| !s.is_empty()) {
-            objs.push(t);
-        }
-        if let Ok(extra) = serde_json::from_str::<Vec<String>>(&leftover_json) {
-            for id in extra.into_iter().take(MAX_LEFTOVERS) {
-                if !id.is_empty() {
-                    objs.push(id);
-                }
-            }
-        }
-        for obj in objs {
+    for row in rows {
+        out.boots.insert((row.edge_id.clone(), row.boot));
+        for obj in collect_window_objects(row.prev, row.target, &row.leftover_json) {
             if !is_hex_prefix(&obj) {
                 continue;
             }
             let key = obj.to_ascii_lowercase();
             let found: Option<(String, String)> = lookup
-                .query_row(params![key, edge_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .query_row(params![key, row.edge_id], |r| Ok((r.get(0)?, r.get(1)?)))
                 .optional()?;
             let Some((manifest_id, body)) = found else {
                 continue;
             };
             out.manifests.insert(manifest_id);
-            let Ok(manifest) = serde_json::from_str::<Manifest>(&body) else {
-                continue;
-            };
-            if !manifest.config.is_empty() {
-                out.configs.insert(manifest.config);
-            }
-            for (b, h) in manifest.bundles {
-                out.bundles.insert((b, h));
-            }
-            for (p, h) in manifest.verdict_sets {
-                out.verdict_sets.insert((p, h));
+            if let Ok(manifest) = serde_json::from_str::<Manifest>(&body) {
+                add_manifest_pins(manifest, &mut out);
             }
         }
     }
@@ -1073,6 +1067,123 @@ fn merge_transition_counts(json: &str, add: &BTreeMap<String, (i64, i64)>) -> (S
     merge_transition_counts_with_overrides(json, add, &BTreeMap::new())
 }
 
+struct RecoveredAttempt {
+    hours: BTreeMap<String, (i64, i64)>,
+    authoritative: BTreeMap<String, (i64, i64)>,
+    first_hour: Timestamp,
+    last_hour: Timestamp,
+}
+
+fn scan_partition_transition_totals(
+    part: &super::Partition,
+    prev_match: Option<(Timestamp, &super::Partition)>,
+    hour: Timestamp,
+    out: &mut BTreeMap<(String, String), RecoveredAttempt>,
+) -> Result<()> {
+    if !part.has_table("transition_only_totals") {
+        return Ok(());
+    }
+    let hk = super::partition::hour_key(&hour);
+    let prev_hk = prev_match.map(|(ph, _)| super::partition::hour_key(&ph));
+    let mut st = part.conn.prepare_cached(
+        "SELECT edge_id, attempt_id, kept, not_kept FROM transition_only_totals
+         WHERE kept > 0 OR not_kept > 0",
+    )?;
+    let mut rows = st.query([])?;
+    while let Some(r) = rows.next()? {
+        let edge: String = r.get(0)?;
+        let aid: String = r.get(1)?;
+        let raw = (r.get::<_, i64>(2)?, r.get::<_, i64>(3)?);
+        let (eff, prev_nk_deduct) = match prev_match {
+            Some((_, pp)) => super::writer::deduct_prev_partition_overlap_pair(part, pp, &edge, &aid, raw)?,
+            None => (raw, 0),
+        };
+        let entry = out.entry((edge, aid)).or_insert_with(|| RecoveredAttempt {
+            hours: BTreeMap::new(),
+            authoritative: BTreeMap::new(),
+            first_hour: hour,
+            last_hour: hour,
+        });
+        entry.first_hour = entry.first_hour.min(hour);
+        entry.last_hour = entry.last_hour.max(hour);
+        if prev_nk_deduct > 0
+            && let Some(phk) = prev_hk.as_ref()
+            && let Some(prev_counts) = entry.hours.get_mut(phk)
+        {
+            prev_counts.1 = prev_counts.1.saturating_sub(prev_nk_deduct).max(0);
+            entry.authoritative.insert(phk.clone(), *prev_counts);
+        }
+        if eff != raw {
+            entry.authoritative.insert(hk.clone(), eff);
+        }
+        if eff.0 > 0 || eff.1 > 0 {
+            entry.hours.insert(hk.clone(), eff);
+        }
+    }
+    Ok(())
+}
+
+fn apply_recovered_attempt_in(
+    tx: &Transaction<'_>,
+    edge: &str,
+    aid: &str,
+    rec: &RecoveredAttempt,
+) -> rusqlite::Result<()> {
+    if let Some(cur) = tx
+        .prepare_cached(
+            "SELECT transition_counts_json FROM activation_windows
+             WHERE edge_id = ?1 AND attempt_id = ?2",
+        )?
+        .query_row(params![edge, aid], |r| r.get::<_, String>(0))
+        .optional()?
+    {
+        let (json, kept, not_kept) =
+            merge_transition_counts_with_overrides(&cur, &rec.hours, &rec.authoritative);
+        tx.prepare_cached(
+            "UPDATE activation_windows
+             SET transition_counts_json = ?3, transition_only_count = ?4,
+                 transition_only_not_kept = ?5
+             WHERE edge_id = ?1 AND attempt_id = ?2",
+        )?
+        .execute(params![edge, aid, json, kept, not_kept])?;
+    } else if let Some(cur) = tx
+        .prepare_cached(
+            "SELECT transition_counts_json FROM activation_query_bounds
+             WHERE edge_id = ?1 AND attempt_id = ?2",
+        )?
+        .query_row(params![edge, aid], |r| r.get::<_, String>(0))
+        .optional()?
+    {
+        let (json, kept, not_kept) =
+            merge_transition_counts_with_overrides(&cur, &rec.hours, &rec.authoritative);
+        tx.prepare_cached(
+            "UPDATE activation_query_bounds
+             SET transition_counts_json = ?3, transition_only_count = ?4,
+                 transition_only_not_kept = ?5
+             WHERE edge_id = ?1 AND attempt_id = ?2",
+        )?
+        .execute(params![edge, aid, json, kept, not_kept])?;
+    } else {
+        let (json, kept, not_kept) =
+            merge_transition_counts_with_overrides("", &rec.hours, &rec.authoritative);
+        if kept > 0 || not_kept > 0 {
+            let first_ts = crate::util::ts(&rec.first_hour);
+            let last_ts = crate::util::ts(&picket_api::time::saturating_sub(
+                super::partition::hour_end(&rec.last_hour),
+                jiff::SignedDuration::from_micros(1),
+            ));
+            tx.prepare_cached(
+                "INSERT INTO activation_query_bounds(
+                     edge_id, attempt_id, first_query_at, last_query_at,
+                     transition_counts_json, transition_only_count, transition_only_not_kept
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?
+            .execute(params![edge, aid, first_ts, last_ts, json, kept, not_kept])?;
+        }
+    }
+    Ok(())
+}
+
 /// Reconciles durable `transition_only_totals` across all retained partitions on disk into
 /// `core.db` (`activation_windows` / `activation_query_bounds`), deducting cross-partition key
 /// overlap on adjacent pre-epoch pairs `(hour - 1h, hour)`. Called once on the first
@@ -1082,12 +1193,6 @@ pub(crate) async fn reconcile_transition_only_totals(
     db: &crate::db::Db,
     logs: &super::LogStore,
 ) -> Result<()> {
-    struct RecoveredAttempt {
-        hours: BTreeMap<String, (i64, i64)>,
-        authoritative: BTreeMap<String, (i64, i64)>,
-        first_hour: Timestamp,
-        last_hour: Timestamp,
-    }
     let store = logs.clone();
     let recovered: BTreeMap<(String, String), RecoveredAttempt> =
         tokio::task::spawn_blocking(move || -> Result<_> {
@@ -1096,44 +1201,30 @@ pub(crate) async fn reconcile_transition_only_totals(
             let mut out: BTreeMap<(String, String), RecoveredAttempt> = BTreeMap::new();
             let mut prev: Option<(Timestamp, super::Partition)> = None;
             for hour in hours {
-                let Some(part) = store.open(&hour, false)? else {
-                    prev = None;
-                    continue;
-                };
-                if part.has_table("transition_only_totals") {
-                    let prev_match = record::prev_pre_epoch_hour(hour)
-                        .and_then(|ph| prev.as_ref().and_then(|(h, p)| (*h == ph).then_some(p)));
-                    let hk = super::partition::hour_key(&hour);
-                    let mut st = part.conn.prepare_cached(
-                        "SELECT edge_id, attempt_id, kept, not_kept FROM transition_only_totals
-                         WHERE kept > 0 OR not_kept > 0",
-                    )?;
-                    let mut rows = st.query([])?;
-                    while let Some(r) = rows.next()? {
-                        let edge: String = r.get(0)?;
-                        let aid: String = r.get(1)?;
-                        let raw = (r.get::<_, i64>(2)?, r.get::<_, i64>(3)?);
-                        let eff = match prev_match {
-                            Some(pp) => {
-                                super::writer::deduct_prev_partition_overlap(&part, pp, &edge, &aid, raw)?
-                            }
-                            None => raw,
-                        };
-                        let entry = out.entry((edge, aid)).or_insert_with(|| RecoveredAttempt {
-                            hours: BTreeMap::new(),
-                            authoritative: BTreeMap::new(),
-                            first_hour: hour,
-                            last_hour: hour,
-                        });
-                        entry.first_hour = entry.first_hour.min(hour);
-                        entry.last_hour = entry.last_hour.max(hour);
-                        if eff != raw {
-                            entry.authoritative.insert(hk.clone(), eff);
-                        }
-                        if eff.0 > 0 || eff.1 > 0 {
-                            entry.hours.insert(hk.clone(), eff);
-                        }
+                let part = match store.open(&hour, false) {
+                    Ok(Some(part)) => part,
+                    Ok(None) => {
+                        prev = None;
+                        continue;
                     }
+                    Err(e) => {
+                        tracing::warn!(
+                            hour = %super::partition::hour_key(&hour),
+                            error = %format!("{e:#}"),
+                            "skipping unreadable partition during transition-only totals reconciliation"
+                        );
+                        prev = None;
+                        continue;
+                    }
+                };
+                let prev_match = record::prev_pre_epoch_hour(hour)
+                    .and_then(|ph| prev.as_ref().and_then(|(h, p)| (*h == ph).then_some((*h, p))));
+                if let Err(e) = scan_partition_transition_totals(&part, prev_match, hour, &mut out) {
+                    tracing::warn!(
+                        hour = %super::partition::hour_key(&hour),
+                        error = %format!("{e:#}"),
+                        "failed reading transition_only_totals during reconciliation; continuing"
+                    );
                 }
                 prev = if hour < Timestamp::UNIX_EPOCH {
                     Some((hour, part))
@@ -1150,58 +1241,7 @@ pub(crate) async fn reconcile_transition_only_totals(
     db.write(move |c| {
         let tx = c.transaction()?;
         for ((edge, aid), rec) in &recovered {
-            if let Some(cur) = tx
-                .prepare_cached(
-                    "SELECT transition_counts_json FROM activation_windows
-                     WHERE edge_id = ?1 AND attempt_id = ?2",
-                )?
-                .query_row(params![edge, aid], |r| r.get::<_, String>(0))
-                .optional()?
-            {
-                let (json, kept, not_kept) =
-                    merge_transition_counts_with_overrides(&cur, &rec.hours, &rec.authoritative);
-                tx.prepare_cached(
-                    "UPDATE activation_windows
-                     SET transition_counts_json = ?3, transition_only_count = ?4,
-                         transition_only_not_kept = ?5
-                     WHERE edge_id = ?1 AND attempt_id = ?2",
-                )?
-                .execute(params![edge, aid, json, kept, not_kept])?;
-            } else if let Some(cur) = tx
-                .prepare_cached(
-                    "SELECT transition_counts_json FROM activation_query_bounds
-                     WHERE edge_id = ?1 AND attempt_id = ?2",
-                )?
-                .query_row(params![edge, aid], |r| r.get::<_, String>(0))
-                .optional()?
-            {
-                let (json, kept, not_kept) =
-                    merge_transition_counts_with_overrides(&cur, &rec.hours, &rec.authoritative);
-                tx.prepare_cached(
-                    "UPDATE activation_query_bounds
-                     SET transition_counts_json = ?3, transition_only_count = ?4,
-                         transition_only_not_kept = ?5
-                     WHERE edge_id = ?1 AND attempt_id = ?2",
-                )?
-                .execute(params![edge, aid, json, kept, not_kept])?;
-            } else {
-                let (json, kept, not_kept) =
-                    merge_transition_counts_with_overrides("", &rec.hours, &rec.authoritative);
-                if kept > 0 || not_kept > 0 {
-                    let first_ts = crate::util::ts(&rec.first_hour);
-                    let last_ts = crate::util::ts(&picket_api::time::saturating_sub(
-                        super::partition::hour_end(&rec.last_hour),
-                        jiff::SignedDuration::from_micros(1),
-                    ));
-                    tx.prepare_cached(
-                        "INSERT INTO activation_query_bounds(
-                             edge_id, attempt_id, first_query_at, last_query_at,
-                             transition_counts_json, transition_only_count, transition_only_not_kept
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    )?
-                    .execute(params![edge, aid, first_ts, last_ts, json, kept, not_kept])?;
-                }
-            }
+            apply_recovered_attempt_in(&tx, edge, aid, rec)?;
         }
         tx.commit()?;
         Ok::<_, anyhow::Error>(())
@@ -2585,7 +2625,8 @@ pub async fn run_pending(state: &AppState) -> Result<usize> {
                         close_reason, status, dirty, cursor_json, scan_hour, leftover_cursor_json,
                         leftover_unavailable, reset_alerts, checked_count, determined_count,
                         indeterminate_count, false_block_count, false_allow_count,
-                        mixed_state, mixed_state_revisions_json, transition_only_not_kept
+                        mixed_state, mixed_state_revisions_json, transition_only_not_kept,
+                        transition_counts_json
                  FROM activation_windows
                  WHERE (status = 'pending'
                         OR (status = 'open' AND (dirty > 0 OR leftover_cursor_json IS NOT NULL)))
@@ -2642,6 +2683,7 @@ pub async fn run_pending(state: &AppState) -> Result<usize> {
                         mixed_state: r.get::<_, i64>(27)? != 0,
                         mixed_state_revisions,
                         not_kept: r.get(29)?,
+                        transition_counts_json: r.get(30)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -3086,6 +3128,9 @@ async fn check_window_records(state: &AppState, model: Model, w: WindowRow, page
 }
 
 /// Merges a page's transition-only totals into its window's counts; the window's records not kept.
+/// Applies an authoritative override for hour `hk` only when `hk`'s stored count in `core.db` still
+/// matches the snapshot loaded at the start of the replay turn so concurrent ingest increments are
+/// never overwritten.
 fn merge_page_totals(
     tx: &Transaction<'_>,
     w: &WindowRow,
@@ -3097,7 +3142,19 @@ fn merge_page_totals(
         params![w.edge_id, w.attempt_id],
         |r| r.get(0),
     )?;
-    let (json, kept, not_kept) = merge_transition_counts_with_overrides(&cur, totals, authoritative);
+    let filtered_auth: BTreeMap<String, (i64, i64)> = if authoritative.is_empty() {
+        BTreeMap::new()
+    } else {
+        let cur_map: BTreeMap<String, (i64, i64)> = serde_json::from_str(&cur).unwrap_or_default();
+        let snap_map: BTreeMap<String, (i64, i64)> =
+            serde_json::from_str(&w.transition_counts_json).unwrap_or_default();
+        authoritative
+            .iter()
+            .filter(|(hk, _)| cur_map.get(*hk) == snap_map.get(*hk))
+            .map(|(hk, &v)| (hk.clone(), v))
+            .collect()
+    };
+    let (json, kept, not_kept) = merge_transition_counts_with_overrides(&cur, totals, &filtered_auth);
     tx.execute(
         "UPDATE activation_windows
          SET transition_counts_json = ?3, transition_only_count = ?4,
@@ -3145,13 +3202,14 @@ fn mark_unavailable(
     // even when the newly supplied revision is unavailable.
     let deleted_any = w.reset_alerts && delete_window_alerts(tx, alerts, w, ch)?;
     static COMMIT_UNAVAILABLE_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let rev = crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at");
         format!(
             "UPDATE activation_windows
              SET status = CASE WHEN dirty = ?3 THEN ?4 ELSE status END,
                  dirty = CASE WHEN dirty = ?3 THEN 0 ELSE dirty END,
                  scan_hour = NULL,
-                 first_query_at = {},
-                 last_query_at = {},
+                 first_query_at = CASE WHEN {rev} THEN first_query_at ELSE {} END,
+                 last_query_at = CASE WHEN {rev} THEN last_query_at ELSE {} END,
                  reset_alerts = 0,
                  error_count = 0,
                  retry_after = NULL,
@@ -3277,14 +3335,15 @@ fn write_progress(
         STATUS_CHECKED
     };
     static WRITE_PROGRESS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let rev = crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at");
         format!(
             "UPDATE activation_windows
              SET status = CASE WHEN ?14 AND dirty = ?3 AND leftover_cursor_json IS NULL THEN ?4 ELSE status END,
                  dirty = CASE WHEN ?14 AND dirty = ?3 AND leftover_cursor_json IS NULL THEN 0 ELSE dirty END,
                  cursor_json = ?5,
                  scan_hour = CASE WHEN dirty = ?3 THEN ?17 ELSE NULL END,
-                 first_query_at = {},
-                 last_query_at = {},
+                 first_query_at = CASE WHEN {rev} THEN first_query_at ELSE {} END,
+                 last_query_at = CASE WHEN {rev} THEN last_query_at ELSE {} END,
                  reset_alerts = 0,
                  error_count = 0,
                  retry_after = NULL,
@@ -3773,9 +3832,61 @@ struct ReclassifyPage {
     has_more: bool,
 }
 
+#[expect(clippy::too_many_arguments, reason = "bounded leftover source scan state")]
+fn load_reclassify_source_rows(
+    part: &super::Partition,
+    shadow: &mut record::LegacyShadowCheck<'_>,
+    edge_id: &str,
+    attempt_id: &str,
+    table: &str,
+    key: &str,
+    mut after_rowid: i64,
+    max_rowid: i64,
+    limit: usize,
+    raw_budget: &mut usize,
+    records: &mut Vec<(String, Rec)>,
+    completed_hours: &mut Vec<(String, i64)>,
+) -> Result<bool> {
+    loop {
+        if *raw_budget == 0 {
+            completed_hours.push((key.to_string(), after_rowid));
+            return Ok(true);
+        }
+        let remaining = limit.saturating_sub(records.len());
+        let fetch_usize = remaining.saturating_add(1).min(*raw_budget);
+        let fetch = i64::try_from(fetch_usize).unwrap_or(i64::MAX);
+        let rows = record::load_from(
+            part,
+            table,
+            "WHERE e.edge_id = ?1 AND e.attempt_id = ?2 AND e.decision = 'block'
+               AND e.rowid > ?3 AND e.rowid <= ?4
+             ORDER BY e.rowid LIMIT ?5",
+            params![edge_id, attempt_id, after_rowid, max_rowid, fetch],
+        )?;
+        let got_len = rows.len();
+        *raw_budget = raw_budget.saturating_sub(got_len);
+        for r in rows {
+            if shadow.is_shadowed_transition(&r.edge, &r.boot, r.seq, &r.ts)? {
+                after_rowid = r.rowid;
+                continue;
+            }
+            if records.len() >= limit {
+                completed_hours.push((key.to_string(), after_rowid));
+                return Ok(true);
+            }
+            after_rowid = r.rowid;
+            records.push((key.to_string(), r));
+        }
+        if got_len < fetch_usize {
+            completed_hours.push((key.to_string(), max_rowid));
+            return Ok(false);
+        }
+    }
+}
+
 /// Loads up to `limit` already-processed block records (`leftover_cursor < rowid <= max_cursor`)
 /// across at most `max_partitions` hourly partitions for leftover mixed-state reclassification,
-/// reusing `cache`'s bounded LRU of opened partitions.
+/// reusing `cache`'s bounded LRU of opened partitions and skipping canonical-shadowed legacy rows.
 fn load_window_reclassify_page(
     cache: &mut PartitionCache,
     edge_id: &str,
@@ -3789,6 +3900,8 @@ fn load_window_reclassify_page(
     let mut completed_hours = Vec::new();
     let mut has_more = false;
     let mut visited = 0usize;
+    let mut raw_budget = limit.saturating_mul(2).max(1);
+    let store = cache.store.clone();
     let hours: Vec<Timestamp> = cache.hours.iter().map(|(h, _)| *h).collect();
     'hours: for hour in hours {
         let hour_key = super::partition::hour_key(&hour);
@@ -3814,29 +3927,29 @@ fn load_window_reclassify_page(
             completed_hours.extend(sources.into_iter().map(|(_, key, _, max)| (key, max)));
             continue;
         };
+        let mut shadow = record::LegacyShadowCheck::new(&store, hour);
         for (table, key, after_rowid, max_rowid) in sources {
             if !part.has_column(table, "attempt_id") {
                 completed_hours.push((key, max_rowid));
                 continue;
             }
-            let remaining = limit.saturating_sub(records.len());
-            let fetch = i64::try_from(remaining.saturating_add(1)).unwrap_or(i64::MAX);
-            let rows = record::load_from(
+            if load_reclassify_source_rows(
                 part,
+                &mut shadow,
+                edge_id,
+                attempt_id,
                 table,
-                "WHERE e.edge_id = ?1 AND e.attempt_id = ?2 AND e.decision = 'block'
-                   AND e.rowid > ?3 AND e.rowid <= ?4
-                 ORDER BY e.rowid LIMIT ?5",
-                params![edge_id, attempt_id, after_rowid, max_rowid, fetch],
-            )?;
-            for r in rows {
-                if records.len() >= limit {
-                    has_more = true;
-                    break 'hours;
-                }
-                records.push((key.clone(), r));
+                &key,
+                after_rowid,
+                max_rowid,
+                limit,
+                &mut raw_budget,
+                &mut records,
+                &mut completed_hours,
+            )? {
+                has_more = true;
+                break 'hours;
             }
-            completed_hours.push((key, max_rowid));
         }
     }
     Ok(ReclassifyPage {
@@ -4044,6 +4157,99 @@ fn window_hour_bounds(w: &WindowRow) -> (Option<Timestamp>, Option<Timestamp>) {
     (lo, hi)
 }
 
+fn record_partition_transition_totals(
+    part: &super::Partition,
+    store: &super::LogStore,
+    hour: Timestamp,
+    hour_key: &str,
+    w: &WindowRow,
+    totals: &mut BTreeMap<String, (i64, i64)>,
+    authoritative_totals: &mut BTreeMap<String, (i64, i64)>,
+) -> Result<()> {
+    if !part.has_table("transition_only_totals") {
+        return Ok(());
+    }
+    let Some(raw) = part
+        .conn
+        .prepare_cached(
+            "SELECT kept, not_kept FROM transition_only_totals WHERE edge_id = ?1 AND attempt_id = ?2",
+        )?
+        .query_row(params![w.edge_id, w.attempt_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })
+        .optional()?
+    else {
+        return Ok(());
+    };
+    let eff = if let Some(prev_h) = record::prev_pre_epoch_hour(hour)
+        && let Some(prev_part) = store.open(&prev_h, false)?
+    {
+        super::writer::deduct_prev_partition_overlap(part, &prev_part, &w.edge_id, &w.attempt_id, raw)?
+    } else {
+        raw
+    };
+    if eff != raw {
+        authoritative_totals.insert(hour_key.to_string(), eff);
+    }
+    if eff.0 > 0 || eff.1 > 0 {
+        totals.insert(hour_key.to_string(), eff);
+    }
+    Ok(())
+}
+
+/// Loads rows from `table` in `part` after `w.cursor[key]`, skipping canonical-shadowed pre-epoch
+/// duplicates while advancing `cursor_advance` and enforcing a separate `raw_budget` so
+/// shadowed-only partitions yield bounded pages. Returns `true` when either `out` reached `limit`
+/// or `raw_budget` expired.
+#[expect(clippy::too_many_arguments, reason = "per-source paginated scan state")]
+fn load_partition_source_rows(
+    part: &super::Partition,
+    shadow: &mut record::LegacyShadowCheck<'_>,
+    w: &WindowRow,
+    table: &str,
+    key: &str,
+    limit: usize,
+    raw_budget: &mut usize,
+    out: &mut Vec<(String, Rec)>,
+    cursor_advance: &mut BTreeMap<String, i64>,
+) -> Result<bool> {
+    let mut after_rowid = w.cursor.get(key).copied().unwrap_or(0);
+    loop {
+        if *raw_budget == 0 {
+            return Ok(true);
+        }
+        let remaining = limit.saturating_sub(out.len());
+        let fetch_usize = remaining.saturating_add(1).min(*raw_budget);
+        let fetch = i64::try_from(fetch_usize).unwrap_or(i64::MAX);
+        let rows = record::load_from(
+            part,
+            table,
+            "WHERE e.edge_id = ?1 AND e.attempt_id = ?2 AND e.rowid > ?3 ORDER BY e.rowid LIMIT ?4",
+            params![w.edge_id, w.attempt_id, after_rowid, fetch],
+        )?;
+        let got_len = rows.len();
+        *raw_budget = raw_budget.saturating_sub(got_len);
+        for r in rows {
+            if shadow.is_shadowed_transition(&r.edge, &r.boot, r.seq, &r.ts)? {
+                after_rowid = r.rowid;
+                cursor_advance
+                    .entry(key.to_string())
+                    .and_modify(|v| *v = (*v).max(after_rowid))
+                    .or_insert(after_rowid);
+                continue;
+            }
+            if out.len() >= limit {
+                return Ok(true);
+            }
+            after_rowid = r.rowid;
+            out.push((key.to_string(), r));
+        }
+        if got_len < fetch_usize {
+            return Ok(false);
+        }
+    }
+}
+
 /// Loads up to `limit` unevaluated query records tagged with `(w.edge_id, w.attempt_id)` across
 /// at most `max_partitions` retained hourly partitions bounded by `w`'s time window (plus any hour
 /// already in `w.cursor`), reusing `cache`'s bounded LRU of opened partitions.
@@ -4057,6 +4263,7 @@ fn load_window_page(
     let mut cursor_advance: BTreeMap<String, i64> = BTreeMap::new();
     let mut has_more = false;
     let mut visited = 0usize;
+    let mut raw_budget = limit.saturating_mul(2).max(1);
     let mut last_completed_hour = w.scan_hour.clone();
     let mut totals = BTreeMap::new();
     let mut authoritative_totals = BTreeMap::new();
@@ -4087,31 +4294,15 @@ fn load_window_page(
             last_completed_hour = Some(hour_key);
             continue;
         };
-        if part.has_table("transition_only_totals")
-            && let Some(raw) = part
-                .conn
-                .prepare_cached(
-                    "SELECT kept, not_kept FROM transition_only_totals WHERE edge_id = ?1 AND attempt_id = ?2",
-                )?
-                .query_row(params![w.edge_id, w.attempt_id], |r| {
-                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
-                })
-                .optional()?
-        {
-            let eff = if let Some(prev_h) = record::prev_pre_epoch_hour(hour)
-                && let Some(prev_part) = store.open(&prev_h, false)?
-            {
-                super::writer::deduct_prev_partition_overlap(part, &prev_part, &w.edge_id, &w.attempt_id, raw)?
-            } else {
-                raw
-            };
-            if eff != raw {
-                authoritative_totals.insert(hour_key.clone(), eff);
-            }
-            if eff.0 > 0 || eff.1 > 0 {
-                totals.insert(hour_key.clone(), eff);
-            }
-        }
+        record_partition_transition_totals(
+            part,
+            &store,
+            hour,
+            &hour_key,
+            w,
+            &mut totals,
+            &mut authoritative_totals,
+        )?;
         let mut shadow = record::LegacyShadowCheck::new(&store, hour);
         // The query log's records, then those only the replay takes (decision record 0043),
         // each after its own cursor.
@@ -4120,37 +4311,19 @@ fn load_window_page(
                 continue;
             }
             let key = cursor_key(&hour_key, transition);
-            let mut after_rowid = w.cursor.get(&key).copied().unwrap_or(0);
-            loop {
-                let remaining = limit.saturating_sub(out.len());
-                let fetch_usize = remaining.saturating_add(1);
-                let fetch = i64::try_from(fetch_usize).unwrap_or(i64::MAX);
-                let rows = record::load_from(
-                    part,
-                    table,
-                    "WHERE e.edge_id = ?1 AND e.attempt_id = ?2 AND e.rowid > ?3 ORDER BY e.rowid LIMIT ?4",
-                    params![w.edge_id, w.attempt_id, after_rowid, fetch],
-                )?;
-                let got_len = rows.len();
-                for r in rows {
-                    if shadow.is_shadowed_transition(&r.edge, &r.boot, r.seq, &r.ts)? {
-                        after_rowid = r.rowid;
-                        cursor_advance
-                            .entry(key.clone())
-                            .and_modify(|v| *v = (*v).max(after_rowid))
-                            .or_insert(after_rowid);
-                        continue;
-                    }
-                    if out.len() >= limit {
-                        has_more = true;
-                        break 'hours;
-                    }
-                    after_rowid = r.rowid;
-                    out.push((key.clone(), r));
-                }
-                if got_len < fetch_usize {
-                    break;
-                }
+            if load_partition_source_rows(
+                part,
+                &mut shadow,
+                w,
+                table,
+                &key,
+                limit,
+                &mut raw_budget,
+                &mut out,
+                &mut cursor_advance,
+            )? {
+                has_more = true;
+                break 'hours;
             }
         }
         last_completed_hour = Some(hour_key);
@@ -5998,6 +6171,7 @@ mod tests {
             mixed_state: false,
             mixed_state_revisions: BTreeSet::new(),
             not_kept: 0,
+            transition_counts_json: "{}".into(),
         };
         let (lo, hi) = window_hour_bounds(&w);
         assert_eq!(lo, Some("2026-12-01T08:00:00Z".parse().unwrap()));
@@ -6078,5 +6252,181 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(rewrite_matches_record(&r_a, rtype::A, &rw), RewriteMatch::Differs);
+    }
+
+    #[test]
+    fn post_epoch_pins_and_progress_preserve_reversed_negative_year_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = crate::db::DbOptions::core(dir.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let db = crate::db::Db::open(opts.clone()).unwrap();
+        let mut conn = crate::db::open_connection(&opts, opts.writer_cache_kib).unwrap();
+        let neg2 = "-000002-12-31T23:00:00.000000Z";
+        conn.execute(
+            "INSERT INTO edges(id, name, key_sha256, platform, settings_json, created_at)
+             VALUES ('e1', 'e1', 'fp1', 'debian', '{}', ?1)",
+            [neg2],
+        )
+        .unwrap();
+        let neg1 = "-000001-12-31T22:00:00.000000Z";
+        let close = "-000001-12-31T22:30:00.000000Z";
+        let mid = "m-post-epoch-pin";
+        let m_body = serde_json::json!({
+            "schema": 1,
+            "id": mid,
+            "published_at": neg2,
+            "pub_seq": 1,
+            "config_id": "cfg1",
+            "bundles": {},
+            "verdict_sets": {},
+            "edge": {"id": "e1", "name": "e1"}
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO edge_manifests(manifest_id, edge_id, pub_seq, published_at, body_json)
+             VALUES (?1, 'e1', 1, ?2, ?3)",
+            params![mid, neg2, m_body],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO activation_windows(
+                 edge_id, attempt_id, boot, kind, target_object_id,
+                 start_seq, end_seq, started_at, closed_at,
+                 first_query_at, last_query_at, status, dirty,
+                 transition_counts_json, transition_only_count, transition_only_not_kept
+             ) VALUES ('e1', 'a-rev', 'b1', 'attempt', ?1, 1, 1, ?2, ?3, ?4, ?2, 'pending', 1,
+                       '{\"1970-01-01T00\":[1,0]}', 1, 0)",
+            params![mid, neg2, close, neg1],
+        )
+        .unwrap();
+
+        // 1. Even at a post-epoch cutoff (`1970-01-01T01:00:00Z`), an unmigrated reversed
+        // negative-year window stays pinned until repair finishes.
+        let pins = pinned_revisions(&conn, "1970-01-01T01:00:00.000000Z").unwrap();
+        assert!(
+            pins.manifests.contains(mid),
+            "post-epoch cutoff must keep unmigrated reversed negative-year manifest pinned"
+        );
+
+        // 2. `write_progress` and `mark_unavailable` must never clobber reversed negative-year
+        // bounds before legacy repair completes, and `merge_page_totals` must not overwrite an
+        // hour bucket modified concurrently since `WindowRow` was loaded.
+        let w = WindowRow {
+            edge_id: "e1".into(),
+            attempt_id: "a-rev".into(),
+            boot: "b1".into(),
+            kind: KIND_ATTEMPT.into(),
+            prev_object_id: None,
+            target_object_id: Some(mid.into()),
+            leftover_objects_json: "[]".into(),
+            leftover_objects: Vec::new(),
+            start_seq: 1,
+            end_seq: Some(1),
+            started_at: neg2.into(),
+            start_seen: true,
+            closed_at: Some(close.into()),
+            first_query_at: Some(neg1.into()),
+            last_query_at: Some(neg2.into()),
+            close_reason: Some("completed".into()),
+            status: STATUS_PENDING.into(),
+            dirty: 1,
+            cursor_json: "{}".into(),
+            cursor: BTreeMap::new(),
+            scan_hour: None,
+            leftover_cursor_json: None,
+            leftover_cursor: None,
+            leftover_unavailable: false,
+            reset_alerts: false,
+            checked_count: 0,
+            determined_count: 0,
+            indeterminate_count: 0,
+            false_block_count: 0,
+            false_allow_count: 0,
+            mixed_state: false,
+            mixed_state_revisions: BTreeSet::new(),
+            not_kept: 0,
+            transition_counts_json: "{\"1970-01-01T00\":[1,0]}".into(),
+        };
+        // Simulate a concurrent ingest increment on `1970-01-01T00` after `w` was loaded.
+        conn.execute(
+            "UPDATE activation_windows
+             SET transition_counts_json = '{\"1970-01-01T00\":[2,0]}', transition_only_count = 2
+             WHERE edge_id = 'e1' AND attempt_id = 'a-rev'",
+            [],
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        let auth = BTreeMap::from([("1970-01-01T00".to_string(), (1i64, 0i64))]);
+        let totals = BTreeMap::new();
+        merge_page_totals(&tx, &w, &totals, &auth).unwrap();
+        let kept_after_merge: i64 = tx
+            .query_row(
+                "SELECT transition_only_count FROM activation_windows
+                 WHERE edge_id = 'e1' AND attempt_id = 'a-rev'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            kept_after_merge, 2,
+            "stale authoritative replay snapshot must not overwrite concurrent ingest increment"
+        );
+
+        let outcome = CheckOutcome {
+            unavailable: None,
+            checked: 0,
+            determined: 0,
+            indeterminate: 0,
+            false_blocks: Vec::new(),
+            false_allows: Vec::new(),
+            mixed_state: false,
+            mixed_state_revisions: BTreeSet::new(),
+            next_cursor: BTreeMap::new(),
+            min_query_ts: Some("-000001-12-31T21:00:00.000000Z".into()),
+            max_query_ts: Some("-000001-12-31T21:30:00.000000Z".into()),
+        };
+        let alerts = Alerts::new(db, crate::state::UiEvents::default());
+        let capture = super::super::evidence::Capture::default();
+        let cx = PageCtx {
+            alerts: &alerts,
+            capture: &capture,
+            edge_name: "e1",
+            per_alert: 0,
+            total_bytes: 0,
+            now_s: "1970-01-01T01:00:00.000000Z",
+            has_more: false,
+            next_scan_hour: None,
+        };
+        let t = PageTotals::of(&w, &outcome, false);
+        write_progress(&tx, &cx, &w, &outcome, &t).unwrap();
+        let pair_after_prog: (String, String) = tx
+            .query_row(
+                "SELECT first_query_at, last_query_at FROM activation_windows
+                 WHERE edge_id = 'e1' AND attempt_id = 'a-rev'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            pair_after_prog,
+            (neg1.to_string(), neg2.to_string()),
+            "write_progress must preserve reversed negative-year bounds intact"
+        );
+        let mut ch = Changes::default();
+        mark_unavailable(&tx, &alerts, &w, &outcome, "1970-01-01T01:00:00.000000Z", &mut ch).unwrap();
+        let pair_after_unavail: (String, String) = tx
+            .query_row(
+                "SELECT first_query_at, last_query_at FROM activation_windows
+                 WHERE edge_id = 'e1' AND attempt_id = 'a-rev'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            pair_after_unavail,
+            (neg1.to_string(), neg2.to_string()),
+            "mark_unavailable must preserve reversed negative-year bounds intact"
+        );
+        tx.commit().unwrap();
     }
 }

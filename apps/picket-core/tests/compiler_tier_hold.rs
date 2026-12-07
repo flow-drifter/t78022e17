@@ -976,6 +976,21 @@ async fn legacy_pre_epoch_last_half_second_row_replays_and_deduplicates_without_
     );
     assert_eq!(done_1969.cold_blocks, Some(2));
 
+    // Verify `logs::query::search` includes the legacy row from `1970-01-01T00.db` BEFORE any
+    // canonical copy of `seq=10` exists in `1969-12-31T23.db`.
+    let lq = picket_core::logs::query::LogQuery {
+        from: Some("1969-12-31T23:00:00Z".into()),
+        to: Some("1969-12-31T23:59:59.750000Z".into()),
+        ..Default::default()
+    };
+    let page_before = picket_core::logs::query::search(&store, &lq, log_window, epoch_to).unwrap();
+    let seqs_before: Vec<i64> = page_before.items.iter().map(|i| i.seq).collect();
+    assert_eq!(
+        seqs_before,
+        vec![10, 12],
+        "log search surfaces legacy row (10) from 1970-01-01T00.db alongside normal row (12)"
+    );
+
     // Seed a duplicate copy of key `seq=10` into canonical `1969-12-31T23.db` alongside the
     // existing copy in legacy `1970-01-01T00.db`: tier replay must still report 2 blocks and 2 cold
     // blocks (never 3).
@@ -1004,18 +1019,13 @@ async fn legacy_pre_epoch_last_half_second_row_replays_and_deduplicates_without_
     );
     assert_eq!(done_dup.cold_blocks, Some(2));
 
-    // Also verify `logs::query::search` includes the legacy row exactly once in `[23:00, 23:59:59.75]`.
-    let lq = picket_core::logs::query::LogQuery {
-        from: Some("1969-12-31T23:00:00Z".into()),
-        to: Some("1969-12-31T23:59:59.750000Z".into()),
-        ..Default::default()
-    };
+    // Also verify `logs::query::search` still returns `[10, 12]` once each after canonical duplicate exists.
     let page = picket_core::logs::query::search(&store, &lq, log_window, epoch_to).unwrap();
     let seqs: Vec<i64> = page.items.iter().map(|i| i.seq).collect();
     assert_eq!(
         seqs,
         vec![10, 12],
-        "log search returns legacy row (10) and normal row (12) once each"
+        "log search deduplicates legacy + canonical row (10) and keeps normal row (12)"
     );
 
     // The wire timestamp kept nanoseconds, but the legacy row stores only microseconds.

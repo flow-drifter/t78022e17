@@ -1190,6 +1190,11 @@ async fn failed_purge_bundle_lookup_preserves_retry_state_and_feed_busy() {
     // Schedule a purge for `f` while the core is completely idle, break `store::bundles_of`
     // inside `PurgeJob::finish` by hiding `bundle_feeds`, and queue the purge directly without
     // triggering a config notification or holding a competing P0 barrier on the heavy lane.
+    // Use a short retry delay for the first failure so the actual scheduled retry timer recovers
+    // the purge once `bundle_feeds` is restored.
+    c.state
+        .feeds
+        .set_purge_retry_delay(Duration::from_millis(400));
     let run: i64 = c
         .state
         .db
@@ -1279,8 +1284,8 @@ async fn failed_purge_bundle_lookup_preserves_retry_state_and_feed_busy() {
         "bundle head unchanged while purge has not succeeded"
     );
 
-    // Restore `bundle_feeds`, run the retry `PurgeJob` immediately, and verify the purge commits,
-    // frees `f`, and rebuilds `b` without `a.example`.
+    // Restore `bundle_feeds` and let the scheduled retry timer requeue `PurgeJob` automatically,
+    // verifying the purge commits, frees `f`, and rebuilds `b` without `a.example`.
     c.state
         .db
         .write(|db| {
@@ -1289,17 +1294,9 @@ async fn failed_purge_bundle_lookup_preserves_retry_state_and_feed_busy() {
         })
         .await
         .unwrap();
-    c.state.scheduler.heavy.submit(
-        Priority::P1,
-        Box::new(picket_core::feeds::purge::PurgeJob::new(
-            c.state.clone(),
-            "f",
-            run,
-        )),
-    );
-    tokio::time::timeout(Duration::from_secs(30), settled(&c))
+    tokio::time::timeout(Duration::from_secs(15), settled(&c))
         .await
-        .expect("settled() finishes after purge retry succeeds and rebuilds dependent bundle");
+        .expect("settled() finishes after scheduled purge retry succeeds and rebuilds dependent bundle");
 
     let purges_after: i64 = c
         .state
@@ -1341,6 +1338,9 @@ async fn failed_purge_bundle_lookup_preserves_retry_state_and_feed_busy() {
     assert_eq!(decide(&bundle, &pages, &Q::name("a.example")), "none");
 
     // Also verify shutdown clears an armed 60s purge retry promptly without stranding waiters.
+    c.state
+        .feeds
+        .set_purge_retry_delay(Duration::from_secs(60));
     let run2: i64 = c
         .state
         .db
@@ -1980,6 +1980,14 @@ async fn release_hands_off_pending_accept_atomically_without_free_gap() {
                 }
                 if st.feeds.accept_pending("f-acc").is_none() {
                     missing_accept.store(true, Ordering::Release);
+                }
+                if st.feeds.submissions_idle() {
+                    let qv = st.scheduler.heavy.queue_view(Some("feed_accept"));
+                    let in_heavy = qv.running.as_ref().is_some_and(|j| j.target == "f-acc")
+                        || qv.waiting.iter().any(|j| j.target == "f-acc");
+                    if !in_heavy {
+                        idle_gap.store(true, Ordering::Release);
+                    }
                 }
                 if common::wait::is_idle(&st) || common::wait::is_settled(&st) {
                     idle_gap.store(true, Ordering::Release);

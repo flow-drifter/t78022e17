@@ -243,6 +243,88 @@ impl Filters {
         })
     }
 
+    /// Normalizes `[from, to)` into microsecond strings and bound inclusivity flags. On negative
+    /// year boundaries, strict `< to` becomes `<= to - 1us` when that places both endpoints in the
+    /// same negative year so SQLite can use the `events_ts` index directly.
+    fn normalize_ts_bounds(from: Timestamp, to: Timestamp) -> (String, bool, String, bool) {
+        let from_strict = from.subsec_nanosecond().rem_euclid(1_000) != 0;
+        let mut to_inclusive = to.subsec_nanosecond().rem_euclid(1_000) != 0;
+        let from_s = crate::util::ts(&from);
+        let mut to_s = crate::util::ts(&to);
+        if let Some((fy, _)) = crate::blobs::parse_negative_year_ts(&from_s)
+            && !to_inclusive
+            && to > from
+            && let Ok(prev_us) = to.checked_sub(SignedDuration::from_micros(1))
+        {
+            let prev_s = crate::util::ts(&prev_us);
+            if crate::blobs::parse_negative_year_ts(&prev_s).map(|(y, _)| y) == Some(fy) {
+                to_s = prev_s;
+                to_inclusive = true;
+            }
+        }
+        (from_s, from_strict, to_s, to_inclusive)
+    }
+
+    fn push_ts_bound(
+        ts_s: String,
+        neg: Option<(i32, String)>,
+        is_lower: bool,
+        strict_or_inclusive: bool,
+        clause: &mut String,
+        args: &mut SqlArgs,
+    ) {
+        if let Some((y, rest)) = neg {
+            args.push(Box::new(y));
+            let p1 = args.len();
+            args.push(Box::new(rest));
+            let p2 = args.len();
+            let pred = match (is_lower, strict_or_inclusive) {
+                (true, true) => {
+                    crate::blobs::negative_year_after_sql("e.ts", &format!("?{p1}"), &format!("?{p2}"))
+                }
+                (true, false) => {
+                    crate::blobs::negative_year_at_or_after_sql("e.ts", &format!("?{p1}"), &format!("?{p2}"))
+                }
+                (false, true) => {
+                    crate::blobs::negative_year_at_or_before_sql("e.ts", &format!("?{p1}"), &format!("?{p2}"))
+                }
+                (false, false) => {
+                    crate::blobs::negative_year_before_sql("e.ts", &format!("?{p1}"), &format!("?{p2}"))
+                }
+            };
+            clause.push_str(&pred);
+        } else {
+            args.push(Box::new(ts_s));
+            let op = match (is_lower, strict_or_inclusive) {
+                (true, true) => ">",
+                (true, false) => ">=",
+                (false, true) => "<=",
+                (false, false) => "<",
+            };
+            clause.push_str(&format!("e.ts {op} ?{}", args.len()));
+        }
+    }
+
+    fn push_ts_range(from: Timestamp, to: Timestamp, clause: &mut String, args: &mut SqlArgs) {
+        let (from_s, from_strict, to_s, to_inclusive) = Self::normalize_ts_bounds(from, to);
+        let from_neg = crate::blobs::parse_negative_year_ts(&from_s).map(|(y, r)| (y, r.to_string()));
+        let to_neg = crate::blobs::parse_negative_year_ts(&to_s).map(|(y, r)| (y, r.to_string()));
+        let direct_indexed = match (&from_neg, &to_neg) {
+            (None, None) => true,
+            (Some((fy, _)), Some((ty, _))) => fy == ty,
+            _ => false,
+        };
+        if direct_indexed {
+            Self::push_ts_bound(from_s, None, true, from_strict, clause, args);
+            clause.push_str(" AND ");
+            Self::push_ts_bound(to_s, None, false, to_inclusive, clause, args);
+        } else {
+            Self::push_ts_bound(from_s, from_neg, true, from_strict, clause, args);
+            clause.push_str(" AND ");
+            Self::push_ts_bound(to_s, to_neg, false, to_inclusive, clause, args);
+        }
+    }
+
     /// The `WHERE` clause of these filters on partition `p`, bounded to `[from, to)`, and its
     /// arguments; `None` when no record of `p` can match (a would-block filter on a partition
     /// without would-blocks). Preserves the direct indexed `e.ts >= ?1 AND e.ts < ?2` predicate
@@ -260,79 +342,9 @@ impl Filters {
         // Stored `e.ts` has microsecond precision (floored via `format_micros`), so a sub-us
         // `from` (`rem_ns > 0`) excludes `floor_us(from)` (`>`), and a sub-us `to` (`rem_ns > 0`)
         // includes `floor_us(to)` (`<=`), preserving honest `[from, to)` nanosecond semantics.
-        let from_strict = from.subsec_nanosecond().rem_euclid(1_000) != 0;
-        let mut to_inclusive = to.subsec_nanosecond().rem_euclid(1_000) != 0;
-        let from_s = crate::util::ts(&from);
-        let mut to_s = crate::util::ts(&to);
-        // For microsecond-stored timestamps, strict `< to` equals `<= to - 1us`. On a negative
-        // year boundary (such as a `Dec 31 23:00..Jan 1 00:00` hourly bucket), normalizing `to` to
-        // `to - 1us` puts both endpoints in the same negative year, where SQLite lexical order is
-        // exact temporal order and uses the `events_ts` index directly.
-        if let Some((fy, _)) = crate::blobs::parse_negative_year_ts(&from_s)
-            && !to_inclusive
-            && to > from
-            && let Ok(prev_us) = to.checked_sub(SignedDuration::from_micros(1))
-        {
-            let prev_s = crate::util::ts(&prev_us);
-            if crate::blobs::parse_negative_year_ts(&prev_s).map(|(y, _)| y) == Some(fy) {
-                to_s = prev_s;
-                to_inclusive = true;
-            }
-        }
-        let from_neg = crate::blobs::parse_negative_year_ts(&from_s);
-        let to_neg = crate::blobs::parse_negative_year_ts(&to_s);
-        let direct_indexed = match (from_neg, to_neg) {
-            (None, None) => true,
-            (Some((fy, _)), Some((ty, _))) => fy == ty,
-            _ => false,
-        };
         let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         let mut clause = String::from("WHERE ");
-        if direct_indexed {
-            args.push(Box::new(from_s));
-            let op_from = if from_strict { ">" } else { ">=" };
-            clause.push_str(&format!("e.ts {op_from} ?{}", args.len()));
-            clause.push_str(" AND ");
-            args.push(Box::new(to_s));
-            let op_to = if to_inclusive { "<=" } else { "<" };
-            clause.push_str(&format!("e.ts {op_to} ?{}", args.len()));
-        } else {
-            if let Some((y, rest)) = from_neg {
-                let rest = rest.to_string();
-                args.push(Box::new(y));
-                let p1 = args.len();
-                args.push(Box::new(rest));
-                let p2 = args.len();
-                let pred = if from_strict {
-                    crate::blobs::negative_year_after_sql("e.ts", &format!("?{p1}"), &format!("?{p2}"))
-                } else {
-                    crate::blobs::negative_year_at_or_after_sql("e.ts", &format!("?{p1}"), &format!("?{p2}"))
-                };
-                clause.push_str(&pred);
-            } else {
-                args.push(Box::new(from_s));
-                let op = if from_strict { ">" } else { ">=" };
-                clause.push_str(&format!("e.ts {op} ?{}", args.len()));
-            }
-            clause.push_str(" AND ");
-            if let Some((y, rest)) = to_neg {
-                let rest = rest.to_string();
-                args.push(Box::new(y));
-                let p1 = args.len();
-                args.push(Box::new(rest));
-                let p2 = args.len();
-                let pred = if to_inclusive {
-                    crate::blobs::negative_year_at_or_before_sql("e.ts", &format!("?{p1}"), &format!("?{p2}"))
-                } else {
-                    crate::blobs::negative_year_before_sql("e.ts", &format!("?{p1}"), &format!("?{p2}"))
-                };
-                clause.push_str(&pred);
-            } else {
-                args.push(Box::new(to_s));
-                let op = if to_inclusive { "<=" } else { "<" };
-                clause.push_str(&format!("e.ts {op} ?{}", args.len()));
-            }
-        }
+        Self::push_ts_range(from, to, &mut clause, &mut args);
         let mut add = |cond: &str, v: Box<dyn rusqlite::ToSql>, clause: &mut String| {
             args.push(v);
             clause.push_str(&cond.replace('?', &format!("?{}", args.len())));
@@ -628,9 +640,43 @@ fn short(field: &str, v: &Option<String>, max: usize) -> Result<Option<String>> 
     }
 }
 
+/// Parses a canonical signed-year UTC timestamp (`-YYYYYY-MM-DDTHH:MM:SS(.fffffffff)?Z`) returned
+/// by [`format_bound`], so signed-year `LogTotals` bounds round-trip through `search` without
+/// loosening wire RFC 3339 validation.
+fn parse_canonical_signed_bound(s: &str) -> Option<Timestamp> {
+    let body = s.strip_prefix('-')?.strip_suffix('Z')?;
+    let (main, _) = match body.split_once('.') {
+        Some((m, f)) if !f.is_empty() && f.len() <= 9 && f.bytes().all(|b| b.is_ascii_digit()) => {
+            (m, Some(f))
+        }
+        Some(_) => return None,
+        None => (body, None),
+    };
+    let b = main.as_bytes();
+    if b.len() != 21
+        || b[6] != b'-'
+        || b[9] != b'-'
+        || b[12] != b'T'
+        || b[15] != b':'
+        || b[18] != b':'
+        || !b[0..6].iter().all(u8::is_ascii_digit)
+        || !b[7..9].iter().all(u8::is_ascii_digit)
+        || !b[10..12].iter().all(u8::is_ascii_digit)
+        || !b[13..15].iter().all(u8::is_ascii_digit)
+        || !b[16..18].iter().all(u8::is_ascii_digit)
+        || !b[19..21].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    s.parse::<Timestamp>().ok()
+}
+
 fn time(field: &str, v: &Option<String>) -> Result<Option<Timestamp>> {
     match v.as_deref().map(str::trim) {
         None | Some("") => Ok(None),
+        Some(s) if s.starts_with('-') => parse_canonical_signed_bound(s)
+            .map(Some)
+            .ok_or_else(|| bad(format!("{field}: an RFC 3339 time"))),
         Some(s) => match picket_api::time::parse(s) {
             Ok(t) => Ok(Some(t)),
             // A real time past the timestamp range (the UI's date picker can send
@@ -642,11 +688,16 @@ fn time(field: &str, v: &Option<String>) -> Result<Option<Timestamp>> {
 }
 
 /// The partitions in `[from, to]`, newest first (including the pre-epoch legacy neighbour hour
-/// when `to` is before the Unix epoch, so rows filed there by pre-fix `hour_start` remain visible).
+/// only when `to` reaches its final second, so rows filed there by pre-fix `hour_start` remain
+/// visible without opening an unreachable next file).
 pub(crate) fn partitions_between(store: &LogStore, from: Timestamp, to: Timestamp) -> Result<Vec<Timestamp>> {
     let lo = hour_start(&from);
-    let hi = if to < Timestamp::UNIX_EPOCH {
-        super::partition::hour_end(&hour_start(&to))
+    let to_hour = hour_start(&to);
+    let next_hi = super::partition::hour_end(&to_hour);
+    let hi = if to < Timestamp::UNIX_EPOCH
+        && to >= picket_api::time::saturating_sub(next_hi, SignedDuration::from_secs(1))
+    {
+        next_hi
     } else {
         to
     };
@@ -703,10 +754,10 @@ fn search_buckets_from_list(
             map.entry(p).or_default().push(p);
         }
         // Any partition at or before the Unix epoch may also hold pre-fix legacy last-second rows
-        // belonging to its preceding logical hour.
+        // belonging to its preceding logical hour (`(p - 1s, p)`).
         if p <= Timestamp::UNIX_EPOCH
             && let Some(prev) = prev_hour(p)
-            && prev < to
+            && picket_api::time::saturating_sub(p, SignedDuration::from_secs(1)) < to
             && p > from
             && cursor_hour.is_none_or(|ch| prev <= ch)
         {
@@ -1859,6 +1910,77 @@ fn agg_top(tmp: &Connection, limit: usize) -> Result<Vec<TopItem>> {
     Ok(v)
 }
 
+/// Pre-epoch aggregate helper: scans rows in `p`, skipping legacy rows shadowed by `hour - 1h`,
+/// and merges deduplicated `(key, bundle)` counts into `tmp`'s `agg`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "per-partition aggregate scan parameters"
+)]
+fn aggregate_into_dedup(
+    tmp: &Connection,
+    store: &LogStore,
+    hour: Timestamp,
+    p: &Partition,
+    scope: &Scope,
+    sql_where: &str,
+    key_expr: &str,
+    extra: &[&dyn rusqlite::ToSql],
+) -> Result<()> {
+    let from = crate::util::ts(&scope.from);
+    let to = crate::util::ts(&scope.to);
+    // Keep `?1` and `?2` bound so caller `sql_where` placeholders (`?3`, ...) match `aggregate_into`.
+    let mut clause = format!("WHERE (?1 IS NOT NULL AND ?2 IS NOT NULL) {sql_where}");
+    let mut args: Vec<&dyn rusqlite::ToSql> = vec![&from, &to];
+    for a in extra {
+        args.push(*a);
+    }
+    if let Some(e) = &scope.edge {
+        args.push(e);
+        clause.push_str(&format!(" AND edge_id = ?{}", args.len()));
+    }
+    let bundle_col = if p.has_column("events", "bundle") {
+        "bundle"
+    } else {
+        "NULL"
+    };
+    let sql = format!("SELECT edge_id, boot, seq, ts, {key_expr} AS k, {bundle_col} FROM events {clause}");
+    let mut st = p.conn.prepare(&sql)?;
+    let mut rows = st.query(args.as_slice())?;
+    let mut shadow = super::record::LegacyShadowCheck::new(store, hour);
+    let mut grouped: HashMap<(String, Option<String>), i64> = HashMap::new();
+    while let Some(r) = rows.next()? {
+        let edge: String = r.get(0)?;
+        let boot: String = r.get(1)?;
+        let seq: i64 = r.get(2)?;
+        let ts: String = r.get(3)?;
+        let Some(parsed) = crate::util::parse_stored_ts(&ts) else {
+            continue;
+        };
+        if parsed < scope.from || parsed > scope.to {
+            continue;
+        }
+        if shadow.is_shadowed_event(&edge, &boot, seq, &ts)? {
+            continue;
+        }
+        let Some(k) = r.get::<_, Option<String>>(4)? else {
+            continue;
+        };
+        let b: Option<String> = r.get(5)?;
+        *grouped.entry((k, b)).or_default() += 1;
+    }
+    let mut ins = tmp.prepare_cached(
+        "INSERT INTO agg(key, n, bundle, bn) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(key) DO UPDATE SET n = n + excluded.n,
+           bundle = CASE WHEN excluded.bn > bn THEN excluded.bundle ELSE bundle END,
+           bn = max(bn, excluded.bn)",
+    )?;
+    for ((k, b), n) in grouped {
+        let bn = if b.is_some() { n } else { 0 };
+        ins.execute(params![k, n, b, bn])?;
+    }
+    Ok(())
+}
+
 /// Runs `sql` (selecting `(key, count, bundle)`) on every partition of the scope and merges the
 /// counts in a temporary table; returns the top `limit`.
 fn aggregate(
@@ -1870,11 +1992,18 @@ fn aggregate(
     limit: usize,
 ) -> Result<Vec<TopItem>> {
     let tmp = agg_table()?;
+    let needs_temporal = scope.from < Timestamp::UNIX_EPOCH
+        && (crate::blobs::parse_negative_year_ts(&crate::util::ts(&scope.from)).is_some()
+            || crate::blobs::parse_negative_year_ts(&crate::util::ts(&scope.to)).is_some());
     for hour in partitions_between(store, scope.from, scope.to)? {
         let Some(p) = store.open(&hour, false)? else {
             continue;
         };
-        aggregate_into(&tmp, &p, scope, sql_where, key_expr, extra)?;
+        if needs_temporal || super::record::prev_pre_epoch_hour(hour).is_some() {
+            aggregate_into_dedup(&tmp, store, hour, &p, scope, sql_where, key_expr, extra)?;
+        } else {
+            aggregate_into(&tmp, &p, scope, sql_where, key_expr, extra)?;
+        }
     }
     agg_top(&tmp, limit)
 }
@@ -2354,6 +2483,144 @@ pub fn profile_allows(core: &Connection, devices: &[EdgeDevice], scope: &Scope) 
     allows_of(core, devices, &crate::util::ts(&scope.from))
 }
 
+fn is_pre_epoch_or_signed(hour: Timestamp, scope: &Scope) -> bool {
+    super::record::prev_pre_epoch_hour(hour).is_some()
+        || crate::blobs::parse_negative_year_ts(&crate::util::ts(&scope.from)).is_some()
+        || crate::blobs::parse_negative_year_ts(&crate::util::ts(&scope.to)).is_some()
+}
+
+struct SummaryAcc {
+    steps: i64,
+    start: i64,
+    step_s: i64,
+    track_seen_on: bool,
+    per: BTreeMap<String, Vec<f64>>,
+    queries: i64,
+    blocked: i64,
+    devices: HashMap<String, (i64, i64)>,
+    seen_on: HashSet<(String, String)>,
+}
+
+impl SummaryAcc {
+    fn add_bucket(
+        &mut self,
+        bucket: i64,
+        decision: String,
+        n: i64,
+        nb: i64,
+        dev: Option<String>,
+        edge: Option<String>,
+    ) {
+        self.queries += n;
+        self.blocked += nb;
+        let idx = bucket * self.step_s - self.start;
+        if idx >= 0 {
+            let i = usize::try_from(idx / self.step_s).unwrap_or(usize::MAX);
+            let line = self
+                .per
+                .entry(decision)
+                .or_insert_with(|| vec![0.0; usize::try_from(self.steps + 1).unwrap_or(1)]);
+            if let Some(slot) = line.get_mut(i) {
+                *slot += n as f64;
+            }
+        }
+        if let Some(dev) = dev
+            && (self.devices.contains_key(&dev) || self.devices.len() < MAX_DEVICES)
+        {
+            if self.track_seen_on
+                && let Some(edge) = edge
+                && self.seen_on.len() < MAX_DEVICES
+            {
+                self.seen_on.insert((edge, dev.clone()));
+            }
+            let e = self.devices.entry(dev).or_insert((0, 0));
+            e.0 += n;
+            e.1 += nb;
+        }
+    }
+}
+
+fn summary_scan_partition_dedup(
+    store: &LogStore,
+    hour: Timestamp,
+    p: &Partition,
+    scope: &Scope,
+    cond: &str,
+    val: &str,
+    acc: &mut SummaryAcc,
+) -> Result<()> {
+    let from = crate::util::ts(&scope.from);
+    let to = crate::util::ts(&scope.to);
+    let mut clause = format!("WHERE (?1 IS NOT NULL AND ?2 IS NOT NULL) {cond}");
+    let mut args: Vec<&dyn rusqlite::ToSql> = vec![&from, &to, &val];
+    if let Some(e) = &scope.edge {
+        args.push(e);
+        clause.push_str(" AND edge_id = ?4");
+    }
+    let sql = format!(
+        "SELECT edge_id, boot, seq, ts, decision, coalesce(device, client_ip)
+         FROM events {clause}"
+    );
+    let mut st = p.conn.prepare(&sql)?;
+    let mut rows = st.query(args.as_slice())?;
+    let mut shadow = super::record::LegacyShadowCheck::new(store, hour);
+    while let Some(r) = rows.next()? {
+        let edge: String = r.get(0)?;
+        let boot: String = r.get(1)?;
+        let seq: i64 = r.get(2)?;
+        let ts: String = r.get(3)?;
+        let Some(parsed) = crate::util::parse_stored_ts(&ts) else {
+            continue;
+        };
+        if parsed < scope.from || parsed > scope.to || shadow.is_shadowed_event(&edge, &boot, seq, &ts)? {
+            continue;
+        }
+        let d: String = r.get::<_, Option<String>>(4)?.unwrap_or_default();
+        let dev: Option<String> = r.get(5)?;
+        let nb = i64::from(d == "block");
+        let b = parsed.as_second().div_euclid(scope.step_s);
+        acc.add_bucket(b, d, 1, nb, dev, Some(edge));
+    }
+    Ok(())
+}
+
+fn summary_scan_partition_fast(
+    p: &Partition,
+    scope: &Scope,
+    cond: &str,
+    val: &str,
+    acc: &mut SummaryAcc,
+) -> Result<()> {
+    let mut clause = format!("WHERE ts >= ?1 AND ts <= ?2 {cond}");
+    let from = crate::util::ts(&scope.from);
+    let to = crate::util::ts(&scope.to);
+    let mut args: Vec<&dyn rusqlite::ToSql> = vec![&from, &to, &val];
+    if let Some(e) = &scope.edge {
+        args.push(e);
+        clause.push_str(" AND edge_id = ?4");
+    }
+    let sql = format!(
+        "SELECT CAST(strftime('%s', substr(ts, 1, 19)) AS INTEGER) / ?{n} AS b, decision, count(*),
+                coalesce(device, client_ip), sum(decision = 'block'), edge_id
+         FROM events {clause} GROUP BY b, decision, coalesce(device, client_ip), edge_id",
+        n = args.len() + 1
+    );
+    let step = scope.step_s;
+    args.push(&step);
+    let mut st = p.conn.prepare(&sql)?;
+    let mut rows = st.query(args.as_slice())?;
+    while let Some(r) = rows.next()? {
+        let b: i64 = r.get(0)?;
+        let d: String = r.get::<_, Option<String>>(1)?.unwrap_or_default();
+        let n: i64 = r.get(2)?;
+        let dev: Option<String> = r.get(3)?;
+        let nb: i64 = r.get::<_, Option<i64>>(4)?.unwrap_or(0);
+        let edge: Option<String> = r.get(5)?;
+        acc.add_bucket(b, d, n, nb, dev, edge);
+    }
+    Ok(())
+}
+
 /// `GET query-summary` over the log partitions (no core.db connection: the temporary allows come
 /// from [`summary_allows`], or for a profile from [`profile_allows`] with the devices this
 /// returns beside the summary: every (edge, device key) its records in the window name, at most
@@ -2370,13 +2637,18 @@ pub fn summary(
         Subject::Profile(p) => ("AND profile = ?3", p.clone()),
     };
     let steps = (scope.secs() / scope.step_s).max(1);
-    let start = scope.from.as_second() / scope.step_s * scope.step_s;
-    let mut per: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-    let mut queries = 0i64;
-    let mut blocked = 0i64;
-    let mut devices: HashMap<String, (i64, i64)> = HashMap::new();
-    // The (edge, device key) pairs of a profile's records, for their allows.
-    let mut seen_on: HashSet<(String, String)> = HashSet::new();
+    let start = scope.from.as_second().div_euclid(scope.step_s) * scope.step_s;
+    let mut acc = SummaryAcc {
+        steps,
+        start,
+        step_s: scope.step_s,
+        track_seen_on: matches!(subject, Subject::Profile(_)),
+        per: BTreeMap::new(),
+        queries: 0,
+        blocked: 0,
+        devices: HashMap::new(),
+        seen_on: HashSet::new(),
+    };
     let top_tmp = agg_table()?;
     let blocked_tmp = agg_table()?;
     let blocked_cond = format!("{cond} AND decision = 'block'");
@@ -2387,60 +2659,33 @@ pub fn summary(
         let Some(p) = store.open(&hour, false)? else {
             continue;
         };
-        aggregate_into(&top_tmp, &p, scope, cond, "qname", &[&val])?;
-        aggregate_into(&blocked_tmp, &p, scope, &blocked_cond, "qname", &[&val])?;
-        let mut clause = format!("WHERE ts >= ?1 AND ts <= ?2 {cond}");
-        let from = crate::util::ts(&scope.from);
-        let to = crate::util::ts(&scope.to);
-        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&from, &to, &val];
-        if let Some(e) = &scope.edge {
-            args.push(e);
-            clause.push_str(" AND edge_id = ?4");
-        }
-        let sql = format!(
-            "SELECT CAST(strftime('%s', substr(ts, 1, 19)) AS INTEGER) / ?{n} AS b, decision, count(*),
-                    coalesce(device, client_ip), sum(decision = 'block'), edge_id
-             FROM events {clause} GROUP BY b, decision, coalesce(device, client_ip), edge_id",
-            n = args.len() + 1
-        );
-        let step = scope.step_s;
-        args.push(&step);
-        let mut st = p.conn.prepare(&sql)?;
-        let mut rows = st.query(args.as_slice())?;
-        while let Some(r) = rows.next()? {
-            let b: i64 = r.get(0)?;
-            let d: String = r.get::<_, Option<String>>(1)?.unwrap_or_default();
-            let n: i64 = r.get(2)?;
-            let dev: Option<String> = r.get(3)?;
-            let nb: i64 = r.get::<_, Option<i64>>(4)?.unwrap_or(0);
-            let edge: Option<String> = r.get(5)?;
-            queries += n;
-            blocked += nb;
-            let idx = b * scope.step_s - start;
-            if idx >= 0 {
-                let i = usize::try_from(idx / scope.step_s).unwrap_or(usize::MAX);
-                let line = per
-                    .entry(d)
-                    .or_insert_with(|| vec![0.0; usize::try_from(steps + 1).unwrap_or(1)]);
-                if let Some(slot) = line.get_mut(i) {
-                    *slot += n as f64;
-                }
-            }
-            if let Some(dev) = dev
-                && (devices.contains_key(&dev) || devices.len() < MAX_DEVICES)
-            {
-                if matches!(subject, Subject::Profile(_))
-                    && let Some(edge) = edge
-                    && seen_on.len() < MAX_DEVICES
-                {
-                    seen_on.insert((edge, dev.clone()));
-                }
-                let e = devices.entry(dev).or_insert((0, 0));
-                e.0 += n;
-                e.1 += nb;
-            }
+        if is_pre_epoch_or_signed(hour, scope) {
+            aggregate_into_dedup(&top_tmp, store, hour, &p, scope, cond, "qname", &[&val])?;
+            aggregate_into_dedup(
+                &blocked_tmp,
+                store,
+                hour,
+                &p,
+                scope,
+                &blocked_cond,
+                "qname",
+                &[&val],
+            )?;
+            summary_scan_partition_dedup(store, hour, &p, scope, cond, &val, &mut acc)?;
+        } else {
+            aggregate_into(&top_tmp, &p, scope, cond, "qname", &[&val])?;
+            aggregate_into(&blocked_tmp, &p, scope, &blocked_cond, "qname", &[&val])?;
+            summary_scan_partition_fast(&p, scope, cond, &val, &mut acc)?;
         }
     }
+    let SummaryAcc {
+        per,
+        queries,
+        blocked,
+        devices,
+        seen_on,
+        ..
+    } = acc;
     let decisions = per
         .into_iter()
         .map(|(d, pts)| crate::metrics::query::Line {
@@ -4171,6 +4416,24 @@ mod legacy_overlap_tests {
             let id7 = super::record::record_id("1969-12-31T23:59:59.200000Z", "e1", "b1", 7);
             let det7 = detail(&store, &core, &id7).unwrap().unwrap();
             assert_eq!(det7.record.decision, "allow");
+
+            // `top("blocked")` must also skip the shadowed legacy `7/block` in `1970-01-01T00.db`,
+            // while keeping an unshadowed duplicate-key check accurate.
+            let scope = Scope {
+                from: "1969-12-31T23:00:00Z".parse().unwrap(),
+                to: "1970-01-01T00:00:00Z".parse().unwrap(),
+                step_s: 60,
+                edge: None,
+            };
+            let blocked_top = top(&store, "blocked", &scope, 10).unwrap();
+            assert!(
+                blocked_top.items.is_empty(),
+                "top(blocked) must not count shadowed legacy 7/block: {blocked_top:?}"
+            );
+            let allowed_top = top(&store, "allowed", &scope, 10).unwrap();
+            assert_eq!(allowed_top.items.len(), 1);
+            assert_eq!(allowed_top.items[0].key, "seven-canon.example");
+            assert_eq!(allowed_top.items[0].count, 1);
         }
 
         // Reverse orientation: canonical has `7/block` at `.800`, legacy has `7/allow` at `.200`
@@ -4298,6 +4561,41 @@ mod legacy_overlap_tests {
                 s_roundtrip.len(),
                 1,
                 "searching [totals.from, totals.to) must return the same 1 row"
+            );
+
+            // Signed-year `LogTotals` bounds (`-YYYYYY-...Z`) also round-trip cleanly through `search`.
+            let neg_now: Timestamp = "-000001-12-31T23:30:00Z".parse().unwrap();
+            seed_row(
+                &store,
+                "-000001-12-31T23:00:00Z",
+                ("e1", "b1", 2),
+                "-000001-12-31T23:00:00.500000Z",
+                "neg-ns.example",
+                "block",
+            );
+            let q_neg = LogQuery {
+                from: Some("-000001-12-31T23:00:00.000000Z".into()),
+                to: Some("-000001-12-31T23:00:00.500000100Z".into()),
+                ..LogQuery::default()
+            };
+            let t_neg = totals(&store, &q_neg, retention, neg_now).unwrap();
+            assert_eq!(t_neg.total, 1);
+            assert_eq!(t_neg.to, "-000001-12-31T23:00:00.500000100Z");
+            let s_neg = page_all(
+                &store,
+                &LogQuery {
+                    from: Some(t_neg.from.clone()),
+                    to: Some(t_neg.to.clone()),
+                    ..LogQuery::default()
+                },
+                retention,
+                neg_now,
+                10,
+            );
+            assert_eq!(
+                s_neg.len(),
+                1,
+                "signed-year [totals.from, totals.to) round-trip must succeed and return the same 1 row"
             );
         }
 

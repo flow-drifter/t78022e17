@@ -769,11 +769,11 @@ impl Publisher {
         tokio::select! {
             biased;
             _ = shutdown.cancelled() => false,
-            _ = self.wake.notified() => true,
             _ = every.tick() => {
                 self.mark(None);
                 true
             }
+            _ = self.wake.notified() => true,
         }
     }
 

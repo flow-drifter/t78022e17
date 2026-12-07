@@ -455,7 +455,9 @@ impl Ingest {
             .await
             .map_err(|e| unavailable(&e))?
             .ok_or(IngestError::KeyGone)?;
-        reconcile_guard.armed = false;
+        if effects.window_effects_committed {
+            reconcile_guard.armed = false;
+        }
         report.events = effects.stored;
         if effects.failed > 0 {
             *batch.dropped.entry(DropReason::StoreFailed).or_insert(0) += effects.failed as u64;
@@ -547,6 +549,117 @@ impl Ingest {
     /// bound per window: the writer keeps each new one while its window has room, recognising a
     /// duplicate first (so a batch sent again takes none), and keeps only the key of one past it
     /// (so it is counted once).
+    /// Reconciles durable partition `transition_only_totals` into `core.db` once after startup or
+    /// any failed/cancelled `core.db` update following a transition-only partition commit. Flushes
+    /// the writer queue before scanning so any already-accepted cancelled batch has committed first.
+    async fn ensure_transition_totals_reconciled(&self, state: &AppState) -> Result<(), IngestError> {
+        let dirty_epoch = self.reconcile_dirty.load(std::sync::atomic::Ordering::Acquire);
+        if self.reconcile_clean.load(std::sync::atomic::Ordering::Acquire) >= dirty_epoch {
+            return Ok(());
+        }
+        let _lock = self.reconcile_lock.lock().await;
+        let dirty_epoch = self.reconcile_dirty.load(std::sync::atomic::Ordering::Acquire);
+        if self.reconcile_clean.load(std::sync::atomic::Ordering::Acquire) < dirty_epoch {
+            self.writer
+                .flush()
+                .await
+                .map_err(|StoreError::System(e)| IngestError::Unavailable(e))?;
+            super::transition_check::reconcile_transition_only_totals(&state.db, self.writer.store())
+                .await
+                .map_err(|e| unavailable(&e))?;
+            self.reconcile_clean
+                .fetch_max(dirty_epoch, std::sync::atomic::Ordering::AcqRel);
+        }
+        Ok(())
+    }
+
+    async fn compute_post_epoch_room(
+        state: &AppState,
+        edge: &str,
+        wanted: &BTreeSet<String>,
+        cap: i64,
+    ) -> Result<HashMap<String, i64>, IngestError> {
+        // Fast path for ordinary post-epoch hours: read only the integer `transition_only_count`
+        // column from `core.db`, with zero JSON parsing and zero partition opens.
+        let edge_s = edge.to_string();
+        let wanted_owned: Vec<String> = wanted.iter().cloned().collect();
+        let kept = state
+            .db
+            .read(move |c| {
+                Ok::<_, anyhow::Error>(super::transition_check::transition_only_counts(
+                    c,
+                    &edge_s,
+                    wanted_owned.iter().map(String::as_str),
+                )?)
+            })
+            .await
+            .map_err(|e| unavailable(&e))?;
+        Ok(kept
+            .into_iter()
+            .map(|(aid, n)| (aid, cap.saturating_sub(n).max(0)))
+            .collect())
+    }
+
+    async fn compute_pre_epoch_room(
+        &self,
+        state: &AppState,
+        edge: &str,
+        wanted: &BTreeSet<String>,
+        t_by_hour: &BTreeMap<Timestamp, Vec<EventRow>>,
+        cap: i64,
+    ) -> Result<(HashMap<String, i64>, HourCountsByAttempt, HourCountsByAttempt), IngestError> {
+        let edge_s = edge.to_string();
+        let wanted_owned: Vec<String> = wanted.iter().cloned().collect();
+        let mut db_counts = state
+            .db
+            .read(move |c| {
+                Ok::<_, anyhow::Error>(super::transition_check::transition_only_hour_counts(
+                    c,
+                    &edge_s,
+                    wanted_owned.iter().map(String::as_str),
+                )?)
+            })
+            .await
+            .map_err(|e| unavailable(&e))?;
+        let mut recovered_hours: HourCountsByAttempt = BTreeMap::new();
+        let mut authoritative_hours: HourCountsByAttempt = BTreeMap::new();
+        // On pre-epoch hours, reconcile durable `transition_only_totals` across target and
+        // adjacent pre-epoch partitions with canonical-neighbour overlap deducted, so neither a
+        // missed core.db update nor duplicate copies of one key across adjacent partitions can
+        // over- or under-shoot the distinct-key cap.
+        let check_hours = pre_epoch_check_hours(t_by_hour);
+        if !check_hours.is_empty() && !db_counts.is_empty() {
+            let store = self.writer.store().clone();
+            let edge_q = edge.to_string();
+            let attempts_list: Vec<String> = db_counts.keys().cloned().collect();
+            let scanned = tokio::task::spawn_blocking(move || {
+                scan_pre_epoch_hour_totals(&store, check_hours, &edge_q, &attempts_list)
+            })
+            .await
+            .map_err(|e| IngestError::Unavailable(e.to_string()))?
+            .map_err(|e| unavailable(&e))?;
+            apply_scanned_pre_epoch_totals(
+                scanned,
+                &mut db_counts,
+                &mut recovered_hours,
+                &mut authoritative_hours,
+            );
+        }
+        let room = db_counts
+            .into_iter()
+            .map(|(aid, (db_total, hours))| {
+                let from_hours: i64 = hours.values().map(|v| v.0).sum();
+                let effective_kept = if authoritative_hours.contains_key(&aid) {
+                    from_hours
+                } else {
+                    db_total.max(from_hours)
+                };
+                (aid, cap.saturating_sub(effective_kept).max(0))
+            })
+            .collect();
+        Ok((room, recovered_hours, authoritative_hours))
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "the batch's parts, each changed in place"
@@ -567,157 +680,17 @@ impl Ingest {
             .flatten()
             .filter_map(|r| r.attempt_id.clone())
             .collect();
-        // After startup/reopen or any failed/cancelled core.db update following a transition-only
-        // partition commit, reconcile durable partition `transition_only_totals` into `core.db`
-        // once so caps hold even when the next batch arrives hours later.
-        let dirty_epoch = self.reconcile_dirty.load(std::sync::atomic::Ordering::Acquire);
-        if self.reconcile_clean.load(std::sync::atomic::Ordering::Acquire) < dirty_epoch {
-            let _lock = self.reconcile_lock.lock().await;
-            let dirty_epoch = self.reconcile_dirty.load(std::sync::atomic::Ordering::Acquire);
-            if self.reconcile_clean.load(std::sync::atomic::Ordering::Acquire) < dirty_epoch {
-                super::transition_check::reconcile_transition_only_totals(&state.db, self.writer.store())
-                    .await
-                    .map_err(|e| unavailable(&e))?;
-                self.reconcile_clean
-                    .fetch_max(dirty_epoch, std::sync::atomic::Ordering::AcqRel);
-            }
-        }
+        self.ensure_transition_totals_reconciled(state).await?;
         let has_pre_epoch = t_by_hour.keys().any(|h| *h <= Timestamp::UNIX_EPOCH);
-        let mut recovered_hours: BTreeMap<String, BTreeMap<String, (i64, i64)>> = BTreeMap::new();
-        let mut authoritative_hours: BTreeMap<String, BTreeMap<String, (i64, i64)>> = BTreeMap::new();
-        let mut room: HashMap<String, i64> = if !has_pre_epoch {
-            // Fast path for ordinary post-epoch hours: read only the integer `transition_only_count`
-            // column from `core.db`, with zero JSON parsing and zero partition opens.
-            let edge_s = edge.to_string();
-            let kept = state
-                .db
-                .read(move |c| {
-                    Ok::<_, anyhow::Error>(super::transition_check::transition_only_counts(
-                        c,
-                        &edge_s,
-                        wanted.iter().map(String::as_str),
-                    )?)
-                })
-                .await
-                .map_err(|e| unavailable(&e))?;
-            kept.into_iter()
-                .map(|(aid, n)| (aid, cap.saturating_sub(n).max(0)))
-                .collect()
+        let (mut room, recovered_hours, authoritative_hours) = if !has_pre_epoch {
+            (
+                Self::compute_post_epoch_room(state, edge, &wanted, cap).await?,
+                BTreeMap::new(),
+                BTreeMap::new(),
+            )
         } else {
-            let edge_s = edge.to_string();
-            let mut db_counts = state
-                .db
-                .read(move |c| {
-                    Ok::<_, anyhow::Error>(super::transition_check::transition_only_hour_counts(
-                        c,
-                        &edge_s,
-                        wanted.iter().map(String::as_str),
-                    )?)
-                })
-                .await
-                .map_err(|e| unavailable(&e))?;
-            // On pre-epoch hours, reconcile durable `transition_only_totals` across target and
-            // adjacent pre-epoch partitions with canonical-neighbour overlap deducted, so neither a
-            // missed core.db update nor duplicate copies of one key across adjacent partitions can
-            // over- or under-shoot the distinct-key cap.
-            let mut check_hours: BTreeSet<Timestamp> = BTreeSet::new();
-            for &hour in t_by_hour.keys() {
-                if hour <= Timestamp::UNIX_EPOCH {
-                    check_hours.insert(hour);
-                    if let Some(prev) = super::record::prev_pre_epoch_hour(hour) {
-                        check_hours.insert(prev);
-                    }
-                    if hour < Timestamp::UNIX_EPOCH {
-                        check_hours.insert(super::partition::hour_end(&hour));
-                    }
-                }
-            }
-            if !check_hours.is_empty() && !db_counts.is_empty() {
-                let store = self.writer.store().clone();
-                let edge_q = edge.to_string();
-                let attempts_list: Vec<String> = db_counts.keys().cloned().collect();
-                type ScannedHourTotals = Vec<(Timestamp, BTreeMap<String, ((i64, i64), (i64, i64))>)>;
-                let scanned: ScannedHourTotals = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-                    let mut out = Vec::new();
-                    let mut prev: Option<(Timestamp, super::Partition)> = None;
-                    for ch in check_hours {
-                        let Some(part) = store.open(&ch, false)? else {
-                            prev = None;
-                            continue;
-                        };
-                        let raw_map = super::writer::transition_only_totals_for_attempts(
-                            &part,
-                            &edge_q,
-                            &attempts_list,
-                        )?;
-                        if !raw_map.is_empty() {
-                            let prev_match = super::record::prev_pre_epoch_hour(ch)
-                                .and_then(|ph| prev.as_ref().and_then(|(h, p)| (*h == ph).then_some(p)));
-                            let mut per_hour = BTreeMap::new();
-                            for (aid, raw) in raw_map {
-                                let eff = match prev_match {
-                                    Some(pp) => super::writer::deduct_prev_partition_overlap(
-                                        &part, pp, &edge_q, &aid, raw,
-                                    )?,
-                                    None => raw,
-                                };
-                                per_hour.insert(aid, (raw, eff));
-                            }
-                            out.push((ch, per_hour));
-                        }
-                        prev = if ch < Timestamp::UNIX_EPOCH {
-                            Some((ch, part))
-                        } else {
-                            None
-                        };
-                    }
-                    Ok(out)
-                })
-                .await
-                .map_err(|e| IngestError::Unavailable(e.to_string()))?
-                .map_err(|e| unavailable(&e))?;
-                for (ch, per_hour) in scanned {
-                    let hk = super::partition::hour_key(&ch);
-                    for (aid, (raw, eff)) in per_hour {
-                        if eff != raw {
-                            authoritative_hours
-                                .entry(aid.clone())
-                                .or_default()
-                                .insert(hk.clone(), eff);
-                            if let Some((_, hours)) = db_counts.get_mut(&aid) {
-                                if eff.0 <= 0 && eff.1 <= 0 {
-                                    hours.remove(&hk);
-                                } else {
-                                    hours.insert(hk.clone(), eff);
-                                }
-                            }
-                        } else if eff.0 > 0 || eff.1 > 0 {
-                            let rec = recovered_hours
-                                .entry(aid.clone())
-                                .or_default()
-                                .entry(hk.clone())
-                                .or_insert((0, 0));
-                            *rec = (rec.0.max(eff.0), rec.1.max(eff.1));
-                            if let Some((_, hours)) = db_counts.get_mut(&aid) {
-                                let e = hours.entry(hk.clone()).or_insert((0, 0));
-                                *e = (e.0.max(eff.0), e.1.max(eff.1));
-                            }
-                        }
-                    }
-                }
-            }
-            db_counts
-                .into_iter()
-                .map(|(aid, (db_total, hours))| {
-                    let from_hours: i64 = hours.values().map(|v| v.0).sum();
-                    let effective_kept = if authoritative_hours.contains_key(&aid) {
-                        from_hours
-                    } else {
-                        db_total.max(from_hours)
-                    };
-                    (aid, cap.saturating_sub(effective_kept).max(0))
-                })
-                .collect()
+            self.compute_pre_epoch_room(state, edge, &wanted, &t_by_hour, cap)
+                .await?
         };
         for (hour, rows) in t_by_hour {
             let of_row: Vec<(Option<String>, String)> = rows
@@ -741,22 +714,148 @@ impl Ingest {
             }
             note_transition_only(edge, &hour, out, &of_row, &mut room, stored_attempts);
         }
-        for (aid, hours) in recovered_hours {
-            if let Some(aq) = stored_attempts.get_mut(&aid) {
-                for (hk, counts) in hours {
-                    let e = aq.hours.entry(hk).or_insert((0, 0));
-                    *e = (e.0.max(counts.0), e.1.max(counts.1));
-                }
-            }
-        }
-        for (aid, hours) in authoritative_hours {
-            if let Some(aq) = stored_attempts.get_mut(&aid) {
-                for (hk, counts) in hours {
-                    aq.authoritative_hours.insert(hk, counts);
-                }
-            }
-        }
+        merge_recovered_attempt_hours(stored_attempts, recovered_hours, authoritative_hours);
         Ok(())
+    }
+}
+
+type HourCountsByAttempt = BTreeMap<String, BTreeMap<String, (i64, i64)>>;
+type ScannedHourTotals = Vec<(Timestamp, BTreeMap<String, ((i64, i64), (i64, i64))>)>;
+type DbAttemptHourCounts = BTreeMap<String, (i64, BTreeMap<String, (i64, i64)>)>;
+
+fn pre_epoch_check_hours(t_by_hour: &BTreeMap<Timestamp, Vec<EventRow>>) -> BTreeSet<Timestamp> {
+    let mut check_hours = BTreeSet::new();
+    for &hour in t_by_hour.keys() {
+        if hour > Timestamp::UNIX_EPOCH {
+            continue;
+        }
+        check_hours.insert(hour);
+        if let Some(prev) = super::record::prev_pre_epoch_hour(hour) {
+            check_hours.insert(prev);
+        }
+        if hour < Timestamp::UNIX_EPOCH {
+            check_hours.insert(super::partition::hour_end(&hour));
+        }
+    }
+    check_hours
+}
+
+fn scan_pre_epoch_hour_totals(
+    store: &super::LogStore,
+    check_hours: BTreeSet<Timestamp>,
+    edge: &str,
+    attempts: &[String],
+) -> anyhow::Result<ScannedHourTotals> {
+    let mut out = Vec::new();
+    let mut prev: Option<(Timestamp, super::Partition)> = None;
+    for ch in check_hours {
+        let Some(part) = store.open(&ch, false)? else {
+            prev = None;
+            continue;
+        };
+        let raw_map = super::writer::transition_only_totals_for_attempts(&part, edge, attempts)?;
+        if !raw_map.is_empty() {
+            let prev_h = super::record::prev_pre_epoch_hour(ch);
+            let prev_cached = prev_h.and_then(|ph| prev.as_ref().and_then(|(h, p)| (*h == ph).then_some(p)));
+            // Also open a fringe hour's own preceding partition on disk when not already in `prev`
+            // so `ch - 1h` never restores an overlap-corrected count as unchecked raw.
+            let prev_opened = match (prev_cached, prev_h) {
+                (None, Some(ph)) => store.open(&ph, false)?,
+                _ => None,
+            };
+            let prev_match = prev_cached.or(prev_opened.as_ref());
+            let mut per_hour = BTreeMap::new();
+            for (aid, raw) in raw_map {
+                let eff = match prev_match {
+                    Some(pp) => super::writer::deduct_prev_partition_overlap(&part, pp, edge, &aid, raw)?,
+                    None => raw,
+                };
+                per_hour.insert(aid, (raw, eff));
+            }
+            out.push((ch, per_hour));
+        }
+        prev = (ch < Timestamp::UNIX_EPOCH).then_some((ch, part));
+    }
+    Ok(out)
+}
+
+fn merge_scanned_attempt_hour(
+    aid: String,
+    hk: &str,
+    raw: (i64, i64),
+    eff: (i64, i64),
+    db_counts: &mut DbAttemptHourCounts,
+    recovered_hours: &mut HourCountsByAttempt,
+    authoritative_hours: &mut HourCountsByAttempt,
+) {
+    if eff != raw {
+        authoritative_hours
+            .entry(aid.clone())
+            .or_default()
+            .insert(hk.to_string(), eff);
+        if let Some((_, hours)) = db_counts.get_mut(&aid) {
+            if eff.0 <= 0 && eff.1 <= 0 {
+                hours.remove(hk);
+            } else {
+                hours.insert(hk.to_string(), eff);
+            }
+        }
+    } else if eff.0 > 0 || eff.1 > 0 {
+        let rec = recovered_hours
+            .entry(aid.clone())
+            .or_default()
+            .entry(hk.to_string())
+            .or_insert((0, 0));
+        *rec = (rec.0.max(eff.0), rec.1.max(eff.1));
+        if let Some((_, hours)) = db_counts.get_mut(&aid) {
+            let e = hours.entry(hk.to_string()).or_insert((0, 0));
+            *e = (e.0.max(eff.0), e.1.max(eff.1));
+        }
+    }
+}
+
+fn apply_scanned_pre_epoch_totals(
+    scanned: ScannedHourTotals,
+    db_counts: &mut DbAttemptHourCounts,
+    recovered_hours: &mut HourCountsByAttempt,
+    authoritative_hours: &mut HourCountsByAttempt,
+) {
+    for (ch, per_hour) in scanned {
+        let hk = super::partition::hour_key(&ch);
+        for (aid, (raw, eff)) in per_hour {
+            merge_scanned_attempt_hour(
+                aid,
+                &hk,
+                raw,
+                eff,
+                db_counts,
+                recovered_hours,
+                authoritative_hours,
+            );
+        }
+    }
+}
+
+fn merge_recovered_attempt_hours(
+    stored_attempts: &mut BTreeMap<String, super::transition_check::AttemptQueries>,
+    recovered_hours: HourCountsByAttempt,
+    authoritative_hours: HourCountsByAttempt,
+) {
+    for (aid, hours) in recovered_hours {
+        if let Some(aq) = stored_attempts.get_mut(&aid) {
+            for (hk, counts) in hours {
+                let e = aq.hours.entry(hk).or_insert((0, 0));
+                *e = (e.0.max(counts.0), e.1.max(counts.1));
+            }
+        }
+    }
+    for (aid, hours) in authoritative_hours {
+        if let Some(aq) = stored_attempts.get_mut(&aid) {
+            for (hk, counts) in hours {
+                // Keep any newer post-write authoritative count returned by the writer for `hk`.
+                aq.authoritative_hours.entry(hk).or_insert(counts);
+            }
+        }
     }
 }
 
@@ -1439,6 +1538,8 @@ pub struct Effects {
     pub allows: u64,
     /// Transition windows were opened, closed or dirtied by this batch (#153 §4).
     pub windows_changed: bool,
+    /// True once `batch_effects_in` / `window_effects_in` committed to `core.db`.
+    pub window_effects_committed: bool,
     /// The alert changes committed with these records.
     pub alerts: Changes,
 }
@@ -2018,6 +2119,7 @@ fn store_others(
         }
         batch_effects_in(&tx, ctx, &mut fx)?;
         tx.commit()?;
+        fx.window_effects_committed = true;
         Ok(Some(fx))
     })();
     let fx = match whole {
@@ -2066,12 +2168,14 @@ fn store_others(
                 let mut f = Effects::default();
                 window_effects_in(&tx, ctx, &mut f)?;
                 tx.commit()?;
+                f.window_effects_committed = true;
                 Ok(Some(f))
             })();
             match last {
                 Ok(None) => return Ok(None),
                 Ok(Some(f)) => {
                     committed(ctx, &f);
+                    fx.window_effects_committed = true;
                     fx.merge(f);
                 }
                 Err(e) if super::writer::is_system_error(&e) => return Err(e.into()),

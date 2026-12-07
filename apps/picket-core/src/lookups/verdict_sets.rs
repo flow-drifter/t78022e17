@@ -125,7 +125,7 @@ impl SetsState {
             && self
                 .verified_indexes
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(provider)
                 == Some(&current)
         {
@@ -140,7 +140,7 @@ impl SetsState {
         if stable {
             self.verified_indexes
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(provider.to_owned(), current);
         }
         Ok(())
@@ -302,7 +302,7 @@ fn live_record(
     now: Timestamp,
 ) -> Option<VerdictRecord> {
     let v = store::parse_verdict(verdict?)?;
-    let at = crate::util::parse_ts(obtained_at)?;
+    let at = crate::util::parse_stored_ts(obtained_at)?;
     if !store::is_live(cache, v, at, now) {
         return None;
     }
@@ -501,7 +501,7 @@ pub async fn plan(state: &SharedState) -> Result<()> {
                 s.generation != def.cache_generation
                     || stale_heads.contains(&p)
                     || s.deltas.as_ref().is_none_or(|ds| ds.len() >= MAX_DELTAS)
-                    || crate::util::parse_ts(&s.base_at).is_none_or(|t| {
+                    || crate::util::parse_stored_ts(&s.base_at).is_none_or(|t| {
                         std::time::Duration::try_from(now - t).unwrap_or(Duration::ZERO) >= MAX_BASE_AGE
                     })
                     || maxes.get(&p).copied().unwrap_or(0) - s.published_seq > MAX_DELTA_ROWS
@@ -876,7 +876,9 @@ impl DiffBase {
         // Every new head names these files even when the entire diff is already in the overlay.
         let idx = &manifest.base_idx;
         let file = std::fs::File::open(crate::blobs::path(&pages.data_dir, &idx.blake3)?)?;
-        publisher.verify_index(provider, idx, file, now)?;
+        // Compare filesystem `ctime` against OS wall time rather than a manual core clock so an
+        // ahead-of-wall manual clock cannot cache an unstable digest.
+        publisher.verify_index(provider, idx, file, crate::util::now())?;
         Ok(Self {
             pages,
             manifest,

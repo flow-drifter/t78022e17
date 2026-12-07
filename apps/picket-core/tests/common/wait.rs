@@ -158,9 +158,9 @@ fn idle_epoch(s: &SharedState) -> IdleEpoch {
     IdleEpoch {
         config: *s.config.subscribe().borrow(),
         compiler: *s.compiler.activity().borrow(),
-        heavy: *s.scheduler.heavy.activity().borrow(),
+        heavy: s.scheduler.heavy.version(),
         feeds_seen: s.feeds.config_seen().get(),
-        feeds_submissions: *s.feeds.submissions_activity().borrow(),
+        feeds_submissions: s.feeds.submissions_version(),
         edges_seen: s.edges.config_seen.get(),
     }
 }

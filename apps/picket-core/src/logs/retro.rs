@@ -941,6 +941,97 @@ pub async fn wait_for_run(state: &AppState, hour: Timestamp, run: i64) -> anyhow
     }
 }
 
+fn load_retro_chunk(
+    store: &super::LogStore,
+    hour: Timestamp,
+    after: i64,
+    step_records: usize,
+) -> anyhow::Result<Option<(Vec<Rec>, bool, i64)>> {
+    let Some(p) = store.open(&hour, false)? else {
+        return Ok(None);
+    };
+    let raw = super::record::load(
+        &p,
+        "WHERE e.rowid > ?1 ORDER BY e.rowid LIMIT ?2",
+        &[&after, &step_records],
+    )?;
+    let full = raw.len() >= step_records;
+    let seen = raw.last().map(|r| r.rowid).unwrap_or(after);
+    let mut shadow = super::record::LegacyShadowCheck::new(store, hour);
+    let mut recs = Vec::with_capacity(raw.len());
+    for r in raw {
+        if shadow.is_shadowed_event(&r.edge, &r.boot, r.seq, &r.ts)? {
+            continue;
+        }
+        recs.push(r);
+    }
+    Ok(Some((recs, full, seen)))
+}
+
+async fn match_late_retro_records(
+    state: &AppState,
+    an: &Arc<super::analysis::Analysis>,
+    model: &Arc<Model>,
+    hour: Timestamp,
+    prog: &Progress,
+    oldest: Timestamp,
+    recs: Vec<Rec>,
+) -> anyhow::Result<(Tally, Option<i64>, usize)> {
+    // Late records: matched against the runs already matched here (and the one in progress) that
+    // came after them.
+    let an2 = an.clone();
+    let model2 = model.clone();
+    let in_progress = prog.phase.is_some();
+    let answered: Vec<Arc<Rec>> = recs.into_iter().filter(Rec::answered).map(Arc::new).collect();
+    let run_limit = prog.run;
+    // Only runs seen after the earliest of these answers can follow one of them.
+    let since = answered
+        .iter()
+        .filter_map(|r| r.time())
+        .min()
+        .map_or(oldest, |t| t.max(oldest));
+    state
+        .db
+        .read(move |c| {
+            let env = Env {
+                c,
+                caches: &an2.caches,
+                model: &model2,
+            };
+            // The runs already matched here, and the one in progress (the next after them), within
+            // the window; the newest LATE_RUNS of them.
+            let mut runs: Vec<SeenRun> = Vec::new();
+            let mut st = c.prepare_cached(
+                "SELECT run_id, feed_id, at FROM retro_runs WHERE run_id <= ?1 AND at > ?2
+                 ORDER BY run_id DESC LIMIT ?3",
+            )?;
+            let rows = st.query_map(params![run_limit, crate::util::ts(&since), LATE_RUNS], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, feed, at) = row?;
+                if let Some(at) = crate::util::parse_ts(&at) {
+                    runs.push(SeenRun { id, feed, at });
+                }
+            }
+            if in_progress
+                && let Some(next) = runs_after(c, run_limit, 1)?.into_iter().next()
+                && next.at > oldest
+            {
+                runs.push(next);
+            }
+            let matcher = RunMatcher::load_many(c, &an2.caches.entries, &runs)?;
+            let mut sm = StepMatch::new(&env, &matcher);
+            let (last, stopped, skipped) = match_records(&an2, hour, &mut sm, &answered, &|_, _| true)?;
+            Ok::<_, anyhow::Error>((sm.tally, stopped.then_some(last).flatten(), skipped))
+        })
+        .await
+}
+
 /// Runs one bounded piece of the retro work due on partition `hour` (see the module docs): its
 /// close or late records first, then the next run. Holds the partition's retro lock.
 pub async fn step(state: &AppState, hour: Timestamp, model: Arc<Model>) -> anyhow::Result<StepOutcome> {
@@ -965,29 +1056,8 @@ pub async fn step(state: &AppState, hour: Timestamp, model: Arc<Model>) -> anyho
     // 1. Records not in the hour's tables yet: the close, or late records.
     let store = state.logs.writer().store().clone();
     let after = prog.seen;
-    let loaded: Option<(Vec<Rec>, bool, i64)> =
-        tokio::task::spawn_blocking(move || -> anyhow::Result<Option<(Vec<Rec>, bool, i64)>> {
-            let Some(p) = store.open(&hour, false)? else {
-                return Ok(None);
-            };
-            let raw = super::record::load(
-                &p,
-                "WHERE e.rowid > ?1 ORDER BY e.rowid LIMIT ?2",
-                &[&after, &step_records],
-            )?;
-            let full = raw.len() >= step_records;
-            let seen = raw.last().map(|r| r.rowid).unwrap_or(after);
-            let mut shadow = super::record::LegacyShadowCheck::new(&store, hour);
-            let mut recs = Vec::with_capacity(raw.len());
-            for r in raw {
-                if shadow.is_shadowed_event(&r.edge, &r.boot, r.seq, &r.ts)? {
-                    continue;
-                }
-                recs.push(r);
-            }
-            Ok(Some((recs, full, seen)))
-        })
-        .await??;
+    let loaded =
+        tokio::task::spawn_blocking(move || load_retro_chunk(&store, hour, after, step_records)).await??;
     let Some((recs, full, seen)) = loaded else {
         return Ok(StepOutcome::default());
     };
@@ -1008,60 +1078,8 @@ pub async fn step(state: &AppState, hour: Timestamp, model: Arc<Model>) -> anyho
         let mut commit = Commit::default();
         let mut stopped_at: Option<i64> = None;
         if prog.closed && recs.iter().any(Rec::answered) {
-            // Late records: matched against the runs already matched here (and the one in
-            // progress) that came after them.
-            let an2 = an.clone();
-            let model2 = model.clone();
-            let in_progress = prog.phase.is_some();
-            let answered: Vec<Arc<Rec>> = recs.into_iter().filter(Rec::answered).map(Arc::new).collect();
-            let run_limit = prog.run;
-            // Only runs seen after the earliest of these answers can follow one of them.
-            let since = answered
-                .iter()
-                .filter_map(|r| r.time())
-                .min()
-                .map_or(oldest, |t| t.max(oldest));
-            let (tally, stopped, skipped) = state
-                .db
-                .read(move |c| {
-                    let env = Env {
-                        c,
-                        caches: &an2.caches,
-                        model: &model2,
-                    };
-                    // The runs already matched here, and the one in progress (the next after
-                    // them), within the window; the newest LATE_RUNS of them.
-                    let mut runs: Vec<SeenRun> = Vec::new();
-                    let mut st = c.prepare_cached(
-                        "SELECT run_id, feed_id, at FROM retro_runs WHERE run_id <= ?1 AND at > ?2
-                         ORDER BY run_id DESC LIMIT ?3",
-                    )?;
-                    let rows = st.query_map(params![run_limit, crate::util::ts(&since), LATE_RUNS], |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                        ))
-                    })?;
-                    for row in rows {
-                        let (id, feed, at) = row?;
-                        if let Some(at) = crate::util::parse_ts(&at) {
-                            runs.push(SeenRun { id, feed, at });
-                        }
-                    }
-                    if in_progress
-                        && let Some(next) = runs_after(c, run_limit, 1)?.into_iter().next()
-                        && next.at > oldest
-                    {
-                        runs.push(next);
-                    }
-                    let matcher = RunMatcher::load_many(c, &an2.caches.entries, &runs)?;
-                    let mut sm = StepMatch::new(&env, &matcher);
-                    let (last, stopped, skipped) =
-                        match_records(&an2, hour, &mut sm, &answered, &|_, _| true)?;
-                    Ok::<_, anyhow::Error>((sm.tally, stopped.then_some(last).flatten(), skipped))
-                })
-                .await?;
+            let (tally, stopped, skipped) =
+                match_late_retro_records(state, &an, &model, hour, &prog, oldest, recs).await?;
             commit.tally = tally;
             if skipped > 0 {
                 commit
