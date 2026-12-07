@@ -3943,11 +3943,14 @@ fn static_sync_single_swap_retries_transient_transport_error_on_final_replacemen
     {
         let mut st = g.b.st();
         // Call 0 (initial add on full set): real set_full; call 1 (swap 1 add): transient Timeout;
-        // call 2 (retry of swap 1 add): succeeds; call 3 (swap 2 add): succeeds!
+        // call 2 (retry of swap 1 add): succeeds; call 3 (swap 2 add): transient Timeout;
+        // call 4 (retry of swap 2 add): succeeds! Each swap gets its own no-progress retry count.
         st.add_ctl_faults.push_back((
             2,
             IpsetError::Kernel(picket_edge_helper::ipset::proto::IPSET_ERR_HASH_FULL),
         ));
+        st.add_ctl_faults.push_back((0, IpsetError::Timeout));
+        st.add_ctl_faults.push_back((1, IpsetError::Timeout));
         st.add_ctl_faults.push_back((0, IpsetError::Timeout));
         st.ctl_del_calls = 0;
     }
@@ -4142,4 +4145,85 @@ fn static_sync_shares_pass_wide_delete_retry_budget_across_all_sets() {
         exempt_members.contains(&net("10.43.0.2/32")),
         "EXEMPT4 ready deletion must be deferred to the next pass rather than exceeding budget"
     );
+}
+
+#[test]
+fn static_sync_retains_and_retries_failed_swap_rollback_until_recovered_or_policy_changes() {
+    use picket_edge_helper::ipset::IpsetError;
+
+    // Case 1: Swap replacement gets a definitive kernel rejection AND immediate rollback times out.
+    // Engine must retain the deleted old CIDR and restore it on the next pass once the socket
+    // recovers while the replacement is still rejected.
+    let mut g = unifi("filter-block-all-reject.rules");
+    let filler = fill_static4(1);
+    let mut r = lan();
+    r.always_reachable = filler.clone();
+    r.always_reachable.push("10.50.0.0/24".into());
+    assert!(g.apply(&r).rules_ok);
+    assert_eq!(g.b.members(sets::STATIC4).len(), STATIC_MAX as usize);
+
+    {
+        let mut st = g.b.st();
+        // Call 0 (initial add on full set): set_full; call 1 (swap replacement): definitive
+        // kernel rejection; call 2 (immediate rollback of 10.50.0.0/24): transient Timeout!
+        st.add_ctl_faults.push_back((
+            1,
+            IpsetError::Kernel(picket_edge_helper::ipset::proto::IPSET_ERR_HASH_FULL),
+        ));
+        st.add_ctl_faults.push_back((0, IpsetError::Kernel(22)));
+        st.add_ctl_faults.push_back((0, IpsetError::Timeout));
+    }
+    r.always_reachable = filler.clone();
+    r.always_reachable.push("10.50.0.1/32".into());
+    let p1 = g.apply(&r);
+    assert!(!p1.rules_ok, "{p1:?}");
+    assert!(
+        p1.pending.iter().any(|p| p.contains("swap_restore:timeout")),
+        "failed rollback must be reported in pending: {:?}",
+        p1.pending
+    );
+    let members_after_p1: std::collections::HashSet<_> =
+        g.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
+    assert!(!members_after_p1.contains(&net("10.50.0.0/24")));
+    assert!(!members_after_p1.contains(&net("10.50.0.1/32")));
+
+    // Pass 2: replacement `10.50.0.1/32` is STILL definitively rejected, control socket recovered ->
+    // engine MUST restore the retained `10.50.0.0/24` and clear pending restore.
+    g.b.st().add_ctl_faults.push_back((0, IpsetError::Kernel(22)));
+    let p2 = g.e.pass(Mode::Reassert);
+    assert!(!p2.rules_ok, "{p2:?}");
+    let members_after_p2: std::collections::HashSet<_> =
+        g.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
+    assert!(
+        members_after_p2.contains(&net("10.50.0.0/24")),
+        "retained old CIDR must be restored on the next pass once rollback write succeeds"
+    );
+
+    // Case 2: If desired policy drops the rejected replacement before Pass 2, the pending restore
+    // is discarded without re-adding the stale old CIDR.
+    let mut g2 = unifi("filter-block-all-reject.rules");
+    let mut r2 = lan();
+    r2.always_reachable = filler.clone();
+    r2.always_reachable.push("10.51.0.0/24".into());
+    assert!(g2.apply(&r2).rules_ok);
+    {
+        let mut st = g2.b.st();
+        st.add_ctl_faults.push_back((
+            1,
+            IpsetError::Kernel(picket_edge_helper::ipset::proto::IPSET_ERR_HASH_FULL),
+        ));
+        st.add_ctl_faults.push_back((0, IpsetError::Kernel(22)));
+        st.add_ctl_faults.push_back((0, IpsetError::Timeout));
+    }
+    r2.always_reachable = filler.clone();
+    r2.always_reachable.push("10.51.0.1/32".into());
+    assert!(!g2.apply(&r2).rules_ok);
+
+    // Policy now removes `10.51.0.1/32` completely: `10.51.0.0/24` must NOT be restored.
+    r2.always_reachable = filler;
+    let p_drop = g2.apply(&r2);
+    assert!(p_drop.rules_ok && p_drop.pending.is_empty(), "{p_drop:?}");
+    let members2: std::collections::HashSet<_> =
+        g2.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
+    assert!(!members2.contains(&net("10.51.0.0/24")));
 }

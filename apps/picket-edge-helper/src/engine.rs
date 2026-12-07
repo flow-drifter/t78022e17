@@ -171,6 +171,10 @@ pub struct Engine<B: Backend> {
     /// and left equal to them (#175). A set without a time here is compared at the next pass
     /// whatever its entry count: after an `apply`, a failed read or a failed write.
     static_checked: HashMap<&'static str, Duration>,
+    /// Deleted static/exempt prefixes whose immediate swap rollback failed after a definitive
+    /// replacement rejection; rechecked against `desired` and fresh kernel listings on later passes
+    /// until coverage is restored or the replacement is installed/removed.
+    pending_swap_restores: HashMap<&'static str, Vec<PendingSwapRestore>>,
     last_nat_check: Option<Duration>,
     set_alarm: HashMap<&'static str, bool>,
     last_emitted: Option<Conditions>,
@@ -613,8 +617,9 @@ struct StaticSyncPlanner {
     /// active `Add` ancestor is `u`. Maintained incrementally in `O(height)` so ancestor-only
     /// groups are indexed directly by distinct blocker group with exact unlocked-deletion counts.
     anc_group_dels: Vec<u32>,
-    /// Distinct active `Add` node indices `u` with `anc_group_dels[u] > 0`.
-    active_anc_groups: BTreeSet<u32>,
+    /// Distinct active `Add` node indices `u` with `anc_group_dels[u] > 0`, ordered by
+    /// `(Reverse(anc_group_dels[u]), u)` so larger replacement groups are evaluated first.
+    active_anc_groups: BTreeSet<(std::cmp::Reverse<u32>, u32)>,
     add_unlock_count: Vec<u32>,
     add_has_overlap: Vec<bool>,
     /// Tier 1: installing this add immediately makes at least one overlapping old member safe to delete.
@@ -643,7 +648,7 @@ struct InitialDeps {
     overlapping_dels: BTreeSet<u32>,
     dels_by_sub_adds: BTreeSet<(u32, u32)>,
     anc_group_dels: Vec<u32>,
-    active_anc_groups: BTreeSet<u32>,
+    active_anc_groups: BTreeSet<(std::cmp::Reverse<u32>, u32)>,
     add_unlock_count: Vec<u32>,
     add_has_overlap: Vec<bool>,
 }
@@ -725,10 +730,13 @@ fn init_planner_deps(forest: &PrefixForest, anc: &ForestAncestors, n_a: usize) -
                 dels_by_sub_adds.insert((forest.sub_adds[u], id));
             }
             if forest.sub_adds[u] == 0 && anc.lowest_add[u] != NO_NODE {
-                let la = anc.lowest_add[u];
-                anc_group_dels[la as usize] += 1;
-                active_anc_groups.insert(la);
+                anc_group_dels[anc.lowest_add[u] as usize] += 1;
             }
+        }
+    }
+    for (u, &cnt) in anc_group_dels.iter().enumerate() {
+        if cnt > 0 {
+            active_anc_groups.insert((std::cmp::Reverse(cnt), to_u32(u)));
         }
     }
     InitialDeps {
@@ -1056,15 +1064,20 @@ impl StaticSyncPlanner {
     fn adjust_anc_group_dels(&mut self, add_u: usize, delta: i32) {
         let old = self.anc_group_dels[add_u];
         let new = old.saturating_add_signed(delta);
+        if old == new {
+            return;
+        }
+        let u32_id = to_u32(add_u);
+        if old > 0 {
+            self.active_anc_groups.remove(&(std::cmp::Reverse(old), u32_id));
+        }
         self.anc_group_dels[add_u] = new;
-        if old == 0 && new > 0 {
-            self.active_anc_groups.insert(to_u32(add_u));
-        } else if old > 0 && new == 0 {
-            self.active_anc_groups.remove(&to_u32(add_u));
+        if new > 0 {
+            self.active_anc_groups.insert((std::cmp::Reverse(new), u32_id));
         }
     }
 
-    fn anc_add_group_stats(&self, a_u: usize) -> (u32, u32) {
+    fn anc_add_group_stats_bounded(&self, a_u: usize, limit: usize) -> Option<(u32, u32)> {
         let mut total_adds = 1u32;
         let mut unlocked = self.anc_group_dels[a_u];
         let mut p = self.forest.parent[a_u];
@@ -1072,11 +1085,14 @@ impl StaticSyncPlanner {
             let pi = p as usize;
             if self.forest.is_active_add(pi) {
                 total_adds += 1;
+                if (total_adds as usize) > limit {
+                    return None;
+                }
                 unlocked += self.anc_group_dels[pi];
             }
             p = self.forest.parent[pi];
         }
-        (total_adds, unlocked)
+        (total_adds >= 2).then_some((total_adds, unlocked))
     }
 
     fn collect_anc_add_blockers(&self, a_u: usize, limit: usize) -> Vec<usize> {
@@ -1116,18 +1132,21 @@ impl StaticSyncPlanner {
 
     fn best_anc_add_target(&self, limit: usize) -> Option<((i64, i64), CompletableTarget)> {
         let mut best: Option<((i64, i64), CompletableTarget)> = None;
-        let mut fitting = 0usize;
-        for (scanned, &a_u32) in self.active_anc_groups.iter().enumerate() {
-            if scanned >= 4096 || fitting >= 64 {
+        let mut unit_scanned = 0usize;
+        for (scanned, &(std::cmp::Reverse(dels), a_u32)) in self.active_anc_groups.iter().enumerate() {
+            if scanned >= 8192 {
                 break;
             }
-            let a_u = a_u32 as usize;
-            let (total_u32, unlocked) = self.anc_add_group_stats(a_u);
-            let total = total_u32 as usize;
-            if total < 2 || total > limit {
-                continue;
+            if dels <= 1 {
+                if best.is_some_and(|((net, _), _)| net > 0) || unit_scanned >= 256 {
+                    break;
+                }
+                unit_scanned += 1;
             }
-            fitting += 1;
+            let a_u = a_u32 as usize;
+            let Some((total_u32, unlocked)) = self.anc_add_group_stats_bounded(a_u, limit) else {
+                continue;
+            };
             let total_i64 = i64::from(total_u32);
             let score = (i64::from(unlocked) - total_i64, -total_i64);
             if best.is_none_or(|(b_score, _)| score > b_score) {
@@ -1357,11 +1376,12 @@ impl StaticSyncPlanner {
             return;
         }
         let moved_anc = std::mem::take(&mut self.anc_group_dels[u]);
-        self.active_anc_groups.remove(&to_u32(u));
-        if moved_anc > 0
-            && let Some(pa) = self.lowest_active_add_ancestor(u)
-        {
-            self.adjust_anc_group_dels(pa, i32::try_from(moved_anc).unwrap_or(i32::MAX));
+        if moved_anc > 0 {
+            self.active_anc_groups
+                .remove(&(std::cmp::Reverse(moved_anc), to_u32(u)));
+            if let Some(pa) = self.lowest_active_add_ancestor(u) {
+                self.adjust_anc_group_dels(pa, i32::try_from(moved_anc).unwrap_or(i32::MAX));
+            }
         }
         let a_u32 = to_u32(a);
         self.forest.sub_adds[u] -= 1;
@@ -1553,9 +1573,23 @@ impl StaticPassBudget {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingSwapRestore {
+    old: NetCidr,
+    replacement: NetCidr,
+}
+
+struct StaticUpdateOutcome {
+    error: Option<String>,
+    blocked_adds: Vec<NetCidr>,
+    pending_adds: Vec<NetCidr>,
+    failed_restores: Vec<PendingSwapRestore>,
+}
+
 struct StaticSyncState<'a> {
     refill_adds: Vec<(IpAddr, u8)>,
     blocked_adds: Vec<(IpAddr, u8)>,
+    failed_swap_restores: Vec<PendingSwapRestore>,
     failed: Option<String>,
     capacity_error: Option<String>,
     refill_transport_error: Option<String>,
@@ -1666,6 +1700,10 @@ fn order_initial_static_adds(
 
 type NetCidr = (IpAddr, u8);
 
+fn cidr_in_sorted(nets: &[IpNet], (ip, prefix): NetCidr) -> bool {
+    IpNet::new(ip, prefix).is_ok_and(|net| nets.binary_search(&net).is_ok())
+}
+
 fn diff_sorted_nets(want: &[IpNet], have: &[IpNet]) -> (Vec<NetCidr>, Vec<NetCidr>) {
     let mut add_cidrs = Vec::new();
     let mut del_cidrs = Vec::new();
@@ -1729,6 +1767,7 @@ impl<B: Backend> Engine<B> {
             local_dst: BTreeMap::new(),
             shadowed: BTreeMap::new(),
             static_checked: HashMap::new(),
+            pending_swap_restores: HashMap::new(),
             last_nat_check: None,
             set_alarm: HashMap::new(),
             last_emitted: None,
@@ -2062,6 +2101,62 @@ impl<B: Backend> Engine<B> {
         }
     }
 
+    fn prune_pending_swap_restores(&mut self, set: &'static str, have: &[IpNet]) {
+        let want = self.desired.members(set);
+        let Some(entries) = self.pending_swap_restores.get_mut(set) else {
+            return;
+        };
+        entries.retain(|r| {
+            cidr_in_sorted(want, r.replacement)
+                && !cidr_in_sorted(want, r.old)
+                && !cidr_in_sorted(have, r.replacement)
+                && !cidr_in_sorted(have, r.old)
+        });
+        if entries.is_empty() {
+            self.pending_swap_restores.remove(set);
+        }
+    }
+
+    fn settle_pending_swap_restores(
+        &mut self,
+        set: &'static str,
+        outcome: &StaticUpdateOutcome,
+        error: &mut Option<String>,
+    ) {
+        let cap = STATIC_MAX as usize;
+        let mut retained = Vec::new();
+        if let Some(existing) = self.pending_swap_restores.remove(set) {
+            for r in existing {
+                if !outcome.blocked_adds.contains(&r.replacement)
+                    && !outcome.pending_adds.contains(&r.replacement)
+                {
+                    continue;
+                }
+                if outcome.blocked_adds.contains(&r.replacement) {
+                    let op = SetOp {
+                        set,
+                        elem: Elem::net(r.old.0, r.old.1),
+                        timeout: None,
+                    };
+                    match self.b.ipset_add_ctl(&[op]).pop() {
+                        Some(Ok(())) => continue,
+                        Some(Err(e)) => *error = Some(format!("swap_restore:{}", e.reason())),
+                        None => *error = Some("swap_restore:short_batch".into()),
+                    }
+                }
+                retained.push(r);
+            }
+        }
+        for r in &outcome.failed_restores {
+            if retained.len() < cap && !retained.contains(r) {
+                retained.push(*r);
+            }
+        }
+        if !retained.is_empty() {
+            self.pending_swap_restores.insert(set, retained);
+        }
+    }
+
     fn sync_one_static_set(
         &mut self,
         set: &'static str,
@@ -2079,11 +2174,12 @@ impl<B: Backend> Engine<B> {
             return;
         };
         let want_len = self.desired.members(set).len();
+        let has_pending_restores = self.pending_swap_restores.get(set).is_some_and(|v| !v.is_empty());
         let checked = self
             .static_checked
             .get(set)
             .is_some_and(|t| now.saturating_sub(*t) < STATIC_FULL_CHECK);
-        if !force && checked && fill == want_len as u64 {
+        if !force && checked && fill == want_len as u64 && !has_pending_restores {
             return;
         }
         // Unchecked until this comparison succeeds: a failure below is retried at the next
@@ -2121,10 +2217,14 @@ impl<B: Backend> Engine<B> {
         }
         have.sort_unstable();
         have.dedup();
+        self.prune_pending_swap_restores(set, &have);
         let spare_slots = cap.saturating_sub(have.len());
         let (add_cidrs, del_cidrs) = diff_sorted_nets(self.desired.members(set), &have);
         drop(have);
-        if let Some(r) = self.update_static_members(set, add_cidrs, del_cidrs, spare_slots, budget) {
+        let outcome = self.update_static_members(set, add_cidrs, del_cidrs, spare_slots, budget);
+        let mut error = outcome.error.clone();
+        self.settle_pending_swap_restores(set, &outcome, &mut error);
+        if let Some(r) = error {
             pending.push(format!("entries:{set}:{r}"));
         } else {
             self.static_checked.insert(set, now);
@@ -2144,13 +2244,13 @@ impl<B: Backend> Engine<B> {
         del_cidrs: Vec<(IpAddr, u8)>,
         spare_slots: usize,
         budget: &mut StaticPassBudget,
-    ) -> Option<String> {
+    ) -> StaticUpdateOutcome {
         let add_cidrs = order_initial_static_adds(set, add_cidrs, &del_cidrs, spare_slots);
         let mut st = self.run_initial_static_adds(set, &add_cidrs, budget);
         drop(add_cidrs);
 
         let pending_adds = if del_cidrs.is_empty() {
-            st.refill_adds.len()
+            std::mem::take(&mut st.refill_adds)
         } else {
             let mut planner = StaticSyncPlanner::build(
                 set,
@@ -2159,12 +2259,19 @@ impl<B: Backend> Engine<B> {
                 &st.blocked_adds,
             );
             self.run_static_dels_and_refill(&mut planner, &mut st);
-            planner.pending_adds_len()
+            planner.adds.into_iter().flatten().collect()
         };
-        if pending_adds > 0 {
-            return st.failed.or(st.refill_transport_error).or(st.capacity_error);
+        let error = if !pending_adds.is_empty() {
+            st.failed.or(st.refill_transport_error).or(st.capacity_error)
+        } else {
+            st.failed
+        };
+        StaticUpdateOutcome {
+            error,
+            blocked_adds: st.blocked_adds,
+            pending_adds,
+            failed_restores: st.failed_swap_restores,
         }
-        st.failed
     }
 
     fn run_initial_static_adds<'a>(
@@ -2176,6 +2283,7 @@ impl<B: Backend> Engine<B> {
         let mut st = StaticSyncState {
             refill_adds: Vec::new(),
             blocked_adds: Vec::new(),
+            failed_swap_restores: Vec::new(),
             failed: None,
             capacity_error: None,
             refill_transport_error: None,
@@ -2295,18 +2403,28 @@ impl<B: Backend> Engine<B> {
     fn restore_swapped_del(
         &self,
         deleted_op: SetOp,
+        replacement: Option<NetCidr>,
         st: &mut StaticSyncState<'_>,
         available_slots: &mut usize,
     ) {
+        let old = elem_cidr(&deleted_op.elem);
         match self.b.ipset_add_ctl(&[deleted_op]).pop() {
             Some(Ok(())) => {
                 *available_slots = available_slots.saturating_sub(1);
             }
             Some(Err(e)) => {
                 st.failed = Some(format!("swap_restore:{}", e.reason()));
+                if let Some(replacement) = replacement {
+                    st.failed_swap_restores
+                        .push(PendingSwapRestore { old, replacement });
+                }
             }
             None => {
                 st.failed = Some("swap_restore:short_batch".into());
+                if let Some(replacement) = replacement {
+                    st.failed_swap_restores
+                        .push(PendingSwapRestore { old, replacement });
+                }
             }
         }
     }
@@ -2319,18 +2437,21 @@ impl<B: Backend> Engine<B> {
         deleted_op: SetOp,
         available_slots: &mut usize,
     ) -> bool {
+        let mut swap_failures = 0usize;
         loop {
             let budget_left = st.max_refill_submissions.saturating_sub(st.refill_submissions);
             let (ids, ops) = planner.take_next_refill_batch(1, preferred_add, false, budget_left);
             if ops.is_empty() {
                 return false;
             }
+            let attempted = ids.first().and_then(|&a| planner.adds[a]);
             let outcome = self.run_static_refill_round(planner, st, ids, &ops, available_slots);
             if outcome.hit_full {
                 *available_slots = 0;
             }
             if let Some(reason) = outcome.transport_error {
-                Self::record_refill_transport_error(st, reason, outcome.resolved);
+                Self::record_refill_transport_error(st, reason, outcome.resolved, swap_failures);
+                swap_failures += 1;
                 if st.refill_transport_exhausted
                     || st.refill_submissions >= st.max_refill_submissions
                     || *available_slots == 0
@@ -2341,7 +2462,7 @@ impl<B: Backend> Engine<B> {
                 continue;
             }
             if outcome.definitive_rejected && *available_slots > 0 {
-                self.restore_swapped_del(deleted_op, st, available_slots);
+                self.restore_swapped_del(deleted_op, attempted, st, available_slots);
                 return false;
             }
             if outcome.installed > 0 {
@@ -2528,9 +2649,14 @@ impl<B: Backend> Engine<B> {
         outcome
     }
 
-    fn record_refill_transport_error(st: &mut StaticSyncState<'_>, reason: String, resolved: usize) -> bool {
+    fn record_refill_transport_error(
+        st: &mut StaticSyncState<'_>,
+        reason: String,
+        resolved: usize,
+        local_failures: usize,
+    ) -> bool {
         st.refill_transport_error = Some(reason);
-        let stop = should_stop_static_retry(st.refill_transport_failures, resolved, st.transport_failed);
+        let stop = should_stop_static_retry(local_failures, resolved, st.transport_failed);
         st.refill_transport_failures += 1;
         if stop || st.refill_transport_failures > MAX_STATIC_DEL_RETRIES {
             st.refill_transport_exhausted = true;
@@ -2562,7 +2688,12 @@ impl<B: Backend> Engine<B> {
         if let Some(reason) = outcome.transport_error {
             // Account for simultaneous `hit_full` and transport failure before returning so
             // neither the ambiguous transport error nor the persistent retry budget is dropped.
-            let exhausted = Self::record_refill_transport_error(st, reason, outcome.resolved);
+            let exhausted = Self::record_refill_transport_error(
+                st,
+                reason,
+                outcome.resolved,
+                st.refill_transport_failures,
+            );
             return !outcome.hit_full && !exhausted && dels_empty;
         }
         if outcome.hit_full {
@@ -3604,7 +3735,14 @@ mod tests {
             adds.push((IpAddr::V4(std::net::Ipv4Addr::new(10, 2, j, 1)), 32));
         }
 
-        // 3. Later 2-add group (`10.3.0.0/24`, `/25`) actually unlocks 3 deletions (`10.3.0.1..=3/32`).
+        // 3. 70 earlier small 2-add fitting groups (each unlocking 1 del) MUST NOT hide a later
+        //    larger 2-add group (`10.3.0.0/24`, `/25`) unlocking 3 deletions (`10.3.0.1..=3/32`).
+        for g in 0..70u8 {
+            adds.push((IpAddr::V4(std::net::Ipv4Addr::new(10, 100, g, 0)), 24));
+            adds.push((IpAddr::V4(std::net::Ipv4Addr::new(10, 100, g, 0)), 25));
+            dels.push((IpAddr::V4(std::net::Ipv4Addr::new(10, 100, g, 1)), 32));
+        }
+
         let win_a = adds.len();
         adds.push(("10.3.0.0".parse().unwrap(), 24));
         let win_b = adds.len();

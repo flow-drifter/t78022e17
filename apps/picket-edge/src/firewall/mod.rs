@@ -359,6 +359,9 @@ struct Op {
     /// skips already-expired entries and re-ages remaining TTL instead of sending stale relative
     /// timeouts.
     abs_exp: Option<u64>,
+    /// True when this replay `Ensure` came from `flush_deferred_replays`, so failed installs stay
+    /// tracked for bounded retry until acknowledged or expired.
+    deferred_replay: bool,
     /// An answer's `ensure`: the entry the shadow map takes once it is acked, and its in-flight
     /// slot ends with it.
     record: Option<Record>,
@@ -658,10 +661,11 @@ impl<'a> Outbox<'a> {
         self.push(sh, FwClient::op(OpKind::Ensure, key, t, None));
     }
 
-    fn ensure_replay(&mut self, sh: &mut Shadow, key: FwKey, abs_exp: u64, secs: u64) {
+    fn ensure_replay(&mut self, sh: &mut Shadow, key: FwKey, abs_exp: u64, secs: u64, deferred_replay: bool) {
         let t = timeout_s(secs);
         let mut op = FwClient::op(OpKind::Ensure, key, t, None);
         op.abs_exp = Some(abs_exp);
+        op.deferred_replay = deferred_replay;
         self.push(sh, op);
     }
 
@@ -753,6 +757,9 @@ pub struct FwClient {
     /// Per-set latch set when `replay_allows` defers excess replays on an unseeded set past
     /// [`MAX_UNSEEDED_REVOKED_SRCS`]; flushed as soon as the set leaves `SEED_UNSEEDED`.
     replay_deferred: [AtomicBool; 4],
+    /// Flushed deferred-replay keys awaiting confirmed installation; kept on bounded retry across
+    /// reconcile passes until acknowledged or expired so `set_full` never strands them for 10 min.
+    deferred_replay_pending: [Mutex<std::collections::HashSet<FwKey>>; 4],
     /// Per-set bounded O(1) fast-path activity counters (`pending` ops and monotonic generation).
     set_activity: [Arc<SetActivity>; 4],
     /// Per-set single-flight guard ensuring at most one reconcile correction plan (`send_bulk`)
@@ -907,6 +914,7 @@ impl FwClient {
             unseeded_revoked_srcs: Default::default(),
             unseeded_replayed_keys: Default::default(),
             replay_deferred: Default::default(),
+            deferred_replay_pending: Default::default(),
             set_activity: std::array::from_fn(|_| Arc::new(SetActivity::default())),
             reconcile_bulk_active: Default::default(),
             reconcile_deferred: Default::default(),
@@ -1254,6 +1262,7 @@ impl FwClient {
             key,
             timeout_s: timeout_s.clamp(1, MAX_TIMEOUT_S),
             abs_exp: None,
+            deferred_replay: false,
             record: None,
             reply,
             tag: 0,
@@ -1321,7 +1330,7 @@ impl FwClient {
     fn finish_op_tracking(&self, set: SetId, pending: Option<FastOpToken>, had_flight: bool) {
         let had_pending = pending.is_some();
         drop(pending);
-        if self.set_seed_state(set) != SEED_REVOKED_UNSEEDED {
+        if self.set_seed_state(set) == SEED_READY {
             return;
         }
         let drained_deferred = had_pending
@@ -1562,8 +1571,15 @@ impl FwClient {
             (*res == OpResult::Ok, res.clone())
         };
         Self::settle_ensure_confirm(&mut sh, &mut follow, op.key, now, confirmed, repaired);
+        let key_still_live = sh.live(&op.key, now).is_some();
         drop(sh);
         follow.finish();
+        self.settle_deferred_replay_key(
+            op.key,
+            op.deferred_replay,
+            *res == OpResult::Ok && !repaired,
+            key_still_live,
+        );
         if op.abs_exp.take().is_some() {
             let definite_refusal = matches!(res, OpResult::Failed(r) if is_definite_ensure_refusal(r));
             self.finish_unseeded_replay_key(op.key, !definite_refusal);
@@ -1625,6 +1641,7 @@ impl FwClient {
     /// pending fast-op tracking and its unseeded replay-provenance reservation without touching
     /// `shadow` (never confirming or settling a newer entry that may have replaced it).
     fn complete_skipped_replay(&self, mut op: Op) {
+        self.clear_deferred_replay_key(op.key);
         if op.abs_exp.take().is_some() {
             self.finish_unseeded_replay_key(op.key, false);
         }
@@ -2774,37 +2791,66 @@ impl FwClient {
     /// Re-sends active IP allows from `allows.json` once the clock is synchronised: an ensure for
     /// each key the kernel lacks or holds for less (edge-firewall.md §3 "Seeding").
     pub fn replay_allows(&self) {
+        self.replay_allows_inner(false);
+    }
+
+    fn replay_one_allow(
+        &self,
+        sh: &mut Shadow,
+        out: &mut Outbox<'_>,
+        a: &crate::allows::StoredAllow,
+        (now_wall, now): (Timestamp, u64),
+        from_deferred_flush: bool,
+    ) {
+        if a.kind != picket_api::logs::AllowKind::Ip || a.expires_at <= now_wall {
+            return;
+        }
+        let left = u64::try_from((a.expires_at - now_wall).as_secs())
+            .unwrap_or(0)
+            .max(1);
+        let allow_exp = now + left;
+        let owner = owner_of(&a.device);
+        for k in crate::bypass::allow_keys(a) {
+            if k.src.is_some_and(|ip| !self.holds(owner, &ip)) {
+                self.note_unseeded_revocation(k.set);
+                continue;
+            }
+            let cur = sh.live(&k, now).map(|e| e.exp()).unwrap_or(0);
+            let needs_send = cur < allow_exp
+                || (cur == allow_exp && sh.get(&k).is_some_and(|e| e.unconfirmed && e.ext == 0));
+            // Always record the active IP allow in `shadow` before admitting a fast-path
+            // write so an unseeded dump never adopts a deferred allow's kernel row as DNS.
+            sh.upsert(k, 0, Some(allow_exp), owner, now);
+            self.bump_set_gen(k.set);
+            if needs_send {
+                sh.unconfirm(&k);
+                if self.try_begin_unseeded_replay_key(k) {
+                    if from_deferred_flush {
+                        self.note_deferred_replay_pending(k);
+                    }
+                    out.ensure_replay(
+                        sh,
+                        k,
+                        allow_exp,
+                        allow_exp.saturating_sub(now),
+                        from_deferred_flush,
+                    );
+                }
+            }
+        }
+    }
+
+    fn replay_allows_inner(&self, from_deferred_flush: bool) {
         let now_wall = Timestamp::now();
         let now = self.now_s();
-        let allows = self.allows.list();
         let mut out = Outbox::new(self);
         {
             let mut sh = self.shadow();
-            for a in allows {
-                if a.kind != picket_api::logs::AllowKind::Ip || a.expires_at <= now_wall {
-                    continue;
-                }
-                let left = u64::try_from((a.expires_at - now_wall).as_secs())
-                    .unwrap_or(0)
-                    .max(1);
-                let allow_exp = now + left;
-                let owner = owner_of(&a.device);
-                for k in crate::bypass::allow_keys(&a) {
-                    if k.src.is_some_and(|ip| !self.holds(owner, &ip)) {
-                        self.note_unseeded_revocation(k.set);
-                        continue;
-                    }
-                    let cur = sh.live(&k, now).map(|e| e.exp()).unwrap_or(0);
-                    if cur < allow_exp && !self.try_begin_unseeded_replay_key(k) {
-                        continue;
-                    }
-                    sh.upsert(k, 0, Some(allow_exp), owner, now);
-                    self.bump_set_gen(k.set);
-                    if cur < allow_exp {
-                        sh.unconfirm(&k);
-                        out.ensure_replay(&mut sh, k, allow_exp, allow_exp.saturating_sub(now));
-                    }
-                }
+            // Read the lock-free allow snapshot under `shadow` so any revoke that already updated
+            // both the store and `shadow` is excluded, while a later revoke serializes behind `sh`.
+            let allows = self.allows.list();
+            for a in &allows {
+                self.replay_one_allow(&mut sh, &mut out, a, (now_wall, now), from_deferred_flush);
             }
         }
         out.finish();
@@ -3481,6 +3527,47 @@ impl FwClient {
         }
     }
 
+    fn note_deferred_replay_pending(&self, key: FwKey) {
+        self.deferred_replay_pending[key.set.index()]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key);
+    }
+
+    fn clear_deferred_replay_key(&self, key: FwKey) {
+        self.deferred_replay_pending[key.set.index()]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key);
+    }
+
+    fn settle_deferred_replay_key(
+        &self,
+        key: FwKey,
+        was_deferred_replay: bool,
+        acked: bool,
+        still_live: bool,
+    ) {
+        if acked || !still_live {
+            self.clear_deferred_replay_key(key);
+        } else if was_deferred_replay {
+            self.note_deferred_replay_pending(key);
+            self.dropped.store(true, Relaxed);
+        }
+    }
+
+    fn prune_deferred_replay_pending(&self, sh: &Shadow, now: u64, retry: &mut Vec<SetId>) {
+        for s in SetId::ALL {
+            let mut set = self.deferred_replay_pending[s.index()]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            set.retain(|k| sh.live(k, now).is_some_and(|e| e.unconfirmed));
+            if !set.is_empty() && !retry.contains(&s) {
+                retry.push(s);
+            }
+        }
+    }
+
     /// Replays allows that were deferred at the unseeded provenance cap once their set leaves
     /// `SEED_UNSEEDED`. Must only be called with `shadow` and `inflight` locks released.
     fn flush_deferred_replays(&self) {
@@ -3492,7 +3579,7 @@ impl FwClient {
             }
         }
         if any {
-            self.replay_allows();
+            self.replay_allows_inner(true);
         }
     }
 
@@ -3632,36 +3719,44 @@ impl FwClient {
         Ok(Some(m))
     }
 
-    /// Attempts to adopt one dumped entry into `sh`. Returns `true` when readiness of the set
-    /// must be deferred (e.g. permanent entry, pending flight, unconfirmed/expired shadow entry,
-    /// or owner conflict). Finite rows whose monotonic deadline already elapsed before `ctx.now_ms`
-    /// (matching helper `dump.rs` half-second rounding) are skipped without adopting or confusing
-    /// them with permanent (`timeout == 0`) rows.
-    fn seed_one_entry(&self, ctx: &mut SeedCtx<'_>, k: FwKey, expiry: KernelExpiry) -> bool {
+    /// Attempts to adopt one dumped entry into `sh`. Distinguishes rows skipped only because an
+    /// unsettled replay op is still queued (`SeedRow::PendingReplay`) from rows that require
+    /// authoritative revocation/cleanup (`SeedRow::DeferRevoke`), so a locally skipped or
+    /// definitely refused replay never causes deletion of a pre-existing cached DNS row.
+    fn seed_one_entry(&self, ctx: &mut SeedCtx<'_>, k: FwKey, expiry: KernelExpiry) -> SeedRow {
         let exp_ms = match expiry {
-            KernelExpiry::Permanent => return true, // permanent: not Picket's; reconcile removes/overwrites it
+            KernelExpiry::Permanent => return SeedRow::DeferRevoke, // permanent: not Picket's; reconcile removes/overwrites it
             KernelExpiry::FiniteMs(ms) => ms,
         };
-        if ctx.inf.contains_key(&k) || ctx.pending_keys.contains_key(&k) {
-            return true;
+        if ctx.inf.contains_key(&k) {
+            return SeedRow::DeferRevoke;
         }
         if k.src.is_some_and(|src| ctx.revoked_srcs.contains(&src)) {
-            return true;
+            return SeedRow::DeferRevoke;
         }
         // An answer's `ensure` or allow mutation touched this key while the dump was out: keep
         // the shadow map's state, and defer readiness if the entry is expired/unconfirmed/ext.
         if let Some(e) = ctx.sh.get(&k) {
-            return e.exp() <= ctx.now || e.unconfirmed || e.ext != 0;
+            return if e.exp() <= ctx.now || e.unconfirmed || e.ext != 0 {
+                SeedRow::DeferRevoke
+            } else {
+                SeedRow::Adopted
+            };
         }
-        // Residual kernel row from a replayed allow whose shadow entry already expired and was
-        // pruned: never adopt it as a confirmed DNS grant; defer so reconcile deletes it.
-        if ctx.replayed_keys.contains_key(&k) {
-            return true;
+        if let Some(prov) = ctx.replayed_keys.get(&k) {
+            return if prov.may_have_applied {
+                SeedRow::DeferRevoke
+            } else {
+                SeedRow::PendingReplay
+            };
+        }
+        if ctx.pending_keys.contains_key(&k) {
+            return SeedRow::DeferRevoke;
         }
         let Some(rem_s) = KernelExpiry::remaining_s(exp_ms, ctx.now_ms) else {
             // Finite row naturally elapsed between helper sampling and seeding: do not adopt or
             // fabricate extra lifetime.
-            return false;
+            return SeedRow::Adopted;
         };
         let mac = match k.src {
             Some(src) => {
@@ -3670,7 +3765,7 @@ impl FwClient {
                 });
                 match res {
                     Ok(mac) => mac,
-                    Err(()) => return true,
+                    Err(()) => return SeedRow::DeferRevoke,
                 }
             }
             None => None,
@@ -3689,7 +3784,7 @@ impl FwClient {
         // Not changed by the edge: the reconcile right after seeding compares it, so
         // kernel entries over the cap are trimmed then (edge-firewall.md §3 Seeding).
         ctx.sh.mark_seeded(&k);
-        false
+        SeedRow::Adopted
     }
 
     /// Seeds one timed set into the shadow map from its dumped entries and marks it ready.
@@ -3746,10 +3841,16 @@ impl FwClient {
         let replayed_keys = self.unseeded_replayed_keys[set.index()]
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut deferred = self.pending_fast_count(set) > 0
+        let has_non_replay_pending = pending_keys.keys().any(|k| {
+            !replayed_keys
+                .get(k)
+                .is_some_and(|p| p.pending > 0 && !p.may_have_applied)
+        });
+        let mut must_revoke = has_non_replay_pending
             || !revoked_srcs.is_empty()
             || inf.keys().any(|k| k.set == set)
             || (recreated_since && sh.map.iter().any(|(k, e)| k.set == set && e.exp() > now));
+        let mut pending_replay_only = self.pending_fast_count(set) > 0;
         let mut resolved_srcs: HashMap<IpAddr, Result<Option<Mac>, ()>> = HashMap::new();
         let mut ctx = SeedCtx {
             sh: &mut sh,
@@ -3764,13 +3865,21 @@ impl FwClient {
             cap,
         };
         for &(k, expiry) in &dump.entries {
-            deferred |= self.seed_one_entry(&mut ctx, k, expiry);
+            match self.seed_one_entry(&mut ctx, k, expiry) {
+                SeedRow::Adopted => {}
+                SeedRow::PendingReplay => pending_replay_only = true,
+                SeedRow::DeferRevoke => must_revoke = true,
+            }
         }
         drop(replayed_keys);
         drop(revoked_srcs);
         drop(pending_keys);
-        if deferred {
+        if must_revoke {
             self.note_unseeded_revocation(set);
+            return false;
+        }
+        if pending_replay_only {
+            self.reconcile_deferred[set.index()].store(true, Relaxed);
             return false;
         }
         self.mark_set_seeded(set);
@@ -3881,6 +3990,12 @@ impl FwClient {
                 Ok(dump) => {
                     if self.set_seed_state(s) == SEED_UNSEEDED {
                         self.seed_entries(s, &dump, repairs_before);
+                    }
+                    if self.set_seed_state(s) == SEED_UNSEEDED {
+                        // Unsettled pending replays deferred initial seeding without revoking the
+                        // set; retry once they settle rather than deleting skipped cached DNS rows.
+                        out.busy_sets.push(s);
+                        continue;
                     }
                     if self.set_seed_state(s) == SEED_REVOKED_UNSEEDED {
                         out.awaiting_clean.push(s);
@@ -4030,8 +4145,9 @@ impl FwClient {
             sh.prune(now.saturating_sub(RECONCILE_SLACK));
             // Recreation and shadow-path producers update generation and incarnations under this
             // lock; publish readiness under the same guard and re-check at commit time.
-            let readiness = self.settle_revoked_sets(&dumps.awaiting_clean, &gen_before, &d);
-            (d, stale_sets, readiness)
+            let (verify, mut deferred) = self.settle_revoked_sets(&dumps.awaiting_clean, &gen_before, &d);
+            self.prune_deferred_replay_pending(&sh, now, &mut deferred);
+            (d, stale_sets, (verify, deferred))
         };
         self.flush_deferred_replays();
         // With backpressure, off the control connection (at most one active plan per set).
@@ -4569,6 +4685,13 @@ impl Drop for ReconcileBulkGuard {
     fn drop(&mut self) {
         self.0.reconcile_bulk_active[self.1.index()].store(false, SeqCst);
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SeedRow {
+    Adopted,
+    PendingReplay,
+    DeferRevoke,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -12201,29 +12324,102 @@ mod tests {
             c.replay_deferred[SetId::P4.index()].load(SeqCst),
             "excess replay past cap must latch replay_deferred for post-seed flush"
         );
-        assert!(
-            c.live_exp(&k_excess).is_none(),
-            "excess allow stays deferred until P4 leaves SEED_UNSEEDED"
+        assert_eq!(
+            c.pending_fast_count(SetId::P4),
+            0,
+            "excess allow must not enqueue a fast-path write before seeding"
         );
+        {
+            let sh = c.shadow();
+            let e = sh
+                .get(&k_excess)
+                .expect("deferred allow must record active allow state in shadow before dump");
+            assert_eq!(e.dns_exp, 0, "deferred allow must not have DNS expiry");
+            assert!(e.allow_exp > c.now_s());
+            assert!(e.unconfirmed);
+            assert_eq!(e.ext, 0);
+        }
 
-        // Seeding P4 still adopts the unrelated cached DNS row, then immediately flushes the
-        // deferred excess allow once `shadow` drops!
+        // Seeding P4 when the kernel ALREADY holds `k_excess` (pre-restart) alongside unrelated
+        // `k_dns` MUST NOT adopt `k_excess` as a DNS grant, MUST adopt `k_dns`, and MUST flush
+        // the deferred allow onto the fast queue once `shadow` drops!
         let now_ms = c.now_ms();
         let dump = SetDump {
             incarnation: Some(1),
-            entries: vec![(k_dns, KernelExpiry::FiniteMs(now_ms + 120_000))],
+            entries: vec![
+                (k_excess, KernelExpiry::FiniteMs(now_ms + 180_000)),
+                (k_dns, KernelExpiry::FiniteMs(now_ms + 120_000)),
+            ],
         };
-        assert!(c.seed_entries(SetId::P4, &dump, c.repairs(SetId::P4)));
-        assert_eq!(c.set_seed_state(SetId::P4), SEED_READY);
+        assert!(!c.seed_entries(SetId::P4, &dump, c.repairs(SetId::P4)));
         assert!(
             c.live_exp(&k_dns).is_some(),
             "unrelated cached DNS row must survive replay provenance cap and be adopted"
         );
+        {
+            let sh = c.shadow();
+            let e = sh.get(&k_excess).expect("k_excess stays tracked as IP allow");
+            assert_eq!(
+                e.dns_exp, 0,
+                "deferred IP allow in kernel dump must NEVER be adopted as a DNS grant"
+            );
+            assert!(e.allow_exp > c.now_s());
+            assert_ne!(
+                e.ext, 0,
+                "post-seed flush must enqueue ensure_replay for deferred k_excess"
+            );
+        }
         assert!(
-            c.live_exp(&k_excess).is_some(),
-            "deferred excess allow must be replayed automatically right after seeding"
+            c.deferred_replay_pending[SetId::P4.index()]
+                .lock()
+                .unwrap()
+                .contains(&k_excess),
+            "flushed deferred allow must be tracked for bounded retry until acknowledged"
         );
         assert!(!c.replay_deferred[SetId::P4.index()].load(SeqCst));
+
+        // Revoking the allow removes `k_excess` completely (no phantom DNS grant left behind).
+        c.revoke_allow(&crate::neighbours::format_mac(&mac), &[k_excess]);
+        assert!(
+            c.live_exp(&k_excess).is_none(),
+            "revoking deferred allow must not leave a phantom DNS grant behind"
+        );
+
+        // Part 2: An unsettled queued replay that is later locally skipped must NOT lock `P4` into
+        // `SEED_REVOKED_UNSEEDED`; once the skipped replay clears provenance, the next dump adopts
+        // the pre-existing cached DNS row for that key.
+        let (c2, _ctl2) = client_t(&f.path, |t| {
+            t.seed_wait = Duration::from_secs(2);
+            t.reconnect = (Duration::from_millis(40), Duration::from_millis(80));
+        });
+        let k_cached = pkey("192.168.1.197", "8.8.8.8");
+        assert!(c2.try_begin_unseeded_replay_key(k_cached));
+        let mut expired_replay = FwClient::op(OpKind::Ensure, k_cached, 30, None);
+        expired_replay.abs_exp = Some(c2.now_s());
+        expired_replay.pending = Some(c2.track_fast_op(k_cached));
+
+        let now_ms2 = c2.now_ms();
+        let dump2 = SetDump {
+            incarnation: Some(1),
+            entries: vec![(k_cached, KernelExpiry::FiniteMs(now_ms2 + 120_000))],
+        };
+        assert!(!c2.seed_entries(SetId::P4, &dump2, c2.repairs(SetId::P4)));
+        assert_eq!(
+            c2.set_seed_state(SetId::P4),
+            SEED_UNSEEDED,
+            "unsettled pending replay must keep P4 eligible for adoption on the next dump"
+        );
+        assert!(c2.live_exp(&k_cached).is_none());
+
+        // Dispatch skips the expired replay locally -> next dump adopts the cached DNS row!
+        let filtered = c2.filter_expired_batch(vec![expired_replay]);
+        assert!(filtered.is_empty());
+        assert!(c2.seed_entries(SetId::P4, &dump2, c2.repairs(SetId::P4)));
+        assert_eq!(c2.set_seed_state(SetId::P4), SEED_READY);
+        assert!(
+            c2.live_exp(&k_cached).is_some(),
+            "cached DNS row must be adopted after expired replay is locally skipped"
+        );
     }
 
     #[tokio::test]
@@ -12242,7 +12438,13 @@ mod tests {
         c.prepare(&cfg(1000)).await.unwrap();
         assert!(
             until(Duration::from_secs(3), || {
-                c.seeded.load(Relaxed) && c.fast_up.load(Relaxed)
+                c.seeded.load(Relaxed)
+                    && c.fast_up.load(Relaxed)
+                    && c.reconcile_served.load(Relaxed) > 0
+                    && !c.reconcile_due()
+                    && SetId::ALL
+                        .iter()
+                        .all(|s| !c.reconcile_bulk_active[s.index()].load(SeqCst))
             })
             .await
         );

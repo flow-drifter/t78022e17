@@ -152,34 +152,18 @@ fn next_seq(seq: &mut u32) -> u32 {
 /// On a `send` or `recv` transport error, every unresolved slot carries that error and the fatal
 /// transport error is returned so callers stop immediately without submitting further chunks on
 /// the broken socket.
-fn send_and_recv_chunk_before<T: Transport>(
+fn send_encoded_chunk_before<T: Transport>(
     io: &mut T,
-    seq: &mut u32,
-    chunk: &[Request],
+    seqs: &[u32],
+    dgram: &[u8],
     now: &mut dyn FnMut() -> Duration,
     deadline: Option<Duration>,
 ) -> (Vec<Result<(), IpsetError>>, Option<IpsetError>) {
-    if deadline.is_some_and(|limit| now() >= limit) {
-        return (
-            vec![Err(IpsetError::Timeout); chunk.len()],
-            Some(IpsetError::Timeout),
-        );
+    if let Err(e) = io.send(dgram) {
+        return (vec![Err(e.clone()); seqs.len()], Some(e));
     }
-    let mut dgram = Vec::with_capacity(chunk.len() * 96);
-    let mut seqs = Vec::with_capacity(chunk.len());
-    for r in chunk {
-        let s = next_seq(seq);
-        seqs.push(s);
-        dgram.extend_from_slice(&r.encode(s));
-    }
-    if let Err(e) = apply_deadline(io, now, deadline) {
-        return (vec![Err(e.clone()); chunk.len()], Some(e));
-    }
-    if let Err(e) = io.send(&dgram) {
-        return (vec![Err(e.clone()); chunk.len()], Some(e));
-    }
-    let mut results: Vec<Option<Result<(), IpsetError>>> = vec![None; chunk.len()];
-    let mut pending = chunk.len();
+    let mut results: Vec<Option<Result<(), IpsetError>>> = vec![None; seqs.len()];
+    let mut pending = seqs.len();
     let mut fatal: Option<IpsetError> = None;
     while pending > 0 {
         if let Err(e) = apply_deadline(io, now, deadline) {
@@ -188,7 +172,7 @@ fn send_and_recv_chunk_before<T: Transport>(
             break;
         }
         match io.recv() {
-            Ok(replies) => apply_chunk_replies(&seqs, replies, &mut results, &mut pending),
+            Ok(replies) => apply_chunk_replies(seqs, replies, &mut results, &mut pending),
             Err(e) => {
                 fill_unresolved(&mut results, &e);
                 fatal = Some(e);
@@ -201,6 +185,26 @@ fn send_and_recv_chunk_before<T: Transport>(
         .map(|r| r.unwrap_or(Err(IpsetError::Timeout)))
         .collect();
     (done, fatal)
+}
+
+fn send_and_recv_chunk_before<T: Transport>(
+    io: &mut T,
+    seq: &mut u32,
+    chunk: &[Request],
+    now: &mut dyn FnMut() -> Duration,
+    deadline: Option<Duration>,
+) -> (Vec<Result<(), IpsetError>>, Option<IpsetError>) {
+    if let Err(e) = apply_deadline(io, now, deadline) {
+        return (vec![Err(e.clone()); chunk.len()], Some(e));
+    }
+    let mut dgram = Vec::with_capacity(chunk.len() * 96);
+    let mut seqs = Vec::with_capacity(chunk.len());
+    for r in chunk {
+        let s = next_seq(seq);
+        seqs.push(s);
+        dgram.extend_from_slice(&r.encode(s));
+    }
+    send_encoded_chunk_before(io, &seqs, &dgram, now, deadline)
 }
 
 fn fill_unresolved(results: &mut [Option<Result<(), IpsetError>>], err: &IpsetError) {
@@ -389,10 +393,28 @@ impl AgedChunkBuf {
         }
         ChunkPrep::Ready
     }
+    fn fail_remaining(&self, out: &mut [AgedAddResult], err: &IpsetError) {
+        for &idx in &self.idxs {
+            out[idx] = AgedAddResult::Err(err.clone());
+        }
+        out[self.cursor..].fill(AgedAddResult::Err(err.clone()));
+    }
+
+    fn encode_dgram(&self, seq: &mut u32) -> (Vec<u32>, Vec<u8>) {
+        let mut dgram = Vec::with_capacity(self.reqs.len() * 96);
+        let mut seqs = Vec::with_capacity(self.reqs.len());
+        for r in &self.reqs {
+            let s = next_seq(seq);
+            seqs.push(s);
+            dgram.extend_from_slice(&r.encode(s));
+        }
+        (seqs, dgram)
+    }
 }
 
 /// Adds timed entries in outgoing datagram chunks of up to [`BATCH`], sampling `now()` right
-/// before encoding each chunk (after socket setup/negotiation and after prior chunk ACK waits).
+/// before encoding each chunk (after socket setup/negotiation and after prior chunk ACK waits) and
+/// rechecking TTL eligibility again immediately after `set_timeout` and before `io.send`.
 /// Entries whose `timeout_at` returns `None` are skipped without being sent to the kernel.
 ///
 /// Stops immediately after any transport error (never submitting further chunks on the failed
@@ -422,7 +444,21 @@ fn add_aged_batch_before<T: Transport>(
             ChunkPrep::SkipChunk => continue,
             ChunkPrep::Done | ChunkPrep::TimedOut => break,
         }
-        let (res, fatal) = send_and_recv_chunk_before(io, seq, &buf.reqs, now, deadline);
+        if let Err(e) = apply_deadline(io, now, deadline) {
+            buf.fail_remaining(&mut out, &e);
+            break;
+        }
+        let post_timeout = now();
+        if deadline.is_some_and(|limit| post_timeout >= limit) {
+            buf.fail_remaining(&mut out, &IpsetError::Timeout);
+            break;
+        }
+        buf.refresh(entries, &mut out, post_timeout, &mut timeout_at);
+        if buf.reqs.is_empty() {
+            continue;
+        }
+        let (seqs, dgram) = buf.encode_dgram(seq);
+        let (res, fatal) = send_encoded_chunk_before(io, &seqs, &dgram, now, deadline);
         for (&idx, r) in buf.idxs.iter().zip(res) {
             out[idx] = match r {
                 Ok(()) => AgedAddResult::Added,
@@ -1687,6 +1723,61 @@ mod tests {
             io.sent_bytes[0],
             proto::req_add(proto::IPSET_PROTOCOL, "picket-g4", &entries[1].1, Some(4)).encode(1),
             "re-aged submission must encode the refreshed 4 s timeout rather than the stale 5 s value"
+        );
+
+        // Part 2: clock advances inside `set_timeout` AFTER `prepare` encoded the chunk:
+        // entry 0 (1.1 s -> 0.9 s) must be skipped and entry 1 (5.1 s -> 4.9 s) rebuilt with TTL 4 s.
+        struct SlowTimeoutAgedTransport {
+            clock: Rc<Cell<Duration>>,
+            advanced: bool,
+            sent_bytes: Vec<Vec<u8>>,
+            recv_results: VecDeque<Result<Vec<Reply>, IpsetError>>,
+        }
+
+        impl Transport for SlowTimeoutAgedTransport {
+            fn set_timeout(&mut self, _timeout: Duration) -> Result<(), IpsetError> {
+                if !self.advanced {
+                    self.advanced = true;
+                    self.clock.set(Duration::from_millis(200));
+                }
+                Ok(())
+            }
+            fn send(&mut self, bytes: &[u8]) -> Result<(), IpsetError> {
+                self.sent_bytes.push(bytes.to_vec());
+                Ok(())
+            }
+            fn recv(&mut self) -> Result<Vec<Reply>, IpsetError> {
+                self.recv_results.pop_front().expect("unexpected extra recv")
+            }
+        }
+
+        let clock2 = Rc::new(Cell::new(Duration::ZERO));
+        let mut io2 = SlowTimeoutAgedTransport {
+            clock: clock2.clone(),
+            advanced: false,
+            sent_bytes: Vec::new(),
+            recv_results: VecDeque::from([Ok(vec![Reply::Ack { seq: 1 }])]),
+        };
+        let mut seq2 = 0u32;
+        let clock2_now = clock2.clone();
+        let out2 = add_aged_batch_before(
+            &mut io2,
+            &mut seq2,
+            proto::IPSET_PROTOCOL,
+            &entries,
+            &mut || clock2_now.get(),
+            Some(Duration::from_secs(10)),
+            |idx, at| {
+                let rem_ms = deadlines_ms[idx].saturating_sub(at.as_millis() as u64);
+                (rem_ms >= 1000).then_some((rem_ms / 1000) as u32)
+            },
+        );
+        assert_eq!(out2, vec![AgedAddResult::Skipped, AgedAddResult::Added]);
+        assert_eq!(io2.sent_bytes.len(), 1);
+        assert_eq!(
+            io2.sent_bytes[0],
+            proto::req_add(proto::IPSET_PROTOCOL, "picket-g4", &entries[1].1, Some(4)).encode(1),
+            "post-set_timeout recheck must drop newly expired entry and rebuild datagram with 4 s TTL"
         );
     }
 }
