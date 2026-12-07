@@ -2607,6 +2607,62 @@ impl FwClient {
         self.undo_allow(&undo.keys, &undo.prev, undo.owner, undo.attempted_exp);
     }
 
+    /// Lowers the allow expiry a [`Self::grant_allow_checked_with_undo`] already acknowledged to
+    /// `secs` from now (`None`: ends it), on every key the grant still holds, and waits for the
+    /// helper's ack (≤ 2 s), as the grant did: a caller about to report the shorter expiry knows
+    /// the firewall enforces no longer one. A key since taken by a revoke, a newer grant or an
+    /// address move is left as it is. A lowered `max(dns_exp, allow_exp)` is sent as a
+    /// shortening `ensure`, or a `delete` once it has passed (edge-firewall.md §3). `undo` takes
+    /// the new expiry, so a later [`Self::undo_granted_allow`] still recognises the keys as this
+    /// grant's and puts back what they had before it. Not a lowering: nothing is done.
+    pub(crate) async fn shorten_granted_allow(
+        &self,
+        undo: &mut AllowGrantUndo,
+        secs: Option<u64>,
+    ) -> Result<(), AllowGrantError> {
+        let send = self.needed();
+        let mut out = Outbox::new(self);
+        let mut rxs = Vec::new();
+        {
+            let now = self.now_s();
+            let new_allow = secs.map_or(0, |s| now + s);
+            if new_allow >= undo.attempted_exp {
+                return Ok(());
+            }
+            let mut sh = self.shadow();
+            for k in &undo.keys {
+                let Some(e) = sh.get(k).copied() else { continue };
+                if e.allow_owner != Some(undo.owner) || e.allow_exp != undo.attempted_exp {
+                    continue;
+                }
+                let old = e.exp();
+                let new = e.dns_exp.max(new_allow);
+                sh.set_exps(k, e.dns_exp, e.dns_owner, new_allow, e.allow_owner, now);
+                if !send || new >= old {
+                    continue;
+                }
+                self.undercut(k);
+                let (tx, rx) = oneshot::channel();
+                if new <= now {
+                    sh.remove(k);
+                    out.send(Self::op(OpKind::Delete, *k, 1, Some(tx)));
+                } else {
+                    let mut op = Self::op(OpKind::Ensure, *k, timeout_s(new - now), Some(tx));
+                    op.until = new;
+                    op.shortening = true;
+                    out.push(&mut sh, op);
+                }
+                rxs.push(rx);
+            }
+            undo.attempted_exp = new_allow;
+        }
+        out.finish();
+        self.check_share_recovery();
+        let deadline = tokio::time::Instant::now() + self.tuning.allow_ack;
+        let results = Self::wait_acks(rxs, deadline).await;
+        Self::classify_allow_ack_error(&results).map_or(Ok(()), Err)
+    }
+
     /// The device `ip` belongs to: the neighbour table's owner, else the one it was last seen
     /// with ([`Self::last_owner`], kept while the address is out of the table). An address that
     /// moved to another device and then aged out of the table is still that device's: nothing
