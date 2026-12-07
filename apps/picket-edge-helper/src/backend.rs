@@ -104,7 +104,10 @@ impl RealBackend {
             None => NetlinkIpset::open()?,
         };
         let r = f(g.insert(sock));
-        if r.as_ref().is_err_and(IpsetError::is_transport) {
+        if matches!(
+            r,
+            Err(IpsetError::Io(_) | IpsetError::Timeout | IpsetError::Decode(_))
+        ) {
             *g = None;
         }
         r
@@ -127,7 +130,12 @@ impl RealBackend {
             let v: Vec<(&str, Elem)> = ops.iter().map(|o| (o.set, o.elem)).collect();
             sock.del(&v)
         };
-        if r.iter().any(|x| x.as_ref().is_err_and(IpsetError::is_transport)) {
+        if r.iter().any(|x| {
+            matches!(
+                x,
+                Err(IpsetError::Io(_) | IpsetError::Timeout | IpsetError::Decode(_))
+            )
+        }) {
             *g = None;
         }
         r
