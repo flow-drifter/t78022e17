@@ -4428,6 +4428,178 @@ fn suspended_registrations_and_their_windows_stay_bounded_while_an_id_cant_be_re
     );
 }
 
+/// Holds core.db's writer with a task of its own (once this returns, it holds it) until `go` is
+/// sent, 30 s at most: what is queued behind it waits.
+async fn hold_writer(c: &common::Core) -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
+    let (busy_tx, busy_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let db = c.state.db.clone();
+    let task = tokio::spawn(async move {
+        db.write(move |_| {
+            busy_tx.send(()).map_err(anyhow::Error::from)?;
+            go_rx
+                .recv_timeout(Duration::from_secs(30))
+                .map_err(anyhow::Error::from)?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    });
+    tokio::task::spawn_blocking(move || busy_rx.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .expect("the writer is held");
+    (go_tx, task)
+}
+
+/// Lets the held writer go, and waits until everything queued behind it so far has run.
+async fn let_writer_go(c: &common::Core, go: std::sync::mpsc::Sender<()>, held: tokio::task::JoinHandle<()>) {
+    go.send(()).unwrap();
+    held.await.unwrap();
+    c.state
+        .db
+        .write(|_| Ok::<_, anyhow::Error>(()))
+        .await
+        .unwrap();
+}
+
+/// Spends all but the last CSR of `a`'s allowance (`lan-dot`); its incarnation.
+async fn at_the_last_allowance(c: &common::Core, a: &FakeEdge) -> u64 {
+    let per = picket_core::edge_api::api::CSR_PER_WINDOW;
+    for _ in 1..per {
+        assert_eq!(post_csr(a).await.unwrap().status(), 200);
+    }
+    let ia = incarnation(c, &a.id, &a.fingerprint);
+    assert_eq!(c.state.edges.csr.remaining(&a.id, ia), 1);
+    ia
+}
+
+/// The response asks to retry because the release couldn't be decided in time.
+fn retried_in_time(r: &reqwest::Response, asked: tokio::time::Instant) {
+    assert_eq!(r.status(), 503);
+    assert_eq!(r.headers()["retry-after"], "5");
+    assert!(asked.elapsed() < Duration::from_secs(10), "answered well within the edge's wait");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_kept_waiting_by_a_busy_writer_is_asked_to_retry_in_time_and_keeps_the_last_allowance() {
+    // #132: the last CSR of an edge's allowance is signed and its release check queued on core.db's
+    // writer, which is busy past the release deadline. The edge is answered 503 (retry) before
+    // its own wait for an answer ends, nothing is released, and the unit is given back; the
+    // check's late completion, once the writer is free, changes nothing, and the edge's retry
+    // gets its last certificate.
+    use picket_core::edge_api::api::CSR_RELEASE_WITHIN;
+    use picket_core::edge_api::api::CsrPoint::ReleaseQueued;
+    let c = common::start_core(plain()).await;
+    let csr = &c.state.edges.csr;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
+    let ia = at_the_last_allowance(&c, &a).await;
+    csr.set_release_within(Duration::from_millis(300));
+    let (go, held) = hold_writer(&c).await;
+    let queued = csr.pause_at(ReleaseQueued);
+    let asked = tokio::time::Instant::now();
+    let in_queue = async {
+        tokio::time::timeout(Duration::from_secs(10), queued.reached.notified())
+            .await
+            .expect("the release check is queued on the writer");
+        queued.resume.notify_one();
+    };
+    let (r, ()) = tokio::join!(post_csr(&a), in_queue);
+    let r = r.unwrap();
+    retried_in_time(&r, asked);
+    assert_eq!(csr.remaining(&a.id, ia), 1, "given back");
+    let_writer_go(&c, go, held).await;
+    assert_eq!(csr.remaining(&a.id, ia), 1, "the late completion changed nothing");
+    csr.set_release_within(CSR_RELEASE_WITHIN);
+    assert_eq!(post_csr(&a).await.unwrap().status(), 200, "the last allowance, once drained");
+    assert_eq!(post_csr(&a).await.unwrap().status(), 429);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_waiting_for_a_place_in_a_full_writer_queue_is_asked_to_retry_in_time() {
+    // #132: the same while the writer's queue is full, so the release check can't even be
+    // queued: the edge is answered 503 in time, the check is never queued, the unit is given
+    // back, and once the queue drains the edge's retry gets its last certificate.
+    use picket_core::edge_api::api::CSR_RELEASE_WITHIN;
+    use picket_core::edge_api::api::CsrPoint::ReleaseQueued;
+    let c = common::start_core(plain()).await;
+    let csr = &c.state.edges.csr;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
+    let ia = at_the_last_allowance(&c, &a).await;
+    csr.set_release_within(Duration::from_millis(300));
+    let (go, held) = hold_writer(&c).await;
+    let places = c.state.db.write_queue_free();
+    let fillers: Vec<_> = (0..places + 8)
+        .map(|_| {
+            let db = c.state.db.clone();
+            tokio::spawn(async move { db.write(|_| Ok::<_, anyhow::Error>(())).await.unwrap() })
+        })
+        .collect();
+    let full = tokio::time::timeout(Duration::from_secs(10), async {
+        while c.state.db.write_queue_free() > 0 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await;
+    assert!(full.is_ok(), "the writer's queue fills");
+    let queued = csr.pause_at(ReleaseQueued);
+    let asked = tokio::time::Instant::now();
+    let r = post_csr(&a).await.unwrap();
+    retried_in_time(&r, asked);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), queued.reached.notified())
+            .await
+            .is_err(),
+        "never queued"
+    );
+    queued.resume.notify_one();
+    assert_eq!(csr.remaining(&a.id, ia), 1, "given back");
+    let_writer_go(&c, go, held).await;
+    for f in fillers {
+        f.await.unwrap();
+    }
+    assert_eq!(csr.remaining(&a.id, ia), 1);
+    csr.set_release_within(CSR_RELEASE_WITHIN);
+    assert_eq!(post_csr(&a).await.unwrap().status(), 200, "the last allowance, once drained");
+    assert_eq!(post_csr(&a).await.unwrap().status(), 429);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_csr_dropped_while_its_release_waits_gives_the_last_allowance_back() {
+    // #132: the edge gives up on a CSR whose release waits for the busy writer (its connection
+    // closes before an answer): the request is dropped with its unit, which goes back to its
+    // window, and the edge's retry gets its last certificate.
+    use picket_core::edge_api::api::CsrPoint::ReleaseQueued;
+    let c = common::start_core(plain()).await;
+    let csr = &c.state.edges.csr;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
+    let ia = at_the_last_allowance(&c, &a).await;
+    let (go, held) = hold_writer(&c).await;
+    let queued = csr.pause_at(ReleaseQueued);
+    let body = csr_body("lan-dot").to_string().into_bytes();
+    let post = partial_post(&a, "/v1/csr", "Content-Type: application/json\r\n", &body, body.len()).await;
+    tokio::time::timeout(Duration::from_secs(10), queued.reached.notified())
+        .await
+        .expect("the release check is queued on the writer");
+    assert_eq!(csr.remaining(&a.id, ia), 0, "admitted: the unit is taken");
+    drop(post);
+    let back = tokio::time::timeout(Duration::from_secs(10), async {
+        while csr.remaining(&a.id, ia) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(back.is_ok(), "the dropped request gave its unit back");
+    queued.resume.notify_one();
+    let_writer_go(&c, go, held).await;
+    assert_eq!(csr.remaining(&a.id, ia), 1);
+    assert_eq!(post_csr(&a).await.unwrap().status(), 200);
+    assert_eq!(post_csr(&a).await.unwrap().status(), 429);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn hellos_from_a_replaced_key_spend_none_of_the_edges_tokens() {
     // README §2 Bounded, api.md §1 (CC6): an edge's hello tokens are taken only by hellos from

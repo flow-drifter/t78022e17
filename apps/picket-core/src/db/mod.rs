@@ -318,6 +318,13 @@ impl Db {
         })
     }
 
+    /// Tests: the places left in the writer's queue.
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub fn write_queue_free(&self) -> usize {
+        self.inner.writer.capacity()
+    }
+
     /// Runs `f` on a pooled read connection, on a blocking thread.
     pub async fn read<T, E, F>(&self, f: F) -> Result<T, E>
     where

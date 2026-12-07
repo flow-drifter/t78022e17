@@ -35,6 +35,10 @@ pub const CSR_PER_WINDOW: u32 = 30;
 /// `CSR_PER_WINDOW` plus this many are signed per registration and window.
 pub const CSR_GIVEN_BACK_PER_WINDOW: u32 = 5;
 pub const CSR_WINDOW: Duration = Duration::from_secs(600);
+/// How long after a CSR arrives its release may still be decided: within the edge's 30-second
+/// wait for an answer (`picket-edge` core_client), leaving time to send it. A release check still
+/// waiting for the database writer then is answered 503 (retry) and nothing is released.
+pub const CSR_RELEASE_WITHIN: Duration = Duration::from_secs(25);
 
 /// An error with the API's body shape.
 pub fn error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
@@ -306,6 +310,8 @@ fn clock_refusal() -> Response {
 /// read under it is kept past it, nor across an await.
 pub struct CsrLimiter {
     hub: Arc<crate::edges::hub::Hub>,
+    /// [`CSR_RELEASE_WITHIN`], shorter in tests.
+    release_within_ms: std::sync::atomic::AtomicU64,
     windows: Mutex<CsrWindows>,
     body_read: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pauses: Mutex<HashMap<CsrPoint, Arc<crate::logs::analysis::Pause>>>,
@@ -400,6 +406,31 @@ impl CsrWindow {
     }
 }
 
+/// An admitted CSR's unit of its window's allowance, held while core works on it: given back to
+/// its window when dropped ([`CsrLimiter::give_back`]: core answered 503 without a certificate,
+/// or the request was dropped before an answer), unless kept ([`Reservation::keep`]). So a CSR
+/// cancelled while it waits (for the database writer, say) costs the edge nothing, within the
+/// limit on giving back.
+struct Reservation<'a> {
+    limiter: &'a CsrLimiter,
+    ticket: Option<CsrTicket>,
+}
+
+impl Reservation<'_> {
+    /// The CSR was answered: its unit stays spent.
+    fn keep(mut self) {
+        self.ticket = None;
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        if let Some(ticket) = self.ticket.take() {
+            self.limiter.give_back(ticket);
+        }
+    }
+}
+
 /// One admitted CSR: the accounting window it was taken from ([`CsrLimiter::admit_ticket`]), by
 /// that window's serial, to give back to that window only ([`CsrLimiter::give_back`]).
 #[derive(Debug)]
@@ -416,6 +447,9 @@ impl CsrLimiter {
             windows: Default::default(),
             body_read: Default::default(),
             pauses: Default::default(),
+            release_within_ms: std::sync::atomic::AtomicU64::new(picket_api::duration::as_millis_u64(
+                CSR_RELEASE_WITHIN,
+            )),
         }
     }
 
@@ -550,6 +584,20 @@ impl CsrLimiter {
             .unwrap_or_default()
     }
 
+    /// How long after a CSR arrives its release may still be decided ([`CSR_RELEASE_WITHIN`]).
+    pub fn release_within(&self) -> Duration {
+        Duration::from_millis(self.release_within_ms.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Tests: sets [`CsrLimiter::release_within`].
+    #[doc(hidden)]
+    pub fn set_release_within(&self, within: Duration) {
+        self.release_within_ms.store(
+            picket_api::duration::as_millis_u64(within),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
     /// Tests: the next CSR notifies the returned `Notify` once [`csr`] has read the first bytes
     /// of its body.
     #[doc(hidden)]
@@ -642,6 +690,9 @@ pub async fn csr(
     Extension(pinned): Extension<super::PinnedRegistration>,
     body: Body,
 ) -> Response {
+    // Leave time to send a retry response within the edge's 30-second wait for one
+    // ([`CSR_RELEASE_WITHIN`]).
+    let release_deadline = tokio::time::Instant::now() + state.edges.csr.release_within();
     state.edges.csr.paused_at(CsrPoint::Entered).await;
     // The registration this CSR is for: the one its request was pinned to, read before the pin
     // check could wait. Everything below needs it still to be the edge's, so a CSR begun under a
@@ -699,8 +750,6 @@ pub async fn csr(
         return clock_refusal();
     }
     state.edges.csr.paused_at(CsrPoint::BeforeAdmission).await;
-    // The admitted CSR's ticket: given back to its window if core answers it 503 without a
-    // certificate (core's own failure), kept otherwise.
     let ticket = match state
         .edges
         .csr
@@ -717,12 +766,31 @@ pub async fn csr(
             );
         }
     };
+    // Given back when core answers 503 without a certificate, or the request is dropped before an
+    // answer (the edge gave up: its connection closed); kept for any other answer.
+    let reservation = Reservation {
+        limiter: &state.edges.csr,
+        ticket: Some(ticket),
+    };
+    let response = admitted(&state, &peer, req, incarnation, release_deadline).await;
+    if response.status() != StatusCode::SERVICE_UNAVAILABLE {
+        reservation.keep();
+    }
+    response
+}
+
+/// The part of `POST /v1/csr` after its CSR was admitted ([`csr`]): the listener, the signing, and
+/// the release by `release_deadline` (decided on core.db's writer, [`release_check`]).
+async fn admitted(
+    state: &SharedState,
+    peer: &EdgePeer,
+    req: CsrRequest,
+    incarnation: u64,
+    release_deadline: tokio::time::Instant,
+) -> Response {
     let model = match state.config.model_of(crate::config::EntityKind::Listener).await {
         Ok(m) => m,
-        Err(_) => {
-            state.edges.csr.give_back(ticket);
-            return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "retry later");
-        }
+        Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "retry later"),
     };
     let forbidden = || {
         error(
@@ -763,16 +831,22 @@ pub async fn csr(
     })
     .await;
     match signed {
-        Ok(None) => {
-            state.edges.csr.give_back(ticket);
-            clock_refusal()
-        }
+        Ok(None) => clock_refusal(),
         Ok(Some(Ok(cert))) => {
             // The registration the CSR is bound to must still be the edge's when the certificate
             // is released (api.md §1 Key change), decided at one point in commit order
             // ([`release_check`]).
+            // Within the edge's wait for an answer: a release check still waiting for the database
+            // writer (for a place in its queue, or for its turn) at the deadline is answered 503,
+            // and nothing is released.
             state.edges.csr.paused_at(CsrPoint::AfterSigning).await;
-            match release_check(&state, &peer, incarnation).await {
+            let decision = tokio::time::timeout_at(release_deadline, release_check(state, peer, incarnation))
+                .await
+                .unwrap_or_else(|_| {
+                    tracing::warn!(edge = %peer.edge_id, "listener certificate held back: the database writer didn't answer in time");
+                    Release::Unknown
+                });
+            match decision {
                 Release::Granted => {}
                 Release::Ended => {
                     tracing::info!(edge = %peer.edge_id, listener = %req.listener, "listener certificate dropped: its registration ended");
@@ -782,7 +856,6 @@ pub async fn csr(
                     // Core's own failure: the edge retries, with its allowance given back
                     // (bounded per window, CSR_GIVEN_BACK_PER_WINDOW).
                     tracing::info!(edge = %peer.edge_id, listener = %req.listener, "listener certificate held back: its registration can't be checked");
-                    state.edges.csr.give_back(ticket);
                     return registration_unknown();
                 }
             }
