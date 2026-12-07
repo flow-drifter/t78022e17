@@ -1387,7 +1387,7 @@ function ClientForm({ saved, initial, onSaved, onDeleted }: { saved?: ClientDef;
             refreshing={profiles.isFetching}
             refreshFailed={Boolean(profiles.error)}
             onRefresh={() => void profiles.refetch()}
-            onProceedAnyway={profiles.error ? () => setBypassInUseCheck(true) : undefined}
+            onProceedAnyway={() => setBypassInUseCheck(true)}
           />
         ) : (
           <ConfirmImpact
