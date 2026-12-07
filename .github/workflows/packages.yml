@@ -48,9 +48,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: The E2 helper verifies core's certificate (unit tests)
+      - name: Package script unit tests
         # -B: no __pycache__, which would leave the tree dirty for A.
-        run: python3 -B -m unittest scripts/test_package_transitions.py -v
+        run: python3 -B -m unittest scripts/test_package_transitions.py scripts/test_check_packages.py -v
 
       - name: Install the pinned Rust toolchain
         run: |
@@ -60,7 +60,7 @@ jobs:
           rustup show active-toolchain || rustup toolchain install --no-self-update
 
       - name: Pinned Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
 
@@ -74,7 +74,9 @@ jobs:
         run: cargo install cargo-deb --version "$CARGO_DEB_VERSION" --locked
 
       - name: minisign (the run's release key for the adjacent pair)
-        run: sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends minisign
+        run: |
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 update -qq
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends minisign
 
       - name: A. Assemble from one commit, with the next patch version
         env:
@@ -168,7 +170,9 @@ jobs:
         run: gh run download "$RUN_ID" --name packages --dir target/packages
 
       - name: minisign (signs the test releases with a key made for this run)
-        run: sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends minisign
+        run: |
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 update -qq
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends minisign
 
       - name: D. Install on the debian platform
         env:
@@ -213,7 +217,7 @@ jobs:
           rustup show active-toolchain || rustup toolchain install --no-self-update
 
       - name: Pinned Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
 

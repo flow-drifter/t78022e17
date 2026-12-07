@@ -670,6 +670,216 @@ fn freshness_follows_the_served_ttls() {
     assert_eq!(freshness(&buf[..r.len.min(13)]), None);
 }
 
+/// Issue #141: freshness is judged on the full response code and TC, as the cache's lifetime is.
+/// An upstream error is served with the records the scrub kept, so a record-bearing error, or
+/// one whose upper rcode bits ride in the OPT (BADVERS: header bits NOERROR), gets none.
+#[test]
+fn freshness_needs_noerror_or_nxdomain_and_no_tc() {
+    use crate::reply::freshness;
+    use crate::testutil::soa;
+    let mut buf = [0u8; 1232];
+    for rc in [2u8, 5] {
+        let mut m = Msg::response(ID, "www.example.com", rtype::A, rc);
+        m.rr(1, &ptr(12), rtype::CNAME, 600, &n("cdn.example.net"));
+        m.rr(1, &n("cdn.example.net"), rtype::A, 100, &a("192.0.2.1"));
+        let v = value(&m, "www.example.com", rtype::A);
+        assert_eq!(v.ttl(), None, "rcode {rc}");
+        let q = client("www.example.com", rtype::A, Some(false));
+        let r = serve_hit(
+            &mut buf,
+            &q.reply_to(Transport::Udp, crate::EDGE_UDP_PAYLOAD),
+            &v,
+            &params(0, WIDE),
+        )
+        .unwrap();
+        assert_eq!(decode(&buf[..r.len]).answers.len(), 2, "rcode {rc}");
+        assert_eq!(freshness(&buf[..r.len]), None, "rcode {rc}");
+    }
+    // BADVERS (16): the header's bits say NOERROR, the OPT's upper bits make it an error.
+    let mut m = Msg::response(ID, "www.example.com", rtype::A, 0);
+    m.rr(1, &ptr(12), rtype::A, 100, &a("192.0.2.1"));
+    m.opt(1232, 1, 0, false, &[]);
+    let v = value(&m, "www.example.com", rtype::A);
+    assert_eq!(v.rcode(), 16);
+    assert_eq!(v.ttl(), None);
+    let q = client("www.example.com", rtype::A, Some(false));
+    let r = serve_hit(
+        &mut buf,
+        &q.reply_to(Transport::Udp, crate::EDGE_UDP_PAYLOAD),
+        &v,
+        &params(0, WIDE),
+    )
+    .unwrap();
+    let d = decode(&buf[..r.len]);
+    assert_eq!(
+        (d.answers.len(), buf[3] & 0x0F),
+        (1, 0),
+        "records, header bits NOERROR"
+    );
+    assert_eq!(freshness(&buf[..r.len]), None);
+    // The same records under NOERROR, NXDOMAIN with a usable SOA: fresh.
+    let mut m = Msg::response(ID, "www.example.com", rtype::A, 0);
+    m.rr(1, &ptr(12), rtype::A, 100, &a("192.0.2.1"));
+    m.opt(1232, 0, 0, false, &[]);
+    let ok = m.build();
+    assert_eq!(freshness(&ok), Some(100));
+    let mut m = Msg::response(ID, "gone.example.com", rtype::A, 3);
+    m.rr(
+        2,
+        &n("example.com"),
+        rtype::SOA,
+        300,
+        &soa(&n("ns.example.com"), &n("h.example.com"), 1, 60),
+    );
+    m.opt(1232, 0, 0, false, &[]);
+    assert_eq!(freshness(&m.build()), Some(60));
+    // TC set: whatever records the message holds may be partial.
+    let mut tc = ok.clone();
+    tc[2] |= 0x02;
+    assert_eq!(freshness(&tc), None);
+}
+
+/// Issue #141: an ANY reply is judged at the terminal name of its CNAME chain, as the scrub
+/// judges it: an alias-only answer is NODATA, cacheable only with an SOA at or above the
+/// terminal name (RFC 2308 §5).
+#[test]
+fn freshness_of_any_is_judged_at_the_terminal_name() {
+    use crate::answer::Negative;
+    use crate::reply::freshness;
+    use crate::testutil::soa;
+    let mut buf = [0u8; 1232];
+    let serve = |buf: &mut [u8], m: &Msg, name: &str| {
+        let v = value(m, name, rtype::ANY);
+        let q = client(name, rtype::ANY, Some(false));
+        let r = serve_hit(
+            buf,
+            &q.reply_to(Transport::Udp, crate::EDGE_UDP_PAYLOAD),
+            &v,
+            &params(0, WIDE),
+        )
+        .unwrap();
+        (v, r.len)
+    };
+    // Alias-only, no SOA: the scrub says NODATA without negative caching; so does freshness.
+    let mut m = Msg::response(ID, "www.example.com", rtype::ANY, 0);
+    m.rr(1, &ptr(12), rtype::CNAME, 600, &n("cdn.example.net"));
+    let (v, len) = serve(&mut buf, &m, "www.example.com");
+    assert_eq!(v.facts().negative, Some(Negative::Nodata));
+    assert_eq!(v.ttl(), None);
+    assert_eq!(decode(&buf[..len]).answers.len(), 1);
+    assert_eq!(freshness(&buf[..len]), None);
+    // Alias-only through a DNAME the copy completes with its synthesised CNAME.
+    let mut m = Msg::response(ID, "www.old.example", rtype::ANY, 0);
+    m.rr(1, &n("old.example"), rtype::DNAME, 600, &n("new.example"));
+    let (v, len) = serve(&mut buf, &m, "www.old.example");
+    assert_eq!(v.facts().negative, Some(Negative::Nodata));
+    assert_eq!(decode(&buf[..len]).answers.len(), 2);
+    assert_eq!(freshness(&buf[..len]), None);
+    // With the SOA of the terminal name's zone: negative caching, bounded by MINIMUM.
+    let mut m = Msg::response(ID, "www.example.com", rtype::ANY, 0);
+    m.rr(1, &ptr(12), rtype::CNAME, 600, &n("cdn.example.net"));
+    m.rr(
+        2,
+        &n("example.net"),
+        rtype::SOA,
+        300,
+        &soa(&n("ns.example.net"), &n("h.example.net"), 1, 60),
+    );
+    let (v, len) = serve(&mut buf, &m, "www.example.com");
+    assert_eq!(v.ttl(), Some(60));
+    assert_eq!(freshness(&buf[..len]), Some(60));
+    // Data at the terminal name: positive, whatever its type.
+    let mut m = Msg::response(ID, "www.example.com", rtype::ANY, 0);
+    m.rr(1, &ptr(12), rtype::CNAME, 600, &n("cdn.example.net"));
+    m.rr(1, &n("CDN.example.net"), rtype::TXT, 120, b"\x02hi");
+    let (v, len) = serve(&mut buf, &m, "www.example.com");
+    assert_eq!(v.facts().negative, None);
+    assert_eq!(v.ttl(), Some(120));
+    assert_eq!(freshness(&buf[..len]), Some(120));
+    // Data only at the question's name, which is an alias: still NODATA at the terminal name.
+    let mut m = Msg::response(ID, "Www.Example.com", rtype::ANY, 0);
+    m.rr(1, &ptr(12), rtype::CNAME, 600, &n("cdn.example.net"));
+    m.rr(1, &ptr(12), rtype::TXT, 120, b"\x02hi");
+    let alias_data = m.build();
+    assert_eq!(freshness(&alias_data), None);
+    // An SOA the terminal name isn't below isn't usable.
+    let mut m = Msg::response(ID, "www.example.com", rtype::ANY, 0);
+    m.rr(1, &ptr(12), rtype::CNAME, 600, &n("cdn.example.net"));
+    m.rr(
+        2,
+        &n("example.com"),
+        rtype::SOA,
+        300,
+        &soa(&n("ns.example.com"), &n("h.example.com"), 1, 60),
+    );
+    assert_eq!(freshness(&m.build()), None);
+    // The RFC 8482 minimal answer: HINFO at the question's name.
+    let q = client("Example.com", rtype::ANY, Some(false));
+    let r = crate::reply::write_any_minimal(
+        &mut buf,
+        &q.reply_to(Transport::Udp, crate::EDGE_UDP_PAYLOAD),
+        300,
+    )
+    .unwrap();
+    assert_eq!(freshness(&buf[..r.len]), Some(300));
+}
+
+/// Issue #141: a typed NODATA at the end of a chain is judged against the terminal name too.
+#[test]
+fn freshness_of_a_negative_needs_an_soa_above_the_terminal_name() {
+    use crate::reply::freshness;
+    use crate::testutil::soa;
+    for (zone, want) in [("example.net", Some(60)), ("example.com", None)] {
+        let mut m = Msg::response(ID, "www.example.com", rtype::AAAA, 0);
+        m.rr(1, &ptr(12), rtype::CNAME, 600, &n("cdn.example.net"));
+        m.rr(
+            2,
+            &n(zone),
+            rtype::SOA,
+            300,
+            &soa(&n("ns.example"), &n("h.example"), 1, 60),
+        );
+        assert_eq!(freshness(&m.build()), want, "{zone}");
+    }
+    // Pointers in the reply only go backwards: a name that points at itself doesn't walk.
+    for forward in [false, true] {
+        let mut m = Msg::response(ID, "www.example.com", rtype::AAAA, 0);
+        let owner = if forward { ptr(m.here()) } else { ptr(12) };
+        m.rr(1, &owner, rtype::CNAME, 600, &n("cdn.example.net"));
+        m.rr(
+            2,
+            &n("example.net"),
+            rtype::SOA,
+            300,
+            &soa(&n("ns.example"), &n("h.example"), 1, 60),
+        );
+        let want = if forward { None } else { Some(60) };
+        assert_eq!(freshness(&m.build()), want, "forward {forward}");
+    }
+}
+
+#[test]
+fn cname_rewrite_cycle_has_no_freshness_for_any() {
+    let target = QName::from_text("b.example").unwrap();
+    let mut m = Msg::response(ID, "b.example", rtype::ANY, 0);
+    m.rr(1, &ptr(12), rtype::CNAME, 60, &n("a.example"));
+    let target_value = value(&m, "b.example", rtype::ANY);
+    let q = client("a.example", rtype::ANY, Some(false));
+    let to = q.reply_to(Transport::Udp, crate::EDGE_UDP_PAYLOAD);
+    let mut buf = [0u8; 1232];
+    let r = write_cname_rewrite(
+        &mut buf,
+        &to,
+        60,
+        target.as_name(),
+        &target_value,
+        &params(0, WIDE),
+    )
+    .unwrap();
+    assert_eq!(decode(&buf[..r.len]).answers.len(), 2);
+    assert_eq!(crate::reply::freshness(&buf[..r.len]), None);
+}
+
 #[test]
 fn cname_rewrite_with_target_answer() {
     // The target's cached answer (DO=1 upstream answer, signed).

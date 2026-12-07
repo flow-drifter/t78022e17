@@ -384,6 +384,105 @@ fn the_answer_rule_and_the_closure_from_heads() {
     assert_eq!(c.taints.len(), 2, "{c:?}");
 }
 
+/// #114: multi-bundle and multi-profile closures count each affected profile once per reason that
+/// reached it first, and a degraded plan's `taint` map (`activation_unstaged` `headroom`) reports
+/// only the real stagers rather than closure bounce-backs.
+#[test]
+fn closure_counts_and_degraded_taint_map_exclude_bounce_backs() {
+    // Case 1: two shared changing bundles (`feed1`, `feed2`), tight enough to degrade.
+    let mut w = World::default();
+    let safe = w.run(&block("safe", &["||r.test^$dnsrewrite=192.0.2.9"]));
+    w.run(&block("feed1", &["||a.test^", "@@||b.a.test^"]));
+    w.run(&block("feed2", &["||c.test^"]));
+    let cfg = policy(
+        &[
+            ("home", profile(&[], &["safe", "feed1", "feed2"])),
+            ("work", profile(&[], &["feed1", "feed2"])),
+        ],
+        50,
+    );
+    w.config(&cfg);
+    let f1 = hinted(block("feed1", &["||a.test^"]), 20, 15);
+    let f2 = hinted(block("feed2", &["||c.test^", "||d.test^"]), 20, 0);
+    w.know(&f1, "f1-t");
+    w.know(&f2, "f2-t");
+    let p = w.plan(&target(
+        &cfg,
+        &[("safe", &safe), ("feed1", "f1-t"), ("feed2", "f2-t")],
+    ));
+    let Outcome::Degraded(d) = &p.outcome else {
+        panic!("{:?}", p.outcome);
+    };
+    assert_eq!(d.reason, DegradedReason::Headroom);
+    assert_eq!(
+        d.taint.get("feed1"),
+        Some(&vec![StageReason::Profile("home".into())]),
+        "{d:?}"
+    );
+    assert_eq!(
+        d.taint.get("feed2"),
+        Some(&vec![StageReason::Profile("home".into())]),
+        "{d:?}"
+    );
+    let ev = crate::bundles::unstaged::headroom("t", &p).unwrap();
+    assert_eq!(
+        ev["taint"],
+        serde_json::json!({
+            "feed1": ["profile: home"],
+            "feed2": ["profile: home"],
+        }),
+        "{ev:?}"
+    );
+    let mut c = crate::bundles::counts::Counts::default();
+    c.planned(&p);
+    assert_eq!(c.taints.get("answer_rule"), Some(&1), "{c:?}");
+    assert_eq!(c.taints.get("closure"), Some(&1), "{c:?}");
+    assert_eq!(c.taints.len(), 2, "{c:?}");
+
+    // Case 2: cycle through a third profile (`work` and `kids` share `feed` and `extra`).
+    let mut w = World::default();
+    let safe = w.run(&block("safe", &["||r.test^$dnsrewrite=192.0.2.9"]));
+    w.run(&block("feed", &["||a.test^", "@@||b.a.test^"]));
+    w.run(&block("extra", &["||x.test^"]));
+    let cfg = policy(
+        &[
+            ("home", profile(&[], &["safe", "feed"])),
+            ("work", profile(&[], &["feed", "extra"])),
+            ("kids", profile(&[], &["feed", "extra"])),
+        ],
+        384,
+    );
+    w.config(&cfg);
+    let feed = block("feed", &["||a.test^"]);
+    let extra = block("extra", &["||x.test^", "||y.test^"]);
+    w.know(&feed, "feed-t");
+    w.know(&extra, "extra-t");
+    let p = w.plan(&target(
+        &cfg,
+        &[("safe", &safe), ("feed", "feed-t"), ("extra", "extra-t")],
+    ));
+    assert_eq!(
+        p.tainted.bundles.get("feed"),
+        Some(&vec![StageReason::Profile("home".into())]),
+        "{:?}",
+        p.tainted
+    );
+    assert_eq!(
+        p.tainted.bundles.get("extra"),
+        Some(&vec![
+            StageReason::Profile("kids".into()),
+            StageReason::Profile("work".into()),
+        ]),
+        "{:?}",
+        p.tainted
+    );
+    let mut c = crate::bundles::counts::Counts::default();
+    c.planned(&p);
+    assert_eq!(c.taints.get("answer_rule"), Some(&1), "{c:?}");
+    assert_eq!(c.taints.get("closure"), Some(&2), "{c:?}");
+    assert_eq!(c.taints.len(), 2, "{c:?}");
+}
+
 /// Placement purity (§3.2): a target shard map the parts can't reach stages the bundle.
 #[test]
 fn placement_purity() {
@@ -1360,12 +1459,9 @@ fn unread_heads_wait_and_unloaded_bundles_stage() {
     w.know(&nl, "nl-t");
     let ads = w.running["ads"].clone();
     let p = w.plan(&target(&home, &[("ads", &ads), ("nl", "nl-t")]));
-    // It taints the profile with it in a ladder role (rule 4).
-    assert_eq!(
-        p.modes["nl"],
-        Mode::Staged(vec![StageReason::NotLoaded, StageReason::Profile("home".into())])
-    );
-    assert!(p.tainted.profiles["home"].contains(&Taint::BundleClass("nl".into())));
+    // It taints the profile with it in a ladder role (rule 4), without `home` staging `nl` back.
+    assert_eq!(p.modes["nl"], Mode::Staged(vec![StageReason::NotLoaded]));
+    assert_eq!(p.tainted.profiles["home"], vec![Taint::BundleClass("nl".into())]);
     let ctx_mode = split_mode_of(&w, &target(&home, &[("ads", &ads), ("nl", "nl-t")]), "nl");
     assert_eq!(ctx_mode, Mode::WholeStep(vec![StageReason::NotLoaded]));
 }
