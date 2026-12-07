@@ -1431,8 +1431,20 @@ pub async fn import(
             };
             state.feeds.reload(state).await;
             let lock = state.feeds.save_lock(&id);
-            let _g = lock.lock().await;
-            let r = manual::store_and_check(state, &id, made.file, None, base, actor).await?;
+            let guard = lock.lock_owned().await;
+            let r = manual::store_and_check(
+                state,
+                &id,
+                made.file,
+                None,
+                base,
+                actor,
+                manual::SaveAdmission {
+                    upload: Some(upload),
+                    lock: guard,
+                },
+            )
+            .await?;
             Ok(Imported {
                 feed: id,
                 created: true,
@@ -1470,7 +1482,7 @@ pub async fn import(
                 misp_type: made.settings.as_ref().and_then(|s| s.misp_type.clone()),
             };
             let lock = state.feeds.save_lock(&feed);
-            let _g = lock.lock().await;
+            let guard = lock.lock_owned().await;
             // The feed the import was checked against, still reading files alike, before its
             // base_version is: a feed deleted meanwhile is `404`, one created again or edited
             // `409` (`manual::observe`).
@@ -1527,7 +1539,19 @@ pub async fn import(
                 .await
                 .map_err(|e| anyhow::anyhow!("the merge failed: {e}"))??
             };
-            let r = manual::store_and_check(state, &feed, file, current, base, actor).await?;
+            let r = manual::store_and_check(
+                state,
+                &feed,
+                file,
+                current,
+                base,
+                actor,
+                manual::SaveAdmission {
+                    upload: Some(upload),
+                    lock: guard,
+                },
+            )
+            .await?;
             Ok(Imported {
                 feed,
                 created: false,

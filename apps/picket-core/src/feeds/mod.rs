@@ -3916,6 +3916,16 @@ pub(crate) async fn any_omitted_blob_readable(
 }
 
 async fn retry_omitted_replay_one(state: SharedState, feed: String) {
+    // Finish any pending local durability/metadata repair (e.g. after a partial identical-save
+    // publication whose fsync or SQLite commit failed) before probing and waking omitted replays.
+    if let Some((sgen, _)) = state.feeds.repair_tracker().tracked_for_feed(&feed)
+        && !check::retry_local_pending_repairs(&state, &feed, sgen).await
+    {
+        state
+            .feeds
+            .retry_omitted_replay(&feed, state.clock.now() + OMITTED_REPLAY_RETRY);
+        return;
+    }
     let f = feed.clone();
     let omitted = match state
         .db

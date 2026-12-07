@@ -602,7 +602,7 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
             .and_then(|b| b.source.as_ref())
             .and_then(|s| s.source_gen);
         if repairs.has_pending_for_gen(&f.id, sgen) {
-            retry_local_pending_repairs(state, &f.id, sgen).await;
+            let _ = retry_local_pending_repairs(state, &f.id, sgen).await;
         }
     }
     let checks: Vec<FileCheck> = feeds
@@ -1486,6 +1486,43 @@ fn change_times_of(b: &FeedBefore, c: &ChangedFile, now: Timestamp) -> Vec<Chang
 /// Checking `feed_runs` (rather than `feed_state.seen_blake3`, which retention does not clear when
 /// releasing old download blobs) ensures a full identical download can restore a missing or
 /// wrong-sized `blobs` row for a live retained run without reviving a truly unreferenced blob.
+/// Returns the blob kind (`MANUAL_FILE` or `DOWNLOAD`) when `b3` is still referenced by a live
+/// feed (including `manual_files` for manual feeds and `feed_runs` for any live feed).
+fn live_retained_blob_kind(
+    c: &rusqlite::Connection,
+    feed: &str,
+    b3: &str,
+) -> rusqlite::Result<Option<&'static str>> {
+    use rusqlite::OptionalExtension;
+    let is_manual: Option<bool> = c
+        .query_row(
+            "SELECT provider_id IS NULL FROM feeds WHERE id = ?1",
+            [feed],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match is_manual {
+        None => Ok(None),
+        Some(true) => {
+            let referenced: bool = c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM manual_files WHERE feed_id = ?1 AND blob = ?2)
+                     OR EXISTS (SELECT 1 FROM feed_runs WHERE feed_id = ?1 AND blob = ?2)",
+                rusqlite::params![feed, b3],
+                |r| r.get(0),
+            )?;
+            Ok(referenced.then_some(crate::blobs::kind::MANUAL_FILE))
+        }
+        Some(false) => {
+            let referenced: bool = c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM feed_runs WHERE feed_id = ?1 AND blob = ?2)",
+                rusqlite::params![feed, b3],
+                |r| r.get(0),
+            )?;
+            Ok(referenced.then_some(crate::blobs::kind::DOWNLOAD))
+        }
+    }
+}
+
 pub(super) fn has_live_retained_blob(
     c: &rusqlite::Connection,
     feed: &str,
@@ -1528,6 +1565,22 @@ struct RetainedRepairTarget<'a> {
     sgen: Option<i64>,
     b3: &'a str,
     size: u64,
+    allow_manual: bool,
+}
+
+fn target_retained_blob_kind(
+    c: &rusqlite::Connection,
+    feed: &str,
+    b3: &str,
+    allow_manual: bool,
+) -> rusqlite::Result<Option<&'static str>> {
+    if allow_manual {
+        live_retained_blob_kind(c, feed, b3)
+    } else if has_live_retained_blob(c, feed, b3)? {
+        Ok(Some(crate::blobs::kind::DOWNLOAD))
+    } else {
+        Ok(None)
+    }
 }
 
 async fn try_fast_retained_blob_repair(
@@ -1545,12 +1598,13 @@ async fn try_fast_retained_blob_repair(
     let b3_r = target.b3.to_string();
     let sgen = target.sgen;
     let size = target.size;
+    let allow_manual = target.allow_manual;
     let status = db
         .read(move |conn| {
             if !store::source_current(conn, &f_r, sgen)? {
                 return Ok::<_, anyhow::Error>(ReadStatus::SkipStale);
             }
-            if !has_live_retained_blob(conn, &f_r, &b3_r)? {
+            if target_retained_blob_kind(conn, &f_r, &b3_r, allow_manual)?.is_none() {
                 return Ok(ReadStatus::SkipUnretained);
             }
             if crate::blobs::registered_size_matches(conn, &b3_r, size)? == Some(true) {
@@ -1610,10 +1664,10 @@ fn write_retained_blob_repair_tx(
         file.discard();
         return Ok(RetainedRepairStep::SkippedStale);
     }
-    if !has_live_retained_blob(&tx, target.feed, target.b3)? {
+    let Some(blob_kind) = target_retained_blob_kind(&tx, target.feed, target.b3, target.allow_manual)? else {
         file.discard();
         return Ok(RetainedRepairStep::SkippedUnretained);
-    }
+    };
     let damaged_bytes = plan.needs_write();
     let matches = crate::blobs::registered_size_matches(&tx, target.b3, target.size)?;
     let missing_row = matches.is_none();
@@ -1643,7 +1697,7 @@ fn write_retained_blob_repair_tx(
         Err(crate::blobs::AdoptError::Other(e)) => return Err(e),
     }
     if missing_row {
-        crate::blobs::register(&tx, target.b3, crate::blobs::kind::DOWNLOAD, target.size)?;
+        crate::blobs::register(&tx, target.b3, blob_kind, target.size)?;
     } else if wrong_size {
         tx.execute(
             "UPDATE blobs SET size = ?2 WHERE blake3 = ?1 AND size <> ?2",
@@ -1708,7 +1762,24 @@ async fn repair_retained_blob_inner(
     repairs: &super::RepairTracker,
     feed: &str,
     sgen: Option<i64>,
+    file: StagedFile,
+    on_prepared: impl FnMut(usize),
+) -> Result<RepairOutcome> {
+    repair_retained_blob_with_kind(db, data_dir, repairs, feed, sgen, file, false, on_prepared).await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal retained repair path parameterized by provider-only vs manual+provider scope"
+)]
+async fn repair_retained_blob_with_kind(
+    db: &crate::db::Db,
+    data_dir: &std::path::Path,
+    repairs: &super::RepairTracker,
+    feed: &str,
+    sgen: Option<i64>,
     mut file: StagedFile,
+    allow_manual: bool,
     mut on_prepared: impl FnMut(usize),
 ) -> Result<RepairOutcome> {
     let b3 = file.blake3().to_string();
@@ -1720,6 +1791,7 @@ async fn repair_retained_blob_inner(
         sgen,
         b3: &b3,
         size,
+        allow_manual,
     };
     for attempt in 0..crate::blobs::MAX_ADOPT_RETRIES {
         let dir = data_dir.to_path_buf();
@@ -1754,6 +1826,7 @@ async fn repair_retained_blob_inner(
                     sgen,
                     b3: &b3_write,
                     size,
+                    allow_manual,
                 };
                 write_retained_blob_repair_tx(conn, &target_w, file, plan)
             })
@@ -1769,25 +1842,23 @@ async fn repair_retained_blob_inner(
     )
 }
 
-/// Rechecks live `source_gen` and retained `active_omitted_replays` before waking a rebuild on a
-/// 304/conditional check (preventing stale pre-check snapshots from marking a healthy store
-/// damaged after retention released the omitted replay).
 /// Retries directory durability and missing/wrong-size `blobs` metadata repair from verified
-/// local bytes for any pending repair digests on `(feed, sgen)`, so an older digest whose bytes
-/// were already repaired on disk before an fsync or SQLite failure can finish without waiting for
-/// the origin to serve that digest again.
-async fn retry_local_pending_repairs(state: &SharedState, feed: &str, sgen: Option<i64>) {
+/// local bytes for any pending repair digests on `(feed, sgen)`, returning `true` if every
+/// attempted local retry succeeded without error.
+pub(super) async fn retry_local_pending_repairs(state: &SharedState, feed: &str, sgen: Option<i64>) -> bool {
     let repairs = state.feeds.repair_tracker();
     let Some((tracked_sgen, digests)) = repairs.tracked_for_feed(feed) else {
-        return;
+        return true;
     };
     if tracked_sgen != sgen {
-        return;
+        return true;
     }
     let cap = u64::from(state.settings().feeds.max_download_mib) * 1024 * 1024;
     let fallback_cap = super::HISTORICAL_REPLAY_FALLBACK_BYTES.max(cap);
+    let mut all_ok = true;
     for b3 in digests {
         if let Err(e) = retry_one_local_pending_repair(state, &repairs, feed, sgen, &b3, fallback_cap).await {
+            all_ok = false;
             tracing::warn!(
                 feed = %feed,
                 blob = %b3,
@@ -1796,6 +1867,7 @@ async fn retry_local_pending_repairs(state: &SharedState, feed: &str, sgen: Opti
             );
         }
     }
+    all_ok
 }
 
 async fn finish_partial_local_repair(
@@ -1820,12 +1892,24 @@ async fn finish_partial_local_repair(
     let Some(file) = staged else {
         return Ok(false);
     };
-    let outcome =
-        repair_retained_blob_inner(&state.db, &state.data_dir, repairs, feed, sgen, file, |_| {}).await?;
+    let outcome = repair_retained_blob_with_kind(
+        &state.db,
+        &state.data_dir,
+        repairs,
+        feed,
+        sgen,
+        file,
+        true,
+        |_| {},
+    )
+    .await?;
     if outcome != RepairOutcome::Skipped {
+        let is_manual = state.feeds.def(feed).is_some_and(|d| d.is_manual());
         repairs.clear_pending_metadata_repair(feed, sgen, b3);
         if repairs.has_pending_blob_repair_for_gen(feed, sgen, b3) {
-            state.feeds.wake_after_blob_repair(state, feed, false, Some(b3));
+            state
+                .feeds
+                .wake_after_blob_repair(state, feed, is_manual, Some(b3));
             let _ = repairs.take_pending_blob_repair(feed, sgen, b3);
         }
     }
@@ -1844,7 +1928,7 @@ async fn retry_one_local_pending_repair(
         Stale,
         Unretained,
         Changed,
-        Ready,
+        Ready { is_manual: bool },
     }
     for _ in 0..crate::blobs::MAX_ADOPT_RETRIES {
         let dir = state.data_dir.clone();
@@ -1885,14 +1969,14 @@ async fn retry_one_local_pending_repair(
                 if !store::source_current(&tx, &f, sgen)? {
                     return Ok::<_, anyhow::Error>(LocalStatus::Stale);
                 }
-                if !has_live_retained_blob(&tx, &f, &b3_w)? {
+                let Some(blob_kind) = live_retained_blob_kind(&tx, &f, &b3_w)? else {
                     return Ok(LocalStatus::Unretained);
-                }
+                };
                 if !crate::blobs::text_plan_unchanged(&dir_w, &b3_w, &plan)? {
                     return Ok(LocalStatus::Changed);
                 }
                 match crate::blobs::registered_size_matches(&tx, &b3_w, size)? {
-                    None => crate::blobs::register(&tx, &b3_w, crate::blobs::kind::DOWNLOAD, size)?,
+                    None => crate::blobs::register(&tx, &b3_w, blob_kind, size)?,
                     Some(false) => {
                         tx.execute(
                             "UPDATE blobs SET size = ?2 WHERE blake3 = ?1 AND size <> ?2",
@@ -1902,7 +1986,9 @@ async fn retry_one_local_pending_repair(
                     Some(true) => {}
                 }
                 tx.commit()?;
-                Ok(LocalStatus::Ready)
+                Ok(LocalStatus::Ready {
+                    is_manual: blob_kind == crate::blobs::kind::MANUAL_FILE,
+                })
             })
             .await?;
         match status {
@@ -1912,10 +1998,12 @@ async fn retry_one_local_pending_repair(
                 return Ok(());
             }
             LocalStatus::Changed => continue,
-            LocalStatus::Ready => {
+            LocalStatus::Ready { is_manual } => {
                 repairs.clear_pending_metadata_repair(feed, sgen, b3);
                 if repairs.has_pending_blob_repair_for_gen(feed, sgen, b3) {
-                    state.feeds.wake_after_blob_repair(state, feed, false, Some(b3));
+                    state
+                        .feeds
+                        .wake_after_blob_repair(state, feed, is_manual, Some(b3));
                     let _ = repairs.take_pending_blob_repair(feed, sgen, b3);
                 }
                 return Ok(());
@@ -3554,7 +3642,7 @@ mod repair_tests {
                 )
                 .await
                 .unwrap();
-                assert_eq!(log.take(), chain);
+                assert_eq!(log.take(), vec![prefix_dir.clone()]);
                 assert_eq!(outcome4, RepairOutcome::Skipped);
                 assert_eq!(repairs.pending_blob_repair_count(), 0);
                 assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
@@ -3598,6 +3686,7 @@ mod repair_tests {
         // same digest AND unrelated healthy f2's unchanged check run after EIO clears; f2 stays a
         // truthful no-op (Skipped) and f1 STILL gets Repaired when f1 retries.
         std::fs::write(&gz, b"corrupt-shared").unwrap();
+        blobs::forget_durable(dir.path());
         {
             let _fail = fsync_hook::ScopedFail::new(blobs_dir.clone());
             assert!(
@@ -3749,6 +3838,7 @@ mod repair_tests {
         // Case 3: Provider retarget (source_gen bump) invalidates an earlier generation's pending
         // obligation without waking the retargeted feed on a healthy check.
         std::fs::write(&gz, b"corrupt-before-retarget").unwrap();
+        blobs::forget_durable(dir.path());
         {
             let _fail = fsync_hook::ScopedFail::new(blobs_dir.clone());
             assert!(
@@ -3851,6 +3941,7 @@ mod repair_tests {
         // Both retained digests b1 and b2 fail sync in the same provider generation.
         std::fs::write(&gz1, b"corrupt-b1").unwrap();
         std::fs::write(&gz2, b"corrupt-b2").unwrap();
+        blobs::forget_durable(dir.path());
         {
             let _fail = fsync_hook::ScopedFail::new(blobs_dir.clone());
             assert!(
@@ -4017,6 +4108,7 @@ mod repair_tests {
                 .unwrap();
             let gz = blobs::gz_path(dir.path(), &b).unwrap();
             std::fs::write(&gz, b"corrupt-slot").unwrap();
+            blobs::forget_durable(dir.path());
             let _fail = fsync_hook::ScopedFail::new(blobs_dir.clone());
             assert!(
                 repair_retained_blob_inner(

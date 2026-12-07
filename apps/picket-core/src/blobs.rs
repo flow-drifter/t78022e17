@@ -3224,8 +3224,9 @@ mod staging_tests {
             d.path().to_path_buf(),
         ];
 
-        // write_file placement + reuse after each link fails
+        // write_file placement + reuse after each link fails (simulating cold-start durability)
         for failing in &ochain {
+            super::forget_durable(d.path());
             std::fs::remove_file(super::path(d.path(), &ob3).unwrap()).ok();
             super::fsync_hook::take();
             super::fsync_hook::fail_next(failing);
@@ -3235,7 +3236,8 @@ mod staging_tests {
             assert_eq!(super::fsync_hook::take(), ochain);
         }
 
-        // copy_in reuse syncs full chain
+        // copy_in reuse syncs full chain on a fresh start
+        super::forget_durable(d.path());
         super::fsync_hook::take();
         assert_eq!(
             super::copy_in(d.path(), &src, &ob3, 1024).unwrap(),
@@ -3243,7 +3245,8 @@ mod staging_tests {
         );
         assert_eq!(super::fsync_hook::take(), ochain);
 
-        // copy_in_text reuse syncs full chain
+        // copy_in_text reuse syncs full chain on a fresh start
+        super::forget_durable(d.path());
         super::fsync_hook::take();
         assert_eq!(
             super::copy_in_text(d.path(), &src, &ob3, 1024).unwrap(),
@@ -3251,7 +3254,8 @@ mod staging_tests {
         );
         assert_eq!(super::fsync_hook::take(), ochain);
 
-        // put reuse syncs full chain
+        // put reuse syncs full chain on a fresh start
+        super::forget_durable(d.path());
         super::fsync_hook::take();
         {
             let tx = conn.transaction().unwrap();
@@ -3302,6 +3306,7 @@ mod staging_tests {
         let blobs_root = d.path().join(super::BLOBS_DIR);
         let mut orphan_paths = Vec::with_capacity(64);
         for idx in 0..64usize {
+            super::forget_durable(d.path());
             let body = format!("||orphan-novel-{idx}.example^\n");
             let mut f = stage(body.as_bytes());
             let b3 = f.blake3().to_string();

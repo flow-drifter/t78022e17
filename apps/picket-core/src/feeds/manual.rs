@@ -469,6 +469,13 @@ impl Upload {
     }
 }
 
+/// Upload admission and per-feed save lock carried into publication so a cancelled identical-file
+/// save keeps both bounded until the Core-owned repair task finishes with the staged file.
+pub(crate) struct SaveAdmission {
+    pub(crate) upload: Option<Upload>,
+    pub(crate) lock: tokio::sync::OwnedMutexGuard<()>,
+}
+
 /// Admits one upload ([`MAX_UPLOADS`]), or `503`.
 pub(crate) fn admit(state: &SharedState, body_max: u64) -> Result<Upload, SaveError> {
     let slot = state
@@ -617,7 +624,7 @@ pub async fn save(
     // The whole body first, outside the feed's lock (README §2 Bounded).
     let spool = spool_body(state, feed, body, body_max, max, &mut upload.budget).await?;
     let lock = state.feeds.save_lock(feed);
-    let _g = lock.lock().await;
+    let guard = lock.lock_owned().await;
     let staging = state.data_dir.join("staging");
     let f = feed.to_string();
     let dropped = Arc::new(AtomicBool::new(false));
@@ -632,7 +639,19 @@ pub async fn save(
     .map_err(|e| anyhow::anyhow!("the save failed: {e}"))??;
     let (current, base) = observe(state, feed, accepted.source_gen, Needs::File).await?;
     check_base(current.as_ref(), base_version.as_deref())?;
-    store_and_check(state, feed, file, current, base, actor).await
+    store_and_check(
+        state,
+        feed,
+        file,
+        current,
+        base,
+        actor,
+        SaveAdmission {
+            upload: Some(upload),
+            lock: guard,
+        },
+    )
+    .await
 }
 
 /// A save's `base_version` against the feed's file: the file's version, or none while it has
@@ -665,7 +684,7 @@ pub async fn append(
     // The whole body first, outside the feed's lock (README §2 Bounded).
     let spool = spool_body(state, feed, body, body_max, max, &mut upload.budget).await?;
     let lock = state.feeds.save_lock(feed);
-    let _g = lock.lock().await;
+    let guard = lock.lock_owned().await;
     let (current, base) = observe(state, feed, accepted.source_gen, Needs::Lines).await?;
     let staging = state.data_dir.join("staging");
     let f = feed.to_string();
@@ -721,7 +740,21 @@ pub async fn append(
     .map_err(|e| anyhow::anyhow!("the append failed: {e}"))??;
     match out {
         None => unchanged(state, feed, base, current.is_some()).await,
-        Some(file) => store_and_check(state, feed, file, current, base, actor).await,
+        Some(file) => {
+            store_and_check(
+                state,
+                feed,
+                file,
+                current,
+                base,
+                actor,
+                SaveAdmission {
+                    upload: Some(upload),
+                    lock: guard,
+                },
+            )
+            .await
+        }
     }
 }
 
@@ -1146,9 +1179,13 @@ async fn finish_identical_manual_save(
     file: StagedFile,
     current: &FileInfo,
     base: &Base,
+    admission: SaveAdmission,
 ) -> Result<SaveResult, SaveError> {
-    // Run the repair commit and its post-commit omission/wake handoff on a Core-owned task so
-    // HTTP request cancellation after SQLite commit cannot drop the replay wake or retry arming.
+    // Run the repair commit and its post-commit omission/wake handoff on a Core-owned task while
+    // retaining upload admission and the per-feed save lock until `file` is consumed by
+    // `repair_identical_manual_blob`, so HTTP cancellation neither bypasses the 4-upload bound nor
+    // drops the replay handoff. If a failure leaves a partial on-disk publication with a pending
+    // repair obligation, arm a background retry to recheck durability and metadata before replay.
     let s = state.clone();
     let f = feed.to_string();
     let cur = current.clone();
@@ -1156,10 +1193,27 @@ async fn finish_identical_manual_save(
     tokio::spawn(async move {
         let b3 = cur.blake3.clone();
         let repairs = s.feeds.repair_tracker();
-        let (result, repaired_blob) =
-            repair_identical_manual_blob(&s.db, &s.data_dir, &repairs, &f, file, &cur, &b).await?;
-        handoff_identical_manual_repair(&s, &f, &b3, &result.version, b.source_gen, repaired_blob).await;
-        Ok(result)
+        let outcome = {
+            let SaveAdmission {
+                upload: _upload,
+                lock: _lock,
+            } = admission;
+            repair_identical_manual_blob(&s.db, &s.data_dir, &repairs, &f, file, &cur, &b).await
+        };
+        match outcome {
+            Ok((result, repaired_blob)) => {
+                handoff_identical_manual_repair(&s, &f, &b3, &result.version, b.source_gen, repaired_blob)
+                    .await;
+                Ok(result)
+            }
+            Err(e) => {
+                if repairs.has_pending_for_gen_digest(&f, b.source_gen, &b3) {
+                    s.feeds
+                        .retry_omitted_replay(&f, s.clock.now() + super::OMITTED_REPLAY_RETRY);
+                }
+                Err(e)
+            }
+        }
     })
     .await
     .map_err(|e| SaveError::Other(anyhow::anyhow!("identical manual feed repair stopped: {e}")))?
@@ -1223,7 +1277,8 @@ async fn finish_pending_preset_repair(
     base: &Base,
     plan: crate::blobs::TextPlan,
     max: u64,
-) -> Result<bool, SaveError> {
+    guard: tokio::sync::OwnedMutexGuard<()>,
+) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, SaveError> {
     let dir = state.data_dir.clone();
     let staging = state.data_dir.join("staging");
     let f = feed.to_string();
@@ -1236,10 +1291,21 @@ async fn finish_pending_preset_repair(
     .map_err(|e| SaveError::Other(anyhow::anyhow!("staging pending preset repair stopped: {e}")))?
     .map_err(SaveError::Other)?;
     let Some(file) = staged else {
-        return Ok(false);
+        return Ok(Some(guard));
     };
-    let _ = finish_identical_manual_save(state, feed, file, info, base).await?;
-    Ok(true)
+    let _ = finish_identical_manual_save(
+        state,
+        feed,
+        file,
+        info,
+        base,
+        SaveAdmission {
+            upload: None,
+            lock: guard,
+        },
+    )
+    .await?;
+    Ok(None)
 }
 
 /// Restores a manual preset's bundled file if the feed currently has no verified readable file
@@ -1256,8 +1322,12 @@ pub(super) async fn restore_preset_if_unreadable(
 ) -> Result<bool, SaveError> {
     let accepted = accept(state, feed, Operation::Save).await?;
     let lock = state.feeds.save_lock(feed);
-    let _g = lock.lock().await;
+    let mut guard = Some(lock.clone().lock_owned().await);
     for _ in 0..crate::blobs::MAX_ADOPT_RETRIES {
+        let g = match guard.take() {
+            Some(g) => g,
+            None => lock.clone().lock_owned().await,
+        };
         let (current, base) = observe(state, feed, accepted.source_gen, Needs::File).await?;
         let before_blob_plan = match inspect_preset_readability(state, current.as_ref()).await? {
             PresetReadability::Readable(plan, max) => {
@@ -1268,9 +1338,13 @@ pub(super) async fn restore_preset_if_unreadable(
                             accepted.source_gen,
                             &info.blake3,
                         ))
-                    && !finish_pending_preset_repair(state, feed, info, &base, plan, max).await?
                 {
-                    continue;
+                    if let Some(returned) =
+                        finish_pending_preset_repair(state, feed, info, &base, plan, max, g).await?
+                    {
+                        guard = Some(returned);
+                        continue;
+                    }
                 }
                 return Ok(false);
             }
@@ -1295,12 +1369,31 @@ pub(super) async fn restore_preset_if_unreadable(
         let result = if let Some(c) = &current
             && c.blake3 == file.blake3()
         {
-            finish_identical_manual_save(state, feed, file, c, &base)
-                .await
-                .map(Some)
+            finish_identical_manual_save(
+                state,
+                feed,
+                file,
+                c,
+                &base,
+                SaveAdmission {
+                    upload: None,
+                    lock: g,
+                },
+            )
+            .await
+            .map(Some)
         } else {
-            save_new_manual_file_guarded(state, feed, file, &base, actor.clone(), before_blob_plan.as_ref())
-                .await
+            let r = save_new_manual_file_guarded(
+                state,
+                feed,
+                file,
+                &base,
+                actor.clone(),
+                before_blob_plan.as_ref(),
+            )
+            .await;
+            guard = Some(g);
+            r
         };
         match result {
             Ok(Some(_)) => return Ok(true),
@@ -1442,12 +1535,17 @@ pub(crate) async fn store_and_check(
     current: Option<FileInfo>,
     base: Base,
     actor: Actor,
+    admission: SaveAdmission,
 ) -> Result<SaveResult, SaveError> {
     if let Some(c) = &current
         && c.blake3 == file.blake3()
     {
-        return finish_identical_manual_save(state, feed, file, c, &base).await;
+        return finish_identical_manual_save(state, feed, file, c, &base, admission).await;
     }
+    let SaveAdmission {
+        upload: _upload,
+        lock: _lock,
+    } = admission;
     save_new_manual_file(state, feed, file, &base, actor).await
 }
 
@@ -1925,7 +2023,7 @@ mod saved_at_tests {
                 )
                 .await
                 .unwrap();
-                assert_eq!(log.take(), chain);
+                assert_eq!(log.take(), vec![prefix_dir.clone()]);
                 assert!(!res4.changed);
                 assert_eq!(res4.saved_at.as_deref(), Some("2026-11-24T12:00:00.000000Z"));
                 assert!(
@@ -2144,6 +2242,7 @@ mod saved_at_tests {
         // Attempt 1 on m1: rename repairs bytes, then blobs/ fsync fails with EIO.
         {
             let _fail = fsync_hook::ScopedFail::new(blobs_dir.clone());
+            blobs::forget_durable(dir.path());
             let err = save(
                 &state,
                 "m1",
@@ -2322,6 +2421,7 @@ mod saved_at_tests {
         corrupt_gz_valid_wrong_bytes(&gz);
         {
             let _fail = fsync_hook::ScopedFail::new(blobs_dir.clone());
+            blobs::forget_durable(dir.path());
             assert!(
                 save(
                     &state,
@@ -2363,6 +2463,7 @@ mod saved_at_tests {
         corrupt_gz_valid_wrong_bytes(&m2_new_gz);
         {
             let _fail = fsync_hook::ScopedFail::new(blobs_dir.clone());
+            blobs::forget_durable(dir.path());
             assert!(
                 save(
                     &state,
@@ -2400,6 +2501,7 @@ mod saved_at_tests {
             };
             let plan = blobs::prepare_staged_text(dir.path(), &mut f).unwrap();
             let _fail = fsync_hook::ScopedFail::new(fail_dir);
+            blobs::forget_durable(dir.path());
             assert!(blobs::adopt_prepared_staged(dir.path(), &mut f, plan).is_err());
             assert!(ogz.exists());
             orphan_paths.push(ogz);
@@ -2664,6 +2766,7 @@ mod saved_at_tests {
             .unwrap();
         {
             let _fail = fsync_hook::ScopedFail::new(blobs_dir.clone());
+            blobs::forget_durable(dir.path());
             let err = save(
                 &state1,
                 "m1",
@@ -2680,6 +2783,7 @@ mod saved_at_tests {
         std::fs::create_dir_all(&staging).unwrap();
         let mut orphans = Vec::new();
         for idx in 0..4usize {
+            blobs::forget_durable(dir.path());
             let mut w = stage_sync_in(&staging, "orphan", 1 << 20).unwrap();
             w.write(format!("orphan-{idx}.example\n").as_bytes()).unwrap();
             let mut f = w.finish().unwrap();
