@@ -7370,6 +7370,11 @@ async fn in_flight_query_across_shared_lookup_reconfig_is_judged_against_o() {
     let mut o_cfg = lookup_config(&up, json!({"vp": vid}));
     o_cfg["bundles"] = json!({"b": b_id, "b2": b2_id});
     o_cfg["profiles"]["default"]["block"] = json!(["b"]);
+    // The lookup's deadline runs from the query's start, and the in-flight query below waits in
+    // its paused cold read for all of `O -> T`: give it the longest budget and timeout allowed,
+    // so its set read is not cut off on a slow runner (a cut-off read misses and fails open).
+    o_cfg["profiles"]["default"]["before_answer_budget_ms"] = 10_000.into();
+    o_cfg["lookup_providers"]["vp"]["before_answer_timeout_ms"] = 10_000.into();
     let cfg_o = core.set_config(&o_cfg);
 
     let (_module, reg) = scripted();
