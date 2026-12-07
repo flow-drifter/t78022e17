@@ -150,7 +150,7 @@ mod imp {
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
-        let num_devices = u64::from_le_bytes(
+        let num_devices = u64::from_ne_bytes(
             buf.0[8..16]
                 .try_into()
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "short btrfs fs_info"))?,

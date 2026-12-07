@@ -157,10 +157,13 @@ echo "=== Machine metadata (nodename-free) ==="
   echo "cgroup_memory_max=${raw_mem_max:-none}"
   free -m 2>/dev/null | awk '/^[[:space:]]*total[[:space:]]+used[[:space:]]+free[[:space:]]+shared[[:space:]]+(buff\/cache[[:space:]]+available|buffers[[:space:]]+cached)[[:space:]]*$/ || /^(Mem|Swap):[[:space:]]+[0-9]+([[:space:]]+[0-9]+)*[[:space:]]*$/ { print }' || true
 } > "$stage/machine.txt"
-python3 "$scripts/verify_campaign.py" machine "$stage/machine.txt" \
-  --schema current \
-  --runner "$runner_kind" \
-  --edge-sha256 "$EDGE_PROD_SHA256"
+(
+  cd "$stage"
+  python3 "$scripts/verify_campaign.py" machine "$stage/machine.txt" \
+    --schema current \
+    --runner "$runner_kind" \
+    --edge-sha256 "$EDGE_PROD_SHA256"
+)
 
 export PLAN153_FEEDS="$work_dir/feeds"
 export PLAN153_PSL="$repo/apps/picket-core/data/public_suffix_list.dat"
@@ -179,20 +182,26 @@ export PLAN153_SSD_DIR="$scratch/edge_ssd"
 run_exact_test() {
   local bin=$1 test_name=$2 log_path=$3 artifact_kind=$4
   "$bin" "$test_name" --exact --nocapture --test-threads=1 | tee "$log_path"
-  python3 "$scripts/verify_campaign.py" artifact "$artifact_kind" "$log_path" \
-    --schema current \
-    --arch "$arch" \
-    --edge-sha256 "$EDGE_PROD_SHA256" \
-    --repeats "$PLAN153_REPEATS"
+  (
+    cd "$stage"
+    python3 "$scripts/verify_campaign.py" artifact "$artifact_kind" "$log_path" \
+      --schema current \
+      --arch "$arch" \
+      --edge-sha256 "$EDGE_PROD_SHA256" \
+      --repeats "$PLAN153_REPEATS"
+  )
 }
 
 verify_json_output() {
   local artifact_kind=$1 json_path=$2
   shift 2
-  python3 "$scripts/verify_campaign.py" artifact "$artifact_kind" "$json_path" \
-    --schema current \
-    --arch "$arch" \
-    "$@"
+  (
+    cd "$stage"
+    python3 "$scripts/verify_campaign.py" artifact "$artifact_kind" "$json_path" \
+      --schema current \
+      --arch "$arch" \
+      "$@"
+  )
 }
 
 echo "=== Step 3: Item 4 (IP range deltas, 15 rounds) ==="
@@ -237,14 +246,17 @@ if [[ $arch == aarch64 ]]; then
 fi
 
 # Final end-to-end strict publication gate check of the entire staged directory before publishing.
-python3 "$scripts/verify_campaign.py" stage "$stage" \
-  --schema current \
-  --runner "$runner_kind" \
-  --edge-sha256 "$EDGE_PROD_SHA256" \
-  --repeats "$PLAN153_REPEATS" \
-  --rounds 15 \
-  --inpage-rounds 15 \
-  --cold-rounds 8
+(
+  cd "$stage"
+  python3 "$scripts/verify_campaign.py" stage "$stage" \
+    --schema current \
+    --runner "$runner_kind" \
+    --edge-sha256 "$EDGE_PROD_SHA256" \
+    --repeats "$PLAN153_REPEATS" \
+    --rounds 15 \
+    --inpage-rounds 15 \
+    --cold-rounds 8
+)
 
 # Published whole, machine.txt last: summarise.py admits a run by it, so it never reads a run
 # whose files are still being written or that stopped part way.

@@ -3024,10 +3024,20 @@ impl BundleManager {
             let current_attempt_id = self
                 .attempt
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .as_ref()
                 .map(|c| c.id.clone())
-                .or_else(|| t.attempt_id.clone());
+                .or_else(|| {
+                    if t.from_disk {
+                        None
+                    } else {
+                        Some(
+                            t.attempt_id
+                                .clone()
+                                .unwrap_or_else(picket_api::ids::new_id64),
+                        )
+                    }
+                });
             #[cfg(feature = "testkit")]
             {
                 let consumed = self.tuning.observe.as_ref().is_some_and(|observer| {
@@ -3040,7 +3050,7 @@ impl BundleManager {
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = fallback;
             }
             let mut exec_rec = executed::Executed::of(&t.object_id, &object);
-            exec_rec.attempt_id = current_attempt_id;
+            exec_rec.attempt_id = current_attempt_id.clone();
             *self
                 .executed
                 .lock()
@@ -3088,7 +3098,7 @@ impl BundleManager {
             // Phase 1 boundary (#153 §3.5, §4): emit `activation_started` once the plan is
             // accepted, right before executing the first batch (a start from disk emits none).
             if !t.from_disk {
-                self.start_attempt(edge, t);
+                self.start_attempt(edge, t, current_attempt_id);
             }
             match self.run_plan(edge, t, &cfg, cold_ok, &object).await {
                 Ok(x) => break x,
@@ -3429,8 +3439,10 @@ impl BundleManager {
     /// Opens a step-6b transition window and emits `activation_started` (#153 §4). Called after
     /// any pending revert has either completed or yielded to a leftover-based `resume` /
     /// `after_degraded` attempt.
-    fn start_attempt(&self, edge: &Edge, t: &ActivationTarget) {
-        let id = t.attempt_id.clone().unwrap_or_else(picket_api::ids::new_id64);
+    fn start_attempt(&self, edge: &Edge, t: &ActivationTarget, reserved_id: Option<String>) {
+        let id = reserved_id
+            .or_else(|| t.attempt_id.clone())
+            .unwrap_or_else(picket_api::ids::new_id64);
         let previous_object = edge.active().object_id.clone();
         let (mode, leftovers): (Option<&'static str>, Vec<String>) = {
             let g = self.revert_pending.lock().unwrap_or_else(|p| p.into_inner());

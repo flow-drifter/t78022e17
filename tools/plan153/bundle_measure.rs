@@ -222,9 +222,72 @@ fn median_range(vals: &[f64]) -> Json {
 }
 
 /// Exclusively created per-run scratch subdirectory inside a caller-supplied directory.
+/// Recursively removes every entry strictly inside an opened directory descriptor via `openat`
+/// and `unlinkat`, never following symlinks or resolving user-visible pathnames.
+fn clear_dir_via_fd(dir_fd: std::os::fd::BorrowedFd<'_>) -> Result<(), String> {
+    use rustix::fs::{AtFlags, Dir, Mode, OFlags, openat, unlinkat};
+    use std::os::fd::AsFd;
+
+    let iter_fd = openat(
+        dir_fd,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("openat('.') failed ({})", std::io::Error::from(e).kind()))?;
+    let mut dir =
+        Dir::new(iter_fd).map_err(|e| format!("fdopendir failed ({})", std::io::Error::from(e).kind()))?;
+    let mut names = Vec::new();
+    for entry in dir.by_ref() {
+        let entry = entry.map_err(|e| format!("readdir failed ({})", std::io::Error::from(e).kind()))?;
+        let raw = entry.file_name().to_bytes();
+        if raw == b"." || raw == b".." {
+            continue;
+        }
+        names.push(entry.file_name().to_owned());
+    }
+    drop(dir);
+
+    for name in names {
+        match unlinkat(dir_fd, name.as_c_str(), AtFlags::empty()) {
+            Ok(()) => {}
+            Err(rustix::io::Errno::ISDIR | rustix::io::Errno::PERM) => {
+                let child_fd = openat(
+                    dir_fd,
+                    name.as_c_str(),
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| {
+                    format!("openat child dir failed ({})", std::io::Error::from(e).kind())
+                })?;
+                clear_dir_via_fd(child_fd.as_fd())?;
+                drop(child_fd);
+                unlinkat(dir_fd, name.as_c_str(), AtFlags::REMOVEDIR).map_err(|e| {
+                    format!("unlinkat(AT_REMOVEDIR) failed ({})", std::io::Error::from(e).kind())
+                })?;
+            }
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(e) => {
+                return Err(format!(
+                    "unlinkat child entry failed ({})",
+                    std::io::Error::from(e).kind()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Ensures standalone invocations of `arm-cold-probe` or `compaction-ssd` never overwrite or
-/// delete pre-existing sibling files/directories, and always remove only what they created.
-struct RunScratchDir(PathBuf);
+/// delete pre-existing sibling files/directories, bind cleanup strictly to the kernel directory
+/// handle created by this run, and leave any replacement directory untouched if the path is swapped.
+struct RunScratchDir {
+    path: PathBuf,
+    name: String,
+    parent: OpenedTargetDir,
+    opened: OpenedTargetDir,
+}
 
 impl RunScratchDir {
     fn new_in(parent: &Path, prefix: &str) -> Self {
@@ -235,6 +298,8 @@ impl RunScratchDir {
             "scratch parent is not a directory: {}",
             parent.display()
         );
+        let parent_opened = OpenedTargetDir::open(parent)
+            .unwrap_or_else(|e| panic!("failed to open scratch parent {}: {e}", parent.display()));
         let pid = std::process::id();
         for _ in 0..64 {
             let mut rnd = [0u8; 8];
@@ -250,9 +315,20 @@ impl RunScratchDir {
                 nanos ^ SEQ.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15)
             };
             let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-            let candidate = parent.join(format!(".plan153-{prefix}-{pid}-{seq}-{token:016x}"));
+            let name = format!(".plan153-{prefix}-{pid}-{seq}-{token:016x}");
+            let candidate = parent.join(&name);
             match DirBuilder::new().mode(0o700).create(&candidate) {
-                Ok(()) => return Self(candidate),
+                Ok(()) => {
+                    let opened = OpenedTargetDir::open(&candidate).unwrap_or_else(|e| {
+                        panic!("failed to open created scratch dir {}: {e}", candidate.display())
+                    });
+                    return Self {
+                        path: candidate,
+                        name,
+                        parent: parent_opened,
+                        opened,
+                    };
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => panic!(
                     "failed to create exclusive scratch dir {}: {e}",
@@ -267,13 +343,52 @@ impl RunScratchDir {
     }
 
     fn path(&self) -> &Path {
-        &self.0
+        &self.path
     }
 }
 
 impl Drop for RunScratchDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        use rustix::fs::{AtFlags, unlinkat};
+        use std::os::fd::AsFd;
+
+        if let Err(e) = self.opened.verify_path_matches_opened(&self.path) {
+            eprintln!(
+                "WARNING: skipping scratch cleanup because {} no longer matches created directory ({e})",
+                self.path.display()
+            );
+            return;
+        }
+        if let Err(e) = clear_dir_via_fd(self.opened.file.as_fd()) {
+            eprintln!(
+                "WARNING: failed to clear scratch directory contents for {}: {e}",
+                self.path.display()
+            );
+            return;
+        }
+        if let Err(e) = self.opened.verify_path_matches_opened(&self.path) {
+            eprintln!(
+                "WARNING: skipping final scratch rmdir because {} changed during cleanup ({e})",
+                self.path.display()
+            );
+            return;
+        }
+        if let Some(parent_path) = self.path.parent()
+            && let Err(e) = self.parent.verify_path_matches_opened(parent_path)
+        {
+            eprintln!(
+                "WARNING: skipping final scratch rmdir because parent of {} changed ({e})",
+                self.path.display()
+            );
+            return;
+        }
+        if let Err(e) = unlinkat(self.parent.file.as_fd(), self.name.as_str(), AtFlags::REMOVEDIR) {
+            eprintln!(
+                "WARNING: failed to remove scratch directory {} ({})",
+                self.path.display(),
+                std::io::Error::from(e).kind()
+            );
+        }
     }
 }
 
@@ -929,6 +1044,21 @@ impl OpenedTargetDir {
         }
         Ok(())
     }
+
+    fn verify_child_on_same_fs(&self, child: &Path) -> Result<(), String> {
+        let opened_child = Self::open(child)?;
+        if opened_child.major != self.major
+            || opened_child.minor != self.minor
+            || opened_child.mount_id != self.mount_id
+            || !opened_child.path.starts_with(&self.path)
+        {
+            return Err(
+                "layout/workload directory resides on a different mount or device than the opened scratch root"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
 }
 
 fn query_btrfs_fsid_at_path(path: &Path) -> Result<String, String> {
@@ -1162,6 +1292,7 @@ fn arm_cold_probe_cmd(args: &[String]) {
     );
 
     let mut layout_results = Vec::new();
+    let mut layout_dirs: Vec<PathBuf> = Vec::new();
     for (label, all_keys, use_sharded, expected_legacy_pages) in [
         ("scale1_1shard", &scale1_keys, false, Some(9770u64)),
         ("scale1_16shard_dir", &scale1_keys, true, None),
@@ -1169,6 +1300,10 @@ fn arm_cold_probe_cmd(args: &[String]) {
     ] {
         let layout_dir = run_dir.path().join(label);
         fs::create_dir_all(&layout_dir).unwrap();
+        opened_run_dir
+            .verify_child_on_same_fs(&layout_dir)
+            .unwrap_or_else(|e| panic!("layout directory {label} binding failed before writes: {e}"));
+        layout_dirs.push(layout_dir.clone());
 
         // Build query sample identical to plan153_formats.rs (every 97th key + 3 near misses).
         let key_set: BTreeSet<&[u8]> = all_keys.iter().map(Vec::as_slice).collect();
@@ -1548,11 +1683,16 @@ fn arm_cold_probe_cmd(args: &[String]) {
         }));
     }
 
-    // Re-check scratch directory identity after all layout reads complete and before reporting
-    // results so a remount that remains in place at completion fails closed.
+    // Re-check scratch root and every layout directory identity after all layout reads complete
+    // and before reporting results so any mount swap that remains in place at completion fails closed.
     opened_run_dir
         .verify_path_matches_opened(run_dir.path())
         .unwrap_or_else(|e| panic!("probe directory verification failed after reads: {e}"));
+    for ldir in &layout_dirs {
+        opened_run_dir
+            .verify_child_on_same_fs(ldir)
+            .unwrap_or_else(|e| panic!("layout directory verification failed after reads: {e}"));
+    }
 
     let meta_after = machine_meta();
     let out = json!({
@@ -2080,6 +2220,8 @@ fn compaction_ssd_cmd(args: &[String]) {
     let mut ssd_results = json!(null);
     if write_ssd {
         let run_dir = RunScratchDir::new_in(ssd_dir, "compaction-ssd");
+        let opened_run_dir = OpenedTargetDir::open(run_dir.path())
+            .unwrap_or_else(|e| panic!("failed to open compaction scratch directory: {e}"));
         let sync_all_os = || {
             let _ = Command::new("sync").status();
         };
@@ -2156,6 +2298,9 @@ fn compaction_ssd_cmd(args: &[String]) {
 
         let ident_dir = run_dir.path().join("identical_replacement");
         fs::create_dir_all(&ident_dir).unwrap();
+        opened_run_dir
+            .verify_child_on_same_fs(&ident_dir)
+            .unwrap_or_else(|e| panic!("compaction ident_dir mount check failed before writes: {e}"));
         let mut ident_runs = Vec::new();
         for rep in 0..3 {
             let run_c2 = |rep: usize| {
@@ -2195,6 +2340,9 @@ fn compaction_ssd_cmd(args: &[String]) {
                 ident_runs.push(run_c2(rep));
             }
         }
+        opened_run_dir
+            .verify_child_on_same_fs(&ident_dir)
+            .unwrap_or_else(|e| panic!("compaction ident_dir mount check failed after writes: {e}"));
         let _ = fs::remove_dir_all(&ident_dir);
 
         // Experiment 2B: Independently compacted churn schedules on disk:
@@ -2204,6 +2352,9 @@ fn compaction_ssd_cmd(args: &[String]) {
         //   on every revision, zero overlays — answers #23/#29 format decision!).
         let churn_dir = run_dir.path().join("compacted_churn");
         fs::create_dir_all(&churn_dir).unwrap();
+        opened_run_dir
+            .verify_child_on_same_fs(&churn_dir)
+            .unwrap_or_else(|e| panic!("compaction churn_dir mount check failed before writes: {e}"));
         let mut churn_ssd_runs = Vec::new();
 
         for &(budget_mib, copies, tag, run_legacy) in &[
@@ -2377,12 +2528,18 @@ fn compaction_ssd_cmd(args: &[String]) {
                 }));
             }
         }
+        opened_run_dir
+            .verify_child_on_same_fs(&churn_dir)
+            .unwrap_or_else(|e| panic!("compaction churn_dir mount check failed after writes: {e}"));
         let _ = fs::remove_dir_all(&churn_dir);
 
         let idle_after = measure_io_window("idle_control_after_5s", &mut || {
             std::thread::sleep(Duration::from_secs(5));
             (0, 0)
         });
+        opened_run_dir
+            .verify_path_matches_opened(run_dir.path())
+            .unwrap_or_else(|e| panic!("compaction scratch directory verification failed after writes: {e}"));
 
         ssd_results = json!({
             "block_dev": block_dev,
@@ -3990,6 +4147,50 @@ mod tests {
         assert!(
             err.contains("changed") || err.contains("replaced") || err.contains("mismatch") || err.contains("disagrees"),
             "unexpected mismatch error: {err}"
+        );
+    }
+
+    #[test]
+    fn run_scratch_dir_leaves_replaced_directory_intact_on_drop() {
+        let outer = RunScratchDir::new_in(&std::env::temp_dir(), "replace-drop-outer");
+        let scratch = RunScratchDir::new_in(outer.path(), "victim");
+        let scratch_path = scratch.path().to_path_buf();
+        fs::write(scratch_path.join("original.txt"), b"orig").unwrap();
+
+        // Simulate an external actor renaming our scratch dir aside and placing a populated
+        // replacement directory at the same path before Drop runs (e.g. during unwind).
+        let moved_aside = outer.path().join("moved-aside");
+        fs::rename(&scratch_path, &moved_aside).unwrap();
+        fs::create_dir(&scratch_path).unwrap();
+        let survivor = scratch_path.join("do-not-delete.txt");
+        fs::write(&survivor, b"precious-replacement-data").unwrap();
+
+        drop(scratch);
+
+        assert!(
+            survivor.is_file(),
+            "RunScratchDir::drop must not delete a replacement directory at the swapped path"
+        );
+        assert_eq!(fs::read(&survivor).unwrap(), b"precious-replacement-data");
+        assert!(moved_aside.join("original.txt").is_file());
+    }
+
+    #[test]
+    fn verify_child_on_same_fs_accepts_same_mount_and_rejects_different_mount() {
+        let scratch = RunScratchDir::new_in(&std::env::temp_dir(), "child-fs");
+        let opened = OpenedTargetDir::open(scratch.path()).unwrap();
+        let layout_dir = scratch.path().join("scale1_1shard");
+        fs::create_dir(&layout_dir).unwrap();
+        opened
+            .verify_child_on_same_fs(&layout_dir)
+            .expect("child dir inside scratch root on same mount must pass");
+
+        let err = opened
+            .verify_child_on_same_fs(Path::new("/proc"))
+            .expect_err("directory on different mount (/proc) must be rejected");
+        assert!(
+            err.contains("different mount or device"),
+            "unexpected child fs mismatch error: {err}"
         );
     }
 }

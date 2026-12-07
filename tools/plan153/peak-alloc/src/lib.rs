@@ -366,6 +366,65 @@ impl PeakAlloc {
         let _restore = Restore;
         f()
     }
+
+    #[inline]
+    unsafe fn realloc_with_backend<F>(
+        &self,
+        ptr: *mut u8,
+        layout: Layout,
+        new_size: usize,
+        backend: F,
+    ) -> *mut u8
+    where
+        F: FnOnce(*mut u8, Layout, usize) -> *mut u8,
+    {
+        let prefix = layout.align().max(HEADER_ALIGN);
+        let Some(new_total) = prefix.checked_add(new_size) else {
+            return std::ptr::null_mut();
+        };
+        if Layout::from_size_align(new_total, prefix).is_err() {
+            return std::ptr::null_mut();
+        }
+        let old_raw = unsafe { ptr.sub(prefix) };
+        let tag = unsafe { old_raw.add(prefix - HEADER_SIZE).cast::<usize>().read() };
+        debug_assert!(
+            tag == TAG_TRACKED || tag == TAG_UNTRACKED,
+            "corrupt PeakAlloc tag: {tag:#x}"
+        );
+        let old_underlying = unsafe { Layout::from_size_align_unchecked(prefix + layout.size(), prefix) };
+        if tag == TAG_TRACKED && new_size < layout.size() {
+            // Serialize tracked shrinking reallocations under the tracking spinlock so no
+            // concurrent thread can record a new allocation while the old larger size is still
+            // counted, and so a `null` return leaves the original block and all counters untouched.
+            let new_raw = self.state.with_lock(|t| {
+                let raw = backend(old_raw, old_underlying, new_total);
+                if !raw.is_null() {
+                    t.on_dealloc(layout.size() - new_size);
+                }
+                raw
+            });
+            if new_raw.is_null() {
+                return std::ptr::null_mut();
+            }
+            debug_assert_eq!(
+                unsafe { new_raw.add(prefix - HEADER_SIZE).cast::<usize>().read() },
+                tag
+            );
+            return unsafe { new_raw.add(prefix) };
+        }
+        let new_raw = backend(old_raw, old_underlying, new_total);
+        if new_raw.is_null() {
+            return std::ptr::null_mut();
+        }
+        debug_assert_eq!(
+            unsafe { new_raw.add(prefix - HEADER_SIZE).cast::<usize>().read() },
+            tag
+        );
+        if tag == TAG_TRACKED {
+            self.record_realloc(layout.size(), new_size);
+        }
+        unsafe { new_raw.add(prefix) }
+    }
 }
 
 impl Default for PeakAlloc {
@@ -448,52 +507,11 @@ unsafe impl GlobalAlloc for PeakAlloc {
 
     #[inline]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        let prefix = layout.align().max(HEADER_ALIGN);
-        let Some(new_total) = prefix.checked_add(new_size) else {
-            return std::ptr::null_mut();
-        };
-        if Layout::from_size_align(new_total, prefix).is_err() {
-            return std::ptr::null_mut();
+        unsafe {
+            self.realloc_with_backend(ptr, layout, new_size, |raw, old_layout, total| {
+                System.realloc(raw, old_layout, total)
+            })
         }
-        let old_raw = unsafe { ptr.sub(prefix) };
-        let tag = unsafe { old_raw.add(prefix - HEADER_SIZE).cast::<usize>().read() };
-        debug_assert!(
-            tag == TAG_TRACKED || tag == TAG_UNTRACKED,
-            "corrupt PeakAlloc tag: {tag:#x}"
-        );
-        let old_underlying = unsafe { Layout::from_size_align_unchecked(prefix + layout.size(), prefix) };
-        if tag == TAG_TRACKED && new_size < layout.size() {
-            // Serialize tracked shrinking reallocations under the tracking spinlock so no
-            // concurrent thread can record a new allocation while the old larger size is still
-            // counted, and so a `null` return leaves the original block and all counters untouched.
-            let new_raw = self.state.with_lock(|t| {
-                let raw = unsafe { System.realloc(old_raw, old_underlying, new_total) };
-                if !raw.is_null() {
-                    t.on_dealloc(layout.size() - new_size);
-                }
-                raw
-            });
-            if new_raw.is_null() {
-                return std::ptr::null_mut();
-            }
-            debug_assert_eq!(
-                unsafe { new_raw.add(prefix - HEADER_SIZE).cast::<usize>().read() },
-                tag
-            );
-            return unsafe { new_raw.add(prefix) };
-        }
-        let new_raw = unsafe { System.realloc(old_raw, old_underlying, new_total) };
-        if new_raw.is_null() {
-            return std::ptr::null_mut();
-        }
-        debug_assert_eq!(
-            unsafe { new_raw.add(prefix - HEADER_SIZE).cast::<usize>().read() },
-            tag
-        );
-        if tag == TAG_TRACKED {
-            self.record_realloc(layout.size(), new_size);
-        }
-        unsafe { new_raw.add(prefix) }
     }
 }
 
@@ -1082,14 +1100,15 @@ mod tests {
         let big_size = 1024 * 1024usize;
         let small_size = 4 * 1024usize;
 
-        // 1. Failed realloc (overflowing `new_size`) returns null and leaves original block +
-        //    all tracker counters completely unchanged.
+        // 1. Valid `GlobalAlloc::realloc` size (`isize::MAX` for align 1) whose private prefix
+        //    addition exceeds `isize::MAX` returns null and leaves original block + counters intact.
         let buf = PeakBuf::alloc(&alloc, 64 * 1024, 0xAB);
         let start = alloc.start_window();
         assert_eq!(start, 64 * 1024);
         let layout = Layout::from_size_align(buf.len, buf.align).unwrap();
-        // SAFETY: `buf.ptr` was allocated with `layout`; `usize::MAX` triggers checked_add overflow.
-        let null_ptr = unsafe { alloc.realloc(buf.ptr, layout, usize::MAX) };
+        // SAFETY: `buf.ptr` was allocated with `layout`; `isize::MAX as usize` is a valid size
+        // for `align == 1` under `GlobalAlloc::realloc`, while `prefix + new_size` overflows `isize::MAX`.
+        let null_ptr = unsafe { alloc.realloc(buf.ptr, layout, isize::MAX as usize) };
         assert!(null_ptr.is_null());
         let failed_stats = alloc.take_batch_and_reset();
         assert_eq!(failed_stats.end_bytes, start);
@@ -1097,33 +1116,80 @@ mod tests {
         assert_eq!(failed_stats.peak_bytes, start);
         assert_eq!(failed_stats.max_rise_bytes, 0);
         assert!(buf.as_slice().iter().all(|&b| b == 0xAB));
+
+        // 1b. Controllable null return from the tracked shrinking branch leaves block + counters intact.
+        let shrink_null_start = alloc.start_window();
+        // SAFETY: `buf.ptr` was allocated with `layout`; backend returns null without modifying block.
+        let shrink_null_ptr = unsafe {
+            alloc.realloc_with_backend(buf.ptr, layout, small_size, |_, _, _| std::ptr::null_mut())
+        };
+        assert!(shrink_null_ptr.is_null());
+        let shrink_null_stats = alloc.take_batch_and_reset();
+        assert_eq!(shrink_null_stats.end_bytes, shrink_null_start);
+        assert_eq!(shrink_null_stats.min_bytes, shrink_null_start);
+        assert_eq!(shrink_null_stats.peak_bytes, shrink_null_start);
+        assert_eq!(shrink_null_stats.max_rise_bytes, 0);
+        assert!(buf.as_slice().iter().all(|&b| b == 0xAB));
         drop(buf);
         assert_eq!(alloc.live_bytes(), 0);
 
-        // 2. Sequenced shrink -> concurrent alloc: once shrink releases the tail, another thread
-        //    allocating `big_size` immediately after MUST NEVER see `old_size + big_size` (2 MiB).
-        for _ in 0..32 {
+        // 2. Concurrent alloc arriving AFTER the backing shrink runs (while `realloc` is still
+        //    in-flight before returning) MUST block on the tracker lock and NEVER observe
+        //    `old_size + big_size` (2 MiB) against the pre-shrink live byte count.
+        for _ in 0..8 {
             let mut shrink_buf = PeakBuf::alloc(&alloc, big_size, 0x55);
             let s0 = alloc.start_window();
             assert_eq!(s0, big_size as isize);
 
-            let b_go = Arc::new(Barrier::new(2));
-            let b_after_shrink = Arc::new(Barrier::new(2));
-            let g1 = Arc::clone(&b_go);
-            let a1 = Arc::clone(&b_after_shrink);
+            let after_backing_shrink = Arc::new(AtomicBool::new(false));
+            let worker_attempting = Arc::new(AtomicBool::new(false));
+            let worker_allocated = Arc::new(AtomicBool::new(false));
+            let sig_shrunk = Arc::clone(&after_backing_shrink);
+            let sig_attempt = Arc::clone(&worker_attempting);
+            let sig_alloc_done = Arc::clone(&worker_allocated);
             let alloc_worker = Arc::clone(&alloc);
             let worker = std::thread::spawn(move || {
-                g1.wait();
-                a1.wait();
+                while !sig_shrunk.load(Ordering::Acquire) {
+                    std::hint::spin_loop();
+                }
+                sig_attempt.store(true, Ordering::Release);
                 let other = PeakBuf::alloc(&alloc_worker, big_size, 0x66);
+                sig_alloc_done.store(true, Ordering::Release);
                 black_box(other.as_slice());
                 drop(other);
             });
 
-            b_go.wait();
-            shrink_buf.realloc_to(small_size, 0x55);
-            b_after_shrink.wait();
+            let old_layout = Layout::from_size_align(shrink_buf.len, shrink_buf.align).unwrap();
+            let worker_finished_before_shrink_unlocked = Arc::new(AtomicBool::new(false));
+            let race_flag = Arc::clone(&worker_finished_before_shrink_unlocked);
+            let new_ptr = unsafe {
+                alloc.realloc_with_backend(
+                    shrink_buf.ptr,
+                    old_layout,
+                    small_size,
+                    |old_raw, old_underlying, new_total| {
+                        let raw = System.realloc(old_raw, old_underlying, new_total);
+                        after_backing_shrink.store(true, Ordering::Release);
+                        while !worker_attempting.load(Ordering::Acquire) {
+                            std::hint::spin_loop();
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        if worker_allocated.load(Ordering::Acquire) {
+                            race_flag.store(true, Ordering::Release);
+                        }
+                        raw
+                    },
+                )
+            };
+            assert!(!new_ptr.is_null());
+            shrink_buf.ptr = new_ptr;
+            shrink_buf.len = small_size;
+
             worker.join().unwrap();
+            assert!(
+                !worker_finished_before_shrink_unlocked.load(Ordering::Acquire),
+                "worker completed tracked allocation before shrinking realloc released its accounting lock"
+            );
             let stats = alloc.take_batch_and_reset();
             assert_eq!(
                 stats.peak_bytes,
@@ -1132,6 +1198,7 @@ mod tests {
             );
             assert_eq!(stats.min_bytes, small_size as isize);
             assert_eq!(stats.end_bytes, small_size as isize);
+            assert!(shrink_buf.as_slice().iter().all(|&b| b == 0x55));
             drop(shrink_buf);
             assert_eq!(alloc.live_bytes(), 0);
         }

@@ -88,6 +88,14 @@ use tokio::sync::Notify;
 #[global_allocator]
 static GLOBAL: PeakAlloc = PeakAlloc::new();
 
+/// Serializes full-campaign async tests (`verify_layers_batches_and_reserve` and
+/// `verify_revert_publications`) when invoked concurrently in the same process so they never
+/// interleave process-wide `GLOBAL` live-heap or `/proc/self/clear_refs` `VmHWM` windows.
+fn heap_campaign_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 const MIB: u64 = 1 << 20;
 const T: Duration = Duration::from_secs(120);
 
@@ -162,6 +170,10 @@ struct BatchRssStats {
     /// True iff `clear_refs` succeeded after `start_window`'s baseline read and every boundary
     /// up to this batch, so kernel `VmHWM` was folded continuously into `global_peak_rss_kib`.
     window_hwm_backed: bool,
+    /// True iff kernel `VmHWM` was folded into `global_peak_rss_kib` at least once during the
+    /// current window (even if a later `clear_refs` reset failed and degraded subsequent batches
+    /// to sampled-only).
+    window_hwm_contributed: bool,
     /// First `clear_refs` reset error observed during the current window, if any.
     reset_error: Option<String>,
 }
@@ -192,6 +204,7 @@ struct RssBatchState {
     max_rise_rss_kib: u64,
     batch_hwm_valid: bool,
     window_hwm_valid: bool,
+    window_hwm_contributed: bool,
     reset_error: Option<String>,
 }
 
@@ -209,6 +222,7 @@ impl RssBatchState {
             max_rise_rss_kib: 0,
             batch_hwm_valid: hwm_ok,
             window_hwm_valid: hwm_ok,
+            window_hwm_contributed: false,
             reset_error,
         }
     }
@@ -298,6 +312,7 @@ impl SharedRss {
             // observed later occurred strictly after `r` (`t_baseline < t_reset <= t_hwm`).
             let (r, _) = (g.read_rss_hwm)();
             g.state.global_peak_rss_kib = r;
+            g.state.window_hwm_contributed = false;
             g.state.reset_batch(r);
             match (g.reset_hwm)() {
                 Ok(()) => {
@@ -344,6 +359,7 @@ impl SharedRss {
             if batch_hwm_backed {
                 g.state.global_peak_rss_kib = g.state.global_peak_rss_kib.max(hwm_r);
                 g.state.peak_rss_kib = g.state.peak_rss_kib.max(hwm_r);
+                g.state.window_hwm_contributed = true;
                 // `batch_start_rss_kib` was read strictly before `clear_refs`, so `hwm_r` occurred
                 // strictly after `batch_start_rss_kib` and `hwm_r - batch_start_rss_kib` is a
                 // temporally ordered observed rise (still subject to `/proc` endpoint error).
@@ -358,6 +374,7 @@ impl SharedRss {
                 global_peak_rss_kib: g.state.global_peak_rss_kib,
                 batch_hwm_backed,
                 window_hwm_backed,
+                window_hwm_contributed: g.state.window_hwm_contributed,
                 reset_error: g.state.reset_error.clone(),
             };
             g.state.reset_batch(cur_r);
@@ -385,6 +402,7 @@ impl SharedRss {
             g.state.global_peak_rss_kib = g.state.global_peak_rss_kib.max(cur_r);
             if g.state.window_hwm_valid {
                 g.state.global_peak_rss_kib = g.state.global_peak_rss_kib.max(hwm_r);
+                g.state.window_hwm_contributed = true;
             }
             g.state.reset_batch(cur_r);
             if g.state.window_hwm_valid {
@@ -918,6 +936,7 @@ struct PubSnapshot {
 
 struct CaptureState {
     capturing: bool,
+    plan_observed: bool,
     target_object: String,
     attempt_id: Option<String>,
     stop_on_target_commit: bool,
@@ -926,6 +945,7 @@ struct CaptureState {
     final_peak_heap: Option<isize>,
     final_peak_rss_kib: Option<u64>,
     final_rss_window_hwm_backed: bool,
+    final_rss_window_hwm_contributed: bool,
     final_rss_reset_error: Option<String>,
     next_batch_start_heap: isize,
     next_batch_start_rss_kib: u64,
@@ -941,6 +961,7 @@ struct ObservedCapture {
     final_peak_heap: Option<isize>,
     final_peak_rss_kib: Option<u64>,
     final_rss_window_hwm_backed: bool,
+    final_rss_window_hwm_contributed: bool,
     final_rss_reset_error: Option<String>,
     last_plan: Option<(String, ObjectPlan)>,
     last_executed: Option<picket_edge::bundles::executed::Executed>,
@@ -1773,6 +1794,7 @@ impl WitnessObserver {
             rss,
             capture: Mutex::new(CaptureState {
                 capturing: false,
+                plan_observed: false,
                 target_object: String::new(),
                 attempt_id: None,
                 stop_on_target_commit: true,
@@ -1781,6 +1803,7 @@ impl WitnessObserver {
                 final_peak_heap: None,
                 final_peak_rss_kib: None,
                 final_rss_window_hwm_backed: false,
+                final_rss_window_hwm_contributed: false,
                 final_rss_reset_error: None,
                 next_batch_start_heap: 0,
                 next_batch_start_rss_kib: 0,
@@ -1795,6 +1818,7 @@ impl WitnessObserver {
     fn arm(&self, target_object: &str, stop_on_target_commit: bool, start_heap: isize, start_rss_kib: u64) {
         GLOBAL.without_tracking(|| {
             let mut g = self.capture.lock().unwrap();
+            g.plan_observed = false;
             g.target_object = target_object.to_owned();
             g.attempt_id = None;
             g.stop_on_target_commit = stop_on_target_commit;
@@ -1803,6 +1827,7 @@ impl WitnessObserver {
             g.final_peak_heap = None;
             g.final_peak_rss_kib = None;
             g.final_rss_window_hwm_backed = false;
+            g.final_rss_window_hwm_contributed = false;
             g.final_rss_reset_error = None;
             g.next_batch_start_heap = start_heap;
             g.next_batch_start_rss_kib = start_rss_kib;
@@ -1849,6 +1874,7 @@ impl WitnessObserver {
                 final_peak_heap: g.final_peak_heap,
                 final_peak_rss_kib: g.final_peak_rss_kib,
                 final_rss_window_hwm_backed: g.final_rss_window_hwm_backed,
+                final_rss_window_hwm_contributed: g.final_rss_window_hwm_contributed,
                 final_rss_reset_error: g.final_rss_reset_error.take(),
                 last_plan: g.last_plan.take(),
                 last_executed: g.last_executed.take(),
@@ -1889,6 +1915,7 @@ impl PublicationObserver for WitnessObserver {
             if g.attempt_id.is_none() {
                 g.attempt_id = attempt_id.map(str::to_owned);
             }
+            g.plan_observed = true;
             g.last_plan = Some((object_id.to_owned(), plan.clone()));
         });
         true
@@ -1908,6 +1935,13 @@ impl PublicationObserver for WitnessObserver {
             if !cap.capturing {
                 return;
             }
+            // Wait for `planned()` on the newly armed attempt before reading `executed` so a
+            // re-armed observer cannot bind to a retained `Executed` record from an earlier
+            // attempt for the same target object.
+            if !cap.plan_observed {
+                self.ignored_while_armed.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
             // Count ONLY publications of the armed target activation and its bound attempt_id:
             // background version refreshes and retries of a newer attempt_id are excluded.
             let Some((exec_attempt, ran_len)) = edge.bundles.executed_attempt_len(&cap.target_object)
@@ -1916,6 +1950,12 @@ impl PublicationObserver for WitnessObserver {
                 return;
             };
             if cap.attempt_id.is_some() && exec_attempt != cap.attempt_id {
+                if cap.last_ran_len == 0 {
+                    // A background refresh fired between `planned()` and `self.executed` swap,
+                    // observing a prior attempt's retained `Executed`; ignore and keep waiting.
+                    self.ignored_while_armed.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
                 cap.capturing = false;
                 self.active.store(false, Ordering::Release);
                 return;
@@ -1993,6 +2033,7 @@ impl PublicationObserver for WitnessObserver {
                 cap.final_peak_heap = Some(heap.global_peak_bytes);
                 cap.final_peak_rss_kib = Some(rss_snap.global_peak_rss_kib);
                 cap.final_rss_window_hwm_backed = rss_snap.window_hwm_backed;
+                cap.final_rss_window_hwm_contributed = rss_snap.window_hwm_contributed;
                 cap.final_rss_reset_error = rss_snap.reset_error.clone();
                 cap.final_observed = true;
                 cap.capturing = false;
@@ -2010,6 +2051,7 @@ impl PublicationObserver for WitnessObserver {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn verify_layers_batches_and_reserve() {
+    let _campaign_guard = heap_campaign_lock().lock().await;
     let dir = feeds_dir();
     let psl = PublicSuffixList::parse(&std::fs::read_to_string(psl_path()).unwrap());
 
@@ -2241,6 +2283,7 @@ async fn verify_layers_batches_and_reserve() {
         let final_peak_heap = obs_capture.final_peak_heap;
         let final_peak_rss = obs_capture.final_peak_rss_kib;
         let final_rss_window_hwm_backed = obs_capture.final_rss_window_hwm_backed;
+        let final_rss_window_hwm_contributed = obs_capture.final_rss_window_hwm_contributed;
         let final_rss_reset_error = obs_capture.final_rss_reset_error.clone();
         let captured = &obs_capture.snaps;
         let peak_heap = final_peak_heap
@@ -2424,7 +2467,11 @@ async fn verify_layers_batches_and_reserve() {
                 } else {
                     "proc_status_500us_sampled_observed"
                 },
-                "batch_rss_from_min_measurement_kind": "proc_status_500us_sampled_observed",
+                "batch_rss_from_min_measurement_kind": if obs.batch_rss_hwm_backed {
+                    "proc_status_vm_hwm_and_500us_observed"
+                } else {
+                    "proc_status_500us_sampled_observed"
+                },
                 "batch_rss_delta_from_boundary_bytes": rss_delta_from_boundary,
                 "batch_rss_delta_from_min_observed_bytes": rss_delta_from_min_obs,
                 "batch_rss_excess_vs_planned_delta_from_boundary_bytes": rss_excess_from_boundary,
@@ -2483,6 +2530,8 @@ async fn verify_layers_batches_and_reserve() {
             "rss_vm_hwm_reset_error": final_rss_reset_error,
             "activation_rss_measurement_kind": if final_rss_window_hwm_backed {
                 "proc_status_vm_hwm_and_500us_observed"
+            } else if final_rss_window_hwm_contributed {
+                "proc_status_partial_vm_hwm_and_500us_observed"
             } else {
                 "proc_status_500us_sampled_observed"
             },
@@ -2566,6 +2615,7 @@ async fn verify_layers_batches_and_reserve() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn verify_revert_publications() {
+    let _campaign_guard = heap_campaign_lock().lock().await;
     let dir = feeds_dir();
     let psl = PublicSuffixList::parse(&std::fs::read_to_string(psl_path()).unwrap());
 
@@ -3171,21 +3221,36 @@ fn regression_observer_filters_background_refreshes_and_uses_runtime_plan() {
             assert!(snap.batch_peak_rss_kib >= snap.batch_min_rss_kib);
         }
 
-        // Also test the `ran_len <= last_ran_len` filter branch (e.g., revert mode where
-        // `stop_on_target_commit == false` and `follow_locations` fires while `executed.object == o2`).
+        // Re-arming for the same target object over a retained `Executed` record BEFORE the next
+        // attempt calls `planned()` MUST ignore background refreshes instead of binding to the
+        // completed attempt's retained `Executed` record.
         observer.arm(&o2, false, GLOBAL.live_bytes(), proc_rss_kib());
-        // Seed `last_ran_len` equal to `executed.ran.len()` via one synthetic check: calling
-        // `follow_locations` twice while `executed.object == o2` with `ran.len() == N` must count
-        // at most once if unseeded; with `last_ran_len == N` (as after capturing all N batches), it
-        // counts 0 times.
+        running.edge.bundles.follow_locations(&running.edge).await;
+        assert_eq!(
+            observer.ignored_while_armed(),
+            1,
+            "re-armed observer must ignore background refresh before planned() over retained Executed"
+        );
+        assert_eq!(observer.captured_len(), 0);
+        assert_eq!(
+            observer.captured_attempt_id(),
+            None,
+            "re-armed observer must not bind attempt_id to a prior retained Executed before planned()"
+        );
+
+        // Also test the `ran_len <= last_ran_len` filter branch (e.g., revert mode where
+        // `stop_on_target_commit == false` and `follow_locations` fires after `planned()` while
+        // `executed.object == o2` with unchanged `executed.ran.len()`).
         {
             let mut g = observer.capture.lock().unwrap();
+            g.plan_observed = true;
+            g.attempt_id = executed.attempt_id.clone();
             g.last_ran_len = executed.ran.len();
         }
         running.edge.bundles.follow_locations(&running.edge).await;
         assert_eq!(
             observer.ignored_while_armed(),
-            1,
+            2,
             "post-batch follow_locations with unchanged executed.ran.len() must be ignored"
         );
         assert_eq!(observer.captured_len(), 0);
@@ -3370,6 +3435,7 @@ fn shared_rss_handles_clear_refs_reset_failures_and_distinguishes_bounds() {
     let b0 = rss.take_batch();
     assert!(b0.batch_hwm_backed, "batch 0 started after successful clear_refs");
     assert!(b0.window_hwm_backed, "window was HWM-backed through batch 0");
+    assert!(b0.window_hwm_contributed, "batch 0 folded VmHWM into global peak");
     assert_eq!(b0.reset_error, None);
     assert_eq!(b0.peak_rss_kib, 50_000);
     assert_eq!(b0.global_peak_rss_kib, 50_000);
@@ -3380,6 +3446,10 @@ fn shared_rss_handles_clear_refs_reset_failures_and_distinguishes_bounds() {
     let b1 = rss.take_batch();
     assert!(!b1.batch_hwm_backed, "batch 1 must not claim HWM backing after reset failure");
     assert!(!b1.window_hwm_backed, "window HWM backing must stay false after reset failure");
+    assert!(
+        b1.window_hwm_contributed,
+        "window still has partial VmHWM contribution from batch 0 after later reset failure"
+    );
     assert!(
         b1.reset_error
             .as_deref()
@@ -3419,6 +3489,7 @@ fn shared_rss_handles_clear_refs_reset_failures_and_distinguishes_bounds() {
     let second = rss2.take_batch();
     assert!(!second.batch_hwm_backed);
     assert!(!second.window_hwm_backed);
+    assert!(second.window_hwm_contributed);
     assert!(
         second
             .reset_error
@@ -3433,6 +3504,28 @@ fn shared_rss_handles_clear_refs_reset_failures_and_distinguishes_bounds() {
         second.global_peak_rss_kib, 34_000,
         "valid observer-gap VmHWM 34_000 before failed reset must still be preserved in global peak"
     );
+
+    // --- 3b. When `start_window()` itself fails `clear_refs`, VmHWM never contributes ---
+    let mut reads3 = VecDeque::from([
+        (10_000u64, 50_000u64), // with_io()
+        (10_000, 50_000),       // start_window() (clear_refs fails)
+        (14_000, 50_000),       // batch 0 take_batch() (sampled-only, must not fold 50_000)
+    ]);
+    let mut resets3: VecDeque<io::Result<()>> = VecDeque::from([
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, "init denied")),
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, "start denied")),
+    ]);
+    let rss3 = SharedRss::with_io(
+        Box::new(move || reads3.pop_front().expect("unexpected extra rss read")),
+        Box::new(move || resets3.pop_front().expect("unexpected extra clear_refs call")),
+    );
+    assert_eq!(rss3.start_window(), 10_000);
+    let sampled_only = rss3.take_batch();
+    assert!(!sampled_only.batch_hwm_backed);
+    assert!(!sampled_only.window_hwm_backed);
+    assert!(!sampled_only.window_hwm_contributed);
+    assert_eq!(sampled_only.peak_rss_kib, 14_000);
+    assert_eq!(sampled_only.global_peak_rss_kib, 14_000);
 
     // --- 4. Exact live-heap verdicts vs non-definitive sampled `/proc` RSS observations ---
     assert!(exact_live_heap_reserve_verdict(100, 100));
@@ -3629,6 +3722,7 @@ fn observer_callback_boundary_preserves_retained_64kib_batch_delta() {
     let start_r_a = rss_clean.start_window();
     let start_h_a = GLOBAL.start_window();
     obs_a.arm(&o2, false, start_h_a, start_r_a);
+    obs_a.capture.lock().unwrap().plan_observed = true;
     obs_a.published(&edge, &active);
 
     let retained_a = vec![0x5Au8; 64 * 1024];
@@ -3713,6 +3807,7 @@ fn observer_callback_boundary_preserves_retained_64kib_batch_delta() {
     let start_r_q = rss_heavy.start_window();
     let start_h_q = GLOBAL.start_window();
     obs_b.arm(&o2, false, start_h_q, start_r_q);
+    obs_b.capture.lock().unwrap().plan_observed = true;
 
     // Let live 500 us `/proc` sampler run concurrently during quiet batch 0.
     let q0_deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -3786,6 +3881,7 @@ fn observer_callback_boundary_preserves_retained_64kib_batch_delta() {
     let start_r_b = rss_heavy.start_window();
     let start_h_b = GLOBAL.start_window();
     obs_b.arm(&o2, false, start_h_b, start_r_b);
+    obs_b.capture.lock().unwrap().plan_observed = true;
 
     obs_b.published(&edge, &active);
     let retained_b = vec![0xA5u8; 64 * 1024];

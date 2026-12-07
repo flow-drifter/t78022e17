@@ -288,10 +288,10 @@ def item5(d):
            "parse % of activation sched CPU", "parse % of activation wall"], [
         [f"`{r['fixture']}`", r["update_kind"], r["rich_rules"], r["rich_json_bytes"],
          r["rich_charged_bytes"], f"{r['charged_to_json_ratio']:.2f}x",
-         opt_fmt(r["standalone_parse_sched_cpu_ms_median"], "{:.3f}"),
+         opt_fmt(r.get("standalone_parse_sched_cpu_ms_median"), "{:.3f}"),
          opt_fmt(r["standalone_parse_wall_ms_median"], "{:.3f}"),
-         opt_fmt(r["activation_sched_cpu_ms_median"], "{:.2f}"),
-         opt_fmt(r["parse_pct_of_activation_sched_cpu"], "{:.3f}"),
+         opt_fmt(r.get("activation_sched_cpu_ms_median"), "{:.2f}"),
+         opt_fmt(r.get("parse_pct_of_activation_sched_cpu"), "{:.3f}"),
          opt_fmt(r["parse_pct_of_activation_wall"], "{:.3f}")]
         for r in found
     ])

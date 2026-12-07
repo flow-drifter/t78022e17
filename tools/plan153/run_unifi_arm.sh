@@ -159,7 +159,10 @@ run_check_storage() {
       check_storage_args+=(--btrfs-fs-info "$PLAN153_BTRFS_FS_INFO")
     fi
   fi
-  python3 "$validator" check-storage "${check_storage_args[@]}"
+  (
+    cd "$work_dir"
+    python3 "$validator" check-storage "${check_storage_args[@]}"
+  )
 }
 storage_meta=$(run_check_storage)
 nvme_logical_bs=$(printf '%s\n' "$storage_meta" | awk -F= '$1=="storage_logical_block_size"{print $2; exit}')
@@ -259,11 +262,14 @@ fi
   lscpu 2>/dev/null | awk '{ sub(/^[[:space:]]+/, "") } /^(Architecture|Vendor ID|Model name|CPU\(s\)):[[:space:]]*[^[:space:]]/ { print }' || true
   free -m 2>/dev/null | awk '/^[[:space:]]*total[[:space:]]+used[[:space:]]+free[[:space:]]+shared[[:space:]]+(buff\/cache[[:space:]]+available|buffers[[:space:]]+cached)[[:space:]]*$/ || /^(Mem|Swap):[[:space:]]+[0-9]+([[:space:]]+[0-9]+)*[[:space:]]*$/ { print }' || true
 } > "$stage/machine.txt"
-python3 "$validator" machine "$stage/machine.txt" \
-  --schema current \
-  --runner unifi-arm64 \
-  --block-dev "$block_dev" \
-  --edge-sha256 "$EDGE_PROD_SHA256"
+(
+  cd "$stage"
+  python3 "$validator" machine "$stage/machine.txt" \
+    --schema current \
+    --runner unifi-arm64 \
+    --block-dev "$block_dev" \
+    --edge-sha256 "$EDGE_PROD_SHA256"
+)
 
 # Runs one libtest test by exact name and semantically validates that libtest actually ran and
 # passed that exact test (rejecting libtest's exit-0 `running 0 tests`) and produced its complete,
@@ -271,20 +277,26 @@ python3 "$validator" machine "$stage/machine.txt" \
 run_exact_test() {
   local bin=$1 test_name=$2 log_path=$3 artifact_kind=$4
   "$bin" "$test_name" --exact --nocapture --test-threads=1 | tee "$log_path"
-  python3 "$validator" artifact "$artifact_kind" "$log_path" \
-    --schema current \
-    --arch aarch64 \
-    --edge-sha256 "$EDGE_PROD_SHA256" \
-    --repeats "$PLAN153_REPEATS"
+  (
+    cd "$stage"
+    python3 "$validator" artifact "$artifact_kind" "$log_path" \
+      --schema current \
+      --arch aarch64 \
+      --edge-sha256 "$EDGE_PROD_SHA256" \
+      --repeats "$PLAN153_REPEATS"
+  )
 }
 
 verify_json_output() {
   local artifact_kind=$1 json_path=$2
   shift 2
-  python3 "$validator" artifact "$artifact_kind" "$json_path" \
-    --schema current \
-    --arch aarch64 \
-    "$@"
+  (
+    cd "$stage"
+    python3 "$validator" artifact "$artifact_kind" "$json_path" \
+      --schema current \
+      --arch aarch64 \
+      "$@"
+  )
 }
 
 echo "=== [ARM] Step 1: Item 3 Cold probe CPU & OS cold-cache NVMe reads ==="
@@ -350,15 +362,18 @@ if [[ $post_storage_meta != "$storage_meta" ]]; then
 fi
 
 # Final end-to-end strict publication gate check of the entire staged directory before publishing.
-python3 "$validator" stage "$stage" \
-  --schema current \
-  --runner unifi-arm64 \
-  --block-dev "$block_dev" \
-  --edge-sha256 "$EDGE_PROD_SHA256" \
-  --repeats "$PLAN153_REPEATS" \
-  --rounds 15 \
-  --inpage-rounds 15 \
-  --cold-rounds 8
+(
+  cd "$stage"
+  python3 "$validator" stage "$stage" \
+    --schema current \
+    --runner unifi-arm64 \
+    --block-dev "$block_dev" \
+    --edge-sha256 "$EDGE_PROD_SHA256" \
+    --repeats "$PLAN153_REPEATS" \
+    --rounds 15 \
+    --inpage-rounds 15 \
+    --cold-rounds 8
+)
 
 # Published whole, machine.txt last: summarise.py admits a run by it, so it never reads a run
 # whose files are still being written or that stopped part way.

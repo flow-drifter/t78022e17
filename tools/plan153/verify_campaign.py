@@ -272,6 +272,9 @@ BASE_STAGE_FILES = (
 )
 
 RSS_VERDICT_NOTE = "unbounded_proc_rss_endpoint_error_no_definitive_verdict"
+RSS_KIND_HWM_500US = "proc_status_vm_hwm_and_500us_observed"
+RSS_KIND_PARTIAL_HWM_500US = "proc_status_partial_vm_hwm_and_500us_observed"
+RSS_KIND_SAMPLED_500US = "proc_status_500us_sampled_observed"
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 
 
@@ -1792,7 +1795,7 @@ def _query_btrfs_fs_info_fd(fd, context):
             f"{context}: BTRFS_IOC_FS_INFO ioctl failed ({_sanitize_os_error(exc)}); "
             "target path is not a live Btrfs filesystem"
         ) from exc
-    (num_devices,) = struct.unpack_from("<Q", buf, 8)
+    (num_devices,) = struct.unpack_from("=Q", buf, 8)
     raw_fsid = bytes(buf[16:32])
     if num_devices < 1 or raw_fsid == b"\x00" * 16:
         raise ValidationError(f"{context}: invalid BTRFS_IOC_FS_INFO kernel response")
@@ -4034,8 +4037,9 @@ def validate_arm_cold_probe(
     _check_machine_arch(data, expected_arch, ctx, key="machine_after")
     if schema == "current":
         _require_str(data, "cpu_clock", ctx, exact="CLOCK_THREAD_CPUTIME_ID")
-        _require_int(data, "read_ahead_kib", ctx, min_val=0)
-        _require_int(data, "min_page_spacing", ctx, min_val=1)
+        read_ahead_kib = _require_int(data, "read_ahead_kib", ctx, min_val=0)
+        expected_spacing = max(8, read_ahead_kib // 4 + 1)
+        _require_int(data, "min_page_spacing", ctx, exact=expected_spacing)
 
     layouts = _require_list(data, "layouts", ctx)
     names = [
@@ -4301,6 +4305,25 @@ def _validate_heap_batch_live_heap(
     return b_end_h, b_peak_h, h_exc_m, h_cov_m
 
 
+def _validate_heap_batch_rss_kinds(b, b_hwm, bctx):
+    _require_str(
+        b,
+        "batch_rss_from_boundary_measurement_kind",
+        bctx,
+        exact=RSS_KIND_HWM_500US if b_hwm else RSS_KIND_SAMPLED_500US,
+    )
+    from_min_kind = _require_str(b, "batch_rss_from_min_measurement_kind", bctx)
+    allowed_from_min = (
+        (RSS_KIND_HWM_500US, RSS_KIND_SAMPLED_500US) if b_hwm else (RSS_KIND_SAMPLED_500US,)
+    )
+    if from_min_kind not in allowed_from_min:
+        raise ValidationError(
+            f"{bctx}: batch_rss_from_min_measurement_kind must be one of "
+            f"{allowed_from_min!r}, got {from_min_kind!r}"
+        )
+    return from_min_kind
+
+
 def _validate_heap_batch_rss(bi, b, start_rss, p_delta, batch_reserve, bctx):
     b_start_r = _require_int(b, "boundary_start_rss_kib", bctx, min_val=1)
     b_min_r = _require_int(b, "batch_min_rss_sampled_kib", bctx, min_val=1)
@@ -4319,22 +4342,7 @@ def _validate_heap_batch_rss(bi, b, start_rss, p_delta, batch_reserve, bctx):
             f"{bctx}: RSS end ordering violated (min={b_min_r}, end={b_end_r}, peak={b_peak_r})"
         )
     b_hwm = _require_bool(b, "batch_rss_vm_hwm_backed", bctx)
-    _require_str(
-        b,
-        "batch_rss_from_boundary_measurement_kind",
-        bctx,
-        exact=(
-            "proc_status_vm_hwm_and_500us_observed"
-            if b_hwm
-            else "proc_status_500us_sampled_observed"
-        ),
-    )
-    _require_str(
-        b,
-        "batch_rss_from_min_measurement_kind",
-        bctx,
-        exact="proc_status_500us_sampled_observed",
-    )
+    from_min_kind = _validate_heap_batch_rss_kinds(b, b_hwm, bctx)
     r_delta_b = _require_int(
         b, "batch_rss_delta_from_boundary_bytes", bctx, exact=max(0, b_peak_r - b_start_r) * 1024
     )
@@ -4343,7 +4351,12 @@ def _validate_heap_batch_rss(bi, b, start_rss, p_delta, batch_reserve, bctx):
         raise ValidationError(
             f"{bctx}: batch_rss_delta_from_min_observed_bytes ({r_delta_m}) must be a multiple of 1024"
         )
-    min_causal_r_rise = max(0, b_peak_r - b_start_r, b_end_r - b_min_r) * 1024
+    if b_hwm and from_min_kind == RSS_KIND_SAMPLED_500US:
+        # `batch_peak_rss_kib` includes kernel VmHWM while `r_delta_m` is declared sampled-only,
+        # so an unsampled HWM spike cannot lower-bound `r_delta_m`.
+        min_causal_r_rise = max(0, b_end_r - b_min_r) * 1024
+    else:
+        min_causal_r_rise = max(0, b_peak_r - b_start_r, b_end_r - b_min_r) * 1024
     max_r_rise = (b_peak_r - b_min_r) * 1024
     if r_delta_m < min_causal_r_rise or r_delta_m > max_r_rise:
         raise ValidationError(
@@ -4470,11 +4483,12 @@ def _validate_heap_hwm_consistency(c, recomp_all_hwm, cctx):
                 f"{cctx}: rss_vm_hwm_window_backed=False requires non-empty rss_vm_hwm_reset_error"
             )
         _check_hwm_failure_monotonic(recomp_all_hwm, cctx)
-    expected_kind = (
-        "proc_status_vm_hwm_and_500us_observed"
-        if hwm_backed
-        else "proc_status_500us_sampled_observed"
-    )
+    if hwm_backed:
+        expected_kind = RSS_KIND_HWM_500US
+    elif any(recomp_all_hwm):
+        expected_kind = RSS_KIND_PARTIAL_HWM_500US
+    else:
+        expected_kind = RSS_KIND_SAMPLED_500US
     _require_str(c, "activation_rss_measurement_kind", cctx, exact=expected_kind)
     _require_str(c, "activation_rss_verdict_note", cctx, exact=RSS_VERDICT_NOTE)
 

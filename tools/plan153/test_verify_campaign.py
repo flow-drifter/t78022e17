@@ -28,7 +28,9 @@ Tests:
 """
 
 import contextlib
+import errno
 import fcntl
+import functools
 import hashlib
 import io
 import json
@@ -43,6 +45,7 @@ import tempfile
 import unittest
 from functools import partial
 from pathlib import Path
+from unittest import mock
 
 import summarise
 import verify_campaign as vc
@@ -58,6 +61,79 @@ DEFAULT_SYNTH_SHA = "1" * 64
 
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@functools.lru_cache(maxsize=1)
+def _chmod_000_enforces_eacces() -> bool:
+    """Return True iff chmod(0o000) raises PermissionError for this process (False as root with CAP_DAC_OVERRIDE)."""
+    with tempfile.TemporaryDirectory(prefix="plan153_perm_probe_") as td:
+        probe_dir = Path(td) / "d"
+        probe_dir.mkdir()
+        probe_file = Path(td) / "f"
+        probe_file.write_bytes(b"x")
+        os.chmod(probe_dir, 0o000)
+        os.chmod(probe_file, 0o000)
+        try:
+            dir_denied = False
+            try:
+                os.listdir(probe_dir)
+            except PermissionError:
+                dir_denied = True
+            file_denied = False
+            try:
+                probe_file.read_bytes()
+            except PermissionError:
+                file_denied = True
+            return dir_denied and file_denied
+        finally:
+            os.chmod(probe_dir, 0o755)
+            os.chmod(probe_file, 0o644)
+
+
+@contextlib.contextmanager
+def _deny_access_path(path: Path):
+    """Force EACCES when reading/listing `path` in-process, even when running as root."""
+    if _chmod_000_enforces_eacces():
+        orig_mode = stat.S_IMODE(path.stat().st_mode)
+        os.chmod(path, 0o000)
+        try:
+            yield
+        finally:
+            os.chmod(path, orig_mode)
+        return
+
+    target = path.resolve()
+    orig_iterdir = Path.iterdir
+    orig_read_bytes = Path.read_bytes
+    orig_os_open = os.open
+
+    def _matches(p) -> bool:
+        try:
+            return Path(p).resolve() == target
+        except OSError:
+            return False
+
+    def _patched_iterdir(self):
+        if _matches(self):
+            raise PermissionError(errno.EACCES, "Permission denied", str(self))
+        return orig_iterdir(self)
+
+    def _patched_read_bytes(self):
+        if _matches(self):
+            raise PermissionError(errno.EACCES, "Permission denied", str(self))
+        return orig_read_bytes(self)
+
+    def _patched_os_open(p, flags, *args, **kwargs):
+        if _matches(p):
+            raise PermissionError(errno.EACCES, "Permission denied", str(p))
+        return orig_os_open(p, flags, *args, **kwargs)
+
+    with (
+        mock.patch.object(Path, "iterdir", _patched_iterdir),
+        mock.patch.object(Path, "read_bytes", _patched_read_bytes),
+        mock.patch.object(os, "open", _patched_os_open),
+    ):
+        yield
 
 
 def _snapshot_tree_hashes(root: Path) -> dict[str, str]:
@@ -314,7 +390,7 @@ def _make_synth_heap_case(
                 "pub_end_rss_kib": b_end_r,
                 "batch_rss_vm_hwm_backed": True,
                 "batch_rss_from_boundary_measurement_kind": "proc_status_vm_hwm_and_500us_observed",
-                "batch_rss_from_min_measurement_kind": "proc_status_500us_sampled_observed",
+                "batch_rss_from_min_measurement_kind": "proc_status_vm_hwm_and_500us_observed",
                 "batch_rss_delta_from_boundary_bytes": r_delta_b,
                 "batch_rss_delta_from_min_observed_bytes": r_delta_m,
                 "batch_rss_excess_vs_planned_delta_from_boundary_bytes": r_exc_b,
@@ -807,7 +883,7 @@ def _build_current_fixture(
                     "machine_after": base_machine,
                     "cpu_clock": "CLOCK_THREAD_CPUTIME_ID",
                     "read_ahead_kib": 128,
-                    "min_page_spacing": 64,
+                    "min_page_spacing": 33,
                     "layouts": layouts,
                 },
                 indent=2,
@@ -2027,6 +2103,9 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                 c["per_batch_observations"][0]["batch_rss_from_boundary_measurement_kind"] = (
                     "proc_status_500us_sampled_observed"
                 )
+                c["per_batch_observations"][0]["batch_rss_from_min_measurement_kind"] = (
+                    "proc_status_500us_sampled_observed"
+                )
 
             _run_mut("hwm_non_mono", _hwm_non_mono, "after earlier HWM reset failure")
 
@@ -2412,20 +2491,19 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
             for dev_target, mount_src in (("nvme0n1", "/dev/nvme0n1p1"), ("dm-0", "/dev/dm-0")):
                 slaves_dir = sb_perm / dev_target / "slaves"
                 slaves_dir.mkdir(exist_ok=True)
-                os.chmod(slaves_dir, 0o000)
-                try:
-                    with self.subTest(unreadable_slaves=dev_target):
-                        with self.assertRaisesRegex(vc.ValidationError, "cannot list /sys/block/.*/slaves") as cm:
-                            vc.resolve_storage_lineage(
-                                mount_src,
-                                "ext4",
-                                "nvme0n1",
-                                sys_block_dir=str(sb_perm),
-                                dev_root=str(dr_perm),
-                                mount_options="rw,relatime",
-                                allow_fixture_roots=True,
-                            )
-                        self.assertNotIn(str(root), str(cm.exception))
+                with self.subTest(unreadable_slaves=dev_target), _deny_access_path(slaves_dir):
+                    with self.assertRaisesRegex(vc.ValidationError, "cannot list /sys/block/.*/slaves") as cm:
+                        vc.resolve_storage_lineage(
+                            mount_src,
+                            "ext4",
+                            "nvme0n1",
+                            sys_block_dir=str(sb_perm),
+                            dev_root=str(dr_perm),
+                            mount_options="rw,relatime",
+                            allow_fixture_roots=True,
+                        )
+                    self.assertNotIn(str(root), str(cm.exception))
+                    if _chmod_000_enforces_eacces():
                         cli_perm = subprocess.run(
                             [
                                 sys.executable,
@@ -2450,8 +2528,6 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                         self.assertIn("cannot list /sys/block/", cli_perm.stderr)
                         self.assertNotIn("Traceback", cli_perm.stderr)
                         self.assertNotIn(str(root), cli_perm.stderr)
-                finally:
-                    os.chmod(slaves_dir, 0o755)
 
             # 2b) Non-UTF-8 bytes in sysfs text files (`model`, `stat`, `logical_block_size`,
             #     PCI `class`, and Btrfs `devinfo/1/missing`) -> redacted `not valid UTF-8` error
@@ -2970,17 +3046,17 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                 root / "ext4_unreadable_sb",
                 nodes=("nvme0n1", "nvme0n1p1"),
                 symlinks={"disk/by-uuid/FAKE-UNREAD-EXT4-MARKER": "../../nvme0n1p1"},
-                unreadable_nodes=("nvme0n1p1",),
             )
-            with self.assertRaisesRegex(vc.ValidationError, "cannot read ext4 superblock") as cm:
-                resolve(
-                    "/dev/disk/by-uuid/FAKE-UNREAD-EXT4-MARKER",
-                    "ext4",
-                    "nvme0n1",
-                    sys_block_dir=str(sys_block),
-                    dev_root=str(dr_unreadable),
-                )
-            self.assertNotIn("FAKE-", str(cm.exception))
+            with _deny_access_path(dr_unreadable / "nvme0n1p1"):
+                with self.assertRaisesRegex(vc.ValidationError, "cannot read ext4 superblock") as cm:
+                    resolve(
+                        "/dev/disk/by-uuid/FAKE-UNREAD-EXT4-MARKER",
+                        "ext4",
+                        "nvme0n1",
+                        sys_block_dir=str(sys_block),
+                        dev_root=str(dr_unreadable),
+                    )
+                self.assertNotIn("FAKE-", str(cm.exception))
 
             # Explicit ext4 `journal_path=` and `journal_dev=` mount options -> REFUSED without leaking value!
             for bad_opt in (
@@ -3231,19 +3307,19 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                     btrfs_unr = _make_mock_sys_fs_btrfs(
                         root / f"btrfs_unr_{rel_bad.replace('/', '_')}",
                         {"FAKE-BTRFS-FSID-UNREAD": ("nvme0n1p1",)},
-                        unreadable_rel_paths=(rel_bad,),
                     )
-                    with self.assertRaisesRegex(vc.ValidationError, err_re) as cm:
-                        resolve(
-                            "/dev/disk/by-uuid/FAKE-UUID-MARKER-2222",
-                            "btrfs",
-                            "nvme0n1",
-                            sys_block_dir=str(sys_block),
-                            dev_root=str(dev_root),
-                            sys_fs_btrfs_dir=str(btrfs_unr),
-                            fs_uuid="FAKE-BTRFS-FSID-UNREAD",
-                        )
-                    self.assertNotIn("FAKE-", str(cm.exception))
+                    with _deny_access_path(btrfs_unr / rel_bad):
+                        with self.assertRaisesRegex(vc.ValidationError, err_re) as cm:
+                            resolve(
+                                "/dev/disk/by-uuid/FAKE-UUID-MARKER-2222",
+                                "btrfs",
+                                "nvme0n1",
+                                sys_block_dir=str(sys_block),
+                                dev_root=str(dev_root),
+                                sys_fs_btrfs_dir=str(btrfs_unr),
+                                fs_uuid="FAKE-BTRFS-FSID-UNREAD",
+                            )
+                        self.assertNotIn("FAKE-", str(cm.exception))
 
             # Unsupported / unprovable filesystems (`f2fs`, `xfs`, `zfs`, `bcachefs`) -> conservatively REFUSED!
             for bad_fs in ("f2fs", "xfs", "zfs", "bcachefs"):
@@ -5764,6 +5840,10 @@ fi
             ),
         ]
         for label, kwargs, cli_bdev, expected_err in cases:
+            if not _chmod_000_enforces_eacces() and (
+                kwargs.get("unreadable_dev_nodes") or kwargs.get("btrfs_unreadable_rel_paths")
+            ):
+                continue
             with self.subTest(case=label), _temp_root() as root:
                 work, env, _ = self._stage_unifi_stubs(root, **kwargs)
                 out = root / f"out_{label}"
@@ -5784,28 +5864,29 @@ fi
         # Unreadable `/sys/block/<dev>/slaves`, non-UTF-8 sysfs text, mixed system root under
         # fixture mode, and malformed build-host digest end-to-end through `run_unifi_arm.sh`:
         # must fail cleanly with zero traceback, zero private path/digest leak, and no machine.txt.
-        with self.subTest(case="unreadable_slaves_end_to_end_runner"), _temp_root() as root:
-            work, env, _ = self._stage_unifi_stubs(root)
-            slaves_dir = Path(env["PLAN153_SYS_BLOCK_DIR"]) / "nvme0n1" / "slaves"
-            slaves_dir.mkdir(exist_ok=True)
-            os.chmod(slaves_dir, 0o000)
-            try:
-                out = root / "out_unreadable_slaves"
-                res = subprocess.run(
-                    ["bash", str(PLAN153_DIR / "run_unifi_arm.sh"), str(work), str(out), "nvme0n1"],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertNotEqual(res.returncode, 0)
-                self.assertIn("cannot list /sys/block/nvme0n1/slaves", res.stderr)
-                for surface_name, text in (("stdout", res.stdout), ("stderr", res.stderr)):
-                    self.assertNotIn("Traceback", text, f"traceback leaked to {surface_name}")
-                    self.assertNotIn(str(root), text, f"private path leaked to {surface_name}")
-                    self.assertNotIn("FAKE-", text, f"fake marker leaked to {surface_name}")
-                self.assertFalse((out / "machine.txt").exists())
-            finally:
-                os.chmod(slaves_dir, 0o755)
+        if _chmod_000_enforces_eacces():
+            with self.subTest(case="unreadable_slaves_end_to_end_runner"), _temp_root() as root:
+                work, env, _ = self._stage_unifi_stubs(root)
+                slaves_dir = Path(env["PLAN153_SYS_BLOCK_DIR"]) / "nvme0n1" / "slaves"
+                slaves_dir.mkdir(exist_ok=True)
+                os.chmod(slaves_dir, 0o000)
+                try:
+                    out = root / "out_unreadable_slaves"
+                    res = subprocess.run(
+                        ["bash", str(PLAN153_DIR / "run_unifi_arm.sh"), str(work), str(out), "nvme0n1"],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertIn("cannot list /sys/block/nvme0n1/slaves", res.stderr)
+                    for surface_name, text in (("stdout", res.stdout), ("stderr", res.stderr)):
+                        self.assertNotIn("Traceback", text, f"traceback leaked to {surface_name}")
+                        self.assertNotIn(str(root), text, f"private path leaked to {surface_name}")
+                        self.assertNotIn("FAKE-", text, f"fake marker leaked to {surface_name}")
+                    self.assertFalse((out / "machine.txt").exists())
+                finally:
+                    os.chmod(slaves_dir, 0o755)
 
         with self.subTest(case="non_utf8_sysfs_model_end_to_end_runner"), _temp_root() as root:
             work, env, _ = self._stage_unifi_stubs(root)
@@ -6209,6 +6290,182 @@ fi
             )
             self.assertTrue((out_good_pin / "machine.txt").is_file())
             self.assertTrue((out_good_pin / "offline_fixture_mode.marker").is_file())
+
+    def test_rss_hwm_partial_and_sampled_bounds_arm_spacing_and_legacy_cpu_summary(self):
+        with _temp_root() as root:
+            stage = _build_current_fixture(root / "arm", runner="hosted-arm64", readonly=False)
+
+            # 1. Sampled-only `batch_rss_delta_from_min_observed_bytes == 0` under an HWM-backed
+            #    batch (`start=min=end=1000`, `peak=1200`) MUST PASS when declared sampled-only,
+            #    and FAIL causal bounds when declared HWM+500us.
+            orig_heap = (stage / "heap_verify.log").read_text()
+            heap_obj = vc._extract_single_summary(
+                orig_heap, "verify_layers_batches_and_reserve", "HEAP_VERIFY_SUMMARY", "heap_verify", "t"
+            )
+
+            def _write_heap(tag: str, mut_fn) -> Path:
+                clone = json.loads(json.dumps(heap_obj))
+                mut_fn(clone)
+                p = root / f"heap_{tag}.log"
+                p.write_text(
+                    _libtest_wrap(
+                        "verify_layers_batches_and_reserve",
+                        ["HEAP_VERIFY_SUMMARY " + json.dumps(clone)],
+                    )
+                )
+                return p
+
+            def _make_unsampled_hwm_spike(obj, from_min_kind: str):
+                c = obj["cases"][0]
+                b0 = c["per_batch_observations"][0]
+                c["start_rss_kib"] = 1000
+                b0["boundary_start_rss_kib"] = 1000
+                b0["batch_min_rss_sampled_kib"] = 1000
+                b0["pub_end_rss_kib"] = 1000
+                b0["batch_peak_rss_kib"] = 1200
+                b0["batch_rss_vm_hwm_backed"] = True
+                b0["batch_rss_from_boundary_measurement_kind"] = vc.RSS_KIND_HWM_500US
+                b0["batch_rss_from_min_measurement_kind"] = from_min_kind
+                b0["batch_rss_delta_from_boundary_bytes"] = 200 * 1024
+                b0["batch_rss_delta_from_min_observed_bytes"] = 0
+                p_delta = b0["planned_batch_delta"]
+                res = c["plan_reserve_bytes"]
+                b0["batch_rss_excess_vs_planned_delta_from_boundary_bytes"] = 200 * 1024 - p_delta
+                b0["batch_rss_excess_vs_planned_delta_from_min_observed_bytes"] = 0 - p_delta
+                b0["batch_rss_from_boundary_observed_relation_to_reserve"] = vc._expected_rss_relation(
+                    b0["batch_rss_excess_vs_planned_delta_from_boundary_bytes"], res
+                )
+                b0["batch_rss_from_min_observed_relation_to_reserve"] = vc._expected_rss_relation(
+                    b0["batch_rss_excess_vs_planned_delta_from_min_observed_bytes"], res
+                )
+                # Recompute case-level RSS aggregates cleanly
+                all_r_b = [
+                    x["batch_rss_excess_vs_planned_delta_from_boundary_bytes"]
+                    for x in c["per_batch_observations"]
+                ]
+                all_r_m = [
+                    x["batch_rss_excess_vs_planned_delta_from_min_observed_bytes"]
+                    for x in c["per_batch_observations"]
+                ]
+                c["max_all_batch_rss_excess_from_boundary_bytes"] = max(all_r_b)
+                c["max_all_batch_rss_excess_from_min_observed_bytes"] = max(all_r_m)
+                if c["has_multi_step_joining_batch"]:
+                    jb = [x for x in c["per_batch_observations"] if x["is_joining_batch"]]
+                    mj_b = max(x["batch_rss_excess_vs_planned_delta_from_boundary_bytes"] for x in jb)
+                    mj_m = max(x["batch_rss_excess_vs_planned_delta_from_min_observed_bytes"] for x in jb)
+                    c["max_joining_batch_rss_excess_from_boundary_bytes"] = mj_b
+                    c["max_joining_batch_rss_excess_from_min_observed_bytes"] = mj_m
+                    c["joining_batch_rss_from_boundary_observed_relation_to_reserve"] = (
+                        vc._expected_rss_relation(mj_b, res)
+                    )
+                    c["joining_batch_rss_from_min_observed_relation_to_reserve"] = (
+                        vc._expected_rss_relation(mj_m, res)
+                    )
+                c["delta_rss_bytes"] = (c["peak_rss_kib"] - c["start_rss_kib"]) * 1024
+                c["excess_rss_vs_activation_plan_peak_bytes"] = (
+                    c["delta_rss_bytes"] - c["plan_peak_above_activation_start_bytes"]
+                )
+                c["activation_rss_observed_relation_to_reserve"] = vc._expected_rss_relation(
+                    c["excess_rss_vs_activation_plan_peak_bytes"], res
+                )
+
+            p_sampled_ok = _write_heap(
+                "hwm_spike_sampled_ok",
+                lambda o: _make_unsampled_hwm_spike(o, vc.RSS_KIND_SAMPLED_500US),
+            )
+            vc.validate_heap_verify(p_sampled_ok, schema="current", expected_arch="aarch64")
+
+            p_hwm_fail = _write_heap(
+                "hwm_spike_hwm_fail",
+                lambda o: _make_unsampled_hwm_spike(o, vc.RSS_KIND_HWM_500US),
+            )
+            with self.assertRaisesRegex(vc.ValidationError, "outside causal bounds"):
+                vc.validate_heap_verify(p_hwm_fail, schema="current", expected_arch="aarch64")
+
+            # 2. Partial vs all-sampled activation RSS measurement kind labels.
+            def _make_partial_hwm(obj, act_kind: str, first_batch_hwm: bool):
+                c = obj["cases"][0]
+                c["rss_vm_hwm_window_backed"] = False
+                c["rss_vm_hwm_reset_error"] = "EPERM"
+                c["activation_rss_measurement_kind"] = act_kind
+                for bi, b in enumerate(c["per_batch_observations"]):
+                    hwm = first_batch_hwm and bi == 0
+                    kind = vc.RSS_KIND_HWM_500US if hwm else vc.RSS_KIND_SAMPLED_500US
+                    b["batch_rss_vm_hwm_backed"] = hwm
+                    b["batch_rss_from_boundary_measurement_kind"] = kind
+                    b["batch_rss_from_min_measurement_kind"] = kind
+                if c["has_multi_step_joining_batch"]:
+                    c["joining_batches_all_rss_hwm_backed"] = all(
+                        b["batch_rss_vm_hwm_backed"]
+                        for b in c["per_batch_observations"]
+                        if b["is_joining_batch"]
+                    )
+
+            vc.validate_heap_verify(
+                _write_heap("partial_ok", lambda o: _make_partial_hwm(o, vc.RSS_KIND_PARTIAL_HWM_500US, True)),
+                schema="current",
+                expected_arch="aarch64",
+            )
+            with self.assertRaisesRegex(vc.ValidationError, "activation_rss_measurement_kind"):
+                vc.validate_heap_verify(
+                    _write_heap("partial_wrong", lambda o: _make_partial_hwm(o, vc.RSS_KIND_SAMPLED_500US, True)),
+                    schema="current",
+                    expected_arch="aarch64",
+                )
+            vc.validate_heap_verify(
+                _write_heap("sampled_ok", lambda o: _make_partial_hwm(o, vc.RSS_KIND_SAMPLED_500US, False)),
+                schema="current",
+                expected_arch="aarch64",
+            )
+            with self.assertRaisesRegex(vc.ValidationError, "activation_rss_measurement_kind"):
+                vc.validate_heap_verify(
+                    _write_heap("sampled_wrong", lambda o: _make_partial_hwm(o, vc.RSS_KIND_PARTIAL_HWM_500US, False)),
+                    schema="current",
+                    expected_arch="aarch64",
+                )
+
+            # 3. `arm_cold_probe.json` min_page_spacing == max(8, read_ahead_kib // 4 + 1).
+            arm_obj = json.loads((stage / "arm_cold_probe.json").read_text())
+            for ra, spacing, should_pass in (
+                (128, 33, True),
+                (128, 1, False),
+                (0, 8, True),
+                (0, 7, False),
+            ):
+                probe = json.loads(json.dumps(arm_obj))
+                probe["read_ahead_kib"] = ra
+                probe["min_page_spacing"] = spacing
+                pp = root / f"arm_probe_{ra}_{spacing}.json"
+                pp.write_text(json.dumps(probe))
+                if should_pass:
+                    vc.validate_arm_cold_probe(pp, schema="current", expected_arch="aarch64")
+                else:
+                    with self.assertRaisesRegex(vc.ValidationError, "min_page_spacing"):
+                        vc.validate_arm_cold_probe(pp, schema="current", expected_arch="aarch64")
+
+            # 4. Legacy `rich_activation_cpu.log` with empty `activation_sched_cpu_ms_samples: []`
+            #    and omitted sched medians passes `legacy-archive` AND renders `-` in `summarise.item5`.
+            legacy_dir = root / "legacy_cpu_stage"
+            shutil.copytree(ARCHIVED_X86, legacy_dir)
+            rcpu_path = legacy_dir / "rich_activation_cpu.log"
+            rcpu_obj = vc._extract_single_summary(
+                rcpu_path.read_text(),
+                "rich_activation_cpu",
+                "RICH_ACTIVATION_SUMMARY",
+                "rich_activation_cpu",
+                "legacy",
+            )
+            for row in rcpu_obj["results"]:
+                row["activation_sched_cpu_ms_samples"] = []
+                row.pop("standalone_parse_sched_cpu_ms_median", None)
+                row.pop("activation_sched_cpu_ms_median", None)
+                row.pop("parse_pct_of_activation_sched_cpu", None)
+            rcpu_path.write_text(
+                _libtest_wrap("rich_activation_cpu", ["RICH_ACTIVATION_SUMMARY " + json.dumps(rcpu_obj)])
+            )
+            vc.validate_rich_activation_cpu(rcpu_path, schema="legacy-archive")
+            rendered = summarise.item5(legacy_dir)
+            self.assertIn("| - | - | - |", rendered)
 
 
 if __name__ == "__main__":

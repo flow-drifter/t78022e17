@@ -505,9 +505,14 @@ predate these fixes):
   renders missing fields as `-`.
 - **Fixed directory, page-file names, and `arm-cold-probe` BDI read-ahead lookup.**
   `bundle_measure.rs` (`compaction-ssd` and `arm-cold-probe`) creates an exclusively owned `0700`
-  per-run scratch subdirectory (`RunScratchDir`, removed on drop) inside the directory it is given,
-  never deleting or overwriting pre-existing sibling files when run standalone;
-  `edge_live_measure.rs` similarly uses exclusive `TempDir` subdirectories under `PLAN153_SSD_DIR`.
+  per-run scratch subdirectory (`RunScratchDir`, anchored to opened parent/child directory file
+  descriptors and cleaned up via `openat`/`unlinkat` on drop, leaving any swapped replacement
+  directory untouched with a warning if identity verification fails) inside the directory it is
+  given, never deleting or overwriting pre-existing sibling files when run standalone; it also
+  verifies every layout directory (`arm-cold-probe`) and compaction scratch/target subdirectory
+  (`compaction-ssd`) against the opened scratch root's device and mount ID before writes and
+  before publishing results. `edge_live_measure.rs` similarly uses exclusive `TempDir`
+  subdirectories under `PLAN153_SSD_DIR`.
   `arm-cold-probe` resolves kernel BDI `read_ahead_kb` by opening the probe scratch directory
   once (`O_RDONLY | O_DIRECTORY | O_CLOEXEC`) and resolving its `st_dev` (`fstat`), live kernel
   path (`/proc/self/fd/<fd>`), live mount ID (`/proc/self/fdinfo/<fd>` `mnt_id`), and (for Btrfs)
@@ -611,7 +616,11 @@ predate these fixes):
   `dm`/`md`/Btrfs arrays, mismatched direct sources such as `/dev/sda1` claimed as an NVMe
   partition, and `tmpfs`), and sector-aligned positive `block_dev_host_write_bytes` counters
   (`% 512 == 0` and `% storage_logical_block_size == 0`) on every active write window of
-  `compaction_ssd_x86.json` for `unifi-arm64`.
+  `compaction_ssd_x86.json` for `unifi-arm64`. Storage-lineage verification is bounded to
+  preflight and post-run `check-storage` checks plus before/after per-subcommand mount-identity
+  verification in `bundle_measure.rs`, and `/sys/block/<block_dev>/stat` counts whole-disk writes
+  (including any unrelated host traffic); operators running the UniFi hardware campaign must keep
+  mount topology and unrelated host disk activity stable throughout the measurement window.
 
 The harness changes #118 and #119 need (block-device physical writes under production shard caps
 and 60+ days of history; unpadded configs and cold-store reverts) remain separate work for those
