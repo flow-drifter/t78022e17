@@ -165,12 +165,6 @@ impl Proxy {
     }
 }
 
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
 /// A destination as the client sent it, connected to: an address as is, a name at loopback.
 fn target(host: &str, port: u16) -> SocketAddr {
     match host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
