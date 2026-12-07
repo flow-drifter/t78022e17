@@ -146,7 +146,8 @@ fn unsettled() -> Response {
 }
 
 /// `503` with `Retry-After`: whether the edge's key is still registered can't be told now (the
-/// registry doesn't vouch for it and core.db can't be read). Not a refusal: the edge retries.
+/// registry doesn't vouch for it and core.db can't be read, or not in time). Not a refusal: the
+/// edge retries.
 pub(super) fn registration_unknown() -> Response {
     let mut r = error(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -313,6 +314,19 @@ async fn read_capped(mut body: Body, max: usize) -> Result<bytes::Bytes, BodyErr
 }
 
 /// `503` while core's wall clock isn't synchronised: nothing is signed (README §2 Clocks).
+/// `503` with `Retry-After`: core couldn't answer a CSR within the edge's wait for one (the
+/// database was too slow: [`CSR_RELEASE_WITHIN`]). Nothing was released; the edge retries.
+fn late_answer() -> Response {
+    let mut r = error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        "core couldn't answer in time; retry later",
+    );
+    r.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+    r
+}
+
 fn clock_refusal() -> Response {
     error(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -809,10 +823,11 @@ pub async fn csr(
     // replaced or deleted meanwhile is refused here, before anything is signed or counted. The
     // registry may lag a commit for a moment; the admission and the release below check the
     // registration again, so that moment neither releases nor costs a replacement anything.
-    match super::pinned(&state, &peer, true).await {
-        super::Pin::Held => {}
-        super::Pin::Gone => return key_gone(),
-        super::Pin::Unknown => return registration_unknown(),
+    // Within the release budget: a pin check still waiting for core.db by then can't tell.
+    match tokio::time::timeout_at(release_deadline, super::pinned(&state, &peer, true)).await {
+        Ok(super::Pin::Held) => {}
+        Ok(super::Pin::Gone) => return key_gone(),
+        Ok(super::Pin::Unknown) | Err(_) => return registration_unknown(),
     }
     if let Some(r) = registration_ended(&state, &peer, incarnation) {
         return r;
@@ -873,9 +888,12 @@ async fn admitted(
     incarnation: u64,
     release_deadline: tokio::time::Instant,
 ) -> Response {
-    let model = match state.config.model_of(crate::config::EntityKind::Listener).await {
-        Ok(m) => m,
-        Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "retry later"),
+    // Every wait below ends by `release_deadline`, so the edge is answered within its wait.
+    let listeners = state.config.model_of(crate::config::EntityKind::Listener);
+    let model = match tokio::time::timeout_at(release_deadline, listeners).await {
+        Ok(Ok(m)) => m,
+        Ok(Err(_)) => return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "retry later"),
+        Err(_) => return late_answer(),
     };
     let forbidden = || {
         error(
@@ -907,14 +925,17 @@ async fn admitted(
     let lanca = state.lanca.load_full();
     let csr_pem = req.csr_pem;
     let clock = state.clock.clone();
-    let signed = tokio::task::spawn_blocking(move || {
+    let signing = tokio::task::spawn_blocking(move || {
         // Again right before the certificate is dated: the clock may have stopped being
         // synchronised while the listener was looked up.
         clock
             .synced()
             .then(|| lanca.sign_leaf(&csr_pem, &names, &ips, crate::lanca::LEAF_VALIDITY))
-    })
-    .await;
+    });
+    // A leaf signed too late is dropped unreleased.
+    let Ok(signed) = tokio::time::timeout_at(release_deadline, signing).await else {
+        return late_answer();
+    };
     match signed {
         Ok(None) => clock_refusal(),
         Ok(Some(Ok(cert))) => {

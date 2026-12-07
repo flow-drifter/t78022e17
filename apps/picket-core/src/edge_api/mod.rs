@@ -314,8 +314,9 @@ async fn still_pinned(
     // Read first, before the check below can wait for the database: a registration that ends
     // while it waits (a re-creation with the same id and key included) is not the one the
     // request is bound to, and the wait counts against what must answer in time.
+    let arrived = tokio::time::Instant::now();
     let registration = PinnedRegistration {
-        arrived: tokio::time::Instant::now(),
+        arrived,
         incarnation: state
             .edges
             .hub
@@ -323,7 +324,20 @@ async fn still_pinned(
             .of(&peer.edge_id, &peer.fingerprint),
     };
     let csr = req.method() == Method::POST && req.uri().path() == picket_api::edge_api::paths::CSR;
-    match pinned(&state, &peer, csr).await {
+    // A CSR's pin check counts against its release budget ([`api::csr`]): one still waiting for
+    // core.db by then can't tell, and the edge is asked to retry within its wait for an answer.
+    let pin = if csr {
+        let by = arrived + state.edges.csr.release_within();
+        tokio::time::timeout_at(by, pinned(&state, &peer, true))
+            .await
+            .unwrap_or_else(|_| {
+                tracing::warn!(edge = %peer.edge_id, "CSR pin check: core.db didn't answer in time");
+                Pin::Unknown
+            })
+    } else {
+        pinned(&state, &peer, false).await
+    };
+    match pin {
         Pin::Held => {}
         Pin::Unknown if csr => return api::registration_unknown(),
         Pin::Gone | Pin::Unknown => return StatusCode::FORBIDDEN.into_response(),
