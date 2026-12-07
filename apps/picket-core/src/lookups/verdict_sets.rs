@@ -462,11 +462,12 @@ pub async fn plan(state: &SharedState) -> Result<()> {
     // Providers no longer attached `before_answer` (or deleted): their state goes, their versions age out.
     let gone: Vec<String> = rows.keys().filter(|p| !sync.contains(p)).cloned().collect();
     if !gone.is_empty() {
+        let clock = state.clock.clone();
         state
             .db
             .write(move |c| {
                 let tx = c.transaction()?;
-                let now = crate::util::now_ts();
+                let now = clock.now_ts();
                 for p in &gone {
                     tx.execute(
                         "UPDATE verdict_sets SET superseded_at = coalesce(superseded_at, ?2) WHERE provider_id = ?1",
@@ -487,7 +488,7 @@ pub async fn plan(state: &SharedState) -> Result<()> {
         return Ok(());
     }
     let interval = Duration::from_secs(u64::from(state.settings().lookups.verdict_delta_s.max(1)));
-    let now = crate::util::now();
+    let now = state.clock.now();
     let stale_heads = stale_verdict_heads(state, &model, &sync, &rows).await?;
     for p in sync {
         let Some(def) = model.lookup_providers.get(&p) else {
@@ -587,7 +588,7 @@ pub async fn rebuild_base(state: &SharedState, provider: &str) -> Result<Publish
     let generation = def.cache_generation.clone();
     let cache = def.settings.cache;
     let (pid, g) = (provider.to_string(), generation.clone());
-    let now = crate::util::now();
+    let now = state.clock.now();
     let (records, published_seq, total) = state
         .db
         .read(move |c| {
@@ -627,6 +628,7 @@ pub async fn rebuild_base(state: &SharedState, provider: &str) -> Result<Publish
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?
         .context("write the verdict-set base")?;
+    let created = state.clock.now_ts();
     let head = VerdictHead {
         provider: provider.to_string(),
         format: picket_bundle::FORMAT,
@@ -637,7 +639,7 @@ pub async fn rebuild_base(state: &SharedState, provider: &str) -> Result<Publish
         deltas: vec![],
         seq: 0,
         checksum: base.checksum,
-        issued_at: crate::util::now_ts(),
+        issued_at: created.clone(),
     };
     let head_blob = head.to_blob();
     let data_dir = state.data_dir.clone();
@@ -669,8 +671,8 @@ pub async fn rebuild_base(state: &SharedState, provider: &str) -> Result<Publish
         base_records: n,
         overlay_entries: 0,
         overlay_bytes: 0,
-        base_at: crate::util::now_ts(),
-        published_at: crate::util::now_ts(),
+        base_at: created.clone(),
+        published_at: created,
     };
     let committed = commit(state, st, None, blobs, Some(HashMap::new()), &generation).await?;
     if !committed {
@@ -720,6 +722,7 @@ async fn commit(
 ) -> Result<bool> {
     let generation = generation.to_string();
     let changes = overlay;
+    let clock = state.clock.clone();
     state
         .db
         .write(move |c| {
@@ -740,10 +743,10 @@ async fn commit(
             {
                 return Ok(false);
             }
+            let now = clock.now_ts();
             for (b3, size) in &new_blobs {
-                crate::blobs::register_named(&tx, b3, crate::blobs::kind::VERDICT_SET, *size)?;
+                crate::blobs::register_named(&tx, b3, crate::blobs::kind::VERDICT_SET, *size, &now)?;
             }
-            let now = crate::util::now_ts();
             tx.execute(
                 "INSERT OR IGNORE INTO verdict_sets(provider_id, head_id, generation, published_at) VALUES (?1, ?2, ?3, ?4)",
                 params![st.provider, st.head_id, st.generation, now],
@@ -1077,7 +1080,7 @@ impl DeltaBuild {
                 pages,
                 manifest,
                 cache,
-                crate::util::now(),
+                publisher.clock.now(),
             )
         })
         .await?
@@ -1162,7 +1165,7 @@ impl DeltaBuild {
         }
         let seed = verdict_hash_seed(provider, &generation);
         let seq = st.seq + 1;
-        let created = crate::util::now_ts();
+        let created = state.clock.now_ts();
         let change_count = changes.len();
         let encoded = tokio::task::spawn_blocking({
             let (provider, generation, base, created) = (
@@ -1422,7 +1425,7 @@ impl crate::retention::RetentionHook for SetRetention {
         Box::pin(async move {
             let window = cx.settings.retention.bundle_versions.as_duration();
             let log_window = cx.settings.retention.query_logs.as_duration();
-            let now = Timestamp::now();
+            let now = cx.clock.now();
             let cutoff = crate::util::ts(&crate::util::window_start(now, window));
             let log_cutoff = crate::util::ts(&crate::util::window_start(now, log_window));
             let grace = crate::util::ts(&(now - BLOB_GRACE));

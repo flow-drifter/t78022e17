@@ -651,11 +651,11 @@ pub(crate) async fn store_blobs(cx: &BuildCx, bundle: &str, blobs: Vec<Blob>) ->
         return Ok(Vec::new());
     }
     let rows: Vec<(String, u64)> = blobs.iter().map(|b| (b.id.clone(), b.size())).collect();
-    let (b, r2) = (bundle.to_string(), rows.clone());
+    let (b, r2, now) = (bundle.to_string(), rows.clone(), cx.clock.now_ts());
     cx.db
         .write(move |c| {
             let tx = c.transaction()?;
-            store::pending_blobs(&tx, &b, &r2)?;
+            store::pending_blobs(&tx, &b, &r2, &now)?;
             tx.commit()?;
             Ok::<_, anyhow::Error>(())
         })

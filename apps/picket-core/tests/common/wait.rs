@@ -27,7 +27,7 @@
 //!
 //! **Manual time.** Start a core with `StartOptions { time: Some(ManualTime::new()), .. }` (or
 //! [`super::start_core_at`]). The compiler's failure retries, the times its builds and failures
-//! record and its tier dry runs' decisions then follow that clock: `m.advance(RETRY_AFTER)`
+//! record, its tier dry runs and bundle retention then follow that clock: `m.advance(RETRY_AFTER)`
 //! makes a retry due at once. Everything else still runs in real time, including the feeds' 10 s
 //! dirty-set debounce, the heavy lane's aging and the edge publisher. `picket_core::clock` lists
 //! what follows the clock.
@@ -133,18 +133,19 @@ pub fn pending(s: &SharedState) -> String {
     )
 }
 
-/// True when no build is requested, queued or running, the heavy lane is empty and idle, and the
-/// compiler, the feeds and the edges have acted on the current configuration. Each of them
+/// True when the compiler, the feeds and the edges have acted on the current configuration, no
+/// build is requested, queued or running, and the heavy lane is empty and idle. Each of them
 /// reacts to a commit in its own task, so without their marks a check right after a commit
-/// could pass before they queued the work it sets off.
+/// could pass before they queued the work it sets off. The marks are read first: each queues
+/// that work before it marks the generation seen, so the queues read after them hold it. Read
+/// after the queues, a subscriber could queue its work and mark it seen in between.
 pub fn is_idle(s: &SharedState) -> bool {
     let generation = *s.config.subscribe().borrow();
-    s.compiler.idle()
-        && s.scheduler.heavy.depth() == 0
-        && s.scheduler.heavy.stats().running.is_none()
-        && s.compiler.config_seen() >= generation
+    s.compiler.config_seen() >= generation
         && s.feeds.config_seen().get() >= generation
         && s.edges.config_seen.get() >= generation
+        && s.compiler.idle()
+        && s.scheduler.heavy.idle()
 }
 
 /// Pauses the log analysis loop and waits until it has parked. `set_paused` alone leaves a turn
@@ -187,12 +188,17 @@ pub async fn settled(c: &Core) {
             let s = s.clone();
             async move {
                 let dirty = s.feeds.dirty();
-                if !dirty.pending().is_empty() {
+                let flushed = || {
+                    if dirty.pending().is_empty() {
+                        return false;
+                    }
                     // The compiler's request wakes the wait.
                     dirty.flush();
-                    return false;
-                }
-                is_idle(&s) && s.edges.publisher.idle()
+                    true
+                };
+                // Again after the heavy lane read idle: a feed run that ended in between marked
+                // its bundles dirty first.
+                !flushed() && is_idle(&s) && s.edges.publisher.idle() && !flushed()
             }
         })
         .await;

@@ -1269,6 +1269,58 @@ async fn verdict_sets_round_trip_through_the_edge_reader() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verdict_set_publication_uses_the_core_clock() {
+    use picket_core::clock::ManualTime;
+    use picket_core::lookups::verdict_sets::rebuild_base;
+
+    let time = ManualTime::starting_at("2001-04-05T06:07:08Z".parse().unwrap());
+    let s = Setup::with_time(
+        vec![http_json(json!({}))],
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "before_answer"}]}),
+        by_name(),
+        Some(&time),
+        true,
+    )
+    .await;
+    // Each base is checked by the head the call returns: the planner may build bases of its own
+    // meanwhile, so the provider's current head need not be the test's.
+    let base = || async {
+        match rebuild_base(&s.c.state, "q9").await.unwrap() {
+            picket_core::lookups::verdict_sets::Published::Head(id) => id,
+            other => panic!("no new head: {other:?}"),
+        }
+    };
+    // The head's `issued_at`, its `verdict_sets` row's `published_at` and its blob's `created_at`.
+    let c = &s.c;
+    let stamps = |head: String| async move {
+        let bytes = std::fs::read(picket_core::blobs::path(c.dir.path(), &head).unwrap()).unwrap();
+        let issued = picket_bundle::verdict::VerdictHead::from_bytes(&bytes).unwrap().issued_at;
+        let (published, created) = c
+            .state
+            .db
+            .read(move |db| {
+                Ok::<_, anyhow::Error>(db.query_row(
+                    "SELECT v.published_at, b.created_at FROM verdict_sets v JOIN blobs b ON b.blake3 = v.head_id
+                     WHERE v.provider_id = 'q9' AND v.head_id = ?1",
+                    [head],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )?)
+            })
+            .await
+            .unwrap();
+        [issued, published, created]
+    };
+    let first = base().await;
+    let at = ts_at(time.now());
+    assert_eq!(stamps(first.clone()).await, [at.clone(), at.clone(), at]);
+    time.step_wall(jiff::SignedDuration::from_mins(5));
+    let next = base().await;
+    assert_ne!(first, next);
+    let at = ts_at(time.now());
+    assert_eq!(stamps(next).await, [at.clone(), at.clone(), at]);
+}
+
 /// Verdict-set retention (storage.md §4): versions out of use past the window go with their
 /// blobs; the current head, pinned heads and their blobs stay; tombstones and expired verdicts go
 /// after the log window, live ones stay.

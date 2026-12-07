@@ -312,6 +312,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                             id,
                             crate::blobs::kind::BUNDLE,
                             sizes.get(id.as_str()).copied().unwrap_or(0),
+                            &now,
                         )?;
                         tx.execute(
                             "INSERT OR IGNORE INTO bundle_version_blobs(bundle_id, head_id, blake3) VALUES (?1, ?2, ?3)",

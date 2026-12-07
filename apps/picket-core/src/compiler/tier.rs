@@ -638,7 +638,7 @@ async fn register(cx: &BuildCx, spec: &Spec) -> Result<bool> {
         spec.id.clone(),
         spec.def_hash.clone(),
         proposed(spec).to_string(),
-        crate::util::now_ts(),
+        cx.clock.now_ts(),
     );
     let compiler = std::sync::Arc::clone(&cx.compiler);
     // The write may run after this future is gone (a stop): it holds the directory's lock.
@@ -950,7 +950,7 @@ async fn dry_run_step(
             let mut out = run.clone();
             out.status = "failed".into();
             out.error = Some(format!("{e:#}"));
-            out.finished_at = Some(crate::util::now_ts());
+            out.finished_at = Some(cx.clock.now_ts());
             store_run(cx, &id, &out, None).await?;
             // A failed dry run holds the split no longer.
             if needs_split(cx, spec).await {
@@ -974,7 +974,7 @@ async fn dry_run_step(
         "by_tier": prog.by_tier,
         "top_cold_keys": top.iter().map(|(k, n)| serde_json::json!({"key": k, "blocks": n})).collect::<Vec<_>>(),
     }));
-    out.finished_at = Some(crate::util::now_ts());
+    out.finished_at = Some(cx.clock.now_ts());
     store_run(cx, &id, &out, None).await?;
     tracing::info!(bundle = %id, blocks = ?out.blocks, cold = ?out.cold_blocks, "tiering dry run");
     // The split waited for this report: build it now.
@@ -1009,7 +1009,7 @@ async fn start_run(
         definition_hash: spec.def_hash.clone(),
         proposed: proposed(spec),
         status: "running".into(),
-        started_at: same.map(|d| d.started_at).unwrap_or_else(crate::util::now_ts),
+        started_at: same.map(|d| d.started_at).unwrap_or_else(|| cx.clock.now_ts()),
         window_from: Some(crate::util::ts(&from)),
         window_to: Some(crate::util::ts(&now)),
         ..Default::default()

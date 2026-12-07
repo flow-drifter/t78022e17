@@ -383,9 +383,9 @@ pub fn write_file(data_dir: &Path, bytes: &[u8]) -> Result<String> {
 }
 
 /// Registers a blob [`write_file`] wrote, as `kind`, and adds one reference (one per version that
-/// names it).
-pub fn register_named(tx: &Transaction<'_>, b3: &str, kind: &str, size: u64) -> Result<()> {
-    register(tx, b3, kind, size)
+/// names it). A new row's `created_at` is `now`, core's time.
+pub fn register_named(tx: &Transaction<'_>, b3: &str, kind: &str, size: u64, now: &str) -> Result<()> {
+    register(tx, b3, kind, size, now)
 }
 
 /// The size of the file at the blob path `p` when it holds `b3`'s bytes, at most `max` of
@@ -568,12 +568,13 @@ pub fn copy_in_text(data_dir: &Path, src: &Path, expected: &str, max: u64) -> Re
     result
 }
 
-/// Registers a blob already in the store (from [`copy_in`]) and adds one reference.
-pub fn register(tx: &Transaction<'_>, b3: &str, kind: &str, size: u64) -> Result<()> {
+/// Registers a blob already in the store (from [`copy_in`]) and adds one reference. A new row's
+/// `created_at` is `now`, core's time: retention compares it with core's clock.
+pub fn register(tx: &Transaction<'_>, b3: &str, kind: &str, size: u64, now: &str) -> Result<()> {
     tx.execute(
         "INSERT INTO blobs(blake3, kind, size, created_at, refcount) VALUES (?1, ?2, ?3, ?4, 1)
          ON CONFLICT(blake3) DO UPDATE SET refcount = refcount + 1",
-        rusqlite::params![b3, kind, size, crate::util::now_ts()],
+        rusqlite::params![b3, kind, size, now],
     )?;
     Ok(())
 }
@@ -1280,7 +1281,14 @@ mod tests {
             .is_err(),
             "invalid traversal id"
         );
-        register(&tx, &o3, kind::MANUAL_FILE, other.len() as u64).unwrap();
+        register(
+            &tx,
+            &o3,
+            kind::MANUAL_FILE,
+            other.len() as u64,
+            &crate::util::now_ts(),
+        )
+        .unwrap();
         assert_eq!(read(&tx, d.path(), &o3).unwrap().unwrap(), other.as_bytes());
         assert_eq!(std::fs::read_dir(d.path().join("staging")).unwrap().count(), 0);
 

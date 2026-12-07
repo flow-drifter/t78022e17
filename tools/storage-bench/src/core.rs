@@ -1196,7 +1196,7 @@ impl CoreStore {
             let staged = prepared.commit(tx)?;
             staged.into_swaps(swaps);
             for (b3, size) in written {
-                blobs::register_named(tx, b3, blobs::kind::BUNDLE, *size)?;
+                blobs::register_named(tx, b3, blobs::kind::BUNDLE, *size, &picket_core::util::now_ts())?;
             }
             tx.execute(
                 "INSERT INTO bundle_versions(bundle_id, head_id, heads_json, feed_runs_json,
@@ -1502,7 +1502,7 @@ impl Store for CoreStore {
                     let _ = std::fs::remove_file(&gz);
                 }
             }
-            blobs::register(tx, &blob_b3, blobs::kind::DOWNLOAD, src_size)?;
+            blobs::register(tx, &blob_b3, blobs::kind::DOWNLOAD, src_size, &picket_core::util::now_ts())?;
             let row = control::publish_run(tx, dir, read_head, seg_row.as_ref(), &head)?;
             tx.execute(
                 "INSERT INTO feed_runs(id, feed_id, version, updated_at, downloaded_at, confirmed_at,

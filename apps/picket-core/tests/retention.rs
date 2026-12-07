@@ -1059,3 +1059,106 @@ async fn a_blob_goes_only_once_nothing_names_it() {
     assert_eq!(c.state.scheduler.heavy.stats().failed, 0);
     assert_eq!(stored().await, vec![(false, false); 4]);
 }
+
+/// #130: bundle retention and the bundle blobs a build registers follow core's clock. On a
+/// manual clock set in the past, an old version stays until that clock passes `bundle_versions`,
+/// then goes with the blobs only it named; the live version and its blobs stay.
+#[tokio::test(flavor = "multi_thread")]
+async fn bundle_retention_follows_core_clock() {
+    use std::collections::BTreeSet;
+
+    use common::bundles::{build, manual_feed, put_entity, save};
+    use picket_core::clock::ManualTime;
+    use picket_core::compiler::retention::BundleRetention;
+    use picket_core::retention::{RetentionCx, RetentionHook};
+    use picket_core::scheduler::Step;
+
+    let origin: Timestamp = "2020-01-01T00:00:00Z".parse().unwrap();
+    let time = ManualTime::starting_at(origin);
+    let c = common::start_core_at(Some(serde_json::json!({"web": {"tls": "off"}})), &time).await;
+    c.state.clock.pin(true);
+    common::settled(&c).await;
+    manual_feed(&c, "f", serde_json::json!({})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "b",
+        serde_json::json!({"id": "b", "name": "b", "feeds": [{"feed": "f"}]}),
+    )
+    .await;
+    save(&c, "f", "||old.example^\n").await;
+    let v1 = build(&c, "b").await.expect("v1 head");
+    save(&c, "f", "||old.example^\n||new.example^\n").await;
+    let v2 = build(&c, "b").await.expect("v2 head");
+    assert_ne!(v1, v2);
+    common::settled(&c).await;
+
+    let retain = || async {
+        let hook = BundleRetention::of(&c.state);
+        while hook.step(&RetentionCx::of(&c.state)).await.unwrap() == Step::More {}
+    };
+    // The version's `last_used_at` (`None` once collected) and the blobs it names.
+    let version = |head: String| {
+        c.state.db.read(move |conn| {
+            use rusqlite::OptionalExtension;
+            let used: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT last_used_at FROM bundle_versions WHERE bundle_id = 'b' AND head_id = ?1",
+                    [&head],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let blobs = conn
+                .prepare("SELECT blake3 FROM bundle_version_blobs WHERE bundle_id = 'b' AND head_id = ?1")?
+                .query_map([&head], |r| r.get(0))?
+                .collect::<rusqlite::Result<BTreeSet<String>>>()?;
+            Ok::<_, anyhow::Error>((used, blobs))
+        })
+    };
+    // The blob's row (kind, size, created_at) and whether its file is there.
+    let blob = |id: String| async {
+        let file = picket_core::blobs::path(&c.state.data_dir, &id).unwrap().exists();
+        let row = c
+            .state
+            .db
+            .read(move |conn| picket_core::blobs::info(conn, &id))
+            .await
+            .unwrap();
+        (row, file)
+    };
+
+    let (_, v1_blobs) = version(v1.clone()).await.unwrap();
+    let (_, v2_blobs) = version(v2.clone()).await.unwrap();
+    let only_v1: BTreeSet<String> = v1_blobs.difference(&v2_blobs).cloned().collect();
+    assert!(only_v1.contains(&v1));
+    for id in v1_blobs.union(&v2_blobs) {
+        let (row, file) = blob(id.clone()).await;
+        let (_, _, created_at) = row.expect("a registered bundle blob");
+        assert_eq!(created_at, picket_core::util::ts(&origin), "blob {id} is stamped on core's clock");
+        assert!(file);
+    }
+
+    let window = c.state.settings().retention.bundle_versions.as_duration();
+    let hour = Duration::from_secs(3600);
+    time.advance(window - hour);
+    retain().await;
+    let (used, _) = version(v1.clone()).await.unwrap();
+    assert!(used.is_some(), "v1 stays inside bundle_versions on core's clock");
+    let (used, _) = version(v2.clone()).await.unwrap();
+    assert_eq!(used, Some(Some(c.state.clock.now_ts())), "the live version is used at core's time");
+    for id in &only_v1 {
+        assert!(blob(id.clone()).await.1, "v1's blob {id} stays");
+    }
+
+    time.advance(hour * 2);
+    retain().await;
+    let (used, _) = version(v1).await.unwrap();
+    assert!(used.is_none(), "v1 goes once core's clock passes bundle_versions");
+    for id in &only_v1 {
+        assert_eq!(blob(id.clone()).await, (None, false), "v1's blob {id} goes");
+    }
+    for id in &v2_blobs {
+        let (row, file) = blob(id.clone()).await;
+        assert!(row.is_some() && file, "the live version's blob {id} stays");
+    }
+}

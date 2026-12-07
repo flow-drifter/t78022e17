@@ -493,6 +493,15 @@ impl HeavyLane {
         self.inner.queue.lock().map(|q| q.len()).unwrap_or(0)
     }
 
+    /// True when no job is queued or running. Reads both under `queue -> stats`, the order
+    /// [`Self::pick`] and [`Self::requeue`] change them in, so a job between steps (queued again,
+    /// no longer running) never reads as idle.
+    pub fn idle(&self) -> bool {
+        let q = self.inner.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let s = self.inner.stats.lock().unwrap_or_else(PoisonError::into_inner);
+        q.is_empty() && s.running.is_none()
+    }
+
     pub fn stats(&self) -> HeavyStats {
         self.inner.stats.lock().map(|s| s.clone()).unwrap_or_default()
     }
@@ -1324,9 +1333,9 @@ mod tests {
 
     async fn wait_idle(lane: &HeavyLane) {
         for _ in 0..1000 {
-            if lane.depth() == 0 && lane.stats().running.is_none() {
+            if lane.idle() {
                 tokio::task::yield_now().await;
-                if lane.depth() == 0 && lane.stats().running.is_none() {
+                if lane.idle() {
                     return;
                 }
             }
@@ -1360,6 +1369,39 @@ mod tests {
                 Ok(Step::Done)
             })
         }
+    }
+
+    /// #144 item 17: between the steps of a job (requeued, no longer running) the lane never
+    /// reads as idle to an observer on another thread.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_job_between_steps_is_never_seen_idle() {
+        const STEPS: usize = 5_000;
+        let lane = HeavyLane::new(100, Duration::from_secs(600));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        lane.submit(Priority::P0, job("multi", "t", STEPS, &log));
+        let observer = std::thread::spawn({
+            let (lane, log) = (lane.clone(), log.clone());
+            move || {
+                let mut seen_idle = false;
+                loop {
+                    // Sampled before the log: idle after the last step is the job's end.
+                    let idle = lane.idle();
+                    if log.lock().unwrap().len() >= STEPS {
+                        return seen_idle;
+                    }
+                    seen_idle |= idle;
+                }
+            }
+        });
+        let stop = CancellationToken::new();
+        let h = tokio::spawn(lane.clone().run(stop.clone()));
+        let seen_idle = tokio::task::spawn_blocking(move || observer.join().unwrap())
+            .await
+            .unwrap();
+        assert!(!seen_idle, "the lane looked idle between a job's steps");
+        wait_idle(&lane).await;
+        stop.cancel();
+        h.await.unwrap();
     }
 
     /// C12 (the `idle` checks tests and core rely on): from submit to its start a job is always
@@ -1400,7 +1442,7 @@ mod tests {
         hold.notify_one();
         let mut seen_idle = false;
         while !started.load(std::sync::atomic::Ordering::SeqCst) {
-            if lane.depth() == 0 && lane.stats().running.is_none() {
+            if lane.idle() {
                 seen_idle = true;
             }
             tokio::task::yield_now().await;

@@ -632,12 +632,13 @@ fn register_release(tx: &rusqlite::Transaction<'_>, f: &ReleaseFile) -> anyhow::
         )
         .optional()?;
     if existing.as_deref() != Some(f.blake3.as_str()) {
-        crate::blobs::register(tx, &f.blake3, crate::blobs::kind::RELEASE, f.size)?;
+        let now = crate::util::now_ts();
+        crate::blobs::register(tx, &f.blake3, crate::blobs::kind::RELEASE, f.size, &now)?;
         tx.execute(
             "INSERT INTO edge_releases(version, arch, blob, minisig, added_at) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(version, arch) DO UPDATE SET blob = excluded.blob, minisig = excluded.minisig,
                 added_at = excluded.added_at",
-            params![f.version, f.arch, f.blake3, f.minisig, crate::util::now_ts()],
+            params![f.version, f.arch, f.blake3, f.minisig, now],
         )?;
     }
     Ok(())

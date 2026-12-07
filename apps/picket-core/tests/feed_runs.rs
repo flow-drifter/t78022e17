@@ -208,7 +208,7 @@ async fn store_blob(c: &Core, feed: &str, text: &[u8]) -> String {
         .db
         .write(move |db| {
             let tx = db.transaction()?;
-            picket_core::blobs::register(&tx, &b, "download", size)?;
+            picket_core::blobs::register(&tx, &b, "download", size, &picket_core::util::now_ts())?;
             tx.commit()?;
             Ok::<_, anyhow::Error>(())
         })

@@ -47,7 +47,7 @@
 //!   or after it no longer lists it ([`end_pins`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -361,19 +361,44 @@ enum Dirty {
     All,
 }
 
+/// What waits for a render and whether one runs, under one lock so [`Publisher::idle`] never
+/// pairs an empty dirty set with a render that is about to re-mark its edges for a retry.
+#[derive(Debug, Default)]
+struct RenderState {
+    dirty: Dirty,
+    /// Set when the loop takes the dirty set, cleared once that render ended (after a failed
+    /// render re-marked its edges).
+    rendering: bool,
+}
+
+impl RenderState {
+    /// Marks `edge` (every edge with `None`) for the next render.
+    fn mark(&mut self, edge: Option<&str>) {
+        self.dirty = match (std::mem::take(&mut self.dirty), edge) {
+            (Dirty::All, _) | (_, None) => Dirty::All,
+            (Dirty::None, Some(e)) => Dirty::Some(BTreeSet::from([e.to_string()])),
+            (Dirty::Some(mut s), Some(e)) => {
+                s.insert(e.to_string());
+                if s.len() > MAX_DIRTY {
+                    Dirty::All
+                } else {
+                    Dirty::Some(s)
+                }
+            }
+        };
+    }
+}
+
 /// Renders, stores and announces what each edge runs.
 pub struct Publisher {
     /// What each edge is served, and why ([`Served`]).
     current: Arc<Mutex<Served>>,
-    dirty: Mutex<Dirty>,
+    state: Mutex<RenderState>,
     wake: Notify,
     render_lock: tokio::sync::Mutex<()>,
     served_seq: AtomicI64,
     last_pinned: Mutex<HashMap<String, String>>,
     debounce: Duration,
-    /// Set (under the dirty set's lock) when the loop takes the dirty set, cleared once that
-    /// render ended: with an empty dirty set, nothing is left to render ([`Publisher::idle`]).
-    rendering: AtomicBool,
     /// Bumped when edges are marked and when a render ends ([`Publisher::activity`]).
     activity: tokio::sync::watch::Sender<u64>,
 }
@@ -388,13 +413,12 @@ impl Publisher {
     pub fn new(debounce: Duration) -> Self {
         Self {
             current: Default::default(),
-            dirty: Mutex::new(Dirty::None),
+            state: Mutex::new(RenderState::default()),
             wake: Notify::new(),
             render_lock: tokio::sync::Mutex::new(()),
             served_seq: AtomicI64::new(0),
             last_pinned: Default::default(),
             debounce,
-            rendering: AtomicBool::new(false),
             activity: tokio::sync::watch::Sender::new(0),
         }
     }
@@ -402,13 +426,10 @@ impl Publisher {
     /// True when no edge waits for a render and none runs (tests: a manifest a build's
     /// publication asks for has been rendered and announced).
     pub fn idle(&self) -> bool {
-        // The dirty set first: the loop sets `rendering` before it releases that lock.
-        let empty = self
-            .dirty
+        self.state
             .lock()
-            .map(|d| matches!(*d, Dirty::None))
-            .unwrap_or(true);
-        empty && !self.rendering.load(Ordering::SeqCst)
+            .map(|s| matches!(s.dirty, Dirty::None) && !s.rendering)
+            .unwrap_or(true)
     }
 
     /// Changes whenever what [`Publisher::idle`] reports may have changed.
@@ -426,19 +447,37 @@ impl Publisher {
     /// the loop itself, which renders next anyway. Waking itself would leave a stored permit, so
     /// its next wait would return at once for an empty turn (README §2 Bounded).
     fn mark(&self, edge: Option<&str>) {
-        if let Ok(mut d) = self.dirty.lock() {
-            *d = match (std::mem::take(&mut *d), edge) {
-                (Dirty::All, _) | (_, None) => Dirty::All,
-                (Dirty::None, Some(e)) => Dirty::Some(BTreeSet::from([e.to_string()])),
-                (Dirty::Some(mut s), Some(e)) => {
-                    s.insert(e.to_string());
-                    if s.len() > MAX_DIRTY {
-                        Dirty::All
-                    } else {
-                        Dirty::Some(s)
-                    }
-                }
-            };
+        if let Ok(mut s) = self.state.lock() {
+            s.mark(edge);
+        }
+        self.activity.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// Takes the dirty set for a render, marking one as running when it isn't empty.
+    fn take_dirty(&self) -> Dirty {
+        self.state
+            .lock()
+            .map(|mut s| {
+                let taken = std::mem::take(&mut s.dirty);
+                s.rendering = !matches!(taken, Dirty::None);
+                taken
+            })
+            .unwrap_or_default()
+    }
+
+    /// Ends the running render. A failed one (`retry`) re-marks its edges (every edge with
+    /// `Some(None)`) under the lock that clears `rendering`, and wakes the loop.
+    fn finish_render(&self, retry: Option<Option<BTreeSet<String>>>) {
+        if let Ok(mut s) = self.state.lock() {
+            match &retry {
+                None => {}
+                Some(None) => s.mark(None),
+                Some(Some(edges)) => edges.iter().for_each(|e| s.mark(Some(e))),
+            }
+            s.rendering = false;
+        }
+        if retry.is_some() {
+            self.wake.notify_one();
         }
         self.activity.send_modify(|n| *n = n.wrapping_add(1));
     }
@@ -529,34 +568,17 @@ impl Publisher {
                 _ = state.shutdown.cancelled() => return,
                 _ = tokio::time::sleep(self.debounce) => {}
             }
-            let dirty = self
-                .dirty
-                .lock()
-                .map(|mut d| {
-                    let taken = std::mem::take(&mut *d);
-                    if !matches!(taken, Dirty::None) {
-                        self.rendering.store(true, Ordering::SeqCst);
-                    }
-                    taken
-                })
-                .unwrap_or_default();
-            let only = match dirty {
+            let only = match self.take_dirty() {
                 Dirty::None => continue,
                 Dirty::All => None,
                 Dirty::Some(s) => Some(s),
             };
             let rendered = self.render(&state, only.clone()).await;
             if let Err(e) = &rendered {
+                // Re-marked and woken: the loop retries after the pause below.
                 tracing::warn!(error = %e, "rendering edge configs failed; retrying");
-                // Marked and woken: the loop retries after the pause below. Marked before
-                // `rendering` clears, so the publisher never reads idle in between.
-                match only {
-                    None => self.trigger(None),
-                    Some(s) => s.iter().for_each(|e| self.trigger(Some(e))),
-                }
             }
-            self.rendering.store(false, Ordering::SeqCst);
-            self.activity.send_modify(|n| *n = n.wrapping_add(1));
+            self.finish_render(rendered.is_err().then_some(only));
             if rendered.is_err() {
                 tokio::select! {
                     _ = state.shutdown.cancelled() => return,
@@ -1691,7 +1713,7 @@ mod tests {
         for turn in 1..=3u32 {
             assert!(p.wait(&stop, &mut every).await);
             assert_eq!(t0.elapsed(), RENDER_EVERY * turn, "turn {turn}");
-            let dirty = p.dirty.lock().map(|mut d| std::mem::take(&mut *d)).unwrap();
+            let dirty = p.take_dirty();
             assert!(
                 matches!(dirty, Dirty::All),
                 "turn {turn}: the periodic render marks every edge"
@@ -1703,5 +1725,38 @@ mod tests {
         assert_eq!(t0.elapsed(), RENDER_EVERY * 3);
         stop.cancel();
         assert!(!p.wait(&stop, &mut every).await);
+    }
+
+    /// #144 item 16: a failed render re-marks its edges under the lock that clears `rendering`,
+    /// so an observer sampling [`Publisher::idle`] while renders fail and retry never reads idle.
+    #[test]
+    fn idle_never_reads_true_while_a_failed_render_retries() {
+        use std::sync::atomic::AtomicBool;
+
+        let p = Arc::new(Publisher::new(DEBOUNCE));
+        p.trigger(Some("e1"));
+        let done = Arc::new(AtomicBool::new(false));
+        let observer = std::thread::spawn({
+            let (p, done) = (Arc::clone(&p), Arc::clone(&done));
+            move || {
+                let mut idle_seen = false;
+                while !done.load(Ordering::Acquire) {
+                    idle_seen |= p.idle();
+                }
+                idle_seen
+            }
+        });
+        for _ in 0..20_000 {
+            let Dirty::Some(edges) = p.take_dirty() else {
+                panic!("the retry re-marked e1");
+            };
+            p.finish_render(Some(Some(edges)));
+        }
+        done.store(true, Ordering::Release);
+        assert!(!observer.join().unwrap(), "idle while a retry was pending");
+        assert!(!p.idle());
+        p.take_dirty();
+        p.finish_render(None);
+        assert!(p.idle());
     }
 }
