@@ -549,12 +549,14 @@ function summarizeGroupedEffects<A extends { address: string | null }>(
     .join("; ");
 }
 
+function namingOnlyLostVerb(count: number, hasFullLoss: boolean, hasPartialLoss: boolean): string {
+  if (hasFullLoss && hasPartialLoss) return "devices lose naming on";
+  if (hasPartialLoss) return count === 1 ? "device is no longer named on a path by" : "devices are no longer named on paths by";
+  return count === 1 ? "device is no longer named by" : "devices are no longer named by";
+}
+
 function lostLineVerb(count: number, hasFullLoss: boolean, hasPartialLoss: boolean, allNamingOnlyStillProfiled: boolean): string {
-  if (allNamingOnlyStillProfiled) {
-    if (hasFullLoss && hasPartialLoss) return "devices lose naming on";
-    if (hasPartialLoss) return count === 1 ? "device is no longer named on a path by" : "devices are no longer named on paths by";
-    return count === 1 ? "device is no longer named by" : "devices are no longer named by";
-  }
+  if (allNamingOnlyStillProfiled) return namingOnlyLostVerb(count, hasFullLoss, hasPartialLoss);
   if (hasFullLoss && hasPartialLoss) return "devices leave or lose paths on";
   if (hasPartialLoss) return count === 1 ? "device loses a path on" : "devices lose paths on";
   return count === 1 ? "device leaves" : "devices leave";
@@ -991,6 +993,19 @@ function buildImpactLines(input: ImpactPresentationInput): (string | false)[] {
   ];
 }
 
+function compileDraftClientList(
+  clientsData: readonly ClientDef[] | undefined,
+  saved: ClientDef | undefined,
+  clientBody: ClientDef,
+): ReturnType<typeof compileClients> | null {
+  if (!clientsData) return null;
+  const savedIdx = saved?.name ? clientsData.findIndex((c) => c.name === saved.name) : -1;
+  if (savedIdx < 0) return compileClients([...clientsData, clientBody]);
+  const nextList = clientsData.slice();
+  nextList[savedIdx] = clientBody;
+  return compileClients(nextList);
+}
+
 /** Who the entry reaches and what changes for them, with the form's current values (DESIGN §6.9). */
 function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | undefined }) {
   const devices = useSeenDevices();
@@ -1014,12 +1029,10 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
   );
   const deviceItems = devices.data?.items;
   const beforeCompiled = React.useMemo(() => (clients.data ? compileClients(clients.data) : null), [clients.data]);
-  const afterCompiled = React.useMemo(() => {
-    if (!clients.data) return null;
-    const savedIdx = saved?.name ? clients.data.findIndex((c) => c.name === saved.name) : -1;
-    const nextList = savedIdx >= 0 ? clients.data.map((c, i) => (i === savedIdx ? clientBody : c)) : [...clients.data, clientBody];
-    return compileClients(nextList);
-  }, [clients.data, saved, clientBody]);
+  const afterCompiled = React.useMemo(
+    () => compileDraftClientList(clients.data, saved, clientBody),
+    [clients.data, saved, clientBody],
+  );
   const impact = React.useMemo(() => {
     if (!deviceItems || !clients.data) return null;
     return evaluateClientDraft(clientBody, saved, clients.data, deviceItems, def, {

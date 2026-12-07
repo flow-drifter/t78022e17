@@ -924,6 +924,30 @@ function deviceNameStatusSuffix(entryByName: ClientDef | undefined, ready: boole
   return "";
 }
 
+function resolveWhyProfileState(
+  r: LogDetail,
+  clientsData: ClientDef[] | undefined,
+  profilesData: ReturnType<typeof useEntities<"profiles">>["data"],
+  settingsData: ReturnType<typeof useSettings>["data"],
+  networksData: ReturnType<typeof useEntities<"networks">>["data"],
+  networksError: boolean,
+): { now: ChosenNow | null; ready: boolean } {
+  if (!clientsData || !profilesData || !settingsData) return { now: null, ready: false };
+  if (networksData === undefined && !networksError) return { now: null, ready: false };
+  // From the record's own source address and the name the edge logged, in the edge's order.
+  // When /networks fails, still run the chooser so profiles decidable without the network catalog
+  // (e.g. `everyone` or client-ref admissions) stay visible instead of dropping to "could not be read".
+  const now = chooseProfile(
+    { device: r.device, address: r.source_addr },
+    clientsData,
+    profilesData,
+    settingsData.settings.default_profile ?? null,
+    networksData,
+  );
+  const decidedWithoutNetworks = !now.hasUnknownFeasibleProfile && (now.profileId !== null || now.dependsOnMac !== undefined);
+  return { now, ready: networksData !== undefined || decidedWithoutNetworks };
+}
+
 /** Which profile the client list as it is now gives the record's source, beside the profile the edge applied then. */
 export function WhyProfile({ r }: { r: LogDetail }) {
   const clients = useEntities("clients");
@@ -931,25 +955,10 @@ export function WhyProfile({ r }: { r: LogDetail }) {
   const networks = useEntities("networks");
   const settings = useSettings();
   if (!r.profile) return null;
-  const clientsData = clients.data;
-  const profilesData = profiles.data;
-  const settingsData = settings.data;
-  const networksData = networks.data;
-  const coreReady = clientsData !== undefined && profilesData !== undefined && settingsData !== undefined;
-  const networksResolved = networksData !== undefined || Boolean(networks.error);
   const failed = Boolean(clients.error || profiles.error || networks.error || settings.error);
   const notReadyText = failed ? "could not be read" : "reading…";
-  const entryByName: ClientDef | undefined = r.device ? clientsData?.find((c) => c.name === r.device) : undefined;
-  // From the record's own source address and the name the edge logged, in the edge's order.
-  // When /networks fails, still run the chooser so profiles decidable without the network catalog
-  // (e.g. `everyone` or client-ref admissions) stay visible instead of dropping to "could not be read".
-  const now =
-    coreReady && networksResolved
-      ? chooseProfile({ device: r.device, address: r.source_addr }, clientsData, profilesData, settingsData.settings.default_profile ?? null, networksData)
-      : null;
-  const decidedWithoutNetworks =
-    now !== null && !now.hasUnknownFeasibleProfile && (now.profileId !== null || now.dependsOnMac !== undefined);
-  const ready = coreReady && (networksData !== undefined || decidedWithoutNetworks);
+  const entryByName: ClientDef | undefined = r.device ? clients.data?.find((c) => c.name === r.device) : undefined;
+  const { now, ready } = resolveWhyProfileState(r, clients.data, profiles.data, settings.data, networks.data, Boolean(networks.error));
   const derived = computeWhyProfileDerived(now, r.profile);
   const encrypted = r.proto === "doh" || r.proto === "dot";
   const deviceStatusSuffix = deviceNameStatusSuffix(entryByName, ready);

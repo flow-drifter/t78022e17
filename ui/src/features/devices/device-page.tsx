@@ -515,6 +515,25 @@ function WhyNoProfileWithCandidate({
   );
 }
 
+function noAddressUnconfirmedCopy(unknownCause: SelectionOutcome["unknownCause"]): string {
+  return unknownCause === "mac"
+    ? "No profile is confirmed by the current configuration without a seen source address or MAC. Once this device sends queries, the edge matches its client entry, source ranges, or the default profile."
+    : "No profile is confirmed by the current configuration without a seen source address. Once this device sends queries from an IP address, the edge matches its client entry, source ranges, or the default profile.";
+}
+
+function whyClientProtectionLine(p: Protection, variation: ProtectionVariation | undefined) {
+  return (
+    <p className="text-body">
+      By the current configuration it gets the profile <ProfileLink id={p.profileId ?? ""} /> because the client entry <ClientLink name={p.entry?.name ?? ""} />, {MATCHED_BY[p.matchedBy ?? "mac"]}, assigns it.
+      {variation && (
+        <>
+          {" "}Selection varies by {variationAxisPhrase(variation.by)}: <DescribeVariationClause variation={variation} />.
+        </>
+      )}
+    </p>
+  );
+}
+
 /** Which profile, and why (DESIGN §4), by the configuration as it is now. */
 function Why({
   p,
@@ -552,16 +571,7 @@ function Why({
   const ctx: NonUseContext = { profileIds, admissions, primaryMac, lastIp, allowUnconfiguredMac, profilesFailed, networksFailed };
 
   if (p.source === "client" && p.entry && p.profileId) {
-    return (
-      <p className="text-body">
-        By the current configuration it gets the profile <ProfileLink id={p.profileId} /> because the client entry <ClientLink name={p.entry.name ?? ""} />, {MATCHED_BY[p.matchedBy ?? "mac"]}, assigns it.
-        {variation && (
-          <>
-            {" "}Selection varies by {variationAxisPhrase(variation.by)}: <DescribeVariationClause variation={variation} />.
-          </>
-        )}
-      </p>
-    );
+    return whyClientProtectionLine(p, variation);
   }
   if (variation) {
     return (
@@ -584,13 +594,7 @@ function Why({
   // when core returned `configured: none` without a seen IP, do not promise future refusal if the
   // device's entry, any matching source range, or the default could still supply a profile.
   if (noAddress && prediction !== null && prediction.source !== "none") {
-    return (
-      <p className="text-body text-muted-foreground">
-        {prediction.unknownCause === "mac"
-          ? "No profile is confirmed by the current configuration without a seen source address or MAC. Once this device sends queries, the edge matches its client entry, source ranges, or the default profile."
-          : "No profile is confirmed by the current configuration without a seen source address. Once this device sends queries from an IP address, the edge matches its client entry, source ranges, or the default profile."}
-      </p>
-    );
+    return <p className="text-body text-muted-foreground">{noAddressUnconfirmedCopy(prediction.unknownCause)}</p>;
   }
   if (p.entry?.profile || defaultProfile || passedOverRangeEntries.length > 0) {
     return <WhyNoProfileWithCandidate p={p} ctx={ctx} defaultProfile={defaultProfile} passedOverRangeEntries={passedOverRangeEntries} />;

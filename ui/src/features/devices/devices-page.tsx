@@ -767,22 +767,31 @@ interface DefaultSummaryLineInput {
   compiled?: CompiledClients;
 }
 
+function buildAllUnknownDefaultSummaryLine(
+  unknown: readonly DefaultDeviceChange[],
+  partial: boolean,
+  unknownCauseSummary: string,
+  compiled?: CompiledClients,
+): string {
+  const partialUnk = unknown.filter((c) => c.retained.length > 0);
+  const fullUnkCount = unknown.length - partialUnk.length;
+  const atLeastPrefix = partial ? "at least " : "";
+  const count = unknown.length;
+  if (partialUnk.length === 0) {
+    return `Whether this changes the profile of ${atLeastPrefix}${count} seen ${seenDeviceNoun(count)} is not known yet (${unknownCauseSummary}).`;
+  }
+  const scope = partialScopeLabel(partialUnk, compiled);
+  if (fullUnkCount === 0) {
+    return `Whether this changes the profile on ${scope} of ${atLeastPrefix}${count} seen ${seenDeviceNoun(count)} is not known yet (${unknownCauseSummary}).`;
+  }
+  return `Whether this changes the profile of ${atLeastPrefix}${count} seen ${seenDeviceNoun(count)} (${fullUnkCount} on all observed addresses; ${partialUnk.length} on ${scope} only) is not known yet (${unknownCauseSummary}).`;
+}
+
 function buildDefaultSummaryLine(input: DefaultSummaryLineInput): string | false {
   const { defaultImpact, next, partial, partialAddressChanges, fullChanges, unknownCauseSummary, compiled } = input;
   if (!defaultImpact) return false;
   if (defaultImpact.changed.length === 0 && defaultImpact.unknown.length > 0) {
-    const partialUnk = defaultImpact.unknown.filter((c) => c.retained.length > 0);
-    const fullUnkCount = defaultImpact.unknown.length - partialUnk.length;
-    const atLeastPrefix = partial ? "at least " : "";
-    const count = defaultImpact.unknown.length;
-    if (partialUnk.length === 0) {
-      return `Whether this changes the profile of ${atLeastPrefix}${count} seen ${seenDeviceNoun(count)} is not known yet (${unknownCauseSummary}).`;
-    }
-    const scope = partialScopeLabel(partialUnk, compiled);
-    if (fullUnkCount === 0) {
-      return `Whether this changes the profile on ${scope} of ${atLeastPrefix}${count} seen ${seenDeviceNoun(count)} is not known yet (${unknownCauseSummary}).`;
-    }
-    return `Whether this changes the profile of ${atLeastPrefix}${count} seen ${seenDeviceNoun(count)} (${fullUnkCount} on all observed addresses; ${partialUnk.length} on ${scope} only) is not known yet (${unknownCauseSummary}).`;
+    return buildAllUnknownDefaultSummaryLine(defaultImpact.unknown, partial, unknownCauseSummary, compiled);
   }
   const atLeast = partial || defaultImpact.unknown.length > 0 ? "at least " : "";
   const totalCount = defaultImpact.changed.length;

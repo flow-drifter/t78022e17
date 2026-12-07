@@ -1594,6 +1594,31 @@ function buildShadowedRangeSharedMeta(
   };
 }
 
+function buildShadowedDependsChoice(
+  namedClient: ClientDef,
+  macChoice: PathChoice,
+  rangeChoice: PathChoice,
+  sharedMeta: ReturnType<typeof buildShadowedRangeSharedMeta>["sharedMeta"],
+  macUnknown: boolean,
+  altUnknown: boolean,
+): ProfileChoice {
+  const rangeEntryName = rangeChoice.through.kind === "range_entry" ? rangeChoice.through.entry : "";
+  return {
+    profileId: null,
+    through: { kind: "none" },
+    ...sharedMeta,
+    dependsOnMac: {
+      profile: macChoice.profileId ?? "",
+      entry: namedClient.name ?? "",
+      reason: "mac_or_shadowed_range",
+      altProfile: rangeChoice.profileId,
+      altEntry: rangeEntryName,
+      ...(macUnknown ? { macUnknown: true } : {}),
+      ...(altUnknown ? { altUnknown: true } : {}),
+    },
+  };
+}
+
 function chooseShadowedRangePath(env: ChooserEnv, namedClient: ClientDef): ProfileChoice {
   const macChoice = evalShadowedPath(env, namedClient, env.ownedNamedMacs, false, namedClient);
   const rangeChoice = evalShadowedPath(env, namedClient, [], true, undefined);
@@ -1608,21 +1633,7 @@ function chooseShadowedRangePath(env: ChooserEnv, namedClient: ClientDef): Profi
   const macUnknown = macChoice.profileId === null && Boolean(macChoice.hasUnknownFeasibleProfile);
   const altUnknown = rangeChoice.profileId === null && Boolean(rangeChoice.hasUnknownFeasibleProfile);
   if (macChoice.profileId !== rangeChoice.profileId || macUnknown || altUnknown) {
-    const rangeEntryName = rangeChoice.through.kind === "range_entry" ? rangeChoice.through.entry : "";
-    return {
-      profileId: null,
-      through: { kind: "none" },
-      ...sharedMeta,
-      dependsOnMac: {
-        profile: macChoice.profileId ?? "",
-        entry: namedClient.name ?? "",
-        reason: "mac_or_shadowed_range",
-        altProfile: rangeChoice.profileId,
-        altEntry: rangeEntryName,
-        ...(macUnknown ? { macUnknown: true } : {}),
-        ...(altUnknown ? { altUnknown: true } : {}),
-      },
-    };
+    return buildShadowedDependsChoice(namedClient, macChoice, rangeChoice, sharedMeta, macUnknown, altUnknown);
   }
   const combinedThrough: ProfileChoice["through"] = sameSingleThrough(macChoice.through, rangeChoice.through)
     ? rangeChoice.through
