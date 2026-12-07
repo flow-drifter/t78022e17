@@ -170,15 +170,21 @@ function followStateFromReport(
   // Use WebSocket `end` notifications to trigger and await a post-event status read; judge the
   // actual outcome from refreshed status so a late unrelated `end`/`failed` or `end`/`superseded`
   // never overrides a fresh matching status (or misattributes another build's failure).
-  if (read > 0 && read <= report.seen) return { waiting: true };
+  const freshMatchingOk =
+    d.status === "ok" &&
+    !unbuilt &&
+    d.built_at != null &&
+    !hasWrongDefinitionHash(d, target.targetDefHash) &&
+    !isSamePreSaveOk(d, baseline, fromPreSave) &&
+    (target.targetRev === null || target.revBuilt);
+  if (read > 0 && read <= report.seen) return freshMatchingOk ? undefined : { waiting: true };
   if (report.outcome === "superseded") {
     return target.targetDefHash === null && target.targetRev === null ? { waiting: true } : undefined;
   }
   if (report.outcome !== "failed" || target.targetDefHash !== null || target.targetRev !== null) return undefined;
   // Legacy mocks without `effects.build_definitions`: keep WS `end`/`failed` support unless
   // refreshed status already shows a fresh successful build.
-  const freshLegacyOk = d.status === "ok" && !unbuilt && d.built_at != null && !isSamePreSaveOk(d, baseline, fromPreSave);
-  return freshLegacyOk ? undefined : { waiting: false, failed: true };
+  return freshMatchingOk ? undefined : { waiting: false, failed: true };
 }
 
 function hasFailureBaselineHashChanged(

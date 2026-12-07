@@ -84,15 +84,15 @@ async fn sign_in_use_and_sign_out_over_tls() {
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(code(r).await, "unauthenticated");
 
-    // Signing out ends it and clears the cookie; the ended cookie is then session_expired, and
-    // that answer clears it too.
+    // Signing out ends it and clears the cookie; the ended cookie is then session_expired, an
+    // answer that sets no cookie (#131: `a_late_session_expired_keeps_the_replacement_cookie`).
     let r = sign_out(&base, Some(&cookie)).await;
     assert_eq!(r.status(), StatusCode::NO_CONTENT);
     let cleared = set_cookie(&r);
     assert!(cleared.starts_with("__Host-picket-session=;") && cleared.contains("Max-Age=0"), "{cleared}");
     let r = get_session(&base, &cookie).await;
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
-    assert!(set_cookie(&r).contains("Max-Age=0"));
+    assert_eq!(set_cookie(&r), "");
     assert_eq!(code(r).await, "session_expired");
     // Signing out without a session is fine too.
     assert_eq!(sign_out(&base, None).await.status(), StatusCode::NO_CONTENT);
@@ -119,10 +119,11 @@ async fn plain_http_uses_a_cookie_without_secure() {
     assert_eq!(set_cookie(&r), "picket-session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
     // Behind a proxy that ends TLS (web.tls off, the page https://): the plain name core reads on
     // this connection, but Secure, so the browser never sends it in clear.
+    let page = format!("https://127.0.0.1:{}", c.web().port());
     let r = client()
         .post(format!("{base}/api/ui/v1/session"))
         .header("X-Picket-UI", "1")
-        .header("Origin", format!("https://127.0.0.1:{}", c.web().port()))
+        .header("Origin", &page)
         .json(&json!({"user": "admin", "password": c.init.password}))
         .send()
         .await
@@ -133,9 +134,226 @@ async fn plain_http_uses_a_cookie_without_secure() {
         set_cookie(&r),
         format!("picket-session={token}; Path=/; HttpOnly; SameSite=Strict; Secure")
     );
+    // #131: there a password change renews it with the same attributes; a late answer to the
+    // replaced cookie sets none; signing out expires it with the attributes it was set with.
+    let old = format!("picket-session={token}");
+    let r = client()
+        .post(format!("{base}/api/ui/v1/account/password"))
+        .header("cookie", &old)
+        .header("X-Picket-UI", "1")
+        .header("Origin", &page)
+        .json(&json!({"current": c.init.password, "new": "a new long password"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    let renewed = set_session(&r).unwrap();
+    assert_eq!(
+        set_cookie(&r),
+        format!("picket-session={renewed}; Path=/; HttpOnly; SameSite=Strict; Secure")
+    );
+    let r = get_session(&base, &old).await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    assert!(r.headers().get("set-cookie").is_none());
+    let r = client()
+        .delete(format!("{base}/api/ui/v1/session"))
+        .header("cookie", format!("picket-session={renewed}"))
+        .header("X-Picket-UI", "1")
+        .header("Origin", &page)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        set_cookie(&r),
+        "picket-session=; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=0"
+    );
+    assert_eq!(
+        code(get_session(&base, &format!("picket-session={renewed}")).await).await,
+        "session_expired"
+    );
 }
 
-/// Sign-in is read before there is a session, and the password change checks a password: their
+/// #131: a request the browser sent with its cookie before a password change replaced that
+/// cookie can be answered after the change's `Set-Cookie` arrived. Its `401 session_expired`
+/// sets no cookie, so the browser keeps the replacement; signing out still clears the cookie.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_session_expired_keeps_the_replacement_cookie() {
+    for (tls, scheme, name) in [(false, "http", "picket-session"), (true, "https", "__Host-picket-session")] {
+        let c = start_core(if tls { None } else { plain() }).await;
+        let base = c.base(scheme);
+        let old = cookie_for(&set_session(&sign_in(&base, &c.init.password).await).unwrap());
+        let r = client()
+            .post(format!("{base}/api/ui/v1/account/password"))
+            .header("cookie", &old)
+            .header("X-Picket-UI", "1")
+            .json(&json!({"current": c.init.password, "new": "a new long password"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NO_CONTENT);
+        let renewed = cookie_for(&set_session(&r).unwrap());
+        // Requests still carrying the replaced cookie, a read and a change, answered late.
+        let r = get_session(&base, &old).await;
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        assert!(r.headers().get("set-cookie").is_none(), "{scheme}: {:?}", r.headers());
+        assert_eq!(code(r).await, "session_expired");
+        let r = client()
+            .put(format!("{base}/api/ui/v1/settings"))
+            .header("cookie", &old)
+            .header("X-Picket-UI", "1")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        assert!(r.headers().get("set-cookie").is_none(), "{scheme}: {:?}", r.headers());
+        // The replacement the browser holds still stands.
+        assert_eq!(get_session(&base, &renewed).await.status(), StatusCode::OK);
+        // Signing out expires the cookie, with the ended one as with the current one.
+        for cookie in [&old, &renewed] {
+            let r = sign_out(&base, Some(cookie)).await;
+            assert_eq!(r.status(), StatusCode::NO_CONTENT);
+            let cleared = set_cookie(&r);
+            assert!(cleared.starts_with(&format!("{name}=;")) && cleared.contains("Max-Age=0"), "{cleared}");
+        }
+        assert_eq!(code(get_session(&base, &renewed).await).await, "session_expired");
+    }
+}
+
+/// #131: every answer of the UI API is `Cache-Control: no-store`, however it was answered (a
+/// handler, the guard's refusals, a 401, a sign-in, an unknown endpoint), checked on the API
+/// itself: whether a cache sits in front of core is the deployment's. Paths outside the API keep
+/// their own policy.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_ui_api_answer_is_no_store() {
+    let c = start_core(None).await;
+    let base = c.base("https");
+    let api = |p: &str| format!("{base}/api/ui/v1{p}");
+    let ended = cookie_for("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    let cases: Vec<(&str, reqwest::RequestBuilder, StatusCode)> = vec![
+        ("a read", client().get(api("/session")).header("cookie", c.cookie()), StatusCode::OK),
+        ("data", client().get(api("/identity")).header("cookie", c.cookie()), StatusCode::OK),
+        ("no session", client().get(api("/identity")), StatusCode::UNAUTHORIZED),
+        ("an ended session", client().get(api("/identity")).header("cookie", &ended), StatusCode::UNAUTHORIZED),
+        ("an unknown endpoint", client().get(api("/no-such-thing")).header("cookie", c.cookie()), StatusCode::NOT_FOUND),
+        (
+            "a change without X-Picket-UI",
+            client().put(api("/settings")).header("cookie", c.cookie()).json(&json!({})),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "a refused sign-in",
+            client()
+                .post(api("/session"))
+                .header("X-Picket-UI", "1")
+                .json(&json!({"user": "admin", "password": "not the password"})),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "a sign-in",
+            client()
+                .post(api("/session"))
+                .header("X-Picket-UI", "1")
+                .json(&json!({"user": "admin", "password": c.init.password})),
+            StatusCode::OK,
+        ),
+        ("a sign-out", client().delete(api("/session")).header("X-Picket-UI", "1"), StatusCode::NO_CONTENT),
+    ];
+    for (what, req, want) in cases {
+        let r = req.send().await.unwrap();
+        assert_eq!(r.status(), want, "{what}");
+        let cc: Vec<_> = r.headers().get_all("cache-control").iter().collect();
+        assert_eq!(cc, ["no-store"], "{what}");
+    }
+    // Outside the API: the LAN CA root keeps its own (none).
+    let r = client().get(format!("{base}/lanca/ca.pem")).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(r.headers().get("cache-control").is_none());
+}
+
+/// #131: a retried sign-out names the session it is for (`DELETE session?session=<id>`). Core ends
+/// only that session: when the browser now presents another (another tab signed in and replaced the
+/// cookie), nothing is ended and no cookie is set (`409 session_mismatch`); when it presents no
+/// current session, the stale cookie is cleared (`204`), which is true of the session named.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retried_sign_out_ends_only_the_session_it_names() {
+    let c = start_core(plain()).await;
+    let base = c.base("http");
+    let cookie = |t: &str| format!("picket-session={t}");
+    let sign_in_as = || async { set_session(&sign_in(&base, &c.init.password).await).unwrap() };
+    let id_of = |t: String| {
+        let base = base.clone();
+        async move {
+            let v: Value = get_session(&base, &format!("picket-session={t}")).await.json().await.unwrap();
+            v["id"].as_str().unwrap().to_string()
+        }
+    };
+    let retry = |cookies: String, id: String| {
+        let base = base.clone();
+        async move {
+            client()
+                .delete(format!("{base}/api/ui/v1/session?session={id}"))
+                .header("X-Picket-UI", "1")
+                .header("cookie", cookies)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    let a = sign_in_as().await;
+    let b = sign_in_as().await;
+    let (id_a, id_b) = (id_of(a.clone()).await, id_of(b.clone()).await);
+    assert_eq!(id_a.len(), 22);
+    assert_ne!(id_a, id_b);
+    // The id is no credential: presented as a cookie, it names nothing.
+    assert_eq!(code(get_session(&base, &cookie(&id_a)).await).await, "session_expired");
+
+    // The browser now holds B (another tab's sign-in): a retry for A ends nothing, sets no cookie.
+    let r = retry(cookie(&b), id_a.clone()).await;
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    assert!(r.headers().get("set-cookie").is_none());
+    assert_eq!(r.headers()["cache-control"], "no-store");
+    assert_eq!(code(r).await, "session_mismatch");
+    assert_eq!(get_session(&base, &cookie(&a)).await.status(), StatusCode::OK);
+    assert_eq!(get_session(&base, &cookie(&b)).await.status(), StatusCode::OK);
+
+    // Both cookies presented at once, in either order: the cookie can't be cleared for A alone, so
+    // nothing is ended and none is set.
+    for cookies in [format!("{}; {}", cookie(&b), cookie(&a)), format!("{}; {}", cookie(&a), cookie(&b))] {
+        let r = retry(cookies, id_a.clone()).await;
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        assert!(r.headers().get("set-cookie").is_none());
+        assert_eq!(code(r).await, "session_mismatch");
+        assert_eq!(get_session(&base, &cookie(&a)).await.status(), StatusCode::OK);
+        assert_eq!(get_session(&base, &cookie(&b)).await.status(), StatusCode::OK);
+    }
+
+    // A retry for A with A's cookie alone ends A.
+    let r = retry(cookie(&a), id_a.clone()).await;
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    assert!(set_cookie(&r).contains("Max-Age=0"));
+    assert_eq!(code(get_session(&base, &cookie(&a)).await).await, "session_expired");
+    assert_eq!(get_session(&base, &cookie(&b)).await.status(), StatusCode::OK);
+
+    // Again for A, already ended, while the browser still presents A's cookie: true of A, the stale
+    // cookie is cleared.
+    let r = retry(cookie(&a), id_a.clone()).await;
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    assert!(set_cookie(&r).contains("Max-Age=0"));
+    assert_eq!(get_session(&base, &cookie(&b)).await.status(), StatusCode::OK);
+
+    // A retry for B with B's cookie ends B; a sign-out naming nothing signs out what it presents.
+    let r = retry(cookie(&b), id_b).await;
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    assert_eq!(code(get_session(&base, &cookie(&b)).await).await, "session_expired");
+    let d = sign_in_as().await;
+    let r = sign_out(&base, Some(&cookie(&d))).await;
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    assert_eq!(code(get_session(&base, &cookie(&d)).await).await, "session_expired");
+}
+
+/// Sign-in is read before there is a session,/// Sign-in is read before there is a session, and the password change checks a password: their
 /// bodies are bounded at 8 KiB and 16 KiB rather than the API's 1 MiB, so stalled ones can't
 /// hold much memory. A password at its length limit fits even with every character escaped.
 #[tokio::test(flavor = "multi_thread")]
@@ -482,6 +700,66 @@ async fn an_expired_session_closes_its_websocket_at_the_next_ping() {
     let r = get_session(&base, &cookie).await;
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(code(r).await, "session_expired");
+}
+
+/// #131: the UI's check of its session while its event socket can't connect
+/// (`GET session?activity=false`) doesn't renew the session's idle time, so an idle page that
+/// keeps retrying its socket doesn't keep the session alive; a plain `GET session` still counts
+/// as a use, like any request. Driven by a manual clock (`web.session_idle` is 1 h).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_status_check_is_not_activity() {
+    let time = picket_core::clock::ManualTime::new();
+    let c = start_core_at(plain(), &time).await;
+    let base = c.base("http");
+    let check = |cookie: String| {
+        client()
+            .get(format!("{base}/api/ui/v1/session?activity=false"))
+            .header("cookie", cookie)
+            .send()
+    };
+    let probed = cookie_for(&set_session(&sign_in(&base, &c.init.password).await).unwrap());
+    let used = cookie_for(&set_session(&sign_in(&base, &c.init.password).await).unwrap());
+    time.advance(Duration::from_secs(50 * 60));
+    // Within the idle time both stand; one is checked, the other read as usual.
+    let r = check(probed.clone()).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()["cache-control"], "no-store");
+    let view: Value = r.json().await.unwrap();
+    assert_eq!(view["user"], "admin");
+    assert_eq!(get_session(&base, &used).await.status(), StatusCode::OK);
+    // Checks every few minutes, as a socket's retries would: none renews the idle time.
+    for _ in 0..2 {
+        time.advance(Duration::from_secs(5 * 60));
+        assert_eq!(check(probed.clone()).await.unwrap().status(), StatusCode::OK);
+    }
+    time.advance(Duration::from_secs(5 * 60) + Duration::from_secs(1));
+    // 65 min since its sign-in, its last use: ended. The other was used 15 min ago: current.
+    let r = check(probed.clone()).await.unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    assert!(r.headers().get("set-cookie").is_none());
+    assert_eq!(code(r).await, "session_expired");
+    assert_eq!(get_session(&base, &used).await.status(), StatusCode::OK);
+    // `activity=true` (or left out) is an ordinary read, which renews the idle time: read 30 min
+    // after the plain read just above, it carries the session past that read's own deadline.
+    time.advance(Duration::from_secs(30 * 60));
+    let r = client()
+        .get(format!("{base}/api/ui/v1/session?activity=true"))
+        .header("cookie", &used)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    time.advance(Duration::from_secs(59 * 60));
+    // 89 min after the plain read, 59 after the `activity=true` one: current only if the latter renewed.
+    assert_eq!(check(used.clone()).await.unwrap().status(), StatusCode::OK);
+    let r = client()
+        .get(format!("{base}/api/ui/v1/session?activity=maybe"))
+        .header("cookie", &used)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(code(r).await, "bad_request");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -10,6 +10,7 @@
 //! db.write(|c| { c.execute("DELETE FROM edge_pending", [])?; Ok(()) }).await?;
 //! ```
 
+pub mod evidence;
 pub mod schema;
 
 use std::panic::AssertUnwindSafe;

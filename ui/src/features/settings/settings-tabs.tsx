@@ -2,7 +2,7 @@
 // Downloads and lookups, Edges. Each setting says what it does, where its value comes from and
 // when a change takes effect; a control that does not apply to the other choices is not shown.
 import { Link } from "@tanstack/react-router";
-import { useEntities, useSession } from "@/api/queries";
+import { useEntities, useSessionDetails } from "@/api/queries";
 import type { ControlProps } from "@/components/patterns/field";
 import { Field } from "@/components/patterns/field";
 import { FormSection, When } from "@/components/patterns/form";
@@ -44,10 +44,10 @@ const TLS: Record<string, { label: string; help: string }> = {
 
 /** Whether the longest sign-in in the draft would end this browser's session at its next request. */
 function useLifetimeWarning(lifetime: unknown): string | null {
-  const session = useSession();
+  const { view } = useSessionDetails();
   const now = useNow();
   const secs = parseDuration(lifetime as string);
-  const began = parseTime(session.data?.created_at)?.getTime();
+  const began = parseTime(view?.created_at)?.getTime();
   if (secs === null || began === undefined) return null;
   const lasted = (now - began) / 1000;
   return lasted > secs ? `This browser has been signed in for ${formatSeconds(Math.floor(lasted))}, longer than that: saving signs it out at its next request.` : null;

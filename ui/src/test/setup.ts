@@ -41,8 +41,8 @@ afterAll(async () => {
 
 afterEach(() => {
   cleanup();
-  // The sign-in state is the page's, module-wide: each test starts signed in.
-  session.set("ok");
+  // The sign-in state is the page's, module-wide: each test starts signed in, no renewal in flight.
+  session.reset();
   // The dataset the page read is module-wide too: each test's page reads its own.
   resetPageDataset();
   const refused = takeViolations();

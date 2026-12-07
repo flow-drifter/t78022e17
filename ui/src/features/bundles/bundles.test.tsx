@@ -2436,9 +2436,12 @@ describe("adding feeds to a bundle", () => {
       });
       const { unmount, queryClient } = renderApp("/bundles/b-ads");
       const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
-      await waitFor(() => expect(within(chain()).getByText("Applied").closest("li")).toHaveAttribute("data-state", "done"), T);
       // Bundle head reached edge-1, but edge-1's config is still on `cfg-old` (`edgeConfigSettled === false`),
-      // so the follow poll interval MUST remain active instead of settling early.
+      // so `Built` is done while `Published`/`Applied` wait and the follow poll interval stays active.
+      await waitFor(() => {
+        expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done");
+        expect(within(chain()).getByText("Applied").closest("li")).toHaveAttribute("data-state", "waiting");
+      }, T);
       await waitFor(() => expect(statusReads).toBeGreaterThanOrEqual(1), T);
       await waitFor(() => expect(edgeStatusReads).toBeGreaterThanOrEqual(1), T);
       expect(activePolls.size).toBeGreaterThanOrEqual(1);
@@ -2470,7 +2473,11 @@ describe("adding feeds to a bundle", () => {
       await act(async () => {
         await queryClient.invalidateQueries({ queryKey: ["edges"] });
       });
-      await waitFor(() => expect(activePolls.size).toBe(0), T);
+      await waitFor(() => {
+        expect(within(chain()).getByText("Published").closest("li")).toHaveAttribute("data-state", "done");
+        expect(within(chain()).getByText("Applied").closest("li")).toHaveAttribute("data-state", "done");
+        expect(activePolls.size).toBe(0);
+      }, T);
       unmount();
     } finally {
       clearSpy.mockRestore();
@@ -2827,7 +2834,7 @@ describe("adding feeds to a bundle", () => {
     ]);
 
     clearFollows();
-    const activePolls = new Set<number>();
+    const activePolls = new Set<unknown>();
     const realSetInterval = window.setInterval.bind(window);
     const realClearInterval = window.clearInterval.bind(window);
     const setSpy = vi.spyOn(window, "setInterval").mockImplementation(((fn: TimerHandler, ms?: number, ...args: unknown[]) => {
@@ -2836,8 +2843,8 @@ describe("adding feeds to a bundle", () => {
       return handle;
     }) as typeof window.setInterval);
     const clearSpy = vi.spyOn(window, "clearInterval").mockImplementation(((handle?: number) => {
-      if (typeof handle === "number") activePolls.delete(handle);
-      return realClearInterval(handle);
+      activePolls.delete(handle);
+      realClearInterval(handle);
     }) as typeof window.clearInterval);
     try {
       startFollow("bundle:b-ads", {
@@ -2914,6 +2921,7 @@ describe("adding feeds to a bundle", () => {
           attempt_saved_definition_hash: "def-2",
           head: "h-2",
           built_at: "2026-11-23T10:15:01Z",
+          feed_runs: { "manual-block": 1 },
           edges: {
             "edge-1": {
               published: "h-2",

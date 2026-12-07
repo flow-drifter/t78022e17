@@ -19,7 +19,8 @@
 //!    `401`), `/lists/*`, the LAN CA root, the extension downloads, `/healthz` and `/metrics` need
 //!    no session.
 //!
-//! The Content-Security-Policy header goes on every response (a layer in `web::router`).
+//! The Content-Security-Policy header goes on every response, and `Cache-Control: no-store` on
+//! every `/api/ui/v1` response ([`headers`], a layer in `web::router`).
 
 use std::net::{IpAddr, SocketAddr};
 
@@ -209,8 +210,10 @@ pub async fn guard(State(state): State<SharedState>, mut req: Request, next: Nex
 
     // 5. A session on the UI API, then authorization.
     if class == PathClass::Api && !signs_in_or_out(req.method(), req.uri().path()) {
-        // The UI WebSocket's upgrade doesn't count as a use: an open socket isn't activity.
-        let touch = req.uri().path() != EVENTS_PATH;
+        // The UI WebSocket's upgrade doesn't count as a use: an open socket isn't activity. Nor
+        // does a `GET session?activity=false`: the UI's check while its socket can't connect.
+        let touch =
+            req.uri().path() != EVENTS_PATH && !session::SessionQuery::not_activity(req.method(), req.uri());
         match session::authenticate(&state, req.headers(), tls, touch) {
             Auth::Ok(a) => {
                 if !super::auth::authorize(&a.identity) {
@@ -218,8 +221,8 @@ pub async fn guard(State(state): State<SharedState>, mut req: Request, next: Nex
                 }
                 req.extensions_mut().insert(a);
             }
-            Auth::Missing => return session::unauthenticated(tls, false),
-            Auth::Ended => return session::unauthenticated(tls, true),
+            Auth::Missing => return session::unauthenticated(false),
+            Auth::Ended => return session::unauthenticated(true),
             Auth::Inconclusive => return session::policy_unavailable(),
         }
     }
@@ -267,7 +270,11 @@ pub async fn lists_only(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
-/// Adds the CSP and a few hardening headers to every response.
+/// Adds the CSP and a few hardening headers to every response, and `Cache-Control: no-store` to
+/// every UI API response ([`PathClass::Api`]), whatever answered it: a handler, the guard's
+/// refusals, a `401`. What the API answers belongs to a session, and whether a cache sits between
+/// the browser and core (a proxy that ends TLS, a browser's own) depends on the deployment, so no
+/// answer may be stored anywhere. It replaces any `Cache-Control` a handler set.
 ///
 /// `Strict-Transport-Security` is intentionally omitted:
 /// - browsers ignore HSTS for IP literals (RFC 6797 §8.1);
@@ -279,8 +286,12 @@ pub async fn lists_only(req: Request, next: Next) -> Response {
 /// The TLS web port accepts only TLS 1.3 and `web.http_port` serves only `/lists/*` and the LAN
 /// CA root without authentication, so there is nothing to downgrade.
 pub async fn headers(req: Request<Body>, next: Next) -> Response {
+    let api = classify(req.uri().path()) == PathClass::Api;
     let mut r = next.run(req).await;
     let h = r.headers_mut();
+    if api {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP));
     h.insert(
         header::X_CONTENT_TYPE_OPTIONS,

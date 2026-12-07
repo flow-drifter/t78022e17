@@ -259,9 +259,7 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
   const conflictFailed = unresolvedConflict && !reloading;
   const conflictError = fresh.error ?? pendingConflict?.error ?? new Error("The profile could not be read again.");
   const blocked = action.busy || unresolvedConflict || reloadingNow;
-  React.useEffect(() => {
-    if (blocked || !onTrial) setAsking(null);
-  }, [blocked, onTrial]);
+  if (asking !== null && (blocked || !onTrial)) setAsking(null);
   const changedNote = reloaded ? "The profile was changed elsewhere after this page read it, so nothing was saved. It has been read again, and this asks again for the profile as it is now. " : "";
   const who = reach ? reachLines(reach) : [failed ? "Who gets this profile could not be read." : "Who gets this profile is still being read."];
   return (

@@ -88,6 +88,13 @@ pub struct Releases {
     /// and by a retention step, so retention never removes a file a registration found in the
     /// store before its row names it.
     registered: tokio::sync::Mutex<Option<String>>,
+    /// The last registration failed only to store a verified file (an I/O failure, such as a
+    /// directory sync), or did not commit: nothing was offered, and
+    /// [`Self::retry_while_storage_fails`] registers again. Set while a registration runs, and
+    /// cleared only by one that commits a publication or a check's refusal.
+    storage_failed: std::sync::atomic::AtomicBool,
+    /// Registrations [`Self::retry_while_storage_fails`] has made.
+    retries: std::sync::atomic::AtomicU32,
 }
 
 impl Releases {
@@ -99,6 +106,8 @@ impl Releases {
             offer: ArcSwap::from_pointee(None),
             files: ArcSwap::from_pointee(BTreeMap::new()),
             registered: tokio::sync::Mutex::new(None),
+            storage_failed: std::sync::atomic::AtomicBool::new(false),
+            retries: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -115,6 +124,54 @@ impl Releases {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Whether the last registration failed only to store verified files, or did not commit.
+    pub fn storage_failed(&self) -> bool {
+        self.storage_failed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Registers core's own release again, with growing pauses (30 s doubling to 15 min), while
+    /// the last registration failed only to store verified files; stops on success, on a
+    /// failure a check decided, or at shutdown. A storage failure (a directory sync, a full disk)
+    /// withdraws the offer, as any failure does, but must not keep it withdrawn once storage
+    /// recovers.
+    pub async fn retry_while_storage_fails(self: std::sync::Arc<Self>, state: crate::state::SharedState) {
+        self.retry_with_pauses(
+            state,
+            std::time::Duration::from_secs(30),
+            std::time::Duration::from_secs(15 * 60),
+        )
+        .await;
+    }
+
+    /// [`Self::retry_while_storage_fails`] with the first pause and the longest one given
+    /// (tests).
+    #[doc(hidden)]
+    pub async fn retry_with_pauses(
+        self: std::sync::Arc<Self>,
+        state: crate::state::SharedState,
+        first: std::time::Duration,
+        longest: std::time::Duration,
+    ) {
+        let mut wait = first;
+        while self.storage_failed() {
+            tokio::select! {
+                () = state.shutdown.cancelled() => return,
+                () = tokio::time::sleep(wait) => {}
+            }
+            if let Err(e) = self.register(&state).await {
+                tracing::warn!(error = %format!("{e:#}"), "cannot register the bundled edge release");
+            }
+            self.retries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            wait = (wait * 2).min(longest);
+        }
+    }
+
+    /// How many registrations the retry has made (tests).
+    #[doc(hidden)]
+    pub fn retries(&self) -> u32 {
+        self.retries.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Verifies and registers core's own release from the release directory; raises or
@@ -171,12 +228,18 @@ impl Releases {
                     let path = rel_dir.join(tarball_name(&f.version, &f.arch));
                     copy.then(|| crate::blobs::copy_in(&data_dir, &path, &f.blake3, MAX_TARBALL))
                         .and_then(Result::err)
-                        .map(|e| format!("{}: cannot store: {e:#}", f.arch))
+                        .map(|e| (is_storage_error(&e), format!("{}: cannot store: {e:#}", f.arch)))
                 })
                 .collect::<Vec<_>>()
         })
         .await?;
-        failures.extend(copied);
+        // Fail closed either way; a storage failure alone is retried (no check refused the files).
+        // Recovery stays pending until this registration's transaction commits: a database
+        // failure below leaves the flag set, so the retry runs again.
+        let storage_failed = failures.is_empty() && !copied.is_empty() && copied.iter().all(|(io, _)| *io);
+        self.storage_failed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        failures.extend(copied.into_iter().map(|(_, m)| m));
         let registered = if failures.is_empty() {
             files
         } else {
@@ -243,6 +306,10 @@ impl Releases {
                 Ok::<_, anyhow::Error>(ch)
             })
             .await?;
+        // Committed: what it decided stands (published, or refused by a check), unless only
+        // storage failed.
+        self.storage_failed
+            .store(storage_failed, std::sync::atomic::Ordering::SeqCst);
         state.alerts.announce(ch);
         if resolve {
             tracing::info!(version, arches = ?registered.keys().collect::<Vec<_>>(), "edge release registered");
@@ -549,6 +616,13 @@ pub fn verify_signature<R: Read + std::io::Seek>(
 }
 
 /// Registers a verified tarball (already in the blob store) in `blobs` and `edge_releases`.
+/// Whether a failure to store a verified file is the storage's (an I/O error: a directory that
+/// can't be synced, a full disk) rather than a check's (too large, changed while copied): the
+/// first is retried ([`Releases::retry_while_storage_fails`]).
+fn is_storage_error(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<std::io::Error>().is_some())
+}
+
 fn register_release(tx: &rusqlite::Transaction<'_>, f: &ReleaseFile) -> anyhow::Result<()> {
     let existing: Option<String> = tx
         .query_row(

@@ -7,6 +7,7 @@ import userEvent from "@testing-library/user-event";
 import { createMemoryHistory } from "@tanstack/react-router";
 import { App } from "@/app";
 import { createAppRouter } from "@/router";
+import { nextOrder } from "@/api/order";
 import { latestEntityReadOrder, qk } from "@/api/queries";
 import { clearProfileConflictIfSatisfied, setProfileConflict } from "./trial-page";
 import { W5 } from "@/test/core-w5";
@@ -499,23 +500,24 @@ describe("deciding a trial", () => {
       void queryClient.refetchQueries({ queryKey: qk.entity("profiles", "kids") });
       await waitFor(() => expect(preConflictStarted).toBe(true), T);
 
-      await user.click(screen.getByRole("button", { name: "Enforce…" }));
-      const dialog = await screen.findByRole("alertdialog", { name: "Enforce block-new for the whole profile Kids?" }, T);
-
-      // Profile changed elsewhere and post-conflict refetches fail: wait for the conflict alert to
-      // appear FIRST, then release the pre-conflict GET so it definitively completes AFTER the
-      // conflict is recorded.
+      // Record a conflict strictly AFTER that GET started (without calling fresh.refetch(), which
+      // would cancel the in-flight GET), wait for the conflict banner to render, and only then
+      // release the pre-conflict GET so it genuinely publishes to QueryCache after the conflict.
       mutateKidsElsewhere({ name: "Children", block: ["block-extra", "block-common"] });
       setFailRefetch(true);
-      await user.click(within(dialog).getByRole("button", { name: "Enforce for the whole profile" }));
-      expect(await screen.findByRole("alert", undefined, T)).toHaveTextContent(/It could not be read again, so this decision waits until a fresh read succeeds\./);
+      act(() => {
+        setProfileConflict(queryClient, "kids", { conflictAt: nextOrder(), error: new Error("core is busy") });
+      });
+      expect(await screen.findByText(/The profile was changed elsewhere after this page read it, so nothing was saved\. Reading it again…/, undefined, T)).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Enforce…" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Stop trial…" })).toBeDisabled();
 
       await act(async () => releasePreConflict());
       await waitFor(
         () => expect(queryClient.getQueryData<Record<string, unknown>>(qk.entity("profiles", "kids"))?.name).toBe("Kids pre-conflict"),
         T,
       );
-      expect(screen.getByRole("alert")).toHaveTextContent(/It could not be read again, so this decision waits until a fresh read succeeds\./);
+      expect(await screen.findByRole("alert", undefined, T)).toHaveTextContent(/It could not be read again, so this decision waits until a fresh read succeeds\./);
       expect(screen.getByRole("button", { name: "Enforce…" })).toBeDisabled();
       expect(screen.getByRole("button", { name: "Stop trial…" })).toBeDisabled();
       expect(puts(c.calls)).toHaveLength(0);
@@ -762,7 +764,10 @@ describe("deciding a trial", () => {
     c.elsewhere("kids", (p) => ({ ...p, trial_bundles: ["block-extra"] }));
     failGet = false;
     await user.click(screen.getByRole("button", { name: "Read profile again" }));
-    await waitFor(() => expect(screen.getByText(/This bundle is not on trial in this profile now/i)).toBeInTheDocument(), T);
+    await waitFor(
+      () => expect(screen.getByText(/This bundle is not on trial in this profile now\. What is shown above/i)).toBeInTheDocument(),
+      T,
+    );
     expect(screen.queryByRole("alertdialog")).toBeNull();
     expect(queryClient.getQueryData(qk.entity("profiles", "kids"))).toBeDefined();
   });
