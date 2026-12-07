@@ -402,6 +402,8 @@ test("Back discards a pending feed filter when only the list view changes", asyn
 test("feed filters wait for IME composition to finish", async () => {
   const page = await browser.newPage({ baseURL });
   await page.goto("/feeds");
+  // The page stays inert until core's identity is read; focusing it before that is a no-op.
+  await page.locator("main:not([inert])").waitFor();
   const input = page.getByRole("textbox", { name: "Filter feeds by name, id or provider" });
   await input.focus();
   const ime = await page.context().newCDPSession(page);
