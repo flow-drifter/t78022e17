@@ -1612,6 +1612,7 @@ async fn merge_provider(
             .sqs
             .checkpoint(super::sqs::PausePoint::ImportPublishing)
             .await;
+        let adopted_at = state.clock.now_ts();
         let import = state
             .db
             .write(move |c| {
@@ -1626,7 +1627,13 @@ async fn merge_provider(
                     "DELETE FROM feed_imports WHERE feed_id = ?1 AND source_gen IS NOT ?2",
                     rusqlite::params![feed, source_gen],
                 )?;
-                let blob = super::check::adopt(&tx, &data_dir, &mut file, crate::blobs::kind::DOWNLOAD)?;
+                let blob = super::check::adopt(
+                    &tx,
+                    &data_dir,
+                    &mut file,
+                    crate::blobs::kind::DOWNLOAD,
+                    &adopted_at,
+                )?;
                 let id = super::store::add_import(&tx, &feed, &blob, source_gen, &binding)?;
                 tx.commit()?;
                 Ok(Ok(id))

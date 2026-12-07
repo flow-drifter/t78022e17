@@ -123,3 +123,75 @@ async fn a_dry_run_pause_set_mid_submission_holds() {
         "nothing registered, run or released"
     );
 }
+
+/// #144 item 15: a tier proposal's dry run is stamped on core's clock, so on a manual clock (here
+/// ahead of the host's) the hold lasts exactly [`DRY_RUN_HOLD`] of that clock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_tier_hold_follows_core_clock() {
+    use std::time::Duration;
+
+    use common::bundles::{build, manual_feed, put_entity, save};
+    use picket_core::clock::ManualTime;
+    use picket_core::compiler::BuildCx;
+    use picket_core::compiler::spec::Spec;
+    use picket_core::compiler::tier::{self, DRY_RUN_HOLD};
+    use picket_core::scheduler::Priority;
+
+    let time = ManualTime::starting_at("2030-06-01T12:00:00Z".parse().unwrap());
+    let c = common::start_core_at(Some(json!({"web": {"tls": "off"}})), &time).await;
+    common::wait::park_analysis(&c).await;
+    common::settled(&c).await;
+    manual_feed(&c, "f", json!({})).await;
+    save(&c, "f", "||a.example^\n").await;
+    put_entity(&c, "bundles", "b1", json!({"id": "b1", "name": "b1", "feeds": [{"feed": "f"}]})).await;
+    build(&c, "b1").await.expect("b1 built");
+    common::settled(&c).await;
+
+    // A job holding the heavy lane keeps the proposal's dry run queued, so only the hold can
+    // release it.
+    let (entered_tx, entered) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release) = tokio::sync::oneshot::channel::<()>();
+    c.state
+        .scheduler
+        .heavy
+        .submit_fn("test", "hold", Priority::P0, move || async move {
+            entered_tx.send(()).ok();
+            release.await.ok();
+            Ok(())
+        });
+    entered.await.unwrap();
+    put_entity(
+        &c,
+        "bundles",
+        "b1",
+        json!({"id": "b1", "name": "b1", "feeds": [{"feed": "f", "tier": "cold"}]}),
+    )
+    .await;
+    let generation = *c.state.config.subscribe().borrow();
+    common::wait::Signals::of(&c.state)
+        .until("the compiler to register the proposal", || async {
+            c.state.compiler.config_seen() >= generation
+        })
+        .await;
+    let row = c
+        .state
+        .db
+        .read(|db| Ok::<_, anyhow::Error>(tier::last_dry_run(db, "b1")?))
+        .await
+        .unwrap()
+        .expect("the proposal is registered");
+    assert_eq!((row.status.as_str(), row.started_at), ("running", c.state.clock.now_ts()));
+
+    let model = c.state.config.model().await.unwrap();
+    let spec = Spec::of(model.bundles.get("b1").unwrap(), &model);
+    let cx = BuildCx::of(&c.state);
+    time.advance(DRY_RUN_HOLD - Duration::from_secs(1));
+    let held = tier::effective_spec(&cx, spec.clone()).await.unwrap();
+    assert_ne!(held.def_hash, spec.def_hash, "held a second before DRY_RUN_HOLD");
+    time.advance(Duration::from_secs(1));
+    let released = tier::effective_spec(&cx, spec.clone()).await.unwrap();
+    assert_eq!(released.def_hash, spec.def_hash, "released at DRY_RUN_HOLD");
+
+    release_tx.send(()).unwrap();
+    common::settled(&c).await;
+}

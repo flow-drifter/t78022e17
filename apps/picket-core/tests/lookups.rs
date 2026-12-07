@@ -1269,6 +1269,59 @@ async fn verdict_sets_round_trip_through_the_edge_reader() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verdict_set_publication_uses_the_core_clock() {
+    use picket_core::clock::ManualTime;
+    use picket_core::lookups::verdict_sets::rebuild_base;
+
+    let time = ManualTime::starting_at("2001-04-05T06:07:08Z".parse().unwrap());
+    let s = Setup::with_time(
+        vec![http_json(json!({}))],
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "before_answer"}]}),
+        by_name(),
+        Some(&time),
+        true,
+    )
+    .await;
+    rebuild_base(&s.c.state, "q9").await.unwrap();
+    let first: String = q(
+        &s.c,
+        "SELECT head_id FROM verdict_set_state WHERE provider_id = 'q9'",
+    )
+    .await;
+    time.step_wall(jiff::SignedDuration::from_mins(5));
+    rebuild_base(&s.c.state, "q9").await.unwrap();
+    let next: String = q(
+        &s.c,
+        "SELECT head_id FROM verdict_set_state WHERE provider_id = 'q9'",
+    )
+    .await;
+    assert_ne!(first, next);
+    let bytes = std::fs::read(picket_core::blobs::path(s.c.dir.path(), &next).unwrap()).unwrap();
+    let head = picket_bundle::verdict::VerdictHead::from_bytes(&bytes).unwrap();
+    let expected = ts_at(time.now());
+    assert_eq!(head.issued_at, expected);
+    s.c.state
+        .db
+        .read(move |db| {
+            let (published, superseded, blob, base): (String, String, String, String) = db.query_row(
+                "SELECT v.published_at, old.superseded_at, b.created_at, s.base_at
+             FROM verdict_sets v JOIN blobs b ON b.blake3 = v.head_id
+             JOIN verdict_set_state s ON s.provider_id = v.provider_id AND s.head_id = v.head_id
+             JOIN verdict_sets old ON old.provider_id = v.provider_id AND old.head_id = ?1
+             WHERE v.provider_id = 'q9' AND v.head_id = ?2",
+                [first, next],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+            for stamp in [published, superseded, blob, base] {
+                assert_eq!(stamp, expected);
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+}
+
 /// Verdict-set retention (storage.md §4): versions out of use past the window go with their
 /// blobs; the current head, pinned heads and their blobs stay; tombstones and expired verdicts go
 /// after the log window, live ones stay.

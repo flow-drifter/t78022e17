@@ -392,7 +392,7 @@ async fn ingest_one(
         .db
         .write(move |c| {
             let tx = c.transaction()?;
-            blobs::register(&tx, &b3_reg, blobs::kind::DOWNLOAD, size)?;
+            blobs::register(&tx, &b3_reg, blobs::kind::DOWNLOAD, size, &picket_core::util::now_ts())?;
             let sgen: Option<i64> = tx
                 .query_row(
                     "SELECT source_gen FROM feed_state WHERE feed_id = ?1",

@@ -879,6 +879,7 @@ pub(crate) async fn store_and_check(
     let version = picket_api::ids::short_id(&b3).to_string();
     let data_dir = state.data_dir.clone();
     let (f, v) = (feed.to_string(), version.clone());
+    let registered_at = state.clock.now_ts();
     // Stored and returned as one string, so the run's `updated_at` equals it.
     let saved_at = state
         .db
@@ -888,7 +889,7 @@ pub(crate) async fn store_and_check(
                 return Ok(Err(e));
             }
             crate::blobs::store_staged(&data_dir, &mut file)?;
-            crate::blobs::register(&tx, &b3, crate::blobs::kind::MANUAL_FILE, size)?;
+            crate::blobs::register(&tx, &b3, crate::blobs::kind::MANUAL_FILE, size, &registered_at)?;
             let at = next_saved_at(&tx, &f)?;
             tx.execute(
                 "INSERT INTO manual_files(feed_id, blob, version, saved_at) VALUES (?1, ?2, ?3, ?4)

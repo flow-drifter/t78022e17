@@ -980,7 +980,7 @@ async fn failed_registrations_and_retention_leave_no_unnamed_release_files() {
         .db
         .write(move |conn| {
             let tx = conn.transaction()?;
-            picket_core::blobs::register(&tx, &b, picket_core::blobs::kind::DOWNLOAD, 1)?;
+            picket_core::blobs::register(&tx, &b, picket_core::blobs::kind::DOWNLOAD, 1, &picket_core::util::now_ts())?;
             tx.commit()?;
             Ok::<_, anyhow::Error>(())
         })
@@ -999,7 +999,7 @@ async fn failed_registrations_and_retention_leave_no_unnamed_release_files() {
         .db
         .write(move |conn| {
             let tx = conn.transaction()?;
-            picket_core::blobs::register(&tx, &g, picket_core::blobs::kind::RELEASE, 1)?;
+            picket_core::blobs::register(&tx, &g, picket_core::blobs::kind::RELEASE, 1, &picket_core::util::now_ts())?;
             tx.commit()?;
             Ok::<_, anyhow::Error>(())
         })
@@ -1045,7 +1045,7 @@ async fn a_start_removes_blob_files_no_row_names() {
         let mut db = picket_core::db::open_connection(&opts, 1024).unwrap();
         let tx = db.transaction().unwrap();
         let b3 = picket_api::ids::object_id(b"a manual file");
-        picket_core::blobs::register(&tx, &b3, picket_core::blobs::kind::MANUAL_FILE, 13).unwrap();
+        picket_core::blobs::register(&tx, &b3, picket_core::blobs::kind::MANUAL_FILE, 13, &picket_core::util::now_ts()).unwrap();
         tx.commit().unwrap();
     }
     let stop = tokio_util::sync::CancellationToken::new();

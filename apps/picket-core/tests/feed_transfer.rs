@@ -1632,7 +1632,7 @@ async fn waiting_imports_are_bounded_in_bytes() {
                     db.query_row("SELECT blob FROM feed_imports WHERE feed_id = 'agg1'", [], |r| r.get(0))?;
                 let size = std::io::copy(&mut picket_core::blobs::open_text(&data_dir, &b3)?, &mut std::io::sink())?;
                 let tx = db.transaction()?;
-                picket_core::blobs::register(&tx, &b3, "download", size)?;
+                picket_core::blobs::register(&tx, &b3, "download", size, &picket_core::util::now_ts())?;
                 tx.commit()?;
                 Ok::<_, anyhow::Error>(())
             })

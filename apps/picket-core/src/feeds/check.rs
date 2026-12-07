@@ -306,10 +306,11 @@ pub(crate) fn adopt(
     data_dir: &std::path::Path,
     file: &mut StagedFile,
     kind: &str,
+    now: &str,
 ) -> Result<String> {
     let b3 = file.blake3().to_string();
     crate::blobs::store_staged(data_dir, file).context("move a download into the blob store")?;
-    crate::blobs::register(c, &b3, kind, file.size())?;
+    crate::blobs::register(c, &b3, kind, file.size(), now)?;
     Ok(b3)
 }
 
@@ -1477,6 +1478,7 @@ async fn on_changed(fc: &FeedCtx<'_>, c: ChangedFile) -> Result<bool> {
     let mut file = c.file.compressed().await?;
     let ask = tr.ask;
     let (s2, trained) = (state.clone(), tr.learner);
+    let adopted_at = crate::util::ts(&now);
     let stored = state
         .db
         .write(move |db| {
@@ -1485,7 +1487,13 @@ async fn on_changed(fc: &FeedCtx<'_>, c: ChangedFile) -> Result<bool> {
                 // Deleted or edited meanwhile: the staged file goes with `file`.
                 return Ok::<_, anyhow::Error>(None);
             }
-            let blob = adopt(&tx, &data_dir, &mut file, crate::blobs::kind::DOWNLOAD)?;
+            let blob = adopt(
+                &tx,
+                &data_dir,
+                &mut file,
+                crate::blobs::kind::DOWNLOAD,
+                &adopted_at,
+            )?;
             store::record_check(&tx, &rec)?;
             store::set_ask(&tx, &f, ask)?;
             store::set_seen_blake3(&tx, &f, &blob)?;
