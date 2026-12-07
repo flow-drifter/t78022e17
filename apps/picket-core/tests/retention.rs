@@ -5298,7 +5298,7 @@ async fn pre_epoch_overlap_deduction_survives_retention_reopen_and_subsequent_wr
 
     // Send duplicate seq 2 at `1969-12-31T23:59:59.500000Z` -> triggers reconciliation + dedup.
     let now_0001: Timestamp = "1970-01-01T00:01:00Z".parse().unwrap();
-    let send_t_only = |state: &picket_core::state::AppState,
+    let send_t_only = |state: &std::sync::Arc<picket_core::state::AppState>,
                        eid: &str,
                        fp: &str,
                        seq: u64,
