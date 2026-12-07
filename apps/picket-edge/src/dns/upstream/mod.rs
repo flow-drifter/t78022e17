@@ -442,6 +442,8 @@ pub struct UpstreamPool {
     /// The upstreams, groups, proxies and limits of the config in force, to apply again when a
     /// route's revision moves on ([`Self::reroute`]).
     last: Mutex<Option<EdgeConfig>>,
+    /// Held while a config is applied: [`Self::configure`] and [`Self::reroute`] one at a time.
+    applying: Mutex<()>,
     /// Attempt timeout (tests shorten it).
     pub attempt_timeout: Duration,
     pub budget: Duration,
@@ -460,6 +462,7 @@ impl UpstreamPool {
             down_since: Mutex::new(HashMap::new()),
             gens: Mutex::new(HashMap::new()),
             last: Mutex::new(None),
+            applying: Mutex::new(()),
             next_gen: AtomicU64::new(1),
             attempt_timeout: ATTEMPT_TIMEOUT,
             budget: RESOLVE_BUDGET,
@@ -480,6 +483,12 @@ impl UpstreamPool {
     /// refused (a plain upstream to a public IP, a group mixing plain and encrypted upstreams or
     /// naming an unknown one).
     pub fn configure(&self, cfg: &EdgeConfig) -> Vec<String> {
+        let _one = self.applying.lock().unwrap_or_else(PoisonError::into_inner);
+        self.apply(cfg)
+    }
+
+    /// [`Self::configure`], with `applying` held.
+    fn apply(&self, cfg: &EdgeConfig) -> Vec<String> {
         *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some(EdgeConfig {
             upstreams: cfg.upstreams.clone(),
             upstream_groups: cfg.upstream_groups.clone(),
@@ -694,8 +703,11 @@ impl UpstreamPool {
     /// rotation through the secrets envelope, #66): its routed members get new actors and their
     /// groups new generations, so nothing made through the route as it was is reused.
     pub fn reroute(&self) -> Vec<String> {
+        // Reading the config in force and applying it again is one step relative to
+        // `configure`: a newer config applied meanwhile is never replaced by this older one.
+        let _one = self.applying.lock().unwrap_or_else(PoisonError::into_inner);
         let last = self.last.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        last.map(|cfg| self.configure(&cfg)).unwrap_or_default()
+        last.map(|cfg| self.apply(&cfg)).unwrap_or_default()
     }
 
     pub fn group(&self, id: &str) -> Option<Arc<Group>> {

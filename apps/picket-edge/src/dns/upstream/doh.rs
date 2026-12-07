@@ -73,6 +73,9 @@ pub struct DohTransport {
     keep_alive: KeepAlive,
     /// The proxy it is dialed through; `None`: direct.
     route: Option<Arc<RouteSlot>>,
+    /// The route's revision it was made for (#66): a transport of an upstream made on an older
+    /// revision (one a held query still asks) opens nothing through the route as it is now.
+    made_on: Option<u64>,
     /// The last generation made, and the open connection.
     conn: Mutex<(u64, Option<Cached>)>,
     /// One connect at a time.
@@ -93,6 +96,7 @@ impl DohTransport {
 
     /// Dialed through `route` when one is given.
     pub fn routed(mut self, route: Option<Arc<RouteSlot>>) -> Self {
+        self.made_on = route.as_ref().map(|r| r.revision());
         self.route = route;
         self
     }
@@ -125,6 +129,7 @@ impl DohTransport {
             uri,
             keep_alive,
             route: None,
+            made_on: None,
             conn: Mutex::new((0, None)),
             connect_lock: tokio::sync::Mutex::new(()),
             backoff: Mutex::new(Backoff {
@@ -134,13 +139,17 @@ impl DohTransport {
         })
     }
 
-    async fn connect(&self) -> Result<(SendRequest<Full<Bytes>>, u64), TxError> {
+    /// A new connection by `deadline` (the query's), within [`CONNECT_TIMEOUT`]: the proxy's
+    /// own handshake ends by the same instant, so a proxy that stalls is reported as the proxy
+    /// before the query gives up.
+    async fn connect(&self, deadline: Instant) -> Result<(SendRequest<Full<Bytes>>, u64), TxError> {
         {
             let b = self.backoff.lock().unwrap_or_else(|p| p.into_inner());
             if b.next_allowed.is_some_and(|t| Instant::now() < t) {
                 return Err(TxError::Connect("reconnect backing off".into()));
             }
         }
+        let limit = deadline.min(Instant::now() + CONNECT_TIMEOUT);
         let fut = async {
             let (tcp, route_revision) = match &self.route {
                 None => {
@@ -152,10 +161,7 @@ impl DohTransport {
                     (picket_proxy::Tunnel::from(tcp), 0)
                 }
                 Some(r) => r
-                    .connect(
-                        picket_proxy::Destination::Address(self.addr),
-                        Instant::now() + CONNECT_TIMEOUT,
-                    )
+                    .connect(picket_proxy::Destination::Address(self.addr), limit)
                     .await
                     .map_err(TxError::Connect)?,
             };
@@ -181,7 +187,7 @@ impl DohTransport {
             });
             Ok::<_, TxError>((sender, route_revision))
         };
-        let r = match tokio::time::timeout(CONNECT_TIMEOUT, fut).await {
+        let r = match tokio::time::timeout_at(limit.into(), fut).await {
             Ok(r) => r,
             Err(_) => Err(TxError::Connect("connect timed out".into())),
         };
@@ -203,22 +209,29 @@ impl DohTransport {
     /// The open connection, or a fresh one when there is none, it closed, or it is `failed` (the
     /// generation a query found dead; a connection another query already replaced it with is
     /// kept).
-    async fn sender(&self, failed: Option<u64>) -> Result<(u64, SendRequest<Full<Bytes>>), TxError> {
+    async fn sender(
+        &self,
+        failed: Option<u64>,
+        deadline: Instant,
+    ) -> Result<(u64, SendRequest<Full<Bytes>>), TxError> {
         if let Some(c) = self.current(failed) {
             return Ok(c);
+        }
+        if let (Some(r), Some(made_on)) = (&self.route, self.made_on)
+            && !r.is_current(made_on)
+        {
+            return Err(TxError::Connect(
+                "the route changed: this upstream's group was made on an older one".into(),
+            ));
         }
         let _one = self.connect_lock.lock().await;
         // Another query may have connected meanwhile.
         if let Some(c) = self.current(failed) {
             return Ok(c);
         }
-        let (s, route_revision) = self.connect().await?;
+        let (s, route_revision) = self.connect(deadline).await?;
         // The route moved on while it connected (#66): its sender is never handed out.
-        if self
-            .route
-            .as_ref()
-            .is_some_and(|r| r.revision() != route_revision)
-        {
+        if self.route.as_ref().is_some_and(|r| !r.is_current(route_revision)) {
             return Err(TxError::Connect("the route changed while connecting".into()));
         }
         let mut g = self.conn.lock().unwrap_or_else(|p| p.into_inner());
@@ -237,7 +250,7 @@ impl DohTransport {
         // A connection through an older revision of the route isn't reused (dropping the last
         // sender closes it once its open streams finish).
         if let (Some(c), Some(r)) = (g.1.as_ref(), &self.route)
-            && c.route_revision != r.revision()
+            && !r.is_current(c.route_revision)
         {
             g.1 = None;
         }
@@ -264,7 +277,7 @@ impl DohTransport {
         let body = Bytes::from(q);
         let mut failed = None;
         loop {
-            let (generation, mut s) = tokio::time::timeout_at(deadline.into(), self.sender(failed))
+            let (generation, mut s) = tokio::time::timeout_at(deadline.into(), self.sender(failed, deadline))
                 .await
                 .map_err(|_| TxError::Timeout)??;
             let req = Request::builder()

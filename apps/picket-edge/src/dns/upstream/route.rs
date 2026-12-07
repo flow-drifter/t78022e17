@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
@@ -43,6 +43,11 @@ pub struct RouteSlot {
     id: Arc<str>,
     state: ArcSwap<State>,
     conditions: Arc<Conditions>,
+    /// Set when the config no longer lists the proxy: nothing opens through it again.
+    retired: AtomicBool,
+    /// Serializes a connect's condition update with the slot's replacement and removal, so an
+    /// attempt through a route since replaced or removed never sets or clears its condition.
+    observe: Mutex<()>,
 }
 
 impl RouteSlot {
@@ -54,6 +59,12 @@ impl RouteSlot {
     /// on another revision is not reused.
     pub fn revision(&self) -> u64 {
         self.state.load().revision
+    }
+
+    /// Whether `revision` is the route this slot installs now: the proxy is still in the config
+    /// and its definition and credentials haven't moved on.
+    pub fn is_current(&self, revision: u64) -> bool {
+        !self.retired.load(Relaxed) && self.revision() == revision
     }
 
     /// The proxy's address, when its route could be built.
@@ -77,28 +88,29 @@ impl RouteSlot {
             .route
             .as_ref()
             .map_err(|e| format!("proxy {}: {e}", self.id))?;
-        match route.connect(destination, deadline).await {
-            Ok(t) => {
-                self.conditions
-                    .clear(condition_kind::PROXY_UNREACHABLE, Some(&self.id));
-                Ok((t, state.revision))
-            }
-            Err(e) => {
-                let message = format!("proxy {}: {e}", self.id);
-                if e.proxy_unreachable() {
-                    self.conditions.set(
+        let outcome = route.connect(destination, deadline).await;
+        // What the attempt found out about the proxy, unless the route it went through was
+        // replaced or removed meanwhile: that says nothing about the route installed now.
+        {
+            let _one = self.observe.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.is_current(state.revision) {
+                match &outcome {
+                    Err(e) if e.proxy_unreachable() => self.conditions.set(
                         condition_kind::PROXY_UNREACHABLE,
                         Some(&self.id),
-                        Some(serde_json::json!({ "error": crate::diag::cap(&e) })),
-                    );
-                } else {
-                    // It answered (refusing the credentials or the port, or failing to reach
-                    // the destination): the proxy itself can be reached.
-                    self.conditions
-                        .clear(condition_kind::PROXY_UNREACHABLE, Some(&self.id));
+                        Some(serde_json::json!({ "error": crate::diag::cap(e) })),
+                    ),
+                    // An answer, or a refusal of the credentials or the port, or a failure to
+                    // reach the destination: the proxy itself can be reached.
+                    Ok(_) | Err(_) => self
+                        .conditions
+                        .clear(condition_kind::PROXY_UNREACHABLE, Some(&self.id)),
                 }
-                Err(message)
             }
+        }
+        match outcome {
+            Ok(t) => Ok((t, state.revision)),
+            Err(e) => Err(format!("proxy {}: {e}", self.id)),
         }
     }
 }
@@ -156,7 +168,10 @@ impl Routes {
             .cloned()
             .collect();
         for id in gone {
-            slots.remove(&id);
+            if let Some(slot) = slots.remove(&id) {
+                let _one = slot.observe.lock().unwrap_or_else(PoisonError::into_inner);
+                slot.retired.store(true, Relaxed);
+            }
             self.conditions
                 .clear(condition_kind::PROXY_UNREACHABLE, Some(&id));
         }
@@ -171,7 +186,10 @@ impl Routes {
                 spec,
             };
             match slots.get(id) {
-                Some(slot) => slot.state.store(Arc::new(state)),
+                Some(slot) => {
+                    let _one = slot.observe.lock().unwrap_or_else(PoisonError::into_inner);
+                    slot.state.store(Arc::new(state));
+                }
                 None => {
                     slots.insert(
                         id.clone(),
@@ -179,6 +197,8 @@ impl Routes {
                             id: id.as_str().into(),
                             state: ArcSwap::from_pointee(state),
                             conditions: Arc::clone(&self.conditions),
+                            retired: AtomicBool::new(false),
+                            observe: Mutex::new(()),
                         }),
                     );
                 }

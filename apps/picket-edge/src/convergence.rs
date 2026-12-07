@@ -520,6 +520,23 @@ pub fn load_stored(layout: &DataLayout, state: &State) -> Vec<(StoredConfig, Arc
 }
 
 /// Records `hash` (stored from `object`) as the newest config, keeping the last 3.
+/// After new secret values reached the routes (#66): the routed groups get members for the
+/// routes as they are now, the lookup clients take the new values and revisions, and the state
+/// queries read is published again with those groups and clients. A query already holding the
+/// earlier state finishes with it (a routed member of it opens nothing through the new route).
+fn reroute(edge: &Edge, values: Arc<BTreeMap<String, String>>) {
+    for w in edge.dns.pool.reroute() {
+        tracing::warn!("secrets: {w}");
+    }
+    edge.dns.lookups.set_secrets(values);
+    let prev = edge.active();
+    edge.active.store(Arc::new(ActiveState {
+        services: Arc::new(crate::dns::services::Services::capture(&edge.dns)),
+        publication_id: Some(edge.next_publication_id()),
+        ..(*prev).clone()
+    }));
+}
+
 fn push_config(s: &mut State, hash: &str, object: &str) {
     s.configs.retain(|c| c.hash != hash);
     s.configs.insert(
@@ -641,10 +658,7 @@ pub async fn secrets_from_disk(edge: &Edge) {
         Ok(held) => {
             // Routes first: the lookup clients take their proxies' revisions from them.
             edge.dns.pool.routes.set_secrets(Arc::clone(&held.values));
-            for w in edge.dns.pool.reroute() {
-                tracing::warn!("secrets: {w}");
-            }
-            edge.dns.lookups.set_secrets(Arc::clone(&held.values));
+            reroute(&edge, Arc::clone(&held.values));
             edge.secrets.install(held);
         }
         Err(e) => {
@@ -983,10 +997,7 @@ impl Convergence {
             // ends and the next start doesn't reopen it.
             if s.held().envelope.is_some() {
                 edge.dns.pool.routes.set_secrets(Arc::new(BTreeMap::new()));
-                for w in edge.dns.pool.reroute() {
-                    tracing::warn!("secrets: {w}");
-                }
-                edge.dns.lookups.set_secrets(Arc::new(BTreeMap::new()));
+                reroute(&edge, Arc::new(BTreeMap::new()));
             }
             s.clear();
             if !edge.state.get().secrets.is_empty() {
@@ -1058,10 +1069,7 @@ impl Convergence {
                 }
                 // Routes first: the lookup clients take their proxies' revisions from them.
                 edge.dns.pool.routes.set_secrets(Arc::clone(&held.values));
-                for w in edge.dns.pool.reroute() {
-                    tracing::warn!("secrets: {w}");
-                }
-                edge.dns.lookups.set_secrets(Arc::clone(&held.values));
+                reroute(&edge, Arc::clone(&held.values));
                 s.install(held);
                 s.set_in_progress(None);
                 tracing::info!("secrets {} in use", picket_api::ids::short_id(&wanted.id));

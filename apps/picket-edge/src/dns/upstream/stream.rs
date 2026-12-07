@@ -137,6 +137,9 @@ pub struct StreamTransport {
     tls: Option<TlsTarget>,
     /// The proxy it is dialed through; `None`: direct.
     route: Option<Arc<RouteSlot>>,
+    /// The route's revision it was made for (#66): a transport of an upstream made on an older
+    /// revision (one a held query still asks) opens nothing through the route as it is now.
+    made_on: Option<u64>,
     conn: Mutex<Option<Arc<Conn>>>,
     connect_lock: tokio::sync::Mutex<()>,
     backoff: Mutex<Backoff>,
@@ -153,6 +156,7 @@ impl StreamTransport {
         Self {
             addr,
             tls,
+            made_on: route.as_ref().map(|r| r.revision()),
             route,
             conn: Mutex::new(None),
             connect_lock: tokio::sync::Mutex::new(()),
@@ -168,7 +172,7 @@ impl StreamTransport {
         let mut g = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         // A connection through an older revision of the route isn't reused.
         if let (Some(c), Some(r)) = (g.as_ref(), &self.route)
-            && c.route_revision != r.revision()
+            && !r.is_current(c.route_revision)
         {
             c.closed.store(true, Relaxed);
             *g = None;
@@ -187,6 +191,13 @@ impl StreamTransport {
     async fn connection(&self, deadline: Instant) -> Result<Arc<Conn>, TxError> {
         if let Some(c) = self.current() {
             return Ok(c);
+        }
+        if let (Some(r), Some(made_on)) = (&self.route, self.made_on)
+            && !r.is_current(made_on)
+        {
+            return Err(TxError::Connect(
+                "the route changed: this upstream's group was made on an older one".into(),
+            ));
         }
         let _g = tokio::time::timeout_at(deadline.into(), self.connect_lock.lock())
             .await
@@ -208,7 +219,7 @@ impl StreamTransport {
                 if self
                     .route
                     .as_ref()
-                    .is_some_and(|r| r.revision() != c.route_revision) =>
+                    .is_some_and(|r| !r.is_current(c.route_revision)) =>
             {
                 c.closed.store(true, Relaxed);
                 Err(TxError::Connect("the route changed while connecting".into()))

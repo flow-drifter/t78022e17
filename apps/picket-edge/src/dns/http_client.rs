@@ -330,7 +330,7 @@ impl EdgeHttpClient {
             .await
             .map_err(HttpError::Connect)?;
         // The route moved on while it connected: never hand out the old revision's tunnel.
-        if revision != route.revision() {
+        if !route.is_current(revision) {
             return Err(HttpError::Connect("the route changed while connecting".into()));
         }
         let Some(tls) = self.tls() else {
@@ -348,6 +348,11 @@ impl EdgeHttpClient {
         } else {
             h1(stream, deadline).await
         }?;
+        // Nor once the destination's TLS and HTTP are set up: a request is never sent through a
+        // route that was replaced or removed while they were.
+        if !route.is_current(revision) {
+            return Err(HttpError::Connect("the route changed while connecting".into()));
+        }
         Ok((sender, revision))
     }
 }
@@ -635,7 +640,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-        let cert = rcgen::CertificateParams::new(vec!["api.example".to_owned()])
+        let cert = rcgen::CertificateParams::new(vec!["api.example".to_owned(), "127.0.0.1".to_owned()])
             .unwrap()
             .self_signed(&kp)
             .unwrap();
@@ -730,8 +735,26 @@ mod tests {
             "{e:?}"
         );
         proxy_task.abort();
+        // The API by its address: reachable directly, as an unrouted control request shows, so
+        // a fallback to a direct connection would reach it.
+        let by_ip = format!("https://127.0.0.1:{}/v1/x", api_addr.port());
+        let direct = EdgeHttpClient::with_trust_store(
+            Arc::new(UpstreamNames::detached()),
+            Some(cert.pem().into()),
+            false,
+            None,
+        );
+        let before = accepts.load(SeqCst);
+        let r = direct.send(request(&by_ip)).await.unwrap();
+        assert_eq!(r.status, 200);
+        assert_eq!(
+            accepts.load(SeqCst),
+            before + 1,
+            "the control request reached the API"
+        );
         let before = accepts.load(SeqCst);
         let fresh = routed("p");
+        assert!(fresh.send(request(&by_ip)).await.is_err(), "proxy offline");
         assert!(fresh.send(request(&url)).await.is_err(), "proxy offline");
         assert_eq!(accepts.load(SeqCst), before, "nothing connected directly");
     }
