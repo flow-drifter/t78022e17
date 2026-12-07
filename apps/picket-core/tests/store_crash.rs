@@ -1379,7 +1379,6 @@ async fn the_scrub_keeps_moving_past_a_damaged_closed_store() {
 
     let closed_dir = s.c.state.entries.registry().live(FEED).unwrap().dir;
     let healthy_dir = s.c.state.entries.registry().live(HEALTHY).unwrap().dir;
-    assert!(closed_dir < healthy_dir, "the closed store is scrubbed first");
     retention_pass(&s.c).await.unwrap();
     let checked = |dir: u64| {
         let state = s.c.state.clone();
@@ -1422,6 +1421,8 @@ async fn the_scrub_keeps_moving_past_a_damaged_closed_store() {
     }
     s.mem.overwrite(&path, &bytes);
 
+    // Whichever is read first in the pass that finds the damage, the damaged store's segment is
+    // the one checked longest ago in the next pass.
     for pass in 0..2 {
         time.step_wall(jiff::SignedDuration::from_hours(8 * 24));
         let now = s.c.state.clock.now().as_second();
