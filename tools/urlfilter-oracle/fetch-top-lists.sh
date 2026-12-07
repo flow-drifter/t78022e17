@@ -1462,6 +1462,28 @@ explicit_missing_snapshot_id() { # manifest-arg snapshots-lock-dir
 	return 1
 }
 
+verify_list_files_against_rows() { # snapshot-dir validated-rows
+	vlf_dir="$1"; vlf_rows="$2"
+	(
+		vlf_dir_rc=0
+		inspect_path_entry "$vlf_dir" dir || vlf_dir_rc=$?
+		[ "$vlf_dir_rc" -eq 0 ] || exit 1
+		cd -P -- "$vlf_dir" 2>/dev/null || exit 1
+		while IFS= read -r vlf_line || [ -n "$vlf_line" ]; do
+			[ -n "$vlf_line" ] || continue
+			split_manifest_row "$vlf_line" || exit 1
+			vlf_f_rc=0
+			inspect_child_entry "." "$row_name" file || vlf_f_rc=$?
+			[ "$vlf_f_rc" -eq 0 ] || exit 1
+			[ -r "./$row_name" ] || exit 1
+			stream_sha_and_bytes "./$row_name" || exit 1
+			[ "$stream_sha" = "$row_sum" ] && [ "$stream_bytes" = "$row_bytes" ] || exit 1
+		done <<-EOF
+			$vlf_rows
+		EOF
+	)
+}
+
 capture_recovery_backup_manifest_for_id() { # target-id snapshots-dir out-copy display-arg [allow-manifest-only]
 	fbi_target_id="$1"; fbi_snaps_dir="$2"; fbi_out="$3"; fbi_display="$4"; fbi_allow_manifest_only="${5:-1}"
 	if is_hex_len "$fbi_target_id" 16 && [ ! -e "$fbi_snaps_dir/$fbi_target_id" ] && [ ! -L "$fbi_snaps_dir/$fbi_target_id" ]; then
@@ -1486,54 +1508,55 @@ capture_recovery_backup_manifest_for_id() { # target-id snapshots-dir out-copy d
 		EOF
 		fbi_rep_entries="${fbi_rep_exact}${fbi_rep_other}"
 
-		# Pass 1: prefer a fully verified backup (all list files match manifest sizes and hashes)
-		# before considering manifest-only backups, keeping the source directory read-only.
+		# Capture each candidate MANIFEST.tsv once (avoiding re-read TOCTOU), prefer any backup
+		# whose list files verify cleanly against that exact captured manifest, and keep the
+		# first valid manifest-only capture as a fallback only when `allow-manifest-only` is 1.
+		fbi_try_copy=$(mktemp_manifest) || return 1
+		fbi_verified_found=0
+		fbi_fallback_saved=0
 		while IFS= read -r fbi_name || [ -n "$fbi_name" ]; do
 			[ -n "$fbi_name" ] || continue
 			fbi_cand="$fbi_snaps_dir/$fbi_name"
 			[ -d "$fbi_cand" ] && [ ! -L "$fbi_cand" ] || continue
-			if ( verify_dir "$fbi_cand" "$fbi_target_id" ) >/dev/null 2>&1 &&
-				capture_and_validate_manifest "$fbi_cand/$MANIFEST_NAME" 1 "$fbi_target_id" "$fbi_out" "$fbi_display" 2>/dev/null; then
-				return 0
+			if capture_and_validate_manifest "$fbi_cand/$MANIFEST_NAME" 1 "$fbi_target_id" "$fbi_try_copy" "$fbi_display" 2>/dev/null; then
+				if verify_list_files_against_rows "$fbi_cand" "$validated_rows"; then
+					if cat < "$fbi_try_copy" > "$fbi_out" 2>/dev/null; then
+						fbi_verified_found=1
+						break
+					fi
+				elif [ "$fbi_allow_manifest_only" -eq 1 ] && [ "$fbi_fallback_saved" -eq 0 ]; then
+					if cat < "$fbi_try_copy" > "$fbi_out" 2>/dev/null; then
+						fbi_fallback_saved=1
+					fi
+				fi
 			fi
 		done <<-EOF
 			$fbi_hold_entries
 		EOF
-		while IFS= read -r fbi_name || [ -n "$fbi_name" ]; do
-			[ -n "$fbi_name" ] || continue
-			fbi_cand="$fbi_snaps_dir/$fbi_name"
-			[ -d "$fbi_cand" ] && [ ! -L "$fbi_cand" ] && [ -d "$fbi_cand/old" ] && [ ! -L "$fbi_cand/old" ] || continue
-			if ( verify_dir "$fbi_cand/old" "$fbi_target_id" ) >/dev/null 2>&1 &&
-				capture_and_validate_manifest "$fbi_cand/old/$MANIFEST_NAME" 1 "$fbi_target_id" "$fbi_out" "$fbi_display" 2>/dev/null; then
-				return 0
-			fi
-		done <<-EOF
-			$fbi_rep_entries
-		EOF
-
-		# Pass 2: manifest-only fallback (enabled for same-cache repair; disabled for foreign
-		# cross-cache inputs so unverified hidden backups cannot drive upstream HTTPS requests).
-		if [ "$fbi_allow_manifest_only" -eq 1 ]; then
-			while IFS= read -r fbi_name || [ -n "$fbi_name" ]; do
-				[ -n "$fbi_name" ] || continue
-				fbi_cand="$fbi_snaps_dir/$fbi_name"
-				[ -d "$fbi_cand" ] && [ ! -L "$fbi_cand" ] || continue
-				if capture_and_validate_manifest "$fbi_cand/$MANIFEST_NAME" 1 "$fbi_target_id" "$fbi_out" "$fbi_display" 2>/dev/null; then
-					return 0
-				fi
-			done <<-EOF
-				$fbi_hold_entries
-			EOF
+		if [ "$fbi_verified_found" -eq 0 ]; then
 			while IFS= read -r fbi_name || [ -n "$fbi_name" ]; do
 				[ -n "$fbi_name" ] || continue
 				fbi_cand="$fbi_snaps_dir/$fbi_name"
 				[ -d "$fbi_cand" ] && [ ! -L "$fbi_cand" ] && [ -d "$fbi_cand/old" ] && [ ! -L "$fbi_cand/old" ] || continue
-				if capture_and_validate_manifest "$fbi_cand/old/$MANIFEST_NAME" 1 "$fbi_target_id" "$fbi_out" "$fbi_display" 2>/dev/null; then
-					return 0
+				if capture_and_validate_manifest "$fbi_cand/old/$MANIFEST_NAME" 1 "$fbi_target_id" "$fbi_try_copy" "$fbi_display" 2>/dev/null; then
+					if verify_list_files_against_rows "$fbi_cand/old" "$validated_rows"; then
+						if cat < "$fbi_try_copy" > "$fbi_out" 2>/dev/null; then
+							fbi_verified_found=1
+							break
+						fi
+					elif [ "$fbi_allow_manifest_only" -eq 1 ] && [ "$fbi_fallback_saved" -eq 0 ]; then
+						if cat < "$fbi_try_copy" > "$fbi_out" 2>/dev/null; then
+							fbi_fallback_saved=1
+						fi
+					fi
 				fi
 			done <<-EOF
 				$fbi_rep_entries
 			EOF
+		fi
+		rm -f -- "$fbi_try_copy"
+		if [ "$fbi_verified_found" -eq 1 ] || [ "$fbi_fallback_saved" -eq 1 ]; then
+			return 0
 		fi
 	fi
 	err "manifest is missing or not a regular file: $fbi_display"
