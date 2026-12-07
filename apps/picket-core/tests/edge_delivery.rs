@@ -953,10 +953,14 @@ async fn proxy_credentials_reach_an_edge_that_runs_routes_and_wait_for_one_that_
     let mut old = hello_with_key("b1", &kp);
     old.as_object_mut().unwrap().remove("features");
     let (ws, _) = a.session(old).await;
-    assert!(eventually(|| async { c.state.edges.publisher.served(&a.id).1.held.is_some() }).await);
-    assert_eq!(
-        c.state.edges.publisher.served(&a.id).1.held.map(|h| h.reason),
-        Some(HeldReason::MissingFeature)
+    // Its hello is read when the session opens; a render before that waits on its modules.
+    assert!(
+        eventually(|| async {
+            c.state.edges.publisher.served(&a.id).1.held.map(|h| h.reason) == Some(HeldReason::MissingFeature)
+        })
+        .await,
+        "{:?}",
+        c.state.edges.publisher.served(&a.id).1.held
     );
     assert!(c.state.edges.publisher.served(&a.id).0.is_none(), "no configuration served");
     drop(ws);

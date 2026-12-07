@@ -61,6 +61,8 @@ pub struct Reach {
     pub observed: bool,
     /// When it was last checked after an HTTP client's failed connect.
     checked: Option<Instant>,
+    /// A check an HTTP client's answer started while it couldn't be reached is running.
+    rechecking: bool,
 }
 
 /// A proxy as an operation reads it now.
@@ -442,18 +444,36 @@ impl RouteBook for ProxyRoutes {
 
     fn reached(&self, proxy: &str) {
         // An HTTP client's answer doesn't say which endpoint it came through: one core can't
-        // reach now is checked itself (its current endpoint) rather than cleared by it.
-        let failing = self
-            .reach
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(proxy)
-            .is_some_and(|r| r.failing_since.is_some());
-        if failing {
-            self.connect_failed(proxy);
-        } else {
+        // reach now is checked itself (its current endpoint, one check at a time) rather than
+        // cleared by it.
+        // (failing, whether this answer starts the check)
+        let (failing, start) = {
+            let mut g = self.reach.lock().unwrap_or_else(PoisonError::into_inner);
+            match g.get_mut(proxy) {
+                Some(r) if r.failing_since.is_some() => (true, !std::mem::replace(&mut r.rechecking, true)),
+                _ => (false, false),
+            }
+        };
+        if !failing {
             self.observe(proxy, self.revision(proxy), Ok(()));
+            return;
         }
+        let (true, Some(me), Ok(rt)) = (start, self.me.upgrade(), tokio::runtime::Handle::try_current())
+        else {
+            return;
+        };
+        let id = proxy.to_owned();
+        rt.spawn(async move {
+            me.check(&id).await;
+            if let Some(r) = me
+                .reach
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_mut(&id)
+            {
+                r.rechecking = false;
+            }
+        });
     }
 
     fn revision_now(&self, proxy: &str) -> u64 {

@@ -1508,7 +1508,7 @@ async fn process_snapshot(
             );
             // Discarded: the call spanned a generation change, or the clock lost its
             // synchronisation during it (its `obtained_at` can't be trusted).
-            let mut discarded = false;
+            let discarded;
             if storable {
                 let (score, reason) = match &verdict {
                     picket_lookup::StoredVerdict::Block { score, reason } => {

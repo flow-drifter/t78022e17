@@ -370,7 +370,8 @@ async fn feed_downloads_tell_core_whether_their_proxy_is_reached() {
     back.require_basic("feed-user", "pw-1");
     check_again(&c, "f1").await;
     assert_eq!(back.tunnels(), [format!("lists.example:{port}")]);
-    assert_eq!(failing(&c, "relay"), Some(false), "the download's answer, before any watch");
+    // The download's answer has core check the proxy's current endpoint, before any watch.
+    assert!(eventually(|| async { failing(&c, "relay") == Some(false) }).await);
     picket_core::run::proxy_watch_pass(&c.state).await;
     assert!(!alert_open(&c, "proxy_unreachable:relay").await);
 }
