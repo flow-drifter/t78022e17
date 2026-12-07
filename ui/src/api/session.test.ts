@@ -243,6 +243,15 @@ describe("what core tells of the session", () => {
     expect(session.get()).toBe("expired");
   });
 
+  it("another session begun in the same microsecond is told by its id: the cookie counts as replaced, and a retry sent before is retired", () => {
+    noteSessionView(A, session.mark());
+    const deleteSent = session.mark();
+    const g = session.generation();
+    noteSessionView({ ...A, id: "c2Vzc2lvbi1DLWlkLTAwMw" }, session.mark());
+    expect(session.generation()).toBe(g + 1);
+    expect(session.isCurrent(deleteSent)).toBe(false);
+  });
+
   it("preserves the known session after an unreadable reconnect answer", async () => {
     noteSessionView(A, session.mark());
     const before = session.mark();

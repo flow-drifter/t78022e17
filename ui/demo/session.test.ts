@@ -19,5 +19,9 @@ describe("the demo session", () => {
     expect(isSessionView(signedIn)).toBe(true);
     expect((signedIn as { id: string }).id).not.toBe((first as { id: string }).id);
     expect(at(t0 + 180_000)("GET").body).toEqual(signedIn);
+    // Signing in again within the same millisecond is another session, with another id.
+    const again = at(t0 + 180_000)("POST", { user: "admin", password: "anything" }).body;
+    expect((again as { id: string }).id).not.toBe((signedIn as { id: string }).id);
+    expect(at(t0 + 180_000)("GET").body).toEqual(again);
   });
 });

@@ -291,7 +291,12 @@ export function isSessionView(value: unknown): value is SessionView {
     typeof view.id === "string" && view.id !== "";
 }
 
-const sameSession = (a: Partial<SessionView>, b: Partial<SessionView>) => a.user === b.user && a.provider === b.provider && a.created_at === b.created_at;
+/**
+ * Whether two views are of the same session: core's id says so, and so do the account, provider and
+ * start (any difference is another session, even two begun in the same microsecond).
+ */
+const sameSession = (a: Partial<SessionView>, b: Partial<SessionView>) =>
+  a.id === b.id && a.user === b.user && a.provider === b.provider && a.created_at === b.created_at;
 
 /**
  * A readable view of the session, from request `sentAt`, while a 401 holds the page signed out:
