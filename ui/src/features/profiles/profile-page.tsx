@@ -19,7 +19,7 @@ import { SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
 import { useDeleteEntity, useEntity } from "@/api/queries";
 import type { ProfileDef } from "@/api/types";
-import { endFollow } from "@/features/rollout/follow";
+import { endFollow, extractEffects, followEffects } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { profileFollowKey, useReach } from "./data";
 import { ProfileHistory } from "./history";
@@ -123,6 +123,7 @@ function DeleteProfile({ profile, api }: { profile: ProfileDef; api: ProfileForm
               endFollow(PROFILES_FOLLOW, followId);
               return;
             }
+            followEffects(PROFILES_FOLLOW, extractEffects(ok), followId);
             api.guard.allowNext();
             void navigate({ to: "/profiles" });
           });

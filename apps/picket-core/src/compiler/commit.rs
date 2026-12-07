@@ -370,6 +370,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
             }
             let mut next_state = st.clone();
             next_state.incarnation = Some(incarnation);
+            next_state.legacy_continuity = false;
             next_state.attempt = cur_state.attempt.saturating_add(1);
             next_state.attempt_definition_hash = Some(def_hash.clone());
             next_state.attempt_saved_definition_hash = Some(saved_def_hash.clone());

@@ -223,6 +223,10 @@ pub(crate) struct Cascade {
 #[derive(Default)]
 pub(crate) struct Selected {
     pub added: Vec<String>,
+    /// Existing or newly created feeds attached to a bundle during `after_journal`
+    /// (e.g. preset completion via `feeds::presets::complete_in`). Kept separate from `added`
+    /// so existing feeds do not trigger source/epoch resets.
+    pub bundled: Vec<String>,
     /// Files with no feed: the provider's `feeds.max_per_provider` was reached.
     pub skipped: Vec<String>,
     /// Files with no feed: the configuration's feed limit was reached.
@@ -804,6 +808,14 @@ fn collect_candidate_bundles<'a>(inp: &BuildDeltaInput<'a>) -> (BTreeSet<&'a str
                 .iter()
                 .any(|f| meta_changed_feeds.contains(f.feed.as_str()))
             {
+                candidate_bundles.insert(bid.as_str());
+            }
+        }
+    }
+    if !inp.selected.bundled.is_empty() {
+        let bundled: HashSet<&str> = inp.selected.bundled.iter().map(String::as_str).collect();
+        for (bid, def) in &inp.after.bundles {
+            if def.feeds.iter().any(|f| bundled.contains(f.feed.as_str())) {
                 candidate_bundles.insert(bid.as_str());
             }
         }

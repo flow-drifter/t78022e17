@@ -306,12 +306,12 @@ describe("Build now follows a build whose events come before its request's answe
     const beforeRetryEnd = statusReads();
     act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 400, outcome: "ok" })));
     await waitFor(() => expect(statusReads()).toBeGreaterThan(beforeRetryEnd), T);
+    const chain = screen.getByRole("list", { name: "Delivery to edges" });
+    await waitFor(() => expect(within(chain).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
     expect(within(progress).getByText(/Failed after 2 s/)).toBeInTheDocument();
     expect(within(progress).queryByText(/the reason is under Delivery to edges/i)).toBeNull();
     expect(within(progress).queryByText(/Edges keep the previous version/)).toBeNull();
     expect(within(progress).queryByText(/Finished/)).toBeNull();
-    const chain = screen.getByRole("list", { name: "Delivery to edges" });
-    await waitFor(() => expect(within(chain).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
   }, 20000);
 
   it("distinguishes coalesced vs separate attempts with opposite outcomes across two tabs and never borrows WebSocket end duration", () => {

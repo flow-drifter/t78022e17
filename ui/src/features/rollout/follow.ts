@@ -248,27 +248,28 @@ export function endFollow(key: string, id?: number) {
  * newer in-flight writes reserved or started after it.
  */
 export function dismissFollow(key: string, id?: number) {
-  if (id === undefined) {
+  const st = states.get(key);
+  if (!st) return;
+  const cutoff = id ?? st.current?.id;
+  if (cutoff === undefined) {
     endFollow(key);
     return;
   }
-  const st = states.get(key);
-  if (!st) return;
   let removed = false;
   for (const k of st.reserved) {
-    if (k <= id) {
+    if (k <= cutoff) {
       st.reserved.delete(k);
       removed = true;
     }
   }
   for (const k of st.pending.keys()) {
-    if (k <= id) {
+    if (k <= cutoff) {
       st.pending.delete(k);
       removed = true;
     }
   }
   for (const k of st.committed.keys()) {
-    if (k <= id) {
+    if (k <= cutoff) {
       st.committed.delete(k);
       st.confirmed.delete(k);
       removed = true;

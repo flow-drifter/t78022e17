@@ -29,7 +29,7 @@ import { qk, useDeleteEntity, useEntities, useEntity, useSaveEntity, useSettings
 import type { LookupProviderDef, ResolvedView, Settings, UpstreamDef, UpstreamGroupDef } from "@/api/types";
 import { GROUP_STRATEGY, UPSTREAM_PROTOCOL, label, options } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { endFollow } from "@/features/rollout/follow";
+import { endFollow, extractEffects, followEffects } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { GROUP_LAYERS, isPlain, mergeIntents, presetRefOf, sameJson, storedIntent, type PresetRef } from "@/features/lists/inherit";
 import { ChangePresetDialog, InheritsPanel, PresetParams, RemovePresetDialog, liveFields, paramsProblem, presetOfView, type PresetField, type PresetInfo } from "@/features/lists/live";
@@ -589,6 +589,7 @@ function useGroupDelete(saved: UpstreamGroupDef | undefined, hasPreset: boolean,
       const followId = followConfigChange(UPSTREAMS_FOLLOW, `Upstream group ${name} deleted`, edges);
       return remove.mutateAsync(id).then(
         async (outcome) => {
+          followEffects(UPSTREAMS_FOLLOW, extractEffects(outcome), followId);
           // Its preset's members went with it.
           await qc.invalidateQueries({ queryKey: qk.config("upstreams") });
           return outcome;
@@ -682,6 +683,7 @@ export function GroupForm({
       let entity: UpstreamGroupDef;
       try {
         entity = saved ? await updateGroup(save.mutateAsync, v.id, body, base ?? view, overwrite) : await createGroup(save.mutateAsync, body);
+        followEffects(key, undefined, followId);
       } catch (e) {
         endFollow(key, followId);
         throw e;

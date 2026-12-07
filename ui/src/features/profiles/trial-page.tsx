@@ -102,18 +102,22 @@ function ensureCacheWatch(qc: QueryClient, s: ConflictStore) {
 
 function setProfileConflict(qc: QueryClient, id: string, entry: PendingProfileConflict) {
   const s = storeOf(qc);
+  const existing = s.entries.get(id);
+  if (existing && entry.conflictAt < existing.conflictAt) return;
   s.entries.set(id, entry);
   ensureCacheWatch(qc, s);
   s.listeners.forEach((fn) => fn());
 }
 
-function clearProfileConflict(qc: QueryClient, id: string) {
+function clearProfileConflictIfSatisfied(qc: QueryClient, id: string, readOrder: number): boolean {
   const s = conflictStores.get(qc);
-  if (!s) return;
-  if (s.entries.delete(id)) {
-    stopCacheWatch(qc, s);
-    s.listeners.forEach((fn) => fn());
-  }
+  const pending = s?.entries.get(id);
+  if (!s || !pending) return true;
+  if (readOrder <= pending.conflictAt) return false;
+  s.entries.delete(id);
+  stopCacheWatch(qc, s);
+  s.listeners.forEach((fn) => fn());
+  return true;
 }
 
 function useProfileConflict(id: string): PendingProfileConflict | null {
@@ -157,7 +161,9 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
     setReloaded(true);
   }
   React.useEffect(() => {
-    if (pendingConflict && !unresolvedConflict) clearProfileConflict(qc, id);
+    if (pendingConflict && !unresolvedConflict) {
+      clearProfileConflictIfSatisfied(qc, id, latestEntityReadOrder(qc, "profiles", id));
+    }
   }, [pendingConflict, unresolvedConflict, qc, id]);
 
   const reload = async () => {
@@ -166,10 +172,10 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
     setProfileConflict(qc, id, { conflictAt, error: null });
     try {
       const again = await fresh.refetch();
-      if (again.status === "success" && latestEntityReadOrder(qc, "profiles", id) > conflictAt) {
-        clearProfileConflict(qc, id);
+      const readOrder = latestEntityReadOrder(qc, "profiles", id);
+      if (again.status === "success" && clearProfileConflictIfSatisfied(qc, id, readOrder)) {
         setReloaded(true);
-      } else {
+      } else if (again.status !== "success" || readOrder <= conflictAt) {
         setProfileConflict(qc, id, {
           conflictAt,
           error: again.error ?? new Error("The profile could not be read again."),
@@ -214,11 +220,11 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
     setProfileConflict(qc, id, { conflictAt: at, error: null });
     try {
       const again = await fresh.refetch();
-      if (again.status === "success" && latestEntityReadOrder(qc, "profiles", id) > at) {
-        clearProfileConflict(qc, id);
+      const readOrder = latestEntityReadOrder(qc, "profiles", id);
+      if (again.status === "success" && clearProfileConflictIfSatisfied(qc, id, readOrder)) {
         setReloaded(true);
         if ((again.data.trial_bundles ?? []).includes(bundleId)) setAsking(what);
-      } else {
+      } else if (again.status !== "success" || readOrder <= at) {
         setProfileConflict(qc, id, {
           conflictAt: at,
           error: again.error ?? new Error("The profile could not be read again."),

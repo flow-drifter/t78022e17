@@ -260,6 +260,7 @@ impl Handler for FeedProvider {
         let applied = crate::feeds::select::apply_in(tx, m, id, None).map_err(CoreError::Other)?;
         Ok(Selected {
             added: applied.created,
+            bundled: applied.bundled,
             skipped: applied.skipped,
             over_limit: applied.capacity_skipped,
         })

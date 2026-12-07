@@ -860,7 +860,7 @@ describe("an alert's page", () => {
         edge: null,
         feed: null,
         feed_provider: null,
-        details: { bundle: "b-first", error: "disk full", has_previous_version: false, has_published_version: false },
+        details: { bundle: "b-first", purpose: "block", error: "disk full", has_previous_version: false, has_published_version: false },
       },
       history: [{ at: "2026-12-06T01:00:00Z", change: "raised", detail: null }],
     };
@@ -871,13 +871,25 @@ describe("an alert's page", () => {
         dedupe_key: "bundle_build_failed:b-prev",
         title: "Bundle b-prev failed to build; edges keep its previous version",
         bundle: "b-prev",
-        details: { bundle: "b-prev", error: "bad feed", has_previous_version: true, has_published_version: true },
+        details: { bundle: "b-prev", purpose: "block", error: "bad feed", has_previous_version: true, has_published_version: true },
+      },
+      history: firstBuild.history,
+    };
+    const legacyNoPurpose = {
+      alert: {
+        ...firstBuild.alert,
+        id: 903,
+        dedupe_key: "bundle_build_failed:b-legacy",
+        title: "Bundle b-legacy failed to build; there is no built version yet",
+        bundle: "b-legacy",
+        details: { bundle: "b-legacy", error: "legacy boom", has_previous_version: false, has_published_version: false },
       },
       history: firstBuild.history,
     };
     mockApi([
       { method: "GET", path: "/alerts/901", body: firstBuild },
       { method: "GET", path: "/alerts/902", body: prevPublished },
+      { method: "GET", path: "/alerts/903", body: legacyNoPurpose },
     ]);
 
     const firstView = renderApp("/alerts/901");
@@ -889,10 +901,18 @@ describe("an alert's page", () => {
     expect(within(meansFirst).getByRole("link", { name: "bundle b-first" })).toHaveAttribute("href", "/bundles/b-first");
     firstView.unmount();
 
-    renderApp("/alerts/902");
+    const prevView = renderApp("/alerts/902");
     expect(await screen.findByRole("heading", { name: prevPublished.alert.title, level: 1 }, T)).toBeInTheDocument();
     const meansPrev = screen.getByRole("heading", { name: "What this means" }).closest("section") as HTMLElement;
     expect(within(meansPrev).getByText("Edges keep the last published version of this bundle. Newer feed content is not delivered.")).toBeInTheDocument();
     expect(within(meansPrev).getByRole("link", { name: "bundle b-prev" })).toHaveAttribute("href", "/bundles/b-prev");
+    prevView.unmount();
+
+    renderApp("/alerts/903");
+    expect(await screen.findByRole("heading", { name: legacyNoPurpose.alert.title, level: 1 }, T)).toBeInTheDocument();
+    const meansLegacy = screen.getByRole("heading", { name: "What this means" }).closest("section") as HTMLElement;
+    expect(within(meansLegacy).getByText("There is no built version yet.")).toBeInTheDocument();
+    expect(within(meansLegacy).getByText("The build is tried again when its feeds change.")).toBeInTheDocument();
+    expect(meansLegacy).not.toHaveTextContent(/Build now/);
   });
 });

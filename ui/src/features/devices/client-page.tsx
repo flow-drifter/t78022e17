@@ -18,7 +18,7 @@ import { Input } from "@/components/ui/input";
 import { useDeleteEntity, useEntities, useEntity, useSaveEntity, useSettings } from "@/api/queries";
 import type { ClientDef, SeenDevice } from "@/api/types";
 import { escapeControl } from "@/lib/text";
-import { endFollow, followEffects } from "@/features/rollout/follow";
+import { endFollow, extractEffects, followEffects } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { CLIENTS_FOLLOW, useSeenDevices } from "./devices-page";
 import { PRIVATE_MAC_TEXT, deviceLabel, isHyperVMac, isPrivateMac, newClientOf, normalizeMac } from "./mac";
@@ -253,6 +253,7 @@ function ClientForm({ saved, initial, onSaved, onDeleted }: { saved?: ClientDef;
                 endFollow(CLIENTS_FOLLOW, followId);
                 return;
               }
+              followEffects(CLIENTS_FOLLOW, extractEffects(ok), followId);
               guard.allowNext();
               onDeleted?.();
             });

@@ -809,7 +809,8 @@ impl BuildJob {
                 })
                 .await
             {
-                Ok(pending) => pending,
+                Ok(Some(pending)) => pending,
+                Ok(None) => return Ok(None),
                 Err(e) => {
                     tracing::warn!(
                         bundle = %self.bundle,

@@ -20,7 +20,7 @@ import { useDeleteEntity, useEdges, useEntities, useEntity, useListenerCheck, us
 import type { EdgeView, ListenerDef } from "@/api/types";
 import { schemaProvenance } from "@/lib/provenance";
 import { LISTENER_PROTO, label, options } from "@/lib/terms";
-import { endFollow, followEffects } from "@/features/rollout/follow";
+import { endFollow, extractEffects, followEffects } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { canonicalIp, isDnsName, isIpAddress, isUnspecified, isZoneItself, joinBind, nameInZones, parsePort, splitBind } from "@/features/network/addresses";
 import { Choice } from "@/features/network/choice";
@@ -394,10 +394,16 @@ function ListenerForm({ saved, startEdge, onSaved, onDeleted }: { saved?: Listen
     none: "Nothing in the configuration depends on this listener.",
     run: () => {
       const followId = followConfigChange(LISTENERS_FOLLOW, `Listener ${saved?.name || saved?.id} deleted`, statuses);
-      return remove.mutateAsync(saved?.id ?? "").catch((e: unknown) => {
-        endFollow(LISTENERS_FOLLOW, followId);
-        throw e;
-      });
+      return remove.mutateAsync(saved?.id ?? "").then(
+        (outcome) => {
+          followEffects(LISTENERS_FOLLOW, extractEffects(outcome), followId);
+          return outcome;
+        },
+        (e: unknown) => {
+          endFollow(LISTENERS_FOLLOW, followId);
+          throw e;
+        },
+      );
     },
     onDeleted: () => {
       guard.allowNext();

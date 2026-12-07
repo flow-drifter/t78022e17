@@ -3,7 +3,7 @@
 //! emptying of a build's work tables. The compiled keys and address runs, and a build's work on
 //! them, are the key set's ([`super::keyset`]).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use picket_bundle::Head;
 use picket_bundle::head::PartKind;
@@ -117,6 +117,13 @@ pub struct BuildState {
     /// repeated equal proposals (e.g. `1 MiB -> 2 MiB -> 1 MiB`) even at equal timestamps and
     /// across restarts.
     pub tier_proposal_seq: u64,
+    /// True when this live incarnation took over an unstamped pre-upgrade `bundle_builds` row
+    /// that had a built head (via `Build now`, config save, or a failed startup rebuild) and has
+    /// not yet committed an owned head. Allows existing edges to keep serving their restored
+    /// manifest's pre-upgrade head from `bundle_versions` until an owned head commits or the
+    /// bundle is deleted/recreated; cleared on owned commit and on delete sealing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub legacy_continuity: bool,
 }
 
 /// Follow-up work discovered inside a completed build attempt's transaction.
@@ -149,6 +156,19 @@ pub fn reset_if_stale_incarnation(st: &mut BuildState, live_inc: i64, existed: b
     }
     st.incarnation = Some(live_inc);
     false
+}
+
+/// Like [`reset_if_stale_incarnation`], while preserving pre-upgrade per-edge manifest continuity
+/// (`legacy_continuity = true`) when taking over an untouched unstamped row (`incarnation: None`)
+/// that already had a built head (`prev_head.is_some()`). A sealed/older incarnation row
+/// (`incarnation: Some(old) != Some(live_inc)`) never inherits legacy continuity.
+fn takeover_row(st: &mut BuildState, live_inc: i64, existed: bool, prev_head: Option<&str>) -> bool {
+    let preserve_legacy = existed && st.incarnation.is_none() && prev_head.is_some();
+    let reset = reset_if_stale_incarnation(st, live_inc, existed);
+    if reset && preserve_legacy {
+        st.legacy_continuity = true;
+    }
+    reset
 }
 
 /// Retires orphan `bundle_shards` and `bundle_ip_shards` rows on bundles whose compiled
@@ -198,8 +218,11 @@ pub fn seal_incarnation_before_delete(tx: &Transaction<'_>, bundle: &str) -> rus
     let Some(mut st) = build_state(tx, bundle)? else {
         return Ok(());
     };
-    if st.incarnation.is_none() {
-        st.incarnation = Some(old_inc);
+    if st.incarnation.is_none() || st.legacy_continuity {
+        if st.incarnation.is_none() {
+            st.incarnation = Some(old_inc);
+        }
+        st.legacy_continuity = false;
         let state_s = serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
         tx.execute(
             "UPDATE bundle_builds SET state_json = ?2 WHERE bundle_id = ?1",
@@ -326,6 +349,25 @@ pub fn build_state(c: &Connection, bundle: &str) -> rusqlite::Result<Option<Buil
     .optional()
 }
 
+fn build_head_and_state(
+    c: &Connection,
+    bundle: &str,
+) -> rusqlite::Result<Option<(Option<String>, BuildState)>> {
+    c.query_row(
+        "SELECT head_id, state_json FROM bundle_builds WHERE bundle_id = ?1",
+        [bundle],
+        |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?,
+                r.get::<_, Option<String>>(1)?
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default(),
+            ))
+        },
+    )
+    .optional()
+}
+
 /// Every bundle's build row in a single query.
 pub fn build_rows(c: &Connection) -> rusqlite::Result<BTreeMap<String, BuildRow>> {
     let mut st = c.prepare(
@@ -386,10 +428,10 @@ pub fn accept_build_request(tx: &Transaction<'_>, bundle: &str) -> rusqlite::Res
     let Some(inc) = incarnation(tx, bundle)? else {
         return Ok(None);
     };
-    let existing = build_state(tx, bundle)?;
+    let existing = build_head_and_state(tx, bundle)?;
     let is_new_row = existing.is_none();
-    let mut st = existing.unwrap_or_default();
-    let reset = reset_if_stale_incarnation(&mut st, inc, !is_new_row);
+    let (prev_head, mut st) = existing.unwrap_or_default();
+    let reset = takeover_row(&mut st, inc, !is_new_row, prev_head.as_deref());
     st.next_request_id = st.next_request_id.saturating_add(1);
     let seq = st.next_request_id;
     upsert_state_row(tx, bundle, &st, inc, is_new_row, reset)?;
@@ -417,10 +459,10 @@ pub fn record_config_change_with_tier(
     let Some(inc) = incarnation(tx, bundle)? else {
         return Ok(None);
     };
-    let existing = build_state(tx, bundle)?;
+    let existing = build_head_and_state(tx, bundle)?;
     let is_new_row = existing.is_none();
-    let mut st = existing.unwrap_or_default();
-    let reset = reset_if_stale_incarnation(&mut st, inc, !is_new_row);
+    let (prev_head, mut st) = existing.unwrap_or_default();
+    let reset = takeover_row(&mut st, inc, !is_new_row, prev_head.as_deref());
     st.config_seq = st.config_seq.saturating_add(1);
     if tier_proposal_changed {
         st.tier_proposal_seq = st.tier_proposal_seq.saturating_add(1);
@@ -466,10 +508,10 @@ pub fn record_failure_attempt(
     {
         return Ok(None);
     }
-    let existing = build_state(tx, bundle)?;
+    let existing = build_head_and_state(tx, bundle)?;
     let is_new_row = existing.is_none();
-    let mut st = existing.unwrap_or_default();
-    let reset = current_inc.is_some_and(|inc| reset_if_stale_incarnation(&mut st, inc, !is_new_row));
+    let (prev_head, mut st) = existing.unwrap_or_default();
+    let reset = current_inc.is_some_and(|inc| takeover_row(&mut st, inc, !is_new_row, prev_head.as_deref()));
     st.attempt = st.attempt.saturating_add(1);
     st.attempt_definition_hash = definition_hash;
     st.attempt_saved_definition_hash = saved_definition_hash;
@@ -514,6 +556,9 @@ pub fn record_failure_attempt(
 }
 
 /// Records an up-to-date check attempt durably in `state_json` for the live incarnation.
+///
+/// Returns `Ok(None)` without mutating `bundle_builds` when `expected_incarnation` no longer
+/// matches the bundle's live incarnation (deleted or recreated before the write ran).
 #[expect(
     clippy::too_many_arguments,
     reason = "single transaction write combining up-to-date causal progress and request outcomes"
@@ -527,9 +572,9 @@ pub fn record_up_to_date(
     observed_config_seq: u64,
     target_request_seq: Option<u64>,
     duration_ms: Option<u64>,
-) -> rusqlite::Result<AttemptPending> {
+) -> rusqlite::Result<Option<AttemptPending>> {
     if incarnation(tx, bundle)? != Some(expected_incarnation) {
-        return Ok(AttemptPending::default());
+        return Ok(None);
     }
     let existing = build_state(tx, bundle)?;
     let existed = existing.is_some();
@@ -554,7 +599,7 @@ pub fn record_up_to_date(
         "UPDATE bundle_builds SET state_json = ?2 WHERE bundle_id = ?1",
         params![bundle, state_s],
     )?;
-    Ok(pending)
+    Ok(Some(pending))
 }
 
 /// Every live bundle's incarnation in a single query.
@@ -807,12 +852,76 @@ pub fn current_heads(c: &Connection) -> rusqlite::Result<BTreeMap<String, String
     })
 }
 
-/// Pre-upgrade (`state.incarnation IS NULL`) bundle heads that still exist in `bundle_versions`
-/// for live configured bundles. Used strictly for per-edge manifest continuity across startup
-/// while conservative post-upgrade rebuilds produce owned heads; never exposed to new edges or
-/// recreated bundles (whose deleted rows are sealed with their old incarnation).
-pub fn unstamped_heads(c: &Connection) -> rusqlite::Result<BTreeMap<String, String>> {
-    query_bundle_heads(c, |state, _| state.incarnation.is_none())
+/// Pre-upgrade per-edge continuity heads still present in `bundle_versions` for live configured
+/// bundles whose `bundle_builds` row is either an untouched unstamped pre-upgrade row
+/// (`state.incarnation IS NULL AND head_id IS NOT NULL`) or a taken-over pre-upgrade row waiting
+/// for its first owned commit (`state.incarnation == live_inc AND state.legacy_continuity AND
+/// head_id IS NULL`).
+///
+/// Retains both the bundle's pre-upgrade current head and any older budget-held head named by an
+/// existing edge's restored manifest, provided `bundle_versions` still stores that version with a
+/// compatible purpose. Never exposes unstamped heads to new edges, never-built bundles, or
+/// post-upgrade deleted/recreated bundles.
+pub fn legacy_continuity_heads(
+    c: &Connection,
+    named: &[(String, String)],
+) -> rusqlite::Result<BTreeMap<String, BTreeSet<String>>> {
+    if named.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut st = c.prepare(
+        "SELECT b.bundle_id, b.head_id, b.state_json, bn.incarnation, bn.purpose
+         FROM bundle_builds b
+         JOIN bundles bn ON bn.id = b.bundle_id",
+    )?;
+    let mut eligible: HashMap<String, String> = HashMap::new();
+    for row in st.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, String>(4)?,
+        ))
+    })? {
+        let (id, head_id, state_json, live_inc, purpose) = row?;
+        let state: BuildState = state_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+        let untouched_legacy = state.incarnation.is_none() && head_id.is_some();
+        let pending_legacy =
+            state.incarnation == Some(live_inc) && state.legacy_continuity && head_id.is_none();
+        if untouched_legacy || pending_legacy {
+            eligible.insert(id, purpose);
+        }
+    }
+    if eligible.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut ver = c.prepare_cached(
+        "SELECT definition_json FROM bundle_versions WHERE bundle_id = ?1 AND head_id = ?2",
+    )?;
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (b, h) in named {
+        let Some(live_purpose) = eligible.get(b) else {
+            continue;
+        };
+        let Some(def_json) = ver
+            .query_row(params![b, h], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+        else {
+            continue;
+        };
+        let purpose_matches = def_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<crate::logs::replay::StoredDefinition>(s).ok())
+            .is_none_or(|d| d.purpose.is_empty() || d.purpose == *live_purpose);
+        if purpose_matches {
+            out.entry(b.clone()).or_default().insert(h.clone());
+        }
+    }
+    Ok(out)
 }
 
 /// A version's in-memory size on an edge and its overlays (edge.md §17), from its stats.
@@ -1005,20 +1114,20 @@ mod tests {
         // without falsely advancing built_config_seq.
         assert_eq!(
             record_up_to_date(&tx, "b", 100, "eff1", "saved1", 1, Some(3), Some(567)).unwrap(),
-            AttemptPending {
+            Some(AttemptPending {
                 more_requests: false,
                 unseen_config: false,
-            }
+            })
         );
         // A newer save (`config_seq = 2`) arrives while an older snapshot (`observed = 1`) finishes:
         // unseen_config reports true and built_config_seq stays at 1 until seq 2 is observed.
         assert_eq!(record_config_change(&tx, "b").unwrap(), Some((100, 2)));
         assert_eq!(
             record_up_to_date(&tx, "b", 100, "saved1", "saved1", 1, None, Some(10)).unwrap(),
-            AttemptPending {
+            Some(AttemptPending {
                 more_requests: false,
                 unseen_config: true,
-            }
+            })
         );
         let mid = build_state(&tx, "b").unwrap().unwrap();
         assert_eq!(mid.config_seq, 2);
@@ -1026,10 +1135,10 @@ mod tests {
         assert_eq!(mid.built_config_seq, 1);
         assert_eq!(
             record_up_to_date(&tx, "b", 100, "saved2", "saved2", 2, None, Some(20)).unwrap(),
-            AttemptPending {
+            Some(AttemptPending {
                 more_requests: false,
                 unseen_config: false,
-            }
+            })
         );
         // Seed old incarnation shard bookkeeping to verify atomic takeover cleanup.
         tx.execute(
@@ -1107,7 +1216,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(dry_left, 0, "stale tier_dry_runs cleared on incarnation reset");
-        // A stale in-flight failure from incarnation 100 must be rejected without mutating 200.
+        // A stale in-flight failure or up-to-date verification from incarnation 100 must be
+        // rejected with `None` without mutating incarnation 200.
         assert_eq!(
             record_failure_attempt(
                 &tx,
@@ -1122,6 +1232,10 @@ mod tests {
                 Some(999),
             )
             .unwrap(),
+            None
+        );
+        assert_eq!(
+            record_up_to_date(&tx, "b", 100, "saved2", "saved2", 2, Some(1), Some(15)).unwrap(),
             None
         );
         tx.commit().unwrap();
@@ -1161,6 +1275,7 @@ mod tests {
              CREATE TABLE bundle_versions (
                  bundle_id TEXT NOT NULL,
                  head_id TEXT NOT NULL,
+                 definition_json TEXT,
                  PRIMARY KEY (bundle_id, head_id)
              );
              CREATE TABLE bundle_shards (
@@ -1292,7 +1407,10 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO bundle_versions(bundle_id, head_id) VALUES ('b-legacy', 'h-legacy')",
+            "INSERT INTO bundle_versions(bundle_id, head_id, definition_json)
+             VALUES ('b-legacy', 'h-legacy', '{\"purpose\":\"block\",\"members\":[]}'),
+                    ('b-legacy', 'h-held', '{\"purpose\":\"block\",\"members\":[]}'),
+                    ('b-legacy', 'h-wrong-purpose', '{\"purpose\":\"allow\",\"members\":[]}')",
             [],
         )
         .unwrap();
@@ -1363,18 +1481,83 @@ mod tests {
         );
         assert_eq!(shard_rows(&conn, "b-owned").unwrap().len(), 1);
 
-        // Unowned legacy row (`b-legacy`): accepting Build now conservatively resets the stale head
-        // and shards rather than stamping `160` onto them.
+        // Pre-upgrade continuity preserves BOTH the current pre-upgrade head (`h-legacy`) and an
+        // older budget-held head (`h-held`) still in `bundle_versions` with matching purpose,
+        // while rejecting heads with incompatible purpose (`h-wrong-purpose`).
+        let legacy_named = vec![
+            ("b-legacy".into(), "h-legacy".into()),
+            ("b-legacy".into(), "h-held".into()),
+            ("b-legacy".into(), "h-wrong-purpose".into()),
+            ("b-legacy".into(), "h-pruned".into()),
+        ];
+        assert_eq!(
+            legacy_continuity_heads(&conn, &legacy_named).unwrap(),
+            BTreeMap::from([(
+                "b-legacy".into(),
+                BTreeSet::from(["h-held".into(), "h-legacy".into()]),
+            )])
+        );
+
+        // Unowned legacy row (`b-legacy`): accepting Build now, saving config, or failing a startup
+        // rebuild conservatively resets `head_id` and shards while preserving `legacy_continuity`
+        // until an owned head commits or the bundle is deleted/recreated.
         {
             let tx = conn.transaction().unwrap();
             assert_eq!(accept_build_request(&tx, "b-legacy").unwrap(), Some((160, 1)));
+            assert_eq!(record_config_change(&tx, "b-legacy").unwrap(), Some((160, 1)));
+            assert!(
+                record_failure_attempt(
+                    &tx,
+                    "b-legacy",
+                    "startup fail",
+                    "2026-12-06T00:00:00Z",
+                    Some(160),
+                    Some("d1".into()),
+                    Some("d1".into()),
+                    Some(1),
+                    Some(1),
+                    Some(50),
+                )
+                .unwrap()
+                .is_some()
+            );
             tx.commit().unwrap();
         }
         let rec_row = build_row(&conn, "b-legacy").unwrap().unwrap();
-        assert_eq!(rec_row.status, "never");
+        assert_eq!(rec_row.status, "failed");
         assert_eq!(rec_row.head_id, None);
         assert_eq!(rec_row.state.incarnation, Some(160));
+        assert!(rec_row.state.legacy_continuity);
         assert!(shard_rows(&conn, "b-legacy").unwrap().is_empty());
+        assert_eq!(
+            legacy_continuity_heads(&conn, &legacy_named).unwrap(),
+            BTreeMap::from([(
+                "b-legacy".into(),
+                BTreeSet::from(["h-held".into(), "h-legacy".into()]),
+            )]),
+            "legacy continuity survives Build now, config save, and failed startup rebuild"
+        );
+
+        // Delete sealing clears `legacy_continuity` and stamps the deleting incarnation so a
+        // recreated bundle with the same id never inherits the predecessor's continuity.
+        {
+            let tx = conn.transaction().unwrap();
+            seal_incarnation_before_delete(&tx, "b-legacy").unwrap();
+            tx.commit().unwrap();
+        }
+        assert!(!build_state(&conn, "b-legacy").unwrap().unwrap().legacy_continuity);
+        conn.execute("UPDATE bundles SET incarnation = 161 WHERE id = 'b-legacy'", [])
+            .unwrap();
+        assert!(
+            legacy_continuity_heads(&conn, &legacy_named).unwrap().is_empty(),
+            "recreated incarnation must never inherit sealed legacy continuity"
+        );
+        {
+            let tx = conn.transaction().unwrap();
+            assert_eq!(accept_build_request(&tx, "b-legacy").unwrap(), Some((161, 1)));
+            tx.commit().unwrap();
+        }
+        assert!(!build_state(&conn, "b-legacy").unwrap().unwrap().legacy_continuity);
 
         // Delete sealing stamps the real deleting incarnation (`100`) without fabricating owners.
         conn.execute(

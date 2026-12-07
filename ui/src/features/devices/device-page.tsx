@@ -20,7 +20,7 @@ import type { ClientDef, ProfileDef, SeenDevice } from "@/api/types";
 import { formatNumber, formatRelative, formatSeconds } from "@/lib/format";
 import { LOOKUP_TIMING, PROFILE_REASON, QUERY_LOG, label } from "@/lib/terms";
 import type { components } from "@/api/schema";
-import { endFollow } from "@/features/rollout/follow";
+import { endFollow, extractEffects, followEffects } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { Activity } from "./activity";
 import { useSeenDevices } from "./devices-page";
@@ -206,7 +206,14 @@ function ChangeProfile({ device, p, clients, profiles, devices }: { device: Seen
       .run({ doing: "Saving the profile…", done: next ? `Profile ${next} assigned to the client entry ${entry.name}` : `The client entry ${entry.name} assigns no profile now`, failed: "The profile was not changed" }, () =>
         save.mutateAsync({ id: entry.name ?? "", change: (c) => ({ ...c, profile: next }) }),
       )
-      .then((ok) => (ok === undefined ? endFollow(key, followId) : setChoice(undefined)));
+      .then((ok) => {
+        if (ok === undefined) {
+          endFollow(key, followId);
+          return;
+        }
+        followEffects(key, extractEffects(ok), followId);
+        setChoice(undefined);
+      });
   };
   return (
     <div className="space-y-3">

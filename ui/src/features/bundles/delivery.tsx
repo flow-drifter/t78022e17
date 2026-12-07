@@ -131,6 +131,7 @@ function followStateFromBuildAsk(
   build: { ask: BuildAsk | null; progress: BuildProgress | null } | undefined,
   follow: Follow | null,
   d: BundleDetail,
+  unbuilt: boolean,
   target: FollowTargetCheck,
 ): BuildFollowState | undefined {
   if (!build?.ask || !build.progress) return undefined;
@@ -138,6 +139,7 @@ function followStateFromBuildAsk(
   if (build.progress.state === "running") return { waiting: true, running: true };
   if (build.progress.state === "queued") return { waiting: true };
   if (build.progress.state === "failed") {
+    if (follow && hasSatisfiedBuiltRevision(d, unbuilt, target)) return undefined;
     return isRequestFailedDismissed(build.ask, d, target) ? undefined : { waiting: false, failed: true };
   }
   return undefined;
@@ -341,7 +343,8 @@ export function followBuildState(opts: {
 }): BuildFollowState | undefined {
   const { id, bundle, d, follow, hasPendingWrite, baseline, fromPreSave, sawBuilding, buildingSeenAt, report, build } = opts;
   const target = buildTargetCheck(id, d, follow);
-  const fromAsk = followStateFromBuildAsk(build, follow, d, target);
+  const unbuilt = feedsUnbuilt(bundle, d);
+  const fromAsk = followStateFromBuildAsk(build, follow, d, unbuilt, target);
   if (fromAsk) return fromAsk;
   if (!follow) return undefined;
   if (hasPendingWrite ?? follow.pendingWrite) return { waiting: true };
@@ -357,7 +360,6 @@ export function followBuildState(opts: {
     return running ? { waiting: true, running: true } : { waiting: true };
   }
 
-  const unbuilt = feedsUnbuilt(bundle, d);
   const fromReport = followStateFromReport(report, read, d, unbuilt, target, baseline, fromPreSave);
   if (fromReport) return fromReport;
 
@@ -516,7 +518,7 @@ function isBundleDeliveryDone(
   if (builtState !== "done") return false;
   if (!delivered) return true;
   if (total === 0) return edgeConfigSettled;
-  return publishedTo === total && rolloutSettled(edges);
+  return publishedTo === total && rolloutSettled(edges) && edgeConfigSettled;
 }
 
 function computeDeliveryView(opts: {

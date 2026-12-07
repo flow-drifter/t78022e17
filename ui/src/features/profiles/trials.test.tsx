@@ -2,8 +2,11 @@
 // profile, how far those figures go, and the decision to stop or enforce it, against core's
 // captured trial results (test/core-w5.ts).
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { createMemoryHistory } from "@tanstack/react-router";
+import { App } from "@/app";
+import { createAppRouter } from "@/router";
 import { latestEntityReadOrder, qk } from "@/api/queries";
 import { W5 } from "@/test/core-w5";
 import { reply, type Call } from "@/test/mock-api";
@@ -573,6 +576,114 @@ describe("deciding a trial", () => {
     } finally {
       releaseReturnGet();
       vi.stubGlobal("fetch", c.fetchMock);
+    }
+  });
+
+  it("does not let an older reread clear or overwrite a newer profile conflict", async () => {
+    for (const olderFails of [false, true]) {
+      const user = userEvent.setup();
+      let getCount = 0;
+      let releaseCheck1!: () => void;
+      const check1Gate = new Promise<void>((r) => (releaseCheck1 = r));
+      let check1Started = false;
+      let releaseCheck2!: () => void;
+      const check2Gate = new Promise<void>((r) => (releaseCheck2 = r));
+      let check2Started = false;
+      let releaseReread1!: () => void;
+      const reread1Gate = new Promise<void>((r) => (releaseReread1 = r));
+      let reread1Started = false;
+      let allowRecover = false;
+      const initialKids: Rec = { ...KIDS, trial_bundles: ["block-new", "block-extra"] };
+      let currentKids: Rec = { ...initialKids };
+
+      const c = core([DEFAULT, VALIDATOR, initialKids], [
+        {
+          method: "GET",
+          path: "/profiles/kids",
+          body: async () => {
+            getCount += 1;
+            if (getCount === 1) return currentKids;
+            if (allowRecover) return currentKids;
+            if (getCount === 2) {
+              // Action 1's useSaveEntity freshness check: hold so Action 2 can submit concurrently.
+              check1Started = true;
+              await check1Gate;
+              return currentKids;
+            }
+            if (getCount === 3) {
+              // Action 2's useSaveEntity freshness check (starts right after Action 1 throws StaleEntity):
+              // hold until Action 1's reread1 has started (`r1`), so Action 2's StaleEntity gets `t2 > r1`.
+              check2Started = true;
+              await check2Gate;
+              return currentKids;
+            }
+            if (getCount === 4) {
+              // Action 1's reread1 (`r1 > t1`): hold until Action 2 records `t2 > r1` and its reread fails.
+              reread1Started = true;
+              await reread1Gate;
+              if (olderFails) {
+                return reply(503, { error: { code: "unavailable", message: "older reread1 failed" } });
+              }
+              return currentKids;
+            }
+            // Action 2's reread2 fails with its own error.
+            return reply(503, { error: { code: "unavailable", message: "newer conflict2 error" } });
+          },
+        },
+      ]);
+
+      // Mount two trial views of the same profile sharing one QueryClient and open both dialogs before the change.
+      const app1 = renderApp(TRIAL);
+      const router2 = createAppRouter(app1.queryClient, createMemoryHistory({ initialEntries: ["/profiles/kids/trials/block-extra"] }));
+      const app2 = render(<App queryClient={app1.queryClient} router={router2} />);
+      try {
+        await within(app1.container).findByRole("button", { name: "Enforce…" }, T);
+        await within(app2.container).findByRole("button", { name: "Enforce…" }, T);
+
+        await user.click(within(app1.container).getByRole("button", { name: "Enforce…" }));
+        const dialog1 = await screen.findByRole("alertdialog", { name: "Enforce block-new for the whole profile Kids?" }, T);
+        fireEvent.click(within(app2.container).getByRole("button", { name: "Enforce…", hidden: true }));
+        const dialog2 = await screen.findByRole("alertdialog", { name: "Enforce block-extra for the whole profile Kids?" }, T);
+
+        // Profile changes elsewhere; submit both actions before either conflict resolves.
+        currentKids = { ...initialKids, name: "Children", block: ["block-common"] };
+        c.elsewhere("kids", () => currentKids);
+        fireEvent.click(within(dialog1).getByRole("button", { name: "Enforce for the whole profile", hidden: true }));
+        await waitFor(() => expect(check1Started).toBe(true), T);
+        fireEvent.click(within(dialog2).getByRole("button", { name: "Enforce for the whole profile", hidden: true }));
+
+        // Let Action 1 hit StaleEntity(t1) and start reread1 (`r1`), while Action 2 pauses in check2.
+        await act(async () => releaseCheck1());
+        await waitFor(() => expect(check2Started && reread1Started).toBe(true), T);
+
+        // Let Action 2 hit a newer StaleEntity(t2 > r1) and fail reread2 with its own error,
+        // then let the older reread1 settle (succeeding or failing).
+        await act(async () => releaseCheck2());
+        await waitFor(
+          () => expect(within(app2.container).getByRole("alert")).toHaveTextContent(/newer conflict2 error/i),
+          T,
+        );
+        await act(async () => releaseReread1());
+
+        // Newer conflict2 MUST remain active with its own error; older reread1 must neither clear it
+        // nor overwrite its error, nor reopen any confirmation dialog.
+        expect(within(app2.container).getByRole("alert")).toHaveTextContent(/newer conflict2 error/i);
+        expect(within(app2.container).getByRole("alert")).not.toHaveTextContent(/older reread1 failed/i);
+        expect(within(app1.container).getByRole("button", { name: "Enforce…" })).toBeDisabled();
+        expect(within(app2.container).getByRole("button", { name: "Enforce…" })).toBeDisabled();
+        expect(screen.queryByRole("alertdialog")).toBeNull();
+
+        // A subsequent read started strictly after conflict2 cleanly releases the guard.
+        allowRecover = true;
+        await user.click(within(app2.container).getByRole("button", { name: "Read profile again" }));
+        await waitFor(() => expect(within(app2.container).getByRole("button", { name: "Enforce…" })).toBeEnabled(), T);
+      } finally {
+        releaseCheck1();
+        releaseCheck2();
+        releaseReread1();
+        app2.unmount();
+        app1.unmount();
+      }
     }
   });
 });

@@ -324,6 +324,15 @@ pub struct Compiler {
     /// deterministically across status reads or replacement failures).
     #[cfg(feature = "testkit")]
     retire_pause: Mutex<Option<futures_util::future::BoxFuture<'static, ()>>>,
+    /// Awaited inside the next [`retire_inner`] right after its DB write commits and before
+    /// `clear_retired` runs (tests: retirement committing while a bundle is absent and resuming
+    /// after a replacement schedules a retry).
+    #[cfg(feature = "testkit")]
+    retire_after_commit_pause: Mutex<Option<futures_util::future::BoxFuture<'static, ()>>>,
+    /// Configuration-watch build dispatch is paused while retirements still run (tests: observe
+    /// manual-clock retry timers without config-watch queueing a separate build).
+    #[cfg(feature = "testkit")]
+    config_watch_builds_paused: std::sync::atomic::AtomicBool,
     /// One-shot blocking barrier run inside `bundle_status` / `statuses` right after reading
     /// `bundles.incarnation` and before reading `bundle_builds` (tests: proves single SQLite read
     /// snapshot prevents tearing across a concurrent delete that seals an unowned row).
@@ -433,6 +442,41 @@ impl Compiler {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
+    }
+
+    /// Awaits `pause` once inside the next [`retire_inner`] after its DB write commits and before
+    /// `clear_retired` runs (tests).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub fn pause_next_retire_after_commit(&self, pause: futures_util::future::BoxFuture<'static, ()>) {
+        *self
+            .retire_after_commit_pause
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(pause);
+    }
+
+    #[cfg(feature = "testkit")]
+    pub(crate) fn take_retire_after_commit_pause(
+        &self,
+    ) -> Option<futures_util::future::BoxFuture<'static, ()>> {
+        self.retire_after_commit_pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// Holds configuration-watch build requests while still allowing retirements to run (tests).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub fn set_config_watch_builds_paused(&self, paused: bool) {
+        self.config_watch_builds_paused
+            .store(paused, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(feature = "testkit")]
+    pub(crate) fn config_watch_builds_paused(&self) -> bool {
+        self.config_watch_builds_paused
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Runs `pause` once inside the next `bundle_status` or `statuses` SQLite read snapshot right
@@ -792,32 +836,32 @@ impl Compiler {
     /// Drops any retry timer and carried retry maintenance flags owned by a retired bundle
     /// incarnation without discarding queued requests or retry timers owned by a newly recreated
     /// bundle with the same id.
-    fn clear_retired(&self, bundle: &str, retiring_inc: Option<i64>) {
-        if let Ok(mut g) = self.inner.lock() {
-            match retiring_inc {
-                None => {
-                    g.retry_work.remove(bundle);
-                    g.retry_at.remove(bundle);
-                }
-                Some(old_inc) => {
-                    if let Some(w) = g.retry_work.get_mut(bundle) {
-                        if w.owned.as_ref().is_some_and(|(id, _)| *id == old_inc) {
-                            w.owned = None;
-                        }
-                        w.unidentified = None;
-                        if w.is_empty() {
-                            g.retry_work.remove(bundle);
-                        }
-                    }
-                    let remove_timer = g
-                        .retry_at
-                        .get(bundle)
-                        .is_some_and(|(owner, _)| owner.is_none() || *owner == Some(old_inc));
-                    if remove_timer {
-                        g.retry_at.remove(bundle);
-                    }
-                }
+    fn clear_retired(&self, bundle: &str, scope: ClearScope) {
+        let Ok(mut g) = self.inner.lock() else { return };
+        if scope == ClearScope::All {
+            g.retry_work.remove(bundle);
+            g.retry_at.remove(bundle);
+            return;
+        }
+        let target = match scope {
+            ClearScope::Incarnation(old_inc) => Some(old_inc),
+            ClearScope::UnownedOnly | ClearScope::All => None,
+        };
+        if let Some(w) = g.retry_work.get_mut(bundle) {
+            if target.is_some() && w.owned.as_ref().is_some_and(|(id, _)| Some(*id) == target) {
+                w.owned = None;
             }
+            w.unidentified = None;
+            if w.is_empty() {
+                g.retry_work.remove(bundle);
+            }
+        }
+        let remove_timer = g
+            .retry_at
+            .get(bundle)
+            .is_some_and(|(owner, _)| owner.is_none() || (target.is_some() && *owner == target));
+        if remove_timer {
+            g.retry_at.remove(bundle);
         }
     }
 
@@ -1051,6 +1095,13 @@ pub async fn retire(cx: &BuildCx, bundle: &str) -> anyhow::Result<()> {
     retire_inner(cx, bundle, RetireMode::Force).await
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClearScope {
+    All,
+    Incarnation(i64),
+    UnownedOnly,
+}
+
 enum RetireMode {
     Force,
     IfDeleted,
@@ -1058,8 +1109,10 @@ enum RetireMode {
 }
 
 enum RetireOutcome {
-    /// Compiled state of the deleted or replaced old incarnation was cleaned up.
-    Retired(Changes),
+    /// Compiled state of the deleted or replaced old incarnation was cleaned up, carrying the
+    /// retired row's incarnation (if known) so post-commit cleanup never cancels a replacement's
+    /// retry timer.
+    Retired(Changes, Option<i64>),
     /// A replacement incarnation already owns committed state (or the bundle was recreated
     /// before an untargeted `retire` ran): nothing in SQLite or keyset was removed.
     Skipped,
@@ -1089,8 +1142,8 @@ fn retire_in_tx(
     force: bool,
 ) -> anyhow::Result<crate::store::publish::Decision<RetireOutcome>> {
     let live_inc = store::incarnation(tx, b)?;
-    let row_belongs_to_live = if force {
-        false
+    let (row_belongs_to_live, retired_inc) = if force {
+        (false, retiring_inc)
     } else {
         // Untargeted retire (from `derive_pending` seeing a deleted bundle): if a live
         // replacement now exists, leave it alone; its own setup/build owns its state.
@@ -1100,11 +1153,12 @@ fn retire_in_tx(
             return Ok(crate::store::publish::Decision::Drop(RetireOutcome::Skipped));
         }
         let row_state = store::build_state(tx, b)?;
-        let belongs = live_inc.is_some() && row_state.as_ref().and_then(|s| s.incarnation) == live_inc;
+        let row_inc = row_state.as_ref().and_then(|s| s.incarnation);
+        let belongs = live_inc.is_some() && row_inc == live_inc;
         if belongs && row_state.as_ref().is_some_and(|s| s.attempt > 0) {
             return Ok(crate::store::publish::Decision::Drop(RetireOutcome::Skipped));
         }
-        belongs
+        (belongs, retiring_inc.or(row_inc))
     };
     let mut ch = Changes::default();
     guard::retire_public_suffix(tx, alerts, b, &mut ch)?;
@@ -1126,6 +1180,7 @@ fn retire_in_tx(
     store::clear_work(tx, b)?;
     Ok(crate::store::publish::Decision::Publish(RetireOutcome::Retired(
         ch,
+        retired_inc,
     )))
 }
 
@@ -1150,22 +1205,33 @@ async fn retire_inner(cx: &BuildCx, bundle: &str, mode: RetireMode) -> anyhow::R
             let published = crate::store::publish::publish(c, Vec::new(), |tx, swaps| {
                 retire_in_tx(tx, swaps, &alerts, &keys, &b, retiring_inc, force)
             })?;
-            if let RetireOutcome::Retired(ref ch) = published.value {
+            if let RetireOutcome::Retired(ref ch, _) = published.value {
                 alerts.committed(ch);
             }
             Ok::<_, anyhow::Error>(published.value)
         })
         .await?;
+    #[cfg(feature = "testkit")]
+    if let Some(p) = cx.compiler.take_retire_after_commit_pause() {
+        p.await;
+    }
     match outcome {
         RetireOutcome::Skipped => {
-            if retiring_inc.is_some() {
-                cx.compiler.clear_retired(bundle, retiring_inc);
+            if let Some(inc) = retiring_inc {
+                cx.compiler.clear_retired(bundle, ClearScope::Incarnation(inc));
             }
             return Ok(());
         }
-        RetireOutcome::Retired(ch) => {
+        RetireOutcome::Retired(ch, retired_inc) => {
             cx.keys.end_build(bundle);
-            cx.compiler.clear_retired(bundle, retiring_inc);
+            let scope = if force {
+                ClearScope::All
+            } else if let Some(inc) = retired_inc {
+                ClearScope::Incarnation(inc)
+            } else {
+                ClearScope::UnownedOnly
+            };
+            cx.compiler.clear_retired(bundle, scope);
             cx.alerts.announce(ch);
         }
     }
@@ -1268,17 +1334,23 @@ async fn derive_pending_inner(cx: &BuildCx, reason: &str, recover_requests: bool
         retire_incarnation(cx, b, None).await?;
     }
     let count = due.len();
-    for (b, force) in due {
-        cx.compiler.request(
-            cx,
-            &b,
-            Request {
-                reasons: [reason.to_string()].into(),
-                force,
-                ..Request::default()
-            },
-            Priority::P0,
-        );
+    #[cfg(feature = "testkit")]
+    let skip_due = reason == "definition change" && cx.compiler.config_watch_builds_paused();
+    #[cfg(not(feature = "testkit"))]
+    let skip_due = false;
+    if !skip_due {
+        for (b, force) in due {
+            cx.compiler.request(
+                cx,
+                &b,
+                Request {
+                    reasons: [reason.to_string()].into(),
+                    force,
+                    ..Request::default()
+                },
+                Priority::P0,
+            );
+        }
     }
     // A changed tier or `hot_max_mib` is dry run as soon as it is seen (bundles.md §2 Tiering).
     tier::submit_dry_runs(cx).await;
@@ -1702,11 +1774,17 @@ mod tests {
         // Replacement incarnation 200 fails a plain Build now (no RetryWork flags).
         compiler.schedule_retry_work("b", Some(200), now, RetryWork::default());
         assert_eq!(compiler.pending().retrying.len(), 1);
-        // Old incarnation 100 finishes retiring: must NOT remove incarnation 200's timer.
-        compiler.clear_retired("b", Some(100));
+        // Old incarnation 100 or an unowned deletion retirement must NOT remove incarnation 200's timer.
+        compiler.clear_retired("b", ClearScope::Incarnation(100));
+        assert_eq!(compiler.pending().retrying.len(), 1);
+        compiler.clear_retired("b", ClearScope::UnownedOnly);
         assert_eq!(compiler.pending().retrying.len(), 1);
         // Retiring incarnation 200 itself DOES clear its timer.
-        compiler.clear_retired("b", Some(200));
+        compiler.clear_retired("b", ClearScope::Incarnation(200));
+        assert!(compiler.pending().retrying.is_empty());
+        // Unowned timer is cleared by `UnownedOnly` and `All`.
+        compiler.schedule_retry_work("b", None, now, RetryWork::default());
+        compiler.clear_retired("b", ClearScope::UnownedOnly);
         assert!(compiler.pending().retrying.is_empty());
     }
 }

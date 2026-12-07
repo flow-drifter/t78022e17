@@ -14,7 +14,7 @@ import { useDeleteEntity, useEntities, useEntity, useSaveEntity } from "@/api/qu
 import type { ForwardZoneDef } from "@/api/types";
 import { slugFromName } from "@/lib/ids";
 import { ZONE_FALLBACK, label, options } from "@/lib/terms";
-import { endFollow } from "@/features/rollout/follow";
+import { endFollow, extractEffects, followEffects } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { isDnsName } from "@/features/network/addresses";
 import { Choice } from "@/features/network/choice";
@@ -68,7 +68,8 @@ function ZoneForm({ saved, onSaved, onDeleted }: { saved?: ForwardZoneDef; onSav
       const key = zoneFollowKey(body.id ?? "");
       const followId = followConfigChange(key, saved ? "Forward zone saved" : "Forward zone created", edges);
       try {
-        await save.mutateAsync(saved ? { id: saved.id ?? "", body, base: overwrite ? undefined : base } : { body });
+        const outcome = await save.mutateAsync(saved ? { id: saved.id ?? "", body, base: overwrite ? undefined : base } : { body });
+        followEffects(key, extractEffects(outcome), followId);
       } catch (e) {
         endFollow(key, followId);
         throw e;
@@ -88,10 +89,16 @@ function ZoneForm({ saved, onSaved, onDeleted }: { saved?: ForwardZoneDef; onSav
     none: "No profile lists it, so it routes nothing and nothing changes for any device.",
     run: () => {
       const followId = followConfigChange(UPSTREAMS_FOLLOW, `Forward zone ${saved?.zone || saved?.id} deleted`, edges);
-      return remove.mutateAsync(saved?.id ?? "").catch((e: unknown) => {
-        endFollow(UPSTREAMS_FOLLOW, followId);
-        throw e;
-      });
+      return remove.mutateAsync(saved?.id ?? "").then(
+        (outcome) => {
+          followEffects(UPSTREAMS_FOLLOW, extractEffects(outcome), followId);
+          return outcome;
+        },
+        (e: unknown) => {
+          endFollow(UPSTREAMS_FOLLOW, followId);
+          throw e;
+        },
+      );
     },
     onDeleted: () => {
       guard.allowNext();

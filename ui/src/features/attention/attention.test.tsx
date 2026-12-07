@@ -186,12 +186,14 @@ describe("bundle_build_failed attention and delivery sync", () => {
     const alerts = [
       mkAlert(101, "b-first", "Bundle b-first failed to build; there is no built version yet", {
         bundle: "b-first",
+        purpose: "block",
         error: "disk full",
         has_previous_version: false,
         has_published_version: false,
       }),
       mkAlert(102, "b-prev", "Bundle b-prev failed to build; edges keep its previous version", {
         bundle: "b-prev",
+        purpose: "block",
         error: "bad feed",
         has_previous_version: true,
         has_published_version: true,
@@ -209,6 +211,18 @@ describe("bundle_build_failed attention and delivery sync", () => {
         error: "ref first boom",
         has_previous_version: false,
         has_published_version: false,
+      }),
+      mkAlert(105, "b-legacy-no-purpose", "Bundle b-legacy-no-purpose failed to build; there is no built version yet", {
+        bundle: "b-legacy-no-purpose",
+        error: "legacy boom",
+        has_previous_version: false,
+        has_published_version: false,
+      }),
+      mkAlert(106, "b-legacy-prev", "Bundle b-legacy-prev failed to build; edges keep its previous version", {
+        bundle: "b-legacy-prev",
+        error: "legacy prev boom",
+        has_previous_version: true,
+        has_published_version: true,
       }),
     ];
     mockApi([
@@ -261,6 +275,16 @@ describe("bundle_build_failed attention and delivery sync", () => {
     expect(refFirstRow).toHaveTextContent("The build is tried again when its feeds change.");
     expect(refFirstRow).not.toHaveTextContent(/Build now/);
     expect(refFirstRow.querySelector("a")).toHaveAttribute("href", "/bundles/b-ref-first");
+
+    // Pre-change stored alerts lacking `purpose` must never mention Build now.
+    const legacyFirstRow = screen.getByText("Bundle b-legacy-no-purpose failed to build; there is no built version yet").closest("li") as HTMLElement;
+    expect(legacyFirstRow).toHaveTextContent("There is no built version yet.");
+    expect(legacyFirstRow).toHaveTextContent("The build is tried again when its feeds change.");
+    expect(legacyFirstRow).not.toHaveTextContent(/Build now/);
+
+    const legacyPrevRow = screen.getByText("Bundle b-legacy-prev failed to build; edges keep its previous version").closest("li") as HTMLElement;
+    expect(legacyPrevRow).toHaveTextContent("The build is tried again when its feeds change.");
+    expect(legacyPrevRow).not.toHaveTextContent(/Build now/);
 
     // Following Attention's action link to the first-build-failed bundle shows matching Delivery copy.
     await user.click(firstLink);

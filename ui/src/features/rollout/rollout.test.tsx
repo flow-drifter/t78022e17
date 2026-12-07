@@ -396,8 +396,8 @@ describe("following a change", () => {
       });
       expect(here.result.current).toMatchObject({ id: a, what: "Edge save A", effects: effA });
 
-      // Dismissing a newer unconfirmed follow clears older superseded history AND older reservations
-      // without cancelling a newer reservation (`c > b`).
+      // Dismissing without an explicit ID uses the displayed follow's ID as the cutoff, removing
+      // older reservations while keeping newer reservations intact.
       let c = 0;
       let olderRes = 0;
       act(() => {
@@ -406,7 +406,7 @@ describe("following a change", () => {
         a = followConfigChange(key, "Historical A", empty);
         b = followConfigChange(key, "Displayed B", empty, { pendingWrite: true });
         c = reserveFollow(key);
-        dismissFollow(key, b);
+        dismissFollow(key);
       });
       expect(here.result.current).toBeNull();
       act(() => {
@@ -420,8 +420,9 @@ describe("following a change", () => {
       expect(here.result.current).toMatchObject({ id: c, what: "Newer C", effects: effB });
     }
 
-    // 4. Confirming follow 2 while earlier write 1 is still in flight keeps follow 2 displayed
-    //    AND keeps pending/polling state active until write 1 finishes.
+    // 4. Confirming follow 2 while earlier write 1 (including a prestarted `followConfigChange`
+    //    like Edge Settings) is still in flight keeps follow 2 displayed AND keeps pending/polling
+    //    state active until write 1 finishes.
     {
       const key = "clients:list";
       const here = renderHook(() => ({ follow: useFollow(key), pending: useFollowPending(key) }));
@@ -429,15 +430,15 @@ describe("following a change", () => {
       let b = 0;
       act(() => {
         clearFollows();
-        a = startFollow(key, { what: "Earlier save A", pendingWrite: true });
-        b = startFollow(key, { what: "Newer save B", pendingWrite: true });
+        a = followConfigChange(key, "Earlier edge settings save A", empty);
+        b = followConfigChange(key, "Newer save B", empty);
       });
       expect(here.result.current.follow).toMatchObject({ id: b, what: "Newer save B", pendingWrite: true });
       expect(here.result.current.pending).toBe(true);
       act(() => followEffects(key, { builds: [], edges: [], none: true }, b));
       expect(here.result.current.follow).toMatchObject({ id: b, what: "Newer save B", pendingWrite: false });
       expect(here.result.current.pending).toBe(true);
-      act(() => endFollow(key, a));
+      act(() => followEffects(key, effA, a));
       expect(here.result.current.follow).toMatchObject({ id: b, what: "Newer save B", pendingWrite: false });
       expect(here.result.current.pending).toBe(false);
     }
@@ -519,13 +520,14 @@ describe("following a change", () => {
       clearFollows();
       const user = userEvent.setup();
       let deleteStarted = 0;
+      let deleteDone = false;
       let orderStarted = 0;
       let finishDelete!: () => void;
       let finishOrder!: () => void;
       const gateDelete = new Promise<void>((r) => (finishDelete = r));
       const gateOrder = new Promise<void>((r) => (finishOrder = r));
       mockApi([
-        { method: "GET", path: "/clients", pure: true, body: { items: [tablet, lan], next_cursor: null } },
+        { method: "GET", path: "/clients", pure: true, body: () => ({ items: deleteDone ? [lan] : [tablet, lan], next_cursor: null }) },
         { method: "GET", path: "/clients/tablet", pure: true, body: tablet },
         {
           method: "DELETE",
@@ -534,6 +536,7 @@ describe("following a change", () => {
           body: async () => {
             deleteStarted += 1;
             await gateDelete;
+            deleteDone = true;
             return reply(200, { id: "tablet", entity: null, warnings: [] });
           },
         },
@@ -568,6 +571,8 @@ describe("following a change", () => {
 
       if (order === "delete-then-order") {
         await act(async () => finishDelete());
+        // Wait for the post-delete `useDeleteEntity` invalidation & refetch removing `tablet` from the table.
+        await waitFor(() => expect(within(table).queryByText("tablet")).toBeNull(), T);
         const region = await screen.findByRole("region", { name: "The client list's way to the edges" }, T);
         expect(region).toHaveTextContent("Client entry tablet deleted");
         await act(async () => finishOrder());
@@ -576,6 +581,7 @@ describe("following a change", () => {
         await act(async () => finishOrder());
         expect(await screen.findByText(/order failed 503/i, undefined, T)).toBeInTheDocument();
         await act(async () => finishDelete());
+        await waitFor(() => expect(within(table).queryByText("tablet")).toBeNull(), T);
       }
 
       const region = await screen.findByRole("region", { name: "The client list's way to the edges" }, T);

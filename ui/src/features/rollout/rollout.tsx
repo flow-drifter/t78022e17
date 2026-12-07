@@ -109,7 +109,7 @@ export function bundleBaseline(d: BundleDetail | undefined): BundleBuildBaseline
 
 /** Starts following a configuration change saved now, from what the edges were served before it. */
 export function followConfigChange(key: string, what: string, before: EdgeStatuses, extra?: Pick<Follow, "bundle" | "pendingWrite">): number {
-  return startFollow(key, { what, baseline: configBaseline(before), ...extra });
+  return startFollow(key, { what, baseline: configBaseline(before), pendingWrite: true, ...extra });
 }
 
 /** Whether the configuration core names for an edge now is newer than the followed save. */

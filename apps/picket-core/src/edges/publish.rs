@@ -1201,9 +1201,10 @@ pub struct SharedInputs {
     pub keys: BTreeMap<String, EdgeKey>,
     /// Each bundle's current head (before per-edge budgets).
     pub bundle_heads: BTreeMap<String, String>,
-    /// Pre-upgrade unstamped heads (`state.incarnation IS NULL`) kept solely for continuity on
-    /// edges whose restored manifest already serves the exact same `(bundle, head)` pair.
-    pub legacy_continuity_heads: BTreeMap<String, String>,
+    /// Pre-upgrade continuity heads still present in `bundle_versions` for live configured
+    /// bundles waiting for their first owned post-upgrade commit (`bundle_id -> {head_id}`),
+    /// kept strictly per edge when the edge's restored manifest already names `(bundle_id, head_id)`.
+    pub legacy_continuity_heads: BTreeMap<String, BTreeSet<String>>,
     /// The in-memory sizes of the current heads and of the heads the edges' configs name now
     /// (bundles.md §2 Budget).
     pub head_sizes: BTreeMap<String, crate::compiler::store::HeadSize>,
@@ -1279,7 +1280,7 @@ impl SharedInputs {
             .read(move |c| {
                 let tx = c.unchecked_transaction()?;
                 let heads = current_bundle_heads(&tx)?;
-                let legacy_heads = crate::compiler::store::unstamped_heads(&tx)?;
+                let legacy_heads = crate::compiler::store::legacy_continuity_heads(&tx, &named)?;
                 let mut all = named;
                 all.extend(heads.iter().map(|(b, h)| (b.clone(), h.clone())));
                 let sizes = crate::compiler::store::head_sizes(&tx, &all)?;
@@ -1331,10 +1332,10 @@ impl SharedInputs {
     }
 }
 
-/// Preserves pre-upgrade unstamped bundle heads (`state.incarnation IS NULL`) that an edge's
-/// restored manifest already serves, preventing an initial post-upgrade render from dropping
-/// active blocking rules before conservative rebuilds produce owned heads. Never exposes an
-/// unstamped head to a new edge or a post-upgrade deleted/recreated bundle.
+/// Preserves pre-upgrade bundle heads that an edge's restored manifest already serves while
+/// conservative post-upgrade rebuilds produce an owned head (including budget-held older heads
+/// and across `Build now`, config saves, or failed startup rebuilds). Never exposes legacy heads
+/// to a new edge or a post-upgrade deleted/recreated bundle.
 fn effective_edge_heads<'a>(
     shared: &'a SharedInputs,
     named: Option<&BTreeMap<String, String>>,
@@ -1349,7 +1350,10 @@ fn effective_edge_heads<'a>(
     for (b, h) in named {
         if shared.needed.contains(b)
             && !shared.bundle_heads.contains_key(b)
-            && shared.legacy_continuity_heads.get(b) == Some(h)
+            && shared
+                .legacy_continuity_heads
+                .get(b)
+                .is_some_and(|heads| heads.contains(h))
         {
             merged
                 .get_or_insert_with(|| shared.bundle_heads.clone())

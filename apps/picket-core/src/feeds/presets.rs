@@ -349,6 +349,9 @@ pub fn complete_in(
             return Ok(vec![]);
         }
         crate::config::store::write_bundle(tx, &bundle)?;
+        let tier_changed = bundle.purpose == crate::config::model::BundlePurpose::Block
+            && !crate::compiler::tier::same_proposal(&before, &bundle);
+        crate::compiler::store::record_config_change_with_tier(tx, &want.bundle, tier_changed)?;
         crate::config::journal::record(
             tx,
             None,

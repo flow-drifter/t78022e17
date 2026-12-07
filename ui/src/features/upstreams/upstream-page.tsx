@@ -22,7 +22,7 @@ import { StaleEntity } from "@/api/errors";
 import { useDeleteEntity, useEntities, useEntity, useSaveEntity } from "@/api/queries";
 import type { ResolvedView, UpstreamDef, UpstreamGroupDef } from "@/api/types";
 import { UPSTREAM_PROTOCOL, label, options } from "@/lib/terms";
-import { endFollow, followEffects } from "@/features/rollout/follow";
+import { endFollow, extractEffects, followEffects } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { UPSTREAM_LAYERS, isPlain, mergeIntents, presetRefOf, sameJson, storedIntent, type PresetRef } from "@/features/lists/inherit";
 import { ChangePresetDialog, InheritsPanel, PresetParams, RemovePresetDialog, liveFields, paramsProblem, presetOfView, type PresetField, type PresetInfo } from "@/features/lists/live";
@@ -436,10 +436,16 @@ function useUpstreamDelete(saved: UpstreamDef | undefined, onDeleted: () => void
     none: "No upstream group lists it, so nothing changes for any device.",
     run: () => {
       const followId = followConfigChange(UPSTREAMS_FOLLOW, `Upstream ${name} deleted`, edges);
-      return remove.mutateAsync(id).catch((e: unknown) => {
-        endFollow(UPSTREAMS_FOLLOW, followId);
-        throw e;
-      });
+      return remove.mutateAsync(id).then(
+        (outcome) => {
+          followEffects(UPSTREAMS_FOLLOW, extractEffects(outcome), followId);
+          return outcome;
+        },
+        (e: unknown) => {
+          endFollow(UPSTREAMS_FOLLOW, followId);
+          throw e;
+        },
+      );
     },
     onDeleted,
   });

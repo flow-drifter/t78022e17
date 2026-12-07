@@ -144,11 +144,11 @@ function bundleBuildFailedEffect(alert: Pick<Alert, "details" | "title">): { eff
   const details = alert.details && typeof alert.details === "object"
     ? (alert.details as { has_previous_version?: unknown; has_published_version?: unknown; purpose?: unknown })
     : null;
-  const noBuildNow = details?.purpose === "reference" || details?.purpose === "lookup_scope";
-  const next = noBuildNow ? RETRY_AUTO_ONLY : RETRY_WITH_BUILD_NOW;
+  const canBuildNow = details?.purpose === "block" || details?.purpose === "allow";
+  const next = canBuildNow ? RETRY_WITH_BUILD_NOW : RETRY_AUTO_ONLY;
   if (details?.has_previous_version === false || (details?.has_previous_version === undefined && /no built version/i.test(alert.title))) {
     return {
-      effect: noBuildNow ? "There is no built version yet." : "There is no built version to deliver yet.",
+      effect: canBuildNow ? "There is no built version to deliver yet." : "There is no built version yet.",
       next,
     };
   }
@@ -158,7 +158,7 @@ function bundleBuildFailedEffect(alert: Pick<Alert, "details" | "title">): { eff
       next: RETRY_AUTO_ONLY,
     };
   }
-  if (noBuildNow) {
+  if (!canBuildNow) {
     return {
       effect: EFFECT.bundle_build_failed?.effect ?? AREA_EFFECT.health,
       next: RETRY_AUTO_ONLY,

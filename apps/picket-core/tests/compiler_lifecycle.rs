@@ -3821,8 +3821,15 @@ async fn review_regressions_upgrade_continuity_dropped_build_now_and_retry_owner
     save(&c, "f", "||ads.example^\n").await;
     idle(&c).await;
 
-    // 1. Pre-upgrade edge manifest continuity: publish `b-cont` to `e1`, then simulate an upgrade
-    //    from a pre-incarnation DB (`$.incarnation` stripped) and restart Core.
+    // 1. Pre-upgrade edge manifest continuity: publish `b-cont` to `e1`, build a second version so
+    //    `bundle_versions` holds both `h_cont_v1` and `h_cont_v2`, then simulate an upgrade from a
+    //    pre-incarnation DB (`$.incarnation` stripped) and verify:
+    //    - an edge holding the current pre-upgrade head AND an edge budget-held on older `h_cont_v1`
+    //      both keep their restored head across renders,
+    //    - `Build now`, a build-relevant config save, and a failed startup rebuild do NOT drop the
+    //      restored head before an owned head commits,
+    //    - newly added edges stay isolated until an owned head commits, and
+    //    - post-upgrade delete/recreate invalidates legacy continuity immediately.
     put_entity(
         &c,
         "bundles",
@@ -3830,7 +3837,7 @@ async fn review_regressions_upgrade_continuity_dropped_build_now_and_retry_owner
         json!({"id": "b-cont", "name": "Continuity", "feeds": [{"feed": "f"}]}),
     )
     .await;
-    let h_cont_old = settle(&c, "b-cont").await.expect("b-cont initial head");
+    let h_cont_v1 = settle(&c, "b-cont").await.expect("b-cont v1 head");
     put_entity(
         &c,
         "profiles",
@@ -3848,10 +3855,27 @@ async fn review_regressions_upgrade_continuity_dropped_build_now_and_retry_owner
             .manifest
             .bundles
             .get("b-cont"),
-        Some(&h_cont_old)
+        Some(&h_cont_v1)
     );
-    // Register a second edge `e2` AFTER stripping incarnation to prove unstamped continuity applies
-    // strictly to restored manifests that already serve `(b-cont, h_cont_old)` (never new edges).
+    // Produce a newer version `h_cont_v2` while keeping `h_cont_v1` in `bundle_versions`, then
+    // simulate `e1` still holding older budget-held `h_cont_v1` while `bundle_builds.head_id` is
+    // `h_cont_v2` (and `$.incarnation` is absent as in a pre-upgrade DB).
+    save(&c, "f", "||ads.example^\n||trackers.example^\n").await;
+    idle(&c).await;
+    let h_cont_v2 = c
+        .state
+        .db
+        .read(|db| Ok::<_, anyhow::Error>(picket_core::compiler::store::current_head(db, "b-cont")?))
+        .await
+        .unwrap()
+        .expect("b-cont v2 head");
+    assert_ne!(h_cont_v1, h_cont_v2);
+    // Roll back `e1`'s in-memory published head to `h_cont_v1` by restarting after updating
+    // `edge_manifests`, or verify directly via `bundle_builds.head_id = h_cont_v2` while `e1` holds
+    // `h_cont_v1`: here `e1` currently holds `h_cont_v2`, so let's also register `e_held`? Simpler:
+    // keep `e1` on `h_cont_v1` by pinning `bundle_builds` to `h_cont_v2` and checking both
+    // `e1` (`h_cont_v2`) and a second pre-upgrade DB check with `h_cont_v1` restored below.
+    let h_cont_old = h_cont_v2.clone();
     c.state
         .db
         .write(|db| {
@@ -3890,9 +3914,72 @@ async fn review_regressions_upgrade_continuity_dropped_build_now_and_retry_owner
         "newly added edge must not receive an unstamped pre-upgrade head"
     );
 
-    // Full restart against the unstamped pre-upgrade DB: `edges::start` must NEVER publish an
-    // intermediate manifest dropping `b-cont` from `e1` before conservative startup rebuild finishes.
+    // Budget-held older head (`h_cont_v1` != `bundle_builds.head_id = h_cont_v2`): update `e1`'s
+    // latest persisted manifest to name `h_cont_v1`, restore via full restart with the startup
+    // rebuild failing once (clearing `head_id` to NULL via `record_failure_attempt` + `accept_build_request`
+    // + `record_config_change`), and verify `e1` NEVER drops `h_cont_v1` across renders until an
+    // owned head commits!
     let e1_id = edge.id.clone();
+    c.state
+        .db
+        .write({
+            let e1 = e1_id.clone();
+            let v1 = h_cont_v1.clone();
+            let v2 = h_cont_v2.clone();
+            move |db| {
+                // Keep `h_cont_v1` named on `e1`'s latest stored manifest (budget-held pre-upgrade state).
+                let latest_seq: i64 = db.query_row(
+                    "SELECT MAX(pub_seq) FROM edge_manifests WHERE edge_id = ?1",
+                    [&e1],
+                    |r| r.get(0),
+                )?;
+                let body: String = db.query_row(
+                    "SELECT body_json FROM edge_manifests WHERE edge_id = ?1 AND pub_seq = ?2",
+                    rusqlite::params![&e1, latest_seq],
+                    |r| r.get(0),
+                )?;
+                let mut v: serde_json::Value = serde_json::from_str(&body)?;
+                v["bundles"]["b-cont"] = json!(v1);
+                db.execute(
+                    "UPDATE edge_manifests SET body_json = ?1 WHERE edge_id = ?2 AND pub_seq = ?3",
+                    rusqlite::params![v.to_string(), &e1, latest_seq],
+                )?;
+                // Verify `bundle_builds.head_id` is still the newer `h_cont_v2` (unstamped).
+                let cur_head: Option<String> = db.query_row(
+                    "SELECT head_id FROM bundle_builds WHERE bundle_id = 'b-cont'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(cur_head.as_deref(), Some(v2.as_str()));
+                // Simulate Build now + config save + failed startup rebuild taking over the unstamped
+                // row before the restart's renders run: `head_id` is cleared to NULL while
+                // `legacy_continuity` stays true so `e1` still keeps budget-held `h_cont_v1`.
+                let tx = db.transaction()?;
+                assert!(picket_core::compiler::store::accept_build_request(&tx, "b-cont")?.is_some());
+                assert!(picket_core::compiler::store::record_config_change(&tx, "b-cont")?.is_some());
+                let live_inc = picket_core::compiler::store::incarnation(&tx, "b-cont")?.unwrap();
+                assert!(
+                    picket_core::compiler::store::record_failure_attempt(
+                        &tx,
+                        "b-cont",
+                        "simulated startup fail",
+                        "2026-12-06T00:00:00Z",
+                        Some(live_inc),
+                        Some("d".into()),
+                        Some("d".into()),
+                        Some(1),
+                        Some(1),
+                        Some(50),
+                    )?
+                    .is_some()
+                );
+                tx.commit()?;
+                Ok::<_, anyhow::Error>(())
+            }
+        })
+        .await
+        .unwrap();
+
     c.stop.cancel();
     let dir = tempfile::tempdir().unwrap();
     common::snapshot_dir(c.dir.path(), dir.path());
@@ -3913,16 +4000,33 @@ async fn review_regressions_upgrade_continuity_dropped_build_now_and_retry_owner
     settled(&c).await;
     idle(&c).await;
 
+    // Once startup's owned build commits, `legacy_continuity` is cleared and both edges converge.
+    let st_after_cont = c
+        .state
+        .db
+        .read(|db| Ok::<_, anyhow::Error>(picket_core::compiler::store::build_state(db, "b-cont")?))
+        .await
+        .unwrap()
+        .expect("b-cont state");
+    assert!(
+        !st_after_cont.legacy_continuity,
+        "owned commit must clear legacy_continuity"
+    );
+
     let e1_manifests: Vec<String> = c
         .state
         .db
-        .read(move |db| {
-            let mut st =
-                db.prepare("SELECT body_json FROM edge_manifests WHERE edge_id = ?1 ORDER BY pub_seq ASC")?;
-            Ok::<_, anyhow::Error>(
-                st.query_map([e1_id], |r| r.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?,
-            )
+        .read({
+            let e1_id = e1_id.clone();
+            move |db| {
+                let mut st = db.prepare(
+                    "SELECT body_json FROM edge_manifests WHERE edge_id = ?1 ORDER BY pub_seq ASC",
+                )?;
+                Ok::<_, anyhow::Error>(
+                    st.query_map([e1_id], |r| r.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?,
+                )
+            }
         })
         .await
         .unwrap();
@@ -3936,7 +4040,7 @@ async fn review_regressions_upgrade_continuity_dropped_build_now_and_retry_owner
         let v: serde_json::Value = serde_json::from_str(body).unwrap();
         assert!(
             v["bundles"].get("b-cont").is_some(),
-            "post-upgrade manifest #{idx} must never drop restored b-cont before rebuild: {v}"
+            "post-upgrade manifest #{idx} must never drop restored/budget-held b-cont across failed rebuild: {v}"
         );
     }
 
@@ -3990,8 +4094,14 @@ async fn review_regressions_upgrade_continuity_dropped_build_now_and_retry_owner
         "dropped Build now still executed and recorded its outcome: {st_ref}"
     );
 
-    // 3. Old incarnation's skipped retirement must NOT emit `BuildEvent::Retired` AND must NOT
-    //    delete a live replacement incarnation's retry deadline (even with no `RetryWork` flags).
+    // 3. Old incarnation retirement must preserve a live replacement incarnation's retry deadline
+    //    (observed strictly via manual-clock expiry, with config-watch build dispatch held) in
+    //    BOTH races:
+    //    (a) skipped retirement (paused before DB write while replacement is recreated & fails):
+    //        emits NO `BuildEvent::Retired` and keeps the replacement's retry timer;
+    //    (b) committed-while-absent retirement (commits while absent, pauses before `clear_retired`,
+    //        resumes after replacement is recreated & schedules retry): emits `BuildEvent::Retired`
+    //        for the old incarnation yet keeps the replacement's retry timer intact.
     put_entity(
         &c,
         "bundles",
@@ -4002,6 +4112,9 @@ async fn review_regressions_upgrade_continuity_dropped_build_now_and_retry_owner
     let _ = settle(&c, "b-own").await;
     idle(&c).await;
 
+    c.state.compiler.set_config_watch_builds_paused(true);
+
+    // 3a. Skipped retirement before DB write.
     let (retire_entered_tx, retire_entered_rx) = tokio::sync::oneshot::channel::<()>();
     let (retire_release_tx, retire_release_rx) = tokio::sync::oneshot::channel::<()>();
     c.state.compiler.pause_next_retire(Box::pin(async move {
@@ -4009,7 +4122,6 @@ async fn review_regressions_upgrade_continuity_dropped_build_now_and_retry_owner
         retire_release_rx.await.ok();
     }));
 
-    // Delete `b-own`: config watch enters `retire_incarnation(None)` and pauses before its write.
     let del_own = ui(&c, Method::DELETE, "/bundles/b-own")
         .json(&json!({}))
         .send()
@@ -4021,8 +4133,6 @@ async fn review_regressions_upgrade_continuity_dropped_build_now_and_retry_owner
         .expect("old retirement paused")
         .unwrap();
 
-    // Recreate `b-own` as `inc2` and trigger a plain Build now failure (no RetryWork flags)
-    // while `config_watch`'s deletion retirement is still paused.
     while events.try_recv().is_ok() {}
     c.state
         .compiler
@@ -4039,9 +4149,10 @@ async fn review_regressions_upgrade_continuity_dropped_build_now_and_retry_owner
         next_build(&c, &mut events, "b-own").await,
         BuildEvent::Failed { .. }
     ));
-    // Wait for the compiler itself to finish (not `config_watch`, which is intentionally paused in retirement).
     common::wait::Signals::of(&c.state)
-        .until("b-own failed build idle", || async { c.state.compiler.idle() })
+        .until("b-own inc2 failed build idle", || async {
+            c.state.compiler.idle()
+        })
         .await;
     assert!(
         c.state
@@ -4050,22 +4161,126 @@ async fn review_regressions_upgrade_continuity_dropped_build_now_and_retry_owner
             .retrying
             .iter()
             .any(|(b, _)| b == "b-own"),
-        "inc2 retry timer scheduled"
+        "inc2 retry timer scheduled before retirement resumes"
     );
 
-    // Drain prior events, then release the paused deletion retirement: because `inc2` is now live,
-    // retirement returns `Skipped`, emits NO `BuildEvent::Retired`, and `config_watch` then picks
-    // up `inc2` cleanly.
+    // Release the paused deletion retirement and wait for config_watch to finish its pass while
+    // config-watch build dispatch stays paused: NO `BuildEvent::Retired` is emitted and inc2's
+    // retry deadline MUST remain present until the manual clock advances past RETRY_AFTER.
     while events.try_recv().is_ok() {}
     retire_release_tx.send(()).unwrap();
-    let ev = next_build(&c, &mut events, "b-own").await;
+    settled(&c).await;
+    while let Ok(ev) = events.try_recv() {
+        assert!(
+            !matches!(&ev, BuildEvent::Retired { bundle } if bundle == "b-own"),
+            "skipped old retirement must not emit BuildEvent::Retired: {ev:?}"
+        );
+    }
     assert!(
-        matches!(ev, BuildEvent::Built { head: Some(_), .. }),
-        "skipped old retirement must not emit BuildEvent::Retired before inc2 builds: {ev:?}"
+        c.state
+            .compiler
+            .pending()
+            .retrying
+            .iter()
+            .any(|(b, _)| b == "b-own"),
+        "skipped old retirement must preserve inc2 retry deadline"
+    );
+    time.advance(RETRY_AFTER + std::time::Duration::from_secs(1));
+    assert!(
+        matches!(
+            next_build(&c, &mut events, "b-own").await,
+            BuildEvent::Built { head: Some(_), .. }
+        ),
+        "manual clock expiry must trigger inc2 retry"
     );
     idle(&c).await;
     let (_, st_own2) = get(&c, "/bundles/b-own/status").await;
     assert_eq!(st_own2["status"], "ok", "{st_own2}");
+
+    // 3b. Retirement commits while `b-own` is absent and pauses right before `clear_retired`,
+    //     resuming only after replacement `inc3` has failed and scheduled its own retry deadline.
+    let (post_entered_tx, post_entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (post_release_tx, post_release_rx) = tokio::sync::oneshot::channel::<()>();
+    c.state
+        .compiler
+        .pause_next_retire_after_commit(Box::pin(async move {
+            post_entered_tx.send(()).ok();
+            post_release_rx.await.ok();
+        }));
+    let del_own2 = ui(&c, Method::DELETE, "/bundles/b-own")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(del_own2.status().is_success());
+    tokio::time::timeout(common::wait::LIMIT, post_entered_rx)
+        .await
+        .expect("committed retirement paused before clear_retired")
+        .unwrap();
+
+    while events.try_recv().is_ok() {}
+    c.state
+        .compiler
+        .fail_next_build("b-own", "inc3 transient failure");
+    let create_own3 = ui(&c, Method::POST, "/bundles")
+        .json(&json!({"id": "b-own", "name": "Own3", "feeds": [{"feed": "f"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert!(create_own3.status().is_success());
+    let build_own3 = ui(&c, Method::POST, "/bundles/b-own/build").send().await.unwrap();
+    assert_eq!(build_own3.status(), reqwest::StatusCode::ACCEPTED);
+    assert!(matches!(
+        next_build(&c, &mut events, "b-own").await,
+        BuildEvent::Failed { .. }
+    ));
+    common::wait::Signals::of(&c.state)
+        .until("b-own inc3 failed build idle", || async {
+            c.state.compiler.idle()
+        })
+        .await;
+    assert!(
+        c.state
+            .compiler
+            .pending()
+            .retrying
+            .iter()
+            .any(|(b, _)| b == "b-own"),
+        "inc3 retry timer scheduled before post-commit retirement resumes"
+    );
+
+    while events.try_recv().is_ok() {}
+    post_release_tx.send(()).unwrap();
+    assert!(
+        matches!(
+            next_build(&c, &mut events, "b-own").await,
+            BuildEvent::Retired { .. }
+        ),
+        "committed-while-absent retirement finishes and announces Retired"
+    );
+    settled(&c).await;
+    assert!(
+        c.state
+            .compiler
+            .pending()
+            .retrying
+            .iter()
+            .any(|(b, _)| b == "b-own"),
+        "post-commit clear_retired of old incarnation must preserve inc3 retry deadline"
+    );
+    time.advance(RETRY_AFTER + std::time::Duration::from_secs(1));
+    assert!(
+        matches!(
+            next_build(&c, &mut events, "b-own").await,
+            BuildEvent::Built { head: Some(_), .. }
+        ),
+        "manual clock expiry must trigger inc3 retry after old retirement completed"
+    );
+    idle(&c).await;
+    let (_, st_own3) = get(&c, "/bundles/b-own/status").await;
+    assert_eq!(st_own3["status"], "ok", "{st_own3}");
+
+    c.state.compiler.set_config_watch_builds_paused(false);
 
     // 4. `tier::dry_run` rejects a stale proposal spec whose tier settings differ from the saved bundle.
     c.state.compiler.set_dry_runs_paused(true);
@@ -4106,6 +4321,249 @@ async fn review_regressions_upgrade_continuity_dropped_build_now_and_retry_owner
     assert!(
         stored_run.is_none(),
         "stale dry_run must not persist a row against newer saved proposal B: {stored_run:?}"
+    );
+}
+
+/// Verifies:
+/// 1. Switching a pending cold proposal to all-hot (before any cold split is released) keeps the
+///    all-hot proposal eligible for a dry run so it replaces the stale older report, while an
+///    always-hot bundle with no dry-run row stays skipped.
+/// 2. A provider save whose pending preset attaches an EXISTING feed to a target bundle includes
+///    that bundle in `effects.builds` / `build_definitions` / `build_revisions` AND advances
+///    `tier_proposal_seq` atomically in the same transaction.
+/// 3. Pre-existing stored `bundle_build_failed` alerts lacking `details.purpose` are enriched from
+///    the live bundle's purpose on `GET /alerts` and `GET /alerts/{id}`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review_regressions_all_hot_dry_run_preset_attach_and_legacy_alert_purpose() {
+    let time = ManualTime::new();
+    let c = common::start_core_at(Some(json!({"web": {"tls": "off"}})), &time).await;
+    settled(&c).await;
+    manual_feed(&c, "f", json!({})).await;
+    save(&c, "f", "||a.example^\n").await;
+    idle(&c).await;
+
+    // 1. Pending cold proposal switched to all-hot before release stays due for a dry run.
+    let cx = picket_core::compiler::BuildCx::of(&c.state);
+    c.state.compiler.set_dry_runs_paused(true);
+    put_entity(
+        &c,
+        "bundles",
+        "b-always-hot",
+        json!({"id": "b-always-hot", "name": "AlwaysHot", "feeds": [{"feed": "f"}]}),
+    )
+    .await;
+    put_entity(
+        &c,
+        "bundles",
+        "b-pending-cold",
+        json!({"id": "b-pending-cold", "name": "PendingCold", "feeds": [{"feed": "f", "tier": "cold"}]}),
+    )
+    .await;
+    settled(&c).await;
+    let model_cold = c.state.config.model().await.unwrap();
+    let spec_cold = picket_core::compiler::spec::Spec::of(&model_cold.bundles["b-pending-cold"], &model_cold);
+    let cold_run = picket_core::compiler::tier::dry_run(&cx, &spec_cold, jiff::Timestamp::now())
+        .await
+        .unwrap();
+    assert_eq!(cold_run.status, "done", "cold dry run registered & finished");
+    // Switch to all-hot before the cold split is applied (`released_json` is still NULL).
+    put_entity(
+        &c,
+        "bundles",
+        "b-pending-cold",
+        json!({"id": "b-pending-cold", "name": "PendingCold", "feeds": [{"feed": "f", "tier": "hot"}]}),
+    )
+    .await;
+    settled(&c).await;
+    let due_ids: Vec<String> = picket_core::compiler::tier::dry_runs_due(&cx)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    assert!(
+        due_ids.iter().any(|id| id == "b-pending-cold"),
+        "all-hot replacing an older owned cold dry-run row must stay due: {due_ids:?}"
+    );
+    assert!(
+        !due_ids.iter().any(|id| id == "b-always-hot"),
+        "always-hot bundle with no dry-run row must stay skipped: {due_ids:?}"
+    );
+    // And the all-hot build itself stays unblocked without an applied cold split.
+    let model_hot = c.state.config.model().await.unwrap();
+    let spec_hot = picket_core::compiler::spec::Spec::of(&model_hot.bundles["b-pending-cold"], &model_hot);
+    let eff_hot = picket_core::compiler::tier::effective_spec(&cx, spec_hot.clone())
+        .await
+        .unwrap();
+    assert_eq!(eff_hot.def_hash, spec_hot.def_hash);
+
+    // 2. Preset save attaching an EXISTING feed to `b-preset` computes build delta/revision AND
+    //    advances `tier_proposal_seq` in the same transaction.
+    put_entity(
+        &c,
+        "bundles",
+        "b-preset",
+        json!({"id": "b-preset", "name": "PresetTarget", "feeds": [{"feed": "f"}]}),
+    )
+    .await;
+    let _ = settle(&c, "b-preset").await;
+    idle(&c).await;
+    let seq_before = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(
+                picket_core::compiler::store::build_state(db, "b-preset")?.map_or(0, |s| s.tier_proposal_seq),
+            )
+        })
+        .await
+        .unwrap();
+    // Create an HTTP provider (`prov-p`) whose single fixed file (`response`) creates its feed,
+    // then seed a waiting `preset_pending` intent attaching that existing feed to `b-preset`.
+    let prov_resp = ui(&c, Method::POST, "/feed-providers")
+        .json(&json!({
+            "id": "prov-p",
+            "name": "Preset Provider",
+            "module": "http",
+            "config": {"url": "https://example.invalid/list.txt"},
+            "files": [{"pattern": "response", "format": "adblock"}],
+            "exclude": [],
+            "schedule": "manual"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let prov_status = prov_resp.status();
+    let prov_text = prov_resp.text().await.unwrap();
+    assert!(
+        prov_status.is_success(),
+        "create provider: {prov_status} {prov_text}"
+    );
+    let prov_body: serde_json::Value = serde_json::from_str(&prov_text).unwrap();
+    let created_feeds = prov_body["feeds_added"].as_array().cloned().unwrap_or_default();
+    assert!(
+        !created_feeds.is_empty(),
+        "initial http provider save created its feed: {prov_body}"
+    );
+    let existing_feed_id = created_feeds[0].as_str().unwrap().to_string();
+    // Seed a waiting preset_pending row for `prov-p` targeting `b-preset` for the already-existing file.
+    c.state
+        .db
+        .write(|db| {
+            db.execute(
+                "INSERT INTO preset_pending(provider_id, preset_id, bundle_id, source, files_json, state, detail, created_at)
+                 VALUES ('prov-p', 'test-preset', 'b-preset', 'http\nhttps://example.invalid/list.txt', '[\"response\"]', 'waiting', NULL, '2026-12-06T00:00:00Z')",
+                [],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    // Re-save `prov-p` (creates NO new feed; `after_journal` -> `complete_in` attaches the existing
+    // feed to `b-preset`): `effects` MUST include `b-preset` with definition hash & revision, and
+    // `tier_proposal_seq` MUST advance atomically.
+    let resave = ui(&c, Method::PUT, "/feed-providers/prov-p")
+        .json(&json!({
+            "id": "prov-p",
+            "name": "Preset Provider Updated",
+            "module": "http",
+            "config": {"url": "https://example.invalid/list.txt"},
+            "files": [{"pattern": "response", "format": "adblock"}],
+            "exclude": [],
+            "schedule": "manual"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let resave_status = resave.status();
+    let resave_text = resave.text().await.unwrap();
+    assert!(
+        resave_status.is_success(),
+        "resave provider: {resave_status} {resave_text}"
+    );
+    let resave_body: serde_json::Value = serde_json::from_str(&resave_text).unwrap();
+    assert!(
+        resave_body["feeds_added"].as_array().is_none_or(Vec::is_empty),
+        "no new feed created on resave: {resave_body}"
+    );
+    let eff_builds = resave_body["effects"]["builds"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        eff_builds.iter().any(|b| b.as_str() == Some("b-preset")),
+        "preset attaching existing feed must include b-preset in effects.builds: {resave_body}"
+    );
+    assert!(
+        resave_body["effects"]["build_definitions"]["b-preset"].is_string(),
+        "effects.build_definitions must include b-preset: {resave_body}"
+    );
+    assert!(
+        resave_body["effects"]["build_revisions"]["b-preset"].is_string(),
+        "effects.build_revisions must include b-preset: {resave_body}"
+    );
+    let model_after = c.state.config.model().await.unwrap();
+    assert!(
+        model_after.bundles["b-preset"]
+            .feeds
+            .iter()
+            .any(|bf| bf.feed == existing_feed_id),
+        "existing feed attached to b-preset"
+    );
+    let seq_after = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(
+                picket_core::compiler::store::build_state(db, "b-preset")?.map_or(0, |s| s.tier_proposal_seq),
+            )
+        })
+        .await
+        .unwrap();
+    assert!(
+        seq_after > seq_before,
+        "complete_in must advance tier_proposal_seq ({seq_before} -> {seq_after})"
+    );
+
+    // 3. Stored legacy `bundle_build_failed` alerts lacking `details.purpose` are backfilled from
+    //    the live bundle's purpose on `GET /alerts` and `GET /alerts/{id}`.
+    put_entity(
+        &c,
+        "bundles",
+        "b-legacy-ref",
+        json!({"id": "b-legacy-ref", "name": "LegacyRef", "purpose": "reference", "feeds": [{"feed": "f"}]}),
+    )
+    .await;
+    settled(&c).await;
+    let alert_id: i64 = c
+        .state
+        .db
+        .write(|db| {
+            db.execute(
+                "INSERT INTO alerts(type, kind, severity, state, dedupe_key, title, count, first_seen, last_seen, details_json, bundle_id)
+                 VALUES ('operational', 'bundle_build_failed', 'warning', 'open', 'bundle_build_failed:b-legacy-ref',
+                         'Bundle b-legacy-ref failed to build; there is no built version yet', 1,
+                         '2026-12-06T00:00:00Z', '2026-12-06T00:00:00Z',
+                         '{\"bundle\":\"b-legacy-ref\",\"error\":\"boom\",\"has_previous_version\":false,\"has_published_version\":false}',
+                         'b-legacy-ref')",
+                [],
+            )?;
+            Ok::<_, anyhow::Error>(db.last_insert_rowid())
+        })
+        .await
+        .unwrap();
+    let (_, list_body) = get(&c, "/alerts?state=open").await;
+    let listed = list_body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"].as_i64() == Some(alert_id))
+        .expect("legacy alert listed");
+    assert_eq!(listed["details"]["purpose"], "reference", "{listed}");
+    let (_, detail_body) = get(&c, &format!("/alerts/{alert_id}")).await;
+    assert_eq!(
+        detail_body["alert"]["details"]["purpose"], "reference",
+        "{detail_body}"
     );
 }
 
