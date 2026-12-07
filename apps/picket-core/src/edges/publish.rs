@@ -106,6 +106,10 @@ pub struct Published {
     pub config_bytes: Bytes,
     /// When core first published the config (`edge_configs.published_at`).
     pub config_published_at: String,
+    /// The configuration revision ([`crate::config::store::revision`]) core last rendered the
+    /// config at: it holds every change saved at that revision or before. `None` until core
+    /// rendered it since it started; it doesn't move while a newer config is held back.
+    pub config_revision: Option<i64>,
     pub config: Arc<EdgeConfig>,
     /// The envelope the manifest names: `None` when the config needs no secret, or the edge
     /// hasn't reported its key yet.
@@ -212,6 +216,8 @@ struct Candidate {
     manifest_id: String,
     envelope: Option<Arc<Sealed>>,
     waiting_for_key: bool,
+    /// The configuration revision its config holds ([`Published::config_revision`]).
+    config_revision: Option<i64>,
     /// Swapped in with the manifest, after the commit ([`Served`]).
     decision: Decision,
 }
@@ -639,7 +645,7 @@ impl Publisher {
     /// failures loading shared inputs or committing the publication still fail the whole pass.
     pub async fn render(&self, state: &SharedState, only: Option<BTreeSet<String>>) -> CoreResult<()> {
         let _serial = self.render_lock.lock().await;
-        let model = state.config.model().await?;
+        let (model, revision) = state.config.model_at_revision().await?;
         let shared = SharedInputs::load(state, &model).await?;
         let mut failed = None;
         let mut changed: Vec<Candidate> = Vec::new();
@@ -716,7 +722,7 @@ impl Publisher {
                 }
                 Err(e) => Err(e),
             };
-            let cand = match built {
+            let mut cand = match built {
                 Ok(cand) => cand,
                 Err(e) => match Held::of_render(&e) {
                     // The edge keeps the manifest it has, and the decision says why.
@@ -738,8 +744,14 @@ impl Publisher {
                     }
                 },
             };
+            // A config held back keeps the revision it was rendered at.
+            cand.config_revision = match &cand.decision.held {
+                Some(_) => current.as_ref().and_then(|p| p.config_revision),
+                None => Some(revision),
+            };
             if let Some(p) = current.filter(|p| p.id == cand.manifest_id) {
-                // The same manifest; what it lacks may be known better now (one read back at start).
+                // The same manifest; what it lacks may be known better now (one read back at start),
+                // and the revision it holds may be newer.
                 let r = &cand.r;
                 let now = (
                     &r.missing_heads,
@@ -748,6 +760,7 @@ impl Publisher {
                     &r.unavailable_secrets,
                     &r.secrets,
                     cand.waiting_for_key,
+                    cand.config_revision,
                 );
                 let was = (
                     &p.missing_heads,
@@ -756,6 +769,7 @@ impl Publisher {
                     &p.unavailable_secrets,
                     &p.wanted_secrets,
                     p.waiting_for_key,
+                    p.config_revision,
                 );
                 if let Ok(mut cur) = self.current.lock() {
                     if now != was {
@@ -766,6 +780,7 @@ impl Publisher {
                         q.unavailable_secrets.clone_from(&r.unavailable_secrets);
                         q.wanted_secrets.clone_from(&r.secrets);
                         q.waiting_for_key = cand.waiting_for_key;
+                        q.config_revision = cand.config_revision;
                         cur.objects.insert(edge.clone(), Arc::new(q));
                     }
                     cur.decisions.insert(edge.clone(), cand.decision);
@@ -838,6 +853,7 @@ impl Publisher {
                         manifest_id,
                         envelope,
                         waiting_for_key,
+                        config_revision,
                         decision,
                     } = cand;
                     let body = String::from_utf8(r.config_bytes.clone())
@@ -878,6 +894,7 @@ impl Publisher {
                         config_id: r.config_id,
                         config_bytes: Bytes::from(r.config_bytes),
                         config_published_at,
+                        config_revision,
                         config: Arc::new(r.config),
                         envelope,
                         wanted_secrets: r.secrets,
@@ -1048,6 +1065,7 @@ fn candidate(
         manifest_id,
         envelope,
         waiting_for_key,
+        config_revision: None,
         decision,
     })
 }
@@ -1161,6 +1179,7 @@ fn load_published(c: &Connection, edge: &str) -> Result<Option<Published>, Strin
         config_id: picket_api::ids::object_id(config_body.as_bytes()),
         config_bytes: Bytes::from(config_body.into_bytes()),
         config_published_at,
+        config_revision: None,
         config: Arc::new(config),
         wanted_secrets: envelope.as_ref().map(|e| e.revisions.clone()).unwrap_or_default(),
         envelope,

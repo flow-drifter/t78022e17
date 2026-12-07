@@ -582,6 +582,21 @@ impl Compiler {
             .unwrap_or(false)
     }
 
+    /// The bundles a build of runs or waits.
+    pub fn busy_bundles(&self) -> HashSet<String> {
+        self.inner
+            .lock()
+            .map(|g| {
+                g.running
+                    .iter()
+                    .chain(&g.queued)
+                    .chain(g.requests.keys())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// True while any build runs or waits (tests).
     pub fn idle(&self) -> bool {
         self.inner
@@ -634,18 +649,32 @@ pub async fn fail(cx: &BuildCx, bundle: &str, error: &str) {
             // Stamped inside the write, as the failure is recorded, not when it was queued.
             let now = clock.now_ts();
             let tx = c.transaction()?;
-            store::record_failure(&tx, &b, &msg, &now)?;
+            let previous = store::record_failure(&tx, &b, &msg, &now)?;
             store::clear_work(&tx, &b)?;
             let mut ch = Changes::default();
-            let spec = RaiseSpec::new(
-                "bundle_build_failed",
-                Severity::Warning,
-                format!("bundle_build_failed:{b}"),
-                format!("Bundle {b} failed to build; edges keep its previous version"),
-                json!({"bundle": b, "error": msg}),
-            )
-            .bundle(b.clone());
-            alerts.raise_in(&tx, &spec, &mut ch)?;
+            // A bundle deleted meanwhile raises nothing: its retirement follows.
+            if let Some(previous) = previous {
+                let title = match previous {
+                    store::Previous::Version => {
+                        format!("Bundle {b} failed to build; edges keep its previous version")
+                    }
+                    store::Previous::Build => {
+                        format!("Bundle {b} failed to build; its previous build stays in use")
+                    }
+                    store::Previous::None => {
+                        format!("Bundle {b} failed its first build; it has no built version yet")
+                    }
+                };
+                let spec = RaiseSpec::new(
+                    "bundle_build_failed",
+                    Severity::Warning,
+                    format!("bundle_build_failed:{b}"),
+                    title,
+                    json!({"bundle": b, "error": msg}),
+                )
+                .bundle(b.clone());
+                alerts.raise_in(&tx, &spec, &mut ch)?;
+            }
             tx.commit()?;
             alerts.committed(&ch);
             Ok::<_, anyhow::Error>(ch)
@@ -663,18 +692,29 @@ pub async fn fail(cx: &BuildCx, bundle: &str, error: &str) {
     });
 }
 
-/// A deleted bundle: its compiled state goes (its versions age out with retention, while edges
-/// still run them).
+/// A deleted bundle (or one created again since): its compiled state goes (its versions age out
+/// with retention, while edges still run them), and its build failure is resolved. A build row
+/// of the incarnation defined now is not the deleted one's: nothing is retired.
 pub async fn retire(cx: &BuildCx, bundle: &str) -> anyhow::Result<()> {
     let b = bundle.to_string();
     let alerts = cx.alerts.clone();
     let keys = cx.keys.clone();
+    let clock = Arc::clone(&cx.clock);
     let ch = cx
         .db
         .write(move |c| {
+            if store::live_build_row(c, &b)?.is_some() {
+                return Ok::<_, anyhow::Error>(None);
+            }
             let published = crate::store::publish::publish(c, Vec::new(), |tx, swaps| {
                 let mut ch = Changes::default();
                 guard::retire_public_suffix(tx, &alerts, &b, &mut ch)?;
+                alerts.resolve_in(
+                    tx,
+                    &format!("bundle_build_failed:{b}"),
+                    Some(&json!({"retired": clock.now_ts()})),
+                    &mut ch,
+                )?;
                 let retired = keys.retire(tx, &b)?;
                 swaps.then(move || retired.install());
                 for t in ["bundle_shards", "bundle_ip_shards", "bundle_builds"] {
@@ -684,9 +724,13 @@ pub async fn retire(cx: &BuildCx, bundle: &str) -> anyhow::Result<()> {
                 Ok(crate::store::publish::Decision::Publish(ch))
             })?;
             alerts.committed(&published.value);
-            Ok::<_, anyhow::Error>(published.value)
+            Ok(Some(published.value))
         })
         .await?;
+    let Some(ch) = ch else {
+        tracing::info!(bundle = %bundle, "the bundle defined now has built since: nothing is retired");
+        return Ok(());
+    };
     cx.keys.end_build(bundle);
     cx.alerts.announce(ch);
     tracing::info!(bundle = %bundle, "a deleted bundle's compiled state was retired");
@@ -733,13 +777,18 @@ pub async fn derive_pending(cx: &BuildCx, reason: &str) -> anyhow::Result<usize>
         .db
         .read(move |c| {
             let rows = store::build_rows(c)?;
+            let live = store::incarnations(c)?;
             let mut due = Vec::new();
             for s in &specs2 {
                 // The split a build would apply now: a proposed one waits for its dry run.
                 let (s, _) = tier::effective_in(c, s, now)?;
                 let s = &s;
                 let runs = spec::snapshot(&entries, s).runs;
-                let behind = match rows.get(&s.id) {
+                // A row of another incarnation is the deleted bundle's: this one never built.
+                let row = rows
+                    .get(&s.id)
+                    .filter(|r| live.get(&s.id) == Some(&r.incarnation));
+                let behind = match row {
                     None => true,
                     Some(r) => {
                         r.definition_hash != s.def_hash
@@ -1016,6 +1065,13 @@ pub struct BundleStatus {
     /// `ok`, `failed`, or `never` (not built yet).
     pub status: String,
     pub error: Option<String>,
+    /// When the last build failed (null unless `status` is `failed`).
+    pub failed_at: Option<String>,
+    /// How many builds of the bundle ended with a version or a failure: `status` is the last
+    /// one's. It only grows while the bundle is defined, so a build asked for when it was `n`
+    /// has ended once a status read after the request shows more than `n` and no build running
+    /// or waiting.
+    pub attempt: i64,
     /// A build is running or waiting.
     pub building: bool,
     /// The head core names (null: no edge bundle, or none yet).
@@ -1034,9 +1090,17 @@ pub struct BundleStatus {
 /// Every bundle's status.
 pub async fn statuses(cx: &BuildCx) -> anyhow::Result<Vec<BundleStatus>> {
     let model = cx.config.model().await?;
+    // Which builds run or wait is taken before the rows are read: a build that is not busy here
+    // has its outcome in them.
+    let busy = cx.compiler.busy_bundles();
     let rows = cx
         .db
-        .read(|c| Ok::<_, anyhow::Error>(store::build_rows(c)?))
+        .read(|c| {
+            let live = store::incarnations(c)?;
+            let mut rows = store::build_rows(c)?;
+            rows.retain(|b, r| live.get(b) == Some(&r.incarnation));
+            Ok::<_, anyhow::Error>(rows)
+        })
         .await?;
     let open: BTreeMap<String, i64> = cx
         .db
@@ -1061,7 +1125,9 @@ pub async fn statuses(cx: &BuildCx) -> anyhow::Result<Vec<BundleStatus>> {
                 purpose: d.purpose.as_str().into(),
                 status: r.map_or("never".into(), |r| r.status.clone()),
                 error: r.and_then(|r| r.error.clone()),
-                building: cx.compiler.busy(&d.id),
+                failed_at: r.and_then(|r| r.failed_at.clone()),
+                attempt: r.map_or(0, |r| r.attempt),
+                building: busy.contains(&d.id),
                 head: r.and_then(|r| r.head_id.clone()),
                 built_at: r.and_then(|r| r.built_at.clone()),
                 feed_runs: r.map(|r| r.feed_runs.clone()).unwrap_or_default(),

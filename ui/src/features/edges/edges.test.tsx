@@ -973,6 +973,28 @@ describe("an edge's page", () => {
     expect(retired).toHaveTextContent("The lookup provider no longer runs on this edge.");
   });
 
+  it("resets action outcomes and open downgrade confirmation when navigating between cached edges", async () => {
+    const user = userEvent.setup();
+    const statuses = {
+      [EDGE_ID]: edgeStatus({ release: { version: "0.1.0" }, release_state: releaseState("0.2.0", "0.1.0", "downgrade") }, { name: "Gateway" }),
+      "e-b": edgeStatus({ release: { version: "0.1.0" }, release_state: releaseState("0.1.0", "0.1.0", "none") }, { edge: "e-b", name: "Office" }),
+    };
+    networkCore({ edges: [{ ...EDGE, name: "Gateway" }, EDGE_B], statuses }, [
+      { method: "POST", path: `/edges/${EDGE_ID}/flush`, refuses: true, status: 409, body: { error: { code: "conflict", message: "the edge is offline" } } },
+    ]);
+    const { router } = renderApp(`/edges/${EDGE_ID}`);
+    await user.click(await screen.findByRole("button", { name: "Flush answer cache" }, T));
+    const failed = await screen.findByText("The flush was not requested", undefined, T);
+    expect(failed.closest("[data-slot=outcome]")).toHaveTextContent("the edge is offline");
+    await user.click(screen.getByRole("button", { name: "Downgrade to 0.1.0…" }));
+    expect(await screen.findByRole("alertdialog", { name: "Downgrade Gateway to 0.1.0?" }, T)).toBeInTheDocument();
+
+    await act(() => router.navigate({ to: "/edges/$edgeId", params: { edgeId: "e-b" } }));
+    expect(await screen.findByRole("heading", { level: 1, name: "Edge Office" }, T)).toBeInTheDocument();
+    expect(document.querySelector("[data-slot=outcome]")).toBeNull();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
+
   it("says so when there is no such edge", async () => {
     networkCore();
     renderApp("/edges/e-gone");

@@ -216,7 +216,9 @@ export function BundleFeeds({ bundle, d, locked }: { bundle: BundleDef; d?: Bund
       ),
     },
   ];
-  const saveFeeds = () =>
+  const saveFeeds = () => {
+    // The build attempt before the save: a failure of that build or an earlier one is not the save's outcome.
+    const attempt = d?.attempt;
     void purpose
       .run({ doing: "Saving the bundle's feeds…", done: "Feeds saved. The bundle is being rebuilt; its way to the edges is shown above.", failed: "The feeds were not saved" }, () =>
         save.mutateAsync({
@@ -228,8 +230,9 @@ export function BundleFeeds({ bundle, d, locked }: { bundle: BundleDef; d?: Bund
         if (ok === undefined) return;
         setAdded([]);
         setRemoved([]);
-        startFollow(bundleFollowKey(bundle.id ?? ""), { what: "Feeds saved" });
+        startFollow(bundleFollowKey(bundle.id ?? ""), { what: "Feeds saved", attempt });
       });
+  };
   return (
     <Panel
       title="Feeds"

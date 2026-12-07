@@ -1000,7 +1000,7 @@ async fn a_recorded_sweep_keeps_the_applied_run_before_it() {
                 [id],
             )?;
             tx.execute(
-                "INSERT INTO bundle_builds(bundle_id, feed_runs_json) VALUES ('swept', json_object('h', ?1))",
+                "INSERT INTO bundle_builds(bundle_id, incarnation, feed_runs_json) VALUES ('swept', 0, json_object('h', ?1))",
                 [id],
             )?;
             tx.commit()?;

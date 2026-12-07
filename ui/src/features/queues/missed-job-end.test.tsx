@@ -42,7 +42,7 @@ describe("a missed job end never leaves progress running", () => {
     expect(await within(await screen.findByLabelText("Build progress", undefined, T)).findByText("Building now", undefined, T)).toBeInTheDocument();
     // The build ends while the socket is down; its end event is never sent to this page.
     await reconnect(() => b.finish());
-    expect(await within(progress()).findByText("Finished", undefined, T)).toBeInTheDocument();
+    expect(await within(progress()).findByText("Finished in 2 s", undefined, T)).toBeInTheDocument();
   }, 20000);
 
   it("Build now: an end dropped past core's bound (the next event's `dropped`) ends the same way", async () => {
@@ -58,7 +58,7 @@ describe("a missed job end never leaves progress running", () => {
     expect(await within(await screen.findByLabelText("Build progress", undefined, T)).findByText("Building now", undefined, T)).toBeInTheDocument();
     b.finish();
     act(() => socket().emit(job("feed_ingest", "other", "end", { dropped: 1 })));
-    expect(await within(progress()).findByText("Finished", undefined, T)).toBeInTheDocument();
+    expect(await within(progress()).findByText("Finished in 2 s", undefined, T)).toBeInTheDocument();
   }, 20000);
 
   it("Build now: a result seen while polling stays after the socket opens", async () => {
@@ -71,10 +71,10 @@ describe("a missed job end never leaves progress running", () => {
     await user.click(await screen.findByRole("button", { name: /Build now/ }, T));
     expect(await within(await screen.findByLabelText("Build progress", undefined, T)).findByText("Waiting for its turn", undefined, T)).toBeInTheDocument();
     b.finish();
-    expect(await within(progress()).findByText("Finished", undefined, { timeout: 6000 })).toBeInTheDocument();
+    expect(await within(progress()).findByText("Finished in 2 s", undefined, { timeout: 6000 })).toBeInTheDocument();
     openSocket();
     await sleep(300);
-    expect(within(progress()).getByText("Finished")).toBeInTheDocument();
+    expect(within(progress()).getByText("Finished in 2 s")).toBeInTheDocument();
   }, 20000);
 
   it("a running report isn't ended by a status read sent before it arrived", async () => {

@@ -329,8 +329,8 @@ async fn a_split_waits_at_most_the_hold() {
         .db
         .write(move |c| {
             c.execute(
-                "INSERT INTO tier_dry_runs(bundle_id, definition_hash, proposed_json, status, started_at)
-                 VALUES ('b1', 'h', ?1, 'running', ?2)",
+                "INSERT INTO tier_dry_runs(bundle_id, incarnation, definition_hash, proposed_json, status, started_at)
+                 VALUES ('b1', (SELECT incarnation FROM bundles WHERE id = 'b1'), 'h', ?1, 'running', ?2)",
                 rusqlite::params![p2, seen],
             )?;
             Ok::<_, anyhow::Error>(())
@@ -447,6 +447,61 @@ async fn a_dry_run_steps_and_resumes() {
         "the stale job wrote nothing"
     );
     let _ = (short("x"), Value::Null);
+}
+
+/// #148: a dry run another run replaced (the proposal registered again) or whose bundle was
+/// deleted and created again writes nothing more: neither its progress nor its report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replaced_dry_run_writes_nothing() {
+    use picket_core::scheduler::{HeavyJob, Step};
+    let s = Setup::new(None).await;
+    blocks_in_window(&s, "b-r").await;
+    s.c.state.compiler.set_dry_runs_paused(true);
+    s.c.state.compiler.set_step_rows(Some(1));
+    // A bundle no profile names, so it can be deleted.
+    let def = json!({"id": "bx", "name": "bx", "feeds": [{"feed": "f-sec", "tier": "cold"}, {"feed": "f-priv"}]});
+    put_entity(&s.c, "bundles", "bx", def.clone()).await;
+    let spec = spec_of(&s, "bx").await;
+    let cx = picket_core::compiler::BuildCx::of(&s.c.state);
+    let mut job = picket_core::compiler::tier::DryRunJob::new(cx.clone(), spec.clone());
+    assert!(matches!(job.step().await.unwrap(), Step::More));
+    // The proposal registered again: a new run, which this job is not.
+    s.c.state
+        .db
+        .write(|c| {
+            c.execute(
+                "UPDATE tier_dry_runs SET run_id = run_id + 1, progress_json = NULL WHERE bundle_id = 'bx'",
+                [],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    assert!(matches!(job.step().await.unwrap(), Step::Done), "replaced: it stops");
+    let progress: Option<String> = s
+        .scalar_core("SELECT progress_json FROM tier_dry_runs WHERE bundle_id = 'bx'")
+        .await;
+    assert_eq!(progress, None, "the replaced run stored nothing");
+
+    // A new run, then the bundle deleted and created again: the old incarnation's run stops.
+    let mut job = picket_core::compiler::tier::DryRunJob::new(cx.clone(), spec.clone());
+    assert!(matches!(job.step().await.unwrap(), Step::More));
+    let r = ui(&s.c, reqwest::Method::DELETE, "/bundles/bx")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    let rows: i64 = s
+        .scalar_core("SELECT count(*) FROM tier_dry_runs WHERE bundle_id = 'bx'")
+        .await;
+    assert_eq!(rows, 0, "a deleted bundle's dry run goes");
+    put_entity(&s.c, "bundles", "bx", def).await;
+    while matches!(job.step().await.unwrap(), Step::More) {}
+    let rows: i64 = s
+        .scalar_core("SELECT count(*) FROM tier_dry_runs WHERE bundle_id = 'bx'")
+        .await;
+    assert_eq!(rows, 0, "nothing of the old incarnation's run comes back");
 }
 
 /// Writes block records of `bundle` straight into the partition of `at`'s hour: `n` blocks, the

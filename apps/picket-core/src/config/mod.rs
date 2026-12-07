@@ -320,6 +320,19 @@ impl ConfigStore {
             .await
     }
 
+    /// The whole model and the configuration revision it holds every change of
+    /// ([`store::revision`]), read together.
+    pub async fn model_at_revision(&self) -> CoreResult<(Model, i64)> {
+        let modules = self.modules.clone();
+        self.db
+            .read(move |c| {
+                let tx = c.unchecked_transaction()?;
+                let m = store::load_selected(&tx, None, &modules).map_err(CoreError::Other)?;
+                Ok::<_, CoreError>((m, store::revision(&tx)?))
+            })
+            .await
+    }
+
     /// The settings and one kind's entities (listing, reading one entity).
     pub async fn model_of(&self, kind: EntityKind) -> CoreResult<Model> {
         let modules = self.modules.clone();

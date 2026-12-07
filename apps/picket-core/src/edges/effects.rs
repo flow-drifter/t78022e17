@@ -8,6 +8,8 @@
 //! read once, now, so only the configuration differs), or when it names a bundle that is built
 //! again. A change that differs in nothing an edge or a build reads has `none`.
 
+use std::collections::BTreeMap;
+
 use crate::compiler::spec::Spec;
 use crate::config::Model;
 use crate::config::store::{Effects, Outcome};
@@ -38,6 +40,7 @@ pub async fn of(state: &SharedState, before: &Model, after: &Model) -> CoreResul
     // ends the holds it no longer needs when it renders the committed one).
     let shared = crate::edges::publish::SharedInputs::peek(state, after).await?;
     let mut edges = Vec::new();
+    let mut edge_configs = BTreeMap::new();
     for (id, def) in &after.edges {
         let st = state.edges.publisher.edge_state(state, def, &shared).await?;
         let Ok(new) = crate::edges::render(after, id, &st) else {
@@ -58,10 +61,19 @@ pub async fn of(state: &SharedState, before: &Model, after: &Model) -> CoreResul
             || names_built
         {
             edges.push(id.clone());
+            if old.as_ref().is_none_or(|o| o.config_id != new.config_id) {
+                edge_configs.insert(id.clone(), new.config_id);
+            }
         }
     }
     let none = builds.is_empty() && edges.is_empty();
-    Ok(Effects { builds, edges, none })
+    Ok(Effects {
+        builds,
+        edges,
+        edge_configs,
+        revision: None,
+        none,
+    })
 }
 
 /// Fills `out.effects` from the models its change recorded; left null when it recorded none or
@@ -69,7 +81,12 @@ pub async fn of(state: &SharedState, before: &Model, after: &Model) -> CoreResul
 pub async fn fill(state: &SharedState, mut out: Outcome) -> Outcome {
     if let Some(m) = out.models.take() {
         match of(state, &m.0, &m.1).await {
-            Ok(e) => out.effects = Some(e),
+            Ok(e) => {
+                out.effects = Some(Effects {
+                    revision: out.revision,
+                    ..e
+                })
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "cannot work out what a configuration change sets in motion")
             }

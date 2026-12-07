@@ -38,9 +38,7 @@ export function buildWords(p: BuildProgress): string {
     case "done":
       return `Finished${took(p.ms)}`;
     case "failed":
-      return `Failed${p.ms === null ? "" : ` after ${formatSeconds(p.ms / 1000)}`}. Edges keep the previous version; the reason is under Delivery to edges`;
-    case "superseded":
-      return "Replaced by a newer build before it finished";
+      return "Failed. Edges keep the previous version; the reason is under Delivery to edges";
   }
 }
 
@@ -65,7 +63,7 @@ export function BuildNote({ build }: { build: ReturnType<typeof useBundleBuild> 
         {build.already ? " (one was already waiting)" : ""}:
       </span>
       <StatusText tone={tone}>{buildWords(p)}</StatusText>
-      {(p.state === "done" || p.state === "failed" || p.state === "superseded") && (
+      {(p.state === "done" || p.state === "failed") && (
         <Button type="button" variant="ghost" size="sm" className="ml-auto" onClick={build.dismiss}>
           Dismiss
         </Button>

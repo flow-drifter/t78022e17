@@ -383,8 +383,17 @@ fn parse_tier(s: &str) -> Tier {
     }
 }
 
+/// Which `tier_dry_runs` row a dry run or a release acts on: the bundle's incarnation and the run
+/// (`incarnation`, `run_id`). A write made for another one changes nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunKey {
+    pub incarnation: i64,
+    pub run_id: i64,
+}
+
 /// A bundle's `tier_dry_runs` row, as the hold reads it.
 struct HoldRow {
+    key: RunKey,
     proposed: String,
     status: String,
     started_at: String,
@@ -393,7 +402,8 @@ struct HoldRow {
 
 fn hold_row(c: &Connection, bundle: &str) -> rusqlite::Result<Option<HoldRow>> {
     c.query_row(
-        "SELECT proposed_json, status, started_at, released_json FROM tier_dry_runs WHERE bundle_id = ?1",
+        "SELECT proposed_json, status, started_at, released_json, incarnation, run_id FROM tier_dry_runs
+         WHERE bundle_id = ?1",
         [bundle],
         |r| {
             Ok(HoldRow {
@@ -401,6 +411,10 @@ fn hold_row(c: &Connection, bundle: &str) -> rusqlite::Result<Option<HoldRow>> {
                 status: r.get(1)?,
                 started_at: r.get(2)?,
                 released: r.get(3)?,
+                key: RunKey {
+                    incarnation: r.get(4)?,
+                    run_id: r.get(5)?,
+                },
             })
         },
     )
@@ -472,11 +486,11 @@ fn held(spec: &Spec, released: Option<&str>) -> Spec {
 /// the split): `spec` itself once the dry run of its proposed split has reported (or
 /// [`DRY_RUN_HOLD`] has passed since core first saw the proposal), or when nothing in it can go
 /// cold; until then `spec` with the split the bundle's builds last applied, so feed updates keep
-/// going out while the proposal waits. The flag is true when `spec`'s proposal becomes the one
-/// applied (`released_json`).
-pub fn effective_in(c: &Connection, spec: &Spec, now: jiff::Timestamp) -> Result<(Spec, bool)> {
+/// going out while the proposal waits. When `spec`'s proposal becomes the one applied
+/// (`released_json`), the row that said so.
+pub fn effective_in(c: &Connection, spec: &Spec, now: jiff::Timestamp) -> Result<(Spec, Option<RunKey>)> {
     if spec.purpose != crate::config::model::BundlePurpose::Block {
-        return Ok((spec.clone(), false));
+        return Ok((spec.clone(), None));
     }
     let p = proposed(spec).to_string();
     let row = hold_row(c, &spec.id)?;
@@ -484,31 +498,33 @@ pub fn effective_in(c: &Connection, spec: &Spec, now: jiff::Timestamp) -> Result
         .as_ref()
         .is_some_and(|r| r.released.as_deref() == Some(p.as_str()));
     if released_already {
-        return Ok((spec.clone(), false));
+        return Ok((spec.clone(), None));
     }
     if !splits(spec, row.as_ref().and_then(|r| r.released.as_deref())) {
         // Every key hot, as the split last applied: nothing to hold. Remembered, so a later
         // proposal waits on this split.
-        return Ok((spec.clone(), row.is_some()));
+        return Ok((spec.clone(), row.map(|r| r.key)));
     }
     match row {
-        Some(r) if r.releases(&p, now) => Ok((spec.clone(), true)),
-        r => Ok((held(spec, r.as_ref().and_then(|r| r.released.as_deref())), false)),
+        Some(r) if r.releases(&p, now) => Ok((spec.clone(), Some(r.key))),
+        r => Ok((held(spec, r.as_ref().and_then(|r| r.released.as_deref())), None)),
     }
 }
 
-/// [`effective_in`] for a build that starts now; records a proposal it applies.
+/// [`effective_in`] for a build that starts now; records a proposal it applies, on the row that
+/// released it only (a row replaced since, by a newer run or another incarnation, keeps its own).
 pub async fn effective_spec(cx: &BuildCx, spec: Spec) -> Result<Spec> {
     let s = spec.clone();
     let now = cx.clock.now();
     let (eff, release) = cx.db.read(move |c| effective_in(c, &s, now)).await?;
-    if release {
+    if let Some(key) = release {
         let (b, p) = (spec.id.clone(), proposed(&spec).to_string());
         cx.db
             .write(move |c| {
                 c.execute(
-                    "UPDATE tier_dry_runs SET released_json = ?2 WHERE bundle_id = ?1",
-                    params![b, p],
+                    "UPDATE tier_dry_runs SET released_json = ?2
+                     WHERE bundle_id = ?1 AND incarnation = ?3 AND run_id = ?4",
+                    params![b, p, key.incarnation, key.run_id],
                 )?;
                 Ok::<_, anyhow::Error>(())
             })
@@ -630,9 +646,10 @@ async fn forget_unconfigured(cx: &BuildCx) -> Result<()> {
         .await
 }
 
-/// Records `spec`'s proposal as seen (a `running` row from now), unless its dry run is already
-/// recorded; the split last applied stays. False, with nothing written, while dry runs are paused
-/// (checked on the writer, right before the write).
+/// Records `spec`'s proposal as seen (a `running` row from now, a new run), unless its dry run is
+/// already recorded; the split last applied stays, unless the row is another incarnation's. False,
+/// with nothing written, while dry runs are paused (checked on the writer, right before the
+/// write); nothing is written either for a bundle that is gone.
 async fn register(cx: &BuildCx, spec: &Spec) -> Result<bool> {
     let (id, hash, p, now) = (
         spec.id.clone(),
@@ -650,15 +667,23 @@ async fn register(cx: &BuildCx, spec: &Spec) -> Result<bool> {
             if compiler.dry_runs_paused() {
                 return Ok::<_, anyhow::Error>(false);
             }
+            let Some(inc) = super::store::incarnation(c, &id)? else {
+                return Ok(true);
+            };
             c.execute(
-                "INSERT INTO tier_dry_runs(bundle_id, definition_hash, proposed_json, status, started_at)
-                 VALUES (?1, ?2, ?3, 'running', ?4)
-                 ON CONFLICT(bundle_id) DO UPDATE SET definition_hash = excluded.definition_hash,
-                    proposed_json = excluded.proposed_json, status = 'running', started_at = excluded.started_at,
-                    finished_at = NULL, window_from = NULL, window_to = NULL, blocks = NULL, cold_blocks = NULL,
-                    detail_json = NULL, error = NULL, progress_json = NULL
-                 WHERE tier_dry_runs.proposed_json <> excluded.proposed_json",
-                params![id, hash, p, now],
+                "INSERT INTO tier_dry_runs(bundle_id, incarnation, run_id, definition_hash, proposed_json, status,
+                    started_at)
+                 VALUES (?1, ?5, 1, ?2, ?3, 'running', ?4)
+                 ON CONFLICT(bundle_id) DO UPDATE SET run_id = tier_dry_runs.run_id + 1,
+                    definition_hash = excluded.definition_hash, proposed_json = excluded.proposed_json,
+                    status = 'running', started_at = excluded.started_at, finished_at = NULL, window_from = NULL,
+                    window_to = NULL, blocks = NULL, cold_blocks = NULL, detail_json = NULL, error = NULL,
+                    progress_json = NULL, incarnation = excluded.incarnation,
+                    released_json = CASE WHEN tier_dry_runs.incarnation = excluded.incarnation
+                        THEN tier_dry_runs.released_json END
+                 WHERE tier_dry_runs.proposed_json <> excluded.proposed_json
+                    OR tier_dry_runs.incarnation <> excluded.incarnation",
+                params![id, hash, p, now, inc],
             )?;
             Ok(true)
         })
@@ -825,6 +850,8 @@ pub struct DryRunJob {
     cx: BuildCx,
     spec: Spec,
     started: bool,
+    /// The run this job writes, once its first step started or resumed it.
+    run: Option<RunKey>,
 }
 
 impl DryRunJob {
@@ -833,6 +860,7 @@ impl DryRunJob {
             cx,
             spec,
             started: false,
+            run: None,
         }
     }
 }
@@ -861,7 +889,7 @@ impl crate::scheduler::HeavyJob for DryRunJob {
                     return Ok(crate::scheduler::Step::Done);
                 }
             }
-            let done = dry_run_step(&self.cx, &self.spec, self.cx.clock.now(), first).await?;
+            let done = dry_run_step(&self.cx, &self.spec, self.cx.clock.now(), &mut self.run).await?;
             Ok(if done.is_some() {
                 crate::scheduler::Step::Done
             } else {
@@ -878,62 +906,72 @@ impl crate::scheduler::HeavyJob for DryRunJob {
 /// Runs the dry run of `spec`'s proposed split over the log window ending `now` to its end (or
 /// returns the finished one), and stores it.
 pub async fn dry_run(cx: &BuildCx, spec: &Spec, now: jiff::Timestamp) -> Result<DryRun> {
-    let mut first = true;
+    let mut key = None;
     loop {
-        if let Some(r) = dry_run_step(cx, spec, now, first).await? {
+        if let Some(r) = dry_run_step(cx, spec, now, &mut key).await? {
             return Ok(r);
         }
-        first = false;
     }
 }
 
-/// One step of `spec`'s dry run; `Some(report)` once it has finished. A first step that finds a
-/// finished dry run of the same proposal returns it; one that finds a running one resumes it;
-/// otherwise it starts a new one over the window ending `now` (when core first saw the proposal
-/// stays as recorded).
+/// One step of `spec`'s dry run, the run `key` names (`None`: none yet); `Some(report)` once it
+/// has finished. A first step that finds a finished dry run of the same proposal returns it; one
+/// that finds a running one resumes it; otherwise it starts a new one over the window ending
+/// `now` (when core first saw the proposal stays as recorded). A later step whose run was
+/// replaced (a newer proposal's or run's, or the bundle's next incarnation's) stops.
 async fn dry_run_step(
     cx: &BuildCx,
     spec: &Spec,
     now: jiff::Timestamp,
-    first: bool,
+    key: &mut Option<RunKey>,
 ) -> Result<Option<DryRun>> {
     let lock = cx.compiler.dry_run_lock(&spec.id);
     let _g = lock.lock().await;
     let id = spec.id.clone();
-    let p = proposed(spec).to_string();
-    // The run's row.
-    let row: Option<(DryRun, Option<String>)> = {
+    // The run's row, and the bundle's incarnation.
+    let (row, live) = {
         let id = id.clone();
         cx.db
             .read(move |c| {
                 let d = last_dry_run(c, &id)?;
-                let prog: Option<String> = c
+                let more: Option<(Option<String>, i64, i64)> = c
                     .query_row(
-                        "SELECT progress_json FROM tier_dry_runs WHERE bundle_id = ?1",
+                        "SELECT progress_json, incarnation, run_id FROM tier_dry_runs WHERE bundle_id = ?1",
                         [&id],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
-                    .optional()?
-                    .flatten();
-                Ok::<_, anyhow::Error>(d.map(|d| (d, prog)))
+                    .optional()?;
+                let row = d
+                    .zip(more)
+                    .map(|(d, (prog, incarnation, run_id))| (d, prog, RunKey { incarnation, run_id }));
+                Ok::<_, anyhow::Error>((row, super::store::incarnation(c, &id)?))
             })
             .await?
     };
-    let running = row
-        .as_ref()
-        .filter(|(d, _)| d.proposed == proposed(spec))
-        .map(|(d, prog)| (d.clone(), prog.clone()));
-    let (run, mut prog) = match running {
-        Some((d, _)) if d.status == "done" || d.status == "failed" => return Ok(Some(d)),
-        Some((d, Some(prog))) => (d, serde_json::from_str::<Progress>(&prog).unwrap_or_default()),
+    let Some(live) = live else {
+        // Deleted: nothing to dry run.
+        return Ok(Some(DryRun::default()));
+    };
+    let row = row.filter(|(_, _, k)| k.incarnation == live);
+    if let Some(mine) = *key
+        && row.as_ref().is_none_or(|(_, _, k)| *k != mine)
+    {
+        // Replaced by a newer proposal's or run's: this one stops.
+        return Ok(Some(DryRun::default()));
+    }
+    let running = row.filter(|(d, _, _)| d.proposed == proposed(spec));
+    let (run, mut prog, mine) = match running {
+        Some((d, _, _)) if d.status == "done" || d.status == "failed" => return Ok(Some(d)),
+        Some((d, Some(prog), k)) => (d, serde_json::from_str::<Progress>(&prog).unwrap_or_default(), k),
         other => {
-            if !first && other.is_none() {
-                // Replaced by a newer proposal's run: this one stops.
+            let Some(started) = start_run(cx, spec, now, live, other.map(|(d, _, _)| d)).await? else {
+                // The bundle was created again meanwhile: its own dry run follows.
                 return Ok(Some(DryRun::default()));
-            }
-            start_run(cx, spec, now, other.map(|(d, _)| d)).await?
+            };
+            started
         }
     };
+    *key = Some(mine);
     let from = run
         .window_from
         .as_deref()
@@ -951,7 +989,9 @@ async fn dry_run_step(
             out.status = "failed".into();
             out.error = Some(format!("{e:#}"));
             out.finished_at = Some(cx.clock.now_ts());
-            store_run(cx, &id, &out, None).await?;
+            if !store_run(cx, &id, mine, &out, None).await? {
+                return Ok(Some(DryRun::default()));
+            }
             // A failed dry run holds the split no longer.
             if needs_split(cx, spec).await {
                 request_split(cx, spec);
@@ -960,7 +1000,9 @@ async fn dry_run_step(
         }
     };
     if !finished {
-        store_progress(cx, &id, &p, &prog).await?;
+        if !store_progress(cx, &id, mine, &prog).await? {
+            return Ok(Some(DryRun::default()));
+        }
         return Ok(None);
     }
     let mut out = run;
@@ -975,7 +1017,9 @@ async fn dry_run_step(
         "top_cold_keys": top.iter().map(|(k, n)| serde_json::json!({"key": k, "blocks": n})).collect::<Vec<_>>(),
     }));
     out.finished_at = Some(cx.clock.now_ts());
-    store_run(cx, &id, &out, None).await?;
+    if !store_run(cx, &id, mine, &out, None).await? {
+        return Ok(Some(DryRun::default()));
+    }
     tracing::info!(bundle = %id, blocks = ?out.blocks, cold = ?out.cold_blocks, "tiering dry run");
     // The split waited for this report: build it now.
     if needs_split(cx, spec).await {
@@ -984,14 +1028,17 @@ async fn dry_run_step(
     Ok(Some(out))
 }
 
-/// Starts a dry run of `spec`'s proposal: the window, the cutoff, a `running` row (keeping when core
-/// first saw this proposal, and the split last applied).
+/// Starts a dry run of `spec`'s proposal for the bundle's incarnation `incarnation`: the window,
+/// the cutoff, a `running` row of a new run (keeping when core first saw this proposal, and the
+/// split last applied). `None`, with nothing written, when the bundle's incarnation is no longer
+/// `incarnation`.
 async fn start_run(
     cx: &BuildCx,
     spec: &Spec,
     now: jiff::Timestamp,
+    incarnation: i64,
     same: Option<DryRun>,
-) -> Result<(DryRun, Progress)> {
+) -> Result<Option<(DryRun, Progress, RunKey)>> {
     let window = cx
         .settings()
         .retention
@@ -1018,35 +1065,79 @@ async fn start_run(
         cutoff: Some(cutoff),
         ..Default::default()
     };
-    store_run(cx, &spec.id, &run, Some(&prog)).await?;
-    Ok((run, prog))
-}
-
-async fn store_run(cx: &BuildCx, bundle: &str, o: &DryRun, prog: Option<&Progress>) -> Result<()> {
-    let o = o.clone();
-    let id = bundle.to_string();
-    let prog = prog.map(serde_json::to_string).transpose()?;
-    cx
+    let (id, j) = (spec.id.clone(), serde_json::to_string(&prog)?);
+    let o = run.clone();
+    let key = cx
         .db
         .write(move |c| {
-            c.execute(
-                "INSERT INTO tier_dry_runs(bundle_id, definition_hash, proposed_json, status, started_at, finished_at,
-                    window_from, window_to, blocks, cold_blocks, detail_json, error, progress_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            let tx = c.transaction()?;
+            if super::store::incarnation(&tx, &id)? != Some(incarnation) {
+                return Ok::<_, anyhow::Error>(None);
+            }
+            // The row's next run; a row another incarnation left starts over, its split with it.
+            let run_id: i64 = tx
+                .query_row(
+                    "SELECT run_id + 1 FROM tier_dry_runs WHERE bundle_id = ?1 AND incarnation = ?2",
+                    params![id, incarnation],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(1);
+            tx.execute(
+                "INSERT INTO tier_dry_runs(bundle_id, incarnation, run_id, definition_hash, proposed_json, status,
+                    started_at, window_from, window_to, progress_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT(bundle_id) DO UPDATE SET definition_hash = excluded.definition_hash,
                     proposed_json = excluded.proposed_json, status = excluded.status, started_at = excluded.started_at,
-                    finished_at = excluded.finished_at, window_from = excluded.window_from, window_to = excluded.window_to,
-                    blocks = excluded.blocks, cold_blocks = excluded.cold_blocks, detail_json = excluded.detail_json,
-                    error = excluded.error, progress_json = excluded.progress_json",
+                    finished_at = NULL, window_from = excluded.window_from, window_to = excluded.window_to,
+                    blocks = NULL, cold_blocks = NULL, detail_json = NULL, error = NULL,
+                    progress_json = excluded.progress_json, run_id = excluded.run_id,
+                    released_json = CASE WHEN tier_dry_runs.incarnation = excluded.incarnation
+                        THEN tier_dry_runs.released_json END,
+                    incarnation = excluded.incarnation",
                 params![
                     id,
+                    incarnation,
+                    run_id,
                     o.definition_hash,
                     o.proposed.to_string(),
                     o.status,
                     o.started_at,
-                    o.finished_at,
                     o.window_from,
                     o.window_to,
+                    j
+                ],
+            )?;
+            tx.commit()?;
+            Ok(Some(RunKey { incarnation, run_id }))
+        })
+        .await?;
+    Ok(key.map(|k| (run, prog, k)))
+}
+
+/// Stores the report of run `key`: false, with nothing written, once another run replaced it.
+async fn store_run(
+    cx: &BuildCx,
+    bundle: &str,
+    key: RunKey,
+    o: &DryRun,
+    prog: Option<&Progress>,
+) -> Result<bool> {
+    let o = o.clone();
+    let id = bundle.to_string();
+    let prog = prog.map(serde_json::to_string).transpose()?;
+    cx.db
+        .write(move |c| {
+            let n = c.execute(
+                "UPDATE tier_dry_runs SET status = ?4, finished_at = ?5, blocks = ?6, cold_blocks = ?7,
+                    detail_json = ?8, error = ?9, progress_json = ?10
+                 WHERE bundle_id = ?1 AND incarnation = ?2 AND run_id = ?3",
+                params![
+                    id,
+                    key.incarnation,
+                    key.run_id,
+                    o.status,
+                    o.finished_at,
                     o.blocks,
                     o.cold_blocks,
                     o.detail.as_ref().map(|d| d.to_string()),
@@ -1054,25 +1145,22 @@ async fn store_run(cx: &BuildCx, bundle: &str, o: &DryRun, prog: Option<&Progres
                     prog
                 ],
             )?;
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, anyhow::Error>(n > 0)
         })
         .await
 }
 
-async fn store_progress(cx: &BuildCx, bundle: &str, proposal: &str, prog: &Progress) -> Result<()> {
-    let (id, p, j) = (
-        bundle.to_string(),
-        proposal.to_string(),
-        serde_json::to_string(prog)?,
-    );
-    cx
-        .db
+/// Stores run `key`'s position: false, with nothing written, once another run replaced it.
+async fn store_progress(cx: &BuildCx, bundle: &str, key: RunKey, prog: &Progress) -> Result<bool> {
+    let (id, j) = (bundle.to_string(), serde_json::to_string(prog)?);
+    cx.db
         .write(move |c| {
-            c.execute(
-                "UPDATE tier_dry_runs SET progress_json = ?3 WHERE bundle_id = ?1 AND proposed_json = ?2 AND status = 'running'",
-                params![id, p, j],
+            let n = c.execute(
+                "UPDATE tier_dry_runs SET progress_json = ?4
+                 WHERE bundle_id = ?1 AND incarnation = ?2 AND run_id = ?3 AND status = 'running'",
+                params![id, key.incarnation, key.run_id, j],
             )?;
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, anyhow::Error>(n > 0)
         })
         .await
 }

@@ -503,3 +503,189 @@ async fn a_follow_up_the_full_queue_refused_is_resubmitted() {
         BuildEvent::Built { .. }
     ));
 }
+
+async fn alert_title(c: &Core, key: &str) -> Option<String> {
+    c.state.alerts.get_by_key(key).await.unwrap().map(|a| a.title)
+}
+
+async fn build_now(c: &Core, bundle: &str) -> serde_json::Value {
+    let r = ui(c, Method::POST, &format!("/bundles/{bundle}/build"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::ACCEPTED);
+    r.json().await.unwrap()
+}
+
+async fn status_of(c: &Core, bundle: &str) -> serde_json::Value {
+    let (code, st) = get(c, &format!("/bundles/{bundle}/status")).await;
+    assert!(code.is_success(), "{st}");
+    st
+}
+
+/// #148: Build now answers the bundle's `attempt` when it took the request; the build that takes
+/// it ends with a later attempt, and the bundle reads as building until it does, even when a
+/// build that started before the request ends first. A failure is an attempt too, with when it
+/// failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn build_now_answers_the_attempt_its_build_ends_after() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    with_bundle(&c).await;
+    idle(&c).await;
+    let st = status_of(&c, "b").await;
+    let a = st["attempt"].as_i64().unwrap();
+    assert!(a >= 1, "{st}");
+    assert_eq!(st["building"], false, "{st}");
+    assert_eq!(st["failed_at"], serde_json::Value::Null, "{st}");
+
+    let mut events = c.state.compiler.events();
+    let asked = build_now(&c, "b").await;
+    assert_eq!(asked["attempt"], a, "{asked}");
+    assert!(matches!(next_build(&c, &mut events, "b").await, BuildEvent::Built { .. }));
+    idle(&c).await;
+    let st = status_of(&c, "b").await;
+    assert_eq!((st["attempt"].as_i64(), st["status"].as_str()), (Some(a + 1), Some("ok")), "{st}");
+
+    c.state.compiler.fail_next_build("b", "injected failure");
+    let asked = build_now(&c, "b").await;
+    assert_eq!(asked["attempt"], a + 1, "{asked}");
+    assert!(matches!(next_build(&c, &mut events, "b").await, BuildEvent::Failed { .. }));
+    let st = status_of(&c, "b").await;
+    assert_eq!((st["attempt"].as_i64(), st["status"].as_str()), (Some(a + 2), Some("failed")), "{st}");
+    assert!(st["failed_at"].is_string(), "{st}");
+
+    // A build already running when Build now is asked for: its end is not the one asked for.
+    let (at_commit, release) = hold_next_commit(&c);
+    request(&c, "running before", true);
+    reached(at_commit).await;
+    let asked = build_now(&c, "b").await;
+    assert_eq!(asked["attempt"], a + 2, "{asked}");
+    release.send(()).unwrap();
+    assert!(matches!(next_build(&c, &mut events, "b").await, BuildEvent::Built { .. }));
+    let st = status_of(&c, "b").await;
+    if st["attempt"] == a + 3 {
+        assert_eq!(st["building"], true, "the build asked for still waits: {st}");
+    }
+    assert!(matches!(next_build(&c, &mut events, "b").await, BuildEvent::Built { .. }));
+    idle(&c).await;
+    let st = status_of(&c, "b").await;
+    assert_eq!((st["attempt"].as_i64(), st["building"].as_bool()), (Some(a + 4), Some(false)), "{st}");
+    assert_eq!(st["failed_at"], serde_json::Value::Null, "{st}");
+}
+
+/// #148: a bundle's first build that fails says it has no version yet; once it has one, a
+/// failure says the edges keep it. Retiring the bundle resolves its failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_failure_says_what_stays_and_retiring_resolves_it() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    settled(&c).await;
+    manual_feed(&c, "f", json!({})).await;
+    save_quietly(&c, "||a.example^\n").await;
+    let mut events = c.state.compiler.events();
+    c.state.compiler.fail_next_build("b", "first failure");
+    put_entity(&c, "bundles", "b", json!({"id": "b", "name": "b", "feeds": [{"feed": "f"}]})).await;
+    assert!(matches!(next_build(&c, &mut events, "b").await, BuildEvent::Failed { .. }));
+    assert_eq!(
+        alert_title(&c, "bundle_build_failed:b").await.as_deref(),
+        Some("Bundle b failed its first build; it has no built version yet")
+    );
+    assert_eq!(status_of(&c, "b").await["status"], "failed");
+
+    // The retry (asked for here) builds it; a later failure keeps that version.
+    request(&c, "retry", true);
+    assert!(matches!(next_build(&c, &mut events, "b").await, BuildEvent::Built { .. }));
+    c.state.compiler.fail_next_build("b", "second failure");
+    request(&c, "again", true);
+    assert!(matches!(next_build(&c, &mut events, "b").await, BuildEvent::Failed { .. }));
+    assert_eq!(
+        alert_title(&c, "bundle_build_failed:b").await.as_deref(),
+        Some("Bundle b failed to build; edges keep its previous version")
+    );
+    assert_eq!(alert_state(&c, "bundle_build_failed:b").await.as_deref(), Some("open"));
+
+    let r = ui(&c, Method::DELETE, "/bundles/b").json(&json!({})).send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    assert_eq!(
+        next_build(&c, &mut events, "b").await,
+        BuildEvent::Retired { bundle: "b".into() }
+    );
+    assert_eq!(
+        alert_state(&c, "bundle_build_failed:b").await.as_deref(),
+        Some("resolved"),
+        "a deleted bundle's failure is over"
+    );
+}
+
+/// #148: a build row of another incarnation is not the bundle's: `derive_pending` builds the
+/// bundle as one never built, its status reads `never` meanwhile, and retiring leaves a row of
+/// the bundle defined now alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_row_of_another_incarnation_counts_as_none() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    let h1 = with_bundle(&c).await;
+    idle(&c).await;
+    let cx = picket_core::compiler::BuildCx::of(&c.state);
+    // Retiring while the bundle defined now has its row: nothing goes.
+    let mut events = c.state.compiler.events();
+    picket_core::compiler::retire(&cx, "b").await.unwrap();
+    assert_eq!(build_row(&c, "b").await.unwrap().1.as_deref(), Some(h1.as_str()));
+    assert!(
+        matches!(events.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty)),
+        "no retirement"
+    );
+
+    // The row as another incarnation left it.
+    c.state
+        .db
+        .write(|db| {
+            db.execute("UPDATE bundle_builds SET incarnation = incarnation + 1 WHERE bundle_id = 'b'", [])?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let st = status_of(&c, "b").await;
+    assert_eq!((st["status"].as_str(), st["attempt"].as_i64()), (Some("never"), Some(0)), "{st}");
+    picket_core::compiler::derive_pending(&cx, "test").await.unwrap();
+    assert!(matches!(next_build(&c, &mut events, "b").await, BuildEvent::Built { .. }));
+    idle(&c).await;
+    let st = status_of(&c, "b").await;
+    assert_eq!((st["status"].as_str(), st["attempt"].as_i64()), (Some("ok"), Some(1)), "{st}");
+}
+
+/// #148: a build of a bundle that publishes no edge version leaves no shard rows of the edge
+/// version it published before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_without_an_edge_bundle_clears_the_shard_rows() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    with_bundle(&c).await;
+    idle(&c).await;
+    let shards = || async {
+        c.state
+            .db
+            .read(|db| {
+                Ok::<_, anyhow::Error>(db.query_row(
+                    "SELECT (SELECT count(*) FROM bundle_shards WHERE bundle_id = 'b')
+                          + (SELECT count(*) FROM bundle_ip_shards WHERE bundle_id = 'b')",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )?)
+            })
+            .await
+            .unwrap()
+    };
+    assert!(shards().await > 0, "the block bundle's head has shards");
+    let mut events = c.state.compiler.events();
+    put_entity(
+        &c,
+        "bundles",
+        "b",
+        json!({"id": "b", "name": "b", "purpose": "reference", "feeds": [{"feed": "f"}]}),
+    )
+    .await;
+    match next_build(&c, &mut events, "b").await {
+        BuildEvent::Built { head: None, .. } => {}
+        e => panic!("expected a build without an edge bundle: {e:?}"),
+    }
+    assert_eq!(shards().await, 0, "no shard rows of the old head");
+}

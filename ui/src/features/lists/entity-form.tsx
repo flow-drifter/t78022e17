@@ -20,7 +20,7 @@ import type { Issue, Outcome, ResolvedView } from "@/api/types";
 import { humanize } from "@/lib/format";
 import { deepEqual, mergeKeepingMine } from "@/lib/merge";
 import { schemaDefault, schemaProvenance } from "@/lib/provenance";
-import { endFollow, followEffects } from "@/features/rollout/follow";
+import { endFollow, followEffects, type Follow } from "@/features/rollout/follow";
 import { followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { OVERRIDES, at, byPath, changedLeaves, intentOf, leafPaths, leafRoot, mergeIntents, normalize, originOf, overlay, overridesOf, put, rebase, sameJson, storedIntent, tallyOf, tallyWords, under as inside, type Layers, type Origin } from "./inherit";
 
@@ -254,6 +254,7 @@ export function useListsForm<K extends ListsKind>({
   save: saveOver,
   issueAt,
   inherit,
+  followFrom,
 }: {
   kind: K;
   saved?: EntityTypes[K];
@@ -275,6 +276,8 @@ export function useListsForm<K extends ListsKind>({
   /** Replaces the write itself (a save that needs a second, confirmed attempt). Gets the default write. */
   save?: (args: WriteArgs<K>, write: (args: WriteArgs<K>) => Promise<Outcome>) => Promise<Outcome>;
   inherit?: Inherit;
+  /** What else a followed save starts from, read as it is sent (a bundle's build attempt). */
+  followFrom?: () => Pick<Follow, "attempt">;
 }): ListsFormApi<K> {
   const edges = useEdgeStatuses();
   const mutation = useSaveEntity(kind);
@@ -310,7 +313,7 @@ export function useListsForm<K extends ListsKind>({
       const id = (values as { id?: string }).id ?? "";
       const key = followKey(id);
       const send = async (args: WriteArgs<K>) => {
-        followConfigChange(key, creating ? `${what} created` : `${what} saved`, edges);
+        followConfigChange(key, creating ? `${what} created` : `${what} saved`, edges, followFrom?.());
         try {
           const write = (a: WriteArgs<K>) => mutation.mutateAsync(a);
           const outcome = saveOver ? await saveOver(args, write) : await write(args);

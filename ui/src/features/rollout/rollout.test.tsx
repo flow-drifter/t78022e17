@@ -27,13 +27,15 @@ const item = (kind: string, target: string, n: Named, online = true) => ({
   detail: n.detail ?? null,
   mixed: false,
 }) as RolloutItem;
-const status = (s: { online?: boolean; last_seen?: string; config?: Named | null; bundles?: (Named & { target: string })[] }) => {
+const status = (s: { online?: boolean; last_seen?: string; config?: Named | null; bundles?: (Named & { target: string })[]; revision?: number | null; held?: string }) => {
   const online = s.online ?? true;
   return {
     edge: "x",
     name: "x",
     online,
     last_seen: s.last_seen,
+    config_revision: s.revision ?? null,
+    config_held: s.held ? { reason: "over_budget", message: s.held } : null,
     rollout: { state: "applied", config: s.config ? item("config", "", s.config, online) : null, bundles: (s.bundles ?? []).map((b) => item("bundle", b.target, b, online)), verdict_sets: [] },
   } as unknown as EdgeStatusView;
 };
@@ -86,10 +88,26 @@ describe("each edge's state for a configuration change", () => {
 
   it("says an edge the save's effects leave out is not affected, and one they name waits for its builds (A-3)", () => {
     const s = statuses({ a: status({ config: { id: "c1", named_at: before, active_at: before } }), b: status({ config: { id: "c1", named_at: before, active_at: before } }) });
-    const f = { ...follow({ a: "c1", b: "c1" }), effects: { builds: ["block-common"], edges: ["b"], none: false } };
+    const f = { ...follow({ a: "c1", b: "c1" }), effects: { builds: ["block-common"], edges: ["b"], edge_configs: {}, none: false } };
     const [a, b] = configRollout(s, f, true);
     expect(a).toMatchObject({ state: "applied", reason: "Not affected: this change leaves its configuration as it is." });
     expect(b).toMatchObject({ state: "unconfirmed", reason: "Waiting for the bundles this change builds again; core publishes the new configuration once they are built." });
+  });
+
+  it("counts only the configuration the save gives the edge, or one core rendered at the save's revision or later (#148, #251)", () => {
+    const f = { ...follow({ a: "c1" }), effects: { builds: [], edges: ["a"], edge_configs: { a: "c3" }, revision: 7, none: false } };
+    // Another administrator's change (c2, revision 6) published after this page read c1: not this save's.
+    const other = statuses({ a: status({ config: { id: "c2", named_at: after, active_at: after }, revision: 6 }) });
+    expect(configRollout(other, f)[0]).toMatchObject({ state: "unconfirmed", reason: "Waiting for core to publish the new configuration to this edge…" });
+    // The save's own configuration.
+    const own = statuses({ a: status({ config: { id: "c3", named_at: after, active_at: after }, revision: 7 }) });
+    expect(configRollout(own, f)[0]!.state).toBe("applied");
+    // A newer change on top of it: rendered at a later revision, it holds this one too.
+    const newer = statuses({ a: status({ config: { id: "c4", named_at: after, active_at: after }, revision: 9 }) });
+    expect(configRollout(newer, f)[0]!.state).toBe("applied");
+    // Core holds the new configuration back: it says why.
+    const held = statuses({ a: status({ config: { id: "c1", named_at: before, active_at: before }, revision: 5, held: "Bundle b doesn't fit the edge's memory budgets, so core keeps serving the configuration it has" }) });
+    expect(configRollout(held, f)[0]).toMatchObject({ state: "unconfirmed", reason: "Bundle b doesn't fit the edge's memory budgets, so core keeps serving the configuration it has." });
   });
 
   it("says an offline edge is waited for, and an unread status is not confirmed, never applied", () => {

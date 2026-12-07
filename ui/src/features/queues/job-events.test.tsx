@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { act, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
+import { buildCore } from "@/test/build-core";
 import { mockApi } from "@/test/mock-api";
 import { jobFrame } from "@/test/events";
 import { renderApp } from "@/test/render";
@@ -92,19 +93,9 @@ describe("job events", () => {
   it("Build now follows its build: queued, running, then how it ended", async () => {
     const user = userEvent.setup();
     // core's status says `building` from the request to the build's end (compiler busy).
-    let building = false;
-    const { fixtures } = mockApi([
-      {
-        method: "POST",
-        path: "/bundles/block-common/build",
-        status: 202,
-        body: () => {
-          building = true;
-          return { queued: true };
-        },
-      },
-      { method: "GET", path: "/bundles/block-common/status", body: () => ({ ...(fixtures["/bundles/block-common/status"] as object), building }) },
-    ]);
+    const { fixtures } = mockApi();
+    const b = buildCore(fixtures);
+    mockApi(b.routes);
     renderApp("/bundles/block-common");
     const buildNow = await screen.findByRole("button", { name: /Build now/ }, T);
     openSocket();
@@ -117,7 +108,7 @@ describe("job events", () => {
     expect(within(progress).getByText("Waiting for its turn")).toBeInTheDocument();
     act(() => socket().emit(job("bundle_build", "block-common", "start")));
     expect(await within(progress).findByText("Building now", undefined, T)).toBeInTheDocument();
-    building = false;
+    b.finish();
     act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 1500 })));
     expect(await within(progress).findByText("Finished in 2 s", undefined, T)).toBeInTheDocument();
     // Build now again: its own build is followed from the start.
@@ -135,7 +126,7 @@ describe("job events", () => {
         status: 202,
         body: () => {
           building = true;
-          return { queued: true };
+          return { bundle: "block-common", queued: true, attempt: 1 };
         },
       },
       { method: "GET", path: "/bundles/block-common/status", body: () => ({ ...(fixtures["/bundles/block-common/status"] as object), building }) },
@@ -161,6 +152,7 @@ describe("job events", () => {
   it("Build now polls the bundle's status while the event socket is down", async () => {
     const user = userEvent.setup();
     let building = false;
+    let attempt = 1;
     const { fixtures } = mockApi([
       {
         method: "POST",
@@ -168,16 +160,17 @@ describe("job events", () => {
         status: 202,
         body: () => {
           building = true;
-          return { queued: true };
+          return { bundle: "block-common", queued: true, attempt };
         },
       },
-      { method: "GET", path: "/bundles/block-common/status", body: () => ({ ...(fixtures["/bundles/block-common/status"] as object), building, status: "failed", error: "out of memory" }) },
+      { method: "GET", path: "/bundles/block-common/status", body: () => ({ ...(fixtures["/bundles/block-common/status"] as object), building, attempt, status: "failed", error: "out of memory" }) },
     ]);
     renderApp("/bundles/block-common");
     await user.click(await screen.findByRole("button", { name: /Build now/ }, T));
     const progress = await screen.findByLabelText("Build progress", undefined, T);
     expect(within(progress).getByText("Waiting for its turn")).toBeInTheDocument();
     building = false;
+    attempt = 2;
     expect(await within(progress).findByText(/^Failed\./, undefined, { timeout: 6000 })).toBeInTheDocument();
   }, 15000);
 
