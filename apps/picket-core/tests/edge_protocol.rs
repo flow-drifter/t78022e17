@@ -4778,11 +4778,11 @@ async fn a_csrs_pin_check_stalled_on_core_db_is_asked_to_retry_without_waiting_f
 async fn the_release_deadline_counts_a_csrs_wait_at_its_pin_check() {
     // #132: a CSR's pin check reads core.db (the registry doesn't vouch for its key) for a while
     // before the handler begins. The budget counts from the request's arrival, not from the
-    // handler: a budget that has ended since the arrival, though not since the handler began
-    // (set once the CSR is signed and held), releases nothing; the edge is asked to retry, and
-    // the unit is given back.
+    // handler: as the writer decides, the budget is set to one that has ended counted from the
+    // arrival, though not from the handler's start. Nothing is released, the edge is asked to
+    // retry, and the unit is given back. The CSR sees the writer's decision only once it is made.
     use picket_core::edge_api::api::CSR_RELEASE_WITHIN;
-    use picket_core::edge_api::api::CsrPoint::{AfterSigning, RowRead};
+    use picket_core::edge_api::api::CsrPoint::{ReleaseQueued, RowRead};
     let c = common::start_core(plain()).await;
     let csr = &c.state.edges.csr;
     let hub = &c.state.edges.hub;
@@ -4792,31 +4792,37 @@ async fn the_release_deadline_counts_a_csrs_wait_at_its_pin_check() {
     hub.hold_registry_retry(true);
     hub.mark_registry_stale();
     let pin = csr.pause_at(RowRead);
-    let signed = csr.pause_at(AfterSigning);
-    let held_for = Duration::from_secs(1);
+    let queued = csr.pause_at(ReleaseQueued);
+    let held_for = Duration::from_millis(400);
+    let reads = csr.release_reads();
     let asked = tokio::time::Instant::now();
     let waits = async {
         tokio::time::timeout(Duration::from_secs(10), pin.reached.notified())
             .await
             .expect("the pin check reads the row");
         // The request arrived before this; the handler begins after `resumed`.
-        let read = tokio::time::Instant::now();
         tokio::time::sleep(held_for).await;
         let resumed = tokio::time::Instant::now();
+        // As the writer decides: ended `held_for` / 2 ago counted from the arrival, `held_for` / 2
+        // to go counted from the handler's start.
+        let budget = c.state.edges.csr.clone();
+        csr.on_release_read(move || budget.set_release_within(resumed.elapsed() + held_for / 2));
         pin.resume.notify_one();
-        tokio::time::timeout(Duration::from_secs(10), signed.reached.notified())
+        tokio::time::timeout(Duration::from_secs(10), queued.reached.notified())
             .await
-            .expect("the CSR is signed");
-        // Ended by now counted from the arrival (at least `held_for` / 2 ago), not from the
-        // handler's start (`held_for` / 2 to go).
-        let budget = resumed.elapsed() + held_for / 2;
-        assert!(read + budget < tokio::time::Instant::now());
-        csr.set_release_within(budget);
-        signed.resume.notify_one();
+            .expect("the release check is queued on the writer");
+        // Everything queued so far has run: the check has decided.
+        c.state
+            .db
+            .write(|_| Ok::<_, anyhow::Error>(()))
+            .await
+            .unwrap();
+        queued.resume.notify_one();
     };
     let (r, ()) = tokio::join!(post_csr(&a), waits);
     let r = r.unwrap();
     retried_in_time(&r, asked);
+    assert_eq!(csr.release_reads(), reads + 1, "decided by the writer");
     assert_eq!(csr.remaining(&a.id, ia), 1, "given back");
     followed(&c).await;
     hub.hold_registry_retry(false);
@@ -4829,8 +4835,8 @@ async fn the_release_deadline_counts_a_csrs_wait_at_its_pin_check() {
 async fn a_csr_whose_budget_ends_before_its_admission_is_asked_to_retry_and_takes_nothing() {
     // #132: the edge's wait for an answer includes sending the body, so a body still arriving
     // when the release budget ends is asked to retry (503, Retry-After), not timed out later; and
-    // a CSR whose budget has ended by its admission takes nothing from the allowance (nothing
-    // given back either).
+    // a CSR whose budget has ended by its admission, or while it waits for the allowance's lock,
+    // takes nothing from the allowance (nothing given back either).
     use picket_core::edge_api::api::CSR_RELEASE_WITHIN;
     use picket_core::edge_api::api::CsrPoint::BeforeAdmission;
     let c = common::start_core(plain()).await;
@@ -4867,6 +4873,16 @@ async fn a_csr_whose_budget_ends_before_its_admission_is_asked_to_retry_and_take
     };
     let (r, ()) = tokio::join!(post_csr(&a), ended);
     let r = r.unwrap();
+    assert_eq!(r.status(), 503);
+    assert_eq!(r.headers()["retry-after"], "5");
+    assert_eq!(csr.remaining(&a.id, ia), per - 1, "nothing taken");
+    assert_eq!(csr.given_back(&a.id), 0, "nor given back");
+
+    // Ended while it waited for the allowance's lock: checked again under it.
+    csr.set_release_within(CSR_RELEASE_WITHIN);
+    let budget = c.state.edges.csr.clone();
+    csr.on_admission(move || budget.set_release_within(Duration::ZERO));
+    let r = post_csr(&a).await.unwrap();
     assert_eq!(r.status(), 503);
     assert_eq!(r.headers()["retry-after"], "5");
     assert_eq!(csr.remaining(&a.id, ia), per - 1, "nothing taken");

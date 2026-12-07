@@ -434,6 +434,9 @@ pub struct CsrLimiter {
     /// Tests: run by the next release check once it has read core.db, before it decides.
     #[cfg(feature = "testkit")]
     after_release_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Tests: run by the next admission under the windows lock, before it checks the deadline.
+    #[cfg(feature = "testkit")]
+    admitting: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Tests: told when [`CsrLimiter::release_within`] changes, so waits follow it.
     #[cfg(feature = "testkit")]
     budget_changed: tokio::sync::Notify,
@@ -453,6 +456,8 @@ pub enum CsrAdmission {
     Ended,
     /// The incarnations are doubted (a registry refresh failed): retry later.
     Unsettled,
+    /// The CSR's deadline passed before it was admitted ([`CSR_RELEASE_WITHIN`]): retry.
+    Late,
 }
 
 /// Tests: the places a CSR can be held ([`CsrLimiter::pause_at`]).
@@ -581,6 +586,8 @@ impl CsrLimiter {
             #[cfg(feature = "testkit")]
             after_release_read: Default::default(),
             #[cfg(feature = "testkit")]
+            admitting: Default::default(),
+            #[cfg(feature = "testkit")]
             budget_changed: Default::default(),
             #[cfg(feature = "testkit")]
             signing_held: Default::default(),
@@ -603,11 +610,30 @@ impl CsrLimiter {
     /// read, checked and counted under the windows lock. The ticket names the window it was
     /// taken from; the refusal is never [`CsrAdmission::Admitted`].
     pub fn admit_ticket(&self, edge: &str, key: &str, incarnation: u64) -> Result<CsrTicket, CsrAdmission> {
+        self.admit_within(edge, key, incarnation, None)
+    }
+
+    /// [`CsrLimiter::admit_ticket`] for a CSR to be answered by `deadline`: one whose deadline
+    /// passed while it waited for the windows lock takes nothing ([`CsrAdmission::Late`]).
+    pub(crate) fn admit_within(
+        &self,
+        edge: &str,
+        key: &str,
+        incarnation: u64,
+        deadline: Option<Deadline<'_>>,
+    ) -> Result<CsrTicket, CsrAdmission> {
         use crate::edges::hub::Registration;
         let t = tokio::time::Instant::now();
         let Ok(mut g) = self.windows.lock() else {
             return Err(CsrAdmission::Unsettled);
         };
+        #[cfg(feature = "testkit")]
+        if let Some(f) = self.admitting.lock().ok().and_then(|mut h| h.take()) {
+            f();
+        }
+        if deadline.is_some_and(|d| d.passed()) {
+            return Err(CsrAdmission::Late);
+        }
         let now = self.hub.incarnations();
         match now.pinned(edge, key, incarnation) {
             Registration::Current(_) => {}
@@ -834,6 +860,16 @@ impl CsrLimiter {
         }
     }
 
+    /// Tests: the next CSR's admission runs `f` under the windows lock, before it checks the
+    /// CSR's deadline.
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub fn on_admission(&self, f: impl FnOnce() + Send + 'static) {
+        if let Ok(mut g) = self.admitting.lock() {
+            *g = Some(Box::new(f));
+        }
+    }
+
     /// Tests: the next CSR's signing notifies the returned `Notify` as it begins, then waits
     /// until the returned sender sends (or is dropped).
     #[cfg(feature = "testkit")]
@@ -971,26 +1007,29 @@ pub async fn csr(
         return clock_refusal();
     }
     state.edges.csr.paused_at(CsrPoint::BeforeAdmission).await;
-    // Nothing is taken from the allowance for a CSR that can no longer be answered in time.
+    // Nothing is taken from the allowance for a CSR that can no longer be answered in time:
+    // checked here, and again under the allowance's lock.
     if deadline.passed() {
         return late_answer();
     }
-    let ticket = match state
-        .edges
-        .csr
-        .admit_ticket(&peer.edge_id, &peer.fingerprint, incarnation)
-    {
-        Ok(t) => t,
-        Err(CsrAdmission::Ended) => return key_gone(),
-        Err(CsrAdmission::Unsettled | CsrAdmission::Admitted) => return registration_unknown(),
-        Err(CsrAdmission::Spent) => {
-            return error(
-                StatusCode::TOO_MANY_REQUESTS,
-                "rate_limited",
-                "too many CSRs; retry later",
-            );
-        }
-    };
+    let ticket =
+        match state
+            .edges
+            .csr
+            .admit_within(&peer.edge_id, &peer.fingerprint, incarnation, Some(deadline))
+        {
+            Ok(t) => t,
+            Err(CsrAdmission::Late) => return late_answer(),
+            Err(CsrAdmission::Ended) => return key_gone(),
+            Err(CsrAdmission::Unsettled | CsrAdmission::Admitted) => return registration_unknown(),
+            Err(CsrAdmission::Spent) => {
+                return error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limited",
+                    "too many CSRs; retry later",
+                );
+            }
+        };
     // Given back when core answers 503 without a certificate, or the request is dropped before an
     // answer (the edge gave up: its connection closed); kept for any other answer. Held by the
     // signing while it runs ([`admitted`]), and given back after it if the CSR has gone.
