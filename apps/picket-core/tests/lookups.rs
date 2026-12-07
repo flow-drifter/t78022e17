@@ -1283,61 +1283,42 @@ async fn verdict_set_publication_uses_the_core_clock() {
         true,
     )
     .await;
-    // The planner's own first base, on the heavy lane, has to be over: committed after the
-    // rebuilds below, it would replace their head.
-    wait_for("the planner's first base", 20, || async {
-        let st = s.c.state.clone();
-        let based = st
+    // Each base is checked by the head the call returns: the planner may build bases of its own
+    // meanwhile, so the provider's current head need not be the test's.
+    let base = || async {
+        match rebuild_base(&s.c.state, "q9").await.unwrap() {
+            picket_core::lookups::verdict_sets::Published::Head(id) => id,
+            other => panic!("no new head: {other:?}"),
+        }
+    };
+    // The head's `issued_at`, its `verdict_sets` row's `published_at` and its blob's `created_at`.
+    let c = &s.c;
+    let stamps = |head: String| async move {
+        let bytes = std::fs::read(picket_core::blobs::path(c.dir.path(), &head).unwrap()).unwrap();
+        let issued = picket_bundle::verdict::VerdictHead::from_bytes(&bytes).unwrap().issued_at;
+        let (published, created) = c
+            .state
             .db
-            .read(|db| {
+            .read(move |db| {
                 Ok::<_, anyhow::Error>(db.query_row(
-                    "SELECT count(*) FROM verdict_set_state WHERE provider_id = 'q9'",
-                    [],
-                    |r| r.get::<_, i64>(0),
+                    "SELECT v.published_at, b.created_at FROM verdict_sets v JOIN blobs b ON b.blake3 = v.head_id
+                     WHERE v.provider_id = 'q9' AND v.head_id = ?1",
+                    [head],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
                 )?)
             })
             .await
             .unwrap();
-        based > 0 && st.scheduler.heavy.idle()
-    })
-    .await;
-    rebuild_base(&s.c.state, "q9").await.unwrap();
-    let first: String = q(
-        &s.c,
-        "SELECT head_id FROM verdict_set_state WHERE provider_id = 'q9'",
-    )
-    .await;
+        [issued, published, created]
+    };
+    let first = base().await;
+    let at = ts_at(time.now());
+    assert_eq!(stamps(first.clone()).await, [at.clone(), at.clone(), at]);
     time.step_wall(jiff::SignedDuration::from_mins(5));
-    rebuild_base(&s.c.state, "q9").await.unwrap();
-    let next: String = q(
-        &s.c,
-        "SELECT head_id FROM verdict_set_state WHERE provider_id = 'q9'",
-    )
-    .await;
+    let next = base().await;
     assert_ne!(first, next);
-    let bytes = std::fs::read(picket_core::blobs::path(s.c.dir.path(), &next).unwrap()).unwrap();
-    let head = picket_bundle::verdict::VerdictHead::from_bytes(&bytes).unwrap();
-    let expected = ts_at(time.now());
-    assert_eq!(head.issued_at, expected);
-    s.c.state
-        .db
-        .read(move |db| {
-            let (published, superseded, blob, base): (String, String, String, String) = db.query_row(
-                "SELECT v.published_at, old.superseded_at, b.created_at, s.base_at
-             FROM verdict_sets v JOIN blobs b ON b.blake3 = v.head_id
-             JOIN verdict_set_state s ON s.provider_id = v.provider_id AND s.head_id = v.head_id
-             JOIN verdict_sets old ON old.provider_id = v.provider_id AND old.head_id = ?1
-             WHERE v.provider_id = 'q9' AND v.head_id = ?2",
-                [first, next],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )?;
-            for stamp in [published, superseded, blob, base] {
-                assert_eq!(stamp, expected);
-            }
-            Ok::<_, anyhow::Error>(())
-        })
-        .await
-        .unwrap();
+    let at = ts_at(time.now());
+    assert_eq!(stamps(next).await, [at.clone(), at.clone(), at]);
 }
 
 /// Verdict-set retention (storage.md §4): versions out of use past the window go with their
