@@ -394,28 +394,35 @@ function lowerBoundInterval<V extends number | bigint>(sorted: readonly Interval
   return lo;
 }
 
-export function v4IntervalsContainPoint(sorted: readonly V4Interval[], value: number): boolean {
+function intervalsContainPoint<V extends number | bigint>(sorted: readonly IntervalRange<V>[], value: V): boolean {
   const idx = lowerBoundInterval(sorted, value);
   const item = sorted[idx];
   return item !== undefined && item.lo <= value && value <= item.hi;
+}
+
+function intervalsContainRange<V extends number | bigint>(
+  sorted: readonly IntervalRange<V>[],
+  target: IntervalRange<V>,
+): boolean {
+  const idx = lowerBoundInterval(sorted, target.lo);
+  const item = sorted[idx];
+  return item !== undefined && item.lo <= target.lo && item.hi >= target.hi;
+}
+
+export function v4IntervalsContainPoint(sorted: readonly V4Interval[], value: number): boolean {
+  return intervalsContainPoint(sorted, value);
 }
 
 export function v6IntervalsContainPoint(sorted: readonly V6Interval[], value: bigint): boolean {
-  const idx = lowerBoundInterval(sorted, value);
-  const item = sorted[idx];
-  return item !== undefined && item.lo <= value && value <= item.hi;
+  return intervalsContainPoint(sorted, value);
 }
 
 export function v4IntervalsContainRange(sorted: readonly V4Interval[], target: V4Interval): boolean {
-  const idx = lowerBoundInterval(sorted, target.lo);
-  const item = sorted[idx];
-  return item !== undefined && item.lo <= target.lo && item.hi >= target.hi;
+  return intervalsContainRange(sorted, target);
 }
 
 export function v6IntervalsContainRange(sorted: readonly V6Interval[], target: V6Interval): boolean {
-  const idx = lowerBoundInterval(sorted, target.lo);
-  const item = sorted[idx];
-  return item !== undefined && item.lo <= target.lo && item.hi >= target.hi;
+  return intervalsContainRange(sorted, target);
 }
 
 function smallIntersectsLarge<V extends number | bigint>(

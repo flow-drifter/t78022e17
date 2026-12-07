@@ -1674,7 +1674,7 @@ function createChooserEnv(
   clients: readonly ClientDef[],
   profiles: readonly ProfileDef[],
   defaultProfile: string | null | undefined,
-  networks: readonly NetworkDef[],
+  networks?: readonly NetworkDef[],
 ): ChooserEnv {
   const compiled = compileClients(clients);
   const admissions = new CompiledAdmissions(compiled, { profiles, networks });
@@ -1766,7 +1766,7 @@ export function chooseProfile(
   profiles: ProfileDef[],
   defaultProfile: string | null | undefined,
   /** The networks a profile's admitted sources name: they are expanded as core expands them for the edge. */
-  networks: NetworkDef[],
+  networks?: NetworkDef[],
 ): ProfileChoice {
   const env = createChooserEnv(source, clients, profiles, defaultProfile, networks);
   if (env.macOrShadowedRange && env.named) return chooseShadowedRangePath(env, env.named);

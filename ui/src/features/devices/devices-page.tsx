@@ -24,11 +24,13 @@ import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/r
 import { DeviceMacs, MacList, deviceLabel } from "./mac";
 import {
   canonicalDeviceIps,
+  compileClients,
   deviceKnownMacs,
   devicesUsingProfile,
   evaluateDefaultChange,
   protectionMapFor,
   retainedLoggedClient,
+  type CompiledClients,
   type DefaultDeviceChange,
   type EntryAddressChange,
   type Protection,
@@ -595,8 +597,11 @@ function ipSignatureSetsDiffer(sigsByIp: ReadonlyMap<string, ReadonlySet<string>
  * observed-address axis, both, or neither, based on concrete `(kind, before, after)` transitions
  * rather than device MAC count. Handles sparse `without MAC` range-only slots accurately.
  */
-function classifyDefaultDeviceAxes(c: DefaultDeviceChange): DefaultAxisClassification {
-  const knownMacs = deviceKnownMacs(c.device);
+function classifyDefaultDeviceAxes(
+  c: DefaultDeviceChange,
+  compiled?: CompiledClients,
+): DefaultAxisClassification {
+  const knownMacs = deviceKnownMacs(c.device, compiled);
   const canonicalIps = canonicalDeviceIps(c.device);
   const macOrder = new Map(knownMacs.map((m, idx) => [m, idx]));
   const ipOrder = new Map(canonicalIps.map((x, idx) => [x.label, idx]));
@@ -684,9 +689,9 @@ function defaultEffectHeading(anyMacDep: boolean, anyIpDep: boolean): string {
   return "Per-address effect";
 }
 
-function formatPerAddressDefaultEffect(items: DefaultDeviceChange[]): string {
+function formatPerAddressDefaultEffect(items: DefaultDeviceChange[], compiled?: CompiledClients): string {
   const shown = items.slice(0, 4);
-  const classified = shown.map((c) => ({ device: c.device, axes: classifyDefaultDeviceAxes(c) }));
+  const classified = shown.map((c) => ({ device: c.device, axes: classifyDefaultDeviceAxes(c, compiled) }));
   const anyMacDep = classified.some((x) => x.axes.dependsOnMac);
   const anyIpDep = classified.some((x) => x.axes.dependsOnIp);
   const rendered = classified.map(({ device, axes }) => renderDefaultDeviceEffect(device, axes));
@@ -715,12 +720,12 @@ function summarizeUnknownCauses(unknown: readonly DefaultDeviceChange[]): string
   return causes.size > 0 ? [...causes].join("; ") : "admission is not known yet";
 }
 
-function partialScopeLabel(items: readonly DefaultDeviceChange[]): string {
+function partialScopeLabel(items: readonly DefaultDeviceChange[], compiled?: CompiledClients): string {
   let anyJoint = false;
   let anyMacOnly = false;
   let anyIpOnly = false;
   for (const c of items) {
-    const axes = classifyDefaultDeviceAxes(c);
+    const axes = classifyDefaultDeviceAxes(c, compiled);
     if (axes.scopeDependsOnMac && axes.scopeDependsOnIp) anyJoint = true;
     else if (axes.scopeDependsOnMac) anyMacOnly = true;
     else if (axes.scopeDependsOnIp) anyIpOnly = true;
@@ -735,18 +740,22 @@ function seenDeviceNoun(count: number): string {
   return count === 1 ? "device" : "devices";
 }
 
-function buildDefaultSummaryLine(
-  defaultImpact: ReturnType<typeof evaluateDefaultChange> | null,
-  next: string | null,
-  partial: boolean,
-  partialAddressChanges: readonly DefaultDeviceChange[],
-  fullChanges: readonly DefaultDeviceChange[],
-  unknownCauseSummary: string,
-): string | false {
+interface DefaultSummaryLineInput {
+  defaultImpact: ReturnType<typeof evaluateDefaultChange> | null;
+  next: string | null;
+  partial: boolean;
+  partialAddressChanges: readonly DefaultDeviceChange[];
+  fullChanges: readonly DefaultDeviceChange[];
+  unknownCauseSummary: string;
+  compiled?: CompiledClients;
+}
+
+function buildDefaultSummaryLine(input: DefaultSummaryLineInput): string | false {
+  const { defaultImpact, next, partial, partialAddressChanges, fullChanges, unknownCauseSummary, compiled } = input;
   if (!defaultImpact) return false;
   if (defaultImpact.changed.length === 0 && defaultImpact.unknown.length > 0) {
     const partialUnk = defaultImpact.unknown.filter((c) => c.retained.length > 0);
-    const scopePrefix = partialUnk.length > 0 ? `on ${partialScopeLabel(partialUnk)} of ` : "of ";
+    const scopePrefix = partialUnk.length > 0 ? `on ${partialScopeLabel(partialUnk, compiled)} of ` : "of ";
     const atLeastPrefix = partial ? "at least " : "";
     const count = defaultImpact.unknown.length;
     return `Whether this changes the profile ${scopePrefix}${atLeastPrefix}${count} seen ${seenDeviceNoun(count)} is not known yet (${unknownCauseSummary}).`;
@@ -757,7 +766,7 @@ function buildDefaultSummaryLine(
     const refusalSuffix = next === null && totalCount > 0 ? ": their queries will be refused" : "";
     return `This changes the profile of ${atLeast}${totalCount} seen ${seenDeviceNoun(totalCount)} that no client entry gives one${refusalSuffix}.`;
   }
-  const scope = partialScopeLabel(partialAddressChanges);
+  const scope = partialScopeLabel(partialAddressChanges, compiled);
   if (fullChanges.length === 0) {
     const partialCount = partialAddressChanges.length;
     return `This changes the profile on ${scope} of ${atLeast}${partialCount} seen ${seenDeviceNoun(partialCount)}.`;
@@ -783,6 +792,7 @@ function toProfileOptions(profiles: readonly { id?: string; name?: string }[] | 
 
 function DefaultProfileImpact({
   defaultImpact,
+  compiledClients,
   next,
   partial,
   loadedCount,
@@ -791,6 +801,7 @@ function DefaultProfileImpact({
   onCancel,
 }: {
   defaultImpact: ReturnType<typeof evaluateDefaultChange> | null;
+  compiledClients: CompiledClients | undefined;
   next: string | null;
   partial: boolean;
   loadedCount: number | undefined;
@@ -805,7 +816,15 @@ function DefaultProfileImpact({
   const futureDefault = next === null
     ? "Future queries that reach the default will be refused."
     : "Future queries that reach the default will use the selected profile only if it admits their source.";
-  const summaryLine = buildDefaultSummaryLine(defaultImpact, next, partial, partialAddressChanges, fullChanges, unknownCauseSummary);
+  const summaryLine = buildDefaultSummaryLine({
+    defaultImpact,
+    next,
+    partial,
+    partialAddressChanges,
+    fullChanges,
+    unknownCauseSummary,
+    compiled: compiledClients,
+  });
   const otherUnknownLine = buildOtherUnknownDefaultLine(defaultImpact, partial, unknownCauseSummary);
   const partialLoadedLine =
     partial && loadedCount !== undefined
@@ -822,7 +841,7 @@ function DefaultProfileImpact({
         lines={[
           summaryLine,
           futureDefault,
-          perAddressDetails.length > 0 && formatPerAddressDefaultEffect(perAddressDetails),
+          perAddressDetails.length > 0 && formatPerAddressDefaultEffect(perAddressDetails, compiledClients),
           otherUnknownLine,
           partialLoadedLine,
           keepLine,
@@ -855,6 +874,10 @@ function DefaultProfile() {
   const [choice, setChoice] = React.useState<string | null | undefined>(undefined);
   const next = choice === undefined ? (current ?? null) : choice;
   const changed = current !== undefined && choice !== undefined && choice !== current;
+  const compiledClients = React.useMemo(
+    () => (clients.data ? compileClients(clients.data) : undefined),
+    [clients.data],
+  );
   // Who a change of the default reaches: compile clients once and compare current vs next default.
   const defaultImpact = React.useMemo(
     () =>
@@ -905,6 +928,7 @@ function DefaultProfile() {
         {changed && (
           <DefaultProfileImpact
             defaultImpact={defaultImpact}
+            compiledClients={compiledClients}
             next={next}
             partial={partial}
             loadedCount={devices.data?.items.length}

@@ -2214,4 +2214,130 @@ describe("the record's page", () => {
     expect(await within(since).findByText(/is among the changes read \(they reach back to .*, after this request\): older ones are in/, undefined, T)).toBeInTheDocument();
     expect(within(since).getByRole("link", { name: "History" })).toHaveAttribute("href", "/history");
   });
+
+  it("preserves unknown admission on explicit-MAC, unread-range MAC lookup, hidden-MAC, bypassed unconfigured-MAC pass-overs, and escapes directional controls in client names", async () => {
+    const macA = "02:aa:bb:cc:dd:71";
+    const macB = "02:aa:bb:cc:dd:72";
+    const macC = "02:aa:bb:cc:dd:73";
+    const macU = "02:aa:bb:cc:dd:79";
+    const mkClient = (name: string, macs: string[], source_ips: string[], profile: string | null, position = 0): ClientDef =>
+      ({ name, macs, source_ips, profile, tags: [], position });
+    const mkProf = (id: string, admitted_sources: SourceRef[]): ProfileDef =>
+      ({ id, name: id, admitted_sources });
+
+    // 1) Explicit-MAC query with unread network on matching range or default preserves unknown instead of recording a denial.
+    const unreadRangeRes = chooseProfile(
+      { device: macA, address: "10.0.0.5" },
+      [mkClient("lan", [], ["10.0.0.0/24"], "p-unread", 0)],
+      [mkProf("default", [{ network: "everyone" }]), mkProf("p-unread", [{ network: "custom-net" }])],
+      "default",
+      undefined,
+    );
+    expect(unreadRangeRes.hasUnknownFeasibleProfile).toBe(true);
+    expect(unreadRangeRes.profileId).toBeNull();
+    expect(unreadRangeRes.passedOver.some((p) => p.entry === "lan" && p.why === "not_admitted")).toBe(false);
+
+    const unreadDefaultRes = chooseProfile(
+      { device: macA, address: "10.0.0.5" },
+      [mkClient("lan", [], ["10.0.0.0/24"], null, 0)],
+      [mkProf("p-unread", [{ network: "custom-net" }])],
+      "p-unread",
+      undefined,
+    );
+    expect(unreadDefaultRes.hasUnknownFeasibleProfile).toBe(true);
+    expect(unreadDefaultRes.defaultPassedOver).toBeUndefined();
+
+    // 2) Known MAC admitted at the first unread range resolves definitively via that range while non-admitted MACs stay unknown.
+    const roomUnreadClients = [
+      mkClient("room", [macA, macB, macC], ["10.0.0.0/24"], "only-a", 0),
+      mkClient("b-group", [macB], [], null, 1),
+      mkClient("a-group", [macA], [], null, 2),
+      mkClient("host", [], ["10.0.0.5/32"], "p-mixed", 3),
+      mkClient("broad", [], ["10.0.0.0/16"], "default", 4),
+    ];
+    const roomUnreadProfs = [
+      mkProf("default", [{ network: "everyone" }]),
+      mkProf("only-a", [{ client: "a-group" }]),
+      mkProf("p-mixed", [{ client: "b-group" }, { network: "unread-net" }]),
+    ];
+    const mixedRes = chooseProfile({ device: "room", address: "10.0.0.5" }, roomUnreadClients, roomUnreadProfs, "default", undefined);
+    expect(mixedRes.feasibleProfiles).toContain("only-a");
+    expect(mixedRes.feasibleProfiles).toContain("p-mixed");
+    expect(mixedRes.hasUnknownFeasibleProfile).toBe(true);
+
+    // 3) Hidden configured MAC whose owner profile references an unread network propagates hasUnknownFeasibleProfile.
+    const hiddenUnreadClients = [
+      mkClient("room", [macA, macB], [], "only-a", 0),
+      mkClient("a-group", [macA], [], null, 1),
+      mkClient("other-dev", [macC], [], "p-unread", 2),
+    ];
+    const hiddenUnreadRes = chooseProfile(
+      { device: "room", address: "10.0.0.5" },
+      hiddenUnreadClients,
+      [mkProf("default", [{ network: "everyone" }]), mkProf("only-a", [{ client: "a-group" }]), mkProf("p-unread", [{ network: "custom-net" }])],
+      "default",
+      undefined,
+    );
+    expect(hiddenUnreadRes.hasUnknownFeasibleProfile).toBe(true);
+
+    // 4) Pass-over after an earlier reachable unconfigured-MAC stop is qualified as bypassed_by_mac; without an earlier stop it stays unconditional.
+    const bypassNets: NetworkDef[] = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      { id: "u-net", name: "UNet", entries: [macU], system: false },
+    ];
+    const bypassProfs = [
+      mkProf("u-only", [{ network: "u-net" }]),
+      mkProf("closed", []),
+    ];
+    const bypassClients = [
+      mkClient("room", [macA], [], null, 0),
+      mkClient("narrow", [], ["10.0.0.5/32"], "u-only", 1),
+      mkClient("broad", [], ["10.0.0.0/24"], "closed", 2),
+    ];
+    const bypassRes = chooseProfile({ device: "room", address: "10.0.0.5" }, bypassClients, bypassProfs, null, bypassNets);
+    expect(bypassRes.passedOver.find((p) => p.entry === "narrow")).toMatchObject({ conditionalOnMac: true, conditionalReason: "mac_admits" });
+    expect(bypassRes.passedOver.find((p) => p.entry === "broad")).toMatchObject({ conditionalOnMac: true, conditionalReason: "bypassed_by_mac" });
+
+    const unconditionalClients = [
+      mkClient("room", [macA], [], null, 0),
+      mkClient("narrow", [], ["10.0.0.5/32"], "closed", 1),
+      mkClient("broad", [], ["10.0.0.0/24"], "closed", 2),
+    ];
+    const unconditionalRes = chooseProfile({ device: "room", address: "10.0.0.5" }, unconditionalClients, bypassProfs, null, bypassNets);
+    expect(unconditionalRes.passedOver.find((p) => p.entry === "broad")?.conditionalOnMac).toBeFalsy();
+
+    // 5) Client name containing a directional control character is escaped via SafeText in PartialMacOtherOutcomes.
+    const bidiName = "room\u202ename";
+    const bidiDetail = { ...(recordDetail(2) as Rec), device: bidiName };
+    const cidr24 = `${record.source_addr.split(".").slice(0, 3).join(".")}.0/24`;
+    mockApi([
+      { method: "GET", path: `/logs/${recordId(2)}`, body: bidiDetail },
+      {
+        method: "GET",
+        path: "/profiles",
+        body: page([stock, { ...stock, id: record.profile, name: "OnlyA", admitted_sources: [{ network: "only-a" }] }]),
+      },
+      {
+        method: "GET",
+        path: "/networks",
+        body: page([
+          { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+          { id: "only-a", name: "OnlyA", entries: [macA], system: false },
+        ]),
+      },
+      {
+        method: "GET",
+        path: "/clients",
+        body: page([
+          { name: bidiName, position: 0, macs: [macA, macB], source_ips: [cidr24], tags: [], profile: record.profile },
+        ]),
+      },
+    ]);
+    const vBidi = renderApp(`/queries/${recordId(2)}`);
+    const whyBidi = await panel("Why this profile");
+    const nowBidi = (await within(whyBidi).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    expect(nowBidi.textContent).toContain("U+202E");
+    expect(nowBidi.textContent).not.toContain("\u202e");
+    vBidi.unmount();
+  });
 });
