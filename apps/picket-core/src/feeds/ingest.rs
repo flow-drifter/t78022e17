@@ -403,6 +403,8 @@ pub(super) struct Parsed {
     drops: Vec<(String, String)>,
     /// A `misp-warninglist` file's list `type`.
     pub(super) misp_type: Option<String>,
+    /// Verified decoded byte count from the digest-checked blob pass, if verified.
+    pub(super) verified_size: Option<u64>,
 }
 
 /// Digest and underlying blob-read state observed across every parser pass over a blob.
@@ -410,6 +412,7 @@ pub(super) struct Parsed {
 struct ReadAudit {
     opened: usize,
     verified_passes: usize,
+    verified_size: Option<u64>,
     cancelled: bool,
     mismatch: Option<String>,
     io_err: Option<ParseFailed>,
@@ -558,7 +561,11 @@ impl<R: std::io::Read> Progress<R> {
     fn record_verified(&mut self) {
         if !self.verified_counted && self.inner.is_verified() {
             self.verified_counted = true;
-            self.audit.borrow_mut().verified_passes += 1;
+            let mut audit = self.audit.borrow_mut();
+            audit.verified_passes += 1;
+            if let Some(size) = self.inner.verified_size() {
+                audit.verified_size = Some(size);
+            }
         }
     }
 }
@@ -838,12 +845,14 @@ where
         .stage
         .finish()
         .map_err(|e| format!("cannot stage the file's rules: {e}"))?;
+    let verified_size = audit.borrow().verified_size;
     Ok(Parsed {
         collapse,
         stats,
         counts: collector.counts,
         drops: collector.drops,
         misp_type,
+        verified_size,
     })
 }
 
@@ -3381,6 +3390,7 @@ mod tests {
             counts: PolicyCounts::new(),
             drops: Vec::new(),
             misp_type: None,
+            verified_size: None,
         };
         let (tx, rx) = tokio::sync::mpsc::channel(2);
         let bytes = 5 * STEP_BYTES / 8;

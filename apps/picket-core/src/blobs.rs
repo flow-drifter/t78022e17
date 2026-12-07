@@ -197,6 +197,11 @@ impl<R: std::io::Read> Text<R> {
     pub fn is_verified(&self) -> bool {
         self.verified
     }
+
+    /// Exact decoded byte count once the reader has reached EOF and matched the expected digest.
+    pub fn verified_size(&self) -> Option<u64> {
+        self.verified.then(|| self.hasher.count())
+    }
 }
 
 impl<R: std::io::Read> std::io::Read for Text<R> {
@@ -364,6 +369,10 @@ impl TextPlan {
 
     pub(crate) fn needs_write(self) -> bool {
         self.needs_gz() || self.needs_plain()
+    }
+
+    pub(crate) fn is_over_limit(self) -> bool {
+        matches!(self.gz, RepState::OverLimit(_)) || matches!(self.plain, RepState::OverLimit(_))
     }
 }
 
@@ -951,32 +960,51 @@ fn place(data_dir: &Path, b3: &str, tmp: &Path, dst: &Path) -> Result<()> {
 pub(crate) fn make_durable(data_dir: &Path, b3: &str) -> Result<()> {
     let file = path(data_dir, b3)?;
     let prefix = file.parent().context("blob dir")?;
+    let root = data_dir.join(BLOBS_DIR);
+    let epoch = durable_epoch(&root);
     sync_dir(prefix)?;
     if known_durable(prefix) {
         return Ok(());
     }
-    let root = data_dir.join(BLOBS_DIR);
     sync_dir(&root)?;
     if !known_durable(&root) {
         sync_dir(data_dir)?;
-        remember_durable(&root);
+        remember_durable(&root, &root, epoch);
     }
-    remember_durable(prefix);
+    remember_durable(&root, prefix, epoch);
     Ok(())
 }
 
-/// Directories whose own entry (in their parent) this process has fsynced: the data directory's
-/// `blobs/` and its prefix directories. The store never removes a directory.
-static DURABLE_DIRS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
-    std::sync::LazyLock::new(Default::default);
-
-fn known_durable(dir: &Path) -> bool {
-    DURABLE_DIRS.lock().is_ok_and(|s| s.contains(dir))
+#[derive(Default)]
+struct DurableDirs {
+    dirs: std::collections::HashSet<PathBuf>,
+    epochs: std::collections::HashMap<PathBuf, u64>,
 }
 
-fn remember_durable(dir: &Path) {
-    if let Ok(mut s) = DURABLE_DIRS.lock() {
-        s.insert(dir.to_path_buf());
+/// Directories whose own entry (in their parent) this process has fsynced: the data directory's
+/// `blobs/` and its prefix directories. The store never removes a directory. Per-root epochs
+/// ensure an in-flight sync started before [`forget_durable`] cannot re-populate a forgotten dir
+/// without affecting unrelated data directories.
+static DURABLE_DIRS: std::sync::LazyLock<std::sync::Mutex<DurableDirs>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn durable_epoch(root: &Path) -> u64 {
+    DURABLE_DIRS
+        .lock()
+        .ok()
+        .and_then(|s| s.epochs.get(root).copied())
+        .unwrap_or(0)
+}
+
+fn known_durable(dir: &Path) -> bool {
+    DURABLE_DIRS.lock().is_ok_and(|s| s.dirs.contains(dir))
+}
+
+fn remember_durable(root: &Path, dir: &Path, epoch: u64) {
+    if let Ok(mut s) = DURABLE_DIRS.lock()
+        && s.epochs.get(root).copied().unwrap_or(0) == epoch
+    {
+        s.dirs.insert(dir.to_path_buf());
     }
 }
 
@@ -987,7 +1015,9 @@ fn remember_durable(dir: &Path) {
 pub fn forget_durable(data_dir: &Path) {
     let root = data_dir.join(BLOBS_DIR);
     if let Ok(mut s) = DURABLE_DIRS.lock() {
-        s.retain(|d| !d.starts_with(&root));
+        let entry = s.epochs.entry(root.clone()).or_default();
+        *entry = entry.wrapping_add(1);
+        s.dirs.retain(|d| !d.starts_with(&root));
     }
 }
 fn sync_dir(dir: &Path) -> Result<()> {

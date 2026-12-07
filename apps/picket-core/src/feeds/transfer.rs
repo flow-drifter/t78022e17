@@ -717,8 +717,32 @@ fn copy_reader(mut r: impl Read, out: &mut SyncStageWriter, max: u64) -> Result<
 /// Maximum supported historical download cap (`feeds.max_download_mib` max is 4096 MiB in
 /// `settings.rs`), bounding zip-bomb expansion while admitting valid retained MISP files saved
 /// under larger caps (deflate's theoretical maximum compression ratio is ~1032:1).
-const MAX_HISTORICAL_MISP_BYTES: u64 = 4096 * 1024 * 1024;
 const MAX_GZIP_EXPANSION_RATIO: u64 = 1040;
+
+fn misp_merge_budgets(
+    gz_len: Option<u64>,
+    plain_len: Option<u64>,
+    max: u64,
+    historical_ceiling: u64,
+) -> (u64, u64) {
+    match gz_len {
+        Some(raw_len) => {
+            let decoded = raw_len
+                .saturating_mul(MAX_GZIP_EXPANSION_RATIO)
+                .max(max)
+                .max(super::HISTORICAL_REPLAY_FALLBACK_BYTES)
+                .min(historical_ceiling);
+            let raw_cap = raw_len
+                .max(crate::blobs::raw_gzip_cap(max))
+                .min(crate::blobs::raw_gzip_cap(decoded));
+            (raw_cap, decoded)
+        }
+        None => {
+            let decoded = plain_len.unwrap_or(max).max(max).min(historical_ceiling);
+            (crate::blobs::raw_gzip_cap(decoded), decoded)
+        }
+    }
+}
 
 fn stage_current_misp_for_merge(
     data_dir: &std::path::Path,
@@ -728,27 +752,21 @@ fn stage_current_misp_for_merge(
     max: u64,
 ) -> Result<crate::modules::download::StagedFile, SaveError> {
     let gz = crate::blobs::gz_path(data_dir, b3)?;
-    let historical_ceiling = MAX_HISTORICAL_MISP_BYTES.max(max);
-    let (raw_cap, decoded_cap) = match std::fs::metadata(&gz) {
-        Ok(m) if m.is_file() => {
-            let raw_len = m.len();
-            let decoded = raw_len
-                .saturating_mul(MAX_GZIP_EXPANSION_RATIO)
-                .max(max)
-                .max(super::HISTORICAL_REPLAY_FALLBACK_BYTES)
-                .min(historical_ceiling);
-            (raw_len.max(crate::blobs::raw_gzip_cap(max)), decoded)
-        }
-        _ => {
-            let plain = crate::blobs::path(data_dir, b3)?;
-            let plain_len = std::fs::metadata(&plain)
-                .ok()
-                .filter(std::fs::Metadata::is_file)
-                .map_or(max, |m| m.len());
-            let decoded = plain_len.max(max);
-            (crate::blobs::raw_gzip_cap(decoded), decoded)
-        }
+    let historical_ceiling = super::HISTORICAL_MAX_BLOB_BYTES.max(max);
+    let gz_len = std::fs::metadata(&gz)
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .map(|m| m.len());
+    let plain_len = if gz_len.is_none() {
+        let plain = crate::blobs::path(data_dir, b3)?;
+        std::fs::metadata(&plain)
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .map(|m| m.len())
+    } else {
+        None
     };
+    let (raw_cap, decoded_cap) = misp_merge_budgets(gz_len, plain_len, max, historical_ceiling);
     let text = crate::blobs::open_bounded_text(data_dir, b3, raw_cap).map_err(anyhow::Error::from)?;
     let mut out = stage_sync_in(staging, feed, decoded_cap).map_err(anyhow::Error::from)?;
     copy_reader(text, &mut out, decoded_cap)?;
@@ -2161,5 +2179,38 @@ mod tests {
         tx.execute_batch("DROP TABLE feed_runs").unwrap();
         let e = check(&tx, Some("string"), misp).unwrap_err();
         assert!(!crate::feeds::ingest::unreadable_value(&e), "{e}");
+    }
+
+    #[test]
+    fn misp_merge_budgets_clamp_plain_and_gzip_to_historical_ceiling() {
+        let ceiling = super::super::HISTORICAL_MAX_BLOB_BYTES;
+        let max = 1024 * 1024; // lowered 1 MiB cap
+
+        // Oversized damaged plain file > 4 GiB clamps decoded and derived raw budget to ceiling.
+        let (plain_raw, plain_dec) = misp_merge_budgets(None, Some(ceiling * 3), max, ceiling);
+        assert_eq!(plain_dec, ceiling);
+        assert_eq!(plain_raw, crate::blobs::raw_gzip_cap(ceiling));
+
+        // Oversized corrupt empty-member gzip flood > raw_gzip_cap(ceiling) clamps both budgets.
+        let (flood_raw, flood_dec) = misp_merge_budgets(
+            Some(crate::blobs::raw_gzip_cap(ceiling) + 1024 * 1024),
+            None,
+            max,
+            ceiling,
+        );
+        assert_eq!(flood_dec, ceiling);
+        assert_eq!(flood_raw, crate::blobs::raw_gzip_cap(ceiling));
+
+        // Valid retained incompressible gzip near 4 GiB (slightly above 4 GiB due to stored blocks)
+        // stays readable within raw_gzip_cap(ceiling).
+        let valid_large_gz = ceiling + 512 * 1024;
+        let (large_raw, large_dec) = misp_merge_budgets(Some(valid_large_gz), None, max, ceiling);
+        assert_eq!(large_dec, ceiling);
+        assert_eq!(large_raw, valid_large_gz);
+
+        // Small gzip remains tightly bounded on raw input at raw_gzip_cap(max).
+        let (small_raw, small_dec) = misp_merge_budgets(Some(1024), None, max, ceiling);
+        assert_eq!(small_raw, crate::blobs::raw_gzip_cap(max));
+        assert_eq!(small_dec, super::super::HISTORICAL_REPLAY_FALLBACK_BYTES);
     }
 }

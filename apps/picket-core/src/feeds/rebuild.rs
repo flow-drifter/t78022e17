@@ -725,6 +725,9 @@ struct Run {
     replayed: u64,
     /// Blobs planned for replay by this rebuild that were missing or unreadable on disk.
     omitted_replays: BTreeSet<String>,
+    /// `(blake3, verified_decoded_size)` for retained blobs verified and replayed during this run
+    /// so `publish` can atomically restore any missing or mismatched `blobs` registration row.
+    replayed_blobs: Vec<(String, u64)>,
     salvaged: Option<Salvaged>,
     pieces: Vec<Piece>,
     open: PerType<u64>,
@@ -783,6 +786,58 @@ fn file_name(seg: &Segment) -> String {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default()
+}
+
+/// Ensures a kept blob's directory chain is durable before parsing it for replay. Returns
+/// `Ok(false)` only when a non-listing historical replay already has a pending local repair whose
+/// sync failed, so independent readable omissions can finish rebuilding while that blob remains
+/// omitted and keeps retrying.
+async fn ensure_replay_durable(state: &SharedState, feed: &str, replay: &Replay) -> Result<bool> {
+    let data_dir = state.data_dir.clone();
+    let blob_for_sync = replay.blob.clone();
+    if let Err(e) = blocking(move || crate::blobs::make_durable(&data_dir, &blob_for_sync)).await? {
+        let defer_historical = !replay.listing
+            && state
+                .feeds
+                .repair_tracker()
+                .tracked_gen(feed, &replay.blob)
+                .is_some();
+        if defer_historical {
+            tracing::warn!(
+                feed = %feed,
+                blob = %replay.blob,
+                error = %format!("{e:#}"),
+                "deferring replay of a historical blob whose local durability sync failed"
+            );
+            return Ok(false);
+        }
+        return Err(e.context("syncing retained feed blob before replay failed"));
+    }
+    Ok(true)
+}
+
+fn ensure_replayed_blobs_registered(
+    tx: &rusqlite::Transaction<'_>,
+    feed: &str,
+    replayed_blobs: &[(String, u64)],
+) -> Result<()> {
+    for (b3, size) in replayed_blobs {
+        match crate::blobs::registered_size_matches(tx, b3, *size)? {
+            None => {
+                if let Some(kind) = super::check::live_retained_blob_kind(tx, feed, b3)? {
+                    crate::blobs::register(tx, b3, kind, *size)?;
+                }
+            }
+            Some(false) => {
+                tx.execute(
+                    "UPDATE blobs SET size = ?2 WHERE blake3 = ?1 AND size <> ?2",
+                    params![b3, size],
+                )?;
+            }
+            Some(true) => {}
+        }
+    }
+    Ok(())
 }
 
 impl RebuildJob {
@@ -912,6 +967,7 @@ impl RebuildJob {
             replaying: None,
             replayed: 0,
             omitted_replays: BTreeSet::new(),
+            replayed_blobs: Vec::new(),
             salvaged: None,
             pieces: Vec::new(),
             open: [0; 3],
@@ -949,6 +1005,10 @@ impl RebuildJob {
         while let Some(replay) = run.replays.pop_front() {
             if !crate::blobs::try_has_text(&self.state.data_dir, &replay.blob)? {
                 tracing::warn!(feed = %self.feed, blob = %replay.blob, "a kept download is gone; the rebuild goes on without it");
+                run.omitted_replays.insert(replay.blob);
+                continue;
+            }
+            if !ensure_replay_durable(&self.state, &self.feed, &replay).await? {
                 run.omitted_replays.insert(replay.blob);
                 continue;
             }
@@ -1163,6 +1223,7 @@ impl RebuildJob {
         );
         let alerts = state.alerts.clone();
         let coalesced = state.events.coalesced().clone();
+        let replayed_blobs = std::mem::take(&mut run.replayed_blobs);
         let (ch, bundles) = state
             .db
             .write(move |c| {
@@ -1174,6 +1235,7 @@ impl RebuildJob {
                 if store::purge_pending(tx, &feed)? {
                     anyhow::bail!("the feed was deleted while its rebuild worked");
                 }
+                ensure_replayed_blobs_registered(tx, &feed, &replayed_blobs)?;
                 let old: Vec<String> = control::segments(tx, dir)?
                     .into_iter()
                     .map(|s| s.file)
@@ -1288,6 +1350,9 @@ impl RebuildJob {
                     Ok(None) => self.phase = Phase::Parse(p),
                     Ok(Some(parsed)) => {
                         let run = self.run.as_mut().context("no rebuild")?;
+                        if let (Some(replay), Some(size)) = (run.replaying.as_ref(), parsed.verified_size) {
+                            run.replayed_blobs.push((replay.blob.clone(), size));
+                        }
                         if run.replaying.as_ref().is_some_and(|r| r.listing) {
                             run.parse = ParseSummary::from_stats(&parsed.stats);
                             run.parse.misp_type = parsed.misp_type;

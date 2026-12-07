@@ -726,7 +726,8 @@ pub async fn append(
         };
         if let Some(c) = &cur {
             let mut text =
-                crate::blobs::open_bounded_text(&data_dir, &c.blake3, max).map_err(anyhow::Error::from)?;
+                crate::blobs::open_bounded_text(&data_dir, &c.blake3, crate::blobs::raw_gzip_cap(max))
+                    .map_err(anyhow::Error::from)?;
             let last = copy(&mut text, &mut out)?;
             if last.is_some_and(|b| b != b'\n') {
                 out.write(b"\n").map_err(|e| body_err(BodyError::from(e), max))?;
@@ -1133,7 +1134,9 @@ async fn handoff_identical_manual_repair(
                     version = %version,
                     "restored an omitted manual replay source; scheduling rebuild"
                 );
-                let _ = repairs.take_pending_blob_repair(feed, source_gen, b3);
+                if repaired_blob {
+                    let _ = repairs.take_pending_blob_repair(feed, source_gen, b3);
+                }
             } else if repaired_blob {
                 tracing::warn!(
                     feed = %feed,
@@ -1182,10 +1185,11 @@ async fn finish_identical_manual_save(
     admission: SaveAdmission,
 ) -> Result<SaveResult, SaveError> {
     // Run the repair commit and its post-commit omission/wake handoff on a Core-owned task while
-    // retaining upload admission and the per-feed save lock until `file` is consumed by
-    // `repair_identical_manual_blob`, so HTTP cancellation neither bypasses the 4-upload bound nor
-    // drops the replay handoff. If a failure leaves a partial on-disk publication with a pending
-    // repair obligation, arm a background retry to recheck durability and metadata before replay.
+    // retaining upload admission until `file` is consumed by `repair_identical_manual_blob` and
+    // keeping the per-feed save lock through the omission/retry handoff so a concurrent save on
+    // the same feed cannot interleave and lose a newly recorded repair obligation. If a failure
+    // leaves a partial on-disk publication with a pending repair obligation, arm a background
+    // retry to recheck durability and metadata before replay.
     let s = state.clone();
     let f = feed.to_string();
     let cur = current.clone();
@@ -1193,13 +1197,9 @@ async fn finish_identical_manual_save(
     tokio::spawn(async move {
         let b3 = cur.blake3.clone();
         let repairs = s.feeds.repair_tracker();
-        let outcome = {
-            let SaveAdmission {
-                upload: _upload,
-                lock: _lock,
-            } = admission;
-            repair_identical_manual_blob(&s.db, &s.data_dir, &repairs, &f, file, &cur, &b).await
-        };
+        let SaveAdmission { upload, lock: _lock } = admission;
+        let outcome = repair_identical_manual_blob(&s.db, &s.data_dir, &repairs, &f, file, &cur, &b).await;
+        drop(upload);
         match outcome {
             Ok((result, repaired_blob)) => {
                 handoff_identical_manual_repair(&s, &f, &b3, &result.version, b.source_gen, repaired_blob)
@@ -3776,5 +3776,535 @@ mod saved_at_tests {
 
         stop3.cancel();
         drop(state3);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn append_exceeding_lowered_cap_returns_too_large_413_for_plain_and_gzip() {
+        use super::{SaveError, append, file_info, save};
+        use crate::blobs;
+        use crate::config::{Actor, EntityKind, store::Op};
+        use crate::instance::{InitOptions, init};
+        use crate::run::{StartOptions, start_with};
+        use std::path::PathBuf;
+        use tokio_util::sync::CancellationToken;
+
+        fn free_port() -> u16 {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|l| l.local_addr())
+                .map(|a| a.port())
+                .unwrap()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let web_port = free_port();
+        let mut edge_port = free_port();
+        while edge_port == web_port {
+            edge_port = free_port();
+        }
+        init(&InitOptions {
+            data_dir: dir.path().to_path_buf(),
+            web_port: Some(web_port),
+            web_addresses: None,
+            edge_port: Some(edge_port),
+            lanca_zones: None,
+        })
+        .unwrap();
+        let stop = CancellationToken::new();
+        let (state, _info) = start_with(
+            dir.path(),
+            stop.clone(),
+            StartOptions {
+                any_port: true,
+                clock_synced: Some(true),
+                disk_watch: false,
+                release_dir: PathBuf::from("/nonexistent/picket-core/edge"),
+                ..StartOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let feed_doc = serde_json::json!({
+            "id": "m-cap",
+            "name": "Cap Append",
+            "format": "plain",
+            "category": "security"
+        });
+        state
+            .config
+            .apply(EntityKind::Feed, Op::Create(feed_doc), Actor::cli(), None)
+            .await
+            .unwrap();
+        state.feeds.reload(&state).await;
+
+        // Save a >1 MiB file while the default 256 MiB cap is active.
+        let mut big = String::with_capacity(1_200_000);
+        let mut idx = 0usize;
+        while big.len() < 1_150_000 {
+            use std::fmt::Write as _;
+            writeln!(&mut big, "cap-{idx}.example").unwrap();
+            idx += 1;
+        }
+        let saved = save(
+            &state,
+            "m-cap",
+            None,
+            axum::body::Body::from(big.as_bytes().to_vec()),
+            None,
+            Actor::cli(),
+        )
+        .await
+        .unwrap();
+        let info = file_info(&state, "m-cap").await.unwrap().unwrap();
+        assert_eq!(info.version, saved.version);
+
+        // Lower feeds.max_download_mib to 1 MiB.
+        state
+            .config
+            .patch_settings(
+                serde_json::json!({"feeds": {"max_download_mib": 1}}),
+                Actor::cli(),
+            )
+            .await
+            .unwrap();
+
+        // Case 1 (gzip blob > lowered cap): append must return SaveError::TooLarge (413).
+        let err_gz = append(
+            &state,
+            "m-cap",
+            axum::body::Body::from(r#"{"lines":["extra-gz.example"]}"#),
+            None,
+            Actor::cli(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_gz, SaveError::TooLarge(max) if max == 1024 * 1024),
+            "expected SaveError::TooLarge for gzip blob over lowered cap, got {err_gz:?}"
+        );
+
+        // Case 2 (legacy plain blob > lowered cap): remove .gz and keep intact plain <b3>;
+        // append must still hit SaveError::TooLarge (413), never a 500 raw-read error.
+        let gz = blobs::gz_path(dir.path(), &info.blake3).unwrap();
+        let plain = blobs::path(dir.path(), &info.blake3).unwrap();
+        std::fs::write(&plain, big.as_bytes()).unwrap();
+        std::fs::remove_file(&gz).unwrap();
+        let err_plain = append(
+            &state,
+            "m-cap",
+            axum::body::Body::from(r#"{"lines":["extra-plain.example"]}"#),
+            None,
+            Actor::cli(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_plain, SaveError::TooLarge(max) if max == 1024 * 1024),
+            "expected SaveError::TooLarge for plain blob over lowered cap, got {err_plain:?}"
+        );
+
+        stop.cancel();
+        drop(state);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn handoff_preserves_later_obligation_independent_omission_recovers_and_restart_reconciles_metadata()
+     {
+        use super::{file_info, handoff_identical_manual_repair, save};
+        use crate::blobs::{self, fsync_hook};
+        use crate::config::{Actor, EntityKind, store::Op};
+        use crate::feeds::testkit;
+        use crate::instance::{InitOptions, init};
+        use crate::run::{StartOptions, start_with};
+        use crate::state::SharedState;
+        use std::time::Duration;
+        use tokio_util::sync::CancellationToken;
+
+        async fn wait_until<F, Fut>(label: &str, mut pred: F)
+        where
+            F: FnMut() -> Fut,
+            Fut: std::future::Future<Output = bool>,
+        {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                if pred().await {
+                    return;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for {label}"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+
+        async fn start_core(data_dir: &std::path::Path) -> (SharedState, CancellationToken) {
+            let stop = CancellationToken::new();
+            let opts = StartOptions {
+                any_port: true,
+                clock_synced: Some(true),
+                disk_watch: false,
+                release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+                ..StartOptions::default()
+            };
+            let mut tries = 0;
+            let (state, _info) = loop {
+                match start_with(data_dir, stop.clone(), opts.clone()).await {
+                    Err(e) if e.code == crate::error::EXIT_IN_USE && tries < 150 => {
+                        tries += 1;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    r => break r.unwrap(),
+                }
+            };
+            (state, stop)
+        }
+
+        async fn run_count(state: &SharedState, feed: &str) -> i64 {
+            let f = feed.to_string();
+            state
+                .db
+                .read(move |c| {
+                    Ok::<_, anyhow::Error>(c.query_row(
+                        "SELECT COUNT(*) FROM feed_runs WHERE feed_id = ?1",
+                        [&f],
+                        |r| r.get(0),
+                    )?)
+                })
+                .await
+                .unwrap()
+        }
+
+        async fn omitted_of(state: &SharedState, feed: &str) -> std::collections::BTreeSet<String> {
+            let f = feed.to_string();
+            state
+                .db
+                .read(move |c| Ok::<_, anyhow::Error>(crate::feeds::store::active_omitted_replays(c, &f)?))
+                .await
+                .unwrap()
+        }
+
+        fn open_keys(state: &SharedState, feed: &str) -> Vec<String> {
+            let mut keys: Vec<String> = testkit::rows(state, feed)
+                .into_iter()
+                .filter(|r| r.is_open())
+                .map(|r| format!("{}:{}", r.rule_type, r.key))
+                .collect();
+            keys.sort();
+            keys
+        }
+
+        fn free_port() -> u16 {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|l| l.local_addr())
+                .map(|a| a.port())
+                .unwrap()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let web_port = free_port();
+        let mut edge_port = free_port();
+        while edge_port == web_port {
+            edge_port = free_port();
+        }
+        init(&InitOptions {
+            data_dir: dir.path().to_path_buf(),
+            web_port: Some(web_port),
+            web_addresses: None,
+            edge_port: Some(edge_port),
+            lanca_zones: None,
+        })
+        .unwrap();
+        let (state, stop) = start_core(dir.path()).await;
+
+        let feed_doc = serde_json::json!({
+            "id": "m-indep",
+            "name": "Independent Omissions",
+            "format": "plain",
+            "category": "security",
+            "modes": { "dns": { "mode": "aggregate" } }
+        });
+        state
+            .config
+            .apply(EntityKind::Feed, Op::Create(feed_doc), Actor::cli(), None)
+            .await
+            .unwrap();
+        state.feeds.reload(&state).await;
+
+        // Save 3 aggregate versions: A, B, and head C.
+        let src_a = b"indep-a.example\n";
+        let src_b = b"indep-b.example\n";
+        let src_c = b"indep-c.example\n";
+        let b3_a = picket_api::ids::object_id(src_a);
+        let b3_b = picket_api::ids::object_id(src_b);
+        let b3_c = picket_api::ids::object_id(src_c);
+
+        let r1 = save(
+            &state,
+            "m-indep",
+            None,
+            axum::body::Body::from(src_a.to_vec()),
+            None,
+            Actor::cli(),
+        )
+        .await
+        .unwrap();
+        wait_until("run 1", || async {
+            run_count(&state, "m-indep").await == 1 && !state.feeds.is_busy("m-indep")
+        })
+        .await;
+        let r2 = save(
+            &state,
+            "m-indep",
+            Some(r1.version),
+            axum::body::Body::from(src_b.to_vec()),
+            None,
+            Actor::cli(),
+        )
+        .await
+        .unwrap();
+        wait_until("run 2", || async {
+            run_count(&state, "m-indep").await == 2 && !state.feeds.is_busy("m-indep")
+        })
+        .await;
+        let r3 = save(
+            &state,
+            "m-indep",
+            Some(r2.version),
+            axum::body::Body::from(src_c.to_vec()),
+            None,
+            Actor::cli(),
+        )
+        .await
+        .unwrap();
+        wait_until("run 3", || async {
+            run_count(&state, "m-indep").await == 3 && !state.feeds.is_busy("m-indep")
+        })
+        .await;
+
+        let gz_a = blobs::gz_path(dir.path(), &b3_a).unwrap();
+        let gz_b = blobs::gz_path(dir.path(), &b3_b).unwrap();
+        let gz_c = blobs::gz_path(dir.path(), &b3_c).unwrap();
+        let prefix_a = gz_a.parent().unwrap().to_path_buf();
+        let prefix_b = gz_b.parent().unwrap().to_path_buf();
+        assert_ne!(
+            prefix_a, prefix_b,
+            "test digests A and B must have distinct blob prefix dirs"
+        );
+        let bytes_a = std::fs::read(&gz_a).unwrap();
+        let bytes_b = std::fs::read(&gz_b).unwrap();
+
+        // Hide both A and B and rebuild damaged store so omitted_replays == {A, B}.
+        std::fs::remove_file(&gz_a).unwrap();
+        std::fs::remove_file(&gz_b).unwrap();
+        let view = testkit::view(&state, "m-indep").unwrap();
+        for seg in &view.segs {
+            let _ = std::fs::remove_file(seg.path());
+        }
+        assert!(state.entries.registry().mark_damaged(view.dir, "omit A and B"));
+        wait_until("partial rebuild omits A and B", || async {
+            run_count(&state, "m-indep").await == 4
+                && !state.entries.registry().live_is_damaged("m-indep")
+                && !state.feeds.is_busy("m-indep")
+        })
+        .await;
+        assert_eq!(
+            omitted_of(&state, "m-indep").await,
+            [b3_a.clone(), b3_b.clone()].into()
+        );
+        assert_eq!(open_keys(&state, "m-indep"), vec!["dns:example.indep-c"]);
+
+        // Subtest 1 (Finding #5): restore both A and B on disk, record a pending local repair for A
+        // and inject EIO on A's prefix directory. `retry_omitted_replay_one` must re-arm retry for A,
+        // keep A pending/omitted, AND still probe & recover independent readable omission B!
+        std::fs::write(&gz_a, &bytes_a).unwrap();
+        std::fs::write(&gz_b, &bytes_b).unwrap();
+        let sgen = state
+            .db
+            .read(|c| Ok::<_, anyhow::Error>(crate::feeds::store::source_gen(c, "m-indep")?))
+            .await
+            .unwrap();
+        let repairs = state.feeds.repair_tracker();
+        repairs.note_pending_blob_repair("m-indep", sgen, &b3_a);
+        let runs_before_indep = run_count(&state, "m-indep").await;
+        {
+            let _fail_a = fsync_hook::ScopedFail::new(prefix_a.clone());
+            blobs::forget_durable(dir.path());
+            super::super::retry_omitted_replay_one(state.clone(), "m-indep".into()).await;
+            wait_until("independent omission B recovers while A fails fsync", || async {
+                run_count(&state, "m-indep").await > runs_before_indep
+                    && !state.entries.registry().live_is_damaged("m-indep")
+                    && !state.feeds.is_busy("m-indep")
+            })
+            .await;
+        }
+        assert_eq!(
+            open_keys(&state, "m-indep"),
+            vec!["dns:example.indep-b", "dns:example.indep-c"]
+        );
+        assert_eq!(
+            omitted_of(&state, "m-indep").await,
+            [b3_a.clone()].into(),
+            "B must be cleared from omitted_replays while undurable A stays omitted"
+        );
+        assert!(
+            repairs.has_pending_for_gen_digest("m-indep", sgen, &b3_a),
+            "failed local repair obligation for A must stay armed"
+        );
+
+        // Subtest 2 (Finding #3): an earlier non-repairing handoff (`repaired_blob = false`) on C
+        // waking an older omission (A) must NOT clear a later pending repair obligation on C.
+        repairs.note_pending_blob_repair("m-indep", sgen, &b3_c);
+        handoff_identical_manual_repair(&state, "m-indep", &b3_c, &r3.version, sgen, false).await;
+        assert!(
+            repairs.has_pending_for_gen_digest("m-indep", sgen, &b3_c),
+            "non-repairing handoff must not clear a pending repair obligation on C"
+        );
+
+        // Wait for the wake from subtest 2 to settle, then prepare Subtest 3 (Architecture #8):
+        // remove `blobs` rows for A (omitted) and C (head) and verify restart reconciles durability
+        // + restores missing `blobs` metadata BEFORE authorizing replay / clearing omissions.
+        wait_until("subtest 2 rebuild settles", || async {
+            !state.entries.registry().live_is_damaged("m-indep") && !state.feeds.is_busy("m-indep")
+        })
+        .await;
+        // Re-create an active omission on A while leaving A's valid replacement bytes on disk
+        // WITHOUT a `blobs` row (simulating a repair that wrote bytes then failed before SQLite commit).
+        std::fs::remove_file(&gz_a).unwrap();
+        let view2 = testkit::view(&state, "m-indep").unwrap();
+        for seg in &view2.segs {
+            let _ = std::fs::remove_file(seg.path());
+        }
+        let runs_before_omit_a = run_count(&state, "m-indep").await;
+        assert!(
+            state
+                .entries
+                .registry()
+                .mark_damaged(view2.dir, "omit A before restart")
+        );
+        wait_until("rebuild omits A again", || async {
+            run_count(&state, "m-indep").await > runs_before_omit_a
+                && !state.entries.registry().live_is_damaged("m-indep")
+                && !state.feeds.is_busy("m-indep")
+        })
+        .await;
+        assert_eq!(omitted_of(&state, "m-indep").await, [b3_a.clone()].into());
+        // Put A's replacement bytes back on disk but delete A's `blobs` row (uncommitted SQLite).
+        std::fs::write(&gz_a, &bytes_a).unwrap();
+        state
+            .db
+            .write({
+                let b3_a = b3_a.clone();
+                move |c| {
+                    c.execute("DELETE FROM blobs WHERE blake3 = ?1", [&b3_a])?;
+                    Ok::<_, anyhow::Error>(())
+                }
+            })
+            .await
+            .unwrap();
+        let runs_before_restart2 = run_count(&state, "m-indep").await;
+        stop.cancel();
+        drop(state);
+
+        // Restart #1 with EIO on A's prefix dir: startup must NOT authorize replay or clear omission A.
+        let (state2, stop2) = {
+            let _fail_a = fsync_hook::ScopedFail::new(prefix_a.clone());
+            let (s2, st2) = start_core(dir.path()).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            assert_eq!(
+                run_count(&s2, "m-indep").await,
+                runs_before_restart2,
+                "startup must not authorize replay while durability sync for omitted blob A fails"
+            );
+            assert_eq!(omitted_of(&s2, "m-indep").await, [b3_a.clone()].into());
+            let has_row_a: bool = s2
+                .db
+                .read({
+                    let b3_a = b3_a.clone();
+                    move |c| Ok::<_, anyhow::Error>(blobs::info(c, &b3_a)?.is_some())
+                })
+                .await
+                .unwrap();
+            assert!(!has_row_a);
+            (s2, st2)
+        };
+        stop2.cancel();
+        drop(state2);
+
+        // Restart #2 with EIO cleared: startup reconciles durability AND restores A's `blobs` row
+        // before waking replay, clearing omission A and restoring all 3 rules.
+        let (state3, stop3) = start_core(dir.path()).await;
+        wait_until("restart #2 reconciles metadata and restores A", || async {
+            run_count(&state3, "m-indep").await > runs_before_restart2
+                && omitted_of(&state3, "m-indep").await.is_empty()
+                && !state3.entries.registry().live_is_damaged("m-indep")
+                && !state3.feeds.is_busy("m-indep")
+        })
+        .await;
+        let row_a = state3
+            .db
+            .read({
+                let b3_a = b3_a.clone();
+                move |c| Ok::<_, anyhow::Error>(blobs::info(c, &b3_a)?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            row_a.map(|(k, sz, _)| (k, sz)),
+            Some((blobs::kind::MANUAL_FILE.to_string(), src_a.len() as u64)),
+            "startup omitted-replay recovery must restore missing blobs registration before replay"
+        );
+        assert_eq!(
+            open_keys(&state3, "m-indep"),
+            vec![
+                "dns:example.indep-a",
+                "dns:example.indep-b",
+                "dns:example.indep-c"
+            ]
+        );
+
+        // Also test damaged-store direct rebuild across restart when head blob C lost its `blobs` row:
+        // RebuildJob must sync durability and atomically restore C's `blobs` row inside publish_rebuild.
+        assert!(gz_c.exists());
+        let view3 = testkit::view(&state3, "m-indep").unwrap();
+        state3
+            .db
+            .write({
+                let b3_c = b3_c.clone();
+                let dir_id = view3.dir;
+                move |c| {
+                    c.execute("DELETE FROM blobs WHERE blake3 = ?1", [&b3_c])?;
+                    c.execute(
+                        "UPDATE feed_store SET damaged = 'restart missing row' WHERE dir = ?1",
+                        [dir_id],
+                    )?;
+                    Ok::<_, anyhow::Error>(())
+                }
+            })
+            .await
+            .unwrap();
+        let runs_before_restart3 = run_count(&state3, "m-indep").await;
+        stop3.cancel();
+        drop(state3);
+
+        let (state4, stop4) = start_core(dir.path()).await;
+        wait_until(
+            "restart #3 rebuilds damaged store and restores C blobs row",
+            || async {
+                run_count(&state4, "m-indep").await > runs_before_restart3
+                    && !state4.entries.registry().live_is_damaged("m-indep")
+                    && !state4.feeds.is_busy("m-indep")
+            },
+        )
+        .await;
+        let info_c = file_info(&state4, "m-indep").await.unwrap().unwrap();
+        assert!(
+            info_c.blob_registered,
+            "RebuildJob must atomically restore missing blobs registration on damaged-store restart"
+        );
+        assert_eq!(info_c.size, src_c.len() as u64);
+
+        stop4.cancel();
+        drop(state4);
     }
 }

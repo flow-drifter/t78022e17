@@ -3792,6 +3792,9 @@ pub async fn resume_imports_now(state: &SharedState) {
 /// metadata row is absent (preserves replayability after `max_download_mib` is lowered while still
 /// bounding corrupt-stream work).
 pub(super) const HISTORICAL_REPLAY_FALLBACK_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum supported historical download cap (`feeds.max_download_mib` max is 4096 MiB in
+/// `settings.rs`), bounding historical blob verification and merge budgets.
+pub(super) const HISTORICAL_MAX_BLOB_BYTES: u64 = 4096 * 1024 * 1024;
 const OMITTED_REPLAY_RETRY: jiff::SignedDuration = jiff::SignedDuration::from_secs(60);
 
 enum OmittedWakeOutcome {
@@ -3828,19 +3831,33 @@ async fn mark_active_omitted_replay(
         .await
 }
 
+/// Reads a blob's recorded decoded byte size from `blobs.size`, treating a missing row or a
+/// negative/non-integer value as `None` (so callers fall back to bounded verification caps
+/// instead of failing with `IntegralValueOutOfRange`) while propagating unrelated SQLite errors.
+pub(super) fn read_recorded_blob_size(c: &rusqlite::Connection, b3: &str) -> rusqlite::Result<Option<u64>> {
+    use rusqlite::OptionalExtension;
+    let mut st = c.prepare_cached("SELECT size FROM blobs WHERE blake3 = ?1")?;
+    match st
+        .query_row([b3], |r| r.get::<_, rusqlite::types::Value>(0))
+        .optional()?
+    {
+        Some(rusqlite::types::Value::Integer(n)) => Ok(u64::try_from(n).ok()),
+        Some(_) | None => Ok(None),
+    }
+}
+
 fn load_omitted_blob_caps(
     c: &rusqlite::Connection,
     digests: Vec<String>,
     current_cap: u64,
     fallback_cap: u64,
 ) -> anyhow::Result<(Vec<(String, u64)>, Option<anyhow::Error>)> {
-    use rusqlite::OptionalExtension;
-    let mut st = c.prepare_cached("SELECT size FROM blobs WHERE blake3 = ?1")?;
+    let ceiling = HISTORICAL_MAX_BLOB_BYTES.max(fallback_cap);
     let mut out = Vec::with_capacity(digests.len());
     let mut first_err: Option<anyhow::Error> = None;
     for b3 in digests {
-        match st.query_row([&b3], |r| r.get::<_, u64>(0)).optional() {
-            Ok(Some(size)) => out.push((b3, size.max(current_cap))),
+        match read_recorded_blob_size(c, &b3) {
+            Ok(Some(size)) => out.push((b3, size.min(ceiling).max(current_cap))),
             Ok(None) => out.push((b3, fallback_cap)),
             Err(e) => {
                 first_err.get_or_insert_with(|| e.into());
@@ -3915,16 +3932,58 @@ pub(crate) async fn any_omitted_blob_readable(
     .map_err(|e| anyhow::anyhow!("verifying omitted replay blobs stopped: {e}"))?
 }
 
+/// Verifies, syncs durability, and reconciles `blobs` registration metadata for an omitted replay
+/// digest before authorizing a rebuild. Skips digests in `blocked` or currently tracked as
+/// unresolved local repairs so one failing repair never authorizes itself or blocks independent
+/// readable omissions.
+async fn probe_and_reconcile_omitted_replay(
+    state: &SharedState,
+    feed: &str,
+    omitted: &std::collections::BTreeSet<String>,
+    blocked: &std::collections::BTreeSet<String>,
+) -> anyhow::Result<Option<String>> {
+    let repairs = state.feeds.repair_tracker();
+    let mut first_err: Option<anyhow::Error> = None;
+    for b3 in omitted {
+        if blocked.contains(b3) || repairs.tracked_gen(feed, b3).is_some() {
+            continue;
+        }
+        match check::reconcile_retained_blob_for_replay(state, feed, b3).await {
+            Ok(check::LocalReconcileOutcome::Ready) => return Ok(Some(b3.clone())),
+            Ok(
+                check::LocalReconcileOutcome::Unavailable
+                | check::LocalReconcileOutcome::Unretained
+                | check::LocalReconcileOutcome::Stale,
+            ) => {}
+            Ok(check::LocalReconcileOutcome::Inconclusive) => {
+                first_err.get_or_insert_with(|| {
+                    anyhow::anyhow!("omitted replay blob {b3} exceeded verification cap")
+                });
+            }
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(None),
+    }
+}
+
 async fn retry_omitted_replay_one(state: SharedState, feed: String) {
     // Finish any pending local durability/metadata repair (e.g. after a partial identical-save
-    // publication whose fsync or SQLite commit failed) before probing and waking omitted replays.
-    if let Some((sgen, _)) = state.feeds.repair_tracker().tracked_for_feed(&feed)
-        && !check::retry_local_pending_repairs(&state, &feed, sgen).await
-    {
-        state
-            .feeds
-            .retry_omitted_replay(&feed, state.clock.now() + OMITTED_REPLAY_RETRY);
-        return;
+    // publication whose fsync or SQLite commit failed). If one digest fails, re-arm retry for it
+    // while still probing independent readable omissions so unrelated digests can recover.
+    let mut blocked = std::collections::BTreeSet::new();
+    if let Some((sgen, _)) = state.feeds.repair_tracker().tracked_for_feed(&feed) {
+        let local = check::retry_local_pending_repairs(&state, &feed, sgen).await;
+        if local.retry_needed {
+            state
+                .feeds
+                .retry_omitted_replay(&feed, state.clock.now() + OMITTED_REPLAY_RETRY);
+        }
+        blocked = local.blocked_digests;
     }
     let f = feed.clone();
     let omitted = match state
@@ -3944,7 +4003,7 @@ async fn retry_omitted_replay_one(state: SharedState, feed: String) {
     if omitted.is_empty() {
         return;
     }
-    match any_omitted_blob_readable(&state, &omitted, None).await {
+    match probe_and_reconcile_omitted_replay(&state, &feed, &omitted, &blocked).await {
         Ok(Some(verified)) => {
             let _ = state
                 .feeds
@@ -3956,7 +4015,7 @@ async fn retry_omitted_replay_one(state: SharedState, feed: String) {
             tracing::warn!(
                 feed = %feed,
                 error = %format!("{e:#}"),
-                "cannot verify omitted replay blobs during retry; scheduling another attempt"
+                "cannot verify or reconcile omitted replay blobs during retry; scheduling another attempt"
             );
             state
                 .feeds
@@ -3967,6 +4026,8 @@ async fn retry_omitted_replay_one(state: SharedState, feed: String) {
 
 /// Startup recovery for feeds whose previous rebuild omitted retained source blobs that have
 /// since become readable on disk (for example after a crash between blob repair and rebuild).
+/// Reconciles directory durability and `blobs` metadata before authorizing replay so restart
+/// cannot clear an omission over an unregistered or unsynced replacement.
 async fn resume_omitted_replays(state: &SharedState) {
     let store::ActiveOmittedReplaysScan {
         feeds,
@@ -3993,8 +4054,9 @@ async fn resume_omitted_replays(state: &SharedState) {
             .feeds
             .retry_omitted_replay(&feed, state.clock.now() + OMITTED_REPLAY_RETRY);
     }
+    let no_blocked = std::collections::BTreeSet::new();
     for (feed, omitted) in feeds {
-        match any_omitted_blob_readable(state, &omitted, None).await {
+        match probe_and_reconcile_omitted_replay(state, &feed, &omitted, &no_blocked).await {
             Ok(Some(verified)) => {
                 let _ = state
                     .feeds
@@ -4006,7 +4068,7 @@ async fn resume_omitted_replays(state: &SharedState) {
                 tracing::warn!(
                     feed = %feed,
                     error = %format!("{e:#}"),
-                    "cannot verify omitted replay blobs on startup; scheduling retry"
+                    "cannot verify or reconcile omitted replay blobs on startup; scheduling retry"
                 );
                 state
                     .feeds
@@ -4679,5 +4741,62 @@ mod lifecycle_tests {
             "recreated provider must not reuse a pre-removal retry generation"
         );
         assert!(f.schedule_gen(P) > pre_remove_gen);
+    }
+
+    #[test]
+    fn load_omitted_blob_caps_falls_back_on_negative_size_and_clamps_large_size() {
+        let d = tempfile::tempdir().unwrap();
+        let opts = crate::db::DbOptions::core(d.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let c = crate::db::open_connection(&opts, 1024).unwrap();
+        let ts = "2026-11-24T12:00:00.000000Z";
+        let neg_b3 = picket_api::ids::object_id(b"neg-size");
+        let valid_large_b3 = picket_api::ids::object_id(b"valid-large");
+        let huge_b3 = picket_api::ids::object_id(b"huge-corrupt");
+        let missing_b3 = picket_api::ids::object_id(b"missing-row");
+        let three_hundred_mib: i64 = 300 * 1024 * 1024;
+        c.execute(
+            "INSERT INTO blobs(blake3, kind, size, created_at, refcount) VALUES (?1, 'download', -42, ?2, 1)",
+            rusqlite::params![neg_b3, ts],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO blobs(blake3, kind, size, created_at, refcount) VALUES (?1, 'download', ?2, ?3, 1)",
+            rusqlite::params![valid_large_b3, three_hundred_mib, ts],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO blobs(blake3, kind, size, created_at, refcount) VALUES (?1, 'download', ?2, ?3, 1)",
+            rusqlite::params![huge_b3, i64::MAX, ts],
+        )
+        .unwrap();
+
+        let current_cap = 1024 * 1024;
+        let fallback_cap = HISTORICAL_REPLAY_FALLBACK_BYTES;
+        let (caps, err) = load_omitted_blob_caps(
+            &c,
+            vec![
+                neg_b3.clone(),
+                valid_large_b3.clone(),
+                huge_b3.clone(),
+                missing_b3.clone(),
+            ],
+            current_cap,
+            fallback_cap,
+        )
+        .unwrap();
+        assert!(
+            err.is_none(),
+            "negative blobs.size must not produce an error: {err:?}"
+        );
+        assert_eq!(
+            caps,
+            vec![
+                (neg_b3, fallback_cap),
+                (valid_large_b3, three_hundred_mib as u64),
+                (huge_b3, HISTORICAL_MAX_BLOB_BYTES),
+                (missing_b3, fallback_cap),
+            ]
+        );
     }
 }

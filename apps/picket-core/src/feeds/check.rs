@@ -1488,7 +1488,7 @@ fn change_times_of(b: &FeedBefore, c: &ChangedFile, now: Timestamp) -> Vec<Chang
 /// wrong-sized `blobs` row for a live retained run without reviving a truly unreferenced blob.
 /// Returns the blob kind (`MANUAL_FILE` or `DOWNLOAD`) when `b3` is still referenced by a live
 /// feed (including `manual_files` for manual feeds and `feed_runs` for any live feed).
-fn live_retained_blob_kind(
+pub(super) fn live_retained_blob_kind(
     c: &rusqlite::Connection,
     feed: &str,
     b3: &str,
@@ -1842,32 +1842,112 @@ async fn repair_retained_blob_with_kind(
     )
 }
 
+/// Outcome of retrying local durability/metadata repairs for one feed's pending digests.
+pub(super) struct LocalRepairSummary {
+    /// True when at least one digest failed (I/O, fsync, SQLite error, or inconclusive cap check)
+    /// and should be retried later.
+    pub retry_needed: bool,
+    /// Digests that did NOT complete local durability/metadata reconciliation and must not be
+    /// treated as ready to replay in this pass.
+    pub blocked_digests: std::collections::BTreeSet<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LocalReconcileOutcome {
+    Ready,
+    Unretained,
+    Stale,
+    Unavailable,
+    Inconclusive,
+}
+
 /// Retries directory durability and missing/wrong-size `blobs` metadata repair from verified
-/// local bytes for any pending repair digests on `(feed, sgen)`, returning `true` if every
-/// attempted local retry succeeded without error.
-pub(super) async fn retry_local_pending_repairs(state: &SharedState, feed: &str, sgen: Option<i64>) -> bool {
+/// local bytes for any pending repair digests on `(feed, sgen)`.
+pub(super) async fn retry_local_pending_repairs(
+    state: &SharedState,
+    feed: &str,
+    sgen: Option<i64>,
+) -> LocalRepairSummary {
+    let mut summary = LocalRepairSummary {
+        retry_needed: false,
+        blocked_digests: std::collections::BTreeSet::new(),
+    };
     let repairs = state.feeds.repair_tracker();
     let Some((tracked_sgen, digests)) = repairs.tracked_for_feed(feed) else {
-        return true;
+        return summary;
     };
     if tracked_sgen != sgen {
-        return true;
+        return summary;
     }
     let cap = u64::from(state.settings().feeds.max_download_mib) * 1024 * 1024;
     let fallback_cap = super::HISTORICAL_REPLAY_FALLBACK_BYTES.max(cap);
-    let mut all_ok = true;
     for b3 in digests {
-        if let Err(e) = retry_one_local_pending_repair(state, &repairs, feed, sgen, &b3, fallback_cap).await {
-            all_ok = false;
-            tracing::warn!(
-                feed = %feed,
-                blob = %b3,
-                error = %format!("{e:#}"),
-                "local durability/metadata retry for pending blob repair failed"
-            );
+        match reconcile_local_blob_core(state, &repairs, feed, sgen, &b3, fallback_cap, true).await {
+            Ok(
+                LocalReconcileOutcome::Ready
+                | LocalReconcileOutcome::Unretained
+                | LocalReconcileOutcome::Stale,
+            ) => {}
+            Ok(LocalReconcileOutcome::Unavailable) => {
+                summary.blocked_digests.insert(b3);
+            }
+            Ok(LocalReconcileOutcome::Inconclusive) => {
+                summary.retry_needed = true;
+                summary.blocked_digests.insert(b3.clone());
+                tracing::warn!(
+                    feed = %feed,
+                    blob = %b3,
+                    "local durability/metadata retry for pending blob repair exceeded verification cap"
+                );
+            }
+            Err(e) => {
+                summary.retry_needed = true;
+                summary.blocked_digests.insert(b3.clone());
+                tracing::warn!(
+                    feed = %feed,
+                    blob = %b3,
+                    error = %format!("{e:#}"),
+                    "local durability/metadata retry for pending blob repair failed"
+                );
+            }
         }
     }
-    all_ok
+    summary
+}
+
+/// Verifies `b3`, reconciles any corrupt counterpart, syncs directory durability, and restores
+/// missing or mismatched `blobs` metadata before authorizing an omitted-replay rebuild.
+pub(super) async fn reconcile_retained_blob_for_replay(
+    state: &SharedState,
+    feed: &str,
+    b3: &str,
+) -> Result<LocalReconcileOutcome> {
+    let f = feed.to_string();
+    let sgen = state
+        .db
+        .read(move |c| Ok::<_, anyhow::Error>(store::source_gen(c, &f)?))
+        .await?;
+    let cap = u64::from(state.settings().feeds.max_download_mib) * 1024 * 1024;
+    let fallback_cap = super::HISTORICAL_REPLAY_FALLBACK_BYTES.max(cap);
+    let repairs = state.feeds.repair_tracker();
+    reconcile_local_blob_core(state, &repairs, feed, sgen, b3, fallback_cap, false).await
+}
+
+fn discharge_local_repair_wake(
+    state: &SharedState,
+    repairs: &super::RepairTracker,
+    feed: &str,
+    sgen: Option<i64>,
+    b3: &str,
+    is_manual: bool,
+) {
+    repairs.clear_pending_metadata_repair(feed, sgen, b3);
+    if repairs.has_pending_blob_repair_for_gen(feed, sgen, b3) {
+        state
+            .feeds
+            .wake_after_blob_repair(state, feed, is_manual, Some(b3));
+        let _ = repairs.take_pending_blob_repair(feed, sgen, b3);
+    }
 }
 
 async fn finish_partial_local_repair(
@@ -1877,20 +1957,21 @@ async fn finish_partial_local_repair(
     sgen: Option<i64>,
     b3: &str,
     plan: crate::blobs::TextPlan,
-    fallback_cap: u64,
-) -> Result<bool> {
+    verify_cap: u64,
+    wake_on_ready: bool,
+) -> Result<Option<LocalReconcileOutcome>> {
     let dir = state.data_dir.clone();
     let staging = state.data_dir.join("staging");
     let f = feed.to_string();
     let b3_s = b3.to_string();
     let staged = tokio::task::spawn_blocking(move || {
         crate::util::ensure_dir(&staging)?;
-        crate::blobs::stage_verified_from_surviving(&dir, &staging, &f, &b3_s, &plan, fallback_cap)
+        crate::blobs::stage_verified_from_surviving(&dir, &staging, &f, &b3_s, &plan, verify_cap)
     })
     .await
     .context("staging surviving verified blob representation stopped")??;
     let Some(file) = staged else {
-        return Ok(false);
+        return Ok(None);
     };
     let outcome = repair_retained_blob_with_kind(
         &state.db,
@@ -1903,114 +1984,186 @@ async fn finish_partial_local_repair(
         |_| {},
     )
     .await?;
-    if outcome != RepairOutcome::Skipped {
-        let is_manual = state.feeds.def(feed).is_some_and(|d| d.is_manual());
-        repairs.clear_pending_metadata_repair(feed, sgen, b3);
-        if repairs.has_pending_blob_repair_for_gen(feed, sgen, b3) {
-            state
-                .feeds
-                .wake_after_blob_repair(state, feed, is_manual, Some(b3));
-            let _ = repairs.take_pending_blob_repair(feed, sgen, b3);
-        }
+    if outcome == RepairOutcome::Skipped {
+        return Ok(Some(LocalReconcileOutcome::Unretained));
     }
-    Ok(true)
+    if wake_on_ready {
+        let is_manual = state.feeds.def(feed).is_some_and(|d| d.is_manual());
+        discharge_local_repair_wake(state, repairs, feed, sgen, b3, is_manual);
+    }
+    Ok(Some(LocalReconcileOutcome::Ready))
 }
 
-async fn retry_one_local_pending_repair(
+enum LocalCommitStatus {
+    Stale,
+    Unretained,
+    Changed,
+    Ready { is_manual: bool },
+}
+
+async fn commit_local_repair_metadata(
+    state: &SharedState,
+    feed: &str,
+    sgen: Option<i64>,
+    b3: &str,
+    plan: crate::blobs::TextPlan,
+    size: u64,
+) -> Result<LocalCommitStatus> {
+    let f_r = feed.to_string();
+    let b3_r = b3.to_string();
+    let dir_r = state.data_dir.clone();
+    // Fast read path when metadata is already registered with the verified size.
+    let fast = state
+        .db
+        .read(move |conn| {
+            if !store::source_current(conn, &f_r, sgen)? {
+                return Ok::<_, anyhow::Error>(Some(LocalCommitStatus::Stale));
+            }
+            let Some(blob_kind) = live_retained_blob_kind(conn, &f_r, &b3_r)? else {
+                return Ok(Some(LocalCommitStatus::Unretained));
+            };
+            if !crate::blobs::text_plan_unchanged(&dir_r, &b3_r, &plan)? {
+                return Ok(Some(LocalCommitStatus::Changed));
+            }
+            if crate::blobs::registered_size_matches(conn, &b3_r, size)? == Some(true) {
+                return Ok(Some(LocalCommitStatus::Ready {
+                    is_manual: blob_kind == crate::blobs::kind::MANUAL_FILE,
+                }));
+            }
+            Ok(None)
+        })
+        .await?;
+    if let Some(done) = fast {
+        return Ok(done);
+    }
+    let f = feed.to_string();
+    let b3_w = b3.to_string();
+    let dir_w = state.data_dir.clone();
+    state
+        .db
+        .write(move |conn| {
+            let tx = conn.transaction()?;
+            if !store::source_current(&tx, &f, sgen)? {
+                return Ok::<_, anyhow::Error>(LocalCommitStatus::Stale);
+            }
+            let Some(blob_kind) = live_retained_blob_kind(&tx, &f, &b3_w)? else {
+                return Ok(LocalCommitStatus::Unretained);
+            };
+            if !crate::blobs::text_plan_unchanged(&dir_w, &b3_w, &plan)? {
+                return Ok(LocalCommitStatus::Changed);
+            }
+            match crate::blobs::registered_size_matches(&tx, &b3_w, size)? {
+                None => crate::blobs::register(&tx, &b3_w, blob_kind, size)?,
+                Some(false) => {
+                    tx.execute(
+                        "UPDATE blobs SET size = ?2 WHERE blake3 = ?1 AND size <> ?2",
+                        rusqlite::params![b3_w, size],
+                    )?;
+                }
+                Some(true) => {}
+            }
+            tx.commit()?;
+            Ok(LocalCommitStatus::Ready {
+                is_manual: blob_kind == crate::blobs::kind::MANUAL_FILE,
+            })
+        })
+        .await
+}
+
+async fn local_repair_verify_cap(state: &SharedState, b3: &str, fallback_cap: u64) -> Result<u64> {
+    let b3_q = b3.to_string();
+    let recorded = state
+        .db
+        .read(move |c| Ok::<_, anyhow::Error>(super::read_recorded_blob_size(c, &b3_q)?))
+        .await?;
+    let ceiling = super::HISTORICAL_MAX_BLOB_BYTES.max(fallback_cap);
+    Ok(recorded.map_or(fallback_cap, |sz| sz.min(ceiling).max(fallback_cap)))
+}
+
+async fn reconcile_local_blob_attempt(
+    state: &SharedState,
+    repairs: &super::RepairTracker,
+    feed: &str,
+    sgen: Option<i64>,
+    b3: &str,
+    verify_cap: u64,
+    wake_on_ready: bool,
+) -> Result<Option<LocalReconcileOutcome>> {
+    let dir = state.data_dir.clone();
+    let b3_i = b3.to_string();
+    let plan =
+        tokio::task::spawn_blocking(move || crate::blobs::inspect_text_plan(&dir, &b3_i, Some(verify_cap)))
+            .await
+            .context("inspecting pending repair blob stopped")??;
+    let Some(size) = plan.verified_size else {
+        return Ok(Some(if plan.is_over_limit() {
+            LocalReconcileOutcome::Inconclusive
+        } else {
+            LocalReconcileOutcome::Unavailable
+        }));
+    };
+    if plan.needs_write() {
+        return finish_partial_local_repair(
+            state,
+            repairs,
+            feed,
+            sgen,
+            b3,
+            plan,
+            verify_cap.max(size),
+            wake_on_ready,
+        )
+        .await;
+    }
+    let dir = state.data_dir.clone();
+    let b3_d = b3.to_string();
+    match tokio::task::spawn_blocking(move || crate::blobs::ensure_durable_unchanged(&dir, &b3_d, plan))
+        .await
+        .context("syncing pending repair blob stopped")?
+    {
+        Ok(()) => {}
+        Err(crate::blobs::AdoptError::Changed) => return Ok(None),
+        Err(crate::blobs::AdoptError::Other(e)) => return Err(e),
+    }
+    match commit_local_repair_metadata(state, feed, sgen, b3, plan, size).await? {
+        LocalCommitStatus::Stale => Ok(Some(LocalReconcileOutcome::Stale)),
+        LocalCommitStatus::Unretained => {
+            if wake_on_ready {
+                repairs.prune_blob_repair(feed, sgen, b3);
+            }
+            Ok(Some(LocalReconcileOutcome::Unretained))
+        }
+        LocalCommitStatus::Changed => Ok(None),
+        LocalCommitStatus::Ready { is_manual } => {
+            if wake_on_ready {
+                discharge_local_repair_wake(state, repairs, feed, sgen, b3, is_manual);
+            }
+            Ok(Some(LocalReconcileOutcome::Ready))
+        }
+    }
+}
+
+async fn reconcile_local_blob_core(
     state: &SharedState,
     repairs: &super::RepairTracker,
     feed: &str,
     sgen: Option<i64>,
     b3: &str,
     fallback_cap: u64,
-) -> Result<()> {
-    enum LocalStatus {
-        Stale,
-        Unretained,
-        Changed,
-        Ready { is_manual: bool },
-    }
+    wake_on_ready: bool,
+) -> Result<LocalReconcileOutcome> {
+    let verify_cap = local_repair_verify_cap(state, b3, fallback_cap).await?;
     for _ in 0..crate::blobs::MAX_ADOPT_RETRIES {
-        let dir = state.data_dir.clone();
-        let b3_i = b3.to_string();
-        let plan = tokio::task::spawn_blocking(move || {
-            crate::blobs::inspect_text_plan(&dir, &b3_i, Some(fallback_cap))
-        })
-        .await
-        .context("inspecting pending repair blob stopped")??;
-        let Some(size) = plan.verified_size else {
-            return Ok(());
-        };
-        if plan.needs_write() {
-            if finish_partial_local_repair(state, repairs, feed, sgen, b3, plan, fallback_cap.max(size))
-                .await?
-            {
-                return Ok(());
-            }
-            continue;
-        }
-        let dir = state.data_dir.clone();
-        let b3_d = b3.to_string();
-        match tokio::task::spawn_blocking(move || crate::blobs::ensure_durable_unchanged(&dir, &b3_d, plan))
-            .await
-            .context("syncing pending repair blob stopped")?
+        if let Some(outcome) =
+            reconcile_local_blob_attempt(state, repairs, feed, sgen, b3, verify_cap, wake_on_ready).await?
         {
-            Ok(()) => {}
-            Err(crate::blobs::AdoptError::Changed) => continue,
-            Err(crate::blobs::AdoptError::Other(e)) => return Err(e),
-        }
-        let f = feed.to_string();
-        let b3_w = b3.to_string();
-        let dir_w = state.data_dir.clone();
-        let status = state
-            .db
-            .write(move |conn| {
-                let tx = conn.transaction()?;
-                if !store::source_current(&tx, &f, sgen)? {
-                    return Ok::<_, anyhow::Error>(LocalStatus::Stale);
-                }
-                let Some(blob_kind) = live_retained_blob_kind(&tx, &f, &b3_w)? else {
-                    return Ok(LocalStatus::Unretained);
-                };
-                if !crate::blobs::text_plan_unchanged(&dir_w, &b3_w, &plan)? {
-                    return Ok(LocalStatus::Changed);
-                }
-                match crate::blobs::registered_size_matches(&tx, &b3_w, size)? {
-                    None => crate::blobs::register(&tx, &b3_w, blob_kind, size)?,
-                    Some(false) => {
-                        tx.execute(
-                            "UPDATE blobs SET size = ?2 WHERE blake3 = ?1 AND size <> ?2",
-                            rusqlite::params![b3_w, size],
-                        )?;
-                    }
-                    Some(true) => {}
-                }
-                tx.commit()?;
-                Ok(LocalStatus::Ready {
-                    is_manual: blob_kind == crate::blobs::kind::MANUAL_FILE,
-                })
-            })
-            .await?;
-        match status {
-            LocalStatus::Stale => return Ok(()),
-            LocalStatus::Unretained => {
-                repairs.prune_blob_repair(feed, sgen, b3);
-                return Ok(());
-            }
-            LocalStatus::Changed => continue,
-            LocalStatus::Ready { is_manual } => {
-                repairs.clear_pending_metadata_repair(feed, sgen, b3);
-                if repairs.has_pending_blob_repair_for_gen(feed, sgen, b3) {
-                    state
-                        .feeds
-                        .wake_after_blob_repair(state, feed, is_manual, Some(b3));
-                    let _ = repairs.take_pending_blob_repair(feed, sgen, b3);
-                }
-                return Ok(());
-            }
+            return Ok(outcome);
         }
     }
-    Ok(())
+    anyhow::bail!(
+        "retained feed blob {b3} changed concurrently during local durability/metadata reconciliation after {} attempts",
+        crate::blobs::MAX_ADOPT_RETRIES
+    )
 }
 
 async fn recheck_unchanged_omitted_replays(fc: &FeedCtx<'_>) -> Result<()> {
@@ -2092,7 +2245,9 @@ async fn repair_retained_blob(fc: &FeedCtx<'_>, file: StagedFile) -> Result<bool
                         blob = %b3,
                         "restored an omitted retained replay source; scheduling rebuild"
                     );
-                    let _ = repairs.take_pending_blob_repair(fc.feed(), fc.source_gen, &b3);
+                    if repaired {
+                        let _ = repairs.take_pending_blob_repair(fc.feed(), fc.source_gen, &b3);
+                    }
                     woke_omitted = true;
                 }
             }
@@ -4192,5 +4347,146 @@ mod repair_tests {
         assert!(!repairs.has_pending_blob_repair("f2"));
         repairs.clear_pending_blob_repair("f1");
         assert_eq!(repairs.pending_blob_repair_count(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn local_pending_repair_uses_recorded_size_and_flags_over_limit_inconclusive() {
+        use super::{LocalReconcileOutcome, reconcile_local_blob_core};
+        use crate::blobs::{self, fsync_hook};
+        use crate::config::{Actor, EntityKind, store::Op};
+        use crate::instance::{InitOptions, init};
+        use crate::run::{StartOptions, start_with};
+        use std::path::PathBuf;
+        use tokio_util::sync::CancellationToken;
+
+        fn free_port() -> u16 {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|l| l.local_addr())
+                .map(|a| a.port())
+                .unwrap()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let web_port = free_port();
+        let mut edge_port = free_port();
+        while edge_port == web_port {
+            edge_port = free_port();
+        }
+        init(&InitOptions {
+            data_dir: dir.path().to_path_buf(),
+            web_port: Some(web_port),
+            web_addresses: None,
+            edge_port: Some(edge_port),
+            lanca_zones: None,
+        })
+        .unwrap();
+        let stop = CancellationToken::new();
+        let (state, _info) = start_with(
+            dir.path(),
+            stop.clone(),
+            StartOptions {
+                any_port: true,
+                clock_synced: Some(true),
+                disk_watch: false,
+                release_dir: PathBuf::from("/nonexistent/picket-core/edge"),
+                ..StartOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let feed_doc = serde_json::json!({
+            "id": "m-hist",
+            "name": "Historical Size",
+            "format": "plain",
+            "category": "security"
+        });
+        state
+            .config
+            .apply(EntityKind::Feed, Op::Create(feed_doc), Actor::cli(), None)
+            .await
+            .unwrap();
+        state.feeds.reload(&state).await;
+
+        let content = b"historical-line-one.example\nhistorical-line-two.example\nhistorical-line-three.example\nhistorical-line-four.example\n";
+        let b3 = picket_api::ids::object_id(content);
+        let save_res = super::super::manual::save(
+            &state,
+            "m-hist",
+            None,
+            axum::body::Body::from(content.to_vec()),
+            None,
+            Actor::cli(),
+        )
+        .await
+        .unwrap();
+        assert!(save_res.changed);
+        let sgen = state
+            .db
+            .read(|c| Ok::<_, anyhow::Error>(store::source_gen(c, "m-hist")?))
+            .await
+            .unwrap();
+        let repairs = state.feeds.repair_tracker();
+        repairs.note_pending_blob_repair("m-hist", sgen, &b3);
+
+        // Case A: without a blobs row and with a fallback cap smaller than the retained blob,
+        // verification is OverLimit (inconclusive) — must NOT report Ready or clear the repair.
+        state
+            .db
+            .write({
+                let b3 = b3.clone();
+                move |c| {
+                    c.execute("DELETE FROM blobs WHERE blake3 = ?1", [&b3])?;
+                    Ok::<_, anyhow::Error>(())
+                }
+            })
+            .await
+            .unwrap();
+        let tiny_fallback = 32u64;
+        let out_inconclusive =
+            reconcile_local_blob_core(&state, &repairs, "m-hist", sgen, &b3, tiny_fallback, true)
+                .await
+                .unwrap();
+        assert_eq!(out_inconclusive, LocalReconcileOutcome::Inconclusive);
+        assert!(
+            repairs.has_pending_for_gen_digest("m-hist", sgen, &b3),
+            "inconclusive verification must keep the pending repair armed"
+        );
+
+        // Case B: with the retained blob's recorded decoded size present in `blobs.size` (even
+        // though larger than `tiny_fallback`), local retry uses that bounded recorded size,
+        // syncs durability, completes the repair, and discharges the obligation.
+        state
+            .db
+            .write({
+                let b3 = b3.clone();
+                let sz = content.len() as i64;
+                move |c| {
+                    c.execute(
+                        "INSERT INTO blobs(blake3, kind, size, created_at, refcount) VALUES (?1, 'manual_file', ?2, '2026-11-24T12:00:00.000000Z', 1)",
+                        rusqlite::params![b3, sz],
+                    )?;
+                    Ok::<_, anyhow::Error>(())
+                }
+            })
+            .await
+            .unwrap();
+        let gz = blobs::gz_path(dir.path(), &b3).unwrap();
+        let prefix = gz.parent().unwrap().to_path_buf();
+        let log = fsync_hook::ScopedRootLog::new(dir.path().to_path_buf());
+        blobs::forget_durable(dir.path());
+        let _ = log.take();
+        let out_ready = reconcile_local_blob_core(&state, &repairs, "m-hist", sgen, &b3, tiny_fallback, true)
+            .await
+            .unwrap();
+        assert_eq!(out_ready, LocalReconcileOutcome::Ready);
+        assert!(log.take().contains(&prefix));
+        assert!(
+            !repairs.has_pending_for_gen_digest("m-hist", sgen, &b3),
+            "completed local retry using recorded blobs.size must clear the pending obligation"
+        );
+
+        stop.cancel();
+        drop(state);
     }
 }

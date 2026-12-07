@@ -4170,8 +4170,20 @@ async fn provider_redownload_of_identical_content_repairs_corrupted_retained_blo
         (b"other", b'0', b"unused.example\n"),
     ]);
     let tar_clone = tar_body.clone();
+    let seen_inm: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_inm_srv = seen_inm.clone();
     let srv = TestServer::start(&[HOST], move |s: &Seen| {
-        if s.path == "/lists.tar" {
+        if s.path == "/unchanged.txt" {
+            let inm = s.header("if-none-match").map(str::to_string);
+            seen_inm_srv.lock().unwrap().push((s.path.clone(), inm.clone()));
+            let etag = if inm.is_some() { "\"v2\"" } else { "\"v1\"" };
+            Reply::ok(original).header("etag", etag)
+        } else if s.path == "/unchanged.tar" {
+            let inm = s.header("if-none-match").map(str::to_string);
+            seen_inm_srv.lock().unwrap().push((s.path.clone(), inm.clone()));
+            let etag = if inm.is_some() { "\"tar-v2\"" } else { "\"tar-v1\"" };
+            Reply::ok(tar_clone.clone()).header("etag", etag)
+        } else if s.path == "/lists.tar" {
             Reply::ok(tar_clone.clone())
         } else {
             Reply::ok(original)
@@ -4217,8 +4229,8 @@ async fn provider_redownload_of_identical_content_repairs_corrupted_retained_blo
     let plain = picket_core::blobs::path(&c.state.data_dir, &blob).unwrap();
     let dir = testkit::view(&c.state, "rep-http").unwrap().dir;
 
-    // Path A: corrupt preferred .gz (digest mismatch), mark store damaged so rebuild fails visibly,
-    // then run normal check_now hitting http/mod.rs CheckOutcome::Unchanged { file: Some(..) }.
+    // Path A: validator-bypass repair after a digest-checked rebuild failure on preferred .gz
+    // (the failed rebuild records a pending repair, so check drops LastRun and repairs via Changed).
     std::fs::write(&gz, gzip(b"tampered.example\n")).unwrap();
     let failed_before = c.state.scheduler.heavy.stats().failed;
     assert!(
@@ -4317,7 +4329,7 @@ async fn provider_redownload_of_identical_content_repairs_corrupted_retained_blo
         .unwrap();
     assert_eq!(plain_read, original.as_bytes());
 
-    // Path C: archive member re-download hitting http/members.rs CheckOutcome::Unchanged { file: Some(..) }.
+    // Path C: validator-bypass repair after a digest-checked rebuild failure on an archive member.
     create_feed(
         &c,
         json!({
@@ -4382,6 +4394,144 @@ async fn provider_redownload_of_identical_content_repairs_corrupted_retained_blo
         open_keys(&c, "rep-tar"),
         ["dns:example.delta", "dns:example.gamma"]
     );
+
+    // Path D: true staged `CheckOutcome::Unchanged { file: Some(..) }` in `http/mod.rs`.
+    // Corrupt the retained `.gz` WITHOUT first failing a rebuild so `LastRun` stays intact and
+    // the check sends `If-None-Match: "v1"`, receives a full 200 response with identical bytes
+    // (rotated ETag "v2"), and repairs the blob in place without adding a feed run.
+    create_feed(
+        &c,
+        json!({
+            "id": "rep-http-unchanged",
+            "name": "Repair HTTP Unchanged",
+            "provider": "http",
+            "provider_config": {"url": format!("https://{HOST}/unchanged.txt")},
+            "format": "plain"
+        }),
+    )
+    .await;
+    wait_until("initial unchanged-http run", || async {
+        runs(&c, "rep-http-unchanged").await == 1 && !c.state.feeds.is_busy("rep-http-unchanged")
+    })
+    .await;
+    let unchanged_http_blob: String = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT blob FROM feed_runs WHERE feed_id = 'rep-http-unchanged' AND status = 'accepted' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    let unchanged_http_gz = picket_core::blobs::gz_path(&c.state.data_dir, &unchanged_http_blob).unwrap();
+    let has_last_http: bool = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT last_json IS NOT NULL FROM feed_state WHERE feed_id = 'rep-http-unchanged'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert!(has_last_http);
+    std::fs::write(&unchanged_http_gz, gzip(b"tampered-unchanged-http.example\n")).unwrap();
+    let checks_before = checks(&c, "rep-http-unchanged").await;
+    check_now(&c, "rep-http-unchanged").await;
+    wait_until("staged Unchanged repairs http blob", || async {
+        checks(&c, "rep-http-unchanged").await > checks_before && !c.state.feeds.is_busy("rep-http-unchanged")
+    })
+    .await;
+    assert_eq!(runs(&c, "rep-http-unchanged").await, 1);
+    assert!(
+        seen_inm
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(p, h)| p == "/unchanged.txt" && h.as_deref() == Some("\"v1\"")),
+        "staged Unchanged path must preserve LastRun and send If-None-Match"
+    );
+    let mut restored_http = String::new();
+    picket_core::blobs::open_verified_text(&c.state.data_dir, &unchanged_http_blob, 1 << 20)
+        .unwrap()
+        .reader
+        .read_to_string(&mut restored_http)
+        .unwrap();
+    assert_eq!(restored_http, original);
+
+    // Path E: true staged `CheckOutcome::Unchanged { file: Some(..) }` in `http/members.rs`
+    // (archive member). Same setup: corrupt retained `.gz` without failing a rebuild so `LastRun`
+    // stays intact, server receives `If-None-Match: "tar-v1"`, returns 200 with identical bytes,
+    // and the member blob is repaired without creating a new feed run.
+    create_feed(
+        &c,
+        json!({
+            "id": "rep-tar-unchanged",
+            "name": "Repair Tar Unchanged",
+            "provider": "http",
+            "provider_config": {"url": format!("https://{HOST}/unchanged.tar")},
+            "format": "plain"
+        }),
+    )
+    .await;
+    wait_until("initial unchanged-tar run", || async {
+        runs(&c, "rep-tar-unchanged").await == 1 && !c.state.feeds.is_busy("rep-tar-unchanged")
+    })
+    .await;
+    let unchanged_tar_blob: String = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT blob FROM feed_runs WHERE feed_id = 'rep-tar-unchanged' AND status = 'accepted' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    let unchanged_tar_gz = picket_core::blobs::gz_path(&c.state.data_dir, &unchanged_tar_blob).unwrap();
+    let has_last_tar: bool = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT last_json IS NOT NULL FROM feed_state WHERE feed_id = 'rep-tar-unchanged'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert!(has_last_tar);
+    std::fs::write(&unchanged_tar_gz, gzip(b"tampered-unchanged-tar.example\n")).unwrap();
+    let checks_before = checks(&c, "rep-tar-unchanged").await;
+    check_now(&c, "rep-tar-unchanged").await;
+    wait_until("staged Unchanged repairs tar member blob", || async {
+        checks(&c, "rep-tar-unchanged").await > checks_before && !c.state.feeds.is_busy("rep-tar-unchanged")
+    })
+    .await;
+    assert_eq!(runs(&c, "rep-tar-unchanged").await, 1);
+    assert!(
+        seen_inm
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(p, h)| p == "/unchanged.tar" && h.as_deref() == Some("\"tar-v1\"")),
+        "staged Unchanged tar path must preserve LastRun and send If-None-Match"
+    );
+    let mut restored_tar = String::new();
+    picket_core::blobs::open_verified_text(&c.state.data_dir, &unchanged_tar_blob, 1 << 20)
+        .unwrap()
+        .reader
+        .read_to_string(&mut restored_tar)
+        .unwrap();
+    assert_eq!(restored_tar, tar_member);
     assert_eq!(staged(&c), 0);
 }
 
