@@ -6,7 +6,7 @@ import wave5 from "../src/test/fixtures/w5.json";
 import type { Alert, LogRecord } from "../src/api/types";
 import { handle } from "./api";
 import { deleteAlertEvidence, demoEvidenceBookkeeping, ingestDemoLogs } from "./investigate";
-import { compareKeyDesc, iso, logCursorKey, seed } from "./seed";
+import { compareKeyDesc, iso, logCursorKey, seed, type DemoState } from "./seed";
 
 function makeDemo(now = Date.now()) {
   const state = seed({ ...wave5, ...core }, now);
@@ -260,9 +260,13 @@ describe("demo keyset pagination stability", () => {
     expect(afterExpiry.total).toBe(beforeExpiry.total);
     expect(ev(answered.id, { limit: "20" }).items.map((r) => r.id)).toEqual(otherBeforeExpiry.items.map((r) => r.id));
 
-    // Deleting one alert removes only that alert's stored evidence while leaving sibling alerts intact.
+    // Deleting one alert immediately frees only that alert's stored evidence while leaving sibling alerts intact.
+    const statsBeforeDelete = demoEvidenceBookkeeping(state);
     const del = handle(state, "DELETE", `/alerts/${blocked.id}`, new URLSearchParams(), undefined, fixedNow);
     expect(del.status).toBe(204);
+    const statsAfterDelete = demoEvidenceBookkeeping(state);
+    expect(statsAfterDelete.alertCount).toBe(statsBeforeDelete.alertCount - 1);
+    expect(statsAfterDelete.totalRows).toBe(statsBeforeDelete.totalRows - beforeExpiry.total);
     expect(get(`/alerts/${blocked.id}/evidence`).status).toBe(404);
     const otherAfterDelete = ev(answered.id, { limit: "20" });
     expect(otherAfterDelete.items.map((r) => r.id)).toEqual(otherBeforeExpiry.items.map((r) => r.id));
@@ -311,12 +315,20 @@ describe("demo keyset pagination stability", () => {
     expect(getEmpty("/alerts").status).toBe(200);
     expect((getEmpty("/logs").body as { items: LogRecord[] }).items).toEqual([]);
 
-    // 3. Synthetic uninitialized DemoState with empty logs passed directly to handle() never throws on template.edge,
-    //    and uses device-specific fallback templates so kids-console backfills both generated records.
-    const rawState = { ...seed({ ...wave5, ...core }, fixedNow), logs: [] as LogRecord[] };
+    // 3. Synthetic uninitialized base DemoState with empty logs and no investigation alerts passed directly to handle()
+    //    never throws on template.edge and uses device-specific fallback templates so kids-console backfills both generated records.
+    const baseFixture = seed({ ...wave5, ...core }, fixedNow);
+    const rawState: DemoState = {
+      ...baseFixture,
+      logs: [],
+      alerts: [],
+    };
     expect(handle(rawState, "GET", "/alerts", new URLSearchParams(), undefined, fixedNow).status).toBe(200);
-    const rawKids = rawState.alerts.find((a) => a.kind === "category_answered")!;
-    const rawKidsEv = handle(rawState, "GET", `/alerts/${rawKids.id}/evidence`, new URLSearchParams({ limit: "10" }), undefined, fixedNow).body as { items: LogRecord[]; total: number };
+    const rawKidsMatches = rawState.alerts.filter(
+      (a) => a.kind === "category_answered" && (a.details as { device?: unknown } | undefined)?.device === "kids-console",
+    );
+    expect(rawKidsMatches).toHaveLength(1);
+    const rawKidsEv = handle(rawState, "GET", `/alerts/${rawKidsMatches[0].id}/evidence`, new URLSearchParams({ limit: "10" }), undefined, fixedNow).body as { items: LogRecord[]; total: number };
     expect(rawKidsEv.total).toBe(2);
     expect(rawKidsEv.items.every((r) => r.device === "kids-console")).toBe(true);
 
@@ -489,9 +501,20 @@ describe("demo keyset pagination stability", () => {
     // Retained evidence for capAlertId survived full source expiry intact.
     expect((get(`/alerts/${capAlertId}/evidence`, { limit: "10" }).body as EvView).total).toBe(999);
 
-    // Updating alerts.evidence_per_alert via PUT /settings applies the configured cap live (half-first/half-latest + cumulative counts).
+    // Updating alerts.evidence_per_alert via PUT /settings applies the configured cap live to both existing and new alert stores.
     const putCap = handle(state, "PUT", "/settings", new URLSearchParams(), { alerts: { evidence_per_alert: 20 } }, fixedNow);
     expect(putCap.status).toBe(200);
+    expect(demoEvidenceBookkeeping(state).maxRowsPerAlert).toBeLessThanOrEqual(20);
+    const trimmedExisting = get(`/alerts/${capAlertId}/evidence`, { limit: "50" }).body as EvView;
+    expect(trimmedExisting.total).toBe(20);
+    expect(sumMap(trimmedExisting.counts.client)).toBe(1_013);
+    const trimmedSet = new Set(trimmedExisting.items.map((r) => r.id));
+    expect(trimmedSet.has("cap-1")).toBe(true);
+    expect(trimmedSet.has("cap-10")).toBe(true);
+    expect(trimmedSet.has("cap-11")).toBe(false);
+    expect(trimmedSet.has("cap-1002")).toBe(false);
+    expect(trimmedSet.has("cap-1003")).toBe(true);
+    expect(trimmedSet.has("cap-1012")).toBe(true);
     const customAlertId = 9002;
     state.alerts.push({
       ...blocked,

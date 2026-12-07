@@ -7,6 +7,7 @@ import {
   commitContinuationIndex,
   compactCleanPages,
   findFirstPrunedRange,
+  findLastValidRange,
   makeVerifiedView,
   pickCheckpoints,
   pruneKeyIndex,
@@ -20,6 +21,8 @@ import {
   type RetainCleanCache,
   type VerifiedKeysDelta,
 } from "./paged-index";
+
+import { getMonotonicCutoff } from "./paged-retain";
 
 /** Caps follow-up revisit rounds when observable head mutations continue across passes. */
 export const MAX_REVISIT_ROUNDS = 2;
@@ -586,6 +589,12 @@ export function spliceVerifiedTail<P extends ListPage>(args: {
     hasSeenKey,
     rowKey,
   );
+  if (restClipped) {
+    const hasLaterValid = findLastValidRange(tailSource, matchedIdx + 1, tailEnd, retain, cleanPages) !== null;
+    if (hasLaterValid || (matched.next_cursor != null && !getMonotonicCutoff(retain))) {
+      return null;
+    }
+  }
   const { pages, pageParams } = built;
   const lastIdx = pages.length - 1;
   pages[lastIdx] = mergeSplicedBoundaryPage(boundary, rest, restClipped, matched.next_cursor);

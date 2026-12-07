@@ -481,7 +481,7 @@ async function revalidateBoundary<P extends ListPage>(args: {
 }
 
 type HeadBridgeResult<P extends ListPage> =
-  | { kind: "done"; data: ListData<P>; meta: HeadMeta }
+  | { kind: "done"; data: ListData<P>; meta: HeadMeta; droppedTail: boolean }
   | { kind: "bridged"; data: ListData<P>; meta: HeadMeta; stepsUsed: number };
 
 function joinBridgeOverlap<P extends ListPage>(args: {
@@ -555,26 +555,27 @@ function applyBridgeStep<P extends ListPage>(args: {
   headMetaBase: HeadMeta;
   step: number;
   lastValid: PagePos | null;
+  tailDropped: boolean;
   unverifiedAfter: number;
   retain: (row: P["items"][number]) => boolean;
   rowKey: (row: P["items"][number]) => string;
 }): { done: HeadBridgeResult<P> } | { nextCursor: string } {
-  const { pages, pageParams, bridgeKeys, cursor, raw, rawKeys, oldData, oldLookup, onOverlap, headMetaBase, step, lastValid, unverifiedAfter, retain, rowKey } = args;
+  const { pages, pageParams, bridgeKeys, cursor, raw, rawKeys, oldData, oldLookup, onOverlap, headMetaBase, step, lastValid, tailDropped, unverifiedAfter, retain, rowKey } = args;
   const filtered = filterPageWithRetain(raw, retain);
   const clipped = filtered.dropped;
   if (!filtered.page || filtered.page.items.length === 0) {
-    return { done: { kind: "done", ...finishEmptyBoundary(pages, pageParams, cursor, clipped ? null : (raw.next_cursor ?? null), headMetaBase, rowKey) } };
+    return { done: { kind: "done", ...finishEmptyBoundary(pages, pageParams, cursor, clipped ? null : (raw.next_cursor ?? null), headMetaBase, rowKey), droppedTail: true } };
   }
   const bridge: P = clipped ? { ...filtered.page, next_cursor: null } : filtered.page;
   if (bridge.next_cursor == null) {
-    return { done: { kind: "done", data: { pages: [...pages, bridge], pageParams: [...pageParams, cursor] }, meta: headMetaBase } };
+    return { done: { kind: "done", data: { pages: [...pages, bridge], pageParams: [...pageParams, cursor] }, meta: headMetaBase, droppedTail: true } };
   }
   const overlap = findOverlapIndexed(rawKeys.keys(), oldLookup);
   if (overlap) {
     onOverlap(overlap);
     if (unverifiedAfter !== -1 && overlap.pageIndex > unverifiedAfter) {
       if (lastValid && isAtOrPast(overlap, lastValid)) {
-        return { done: { kind: "done", data: { pages: [...pages, bridge], pageParams: [...pageParams, cursor] }, meta: headMetaBase } };
+        return { done: { kind: "done", data: { pages: [...pages, bridge], pageParams: [...pageParams, cursor] }, meta: headMetaBase, droppedTail: tailDropped } };
       }
       pages.push(bridge);
       pageParams.push(cursor);
@@ -620,12 +621,13 @@ async function bridgeHeadGap<P extends ListPage>(
   const filteredHead = filterPageWithRetain(head, retain);
   if (filteredHead.dropped) {
     const cleanItems = filteredHead.page ? filteredHead.page.items : [];
-    return { kind: "done", data: { pages: [{ ...head, items: cleanItems, next_cursor: null }], pageParams: [oldData.pageParams[0]] }, meta: { merged: false, checkpoints: new Map() } };
+    return { kind: "done", data: { pages: [{ ...head, items: cleanItems, next_cursor: null }], pageParams: [oldData.pageParams[0]] }, meta: { merged: false, checkpoints: new Map() }, droppedTail: true };
   }
   const lastValid = findLastValidRange(oldData.pages, 0, oldData.pages.length, retain, cleanPages);
   if (head.next_cursor == null || !lastValid) {
-    return { kind: "done", data: { pages: [head], pageParams: [oldData.pageParams[0]] }, meta: headMetaBase };
+    return { kind: "done", data: { pages: [head], pageParams: [oldData.pageParams[0]] }, meta: headMetaBase, droppedTail: true };
   }
+  const tailDropped = isTailDropped(env.hasRetain, false, lastValid, oldData.pages);
   const pages: P[] = [head];
   const pageParams: (string | undefined)[] = [oldData.pageParams[0]];
   const bridgeKeys: ReadonlyMap<string, number>[] = [headKeys];
@@ -657,6 +659,7 @@ async function bridgeHeadGap<P extends ListPage>(
         headMetaBase,
         step,
         lastValid,
+        tailDropped,
         unverifiedAfter,
         retain,
         rowKey,
@@ -682,6 +685,7 @@ async function bridgeHeadGap<P extends ListPage>(
       };
       return {
         kind: "done",
+        droppedTail: tailDropped,
         ...appendCappedTail({
           stepPagesList: pages.slice(1),
           stepParamsList: pageParams.slice(1),
@@ -876,7 +880,7 @@ async function resolveResyncContinuation<P extends ListPage>(
       return {
         data: bridged.data,
         meta: bridged.meta,
-        trackTail: env.tailTracked,
+        trackTail: bridged.droppedTail || env.tailTracked,
         clearedResync: bridged.meta.pending === undefined,
       };
     }
@@ -958,7 +962,7 @@ export async function resolveBoundedRefresh<P extends ListPage>(
     const bridged = await bridgeHeadGap(env, initial.meta, initial.headKeys, cleanPages);
     if (!bridged) return null;
     if (bridged.kind === "done") {
-      return { data: bridged.data, meta: bridged.meta, trackTail: args.tailTracked, clearedResync: false };
+      return { data: bridged.data, meta: bridged.meta, trackTail: bridged.droppedTail || args.tailTracked, clearedResync: false };
     }
     view = viewFromData(bridged.data);
     meta = bridged.meta;

@@ -1328,12 +1328,28 @@ describe("a paged list past its first page still shows new rows, reading only it
     pager.hold("HEAD");
     act(() => resync(qc, true));
     await waitFor(() => expect(pager.signal()).toBeDefined());
-    act(() => {
-      qc.setQueryData<InfiniteData<ScoredPage>>(key, (old) => {
-        if (!old || write === "same") return old;
-        return { ...old, pages: [...old.pages.slice(0, 1), { items: scored(["6", 6]), next_cursor: null }] };
+    const query = qc.getQueryCache().find({ queryKey: key })!;
+    const countBeforeWrite = query.state.dataUpdateCount;
+    const replacementSafe: InfiniteData<ScoredPage> = {
+      pages: [{ items: scored(["6", 6]), next_cursor: null }],
+      pageParams: [undefined],
+    };
+    if (write === "same") {
+      act(() => {
+        qc.setQueryData<InfiniteData<ScoredPage>>(key, replacementSafe);
       });
-    });
+      const countAfterSeed = query.state.dataUpdateCount;
+      expect(countAfterSeed).toBeGreaterThan(countBeforeWrite);
+      act(() => {
+        qc.setQueryData<InfiniteData<ScoredPage>>(key, (old) => old);
+      });
+      expect(query.state.dataUpdateCount).toBeGreaterThan(countAfterSeed);
+    } else {
+      act(() => {
+        qc.setQueryData<InfiniteData<ScoredPage>>(key, replacementSafe);
+      });
+      expect(query.state.dataUpdateCount).toBeGreaterThan(countBeforeWrite);
+    }
     first.unmount();
     expect(pager.signal()?.aborted).toBe(true);
     const next = renderHook(() => usePagedList(opts), { wrapper });
@@ -1376,9 +1392,15 @@ describe("a paged list past its first page still shows new rows, reading only it
     pRep.hold("HEAD");
     act(() => resync(qc, true));
     await waitFor(() => expect(pRep.signal()).toBeDefined());
+    const repQuery = qc.getQueryCache().find({ queryKey: repKey })!;
+    const repCountBefore = repQuery.state.dataUpdateCount;
     act(() => {
-      qc.setQueryData(repKey, (old: unknown) => old);
+      qc.setQueryData<InfiniteData<ScoredPage>>(repKey, {
+        pages: [{ items: scored(["99", 99]), next_cursor: null }],
+        pageParams: [undefined],
+      });
     });
+    expect(repQuery.state.dataUpdateCount).toBeGreaterThan(repCountBefore);
     await act(async () => pRep.release());
     await waitFor(() => expect(qc.isFetching({ queryKey: repKey })).toBe(0));
     expect(scoredIds(mRep.result.current.data!)).toEqual(["10", "9"]);

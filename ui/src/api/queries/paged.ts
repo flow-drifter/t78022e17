@@ -727,9 +727,52 @@ function activeRefreshError(
   return failed.error;
 }
 
-function retryOrRefetch(retry: (() => Promise<boolean>) | null, fallback: () => Promise<unknown>) {
+function retryOrRefetch(
+  retry: (() => Promise<boolean>) | null,
+  fallback: () => Promise<unknown>,
+  current: () => unknown,
+) {
   if (!retry) return fallback();
-  return retry().then((ran) => (ran ? undefined : fallback()));
+  return retry().then((ran) => (ran ? current() : fallback()));
+}
+
+function resultStatus(isError: boolean, isSuccess: boolean): "error" | "success" | "pending" {
+  if (isError) return "error";
+  return isSuccess ? "success" : "pending";
+}
+
+function currentRefetchResult(
+  qc: QueryClient,
+  hash: string,
+  getLatest: () => PagedQueryTarget,
+  getFailed: () => FailedHeadRead | null,
+): PagedQueryTarget {
+  const cached = qc.getQueryCache().get<ListPage, Error, ListData<ListPage>>(hash);
+  if (isReplacementPending(cached)) return blockedReplacementResult(qc, hash, getLatest);
+  const data = cached?.state.data;
+  const queryError = cached?.state.error instanceof Error ? cached.state.error : null;
+  const effectiveError = activeRefreshError(getFailed(), cached, hash, false) ?? queryError;
+  const lastPage = data?.pages.at(-1);
+  const hasNextPage = lastPage !== undefined && data !== undefined && nextPagedCursor(qc, hash, lastPage, data.pageParams) !== undefined;
+  const isError = effectiveError !== null;
+  const isSuccess = !isError && data !== undefined;
+  const isPending = !isError && data === undefined;
+  const overrides = new Map<PropertyKey, unknown>([
+    ["data", data],
+    ["error", effectiveError],
+    ["status", resultStatus(isError, isSuccess)],
+    ["isError", isError],
+    ["isSuccess", isSuccess],
+    ["isPending", isPending],
+    ["hasNextPage", hasNextPage],
+    ["isResyncing", hasPendingGap(cached) || isResyncPending(cached)],
+  ]);
+  return new Proxy(getLatest(), {
+    get(t, prop): unknown {
+      if (overrides.has(prop)) return overrides.get(prop);
+      return Reflect.get(t, prop, t);
+    },
+  });
 }
 
 const REPLACEMENT_PROPS = new Set<PropertyKey>([
@@ -876,9 +919,14 @@ export function usePagedList<P extends ListPage, S = undefined>({
     latestResult.current = q;
   });
   const [failed, setFailed] = React.useState<FailedHeadRead | null>(null);
+  const failedRef = React.useRef<FailedHeadRead | null>(null);
+  const updateFailed = React.useCallback<React.Dispatch<React.SetStateAction<FailedHeadRead | null>>>((next) => {
+    failedRef.current = typeof next === "function" ? next(failedRef.current) : next;
+    setFailed(next);
+  }, []);
   const [resyncing, setResyncing] = React.useState(() => hasPendingGap(qc.getQueryCache().get(hash)));
   const retryHeadRef = React.useRef<(() => Promise<boolean>) | null>(null);
-  React.useEffect(() => attachPagedRefresh({ qc, hash, interval, latest, retryHeadRef, setFailed, setResyncing }), [qc, hash, interval]);
+  React.useEffect(() => attachPagedRefresh({ qc, hash, interval, latest, retryHeadRef, setFailed: updateFailed, setResyncing }), [qc, hash, interval, updateFailed]);
   const cached = qc.getQueryCache().get(hash);
   // Read tracked fields unconditionally so TanStack's observer always re-renders on state changes.
   trackObserved(q.data, q.status);
@@ -890,7 +938,12 @@ export function usePagedList<P extends ListPage, S = undefined>({
   return new Proxy(q as typeof q & { isResyncing: boolean }, {
     get(target, prop) {
       if (prop === "refetch" && wrapRefetch) {
-        return () => retryOrRefetch(retryHeadRef.current, () => target.refetch());
+        return () =>
+          retryOrRefetch(
+            retryHeadRef.current,
+            () => target.refetch(),
+            () => currentRefetchResult(qc, hash, () => latestResult.current, () => failedRef.current),
+          );
       }
       if (prop === "fetchNextPage") {
         return (...callArgs: Parameters<PagedQueryTarget["fetchNextPage"]>) =>

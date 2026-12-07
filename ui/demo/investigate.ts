@@ -11,7 +11,7 @@
 // replaced answer and a name in a lookup's scope, so Check a name has each case to show.
 import type { Alert, LogRecord } from "../src/api/types";
 import { LISTED, areaOfKind, compareKeyDesc, hex, iso, logCursorKey, observeDemoLogs, pageByKey, type DemoBundle, type DemoState } from "./seed";
-import { getEvidencePerAlert } from "./system";
+import { getEvidencePerAlert, onEvidenceCapChange } from "./system";
 
 interface Answer {
   status: number;
@@ -406,6 +406,9 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
   const inv: Investigate = { allows, history, reraise: new Map(), results, queue, rules, appends: {}, evidence: new Map(), nextEvidenceId: 1 };
   for (const a of s.alerts) ensureAlertStore(inv, s, a, s.logs);
   observeDemoLogs(s, (added) => captureLogsForAlerts(inv, s, added));
+  onEvidenceCapChange(s, (cap) => {
+    for (const store of inv.evidence.values()) trimStoreToCap(store, cap);
+  });
   return inv;
 }
 
@@ -528,6 +531,15 @@ function incrementCumulativeCount(map: Map<string, number>, key: string): boolea
   return false;
 }
 
+function trimStoreToCap(store: AlertEvidenceStore, cap: number): void {
+  const limit = Math.max(2, Math.floor(cap));
+  const excess = store.rows.length - limit;
+  if (excess <= 0) return;
+  const half = Math.floor(limit / 2);
+  const evicted = store.rows.splice(half, excess);
+  for (const victim of evicted) store.storedIds.delete(victim.record.id);
+}
+
 function captureOneRow(inv: Investigate, store: AlertEvidenceStore, r: LogRecord, cap: number): void {
   if (store.storedIds.has(r.id)) return;
   if (!incrementCumulativeCount(store.clientCounts, r.device ?? r.source_addr)) store.clientOther += 1;
@@ -535,12 +547,7 @@ function captureOneRow(inv: Investigate, store: AlertEvidenceStore, r: LogRecord
   const entry: StoredEvidence = { rowId: inv.nextEvidenceId++, record: structuredClone(r) };
   insertOrderedEvidence(store.rows, entry);
   store.storedIds.add(r.id);
-  const limit = Math.max(2, Math.floor(cap));
-  while (store.rows.length > limit) {
-    const half = Math.floor(limit / 2);
-    const [victim] = store.rows.splice(half, 1);
-    if (victim) store.storedIds.delete(victim.record.id);
-  }
+  trimStoreToCap(store, cap);
 }
 
 function appendCapturedRows(inv: Investigate, store: AlertEvidenceStore, records: readonly LogRecord[], cap: number): void {
@@ -572,7 +579,10 @@ function ensureAlertStore(
 ): AlertEvidenceStore {
   const rk = alertRuleKey(a);
   const existing = inv.evidence.get(a.id);
-  if (existing?.ruleKey === rk) return existing;
+  if (existing?.ruleKey === rk) {
+    trimStoreToCap(existing, getEvidencePerAlert(s));
+    return existing;
+  }
   const store = makeEmptyStore(rk);
   inv.evidence.set(a.id, store);
   if (rk && backfill && backfill.length > 0) {

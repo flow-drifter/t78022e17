@@ -6,7 +6,7 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider, type InfiniteData } from "@tanstack/react-query";
 import { resync } from "@/api/events";
 import { PAGED_EVENT_GAP_MS, RESYNC_CONTINUE_GAP_MS, usePagedList } from "@/api/queries/paged";
-import { getHeadMeta } from "@/api/queries/paged-plan";
+import { getHeadMeta, spliceVerifiedTail } from "@/api/queries/paged-plan";
 
 type Item = { id: string; score: number };
 type Page = { items: Item[]; next_cursor: string | null };
@@ -1285,7 +1285,7 @@ describe("capped authoritative reconnect continuations without polling", () => {
       m.unmount();
     }
 
-    // 3. Parameter-only manual setQueryData write invalidates seenIndex so a repeated rewritten cursor still fails.
+    // 3. Parameter-only manual setQueryData write invalidates seenIndex (after c1 is indexed) so a repeated rewritten cursor still fails.
     {
       const key = ["param-only-seen-cursor-guard"];
       const m = renderHook(
@@ -1296,7 +1296,8 @@ describe("capped authoritative reconnect continuations without polling", () => {
             fetchPage: async (cursor): Promise<Page> => {
               if (cursor === undefined) return makePage(["10", "9"], "c1");
               if (cursor === "c1") return makePage(["8", "7"], "c2");
-              if (cursor === "c2") return makePage(["6", "5"], "rewritten-c1");
+              if (cursor === "c2") return makePage(["6", "5"], "c3");
+              if (cursor === "c3") return makePage(["4", "3"], "rewritten-c1");
               return makePage([], null);
             },
           }),
@@ -1305,19 +1306,115 @@ describe("capped authoritative reconnect continuations without polling", () => {
       await waitFor(() => expect(idsOf(m.result.current.data)).toEqual(["10", "9"]));
       await act(() => m.result.current.fetchNextPage());
       await waitFor(() => expect(idsOf(m.result.current.data)).toEqual(["10", "9", "8", "7"]));
+      // Load one more page so seenIndex explicitly indexes page 1 (cursor "c1") before rewriting it.
+      await act(() => m.result.current.fetchNextPage());
+      await waitFor(() => expect(idsOf(m.result.current.data)).toEqual(["10", "9", "8", "7", "6", "5"]));
 
       // Rewrite pageParams[1] while preserving exact page object references.
       act(() => {
         qc.setQueryData<InfiniteData<Page, string | undefined>>(key, (prev) =>
-          prev ? { pages: prev.pages, pageParams: [undefined, "rewritten-c1"] } : prev,
+          prev ? { pages: prev.pages, pageParams: [undefined, "rewritten-c1", "c2"] } : prev,
         );
       });
 
       await act(() => m.result.current.fetchNextPage());
       await waitFor(() => expect(m.result.current.isFetchNextPageError).toBe(true));
       expect(m.result.current.error?.message).toMatch(/repeated a pagination cursor/i);
-      expect(idsOf(m.result.current.data)).toEqual(["10", "9", "8", "7"]);
+      expect(idsOf(m.result.current.data)).toEqual(["10", "9", "8", "7", "6", "5"]);
       m.unmount();
+    }
+
+    // 4. Terminal disjoint bridge sets tailTracked so later unchanged-head refreshes reread the terminal tail,
+    //    both on ordinary head refreshes and resync continuations; bounded refetch returns the current query result.
+    {
+      let phase: "init" | "terminal-bridge" | "late-tail" | "fail-head" = "init";
+      let fetchCount = 0;
+      const key = ["terminal-bridge-tail-track-and-refetch-result"];
+      const m = renderHook(
+        () =>
+          usePagedList<Page, number>({
+            queryKey: key,
+            rowKey: (r) => r.id,
+            snapshot: () => 1,
+            keep: () => (r) => r.score >= 1,
+            fetchPage: async (cursor): Promise<Page> => {
+              fetchCount++;
+              if (phase === "fail-head") throw new Error("head read failed");
+              if (phase === "init") {
+                if (cursor === undefined) return { items: makeItems(["10", 10], ["9", 9]), next_cursor: "c9" };
+                return { items: makeItems(["8", 8], ["7", 7]), next_cursor: "c7" };
+              }
+              if (phase === "terminal-bridge") {
+                if (cursor === undefined) return { items: makeItems(["20", 20], ["19", 19]), next_cursor: "c19" };
+                if (cursor === "c19") return { items: makeItems(["18", 18], ["17", 17]), next_cursor: null };
+                return { items: [], next_cursor: null };
+              }
+              if (cursor === undefined) return { items: makeItems(["20", 20], ["19", 19]), next_cursor: "c19" };
+              if (cursor === "c19") return { items: makeItems(["18", 18], ["17", 17], ["16", 16]), next_cursor: null };
+              return { items: [], next_cursor: null };
+            },
+          }),
+        { wrapper },
+      );
+      await waitFor(() => expect(idsOf(m.result.current.data)).toEqual(["10", "9"]));
+      await act(() => m.result.current.fetchNextPage());
+      await waitFor(() => expect(idsOf(m.result.current.data)).toEqual(["10", "9", "8", "7"]));
+
+      // Disjoint bridge ends terminally at [18, 17] (tailTracked was false beforehand).
+      phase = "terminal-bridge";
+      const beforeBridgeRefetch = fetchCount;
+      let bridgeRes: Awaited<ReturnType<typeof m.result.current.refetch>> | undefined;
+      await act(async () => {
+        bridgeRes = await m.result.current.refetch();
+      });
+      expect(bridgeRes).toBeDefined();
+      expect(bridgeRes?.isSuccess).toBe(true);
+      expect(bridgeRes?.error).toBeNull();
+      expect(idsOf(bridgeRes?.data)).toEqual(["20", "19", "18", "17"]);
+      expect(fetchCount - beforeBridgeRefetch).toBe(2);
+
+      // Unchanged head [20, 19] on next refresh rereads c19 because terminal bridge enabled tail tracking.
+      phase = "late-tail";
+      let lateRes: Awaited<ReturnType<typeof m.result.current.refetch>> | undefined;
+      await act(async () => {
+        lateRes = await m.result.current.refetch();
+      });
+      expect(idsOf(lateRes?.data)).toEqual(["20", "19", "18", "17", "16"]);
+      expect(idsOf(m.result.current.data)).toEqual(["20", "19", "18", "17", "16"]);
+
+      // Failed bounded refetch returns a result carrying the error without issuing a second refetch.
+      phase = "fail-head";
+      const beforeFail = fetchCount;
+      let errRes: Awaited<ReturnType<typeof m.result.current.refetch>> | undefined;
+      await act(async () => {
+        errRes = await m.result.current.refetch();
+      });
+      expect(errRes?.isError).toBe(true);
+      expect(errRes?.error?.message).toBe("head read failed");
+      expect(idsOf(errRes?.data)).toEqual(["20", "19", "18", "17", "16"]);
+      expect(fetchCount - beforeFail).toBe(1);
+      m.unmount();
+    }
+
+    // 5. spliceVerifiedTail declines a clipped splice when a non-monotonic retain still accepts later rows.
+    {
+      const matched: Page = { items: makeItems(["10", 10], ["9", 9], ["8", 8]), next_cursor: "c8" };
+      const later: Page = { items: makeItems(["7", 7], ["6", 6]), next_cursor: null };
+      const boundary: Page = { items: makeItems(["10", 10], ["9", 9]), next_cursor: "c9" };
+      const res = spliceVerifiedTail({
+        boundary,
+        built: { pages: [boundary], pageParams: [undefined] },
+        tailSource: [matched, later],
+        tailParamSource: [undefined, "c8"],
+        tailStart: 0,
+        tailEnd: 2,
+        overlap: { pageIndex: 0, rowIndex: 1 },
+        hasSeenKey: (k) => k === "10" || k === "9",
+        tailMayPrune: true,
+        retain: (r) => r.id !== "8",
+        rowKey: (r) => r.id,
+      });
+      expect(res).toBeNull();
     }
 
     qc.clear();
