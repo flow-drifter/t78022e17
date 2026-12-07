@@ -10,11 +10,16 @@
 //!   route fails (every group is direct until #66 gives groups a route; [`CoreMember::route`]).
 //! - **Order:** members are asked in the group's order. One that failed is passed over for
 //!   [`SKIP_FAILED`] while another hasn't failed; with every member failed, the group's order
-//!   applies again. Failures are kept by member as it is reached (its upstream id and its server:
-//!   address, TLS name, path and trust), so one the audit found down is passed over by the
-//!   cross-check too, and an edit of a member's endpoint or trust asks it again at once. A reset
-//!   forgets them all ([`GroupClient::reset`]), and what a request sent before it learnt is
-//!   ignored ([`GroupClient::asking`]).
+//!   applies again. Failures are kept by member as it is reached (its group, its upstream id and
+//!   its server: address, TLS name, path, trust and route), so one the audit found down is passed
+//!   over by the cross-check too when both ask the same group, and an edit of a member's
+//!   endpoint, trust or route asks it again at once. Another group's member is its own, even at
+//!   the same address through the same proxy (#66). A reset forgets them all
+//!   ([`GroupClient::reset`]), and what a request sent before it learnt is ignored
+//!   ([`GroupClient::asking`]).
+//! - **Connections by group** ([`GroupClient::client_for`]): each group has its own transport,
+//!   so its routed sessions are its own; within a group they are reused while its route's
+//!   revision holds (`lookups::clients::CoreDns`).
 //! - **Two kinds of failure** ([`Failure`]): a member that couldn't be reached (a connect or TLS
 //!   failure, or connecting that timed out) and one that was reached and failed the request (a
 //!   timeout after connecting, an HTTP or transport error, a bad answer, REFUSED). Both are passed
@@ -45,17 +50,26 @@ pub enum Failure {
     Request,
 }
 
-/// A member as it is reached: its upstream id and server.
-type Key = (String, DnsServer);
+/// A member as it is reached: its group, upstream id and server.
+type Key = (String, String, DnsServer);
 
 fn key(m: &CoreMember) -> Key {
-    (m.upstream.clone(), m.server.clone())
+    (m.group.clone(), m.upstream.clone(), m.server.clone())
 }
+
+/// Most groups whose transports are kept at once (the audit's and the cross-check's, and those
+/// they named before an edit).
+const MAX_GROUP_CLIENTS: usize = 8;
 
 /// The shared client (module docs).
 #[derive(Default)]
 pub struct GroupClient {
     client: Mutex<Option<Arc<dyn DnsServerClient>>>,
+    /// The options each group's transport is built with ([`GroupClient::init`]); `None` while a
+    /// test's transport serves every group ([`GroupClient::set_client`]).
+    opts: Mutex<Option<crate::modules::download::client::HttpOptions>>,
+    /// Each group's transport (module docs: connections by group).
+    per_group: Mutex<HashMap<String, Arc<dyn DnsServerClient>>>,
     /// Members that failed recently: until when they are passed over, and how they failed.
     failed: Mutex<HashMap<Key, (Instant, Failure)>>,
     /// Moves on with every [`GroupClient::reset`] (under the `failed` lock).
@@ -74,19 +88,56 @@ impl GroupClient {
             && g.is_none()
         {
             *g = Some(Arc::new(crate::lookups::clients::CoreDns::new(opts)));
+            *self
+                .opts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(opts.clone());
         }
     }
 
-    /// Replaces the transport (tests).
+    /// Replaces the transport (tests): it serves every group.
     pub fn set_client(&self, c: Arc<dyn DnsServerClient>) {
         if let Ok(mut g) = self.client.lock() {
             *g = Some(c);
+            *self
+                .opts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            self.per_group
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
         }
     }
 
     /// The transport, once built.
     pub fn client(&self) -> Option<Arc<dyn DnsServerClient>> {
         self.client.lock().ok()?.clone()
+    }
+
+    /// Group `group`'s own transport, once built (module docs: connections by group).
+    pub fn client_for(&self, group: &str) -> Option<Arc<dyn DnsServerClient>> {
+        let Some(opts) = self
+            .opts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        else {
+            return self.client();
+        };
+        let mut g = self
+            .per_group
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(c) = g.get(group) {
+            return Some(Arc::clone(c));
+        }
+        if g.len() >= MAX_GROUP_CLIENTS {
+            g.clear();
+        }
+        let c: Arc<dyn DnsServerClient> = Arc::new(crate::lookups::clients::CoreDns::new(&opts));
+        g.insert(group.to_owned(), Arc::clone(&c));
+        Some(c)
     }
 
     /// The failures still in force.
@@ -208,6 +259,7 @@ pub(crate) mod tests {
 
     pub(crate) fn member(id: &str) -> CoreMember {
         CoreMember {
+            group: "g".into(),
             upstream: id.into(),
             operator: "quad9".into(),
             server: DnsServer {
@@ -227,6 +279,43 @@ pub(crate) mod tests {
                 domain: None,
             },
         }
+    }
+
+    /// #66: the same upstream, at the same address through the same proxy, in two groups is a
+    /// member of each: what one group's requests learnt about it doesn't pass it over in the
+    /// other, while every user of one group shares it. Each group has its own transport, kept
+    /// for its next queries.
+    #[tokio::test(start_paused = true)]
+    async fn a_members_health_and_transport_are_its_groups() {
+        let routed = |group: &str| {
+            let mut m = member("a");
+            m.group = group.into();
+            m.server.proxy = Some("relay".into());
+            m
+        };
+        let audit = CoreGroup {
+            id: "audit".into(),
+            members: vec![routed("audit")],
+        };
+        let check = CoreGroup {
+            id: "check".into(),
+            members: vec![routed("check")],
+        };
+        let c = GroupClient::default();
+        c.failed(c.asking(), &audit.members[0], Failure::Unreachable);
+        assert!(c.all_unreachable(&audit));
+        assert!(!c.all_unreachable(&check), "another group's member is its own");
+        assert_eq!(c.fresh(&check).len(), 1);
+        assert!(c.fresh(&audit).is_empty(), "the same group's users share it");
+        c.answered(c.asking(), &audit.members[0]);
+        assert!(!c.all_unreachable(&audit));
+
+        c.init(&crate::modules::download::client::HttpOptions::default());
+        let a1 = c.client_for("audit").unwrap();
+        let a2 = c.client_for("audit").unwrap();
+        let b = c.client_for("check").unwrap();
+        assert!(Arc::ptr_eq(&a1, &a2), "kept within the group");
+        assert!(!Arc::ptr_eq(&a1, &b), "apart between groups");
     }
 
     /// #72: members in the group's order; one that failed is passed over for 30 s while another

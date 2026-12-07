@@ -663,7 +663,8 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
     }
     let cc = settings.crosscheck.clone();
     let group = state.config.refs().crosscheck.clone();
-    let (true, Some(group), Some(client)) = (cc.enabled, group, state.dnssec.group.client()) else {
+    let client = group.as_ref().and_then(|g| state.dnssec.group.client_for(&g.id));
+    let (true, Some(group), Some(client)) = (cc.enabled, group, client) else {
         return Ok(0);
     };
     // A group that is gone, too large or holds a plain member has no member to ask (validation

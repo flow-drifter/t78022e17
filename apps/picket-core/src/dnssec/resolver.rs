@@ -117,7 +117,7 @@ impl ChainResolver for GroupResolver {
         // What this query's requests teach is noted against the client as it is now: a reset
         // meanwhile ignores it, and stops the query moving on to further members.
         let asking = gc.asking();
-        let Some(client) = gc.client() else {
+        let Some(client) = gc.client_for(&group.id) else {
             return Err(ResolveError::Unreachable(
                 "core's DNS client isn't built yet".into(),
             ));

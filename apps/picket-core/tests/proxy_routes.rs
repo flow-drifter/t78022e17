@@ -421,7 +421,8 @@ fn a_query(name: &str) -> Vec<u8> {
 /// #66: the DNSSEC audit asks its group's members through the group's proxy with the proxy's
 /// credentials as they are now: queries on one revision share one session (one CONNECT); a
 /// rotated password is a new revision, so the next query opens a new session with it, and the
-/// session on the old one isn't used again.
+/// session on the old one isn't used again. Another group with the same member through the
+/// same proxy has sessions of its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_dnssec_audit_asks_through_its_groups_proxy_and_follows_a_rotation() {
     let (member, member_ca) = doh("audit.example").await;
@@ -454,24 +455,43 @@ async fn the_dnssec_audit_asks_through_its_groups_proxy_and_follows_a_rotation()
     let group = c.state.config.refs().dnssec.clone().expect("the audit's group");
     let m = group.members.first().expect("its member").clone();
     assert_eq!(m.route(), "relay");
-    let client = c.state.dnssec.group.client().expect("core's client");
+    // The audit's own resolver, on core's production client; and another group with the same
+    // member through the same proxy (as the cross-check's would be), asked on its own transport.
+    use picket_core::dnssec::validator::ChainResolver as _;
+    let resolver = picket_core::dnssec::resolver::GroupResolver::new(std::sync::Arc::downgrade(&c.state));
+    let other = c.state.dnssec.group.client_for("other").expect("core's client");
     let timeout = std::time::Duration::from_secs(5);
+    let audit = |name: &'static str| {
+        let r = &resolver;
+        async move {
+            let a = r.query(&Name::from_ascii(name).unwrap(), RecordType::A).await.expect("an answer");
+            assert!(!Message::from_vec(&a).unwrap().answers.is_empty());
+        }
+    };
+    let ask_other = |name: &'static str| {
+        let (o, server) = (&other, m.server.clone());
+        async move {
+            let a = o.query(&server, &a_query(name), timeout).await.expect("an answer");
+            assert!(!Message::from_vec(&a).unwrap().answers.is_empty());
+        }
+    };
 
-    for name in ["one.example.", "two.example."] {
-        let a = client.query(&m.server, &a_query(name), timeout).await.expect("an answer");
-        assert!(!Message::from_vec(&a).unwrap().answers.is_empty());
-    }
+    audit("one.example.").await;
+    audit("two.example.").await;
     assert_eq!(relay.tunnels(), [member.addr.to_string()], "one session for both, to the member's address");
     assert_eq!(relay.auths(), [basic("audit-user", "pw-1")]);
+    // Another group's session is its own, reused for its own queries.
+    ask_other("three.example.").await;
+    ask_other("four.example.").await;
+    assert_eq!(relay.tunnels().len(), 2, "{:?}", relay.tunnels());
 
-    // A rotation: the proxy takes the new password only.
+    // A rotation: the proxy takes the new password only. Each group opens one new session.
     relay.require_basic("audit-user", "pw-2");
     send(&c, Method::PUT, "/secrets/audit_pw", json!({"value": "pw-2"})).await;
-    for name in ["three.example.", "four.example."] {
-        let a = client.query(&m.server, &a_query(name), timeout).await.expect("an answer");
-        assert!(!Message::from_vec(&a).unwrap().answers.is_empty());
-    }
-    assert_eq!(relay.tunnels().len(), 2, "one new session after the rotation: {:?}", relay.tunnels());
-    assert_eq!(relay.auths().last(), Some(&basic("audit-user", "pw-2")));
-    assert_eq!(asked(&member, "four.example"), 1);
+    audit("five.example.").await;
+    audit("six.example.").await;
+    ask_other("seven.example.").await;
+    assert_eq!(relay.tunnels().len(), 4, "one new session each after the rotation: {:?}", relay.tunnels());
+    assert_eq!(relay.auths()[2..], [basic("audit-user", "pw-2"), basic("audit-user", "pw-2")]);
+    assert_eq!(asked(&member, "six.example"), 1);
 }

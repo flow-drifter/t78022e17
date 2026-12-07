@@ -205,6 +205,8 @@ pub fn dns_server_via(m: &Model, u: &UpstreamDef, proxy: Option<&str>) -> DnsSer
 /// One member of a group core asks itself (the cross-check's, the DNSSEC audit's).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoreMember {
+    /// The group it is a member of: what its health and connections are kept apart by (#66).
+    pub group: String,
     /// The upstream's id.
     pub upstream: String,
     pub operator: String,
@@ -237,6 +239,7 @@ pub fn core_group(m: &Model, id: &str) -> CoreGroup {
         ms.into_iter()
             .map(|u| {
                 u.protocol.is_encrypted().then(|| CoreMember {
+                    group: id.to_owned(),
                     upstream: u.id.clone(),
                     operator: u.operator.clone().unwrap_or_default(),
                     server: dns_server_via(m, u, proxy),
