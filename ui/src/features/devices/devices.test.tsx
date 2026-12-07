@@ -4788,11 +4788,12 @@ describe("device identity naming vs protection supplier and default-fallback rea
         expect(document.body).toHaveTextContent(
           `This device is no longer matched by the client entry ${escapedBidiName}; review the updated client list before saving.`,
         );
-        expect(document.body).toHaveTextContent("Create client entry");
+        expect(document.body).toHaveTextContent("Add a client entry for this device");
       },
       T,
     );
-    expect(screen.queryByRole("combobox")).toBeNull();
+    expect(screen.queryByRole("combobox", { name: /Profile assigned by the client entry/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Save change" })).toBeNull();
     expect(document.body.textContent).not.toContain(bidiName);
     expect(bidiApi.calls.some((c) => c.method === "PUT")).toBe(false);
     vBidi.unmount();
