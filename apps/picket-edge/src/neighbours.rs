@@ -196,14 +196,21 @@ impl Neighbours {
         }
     }
 
-    /// Replaces the whole table with a dump, announcing the differences.
+    /// Replaces the whole table with a dump, announcing the differences. An address the dump
+    /// gives more than one owner (an entry on each of two links, an IPv4 address and its
+    /// IPv4-mapped form) is the last one's, as a later change would make it: the owners it names
+    /// before don't keep it.
     pub fn replace(&self, entries: &[(IpAddr, Mac)]) {
         let cur = self.map.load_full();
         let mut next = NeighbourMap::default();
         let mut events = vec![];
         for (ip, mac) in entries.iter().take(MAX_ADDRESSES) {
             let ip = ip.to_canonical();
-            next.by_ip.insert(ip, *mac);
+            if let Some(old) = next.by_ip.insert(ip, *mac)
+                && old != *mac
+            {
+                remove_from_mac(&mut next, &old, &ip);
+            }
             next.by_mac.entry(*mac).or_default().insert(ip);
         }
         for (ip, mac) in &next.by_ip {
@@ -548,5 +555,41 @@ mod tests {
         assert!(evs.contains(&NeighbourEvent::Gained { mac: b, ip: ip2 }));
         assert!(evs.contains(&NeighbourEvent::Lost { mac: a, ip: ip1 }));
         assert_eq!(n.addresses_of(&b).len(), 2);
+    }
+
+    /// The two maps agree after a dump that gives an address more than one owner (#134 item
+    /// 83): the last owner has it, and an earlier one keeps only its other addresses, so it isn't
+    /// later refused the address it no longer has, nor counted as holding it.
+    #[test]
+    fn a_dump_naming_two_owners_for_an_address_keeps_the_maps_consistent() {
+        let n = Neighbours::new();
+        let (a, b): (Mac, Mac) = ([2, 0, 0, 0, 0, 1], [2, 0, 0, 0, 0, 2]);
+        let ip1: IpAddr = "10.0.0.1".parse().unwrap();
+        let ip2: IpAddr = "10.0.0.2".parse().unwrap();
+        let mapped: IpAddr = "::ffff:10.0.0.2".parse().unwrap();
+        let mut rx = n.subscribe();
+        n.replace(&[(ip1, a), (ip2, a), (ip1, b), (mapped, b)]);
+        let m = n.snapshot();
+        assert_eq!(m.by_ip.get(&ip1), Some(&b));
+        assert_eq!(m.by_ip.get(&ip2), Some(&b));
+        assert!(!m.by_mac.contains_key(&a), "{m:?}");
+        assert_eq!(n.addresses_of(&b), vec![ip1, ip2]);
+        // Each map is the other's inverse.
+        for (mac, ips) in &m.by_mac {
+            assert!(ips.iter().all(|ip| m.by_ip.get(ip) == Some(mac)), "{m:?}");
+        }
+        assert_eq!(m.by_mac.values().map(BTreeSet::len).sum::<usize>(), m.by_ip.len());
+        let evs: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(
+            evs.len() == 2
+                && [ip1, ip2]
+                    .iter()
+                    .all(|&ip| evs.contains(&NeighbourEvent::Gained { mac: b, ip })),
+            "nothing announced for an owner the dump overrode: {evs:?}"
+        );
+        // The address leaving later departs with its last owner, and a has nothing to lose.
+        n.replace(&[(ip2, b)]);
+        assert_eq!(n.departed(&ip1), Some(b));
+        assert!(n.addresses_of(&a).is_empty());
     }
 }
