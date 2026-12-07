@@ -949,7 +949,9 @@ and removes what they no longer name.
    per-type counts are complete when the pass ends.
 4. Gates (parse errors, entry counts, change ratio) judge those counts. A run that is held or
    rejected ends here: it has written temporary files and its blob, nothing else. The ratio
-   against a held run is the same join against the held blob's sorted parse.
+   against a held run is the same join against the held blob's sorted parse. A held blob that
+   cannot be read, or whose text fails its hash check, gives no comparison: the candidate holds
+   afresh and supersedes the old run, with its own confirmation time.
 5. Reserve the id range for the new entries in one short transaction, now that their number is
    known. Ids are assigned in (rule type, first occurrence) order, as core assigns them today; a
    bitmap of one bit per parsed line gives each new entry its rank. A run that fails later

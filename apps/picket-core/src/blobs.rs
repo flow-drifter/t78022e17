@@ -139,33 +139,63 @@ pub fn has_text(data_dir: &Path, b3: &str) -> bool {
     try_has_text(data_dir, b3).unwrap_or(false)
 }
 
-/// The text of a feed file being read ([`open_text`]).
-pub enum Text {
+/// The text of a feed file being read ([`open_text`]). The bytes read are hashed as they go,
+/// and the end of the text is reported only when they hash to the blob's name: text that does
+/// not ends in an [`std::io::ErrorKind::InvalidData`] error instead, as damaged data does.
+pub struct Text {
+    inner: TextForm,
+    want: String,
+    hasher: blake3::Hasher,
+    checked: bool,
+}
+
+enum TextForm {
     Gz(Box<flate2::read::GzDecoder<std::io::BufReader<std::fs::File>>>),
     Plain(std::fs::File),
 }
 
 impl std::io::Read for Text {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            Text::Gz(r) => r.read(buf),
-            Text::Plain(r) => r.read(buf),
+        if self.checked || buf.is_empty() {
+            return Ok(0);
         }
+        let n = match &mut self.inner {
+            TextForm::Gz(r) => r.read(buf)?,
+            TextForm::Plain(r) => r.read(buf)?,
+        };
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+            return Ok(n);
+        }
+        if self.hasher.finalize().to_hex().as_str() != self.want {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("feed file {} fails its hash check", self.want),
+            ));
+        }
+        self.checked = true;
+        Ok(0)
     }
 }
 
 /// Opens feed file `b3` for reading its text (module docs).
 pub fn open_text(data_dir: &Path, b3: &str) -> std::io::Result<Text> {
     let gz = gz_path(data_dir, b3).map_err(std::io::Error::other)?;
-    match std::fs::File::open(&gz) {
-        Ok(f) => Ok(Text::Gz(Box::new(flate2::read::GzDecoder::new(
+    let inner = match std::fs::File::open(&gz) {
+        Ok(f) => TextForm::Gz(Box::new(flate2::read::GzDecoder::new(
             std::io::BufReader::with_capacity(64 * 1024, f),
-        )))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Text::Plain(std::fs::File::open(
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => TextForm::Plain(std::fs::File::open(
             path(data_dir, b3).map_err(std::io::Error::other)?,
-        )?)),
-        Err(e) => Err(e),
-    }
+        )?),
+        Err(e) => return Err(e),
+    };
+    Ok(Text {
+        inner,
+        want: b3.to_string(),
+        hasher: blake3::Hasher::new(),
+        checked: false,
+    })
 }
 
 /// Removes both forms of blob `b3` (its row is gone).

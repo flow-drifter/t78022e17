@@ -1349,3 +1349,85 @@ async fn a_rebuild_that_could_not_read_for_the_moment_loses_nothing() {
         assert_eq!(open(&seen(&s).await), open(&before), "read {n}");
     }
 }
+
+/// #135 item 81: a damaged closed store, kept only for the versions bundles still read, is never
+/// rebuilt and its row never says it is damaged. The scrub passes over it to the other stores
+/// due, in the pass that finds the damage and in every later one.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_scrub_keeps_moving_past_a_damaged_closed_store() {
+    const HEALTHY: &str = "healthy";
+    const KEEP_BUNDLE: &str = "keep";
+
+    let time = ManualTime::new();
+    let s = fresh(Some(time.clone())).await;
+    create_feed(
+        &s.c,
+        json!({"id": HEALTHY, "name": "Healthy", "provider": "manual", "format": "plain"}),
+    )
+    .await;
+    common::bundles::put_entity(
+        &s.c,
+        "bundles",
+        KEEP_BUNDLE,
+        json!({"id": KEEP_BUNDLE, "name": "keep", "feeds": [{"feed": FEED}]}),
+    )
+    .await;
+    save(&s.c, FEED, &names("a", 0..2000)).await;
+    save(&s.c, HEALTHY, &names("h", 0..500)).await;
+    // The bundle's built version keeps `FEED`'s store once the feed is deleted.
+    common::bundles::build(&s.c, KEEP_BUNDLE).await.unwrap();
+
+    let closed_dir = s.c.state.entries.registry().live(FEED).unwrap().dir;
+    let healthy_dir = s.c.state.entries.registry().live(HEALTHY).unwrap().dir;
+    retention_pass(&s.c).await.unwrap();
+    let checked = |dir: u64| {
+        let state = s.c.state.clone();
+        async move {
+            state
+                .db
+                .read(move |db| {
+                    Ok::<_, anyhow::Error>(db.query_row(
+                        "SELECT checked_at FROM feed_segments WHERE dir = ?1",
+                        [i64::try_from(dir).unwrap()],
+                        |r| r.get::<_, i64>(0),
+                    )?)
+                })
+                .await
+                .unwrap()
+        }
+    };
+
+    common::bundles::put_entity(
+        &s.c,
+        "bundles",
+        KEEP_BUNDLE,
+        json!({"id": KEEP_BUNDLE, "name": "keep", "feeds": [{"feed": HEALTHY}]}),
+    )
+    .await;
+    let r = ui(&s.c, Method::DELETE, &format!("/feeds/{FEED}")).send().await.unwrap();
+    assert!(r.status().is_success(), "delete feed: {}", r.status());
+    wait("the purge", || async {
+        !s.c.state.feeds.is_busy(FEED) && common::wait::is_idle(&s.c.state)
+    })
+    .await;
+    let closed = s.c.state.entries.registry().view(closed_dir).unwrap();
+    assert!(closed.closed_run.is_some(), "the closed store is kept");
+    let path = closed.segs[0].path().to_path_buf();
+    drop(closed);
+    let mut bytes = s.mem.read(&path).unwrap();
+    let at = bytes.len() / 3;
+    for b in &mut bytes[at..at + 16] {
+        *b ^= 0xff;
+    }
+    s.mem.overwrite(&path, &bytes);
+
+    // Whichever is read first in the pass that finds the damage, the damaged store's segment is
+    // the one checked longest ago in the next pass.
+    for pass in 0..2 {
+        time.step_wall(jiff::SignedDuration::from_hours(8 * 24));
+        let now = s.c.state.clock.now().as_second();
+        retention_pass(&s.c).await.unwrap();
+        assert!(s.c.state.entries.registry().is_damaged(closed_dir), "pass {pass}");
+        assert_eq!(checked(healthy_dir).await, now, "pass {pass}: the healthy store is scrubbed");
+    }
+}

@@ -353,26 +353,32 @@ fn insert_segment(c: &Connection, dir: u64, position: i64, s: &SegRow) -> Result
 }
 
 /// The segment a scrub reads next: the one checked longest ago, when that was before `before`
-/// (seconds), of a store that is not waiting for a rebuild. A segment written since the last
-/// call is new to the scrub: it counts as whole at `now` (it was synced and read back when it
-/// was published), so every time in `checked_at` is the caller's clock's.
-pub fn scrub_next(c: &Connection, now: i64, before: i64) -> Result<Option<(u64, SegRow)>> {
+/// (seconds), of a store that is not damaged (by its row, or by `skip`, the stores marked in
+/// memory, whose row may not say so yet: a closed store's never does). A segment written since
+/// the last call is new to the scrub: it counts as whole at `now` (it was synced and read back
+/// when it was published), so every time in `checked_at` is the caller's clock's.
+pub fn scrub_next(c: &Connection, now: i64, before: i64, skip: &[u64]) -> Result<Option<(u64, SegRow)>> {
     c.execute(
         "UPDATE feed_segments SET checked_at = ?1 WHERE checked_at = 0",
         [now.max(1)],
     )?;
-    let found: Option<(i64, String)> = c
-        .query_row(
-            "SELECT s.dir, s.file FROM feed_segments s JOIN feed_store f ON f.dir = s.dir
-             WHERE s.checked_at < ?1 AND f.damaged IS NULL ORDER BY s.checked_at, s.dir, s.position LIMIT 1",
-            [before],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
+    let mut st = c.prepare_cached(
+        "SELECT s.dir, s.file FROM feed_segments s JOIN feed_store f ON f.dir = s.dir
+         WHERE s.checked_at < ?1 AND f.damaged IS NULL ORDER BY s.checked_at, s.dir, s.position",
+    )?;
+    let mut rows = st.query([before])?;
+    let mut found = None;
+    while let Some(r) = rows.next()? {
+        let dir = nat(r.get(0)?)?;
+        if !skip.contains(&dir) {
+            found = Some((dir, r.get::<_, String>(1)?));
+            break;
+        }
+    }
+    drop(rows);
     let Some((dir, file)) = found else {
         return Ok(None);
     };
-    let dir = nat(dir)?;
     Ok(segments(c, dir)?
         .into_iter()
         .find(|s| s.file == file)
@@ -971,12 +977,12 @@ pub(crate) mod tests {
         publish_run(&c, dir, 0, Some(&seg), &head(4, 1)).unwrap();
         // Whatever the wall clock says, the times are the caller's: seen at 1000, due a week
         // (here: 500) on.
-        assert_eq!(scrub_next(&c, 1000, 500).unwrap(), None);
-        assert_eq!(scrub_next(&c, 1400, 900).unwrap(), None);
-        let due = scrub_next(&c, 1600, 1100).unwrap().unwrap();
+        assert_eq!(scrub_next(&c, 1000, 500, &[]).unwrap(), None);
+        assert_eq!(scrub_next(&c, 1400, 900, &[]).unwrap(), None);
+        let due = scrub_next(&c, 1600, 1100, &[]).unwrap().unwrap();
         assert_eq!((due.0, due.1.file.as_str()), (dir, "10-b.seg"));
         scrubbed(&c, dir, "10-b.seg", 1600).unwrap();
-        assert_eq!(scrub_next(&c, 1700, 1200).unwrap(), None);
+        assert_eq!(scrub_next(&c, 1700, 1200, &[]).unwrap(), None);
     }
 
     #[test]

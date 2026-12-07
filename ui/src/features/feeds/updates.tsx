@@ -341,7 +341,10 @@ export function UpdateBody({ run, feed, newest, pending }: { run: RunRow; feed?:
           <p className="text-small text-muted-foreground">
             {formatNumber(run.parse.rebuild.entries_read)} of the feed's {formatNumber(run.parse.rebuild.entries_before)} entries were read back from the damaged files ({formatNumber(run.parse.rebuild.records_read)} of{" "}
             {formatNumber(run.parse.rebuild.records_expected)} stored records), and {formatNumber(run.parse.rebuild.downloads)} kept {run.parse.rebuild.downloads === 1 ? "download was" : "downloads were"} read again. The counts below are
-            those of the newest of them. What was wrong: <SafeText mono>{run.parse.rebuild.why}</SafeText>
+            those of the newest of them.
+            {(run.parse.rebuild.downloads_skipped ?? 0) > 0 &&
+              ` ${formatNumber(run.parse.rebuild.downloads_skipped ?? 0)} kept ${run.parse.rebuild.downloads_skipped === 1 ? "download was" : "downloads were"} left out: gone, damaged, or failing a hash check.`}{" "}
+            What was wrong: <SafeText mono>{run.parse.rebuild.why}</SafeText>
           </p>
         </div>
       )}

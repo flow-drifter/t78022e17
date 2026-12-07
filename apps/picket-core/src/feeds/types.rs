@@ -299,6 +299,9 @@ pub struct RebuildSummary {
     pub entries_read: u64,
     /// Kept downloads applied again, the newest among them.
     pub downloads: u64,
+    /// Kept downloads left out because they are gone or cannot be read (damaged, or their text
+    /// fails its hash check).
+    pub downloads_skipped: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]

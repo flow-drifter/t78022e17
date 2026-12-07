@@ -8151,6 +8151,13 @@ export interface components {
             downloads?: number;
             /**
              * Format: uint64
+             * @description Kept downloads left out because they are gone or cannot be read (damaged, or their text
+             *     fails its hash check).
+             * @default 0
+             */
+            downloads_skipped?: number;
+            /**
+             * Format: uint64
              * @description The feed's entries before the damage, and how many of them were read back.
              * @default 0
              */

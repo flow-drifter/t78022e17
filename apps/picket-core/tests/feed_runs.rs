@@ -4305,3 +4305,155 @@ async fn a_rebuild_respects_import_eligibility_missing_head_blob_and_pre_listing
         "pre-listing expiry must reset first_seen_at to the surviving lifetime's import"
     );
 }
+
+/// #235: a held download that cannot be read, or whose text fails its hash check, gives no
+/// comparison. The new download neither confirms against it nor stops behind it: it holds
+/// afresh, supersedes the old hold, and its own confirmation window starts now.
+async fn held_blob_failure_starts_a_fresh_hold(damage: &str) {
+    use std::io::Write;
+
+    let (srv, body) = list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    *body.lock().unwrap() = names("a", 50);
+    create_feed(&c, feed_def("fallback", "exact")).await;
+    first_run(&c, "fallback").await;
+    let applied_keys = open_keys(&c, "fallback");
+    *body.lock().unwrap() = names("b", 50);
+    check_now(&c, "fallback").await;
+    let held = newest_run(&c, "fallback").await;
+    assert_eq!(held["status"], "held");
+    age_hold(&c, "fallback").await;
+
+    // Rules close enough to the candidate's to confirm it, if the hash went unchecked.
+    let blob = held["blob"].as_str().unwrap();
+    let gz = picket_core::blobs::gz_path(&c.state.data_dir, blob).unwrap();
+    let candidate = format!("{}extra.example\n", names("b", 50));
+    match damage {
+        "plain_digest" => {
+            std::fs::remove_file(&gz).unwrap();
+            std::fs::write(picket_core::blobs::path(&c.state.data_dir, blob).unwrap(), &candidate).unwrap();
+        }
+        "gzip_digest" => {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(candidate.as_bytes()).unwrap();
+            std::fs::write(&gz, enc.finish().unwrap()).unwrap();
+        }
+        "invalid_gzip" => std::fs::write(&gz, b"damaged gzip").unwrap(),
+        "missing" => std::fs::remove_file(&gz).unwrap(),
+        _ => panic!("unknown damage: {damage}"),
+    }
+    let candidate_blob = blake3::hash(candidate.as_bytes()).to_hex().to_string();
+    *body.lock().unwrap() = candidate;
+    check_now(&c, "fallback").await;
+
+    let fresh = newest_run(&c, "fallback").await;
+    assert_eq!(fresh["status"], "held", "{fresh}");
+    assert_eq!(fresh["gate"], "change_ratio");
+    assert_eq!(fresh["blob"], candidate_blob);
+    assert!(fresh["id"].as_i64().unwrap() > held["id"].as_i64().unwrap());
+    assert_eq!(open_keys(&c, "fallback"), applied_keys);
+    let old = get_json(&c, &format!("/feeds/fallback/runs/{}", held["id"])).await;
+    assert_eq!(old["run"]["status"], "rejected");
+    assert_eq!(alert_state(&c, "feed_held:fallback").await.as_deref(), Some("open"));
+
+    // Its own window: not confirmed at once, confirmed once it has waited.
+    check_now(&c, "fallback").await;
+    assert_eq!(newest_run(&c, "fallback").await["status"], "held");
+    age_hold(&c, "fallback").await;
+    check_now(&c, "fallback").await;
+    let confirmed = newest_run(&c, "fallback").await;
+    assert_eq!(confirmed["status"], "accepted", "{confirmed}");
+    assert_eq!(open_keys(&c, "fallback").len(), 51);
+    assert_eq!(alert_state(&c, "feed_held:fallback").await.as_deref(), Some("resolved"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_plain_digest_mismatch_starts_a_fresh_hold() {
+    held_blob_failure_starts_a_fresh_hold("plain_digest").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_gzip_digest_mismatch_starts_a_fresh_hold() {
+    held_blob_failure_starts_a_fresh_hold("gzip_digest").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invalid_held_gzip_starts_a_fresh_hold() {
+    held_blob_failure_starts_a_fresh_hold("invalid_gzip").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_held_blob_starts_a_fresh_hold() {
+    held_blob_failure_starts_a_fresh_hold("missing").await;
+}
+
+/// #135 item 59: a rebuild checks a kept download's text against its hash before taking its
+/// rules. A download whose text was changed (stored plain, or as valid gzip of other text) is
+/// left out like an unreadable one: the rebuild publishes without it and its summary counts
+/// it. With the genuine bytes back, the next rebuild gives the rules back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebuild_leaves_out_a_kept_download_that_fails_its_hash_check() {
+    use std::io::Write;
+
+    use picket_core::feeds::testkit;
+
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    create_feed(
+        &c,
+        json!({"id": "hashed", "name": "Hashed", "provider": "manual", "format": "plain"}),
+    )
+    .await;
+    save_and_run(&c, "hashed", 1, "good1.example\ngood2.example\n".to_string()).await;
+    let blob = newest_run(&c, "hashed").await["blob"].as_str().unwrap().to_string();
+    let gz = picket_core::blobs::gz_path(&c.state.data_dir, &blob).unwrap();
+    let plain = picket_core::blobs::path(&c.state.data_dir, &blob).unwrap();
+    let genuine = std::fs::read(&gz).unwrap();
+    let gzip = |bytes: &[u8]| {
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(bytes).unwrap();
+        enc.finish().unwrap()
+    };
+
+    let rebuild = |n: i64| {
+        let c = &c;
+        async move {
+            // The store's files are lost: only the kept download can give its rules back.
+            let view = testkit::view(&c.state, "hashed").unwrap();
+            for seg in &view.segs {
+                std::fs::remove_file(seg.path()).unwrap();
+            }
+            assert!(c.state.entries.registry().mark_damaged(view.dir, "test: files lost"));
+            wait_until("the rebuild", || async {
+                runs(c, "hashed").await == n && !c.state.feeds.is_busy("hashed")
+            })
+            .await;
+            assert!(!c.state.entries.registry().is_damaged(view.dir));
+            newest_run(c, "hashed").await
+        }
+    };
+
+    // Other text, stored plain.
+    std::fs::remove_file(&gz).unwrap();
+    std::fs::write(&plain, b"tampered.example\n").unwrap();
+    let run = rebuild(2).await;
+    assert_eq!(run["kind"], "rebuild");
+    assert_eq!(run["parse"]["rebuild"]["downloads"], 0, "{run}");
+    assert_eq!(run["parse"]["rebuild"]["downloads_skipped"], 1, "{run}");
+    assert!(open_keys(&c, "hashed").is_empty());
+
+    // Other text, as valid gzip.
+    std::fs::remove_file(&plain).unwrap();
+    std::fs::write(&gz, gzip(b"tampered.example\n")).unwrap();
+    let run = rebuild(3).await;
+    assert_eq!(run["parse"]["rebuild"]["downloads_skipped"], 1, "{run}");
+    assert!(open_keys(&c, "hashed").is_empty());
+
+    // The genuine bytes.
+    std::fs::write(&gz, &genuine).unwrap();
+    let run = rebuild(4).await;
+    assert_eq!(run["parse"]["rebuild"]["downloads"], 1, "{run}");
+    assert_eq!(run["parse"]["rebuild"]["downloads_skipped"], 0, "{run}");
+    let mut keys = open_keys(&c, "hashed");
+    keys.sort_unstable();
+    assert_eq!(keys, ["dns:example.good1", "dns:example.good2"]);
+}
