@@ -24,6 +24,18 @@ from pathlib import Path
 
 
 RESERVE = "reserve B"
+COLD_PROBE_CPU_SERIES = (
+    "codec1_hit_cpu_us_per_probe_by_round",
+    "codec2_hit_cpu_us_per_probe_by_round",
+    "codec1_miss_cpu_us_per_probe_by_round",
+    "codec2_miss_cpu_us_per_probe_by_round",
+)
+OFFLINE_FIXTURE_MARKER = "offline_fixture_mode.marker"
+
+
+def opt_fmt(value, fmt):
+    """Format `value` with `fmt`, or '-' when absent (None)."""
+    return "-" if value is None else fmt.format(value)
 
 
 def mr(values, fmt="{:.0f}"):
@@ -61,7 +73,28 @@ def table(head, body):
     print()
 
 
-def item1(d):
+def _control_cpu_rate(by, variant):
+    # CPU a millisecond while serving the offered load alone (the control's window).
+    rates = [
+        r["window_sched_cpu_ms"] / r["update_ms"]
+        for r in by[variant]
+        if r["window_sched_cpu_ms"] is not None
+    ]
+    return statistics.median(rates) if rates else None
+
+
+def _legacy_rss_short_col(rep, legacy_rss):
+    if not legacy_rss or not all("rss_verdict_note" not in r for r in rep):
+        return "-"
+    verdicts = [
+        r["reserve_covers_activation_rss_excess"]
+        for r in rep
+        if r.get("reserve_covers_activation_rss_excess") is not None
+    ]
+    return f"{verdicts.count(False)} of {len(verdicts)}" if verdicts else "-"
+
+
+def item1(d, *, legacy_rss=False):
     live = rows(d / "live_window.log", "LIVE_ROW")
     by = {}
     for r in live:
@@ -77,17 +110,11 @@ def item1(d):
         "delta_layered_384_companions": "no_update_384_companions",
     }
 
-    def rate(v):
-        # CPU a millisecond while serving the offered load alone (the control's window).
-        rs = by[v]
-        v = [r["window_sched_cpu_ms"] / r["update_ms"] for r in rs if r["window_sched_cpu_ms"] is not None]
-        return statistics.median(v) if v else None
-
     print("#### Item 1 - the live window, by variant\n")
     body = []
     for v, rs in by.items():
         net = "-"
-        ctrl = rate(control[v]) if v in control else None
+        ctrl = _control_cpu_rate(by, control[v]) if v in control else None
         if ctrl is not None:
             net = mr([r["window_sched_cpu_ms"] - ctrl * r["update_ms"] for r in rs
                       if r["window_sched_cpu_ms"] is not None], "{:.1f}")
@@ -115,12 +142,12 @@ def item1(d):
     print("#### Item 1 - BATCH_RESERVE against RSS, live window\n")
     body = []
     for v, rs in by.items():
-        rep = [r for r in rs if r["reserve_covers_activation_rss_excess"] is not None]
+        rep = [r for r in rs if r.get("excess_rss_vs_activation_plan_peak_bytes") is not None]
         if not rep:
             continue
-        short = [r for r in rep if r["reserve_covers_activation_rss_excess"] is False]
         body.append([
-            f"`{v}`", f"{len(short)} of {len(rep)}", mr([r["batch_reserve_bytes"] for r in rep]),
+            f"`{v}`", _legacy_rss_short_col(rep, legacy_rss),
+            mr([r["batch_reserve_bytes"] for r in rep]),
             mr([r["excess_rss_vs_activation_plan_peak_bytes"] for r in rep]),
         ])
     table(["variant", "reps short of it", RESERVE, "RSS over the plan's peak B"], body)
@@ -130,14 +157,16 @@ def item1(d):
     table(["case", RESERVE, "RSS over plan peak B", "covers RSS", "live heap over plan peak B",
            "covers live heap", "batches"], [
         [f"`{c['case']}`", c["batch_reserve_bytes"], c["excess_rss_vs_activation_plan_peak_bytes"],
-         c["reserve_covers_activation_rss_excess"], c["excess_live_heap_vs_activation_plan_peak_bytes"],
-         c["reserve_covers_activation_live_heap_excess"], c["batches_count"]]
+         opt_fmt(c["reserve_covers_activation_rss_excess"], "{}")
+         if legacy_rss and "activation_rss_verdict_note" not in c else "-",
+         c["excess_live_heap_vs_activation_plan_peak_bytes"],
+         opt_fmt(c["reserve_covers_activation_live_heap_excess"], "{}"), c["batches_count"]]
         for c in heap["cases"]
     ])
 
 
 def item2(d):
-    c = json.load(open(d / "compaction_ssd_x86.json"))
+    c = json.loads((d / "compaction_ssd_x86.json").read_text())
     h = c["history"]
     print(f"#### Item 2 - compaction over {h['revisions']} revisions, {h['span_days']:.1f} days\n")
     # The overlay budget is the total the bundles share: 4 MiB over 4 bundles is 1 MiB each.
@@ -185,7 +214,7 @@ def item3(d):
     p = d / "arm_cold_probe.json"
     if not p.exists():
         return
-    c = json.load(open(p))
+    c = json.loads(p.read_text())
     print("#### Item 3 - cold probe\n")
     body = []
     for lay in c["layouts"]:
@@ -215,14 +244,14 @@ def item3(d):
                 print(f"- `{lay['layout']}` {k}: p50 {a.get('p50_us')} us, p99 {a.get('p99_us')} us, n {a.get('n')}")
     # The cold rounds' CPU came from /proc/self/stat ticks; count the medians that read zero.
     cpu = [statistics.median(lay["os_cold_probe"][k]["samples"]) for lay in c["layouts"]
-           for k in lay["os_cold_probe"] if k.endswith("_cpu_us_per_probe_by_round")]
+           for k in COLD_PROBE_CPU_SERIES]
     clock = c.get("cpu_clock", "tick-based")
     print(f"- cold-round CPU medians ({clock}) that read zero: {sum(1 for x in cpu if x == 0)} of {len(cpu)}")
     print()
 
 
 def item4(d):
-    c = json.load(open(d / "ip_deltas.json"))
+    c = json.loads((d / "ip_deltas.json").read_text())
     print(f"#### Item 4 - IP range deltas ({c['rounds']} rounds)\n")
     body = []
     for case in c["cases"]:
@@ -241,7 +270,7 @@ def item4(d):
 
 
 def item5(d):
-    c = json.load(open(d / RICH))
+    c = json.loads((d / RICH).read_text())
     print(f"#### Item 5 - rich rules ({c['rounds']} rounds)\n")
     table(["fixture", "rich rules", "rich.json B", "charged B", "charged / json", "parse wall ms",
            "peak live alloc B", "allocations"], [
@@ -259,15 +288,17 @@ def item5(d):
            "parse % of activation sched CPU", "parse % of activation wall"], [
         [f"`{r['fixture']}`", r["update_kind"], r["rich_rules"], r["rich_json_bytes"],
          r["rich_charged_bytes"], f"{r['charged_to_json_ratio']:.2f}x",
-         f"{r['standalone_parse_sched_cpu_ms_median']:.3f}", f"{r['standalone_parse_wall_ms_median']:.3f}",
-         f"{r['activation_sched_cpu_ms_median']:.2f}",
-         f"{r['parse_pct_of_activation_sched_cpu']:.3f}", f"{r['parse_pct_of_activation_wall']:.3f}"]
+         opt_fmt(r.get("standalone_parse_sched_cpu_ms_median"), "{:.3f}"),
+         opt_fmt(r["standalone_parse_wall_ms_median"], "{:.3f}"),
+         opt_fmt(r.get("activation_sched_cpu_ms_median"), "{:.2f}"),
+         opt_fmt(r.get("parse_pct_of_activation_sched_cpu"), "{:.3f}"),
+         opt_fmt(r["parse_pct_of_activation_wall"], "{:.3f}")]
         for r in found
     ])
 
 
 def item6(d):
-    c = json.load(open(d / RICH))
+    c = json.loads((d / RICH).read_text())
     print("#### Item 6 - overrides.bin and the layer\n")
     table(["bundle", "compiled keys", "overrides.bin B", "layer RAM B", "override keys",
            "pattern cost B"], [
@@ -358,13 +389,17 @@ def main():
         raise
 
 
-GATEWAY = "a gateway run, which this doesn't summarise"
+GATEWAY = "a probe-only gateway run, which this doesn't summarise"
+OFFLINE_FIXTURE = "an offline fixture test run, which this doesn't summarise"
 
 
 def incomplete(d):
-    """Why `d` isn't a complete hosted run, or None when it is. A hosted run's directory holds
-    machine.txt once it's complete (run_campaign.sh publishes it last); a gateway run's
-    (run_unifi_arm.sh) holds machine_arm.txt instead."""
+    """Why `d` isn't a complete campaign run, or None when it is. A complete run's directory
+    (from run_campaign.sh or run_unifi_arm.sh) holds machine.txt once it's complete (published
+    last); an archived probe-only gateway run (2026-12-06-unifi) holds machine_arm.txt instead.
+    Offline fixture test runs carry `offline_fixture_mode.marker` and are never summarised."""
+    if (d / OFFLINE_FIXTURE_MARKER).exists():
+        return OFFLINE_FIXTURE
     if (d / MACHINE).exists():
         lacks = missing(d)
         return f"incomplete, no {', '.join(lacks)}" if lacks else None
@@ -402,7 +437,9 @@ def render(wanted):
     for d in runs:
         print(f"## {d.name}\n")
         print("```\n" + (d / MACHINE).read_text().strip() + "\n```\n")
-        for f in (item1, item2, item3, item4, item5, item6, item7):
+        # Only the original published tables retain their historical sampled RSS verdicts.
+        item1(d, legacy_rss=d.name in {"2026-12-05-x86", "2026-12-05-arm64"})
+        for f in (item2, item3, item4, item5, item6, item7):
             f(d)
 
 

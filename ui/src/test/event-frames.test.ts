@@ -29,16 +29,22 @@ describe("the frames tests emit are ones core sends", () => {
     expect(() => feedRunFrame([], true)).toThrow(/exactly 64/);
   });
 
-  it("a job event carries its run and dropped; a start and its end the same run", () => {
+  it("a job event carries its run, dropped, snapshot_epoch and snapshot_seq; a start and its end the same run", () => {
     const start = jobFrame("feed_ingest", "f1", "start");
     const end = jobFrame("feed_ingest", "f1", "end", { dropped: 2 });
     for (const f of [start, end]) expect(eventViolations(f)).toEqual([]);
     expect(end.data.run).toBe(start.data.run);
+    expect(end.data.snapshot_epoch).toBe(start.data.snapshot_epoch);
+    expect(end.data.snapshot_seq).toBeGreaterThan(start.data.snapshot_seq);
     expect([start.data.coalesced, end.data.coalesced, end.data.dropped]).toEqual([0, 0, 2]);
     // An end whose start wasn't reported stands for it.
     const alone = jobFrame("feed_ingest", "f2", "end");
     expect([alone.data.coalesced, alone.data.run === start.data.run]).toEqual([1, false]);
     const { run: _r, dropped: _d, ...old } = start.data;
     expect(eventViolations({ type: "job", data: old })).toEqual([expect.stringMatching(/matches no variant/)]);
+    const { snapshot_epoch: _e, ...noEpoch } = start.data;
+    expect(eventViolations({ type: "job", data: noEpoch })).toEqual([expect.stringMatching(/matches no variant/)]);
+    const { snapshot_seq: _s, ...noSeq } = start.data;
+    expect(eventViolations({ type: "job", data: noSeq })).toEqual([expect.stringMatching(/matches no variant/)]);
   });
 });

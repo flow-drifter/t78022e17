@@ -19,16 +19,21 @@
     clippy::cast_precision_loss,
     clippy::print_stdout,
     clippy::type_complexity,
+    clippy::let_underscore_must_use,
     reason = "standalone measurement harness"
 )]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::{self, File};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, DirBuilder, File};
 use std::io::{Read, Write};
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use flate2::Compression;
 use flate2::read::GzDecoder;
@@ -130,10 +135,10 @@ fn cpu_freq_and_thermals() -> Json {
     let mut freqs = Vec::new();
     for cpu in 0..16 {
         let p = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_cur_freq");
-        if let Ok(s) = fs::read_to_string(&p) {
-            if let Ok(khz) = s.trim().parse::<u64>() {
-                freqs.push(khz);
-            }
+        if let Ok(s) = fs::read_to_string(&p)
+            && let Ok(khz) = s.trim().parse::<u64>()
+        {
+            freqs.push(khz);
         }
     }
     let governor = fs::read_to_string("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
@@ -144,12 +149,12 @@ fn cpu_freq_and_thermals() -> Json {
         let mut zones: Vec<_> = rd.flatten().map(|e| e.path()).collect();
         zones.sort();
         for z in zones {
-            if let Ok(s) = fs::read_to_string(z.join("temp")) {
-                if let Ok(t) = s.trim().parse::<i64>() {
-                    if t > 0 && t < 150_000 {
-                        temps_mc.push(t);
-                    }
-                }
+            if let Ok(s) = fs::read_to_string(z.join("temp"))
+                && let Ok(t) = s.trim().parse::<i64>()
+                && t > 0
+                && t < 150_000
+            {
+                temps_mc.push(t);
             }
         }
     }
@@ -214,6 +219,177 @@ fn median_range(vals: &[f64]) -> Json {
         "mean": mean,
         "samples": vals,
     })
+}
+
+/// Exclusively created per-run scratch subdirectory inside a caller-supplied directory.
+/// Recursively removes every entry strictly inside an opened directory descriptor via `openat`
+/// and `unlinkat`, never following symlinks or resolving user-visible pathnames.
+fn clear_dir_via_fd(dir_fd: std::os::fd::BorrowedFd<'_>) -> Result<(), String> {
+    use rustix::fs::{AtFlags, Dir, Mode, OFlags, openat, unlinkat};
+    use std::os::fd::AsFd;
+
+    let iter_fd = openat(
+        dir_fd,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("openat('.') failed ({})", std::io::Error::from(e).kind()))?;
+    let mut dir =
+        Dir::new(iter_fd).map_err(|e| format!("fdopendir failed ({})", std::io::Error::from(e).kind()))?;
+    let mut names = Vec::new();
+    for entry in dir.by_ref() {
+        let entry = entry.map_err(|e| format!("readdir failed ({})", std::io::Error::from(e).kind()))?;
+        let raw = entry.file_name().to_bytes();
+        if raw == b"." || raw == b".." {
+            continue;
+        }
+        names.push(entry.file_name().to_owned());
+    }
+    drop(dir);
+
+    for name in names {
+        match unlinkat(dir_fd, name.as_c_str(), AtFlags::empty()) {
+            Ok(()) => {}
+            Err(rustix::io::Errno::ISDIR | rustix::io::Errno::PERM) => {
+                let child_fd = openat(
+                    dir_fd,
+                    name.as_c_str(),
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| {
+                    format!("openat child dir failed ({})", std::io::Error::from(e).kind())
+                })?;
+                clear_dir_via_fd(child_fd.as_fd())?;
+                drop(child_fd);
+                unlinkat(dir_fd, name.as_c_str(), AtFlags::REMOVEDIR).map_err(|e| {
+                    format!("unlinkat(AT_REMOVEDIR) failed ({})", std::io::Error::from(e).kind())
+                })?;
+            }
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(e) => {
+                return Err(format!(
+                    "unlinkat child entry failed ({})",
+                    std::io::Error::from(e).kind()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Ensures standalone invocations of `arm-cold-probe` or `compaction-ssd` never overwrite or
+/// delete pre-existing sibling files/directories, bind cleanup strictly to the kernel directory
+/// handle created by this run, and leave any replacement directory untouched if the path is swapped.
+struct RunScratchDir {
+    path: PathBuf,
+    name: String,
+    parent: OpenedTargetDir,
+    opened: OpenedTargetDir,
+}
+
+impl RunScratchDir {
+    fn new_in(parent: &Path, prefix: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        fs::create_dir_all(parent).unwrap();
+        assert!(
+            fs::metadata(parent).unwrap().is_dir(),
+            "scratch parent is not a directory: {}",
+            parent.display()
+        );
+        let parent_opened = OpenedTargetDir::open(parent)
+            .unwrap_or_else(|e| panic!("failed to open scratch parent {}: {e}", parent.display()));
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let mut rnd = [0u8; 8];
+            let filled = File::open("/dev/urandom")
+                .and_then(|mut f| f.read_exact(&mut rnd))
+                .is_ok();
+            let token = if filled {
+                u64::from_ne_bytes(rnd)
+            } else {
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos() as u64);
+                nanos ^ SEQ.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            };
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let name = format!(".plan153-{prefix}-{pid}-{seq}-{token:016x}");
+            let candidate = parent.join(&name);
+            match DirBuilder::new().mode(0o700).create(&candidate) {
+                Ok(()) => {
+                    let opened = OpenedTargetDir::open(&candidate).unwrap_or_else(|e| {
+                        panic!("failed to open created scratch dir {}: {e}", candidate.display())
+                    });
+                    return Self {
+                        path: candidate,
+                        name,
+                        parent: parent_opened,
+                        opened,
+                    };
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!(
+                    "failed to create exclusive scratch dir {}: {e}",
+                    candidate.display()
+                ),
+            }
+        }
+        panic!(
+            "failed to create unique scratch dir under {} after 64 attempts",
+            parent.display()
+        );
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for RunScratchDir {
+    fn drop(&mut self) {
+        use rustix::fs::{AtFlags, unlinkat};
+        use std::os::fd::AsFd;
+
+        if let Err(e) = self.opened.verify_path_matches_opened(&self.path) {
+            eprintln!(
+                "WARNING: skipping scratch cleanup because {} no longer matches created directory ({e})",
+                self.path.display()
+            );
+            return;
+        }
+        if let Err(e) = clear_dir_via_fd(self.opened.file.as_fd()) {
+            eprintln!(
+                "WARNING: failed to clear scratch directory contents for {}: {e}",
+                self.path.display()
+            );
+            return;
+        }
+        if let Err(e) = self.opened.verify_path_matches_opened(&self.path) {
+            eprintln!(
+                "WARNING: skipping final scratch rmdir because {} changed during cleanup ({e})",
+                self.path.display()
+            );
+            return;
+        }
+        if let Some(parent_path) = self.path.parent()
+            && let Err(e) = self.parent.verify_path_matches_opened(parent_path)
+        {
+            eprintln!(
+                "WARNING: skipping final scratch rmdir because parent of {} changed ({e})",
+                self.path.display()
+            );
+            return;
+        }
+        if let Err(e) = unlinkat(self.parent.file.as_fd(), self.name.as_str(), AtFlags::REMOVEDIR) {
+            eprintln!(
+                "WARNING: failed to remove scratch directory {} ({})",
+                self.path.display(),
+                std::io::Error::from(e).kind()
+            );
+        }
+    }
 }
 
 /// Edge-matching atomic write: tmp -> write -> sync_all -> rename + dir sync_all.
@@ -455,6 +631,609 @@ fn shuffle_indices(n: usize, mut seed: u64) -> Vec<usize> {
 // Subcommand 1: arm-cold-probe (Item 3)
 // ============================================================================
 
+#[derive(Debug, Clone)]
+struct BdiSysfsRoots {
+    sys_class_bdi: PathBuf,
+    sys_dev_block: PathBuf,
+    sys_fs_btrfs: PathBuf,
+    mountinfo: PathBuf,
+}
+
+impl BdiSysfsRoots {
+    fn system() -> Self {
+        Self {
+            sys_class_bdi: PathBuf::from("/sys/class/bdi"),
+            sys_dev_block: PathBuf::from("/sys/dev/block"),
+            sys_fs_btrfs: PathBuf::from("/sys/fs/btrfs"),
+            mountinfo: PathBuf::from("/proc/self/mountinfo"),
+        }
+    }
+}
+
+fn read_read_ahead_kb(path: &Path, redacted_label: &str) -> Result<Option<u32>, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => {
+            let trimmed = text.trim();
+            trimmed
+                .parse::<u32>()
+                .map(Some)
+                .map_err(|_| format!("invalid read_ahead_kb value in {redacted_label}"))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("failed to read {redacted_label} ({})", e.kind())),
+    }
+}
+
+fn parse_dev_maj_min(text: &str) -> Option<(u32, u32)> {
+    let (maj_s, min_s) = text.trim().split_once(':')?;
+    let maj = maj_s.parse::<u32>().ok()?;
+    let min = min_s.parse::<u32>().ok()?;
+    Some((maj, min))
+}
+
+fn unescape_mountinfo_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && bytes[i + 1..i + 4].iter().all(|b| (b'0'..=b'7').contains(b))
+        {
+            let val = ((bytes[i + 1] - b'0') << 6)
+                | ((bytes[i + 2] - b'0') << 3)
+                | (bytes[i + 3] - b'0');
+            out.push(val);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn unescape_mountinfo_path_bytes(raw: &[u8]) -> PathBuf {
+    PathBuf::from(OsString::from_vec(unescape_mountinfo_bytes(raw)))
+}
+
+#[derive(Debug, Clone)]
+struct MountInfoEntry {
+    mount_id: u64,
+    parent_id: u64,
+    major: u32,
+    minor: u32,
+    mount_point: PathBuf,
+    fstype: String,
+}
+
+fn parse_mountinfo_line(line: &[u8]) -> Option<MountInfoEntry> {
+    let fields: Vec<&[u8]> = line.split(|&b| b == b' ').collect();
+    let sep = fields.iter().position(|f| *f == b"-")?;
+    if sep < 6 || fields.len() < sep + 3 {
+        return None;
+    }
+    let mount_id = std::str::from_utf8(fields[0]).ok()?.parse::<u64>().ok()?;
+    let parent_id = std::str::from_utf8(fields[1]).ok()?.parse::<u64>().ok()?;
+    let (major, minor) = parse_dev_maj_min(std::str::from_utf8(fields[2]).ok()?)?;
+    let mount_point = unescape_mountinfo_path_bytes(fields[4]);
+    let fstype = String::from_utf8_lossy(fields[sep + 1]).into_owned();
+    Some(MountInfoEntry {
+        mount_id,
+        parent_id,
+        major,
+        minor,
+        mount_point,
+        fstype,
+    })
+}
+
+fn is_non_block_fstype(fstype: &str) -> bool {
+    let ft = fstype.trim().to_ascii_lowercase();
+    if ft.is_empty() || ft.starts_with("fuse") {
+        return true;
+    }
+    matches!(
+        ft.as_str(),
+        "9p" | "autofs"
+            | "binfmt_misc"
+            | "bpf"
+            | "cgroup"
+            | "cgroup2"
+            | "cifs"
+            | "debugfs"
+            | "devpts"
+            | "devtmpfs"
+            | "efivarfs"
+            | "hugetlbfs"
+            | "mqueue"
+            | "nfs"
+            | "nfs4"
+            | "none"
+            | "overlay"
+            | "overlayfs"
+            | "proc"
+            | "pstore"
+            | "ramfs"
+            | "rootfs"
+            | "securityfs"
+            | "smb3"
+            | "squashfs"
+            | "sysfs"
+            | "tmpfs"
+            | "tracefs"
+            | "virtiofs"
+    )
+}
+
+fn is_safe_btrfs_fsid(fsid: &str) -> bool {
+    !fsid.is_empty()
+        && fsid != "."
+        && fsid != ".."
+        && !fsid.contains('/')
+        && !fsid.contains('\\')
+        && !fsid.chars().any(char::is_whitespace)
+}
+
+fn mount_parent_of(entries: &[MountInfoEntry], by_id: &HashMap<u64, usize>, idx: usize) -> Option<usize> {
+    let pid = entries[idx].parent_id;
+    if pid == entries[idx].mount_id {
+        return None;
+    }
+    by_id.get(&pid).copied().filter(|&p| p != idx)
+}
+
+fn is_mount_visible_under_coverage(
+    entries: &[MountInfoEntry],
+    by_id: &HashMap<u64, usize>,
+    covered: &[bool],
+    idx: usize,
+) -> bool {
+    if covered[idx] {
+        return false;
+    }
+    let mut cur = idx;
+    for _ in 0..entries.len() {
+        let Some(parent_idx) = mount_parent_of(entries, by_id, cur) else {
+            return true;
+        };
+        if covered[parent_idx] && entries[cur].mount_point != entries[parent_idx].mount_point {
+            return false;
+        }
+        cur = parent_idx;
+    }
+    false
+}
+
+/// Walk past any covered same-mountpoint overmount chain to find the attaching parent mount
+/// of `idx` in the visible mount tree (e.g. `50 -> 40 -> 22` at `/volume1` attaches to `22`).
+fn effective_visible_parent(
+    entries: &[MountInfoEntry],
+    by_id: &HashMap<u64, usize>,
+    covered: &[bool],
+    idx: usize,
+) -> Option<usize> {
+    let mp = &entries[idx].mount_point;
+    let mut cur = idx;
+    for _ in 0..entries.len() {
+        let parent_idx = mount_parent_of(entries, by_id, cur)?;
+        if covered[parent_idx] && entries[parent_idx].mount_point == *mp {
+            cur = parent_idx;
+            continue;
+        }
+        return Some(parent_idx);
+    }
+    None
+}
+
+/// Bind the opened directory file descriptor's kernel `mount_id` (from `/proc/self/fdinfo/<fd>`)
+/// directly to `/proc/self/mountinfo` at the raw-byte level.
+///
+/// Resolves coverage via the kernel `parent_id` mount tree (matching
+/// `fixtures/mountinfo-visibility.txt`, so a hidden lower-mount child listed later at the same
+/// path never shadows a visible mount) while tolerating unrelated non-UTF-8 mount paths and valid
+/// visible mounts whose parent lies outside a chroot.
+fn find_visible_mount(
+    canonical: &Path,
+    opened_mount_id: u64,
+    mountinfo_path: &Path,
+) -> Result<MountInfoEntry, String> {
+    if !canonical.is_absolute() {
+        return Err("target directory path is not absolute".into());
+    }
+    let raw = fs::read(mountinfo_path)
+        .map_err(|e| format!("failed to read mountinfo ({})", e.kind()))?;
+
+    let mut entries = Vec::new();
+    let mut by_id: HashMap<u64, usize> = HashMap::new();
+    for (lineno, raw_line) in raw.split(|&b| b == b'\n').enumerate() {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let entry = parse_mountinfo_line(line)
+            .ok_or_else(|| format!("malformed mountinfo line {}", lineno + 1))?;
+        let idx = entries.len();
+        if by_id.insert(entry.mount_id, idx).is_some() {
+            return Err(format!("duplicate mount_id {} in mountinfo", entry.mount_id));
+        }
+        entries.push(entry);
+    }
+
+    let &target_idx = by_id
+        .get(&opened_mount_id)
+        .ok_or_else(|| "opened directory mount_id is not present in mountinfo".to_owned())?;
+    let target_entry = &entries[target_idx];
+    if !canonical.starts_with(&target_entry.mount_point) {
+        return Err("opened directory path does not lie under its mountinfo mount point".into());
+    }
+
+    // Walk in-table parent links from `target_idx` upward to build its ancestor set and detect cycles.
+    let mut ancestors_set = BTreeSet::new();
+    let mut walk = target_idx;
+    loop {
+        if !ancestors_set.insert(walk) {
+            return Err("cycle detected in mountinfo parent chain".into());
+        }
+        match mount_parent_of(&entries, &by_id, walk) {
+            Some(parent_idx) => walk = parent_idx,
+            None => break,
+        }
+    }
+
+    // 1) Mark parent-child direct overmounts (`parent_id` links at identical mount point).
+    let n = entries.len();
+    let mut covered = vec![false; n];
+    for (idx, entry) in entries.iter().enumerate() {
+        if let Some(parent_idx) = mount_parent_of(&entries, &by_id, idx)
+            && entries[parent_idx].mount_point == entry.mount_point
+        {
+            covered[parent_idx] = true;
+        }
+    }
+
+    // 2) Resolve duplicate mount points top-down by mount-point depth (preserving row order
+    //    within each path) and recheck visibility against live `covered` state so a mount hidden
+    //    beneath an overmounted ancestor never covers an earlier visible mount at the same path.
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&i| (entries[i].mount_point.components().count(), i));
+    let mut seen_visible_mp: HashMap<&OsStr, usize> = HashMap::new();
+    let mut visible_overmounts: Vec<usize> = Vec::new();
+    for idx in order {
+        if !is_mount_visible_under_coverage(&entries, &by_id, &covered, idx) {
+            continue;
+        }
+        let mp = entries[idx].mount_point.as_os_str();
+        if let Some(prev_idx) = seen_visible_mp.insert(mp, idx) {
+            covered[prev_idx] = true;
+            visible_overmounts.push(idx);
+        }
+    }
+    let visible: Vec<bool> = (0..n)
+        .map(|i| is_mount_visible_under_coverage(&entries, &by_id, &covered, i))
+        .collect();
+
+    if covered[target_idx] {
+        return Err("opened directory mount_id is shadowed by an overmount".into());
+    }
+    if !visible[target_idx] {
+        return Err("opened directory mount_id is hidden beneath an overmount".into());
+    }
+
+    // 3) Reject if a visible child mount (including an overmount attached via covered layers at the
+    //    same path) lies along `canonical` beneath `target_idx`.
+    for (idx, entry) in entries.iter().enumerate() {
+        if !visible[idx] {
+            continue;
+        }
+        if effective_visible_parent(&entries, &by_id, &covered, idx) == Some(target_idx)
+            && entry.mount_point.starts_with(&target_entry.mount_point)
+            && canonical.starts_with(&entry.mount_point)
+        {
+            return Err(
+                "opened directory mount_id disagrees with visible child mount along target path"
+                    .into(),
+            );
+        }
+    }
+
+    // 4) For external-parent chroot overmounts (whose parent lies outside this mountinfo table),
+    //    reject if a later visible external-parent overmount covers a prefix of `target_idx`.
+    for &ov_idx in &visible_overmounts {
+        if ov_idx > target_idx
+            && visible[ov_idx]
+            && !ancestors_set.contains(&ov_idx)
+            && mount_parent_of(&entries, &by_id, ov_idx).is_none()
+            && target_entry
+                .mount_point
+                .starts_with(&entries[ov_idx].mount_point)
+        {
+            return Err("opened directory mount_id is hidden beneath an overmount".into());
+        }
+    }
+
+    Ok(target_entry.clone())
+}
+
+fn read_fd_mount_id(raw_fd: std::os::fd::RawFd) -> Result<u64, String> {
+    let fdinfo_path = format!("/proc/self/fdinfo/{raw_fd}");
+    let text = fs::read_to_string(&fdinfo_path)
+        .map_err(|e| format!("failed to read opened probe directory fdinfo ({})", e.kind()))?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("mnt_id:") {
+            return rest
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| "invalid mnt_id in opened probe directory fdinfo".to_owned());
+        }
+    }
+    Err("missing mnt_id in opened probe directory fdinfo".into())
+}
+
+/// An opened target directory descriptor whose `st_dev`, live mount path (`/proc/self/fd/<fd>`),
+/// live mount ID (`/proc/self/fdinfo/<fd>` `mnt_id`), inode number, and live Btrfs FSID
+/// (`BTRFS_IOC_FS_INFO`) are all resolved directly on that open kernel file descriptor (preventing
+/// alias retargeting, hidden chroot submounts, or path swap TOCTOU).
+struct OpenedTargetDir {
+    file: File,
+    path: PathBuf,
+    mount_id: u64,
+    major: u32,
+    minor: u32,
+    ino: u64,
+}
+
+impl OpenedTargetDir {
+    fn open(dir: &Path) -> Result<Self, String> {
+        use rustix::fs::{Mode, OFlags};
+
+        let owned = rustix::fs::open(
+            dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| format!("failed to open probe directory ({})", std::io::Error::from(e).kind()))?;
+        let file = File::from(owned);
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("failed to fstat opened probe directory ({})", e.kind()))?;
+        let dev = meta.dev();
+        let major = rustix::fs::major(dev);
+        let minor = rustix::fs::minor(dev);
+        let ino = meta.ino();
+
+        let fd_link = format!("/proc/self/fd/{}", file.as_raw_fd());
+        let path = fs::read_link(&fd_link)
+            .map_err(|e| format!("failed to resolve opened probe directory fd path ({})", e.kind()))?;
+        if !path.is_absolute() || path.as_os_str().as_bytes().ends_with(b" (deleted)") {
+            return Err("opened probe directory is unmounted or deleted".into());
+        }
+        let mount_id = read_fd_mount_id(file.as_raw_fd())?;
+
+        Ok(Self {
+            file,
+            path,
+            mount_id,
+            major,
+            minor,
+            ino,
+        })
+    }
+
+    fn btrfs_fsid(&self) -> Result<String, String> {
+        let info = plan153_proc_cpu::btrfs_fs_info_from_fd(self.file.as_fd()).map_err(|e| {
+            format!(
+                "BTRFS_IOC_FS_INFO ioctl on opened probe directory failed ({})",
+                e.kind()
+            )
+        })?;
+        if !is_safe_btrfs_fsid(&info.fsid) {
+            return Err("invalid BTRFS_IOC_FS_INFO fsid response".into());
+        }
+        Ok(info.fsid)
+    }
+
+    fn verify_path_matches_opened(&self, dir: &Path) -> Result<(), String> {
+        let reopened = Self::open(dir)?;
+        if reopened.major != self.major
+            || reopened.minor != self.minor
+            || reopened.ino != self.ino
+            || reopened.mount_id != self.mount_id
+            || reopened.path != self.path
+        {
+            return Err("probe directory identity changed after opening".into());
+        }
+        Ok(())
+    }
+
+    fn verify_child_on_same_fs(&self, child: &Path) -> Result<(), String> {
+        let opened_child = Self::open(child)?;
+        if opened_child.major != self.major
+            || opened_child.minor != self.minor
+            || opened_child.mount_id != self.mount_id
+            || !opened_child.path.starts_with(&self.path)
+        {
+            return Err(
+                "layout/workload directory resides on a different mount or device than the opened scratch root"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+fn query_btrfs_fsid_at_path(path: &Path) -> Result<String, String> {
+    let opened = OpenedTargetDir::open(path)?;
+    opened.btrfs_fsid()
+}
+
+fn resolve_read_ahead_kib_for_opened_dir(
+    target: &OpenedTargetDir,
+    roots: &BdiSysfsRoots,
+    fd_btrfs_fsid_override: Option<Result<&str, &str>>,
+    mp_btrfs_fsid_override: Option<Result<&str, &str>>,
+) -> Result<u32, String> {
+    let major = target.major;
+    let minor = target.minor;
+    // Always bind directly to the opened directory fd's kernel `mount_id` in mountinfo
+    // (respecting overmounts, hidden submounts, non-UTF-8 unrelated entries, and no-root chroots).
+    let mount = find_visible_mount(&target.path, target.mount_id, &roots.mountinfo)?;
+    if is_non_block_fstype(&mount.fstype) {
+        return Err(format!(
+            "visible mount for probe path is non-block filesystem ({}:{}); place the probe on a block-backed filesystem",
+            mount.major, mount.minor
+        ));
+    }
+
+    if mount.fstype.eq_ignore_ascii_case("btrfs") {
+        if major != 0 || mount.major != 0 {
+            return Err(format!(
+                "btrfs visible mount ({}:{}) disagrees with opened directory st_dev ({major}:{minor})",
+                mount.major, mount.minor
+            ));
+        }
+
+        // Bind FSID directly to the opened target directory fd (`BTRFS_IOC_FS_INFO`) rather than
+        // resolving `mount.mount_source` aliases, so retargeted aliases can never steer BDI lookup.
+        let fsid = match fd_btrfs_fsid_override {
+            Some(Ok(raw)) => {
+                if !is_safe_btrfs_fsid(raw) {
+                    return Err("invalid btrfs fsid".into());
+                }
+                raw.to_owned()
+            }
+            Some(Err(msg)) => return Err(msg.to_owned()),
+            None => target.btrfs_fsid()?,
+        };
+
+        // 1) Linux >= 5.9 exposes `/sys/fs/btrfs/<fsid>/bdi/read_ahead_kb` bound to that exact FSID.
+        let fsid_ra = read_read_ahead_kb(
+            &roots.sys_fs_btrfs.join(&fsid).join("bdi").join("read_ahead_kb"),
+            "/sys/fs/btrfs/<fsid>/bdi/read_ahead_kb",
+        )?;
+
+        // 2) Kernel `dev_t`-bound BDI for the opened fd's own `0:<minor>`.
+        let fd_dev_label = format!("/sys/class/bdi/0:{minor}/read_ahead_kb");
+        let fd_dev_ra = read_read_ahead_kb(
+            &roots.sys_class_bdi.join(format!("0:{minor}")).join("read_ahead_kb"),
+            &fd_dev_label,
+        )?;
+
+        if let (Some(a), Some(b)) = (fsid_ra, fd_dev_ra) {
+            if a != b {
+                return Err(format!(
+                    "conflicting read_ahead_kb between fd-bound /sys/fs/btrfs/<fsid>/bdi ({a}) and /sys/class/bdi/0:{minor} ({b})"
+                ));
+            }
+            return Ok(a);
+        }
+        if let Some(v) = fsid_ra {
+            return Ok(v);
+        }
+        if let Some(v) = fd_dev_ra {
+            return Ok(v);
+        }
+
+        // 3) For nested Btrfs subvolumes on older kernels (< 5.9) without `/sys/fs/btrfs/<fsid>/bdi`
+        //    or per-subvolume `0:<minor>`, only consult `0:<mount.minor>` after verifying the
+        //    visible mount point itself belongs to the exact same Btrfs FSID.
+        if mount.minor != minor {
+            let mp_fsid = match mp_btrfs_fsid_override {
+                Some(Ok(raw)) => raw.to_owned(),
+                Some(Err(msg)) => return Err(msg.to_owned()),
+                None => query_btrfs_fsid_at_path(&mount.mount_point)?,
+            };
+            if mp_fsid != fsid {
+                return Err(
+                    "visible btrfs mount point FSID disagrees with opened target directory FSID"
+                        .into(),
+                );
+            }
+            let mount_dev_label = format!("/sys/class/bdi/0:{}/read_ahead_kb", mount.minor);
+            if let Some(v) = read_read_ahead_kb(
+                &roots
+                    .sys_class_bdi
+                    .join(format!("0:{}", mount.minor))
+                    .join("read_ahead_kb"),
+                &mount_dev_label,
+            )? {
+                return Ok(v);
+            }
+        }
+
+        // Never fall back to scanning unbound `/sys/class/bdi/btrfs-*` entries: even a lone
+        // `btrfs-*` entry lacks any kernel binding proving it corresponds to the opened mount.
+        return Err(format!(
+            "no kernel-bound BDI read_ahead_kb found for visible btrfs mount (st_dev=0:{minor}, mount_dev=0:{}); unbound /sys/class/bdi/btrfs-* entries cannot prove correspondence",
+            mount.minor
+        ));
+    }
+
+    if major == 0 {
+        return Err(format!(
+            "probe path has anonymous st_dev (0:{minor}) on unsupported filesystem; place the probe on a block-backed filesystem"
+        ));
+    }
+    if mount.major != major || mount.minor != minor {
+        return Err(format!(
+            "visible mount dev ({}:{}) does not match opened directory st_dev ({major}:{minor})",
+            mount.major, mount.minor
+        ));
+    }
+
+    let dev_key = format!("{major}:{minor}");
+    let class_label = format!("/sys/class/bdi/{dev_key}/read_ahead_kb");
+    if let Some(v) =
+        read_read_ahead_kb(&roots.sys_class_bdi.join(&dev_key).join("read_ahead_kb"), &class_label)?
+    {
+        return Ok(v);
+    }
+
+    let dev_entry = roots.sys_dev_block.join(&dev_key);
+    let dev_bdi_label = format!("/sys/dev/block/{dev_key}/bdi/read_ahead_kb");
+    if let Some(v) = read_read_ahead_kb(&dev_entry.join("bdi").join("read_ahead_kb"), &dev_bdi_label)?
+    {
+        return Ok(v);
+    }
+
+    // Partitioned block devices (e.g. nvme0n1p1 -> 259:1) do not register their own BDI; Linux
+    // exposes `read_ahead_kb` on the parent whole-disk sysfs directory. Only climb one directory
+    // when the sysfs `partition` attribute proves this entry is a real partition.
+    if let Ok(canonical_dev) = fs::canonicalize(&dev_entry)
+        && canonical_dev.join("partition").is_file()
+        && let Some(parent_disk) = canonical_dev.parent()
+        && parent_disk != canonical_dev
+        && !parent_disk.join("partition").is_file()
+    {
+        if let Some(v) = read_read_ahead_kb(
+            &parent_disk.join("bdi").join("read_ahead_kb"),
+            "/sys/dev/block/<parent>/bdi/read_ahead_kb",
+        )? {
+            return Ok(v);
+        }
+        if let Ok(parent_dev_txt) = fs::read_to_string(parent_disk.join("dev"))
+            && let Some((pmaj, pmin)) = parse_dev_maj_min(&parent_dev_txt)
+            && pmaj > 0
+        {
+            let parent_key = format!("{pmaj}:{pmin}");
+            let parent_label = format!("/sys/class/bdi/{parent_key}/read_ahead_kb");
+            if let Some(v) = read_read_ahead_kb(
+                &roots.sys_class_bdi.join(&parent_key).join("read_ahead_kb"),
+                &parent_label,
+            )? {
+                return Ok(v);
+            }
+        }
+    }
+
+    Err(format!(
+        "no BDI read_ahead_kb found for visible block mount {dev_key} (checked direct BDI and partition parent BDI); place the probe on a block-backed filesystem"
+    ))
+}
+
+fn resolve_read_ahead_kib_opened(target: &OpenedTargetDir) -> Result<u32, String> {
+    resolve_read_ahead_kib_for_opened_dir(target, &BdiSysfsRoots::system(), None, None)
+}
+
 fn arm_cold_probe_cmd(args: &[String]) {
     let scale1_path = Path::new(&args[0]);
     let old_path = Path::new(&args[1]);
@@ -475,13 +1254,16 @@ fn arm_cold_probe_cmd(args: &[String]) {
             other => panic!("unknown flag {other}"),
         }
     }
-    fs::create_dir_all(work_dir).unwrap();
     assert!(inpage_rounds > 0 && cold_rounds > 0);
     assert_eq!(rustix::param::page_size(), PAGE_SIZE, "probe requires a 4 KiB kernel page");
-    let dev = fs::metadata(work_dir).unwrap().dev();
-    let bdi = format!("{}:{}", rustix::fs::major(dev), rustix::fs::minor(dev));
-    let readahead_kib: u32 = fs::read_to_string(format!("/sys/class/bdi/{bdi}/read_ahead_kb"))
-        .expect("place the probe on a block-backed filesystem").trim().parse().unwrap();
+    let run_dir = RunScratchDir::new_in(work_dir, "arm-cold-probe");
+    let opened_run_dir = OpenedTargetDir::open(run_dir.path())
+        .unwrap_or_else(|e| panic!("failed to open probe directory: {e}"));
+    let readahead_kib: u32 = resolve_read_ahead_kib_opened(&opened_run_dir)
+        .unwrap_or_else(|e| panic!("failed to resolve BDI read_ahead_kb: {e}"));
+    opened_run_dir
+        .verify_path_matches_opened(run_dir.path())
+        .unwrap_or_else(|e| panic!("probe directory verification failed: {e}"));
     let gap = (readahead_kib / (PAGE_SIZE as u32 / 1024) + 1).max(8);
     let meta_before = machine_meta();
 
@@ -510,13 +1292,18 @@ fn arm_cold_probe_cmd(args: &[String]) {
     );
 
     let mut layout_results = Vec::new();
+    let mut layout_dirs: Vec<PathBuf> = Vec::new();
     for (label, all_keys, use_sharded, expected_legacy_pages) in [
         ("scale1_1shard", &scale1_keys, false, Some(9770u64)),
         ("scale1_16shard_dir", &scale1_keys, true, None),
         ("old_1shard", &old_keys, false, Some(2528u64)),
     ] {
-        let layout_dir = work_dir.join(label);
+        let layout_dir = run_dir.path().join(label);
         fs::create_dir_all(&layout_dir).unwrap();
+        opened_run_dir
+            .verify_child_on_same_fs(&layout_dir)
+            .unwrap_or_else(|e| panic!("layout directory {label} binding failed before writes: {e}"));
+        layout_dirs.push(layout_dir.clone());
 
         // Build query sample identical to plan153_formats.rs (every 97th key + 3 near misses).
         let key_set: BTreeSet<&[u8]> = all_keys.iter().map(Vec::as_slice).collect();
@@ -896,6 +1683,17 @@ fn arm_cold_probe_cmd(args: &[String]) {
         }));
     }
 
+    // Re-check scratch root and every layout directory identity after all layout reads complete
+    // and before reporting results so any mount swap that remains in place at completion fails closed.
+    opened_run_dir
+        .verify_path_matches_opened(run_dir.path())
+        .unwrap_or_else(|e| panic!("probe directory verification failed after reads: {e}"));
+    for ldir in &layout_dirs {
+        opened_run_dir
+            .verify_child_on_same_fs(ldir)
+            .unwrap_or_else(|e| panic!("layout directory verification failed after reads: {e}"));
+    }
+
     let meta_after = machine_meta();
     let out = json!({
         "measurement": "arm_cold_probe",
@@ -1006,8 +1804,6 @@ fn compaction_ssd_cmd(args: &[String]) {
             other => panic!("unknown flag {other}"),
         }
     }
-    fs::create_dir_all(ssd_dir).unwrap();
-
     // Verify legacy control formula matches plan §2 (4,100 entries -> 123,024 B).
     assert_eq!(table_bytes(4100, 0), 123_024);
 
@@ -1284,11 +2080,11 @@ fn compaction_ssd_cmd(args: &[String]) {
                         continue;
                     }
                     let mut r = rows.get(&e.shard).cloned().unwrap_or_default();
-                    if deltas.contains(&e.shard) {
-                        if let Some(&(o, kb)) = ops_map.get(&e.shard) {
-                            r.overlay_entries += o;
-                            r.overlay_key_bytes += kb;
-                        }
+                    if deltas.contains(&e.shard)
+                        && let Some(&(o, kb)) = ops_map.get(&e.shard)
+                    {
+                        r.overlay_entries += o;
+                        r.overlay_key_bytes += kb;
                     }
                     let b = r.overlay_bytes(exact) * bundle_copies;
                     if b > 0 {
@@ -1423,6 +2219,9 @@ fn compaction_ssd_cmd(args: &[String]) {
     // ---- Real physical SSD write measurements ----
     let mut ssd_results = json!(null);
     if write_ssd {
+        let run_dir = RunScratchDir::new_in(ssd_dir, "compaction-ssd");
+        let opened_run_dir = OpenedTargetDir::open(run_dir.path())
+            .unwrap_or_else(|e| panic!("failed to open compaction scratch directory: {e}"));
         let sync_all_os = || {
             let _ = Command::new("sync").status();
         };
@@ -1497,8 +2296,11 @@ fn compaction_ssd_cmd(args: &[String]) {
         }))
         .unwrap();
 
-        let ident_dir = ssd_dir.join("identical_replacement");
+        let ident_dir = run_dir.path().join("identical_replacement");
         fs::create_dir_all(&ident_dir).unwrap();
+        opened_run_dir
+            .verify_child_on_same_fs(&ident_dir)
+            .unwrap_or_else(|e| panic!("compaction ident_dir mount check failed before writes: {e}"));
         let mut ident_runs = Vec::new();
         for rep in 0..3 {
             let run_c2 = |rep: usize| {
@@ -1538,6 +2340,9 @@ fn compaction_ssd_cmd(args: &[String]) {
                 ident_runs.push(run_c2(rep));
             }
         }
+        opened_run_dir
+            .verify_child_on_same_fs(&ident_dir)
+            .unwrap_or_else(|e| panic!("compaction ident_dir mount check failed after writes: {e}"));
         let _ = fs::remove_dir_all(&ident_dir);
 
         // Experiment 2B: Independently compacted churn schedules on disk:
@@ -1545,8 +2350,11 @@ fn compaction_ssd_cmd(args: &[String]) {
         // - 16 MiB single-bundle (UniFi default, deltas only — 0 budget compactions),
         // - whole-base-by-default (budget = 0, every touched cold shard rebuilds its codec-2 base
         //   on every revision, zero overlays — answers #23/#29 format decision!).
-        let churn_dir = ssd_dir.join("compacted_churn");
+        let churn_dir = run_dir.path().join("compacted_churn");
         fs::create_dir_all(&churn_dir).unwrap();
+        opened_run_dir
+            .verify_child_on_same_fs(&churn_dir)
+            .unwrap_or_else(|e| panic!("compaction churn_dir mount check failed before writes: {e}"));
         let mut churn_ssd_runs = Vec::new();
 
         for &(budget_mib, copies, tag, run_legacy) in &[
@@ -1570,6 +2378,11 @@ fn compaction_ssd_cmd(args: &[String]) {
                     let mut files = 0usize;
                     let sub = churn_dir.join(&label);
                     fs::create_dir_all(&sub).unwrap();
+                    opened_run_dir
+                        .verify_child_on_same_fs(&sub)
+                        .unwrap_or_else(|e| {
+                            panic!("compaction target dir {label} mount check failed before writes: {e}")
+                        });
 
                     // Group cold base rebuilds by revision so each feed file is read once.
                     let mut by_rev: BTreeMap<usize, Vec<(usize, u32, ShardDir)>> = BTreeMap::new();
@@ -1705,6 +2518,11 @@ fn compaction_ssd_cmd(args: &[String]) {
                             files += 1;
                         }
                     }
+                    opened_run_dir
+                        .verify_child_on_same_fs(&sub)
+                        .unwrap_or_else(|e| {
+                            panic!("compaction target dir {label} mount check failed after writes: {e}")
+                        });
                     let _ = fs::remove_dir_all(&sub);
                     (total_bytes, files)
                 });
@@ -1720,12 +2538,18 @@ fn compaction_ssd_cmd(args: &[String]) {
                 }));
             }
         }
+        opened_run_dir
+            .verify_child_on_same_fs(&churn_dir)
+            .unwrap_or_else(|e| panic!("compaction churn_dir mount check failed after writes: {e}"));
         let _ = fs::remove_dir_all(&churn_dir);
 
         let idle_after = measure_io_window("idle_control_after_5s", &mut || {
             std::thread::sleep(Duration::from_secs(5));
             (0, 0)
         });
+        opened_run_dir
+            .verify_path_matches_opened(run_dir.path())
+            .unwrap_or_else(|e| panic!("compaction scratch directory verification failed after writes: {e}"));
 
         ssd_results = json!({
             "block_dev": block_dev,
@@ -1859,11 +2683,12 @@ fn parse_ip_lines_to_runs(path: &Path, is_v4: bool) -> BTreeMap<IpShardId, Vec<R
         runs.sort_by_key(|r| (r.first, r.last));
         let mut merged: Vec<Run> = Vec::with_capacity(runs.len());
         for r in runs.drain(..) {
-            if let Some(prev) = merged.last_mut() {
-                if r.first <= prev.last.saturating_add(1) && prev.value == r.value {
-                    prev.last = prev.last.max(r.last);
-                    continue;
-                }
+            if let Some(prev) = merged.last_mut()
+                && r.first <= prev.last.saturating_add(1)
+                && prev.value == r.value
+            {
+                prev.last = prev.last.max(r.last);
+                continue;
             }
             merged.push(r);
         }
@@ -2395,5 +3220,1017 @@ fn main() {
         _ => panic!(
             "usage: plan153_bundle_measure <arm-cold-probe|compaction-ssd|ip-deltas|rich-rules> ..."
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BdiSysfsRoots, OpenedTargetDir, RunScratchDir, atomic_write_synced, find_visible_mount,
+        resolve_read_ahead_kib_for_opened_dir,
+    };
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::Path;
+
+    fn open_with_dev(dir: &Path, mount_id: u64, major: u32, minor: u32) -> OpenedTargetDir {
+        let mut opened = OpenedTargetDir::open(dir).unwrap();
+        opened.mount_id = mount_id;
+        opened.major = major;
+        opened.minor = minor;
+        opened
+    }
+
+    fn resolve_test_bdi(
+        run_dir: &Path,
+        mount_id: u64,
+        major: u32,
+        minor: u32,
+        roots: &BdiSysfsRoots,
+        fd_btrfs_fsid: Option<Result<&str, &str>>,
+        mp_btrfs_fsid: Option<Result<&str, &str>>,
+    ) -> Result<u32, String> {
+        let opened = open_with_dev(run_dir, mount_id, major, minor);
+        resolve_read_ahead_kib_for_opened_dir(&opened, roots, fd_btrfs_fsid, mp_btrfs_fsid)
+    }
+
+    fn make_roots(base: &Path) -> BdiSysfsRoots {
+        let sys_class_bdi = base.join("sys/class/bdi");
+        let sys_dev_block = base.join("sys/dev/block");
+        let sys_fs_btrfs = base.join("sys/fs/btrfs");
+        let mountinfo = base.join("proc/self/mountinfo");
+        fs::create_dir_all(&sys_class_bdi).unwrap();
+        fs::create_dir_all(&sys_dev_block).unwrap();
+        fs::create_dir_all(&sys_fs_btrfs).unwrap();
+        fs::create_dir_all(mountinfo.parent().unwrap()).unwrap();
+        fs::write(&mountinfo, "").unwrap();
+        BdiSysfsRoots {
+            sys_class_bdi,
+            sys_dev_block,
+            sys_fs_btrfs,
+            mountinfo,
+        }
+    }
+
+    fn escape_mountinfo(p: &Path) -> String {
+        p.to_str()
+            .unwrap()
+            .replace('\\', "\\134")
+            .replace(' ', "\\040")
+            .replace('\t', "\\011")
+            .replace('\n', "\\012")
+    }
+
+    #[test]
+    fn bdi_read_ahead_whole_disk_and_stacked_dm() {
+        let scratch = RunScratchDir::new_in(&std::env::temp_dir(), "bdi-whole-dm");
+        let base = scratch.path();
+        let roots = make_roots(base);
+        let run_whole = base.join("run_whole");
+        let run_dm = base.join("run_dm");
+        fs::create_dir_all(&run_whole).unwrap();
+        fs::create_dir_all(&run_dm).unwrap();
+
+        fs::write(
+            &roots.mountinfo,
+            format!(
+                "1 0 259:0 / / rw,relatime - ext4 /dev/nvme0n1 rw\n\
+                 2 1 253:0 / {} rw,relatime - ext4 /dev/dm-0 rw\n",
+                escape_mountinfo(&fs::canonicalize(&run_dm).unwrap()),
+            ),
+        )
+        .unwrap();
+
+        // Whole disk nvme0n1 (259:0) directly in /sys/class/bdi/259:0/read_ahead_kb.
+        let bdi_259_0 = base.join("sys/devices/virtual/bdi/259:0");
+        fs::create_dir_all(&bdi_259_0).unwrap();
+        fs::write(bdi_259_0.join("read_ahead_kb"), "128\n").unwrap();
+        symlink(&bdi_259_0, roots.sys_class_bdi.join("259:0")).unwrap();
+        assert_eq!(
+            resolve_test_bdi(&run_whole, 1, 259, 0, &roots, None, None).unwrap(),
+            128
+        );
+
+        // Stacked dm-0 (253:0) resolved through /sys/dev/block/253:0/bdi/read_ahead_kb.
+        let dm0 = base.join("sys/devices/virtual/block/dm-0");
+        let bdi_253_0 = base.join("sys/devices/virtual/bdi/253:0");
+        fs::create_dir_all(&dm0).unwrap();
+        fs::create_dir_all(&bdi_253_0).unwrap();
+        fs::write(bdi_253_0.join("read_ahead_kb"), "512\n").unwrap();
+        symlink(&bdi_253_0, dm0.join("bdi")).unwrap();
+        symlink(&dm0, roots.sys_dev_block.join("253:0")).unwrap();
+        assert_eq!(
+            resolve_test_bdi(&run_dm, 2, 253, 0, &roots, None, None).unwrap(),
+            512
+        );
+
+        // Mismatched `st_dev` against the visible mount fails closed!
+        let err = resolve_test_bdi(&run_dm, 2, 259, 0, &roots, None, None).unwrap_err();
+        assert!(
+            err.contains("does not match opened directory st_dev"),
+            "expected visible-mount st_dev mismatch error, got: {err}"
+        );
+
+        // Mismatched parent `mount_id=1` on `/run_dm` when child mount `2` covers `/run_dm` fails closed!
+        let err = resolve_test_bdi(&run_dm, 1, 259, 0, &roots, None, None).unwrap_err();
+        assert!(
+            err.contains("disagrees with visible child mount"),
+            "expected mount_id child mismatch error, got: {err}"
+        );
+
+        // Live `/proc/self/fdinfo/<fd>` `mnt_id` resolves directly against real `/proc/self/mountinfo`!
+        let live_opened = OpenedTargetDir::open(&run_whole).unwrap();
+        let live_mount =
+            find_visible_mount(&live_opened.path, live_opened.mount_id, Path::new("/proc/self/mountinfo"))
+                .unwrap();
+        assert_eq!(live_mount.mount_id, live_opened.mount_id);
+        live_opened.verify_path_matches_opened(&run_whole).unwrap();
+    }
+
+    #[test]
+    fn bdi_read_ahead_ext4_partition_resolves_parent_whole_disk() {
+        let scratch = RunScratchDir::new_in(&std::env::temp_dir(), "bdi-ext4-part");
+        let base = scratch.path();
+        let roots = make_roots(base);
+        let run_dir = base.join("run");
+        fs::create_dir_all(&run_dir).unwrap();
+
+        fs::write(
+            &roots.mountinfo,
+            format!(
+                "1 0 259:0 / / rw,relatime - ext4 /dev/nvme0n1 rw\n\
+                 2 1 259:1 / {} rw,relatime - ext4 /dev/nvme0n1p1 rw\n",
+                escape_mountinfo(&fs::canonicalize(&run_dir).unwrap()),
+            ),
+        )
+        .unwrap();
+
+        // Kernel-shaped NVMe partition: /sys/dev/block/259:1 -> .../nvme0n1/nvme0n1p1
+        // with NO /sys/class/bdi/259:1 entry!
+        let disk_dir = base.join("sys/devices/pci0000:00/0000:04:00.0/nvme/nvme0/nvme0n1");
+        let part_dir = disk_dir.join("nvme0n1p1");
+        let bdi_259_0 = base.join("sys/devices/virtual/bdi/259:0");
+        fs::create_dir_all(&part_dir).unwrap();
+        fs::create_dir_all(&bdi_259_0).unwrap();
+        fs::write(part_dir.join("partition"), "1\n").unwrap();
+        fs::write(disk_dir.join("dev"), "259:0\n").unwrap();
+        fs::write(bdi_259_0.join("read_ahead_kb"), "256\n").unwrap();
+        symlink(&bdi_259_0, disk_dir.join("bdi")).unwrap();
+        symlink(&part_dir, roots.sys_dev_block.join("259:1")).unwrap();
+
+        assert_eq!(
+            resolve_test_bdi(&run_dir, 2, 259, 1, &roots, None, None).unwrap(),
+            256
+        );
+
+        // Even if parent disk's `bdi` symlink is absent, parent `dev` -> `/sys/class/bdi/259:0`
+        // resolves cleanly.
+        fs::remove_file(disk_dir.join("bdi")).unwrap();
+        fs::write(bdi_259_0.join("read_ahead_kb"), "1024\n").unwrap();
+        symlink(&bdi_259_0, roots.sys_class_bdi.join("259:0")).unwrap();
+        assert_eq!(
+            resolve_test_bdi(&run_dir, 2, 259, 1, &roots, None, None).unwrap(),
+            1024
+        );
+    }
+
+    #[test]
+    fn bdi_read_ahead_btrfs_binds_opened_fd_fsid_resists_alias_retarget_and_redacts_errors() {
+        let scratch = RunScratchDir::new_in(&std::env::temp_dir(), "bdi-btrfs");
+        let base = scratch.path();
+        let roots = make_roots(base);
+
+        // Regression test: mountinfo records `/dev/mapper/pool` which has been RETARGETED to a
+        // different Btrfs filesystem (`fsid_retargeted`, 4096 KiB), while the opened target
+        // directory fd actually belongs to mounted device `0:42` and `fsid_actual` (128 KiB).
+        let dev_dir = base.join("dev");
+        let mapper_dir = dev_dir.join("mapper");
+        fs::create_dir_all(&mapper_dir).unwrap();
+        let dev_actual = dev_dir.join("nvme0n1p1");
+        let dev_retargeted = dev_dir.join("dm-9");
+        let dev_pool_alias = mapper_dir.join("pool");
+        fs::write(&dev_actual, b"").unwrap();
+        fs::write(&dev_retargeted, b"").unwrap();
+        // Alias retargeted to `dm-9` (fsid_retargeted, 4096 KiB)!
+        symlink(&dev_retargeted, &dev_pool_alias).unwrap();
+
+        let mnt_actual = base.join("mnt/btrfs actual");
+        let nested_subvol = mnt_actual.join("subvol/probe");
+        fs::create_dir_all(&nested_subvol).unwrap();
+
+        let mountinfo_txt = format!(
+            "29 1 259:0 / / rw,relatime - ext4 /dev/nvme0n1 rw\n\
+             101 29 0:42 /@actual {} rw,relatime shared:50 - btrfs {} rw,ssd,subvol=/@actual\n",
+            escape_mountinfo(&fs::canonicalize(&mnt_actual).unwrap()),
+            escape_mountinfo(&dev_pool_alias),
+        );
+        fs::write(&roots.mountinfo, mountinfo_txt).unwrap();
+
+        let bdi_actual = base.join("sys/devices/virtual/bdi/btrfs-1");
+        let bdi_retargeted = base.join("sys/devices/virtual/bdi/btrfs-2");
+        fs::create_dir_all(&bdi_actual).unwrap();
+        fs::create_dir_all(&bdi_retargeted).unwrap();
+        fs::write(bdi_actual.join("read_ahead_kb"), "128\n").unwrap();
+        fs::write(bdi_retargeted.join("read_ahead_kb"), "4096\n").unwrap();
+        symlink(&bdi_actual, roots.sys_class_bdi.join("btrfs-1")).unwrap();
+        symlink(&bdi_retargeted, roots.sys_class_bdi.join("btrfs-2")).unwrap();
+        symlink(&bdi_actual, roots.sys_class_bdi.join("0:42")).unwrap();
+
+        let fsid_actual_id = "11111111-1111-1111-1111-111111111111";
+        let fsid_retargeted_id = "22222222-2222-2222-2222-222222222222";
+        let fsid_actual = roots.sys_fs_btrfs.join(fsid_actual_id);
+        let fsid_retargeted = roots.sys_fs_btrfs.join(fsid_retargeted_id);
+        fs::create_dir_all(fsid_actual.join("devices/nvme0n1p1")).unwrap();
+        fs::create_dir_all(fsid_retargeted.join("devices/dm-9")).unwrap();
+        symlink(&bdi_actual, fsid_actual.join("bdi")).unwrap();
+        symlink(&bdi_retargeted, fsid_retargeted.join("bdi")).unwrap();
+
+        // 1) MUST select 128 KiB from opened-fd `fsid_actual` (NOT 4096 KiB from retargeted alias)!
+        assert_eq!(
+            resolve_test_bdi(
+                &mnt_actual,
+                101,
+                0,
+                42,
+                &roots,
+                Some(Ok(fsid_actual_id)),
+                Some(Ok(fsid_actual_id)),
+            )
+            .unwrap(),
+            128
+        );
+        // Nested subvolume (0:43 under mount 101 / 0:42) also resolves 128 KiB from fd-bound FSID!
+        assert_eq!(
+            resolve_test_bdi(
+                &nested_subvol,
+                101,
+                0,
+                43,
+                &roots,
+                Some(Ok(fsid_actual_id)),
+                Some(Ok(fsid_actual_id)),
+            )
+            .unwrap(),
+            128
+        );
+
+        // 2) Corrupt `read_ahead_kb` under `/sys/fs/btrfs/<FSID>/bdi/read_ahead_kb` MUST fail
+        //    closed AND MUST NOT leak the raw FSID, private base path, or raw invalid value!
+        fs::write(bdi_actual.join("read_ahead_kb"), "SECRET-BAD-RA-VALUE\n").unwrap();
+        let err = resolve_test_bdi(
+            &mnt_actual,
+            101,
+            0,
+            42,
+            &roots,
+            Some(Ok(fsid_actual_id)),
+            Some(Ok(fsid_actual_id)),
+        )
+        .unwrap_err();
+        assert!(err.contains("invalid read_ahead_kb"), "unexpected error: {err}");
+        assert!(err.contains("/sys/fs/btrfs/<fsid>/bdi/read_ahead_kb"), "unexpected error: {err}");
+        assert!(!err.contains(fsid_actual_id), "FSID leaked in error: {err}");
+        assert!(!err.contains("SECRET-BAD-RA-VALUE"), "raw value leaked in error: {err}");
+        assert!(
+            !err.contains(base.to_str().unwrap()),
+            "private scratch path leaked in error: {err}"
+        );
+        fs::write(bdi_actual.join("read_ahead_kb"), "128\n").unwrap();
+
+        // 2b) Unreadable `/sys/fs/btrfs/<FSID>/bdi/read_ahead_kb` MUST fail closed without leaking
+        //     the raw FSID or private base path! Use a directory at `read_ahead_kb` (`EISDIR`) so
+        //     this non-NotFound read error is deterministic even under `CAP_DAC_OVERRIDE`/root.
+        let ra_path = bdi_actual.join("read_ahead_kb");
+        fs::remove_file(&ra_path).unwrap();
+        fs::create_dir(&ra_path).unwrap();
+        let err = resolve_test_bdi(
+            &mnt_actual,
+            101,
+            0,
+            42,
+            &roots,
+            Some(Ok(fsid_actual_id)),
+            Some(Ok(fsid_actual_id)),
+        )
+        .unwrap_err();
+        fs::remove_dir(&ra_path).unwrap();
+        fs::write(&ra_path, "128\n").unwrap();
+        assert!(err.contains("/sys/fs/btrfs/<fsid>/bdi/read_ahead_kb"), "unexpected error: {err}");
+        assert!(!err.contains(fsid_actual_id), "FSID leaked on unreadable read_ahead_kb: {err}");
+        assert!(
+            !err.contains(base.to_str().unwrap()),
+            "private path leaked on unreadable read_ahead_kb: {err}"
+        );
+
+        // 3) Conflicting `0:42` vs fd-bound FSID BDI fails closed.
+        let bdi_conflict = base.join("sys/devices/virtual/bdi/conflict");
+        fs::create_dir_all(&bdi_conflict).unwrap();
+        fs::write(bdi_conflict.join("read_ahead_kb"), "4096\n").unwrap();
+        fs::remove_file(roots.sys_class_bdi.join("0:42")).unwrap();
+        symlink(&bdi_conflict, roots.sys_class_bdi.join("0:42")).unwrap();
+        let err = resolve_test_bdi(
+            &mnt_actual,
+            101,
+            0,
+            42,
+            &roots,
+            Some(Ok(fsid_actual_id)),
+            Some(Ok(fsid_actual_id)),
+        )
+        .unwrap_err();
+        assert!(err.contains("conflicting read_ahead_kb"), "unexpected error: {err}");
+        assert!(!err.contains(fsid_actual_id), "FSID leaked in conflict error: {err}");
+        fs::remove_file(roots.sys_class_bdi.join("0:42")).unwrap();
+
+        // 4) Removing `/sys/fs/btrfs/<fsid>/bdi` and `0:42` MUST fail closed EVEN WHEN only a lone
+        //    unbound `/sys/class/bdi/btrfs-2` entry remains!
+        fs::remove_file(fsid_actual.join("bdi")).unwrap();
+        fs::remove_file(roots.sys_class_bdi.join("btrfs-1")).unwrap();
+        let err = resolve_test_bdi(
+            &nested_subvol,
+            101,
+            0,
+            43,
+            &roots,
+            Some(Ok(fsid_actual_id)),
+            Some(Ok(fsid_actual_id)),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("unbound /sys/class/bdi/btrfs-* entries cannot prove correspondence"),
+            "expected unbound btrfs-* refusal, got: {err}"
+        );
+
+        // 5) Legacy fallback to `0:<mount_minor>` for nested subvolume `0:43` succeeds ONLY when
+        //    the visible mount point's FSID matches the opened fd's FSID; mismatch fails closed!
+        symlink(&bdi_actual, roots.sys_class_bdi.join("0:42")).unwrap();
+        assert_eq!(
+            resolve_test_bdi(
+                &nested_subvol,
+                101,
+                0,
+                43,
+                &roots,
+                Some(Ok(fsid_actual_id)),
+                Some(Ok(fsid_actual_id)),
+            )
+            .unwrap(),
+            128
+        );
+        let err = resolve_test_bdi(
+            &nested_subvol,
+            101,
+            0,
+            43,
+            &roots,
+            Some(Ok(fsid_actual_id)),
+            Some(Ok(fsid_retargeted_id)),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("visible btrfs mount point FSID disagrees"),
+            "expected mount-point FSID mismatch refusal, got: {err}"
+        );
+        assert!(!err.contains(fsid_actual_id) && !err.contains(fsid_retargeted_id));
+
+        // 6) Injected ioctl failure fails closed deterministically even if TMPDIR is on Btrfs,
+        //    and real `OpenedDir::btrfs_fsid()` on guaranteed non-Btrfs `/proc` also fails closed.
+        let err = resolve_test_bdi(
+            &mnt_actual,
+            101,
+            0,
+            42,
+            &roots,
+            Some(Err("injected BTRFS_IOC_FS_INFO ENOTTY")),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("injected BTRFS_IOC_FS_INFO ENOTTY"),
+            "expected injected BTRFS_IOC_FS_INFO failure to propagate, got: {err}"
+        );
+        let proc_dir = super::OpenedTargetDir::open(Path::new("/proc")).expect("open /proc");
+        let proc_err = proc_dir
+            .btrfs_fsid()
+            .expect_err("real BTRFS_IOC_FS_INFO ioctl must fail on non-Btrfs /proc");
+        assert!(
+            proc_err.contains("BTRFS_IOC_FS_INFO ioctl on opened probe directory failed"),
+            "unexpected /proc BTRFS_IOC_FS_INFO error: {proc_err}"
+        );
+    }
+
+    #[test]
+    fn bdi_read_ahead_respects_overmounts_hidden_submounts_and_visible_tmpfs() {
+        let scratch = RunScratchDir::new_in(&std::env::temp_dir(), "bdi-overmount");
+        let base = scratch.path();
+        let roots = make_roots(base);
+
+        let dev_dir = base.join("dev");
+        fs::create_dir_all(&dev_dir).unwrap();
+        let dev_nvme = dev_dir.join("nvme0n1p1");
+        fs::write(&dev_nvme, b"").unwrap();
+
+        let mnt = base.join("mnt");
+        let hidden_sub = mnt.join("sub");
+        let probe_dir = hidden_sub.join("probe");
+        fs::create_dir_all(&probe_dir).unwrap();
+        let mnt_c = fs::canonicalize(&mnt).unwrap();
+        let sub_c = fs::canonicalize(&hidden_sub).unwrap();
+
+        // Prepare valid BDIs for the hidden Btrfs submount AND for tmpfs (0:65) AND for ext4 (259:1, 259:5).
+        let bdi_btrfs = base.join("sys/devices/virtual/bdi/btrfs-9");
+        let bdi_0_65 = base.join("sys/devices/virtual/bdi/0:65");
+        let bdi_259_1 = base.join("sys/devices/virtual/bdi/259:1");
+        let bdi_259_5 = base.join("sys/devices/virtual/bdi/259:5");
+        for (d, val) in [
+            (&bdi_btrfs, "256\n"),
+            (&bdi_0_65, "128\n"),
+            (&bdi_259_1, "256\n"),
+            (&bdi_259_5, "512\n"),
+        ] {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join("read_ahead_kb"), val).unwrap();
+        }
+        symlink(&bdi_0_65, roots.sys_class_bdi.join("0:65")).unwrap();
+        symlink(&bdi_259_1, roots.sys_class_bdi.join("259:1")).unwrap();
+        symlink(&bdi_259_5, roots.sys_class_bdi.join("259:5")).unwrap();
+        let fsid_id = "44444444-4444-4444-4444-444444444444";
+        let fsid = roots.sys_fs_btrfs.join(fsid_id);
+        fs::create_dir_all(fsid.join("devices/nvme0n1p1")).unwrap();
+        symlink(&bdi_btrfs, fsid.join("bdi")).unwrap();
+
+        // Case 1: Parent-chained tmpfs overmount (40 on top of 20 at `/mnt`) hides deeper `/mnt/sub`
+        // (mount 30, btrfs, child of 20)! Path `/mnt/sub/probe` MUST see visible `tmpfs` and fail closed!
+        fs::write(
+            &roots.mountinfo,
+            format!(
+                "10 1 259:0 / / rw,relatime - ext4 /dev/nvme0n1 rw\n\
+                 20 10 259:1 / {} rw,relatime - ext4 /dev/nvme0n1p1 rw\n\
+                 30 20 0:42 / {} rw,relatime - btrfs {} rw,ssd\n\
+                 40 20 0:65 / {} rw,nosuid,nodev - tmpfs tmpfs rw\n",
+                escape_mountinfo(&mnt_c),
+                escape_mountinfo(&sub_c),
+                escape_mountinfo(&dev_nvme),
+                escape_mountinfo(&mnt_c),
+            ),
+        )
+        .unwrap();
+        for (mid, maj, min, expected_sub) in [
+            (40, 0, 65, "non-block filesystem"),
+            (30, 0, 42, "hidden beneath an overmount"),
+            (20, 259, 1, "shadowed by an overmount"),
+        ] {
+            let err = resolve_test_bdi(
+                &probe_dir,
+                mid,
+                maj,
+                min,
+                &roots,
+                Some(Ok(fsid_id)),
+                Some(Ok(fsid_id)),
+            )
+            .unwrap_err();
+            assert!(
+                err.contains(expected_sub),
+                "parent-chained tmpfs overmount must reject mid={mid} ({maj}:{min}) with {expected_sub}, got: {err}"
+            );
+        }
+
+        // Case 2: Sibling-parent tmpfs overmount (40 with parent 10 at `/mnt`) also hides deeper
+        // `/mnt/sub` (mount 30, child of 20)!
+        fs::write(
+            &roots.mountinfo,
+            format!(
+                "10 1 259:0 / / rw,relatime - ext4 /dev/nvme0n1 rw\n\
+                 20 10 259:1 / {} rw,relatime - ext4 /dev/nvme0n1p1 rw\n\
+                 30 20 0:42 / {} rw,relatime - btrfs {} rw,ssd\n\
+                 40 10 0:65 / {} rw,nosuid,nodev - tmpfs tmpfs rw\n",
+                escape_mountinfo(&mnt_c),
+                escape_mountinfo(&sub_c),
+                escape_mountinfo(&dev_nvme),
+                escape_mountinfo(&mnt_c),
+            ),
+        )
+        .unwrap();
+        let err = resolve_test_bdi(
+            &probe_dir,
+            40,
+            0,
+            65,
+            &roots,
+            Some(Ok(fsid_id)),
+            Some(Ok(fsid_id)),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("non-block filesystem"),
+            "sibling tmpfs overmount must fail as non-block, got: {err}"
+        );
+        let err = resolve_test_bdi(
+            &probe_dir,
+            30,
+            0,
+            42,
+            &roots,
+            Some(Ok(fsid_id)),
+            Some(Ok(fsid_id)),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("hidden beneath an overmount"),
+            "stale hidden submount id under sibling overmount must fail closed, got: {err}"
+        );
+
+        // Case 3: A block overmount (40, ext4 259:5 at `/mnt`) hiding deeper ext4 `/mnt/sub` (30, 259:1)
+        // rejects hidden `30` and rejects `st_dev` mismatch on `40`, while resolving visible `40` (`259:5`, 512 KiB)!
+        fs::write(
+            &roots.mountinfo,
+            format!(
+                "10 1 259:0 / / rw,relatime - ext4 /dev/nvme0n1 rw\n\
+                 20 10 259:1 / {} rw,relatime - ext4 /dev/nvme0n1p1 rw\n\
+                 30 20 259:1 / {} rw,relatime - ext4 /dev/nvme0n1p1 rw\n\
+                 40 20 259:5 / {} rw,relatime - ext4 /dev/nvme1n1 rw\n",
+                escape_mountinfo(&mnt_c),
+                escape_mountinfo(&sub_c),
+                escape_mountinfo(&mnt_c),
+            ),
+        )
+        .unwrap();
+        let err = resolve_test_bdi(&probe_dir, 40, 259, 1, &roots, None, None).unwrap_err();
+        assert!(
+            err.contains("259:5") && err.contains("does not match opened directory st_dev"),
+            "expected hidden submount mismatch against visible 259:5, got: {err}"
+        );
+        let err = resolve_test_bdi(&probe_dir, 30, 259, 1, &roots, None, None).unwrap_err();
+        assert!(
+            err.contains("hidden beneath an overmount"),
+            "expected hidden mount_id refusal, got: {err}"
+        );
+        assert_eq!(
+            resolve_test_bdi(&probe_dir, 40, 259, 5, &roots, None, None).unwrap(),
+            512
+        );
+
+        // Case 4: A visible submount (50, btrfs) mounted ON TOP OF the tmpfs overmount (parent 40)
+        // IS visible and resolves its fd-bound FSID BDI (256 KiB), whereas passing parent `40` on
+        // `/mnt/sub/probe` fails closed as a mount_id mismatch!
+        fs::write(
+            &roots.mountinfo,
+            format!(
+                "10 1 259:0 / / rw,relatime - ext4 /dev/nvme0n1 rw\n\
+                 20 10 259:1 / {} rw,relatime - ext4 /dev/nvme0n1p1 rw\n\
+                 40 20 0:65 / {} rw,nosuid,nodev - tmpfs tmpfs rw\n\
+                 50 40 0:42 / {} rw,relatime - btrfs {} rw,ssd\n",
+                escape_mountinfo(&mnt_c),
+                escape_mountinfo(&mnt_c),
+                escape_mountinfo(&sub_c),
+                escape_mountinfo(&dev_nvme),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_test_bdi(
+                &probe_dir,
+                50,
+                0,
+                42,
+                &roots,
+                Some(Ok(fsid_id)),
+                Some(Ok(fsid_id)),
+            )
+            .unwrap(),
+            256
+        );
+        let err = resolve_test_bdi(&probe_dir, 40, 0, 65, &roots, None, None).unwrap_err();
+        assert!(
+            err.contains("disagrees with visible child mount"),
+            "parent mount_id on child submount path must fail closed, got: {err}"
+        );
+    }
+
+    #[test]
+    fn bdi_read_ahead_tolerates_non_utf8_mounts_and_chroot_external_parents_without_slash() {
+        let scratch = RunScratchDir::new_in(&std::env::temp_dir(), "bdi-chroot-nonutf8");
+        let base = scratch.path();
+        let roots = make_roots(base);
+
+        let work = base.join("work");
+        let sub = work.join("sub");
+        let probe_dir = sub.join("probe");
+        let unrelated = base.join("other");
+        fs::create_dir_all(&probe_dir).unwrap();
+        fs::create_dir_all(&unrelated).unwrap();
+        let work_c = fs::canonicalize(&work).unwrap();
+        let sub_c = fs::canonicalize(&sub).unwrap();
+
+        let bdi_259_1 = base.join("sys/devices/virtual/bdi/259:1");
+        let bdi_259_2 = base.join("sys/devices/virtual/bdi/259:2");
+        fs::create_dir_all(&bdi_259_1).unwrap();
+        fs::create_dir_all(&bdi_259_2).unwrap();
+        fs::write(bdi_259_1.join("read_ahead_kb"), "128\n").unwrap();
+        fs::write(bdi_259_2.join("read_ahead_kb"), "4096\n").unwrap();
+        symlink(&bdi_259_1, roots.sys_class_bdi.join("259:1")).unwrap();
+        symlink(&bdi_259_2, roots.sys_class_bdi.join("259:2")).unwrap();
+
+        // Case 1 (No-root chroot with `/work` over older hidden `/work/sub`, BOTH having an
+        // external parent outside the chroot, plus unrelated non-UTF-8 mount path):
+        // - When `/work` (60, 128 KiB) covers older hidden `/work/sub` (61, 4096 KiB), the opened
+        //   probe directory fd reports `mount_id = 60` (`259:1`) and MUST return `128` KiB (NOT `4096`)!
+        // - When `/work/sub` (61, 4096 KiB) IS actually visible on top, the opened probe directory
+        //   fd reports `mount_id = 61` (`259:2`) and returns `4096` KiB!
+        let mut raw_mi_ext = Vec::new();
+        raw_mi_ext.extend_from_slice(b"50 999 0:70 / /mnt/unrelated-\xff-\x80 rw - tmpfs tmpfs rw\n");
+        raw_mi_ext.extend_from_slice(
+            format!(
+                "61 998 259:2 / {} rw,relatime - ext4 /dev/nvme0n1p2 rw\n\
+                 60 999 259:1 / {} rw,relatime - ext4 /dev/nvme0n1p1 rw\n",
+                escape_mountinfo(&sub_c),
+                escape_mountinfo(&work_c),
+            )
+            .as_bytes(),
+        );
+        fs::write(&roots.mountinfo, &raw_mi_ext).unwrap();
+        assert_eq!(
+            resolve_test_bdi(&probe_dir, 60, 259, 1, &roots, None, None).unwrap(),
+            128
+        );
+        assert_eq!(
+            resolve_test_bdi(&probe_dir, 61, 259, 2, &roots, None, None).unwrap(),
+            4096
+        );
+        // Mount ID mismatches fail closed:
+        // - `mount_id` outside mountinfo (9999)
+        let err = resolve_test_bdi(&probe_dir, 9999, 259, 1, &roots, None, None).unwrap_err();
+        assert!(
+            err.contains("mount_id is not present in mountinfo"),
+            "expected absent mount_id refusal, got: {err}"
+        );
+        // - `mount_id` pointing at unrelated mount point (`50` -> `/mnt/unrelated-...`)
+        let err = resolve_test_bdi(&probe_dir, 50, 0, 70, &roots, None, None).unwrap_err();
+        assert!(
+            err.contains("does not lie under its mountinfo mount point"),
+            "expected out-of-prefix mount_id refusal, got: {err}"
+        );
+        // - `mount_id` pointing at `/work` (60) for unrelated path `/other`
+        let err = resolve_test_bdi(&unrelated, 60, 259, 1, &roots, None, None).unwrap_err();
+        assert!(
+            err.contains("does not lie under its mountinfo mount point"),
+            "expected unmatched chroot path refusal, got: {err}"
+        );
+        // - `mount_id` (61) paired with wrong `st_dev` (`259:1`)
+        let err = resolve_test_bdi(&probe_dir, 61, 259, 1, &roots, None, None).unwrap_err();
+        assert!(
+            err.contains("does not match opened directory st_dev"),
+            "expected st_dev mismatch refusal, got: {err}"
+        );
+
+        // Case 2: In-table nested child (`61` has parent `60` in no-root chroot):
+        // passing visible `61` returns `4096` KiB, whereas stale parent `60` for `/work/sub/probe`
+        // fails closed because visible child `61` covers `/work/sub/probe`!
+        let mut raw_mi = Vec::new();
+        raw_mi.extend_from_slice(b"50 999 0:70 / /mnt/unrelated-\xff-\x80 rw - tmpfs tmpfs rw\n");
+        raw_mi.extend_from_slice(
+            format!(
+                "60 999 259:1 / {} rw,relatime - ext4 /dev/nvme0n1p1 rw\n\
+                 61 60 259:2 / {} rw,relatime - ext4 /dev/nvme0n1p2 rw\n",
+                escape_mountinfo(&work_c),
+                escape_mountinfo(&sub_c),
+            )
+            .as_bytes(),
+        );
+        fs::write(&roots.mountinfo, &raw_mi).unwrap();
+        assert_eq!(
+            resolve_test_bdi(&work, 60, 259, 1, &roots, None, None).unwrap(),
+            128
+        );
+        assert_eq!(
+            resolve_test_bdi(&probe_dir, 61, 259, 2, &roots, None, None).unwrap(),
+            4096
+        );
+        let err = resolve_test_bdi(&probe_dir, 60, 259, 1, &roots, None, None).unwrap_err();
+        assert!(
+            err.contains("disagrees with visible child mount"),
+            "parent mount_id on child submount must fail closed, got: {err}"
+        );
+
+        // Case 3: Overmount safeguards MUST STILL HOLD in chroot/no-`/` mode!
+        // 3a) Parent-chained tmpfs overmount on `/work` (62 on top of external root 60) hides `61`!
+        let mut raw_mi3 = raw_mi.clone();
+        raw_mi3.extend_from_slice(
+            format!("62 60 0:65 / {} rw,nosuid - tmpfs tmpfs rw\n", escape_mountinfo(&work_c))
+                .as_bytes(),
+        );
+        fs::write(&roots.mountinfo, &raw_mi3).unwrap();
+        let err = resolve_test_bdi(&probe_dir, 62, 0, 65, &roots, None, None).unwrap_err();
+        assert!(
+            err.contains("non-block filesystem"),
+            "chroot overmount must fail as non-block, got: {err}"
+        );
+        let err = resolve_test_bdi(&probe_dir, 61, 259, 2, &roots, None, None).unwrap_err();
+        assert!(
+            err.contains("hidden beneath an overmount"),
+            "chroot hidden submount id must fail closed, got: {err}"
+        );
+
+        // 3b) Sibling external-parent overmount at `/work` (63 with parent 999 mounted AFTER 60 &
+        //     external-parent 64 at `/work/sub`) hides `64` and rejects `63` as non-block!
+        let raw_mi4 = format!(
+            "60 999 259:1 / {} rw,relatime - ext4 /dev/nvme0n1p1 rw\n\
+             64 998 259:2 / {} rw,relatime - ext4 /dev/nvme0n1p2 rw\n\
+             63 999 0:65 / {} rw,nosuid - tmpfs tmpfs rw\n",
+            escape_mountinfo(&work_c),
+            escape_mountinfo(&sub_c),
+            escape_mountinfo(&work_c),
+        );
+        fs::write(&roots.mountinfo, raw_mi4).unwrap();
+        let err = resolve_test_bdi(&probe_dir, 63, 0, 65, &roots, None, None).unwrap_err();
+        assert!(
+            err.contains("non-block filesystem"),
+            "sibling external-parent overmount must fail as non-block, got: {err}"
+        );
+        let err = resolve_test_bdi(&probe_dir, 64, 259, 2, &roots, None, None).unwrap_err();
+        assert!(
+            err.contains("hidden beneath an overmount"),
+            "sibling external-parent overmount must hide older deeper mount 64, got: {err}"
+        );
+    }
+
+    #[test]
+    fn bdi_read_ahead_fails_closed_on_missing_evidence_and_non_block_mounts() {
+        let scratch = RunScratchDir::new_in(&std::env::temp_dir(), "bdi-fail-closed");
+        let base = scratch.path();
+        let roots = make_roots(base);
+
+        // 1) tmpfs mount (0:65) MUST fail closed even if `/sys/class/bdi/0:65/read_ahead_kb` exists.
+        let tmp_mnt = base.join("mnt/tmp");
+        let blk_mnt = base.join("mnt/blk");
+        fs::create_dir_all(&tmp_mnt).unwrap();
+        fs::create_dir_all(&blk_mnt).unwrap();
+        let bdi_0_65 = base.join("sys/devices/virtual/bdi/0:65");
+        fs::create_dir_all(&bdi_0_65).unwrap();
+        fs::write(bdi_0_65.join("read_ahead_kb"), "128\n").unwrap();
+        symlink(&bdi_0_65, roots.sys_class_bdi.join("0:65")).unwrap();
+        let write_mountinfo = |blk_maj: u32, blk_min: u32| {
+            fs::write(
+                &roots.mountinfo,
+                format!(
+                    "1 0 259:0 / / rw,relatime - ext4 /dev/nvme0n1 rw\n\
+                     200 1 0:65 / {} rw,nosuid,nodev - tmpfs tmpfs rw\n\
+                     201 1 {blk_maj}:{blk_min} / {} rw,relatime - ext4 /dev/nvme0n1p1 rw\n",
+                    escape_mountinfo(&fs::canonicalize(&tmp_mnt).unwrap()),
+                    escape_mountinfo(&fs::canonicalize(&blk_mnt).unwrap()),
+                ),
+            )
+            .unwrap();
+        };
+        write_mountinfo(259, 1);
+        let err = resolve_test_bdi(&tmp_mnt, 200, 0, 65, &roots, None, None).unwrap_err();
+        assert!(
+            err.contains("non-block filesystem"),
+            "expected tmpfs refusal, got: {err}"
+        );
+
+        // 2) Missing BDI for a block device fails closed.
+        let err = resolve_test_bdi(&blk_mnt, 201, 259, 1, &roots, None, None).unwrap_err();
+        assert!(err.contains("no BDI read_ahead_kb"), "unexpected error: {err}");
+
+        // 3) Non-partition sysfs entry (no `partition` attribute) must NOT climb to parent `bdi`.
+        write_mountinfo(259, 2);
+        let parent_dir = base.join("sys/devices/fake_parent");
+        let child_dir = parent_dir.join("not_a_part");
+        fs::create_dir_all(parent_dir.join("bdi")).unwrap();
+        fs::create_dir_all(&child_dir).unwrap();
+        fs::write(parent_dir.join("bdi/read_ahead_kb"), "128\n").unwrap();
+        symlink(&child_dir, roots.sys_dev_block.join("259:2")).unwrap();
+        let err = resolve_test_bdi(&blk_mnt, 201, 259, 2, &roots, None, None).unwrap_err();
+        assert!(err.contains("no BDI read_ahead_kb"), "unexpected error: {err}");
+
+        // 4) Partition whose parent lacks both `bdi/read_ahead_kb` and `/sys/class/bdi/<parent>` fails closed.
+        write_mountinfo(259, 10);
+        let disk_no_bdi = base.join("sys/devices/nvme_empty");
+        let part_no_bdi = disk_no_bdi.join("nvme9n1p1");
+        fs::create_dir_all(&part_no_bdi).unwrap();
+        fs::write(part_no_bdi.join("partition"), "1\n").unwrap();
+        fs::write(disk_no_bdi.join("dev"), "259:9\n").unwrap();
+        symlink(&part_no_bdi, roots.sys_dev_block.join("259:10")).unwrap();
+        let err = resolve_test_bdi(&blk_mnt, 201, 259, 10, &roots, None, None).unwrap_err();
+        assert!(err.contains("no BDI read_ahead_kb"), "unexpected error: {err}");
+
+        // 5) Corrupt/unparseable `read_ahead_kb` fails closed AND redacts private path + raw text.
+        write_mountinfo(259, 3);
+        let bdi_bad = base.join("sys/devices/virtual/bdi/259:3");
+        fs::create_dir_all(&bdi_bad).unwrap();
+        fs::write(bdi_bad.join("read_ahead_kb"), "not-a-number\n").unwrap();
+        symlink(&bdi_bad, roots.sys_class_bdi.join("259:3")).unwrap();
+        let err = resolve_test_bdi(&blk_mnt, 201, 259, 3, &roots, None, None).unwrap_err();
+        assert!(err.contains("invalid read_ahead_kb"), "unexpected error: {err}");
+        assert!(!err.contains("not-a-number"), "raw value leaked: {err}");
+        assert!(!err.contains(base.to_str().unwrap()), "private path leaked: {err}");
+
+        // 6) Malformed mountinfo line fails closed without leaking private path.
+        fs::write(&roots.mountinfo, "not a valid mountinfo line\n").unwrap();
+        let err = resolve_test_bdi(&blk_mnt, 201, 259, 3, &roots, None, None).unwrap_err();
+        assert!(err.contains("malformed mountinfo"), "unexpected error: {err}");
+        assert!(!err.contains(base.to_str().unwrap()), "private path leaked: {err}");
+    }
+
+    #[test]
+    fn run_scratch_dir_preserves_siblings_and_cleans_only_itself() {
+        let base_dir = RunScratchDir::new_in(&std::env::temp_dir(), "scratch-test-parent");
+        let base = base_dir.path();
+        assert_eq!(fs::metadata(base).unwrap().permissions().mode() & 0o777, 0o700);
+        fs::create_dir_all(base.join("identical_replacement")).unwrap();
+        fs::create_dir_all(base.join("compacted_churn")).unwrap();
+        fs::create_dir_all(base.join("scale1_1shard")).unwrap();
+        fs::write(base.join("identical_replacement/keep.txt"), b"keep-ident").unwrap();
+        fs::write(base.join("compacted_churn/keep.txt"), b"keep-churn").unwrap();
+        fs::write(base.join("scale1_1shard/s0_c2.pages"), b"keep-page").unwrap();
+
+        let created_comp = {
+            let run = RunScratchDir::new_in(base, "compaction-ssd");
+            let p = run.path().to_path_buf();
+            assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o700);
+            let sub = p.join("identical_replacement");
+            fs::create_dir_all(&sub).unwrap();
+            atomic_write_synced(&sub, "c2_r0.pages", b"transient");
+            p
+        };
+        assert!(
+            !created_comp.exists(),
+            "exclusive compaction scratch dir must be removed on drop"
+        );
+
+        let created_probe = {
+            let run = RunScratchDir::new_in(base, "arm-cold-probe");
+            let p = run.path().to_path_buf();
+            assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o700);
+            let sub = p.join("scale1_1shard");
+            fs::create_dir_all(&sub).unwrap();
+            atomic_write_synced(&sub, "s0_c2.pages", b"transient-page");
+            p
+        };
+        assert!(
+            !created_probe.exists(),
+            "exclusive probe scratch dir must be removed on drop"
+        );
+
+        assert_eq!(
+            fs::read(base.join("identical_replacement/keep.txt")).unwrap(),
+            b"keep-ident"
+        );
+        assert_eq!(
+            fs::read(base.join("compacted_churn/keep.txt")).unwrap(),
+            b"keep-churn"
+        );
+        assert_eq!(
+            fs::read(base.join("scale1_1shard/s0_c2.pages")).unwrap(),
+            b"keep-page"
+        );
+
+        let parent_path = base.to_path_buf();
+        drop(base_dir);
+        assert!(
+            !parent_path.exists(),
+            "exclusive test parent dir must be removed on drop"
+        );
+    }
+
+    #[test]
+    fn find_visible_mount_matches_shared_mountinfo_visibility_fixture() {
+        let scratch = RunScratchDir::new_in(&std::env::temp_dir(), "mountinfo-fixture");
+        let vectors = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/mountinfo-visibility.txt");
+        let raw = fs::read_to_string(&vectors).expect("read fixtures/mountinfo-visibility.txt");
+
+        for (sec_idx, section) in raw.split("\n===\n").enumerate() {
+            let Some((meta, body)) = section.split_once("\n---\n") else {
+                continue;
+            };
+            let mi_path = scratch.path().join(format!("mountinfo-{sec_idx}"));
+            fs::write(&mi_path, body).unwrap();
+            let parsed: Vec<super::MountInfoEntry> = body
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| super::parse_mountinfo_line(l.as_bytes()).unwrap())
+                .collect();
+            for row in meta.lines().filter_map(|l| l.trim().strip_prefix("query:")) {
+                let (qp, exp) = row.split_once("=>").unwrap();
+                let query_path = Path::new(qp.trim());
+                let expected_dev = exp.trim();
+                let mut accepted: Vec<String> = Vec::new();
+                for entry in &parsed {
+                    if let Ok(found) = find_visible_mount(query_path, entry.mount_id, &mi_path) {
+                        accepted.push(format!("{}:{}", found.major, found.minor));
+                    }
+                }
+                if expected_dev == "NONE" {
+                    assert!(
+                        accepted.is_empty(),
+                        "{meta}: expected no visible mount for {query_path:?}, accepted {accepted:?}"
+                    );
+                } else {
+                    assert_eq!(
+                        accepted,
+                        vec![expected_dev.to_owned()],
+                        "{meta}: wrong visible mount set for {query_path:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn verify_path_matches_opened_rejects_replaced_scratch_dir() {
+        let parent = RunScratchDir::new_in(&std::env::temp_dir(), "recheck-parent");
+        let probe_path = parent.path().join("probe");
+        let moved_path = parent.path().join("probe-moved");
+        fs::create_dir(&probe_path).unwrap();
+        let opened = OpenedTargetDir::open(&probe_path).unwrap();
+        opened.verify_path_matches_opened(&probe_path).unwrap();
+
+        // Replace `probe_path` with a newly created directory (different inode).
+        fs::rename(&probe_path, &moved_path).unwrap();
+        fs::create_dir(&probe_path).unwrap();
+        let err = opened
+            .verify_path_matches_opened(&probe_path)
+            .expect_err("replaced directory at probe path must fail final re-check");
+        assert!(
+            err.contains("changed") || err.contains("replaced") || err.contains("mismatch") || err.contains("disagrees"),
+            "unexpected mismatch error: {err}"
+        );
+    }
+
+    #[test]
+    fn run_scratch_dir_leaves_replaced_directory_intact_on_drop() {
+        let outer = RunScratchDir::new_in(&std::env::temp_dir(), "replace-drop-outer");
+        let scratch = RunScratchDir::new_in(outer.path(), "victim");
+        let scratch_path = scratch.path().to_path_buf();
+        fs::write(scratch_path.join("original.txt"), b"orig").unwrap();
+
+        // Simulate an external actor renaming our scratch dir aside and placing a populated
+        // replacement directory at the same path before Drop runs (e.g. during unwind).
+        let moved_aside = outer.path().join("moved-aside");
+        fs::rename(&scratch_path, &moved_aside).unwrap();
+        fs::create_dir(&scratch_path).unwrap();
+        let survivor = scratch_path.join("do-not-delete.txt");
+        fs::write(&survivor, b"precious-replacement-data").unwrap();
+
+        drop(scratch);
+
+        assert!(
+            survivor.is_file(),
+            "RunScratchDir::drop must not delete a replacement directory at the swapped path"
+        );
+        assert_eq!(fs::read(&survivor).unwrap(), b"precious-replacement-data");
+        assert!(moved_aside.join("original.txt").is_file());
+    }
+
+    #[test]
+    fn verify_child_on_same_fs_accepts_same_mount_and_rejects_different_mount() {
+        let scratch = RunScratchDir::new_in(&std::env::temp_dir(), "child-fs");
+        let opened = OpenedTargetDir::open(scratch.path()).unwrap();
+        let layout_dir = scratch.path().join("scale1_1shard");
+        fs::create_dir(&layout_dir).unwrap();
+        opened
+            .verify_child_on_same_fs(&layout_dir)
+            .expect("child dir inside scratch root on same mount must pass");
+
+        let err = opened
+            .verify_child_on_same_fs(Path::new("/proc"))
+            .expect_err("directory on different mount (/proc) must be rejected");
+        assert!(
+            err.contains("different mount or device"),
+            "unexpected child fs mismatch error: {err}"
+        );
+    }
+
+    #[test]
+    fn find_visible_mount_ignores_hidden_duplicate_listed_after_visible_mount() {
+        // Parent mount 20 (`/mnt`) is covered by external/sibling mount 40 (`/mnt`).
+        // Visible mount 50 (`/mnt/sub`, parent 40) is listed BEFORE hidden mount 30 (`/mnt/sub`,
+        // parent 20). Rechecking visibility against live coverage ensures hidden mount 30 never
+        // covers visible mount 50.
+        let mountinfo = concat!(
+            "10 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
+            "20 10 8:2 / /mnt rw - ext4 /dev/sda2 rw\n",
+            "40 10 8:3 / /mnt rw - ext4 /dev/sda3 rw\n",
+            "50 40 8:4 / /mnt/sub rw - ext4 /dev/sda4 rw\n",
+            "30 20 8:5 / /mnt/sub rw - ext4 /dev/sda5 rw\n",
+        );
+        let tmp = RunScratchDir::new_in(&std::env::temp_dir(), "hidden-dup-mi");
+        let mi_path = tmp.path().join("mountinfo");
+        fs::write(&mi_path, mountinfo).unwrap();
+        let entry = find_visible_mount(Path::new("/mnt/sub/work"), 50, &mi_path)
+            .expect("hidden duplicate child mount 30 must not cover visible mount 50");
+        assert_eq!(entry.mount_id, 50);
+        assert_eq!(entry.major, 8);
+        assert_eq!(entry.minor, 4);
+
+        let hidden_err = find_visible_mount(Path::new("/mnt/sub/work"), 30, &mi_path)
+            .expect_err("hidden mount 30 beneath covered parent 20 must be rejected");
+        assert!(
+            hidden_err.contains("hidden") || hidden_err.contains("overmount"),
+            "unexpected error for hidden mount 30: {hidden_err}"
+        );
     }
 }
