@@ -77,17 +77,9 @@ mod imp {
     // Generic Linux uses a 2-bit direction field (`_IOC_READ = 2 << 30`, giving `0x8400_941F`);
     // powerpc64, mips64, and sparc64 use a 3-bit direction field (`_IOC_READ = 2 << 29`, giving
     // `0x4400_941F`).
-    #[cfg(not(any(
-        target_arch = "powerpc64",
-        target_arch = "mips64",
-        target_arch = "sparc64"
-    )))]
+    #[cfg(not(any(target_arch = "powerpc64", target_arch = "mips64", target_arch = "sparc64")))]
     const BTRFS_IOC_FS_INFO_RAW: u32 = 0x8400_941F;
-    #[cfg(any(
-        target_arch = "powerpc64",
-        target_arch = "mips64",
-        target_arch = "sparc64"
-    ))]
+    #[cfg(any(target_arch = "powerpc64", target_arch = "mips64", target_arch = "sparc64"))]
     const BTRFS_IOC_FS_INFO_RAW: u32 = 0x4400_941F;
 
     unsafe extern "C" {

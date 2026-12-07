@@ -717,20 +717,24 @@ async fn build_now(
     tokio::spawn(async move {
         let b = id_bg.clone();
         let lock = std::sync::Arc::clone(&s_bg.dir_lock);
-        let write_fn = move |c: &mut rusqlite::Connection| {
-            let _held = &lock;
-            let tx = c.transaction()?;
-            let req = super::store::accept_build_request(&tx, &b)?;
-            tx.commit()?;
-            Ok::<_, anyhow::Error>(req)
-        };
-        #[cfg(feature = "testkit")]
-        let accepted = s_bg
+        let queued = s_bg
             .db
-            .write_after_queued(|| s_bg.compiler.signal_build_accept_queued(), write_fn)
+            .enqueue_write(move |c| {
+                let _held = &lock;
+                let tx = c.transaction()?;
+                let req = super::store::accept_build_request(&tx, &b)?;
+                tx.commit()?;
+                Ok::<_, anyhow::Error>(req)
+            })
             .await;
-        #[cfg(not(feature = "testkit"))]
-        let accepted = s_bg.db.write(write_fn).await;
+        #[cfg(feature = "testkit")]
+        if queued.is_ok() {
+            s_bg.compiler.signal_build_accept_queued();
+        }
+        let accepted = match queued {
+            Ok(fut) => fut.await,
+            Err(e) => Err(e),
+        };
         if let Ok(Some(_)) = accepted {
             s_bg.compiler.request(
                 &super::BuildCx::of(&s_bg),

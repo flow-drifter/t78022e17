@@ -12,13 +12,15 @@ import { renderApp } from "@/test/render";
 import { capturedSettings } from "@/test/core-w5";
 import { captureDownloads } from "@/test/downloads";
 import type { SettingsView } from "@/api/types";
-import { browserEffect, pemFingerprint, recoverySteps, rotationSteps, uncoveredNames, wayBackText, webCertificate } from "./rotation";
+import { browserEffect, pemFingerprint, recoverySteps, rootCertificate, rotationSteps, uncoveredNames, wayBackText, webCertificate } from "./rotation";
 import { FRESH, ROTATING, T, lancaEvent, socket, withWeb, type Rec } from "./testing";
 
 /** A certificate as PEM (its bytes needn't parse: the page takes the fingerprint of what the PEM holds). */
 const DER = Buffer.from("a root certificate, for the test's purposes");
 const PEM = `-----BEGIN CERTIFICATE-----\n${DER.toString("base64")}\n-----END CERTIFICATE-----\n`;
 const PEM_FINGERPRINT = `SHA256:${createHash("sha256").update(DER).digest("hex")}`;
+/** Another certificate, as PEM. */
+const OTHER_PEM = `-----BEGIN CERTIFICATE-----\n${Buffer.from("another root").toString("base64")}\n-----END CERTIFICATE-----\n`;
 
 /** Core after the change: the captured rotating view, its root the one `PEM` is. */
 const rotatedTo = (web: Rec = {}): SettingsView => withWeb({ ...ROTATING, lanca: { ...ROTATING.lanca, fingerprint: PEM_FINGERPRINT } }, web);
@@ -183,6 +185,34 @@ describe("the new root, fetched and held when the change is made", () => {
     expect(await pemFingerprint(PEM)).toBeNull();
   });
 
+  it("takes exactly one certificate from core's answer, and gives a PEM of the very bytes it fingerprints", async () => {
+    vi.stubGlobal("crypto", webcrypto);
+    expect(rootCertificate("nothing here")).toEqual({ why: "the answer holds no certificate" });
+    // Several: which would be the root isn't known, so none is taken (and none fingerprinted).
+    expect(rootCertificate(PEM + OTHER_PEM)).toEqual({ why: "the answer holds 2 certificates, not the one root" });
+    expect(await pemFingerprint(PEM + OTHER_PEM)).toBeNull();
+    expect(rootCertificate("-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n")).toEqual({ why: "the certificate in the answer can't be read" });
+    expect(rootCertificate("-----BEGIN CERTIFICATE-----\nAAAA")).toEqual({ why: "the certificate in the answer can't be read" });
+    // Text around the block, other line endings: the PEM given is the certificate alone, made again.
+    const one = rootCertificate(`core's root\r\n${PEM.replace(/\n/g, "\r\n")}trailing text\r\n`);
+    expect(one).toEqual({ der: new Uint8Array(DER), pem: PEM });
+    // A long certificate: 64 characters a line, and the same bytes back.
+    const long = Buffer.alloc(200, 7);
+    const held = rootCertificate(`-----BEGIN CERTIFICATE-----\n${long.toString("base64")}\n-----END CERTIFICATE-----`);
+    if ("why" in held) throw new Error(held.why);
+    expect(held.pem.split("\n").slice(1, -2).map((l) => l.length)).toEqual([64, 64, 64, 64, 12]);
+    expect(Buffer.from(held.der)).toEqual(long);
+    expect(rootCertificate(held.pem)).toEqual(held);
+    expect(await pemFingerprint(held.pem)).toBe(`SHA256:${createHash("sha256").update(long).digest("hex")}`);
+    // Every byte value, high ones included: the same bytes, no character conversion in between.
+    const all = Buffer.from(Array.from({ length: 256 }, (_, i) => i));
+    const every = rootCertificate(`-----BEGIN CERTIFICATE-----\n${all.toString("base64")}\n-----END CERTIFICATE-----`);
+    if ("why" in every) throw new Error(every.why);
+    expect(Buffer.from(every.der)).toEqual(all);
+    expect(Buffer.from(every.pem.replace(/-----[A-Z ]+-----|\s+/g, ""), "base64")).toEqual(all);
+    expect(await pemFingerprint(every.pem)).toBe(`SHA256:${createHash("sha256").update(all).digest("hex")}`);
+  });
+
   it("fetches the root at once, checks it against the fingerprint core reported, and offers it to save or copy; the result takes the focus", async () => {
     vi.stubGlobal("crypto", webcrypto);
     const user = userEvent.setup();
@@ -211,21 +241,37 @@ describe("the new root, fetched and held when the change is made", () => {
     expect(root).toHaveTextContent(/You have the root: install it/);
   });
 
-  it("asks before leaving until the root is saved or copied", async () => {
+  it("asks before leaving until the root is copied, or saved and the save confirmed: a save not confirmed (it may have been cancelled) still asks", async () => {
+    // #132: a download can be cancelled, and the page can't see it, so a Save alone keeps nothing.
+    vi.stubGlobal("crypto", webcrypto);
     const user = userEvent.setup();
-    captureDownloads();
+    const saved = captureDownloads();
     rotatingCore();
     const { router } = renderApp("/lan-ca");
     await rotate(user);
     const root = within(await screen.findByTestId("lanca-rotated", undefined, T)).getByTestId("lanca-new-root");
     await within(root).findByRole("button", { name: /Save the new root/ }, T);
-    await user.click(screen.getByRole("link", { name: "Edges" }));
-    const ask = await screen.findByRole("alertdialog", { name: "Leave without the new root?" }, T);
-    expect(ask).toHaveTextContent(/may not open Picket again until it trusts that root/);
-    await user.click(within(ask).getByRole("button", { name: "Stay on this page" }));
-    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull(), T);
-    expect(router.state.location.pathname).toBe("/lan-ca");
+    expect(within(root).queryByRole("button", { name: "I saved the file" })).toBeNull();
+    const leave = async () => {
+      await user.click(screen.getByRole("link", { name: "Edges" }));
+      const ask = await screen.findByRole("alertdialog", { name: "Leave without the new root?" }, T);
+      expect(ask).toHaveTextContent(/may not open Picket again until it trusts that root/);
+      expect(ask).toHaveTextContent("Copy it on this page, or save it and confirm the save there, first.");
+      await user.click(within(ask).getByRole("button", { name: "Stay on this page" }));
+      await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull(), T);
+      expect(router.state.location.pathname).toBe("/lan-ca");
+    };
+    await leave();
+    // Saved, not confirmed: the download may have been cancelled.
     await user.click(within(root).getByRole("button", { name: /Save the new root/ }));
+    expect(saved).toHaveLength(1);
+    expect(root).toHaveTextContent("Leaving this page asks first until the root is copied, or saved and the save confirmed.");
+    expect(within(root).getByTestId("lanca-confirm-save")).toHaveTextContent(/the download can be cancelled/);
+    await leave();
+    // Confirmed: kept.
+    await user.click(within(root).getByRole("button", { name: "I saved the file" }));
+    expect(root).toHaveTextContent(/You have the root: install it/);
+    expect(within(root).queryByRole("button", { name: "I saved the file" })).toBeNull();
     await user.click(screen.getByRole("link", { name: "Edges" }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/edges"), T);
     expect(screen.queryByRole("alertdialog")).toBeNull();
@@ -263,13 +309,153 @@ describe("the new root, fetched and held when the change is made", () => {
     expect(root).not.toHaveTextContent("Its fingerprint is the one core reported.");
   });
 
+  it("a certificate that isn't the root core reported, saved or copied, still asks before leaving; it is fetched again on request", async () => {
+    // #132: Save and Copy took a mismatched certificate for the root, and only a failed fetch
+    // could be retried.
+    vi.stubGlobal("crypto", webcrypto);
+    const user = userEvent.setup();
+    const saved = captureDownloads();
+    const other = Buffer.from("another root");
+    const { calls, served } = rotatingCore({ pem: `-----BEGIN CERTIFICATE-----\n${other.toString("base64")}\n-----END CERTIFICATE-----\n` });
+    const { router } = renderApp("/lan-ca");
+    await rotate(user);
+    const root = within(await screen.findByTestId("lanca-rotated", undefined, T)).getByTestId("lanca-new-root");
+    await within(root).findByRole("alert", undefined, T);
+    await user.click(within(root).getByRole("button", { name: /Save the new root/ }));
+    await user.click(within(root).getByRole("button", { name: /Copy the new root/ }));
+    expect(await within(root).findByText("Copied.", undefined, T)).toBeInTheDocument();
+    expect(saved).toHaveLength(1);
+    expect(root).toHaveTextContent("Leaving this page keeps asking: the certificate held isn't known to be the root core reported.");
+    expect(root).not.toHaveTextContent(/You have the root/);
+    // Its save can't be confirmed: it isn't the root.
+    expect(within(root).queryByRole("button", { name: "I saved the file" })).toBeNull();
+    await user.click(screen.getByRole("link", { name: "Edges" }));
+    const ask = await screen.findByRole("alertdialog", { name: "Leave without the new root?" }, T);
+    expect(ask).toHaveTextContent("The certificate this page fetched isn't that root: stay, and fetch it again on this page.");
+    await user.click(within(ask).getByRole("button", { name: "Stay on this page" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull(), T);
+    expect(router.state.location.pathname).toBe("/lan-ca");
+    // Fetched again, it is the root core reported: saving it now keeps it. What was said of the
+    // copy before is about the certificate fetched before, and goes with it.
+    served.pem = PEM;
+    await user.click(within(root).getByRole("button", { name: "Fetch it again" }));
+    await waitFor(() => expect(root).toHaveTextContent("Its fingerprint is the one core reported."), T);
+    expect(within(root).queryByRole("alert")).toBeNull();
+    expect(within(root).queryByText("Copied.")).toBeNull();
+    expect(calls.filter((c) => c.path === "/lanca/ca.pem")).toHaveLength(2);
+    // The save asked for the certificate fetched before isn't this one's: nothing to confirm yet.
+    expect(within(root).queryByRole("button", { name: "I saved the file" })).toBeNull();
+    expect(root).toHaveTextContent("Leaving this page asks first until the root is copied, or saved and the save confirmed.");
+    await user.click(within(root).getByRole("button", { name: /Save the new root/ }));
+    expect(saved).toHaveLength(2);
+    expect(await saved[1]!.blob.text()).toBe(PEM);
+    await user.click(within(root).getByRole("button", { name: "I saved the file" }));
+    expect(root).toHaveTextContent(/You have the root: install it/);
+    await user.click(screen.getByRole("link", { name: "Edges" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/edges"), T);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
+
+  it("an answer with more than one certificate is not taken: nothing to save or copy, and it is fetched again on request", async () => {
+    vi.stubGlobal("crypto", webcrypto);
+    const user = userEvent.setup();
+    const saved = captureDownloads();
+    const { served } = rotatingCore({ pem: PEM + OTHER_PEM });
+    renderApp("/lan-ca");
+    await rotate(user);
+    const root = within(await screen.findByTestId("lanca-rotated", undefined, T)).getByTestId("lanca-new-root");
+    await waitFor(() => expect(root).toHaveTextContent("The new root could not be fetched (the answer holds 2 certificates, not the one root)."), T);
+    expect(within(root).queryByRole("button", { name: /Save the new root/ })).toBeNull();
+    expect(within(root).queryByRole("button", { name: /Copy the new root/ })).toBeNull();
+    // The root alone, with text around it: what is saved is that certificate, as checked.
+    served.pem = `core's root\r\n${PEM.replace(/\n/g, "\r\n")}`;
+    await user.click(within(root).getByRole("button", { name: "Fetch it again" }));
+    await waitFor(() => expect(root).toHaveTextContent("Its fingerprint is the one core reported."), T);
+    await user.click(within(root).getByRole("button", { name: /Save the new root/ }));
+    expect(saved).toHaveLength(1);
+    expect(await saved[0]!.blob.text()).toBe(PEM);
+  });
+
+  it("a Copy that finishes after the certificate was fetched again says nothing and keeps nothing, worked or not", async () => {
+    vi.stubGlobal("crypto", webcrypto);
+    const user = userEvent.setup();
+    const third = `-----BEGIN CERTIFICATE-----\n${Buffer.from("a third root").toString("base64")}\n-----END CERTIFICATE-----\n`;
+    const { served } = rotatingCore({ pem: OTHER_PEM });
+    const { router } = renderApp("/lan-ca");
+    await rotate(user);
+    const root = within(await screen.findByTestId("lanca-rotated", undefined, T)).getByTestId("lanca-new-root");
+    await within(root).findByRole("alert", undefined, T);
+    // The clipboard answers only when the test says so.
+    const writes: ((ok: boolean) => void)[] = [];
+    vi.spyOn(navigator.clipboard, "writeText").mockImplementation(() => new Promise<void>((done, fail) => writes.push((ok) => (ok ? done() : fail(new Error("not allowed"))))));
+    const refetchedTo = async (pem: string, text: RegExp | string) => {
+      served.pem = pem;
+      await user.click(within(root).getByRole("button", { name: "Fetch it again" }));
+      await waitFor(() => expect(root).toHaveTextContent(text), T);
+    };
+    // A refusal for the certificate fetched before: not shown with the one held now.
+    await user.click(within(root).getByRole("button", { name: /Copy the new root/ }));
+    await refetchedTo(third, `SHA256:${createHash("sha256").update(Buffer.from("a third root")).digest("hex")}`);
+    await act(async () => writes.shift()!(false));
+    expect(root).not.toHaveTextContent("The browser did not allow copying");
+    // A success for a mismatched certificate, finishing once the root core reported is held: not
+    // shown, and the root isn't taken as kept.
+    await user.click(within(root).getByRole("button", { name: /Copy the new root/ }));
+    await refetchedTo(PEM, "Its fingerprint is the one core reported.");
+    await act(async () => writes.shift()!(true));
+    expect(within(root).queryByText("Copied.")).toBeNull();
+    expect(root).toHaveTextContent("Leaving this page asks first until the root is copied, or saved and the save confirmed.");
+    // A Copy of this certificate the browser refuses: said, and nothing is kept.
+    await user.click(within(root).getByRole("button", { name: /Copy the new root/ }));
+    await act(async () => writes.shift()!(false));
+    expect(await within(root).findByText("The browser did not allow copying: save the file instead.", undefined, T)).toBeInTheDocument();
+    expect(root).toHaveTextContent("Leaving this page asks first until the root is copied, or saved and the save confirmed.");
+    // A second Copy makes the first one's answer obsolete too.
+    await user.click(within(root).getByRole("button", { name: /Copy the new root/ }));
+    await user.click(within(root).getByRole("button", { name: /Copy the new root/ }));
+    await act(async () => writes.shift()!(false));
+    expect(root).not.toHaveTextContent("The browser did not allow copying");
+    await act(async () => writes.shift()!(true));
+    expect(await within(root).findByText("Copied.", undefined, T)).toBeInTheDocument();
+    expect(root).toHaveTextContent(/You have the root: install it/);
+    await user.click(screen.getByRole("link", { name: "Edges" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/edges"), T);
+  });
+
+  it("a certificate this browser can't check is offered, and saving it still asks before leaving", async () => {
+    vi.stubGlobal("crypto", {});
+    try {
+      const user = userEvent.setup();
+      captureDownloads();
+      rotatingCore();
+      const { router } = renderApp("/lan-ca");
+      await rotate(user);
+      const root = within(await screen.findByTestId("lanca-rotated", undefined, T)).getByTestId("lanca-new-root");
+      await waitFor(() => expect(root).toHaveTextContent(/can't compute its fingerprint here; compare it with the fingerprint above/), T);
+      expect(within(root).queryByRole("button", { name: "Fetch it again" })).toBeNull();
+      await user.click(within(root).getByRole("button", { name: /Save the new root/ }));
+      expect(root).toHaveTextContent("Leaving this page keeps asking: the certificate held isn't known to be the root core reported.");
+      expect(within(root).queryByRole("button", { name: "I saved the file" })).toBeNull();
+      await user.click(screen.getByRole("link", { name: "Edges" }));
+      const ask = await screen.findByRole("alertdialog", { name: "Leave without the new root?" }, T);
+      expect(ask).toHaveTextContent("This page can't check the certificate it holds against that root: compare its fingerprint when you install it.");
+      await user.click(within(ask).getByRole("button", { name: "Leave anyway" }));
+      await waitFor(() => expect(router.state.location.pathname).toBe("/edges"), T);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("with certificate files, the root is offered for the devices and leaving asks nothing", async () => {
     const user = userEvent.setup();
+    captureDownloads();
     rotatingCore({ web: { tls: "file", cert_file: "/etc/picket/web.crt", key_file: "/etc/picket/web.key" } });
     const { router } = renderApp("/lan-ca");
     await rotate(user);
     const done = await screen.findByTestId("lanca-rotated", undefined, T);
-    await within(done).findByRole("button", { name: /Save the new root/ }, T);
+    await user.click(await within(done).findByRole("button", { name: /Save the new root/ }, T));
+    // This browser doesn't need the root to reach core: there is no save to confirm.
+    expect(within(done).queryByRole("button", { name: "I saved the file" })).toBeNull();
     expect(done).not.toHaveTextContent(/on this browser now/);
     expect(within(done).queryByRole("list", { name: "Ways back in after the change" })).toBeNull();
     await user.click(screen.getByRole("link", { name: "Edges" }));

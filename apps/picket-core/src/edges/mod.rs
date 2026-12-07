@@ -54,8 +54,8 @@ pub struct Runtime {
     pub publisher: Arc<publish::Publisher>,
     pub releases: Arc<releases::Releases>,
     pub spikes: status::SpikeTracker,
-    /// Per-edge CSR admission (`POST /v1/csr`).
-    pub csr: crate::edge_api::api::CsrLimiter,
+    /// CSR admission per registration (`POST /v1/csr`); the commit hook retires ended ones.
+    pub csr: Arc<crate::edge_api::api::CsrLimiter>,
     /// The configuration generation the registry was refreshed from and every edge's config
     /// re-rendered for (the render itself is the publisher's: [`publish::Publisher::idle`]).
     pub config_seen: crate::config::Seen,
@@ -69,12 +69,13 @@ pub struct Runtime {
 impl Runtime {
     /// A runtime offering the release found under `release_dir`, verified against `release_keys`.
     pub fn new(release_dir: std::path::PathBuf, release_keys: Vec<String>) -> Self {
+        let hub = Arc::new(hub::Hub::new());
         Self {
-            hub: Arc::new(hub::Hub::new()),
+            csr: Arc::new(crate::edge_api::api::CsrLimiter::new(hub.clone())),
+            hub,
             publisher: Arc::new(publish::Publisher::default()),
             releases: Arc::new(releases::Releases::new(release_dir, release_keys)),
             spikes: status::SpikeTracker::default(),
-            csr: Default::default(),
             config_seen: crate::config::Seen::default(),
             started: tokio::time::Instant::now(),
             backdate_ms: std::sync::atomic::AtomicU64::new(0),
@@ -112,13 +113,13 @@ pub async fn start(state: &crate::state::SharedState) -> anyhow::Result<()> {
     // registry stale, so the edge port asks the database, which the commit has reached, until a
     // refresh succeeds; the retry below reads it again. Installed before the first load, which
     // runs on the writer too, so no commit falls between the two.
-    let hub = rt.hub.clone();
+    let (hub, csr) = (rt.hub.clone(), rt.csr.clone());
     anyhow::ensure!(
         state.config.on_commit(Arc::new(move |c| {
             // Stale while it reads, so admissions ask the database the commit has reached rather
             // than a registry it may be replacing; a refresh that succeeds clears the mark.
             hub.mark_registry_stale();
-            if let Err(e) = hub.refresh_registry(c) {
+            if let Err(e) = follow_registry(&hub, &csr, c) {
                 tracing::warn!(error = %format!("{e:#}"), "cannot refresh the edge key registry after a commit; asking the database until a retry succeeds");
             }
         })),
@@ -176,14 +177,22 @@ pub async fn start(state: &crate::state::SharedState) -> anyhow::Result<()> {
                 _ = st.shutdown.cancelled() => return,
                 _ = tokio::time::sleep(wait) => {}
             }
-            if !st.edges.hub.registry_stale() {
+            if !st.edges.hub.registry_stale() || st.edges.hub.registry_retry_held() {
                 wait = REFRESH_RETRY_MIN;
                 continue;
             }
-            let hub = st.edges.hub.clone();
+            #[cfg(feature = "testkit")]
+            st.edges.hub.registry_retry_began();
+            let (hub, csr) = (st.edges.hub.clone(), st.edges.csr.clone());
             match st
                 .db
-                .write(move |c| Ok::<_, anyhow::Error>(hub.refresh_registry(c)?))
+                .write(move |c| {
+                    // Again on the writer: a hold set while this waited for its turn holds it too.
+                    if hub.registry_retry_held() {
+                        return Ok(());
+                    }
+                    Ok::<_, anyhow::Error>(follow_registry(&hub, &csr, c)?)
+                })
                 .await
             {
                 Ok(()) => wait = REFRESH_RETRY_MIN,
@@ -618,6 +627,19 @@ pub async fn approve_pending(
     add(config, edge, actor).await
 }
 
+/// Refreshes the key registry from core.db (on the writer: each commit's hook) and retires the
+/// CSR allowances of registrations that ended with it ([`hub::Incarnations`]).
+pub fn follow_registry(
+    hub: &hub::Hub,
+    csr: &crate::edge_api::api::CsrLimiter,
+    c: &rusqlite::Connection,
+) -> rusqlite::Result<()> {
+    // Retired also when some rows couldn't be read: the readable ones were followed.
+    let refreshed = hub.refresh_registry(c);
+    csr.retire();
+    refreshed
+}
+
 /// The registered edge holding `key`, if any (the edge API pins by it).
 pub async fn by_key(db: &Db, key: &str) -> CoreResult<Option<(String, String)>> {
     let key = normalize_key(key)?;
@@ -630,6 +652,62 @@ pub async fn by_key(db: &Db, key: &str) -> CoreResult<Option<(String, String)>> 
         )
     })
     .await
+}
+
+/// What core.db's row for an edge holds as its key ([`row_key`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RowKey {
+    Key(String),
+    /// The row is there, but its key can't be decoded.
+    Undecodable,
+    /// No row has that id.
+    NoRow,
+}
+
+/// `edge`'s key as core.db, read on `c`, holds it: read by the edge's id and decoded on its own,
+/// so a key that can't be decoded is told apart from a key that differs and from no row.
+pub fn row_key(c: &rusqlite::Connection, edge: &str) -> CoreResult<RowKey> {
+    let mut st = c.prepare_cached("SELECT key_sha256 FROM edges WHERE id = ?1")?;
+    let mut rows = st.query([edge])?;
+    Ok(match rows.next()? {
+        None => RowKey::NoRow,
+        Some(r) => r.get::<_, String>(0).map_or(RowKey::Undecodable, RowKey::Key),
+    })
+}
+
+/// [`row_key`] on a reader.
+pub async fn row_key_read(db: &Db, edge: &str) -> CoreResult<RowKey> {
+    let edge = edge.to_string();
+    db.read(move |c| row_key(c, &edge)).await
+}
+
+/// What core.db's row ([`row_key`]) says of `edge` registered with `key` ([`check_row`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowCheck {
+    /// The row holds that key.
+    Held,
+    /// Definitely not: the row holds another key, or the edge's row is gone and the published
+    /// registrations say so too.
+    Gone,
+    /// Can't be told: the row's key can't be decoded or isn't a key, or the row is missing while
+    /// the published registrations don't say the edge is gone (it may be a row whose id can't be
+    /// read, or a deletion they haven't followed yet).
+    Unknown,
+}
+
+/// Judges `row` for `edge` registered with `key`, `now` the registrations as published (on the
+/// writer, as of the read; elsewhere, unchanged while the row was read).
+pub fn check_row(row: &RowKey, edge: &str, key: &str, now: &hub::Incarnations) -> RowCheck {
+    match row {
+        RowKey::Key(stored) => match normalize_key(stored) {
+            Err(_) => RowCheck::Unknown,
+            Ok(stored) if normalize_key(key).is_ok_and(|key| stored == key) => RowCheck::Held,
+            Ok(_) => RowCheck::Gone,
+        },
+        RowKey::Undecodable => RowCheck::Unknown,
+        RowKey::NoRow if now.status(edge, key) == hub::Registration::Gone => RowCheck::Gone,
+        RowKey::NoRow => RowCheck::Unknown,
+    }
 }
 
 /// The edge whose name an unknown key's certificate claims (`edge_key_mismatch`, core.md §4).

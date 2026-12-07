@@ -259,7 +259,17 @@ impl Db {
         T: Send + 'static,
         E: From<anyhow::Error> + Send + 'static,
     {
-        self.write_timed(self.inner.timer.load_full(), f).await
+        self.enqueue_write(f).await?.await
+    }
+
+    /// Queues a writer job and returns its reply separately from queue admission.
+    pub(crate) async fn enqueue_write<T, E, F>(&self, f: F) -> Result<impl Future<Output = Result<T, E>>, E>
+    where
+        F: FnOnce(&mut Connection) -> Result<T, E> + Send + 'static,
+        T: Send + 'static,
+        E: From<anyhow::Error> + Send + 'static,
+    {
+        self.enqueue_write_timed(self.inner.timer.load_full(), f).await
     }
 
     /// [`Self::write`], left out of [`Self::time_writes`]' timing: a benchmark's own probe of
@@ -270,40 +280,16 @@ impl Db {
         T: Send + 'static,
         E: From<anyhow::Error> + Send + 'static,
     {
-        self.write_timed(None, f).await
+        self.enqueue_write_timed(None, f).await?.await
     }
 
-    /// Runs `f` on the writer connection and invokes `on_queued` immediately after the writer
-    /// channel accepts the job, before awaiting its completion (test synchronization).
-    #[cfg(feature = "testkit")]
-    pub async fn write_after_queued<T, E, F>(&self, on_queued: impl FnOnce(), f: F) -> Result<T, E>
-    where
-        F: FnOnce(&mut Connection) -> Result<T, E> + Send + 'static,
-        T: Send + 'static,
-        E: From<anyhow::Error> + Send + 'static,
-    {
-        self.write_timed_inner(self.inner.timer.load_full(), Some(on_queued), f)
-            .await
-    }
-
-    async fn write_timed<T, E, F>(&self, timer: Option<Arc<WriteTimer>>, f: F) -> Result<T, E>
-    where
-        F: FnOnce(&mut Connection) -> Result<T, E> + Send + 'static,
-        T: Send + 'static,
-        E: From<anyhow::Error> + Send + 'static,
-    {
-        self.write_timed_inner(timer, None::<fn()>, f).await
-    }
-
-    async fn write_timed_inner<T, E, F, Q>(
+    async fn enqueue_write_timed<T, E, F>(
         &self,
         timer: Option<Arc<WriteTimer>>,
-        on_queued: Option<Q>,
         f: F,
-    ) -> Result<T, E>
+    ) -> Result<impl Future<Output = Result<T, E>>, E>
     where
         F: FnOnce(&mut Connection) -> Result<T, E> + Send + 'static,
-        Q: FnOnce(),
         T: Send + 'static,
         E: From<anyhow::Error> + Send + 'static,
     {
@@ -326,11 +312,17 @@ impl Db {
             .send(job)
             .await
             .map_err(|_| E::from(anyhow!("database writer stopped")))?;
-        if let Some(notify) = on_queued {
-            notify();
-        }
-        rx.await
-            .map_err(|_| E::from(anyhow!("database write failed (panic)")))?
+        Ok(async move {
+            rx.await
+                .map_err(|_| E::from(anyhow!("database write failed (panic)")))?
+        })
+    }
+
+    /// Tests: the places left in the writer's queue.
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub fn write_queue_free(&self) -> usize {
+        self.inner.writer.capacity()
     }
 
     /// Runs `f` on a pooled read connection, on a blocking thread.
