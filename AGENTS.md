@@ -18,8 +18,8 @@ There are no users and no deployed databases.
   `main` first; an item already fixed there is reported, not reworked.
 - A bug you find along the way that the issue does not cover goes into a new issue, not into
   the pull request.
-- If a fix needs more than a few hundred production lines, stop and say why in the issue
-  before writing it. Large changes need agreement on the design first.
+- If the smallest correct fix still needs more than a few hundred production lines, say why in
+  the pull request description: which smaller designs you considered and why they fail.
 
 ## Design
 
@@ -28,7 +28,8 @@ There are no users and no deployed databases.
 - Treat database ids such as `bundles.incarnation` (`DEFAULT (random())`) as opaque: compare
   them for equality only.
 - Do not add test-only hooks, counters or pause points to production code. If a race cannot be
-  tested without them, describe it in the issue and agree on an approach first.
+  tested without them, test what you can through public behaviour (a manual clock, the API),
+  and describe the untested race in the pull request.
 - Prefer one source of truth. Do not reimplement core or edge logic in the UI (or vice versa);
   have the API return what the UI needs.
 - Do not add new mechanisms to guard against races that your own change introduced. Simplify
@@ -36,11 +37,27 @@ There are no users and no deployed databases.
 
 ## Review findings
 
-- Verify each bot finding (CodeRabbit, SonarCloud) against the code before acting on it.
-- When findings keep coming in code the pull request itself added, the design is too complex:
-  simplify or remove that code rather than adding more guards.
-- After three review rounds with new findings, stop and summarise the open findings in the
-  pull request for a human to decide.
+Bot reviewers (CodeRabbit, SonarCloud) keep finding something on every round. Decide each
+finding yourself; don't wait for a human. Verify it against the code first, then:
+
+- **Fix it** when it is a real bug in what the issue asks for and the fix is small.
+- **Simplify instead** when it is in code the pull request added: first ask whether that code is
+  needed. Remove it or pick a simpler design rather than adding a guard. A guard against a race
+  your own change created is a sign to simplify.
+- **Decline it** with a one-line reply on the thread, then resolve it, when it is:
+  - outside the issue's scope, or already present on `main`: file a new issue if it is a real
+    bug, and link it in the reply;
+  - theoretical, with no concrete way to reach it;
+  - about upgrades, legacy data or older versions (see "Picket is pre-release");
+  - style or wording only, or a complexity warning in tests.
+- **Converge.** From the third review round on, fix only findings that would make the change
+  wrong: incorrect results, data loss, or a security hole in the code being changed. Decline
+  the rest as above, collecting real but minor ones in one follow-up issue.
+- **Stay in budget.** If review fixes have grown the production diff by more than about half
+  of its size before review, the design is wrong: go back to the smallest fix for the issue
+  rather than patching further.
+- Record what you declined and why in the pull request description, so a reviewer can
+  check the calls later.
 
 ## Before a pull request leaves draft
 
