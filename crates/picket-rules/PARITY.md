@@ -218,6 +218,13 @@ the same version lines with `urlfilter-oracle -version`.
 
 ## Results (2026-11-21, urlfilter v0.23.4, Go 1.27.4; review round 2)
 
+On 2026-12-06, `live-parity.sh` with miekg/dns v1.1.74 and x/net v0.63.0 (Dependabot #187, Go
+1.27.4) matched all 92,213 decisions in the main metric. The response phase all agreed (106,344), and
+the 40,000 Go regexes produced zero mismatches. All 56,175 queries across the five lists in snapshot
+`fdac4b9684bb946d` agreed (AdGuard DNS filter 15,408 · EasyList 13,830 · HaGeZi Pro 12,278 · HaGeZi
+TIF 12,186 · FireHOL level 1 2,473). Regenerating all three expectation tables produced the same
+SHA-256 digests.
+
 On 2026-12-04, `live-parity.sh` with golibs v0.35.21 matched all 92,213 decisions in the main
 metric. The response comparison passed and the 40,000 Go regexes produced zero mismatches.
 All 55,852 queries across the five lists in snapshot `d4f2d526833303df` agreed. Regenerating

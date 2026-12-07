@@ -43,19 +43,39 @@ along with `cargo deny` for RustSec advisories, licenses, bans and sources, and
 `.github/workflows/rustsec-advisories.yml` checks advisories daily for the root and every fuzz
 lockfile.
 
-Only the SARIF-uploading jobs (the CodeQL jobs and `sonar-sarif.yml` `sync`) receive
-`security-events: write`, and only the daily advisories job receives `issues: write` (to report a
-failure); every other job has `contents: read`. Unselected jobs skip before allocating a runner.
-The jobs the `CI` check requires also receive `actions: write`, for the whole job and on every
-event: only their last step uses it, but any earlier step or action in the job can reach the token
-(`github.token`), and the token can act on other runs in the repository too. That last step runs on
-a PR when the job has failed and cancels the rest of the run, so the run's other jobs free their
-runners (the account runs at most 20 jobs at once). The `CI` job still runs and fails; GitHub shows
-the failed job as cancelled too, so `CI` (with `actions: read`) names each job with a failed step. A
-fork PR's token is read-only, so its run isn't cancelled. A Dependabot PR's token starts read-only
-too, but the workflow's explicit `permissions` raise it, so Dependabot runs get `actions: write` and
-cancel like any other PR.
-Workflows use `pull_request`, which needs no repository secrets for Dependabot and fork PRs.
+Every workflow sets a top-level default of `contents: read`, and job-level `permissions` grant
+elevated access only where needed (unselected jobs skip before allocating a runner):
+
+- `security-events: write`: only the SARIF-uploading jobs — the three CodeQL jobs in `ci.yml`
+  (`contents: read`, `actions: read`, `security-events: write`) and `sonar-sarif.yml` `sync`
+  (`contents: read`, `security-events: write`).
+- `issues: write`: only the failure-reporting jobs — `rustsec-advisories.yml` `advisories`
+  (`contents: read`, `issues: write`), `fuzz.yml` `report` (`contents: read`, `actions: read`,
+  `issues: write`), `packages.yml` `report` (`issues: write` only), and `activation-gates.yml`
+  `report` (`issues: write` only).
+- `actions: read`: the CodeQL jobs and `fuzz.yml` `report` above, the artifact-downloading jobs in
+  `packages.yml` (`core`, `edge` and `transitions`: `contents: read`, `actions: read`), and the
+  `CI` gate job (`actions: read` only, to list jobs with a failed step).
+- `actions: write`: the jobs in `ci.yml` that use the fail-fast cancellation step, including the Rust, edge,
+  `cargo deny`, fuzz, workload (`Workload harness` and `Workload Core API smoke`), UI, browser
+  extension, container, shell-lint and dependency-review jobs, use the shared
+  `cancel-run-permissions` anchor (`contents: read`, `actions: write`). Because job permissions are
+  static, those jobs receive `actions: write` for the whole job on every event (including pushes to
+  `main`, weekly runs and manual dispatches, even while automatic PR runs are temporarily paused):
+  only their last step uses it, yet any earlier step or action in the job can reach `github.token`,
+  and the token can act on other runs in the repository too.
+- `contents: read` only: all remaining jobs (`ci.yml` `changes`, `packages.yml` `assemble` and
+  `edge-arm64`, `fuzz.yml` `workspaces` and `shard`, `activation-gates.yml` `gates`, and
+  `sonar-sarif.yml` `test`).
+
+When pull-request triggers are enabled (automatic PR runs are temporarily paused),
+that last fail-fast step runs on a PR when a `CI`-required job fails and cancels the rest of the run
+so the other jobs free their runners (the account runs at most 20 jobs at once). The `CI` job still
+runs and fails; GitHub shows the failed job as cancelled too, so `CI` names each job with a failed
+step. A fork PR's token is read-only, so its run isn't cancelled; a Dependabot PR's token starts
+read-only too, but the workflow's explicit `permissions` raise it, so Dependabot runs get
+`actions: write` and cancel like any other PR. Workflows that run on PRs use `pull_request`, which
+needs no repository secrets for Dependabot and fork PRs.
 Actions are pinned to commit SHAs, checkout does not retain Git credentials, and Dependabot
 maintains those pins. Tool binaries (cargo-deny, cargo-zigbuild, cargo-nextest, typos, zizmor)
 are downloaded at pinned versions and checked against pinned SHA-256 sums
