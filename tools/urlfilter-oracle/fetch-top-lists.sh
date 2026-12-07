@@ -519,8 +519,8 @@ stat_id() { # path
 }
 
 open_dir_on_fd() { # fd
-	odf_fd="$1"
-	case "$odf_fd" in
+	open_fd="$1"
+	case "$open_fd" in
 	3) exec 3<. ;;
 	4) exec 4<. ;;
 	5) exec 5<. ;;
@@ -1727,45 +1727,45 @@ persist_newer_mtime() { # src-path dst-path
 # tied timestamp) keeps retention rank invariant across survivor layouts and recovery promotions.
 # Sets `psl_classified` (`kind<TAB>id<TAB>name` lines).
 classify_and_order_snapshot_entries() { # snaps-dir [display-snaps]
-	cose_snaps="$1"; cose_display="${2:-$1}"
+	cso_snaps="$1"; cso_display="${2:-$1}"
 	psl_classified=""
-	cose_rows=""
-	if ! list_safe_dir_entries "$cose_snaps" '*'; then
-		err "could not list $cose_display"
+	cso_rows=""
+	if ! list_safe_dir_entries "$cso_snaps" '*'; then
+		err "could not list $cso_display"
 		return 1
 	fi
-	while IFS= read -r cose_name || [ -n "$cose_name" ]; do
-		[ -n "$cose_name" ] || continue
-		is_prune_candidate_name "$cose_name" || continue
-		stat_utc_mtime "$cose_snaps/$cose_name" || return 1
-		cose_mtime="$utc_mtime"
-		classify_snapshot_entry "$cose_snaps" "$cose_name"
+	while IFS= read -r cso_name || [ -n "$cso_name" ]; do
+		[ -n "$cso_name" ] || continue
+		is_prune_candidate_name "$cso_name" || continue
+		stat_utc_mtime "$cso_snaps/$cso_name" || return 1
+		cso_mtime="$utc_mtime"
+		classify_snapshot_entry "$cso_snaps" "$cso_name"
 		[ -n "$entry_kind" ] || continue
 		case "$entry_kind" in
-		"$KIND_UNCERTAIN") cose_rank=0 ;;
-		live) cose_rank=1 ;;
-		hold) cose_rank=2 ;;
-		"$KIND_REPLACING") cose_rank=3 ;;
-		*) cose_rank=4 ;;
+		"$KIND_UNCERTAIN") cso_rank=0 ;;
+		live) cso_rank=1 ;;
+		hold) cso_rank=2 ;;
+		"$KIND_REPLACING") cso_rank=3 ;;
+		*) cso_rank=4 ;;
 		esac
-		cose_rows="${cose_rows}${cose_mtime}${tab}${entry_id}${tab}${cose_rank}${tab}${cose_name}${tab}${entry_kind}${nl}"
+		cso_rows="${cso_rows}${cso_mtime}${tab}${entry_id}${tab}${cso_rank}${tab}${cso_name}${tab}${entry_kind}${nl}"
 	done <<-EOF
 		$listed_entries
 	EOF
-	[ -n "$cose_rows" ] || return 0
-	cose_sorted=$(printf '%s' "$cose_rows" | sort -t "$tab" -k1,1r -k2,2 -k3,3 -k4,4) || {
-		err "could not sort snapshot entries in $cose_display"
+	[ -n "$cso_rows" ] || return 0
+	cso_sorted=$(printf '%s' "$cso_rows" | sort -t "$tab" -k1,1r -k2,2 -k3,3 -k4,4) || {
+		err "could not sort snapshot entries in $cso_display"
 		return 1
 	}
-	while IFS= read -r cose_line || [ -n "$cose_line" ]; do
-		[ -n "$cose_line" ] || continue
-		cose_rest="${cose_line#*"$tab"}"
-		cose_id="${cose_rest%%"$tab"*}"; cose_rest="${cose_rest#*"$tab"}"
-		cose_rest="${cose_rest#*"$tab"}"
-		cose_name="${cose_rest%%"$tab"*}"; cose_kind="${cose_rest#*"$tab"}"
-		psl_classified="${psl_classified}${cose_kind}${tab}${cose_id}${tab}${cose_name}${nl}"
+	while IFS= read -r cso_line || [ -n "$cso_line" ]; do
+		[ -n "$cso_line" ] || continue
+		cso_rest="${cso_line#*"$tab"}"
+		cso_id="${cso_rest%%"$tab"*}"; cso_rest="${cso_rest#*"$tab"}"
+		cso_rest="${cso_rest#*"$tab"}"
+		cso_name="${cso_rest%%"$tab"*}"; cso_kind="${cso_rest#*"$tab"}"
+		psl_classified="${psl_classified}${cso_kind}${tab}${cso_id}${tab}${cso_name}${nl}"
 	done <<-EOF
-		$cose_sorted
+		$cso_sorted
 	EOF
 	return 0
 }
@@ -3098,11 +3098,11 @@ lock_and_resolve_dir() { # dir-arg
 			return 0
 		fi
 		if held_locks_match_cand_chain; then
-			lrd_anc_rc=0
-			anchor_target_on_fd8 "$lrd_abs_arg" || lrd_anc_rc=$?
-			if [ "$lrd_anc_rc" -eq 0 ]; then
+			lrd_bind_rc=0
+			anchor_target_on_fd8 "$lrd_abs_arg" || lrd_bind_rc=$?
+			if [ "$lrd_bind_rc" -eq 0 ]; then
 				return 0
-			elif [ "$lrd_anc_rc" -eq 2 ]; then
+			elif [ "$lrd_bind_rc" -eq 2 ]; then
 				release_reader_locks
 				err "$anchor_bind_err"
 				return 1
@@ -3121,11 +3121,11 @@ lock_and_resolve_dir() { # dir-arg
 	}
 	if [ "$cand_lock_count" -gt 0 ]; then
 		if held_locks_match_cand_chain; then
-			lrd_anc_rc=0
-			anchor_target_on_fd8 "$lrd_abs_arg" || lrd_anc_rc=$?
-			[ "$lrd_anc_rc" -eq 0 ] && return 0
+			lrd_bind_rc=0
+			anchor_target_on_fd8 "$lrd_abs_arg" || lrd_bind_rc=$?
+			[ "$lrd_bind_rc" -eq 0 ] && return 0
 			release_reader_locks
-			if [ "$lrd_anc_rc" -eq 2 ]; then
+			if [ "$lrd_bind_rc" -eq 2 ]; then
 				err "$anchor_bind_err"
 			else
 				err "snapshot lock did not converge for $lrd_arg"
