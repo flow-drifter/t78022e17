@@ -63,6 +63,9 @@ pub struct CoverageRows {
     /// `(hour key, highest analysed rowid)` of each hour in the range.
     pub progress: Vec<(String, i64)>,
     pub waiting_for_build: i64,
+    /// Pending `trial_pending` rowids in an extended pre-epoch legacy neighbour partition that
+    /// must be timestamp-filtered against `[from, to)` on the blocking partition reader thread.
+    pub extra_pending: Option<(jiff::Timestamp, Vec<i64>)>,
     pub has_build: bool,
     pub observing_since: Option<String>,
 }
@@ -93,23 +96,45 @@ pub fn coverage_rows(
     from: jiff::Timestamp,
     to: jiff::Timestamp,
 ) -> rusqlite::Result<CoverageRows> {
+    let to_hour = super::partition::hour_start(&to);
     let scan_hi = scan_hi_for_range(to);
-    let (lo, hi) = (
-        super::partition::hour_key(&from),
-        super::partition::hour_key(&scan_hi),
-    );
-    let mut st =
-        c.prepare("SELECT hour, value FROM log_progress WHERE kind = ?1 AND hour >= ?2 AND hour <= ?3")?;
+    let lo = super::partition::hour_key(&from);
+    let to_hi = super::partition::hour_key(&to_hour);
+    let hi = super::partition::hour_key(&scan_hi);
+    let progress_sql = if lo.starts_with('-') || hi.starts_with('-') {
+        format!(
+            "SELECT hour, value FROM log_progress WHERE kind = ?1 AND {} AND {}",
+            crate::blobs::ts_ge_sql("hour", "?2"),
+            crate::blobs::ts_ge_sql("?3", "hour"),
+        )
+    } else {
+        "SELECT hour, value FROM log_progress WHERE kind = ?1 AND hour >= ?2 AND hour <= ?3".to_string()
+    };
+    let mut st = c.prepare(&progress_sql)?;
     let progress = st
         .query_map(params![super::analysis::PROGRESS, lo, hi], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let waiting_for_build: i64 = c.query_row(
-        "SELECT count(*) FROM trial_pending WHERE bundle = ?1 AND hour >= ?2 AND hour <= ?3",
-        params![bundle, lo, hi],
-        |r| r.get(0),
-    )?;
+    let pending_sql = if lo.starts_with('-') || to_hi.starts_with('-') {
+        format!(
+            "SELECT count(*) FROM trial_pending WHERE bundle = ?1 AND {} AND {}",
+            crate::blobs::ts_ge_sql("hour", "?2"),
+            crate::blobs::ts_ge_sql("?3", "hour"),
+        )
+    } else {
+        "SELECT count(*) FROM trial_pending WHERE bundle = ?1 AND hour >= ?2 AND hour <= ?3".to_string()
+    };
+    let waiting_for_build: i64 = c.query_row(&pending_sql, params![bundle, lo, to_hi], |r| r.get(0))?;
+    let extra_pending = if scan_hi > to_hour {
+        let mut st = c.prepare("SELECT rowid_ FROM trial_pending WHERE bundle = ?1 AND hour = ?2")?;
+        let rowids: Vec<i64> = st
+            .query_map(params![bundle, hi], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        (!rowids.is_empty()).then_some((scan_hi, rowids))
+    } else {
+        None
+    };
     let has_build = c
         .prepare("SELECT 1 FROM bundle_versions WHERE bundle_id = ?1 LIMIT 1")?
         .exists([bundle])?;
@@ -130,9 +155,54 @@ pub fn coverage_rows(
     Ok(CoverageRows {
         progress,
         waiting_for_build,
+        extra_pending,
         has_build,
         observing_since,
     })
+}
+
+/// Counts `trial_pending` rows in an extended pre-epoch legacy neighbour partition whose event
+/// timestamps fall within `[from, to)` (excluding copies shadowed by the canonical partition).
+pub fn extra_pending_in_range(
+    store: &super::LogStore,
+    extra: Option<&(jiff::Timestamp, Vec<i64>)>,
+    from: jiff::Timestamp,
+    to: jiff::Timestamp,
+) -> anyhow::Result<i64> {
+    let Some((hour, rowids)) = extra else {
+        return Ok(0);
+    };
+    let Some(p) = store.open(hour, false)? else {
+        return Ok(0);
+    };
+    let mut st = p
+        .conn
+        .prepare("SELECT edge_id, boot, seq, ts FROM events WHERE rowid = ?1")?;
+    let mut shadow = super::record::LegacyShadowCheck::new(store, *hour);
+    let mut count = 0i64;
+    for &rowid in rowids {
+        let Some((edge, boot, seq, ts)) = st
+            .query_row([rowid], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+            .optional()?
+        else {
+            continue;
+        };
+        if let Some(parsed) = crate::util::parse_stored_ts(&ts)
+            && parsed >= from
+            && parsed < to
+            && !shadow.is_shadowed_event(&edge, &boot, seq, &ts)?
+        {
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 /// True when a journal diff of a profile puts `bundle` on its trial list: `trial_bundles` (at

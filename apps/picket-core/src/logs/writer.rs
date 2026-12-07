@@ -224,34 +224,33 @@ impl LogWriter {
                             let _ = reply.send(r);
                         }
                         Job::Delete(hour, reply) => {
-                            if let Err(e) = persist_overlap_before_delete(&s2, &mut open, hour) {
-                                tracing::warn!(
-                                    hour = %hour,
-                                    error = %format!("{e:#}"),
-                                    "cannot persist pre-epoch overlap deductions before partition delete"
-                                );
-                            }
-                            open.retain(|o| o.hour != hour);
+                            let res = match persist_overlap_before_delete(&s2, &mut open, hour) {
+                                Ok(()) => {
+                                    open.retain(|o| o.hour != hour);
+                                    s2.delete(&hour)
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        hour = %hour,
+                                        error = %format!("{e:#}"),
+                                        "cannot persist pre-epoch overlap deductions; deferring partition delete"
+                                    );
+                                    Err(e)
+                                }
+                            };
                             #[expect(
                                 clippy::let_underscore_must_use,
                                 reason = "best-effort channel send; receiver may have dropped"
                             )]
-                            let _ = reply.send(s2.delete(&hour));
+                            let _ = reply.send(res);
                         }
                         Job::Exec(hour, f) | Job::Delivery(hour, f) => {
-                            // A panic in `f` drops its reply sender: the caller sees an error.
-                            #[expect(
-                                clippy::let_underscore_must_use,
-                                reason = "panic intentionally contained to protect worker loop"
-                            )]
-                            let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                                match open_existing(&s2, &mut open, hour) {
-                                    Some(o) => f(Some(&mut o.part)),
-                                    None => f(None),
-                                }
-                            }));
+                            run_partition_job(&s2, &mut open, hour, f);
                         }
                         Job::Barrier(reply) => {
+                            if let Some(Job::Delivery(dh, df)) = deferred.take() {
+                                run_partition_job(&s2, &mut open, dh, df);
+                            }
                             #[expect(
                                 clippy::let_underscore_must_use,
                                 reason = "best-effort barrier reply; caller may have dropped"
@@ -385,7 +384,21 @@ fn push_open(open: &mut VecDeque<Open>, hour: Timestamp, part: Partition) -> &mu
     })
 }
 
-/// The open partition of `hour`, opening it if its file exists; `None` when there is none.
+fn run_partition_job(store: &LogStore, open: &mut VecDeque<Open>, hour: Timestamp, f: PartitionFn) {
+    // A panic in `f` drops its reply sender: the caller sees an error.
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "panic intentionally contained to protect worker loop"
+    )]
+    let _ = std::panic::catch_unwind(AssertUnwindSafe(|| match open_existing(store, open, hour) {
+        Some(o) => f(Some(&mut o.part)),
+        None => f(None),
+    }));
+}
+
+/// The open partition of `hour`, opening it if its file exists and is initialized; `None` when
+/// there is none (keeps a crashed 0-table file out of the writer cache until `open_partition`
+/// initializes `LOG_SCHEMA`).
 fn open_existing<'a>(
     store: &LogStore,
     open: &'a mut VecDeque<Open>,
@@ -395,8 +408,8 @@ fn open_existing<'a>(
         return Some(open.push_front_mut(o));
     }
     let part = match store.open(&hour, false) {
-        Ok(Some(p)) => p,
-        Ok(None) => return None,
+        Ok(Some(p)) if p.has_table("events") => p,
+        Ok(Some(_)) | Ok(None) => return None,
         Err(e) => {
             tracing::warn!(hour = %hour, error = %format!("{e:#}"), "cannot open a log partition");
             return None;
@@ -827,55 +840,61 @@ fn count_seen_overlap(
     Ok((kept_overlap, not_kept_overlap, prev_not_kept_overlap))
 }
 
-/// Reads persisted cross-partition overlap deductions `(kept_deduct, not_kept_deduct)` from
-/// `part`'s `transition_only_totals` (returns `(0, 0)` on schema <= 7 or missing rows). Refreshes
+type StoredDeduct = (i64, i64, i64);
+
+fn has_deduct_columns(part: &Partition) -> bool {
+    part.has_column("transition_only_totals", "kept_deduct")
+        && part.has_column("transition_only_totals", "not_kept_deduct")
+        && part.has_column("transition_only_totals", "next_not_kept_deduct")
+}
+
+/// Reads persisted directional cross-partition overlap deductions
+/// `(kept_deduct, prev_not_kept_deduct, next_not_kept_deduct)` from `part`'s
+/// `transition_only_totals` (returns `(0, 0, 0)` on schema <= 7 or missing rows). Refreshes
 /// cached column metadata if another connection lazily migrated `part` since it was opened.
 pub(crate) fn read_stored_deduct(
     part: &mut Partition,
     edge: &str,
     attempt_id: &str,
-) -> anyhow::Result<(i64, i64)> {
+) -> anyhow::Result<StoredDeduct> {
     if !part.has_table("transition_only_totals") {
-        return Ok((0, 0));
+        return Ok((0, 0, 0));
     }
-    if !part.has_column("transition_only_totals", "kept_deduct")
-        || !part.has_column("transition_only_totals", "not_kept_deduct")
-    {
+    if !has_deduct_columns(part) {
         let ver: i64 = part.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         let ver_u32 = u32::try_from(ver).unwrap_or(0);
         if ver_u32 >= super::partition::LOG_SCHEMA_VERSION {
             part.schema_version = ver_u32;
             part.refresh_columns()?;
         }
-        if !part.has_column("transition_only_totals", "kept_deduct")
-            || !part.has_column("transition_only_totals", "not_kept_deduct")
-        {
-            return Ok((0, 0));
+        if !has_deduct_columns(part) {
+            return Ok((0, 0, 0));
         }
     }
     Ok(part
         .conn
         .prepare_cached(
-            "SELECT kept_deduct, not_kept_deduct FROM transition_only_totals
+            "SELECT kept_deduct, not_kept_deduct, next_not_kept_deduct FROM transition_only_totals
              WHERE edge_id = ?1 AND attempt_id = ?2",
         )?
         .query_row(rusqlite::params![edge, attempt_id], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
         })
         .optional()?
-        .unwrap_or((0, 0)))
+        .unwrap_or((0, 0, 0)))
 }
 
-/// Persists monotonic overlap deductions `(kept_deduct, not_kept_deduct)` on `part`'s
+/// Persists monotonic directional overlap deductions
+/// `(kept_deduct, prev_not_kept_deduct, next_not_kept_deduct)` on `part`'s
 /// `transition_only_totals` row (migrating schema-7 partitions lazily in place).
 pub(crate) fn persist_stored_deduct(
     part: &mut Partition,
     edge: &str,
     attempt_id: &str,
-    kept_d: i64,
-    nk_d: i64,
+    deduct: StoredDeduct,
 ) -> anyhow::Result<()> {
-    if (kept_d <= 0 && nk_d <= 0) || !part.has_table("transition_only_totals") {
+    let (kept_d, prev_nk_d, next_nk_d) = deduct;
+    if (kept_d <= 0 && prev_nk_d <= 0 && next_nk_d <= 0) || !part.has_table("transition_only_totals") {
         return Ok(());
     }
     part.ensure_transition_deduct_columns()?;
@@ -883,10 +902,11 @@ pub(crate) fn persist_stored_deduct(
         .prepare_cached(
             "UPDATE transition_only_totals
              SET kept_deduct = max(kept_deduct, ?3),
-                 not_kept_deduct = max(not_kept_deduct, ?4)
+                 not_kept_deduct = max(not_kept_deduct, ?4),
+                 next_not_kept_deduct = max(next_not_kept_deduct, ?5)
              WHERE edge_id = ?1 AND attempt_id = ?2",
         )?
-        .execute(rusqlite::params![edge, attempt_id, kept_d, nk_d])?;
+        .execute(rusqlite::params![edge, attempt_id, kept_d, prev_nk_d, next_nk_d])?;
     Ok(())
 }
 
@@ -933,36 +953,38 @@ pub(crate) fn effective_totals_with_overlap(
     }
     let stored = read_stored_deduct(part, edge, attempt_id)?;
     let Some(prev) = prev_part else {
+        let total_nk_d = stored.1.saturating_add(stored.2);
         let eff = (
             raw.0.saturating_sub(stored.0).max(0),
-            raw.1.saturating_sub(stored.1).max(0),
+            raw.1.saturating_sub(total_nk_d).max(0),
         );
         return Ok((eff, None));
     };
     let (live_k, live_nk, live_prev_nk, prev_raw) = live_pair_overlap(part, prev, edge, attempt_id, raw)?;
-    let kept_d = stored.0.max(live_k);
-    let nk_d = stored.1.max(live_nk);
-    if (kept_d, nk_d) != stored {
-        persist_stored_deduct(part, edge, attempt_id, kept_d, nk_d)?;
+    let next_stored = (stored.0.max(live_k), stored.1.max(live_nk), stored.2);
+    if next_stored != stored {
+        persist_stored_deduct(part, edge, attempt_id, next_stored)?;
     }
     let prev_override = if live_prev_nk > 0
         && let Some(prev_raw) = prev_raw
     {
         let prev_stored = read_stored_deduct(prev, edge, attempt_id)?;
-        let prev_nk_d = prev_stored.1.max(live_prev_nk);
-        if prev_nk_d != prev_stored.1 {
-            persist_stored_deduct(prev, edge, attempt_id, prev_stored.0, prev_nk_d)?;
+        let prev_next = (prev_stored.0, prev_stored.1, prev_stored.2.max(live_prev_nk));
+        if prev_next != prev_stored {
+            persist_stored_deduct(prev, edge, attempt_id, prev_next)?;
         }
+        let prev_nk_total = prev_next.1.saturating_add(prev_next.2);
         Some((
-            prev_raw.0.saturating_sub(prev_stored.0).max(0),
-            prev_raw.1.saturating_sub(prev_nk_d).max(0),
+            prev_raw.0.saturating_sub(prev_next.0).max(0),
+            prev_raw.1.saturating_sub(prev_nk_total).max(0),
         ))
     } else {
         None
     };
+    let cur_nk_total = next_stored.1.saturating_add(next_stored.2);
     let eff = (
-        raw.0.saturating_sub(kept_d).max(0),
-        raw.1.saturating_sub(nk_d).max(0),
+        raw.0.saturating_sub(next_stored.0).max(0),
+        raw.1.saturating_sub(cur_nk_total).max(0),
     );
     Ok((eff, prev_override))
 }
@@ -1434,5 +1456,111 @@ mod tests {
         release.send(()).unwrap();
         assert_eq!(order.recv().await, Some("primary"));
         assert_eq!(order.recv().await, Some("delivery"));
+    }
+
+    #[tokio::test]
+    async fn flush_waits_for_earlier_deferred_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = LogWriter::start(LogStore::new(dir.path())).unwrap();
+        let hour = Timestamp::now();
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done2 = std::sync::Arc::clone(&done);
+        writer
+            .tx
+            .send(Job::Exec(hour, Box::new(move |_| gate.recv().unwrap())))
+            .await
+            .unwrap();
+        writer
+            .tx
+            .send(Job::Delivery(
+                hour,
+                Box::new(move |_| done2.store(true, std::sync::atomic::Ordering::SeqCst)),
+            ))
+            .await
+            .unwrap();
+        let flush = tokio::spawn({
+            let w = writer.clone();
+            async move { w.flush().await.unwrap() }
+        });
+        tokio::task::yield_now().await;
+        release.send(()).unwrap();
+        flush.await.unwrap();
+        assert!(
+            done.load(std::sync::atomic::Ordering::SeqCst),
+            "FIFO flush barrier must not acknowledge before an earlier deferred Delivery finishes"
+        );
+    }
+
+    #[test]
+    fn directional_not_kept_deductions_preserve_both_neighbors() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LogStore::new(dir.path());
+        let h22: Timestamp = "1969-12-31T22:00:00Z".parse().unwrap();
+        let h23: Timestamp = "1969-12-31T23:00:00Z".parse().unwrap();
+        let h00: Timestamp = "1970-01-01T00:00:00Z".parse().unwrap();
+        let mut p22 = store.open(&h22, true).unwrap().unwrap();
+        let mut p23 = store.open(&h23, true).unwrap().unwrap();
+        let mut p00 = store.open(&h00, true).unwrap().unwrap();
+        // Middle partition `23.db` has two not_kept keys: seq 1 kept in `22.db` and seq 2 kept in `00.db`.
+        p22.conn
+            .execute(
+                "INSERT INTO transition_only_seen(edge_id, boot, seq, attempt_id, kept)
+                 VALUES ('e1', 'b1', 1, 'a1', 1)",
+                [],
+            )
+            .unwrap();
+        p22.conn
+            .execute(
+                "INSERT INTO transition_only_totals(edge_id, attempt_id, kept, not_kept)
+                 VALUES ('e1', 'a1', 1, 0)",
+                [],
+            )
+            .unwrap();
+        for seq in [1i64, 2] {
+            p23.conn
+                .execute(
+                    "INSERT INTO transition_only_seen(edge_id, boot, seq, attempt_id, kept)
+                     VALUES ('e1', 'b1', ?1, 'a1', 0)",
+                    [seq],
+                )
+                .unwrap();
+        }
+        p23.conn
+            .execute(
+                "INSERT INTO transition_only_totals(edge_id, attempt_id, kept, not_kept)
+                 VALUES ('e1', 'a1', 0, 2)",
+                [],
+            )
+            .unwrap();
+        p00.conn
+            .execute(
+                "INSERT INTO transition_only_seen(edge_id, boot, seq, attempt_id, kept)
+                 VALUES ('e1', 'b1', 2, 'a1', 1)",
+                [],
+            )
+            .unwrap();
+        p00.conn
+            .execute(
+                "INSERT INTO transition_only_totals(edge_id, attempt_id, kept, not_kept)
+                 VALUES ('e1', 'a1', 1, 0)",
+                [],
+            )
+            .unwrap();
+        let (eff23_first, _) =
+            effective_totals_with_overlap(&mut p23, Some(&mut p22), "e1", "a1", (0, 2)).unwrap();
+        assert_eq!(eff23_first, (0, 1));
+        let (eff00, prev23_override) =
+            effective_totals_with_overlap(&mut p00, Some(&mut p23), "e1", "a1", (1, 0)).unwrap();
+        assert_eq!(eff00, (1, 0));
+        assert_eq!(
+            prev23_override,
+            Some((0, 0)),
+            "reverse deduction from next neighbor must stack with prev neighbor deduction"
+        );
+        // After both neighbors are gone (`prev = None`), persisted directional deductions still yield (0, 0).
+        let (eff23_alone, _) = effective_totals_with_overlap(&mut p23, None, "e1", "a1", (0, 2)).unwrap();
+        assert_eq!(eff23_alone, (0, 0));
+        assert_eq!(read_stored_deduct(&mut p23, "e1", "a1").unwrap(), (0, 1, 1));
     }
 }

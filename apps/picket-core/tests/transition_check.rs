@@ -1647,7 +1647,9 @@ async fn transition_only_counts_recover_after_core_db_failed_to_record_them() {
     let s = Setup::new(None).await;
     let (obj_o, obj_t) = two_revisions(&s, "p-none", "none").await;
     let t0 = in_one_hour();
+    let t_prev = t0 - jiff::SignedDuration::from_hours(1);
     let aid = "8888888888888888";
+    let ms_prev = |n: i64| t_prev + jiff::SignedDuration::from_millis(n);
     let ms = |n: i64| t0 + jiff::SignedDuration::from_millis(n);
     let refuse = |on: bool| {
         let sql = if on {
@@ -1670,31 +1672,46 @@ async fn transition_only_counts_recover_after_core_db_failed_to_record_them() {
     };
     refuse(true).await;
     s.post(vec![
-        t_only(&s, "boot-1", 81, ms(1), "p-none", "ads.example", "allow", Value::Null, aid),
-        t_only(&s, "boot-1", 82, ms(2), "p-none", "fine.example", "allow", Value::Null, aid),
+        t_only(&s, "boot-1", 81, ms_prev(1), "p-none", "ads.example", "allow", Value::Null, aid),
+        t_only(&s, "boot-1", 82, ms_prev(2), "p-none", "fine.example", "allow", Value::Null, aid),
     ])
     .await;
-    assert_eq!(part_rows(&s, t0, "transition_only", aid), 2);
+    assert_eq!(part_rows(&s, t_prev, "transition_only", aid), 2);
     let bounds: i64 = s
         .scalar_core(&format!("SELECT count(*) FROM activation_query_bounds WHERE attempt_id = '{aid}'"))
         .await;
     assert_eq!(bounds, 0, "core.db recorded nothing");
     refuse(false).await;
-    let [start, end] = window_events("boot-1", 80, 84, t0, aid, &obj_o, &obj_t);
+    // Cap at 3 so the 2 uncounted rows in `t_prev` leave only 1 slot; send the follow-up batch into
+    // a DIFFERENT hour (`t0`) with 2 new keys so admission can only enforce the cap if ingest
+    // reconciles `t_prev`'s totals before admitting into `t0`.
+    s.c.state.logs.set_transition_only_cap(3);
+    let [start, end] = window_events("boot-1", 80, 85, t0, aid, &obj_o, &obj_t);
     s.post(vec![
         start,
         t_only(&s, "boot-1", 83, ms(3), "p-none", "more.example", "allow", Value::Null, aid),
+        t_only(&s, "boot-1", 84, ms(4), "p-none", "over.example", "allow", Value::Null, aid),
         end,
     ])
     .await;
+    assert_eq!(
+        part_rows(&s, t0, "transition_only", aid),
+        1,
+        "reconciled t_prev count (2) must leave only 1 slot in t0 at cap = 3"
+    );
     let w_before = window_row(&s, aid).await;
     assert_eq!(
         w_before["transition_only"], 3,
         "subsequent transition-only ingest reconciles missed core.db counts immediately: {w_before}"
     );
+    assert_eq!(
+        w_before["transition_only_not_kept"], 1,
+        "2nd key in t1 must be dropped past reconciled cap = 3: {w_before}"
+    );
     s.drain().await;
     let w = window_row(&s, aid).await;
-    assert_eq!(w["transition_only"], 3, "the partition's totals: {w}");
+    assert_eq!(w["transition_only"], 3, "the partitions' totals: {w}");
+    assert_eq!(w["transition_only_not_kept"], 1, "{w}");
     assert_eq!(w["checked_count"], 3, "{w}");
     assert_eq!(w["false_allows"], 1, "{w}");
 }

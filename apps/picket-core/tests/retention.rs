@@ -4406,7 +4406,11 @@ async fn legacy_reversed_bounds_beyond_64_chunk_protects_final_candidate_and_man
         clock: picket_core::clock::Clock::with_time(Some(ManualTime::starting_at(at_post))).into(),
         settings: c2.state.settings(),
     };
-    while edges_hook2.step(&cx_post).await.unwrap() == Step::More {}
+    assert_eq!(
+        edges_hook2.step(&cx_post).await.unwrap(),
+        Step::Done,
+        "resumed pre-epoch batch must finish on the first post-epoch step without restarting all 18 partitions"
+    );
     let post_pair: (String, String) = c2
         .state
         .db
@@ -5276,13 +5280,85 @@ async fn pre_epoch_overlap_deduction_survives_retention_reopen_and_subsequent_wr
             .unwrap()
     };
 
-    // 1. Reopen Core (`c1`) and trigger startup reconciliation by posting a duplicate retry of
-    // seq 2 into `00.db` (or via cap check): `core.db` must count 2 distinct kept keys (never 3).
+    // 0. Deletion-first check: snapshot `c0` before any ingest/reconciliation has run, verify
+    // `1970-01-01T00.db` is still schema 7 right before retention, then run `LogRetention` alone
+    // and verify `LogRetention` itself migrates `00.db` to schema 8 and persists `kept_deduct = 1`.
+    let retention_now = "1970-01-01T00:30:00Z"
+        .parse::<Timestamp>()
+        .unwrap()
+        .checked_add(log_window)
+        .unwrap();
     c0.stop.cancel();
+    let dir_del = tempfile::tempdir().unwrap();
+    common::snapshot_dir(c0.dir.path(), dir_del.path());
     let dir1 = tempfile::tempdir().unwrap();
     common::snapshot_dir(c0.dir.path(), dir1.path());
     let init1 = c0.init.clone();
     drop(c0);
+    {
+        let c_del = common::start_core_in(
+            dir_del,
+            init1.clone(),
+            picket_core::run::StartOptions {
+                release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+                ..Default::default()
+            },
+        )
+        .await;
+        c_del.state.clock.pin(true);
+        common::settled(&c_del).await;
+        {
+            let store_del = c_del.state.logs.writer().store().clone();
+            let p00_before = store_del.open(&h_00, false).unwrap().unwrap();
+            assert_eq!(
+                p00_before.schema_version, 7,
+                "00.db must still be schema 7 immediately before deletion-first LogRetention"
+            );
+            assert!(
+                !p00_before.has_column("transition_only_totals", "kept_deduct"),
+                "00.db must not yet have kept_deduct before deletion-first LogRetention"
+            );
+        }
+        let cx_del = RetentionCx {
+            clock: picket_core::clock::Clock::with_time(Some(ManualTime::starting_at(retention_now))).into(),
+            settings: c_del.state.settings(),
+        };
+        assert_eq!(
+            LogRetention::of(&c_del.state).step(&cx_del).await.unwrap(),
+            Step::Done
+        );
+        {
+            let store_del = c_del.state.logs.writer().store().clone();
+            assert!(
+                store_del.open(&h_23, false).unwrap().is_none(),
+                "deletion-first LogRetention must delete 1969-12-31T23.db"
+            );
+            let p00_after = store_del.open(&h_00, false).unwrap().unwrap();
+            assert_eq!(
+                p00_after.schema_version,
+                picket_core::logs::partition::LOG_SCHEMA_VERSION,
+                "deletion-first LogRetention must migrate schema-7 00.db to schema 8"
+            );
+            let deduct: (i64, i64, i64) = p00_after
+                .conn
+                .query_row(
+                    "SELECT kept_deduct, not_kept_deduct, next_not_kept_deduct FROM transition_only_totals
+                     WHERE edge_id = ?1 AND attempt_id = ?2",
+                    rusqlite::params![edge.id, aid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                deduct,
+                (1, 0, 0),
+                "deletion-first LogRetention must persist kept_deduct = 1 before any ingest or reconciliation"
+            );
+        }
+        c_del.stop.cancel();
+    }
+
+    // 1. Reopen Core (`c1`) and trigger startup reconciliation by posting a duplicate retry of
+    // seq 2 into `00.db`: `core.db` must count 2 distinct kept keys (never 3).
     let c1 = common::start_core_in(
         dir1,
         init1,
@@ -5342,13 +5418,7 @@ async fn pre_epoch_overlap_deduction_survives_retention_reopen_and_subsequent_wr
     common::settled(&c1).await;
 
     // 2. Run `LogRetention` with cutoff `1970-01-01T00:30:00Z`: deletes `1969-12-31T23.db` while
-    // retaining `1970-01-01T00.db`, migrating `00.db` in place to schema 8 and persisting
-    // `kept_deduct = 1`.
-    let retention_now = "1970-01-01T00:30:00Z"
-        .parse::<Timestamp>()
-        .unwrap()
-        .checked_add(log_window)
-        .unwrap();
+    // retaining `1970-01-01T00.db` with `kept_deduct = 1`.
     let cx_ret = RetentionCx {
         clock: picket_core::clock::Clock::with_time(Some(ManualTime::starting_at(retention_now))).into(),
         settings: c1.state.settings(),

@@ -547,60 +547,113 @@ fn finalize_repair_batch(
         .collect()
 }
 
+/// Extrema of queries accepted by ingest into a still-reversed negative-year row while a
+/// multi-step background repair batch may be scanning a stale partition snapshot. Drained inside
+/// `commit_repaired_bounds`'s `db.write` transaction (serialized with `mark_attempts_dirty_in`)
+/// so clearing the reversal state never drops an accepted query.
+static REVERSED_ACCEPTED_EXTREMA: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<(String, String), (String, String)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn record_reversed_extrema(edge: &str, attempt_id: &str, first: &str, last: &str) {
+    let Ok(mut g) = REVERSED_ACCEPTED_EXTREMA.lock() else {
+        return;
+    };
+    let key = (edge.to_string(), attempt_id.to_string());
+    g.entry(key)
+        .and_modify(|(lo, hi)| {
+            if crate::blobs::cmp_ts(first, lo).is_lt() {
+                *lo = first.to_string();
+            }
+            if crate::blobs::cmp_ts(last, hi).is_gt() {
+                *hi = last.to_string();
+            }
+        })
+        .or_insert_with(|| (first.to_string(), last.to_string()));
+}
+
+fn take_reversed_extrema(edge: &str, attempt_id: &str) -> Option<(String, String)> {
+    let mut g = REVERSED_ACCEPTED_EXTREMA.lock().ok()?;
+    g.remove(&(edge.to_string(), attempt_id.to_string()))
+}
+
+fn widen_with_accepted_extrema(edge: &str, attempt_id: &str, lo: &str, hi: &str) -> (String, String) {
+    let mut eff_lo = lo.to_string();
+    let mut eff_hi = hi.to_string();
+    if let Some((acc_lo, acc_hi)) = take_reversed_extrema(edge, attempt_id) {
+        if crate::blobs::cmp_ts(&acc_lo, &eff_lo).is_lt() {
+            eff_lo = acc_lo;
+        }
+        if crate::blobs::cmp_ts(&acc_hi, &eff_hi).is_gt() {
+            eff_hi = acc_hi;
+        }
+    }
+    (eff_lo, eff_hi)
+}
+
 async fn commit_repaired_bounds(
     db: &crate::db::Db,
     recovered: Vec<(LegacyBoundsTable, String, String, String, String)>,
-) -> Result<usize> {
+) -> Result<(usize, bool)> {
     let count = recovered.len();
     if count == 0 {
-        return Ok(0);
+        return Ok((0, false));
     }
-    db.write(move |c| {
-        static UPDATE_WIN_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-            format!(
-                "UPDATE activation_windows
-                 SET first_query_at = {},
-                     last_query_at = {},
-                     scan_hour = NULL
-                 WHERE edge_id = ?1 AND attempt_id = ?2",
-                crate::blobs::ts_bounds_min_sql("first_query_at", "last_query_at", "?3"),
-                crate::blobs::ts_bounds_max_sql("first_query_at", "last_query_at", "?4"),
-            )
-        });
-        static UPDATE_BOUNDS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-            format!(
-                "UPDATE activation_query_bounds
-                 SET first_query_at = {},
-                     last_query_at = {}
-                 WHERE edge_id = ?1 AND attempt_id = ?2",
-                crate::blobs::ts_bounds_min_sql("first_query_at", "last_query_at", "?3"),
-                crate::blobs::ts_bounds_max_sql("first_query_at", "last_query_at", "?4"),
-            )
-        });
-        let tx = c.transaction()?;
-        {
-            let mut upd_win = tx.prepare_cached(&UPDATE_WIN_SQL)?;
-            let mut upd_bounds = tx.prepare_cached(&UPDATE_BOUNDS_SQL)?;
-            let mut clear_scan = tx.prepare_cached(
-                "UPDATE activation_windows SET scan_hour = NULL WHERE edge_id = ?1 AND attempt_id = ?2",
-            )?;
-            for (table, edge_id, attempt_id, lo, hi) in &recovered {
-                match table {
-                    LegacyBoundsTable::Windows => {
-                        upd_win.execute(params![edge_id, attempt_id, lo, hi])?;
-                    }
-                    LegacyBoundsTable::QueryBounds => {
-                        upd_bounds.execute(params![edge_id, attempt_id, lo, hi])?;
-                        clear_scan.execute(params![edge_id, attempt_id])?;
+    let requeued = db
+        .write(move |c| {
+            static UPDATE_WIN_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+                format!(
+                    "UPDATE activation_windows
+                     SET first_query_at = {},
+                         last_query_at = {},
+                         scan_hour = NULL,
+                         dirty = dirty + 1,
+                         status = CASE WHEN status IN ('checked', 'unavailable') THEN 'pending' ELSE status END
+                     WHERE edge_id = ?1 AND attempt_id = ?2",
+                    crate::blobs::ts_bounds_min_sql("first_query_at", "last_query_at", "?3"),
+                    crate::blobs::ts_bounds_max_sql("first_query_at", "last_query_at", "?4"),
+                )
+            });
+            static UPDATE_BOUNDS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+                format!(
+                    "UPDATE activation_query_bounds
+                     SET first_query_at = {},
+                         last_query_at = {}
+                     WHERE edge_id = ?1 AND attempt_id = ?2",
+                    crate::blobs::ts_bounds_min_sql("first_query_at", "last_query_at", "?3"),
+                    crate::blobs::ts_bounds_max_sql("first_query_at", "last_query_at", "?4"),
+                )
+            });
+            let tx = c.transaction()?;
+            let mut windows_updated = 0usize;
+            {
+                let mut upd_win = tx.prepare_cached(&UPDATE_WIN_SQL)?;
+                let mut upd_bounds = tx.prepare_cached(&UPDATE_BOUNDS_SQL)?;
+                let mut requeue_win = tx.prepare_cached(
+                    "UPDATE activation_windows
+                     SET scan_hour = NULL,
+                         dirty = dirty + 1,
+                         status = CASE WHEN status IN ('checked', 'unavailable') THEN 'pending' ELSE status END
+                     WHERE edge_id = ?1 AND attempt_id = ?2",
+                )?;
+                for (table, edge_id, attempt_id, lo, hi) in &recovered {
+                    let (eff_lo, eff_hi) = widen_with_accepted_extrema(edge_id, attempt_id, lo, hi);
+                    match table {
+                        LegacyBoundsTable::Windows => {
+                            windows_updated += upd_win.execute(params![edge_id, attempt_id, eff_lo, eff_hi])?;
+                        }
+                        LegacyBoundsTable::QueryBounds => {
+                            upd_bounds.execute(params![edge_id, attempt_id, eff_lo, eff_hi])?;
+                            windows_updated += requeue_win.execute(params![edge_id, attempt_id])?;
+                        }
                     }
                 }
             }
-        }
-        tx.commit()?;
-        Ok::<_, anyhow::Error>(())
-    })
-    .await?;
-    Ok(count)
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(windows_updated > 0)
+        })
+        .await?;
+    Ok((count, requeued))
 }
 
 fn new_repair_batch(candidates: Vec<LegacyBoundsCandidate>, hours: Vec<Timestamp>) -> LegacyRepairBatch {
@@ -698,91 +751,91 @@ async fn repair_legacy_candidates(
         Ok(finalize_repair_batch(batch))
     })
     .await??;
-    commit_repaired_bounds(db, recovered).await
+    commit_repaired_bounds(db, recovered).await.map(|(n, _)| n)
+}
+
+fn load_legacy_repair_candidates_in(c: &Connection, lim: i64) -> Result<Vec<LegacyBoundsCandidate>> {
+    static FIND_WIN_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "SELECT edge_id, attempt_id, first_query_at, last_query_at, transition_counts_json
+             FROM activation_windows
+             WHERE {}
+             ORDER BY edge_id, attempt_id
+             LIMIT ?1",
+            crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
+        )
+    });
+    static FIND_BOUNDS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "SELECT edge_id, attempt_id, first_query_at, last_query_at, transition_counts_json
+             FROM activation_query_bounds
+             WHERE {}
+             ORDER BY edge_id, attempt_id
+             LIMIT ?1",
+            crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
+        )
+    });
+    let mut out = Vec::new();
+    for (table, sql, take) in [
+        (LegacyBoundsTable::Windows, &*FIND_WIN_SQL, lim),
+        (LegacyBoundsTable::QueryBounds, &*FIND_BOUNDS_SQL, lim),
+    ] {
+        let remaining = take.saturating_sub(i64::try_from(out.len()).unwrap_or(take));
+        if remaining <= 0 {
+            break;
+        }
+        let mut st = c.prepare_cached(sql)?;
+        let mut rows = st.query([remaining])?;
+        while let Some(r) = rows.next()? {
+            let counts_json: String = r.get(4)?;
+            if let Some(cand) =
+                legacy_candidate(table, r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, &counts_json)
+            {
+                out.push(cand);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn append_new_partition_hours(store: &super::LogStore, batch: &mut LegacyRepairBatch) -> Result<()> {
+    if batch.next_hour < batch.hours.len() {
+        return Ok(());
+    }
+    let known: HashSet<Timestamp> = batch.hours.iter().copied().collect();
+    let mut extra: Vec<Timestamp> = store
+        .list()?
+        .into_iter()
+        .map(|(h, _)| h)
+        .filter(|h| !known.contains(h))
+        .collect();
+    if !extra.is_empty() {
+        batch.hours.append(&mut extra);
+    }
+    Ok(())
 }
 
 /// Runs one bounded, resumable step repairing up to `limit` legacy reversed negative-year rows
 /// across `activation_windows` and `activation_query_bounds` over all retained partitions on disk.
-/// Returns `true` when more repair work (remaining partitions in the current batch or further
-/// reversed rows) still needs another step, and `false` when no reversed rows remain (`0` work on
-/// ordinary deployments).
+/// Returns `(more, windows_requeued)`: `more` is `true` when more repair work still needs another
+/// step, and `windows_requeued` is `true` when committed repairs reopened live windows for replay.
 pub(crate) async fn repair_legacy_reversed_bounds_step(
     db: &crate::db::Db,
     logs: &super::LogStore,
     state: &std::sync::Mutex<LegacyRepairState>,
     limit: usize,
-) -> Result<bool> {
+) -> Result<(bool, bool)> {
     if limit == 0 {
-        return Ok(false);
+        return Ok((false, false));
     }
     let existing = state.lock().ok().and_then(|mut g| g.active.take());
     let batch = match existing {
         Some(batch) => batch,
         None => {
             let lim = i64::try_from(limit).unwrap_or(64);
-            let candidates: Vec<LegacyBoundsCandidate> = db
-                .read(move |c| {
-                    static FIND_WIN_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-                        format!(
-                            "SELECT edge_id, attempt_id, first_query_at, last_query_at, transition_counts_json
-                             FROM activation_windows
-                             WHERE {}
-                             ORDER BY edge_id, attempt_id
-                             LIMIT ?1",
-                            crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
-                        )
-                    });
-                    static FIND_BOUNDS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-                        format!(
-                            "SELECT edge_id, attempt_id, first_query_at, last_query_at, transition_counts_json
-                             FROM activation_query_bounds
-                             WHERE {}
-                             ORDER BY edge_id, attempt_id
-                             LIMIT ?1",
-                            crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
-                        )
-                    });
-                    let mut out = Vec::new();
-                    {
-                        let mut st = c.prepare_cached(&FIND_WIN_SQL)?;
-                        let mut rows = st.query([lim])?;
-                        while let Some(r) = rows.next()? {
-                            let counts_json: String = r.get(4)?;
-                            if let Some(cand) = legacy_candidate(
-                                LegacyBoundsTable::Windows,
-                                r.get(0)?,
-                                r.get(1)?,
-                                r.get(2)?,
-                                r.get(3)?,
-                                &counts_json,
-                            ) {
-                                out.push(cand);
-                            }
-                        }
-                    }
-                    let remaining = lim.saturating_sub(i64::try_from(out.len()).unwrap_or(lim));
-                    if remaining > 0 {
-                        let mut st = c.prepare_cached(&FIND_BOUNDS_SQL)?;
-                        let mut rows = st.query([remaining])?;
-                        while let Some(r) = rows.next()? {
-                            let counts_json: String = r.get(4)?;
-                            if let Some(cand) = legacy_candidate(
-                                LegacyBoundsTable::QueryBounds,
-                                r.get(0)?,
-                                r.get(1)?,
-                                r.get(2)?,
-                                r.get(3)?,
-                                &counts_json,
-                            ) {
-                                out.push(cand);
-                            }
-                        }
-                    }
-                    Ok::<_, anyhow::Error>(out)
-                })
-                .await?;
+            let candidates = db.read(move |c| load_legacy_repair_candidates_in(c, lim)).await?;
             if candidates.is_empty() {
-                return Ok(false);
+                return Ok((false, false));
             }
             let store = logs.clone();
             let hours: Vec<Timestamp> = tokio::task::spawn_blocking(move || {
@@ -801,6 +854,10 @@ pub(crate) async fn repair_legacy_reversed_bounds_step(
             LEGACY_REPAIR_PARTITIONS_PER_STEP,
             LEGACY_REPAIR_ROWS_PER_STEP,
         )?;
+        // Before committing a finished batch, check whether any new partition hours appeared on
+        // disk since `batch.hours` was snapshotted; if so, append and scan them before clearing
+        // reversal markers so a newly accepted query in a fresh partition is never dropped.
+        append_new_partition_hours(&store, &mut batch)?;
         Ok(batch)
     })
     .await??;
@@ -808,11 +865,11 @@ pub(crate) async fn repair_legacy_reversed_bounds_step(
         if let Ok(mut g) = state.lock() {
             g.active = Some(batch);
         }
-        return Ok(true);
+        return Ok((true, false));
     }
     let recovered = finalize_repair_batch(batch);
-    let count = commit_repaired_bounds(db, recovered).await?;
-    Ok(count >= limit)
+    let (count, requeued) = commit_repaired_bounds(db, recovered).await?;
+    Ok((count >= limit, requeued))
 }
 
 /// Repairs any legacy reversed negative-year rows for `(edge, attempts)` before a batch mutates or
@@ -1475,7 +1532,8 @@ pub fn mark_attempts_dirty_in(
                      ELSE scan_hour
                  END,
                  status = CASE WHEN status IN ('checked', 'unavailable') THEN 'pending' ELSE status END
-             WHERE edge_id = ?1 AND attempt_id = ?2",
+             WHERE edge_id = ?1 AND attempt_id = ?2
+             RETURNING first_query_at, last_query_at",
             crate::blobs::ts_bounds_min_sql("first_query_at", "last_query_at", "?3"),
             crate::blobs::ts_bounds_max_sql("first_query_at", "last_query_at", "?4"),
             crate::blobs::ts_ge_sql("scan_hour", "?5"),
@@ -1497,7 +1555,8 @@ pub fn mark_attempts_dirty_in(
                  last_query_at = CASE WHEN {rev} THEN activation_query_bounds.last_query_at ELSE {} END,
                  transition_counts_json = excluded.transition_counts_json,
                  transition_only_count = excluded.transition_only_count,
-                 transition_only_not_kept = excluded.transition_only_not_kept",
+                 transition_only_not_kept = excluded.transition_only_not_kept
+             RETURNING first_query_at, last_query_at",
             crate::blobs::ts_bounds_min_sql(
                 "activation_query_bounds.first_query_at",
                 "activation_query_bounds.last_query_at",
@@ -1525,8 +1584,17 @@ pub fn mark_attempts_dirty_in(
             .parse::<Timestamp>()
             .ok()
             .map(|t| super::partition::hour_key(&super::partition::hour_start(&t)));
-        let n = upd.execute(params![edge, aid, a.first, a.last, min_hour_key])?;
-        if n > 0 {
+        let win_pair: Option<(Option<String>, Option<String>)> = upd
+            .query_row(params![edge, aid, a.first, a.last, min_hour_key], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        if let Some((cur_first, cur_last)) = win_pair {
+            if let (Some(f), Some(l)) = (cur_first.as_deref(), cur_last.as_deref())
+                && crate::blobs::is_reversed_negative_pair(f, l)
+            {
+                record_reversed_extrema(edge, aid, &a.first, &a.last);
+            }
             if !a.hours.is_empty() || !a.authoritative_hours.is_empty() {
                 let (json, kept, not_kept) = merge_transition_counts_with_overrides(
                     &counts_of("activation_windows", aid)?.unwrap_or_default(),
@@ -1541,16 +1609,22 @@ pub fn mark_attempts_dirty_in(
                 )?
                 .execute(params![edge, aid, json, kept, not_kept])?;
             }
+            changed = changed.saturating_add(1);
         } else {
             let (json, kept, not_kept) = merge_transition_counts_with_overrides(
                 &counts_of("activation_query_bounds", aid)?.unwrap_or_default(),
                 &a.hours,
                 &a.authoritative_hours,
             );
-            tx.prepare_cached(&UPSERT_BOUNDS_SQL)?
-                .execute(params![edge, aid, a.first, a.last, json, kept, not_kept])?;
+            let (cur_first, cur_last): (String, String) = tx
+                .prepare_cached(&UPSERT_BOUNDS_SQL)?
+                .query_row(params![edge, aid, a.first, a.last, json, kept, not_kept], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
+            if crate::blobs::is_reversed_negative_pair(&cur_first, &cur_last) {
+                record_reversed_extrema(edge, aid, &a.first, &a.last);
+            }
         }
-        changed = changed.saturating_add(n);
     }
     Ok(changed)
 }
@@ -6561,18 +6635,30 @@ mod tests {
             (neg1.to_string(), neg2.to_string()),
             "write_progress must preserve reversed negative-year bounds intact"
         );
+        // Reset `status = 'pending', dirty = 1` before calling `mark_unavailable` so its
+        // `WHERE dirty = ?` guard fires and actually transitions the row to `'unavailable'`.
+        tx.execute(
+            "UPDATE activation_windows SET status = 'pending', dirty = 1
+             WHERE edge_id = 'e1' AND attempt_id = 'a-rev'",
+            [],
+        )
+        .unwrap();
         let mut ch = Changes::default();
         mark_unavailable(&tx, &alerts, &w, &outcome, "1970-01-01T01:00:00.000000Z", &mut ch).unwrap();
-        let pair_after_unavail: (String, String) = tx
+        let (status_after_unavail, f_unavail, l_unavail): (String, String, String) = tx
             .query_row(
-                "SELECT first_query_at, last_query_at FROM activation_windows
+                "SELECT status, first_query_at, last_query_at FROM activation_windows
                  WHERE edge_id = 'e1' AND attempt_id = 'a-rev'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap();
         assert_eq!(
-            pair_after_unavail,
+            status_after_unavail, STATUS_UNAVAILABLE,
+            "mark_unavailable must transition the dirty window to unavailable"
+        );
+        assert_eq!(
+            (f_unavail, l_unavail),
             (neg1.to_string(), neg2.to_string()),
             "mark_unavailable must preserve reversed negative-year bounds intact"
         );
@@ -6583,40 +6669,58 @@ mod tests {
             pins_unavail.manifests.contains(mid),
             "unresolved reversed window must remain pinned even when marked unavailable"
         );
-        // 4. Repairing bounds must clear `scan_hour` on `activation_windows` while preserving
-        // `cursor_json` (both for direct window repair and `activation_query_bounds` repair).
+        // 4. Repairing bounds must clear `scan_hour`, requeue a `checked` window to `pending` with
+        // `dirty > 0`, preserve `cursor_json`, and incorporate any query extrema accepted while
+        // the window stayed reversed.
         tx.execute(
             "UPDATE activation_windows
-             SET scan_hour = ?1, cursor_json = '{\"b1\":5}'
+             SET status = 'checked', dirty = 0, scan_hour = ?1, cursor_json = '{\"b1\":5}'
              WHERE edge_id = 'e1' AND attempt_id = 'a-rev'",
             [neg1],
         )
         .unwrap();
+        record_reversed_extrema("e1", "a-rev", neg2, "1970-01-01T03:00:00.000000Z");
         tx.commit().unwrap();
         let db2 = crate::db::Db::open(opts).unwrap();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        rt.block_on(commit_repaired_bounds(
-            &db2,
-            vec![(
-                LegacyBoundsTable::Windows,
-                "e1".into(),
-                "a-rev".into(),
-                neg2.into(),
-                "0000-01-01T01:20:00.000000Z".into(),
-            )],
-        ))
-        .unwrap();
-        let (repaired_scan_hour, repaired_cursor): (Option<String>, String) = conn
+        let (repaired_n, requeued) = rt
+            .block_on(commit_repaired_bounds(
+                &db2,
+                vec![(
+                    LegacyBoundsTable::Windows,
+                    "e1".into(),
+                    "a-rev".into(),
+                    neg2.into(),
+                    "0000-01-01T01:20:00.000000Z".into(),
+                )],
+            ))
+            .unwrap();
+        assert_eq!((repaired_n, requeued), (1, true));
+        let (repaired_status, repaired_dirty, repaired_scan_hour, repaired_cursor, repaired_last): (
+            String,
+            i64,
+            Option<String>,
+            String,
+            String,
+        ) = conn
             .query_row(
-                "SELECT scan_hour, cursor_json FROM activation_windows
+                "SELECT status, dirty, scan_hour, cursor_json, last_query_at FROM activation_windows
                  WHERE edge_id = 'e1' AND attempt_id = 'a-rev'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .unwrap();
+        assert_eq!(
+            repaired_status, STATUS_PENDING,
+            "commit_repaired_bounds must requeue checked windows for replay"
+        );
+        assert!(
+            repaired_dirty > 0,
+            "commit_repaired_bounds must increment dirty so run_pending selects the window"
+        );
         assert_eq!(
             repaired_scan_hour, None,
             "commit_repaired_bounds must clear scan_hour so replay visits newly uncovered earlier hours"
@@ -6624,6 +6728,10 @@ mod tests {
         assert_eq!(
             repaired_cursor, "{\"b1\":5}",
             "commit_repaired_bounds must preserve cursor_json progress"
+        );
+        assert_eq!(
+            repaired_last, "1970-01-01T03:00:00.000000Z",
+            "commit_repaired_bounds must preserve late accepted query extrema before clearing reversal state"
         );
     }
 

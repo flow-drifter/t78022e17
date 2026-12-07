@@ -212,8 +212,9 @@ CREATE INDEX IF NOT EXISTS transition_only_seen_attempt ON transition_only_seen(
 
 -- Per attempt, how many keys transition_only_seen holds, kept and not: kept with each new key in
 -- its transaction, so reading a window's totals costs one row, however many records it had.
--- `kept_deduct` / `not_kept_deduct` persist cross-partition pre-epoch overlap deductions so counts
--- stay accurate after retention deletes either adjacent partition and across Core reopen.
+-- `kept_deduct` / `not_kept_deduct` (against preceding partition) and `next_not_kept_deduct`
+-- (against following partition) persist directional pre-epoch overlap deductions so counts stay
+-- accurate after retention deletes adjacent partitions and across Core reopen.
 CREATE TABLE IF NOT EXISTS transition_only_totals (
     edge_id TEXT NOT NULL,
     attempt_id TEXT NOT NULL,
@@ -221,6 +222,7 @@ CREATE TABLE IF NOT EXISTS transition_only_totals (
     not_kept INTEGER NOT NULL,
     kept_deduct INTEGER NOT NULL DEFAULT 0,
     not_kept_deduct INTEGER NOT NULL DEFAULT 0,
+    next_not_kept_deduct INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (edge_id, attempt_id)
 ) WITHOUT ROWID;
 "#;
@@ -441,12 +443,14 @@ impl Partition {
     }
 
     /// Migrates an existing schema-7 `transition_only_totals` table in place to add persistent
-    /// cross-partition overlap deduction columns (`kept_deduct`, `not_kept_deduct`). No-op if the
-    /// table is absent (schema <= 6) or already migrated; safe across concurrent connections.
+    /// directional cross-partition overlap deduction columns (`kept_deduct`, `not_kept_deduct`,
+    /// `next_not_kept_deduct`). No-op if the table is absent (schema <= 6) or already migrated;
+    /// safe across concurrent connections.
     pub fn ensure_transition_deduct_columns(&mut self) -> Result<()> {
         if !self.has_table("transition_only_totals")
             || (self.has_column("transition_only_totals", "kept_deduct")
-                && self.has_column("transition_only_totals", "not_kept_deduct"))
+                && self.has_column("transition_only_totals", "not_kept_deduct")
+                && self.has_column("transition_only_totals", "next_not_kept_deduct"))
         {
             return Ok(());
         }
@@ -454,15 +458,12 @@ impl Partition {
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let cols = table_columns(&tx, "transition_only_totals")?;
-        if !cols.contains("kept_deduct") {
-            tx.execute_batch(
-                "ALTER TABLE transition_only_totals ADD COLUMN kept_deduct INTEGER NOT NULL DEFAULT 0;",
-            )?;
-        }
-        if !cols.contains("not_kept_deduct") {
-            tx.execute_batch(
-                "ALTER TABLE transition_only_totals ADD COLUMN not_kept_deduct INTEGER NOT NULL DEFAULT 0;",
-            )?;
+        for col in ["kept_deduct", "not_kept_deduct", "next_not_kept_deduct"] {
+            if !cols.contains(col) {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE transition_only_totals ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0;"
+                ))?;
+            }
         }
         let cur_ver: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         let cur_u32 = u32::try_from(cur_ver).unwrap_or(0);

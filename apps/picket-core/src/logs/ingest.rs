@@ -580,6 +580,16 @@ impl Ingest {
             if !outcome.incomplete {
                 self.reconcile_clean
                     .fetch_max(dirty_epoch, std::sync::atomic::Ordering::AcqRel);
+            } else {
+                // Deliberate availability trade-off (matching `store_others` and targeted repair):
+                // keep `reconcile_clean` behind `reconcile_dirty` so the next transition-only
+                // ingest retries reconciliation, but continue best-effort admission against
+                // `core.db` counts rather than stalling edge delivery with 503 because of an
+                // unrelated unreadable historical partition or concurrent-ingest snapshot skip.
+                tracing::warn!(
+                    dirty_epoch,
+                    "transition-only reconciliation incomplete; keeping reconcile dirty for retry while allowing non-stalling admission"
+                );
             }
         }
         Ok(())

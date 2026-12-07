@@ -334,17 +334,54 @@ pub fn last_address(store: &LogStore, key: &str, scope: &Scope) -> Result<Option
     Ok(None)
 }
 
-type ObservedGroupKey = (Option<String>, Option<String>, String, String);
-type ObservedDedupResult = (Vec<(ObservedGroupKey, i64, String)>, Option<String>);
-type ReachGroupRow = ((String, Option<String>), i64, String);
+type NewestIp = (String, String, String, i64, String);
+type ReachGroups = HashMap<(String, Option<String>), (i64, String)>;
 
-fn observed_dedup_rows(
+fn update_newest_ip(slot: &mut Option<NewestIp>, cand: NewestIp) {
+    let better = slot.as_ref().is_none_or(|(nt, ne, nb, ns, _)| {
+        crate::blobs::cmp_ts(&cand.0, nt)
+            .then_with(|| cand.1.cmp(ne))
+            .then_with(|| cand.2.cmp(nb))
+            .then_with(|| cand.3.cmp(ns))
+            .is_gt()
+    });
+    if better {
+        *slot = Some(cand);
+    }
+}
+
+fn merge_capped_group<K: Eq + std::hash::Hash>(
+    acc: &mut HashMap<K, (i64, String)>,
+    complete: &mut bool,
+    key: K,
+    count: i64,
+    ts: String,
+) {
+    if !acc.contains_key(&key) && acc.len() >= MAX_ROWS {
+        *complete = false;
+        return;
+    }
+    let e = acc.entry(key).or_insert((0, String::new()));
+    e.0 += count;
+    if e.1.is_empty() || crate::blobs::cmp_ts(&ts, &e.1).is_gt() {
+        e.1 = ts;
+    }
+}
+
+struct ObservedAcc {
+    groups: Groups,
+    last: Option<NewestIp>,
+    complete: bool,
+}
+
+fn observed_dedup_into(
     store: &LogStore,
     hour: Timestamp,
     p: &Partition,
     key: &str,
     scope: &Scope,
-) -> Result<ObservedDedupResult> {
+    acc: &mut ObservedAcc,
+) -> Result<()> {
     let sql = format!(
         "SELECT edge_id, boot, seq, ts, profile, {} AS selected, listener, client_ip
          FROM events
@@ -355,8 +392,6 @@ fn observed_dedup_rows(
     let mut st = p.conn.prepare(&sql)?;
     let mut rows = st.query(rusqlite::params![key, scope.edge])?;
     let mut shadow = super::record::LegacyShadowCheck::new(store, hour);
-    let mut grouped: Groups = HashMap::new();
-    let mut newest_ip: Option<(String, String, String, i64, String)> = None;
     while let Some(r) = rows.next()? {
         let edge: String = r.get(0)?;
         let boot: String = r.get(1)?;
@@ -375,36 +410,71 @@ fn observed_dedup_rows(
             r.get::<_, Option<String>>(6)?.unwrap_or_default(),
         );
         if let Some(ip) = r.get::<_, Option<String>>(7)? {
-            let better = newest_ip.as_ref().is_none_or(|(nt, ne, nb, ns, _)| {
-                crate::blobs::cmp_ts(&ts, nt)
-                    .then_with(|| edge.cmp(ne))
-                    .then_with(|| boot.cmp(nb))
-                    .then_with(|| seq.cmp(ns))
-                    .is_gt()
-            });
-            if better {
-                newest_ip = Some((ts.clone(), edge, boot, seq, ip));
-            }
+            update_newest_ip(&mut acc.last, (ts.clone(), edge, boot, seq, ip));
         }
-        let e = grouped.entry(k).or_insert((0, String::new()));
-        e.0 += 1;
-        if e.1.is_empty() || crate::blobs::cmp_ts(&ts, &e.1).is_gt() {
-            e.1 = ts;
-        }
+        merge_capped_group(&mut acc.groups, &mut acc.complete, k, 1, ts);
     }
-    Ok((
-        grouped.into_iter().map(|(k, (n, ts))| (k, n, ts)).collect(),
-        newest_ip.map(|x| x.4),
-    ))
+    Ok(())
 }
 
-fn reach_dedup_rows(
+fn observed_sql_into(
+    p: &Partition,
+    key: &str,
+    bounds_pair: (&str, &str),
+    edge: Option<&str>,
+    acc: &mut ObservedAcc,
+) -> Result<()> {
+    let (from, to) = bounds_pair;
+    let sql = format!(
+        "SELECT profile, {} AS selected, edge_id, listener, count(*), max(ts)
+         FROM events
+         WHERE (device = ?1 OR (device IS NULL AND client_ip = ?1))
+           AND ts >= ?2 AND ts < ?3 AND (?4 IS NULL OR edge_id = ?4)
+         GROUP BY profile, selected, edge_id, listener",
+        selected_col(p)
+    );
+    let mut st = p.conn.prepare(&sql)?;
+    let mut rows = st.query(rusqlite::params![key, from, to, edge])?;
+    while let Some(r) = rows.next()? {
+        let k = (
+            r.get::<_, Option<String>>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+        );
+        let n: i64 = r.get(4)?;
+        let ts: String = r.get::<_, Option<String>>(5)?.unwrap_or_default();
+        merge_capped_group(&mut acc.groups, &mut acc.complete, k, n, ts);
+    }
+    let ip_cand: Option<NewestIp> = p
+        .conn
+        .query_row(
+            "SELECT ts, edge_id, boot, seq, client_ip
+             FROM events
+             WHERE (device = ?1 OR (device IS NULL AND client_ip = ?1))
+               AND client_ip IS NOT NULL
+               AND ts >= ?2 AND ts < ?3 AND (?4 IS NULL OR edge_id = ?4)
+             ORDER BY ts DESC, edge_id DESC, boot DESC, seq DESC
+             LIMIT 1",
+            rusqlite::params![key, from, to, edge],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    if let Some(cand) = ip_cand {
+        update_newest_ip(&mut acc.last, cand);
+    }
+    Ok(())
+}
+
+fn reach_dedup_into(
     store: &LogStore,
     hour: Timestamp,
     p: &Partition,
     profile: &str,
     scope: &Scope,
-) -> Result<Vec<ReachGroupRow>> {
+    acc: &mut ReachGroups,
+    complete: &mut bool,
+) -> Result<()> {
     let sql = format!(
         "SELECT edge_id, boot, seq, ts, coalesce(device, client_ip), {}
          FROM events WHERE profile = ?1 AND (?2 IS NULL OR edge_id = ?2)",
@@ -413,7 +483,6 @@ fn reach_dedup_rows(
     let mut st = p.conn.prepare(&sql)?;
     let mut rows = st.query(rusqlite::params![profile, scope.edge])?;
     let mut shadow = super::record::LegacyShadowCheck::new(store, hour);
-    let mut grouped: HashMap<(String, Option<String>), (i64, String)> = HashMap::new();
     while let Some(r) = rows.next()? {
         let edge: String = r.get(0)?;
         let boot: String = r.get(1)?;
@@ -429,76 +498,61 @@ fn reach_dedup_rows(
             continue;
         };
         let k = (dev, r.get::<_, Option<String>>(5)?);
-        let e = grouped.entry(k).or_insert((0, String::new()));
-        e.0 += 1;
-        if e.1.is_empty() || crate::blobs::cmp_ts(&ts, &e.1).is_gt() {
-            e.1 = ts;
-        }
+        merge_capped_group(acc, complete, k, 1, ts);
     }
-    Ok(grouped.into_iter().map(|(k, (n, ts))| (k, n, ts)).collect())
+    Ok(())
+}
+
+fn reach_sql_into(
+    p: &Partition,
+    profile: &str,
+    from: &str,
+    to: &str,
+    edge: Option<&str>,
+    acc: &mut ReachGroups,
+    complete: &mut bool,
+) -> Result<()> {
+    let sql = format!(
+        "SELECT coalesce(device, client_ip), {}, count(*), max(ts) FROM events
+         WHERE profile = ?1 AND ts >= ?2 AND ts < ?3 AND (?4 IS NULL OR edge_id = ?4)
+         GROUP BY 1, 2",
+        selected_col(p)
+    );
+    let mut st = p.conn.prepare(&sql)?;
+    let mut rows = st.query(rusqlite::params![profile, from, to, edge])?;
+    while let Some(r) = rows.next()? {
+        let Some(dev) = r.get::<_, Option<String>>(0)? else {
+            continue;
+        };
+        let k = (dev, r.get::<_, Option<String>>(1)?);
+        let n: i64 = r.get(2)?;
+        let ts: String = r.get::<_, Option<String>>(3)?.unwrap_or_default();
+        merge_capped_group(acc, complete, k, n, ts);
+    }
+    Ok(())
 }
 
 /// The device's records in `scope`, grouped by profile, way, edge and listener (newest first),
 /// with the address it was last seen with; false when cut at [`MAX_ROWS`].
 pub fn observed(store: &LogStore, key: &str, scope: &Scope) -> Result<(Vec<Observed>, Option<String>, bool)> {
     let (from, to) = bounds(scope);
-    let mut acc: Groups = HashMap::new();
-    let mut last: Option<String> = None;
-    let mut complete = true;
+    let mut acc = ObservedAcc {
+        groups: HashMap::new(),
+        last: None,
+        complete: true,
+    };
     for hour in partitions_between(store, scope.from, scope.to)? {
         let Some(p) = store.open(&hour, false)? else {
             continue;
         };
-        let (part_rows, part_ip) = if super::record::prev_pre_epoch_hour(hour).is_some() {
-            observed_dedup_rows(store, hour, &p, key, scope)?
+        if super::record::prev_pre_epoch_hour(hour).is_some() {
+            observed_dedup_into(store, hour, &p, key, scope, &mut acc)?;
         } else {
-            let sql = format!(
-                "SELECT profile, selected, edge_id, listener, count(*), max(ts), newest_ip FROM (
-                   SELECT profile, {} AS selected, edge_id, listener, ts,
-                          first_value(client_ip) OVER (
-                            ORDER BY client_ip IS NULL, ts DESC, edge_id DESC, boot DESC, seq DESC
-                          ) AS newest_ip
-                   FROM events WHERE (device = ?1 OR (device IS NULL AND client_ip = ?1))
-                     AND ts >= ?2 AND ts < ?3 AND (?4 IS NULL OR edge_id = ?4)
-                 ) GROUP BY profile, selected, edge_id, listener",
-                selected_col(&p)
-            );
-            let mut st = p.conn.prepare(&sql)?;
-            let mut rows = st.query(rusqlite::params![key, from, to, scope.edge])?;
-            let mut out = Vec::new();
-            let mut ip = None;
-            while let Some(r) = rows.next()? {
-                let k = (
-                    r.get::<_, Option<String>>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                    r.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                );
-                let n: i64 = r.get(4)?;
-                let ts: String = r.get::<_, Option<String>>(5)?.unwrap_or_default();
-                if ip.is_none() {
-                    ip = r.get(6)?;
-                }
-                out.push((k, n, ts));
-            }
-            (out, ip)
-        };
-        if last.is_none() {
-            last = part_ip;
-        }
-        for (k, n, ts) in part_rows {
-            if !acc.contains_key(&k) && acc.len() >= MAX_ROWS {
-                complete = false;
-                continue;
-            }
-            let e = acc.entry(k).or_insert((0, String::new()));
-            e.0 += n;
-            if e.1.is_empty() || crate::blobs::cmp_ts(&ts, &e.1).is_gt() {
-                e.1 = ts;
-            }
+            observed_sql_into(&p, key, (&from, &to), scope.edge.as_deref(), &mut acc)?;
         }
     }
     let mut v: Vec<Observed> = acc
+        .groups
         .into_iter()
         .map(
             |((profile, selected, edge, listener), (queries, last_seen))| Observed {
@@ -512,51 +566,30 @@ pub fn observed(store: &LogStore, key: &str, scope: &Scope) -> Result<(Vec<Obser
         )
         .collect();
     v.sort_by(|a, b| crate::blobs::cmp_ts(&b.last_seen, &a.last_seen).then(b.queries.cmp(&a.queries)));
-    Ok((v, last, complete))
+    Ok((v, acc.last.map(|x| x.4), acc.complete))
 }
 
 /// The devices whose records name `profile` in `scope`, by way.
 pub fn reach(store: &LogStore, profile: &str, scope: &Scope) -> Result<(Vec<Reached>, bool)> {
     let (from, to) = bounds(scope);
-    let mut acc: HashMap<(String, Option<String>), (i64, String)> = HashMap::new();
+    let mut acc: ReachGroups = HashMap::new();
     let mut complete = true;
     for hour in partitions_between(store, scope.from, scope.to)? {
         let Some(p) = store.open(&hour, false)? else {
             continue;
         };
-        let part_rows = if super::record::prev_pre_epoch_hour(hour).is_some() {
-            reach_dedup_rows(store, hour, &p, profile, scope)?
+        if super::record::prev_pre_epoch_hour(hour).is_some() {
+            reach_dedup_into(store, hour, &p, profile, scope, &mut acc, &mut complete)?;
         } else {
-            let sql = format!(
-                "SELECT coalesce(device, client_ip), {}, count(*), max(ts) FROM events
-                 WHERE profile = ?1 AND ts >= ?2 AND ts < ?3 AND (?4 IS NULL OR edge_id = ?4)
-                 GROUP BY 1, 2",
-                selected_col(&p)
-            );
-            let mut st = p.conn.prepare(&sql)?;
-            let mut rows = st.query(rusqlite::params![profile, from, to, scope.edge])?;
-            let mut out = Vec::new();
-            while let Some(r) = rows.next()? {
-                let Some(dev) = r.get::<_, Option<String>>(0)? else {
-                    continue;
-                };
-                let k = (dev, r.get::<_, Option<String>>(1)?);
-                let n: i64 = r.get(2)?;
-                let ts: String = r.get::<_, Option<String>>(3)?.unwrap_or_default();
-                out.push((k, n, ts));
-            }
-            out
-        };
-        for (k, n, ts) in part_rows {
-            if !acc.contains_key(&k) && acc.len() >= MAX_ROWS {
-                complete = false;
-                continue;
-            }
-            let e = acc.entry(k).or_insert((0, String::new()));
-            e.0 += n;
-            if e.1.is_empty() || crate::blobs::cmp_ts(&ts, &e.1).is_gt() {
-                e.1 = ts;
-            }
+            reach_sql_into(
+                &p,
+                profile,
+                &from,
+                &to,
+                scope.edge.as_deref(),
+                &mut acc,
+                &mut complete,
+            )?;
         }
     }
     let mut v: Vec<Reached> = acc

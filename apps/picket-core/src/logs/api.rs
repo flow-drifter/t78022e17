@@ -409,7 +409,9 @@ async fn trial_results(
     let mut out = tokio::task::spawn_blocking(move || {
         let mut out = query::trial_results(&store, &q.profile, &q.bundle, &sc, device.as_deref(), log)?;
         let behind = super::trial::unanalysed(&store, &q.profile, &rows.progress, sc.from, sc.to)?;
-        out.coverage.records_pending = behind + rows.waiting_for_build;
+        let extra_waiting =
+            super::trial::extra_pending_in_range(&store, rows.extra_pending.as_ref(), sc.from, sc.to)?;
+        out.coverage.records_pending = behind + rows.waiting_for_build + extra_waiting;
         out.coverage.state = if !rows.has_build {
             "unavailable"
         } else if out.coverage.records_pending > 0 {

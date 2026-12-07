@@ -251,6 +251,8 @@ pub struct EdgesRetention {
     cursor: std::sync::Mutex<BootWalk>,
     /// Resumable bounded state for legacy reversed negative-year query bounds repair.
     legacy_repair: std::sync::Mutex<crate::logs::transition_check::LegacyRepairState>,
+    /// Optional analysis handle woken when repair requeues previously checked windows.
+    analysis: Option<Arc<crate::logs::analysis::Analysis>>,
 }
 
 impl EdgesRetention {
@@ -262,16 +264,20 @@ impl EdgesRetention {
             logs,
             cursor: std::sync::Mutex::default(),
             legacy_repair: std::sync::Mutex::default(),
+            analysis: None,
         }
     }
 
     /// With core's own handles.
     pub fn of(state: &crate::state::AppState) -> Self {
-        Self::new(
-            state.db.clone(),
-            Serving::of(state),
-            state.logs.writer().store().clone(),
-        )
+        Self {
+            db: state.db.clone(),
+            edges: Serving::of(state),
+            logs: state.logs.writer().store().clone(),
+            cursor: std::sync::Mutex::default(),
+            legacy_repair: std::sync::Mutex::default(),
+            analysis: Some(Arc::clone(&state.analysis)),
+        }
     }
 }
 
@@ -314,23 +320,27 @@ impl crate::retention::RetentionHook for EdgesRetention {
             // reaches or crosses the Unix epoch (zero partition work when no reversed rows exist).
             // A partition read error keeps unresolved candidates reversed and pinned so unrelated
             // edge cleanup still makes progress and repair retries on the next pass.
-            let repair_more = match crate::logs::transition_check::repair_legacy_reversed_bounds_step(
-                &self.db,
-                &self.logs,
-                &self.legacy_repair,
-                LEGACY_BOUNDS_REPAIR_CHUNK,
-            )
-            .await
-            {
-                Ok(more) => more,
-                Err(e) => {
-                    tracing::warn!(
-                        error = %format!("{e:#}"),
-                        "legacy reversed-bounds repair failed; keeping unresolved candidates pinned until next retention pass"
-                    );
-                    false
-                }
-            };
+            let (repair_more, requeued_windows) =
+                match crate::logs::transition_check::repair_legacy_reversed_bounds_step(
+                    &self.db,
+                    &self.logs,
+                    &self.legacy_repair,
+                    LEGACY_BOUNDS_REPAIR_CHUNK,
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %format!("{e:#}"),
+                            "legacy reversed-bounds repair failed; keeping unresolved candidates pinned until next retention pass"
+                        );
+                        (false, false)
+                    }
+                };
+            if requeued_windows && let Some(analysis) = &self.analysis {
+                analysis.wake([]);
+            }
             // What each edge is served now: its manifest, config and envelope stay.
             let mut current: Vec<String> = Vec::new();
             for e in self.edges.hub.edge_ids().iter() {

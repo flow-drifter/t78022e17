@@ -481,7 +481,7 @@ struct DueWork {
     manual: Vec<(String, SubmissionGuard)>,
     imports: Vec<(String, SubmissionGuard)>,
     schedule_retries: Vec<(String, u64)>,
-    reload_retry: bool,
+    reload_retry: Option<SubmissionGuard>,
     next: Option<Timestamp>,
 }
 
@@ -520,6 +520,7 @@ struct Inner {
     /// config edit.
     reload_retry_at: Option<Timestamp>,
     reload_retry_inflight: bool,
+    reload_retry_guard: Option<SubmissionGuard>,
 }
 
 /// Tracks pending feed obligations — both deferred `FeedRt` obligations waiting for a busy feed
@@ -2346,13 +2347,18 @@ impl Feeds {
                     None => {}
                 }
             }
-            let mut reload_retry = false;
+            let mut reload_retry = None;
             if let Some(at) = i.reload_retry_at
                 && !i.reload_retry_inflight
             {
                 if at <= now {
                     i.reload_retry_inflight = true;
-                    reload_retry = true;
+                    i.reload_retry_at = None;
+                    reload_retry = Some(
+                        i.reload_retry_guard
+                            .take()
+                            .unwrap_or_else(|| self.submissions.begin()),
+                    );
                 } else {
                     next = Some(next.map_or(at, |n| n.min(at)));
                 }
@@ -2489,31 +2495,50 @@ impl Feeds {
         }
     }
 
-    fn mark_reload_failed(&self) {
+    fn mark_reload_failed(&self, state: &SharedState) {
+        if state.shutdown.is_cancelled() {
+            self.clear_reload_retry_on_shutdown();
+            return;
+        }
         let retry_at = picket_api::time::saturating_add(self.clock.now(), jiff::SignedDuration::from_secs(5));
         self.with(|i| {
             i.reload_retry_at = Some(retry_at);
             i.reload_retry_inflight = false;
+            i.reload_retry_guard
+                .get_or_insert_with(|| self.submissions.begin());
         });
         self.claims.wake.notify_one();
     }
 
-    fn clear_reload_failed(&self) {
+    fn take_reload_retry_guard(&self) -> Option<SubmissionGuard> {
         self.with(|i| {
             i.reload_retry_at = None;
             i.reload_retry_inflight = false;
+            i.reload_retry_guard.take()
+        })
+        .flatten()
+    }
+
+    fn clear_reload_retry_on_shutdown(&self) {
+        self.with(|i| {
+            i.reload_retry_at = None;
+            i.reload_retry_inflight = false;
+            i.reload_retry_guard = None;
         });
     }
 
     async fn apply_reload(&self, state: &SharedState) {
+        let mut _retry_guard = None;
         let (model, gens) = match feed_config(state).await {
             Ok(m) => {
-                self.clear_reload_failed();
+                // Hold any pending retry guard until `apply_reload` finishes spawning all derived
+                // purges, imports, and manual runs so idle waiters never observe a gap.
+                _retry_guard = self.take_reload_retry_guard();
                 m
             }
             Err(e) => {
                 tracing::warn!(error = %e, "cannot reload feeds");
-                self.mark_reload_failed();
+                self.mark_reload_failed(state);
                 return;
             }
         };
@@ -3631,9 +3656,14 @@ impl crate::queues::ItemQueue for Checks {
 pub fn check_turn(state: &SharedState) -> Duration {
     let now = state.clock.now();
     let work = state.feeds.take_due(now);
-    if work.reload_retry {
+    if let Some(guard) = work.reload_retry {
         let s = state.clone();
         tokio::spawn(async move {
+            let _guard = guard;
+            if s.shutdown.is_cancelled() {
+                s.feeds.clear_reload_retry_on_shutdown();
+                return;
+            }
             s.feeds.reload(&s).await;
         });
     }
@@ -3662,7 +3692,10 @@ fn spawn_config_watch(state: SharedState, mut rx: tokio::sync::watch::Receiver<u
     tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = state.shutdown.cancelled() => return,
+                _ = state.shutdown.cancelled() => {
+                    state.feeds.clear_reload_retry_on_shutdown();
+                    return;
+                }
                 r = rx.changed() => if r.is_err() { return },
             }
             let generation = *rx.borrow_and_update();

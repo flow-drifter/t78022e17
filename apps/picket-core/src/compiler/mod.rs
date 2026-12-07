@@ -542,7 +542,8 @@ impl Compiler {
         let submit = {
             let Ok(mut g) = self.inner.lock() else { return };
             if g.closed || cx.heavy.is_closed() {
-                if !g.running.contains(bundle) && !g.queued.contains(bundle) {
+                if !g.running.contains(bundle) && !g.queued.contains(bundle) && !g.picked.contains_key(bundle)
+                {
                     g.requests.remove(bundle);
                     g.priorities.remove(bundle);
                 }
