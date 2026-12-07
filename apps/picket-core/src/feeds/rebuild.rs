@@ -585,15 +585,48 @@ fn kept_replays(
         .collect())
 }
 
+/// One same-shape historical replay entry for an omitted blob being re-ingested.
+pub(super) struct SameParseHistory {
+    pub parse_at: i64,
+    pub modes: [Mode; 3],
+    pub policy: picket_rules::policy::RulePolicy,
+    /// Per rule type (`[dns, ip, browser]`): true if an `entries_expired` sweep closed entries of
+    /// that type after `source_run` (so absent entries must not reuse an expired lifetime's date).
+    pub expired_after: [bool; 3],
+}
+
 /// Historical eligibility of an omitted blob that is about to be ingested again under `current`.
 pub(super) struct OmittedBlobHistory {
-    /// Matching `(parse_at, modes, policy)` entries from `kept_replays` whose format and format
-    /// options match `current`, so the new run stages the same rules and can carry their
-    /// historical `first_seen` directly.
-    pub same_parse: Vec<(i64, [Mode; 3], picket_rules::policy::RulePolicy)>,
+    /// Matching historical entries from `kept_replays` whose format and format options match
+    /// `current`, so the new run stages the same rules and can carry their historical `first_seen`
+    /// directly.
+    pub same_parse: Vec<SameParseHistory>,
     /// True when `kept_replays` also needs this blob under a different format/options parse key
     /// that the new listing will not cover on its own.
     pub needs_other_parse_replay: bool,
+}
+
+fn load_expiry_runs(
+    c: &rusqlite::Connection,
+    feed: &str,
+    from_id: u64,
+) -> rusqlite::Result<Vec<(u64, TypeCounts)>> {
+    let mut st = c.prepare(
+        "SELECT id, removed_json
+         FROM feed_runs
+         WHERE feed_id = ?1 AND id >= ?2 AND status = 'entries_expired'
+         ORDER BY id",
+    )?;
+    st.query_map(params![feed, from_id], |r| {
+        let id: u64 = r.get(0)?;
+        let removed: TypeCounts = r
+            .get::<_, Option<String>>(1)?
+            .as_deref()
+            .and_then(|j| serde_json::from_str(j).ok())
+            .unwrap_or_default();
+        Ok((id, removed))
+    })?
+    .collect()
 }
 
 pub(super) fn omitted_blob_history(
@@ -605,6 +638,7 @@ pub(super) fn omitted_blob_history(
     fallback_at: i64,
 ) -> rusqlite::Result<OmittedBlobHistory> {
     let replays = kept_replays(c, feed, from, current, fallback_at)?;
+    let expiry_runs = load_expiry_runs(c, feed, from.unwrap_or(0))?;
     let current_parse = ParseKey::for_row(current, current, true, true);
     let mut same_parse = Vec::new();
     let mut needs_other_parse_replay = false;
@@ -617,7 +651,22 @@ pub(super) fn omitted_blob_history(
             && replay.parse.strict_hostnames == current_parse.strict_hostnames;
         if same_shape {
             let policy = replay.parse.apply_to(current).policy();
-            same_parse.push((replay.parse_at, replay.parse.modes, policy));
+            let expired_after = [
+                picket_rules::RuleType::Dns,
+                picket_rules::RuleType::Ip,
+                picket_rules::RuleType::Browser,
+            ]
+            .map(|rt| {
+                expiry_runs
+                    .iter()
+                    .any(|(eid, removed)| *eid > replay.source_run && removed.get(rt) > 0)
+            });
+            same_parse.push(SameParseHistory {
+                parse_at: replay.parse_at,
+                modes: replay.parse.modes,
+                policy,
+                expired_after,
+            });
         } else {
             needs_other_parse_replay = true;
         }

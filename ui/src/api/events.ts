@@ -159,7 +159,13 @@ export function invalidateFresh(qc: QueryClient, filters: QueryFilters | QueryFi
  * files are dropped, and each feed page forgets the saves it knew, its open editor reading the
  * file again (manual-line.ts `replaced`).
  */
+let datasetGeneration = 0;
+
+/** Monotonic count of dataset-replacing instance recoveries (`resync(qc, true)`). */
+export const getDatasetGeneration = () => datasetGeneration;
+
 export function resync(qc: QueryClient, replaced = false) {
+  if (replaced) datasetGeneration++;
   invalidateAll(qc, replaced);
   if (replaced) {
     qc.removeQueries({ queryKey: qk.manualFile("").slice(0, 1), type: "inactive" });

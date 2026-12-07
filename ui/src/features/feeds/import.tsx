@@ -242,7 +242,8 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
   const [retryFresh, setRetryFresh] = React.useState(false);
   const freshRetryAllowed = React.useRef(false);
   const replaceCount = React.useRef(0);
-  const lastAttempt = React.useRef({ replace: 0, era: line.era });
+  const selectionSeq = React.useRef(0);
+  const lastAttempt = React.useRef({ replace: 0, era: line.era, seq: 0 });
   // Keep the first base shown to this dialog and the instance era when it was bound, so a base
   // first bound after an instance replacement during preparation is rejected while a pre-existing
   // base stays pinned. An explicit retry after a 409 can read the current version.
@@ -273,14 +274,14 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
     }
   });
   const m = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (attemptSeq: number) => {
       setFailed(null);
       // A file core could not take is refused before it is read (api.md §7).
       const signal = preparation.current?.signal;
       if (!signal) throw new DOMException("Import cancelled", "AbortError");
       const startReplace = replaceCount.current;
       const startEra = line.era;
-      lastAttempt.current = { replace: startReplace, era: startEra };
+      lastAttempt.current = { replace: startReplace, era: startEra, seq: attemptSeq };
       const useFresh = retryFresh && freshRetryAllowed.current;
       const cap = await downloadCap(qc);
       signal.throwIfAborted();
@@ -305,7 +306,7 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
         // Record the instance era when the POST is actually dispatched so a 409 from an attempt
         // sent after replacement can authorize a fresh retry, while a delayed pre-replacement 409
         // arriving after replacement cannot.
-        lastAttempt.current = { replace: replaceCount.current, era: line.era };
+        lastAttempt.current = { replace: replaceCount.current, era: line.era, seq: attemptSeq };
         return request<Imported>("POST", `/feeds/${encodeURIComponent(id)}/import`, { query: { mode, base_version: base ?? undefined, ...importIntoQuery(sent, feed) }, body });
       };
       if (!manual) return { result: await post(), repaired: false };
@@ -331,13 +332,15 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
       onDone(importDoneMessage(manual, repaired, r.changed, feed.enabled));
       close();
     },
-    onError: (e) => {
-      if (preparation.current?.signal.aborted) return;
+    onError: (e, attemptSeq) => {
+      if (preparation.current?.signal.aborted || attemptSeq !== selectionSeq.current) return;
       if (manual && e instanceof ApiError && e.status === 409) {
         // A stale base_version (api.md §7): enable fresh retry only when the 409 came from an
-        // attempt started in the current instance era, not a delayed pre-replacement response.
+        // attempt started in the current instance era for the current source selection.
         const replacedDuringAttempt =
-          replaceCount.current !== lastAttempt.current.replace || line.era !== lastAttempt.current.era;
+          lastAttempt.current.seq !== attemptSeq ||
+          replaceCount.current !== lastAttempt.current.replace ||
+          line.era !== lastAttempt.current.era;
         if (!replacedDuringAttempt) {
           freshRetryAllowed.current = true;
           setRetryFresh(true);
@@ -375,7 +378,7 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
           className="space-y-4"
           onSubmit={(e) => {
             e.preventDefault();
-            if (mismatch === null) m.mutate();
+            if (mismatch === null) m.mutate(selectionSeq.current);
           }}
         >
           {manual && (
@@ -390,8 +393,17 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
           <ImportSource
             value={src}
             onChange={(v) => {
+              selectionSeq.current++;
               setSrc(v);
-              if (manual && hasSource(v)) boundBase.current ??= displayedBaseVersion(qc, id, line);
+              if (manual && hasSource(v) && !boundBase.current) {
+                const next = displayedBaseVersion(qc, id, line);
+                if (next) {
+                  boundBase.current = next;
+                  boundEra.current = line.era;
+                  boundReplace.current = replaceCount.current;
+                }
+              }
+              freshRetryAllowed.current = false;
               setRetryFresh(false);
               setFailed(null);
               m.reset();

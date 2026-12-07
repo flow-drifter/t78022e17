@@ -973,14 +973,22 @@ fn historical_first_seen_of(
     let entries: Vec<_> = history
         .same_parse
         .iter()
-        .map(|&(at, modes, policy)| (at, modes, policy == current_policy, policy))
+        .map(|h| {
+            (
+                h.parse_at,
+                h.modes,
+                h.expired_after,
+                h.policy == current_policy,
+                h.policy,
+            )
+        })
         .collect();
-    Some(Box::new(move |s: &run::Staged| {
+    Some(Box::new(move |s: &run::Staged, is_fresh: bool| {
         let t = type_index(s.rule_type);
         let mut parsed = None;
         let mut earliest: Option<i64> = None;
-        for &(at, modes, same_policy, policy) in &entries {
-            if modes[t] != Mode::Aggregate {
+        for &(at, modes, expired_after, same_policy, policy) in &entries {
+            if modes[t] != Mode::Aggregate || (is_fresh && expired_after[t]) {
                 continue;
             }
             if !same_policy {

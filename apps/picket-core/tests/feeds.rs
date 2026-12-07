@@ -560,7 +560,11 @@ async fn an_accept_another_gate_rejects_and_a_discard() {
     assert_eq!(alert_state(&c, "feed_held:rj").await.as_deref(), Some("resolved"));
     let (st, again) = post(&c, &format!("/feeds/rj/runs/{id}/discard"), Value::Null).await;
     assert_eq!(
-        (st, again["error"]["code"].as_str(), again["resolution"]["how"].as_str()),
+        (
+            st,
+            again["error"]["code"].as_str(),
+            again["resolution"]["how"].as_str()
+        ),
         (StatusCode::OK, None, Some("discarded")),
         "a retried discard: {again}"
     );
@@ -745,26 +749,50 @@ async fn a_retried_discard_answers_while_a_run_holds_the_feed() {
     let release = hold_check(&c, &h, "rd").await;
     let before = discard_effects(&c, "rd").await;
     let (st, e) = post(&c, &path, Value::Null).await;
-    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("busy")), "{e}");
-    assert_eq!(discard_effects(&c, "rd").await, before, "a busy discard writes nothing");
+    assert_eq!(
+        (st, e["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("busy")),
+        "{e}"
+    );
+    assert_eq!(
+        discard_effects(&c, "rd").await,
+        before,
+        "a busy discard writes nothing"
+    );
     release_check(&c, &h, release, "rd").await;
     let run = get_json(&c, &format!("/feeds/rd/runs/{id}")).await["run"].clone();
-    assert_eq!((run["status"].as_str(), &run["resolution"]), (Some("held"), &Value::Null), "{run}");
+    assert_eq!(
+        (run["status"].as_str(), &run["resolution"]),
+        (Some("held"), &Value::Null),
+        "{run}"
+    );
 
     let (st, first) = post(&c, &path, Value::Null).await;
-    assert_eq!((st, first["resolution"]["how"].as_str()), (StatusCode::OK, Some("discarded")), "{first}");
+    assert_eq!(
+        (st, first["resolution"]["how"].as_str()),
+        (StatusCode::OK, Some("discarded")),
+        "{first}"
+    );
     assert_eq!(alert_state(&c, "feed_held:rd").await.as_deref(), Some("resolved"));
 
     let release = hold_check(&c, &h, "rd").await;
     let committed = discard_effects(&c, "rd").await;
     let (st, again) = post(&c, &path, Value::Null).await;
     assert_eq!(
-        (st, again["error"]["code"].as_str(), again["resolution"]["how"].as_str()),
+        (
+            st,
+            again["error"]["code"].as_str(),
+            again["resolution"]["how"].as_str()
+        ),
         (StatusCode::OK, None, Some("discarded")),
         "a retried discard while the feed is busy: {again}"
     );
     assert_eq!(again, first, "the row the discard saved");
-    assert_eq!(discard_effects(&c, "rd").await, committed, "a retried discard writes nothing");
+    assert_eq!(
+        discard_effects(&c, "rd").await,
+        committed,
+        "a retried discard writes nothing"
+    );
     assert!(c.state.feeds.is_busy("rd"), "the held check still holds the feed");
     release_check(&c, &h, release, "rd").await;
 }
@@ -783,17 +811,74 @@ async fn a_busy_discard_answers_only_a_discarded_run_of_its_feed() {
     let release = hold_check(&c, &h, "rd").await;
     let first = held + 1000;
     let resolution = |how: &str, run: i64| {
-        json!({"how": how, "by": "admin", "run": run, "gate": null, "at": "2026-12-06T00:00:00.000000Z"}).to_string()
+        json!({"how": how, "by": "admin", "run": run, "gate": null, "at": "2026-12-06T00:00:00.000000Z"})
+            .to_string()
     };
     // (id, feed, status, gate, error, parse_json, resolution_json) as SQL; the ids above any run.
     let rows: Vec<(i64, &str, &str, &str, &str, &str, String)> = vec![
-        (first, "zz", "rejected", "'discarded'", "NULL", "CAST(x'ff' AS TEXT)", format!("'{}'", resolution("discarded", first))),
-        (first + 1, "rd", "held", "'change'", "NULL", "CAST(x'ff' AS TEXT)", "NULL".into()),
-        (first + 2, "rd", "rejected", "'change'", "NULL", "NULL", "'{'".into()),
-        (first + 3, "rd", "rejected", "'change'", "NULL", "NULL", "CAST(x'ff' AS TEXT)".into()),
-        (first + 4, "rd", "rejected", "'drop'", "NULL", "NULL", format!("'{}'", resolution("rejected", first + 4))),
-        (first + 5, "rd", "failed", "NULL", "'the download failed'", "NULL", "NULL".into()),
-        (first + 6, "rd", "rejected", "'discarded'", "NULL", "NULL", format!("'{}'", resolution("discarded", first + 6))),
+        (
+            first,
+            "zz",
+            "rejected",
+            "'discarded'",
+            "NULL",
+            "CAST(x'ff' AS TEXT)",
+            format!("'{}'", resolution("discarded", first)),
+        ),
+        (
+            first + 1,
+            "rd",
+            "held",
+            "'change'",
+            "NULL",
+            "CAST(x'ff' AS TEXT)",
+            "NULL".into(),
+        ),
+        (
+            first + 2,
+            "rd",
+            "rejected",
+            "'change'",
+            "NULL",
+            "NULL",
+            "'{'".into(),
+        ),
+        (
+            first + 3,
+            "rd",
+            "rejected",
+            "'change'",
+            "NULL",
+            "NULL",
+            "CAST(x'ff' AS TEXT)".into(),
+        ),
+        (
+            first + 4,
+            "rd",
+            "rejected",
+            "'drop'",
+            "NULL",
+            "NULL",
+            format!("'{}'", resolution("rejected", first + 4)),
+        ),
+        (
+            first + 5,
+            "rd",
+            "failed",
+            "NULL",
+            "'the download failed'",
+            "NULL",
+            "NULL".into(),
+        ),
+        (
+            first + 6,
+            "rd",
+            "rejected",
+            "'discarded'",
+            "NULL",
+            "NULL",
+            format!("'{}'", resolution("discarded", first + 6)),
+        ),
     ];
     let sql: Vec<String> = rows
         .iter()
@@ -826,7 +911,11 @@ async fn a_busy_discard_answers_only_a_discarded_run_of_its_feed() {
     ];
     for (run, what) in cases {
         let (st, e) = post(&c, &format!("/feeds/rd/runs/{run}/discard"), Value::Null).await;
-        assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("busy")), "{what}: {e}");
+        assert_eq!(
+            (st, e["error"]["code"].as_str()),
+            (StatusCode::CONFLICT, Some("busy")),
+            "{what}: {e}"
+        );
     }
     // A run of this feed a discard resolved: its row.
     let (st, row) = post(&c, &format!("/feeds/rd/runs/{}/discard", first + 6), Value::Null).await;
@@ -883,24 +972,40 @@ async fn an_overlapping_discard_before_the_commit_is_busy() {
         })
         .await;
         let (st, e) = post(&c, &path, Value::Null).await;
-        assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("busy")), "{e}");
+        assert_eq!(
+            (st, e["error"]["code"].as_str()),
+            (StatusCode::CONFLICT, Some("busy")),
+            "{e}"
+        );
         assert_eq!(discard_effects(&c, "rd").await, before, "nothing committed yet");
         release.send(()).unwrap();
     };
     let ((st, row), ()) = tokio::join!(first, overlap);
     writer.await.unwrap().unwrap();
-    assert_eq!((st, row["resolution"]["how"].as_str()), (StatusCode::OK, Some("discarded")), "{row}");
+    assert_eq!(
+        (st, row["resolution"]["how"].as_str()),
+        (StatusCode::OK, Some("discarded")),
+        "{row}"
+    );
     feed_free(&c, "rd").await;
     let committed = discard_effects(&c, "rd").await;
     let (st, again) = post(&c, &path, Value::Null).await;
     assert_eq!((st, &again), (StatusCode::OK, &row), "a retry after the commit");
-    assert_eq!(discard_effects(&c, "rd").await, committed, "a retry writes nothing");
+    assert_eq!(
+        discard_effects(&c, "rd").await,
+        committed,
+        "a retry writes nothing"
+    );
     let changes: Vec<String> = serde_json::from_str::<Vec<Value>>(committed["alert"][3].as_str().unwrap())
         .unwrap()
         .iter()
         .map(|c| c[0].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(changes.iter().filter(|c| *c == "resolved").count(), 1, "{changes:?}");
+    assert_eq!(
+        changes.iter().filter(|c| *c == "resolved").count(),
+        1,
+        "{changes:?}"
+    );
 }
 
 /// #115: a busy discard answers only a discard of the feed's current life. A feed deleted after
@@ -914,17 +1019,23 @@ async fn a_busy_discard_never_answers_a_deleted_feeds_run() {
     let id = held_update(&c, &h, "rd").await;
     let path = format!("/feeds/rd/runs/{id}/discard");
     let (st, first) = post(&c, &path, Value::Null).await;
-    assert_eq!((st, first["resolution"]["how"].as_str()), (StatusCode::OK, Some("discarded")), "{first}");
+    assert_eq!(
+        (st, first["resolution"]["how"].as_str()),
+        (StatusCode::OK, Some("discarded")),
+        "{first}"
+    );
     feed_free(&c, "rd").await;
     let gate = Arc::new(tokio::sync::Notify::new());
     let g = gate.clone();
-    c.state
-        .scheduler
-        .heavy
-        .submit_fn("test", "block", picket_core::scheduler::Priority::P0, move || async move {
+    c.state.scheduler.heavy.submit_fn(
+        "test",
+        "block",
+        picket_core::scheduler::Priority::P0,
+        move || async move {
             g.notified().await;
             Ok(())
-        });
+        },
+    );
     wait_until("the heavy lane held", || async {
         c.state.scheduler.heavy.stats().running.as_deref() == Some("test:block")
     })
@@ -933,22 +1044,43 @@ async fn a_busy_discard_never_answers_a_deleted_feeds_run() {
         let r = ui(&c, Method::DELETE, p).json(&json!({})).send().await.unwrap();
         assert!(r.status().is_success(), "{p}: {}", r.text().await.unwrap());
     }
-    create_feed(&c, json!({"id": "rd", "name": "Again", "provider": "manual", "format": "plain"})).await;
-    wait_until("the purge to keep the id busy", || async { c.state.feeds.is_busy("rd") }).await;
+    create_feed(
+        &c,
+        json!({"id": "rd", "name": "Again", "provider": "manual", "format": "plain"}),
+    )
+    .await;
+    wait_until("the purge to keep the id busy", || async {
+        c.state.feeds.is_busy("rd")
+    })
+    .await;
     let (old, purges): (i64, i64) = c
         .state
         .db
         .read(move |db| {
             Ok::<_, anyhow::Error>((
-                db.query_row("SELECT count(*) FROM feed_runs WHERE id = ?1 AND feed_id = 'rd'", [id], |r| r.get(0))?,
-                db.query_row("SELECT count(*) FROM feed_purges WHERE feed_id = 'rd'", [], |r| r.get(0))?,
+                db.query_row(
+                    "SELECT count(*) FROM feed_runs WHERE id = ?1 AND feed_id = 'rd'",
+                    [id],
+                    |r| r.get(0),
+                )?,
+                db.query_row("SELECT count(*) FROM feed_purges WHERE feed_id = 'rd'", [], |r| {
+                    r.get(0)
+                })?,
             ))
         })
         .await
         .unwrap();
-    assert_eq!((old, purges), (1, 1), "the deleted feed's run is still under its id, its purge waiting");
+    assert_eq!(
+        (old, purges),
+        (1, 1),
+        "the deleted feed's run is still under its id, its purge waiting"
+    );
     let (st, e) = post(&c, &path, Value::Null).await;
-    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("busy")), "{e}");
+    assert_eq!(
+        (st, e["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("busy")),
+        "{e}"
+    );
     gate.notify_one();
 }
 
@@ -983,12 +1115,26 @@ async fn a_busy_retry_answers_a_discard_only_while_it_stands() {
     .await;
     let release = hold_check(&c, &h, "rd").await;
     let (st, e) = post(&c, &path, Value::Null).await;
-    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("busy")), "{e}");
+    assert_eq!(
+        (st, e["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("busy")),
+        "{e}"
+    );
     release_check(&c, &h, release, "rd").await;
     let (st, again) = post(&c, &path, Value::Null).await;
     assert_eq!(
-        (st, again["status"].as_str(), again["gate"].as_str(), again["resolution"]["how"].as_str()),
-        (StatusCode::OK, Some("rejected"), Some("discarded"), Some("discarded")),
+        (
+            st,
+            again["status"].as_str(),
+            again["gate"].as_str(),
+            again["resolution"]["how"].as_str()
+        ),
+        (
+            StatusCode::OK,
+            Some("rejected"),
+            Some("discarded"),
+            Some("discarded")
+        ),
         "discarded again: {again}"
     );
 }
@@ -1017,10 +1163,18 @@ async fn a_busy_discard_whose_lookup_fails_is_busy() {
     rename("feed_runs", "feed_runs_away").await;
     let (st, e) = post(&c, &path, Value::Null).await;
     rename("feed_runs_away", "feed_runs").await;
-    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("busy")), "{e}");
+    assert_eq!(
+        (st, e["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("busy")),
+        "{e}"
+    );
     release_check(&c, &h, release, "rd").await;
     let (st, row) = post(&c, &path, Value::Null).await;
-    assert_eq!((st, row["resolution"]["how"].as_str()), (StatusCode::OK, Some("discarded")), "{row}");
+    assert_eq!(
+        (st, row["resolution"]["how"].as_str()),
+        (StatusCode::OK, Some("discarded")),
+        "{row}"
+    );
 }
 
 /// #115: a busy discard never waits for a reader of the core database: with every reader taken
@@ -1062,14 +1216,22 @@ async fn a_busy_discard_never_waits_for_a_reader() {
     let (st, e) = tokio::time::timeout(std::time::Duration::from_secs(10), post(&c, &path, Value::Null))
         .await
         .expect("the busy answer doesn't wait for a reader");
-    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("busy")), "{e}");
+    assert_eq!(
+        (st, e["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("busy")),
+        "{e}"
+    );
     drop(held);
     for r in readers {
         r.await.unwrap().unwrap();
     }
     release_check(&c, &h, release, "rd").await;
     let (st, row) = post(&c, &path, Value::Null).await;
-    assert_eq!((st, row["resolution"]["how"].as_str()), (StatusCode::OK, Some("discarded")), "{row}");
+    assert_eq!(
+        (st, row["resolution"]["how"].as_str()),
+        (StatusCode::OK, Some("discarded")),
+        "{row}"
+    );
 }
 
 /// #126: a rejected update is not accepted by hand.
@@ -5097,8 +5259,15 @@ async fn provider_omitted_replays_recover_after_checks_and_zero_rule_head_stays_
         pz_third.0, "accepted",
         "comment-only third pz run must be accepted"
     );
-    let pz_parse: picket_core::feeds::types::ParseSummary =
-        serde_json::from_str(pz_third.1.as_deref().unwrap_or("{}")).unwrap();
+    let pz_raw_parse = pz_third
+        .1
+        .as_deref()
+        .expect("comment-only third pz run must record parse_json");
+    let pz_parse: picket_core::feeds::types::ParseSummary = serde_json::from_str(pz_raw_parse).unwrap();
+    assert!(
+        pz_parse.lines >= 1,
+        "comment-only third pz run must record its comment line: {pz_parse:?}"
+    );
     assert_eq!(
         pz_parse.rule_lines, 0,
         "comment-only third pz run must parse zero rule lines: {pz_parse:?}"

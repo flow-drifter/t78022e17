@@ -853,6 +853,15 @@ async fn schedule_view(
 }
 
 fn file_read_error(info: &manual::FileInfo, e: &crate::blobs::OpenTextError) -> ApiError {
+    if matches!(e, crate::blobs::OpenTextError::SnapshotIo(_)) {
+        // Staging snapshot creation/write errors do not indicate a damaged stored file: return a
+        // retryable service error without `file_unreadable` recovery metadata.
+        return ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "read_unavailable",
+            "cannot buffer the verified feed file right now; try again later",
+        );
+    }
     let message = match e {
         crate::blobs::OpenTextError::Digest(_) => {
             "the stored file failed its integrity check; replace it to recover"
@@ -860,7 +869,7 @@ fn file_read_error(info: &manual::FileInfo, e: &crate::blobs::OpenTextError) -> 
         crate::blobs::OpenTextError::Missing(_) | crate::blobs::OpenTextError::Corrupt(_) => {
             "the stored file is missing or damaged; replace it to recover"
         }
-        crate::blobs::OpenTextError::Io(_) => {
+        crate::blobs::OpenTextError::Io(_) | crate::blobs::OpenTextError::SnapshotIo(_) => {
             "the stored file could not be read; try again or replace it to recover"
         }
     };
@@ -941,7 +950,7 @@ async fn get_file(State(s): State<SharedState>, ApiPath(id): ApiPath<String>) ->
         fallback_cap.max(plain_len)
     };
     let snapshot_limit = cap.saturating_mul(manual::SPOOL_TOTAL_SPOOLS).max(max);
-    let mut snapshot_budget = FileSnapshotBudget::reserve(s.feeds.file_read_snapshots(), max, snapshot_limit)
+    let snapshot_budget = FileSnapshotBudget::reserve(s.feeds.file_read_snapshots(), max, snapshot_limit)
         .ok_or_else(|| {
             ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -950,14 +959,24 @@ async fn get_file(State(s): State<SharedState>, ApiPath(id): ApiPath<String>) ->
             )
         })?;
     let (data_dir, blob) = (s.data_dir.clone(), info.blake3.clone());
-    let crate::blobs::VerifiedText {
-        reader: verified,
-        size: verified_size,
-    } = match tokio::task::spawn_blocking(move || crate::blobs::open_verified_text(&data_dir, &blob, max))
-        .await
-        .map_err(|e| anyhow::anyhow!("reading manual feed file stopped: {e}"))?
+    // Move `snapshot_budget` into the blocking verification worker so request cancellation during
+    // verification cannot release budget bytes before the worker's snapshot closes.
+    let (
+        crate::blobs::VerifiedText {
+            reader: verified,
+            size: verified_size,
+        },
+        snapshot_budget,
+    ) = match tokio::task::spawn_blocking(move || {
+        let mut snapshot_budget = snapshot_budget;
+        let opened = crate::blobs::open_verified_text(&data_dir, &blob, max)?;
+        snapshot_budget.shrink(opened.size);
+        Ok::<_, crate::blobs::OpenTextError>((opened, snapshot_budget))
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("reading manual feed file stopped: {e}"))?
     {
-        Ok(f) => f,
+        Ok(v) => v,
         Err(e) => {
             tracing::error!(
                 feed = %id,
@@ -968,7 +987,6 @@ async fn get_file(State(s): State<SharedState>, ApiPath(id): ApiPath<String>) ->
             return Err(file_read_error(&info, &e));
         }
     };
-    snapshot_budget.shrink(verified_size);
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
     let prefix = format!(
         "{{\"version\":{},\"saved_at\":{},\"size\":{},\"content\":\"",

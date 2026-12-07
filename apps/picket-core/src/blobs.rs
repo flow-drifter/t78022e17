@@ -317,6 +317,8 @@ pub(crate) enum RepState {
     Missing,
     Valid(FileIdentity),
     Corrupt(FileIdentity),
+    /// Exceeded a heuristic verification cap before EOF (inconclusive: neither verified nor proven corrupt).
+    OverLimit(FileIdentity),
 }
 
 /// Independently inspected state of both `<b3>.gz` and `<b3>` on disk, carrying file identities
@@ -363,7 +365,9 @@ pub(crate) enum AdoptError {
 enum VerifyError {
     Digest(std::io::Error),
     Corrupt(std::io::Error),
+    TooLarge(std::io::Error),
     Io(std::io::Error),
+    SinkIo(std::io::Error),
 }
 
 /// Wraps the raw underlying reader to distinguish genuine OS/filesystem I/O errors from gzip
@@ -457,17 +461,17 @@ fn verify_text_reader_into<R: std::io::Read, W: std::io::Write>(
         match reader.read(&mut buf) {
             Ok(0) => {
                 if let Some(w) = sink.as_deref_mut() {
-                    w.flush().map_err(VerifyError::Io)?;
+                    w.flush().map_err(VerifyError::SinkIo)?;
                 }
                 return Ok(total);
             }
             Ok(n) => {
                 total = total.saturating_add(n as u64);
                 if max_decoded.is_some_and(|limit| total > limit) {
-                    return Err(VerifyError::Corrupt(digest_err(b3)));
+                    return Err(VerifyError::TooLarge(digest_err(b3)));
                 }
                 if let Some(w) = sink.as_deref_mut() {
-                    w.write_all(&buf[..n]).map_err(VerifyError::Io)?;
+                    w.write_all(&buf[..n]).map_err(VerifyError::SinkIo)?;
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -495,7 +499,7 @@ fn classify_verify_err(
         return VerifyError::Io(e);
     }
     if raw_exceeded {
-        return VerifyError::Corrupt(digest_err(b3));
+        return VerifyError::TooLarge(digest_err(b3));
     }
     if e.get_ref()
         .is_some_and(<dyn std::error::Error + Send + Sync>::is::<DigestMismatch>)
@@ -538,7 +542,7 @@ fn verify_text_file_into<W: std::io::Write>(
     if let Some(limit) = max_decoded {
         let raw_cap = if gzip { raw_gzip_cap(limit) } else { limit };
         if meta.len() > raw_cap {
-            return Err(VerifyError::Corrupt(digest_err(b3)));
+            return Err(VerifyError::TooLarge(digest_err(b3)));
         }
     }
     verify_text_reader_into(file, gzip, b3, max_decoded, sink)
@@ -572,6 +576,7 @@ fn inspect_one_rep(
     gzip: bool,
     b3: &str,
     max_decoded: Option<u64>,
+    exact_limit: bool,
 ) -> Result<(RepState, Option<u64>)> {
     for _ in 0..3 {
         let mut f = match open_regular_file(path) {
@@ -591,7 +596,16 @@ fn inspect_one_rep(
                 let id_after = FileIdentity::from_metadata(&f.metadata()?);
                 return Ok((RepState::Corrupt(id_after), None));
             }
-            Err(VerifyError::Io(e)) => return Err(e.into()),
+            Err(VerifyError::TooLarge(_)) => {
+                let id_after = FileIdentity::from_metadata(&f.metadata()?);
+                let state = if exact_limit {
+                    RepState::Corrupt(id_after)
+                } else {
+                    RepState::OverLimit(id_after)
+                };
+                return Ok((state, None));
+            }
+            Err(VerifyError::Io(e) | VerifyError::SinkIo(e)) => return Err(e.into()),
         }
     }
     bail!(
@@ -601,10 +615,11 @@ fn inspect_one_rep(
 }
 
 /// Independently inspects both `<b3>.gz` and `<b3>` on disk, bounding both raw and decoded work
-/// and propagating actual filesystem I/O errors distinctly from invalid gzip or digest mismatch.
+/// and propagating actual filesystem I/O errors distinctly from invalid gzip, digest mismatch, or
+/// heuristic size-limit cutoffs.
 pub(crate) fn inspect_text_plan(data_dir: &Path, b3: &str, max_decoded: Option<u64>) -> Result<TextPlan> {
-    let (gz, gz_size) = inspect_one_rep(&gz_path(data_dir, b3)?, true, b3, max_decoded)?;
-    let (plain, plain_size) = inspect_one_rep(&path(data_dir, b3)?, false, b3, max_decoded)?;
+    let (gz, gz_size) = inspect_one_rep(&gz_path(data_dir, b3)?, true, b3, max_decoded, false)?;
+    let (plain, plain_size) = inspect_one_rep(&path(data_dir, b3)?, false, b3, max_decoded, false)?;
     Ok(TextPlan {
         gz,
         plain,
@@ -612,17 +627,79 @@ pub(crate) fn inspect_text_plan(data_dir: &Path, b3: &str, max_decoded: Option<u
     })
 }
 
-/// Prepares `file` off the SQLite writer thread: inspects both `<b3>.gz` and `<b3>` and
-/// pre-compresses `file` only when the gzip representation must be written or repaired.
+/// Prepares `file` off the SQLite writer thread: inspects both `<b3>.gz` and `<b3>` (using the
+/// known exact decoded size of `file`) and pre-compresses `file` only when the gzip representation
+/// must be written or repaired.
 pub(crate) fn prepare_staged_text(
     data_dir: &Path,
     file: &mut picket_download::StagedFile,
 ) -> Result<TextPlan> {
-    let plan = inspect_text_plan(data_dir, file.blake3(), Some(file.size()))?;
+    let b3 = file.blake3();
+    let exact = Some(file.size());
+    let (gz, gz_size) = inspect_one_rep(&gz_path(data_dir, b3)?, true, b3, exact, true)?;
+    let (plain, plain_size) = inspect_one_rep(&path(data_dir, b3)?, false, b3, exact, true)?;
+    let plan = TextPlan {
+        gz,
+        plain,
+        verified_size: gz_size.or(plain_size),
+    };
     if plan.needs_gz() {
         file.compress()?;
     }
     Ok(plan)
+}
+
+/// True when neither `<b3>.gz` nor `<b3>` changed file identity since `plan` was inspected.
+pub(crate) fn text_plan_unchanged(data_dir: &Path, b3: &str, plan: &TextPlan) -> Result<bool> {
+    Ok(identity_matches(&gz_path(data_dir, b3)?, plan.gz)?
+        && identity_matches(&path(data_dir, b3)?, plan.plain)?)
+}
+
+/// Stages a fresh [`picket_download::StagedFile`] from whichever representation in `plan`
+/// verified intact on disk, verifying its BLAKE3 digest while copying so a partial repair can
+/// complete the missing or corrupt counterpart off the SQLite writer thread.
+pub(crate) fn stage_verified_from_surviving(
+    data_dir: &Path,
+    staging: &Path,
+    feed: &str,
+    b3: &str,
+    plan: &TextPlan,
+    max_decoded: u64,
+) -> Result<Option<picket_download::StagedFile>> {
+    let (rep_path, gzip) = if matches!(plan.gz, RepState::Valid(_)) {
+        (gz_path(data_dir, b3)?, true)
+    } else if matches!(plan.plain, RepState::Valid(_)) {
+        (path(data_dir, b3)?, false)
+    } else {
+        return Ok(None);
+    };
+    let mut src = match open_regular_file(&rep_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    struct StagedSink(picket_download::ctx::SyncStageWriter);
+    impl std::io::Write for StagedSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.write(buf).map_err(std::io::Error::other)?;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut sink = StagedSink(picket_download::ctx::stage_sync_in(staging, feed, max_decoded)?);
+    match verify_text_file_into(&mut src, gzip, b3, Some(max_decoded), Some(&mut sink)) {
+        Ok(_) => {
+            let staged = sink.0.finish()?;
+            if staged.blake3() != b3 {
+                return Ok(None);
+            }
+            Ok(Some(staged))
+        }
+        Err(VerifyError::Digest(_) | VerifyError::Corrupt(_) | VerifyError::TooLarge(_)) => Ok(None),
+        Err(VerifyError::Io(e) | VerifyError::SinkIo(e)) => Err(e.into()),
+    }
 }
 
 fn stat_identity(p: &Path) -> Result<Option<FileIdentity>> {
@@ -641,7 +718,7 @@ fn stat_identity(p: &Path) -> Result<Option<FileIdentity>> {
 fn identity_matches(p: &Path, expected: RepState) -> Result<bool> {
     match (stat_identity(p)?, expected) {
         (None, RepState::Missing) => Ok(true),
-        (Some(cur), RepState::Valid(id) | RepState::Corrupt(id)) => Ok(cur == id),
+        (Some(cur), RepState::Valid(id) | RepState::Corrupt(id) | RepState::OverLimit(id)) => Ok(cur == id),
         _ => Ok(false),
     }
 }
@@ -653,19 +730,22 @@ pub struct VerifiedText {
 }
 
 /// Error returned by [`open_verified_text`], distinguishing missing files, digest mismatches,
-/// corrupt streams/bounds, and genuine filesystem I/O failures.
+/// corrupt streams/bounds, source I/O failures, and local staging snapshot I/O failures.
 #[derive(Debug)]
 pub enum OpenTextError {
     Missing(std::io::Error),
     Digest(std::io::Error),
     Corrupt(std::io::Error),
     Io(std::io::Error),
+    SnapshotIo(std::io::Error),
 }
 
 impl std::fmt::Display for OpenTextError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Missing(e) | Self::Digest(e) | Self::Corrupt(e) | Self::Io(e) => e.fmt(f),
+            Self::Missing(e) | Self::Digest(e) | Self::Corrupt(e) | Self::Io(e) | Self::SnapshotIo(e) => {
+                e.fmt(f)
+            }
         }
     }
 }
@@ -673,9 +753,20 @@ impl std::fmt::Display for OpenTextError {
 impl std::error::Error for OpenTextError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Missing(e) | Self::Digest(e) | Self::Corrupt(e) | Self::Io(e) => Some(e),
+            Self::Missing(e) | Self::Digest(e) | Self::Corrupt(e) | Self::Io(e) | Self::SnapshotIo(e) => {
+                Some(e)
+            }
         }
     }
+}
+
+/// Outcome of verifying a retained blob on disk within a heuristic byte limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VerifyTextOutcome {
+    Verified,
+    Unreadable,
+    /// Hit the verification size limit before EOF; inconclusive without proving corruption.
+    TooLarge,
 }
 
 fn open_blob_for_verify(
@@ -706,11 +797,12 @@ fn create_unlinked_snapshot(staging: &Path) -> std::io::Result<std::fs::File> {
         .create_new(true)
         .mode(0o600)
         .open(&tmp)?;
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "best-effort immediate unlink of private snapshot"
-    )]
-    let _ = std::fs::remove_file(&tmp);
+    // Propagate unlink failures before writing decoded bytes so failed unlinks never leave full
+    // decoded copies behind in `staging/`.
+    if let Err(e) = std::fs::remove_file(&tmp) {
+        drop(file);
+        return Err(e);
+    }
     Ok(file)
 }
 
@@ -726,41 +818,54 @@ pub fn open_verified_text(
     use std::io::{Seek, SeekFrom};
     let (mut file, gzip) = open_blob_for_verify(data_dir, b3)?;
     let staging = data_dir.join("staging");
-    crate::util::ensure_dir(&staging).map_err(|e| OpenTextError::Io(std::io::Error::other(e)))?;
-    let mut snapshot = create_unlinked_snapshot(&staging).map_err(OpenTextError::Io)?;
+    crate::util::ensure_dir(&staging).map_err(|e| OpenTextError::SnapshotIo(std::io::Error::other(e)))?;
+    let mut snapshot = create_unlinked_snapshot(&staging).map_err(OpenTextError::SnapshotIo)?;
     let size = {
         let mut writer = std::io::BufWriter::with_capacity(64 * 1024, &mut snapshot);
         verify_text_file_into(&mut file, gzip, b3, Some(max_decoded), Some(&mut writer)).map_err(
             |e| match e {
                 VerifyError::Digest(e) => OpenTextError::Digest(e),
-                VerifyError::Corrupt(e) => OpenTextError::Corrupt(e),
+                VerifyError::Corrupt(e) | VerifyError::TooLarge(e) => OpenTextError::Corrupt(e),
                 VerifyError::Io(e) => OpenTextError::Io(e),
+                VerifyError::SinkIo(e) => OpenTextError::SnapshotIo(e),
             },
         )?
     };
-    snapshot.seek(SeekFrom::Start(0)).map_err(OpenTextError::Io)?;
+    snapshot
+        .seek(SeekFrom::Start(0))
+        .map_err(OpenTextError::SnapshotIo)?;
     Ok(VerifiedText {
         reader: Text::new(TextKind::Plain(snapshot), b3),
         size,
     })
 }
 
+/// Classifies `b3` on disk within `max_decoded` into verified, confirmed unreadable, or
+/// inconclusive over-limit; propagates underlying filesystem I/O errors without creating a snapshot.
+pub(crate) fn verify_text_outcome(data_dir: &Path, b3: &str, max_decoded: u64) -> Result<VerifyTextOutcome> {
+    let (mut file, gzip) = match open_blob_for_verify(data_dir, b3) {
+        Ok(v) => v,
+        Err(OpenTextError::Missing(_) | OpenTextError::Corrupt(_) | OpenTextError::Digest(_)) => {
+            return Ok(VerifyTextOutcome::Unreadable);
+        }
+        Err(OpenTextError::Io(e) | OpenTextError::SnapshotIo(e)) => return Err(e.into()),
+    };
+    match verify_text_file(&mut file, gzip, b3, Some(max_decoded)) {
+        Ok(_) => Ok(VerifyTextOutcome::Verified),
+        Err(VerifyError::Digest(_) | VerifyError::Corrupt(_)) => Ok(VerifyTextOutcome::Unreadable),
+        Err(VerifyError::TooLarge(_)) => Ok(VerifyTextOutcome::TooLarge),
+        Err(VerifyError::Io(e) | VerifyError::SinkIo(e)) => Err(e.into()),
+    }
+}
+
 /// True when `b3` has a present, readable, BLAKE3-verified text blob on disk within
 /// `max_decoded`. Returns `Ok(false)` when missing, corrupt, digest-mismatched, or oversized;
 /// propagates underlying non-corruption I/O errors without creating a snapshot file.
 pub(crate) fn is_verified_text(data_dir: &Path, b3: &str, max_decoded: u64) -> Result<bool> {
-    let (mut file, gzip) = match open_blob_for_verify(data_dir, b3) {
-        Ok(v) => v,
-        Err(OpenTextError::Missing(_) | OpenTextError::Corrupt(_) | OpenTextError::Digest(_)) => {
-            return Ok(false);
-        }
-        Err(OpenTextError::Io(e)) => return Err(e.into()),
-    };
-    match verify_text_file(&mut file, gzip, b3, Some(max_decoded)) {
-        Ok(_) => Ok(true),
-        Err(VerifyError::Digest(_) | VerifyError::Corrupt(_)) => Ok(false),
-        Err(VerifyError::Io(e)) => Err(e.into()),
-    }
+    Ok(matches!(
+        verify_text_outcome(data_dir, b3, max_decoded)?,
+        VerifyTextOutcome::Verified
+    ))
 }
 
 /// Removes both forms of blob `b3` (its row is gone).

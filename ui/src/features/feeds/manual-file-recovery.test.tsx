@@ -1468,35 +1468,70 @@ describe("manual file recovery on GET /file failure", () => {
       const retryGate = deferred();
       let holdPut = true;
       let holdNextGet = false;
-      const { state } = setupRecoveryMock({
-        damaged: true,
-        content: "||old-a.example^\n",
-        withPut: true,
-        beforeFile: async (c) => {
-          if (!holdNextGet) return;
-          holdNextGet = false;
-          await new Promise<void>((resolve, reject) => {
-            if (c.signal?.aborted) {
-              reject(new DOMException("Aborted", "AbortError"));
-              return;
+      let retryAborted = false;
+      const core = manualCore("manual-block");
+      let damaged = true;
+      const staleSnapshot = { version: core.st.version, saved_at: core.st.savedAt, content: core.st.content };
+      mockApi([
+        {
+          method: "GET",
+          path: FILE_PATH,
+          refuses: true,
+          body: async (c: Call) => {
+            if (holdNextGet) {
+              holdNextGet = false;
+              const capturedA = { ...staleSnapshot };
+              await new Promise<void>((resolve, reject) => {
+                if (c.signal?.aborted) {
+                  retryAborted = true;
+                  reject(new DOMException("Aborted", "AbortError"));
+                  return;
+                }
+                c.signal?.addEventListener("abort", () => {
+                  retryAborted = true;
+                  reject(new DOMException("Aborted", "AbortError"));
+                });
+                void retryGate.promise.then(resolve);
+              });
+              return { version: capturedA.version, saved_at: capturedA.saved_at, size: capturedA.content.length, content: capturedA.content };
             }
-            c.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
-            void retryGate.promise.then(resolve);
-          });
+            if (damaged) {
+              return reply(500, {
+                error: {
+                  code: "file_unreadable",
+                  message: "the stored file failed its integrity check; replace it to recover",
+                  details: { version: core.st.version, saved_at: core.st.savedAt, size: core.st.content.length },
+                },
+              });
+            }
+            return { version: core.st.version, saved_at: core.st.savedAt, size: core.st.content.length, content: core.st.content };
+          },
         },
-        beforePut: async () => {
-          if (holdPut) await putGate.promise;
+        {
+          method: "PUT",
+          path: FILE_PATH,
+          refuses: true,
+          body: async (c: Call) => {
+            if (holdPut) await putGate.promise;
+            const body = typeof c.body === "string" ? c.body : "";
+            const changed = body !== core.st.content;
+            if (changed) core.save(body);
+            damaged = false;
+            return { version: core.st.version, saved_at: core.st.savedAt, changed };
+          },
         },
-      });
+        ...core.routes.filter((r) => r.path !== FILE_PATH),
+      ]);
       const { unmount, queryClient } = renderApp("/feeds/manual-block");
       expect(await screen.findByTestId("file-recovery-alert", undefined, T)).toBeInTheDocument();
       await setEditorText("||new-b.example^\n");
-      state.damaged = false;
+      damaged = false;
       holdNextGet = true;
       await user.click(screen.getByRole("button", { name: /Retry reading/ }));
       await user.click(screen.getByRole("button", { name: "Replace file" }));
       holdPut = false;
       await act(async () => putGate.resolve());
+      await waitFor(() => expect(retryAborted).toBe(true), T);
       await act(async () => retryGate.resolve());
       await waitFor(() => expect(queryClient.getQueryData<FeedFile>(qk.manualFile("manual-block"))?.content).toBe("||new-b.example^\n"), T);
       unmount();
@@ -1536,8 +1571,10 @@ describe("manual file recovery on GET /file failure", () => {
     // 5. [38] & [39] Reject base first bound after instance replacement and do not enable fresh
     //    retry from a delayed pre-replacement 409.
     {
+      const fileGate = deferred();
       const statusGate = deferred();
       const postGate = deferred();
+      let holdFile = true;
       let holdStatus = true;
       let holdPost = false;
       let statusReads = 0;
@@ -1547,7 +1584,10 @@ describe("manual file recovery on GET /file failure", () => {
         {
           method: "GET",
           path: FILE_PATH,
-          body: () => ({ version: core.st.version, saved_at: core.st.savedAt, size: core.st.content.length, content: core.st.content }),
+          body: async () => {
+            if (holdFile) await fileGate.promise;
+            return { version: core.st.version, saved_at: core.st.savedAt, size: core.st.content.length, content: core.st.content };
+          },
         },
         {
           method: "GET",
@@ -1578,14 +1618,19 @@ describe("manual file recovery on GET /file failure", () => {
         ...core.routes.filter((r) => r.path !== FILE_PATH && r.path !== STATUS_PATH && r.path !== IMPORT_PATH),
       ]);
 
-      // [38] Start import before File editor loads; instance replacement lands while /status is pending.
-      const app1 = renderApp("/feeds/manual-block?tab=settings");
+      // [38] Start import on the File tab before GET /file loads (boundBase is still null).
+      //      Instance replacement lands while /status is pending, and the File editor then mounts
+      //      and publishes replacement base B onto the line before /status resolves -> must reject.
+      const app1 = renderApp("/feeds/manual-block");
       await screen.findByRole("button", { name: /Import…/ }, T);
       const dialog1 = await openImportWithFile(user, "||post-replace.example^\n", "r.txt");
       await user.click(within(dialog1).getByRole("button", { name: "Import" }));
       await waitFor(() => expect(statusReads).toBe(1), T);
       core.replace("||backup-b.example^\n", "2026-11-19T08:00:00.000000Z");
       act(() => resync(app1.queryClient, true));
+      holdFile = false;
+      await act(async () => fileGate.resolve());
+      await waitFor(() => expect(screen.getByTestId("code-editor").textContent).toContain("backup-b.example"), T);
       await act(async () => statusGate.resolve());
       expect(await within(dialog1).findByText(/An instance recovery replaced the file while preparing/, undefined, T)).toBeInTheDocument();
       expect(sent).toHaveLength(0);

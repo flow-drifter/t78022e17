@@ -710,6 +710,43 @@ fn copy_reader(mut r: impl Read, out: &mut SyncStageWriter, max: u64) -> Result<
 
 /// Stages the current file's verified text for merge, bounding both compressed input bytes and
 /// decoded output bytes (so damaged multi-member gzip files cannot spin while holding the save lock).
+/// Stages the current MISP warninglist file for a merge using limits derived from the on-disk
+/// bytes read rather than `blobs.size` metadata, so registry-less MISP files saved under a larger
+/// cap can still compact down under a lowered download cap while keeping full digest verification
+/// and bounded zip-bomb expansion (`merge_misp` still bounds scratch work and output at `max`).
+fn stage_current_misp_for_merge(
+    data_dir: &std::path::Path,
+    b3: &str,
+    staging: &std::path::Path,
+    feed: &str,
+    max: u64,
+) -> Result<crate::modules::download::StagedFile, SaveError> {
+    let gz = crate::blobs::gz_path(data_dir, b3)?;
+    let (raw_cap, decoded_cap) = match std::fs::metadata(&gz) {
+        Ok(m) if m.is_file() => {
+            let raw_len = m.len();
+            let decoded = raw_len
+                .saturating_mul(256)
+                .max(max)
+                .max(super::HISTORICAL_REPLAY_FALLBACK_BYTES);
+            (raw_len.max(crate::blobs::raw_gzip_cap(max)), decoded)
+        }
+        _ => {
+            let plain = crate::blobs::path(data_dir, b3)?;
+            let plain_len = std::fs::metadata(&plain)
+                .ok()
+                .filter(std::fs::Metadata::is_file)
+                .map_or(max, |m| m.len());
+            let decoded = plain_len.max(max);
+            (crate::blobs::raw_gzip_cap(decoded), decoded)
+        }
+    };
+    let text = crate::blobs::open_bounded_text(data_dir, b3, raw_cap).map_err(anyhow::Error::from)?;
+    let mut out = stage_sync_in(staging, feed, decoded_cap).map_err(anyhow::Error::from)?;
+    copy_reader(text, &mut out, decoded_cap)?;
+    Ok(out.finish().map_err(anyhow::Error::from)?)
+}
+
 fn stage_current_for_merge(
     data_dir: &std::path::Path,
     b3: &str,
@@ -1448,24 +1485,24 @@ pub async fn import(
             let file = if replace {
                 made.file
             } else {
-                let cur = current.as_ref().map(|c| (c.blake3.clone(), c.size));
+                let cur = current.as_ref().map(|c| c.blake3.clone());
                 let (st3, f3) = (staging.clone(), feed.clone());
                 let data_dir = state.data_dir.clone();
                 let imported = made.file;
                 tokio::task::spawn_blocking(move || {
                     // The current file's text, as a file the merge reads (more than once for a
-                    // warninglist). For MISP merges (which compact duplicates/whitespace), allow
-                    // staging a previously saved file larger than a lowered download cap while
-                    // still capping `merge_misp` scratch work and merged output at `max`.
+                    // warninglist). For MISP merges (which compact duplicates/whitespace), derive
+                    // the staging bound from on-disk bytes rather than `blobs.size` metadata so
+                    // registry-less historical files remain mergeable after `max_download_mib` is
+                    // lowered while still capping `merge_misp` scratch work and output at `max`.
                     let cur = cur
                         .as_ref()
-                        .map(|(b3, cur_size)| {
-                            let input_cap = if def.format == FeedFormat::MispWarninglist {
-                                (*cur_size).max(max)
+                        .map(|b3| {
+                            if def.format == FeedFormat::MispWarninglist {
+                                stage_current_misp_for_merge(&data_dir, b3, &st3, &f3, max)
                             } else {
-                                max
-                            };
-                            stage_current_for_merge(&data_dir, b3, &st3, &f3, input_cap)
+                                stage_current_for_merge(&data_dir, b3, &st3, &f3, max)
+                            }
                         })
                         .transpose()?;
                     let r = merge_files(

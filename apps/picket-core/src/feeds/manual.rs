@@ -1144,28 +1144,92 @@ async fn finish_identical_manual_save(
     Ok(result)
 }
 
-async fn is_file_readable(state: &SharedState, info: Option<&FileInfo>) -> Result<bool, SaveError> {
-    let Some(info) = info else {
-        return Ok(false);
+enum PresetReadability {
+    Readable(crate::blobs::TextPlan, u64),
+    Unreadable(Option<(String, crate::blobs::TextPlan)>),
+    InconclusiveTooLarge,
+}
+
+async fn preset_verification_cap(state: &SharedState, info: &FileInfo) -> u64 {
+    let cap = caps(state).0;
+    if info.blob_registered {
+        return cap.max(info.size);
+    }
+    let plain_len = match crate::blobs::path(&state.data_dir, &info.blake3) {
+        Ok(p) => tokio::fs::metadata(p)
+            .await
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .map_or(0, |m| m.len()),
+        Err(_) => 0,
     };
+    cap.max(super::HISTORICAL_REPLAY_FALLBACK_BYTES).max(plain_len)
+}
+
+async fn inspect_preset_readability(
+    state: &SharedState,
+    info: Option<&FileInfo>,
+) -> Result<PresetReadability, SaveError> {
+    let Some(info) = info else {
+        return Ok(PresetReadability::Unreadable(None));
+    };
+    let max = preset_verification_cap(state, info).await;
     let data_dir = state.data_dir.clone();
     let blob = info.blake3.clone();
-    let cap = caps(state).0;
-    let max = if info.blob_registered {
-        cap.max(info.size)
-    } else {
-        cap.max(super::HISTORICAL_REPLAY_FALLBACK_BYTES)
-    };
-    tokio::task::spawn_blocking(move || crate::blobs::is_verified_text(&data_dir, &blob, max))
-        .await
-        .map_err(|e| SaveError::Other(anyhow::anyhow!("checking preset feed file stopped: {e}")))?
-        .map_err(SaveError::Other)
+    let (outcome, plan) = tokio::task::spawn_blocking(move || {
+        let outcome = crate::blobs::verify_text_outcome(&data_dir, &blob, max)?;
+        let plan = crate::blobs::inspect_text_plan(&data_dir, &blob, Some(max))?;
+        Ok::<_, anyhow::Error>((outcome, plan))
+    })
+    .await
+    .map_err(|e| SaveError::Other(anyhow::anyhow!("checking preset feed file stopped: {e}")))?
+    .map_err(SaveError::Other)?;
+    match outcome {
+        crate::blobs::VerifyTextOutcome::Verified => Ok(PresetReadability::Readable(plan, max)),
+        crate::blobs::VerifyTextOutcome::TooLarge => Ok(PresetReadability::InconclusiveTooLarge),
+        crate::blobs::VerifyTextOutcome::Unreadable => {
+            if matches!(plan.gz, crate::blobs::RepState::OverLimit(_))
+                || matches!(plan.plain, crate::blobs::RepState::OverLimit(_))
+            {
+                Ok(PresetReadability::InconclusiveTooLarge)
+            } else {
+                Ok(PresetReadability::Unreadable(Some((info.blake3.clone(), plan))))
+            }
+        }
+    }
+}
+
+async fn finish_pending_preset_repair(
+    state: &SharedState,
+    feed: &str,
+    info: &FileInfo,
+    base: &Base,
+    plan: crate::blobs::TextPlan,
+    max: u64,
+) -> Result<(), SaveError> {
+    let dir = state.data_dir.clone();
+    let staging = state.data_dir.join("staging");
+    let f = feed.to_string();
+    let b3 = info.blake3.clone();
+    let staged = tokio::task::spawn_blocking(move || {
+        crate::util::ensure_dir(&staging)?;
+        crate::blobs::stage_verified_from_surviving(&dir, &staging, &f, &b3, &plan, max)
+    })
+    .await
+    .map_err(|e| SaveError::Other(anyhow::anyhow!("staging pending preset repair stopped: {e}")))?
+    .map_err(SaveError::Other)?;
+    if let Some(file) = staged {
+        let _ = finish_identical_manual_save(state, feed, file, info, base).await?;
+    }
+    Ok(())
 }
 
 /// Restores a manual preset's bundled file if the feed currently has no verified readable file
-/// on disk. Checks readability and publishes under the feed's save lock so a concurrent identical
-/// repair cannot be overwritten by bundled text, and propagates conflicts unless a fresh check
-/// confirms a readable file now exists.
+/// on disk. Checks readability and publishes under the feed's save lock, refuses to overwrite
+/// files whose verification hit a size limit (inconclusive), finishes pending local repairs on
+/// readable files before skipping, rechecks the observed unreadable blob identity at publication
+/// so a concurrent repair on another feed cannot be clobbered, and propagates conflicts unless a
+/// fresh check confirms a readable file now exists.
 pub(super) async fn restore_preset_if_unreadable(
     state: &SharedState,
     feed: &str,
@@ -1175,46 +1239,94 @@ pub(super) async fn restore_preset_if_unreadable(
     let accepted = accept(state, feed, Operation::Save).await?;
     let lock = state.feeds.save_lock(feed);
     let _g = lock.lock().await;
-    let (current, base) = observe(state, feed, accepted.source_gen, Needs::File).await?;
-    if is_file_readable(state, current.as_ref()).await? {
-        return Ok(false);
-    }
-    let (max, _) = caps(state);
-    let staging = state.data_dir.join("staging");
-    let f = feed.to_string();
-    let bytes = text.as_bytes().to_vec();
-    let file = tokio::task::spawn_blocking(move || {
-        stage_text(Box::new(std::io::Cursor::new(bytes)), &staging, &f, max)
-    })
-    .await
-    .map_err(|e| anyhow::anyhow!("staging preset feed file stopped: {e}"))??;
-    match store_and_check(state, feed, file, current, base, actor).await {
-        Ok(_) => Ok(true),
-        Err(e @ SaveError::Conflict { .. }) => {
-            let fresh = file_info(state, feed).await?;
-            if is_file_readable(state, fresh.as_ref()).await? {
-                Ok(false)
-            } else {
-                Err(e)
+    for _ in 0..crate::blobs::MAX_ADOPT_RETRIES {
+        let (current, base) = observe(state, feed, accepted.source_gen, Needs::File).await?;
+        let before_blob_plan = match inspect_preset_readability(state, current.as_ref()).await? {
+            PresetReadability::Readable(plan, max) => {
+                if let Some(info) = current.as_ref()
+                    && state.feeds.repair_tracker().has_pending_for_gen_digest(
+                        feed,
+                        accepted.source_gen,
+                        &info.blake3,
+                    )
+                {
+                    finish_pending_preset_repair(state, feed, info, &base, plan, max).await?;
+                }
+                return Ok(false);
             }
+            PresetReadability::InconclusiveTooLarge => {
+                return Err(SaveError::Conflict {
+                    current:
+                        "existing file exceeds verification size limit; replace it explicitly to overwrite"
+                            .into(),
+                });
+            }
+            PresetReadability::Unreadable(plan) => plan,
+        };
+        let (max, _) = caps(state);
+        let staging = state.data_dir.join("staging");
+        let f = feed.to_string();
+        let bytes = text.as_bytes().to_vec();
+        let file = tokio::task::spawn_blocking(move || {
+            stage_text(Box::new(std::io::Cursor::new(bytes)), &staging, &f, max)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("staging preset feed file stopped: {e}"))??;
+        let result = if let Some(c) = &current
+            && c.blake3 == file.blake3()
+        {
+            finish_identical_manual_save(state, feed, file, c, &base)
+                .await
+                .map(Some)
+        } else {
+            save_new_manual_file_guarded(state, feed, file, &base, actor.clone(), before_blob_plan.as_ref())
+                .await
+        };
+        match result {
+            Ok(Some(_)) => return Ok(true),
+            Ok(None) => continue,
+            Err(e @ SaveError::Conflict { .. }) => {
+                let fresh = file_info(state, feed).await?;
+                return match inspect_preset_readability(state, fresh.as_ref()).await? {
+                    PresetReadability::Readable(_, _) => Ok(false),
+                    PresetReadability::Unreadable(_) | PresetReadability::InconclusiveTooLarge => Err(e),
+                };
+            }
+            Err(e) => return Err(e),
         }
-        Err(e) => Err(e),
     }
+    Err(SaveError::Other(anyhow::anyhow!(
+        "preset feed {feed} blob changed repeatedly during restore"
+    )))
 }
 
 async fn save_new_manual_file(
     state: &SharedState,
     feed: &str,
-    mut file: StagedFile,
+    file: StagedFile,
     base: &Base,
     actor: Actor,
 ) -> Result<SaveResult, SaveError> {
+    save_new_manual_file_guarded(state, feed, file, base, actor, None)
+        .await?
+        .ok_or_else(|| SaveError::Other(anyhow::anyhow!("unexpected guard retry on manual save")))
+}
+
+async fn save_new_manual_file_guarded(
+    state: &SharedState,
+    feed: &str,
+    mut file: StagedFile,
+    base: &Base,
+    actor: Actor,
+    expected_unreadable: Option<&(String, crate::blobs::TextPlan)>,
+) -> Result<Option<SaveResult>, SaveError> {
     let b3 = file.blake3().to_string();
     let size = file.size();
     let version = picket_api::ids::short_id(&b3).to_string();
     enum SaveStep {
         Saved(String),
         Retry(StagedFile),
+        ExistingBlobChanged,
     }
     // Stored and returned as one string, so the run's `updated_at` equals it.
     let mut saved_at = None;
@@ -1231,12 +1343,18 @@ async fn save_new_manual_file(
         let (f, v, b3_w) = (feed.to_string(), version.clone(), b3.clone());
         let b = base.clone();
         let actor_w = actor.clone();
+        let guard = expected_unreadable.cloned();
         let step = state
             .db
             .write(move |c| {
                 let tx = c.transaction()?;
                 if let Err(e) = still_current(&tx, &f, &b)? {
                     return Ok::<_, anyhow::Error>(Err(e));
+                }
+                if let Some((old_b3, old_plan)) = &guard
+                    && !crate::blobs::text_plan_unchanged(&data_dir, old_b3, old_plan)?
+                {
+                    return Ok(Ok(SaveStep::ExistingBlobChanged));
                 }
                 match crate::blobs::adopt_prepared_staged(&data_dir, &mut file, plan) {
                     Ok(()) => {}
@@ -1272,6 +1390,7 @@ async fn save_new_manual_file(
             SaveStep::Retry(returned) => {
                 file = returned;
             }
+            SaveStep::ExistingBlobChanged => return Ok(None),
         }
     }
     let saved_at = saved_at.ok_or_else(|| {
@@ -1282,11 +1401,11 @@ async fn save_new_manual_file(
     })?;
     state.feeds.clear_pending_blob_repair(feed);
     state.feeds.trigger_manual(state, feed);
-    Ok(SaveResult {
+    Ok(Some(SaveResult {
         version,
         saved_at: Some(saved_at),
         changed: true,
-    })
+    }))
 }
 
 /// Stores a new file (unless identical), replaces `manual_files`, and starts its run, unless
@@ -2866,7 +2985,10 @@ mod saved_at_tests {
         }
 
         //     (b) Same window even if `release()` runs BEFORE the watcher runs `rebuild::request`.
+        //         Pause the background damage watcher across `mark_damaged` and `release` so the
+        //         watcher cannot race before or right after `release` and hide `release`'s wake.
         {
+            let _pause_watcher = crate::feeds::rebuild::pause_watcher_for_test().await;
             let live_dir = testkit::view(&state, "m-race").unwrap().dir;
             assert!(state.feeds.begin_test_rebuild_on_damage(
                 &state,

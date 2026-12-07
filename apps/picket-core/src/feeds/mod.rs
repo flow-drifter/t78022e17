@@ -1789,77 +1789,95 @@ impl Feeds {
         self.want_rebuild_inner(state, feed, None);
     }
 
-    fn want_rebuild_inner(&self, state: &SharedState, feed: &str, explicit_repair: Option<Option<&str>>) {
+    fn want_rebuild_inner(
+        &self,
+        state: &SharedState,
+        feed: &str,
+        explicit_repair: Option<Option<&str>>,
+    ) -> bool {
         let reg = state.entries.registry();
-        let start = self
+        let (start, handled) = self
             .with(|i| {
                 let Some(f) = i.feeds.get_mut(feed) else {
-                    return false;
+                    return (false, false);
                 };
                 if f.def.is_none() || f.purging.is_some() {
-                    return false;
+                    return (false, false);
                 }
                 let current = reg.live_damage_state(feed);
                 if f.rebuilding {
                     if let Some(repaired) = explicit_repair {
                         f.pending_repair_wake.record(repaired);
                         f.pending_rebuild = true;
+                        return (false, true);
                     } else if let Some(cur) = current
                         && f.rebuilding_damage != Some(cur)
                     {
                         f.pending_rebuild = true;
+                        return (false, true);
                     }
-                    return false;
+                    return (false, false);
                 }
                 let Some(current) = current else {
-                    return false;
+                    return (false, false);
                 };
                 if f.busy {
                     if let Some(repaired) = explicit_repair {
                         f.pending_repair_wake.record(repaired);
                     }
                     f.pending_rebuild = true;
-                    return false;
+                    return (false, true);
                 }
                 f.busy = true;
                 f.rebuilding = true;
                 f.rebuilding_damage = Some(current);
-                true
+                (true, true)
             })
-            .unwrap_or(false);
+            .unwrap_or((false, false));
         if start {
             rebuild::submit(state, feed);
         }
+        handled
     }
 
     /// Marks `feed`'s live store for rebuild and wakes the rebuild scheduler ONLY after confirming
     /// inside SQLite that `verified_digest` is still an active omission of `feed`. Returns `true`
-    /// when the live store was marked and a rebuild was queued.
+    /// when the live store was marked and a rebuild was queued; if `verified_digest` was released
+    /// while other omissions remain active, schedules a follow-up scan without marking damage.
     pub(crate) async fn wake_omitted_replay_rebuild(
         &self,
         state: &SharedState,
         feed: &str,
         verified_digest: &str,
     ) -> bool {
+        enum WakeOutcome {
+            Marked,
+            RetryOtherOmissions,
+            Inactive,
+        }
         let f = feed.to_string();
         let b3 = verified_digest.to_string();
         let reg = state.entries.registry().clone();
-        let marked = match state
+        let outcome = match state
             .db
             .write(move |c| {
                 let active = store::active_omitted_replays(c, &f)?;
                 if !active.contains(&b3) {
-                    return Ok::<_, anyhow::Error>(false);
+                    return Ok::<_, anyhow::Error>(if active.is_empty() {
+                        WakeOutcome::Inactive
+                    } else {
+                        WakeOutcome::RetryOtherOmissions
+                    });
                 }
                 if let Some(view) = reg.live(&f) {
                     reg.mark_damaged(view.dir, "replaying restored download");
-                    return Ok(true);
+                    return Ok(WakeOutcome::Marked);
                 }
-                Ok(false)
+                Ok(WakeOutcome::Inactive)
             })
             .await
         {
-            Ok(marked) => marked,
+            Ok(outcome) => outcome,
             Err(e) => {
                 tracing::warn!(
                     feed = %feed,
@@ -1867,19 +1885,26 @@ impl Feeds {
                     "cannot confirm omitted replay marker before waking rebuild; scheduling retry"
                 );
                 self.retry_omitted_replay(feed, state.clock.now() + OMITTED_REPLAY_RETRY);
-                false
+                WakeOutcome::Inactive
             }
         };
-        if marked {
-            self.with(|i| {
-                if let Some(f) = i.feeds.get_mut(feed) {
-                    f.omitted_replay_retry = None;
-                }
-            });
-            self.want_rebuild_inner(state, feed, Some(None));
-            state.entries.registry().notify_damage();
+        match outcome {
+            WakeOutcome::Marked => {
+                self.with(|i| {
+                    if let Some(f) = i.feeds.get_mut(feed) {
+                        f.omitted_replay_retry = None;
+                    }
+                });
+                self.want_rebuild_inner(state, feed, Some(None));
+                state.entries.registry().notify_damage();
+                true
+            }
+            WakeOutcome::RetryOtherOmissions => {
+                self.retry_omitted_replay(feed, state.clock.now() + OMITTED_REPLAY_RETRY);
+                false
+            }
+            WakeOutcome::Inactive => false,
         }
-        marked
     }
 
     /// Schedules a retry of the startup omitted-replay marker enumeration after a DB failure.
@@ -1948,9 +1973,18 @@ impl Feeds {
     ) {
         let reg = state.entries.registry();
         let damaged = reg.live_is_damaged(feed);
-        self.want_rebuild_inner(state, feed, Some(repaired_blob));
+        let handled = self.want_rebuild_inner(state, feed, Some(repaired_blob));
         if damaged {
             reg.notify_damage();
+        } else if !handled && let Some(b3) = repaired_blob {
+            // A rebuild may have just published `b3` as omitted and released the feed before this
+            // repair wake ran: recheck active omissions so `b3` triggers a rebuild only if still
+            // omitted (without spinning if the completed rebuild already replayed it).
+            let mut wake = RepairWake::default();
+            wake.record(Some(b3));
+            let s = state.clone();
+            let f = feed.to_string();
+            tokio::spawn(async move { check_post_release_repair_wake(s, f, wake).await });
         }
         if manual {
             let _ = self.trigger_manual(state, feed);
@@ -3699,7 +3733,10 @@ pub async fn start(state: &SharedState) -> anyhow::Result<()> {
         }
     }
     resume_imports(state).await;
-    resume_omitted_replays(state).await;
+    {
+        let s = state.clone();
+        tokio::spawn(async move { resume_omitted_replays(&s).await });
+    }
     rebuild::spawn_watch(state);
     spawn_loop(state.clone());
     spawn_config_watch(state.clone(), config);
@@ -3774,23 +3811,30 @@ pub(crate) async fn any_omitted_blob_readable(
     let current_cap = u64::from(state.settings().feeds.max_download_mib) * 1024 * 1024;
     let fallback_cap = HISTORICAL_REPLAY_FALLBACK_BYTES.max(current_cap);
     let digests: Vec<String> = omitted.iter().cloned().collect();
-    let targets: Vec<(String, u64)> = state
+    let (targets, first_db_err): (Vec<(String, u64)>, Option<anyhow::Error>) = state
         .db
         .read(move |c| {
+            use rusqlite::OptionalExtension;
+            let mut st = c.prepare_cached("SELECT size FROM blobs WHERE blake3 = ?1")?;
             let mut out = Vec::with_capacity(digests.len());
+            let mut first_err: Option<anyhow::Error> = None;
             for b3 in digests {
-                let cap = match crate::blobs::info(c, &b3)? {
-                    Some((_, size, _)) => size.max(current_cap),
-                    None => fallback_cap,
-                };
-                out.push((b3, cap));
+                match st.query_row([&b3], |r| r.get::<_, u64>(0)).optional() {
+                    Ok(Some(size)) => out.push((b3, size.max(current_cap))),
+                    Ok(None) => out.push((b3, fallback_cap)),
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e.into());
+                        }
+                    }
+                }
             }
-            Ok::<_, anyhow::Error>(out)
+            Ok::<_, anyhow::Error>((out, first_err))
         })
         .await?;
     let data_dir = state.data_dir.clone();
     tokio::task::spawn_blocking(move || {
-        let mut first_err: Option<anyhow::Error> = None;
+        let mut first_err: Option<anyhow::Error> = first_db_err;
         for (b3, cap) in &targets {
             match crate::blobs::is_verified_text(&data_dir, b3, *cap) {
                 Ok(true) => return Ok(Some(b3.clone())),
