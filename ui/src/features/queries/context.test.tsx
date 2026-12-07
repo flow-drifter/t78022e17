@@ -855,7 +855,13 @@ describe("the record's page", () => {
     renderApp(`/queries/${recordId(2)}`);
     const why = await panel("Why this profile");
     const now = (await within(why).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(now).toHaveTextContent(`Depends on the device's MAC, which the record does not hold: ${record.device} matches both by MAC and by source range, and the profile ${record.profile} admits by MAC.`);
+    await waitFor(
+      () =>
+        expect(now).toHaveTextContent(
+          `Depends on the device's MAC, which the record does not hold: ${record.device} matches both by MAC and by source range, and the profile ${record.profile} admits by MAC.`,
+        ),
+      T,
+    );
   });
 
   it("explains unconfigured-MAC ambiguity on the record page when a range-named entry uses a MAC-admitting network", async () => {
@@ -882,7 +888,13 @@ describe("the record's page", () => {
     renderApp(`/queries/${recordId(2)}`);
     const why = await panel("Why this profile");
     const now = (await within(why).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(now).toHaveTextContent(`Depends on the device's MAC, which the record does not hold: the profile ${record.profile} admits a MAC address that is not listed on another client entry.`);
+    await waitFor(
+      () =>
+        expect(now).toHaveTextContent(
+          `Depends on the device's MAC, which the record does not hold: the profile ${record.profile} admits a MAC address that is not listed on another client entry.`,
+        ),
+      T,
+    );
   });
 
   it("preserves hidden-MAC ambiguity on the record page after the previously range-named client disappears", async () => {
@@ -911,7 +923,13 @@ describe("the record's page", () => {
     renderApp(`/queries/${recordId(2)}`);
     const why = await panel("Why this profile");
     const now = (await within(why).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(now).toHaveTextContent("Depends on the device's MAC, which the record does not hold: the profile vip admits a MAC address that is not listed on another client entry.");
+    await waitFor(
+      () =>
+        expect(now).toHaveTextContent(
+          "Depends on the device's MAC, which the record does not hold: the profile vip admits a MAC address that is not listed on another client entry.",
+        ),
+      T,
+    );
   });
 
   it("preserves hidden-MAC uncertainty on the record page when a removed client name could match another configured MAC client with no default", async () => {
@@ -931,8 +949,12 @@ describe("the record's page", () => {
     renderApp(`/queries/${recordId(2)}`);
     const why = await panel("Why this profile");
     const now = (await within(why).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(now).toHaveTextContent(
-      `The record does not include the device's MAC. Its MAC could match another client entry such as other-tablet (profile ${record.profile}).`,
+    await waitFor(
+      () =>
+        expect(now).toHaveTextContent(
+          `The record does not include the device's MAC. Its MAC could match another client entry such as other-tablet (profile ${record.profile}).`,
+        ),
+      T,
     );
     expect(now).not.toHaveTextContent("No profile: the edge refuses queries from this source.");
   });
@@ -1300,9 +1322,14 @@ describe("the record's page", () => {
     const vMacBDirect = renderApp(`/queries/${recordId(2)}`);
     const whyMacBDirect = await panel("Why this profile");
     const nowMacBDirect = (await within(whyMacBDirect).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowMacBDirect).toHaveTextContent(`other-prof, through the client entry ${record.device} (it lists the device's MAC)`);
-    expect(nowMacBDirect).toHaveTextContent(`profile default through client entry local (its source range ${cidr24} holds the address)`);
-    expect(nowMacBDirect).toHaveTextContent(`listed on another client entry such as other-match (profile ${record.profile})`);
+    await waitFor(
+      () => {
+        expect(nowMacBDirect).toHaveTextContent(`other-prof, through the client entry ${record.device} (it lists the device's MAC)`);
+        expect(nowMacBDirect).toHaveTextContent(`profile default through client entry local (its source range ${cidr24} holds the address)`);
+        expect(nowMacBDirect).toHaveTextContent(`listed on another client entry such as other-match (profile ${record.profile})`);
+      },
+      T,
+    );
     expect(whyMacBDirect).not.toHaveTextContent("This differs from the profile applied then.");
     vMacBDirect.unmount();
 
@@ -1324,7 +1351,13 @@ describe("the record's page", () => {
     const vMacBOwnerSup = renderApp(`/queries/${recordId(2)}`);
     const whyMacBOwnerSup = await panel("Why this profile");
     const nowMacBOwnerSup = (await within(whyMacBOwnerSup).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowMacBOwnerSup).toHaveTextContent(`listed on another client entry such as mac-owner, giving profile ${record.profile} through range-supplier`);
+    await waitFor(
+      () =>
+        expect(nowMacBOwnerSup).toHaveTextContent(
+          `listed on another client entry such as mac-owner, giving profile ${record.profile} through range-supplier`,
+        ),
+      T,
+    );
     expect(whyMacBOwnerSup).not.toHaveTextContent("This differs from the profile applied then.");
     vMacBOwnerSup.unmount();
 
@@ -1345,8 +1378,7 @@ describe("the record's page", () => {
     ]);
     const vMacBNoneMatch = renderApp(`/queries/${recordId(2)}`);
     const whyMacBNoneMatch = await panel("Why this profile");
-    await within(whyMacBNoneMatch).findByText("By the client list now", { selector: "dt" }, T);
-    expect(whyMacBNoneMatch).toHaveTextContent("This differs from the profile applied then.");
+    await waitFor(() => expect(whyMacBNoneMatch).toHaveTextContent("This differs from the profile applied then."), T);
     vMacBNoneMatch.unmount();
 
     // 6) Historical /24 owner now has MAC A (`other-prof`), /32 supplies `third-prof`, and MAC B owned elsewhere
@@ -2328,7 +2360,10 @@ describe("the record's page", () => {
     const vBidi = renderApp(`/queries/${recordId(2)}`);
     const whyBidi = await panel("Why this profile");
     const nowBidi = (await within(whyBidi).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(nowBidi.textContent).toContain("If the record matched by source range without room\\u{202e}name's MAC");
+    await waitFor(
+      () => expect(nowBidi.textContent).toContain("If the record matched by source range without room\\u{202e}name's MAC"),
+      T,
+    );
     expect(nowBidi.textContent).not.toContain("\u202e");
     vBidi.unmount();
   });
@@ -2692,5 +2727,43 @@ describe("the record's page", () => {
     expect(nowRangeOvr.textContent).not.toContain("No profile by source range");
     expect(whyRangeOvr.textContent).not.toContain("This differs from the profile applied then.");
     vRangeOvr.unmount();
+
+    // 7) Shadowed-range partial_macs preserves the unread sibling range path when rangeOutcomes is empty.
+    mockApi([
+      {
+        method: "GET",
+        path: "/profiles",
+        body: page([
+          stock,
+          { ...stock, id: "p-only-a", name: "OnlyA", admitted_sources: [{ client: "a-group" }] },
+          { ...stock, id: "p-unread", name: "Unread", admitted_sources: [{ network: "corp-net" }] },
+        ]),
+      },
+      { method: "GET", path: "/settings", body: { ...fixtures["/settings"], settings: { ...fixtures["/settings"].settings, default_profile: null } } },
+      { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
+      {
+        method: "GET",
+        path: "/clients",
+        body: page([
+          { name: record.device, position: 0, macs: [macA, macB], source_ips: [`${record.source_addr}/24`], tags: [], profile: "p-only-a" },
+          { name: "a-group", position: 1, macs: [macA], source_ips: [], tags: [], profile: null },
+          { name: "narrow-u", position: 2, macs: [], source_ips: [`${record.source_addr}/32`], tags: [], profile: "p-unread" },
+        ]),
+      },
+    ]);
+    const vShadowPartial = renderApp(`/queries/${recordId(2)}`);
+    const whyShadowPartial = await panel("Why this profile");
+    const nowShadowPartial = (await within(whyShadowPartial).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    await waitFor(
+      () => {
+        expect(nowShadowPartial).toHaveTextContent(`the profile p-only-a admits some of the MACs of the client entry ${record.device}, not all.`);
+        expect(nowShadowPartial).toHaveTextContent(
+          `If the record matched by source range without ${record.device}'s MAC, admission is not known yet (admission depends on unread network definitions).`,
+        );
+      },
+      T,
+    );
+    expect(whyShadowPartial.textContent).not.toContain("This differs from the profile applied then.");
+    vShadowPartial.unmount();
   });
 });

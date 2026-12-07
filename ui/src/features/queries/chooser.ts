@@ -132,8 +132,12 @@ export interface ProfileChoice {
   };
   /** Distinct concrete outcomes across the named client's own configured MACs when MAC-uncertain. */
   ownedMacOutcomes?: PathOutcome[];
+  /** True when the owned-MAC path stopped on an unread admission with no concrete outcome. */
+  ownedMacOutcomesUnknown?: boolean;
   /** Distinct concrete outcomes along the range / MAC-less / unconfigured-MAC path when MAC-uncertain. */
   rangeOutcomes?: PathOutcome[];
+  /** True when the source-range path stopped on an unread admission with no concrete outcome. */
+  rangeOutcomesUnknown?: boolean;
   /** Complete set of concrete profile IDs reachable across all feasible paths for this record. */
   feasibleProfiles?: string[];
   /** True when an admission check on a feasible path returned `unknown`, preventing a definite difference claim. */
@@ -1594,6 +1598,14 @@ function evalShadowedPath(
   return evalShadowedPathDefault(env, pathChecker, pathPassed, namedClientName, macOwnerName);
 }
 
+function isOutcomeListUnknown(
+  outcomes: readonly PathOutcome[],
+  reachHasUnknown: boolean,
+  choice: PathChoice,
+): boolean {
+  return outcomes.length === 0 && (reachHasUnknown || (choice.profileId === null && Boolean(choice.hasUnknownFeasibleProfile)));
+}
+
 function buildShadowedRangeSharedMeta(
   env: ChooserEnv,
   macChoice: PathChoice,
@@ -1614,13 +1626,17 @@ function buildShadowedRangeSharedMeta(
     ownMacReach.hasUnknown ||
     Boolean(hidden?.hasUnknown);
   const extraOverrides = hidden ? filterRedundantRangeOverrides(hidden.possibleMacOverrides, rangeReach.outcomes) : [];
+  const rangeOutcomesUnknown = isOutcomeListUnknown(rangeReach.outcomes, rangeReach.hasUnknown, rangeChoice);
+  const ownedMacOutcomesUnknown = isOutcomeListUnknown(ownMacReach.outcomes, ownMacReach.hasUnknown, macChoice);
   return {
     hasUnknownFeasible,
     sharedMeta: {
       passedOver: hidden ? hidden.annotatedPassedOver : commonPassed,
       ...(pathPassedOver ? { pathPassedOver } : {}),
       ownedMacOutcomes: ownMacReach.outcomes,
+      ...(ownedMacOutcomesUnknown ? { ownedMacOutcomesUnknown: true } : {}),
       rangeOutcomes: rangeReach.outcomes,
+      ...(rangeOutcomesUnknown ? { rangeOutcomesUnknown: true } : {}),
       ...(extraOverrides.length > 0 ? { possibleMacOverride: extraOverrides[0], possibleMacOverrides: extraOverrides } : {}),
       feasibleProfiles: mergeFeasible(ownMacReach.profiles, rangeReach.profiles, hidden?.allConfiguredMacProfiles),
       ...(hasUnknownFeasible ? { hasUnknownFeasibleProfile: true } : {}),

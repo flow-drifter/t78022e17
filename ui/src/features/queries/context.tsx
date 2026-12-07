@@ -545,19 +545,30 @@ function PartialMacOtherOutcomes({
   entry,
   otherOwnedMacOutcomes,
   rangeOutcomes,
+  rangeOutcomesUnknown,
   appliedProfile,
 }: {
   entry: string;
   otherOwnedMacOutcomes: readonly PathOutcome[];
   rangeOutcomes: readonly PathOutcome[] | undefined;
+  rangeOutcomesUnknown?: boolean;
   appliedProfile: string;
 }) {
   if (!rangeOutcomes || rangeOutcomes.length === 0) {
-    if (otherOwnedMacOutcomes.length === 0) return null;
+    if (otherOwnedMacOutcomes.length === 0 && !rangeOutcomesUnknown) return null;
     return (
       <>
-        {" "}Another MAC of <SafeText mono>{entry}</SafeText> gets{" "}
-        <DescribePathOutcomeList outcomes={otherOwnedMacOutcomes} appliedProfile={appliedProfile} />.
+        {otherOwnedMacOutcomes.length > 0 && (
+          <>
+            {" "}Another MAC of <SafeText mono>{entry}</SafeText> gets{" "}
+            <DescribePathOutcomeList outcomes={otherOwnedMacOutcomes} appliedProfile={appliedProfile} />.
+          </>
+        )}
+        {rangeOutcomesUnknown && (
+          <>
+            {" "}If the record matched by source range without <SafeText mono>{entry}</SafeText>&apos;s MAC, admission is not known yet (admission depends on unread network definitions).
+          </>
+        )}
       </>
     );
   }
@@ -626,8 +637,44 @@ function PartialMacDependsBody({
         entry={dep.entry}
         otherOwnedMacOutcomes={otherOwnedMacOutcomes}
         rangeOutcomes={now.rangeOutcomes}
+        rangeOutcomesUnknown={now.rangeOutcomesUnknown}
         appliedProfile={appliedProfile}
       />
+    </>
+  );
+}
+
+function UnconfiguredMacDependsBody({
+  dep,
+  now,
+  appliedProfile,
+}: {
+  readonly dep: NonNullable<ChosenNow["dependsOnMac"]>;
+  readonly now: ChosenNow;
+  readonly appliedProfile: string;
+}) {
+  const hasRange = Boolean(now.rangeOutcomes && now.rangeOutcomes.length > 0);
+  const hasOwned = Boolean(now.ownedMacOutcomes && now.ownedMacOutcomes.length > 0);
+  return (
+    <>
+      Depends on the device&apos;s MAC, which the record does not hold: the profile <SafeText mono>{dep.profile}</SafeText> admits a MAC address that is not listed on another client entry.
+      {hasRange && now.rangeOutcomes && (
+        <DescribeRangeOutcomesClause outcomes={now.rangeOutcomes} appliedProfile={appliedProfile} prefix=" On the source-range path," />
+      )}
+      {!hasRange && now.rangeOutcomesUnknown && (
+        <> On the source-range path, admission is not known yet (admission depends on unread network definitions).</>
+      )}
+      {hasOwned && now.ownedMacOutcomes && (
+        <>
+          {" "}If the device carries <SafeText mono>{dep.entry}</SafeText>&apos;s MAC, it gets{" "}
+          <DescribePathOutcomeList outcomes={now.ownedMacOutcomes} appliedProfile={appliedProfile} />.
+        </>
+      )}
+      {!hasOwned && now.ownedMacOutcomesUnknown && (
+        <>
+          {" "}If the device carries <SafeText mono>{dep.entry}</SafeText>&apos;s MAC, admission is not known yet (admission depends on unread network definitions).
+        </>
+      )}
     </>
   );
 }
@@ -678,20 +725,7 @@ function DependsOnMacBody({
     );
   }
   if (dep.reason === "unconfigured_mac") {
-    return (
-      <>
-        Depends on the device&apos;s MAC, which the record does not hold: the profile <SafeText mono>{dep.profile}</SafeText> admits a MAC address that is not listed on another client entry.
-        {now.rangeOutcomes && now.rangeOutcomes.length > 0 && (
-          <DescribeRangeOutcomesClause outcomes={now.rangeOutcomes} appliedProfile={appliedProfile} prefix=" On the source-range path," />
-        )}
-        {now.ownedMacOutcomes && now.ownedMacOutcomes.length > 0 && (
-          <>
-            {" "}If the device carries <SafeText mono>{dep.entry}</SafeText>&apos;s MAC, it gets{" "}
-            <DescribePathOutcomeList outcomes={now.ownedMacOutcomes} appliedProfile={appliedProfile} />.
-          </>
-        )}
-      </>
-    );
+    return <UnconfiguredMacDependsBody dep={dep} now={now} appliedProfile={appliedProfile} />;
   }
   if (dep.reason === "hidden_mac") {
     return (

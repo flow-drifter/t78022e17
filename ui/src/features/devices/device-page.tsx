@@ -1,7 +1,7 @@
 import { QueryPreview, QueryPreviewTrigger } from "@/features/preview/query-preview";
 import * as React from "react";
 import { Link, useParams } from "@tanstack/react-router";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { UserPlusIcon } from "lucide-react";
 import { Field } from "@/components/patterns/field";
 import { ImpactNote } from "@/components/patterns/impact";
@@ -14,6 +14,7 @@ import { Explain, Facts, PageHeader, Panel } from "@/components/patterns/page";
 import { PairBadge, PairBadges } from "@/components/patterns/pair-badge";
 import { ModeBadge } from "@/components/patterns/status";
 import { Button } from "@/components/ui/button";
+import { listEntities } from "@/api/entities";
 import { useEntities, useModifyEntity, useSettings } from "@/api/queries";
 import { client, unwrap } from "@/api/http";
 import type { ClientDef, ProfileDef, SeenDevice } from "@/api/types";
@@ -917,6 +918,24 @@ function buildProfileSaveMessages(entryName: string, next: string | null) {
   };
 }
 
+async function verifyNamesOnlyOwnerBeforeSave(
+  source: Protection["source"],
+  device: SeenDevice,
+  entryName: string,
+  qc: ReturnType<typeof useQueryClient>,
+): Promise<void> {
+  if (source === "client") return;
+  const fresh = await listEntities("clients");
+  const currentOwner = namingForCompiled(device, compileClients(fresh))?.entry.name ?? null;
+  if (currentOwner !== entryName) {
+    void qc.invalidateQueries({ queryKey: ["config", "clients"] });
+    void qc.invalidateQueries({ queryKey: ["devices", device.key, "protection"] });
+    throw new Error(
+      `This device is no longer matched by the client entry ${entryName}; review the updated client list before saving.`,
+    );
+  }
+}
+
 function ChangeProfile({
   device,
   p,
@@ -933,6 +952,7 @@ function ChangeProfile({
   partial: boolean;
 }) {
   const [draft, setDraft] = React.useState<{ entryKey: string; value: string | null } | null>(null);
+  const qc = useQueryClient();
   const save = useModifyEntity("clients");
   const statuses = useEdgeStatuses();
   const action = useOutcome();
@@ -971,14 +991,20 @@ function ChangeProfile({
     const key = followKey(entryName);
     followConfigChange(key, followMessage, statuses);
     void action
-      .run({ doing: "Saving the profile…", done: doneMessage, failed: "The profile was not changed" }, () =>
-        save.mutateAsync({ id: entryName, change: (c) => ({ ...c, profile: next }) }),
-      )
+      .run({ doing: "Saving the profile…", done: doneMessage, failed: "The profile was not changed" }, async () => {
+        await verifyNamesOnlyOwnerBeforeSave(p.source, device, entryName, qc);
+        return save.mutateAsync({ id: entryName, change: (c) => ({ ...c, profile: next }) });
+      })
       .then((ok) => (ok === undefined ? endFollow(key) : setDraft(null)));
   };
   return (
     <div className="space-y-3">
-      <Field label={`Profile assigned by the client entry ${entryName}`} id="device-profile" className="max-w-xl">
+      <Field
+        label={`Profile assigned by the client entry ${entryName}`}
+        help={p.source === "client" ? undefined : "Saves on this client entry, which applies to every device it matches."}
+        id="device-profile"
+        className="max-w-xl"
+      >
         {(control) => (
           <IdSelect
             {...control}

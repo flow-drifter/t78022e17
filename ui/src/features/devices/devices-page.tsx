@@ -625,8 +625,10 @@ function classifyDefaultDeviceAxes(
   const ipStride = Math.max(canonicalIps.length, 1) + 1;
 
   const all: TaggedDefaultSlot[] = [];
+  const unknownSet = new Set(c.unknownAddresses);
+  const changedOnly = c.addresses.filter((slot) => !unknownSet.has(slot));
   tagDefaultSlots("retained", c.retained, knownMacs.length, macOrder, ipOrder, ipStride, all);
-  tagDefaultSlots("changed", c.addresses, knownMacs.length, macOrder, ipOrder, ipStride, all);
+  tagDefaultSlots("changed", changedOnly, knownMacs.length, macOrder, ipOrder, ipStride, all);
   tagDefaultSlots("unknown", c.unknownAddresses, knownMacs.length, macOrder, ipOrder, ipStride, all);
   all.sort((a, b) => a.order - b.order);
 

@@ -950,7 +950,20 @@ describe("clients and the default profile", () => {
     const reordered = await fetchAllSeenDevices();
     expect(reordered.items.map((d) => d.key)).toEqual(["10.0.0.1", "10.0.0.2"]);
     expect(isDeviceListPartial(reordered)).toBe(true);
-    // Separate overlap case with matching total=2 on both pages so duplicate detection alone marks partial.
+    // Single-page duplicate case with total=2 and complete=true so duplicate detection alone marks partial.
+    core([
+      {
+        method: "GET",
+        path: "/devices",
+        body: { items: [a, b, b], total: 2, next_cursor: null, complete: true },
+      },
+      { method: "GET", path: "/clients", pure: true, body: { items: [], next_cursor: null } },
+    ]);
+    const singlePageDup = await fetchAllSeenDevices();
+    expect(singlePageDup.items.map((d) => d.key)).toEqual(["10.0.0.1", "10.0.0.2"]);
+    expect(singlePageDup.complete).toBe(false);
+    expect(isDeviceListPartial(singlePageDup)).toBe(true);
+    // Two-page pagination scenario renders partial-list banner for an unlisted device on DevicePage.
     core([
       {
         method: "GET",
@@ -958,14 +971,10 @@ describe("clients and the default profile", () => {
         body: (c: Call) =>
           c.query.get("cursor")
             ? { items: [b], total: 2, next_cursor: null, complete: true }
-            : { items: [a, b], total: 2, next_cursor: "o2", complete: true },
+            : { items: [a], total: 2, next_cursor: "o2", complete: true },
       },
       { method: "GET", path: "/clients", pure: true, body: { items: [], next_cursor: null } },
     ]);
-    const reorderedSameTotal = await fetchAllSeenDevices();
-    expect(reorderedSameTotal.items.map((d) => d.key)).toEqual(["10.0.0.1", "10.0.0.2"]);
-    expect(reorderedSameTotal.complete).toBe(false);
-    expect(isDeviceListPartial(reorderedSameTotal)).toBe(true);
     const v2 = renderApp("/devices/10.0.0.3");
     expect(await screen.findByText("Not in the loaded seen-device list", undefined, T)).toBeInTheDocument();
     expect(screen.queryByText("Not in the retained query log")).toBeNull();
@@ -3841,24 +3850,51 @@ describe("device identity naming vs protection supplier and default-fallback rea
     core([{ method: "GET", path: "/devices", status: 500, body: { error: { code: "internal", message: "page1 boom" } } }]);
     await expect(fetchAllSeenDevices()).rejects.toBeDefined();
 
-    // Abort on later page propagates AbortError rather than returning partial data.
+    // Abort on later page forwards Request.signal to cursor=c2 and rejects rather than returning partial data.
     const abortCtrl = new AbortController();
+    let page1Succeeded = false;
+    let c2SawSignal = false;
+    let c2Aborted = false;
     core([
       {
         method: "GET",
         path: "/devices",
         body: (c: Call) => {
-          if (c.query.get("cursor")) {
-            abortCtrl.abort();
-            const err = new Error("aborted");
-            err.name = "AbortError";
-            throw err;
+          if (!c.query.get("cursor")) {
+            page1Succeeded = true;
+            return { items: [d1], total: 2, next_cursor: "c2", complete: true };
           }
-          return { items: [d1], total: 2, next_cursor: "c2", complete: true };
+          return { items: [], total: 2, next_cursor: null, complete: true };
         },
       },
     ]);
-    await expect(fetchAllSeenDevices(abortCtrl.signal)).rejects.toBeDefined();
+    const baseFetch = globalThis.fetch;
+    globalThis.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      const sig = input instanceof Request ? input.signal : init?.signal;
+      if (url.includes("/devices") && url.includes("cursor=c2")) {
+        c2SawSignal = Boolean(sig);
+        return new Promise((_resolve, reject) => {
+          const onAbort = () => {
+            c2Aborted = true;
+            const err = new Error("aborted");
+            err.name = "AbortError";
+            reject(err);
+          };
+          sig?.addEventListener("abort", onAbort, { once: true });
+          abortCtrl.abort();
+        });
+      }
+      return baseFetch(input, init);
+    };
+    try {
+      await expect(fetchAllSeenDevices(abortCtrl.signal)).rejects.toMatchObject({ name: "AbortError" });
+    } finally {
+      globalThis.fetch = baseFetch;
+    }
+    expect(page1Succeeded).toBe(true);
+    expect(c2SawSignal).toBe(true);
+    expect(c2Aborted).toBe(true);
 
     // 6) Cross-page default drift triggers restart once and qualifies multi-page reads on DevicesPage.
     const dDefaultA = mkSeen("10.2.0.1", { configured: { profile: "default", reason: "default", client: null } });
@@ -4024,9 +4060,10 @@ describe("device identity naming vs protection supplier and default-fallback rea
     // 10) ClientInUseDialog provides Refresh to re-read profiles and unblock deletion once the reference is removed.
     const defaultProf = DEFAULT ?? {};
     let refProfs: Rec[] = [defaultProf, { ...P1, admitted_sources: [{ client: "tablet" }] }];
-    core([
+    const inUseApi = core([
       { method: "GET", path: "/profiles", body: () => ({ items: refProfs, next_cursor: null }) },
       { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+      { method: "DELETE", path: "/clients/tablet", body: { id: "tablet", entity: null, warnings: [] } },
     ]);
     const vInUse = renderApp("/clients/tablet");
     await screen.findByRole("form", { name: "Edit client" }, T);
@@ -4035,11 +4072,18 @@ describe("device identity naming vs protection supplier and default-fallback rea
     expect(inUseDlg).toHaveTextContent("is in use and cannot be deleted yet");
     refProfs = [defaultProf, P1];
     await user.click(within(inUseDlg).getByRole("button", { name: "Refresh" }));
+    let confirmInUseDlg!: HTMLElement;
     await waitFor(
       () => {
         expect(screen.queryByText(/is in use and cannot be deleted yet/)).toBeNull();
-        expect(screen.getByRole("alertdialog")).toHaveTextContent("Delete the client entry tablet?");
+        confirmInUseDlg = screen.getByRole("alertdialog");
+        expect(confirmInUseDlg).toHaveTextContent("Delete the client entry tablet?");
       },
+      T,
+    );
+    await user.click(within(confirmInUseDlg).getByRole("button", { name: "Delete client" }));
+    await waitFor(
+      () => expect(inUseApi.calls.some((c) => c.method === "DELETE" && c.path === "/clients/tablet")).toBe(true),
       T,
     );
     vInUse.unmount();
@@ -4272,7 +4316,7 @@ describe("device identity naming vs protection supplier and default-fallback rea
     await waitFor(
       () => {
         const impact = document.querySelector("[data-slot=impact]");
-        expect(impact).toHaveTextContent("of 2 seen devices (1 on all observed addresses; 1 on some MACs and observed addresses only)");
+        expect(impact).toHaveTextContent("of 2 seen devices (1 on all observed addresses; 1 on some MAC addresses only)");
       },
       T,
     );
@@ -4295,7 +4339,7 @@ describe("device identity naming vs protection supplier and default-fallback rea
 
     // 7) ClientInUseDialog lets the operator continue to delete for core verification when /profiles refresh fails.
     let failProfRefetch = false;
-    core([
+    const staleApi = core([
       {
         method: "GET",
         path: "/profiles",
@@ -4305,6 +4349,7 @@ describe("device identity naming vs protection supplier and default-fallback rea
             : { items: [defaultProf, { ...P1, admitted_sources: [{ client: "tablet" }] }], next_cursor: null },
       },
       { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+      { method: "DELETE", path: "/clients/tablet", body: { id: "tablet", entity: null, warnings: [] } },
     ]);
     const vStaleInUse = renderApp("/clients/tablet");
     await screen.findByRole("form", { name: "Edit client" }, T);
@@ -4314,7 +4359,19 @@ describe("device identity naming vs protection supplier and default-fallback rea
     await user.click(within(staleDlg).getByRole("button", { name: "Refresh" }));
     const contBtn = await within(staleDlg).findByRole("button", { name: "Continue to delete" }, T);
     await user.click(contBtn);
-    await waitFor(() => expect(screen.getByRole("alertdialog")).toHaveTextContent("Delete the client entry tablet?"), T);
+    let confirmStaleDlg!: HTMLElement;
+    await waitFor(
+      () => {
+        confirmStaleDlg = screen.getByRole("alertdialog");
+        expect(confirmStaleDlg).toHaveTextContent("Delete the client entry tablet?");
+      },
+      T,
+    );
+    await user.click(within(confirmStaleDlg).getByRole("button", { name: "Delete client" }));
+    await waitFor(
+      () => expect(staleApi.calls.some((c) => c.method === "DELETE" && c.path === "/clients/tablet")).toBe(true),
+      T,
+    );
     vStaleInUse.unmount();
   });
 
@@ -4564,5 +4621,57 @@ describe("device identity naming vs protection supplier and default-fallback rea
     );
     expect(multiUnresPanel.textContent).not.toContain(`${macV1} gets no profile (refused)`);
     vMultiUnres.unmount();
+
+    // 6) Names-only DevicePage edit re-verifies ownership before commit so a concurrent client reassignment blocks PUT to the old entry.
+    const macStaleOwner = "02:aa:bb:cc:dd:e6";
+    let currentClients: Rec[] = [
+      { name: "old-owner", macs: [macStaleOwner], source_ips: [], profile: null, tags: [], position: 0 },
+    ];
+    const staleOwnerDev = mkSeen("old-owner", {
+      name: "old-owner",
+      client: "old-owner",
+      mac: macStaleOwner,
+      macs: [macStaleOwner],
+      addresses: ["10.19.0.5"],
+      configured: { profile: null, reason: "none", client: null },
+    });
+    const staleOwnerApi = core([
+      { method: "GET", path: "/settings", body: noDefSettings },
+      { method: "GET", path: "/devices", body: { items: [staleOwnerDev], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: () => ({ items: currentClients, next_cursor: null }) },
+      { method: "GET", path: "/clients/old-owner", body: () => currentClients.find((x) => x.name === "old-owner") },
+      { method: "GET", path: "/profiles", body: { items: [defaultProf, P1], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/devices/old-owner/protection",
+        body: {
+          device: "old-owner",
+          client: "old-owner",
+          configured: { profile: null, reason: "none", client: null },
+          observed: [],
+          complete: true,
+          range: protRange,
+        },
+      },
+    ]);
+    const vStaleOwner = renderApp("/devices/old-owner");
+    await screen.findByRole("heading", { name: "Protection" }, T);
+    await user.click(await screen.findByRole("combobox", { name: "Profile assigned by the client entry old-owner" }, T));
+    await user.click(await screen.findByRole("option", { name: "Kids (p1)" }, T));
+    // Simulate a concurrent edit moving the MAC away from `old-owner` before Save is clicked.
+    currentClients = [
+      { name: "new-owner", macs: [macStaleOwner], source_ips: [], profile: null, tags: [], position: 0 },
+      { name: "old-owner", macs: [], source_ips: ["10.99.0.0/24"], profile: null, tags: [], position: 1 },
+    ];
+    await user.click(await screen.findByRole("button", { name: "Save change" }, T));
+    await waitFor(
+      () =>
+        expect(document.body).toHaveTextContent(
+          "This device is no longer matched by the client entry old-owner; review the updated client list before saving.",
+        ),
+      T,
+    );
+    expect(staleOwnerApi.calls.some((c) => c.method === "PUT" && c.path === "/clients/old-owner")).toBe(false);
+    vStaleOwner.unmount();
   });
 });

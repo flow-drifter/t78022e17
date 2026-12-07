@@ -2762,6 +2762,9 @@ describe("client draft impact preview (edge selection rules)", () => {
         oKey(x.before),
         oKey(x.after),
       ];
+      const expectedChangedKeys: string[] = [];
+      const expectedUnknownKeys: string[] = [];
+      const refByDevice = new Map<string, { refChanged: unknown[][]; refUnknown: unknown[][]; refRetained: unknown[][] }>();
       for (const d of devs) {
         const { slots } = deviceEvalSlots(d, compiled);
         const refChanged: unknown[][] = [];
@@ -2787,6 +2790,14 @@ describe("client draft impact preview (edge selection rules)", () => {
             refRetained.push(tuple);
           }
         }
+        if (refChanged.length > 0) expectedChangedKeys.push(d.key);
+        else if (refUnknown.length > 0) expectedUnknownKeys.push(d.key);
+        refByDevice.set(d.key, { refChanged, refUnknown, refRetained });
+      }
+      expect(optDef.changed.map((x) => x.device.key), `def changed keys case ${t}`).toEqual(expectedChangedKeys);
+      expect(optDef.unknown.map((x) => x.device.key), `def unknown keys case ${t}`).toEqual(expectedUnknownKeys);
+      for (const d of devs) {
+        const { refChanged, refUnknown, refRetained } = refByDevice.get(d.key)!;
         const optCh = optDef.changed.find((x) => x.device.key === d.key);
         const optUnk = optDef.unknown.find((x) => x.device.key === d.key);
         expect((optCh?.addresses ?? []).map(slotTuple), `def changed case ${t} ${d.key}`).toEqual(refChanged);
