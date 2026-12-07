@@ -24,7 +24,8 @@
 //!   waits for nor takes the feed), for as long as that discard stands: a later judgement of
 //!   the run (an `update_gates` edit re-gating it) or the feed's deletion ends it, and a run
 //!   held again by a re-gate is discarded again like any. A request overlapping a discard not
-//!   yet committed, or one whose lookup fails, is still `409 busy`.
+//!   yet committed, or one whose lookup fails or gets no reader within [`BUSY_LOOKUP_WAIT`],
+//!   is still `409 busy`.
 //!
 //! Every end of a wait is recorded on the run's row ([`Resolution`]), and a waiting run that is
 //! applied moves to a new id with `source_run` naming the old one, which `GET
@@ -409,6 +410,10 @@ fn discard_stands(r: &RunRow) -> bool {
     r.status == Some(RunStatus::Rejected) && r.resolution.as_ref().is_some_and(|x| x.how == "discarded")
 }
 
+/// The longest a busy discard waits for its lookup ([`discarded`]), a reader of the shared pool
+/// included (README §2 Bounded): readers taken by other work never hold up its `409 busy`.
+const BUSY_LOOKUP_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// The feed's run `run` while a committed discard of it stands ([`discard_stands`]): what a
 /// retried discard answers while the feed is busy. A read, so a run of the feed in progress
 /// doesn't hold it up. Only a row of this feed's current life is read (none of a deleted feed
@@ -449,12 +454,17 @@ pub async fn discard(s: &SharedState, feed: &str, run: i64) -> ApiResult<RunRow>
         // A retried discard writes nothing: while a committed discard stands, it answers the
         // row that discard saved even while a run holds the feed (#115), as it does below when
         // the feed is free. Before that commit, an overlapping request is busy; so is one whose
-        // lookup fails, which says nothing about the discard.
-        match discarded(s, feed, run).await {
-            Ok(Some(row)) => return Ok(row),
-            Ok(None) => {}
-            Err(e) => tracing::warn!(feed, run, error = %format!("{e:#}"),
+        // lookup fails, or doesn't get a reader in time, which says nothing about the discard.
+        match tokio::time::timeout(BUSY_LOOKUP_WAIT, discarded(s, feed, run)).await {
+            Ok(Ok(Some(row))) => return Ok(row),
+            Ok(Ok(None)) => {}
+            Ok(Err(e)) => tracing::warn!(feed, run, error = %format!("{e:#}"),
                 "cannot read the run a discard names while its feed is busy; answering busy"),
+            Err(_) => tracing::warn!(
+                feed,
+                run,
+                "no reader for the run a discard names while its feed is busy; answering busy"
+            ),
         }
         return Err(ApiError::new(
             StatusCode::CONFLICT,

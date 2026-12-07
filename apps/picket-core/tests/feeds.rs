@@ -922,6 +922,55 @@ async fn a_busy_discard_whose_lookup_fails_is_busy() {
     assert_eq!((st, row["resolution"]["how"].as_str()), (StatusCode::OK, Some("discarded")), "{row}");
 }
 
+/// #115: a busy discard never waits for a reader of the core database: with every reader taken
+/// by other work (held here until the test lets go) while a check holds the feed, a discard is
+/// still `409 busy`, at once rather than once a reader frees. Once the readers and the feed are
+/// free, the discard works as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_discard_never_waits_for_a_reader() {
+    let (srv, h) = held_list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    let id = held_update(&c, &h, "rd").await;
+    let path = format!("/feeds/rd/runs/{id}/discard");
+    let release = hold_check(&c, &h, "rd").await;
+    // Readers taken one by one, each until the test lets go, until one waits: all are taken.
+    let (mut held, mut readers) = (Vec::new(), Vec::new());
+    loop {
+        assert!(readers.len() < 64, "the readers never ran out");
+        let (started_tx, started) = tokio::sync::oneshot::channel::<()>();
+        let (let_go, wait) = std::sync::mpsc::channel::<()>();
+        let db = c.state.db.clone();
+        readers.push(tokio::spawn(async move {
+            db.read(move |_| {
+                if started_tx.send(()).is_err() {
+                    return Ok(());
+                }
+                while wait.recv().is_ok() {}
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+        }));
+        held.push(let_go);
+        if tokio::time::timeout(std::time::Duration::from_millis(500), started)
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+    let (st, e) = tokio::time::timeout(std::time::Duration::from_secs(10), post(&c, &path, Value::Null))
+        .await
+        .expect("the busy answer doesn't wait for a reader");
+    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("busy")), "{e}");
+    drop(held);
+    for r in readers {
+        r.await.unwrap().unwrap();
+    }
+    release_check(&c, &h, release, "rd").await;
+    let (st, row) = post(&c, &path, Value::Null).await;
+    assert_eq!((st, row["resolution"]["how"].as_str()), (StatusCode::OK, Some("discarded")), "{row}");
+}
+
 /// #126: a rejected update is not accepted by hand.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rejected_update_is_not_overridable() {
