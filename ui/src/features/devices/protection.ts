@@ -5327,6 +5327,10 @@ function isSlotAffectedByEntryChange(s: EvaluatedSlotTransition, ctx: EntryTrans
   });
 }
 
+function resolveSubjectRow(rawDevice: SeenDevice, subjectDevice: SeenDevice | undefined): SeenDevice {
+  return subjectDevice && rawDevice.key === subjectDevice.key ? subjectDevice : rawDevice;
+}
+
 /**
  * Evaluates replacing or deleting an existing client entry (`next === null` deletes it) once across
  * `devices`, optionally returning every canonical address transition (even unchanged) for `subjectDevice`.
@@ -5375,7 +5379,8 @@ export function evaluateEntryChangeWithSubject(
   let subjectAffectedCount: number | undefined;
   let otherNamedCount = 0;
 
-  for (const device of devices) {
+  for (const rawDevice of devices) {
+    const device = resolveSubjectRow(rawDevice, subjectDevice);
     const evaluated = evaluateDeviceSlotTransitions(device, transitionCtx);
     const allSlots = evaluated.map((s) => s.entry);
     const addrChanges = evaluated.filter((s) => isSlotAffectedByEntryChange(s, transitionCtx)).map((s) => s.entry);

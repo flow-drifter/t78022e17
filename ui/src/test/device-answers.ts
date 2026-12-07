@@ -83,14 +83,15 @@ export function deviceAnswers(entryFor: EntryFor, matchConfigured?: ConfiguredMa
     const key = decodeURIComponent(m[1]);
     const list = (withConfigured("/devices", lookup("/devices"), lookup) as { items?: SeenDevice[] } | undefined)?.items ?? [];
     const d = list.find((x) => x.key === key);
-    const subject = d ?? { key, mac: null, addresses: parseIpExact(key) ? [key] : [] };
-    const configured = d?.configured ?? configuredFor(subject, lookup);
     const { clients } = readAnswerConfig(lookup);
-    const to = new Date().toISOString();
-    const from = new Date(Date.now() - 86_400_000).toISOString();
     const byName = clients.find((c) => c.name === key);
     const firstNamedMac = byName?.macs?.[0];
-    const evalMac = normalizeMacKey(key) ?? (d?.mac ? normalizeMac(d.mac) : null) ?? (firstNamedMac ? normalizeMac(firstNamedMac) : null);
+    const normalizedNamedMac = firstNamedMac ? normalizeMac(firstNamedMac) : null;
+    const subject = d ?? { key, mac: normalizedNamedMac, addresses: parseIpExact(key) ? [key] : [] };
+    const configured = d?.configured ?? configuredFor(subject, lookup);
+    const to = new Date().toISOString();
+    const from = new Date(Date.now() - 86_400_000).toISOString();
+    const evalMac = normalizeMacKey(key) ?? (subject.mac ? normalizeMac(subject.mac) : null);
     const evalIp = parseIpExact(key) ? key : (subject.addresses[0] ?? null);
     return {
       device: key,

@@ -1043,6 +1043,27 @@ function clientOwnerSaveFlags(
   return flags;
 }
 
+function deviceWithEvaluatedIp(device: SeenDevice, evaluatedIp: string | null): SeenDevice {
+  if (parseIpExact(device.key) !== null || !evaluatedIp) return device;
+  const parsed = parseIp(evaluatedIp);
+  if (!parsed) return device;
+  const canonical = formatIp(parsed);
+  const first = device.addresses[0] ? parseIp(device.addresses[0]) : null;
+  if (first && formatIp(first) === canonical) return device;
+  const rest = device.addresses.filter((addr) => {
+    const p = parseIp(addr);
+    return !p || formatIp(p) !== canonical;
+  });
+  return { ...device, addresses: [canonical, ...rest] };
+}
+
+function changeProfileHelp(p: Protection, deviceKey: string, saveIp: string | null): string | undefined {
+  if (p.matchedBy === "source_range" && parseIpExact(deviceKey) === null && saveIp !== null) {
+    return `Matched via this device's previously observed address ${saveIp}. Saves on this client entry, which applies to every device it matches.`;
+  }
+  return p.source === "client" ? undefined : "Saves on this client entry, which applies to every device it matches.";
+}
+
 async function verifyNamesOnlyOwnerBeforeSave(
   source: Protection["source"],
   device: SeenDevice,
@@ -1053,7 +1074,9 @@ async function verifyNamesOnlyOwnerBeforeSave(
 ): Promise<void> {
   if (source === "client") return;
   const fresh = await listEntities("clients");
-  const candidate = isSeen ? device : buildUnseenDeviceIdentity(device.key, fresh, device.configured, evaluatedIp);
+  const candidate = isSeen
+    ? deviceWithEvaluatedIp(device, evaluatedIp)
+    : buildUnseenDeviceIdentity(device.key, fresh, device.configured, evaluatedIp);
   const currentOwner = namingForCompiled(candidate, compileClients(fresh))?.entry.name ?? null;
   if (currentOwner !== entryName) {
     void qc.invalidateQueries({ queryKey: ["config", "clients"] });
@@ -1149,6 +1172,7 @@ function ChangeProfile({
   const current = entry?.profile ?? null;
   const next = choice === undefined ? current : choice;
   const changed = entry !== null && choice !== undefined && choice !== current;
+  const previewDevice = React.useMemo(() => deviceWithEvaluatedIp(device, evaluatedIp), [device, evaluatedIp]);
   const evaluation = React.useMemo(
     () =>
       changed
@@ -1159,10 +1183,10 @@ function ChangeProfile({
             devices,
             defaultProfile,
             { profiles, networks: networks.data },
-            device,
+            previewDevice,
           )
         : null,
-    [changed, entry, next, clients, devices, defaultProfile, profiles, networks.data, device],
+    [changed, entry, next, clients, devices, defaultProfile, profiles, networks.data, previewDevice],
   );
   const compiledClientsForSlots = React.useMemo(() => compileClients(clients), [clients]);
 
@@ -1207,7 +1231,7 @@ function ChangeProfile({
             Profile assigned by the client entry <SafeText>{entryName}</SafeText>
           </>
         }
-        help={p.source === "client" ? undefined : "Saves on this client entry, which applies to every device it matches."}
+        help={changeProfileHelp(p, device.key, ownerFlags.for_ip ?? null)}
         id="device-profile"
         className="max-w-xl"
       >
@@ -1246,7 +1270,7 @@ function ChangeProfile({
   );
 }
 
-function resolveUnseenVariationOverride(
+function resolveReportedVariationOverride(
   protData: components["schemas"]["Protection"],
   compiledClients: ReturnType<typeof compileClients>,
   deviceKey: string,
@@ -1278,8 +1302,8 @@ function resolveVariationOverride(
   if (!protData || !compiledClients) return { configured: undefined, inputs: null };
   const keyIp = parseIpExact(deviceKey);
   if (keyIp !== null) return { configured: protData.configured, inputs: { mac: null, ip: keyIp } };
-  if (!seen && (protData.observed.length === 0 || protData.last_ip || protData.last_mac)) {
-    return resolveUnseenVariationOverride(protData, compiledClients, deviceKey);
+  if (protData.last_ip || protData.last_mac || (!seen && protData.observed.length === 0)) {
+    return resolveReportedVariationOverride(protData, compiledClients, deviceKey);
   }
   if (
     seen?.configured &&

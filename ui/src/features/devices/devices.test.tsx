@@ -5214,5 +5214,208 @@ describe("device identity naming vs protection supplier and default-fallback rea
       "changes on slots with unknown admission are not confirmed yet",
     );
     vShielded.unmount();
+
+    // 15) ChangeProfile preview includes `/protection.last_ip` for seen devices in both directions:
+    //     (a) when only `last_ip` matches the edited range client, preview shows the change at `last_ip`
+    //         and scopes range-match help to the previously observed address;
+    //     (b) when an inventory IP is admitted by the new profile but `last_ip` is refused, preview
+    //         reports both addresses instead of promising an unconditional change.
+    const evalOnlyMac = "02:aa:bb:cc:dd:95";
+    const evalOnlyDev = mkSeen(evalOnlyMac, {
+      mac: evalOnlyMac,
+      macs: [evalOnlyMac],
+      addresses: ["10.96.0.5"],
+      configured: { profile: "default", reason: "client_range", client: "office-96" },
+    });
+    const office96Clients: Rec[] = [
+      { name: "office-96", macs: [], source_ips: ["192.168.96.0/24"], profile: "default", tags: [], position: 0 },
+    ];
+    core([
+      { method: "GET", path: "/settings", body: noDefSettings },
+      { method: "GET", path: "/devices", body: { items: [evalOnlyDev], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: office96Clients, next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [defaultProf, P1], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: [snapEveryoneNet], next_cursor: null } },
+      {
+        method: "GET",
+        path: `/devices/${encodeURIComponent(evalOnlyMac)}/protection`,
+        body: {
+          device: evalOnlyMac,
+          client: null,
+          last_mac: evalOnlyMac,
+          last_ip: "192.168.96.9",
+          configured: { profile: "default", reason: "client_range", client: "office-96" },
+          observed: [],
+          complete: true,
+          range: protRange,
+        },
+      },
+    ]);
+    const vEvalOnly = renderApp(`/devices/${encodeURIComponent(evalOnlyMac)}`);
+    const evalOnlyProt = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+    const evalOnlyCombo = await screen.findByRole("combobox", { name: "Profile assigned by the client entry office-96" }, T);
+    expect(evalOnlyProt).toHaveTextContent("Matched via this device's previously observed address 192.168.96.9.");
+    await user.click(evalOnlyCombo);
+    await user.click(await screen.findByRole("option", { name: "Kids (p1)" }, T));
+    await waitFor(
+      () => expect(document.querySelector("[data-slot=impact]")).toHaveTextContent("192.168.96.9 → profile p1"),
+      T,
+    );
+    expect(document.querySelector("[data-slot=impact]")?.textContent).not.toContain("does not apply to this device");
+    vEvalOnly.unmount();
+
+    const lan96Net = { id: "lan96-net", name: "Lan96", entries: ["10.96.0.0/24"], system: false };
+    const lan96OnlyProf = { ...DEFAULT, id: "lan96-only", name: "Lan96Only", admitted_sources: [{ network: "lan96-net" }] };
+    const refusedEvalDev = mkSeen(evalOnlyMac, {
+      mac: evalOnlyMac,
+      macs: [evalOnlyMac],
+      addresses: ["10.96.0.5"],
+      configured: { profile: "default", reason: "client_mac", client: "mac-96" },
+    });
+    core([
+      { method: "GET", path: "/settings", body: noDefSettings },
+      { method: "GET", path: "/devices", body: { items: [refusedEvalDev], next_cursor: null, total: 1, complete: true } },
+      {
+        method: "GET",
+        path: "/clients",
+        pure: true,
+        body: { items: [{ name: "mac-96", macs: [evalOnlyMac], source_ips: [], profile: "default", tags: [], position: 0 }], next_cursor: null },
+      },
+      { method: "GET", path: "/profiles", body: { items: [defaultProf, lan96OnlyProf], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: [snapEveryoneNet, lan96Net], next_cursor: null } },
+      {
+        method: "GET",
+        path: `/devices/${encodeURIComponent(evalOnlyMac)}/protection`,
+        body: {
+          device: evalOnlyMac,
+          client: "mac-96",
+          last_mac: evalOnlyMac,
+          last_ip: "192.168.96.9",
+          configured: { profile: "default", reason: "client_mac", client: "mac-96" },
+          observed: [],
+          complete: true,
+          range: protRange,
+        },
+      },
+    ]);
+    const vRefusedEval = renderApp(`/devices/${encodeURIComponent(evalOnlyMac)}`);
+    await user.click(await screen.findByRole("combobox", { name: "Profile assigned by the client entry mac-96" }, T));
+    await user.click(await screen.findByRole("option", { name: "Lan96Only (lan96-only)" }, T));
+    await waitFor(
+      () => {
+        const impact = document.querySelector("[data-slot=impact]");
+        expect(impact).toHaveTextContent("10.96.0.5 → profile lan96-only");
+        expect(impact).toHaveTextContent("192.168.96.9 → no profile: its queries will be refused");
+      },
+      T,
+    );
+    vRefusedEval.unmount();
+
+    // 16) Loaded 32-address device matches Core's reported `(last_mac, last_ip)` tuple against the grid
+    //     when `/networks` is unread, and leaves local slots unknown when the reported tuple is not in the grid.
+    const cappedMac = "02:aa:bb:cc:dd:97";
+    const thirtyTwoAddrs = Array.from({ length: 32 }, (_, idx) => `10.97.0.${idx + 1}`);
+    const cappedDev = mkSeen(cappedMac, {
+      mac: cappedMac,
+      macs: [cappedMac],
+      addresses: thirtyTwoAddrs,
+      configured: { profile: "p-unread", reason: "client_mac", client: "capped-client" },
+    });
+    const cappedClients: Rec[] = [
+      { name: "capped-client", macs: [cappedMac], source_ips: [], profile: "p-unread", tags: [], position: 0 },
+      { name: "known-single", macs: [], source_ips: ["10.97.0.1/32"], profile: "default", tags: [], position: 1 },
+    ];
+    core([
+      { method: "GET", path: "/settings", body: noDefSettings },
+      { method: "GET", path: "/devices", body: { items: [cappedDev], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: cappedClients, next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [defaultProf, pUnread], next_cursor: null } },
+      { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
+      {
+        method: "GET",
+        path: `/devices/${encodeURIComponent(cappedMac)}/protection`,
+        body: {
+          device: cappedMac,
+          client: "capped-client",
+          last_mac: cappedMac,
+          last_ip: "10.97.0.17",
+          configured: { profile: "p-unread", reason: "client_mac", client: "capped-client" },
+          observed: [],
+          complete: true,
+          range: protRange,
+        },
+      },
+    ]);
+    const vCappedHit = renderApp(`/devices/${encodeURIComponent(cappedMac)}`);
+    const cappedHitPanel = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+    await waitFor(
+      () => {
+        expect(cappedHitPanel).toHaveTextContent("10.97.0.17 gets profile p-unread");
+        expect(cappedHitPanel).toHaveTextContent("not known yet (networks unread)");
+      },
+      T,
+    );
+    vCappedHit.unmount();
+
+    core([
+      { method: "GET", path: "/settings", body: noDefSettings },
+      { method: "GET", path: "/devices", body: { items: [cappedDev], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: cappedClients, next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [defaultProf, pUnread], next_cursor: null } },
+      { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
+      {
+        method: "GET",
+        path: `/devices/${encodeURIComponent(cappedMac)}/protection`,
+        body: {
+          device: cappedMac,
+          client: "capped-client",
+          last_mac: cappedMac,
+          last_ip: "10.97.9.99",
+          configured: { profile: "p-unread", reason: "client_mac", client: "capped-client" },
+          observed: [],
+          complete: true,
+          range: protRange,
+        },
+      },
+    ]);
+    const vCappedMiss = renderApp(`/devices/${encodeURIComponent(cappedMac)}`);
+    const cappedMissPanel = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+    await waitFor(
+      () => expect(cappedMissPanel).toHaveTextContent("By the current configuration it gets the profile"),
+      T,
+    );
+    expect(cappedMissPanel.textContent).not.toContain("10.97.0.17 gets profile p-unread");
+    expect(cappedMissPanel.textContent).not.toContain("10.97.0.1 gets profile p-unread");
+    vCappedMiss.unmount();
+
+    // 17) `protectionAnswer` evaluates an unseen named client's `configured` with that client's first MAC,
+    //     matching the `last_mac` it reports.
+    const unseenNamedMac = "02:aa:bb:cc:dd:9a";
+    const unseenNamedLookup = (p: string): unknown => {
+      if (p === "/devices") return { items: [] };
+      if (p === "/clients") {
+        return {
+          items: [{ name: "unseen-mac-client", macs: [unseenNamedMac.toUpperCase()], source_ips: [], profile: "mac-only-9a", tags: [], position: 0 }],
+        };
+      }
+      if (p === "/settings") return { settings: { default_profile: null } };
+      if (p === "/profiles") {
+        return { items: [{ ...DEFAULT, id: "mac-only-9a", name: "MacOnly9a", admitted_sources: [{ network: "mac-net-9a" }] }] };
+      }
+      if (p === "/networks") {
+        return { items: [{ id: "mac-net-9a", name: "MacNet9a", entries: [unseenNamedMac], system: false }] };
+      }
+      return undefined;
+    };
+    const unseenNamedAns = protectionAnswer("/devices/unseen-mac-client/protection", unseenNamedLookup) as {
+      last_mac?: string;
+      configured: { profile: string | null; reason: string; client: string | null };
+    };
+    expect(unseenNamedAns.last_mac).toBe(unseenNamedMac);
+    expect(unseenNamedAns.configured).toEqual({
+      profile: "mac-only-9a",
+      reason: "client_mac",
+      client: "unseen-mac-client",
+    });
   });
 });

@@ -3197,4 +3197,29 @@ describe("client draft impact preview (edge selection rules)", () => {
       [macB, "none", "client", "p-b"],
     ]);
   });
+
+  it("evaluates an augmented subjectDevice instead of the matching fleet row in evaluateEntryChangeWithSubject", () => {
+    const office = client("office", { macs: [], source_ips: ["192.168.96.0/24"], profile: "default", position: 0 });
+    const fleetRow = device("02:aa:bb:cc:dd:d7", {
+      mac: "02:aa:bb:cc:dd:d7",
+      macs: ["02:aa:bb:cc:dd:d7"],
+      addresses: ["10.96.0.5"],
+      configured: { profile: null, reason: "none", client: null },
+    });
+    const augmentedSubject = { ...fleetRow, addresses: ["192.168.96.9", ...fleetRow.addresses] };
+    const ev = evaluateEntryChangeWithSubject(
+      office,
+      { ...office, profile: "p1" },
+      [office],
+      [fleetRow],
+      null,
+      { profiles: [{ id: "default" }, { id: "p1" }], networks: [] },
+      augmentedSubject,
+    );
+    expect(ev.subjectAffectedCount).toBe(1);
+    expect(ev.subject?.map((s) => [s.address, s.before.profileId, s.after.profileId])).toEqual([
+      ["10.96.0.5", null, null],
+      ["192.168.96.9", "default", "p1"],
+    ]);
+  });
 });
