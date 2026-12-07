@@ -113,7 +113,8 @@ export function followConfigChange(key: string, what: string, before: EdgeStatus
 }
 
 /** How the configuration core names for an edge relates to the followed save. */
-function configRelation(follow: Follow, edge: string, item: RolloutItem, status: EdgeStatusView): "exact" | "superseded" | "waiting" {
+function configRelation(follow: Follow | null | undefined, edge: string, item: RolloutItem, status: EdgeStatusView): "exact" | "superseded" | "waiting" {
+  if (!follow) return "exact";
   // When core reported the exact configuration id produced by this save, confirm that exact id
   // OR a causally newer published configuration whose generation incorporates this save (so a
   // later save D that supersedes C before publication settles when D applies, while an older
@@ -143,15 +144,62 @@ function configRelation(follow: Follow, edge: string, item: RolloutItem, status:
 }
 
 /** Core's hold reason for `edge` when evaluated at or after `follow`'s configuration generation. */
-function heldForFollow(follow: Follow, status: EdgeStatusView) {
-  const held = status.config_held;
-  if (!held) return null;
+function heldForFollow(follow: Follow | null | undefined, status: EdgeStatusView) {
+  if (!follow || !status.config_held) return null;
   const targetGen = follow.effects?.config_generation;
   const heldGen = status.config_held_generation;
   if (typeof targetGen === "number" && typeof heldGen === "number" && heldGen < targetGen) {
     return null;
   }
-  return held;
+  return status.config_held;
+}
+
+function waitingConfigReason(follow: Follow, late: boolean): string {
+  if (late && !follow.effects) {
+    return "Core published no new configuration to this edge after the save. Either the change does not concern this edge, or core has not published it; the edge's page shows what it runs.";
+  }
+  if (follow.effects && follow.effects.builds.length > 0) {
+    return "Waiting for the bundles this change builds again; core publishes the new configuration once they are built.";
+  }
+  return "Waiting for core to publish the new configuration to this edge…";
+}
+
+function heldOrUnconfirmed(
+  base: Pick<EdgeRollout, "edge" | "name" | "link">,
+  online: boolean,
+  held: { message: string } | null,
+  fallbackReason: string,
+): EdgeRollout {
+  if (held) return { ...base, state: "failed", offline: !online, reason: held.message };
+  return { ...base, state: "unconfirmed", offline: !online, reason: fallbackReason };
+}
+
+function edgeConfigRollout(e: EdgeView, s: EdgeStatuses, follow: Follow | null | undefined, late: boolean): EdgeRollout {
+  const id = e.id ?? "";
+  const base = { edge: id, name: e.name || id, link: edgeLink(e) };
+  const status = s.statuses.get(id);
+  if (!status) {
+    const reason = s.unread.includes(id) ? "Its status could not be read." : "Reading its status…";
+    return { ...base, state: "unconfirmed", reason };
+  }
+  const st = rolloutOfStatus(status);
+  if (follow?.effects && !follow.effects.edges.includes(id)) {
+    return { ...base, state: "applied", reason: "Not affected: this change leaves its configuration as it is." };
+  }
+  const held = heldForFollow(follow, status);
+  const c = st.config;
+  if (!c?.published) {
+    return heldOrUnconfirmed(base, st.online, held, "Core has not published a configuration to this edge.");
+  }
+  const relation = configRelation(follow, id, c, status);
+  if (follow && relation === "waiting") {
+    return heldOrUnconfirmed(base, st.online, held, waitingConfigReason(follow, late));
+  }
+  const out = itemRollout(c, st);
+  if (relation === "superseded" && out.state === "applied") {
+    return { ...base, ...out, reason: "Superseded by a newer configuration that includes this change." };
+  }
+  return { ...base, ...out };
 }
 
 /**
@@ -162,40 +210,7 @@ function heldForFollow(follow: Follow, status: EdgeStatusView) {
  * edge with nothing new is unaffected or unpublished, not "in progress".
  */
 export function configRollout(s: EdgeStatuses, follow?: Follow | null, late = false): EdgeRollout[] {
-  return (s.edges ?? []).map((e): EdgeRollout => {
-    const id = e.id ?? "";
-    const base = { edge: id, name: e.name || id, link: edgeLink(e) };
-    const status = s.statuses.get(id);
-    if (!status) return { ...base, state: "unconfirmed", reason: s.unread.includes(id) ? "Its status could not be read." : "Reading its status…" };
-    const st = rolloutOfStatus(status);
-    if (follow?.effects && !follow.effects.edges.includes(id)) return { ...base, state: "applied", reason: "Not affected: this change leaves its configuration as it is." };
-    const held = follow ? heldForFollow(follow, status) : null;
-    const c = st.config;
-    if (!c?.published) {
-      if (held) return { ...base, state: "failed", offline: !st.online, reason: held.message };
-      return { ...base, state: "unconfirmed", offline: !st.online, reason: "Core has not published a configuration to this edge." };
-    }
-    const relation = follow ? configRelation(follow, id, c, status) : "exact";
-    if (follow && relation === "waiting") {
-      if (held) return { ...base, state: "failed", offline: !st.online, reason: held.message };
-      return {
-        ...base,
-        state: "unconfirmed",
-        offline: !st.online,
-        reason:
-          late && !follow.effects
-            ? "Core published no new configuration to this edge after the save. Either the change does not concern this edge, or core has not published it; the edge's page shows what it runs."
-            : follow.effects && follow.effects.builds.length > 0
-              ? "Waiting for the bundles this change builds again; core publishes the new configuration once they are built."
-              : "Waiting for core to publish the new configuration to this edge…",
-      };
-    }
-    const out = itemRollout(c, st);
-    if (relation === "superseded" && out.state === "applied") {
-      return { ...base, ...out, reason: "Superseded by a newer configuration that includes this change." };
-    }
-    return { ...base, ...out };
-  });
+  return (s.edges ?? []).map((e) => edgeConfigRollout(e, s, follow, late));
 }
 
 /** Nothing more will happen soon: every edge applied, or the only ones left are offline. */
