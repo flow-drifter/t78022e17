@@ -501,7 +501,7 @@ impl BuildJob {
         let model = self.cx.config.model().await?;
         let Some(def) = model.bundles.get(&self.bundle).cloned() else {
             // Deleted: its rows go (versions age out with retention).
-            super::retire(&self.cx, &self.bundle).await?;
+            super::retire(&self.cx, &self.bundle, None).await?;
             return Ok(None);
         };
         // A proposed split (a tier or `hot_max_mib` change) waits for its dry run (bundles.md §2
@@ -551,7 +551,7 @@ impl BuildJob {
             .await?;
         let Some((crate::entries::Snapshot { runs, pin }, row, prev, seed_head, incarnation)) = read else {
             // Deleted since the model was read: as above.
-            super::retire(&self.cx, &self.bundle).await?;
+            super::retire(&self.cx, &self.bundle, None).await?;
             return Ok(None);
         };
         let seed = bundle_hash_seed(&self.bundle);
@@ -1942,9 +1942,9 @@ impl HeavyJob for BuildJob {
                 // nothing (#168).
                 Err(e) if self.ctx.is_some() && !self.same_bundle().await => {
                     tracing::info!(bundle = %self.bundle, error = %format!("{e:#}"), "a build step failed after its bundle was deleted");
-                    self.ctx = None;
+                    let incarnation = self.ctx.take().map(|c| c.incarnation);
                     self.phase = Phase::Done;
-                    super::retire(&self.cx, &self.bundle).await?;
+                    super::retire(&self.cx, &self.bundle, incarnation).await?;
                     Ok(Step::Done)
                 }
                 Err(e) => {

@@ -618,17 +618,23 @@ async fn a_build_failure_says_what_stays_and_retiring_resolves_it() {
 }
 
 /// #148: a build row of another incarnation is not the bundle's: `derive_pending` builds the
-/// bundle as one never built, its status reads `never` meanwhile, and retiring leaves a row of
-/// the bundle defined now alone.
+/// bundle as one never built, and its status reads `never` meanwhile. Retiring an incarnation
+/// leaves the row of another one alone (a bundle created again that has built since).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_build_row_of_another_incarnation_counts_as_none() {
     let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
     let h1 = with_bundle(&c).await;
     idle(&c).await;
     let cx = picket_core::compiler::BuildCx::of(&c.state);
-    // Retiring while the bundle defined now has its row: nothing goes.
+    // Retiring an earlier incarnation of the bundle: the row of the one defined now stays.
+    let live: i64 = c
+        .state
+        .db
+        .read(|db| Ok::<_, anyhow::Error>(db.query_row("SELECT incarnation FROM bundles WHERE id = 'b'", [], |r| r.get(0))?))
+        .await
+        .unwrap();
     let mut events = c.state.compiler.events();
-    picket_core::compiler::retire(&cx, "b").await.unwrap();
+    picket_core::compiler::retire(&cx, "b", Some(live.wrapping_add(1))).await.unwrap();
     assert_eq!(build_row(&c, "b").await.unwrap().1.as_deref(), Some(h1.as_str()));
     assert!(
         matches!(events.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty)),

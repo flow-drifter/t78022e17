@@ -434,7 +434,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
         Ended::Committed(ch, published, changed) => (ch, published, changed),
         Ended::Deleted => {
             tracing::info!(bundle = %bundle, "bundle deleted (or created again) while it built; nothing committed");
-            return super::retire(cx, bundle).await;
+            return super::retire(cx, bundle, Some(incarnation)).await;
         }
     };
     cx.alerts.announce(ch);

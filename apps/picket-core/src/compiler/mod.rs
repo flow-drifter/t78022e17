@@ -693,9 +693,10 @@ pub async fn fail(cx: &BuildCx, bundle: &str, error: &str) {
 }
 
 /// A deleted bundle (or one created again since): its compiled state goes (its versions age out
-/// with retention, while edges still run them), and its build failure is resolved. A build row
-/// of the incarnation defined now is not the deleted one's: nothing is retired.
-pub async fn retire(cx: &BuildCx, bundle: &str) -> anyhow::Result<()> {
+/// with retention, while edges still run them), and its build failure is resolved. With the
+/// `incarnation` retired, a build row of another one (the bundle created again has built since)
+/// is not the deleted bundle's: nothing is retired. `None` retires what the bundle has.
+pub async fn retire(cx: &BuildCx, bundle: &str, incarnation: Option<i64>) -> anyhow::Result<()> {
     let b = bundle.to_string();
     let alerts = cx.alerts.clone();
     let keys = cx.keys.clone();
@@ -703,7 +704,9 @@ pub async fn retire(cx: &BuildCx, bundle: &str) -> anyhow::Result<()> {
     let ch = cx
         .db
         .write(move |c| {
-            if store::live_build_row(c, &b)?.is_some() {
+            if let Some(inc) = incarnation
+                && store::build_row(c, &b)?.is_some_and(|r| r.incarnation != inc)
+            {
                 return Ok::<_, anyhow::Error>(None);
             }
             let published = crate::store::publish::publish(c, Vec::new(), |tx, swaps| {
@@ -728,7 +731,7 @@ pub async fn retire(cx: &BuildCx, bundle: &str) -> anyhow::Result<()> {
         })
         .await?;
     let Some(ch) = ch else {
-        tracing::info!(bundle = %bundle, "the bundle defined now has built since: nothing is retired");
+        tracing::info!(bundle = %bundle, "the bundle created again has built since: nothing is retired");
         return Ok(());
     };
     cx.keys.end_build(bundle);
@@ -803,16 +806,16 @@ pub async fn derive_pending(cx: &BuildCx, reason: &str) -> anyhow::Result<usize>
                 }
             }
             let ids: HashSet<&str> = specs2.iter().map(|s| s.id.as_str()).collect();
-            let gone: Vec<String> = rows
-                .keys()
-                .filter(|k| !ids.contains(k.as_str()))
-                .cloned()
+            let gone: Vec<(String, i64)> = rows
+                .iter()
+                .filter(|(k, _)| !ids.contains(k.as_str()))
+                .map(|(k, r)| (k.clone(), r.incarnation))
                 .collect();
             Ok::<_, anyhow::Error>((due, gone))
         })
         .await?;
-    for b in &gone {
-        retire(cx, b).await?;
+    for (b, inc) in &gone {
+        retire(cx, b, Some(*inc)).await?;
     }
     for b in &due {
         cx.compiler.request(
