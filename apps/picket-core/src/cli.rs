@@ -420,8 +420,14 @@ fn backup(data_dir: &Path, output: &Path) -> Result<(), ExitError> {
     use std::os::unix::fs::OpenOptionsExt;
     crate::instance::require_marker(data_dir)?;
     let _lock = crate::instance::lock_data_dir(data_dir)?;
-    // core.db alone: a backup leaves metrics.db out.
-    crate::db::schema::check_core(data_dir)?;
+    // core.db alone: a backup leaves metrics.db out. Its check may use the output's directory
+    // for recovery stand-ins when neither usual workspace can take them.
+    let output_dir = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .to_path_buf();
+    crate::db::schema::check_core_using(data_dir, &[output_dir])?;
     let snap = crate::recovery::backup::snapshot(&crate::recovery::backup::Origin {
         data_dir: data_dir.to_path_buf(),
         store_root: data_dir.to_path_buf(),

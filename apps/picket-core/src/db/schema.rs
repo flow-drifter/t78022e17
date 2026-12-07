@@ -145,9 +145,14 @@ pub fn create_fresh(opts: &DbOptions, s: &Schema) -> Result<()> {
 /// a WAL read) applies. A missing or empty file with a WAL or journal holding content is refused
 /// as ambiguous: SQLite would delete that WAL on opening a file of no pages.
 pub fn check(opts: &DbOptions, s: &Schema) -> Result<(), ExitError> {
+    check_using(opts, s, &[])
+}
+
+/// [`check`], with `extra` workspaces for recovery stand-ins ([`evidence::committed_using`]).
+fn check_using(opts: &DbOptions, s: &Schema, extra: &[std::path::PathBuf]) -> Result<(), ExitError> {
     let path = opts.path.display();
     // An I/O failure is retryable (exit 1); what the files say is a refusal (exit 78).
-    let found = match evidence::committed(&opts.path)
+    let found = match evidence::committed_using(&opts.path, extra)
         .map_err(|e| ExitError::failed(format!("cannot read {path}: {e:#}")))?
     {
         evidence::Committed::Version(v) => v,
@@ -457,6 +462,13 @@ mod sync_hook {
 
 /// `core.db` alone, as [`check_databases`] checks it: what an instance backup holds.
 pub fn check_core(data_dir: &Path) -> Result<(), ExitError> {
+    check_core_using(data_dir, &[])
+}
+
+/// [`check_core`], with `extra` workspaces for recovery stand-ins, tried after the data
+/// directory's `tmp/` and the system's temporary directory: an offline backup offers the
+/// directory it writes to, so a check it can't do there doesn't stop a backup it could take.
+pub fn check_core_using(data_dir: &Path, extra: &[std::path::PathBuf]) -> Result<(), ExitError> {
     let core = DbOptions::core(data_dir);
     if !core
         .path
@@ -469,7 +481,7 @@ pub fn check_core(data_dir: &Path) -> Result<(), ExitError> {
             data_dir.display()
         )));
     }
-    check(&core, &CORE)
+    check_using(&core, &CORE, extra)
 }
 
 /// `core.db`'s tables and indexes.
@@ -3486,9 +3498,9 @@ mod tests {
             &format!("{METRICS_SQL}; PRAGMA user_version = {};", METRICS.version),
         );
         lay_files(&metrics, &main, Some(&wal), None);
-        evidence::fail_hook::fail_recovery_in(Some(tmp.clone()));
+        evidence::fail_hook::fail_recovery_in(vec![tmp.clone()]);
         let got = evidence::committed(&metrics.path);
-        evidence::fail_hook::fail_recovery_in(None);
+        evidence::fail_hook::fail_recovery_in(vec![]);
         assert_eq!(got.unwrap(), evidence::Committed::Version(METRICS.version));
         assert_eq!(
             std::fs::read_dir(&tmp).unwrap().count(),
@@ -3533,5 +3545,34 @@ mod tests {
         );
         assert_eq!(std::fs::read_dir(dir.join("tmp")).unwrap().count(), 0);
         check_databases(&dir).unwrap();
+    }
+
+    /// CodeRabbit review: an offline backup's check of a `core.db` with a committed WAL works in
+    /// the directory the backup writes to when neither usual workspace can recover it; the plain
+    /// check, which has no such directory, reports the failure as retryable.
+    #[test]
+    fn an_offline_backup_checks_in_its_own_directory_when_others_fail() {
+        let d = tempfile::tempdir().unwrap();
+        let (core, _) = fresh(d.path());
+        let tmp = d.path().join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let (main, wal) = wal_fixture(
+            &core,
+            &format!("{CORE_SQL}; PRAGMA user_version = {};", CORE.version),
+        );
+        std::fs::write(&core.path, main).unwrap();
+        std::fs::write(&side_files(&core.path)[0], wal).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        evidence::fail_hook::fail_recovery_in(vec![tmp.clone(), std::env::temp_dir()]);
+        let plain = check_core(d.path());
+        let using = check_core_using(d.path(), &[out.path().to_path_buf()]);
+        evidence::fail_hook::fail_recovery_in(vec![]);
+        assert_eq!(plain.unwrap_err().code, 1, "retryable");
+        using.unwrap();
+        assert_eq!(
+            std::fs::read_dir(out.path()).unwrap().count(),
+            0,
+            "its stand-ins are removed"
+        );
     }
 }

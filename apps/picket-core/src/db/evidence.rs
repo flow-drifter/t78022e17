@@ -62,6 +62,12 @@ pub enum Committed {
 /// WAL or journal that isn't a regular file (a FIFO would block a read) is refused before
 /// anything opens it.
 pub fn committed(path: &Path) -> Result<Committed> {
+    committed_using(path, &[])
+}
+
+/// [`committed`], with `extra` workspaces for recovery stand-ins tried after the usual ones (an
+/// offline backup offers the directory it writes to).
+pub fn committed_using(path: &Path, extra: &[PathBuf]) -> Result<Committed> {
     let resolved = match std::fs::canonicalize(path) {
         Ok(p) => p,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
@@ -100,7 +106,7 @@ pub fn committed(path: &Path) -> Result<Committed> {
         });
     }
     if evidence {
-        return recovered(path, meta.len(), wal.as_deref(), journal.as_deref());
+        return recovered(path, meta.len(), wal.as_deref(), journal.as_deref(), extra);
     }
     if meta.len() < HEADER_LEN {
         return Ok(Committed::NotDatabase("is too short to be a database".into()));
@@ -200,12 +206,18 @@ pub fn is_corruption(e: &rusqlite::Error) -> bool {
 /// when its super-journal is gone), recovers the WAL into a private SHM, and reads the first
 /// page. Costs, all explicit and only after a crash: 64 KiB written; the journal read and
 /// written; the WAL read once by SQLite's recovery (as `Db::open` reads it again afterwards).
-fn recovered(path: &Path, main_len: u64, wal: Option<&Path>, journal: Option<&Path>) -> Result<Committed> {
+fn recovered(
+    path: &Path,
+    main_len: u64,
+    wal: Option<&Path>,
+    journal: Option<&Path>,
+    extra: &[PathBuf],
+) -> Result<Committed> {
     // A workspace is used only if both the stand-ins and SQLite's recovery of them work there:
     // any failure other than SQLite's verdict on the files (a full disk or quota, a path longer
     // than SQLite takes) removes it and the next is tried.
     let mut last = None;
-    for base in Scratch::workspaces(path) {
+    for base in Scratch::workspaces(path, extra) {
         let scratch = match Scratch::prepare_in(&base, path, main_len, wal, journal) {
             Ok(scratch) => scratch,
             Err(e) => {
@@ -268,13 +280,17 @@ struct Scratch {
 
 impl Scratch {
     /// Where stand-ins of the database at `db` may go, in order: `tmp/` beside it when it is a
-    /// directory, then the system's temporary directory.
-    fn workspaces(db: &Path) -> Vec<PathBuf> {
+    /// directory, the system's temporary directory, then `extra`.
+    fn workspaces(db: &Path, extra: &[PathBuf]) -> Vec<PathBuf> {
         let beside = db
             .parent()
             .map(|p| p.join("tmp"))
             .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_dir()));
-        beside.into_iter().chain([std::env::temp_dir()]).collect()
+        beside
+            .into_iter()
+            .chain([std::env::temp_dir()])
+            .chain(extra.iter().cloned())
+            .collect()
     }
 
     /// Makes the stand-ins in the workspace `base`: the main file's stand-in (a sparse file of its
@@ -340,7 +356,7 @@ pub(crate) mod fail_hook {
 
     thread_local! {
         static FAIL_IN: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
-        static RECOVERY_FAILS_IN: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+        static RECOVERY_FAILS_IN: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
     }
 
     pub(crate) fn check(base: &Path) -> anyhow::Result<()> {
@@ -351,7 +367,7 @@ pub(crate) mod fail_hook {
     }
 
     pub(crate) fn check_recovery(base: &Path) -> anyhow::Result<()> {
-        if RECOVERY_FAILS_IN.with(|f| f.borrow().as_deref() == Some(base)) {
+        if RECOVERY_FAILS_IN.with(|f| f.borrow().iter().any(|b| b == base)) {
             anyhow::bail!("injected failure recovering stand-ins in {}", base.display());
         }
         Ok(())
@@ -362,8 +378,8 @@ pub(crate) mod fail_hook {
         FAIL_IN.with(|f| *f.borrow_mut() = base);
     }
 
-    /// SQLite's recovery of stand-ins in `base` fails on this thread, until `None`.
-    pub(crate) fn fail_recovery_in(base: Option<PathBuf>) {
-        RECOVERY_FAILS_IN.with(|f| *f.borrow_mut() = base);
+    /// SQLite's recovery of stand-ins in each of `bases` fails on this thread, until emptied.
+    pub(crate) fn fail_recovery_in(bases: Vec<PathBuf>) {
+        RECOVERY_FAILS_IN.with(|f| *f.borrow_mut() = bases);
     }
 }
