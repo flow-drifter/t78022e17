@@ -1134,7 +1134,11 @@ pub async fn logout(
         // clearing the cookie, which goes by name and path, could expire that one's. Nothing is
         // ended and no cookie is set.
         for key in keys.iter().filter(|k| session_id(k) != id) {
-            match s.auth.sessions.check_key_with(key, || PolicySnapshot::from_settings(s.settings()), false) {
+            match s
+                .auth
+                .sessions
+                .check_key_with(key, || PolicySnapshot::from_settings(s.settings()), false)
+            {
                 Check::Valid(_) => {
                     return ApiError::new(
                         StatusCode::CONFLICT,
