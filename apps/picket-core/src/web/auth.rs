@@ -1084,12 +1084,13 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take()
             {
-                let _ = tx.send(());
+                tx.send(()).unwrap();
             }
-            let _ = release_rx
+            release_rx
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .recv();
+                .recv()
+                .unwrap();
         }));
 
         let policy_extended = Arc::new(std::sync::atomic::AtomicBool::new(false));
