@@ -9,7 +9,7 @@ for attempt in 1 2 3; do
     mkdir "$staging/packages"
     if gh run download "$RUN_ID" --name packages --dir "$staging/packages"; then
         # Refuse to mix this run's packages with an existing destination.
-        if [ -e target/packages ]; then
+        if [[ -e target/packages ]]; then
             echo 'target/packages already exists' >&2
             exit 1
         fi
@@ -17,7 +17,7 @@ for attempt in 1 2 3; do
         exit 0
     fi
     rm -rf "$staging/packages"
-    if [ "$attempt" -lt 3 ]; then
+    if [[ "$attempt" -lt 3 ]]; then
         delay=$((attempt * 10))
         echo "Package artifact download attempt $attempt failed; retrying in ${delay}s" >&2
         sleep "$delay"
