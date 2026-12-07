@@ -447,6 +447,26 @@ impl Answer<'_> {
             _ => false,
         }
     }
+
+    /// Whether a recorded failure for `ip` refuses this answer (verdict rule).
+    fn failure_refuses(&mut self, c: &FwClient, ip: IpAddr, why: FwRefusal) -> bool {
+        match why {
+            FwRefusal::AddressChanged => true,
+            FwRefusal::SetFull if self.req.firewall.on_full == OnFull::Servfail => true,
+            _ => self.requires(c, ip),
+        }
+    }
+
+    /// True once at least one recorded failure already refuses this answer.
+    fn has_refusing_failure(&mut self, c: &FwClient) -> bool {
+        for idx in 0..self.failed.len() {
+            let (ip, why) = self.failed[idx];
+            if self.failure_refuses(c, ip, why) {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// A covered key's refresh ([`FwClient::refresh_covered`]): the expiry the answer wants, the
@@ -694,6 +714,7 @@ pub(crate) struct AllowGrantUndo {
     prev: Vec<Option<shadow::Entry>>,
     owner: u64,
     attempted_exp: u64,
+    now_at_grant: u64,
 }
 
 impl AllowGrantUndo {
@@ -717,10 +738,26 @@ impl AllowGrantUndo {
         dropped
     }
 
-    /// True when this grant installed at least one firewall pair that was absent (or expired) in
-    /// the shadow map immediately before the grant.
-    pub(crate) fn installed_new_pair(&self) -> bool {
-        self.prev.iter().any(Option::is_none)
+    /// True when every key in this grant already held a live, confirmed temporary IP allow for
+    /// the same owner before the grant and the new target expiry (`now + new_remaining_s`) is
+    /// strictly below that pre-grant temporary allow expiry.
+    ///
+    /// Pairs that were absent, unconfirmed, held only DNS coverage (`allow_exp <= now_at_grant`
+    /// or `allow_owner != Some(self.owner)`), or held a shorter temporary allow are not
+    /// shortenings and must pass `allowable_ip`.
+    pub(crate) fn is_strict_allow_shortening(&self, now: u64, new_remaining_s: u64) -> bool {
+        if self.prev.is_empty() {
+            return false;
+        }
+        let new_exp = now.saturating_add(new_remaining_s);
+        self.prev.iter().all(|p| {
+            p.is_some_and(|e| {
+                !e.unconfirmed
+                    && e.allow_owner == Some(self.owner)
+                    && e.allow_exp > self.now_at_grant
+                    && new_exp < e.allow_exp
+            })
+        })
     }
 }
 
@@ -2205,7 +2242,7 @@ impl FwClient {
         req: &FwRequest<'_>,
         mut again: Option<&mut Vec<(FwKey, IpAddr, u32)>>,
     ) {
-        if !a.enforced(self) || !a.failed.is_empty() {
+        if !a.enforced(self) || a.has_refusing_failure(self) {
             return;
         }
         let now = self.now_s();
@@ -2309,12 +2346,7 @@ impl FwClient {
         // says so; an answer that must be confirmed is refused for any address the client
         // couldn't reach without the entry that failed. The most specific cause is reported.
         for (ip, why) in std::mem::take(&mut a.failed) {
-            let refused = match why {
-                FwRefusal::AddressChanged => true,
-                FwRefusal::SetFull if req.firewall.on_full == OnFull::Servfail => true,
-                _ => a.requires(self, ip),
-            };
-            if refused {
+            if a.failure_refuses(self, ip, why) {
                 out.refusal = out.refusal.max(Some(why));
             } else if matches!(why, FwRefusal::HelperUnreachable | FwRefusal::AckTimeout) {
                 // The answer leaves without the ack (`fw_ack_late`).
@@ -2564,6 +2596,7 @@ impl FwClient {
             prev,
             owner,
             attempted_exp: allow_exp,
+            now_at_grant: now,
         })
     }
 
@@ -10075,6 +10108,123 @@ mod tests {
             out2.refusal,
             Some(FwRefusal::AckTimeout),
             "multi-key answer must refuse when sibling coverage lapses during refresh"
+        );
+    }
+
+    /// A non-refusing failure on a destination that does not require confirmation (e.g.
+    /// `always_reachable`) must NOT skip `recheck_confirmed_coverage` for required keys in the
+    /// same answer: a stale required key is still refreshed or refused with `AckTimeout`.
+    #[tokio::test]
+    async fn nonrefusing_sibling_failure_does_not_skip_confirmed_coverage_recheck() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        let open_cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
+            "firewall": {
+                "interfaces": [{"name": "br0", "mode": "enforce"}],
+                "always_reachable": ["203.0.113.0/24"],
+                "ack_wait_ms": 1000,
+            }
+        }))
+        .unwrap();
+        c.prepare(&open_cfg).await.unwrap();
+        c.config_active(&open_cfg);
+        assert!(
+            until(Duration::from_secs(5), || c.seeded.load(Relaxed)).await,
+            "seeded"
+        );
+
+        let m = [0x02, 0, 0, 0, 0, 0x27];
+        let src: IpAddr = "192.168.1.49".parse().unwrap();
+        let dst_req: IpAddr = "100.100.100.194".parse().unwrap();
+        let dst_open: IpAddr = "203.0.113.9".parse().unwrap();
+        c.neighbours.replace(&[(src, m)]);
+        let fw_cfg = ProfileFirewall {
+            grace_s: 0,
+            confirm_before_answer: true,
+            ..ProfileFirewall::default()
+        };
+        let k_req = FwKey {
+            set: SetId::P4,
+            src: Some(src),
+            dst: dst_req,
+        };
+        let k_open = FwKey {
+            set: SetId::P4,
+            src: Some(src),
+            dst: dst_open,
+        };
+
+        // Pre-confirm required destination (`exp = now + 6`).
+        let dk = DeviceKey::Mac(m);
+        let pre = c
+            .ensure(&FwRequest {
+                client: src,
+                device: &dk,
+                profile: "p",
+                firewall: &fw_cfg,
+                addrs: &[FwAddr {
+                    ip: dst_req,
+                    client_ttl: 5,
+                }],
+            })
+            .await;
+        assert_eq!(pre.refusal, None);
+        let req_ops_before = ops_on(&f, &k_req).len();
+
+        // Fail `dst_open` (non-refusing because it is in `always_reachable`) after a +3s skew so
+        // `dst_req` drops below response-time coverage (`3s < 6s`) while `dst_open` is awaited.
+        let pause_open = Arc::new(Notify::new());
+        {
+            let mut st = f.st();
+            st.fail_dst.push((dst_open, "backend_err".into()));
+            st.pause_ensure = Some(Arc::clone(&pause_open));
+        }
+        let task = tokio::spawn({
+            let c = Arc::clone(&c);
+            async move {
+                let dk = DeviceKey::Mac(m);
+                let addrs = [
+                    FwAddr {
+                        ip: dst_req,
+                        client_ttl: 5,
+                    },
+                    FwAddr {
+                        ip: dst_open,
+                        client_ttl: 5,
+                    },
+                ];
+                c.ensure(&FwRequest {
+                    client: src,
+                    device: &dk,
+                    profile: "p",
+                    firewall: &fw_cfg,
+                    addrs: &addrs,
+                })
+                .await
+            }
+        });
+        assert!(until(Duration::from_secs(3), || !ops_on(&f, &k_open).is_empty()).await);
+        // Pause the ensuing refresh of `dst_req` too and advance +3s so it also drops below
+        // response-time coverage, proving pass 2 refuses instead of serving a stale entry.
+        let pause_refresh = Arc::new(Notify::new());
+        f.st().pause_ensure = Some(Arc::clone(&pause_refresh));
+        c.skew_s.fetch_add(3, Relaxed);
+        pause_open.notify_one();
+
+        assert!(
+            until(Duration::from_secs(3), || ops_on(&f, &k_req).len()
+                > req_ops_before)
+            .await,
+            "non-refusing failure on always_reachable sibling must not skip coverage recheck"
+        );
+        c.skew_s.fetch_add(7, Relaxed);
+        pause_refresh.notify_one();
+
+        let out = task.await.unwrap();
+        assert_eq!(
+            out.refusal,
+            Some(FwRefusal::AckTimeout),
+            "answer must refuse when required key still lacks response-time coverage after non-refusing sibling failure"
         );
     }
 

@@ -959,16 +959,18 @@ impl Bypass {
             return Ok(());
         };
         let ip = ip.to_canonical();
-        let installed_new = granted
-            .iter()
-            .any(|g| g.allow_id == a.allow_id && g.undo.installed_new_pair());
-        let allowed = match prev {
-            Some(old) if !installed_new => {
-                retime_ip_allowed(old.expires_at, a.expires_at, ip, &edge.dns.interfaces)
+        let batch_grant = granted.iter().find(|g| g.allow_id == a.allow_id);
+        let exempt_shortening = match (prev, batch_grant) {
+            (Some(old), Some(g)) => {
+                let new_remaining_s = secs_left(a.expires_at, check_now).unwrap_or(0);
+                a.expires_at < old.expires_at
+                    && g.undo
+                        .is_strict_allow_shortening(edge.fw.now_s(), new_remaining_s)
             }
-            _ => allowable_ip(ip, &edge.dns.interfaces),
+            (Some(old), None) => a.expires_at < old.expires_at,
+            (None, _) => false,
         };
-        if !allowed {
+        if !exempt_shortening && !allowable_ip(ip, &edge.dns.interfaces) {
             return Err(Refusal::new(
                 StatusCode::CONFLICT,
                 "not_blocked",
@@ -8123,5 +8125,186 @@ pub(crate) mod tests {
         assert!(undo.is_delete() && undo.key() == v4_pair_key(src1, dst1));
         undo.ack_ok();
         assert!(!edge.fw.holds_allow(dev, &v4_pair_key(src1, dst1)));
+    }
+
+    /// A stored allow whose firewall pair held only short DNS coverage (not a live temporary
+    /// allow for the same owner) must NOT take the shortening exemption even when a tightened
+    /// `max_duration` caps the new expiry below the stored allow's old expiry. Conversely, a true
+    /// shortening of a live confirmed same-owner temporary allow stays permitted under uncertain
+    /// inventory.
+    #[tokio::test]
+    async fn shortening_exemption_uses_pre_grant_live_allow_not_dns_only_coverage() {
+        use crate::edge::ActiveState;
+        use crate::firewall::{FwAddr, FwRequest};
+        use picket_api::config::ProfileFirewall;
+
+        let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:77").unwrap();
+        let dev = "aa:bb:cc:dd:ee:77";
+        let key = DeviceKey::Mac(mac1);
+        let src1: IpAddr = "192.168.1.10".parse().unwrap();
+        let dst_dns: IpAddr = "93.184.216.187".parse().unwrap();
+        let dst_allow: IpAddr = "93.184.216.188".parse().unwrap();
+
+        let cfg = test_bypass_cfg(true, true);
+        let (_dir, edge, bypass, rt_on) = build_offline_test_edge(&cfg);
+        let mut backend = edge
+            .fw
+            .enable_manual_backend_for_test(&cfg)
+            .expect("manual backend available");
+        edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+        edge.neighbours.replace(&[(src1, mac1)]);
+
+        // Case 1: `dst_dns` has ONLY 60s DNS coverage in shadow, while stored allow says 1800s.
+        let fw_cfg = ProfileFirewall {
+            grace_s: 0,
+            confirm_before_answer: false,
+            ..ProfileFirewall::default()
+        };
+        let dns_task = tokio::spawn({
+            let fw = Arc::clone(&edge.fw);
+            let k = key.clone();
+            async move {
+                fw.ensure(&FwRequest {
+                    client: src1,
+                    device: &k,
+                    profile: "lan",
+                    firewall: &fw_cfg,
+                    addrs: &[FwAddr {
+                        ip: dst_dns,
+                        client_ttl: 60,
+                    }],
+                })
+                .await
+            }
+        });
+        let dns_op = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+            .await
+            .expect("DNS ensure for dst_dns")
+            .unwrap();
+        assert!(dns_op.is_ensure() && dns_op.key() == v4_pair_key(src1, dst_dns));
+        dns_op.ack_ok();
+        let _ = dns_task.await.unwrap();
+        assert!(!edge.fw.holds_allow(dev, &v4_pair_key(src1, dst_dns)));
+
+        let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+        edge.allows
+            .upsert(test_ip_allow("a-dns-only", dev, src1, dst_dns, now, 1800))
+            .unwrap();
+
+        let entry1 = AllowEntry {
+            allow_id: Some("a-dns-only".into()),
+            block_id: None,
+            ip: None,
+            expires_at: now.as_second() + 2400,
+            subdomains: None,
+        };
+        let req1 = tokio::spawn({
+            let (b, e, rt, k) = (
+                Arc::clone(&bypass),
+                Arc::clone(&edge),
+                Arc::clone(&rt_on),
+                key.clone(),
+            );
+            async move {
+                b.change(&e, &rt, &k, src1, vec![entry1], false, "extension")
+                    .await
+            }
+        });
+        let op1 = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+            .await
+            .expect("extension Ensure over DNS-only pair")
+            .unwrap();
+        assert!(op1.is_ensure() && op1.key() == v4_pair_key(src1, dst_dns));
+
+        edge.dns.interfaces.mark_unavailable();
+        let mut tight = test_bypass_cfg(true, true);
+        tight
+            .profiles
+            .get_mut("lan")
+            .unwrap()
+            .temporary_allows
+            .max_duration = picket_api::duration::DurationStr::secs(600);
+        let rt_tight = Arc::new(DnsRuntime::build(Arc::new(tight)).unwrap());
+        edge.active.store(Arc::new(ActiveState {
+            dns: Some(Arc::clone(&rt_tight)),
+            ..Default::default()
+        }));
+        op1.ack_ok();
+
+        let err1 = req1.await.unwrap().expect_err(
+            "replacing DNS-only coverage with a 600s temporary allow under uncertain inventory must fail closed",
+        );
+        assert_eq!(err1.status, StatusCode::CONFLICT);
+        assert_eq!(err1.code, "not_blocked");
+        let undo1 = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+            .await
+            .expect("rollback restores 60s DNS-only entry")
+            .unwrap();
+        assert!(undo1.is_ensure() && undo1.key() == v4_pair_key(src1, dst_dns));
+        assert!(undo1.timeout_s() <= 60);
+        undo1.ack_ok();
+        assert!(!edge.fw.holds_allow(dev, &v4_pair_key(src1, dst_dns)));
+
+        // Case 2: `dst_allow` already holds a confirmed live temporary allow of 1800s for `dev`;
+        // tightening `max_duration` to 600s under uncertain inventory is a true shortening.
+        edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+        edge.active.store(Arc::new(ActiveState {
+            dns: Some(Arc::clone(&rt_on)),
+            ..Default::default()
+        }));
+        let seed_task = tokio::spawn({
+            let fw = Arc::clone(&edge.fw);
+            async move { fw.grant_allow_checked(dev, &[src1], dst_allow, 1800).await }
+        });
+        let seed_op = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+            .await
+            .expect("seed 1800s temporary allow")
+            .unwrap();
+        seed_op.ack_ok();
+        seed_task.await.unwrap().unwrap();
+        edge.allows
+            .upsert(test_ip_allow("a-live-allow", dev, src1, dst_allow, now, 1800))
+            .unwrap();
+
+        let entry2 = AllowEntry {
+            allow_id: Some("a-live-allow".into()),
+            block_id: None,
+            ip: None,
+            expires_at: now.as_second() + 2400,
+            subdomains: None,
+        };
+        let req2 = tokio::spawn({
+            let (b, e, rt, k) = (
+                Arc::clone(&bypass),
+                Arc::clone(&edge),
+                Arc::clone(&rt_on),
+                key.clone(),
+            );
+            async move {
+                b.change(&e, &rt, &k, src1, vec![entry2], false, "extension")
+                    .await
+            }
+        });
+        let op2 = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+            .await
+            .expect("extension Ensure over live temporary allow")
+            .unwrap();
+        edge.dns.interfaces.mark_unavailable();
+        edge.active.store(Arc::new(ActiveState {
+            dns: Some(Arc::clone(&rt_tight)),
+            ..Default::default()
+        }));
+        op2.ack_ok();
+
+        req2.await
+            .unwrap()
+            .expect("true shortening of confirmed live same-owner temporary allow must stay permitted");
+        let retime_op = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+            .await
+            .expect("post-commit retime lowers entry to capped 600s")
+            .unwrap();
+        assert!(retime_op.is_ensure() && retime_op.key() == v4_pair_key(src1, dst_allow));
+        assert!(retime_op.timeout_s() <= 600);
+        retime_op.ack_ok();
     }
 }
