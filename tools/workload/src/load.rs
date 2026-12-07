@@ -258,6 +258,11 @@ impl ClientSock {
     fn id(&self) -> u16 {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
+
+    #[cfg(test)]
+    pub(crate) fn ids_allocated(&self) -> u16 {
+        self.next_id.load(Ordering::Relaxed).wrapping_sub(1)
+    }
 }
 
 /// Binds `n` sockets on 127.0.0.2… (127.0.0.1 where an address doesn't bind).
@@ -339,6 +344,29 @@ fn millis(d: Duration) -> u32 {
     u32::try_from(d.as_millis()).unwrap_or(u32::MAX)
 }
 
+/// Sleeps until `deadline`, returning `true` if `abort` is set first. When `abort` is `None` (or
+/// remains `false`), behaves like a plain sleep to `deadline` with no extra wake-ups for waits
+/// within a 50 ms slice.
+fn sleep_until_or_abort(deadline: Instant, abort: Option<&AtomicBool>) -> bool {
+    const SLICE: Duration = Duration::from_millis(50);
+    let Some(abort) = abort else {
+        if let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            std::thread::sleep(left);
+        }
+        return false;
+    };
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        if abort.load(Ordering::Relaxed) {
+            return true;
+        }
+        if left.is_zero() {
+            break;
+        }
+        std::thread::sleep(left.min(SLICE));
+    }
+    abort.load(Ordering::Relaxed)
+}
+
 /// Sends `rate` queries a second to `target` for `secs` (open loop), then waits up to
 /// [`TIMEOUT`] for the last replies. Blocking: the sender is the calling thread, and each
 /// client socket has a receiver thread of its own that stamps a reply as soon as `recv`
@@ -346,10 +374,25 @@ fn millis(d: Duration) -> u32 {
 pub fn open_loop(
     target: SocketAddr,
     socks: &[Arc<ClientSock>],
+    qgen: QueryGen,
+    rate: f64,
+    secs: f64,
+    stop: Option<&AtomicBool>,
+) -> Recorded {
+    open_loop_abortable(target, socks, qgen, rate, secs, stop, None)
+}
+
+/// Like [`open_loop`], with an optional `abort` flag for error/cancellation exits: `stop` takes
+/// effect only at iteration boundaries and still drains replies for [`TIMEOUT`], whereas `abort`
+/// interrupts long pacing waits and skips the reply drain.
+pub fn open_loop_abortable(
+    target: SocketAddr,
+    socks: &[Arc<ClientSock>],
     mut qgen: QueryGen,
     rate: f64,
     secs: f64,
     stop: Option<&AtomicBool>,
+    abort: Option<&AtomicBool>,
 ) -> Recorded {
     let books: Vec<Book> = socks.iter().map(|_| Book::default()).collect();
     let done = AtomicBool::new(false);
@@ -367,7 +410,10 @@ pub fn open_loop(
         let mut rr = 0usize;
         loop {
             let sched = start + Duration::from_secs_f64(procstat::to_f64(sent) / rate);
-            if sched >= end || stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            if sched >= end
+                || stop.is_some_and(|s| s.load(Ordering::Relaxed))
+                || abort.is_some_and(|a| a.load(Ordering::Relaxed))
+            {
                 break;
             }
             // Built before the wait, so only the send itself is on the clock.
@@ -379,9 +425,8 @@ pub fn open_loop(
             };
             let id = c.id();
             let msg = dns::query(id, &name, qtype);
-            let now = Instant::now();
-            if sched > now {
-                std::thread::sleep(sched - now);
+            if sleep_until_or_abort(sched, abort) {
+                break;
             }
             let now = Instant::now();
             let p = Pending {
@@ -402,7 +447,7 @@ pub fn open_loop(
         }
         secs_ran = start.elapsed().as_secs_f64();
         // The last replies; whatever is still outstanding then is a timeout.
-        std::thread::sleep(TIMEOUT);
+        let _ = sleep_until_or_abort(Instant::now() + TIMEOUT, abort);
         done.store(true, Ordering::Relaxed);
     });
     let mut samples = Vec::with_capacity(usize::try_from(sent).unwrap_or(0));
@@ -654,5 +699,37 @@ mod tests {
         let r = closed_loop(echo.addr, &socks, &qgen(), 1, 0.3);
         assert!(r.sent > 10, "{}", r.sent);
         assert!(r.samples.iter().all(|s| s.outcome == Outcome::NoError));
+    }
+
+    #[test]
+    fn low_rate_abort_interrupts_long_pacing_wait() {
+        // At 0.001 q/s query 2 is scheduled 1000 s after query 1; abort must interrupt that wait.
+        let responder = UdpSocket::bind("127.0.0.1:0").unwrap();
+        responder.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let addr = responder.local_addr().unwrap();
+        let socks = bind_clients(1, 20).unwrap();
+        let sock_obs = socks[0].clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let abort = Arc::new(AtomicBool::new(false));
+        let (stop_w, abort_w) = (stop.clone(), abort.clone());
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rec = open_loop_abortable(addr, &socks, qgen(), 0.001, 1500.0, Some(&stop_w), Some(&abort_w));
+            let _ = done_tx.send(rec);
+        });
+
+        let mut buf = [0u8; 4096];
+        responder.recv_from(&mut buf).expect("first query not received");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sock_obs.ids_allocated() < 2 {
+            assert!(Instant::now() < deadline, "query 2 was not scheduled");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        abort.store(true, Ordering::Relaxed);
+        let rec = done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("abort did not interrupt the 1000 s pacing wait");
+        assert_eq!(rec.sent, 1);
     }
 }

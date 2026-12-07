@@ -2,7 +2,7 @@
 //! their plan runs, batches per activation, taints by reason, reverts, resumes,
 //! `recovery_unavailable` and `activation_unstaged` by reason. Per boot, in memory only.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -59,8 +59,12 @@ impl Counts {
         };
         bump(self.by_mode.entry(mode).or_default());
         for taints in plan.tainted.profiles.values() {
+            let mut seen = BTreeSet::new();
             for t in taints {
-                bump(self.taints.entry(taint_reason(t)).or_default());
+                let reason = taint_reason(t);
+                if seen.insert(reason) {
+                    bump(self.taints.entry(reason).or_default());
+                }
             }
         }
     }
@@ -283,6 +287,42 @@ mod tests {
         assert_eq!(v["recovery_unavailable"], 1, "{v}");
         assert_eq!(v["reverts"]["completed"], 1, "{v}");
         assert_eq!(v["reverts"]["failed"], 1, "{v}");
+    }
+
+    #[test]
+    fn taints_count_each_profile_once_per_reason() {
+        use super::super::plan::taint::Taint;
+        let mut plan = base_plan(Outcome::Normal, false);
+        plan.tainted.profiles.insert(
+            "work".into(),
+            vec![
+                Taint::Closure("feed1".into()),
+                Taint::Closure("feed2".into()),
+                Taint::Field("allow".into()),
+                Taint::Field("block_response".into()),
+            ],
+        );
+        plan.tainted.profiles.insert(
+            "home".into(),
+            vec![
+                Taint::AnswerRule {
+                    allow: "feed1".into(),
+                    answers: "safe".into(),
+                },
+                Taint::Global("clients".into()),
+                Taint::Global("default_profile".into()),
+            ],
+        );
+        plan.tainted
+            .profiles
+            .insert("kids".into(), vec![Taint::Closure("feed1".into())]);
+        let mut c = Counts::default();
+        c.planned(&plan);
+        assert_eq!(c.taints.get("closure"), Some(&2), "{c:?}");
+        assert_eq!(c.taints.get("profile_field"), Some(&1), "{c:?}");
+        assert_eq!(c.taints.get("answer_rule"), Some(&1), "{c:?}");
+        assert_eq!(c.taints.get("global_field"), Some(&1), "{c:?}");
+        assert_eq!(c.taints.len(), 4, "{c:?}");
     }
 
     #[test]
