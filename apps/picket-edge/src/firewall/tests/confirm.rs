@@ -427,7 +427,8 @@ async fn an_older_ack_doesnt_vouch_for_an_extension_the_full_queue_refused() {
     for _ in 0..70_000 {
         let mut q = Outbox::new(&c);
         let mut sh = c.shadow();
-        q.ensure(&mut sh, k, 700);
+        let now = c.now_s();
+        q.ensure(&mut sh, k, now + 700, now);
     }
     assert_eq!(c.shadow().get(&k).unwrap().ext, shadow::REFUSED);
     // 3. The older op's ack confirms the key, as any ack does, but not what the map says.

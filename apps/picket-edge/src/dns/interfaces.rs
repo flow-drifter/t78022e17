@@ -1911,6 +1911,56 @@ struct DumpLink {
     kind: Option<String>,
 }
 
+fn parse_link_ifname_nla(nla: &NlaBuffer<&[u8]>, name: &mut Option<LinkName>) -> Result<(), DecodeError> {
+    if nla.nested_flag() {
+        return Err(DecodeError::from("unexpected NLA_F_NESTED on IFLA_IFNAME"));
+    }
+    let parsed = parse_ifname_bytes(nla.value())?;
+    if name.as_ref().is_some_and(|prev| prev != &parsed) {
+        return Err(DecodeError::from("conflicting duplicate IFLA_IFNAME attributes"));
+    }
+    *name = Some(parsed);
+    Ok(())
+}
+
+fn validate_link_prop_list(mut prop_tail: &[u8]) -> Result<(), DecodeError> {
+    while !prop_tail.is_empty() {
+        let (prop, prop_rest) = next_nla(prop_tail, "IFLA_PROP_LIST")?;
+        if prop.kind() == IFLA_ALT_IFNAME {
+            if prop.nested_flag() {
+                return Err(DecodeError::from("unexpected NLA_F_NESTED on IFLA_ALT_IFNAME"));
+            }
+            // Kernel policy `[IFLA_ALT_IFNAME] = { .type = NLA_STRING, .len = ALTIFNAMSIZ - 1 }`:
+            // The payload needs a byte, but that byte can be the terminating NUL.
+            if prop.value().is_empty() {
+                return Err(DecodeError::from("missing IFLA_ALT_IFNAME value"));
+            }
+            let _ = strip_cstr_bytes(prop.value(), ALTIFNAMSIZ, true, "IFLA_ALT_IFNAME")?;
+        }
+        prop_tail = prop_rest;
+    }
+    Ok(())
+}
+
+fn parse_standard_link_attr(
+    nla: &NlaBuffer<&[u8]>,
+    family: AddressFamily,
+    mac: &mut Option<String>,
+    kind: &mut Option<String>,
+) -> Result<(), DecodeError> {
+    match LinkAttribute::parse_with_param(nla, family)? {
+        LinkAttribute::Address(b) => *mac = mac_text(&b),
+        LinkAttribute::LinkInfo(infos) => {
+            *kind = infos.iter().find_map(|i| match i {
+                LinkInfo::Kind(k) => Some(k.to_string()),
+                _ => None,
+            });
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Strictly decodes an `RTM_NEWLINK` payload while accepting valid non-UTF-8 Linux interface
 /// names (`IFLA_IFNAME`), aliases (`IFLA_IFALIAS`), and alternate names (`IFLA_PROP_LIST` /
 /// `IFLA_ALT_IFNAME`). Every NLA is validated for framing and 4-byte alignment, conflicting
@@ -1927,50 +1977,15 @@ fn parse_dump_link_payload(payload: &[u8]) -> Result<DumpLink, DecodeError> {
     while !tail.is_empty() {
         let (nla, rest) = next_nla(tail, "RTM_NEWLINK")?;
         match nla.kind() {
-            IFLA_IFNAME => {
-                if nla.nested_flag() {
-                    return Err(DecodeError::from("unexpected NLA_F_NESTED on IFLA_IFNAME"));
-                }
-                let parsed = parse_ifname_bytes(nla.value())?;
-                if name.as_ref().is_some_and(|prev| prev != &parsed) {
-                    return Err(DecodeError::from("conflicting duplicate IFLA_IFNAME attributes"));
-                }
-                name = Some(parsed);
-            }
+            IFLA_IFNAME => parse_link_ifname_nla(&nla, &mut name)?,
             IFLA_IFALIAS => {
                 if nla.nested_flag() {
                     return Err(DecodeError::from("unexpected NLA_F_NESTED on IFLA_IFALIAS"));
                 }
                 let _ = strip_cstr_bytes(nla.value(), IFALIASZ, true, "IFLA_IFALIAS")?;
             }
-            IFLA_PROP_LIST => {
-                let mut prop_tail = nla.value();
-                while !prop_tail.is_empty() {
-                    let (prop, prop_rest) = next_nla(prop_tail, "IFLA_PROP_LIST")?;
-                    if prop.kind() == IFLA_ALT_IFNAME {
-                        if prop.nested_flag() {
-                            return Err(DecodeError::from("unexpected NLA_F_NESTED on IFLA_ALT_IFNAME"));
-                        }
-                        // Kernel policy `[IFLA_ALT_IFNAME] = { .type = NLA_STRING, .len = ALTIFNAMSIZ - 1 }`:
-                        // The payload needs a byte, but that byte can be the terminating NUL.
-                        if prop.value().is_empty() {
-                            return Err(DecodeError::from("missing IFLA_ALT_IFNAME value"));
-                        }
-                        let _ = strip_cstr_bytes(prop.value(), ALTIFNAMSIZ, true, "IFLA_ALT_IFNAME")?;
-                    }
-                    prop_tail = prop_rest;
-                }
-            }
-            _ => match LinkAttribute::parse_with_param(&nla, header.interface_family)? {
-                LinkAttribute::Address(b) => mac = mac_text(&b),
-                LinkAttribute::LinkInfo(infos) => {
-                    kind = infos.iter().find_map(|i| match i {
-                        LinkInfo::Kind(k) => Some(k.to_string()),
-                        _ => None,
-                    });
-                }
-                _ => {}
-            },
+            IFLA_PROP_LIST => validate_link_prop_list(nla.value())?,
+            _ => parse_standard_link_attr(&nla, header.interface_family, &mut mac, &mut kind)?,
         }
         tail = rest;
     }
@@ -2735,95 +2750,142 @@ enum AddressFamilyPass<'a> {
     Ipv6 { v4_fallback: Option<&'a V4Evidence> },
 }
 
+struct AddressFamilyCollector<'a, 'b, 'c> {
+    what: &'static str,
+    expected_family: AddressFamily,
+    pass: AddressFamilyPass<'a>,
+    collector: &'b mut AddrCollector<'c>,
+    saw_requested_family: bool,
+    saw_non_ip_fallback: Option<&'static str>,
+    v4_fallback: Option<V4FallbackMatcher<'a>>,
+}
+
+impl<'a, 'b, 'c> AddressFamilyCollector<'a, 'b, 'c> {
+    fn new(pass: AddressFamilyPass<'a>, collector: &'b mut AddrCollector<'c>) -> Self {
+        let (what, expected_family) = match &pass {
+            AddressFamilyPass::Ipv4(_) => ("IPv4 address", AddressFamily::Inet),
+            AddressFamilyPass::Ipv6 { .. } => ("IPv6 address", AddressFamily::Inet6),
+        };
+        Self {
+            what,
+            expected_family,
+            pass,
+            collector,
+            saw_requested_family: false,
+            saw_non_ip_fallback: None,
+            v4_fallback: None,
+        }
+    }
+
+    fn observe(&mut self, inner: DumpRouteMessage) -> anyhow::Result<()> {
+        match inner {
+            DumpRouteMessage::MctpAddress => self.observe_non_ip_fallback("AF_MCTP"),
+            DumpRouteMessage::PhonetAddress => self.observe_non_ip_fallback("AF_PHONET"),
+            DumpRouteMessage::Route(RouteNetlinkMessage::NewAddress(a)) => self.observe_ip_address(&a),
+            other => anyhow::bail!("{} dump returned unexpected message: {other:?}", self.what),
+        }
+    }
+
+    fn observe_non_ip_fallback(&mut self, family_name: &'static str) -> anyhow::Result<()> {
+        let AddressFamilyPass::Ipv6 {
+            v4_fallback: Some(expected_v4),
+        } = &self.pass
+        else {
+            anyhow::bail!(
+                "{} dump returned unexpected {family_name} address record",
+                self.what
+            );
+        };
+        if expected_v4.is_empty() {
+            anyhow::bail!(
+                "{} dump returned unexpected {family_name} address record",
+                self.what
+            );
+        }
+        if self.saw_requested_family {
+            anyhow::bail!(
+                "{} dump mixed {family_name} fallback and AF_INET6 records",
+                self.what
+            );
+        }
+        // On IPv4-only Linux hosts with `CONFIG_MCTP=y` or `CONFIG_PHONET=y`,
+        // `PF_UNSPEC` `rtnl_dump_all` emits non-IP `RTM_NEWADDR` records alongside
+        // `inet_dump_ifaddr`. Track them here and still require the complete
+        // matching IPv4 inventory before accepting.
+        self.saw_non_ip_fallback.get_or_insert(family_name);
+        Ok(())
+    }
+
+    fn observe_ip_address(&mut self, a: &AddressMessage) -> anyhow::Result<()> {
+        if let AddressFamilyPass::Ipv6 {
+            v4_fallback: Some(expected_v4),
+        } = &self.pass
+            && a.header.family == AddressFamily::Inet
+            && !expected_v4.is_empty()
+        {
+            if self.saw_requested_family {
+                anyhow::bail!("{} dump mixed AF_INET fallback and AF_INET6 records", self.what);
+            }
+            // Linux without a PF_INET6 handler dispatches `AF_INET6 RTM_GETADDR`
+            // through `PF_UNSPEC` `rtnl_dump_all`, returning the host's IPv4 records.
+            // Validate every record strictly as a real `AF_INET` address matching the
+            // IPv4 inventory just collected without re-inserting it.
+            let parsed = parse_address_for_family(a, AddressFamily::Inet)?;
+            let matcher = self
+                .v4_fallback
+                .get_or_insert_with(|| V4FallbackMatcher::new(expected_v4));
+            matcher.observe(parsed, self.what)?;
+            return Ok(());
+        }
+        if self.v4_fallback.is_some() || self.saw_non_ip_fallback.is_some() {
+            anyhow::bail!(
+                "{} dump mixed fallback and {:?} records",
+                self.what,
+                a.header.family
+            );
+        }
+        let parsed = self.collector.record(a, self.expected_family)?;
+        if let AddressFamilyPass::Ipv4(evidence) = &mut self.pass {
+            evidence.record(parsed);
+        }
+        self.saw_requested_family = true;
+        Ok(())
+    }
+
+    fn finish(self, outcome: DumpOutcome) -> anyhow::Result<DumpOutcome> {
+        if let Some(family_name) = self.saw_non_ip_fallback
+            && self.v4_fallback.is_none()
+        {
+            anyhow::bail!(
+                "{} dump returned {family_name} without matching IPv4 fallback inventory",
+                self.what
+            );
+        }
+        if let Some(matcher) = self.v4_fallback {
+            matcher.verify_complete(self.what)?;
+            return Ok(DumpOutcome::UnsupportedFamily);
+        }
+        Ok(outcome)
+    }
+}
+
 async fn collect_address_family<S, U>(
     stream: S,
     unsolicited: &mut U,
     expected_req: &NetlinkMessage<RouteNetlinkMessage>,
-    mut pass: AddressFamilyPass<'_>,
+    pass: AddressFamilyPass<'_>,
     collector: &mut AddrCollector<'_>,
 ) -> anyhow::Result<DumpOutcome>
 where
     S: Stream<Item = NetlinkMessage<DumpRouteMessage>>,
     U: Stream<Item = (NetlinkMessage<DumpRouteMessage>, SocketAddr)> + Unpin,
 {
-    let (what, expected_family) = match &pass {
-        AddressFamilyPass::Ipv4(_) => ("IPv4 address", AddressFamily::Inet),
-        AddressFamilyPass::Ipv6 { .. } => ("IPv6 address", AddressFamily::Inet6),
-    };
-    let mut saw_requested_family = false;
-    let mut saw_non_ip_fallback: Option<&'static str> = None;
-    let mut v4_fallback: Option<V4FallbackMatcher<'_>> = None;
-    let outcome = collect_dump(
-        stream,
-        unsolicited,
-        what,
-        Some(expected_req),
-        |inner| match inner {
-            DumpRouteMessage::MctpAddress | DumpRouteMessage::PhonetAddress => {
-                let family_name = match inner {
-                    DumpRouteMessage::MctpAddress => "AF_MCTP",
-                    DumpRouteMessage::PhonetAddress => "AF_PHONET",
-                    _ => unreachable!(),
-                };
-                match &pass {
-                    AddressFamilyPass::Ipv6 {
-                        v4_fallback: Some(expected_v4),
-                    } if !expected_v4.is_empty() => {
-                        if saw_requested_family {
-                            anyhow::bail!("{what} dump mixed {family_name} fallback and AF_INET6 records");
-                        }
-                        // On IPv4-only Linux hosts with `CONFIG_MCTP=y` or `CONFIG_PHONET=y`,
-                        // `PF_UNSPEC` `rtnl_dump_all` emits non-IP `RTM_NEWADDR` records alongside
-                        // `inet_dump_ifaddr`. Track them here and still require the complete
-                        // matching IPv4 inventory before accepting.
-                        saw_non_ip_fallback.get_or_insert(family_name);
-                        Ok(())
-                    }
-                    _ => anyhow::bail!("{what} dump returned unexpected {family_name} address record"),
-                }
-            }
-            DumpRouteMessage::Route(RouteNetlinkMessage::NewAddress(a)) => match &mut pass {
-                AddressFamilyPass::Ipv6 {
-                    v4_fallback: Some(expected_v4),
-                } if a.header.family == AddressFamily::Inet && !expected_v4.is_empty() => {
-                    if saw_requested_family {
-                        anyhow::bail!("{what} dump mixed AF_INET fallback and AF_INET6 records");
-                    }
-                    // Linux without a PF_INET6 handler dispatches `AF_INET6 RTM_GETADDR`
-                    // through `PF_UNSPEC` `rtnl_dump_all`, returning the host's IPv4 records.
-                    // Validate every record strictly as a real `AF_INET` address matching the
-                    // IPv4 inventory just collected without re-inserting it.
-                    let parsed = parse_address_for_family(&a, AddressFamily::Inet)?;
-                    let matcher = v4_fallback.get_or_insert_with(|| V4FallbackMatcher::new(expected_v4));
-                    matcher.observe(parsed, what)?;
-                    Ok(())
-                }
-                pass => {
-                    if v4_fallback.is_some() || saw_non_ip_fallback.is_some() {
-                        anyhow::bail!("{what} dump mixed fallback and {:?} records", a.header.family);
-                    }
-                    let parsed = collector.record(&a, expected_family)?;
-                    if let AddressFamilyPass::Ipv4(evidence) = pass {
-                        evidence.record(parsed);
-                    }
-                    saw_requested_family = true;
-                    Ok(())
-                }
-            },
-            other => anyhow::bail!("{what} dump returned unexpected message: {other:?}"),
-        },
-    )
+    let mut state = AddressFamilyCollector::new(pass, collector);
+    let outcome = collect_dump(stream, unsolicited, state.what, Some(expected_req), |inner| {
+        state.observe(inner)
+    })
     .await?;
-    if let Some(family_name) = saw_non_ip_fallback
-        && v4_fallback.is_none()
-    {
-        anyhow::bail!("{what} dump returned {family_name} without matching IPv4 fallback inventory");
-    }
-    if let Some(matcher) = v4_fallback {
-        matcher.verify_complete(what)?;
-        return Ok(DumpOutcome::UnsupportedFamily);
-    }
-    Ok(outcome)
+    state.finish(outcome)
 }
 
 async fn dump_on_socket<S>(socket: S) -> anyhow::Result<Dump>
