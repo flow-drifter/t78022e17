@@ -2898,6 +2898,7 @@ mod repair_tests {
         .await
         .unwrap();
         assert_eq!(outcome, RepairOutcome::Repaired);
+        assert!(repairs.take_pending_blob_repair("f1", Some(sgen), &b3));
         assert_eq!(
             read_blob_row(&db, &b3).await,
             Some(("bundle".to_string(), text.len() as u64, custom_at.clone(), 3))
@@ -2966,6 +2967,7 @@ mod repair_tests {
         .await
         .unwrap();
         assert_eq!(outcome, RepairOutcome::Repaired);
+        assert!(repairs.take_pending_blob_repair("f1", Some(sgen), &b3));
         assert_eq!(std::fs::metadata(&gz).unwrap().ino(), ino_before);
         let restored = read_blob_row(&db, &b3).await.unwrap();
         assert_eq!(
@@ -2996,6 +2998,7 @@ mod repair_tests {
         .await
         .unwrap();
         assert_eq!(outcome, RepairOutcome::Repaired);
+        assert!(repairs.take_pending_blob_repair("f1", Some(sgen), &b3));
         let mut decoded = Vec::new();
         blobs::open_text(dir.path(), &b3)
             .unwrap()
@@ -3038,6 +3041,7 @@ mod repair_tests {
         .await
         .unwrap();
         assert_eq!(outcome, RepairOutcome::Repaired);
+        assert!(repairs.take_pending_blob_repair("f1", Some(sgen), &b3));
         assert_eq!(attempts, 2);
         let mut decoded = Vec::new();
         blobs::open_text(dir.path(), &b3)
@@ -3068,6 +3072,7 @@ mod repair_tests {
         .await
         .unwrap();
         assert_eq!(outcome, RepairOutcome::Repaired);
+        assert!(repairs.take_pending_blob_repair("f1", Some(sgen), &b3));
         assert_eq!(attempts, 2);
         assert_eq!(std::fs::read(&plain).unwrap(), text);
         let mut decoded = Vec::new();
