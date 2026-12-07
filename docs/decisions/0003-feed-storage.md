@@ -949,7 +949,11 @@ and removes what they no longer name.
    per-type counts are complete when the pass ends.
 4. Gates (parse errors, entry counts, change ratio) judge those counts. A run that is held or
    rejected ends here: it has written temporary files and its blob, nothing else. The ratio
-   against a held run is the same join against the held blob's sorted parse.
+   against a held run is the same join against the held blob's sorted parse, only after the
+   entire blob has been read and its decoded BLAKE3 digest verified. If that parse cannot
+   complete, the candidate exceeds the applied change-ratio limit and starts a fresh hold,
+   superseding the old run without inheriting its confirmation time. A later check can confirm
+   the candidate normally; damage to the superseded blob cannot strand subsequent downloads.
 5. Reserve the id range for the new entries in one short transaction, now that their number is
    known. Ids are assigned in (rule type, first occurrence) order, as core assigns them today; a
    bitmap of one bit per parsed line gives each new entry its rank. A run that fails later

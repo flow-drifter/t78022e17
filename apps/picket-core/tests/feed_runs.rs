@@ -671,6 +671,101 @@ async fn the_held_comparison_runs_in_bounded_steps() {
     drop(job);
 }
 
+/// An unreadable comparison cannot confirm a new candidate or strand it behind the old hold.
+async fn held_blob_failure_starts_a_fresh_hold(damage: &str) {
+    use std::io::Write;
+
+    let (srv, body) = list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    *body.lock().unwrap() = names("a", 50);
+    create_feed(&c, feed_def("fallback", "exact")).await;
+    first_run(&c, "fallback").await;
+    let applied_keys = open_keys(&c, "fallback");
+    *body.lock().unwrap() = names("b", 50);
+    check_now(&c, "fallback").await;
+    let held = newest_run(&c, "fallback").await;
+    assert_eq!(held["status"], "held");
+    age_hold(&c, "fallback").await;
+
+    // Valid rules close enough to the candidate to confirm it if their digest is ignored.
+    let blob = held["blob"].as_str().unwrap();
+    let gz = picket_core::blobs::gz_path(&c.state.data_dir, blob).unwrap();
+    let candidate = format!("{}extra.example\n", names("b", 50));
+    match damage {
+        "plain_digest" => {
+            std::fs::remove_file(&gz).unwrap();
+            std::fs::write(picket_core::blobs::path(&c.state.data_dir, blob).unwrap(), &candidate).unwrap();
+        }
+        "gzip_digest" => {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(candidate.as_bytes()).unwrap();
+            std::fs::write(&gz, enc.finish().unwrap()).unwrap();
+        }
+        "invalid_gzip" => std::fs::write(&gz, b"damaged gzip").unwrap(),
+        "missing" => std::fs::remove_file(&gz).unwrap(),
+        _ => panic!("unknown damage: {damage}"),
+    }
+    let candidate_blob = blake3::hash(candidate.as_bytes()).to_hex().to_string();
+    *body.lock().unwrap() = candidate;
+    check_now(&c, "fallback").await;
+
+    let fresh = newest_run(&c, "fallback").await;
+    assert_eq!(fresh["status"], "held", "{fresh}");
+    assert_eq!(fresh["gate"], "change_ratio");
+    assert_eq!(fresh["blob"], candidate_blob);
+    assert!(fresh["id"].as_i64().unwrap() > held["id"].as_i64().unwrap());
+    assert_eq!(open_keys(&c, "fallback"), applied_keys);
+    let old = get_json(&c, &format!("/feeds/fallback/runs/{}", held["id"])).await;
+    assert_eq!(old["run"]["status"], "rejected");
+    assert_eq!(alert_state(&c, "feed_held:fallback").await.as_deref(), Some("open"));
+    let since: String = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT held_since FROM feed_state WHERE feed_id = 'fallback'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert!(
+        picket_core::util::parse_ts(&since).unwrap()
+            > picket_core::util::parse_ts("2020-01-01T00:00:00Z").unwrap()
+    );
+
+    // The provider can now confirm the new blob without reading the superseded damaged one.
+    check_now(&c, "fallback").await;
+    assert_eq!(newest_run(&c, "fallback").await["status"], "held");
+    age_hold(&c, "fallback").await;
+    check_now(&c, "fallback").await;
+    let confirmed = newest_run(&c, "fallback").await;
+    assert_eq!(confirmed["status"], "accepted", "{confirmed}");
+    assert_eq!(open_keys(&c, "fallback").len(), 51);
+    assert_eq!(alert_state(&c, "feed_held:fallback").await.as_deref(), Some("resolved"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_plain_digest_mismatch_starts_a_fresh_hold() {
+    held_blob_failure_starts_a_fresh_hold("plain_digest").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_gzip_digest_mismatch_starts_a_fresh_hold() {
+    held_blob_failure_starts_a_fresh_hold("gzip_digest").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invalid_held_gzip_starts_a_fresh_hold() {
+    held_blob_failure_starts_a_fresh_hold("invalid_gzip").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_held_blob_starts_a_fresh_hold() {
+    held_blob_failure_starts_a_fresh_hold("missing").await;
+}
+
 /// F3, F2: a run stopped before its final transaction has published nothing, so retention
 /// there finds nothing of it; a crash or a dropped job leaves the last finished set, with only
 /// the run's registration to forget; and a finished run is never forgotten.
