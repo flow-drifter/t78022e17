@@ -131,8 +131,9 @@ pub(crate) enum Needs {
     File,
     /// An append: a line format (a misp-warninglist feed's file is JSON).
     Lines,
-    /// An import: the feed still reads files as the import was checked against (its format,
-    /// effective `format_options` and MISP list type, as a provider-feed merge's binding).
+    /// An import: the feed still reads files as the import was checked against: its format and
+    /// effective `format_options`, and the import's own MISP list type against the feed's
+    /// applied one when both are known, as at its acceptance (`transfer::reads_alike_for_import`).
     Reads(super::store::ImportBinding),
 }
 
@@ -790,7 +791,7 @@ fn identity(
                 Ok(())
             }
         }
-        Needs::Reads(b) if super::transfer::reads_as(tx, feed, b)? => Ok(()),
+        Needs::Reads(b) if super::transfer::reads_alike_for_import(tx, feed, b)? => Ok(()),
         Needs::Reads(_) => Err(SaveError::Edited(
             "its format, format_options or MISP list type changed since the import was checked against it",
         )),
