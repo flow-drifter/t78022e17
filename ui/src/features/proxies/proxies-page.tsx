@@ -97,6 +97,8 @@ export function ProxiesPage() {
       <PageHeader title="Proxies" description="Shared proxies for feed downloads and SQS requests, upstream groups and lookup providers." actions={<Button onClick={() => setEditor("new")}><PlusIcon /> New proxy</Button>} />
       {remove.error && <ErrorState error={remove.error} />}
       {feeds.error && <ErrorState error={feeds.error} onRetry={() => void feeds.refetch()} />}
+      {groups.error && <ErrorState error={groups.error} onRetry={() => void groups.refetch()} />}
+      {lookups.error && <ErrorState error={lookups.error} onRetry={() => void lookups.refetch()} />}
       {proxies.error && <ErrorState error={proxies.error} onRetry={() => void proxies.refetch()} />}
       {proxies.isPending && <LoadingState />}
       {proxies.data &&

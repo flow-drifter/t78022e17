@@ -275,7 +275,7 @@ async fn a_proxy_that_refuses_port_853_reports_the_port_and_allows_443() {
     );
     assert_eq!(
         err.to_string(),
-        "the proxy refused the destination port 853: HTTP 403 Forbidden"
+        "the proxy refused the destination port 853: HTTP 403"
     );
 }
 
@@ -329,6 +329,16 @@ async fn informational_replies_and_any_reason_bytes_are_read_and_a_407_reason_is
         assert_eq!(tunnel.read_u8().await.unwrap(), b'x', "{:?}", String::from_utf8_lossy(reply));
     }
     let addr = scripted(|_| b"HTTP/1.1 407 user:secret-in-reason\r\n\r\n".to_vec()).await;
+    // Nor any other reply's text: a refusal is its status, a malformed line fixed text.
+    for reply in [
+        &b"HTTP/1.1 403 user:secret-in-reason\r\n\r\n"[..],
+        b"HTTP/1.1 502 user:secret-in-reason\r\n\r\n",
+        b"user:secret-in-status-line\r\n\r\n",
+    ] {
+        let addr = scripted(move |_| reply.to_vec()).await;
+        let err = plain(addr, None).connect(dest, soon()).await.unwrap_err();
+        assert!(!err.to_string().contains("secret"), "{err}");
+    }
     let err = plain(addr, Some(("user", "pw")))
         .connect(dest, soon())
         .await

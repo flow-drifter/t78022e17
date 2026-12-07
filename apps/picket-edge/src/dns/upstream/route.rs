@@ -84,6 +84,11 @@ impl RouteSlot {
         deadline: Instant,
     ) -> Result<(Tunnel, u64), String> {
         let state = self.state.load_full();
+        // A slot the config no longer lists opens nothing (an attempt already running when it
+        // was removed is discarded after it connects).
+        if self.retired.load(Relaxed) {
+            return Err(format!("proxy {} is no longer in the config", self.id));
+        }
         let route = state
             .route
             .as_ref()

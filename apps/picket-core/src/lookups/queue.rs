@@ -1471,6 +1471,9 @@ async fn process_snapshot(
     // replaces the entry.
     let call_start = crate::util::ts(&state.lookups.now());
     let started = super::waterfall::tick();
+    // The route the call goes through: an answer that comes back after a route-only replacement
+    // isn't written as durable (#66), though its generation is still current.
+    let route_at_call = client.route_revision();
     let out = client
         .lookup_queued_for_generation(name, recheck, &snapshot.generation)
         .await;
@@ -1494,6 +1497,7 @@ async fn process_snapshot(
             storable,
             ..
         } => {
+            let storable = storable && client.route_revision() == route_at_call;
             count(state, &mut metrics, "lookup_calls", &[("provider", provider)]);
             let v = match &verdict {
                 picket_lookup::StoredVerdict::Block { .. } => picket_bundle::verdict::VerdictKind::Block,

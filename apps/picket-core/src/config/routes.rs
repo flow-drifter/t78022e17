@@ -295,7 +295,17 @@ impl ProxyRoutes {
         destination: Destination<'_>,
         deadline: Instant,
     ) -> io::Result<Tunnel> {
-        let (route, revision) = self.stream_route(id).await.map_err(io::Error::other)?;
+        // Reading the proxy (its credentials from their sources) is bounded by the same
+        // deadline; running out there says nothing about the proxy itself.
+        let (route, revision) = tokio::time::timeout_at(deadline, self.stream_route(id))
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("proxy {id}: its definition and credentials weren't read in time"),
+                )
+            })?
+            .map_err(io::Error::other)?;
         match route.connect(destination, deadline).await {
             Ok(t) => {
                 self.observe(id, revision, Ok(()));
@@ -478,6 +488,11 @@ impl RouteBook for ProxyRoutes {
 
     fn revision_now(&self, proxy: &str) -> u64 {
         self.revision(proxy)
+    }
+
+    fn changes(&self) -> u64 {
+        // Each new revision takes the next number.
+        self.next_revision.load(Relaxed)
     }
 
     fn resolver_group(&self, group: &str) -> Option<ResolverGroup> {

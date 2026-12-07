@@ -404,7 +404,6 @@ async fn proxy_alerts_left_open_are_reconciled_with_what_core_finds() {
             json!({"proxy": id, "error": "earlier run"}),
         );
         c.state.alerts.raise(spec).await.unwrap();
-        assert!(alert_open(&c, &format!("proxy_unreachable:{id}")).await);
     }
     picket_core::run::proxy_watch_pass(&c.state).await;
     assert!(

@@ -714,7 +714,10 @@ pub async fn proxy_watch_pass(state: &SharedState) {
             tracing::warn!(error = %e, proxy = %id, "proxy_unreachable check failed");
         }
     }
-    routes.retain(|id| proxies.contains_key(id));
+    // Pruned against the proxies as they are now, not as this pass started: one added while it
+    // waited keeps what its first operations observed.
+    let current = state.config.refs().proxies.clone();
+    routes.retain(|id| current.contains_key(id));
 }
 
 /// (free, total) bytes on the filesystem holding `dir`.

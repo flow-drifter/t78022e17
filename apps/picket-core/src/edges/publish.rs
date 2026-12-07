@@ -939,7 +939,9 @@ impl Publisher {
             .current(edge)
             .ok_or_else(|| CoreError::NotFound(format!("no config for edge {edge:?}")))?;
         // A cached publication may precede a downgrade or replacement of the edge.
-        if published.config.lookup_providers.is_empty() && published.config.proxies.is_empty() {
+        if published.config.lookup_providers.is_empty()
+            && super::render::route_need(&published.config).is_none()
+        {
             return Ok(published);
         }
         let id = edge.to_owned();

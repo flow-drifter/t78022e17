@@ -914,6 +914,11 @@ pub mod resolver {
         fn revision_now(&self, _proxy: &str) -> u64 {
             0
         }
+        /// Moves on whenever any proxy's revision does (0: never): an outcome of an attempt
+        /// that started before is no longer known to be the route's as it is.
+        fn changes(&self) -> u64 {
+            0
+        }
     }
 
     /// [`RouteBook`] in the options a client is built with.
@@ -1013,12 +1018,32 @@ pub mod resolver {
         label: String,
     }
 
+    /// A group's members as built for one revision of its route, with what lookups on that
+    /// revision learnt about them (#66): a new revision starts with new connections and no
+    /// health, and an outcome on an older one never reaches the newer health.
+    #[derive(Clone)]
+    struct Snapshot {
+        revision: u64,
+        members: Arc<Vec<Member>>,
+        health: Arc<Mutex<Vec<Health>>>,
+    }
+
+    impl Snapshot {
+        fn new(revision: u64, members: Vec<Member>) -> Self {
+            Self {
+                revision,
+                health: Arc::new(Mutex::new(vec![Health::default(); members.len()])),
+                members: Arc::new(members),
+            }
+        }
+    }
+
     pub struct CoreResolver {
-        /// The members, built for the route's revision they hold (0: direct).
-        members: Arc<Mutex<(u64, Arc<Vec<Member>>)>>,
+        /// The members and their health, for the route's revision they were built on (0:
+        /// direct).
+        current: Arc<Mutex<Snapshot>>,
         group: ResolverGroup,
         order: MemberOrder,
-        health: Arc<Mutex<Vec<Health>>>,
         answer_port: u16,
     }
 
@@ -1086,31 +1111,23 @@ pub mod resolver {
     /// The members for the route's revision now (#66): a routed group's proxy is read again
     /// before each lookup, and members built on an older revision (their connections, through
     /// the proxy as it was) are replaced, so an edit or a rotation reaches the next lookup.
-    async fn members_now(
-        group: &ResolverGroup,
-        members: &Mutex<(u64, Arc<Vec<Member>>)>,
-    ) -> Result<Arc<Vec<Member>>, String> {
+    async fn members_now(group: &ResolverGroup, current: &Mutex<Snapshot>) -> Result<Snapshot, String> {
         let Some(route) = &group.route else {
-            return Ok(Arc::clone(
-                &members
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .1,
-            ));
+            return Ok(current
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone());
         };
         let dial = route
             .dial
             .as_ref()
             .ok_or_else(|| format!("proxy {} isn't available to core", route.proxy))?;
         let revision = dial.revision().await.map_err(|e| e.to_string())?;
-        let mut g = members.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if g.0 != revision {
-            *g = (
-                revision,
-                Arc::new(build_members(group).map_err(|e| format!("{e:#}"))?),
-            );
+        let mut g = current.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.revision != revision {
+            *g = Snapshot::new(revision, build_members(group).map_err(|e| format!("{e:#}"))?);
         }
-        Ok(Arc::clone(&g.1))
+        Ok(g.clone())
     }
 
     impl CoreResolver {
@@ -1120,8 +1137,7 @@ pub mod resolver {
             }
             let members = build_members(group)?;
             Ok(Self {
-                health: Arc::new(Mutex::new(vec![Health::default(); members.len()])),
-                members: Arc::new(Mutex::new((0, Arc::new(members)))),
+                current: Arc::new(Mutex::new(Snapshot::new(0, members))),
                 group: group.clone(),
                 order: group.order,
                 answer_port: 0,
@@ -1134,10 +1150,21 @@ pub mod resolver {
             self
         }
 
+        /// What lookups on the current revision learnt about the members.
+        fn health(&self) -> Arc<Mutex<Vec<Health>>> {
+            Arc::clone(
+                &self
+                    .current
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .health,
+            )
+        }
+
         /// Member indexes in the order to ask them (module docs).
         fn order(&self, now: Instant) -> Vec<usize> {
             order(
-                &self.health.lock().unwrap_or_else(|p| p.into_inner()),
+                &self.health().lock().unwrap_or_else(|p| p.into_inner()),
                 self.order,
                 now,
             )
@@ -1194,17 +1221,24 @@ pub mod resolver {
         fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
             let port = self.answer_port;
             let host = name.as_str().to_string();
-            let order = self.order(Instant::now());
-            let health = self.health.clone();
+            let strategy = self.order;
             let group = self.group.clone();
-            let members = Arc::clone(&self.members);
+            let current = Arc::clone(&self.current);
             Box::pin(async move {
-                let now = members_now(&group, &members)
+                // The members, their health and the order from that health, all of the route's
+                // revision now: outcomes are recorded back into the same snapshot.
+                let now = members_now(&group, &current)
                     .await
                     .map_err(Box::<dyn std::error::Error + Send + Sync>::from)?;
+                let health = Arc::clone(&now.health);
+                let order = order(
+                    &health.lock().unwrap_or_else(|p| p.into_inner()),
+                    strategy,
+                    Instant::now(),
+                );
                 let tries: Vec<(usize, MemberResolver, String)> = order
                     .into_iter()
-                    .filter_map(|i| now.get(i).map(|m| (i, m.inner.clone(), m.label.clone())))
+                    .filter_map(|i| now.members.get(i).map(|m| (i, m.inner.clone(), m.label.clone())))
                     .collect();
                 let mut last = String::new();
                 let mut negative = None;
@@ -1320,13 +1354,18 @@ pub mod resolver {
                 r.identity = "i2".into();
             }
             assert_ne!(edited, group, "an edited proxy is another route");
-            let members = Mutex::new((0, Arc::new(build_members(&group).unwrap())));
+            let members = Mutex::new(Snapshot::new(0, build_members(&group).unwrap()));
             let a = members_now(&group, &members).await.unwrap();
             let b = members_now(&group, &members).await.unwrap();
-            assert!(Arc::ptr_eq(&a, &b), "kept on the same revision");
+            assert!(Arc::ptr_eq(&a.members, &b.members), "kept on the same revision");
+            a.health.lock().unwrap()[0].failed_until = Some(Instant::now() + Duration::from_secs(30));
             dial.0.store(2, Ordering::SeqCst);
             let c = members_now(&group, &members).await.unwrap();
-            assert!(!Arc::ptr_eq(&a, &c), "rebuilt on a new one");
+            assert!(!Arc::ptr_eq(&a.members, &c.members), "rebuilt on a new one");
+            assert!(
+                c.health.lock().unwrap()[0].failed_until.is_none(),
+                "with no health from the old revision"
+            );
             assert!(
                 members_now(&bare, &members).await.is_err(),
                 "no dialer: nothing is asked"
@@ -1423,7 +1462,11 @@ pub mod resolver {
                 "{took:?}"
             );
             assert!(
-                r.health.lock().unwrap().iter().all(|h| h.failed_until.is_some()),
+                r.health()
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|h| h.failed_until.is_some()),
                 "both asked, both failed"
             );
             // A lookup dropped while the first member is asked counts against that member.
@@ -1434,7 +1477,7 @@ pub mod resolver {
                     .await
                     .is_err()
             );
-            let h = r.health.lock().unwrap().clone();
+            let h = r.health().lock().unwrap().clone();
             assert!(
                 h[0].failed_until.is_some() && h[1].failed_until.is_none(),
                 "{h:?}"

@@ -461,16 +461,12 @@ const MAX_INFORMATIONAL: usize = 4;
 /// A 2xx status is a tunnel (RFC 9110 §9.3.6; its headers and any length are ignored), and a 1xx
 /// other than 101 precedes the final reply. 407 is authentication; another 4xx is the proxy
 /// refusing the destination (its port, typically); 5xx is the proxy failing to reach it. The
-/// version and code are read as ASCII; the reason phrase, which may be any bytes, is only
-/// diagnostic text, and never part of an authentication error (a proxy could echo a credential).
+/// version and code are read as ASCII; the reason phrase, which may be any bytes, is never
+/// read: the proxy received the credentials, so no text it sends is part of an error.
 fn check_reply(head: &[u8], port: u16, authenticated: bool) -> Result<Reply, ProxyError> {
     let line = head.split(|&b| b == b'\r').next().unwrap_or_default();
-    let malformed = || {
-        ProxyError::Protocol(format!(
-            "malformed CONNECT reply status line {:?}",
-            printable(line)
-        ))
-    };
+    // Fixed text: the proxy received the credentials, so nothing it sends back is repeated.
+    let malformed = || ProxyError::Protocol("malformed CONNECT reply status line".into());
     let (version, rest) = match line.iter().position(|&b| b == b' ') {
         Some(i) => (&line[..i], &line[i + 1..]),
         None => return Err(malformed()),
@@ -478,20 +474,16 @@ fn check_reply(head: &[u8], port: u16, authenticated: bool) -> Result<Reply, Pro
     if !matches!(version, b"HTTP/1.0" | b"HTTP/1.1") {
         return Err(malformed());
     }
-    let (code, reason) = match rest.get(3) {
-        None => (rest, &[][..]),
-        Some(b' ') => (&rest[..3], &rest[4..]),
+    let code = match rest.get(3) {
+        None => rest,
+        Some(b' ') => &rest[..3],
         Some(_) => return Err(malformed()),
     };
     if code.len() != 3 || !code.iter().all(u8::is_ascii_digit) {
         return Err(malformed());
     }
     let status = code.iter().fold(0u16, |n, &d| n * 10 + u16::from(d - b'0'));
-    let detail = || {
-        format!("HTTP {status} {}", printable(reason))
-            .trim_end()
-            .to_owned()
-    };
+    let detail = || format!("HTTP {status}");
     match status {
         200..=299 => Ok(Reply::Tunnel),
         101 => Err(ProxyError::Protocol(
@@ -514,16 +506,6 @@ fn check_reply(head: &[u8], port: u16, authenticated: bool) -> Result<Reply, Pro
             detail()
         ))),
     }
-}
-
-/// Proxy-supplied bytes for a message: printable ASCII, at most 64 characters.
-fn printable(s: &[u8]) -> String {
-    s.iter()
-        .copied()
-        .filter(|&b| b.is_ascii_graphic() || b == b' ')
-        .take(64)
-        .map(char::from)
-        .collect()
 }
 
 /// A configured stream route: how a DNS transport or the edge's lookup HTTP client reaches its

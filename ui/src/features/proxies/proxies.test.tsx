@@ -200,3 +200,21 @@ it("doesn't count a dns provider's kept proxy as a use, so an otherwise unused p
   expect(await screen.findByRole("button", { name: "Delete" })).toBeEnabled();
   expect(screen.queryByRole("link", { name: "Quad9" })).toBeNull();
 });
+
+it("offers Retry when the groups or lookup providers can't be read, and keeps Delete off until they are (#66)", async () => {
+  const user = userEvent.setup();
+  const store = entityStore("proxies", [{ id: "relay", name: "Egress", address: "192.0.2.12:1080" }]);
+  let failing = true;
+  mockApi([
+    ...store.routes,
+    { method: "GET", path: "/feed-providers", body: { items: [] } },
+    { method: "GET", path: "/upstream-groups", body: () => (failing ? reply(500, { error: { code: "internal", message: "groups unreadable" } }) : { items: [] }) },
+    { method: "GET", path: "/lookup-providers", body: { items: [] } },
+  ]);
+  renderApp("/proxies");
+  const retry = await screen.findByRole("button", { name: "Retry" }, { timeout: 8000 });
+  expect(screen.getByRole("button", { name: "Delete" })).toBeDisabled();
+  failing = false;
+  await user.click(retry);
+  await waitFor(() => expect(screen.getByRole("button", { name: "Delete" })).toBeEnabled(), { timeout: 8000 });
+});

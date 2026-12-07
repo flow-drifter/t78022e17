@@ -81,24 +81,28 @@ fn replies_to(answer: &[u8], query: &[u8]) -> bool {
     answer.len() >= 12 && answer.get(..2) == query.get(..2) && answer[2] & 0x80 != 0
 }
 
-/// Whether no member of `group` can be reached now. Before saying so, the proxies its members
-/// are reached through are read again: an edit or a rotation since they failed asks them again
-/// at once (#66).
-async fn unreachable(state: &crate::state::AppState, group: &CoreGroup) -> bool {
-    let gc = &state.dnssec.group;
-    if !gc.all_unreachable(group) {
-        return false;
-    }
+/// Reads again the proxies of `group`'s members passed over for a failure (#66): one whose
+/// proxy was edited or rotated since is asked again at once, before the members to ask (or
+/// whether the group can be reached at all) are decided. A proxy that didn't change keeps its
+/// members passed over.
+async fn refresh_passed_over(state: &crate::state::AppState, group: &CoreGroup) {
+    let fresh = state.dnssec.group.fresh(group);
     let proxies: Vec<String> = group
         .members
         .iter()
+        .filter(|m| !fresh.iter().any(|f| std::ptr::eq(*f, *m)))
         .filter_map(|m| m.server.proxy.clone())
         .collect();
-    if proxies.is_empty() {
-        return true;
+    if !proxies.is_empty() {
+        state.config.routes().refresh(proxies).await;
     }
-    state.config.routes().refresh(proxies).await;
-    gc.all_unreachable(group)
+}
+
+/// Whether no member of `group` can be reached now, its passed-over members' proxies read
+/// again first.
+async fn unreachable(state: &crate::state::AppState, group: &CoreGroup) -> bool {
+    refresh_passed_over(state, group).await;
+    state.dnssec.group.all_unreachable(group)
 }
 
 #[async_trait]

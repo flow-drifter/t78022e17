@@ -58,6 +58,10 @@ type Key = (String, String, DnsServer);
 /// rotation) is asked again at once (#66).
 pub type RouteRevisions = Arc<dyn Fn(&str) -> u64 + Send + Sync>;
 
+/// A number that moves on whenever any proxy's revision does (`config::routes`): an outcome
+/// through a proxy of an attempt that started before is stale (#66).
+pub type RouteChanges = Arc<dyn Fn() -> u64 + Send + Sync>;
+
 /// Until when a failed member is passed over, how it failed, and its route's revision then.
 type Failed = (Instant, Failure, u64);
 
@@ -80,6 +84,8 @@ pub struct GroupClient {
     per_group: Mutex<HashMap<String, Arc<dyn DnsServerClient>>>,
     /// A proxy's revision now ([`RouteRevisions`]); none: every route's is 0.
     revisions: Mutex<Option<RouteRevisions>>,
+    /// Whether any route changed since an attempt started ([`RouteChanges`]).
+    changes: Mutex<Option<RouteChanges>>,
     /// Members that failed recently: until when they are passed over, how they failed, and
     /// their route's revision then.
     failed: Mutex<HashMap<Key, Failed>>,
@@ -88,9 +94,11 @@ pub struct GroupClient {
 }
 
 /// What a request's outcome is noted against: the client's epoch when it was sent
-/// ([`GroupClient::asking`]). An outcome from before a reset is ignored.
+/// ([`GroupClient::asking`]), and the routes' change count then. An outcome from before a reset
+/// is ignored, and so is a routed member's from before a route changed: it went through a route
+/// that may no longer be the one in force.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Asking(u64);
+pub struct Asking(u64, u64);
 
 impl GroupClient {
     /// Builds core's `DnsServerClient` unless a test set one.
@@ -104,7 +112,9 @@ impl GroupClient {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(opts.clone());
             if let Some(book) = opts.routes.clone() {
+                let changes = book.clone();
                 self.set_route_revisions(Arc::new(move |proxy: &str| book.0.revision_now(proxy)));
+                self.set_route_changes(Arc::new(move || changes.0.changes()));
             }
         }
     }
@@ -115,6 +125,31 @@ impl GroupClient {
             .revisions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(revisions);
+    }
+
+    /// Where the routes' change count is read from (core's routes; tests set their own).
+    pub fn set_route_changes(&self, changes: RouteChanges) {
+        *self
+            .changes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(changes);
+    }
+
+    /// The routes' change count now (0 when no routes are known).
+    fn changes_now(&self) -> u64 {
+        let changes = self
+            .changes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        changes.map_or(0, |c| c())
+    }
+
+    /// Whether an outcome for `member` of a request sent at `asking` still counts: no reset
+    /// since, and for a routed member no route change since.
+    fn counts(&self, asking: Asking, member: &CoreMember) -> bool {
+        self.epoch.load(std::sync::atomic::Ordering::SeqCst) == asking.0
+            && (member.server.proxy.is_none() || self.changes_now() == asking.1)
     }
 
     /// The revision of proxy `proxy` now (0 when no routes are known).
@@ -255,30 +290,35 @@ impl GroupClient {
 
     /// Taken before a request is sent: its outcome is noted against it.
     pub fn asking(&self) -> Asking {
-        Asking(self.epoch.load(std::sync::atomic::Ordering::SeqCst))
+        Asking(
+            self.epoch.load(std::sync::atomic::Ordering::SeqCst),
+            self.changes_now(),
+        )
     }
 
     /// `member` failed as `how` on a request sent at `asking`: it is passed over for
-    /// [`SKIP_FAILED`]. Nothing when a reset came since.
+    /// [`SKIP_FAILED`]. Nothing when a reset came since, or for a routed member a route change.
     pub fn failed(&self, asking: Asking, member: &CoreMember, how: Failure) {
+        let counts = self.counts(asking, member);
         let mut failed = self
             .failed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.epoch.load(std::sync::atomic::Ordering::SeqCst) == asking.0 {
+        if counts && self.epoch.load(std::sync::atomic::Ordering::SeqCst) == asking.0 {
             let revision = member.server.proxy.as_deref().map_or(0, |p| self.revision_of(p));
             failed.insert(key(member), (Instant::now() + SKIP_FAILED, how, revision));
         }
     }
 
     /// `member` answered a request sent at `asking`: it is no longer passed over. Nothing when a
-    /// reset came since.
+    /// reset came since, or for a routed member a route change.
     pub fn answered(&self, asking: Asking, member: &CoreMember) {
+        let counts = self.counts(asking, member);
         let mut failed = self
             .failed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.epoch.load(std::sync::atomic::Ordering::SeqCst) == asking.0 {
+        if counts && self.epoch.load(std::sync::atomic::Ordering::SeqCst) == asking.0 {
             failed.remove(&key(member));
         }
     }
@@ -358,6 +398,42 @@ pub(crate) mod tests {
         let b = c.client_for("check").unwrap();
         assert!(Arc::ptr_eq(&a1, &a2), "kept within the group");
         assert!(!Arc::ptr_eq(&a1, &b), "apart between groups");
+    }
+
+    /// #66: an outcome through a route that changed while the request was out is the old
+    /// route's: neither a failure nor an answer counts. A failure noted on a revision is
+    /// forgotten once the route's revision moves on.
+    #[tokio::test(start_paused = true)]
+    async fn outcomes_count_only_for_the_route_they_went_through() {
+        use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+        let c = GroupClient::default();
+        let revision = Arc::new(AtomicU64::new(1));
+        let changes = Arc::new(AtomicU64::new(1));
+        let (r, ch) = (Arc::clone(&revision), Arc::clone(&changes));
+        c.set_route_revisions(Arc::new(move |_| r.load(SeqCst)));
+        c.set_route_changes(Arc::new(move || ch.load(SeqCst)));
+        let mut m = member("a");
+        m.server.proxy = Some("relay".into());
+        let group = CoreGroup {
+            id: "g".into(),
+            members: vec![m.clone()],
+        };
+        // Sent on revision 1; the route moves on before the failure comes back.
+        let asking = c.asking();
+        revision.store(2, SeqCst);
+        changes.store(2, SeqCst);
+        c.failed(asking, &m, Failure::Unreachable);
+        assert!(!c.all_unreachable(&group), "a stale failure isn't noted");
+        c.failed(c.asking(), &m, Failure::Unreachable);
+        assert!(c.all_unreachable(&group));
+        // An answer from before another change doesn't clear it either.
+        let asking = c.asking();
+        changes.store(3, SeqCst);
+        c.answered(asking, &m);
+        assert!(c.all_unreachable(&group), "a stale answer clears nothing");
+        // Its route's revision moving on asks it again.
+        revision.store(3, SeqCst);
+        assert!(!c.all_unreachable(&group));
     }
 
     /// #72: members in the group's order; one that failed is passed over for 30 s while another

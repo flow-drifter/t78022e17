@@ -243,6 +243,12 @@ pub fn edges(m: &Model) -> Vec<Edge> {
         if let Some(t) = &proxy.trust_store {
             push(K::Proxy, id, "trust_store", "trust", K::TrustStore, t);
         }
+        // The edges it is listed as reachable from (#66); every edge, by name, is none.
+        if let super::model::EdgeSet::Listed(edges) = &proxy.reachable_from.edges {
+            for e in edges {
+                push(K::Proxy, id, "reachable_from.edges", "reachable_from", K::Edge, e);
+            }
+        }
     }
     for (id, u) in &m.upstreams {
         if let Some(t) = &u.trust_store {
