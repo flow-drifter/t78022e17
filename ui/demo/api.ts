@@ -10,7 +10,7 @@ import { lists, safetyChecks } from "./lists";
 import { protect, wouldBlocks } from "./protect";
 import { withSession } from "./session";
 import { withSettingsVersion, withSystem } from "./system";
-import { LISTED, hex, iso, type DemoBundle, type DemoState } from "./seed";
+import { LISTED, hex, iso, logCursorKey, pageByKey, type DemoBundle, type DemoState } from "./seed";
 import { rolloutFromNamed, rolloutItem } from "../src/test/rollout";
 import { deviceAnswers, type EntryFor } from "../src/test/device-answers";
 import { resolveLayers } from "../src/test/layers";
@@ -287,10 +287,7 @@ function searchLogs(s: DemoState, q: URLSearchParams) {
     }
     return true;
   });
-  const limit = Math.min(Number(q.get("limit") ?? 100) || 100, 500);
-  const offset = Number(q.get("cursor") ?? 0) || 0;
-  const items = filtered.slice(offset, offset + limit);
-  return { items, next_cursor: offset + limit < filtered.length ? String(offset + limit) : null };
+  return pageByKey(filtered, q, logCursorKey);
 }
 
 function metrics(q: URLSearchParams, now: number) {

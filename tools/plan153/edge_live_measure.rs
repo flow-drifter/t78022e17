@@ -26,7 +26,9 @@
     clippy::disallowed_methods,
     clippy::cast_precision_loss,
     clippy::print_stdout,
+    clippy::too_many_arguments,
     clippy::type_complexity,
+    clippy::let_underscore_must_use,
     reason = "standalone measurement harness"
 )]
 
@@ -55,9 +57,28 @@ use picket_rules::formats::{DomainsAs, Format, ParseConfig, parse_lines, parse_r
 use picket_rules::matcher::{BundleMatcher, BundlePurpose, Outcome};
 use picket_rules::psl::PublicSuffixList;
 use picket_rules::{Flags, QueryCtx};
+use plan153_proc_cpu::{cpu_delta_ms, process_cpu_ns, self_cpu_ns, thread_cpu_ns};
 use serde_json::{Map, Value, json};
 
 const MIB: u64 = 1 << 20;
+
+/// Sampled `/proc/<pid>/status` `VmRSS` deltas (1 ms polling) have unquantified endpoint error
+/// (per-thread lazy `rss_stat` batching, polling gaps, live query-cache growth, and allocator
+/// retention can both understate and overstate true activation RSS growth), so the live harness
+/// never emits a definitive `true` or `false` reserve coverage verdict.
+fn live_rss_reserve_verdict(_excess_bytes: i64, _reserve_bytes: u64) -> Option<bool> {
+    None
+}
+
+/// Descriptive observational relation between sampled live RSS excess and `reserve_bytes`.
+/// Observational only — never a definitive reserve coverage verdict.
+fn live_rss_observed_relation(excess_bytes: i64, reserve_bytes: u64) -> &'static str {
+    if excess_bytes > reserve_bytes as i64 {
+        "observed_above_reserve"
+    } else {
+        "observed_within_reserve"
+    }
+}
 
 fn edge_bin() -> String {
     std::env::var("PLAN153_EDGE_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_picket-edge").to_owned())
@@ -133,32 +154,96 @@ fn proc_rss_kib(pid: u32) -> Option<u64> {
         .ok()
 }
 
-/// Sum `se.sum_exec_runtime` (milliseconds with microsecond precision) across all live threads
-/// of `pid` when Linux exposes `/proc/{pid}/task/*/sched` (present on x86_64 kernels; absent on
-/// some embedded kernels like UniFi Linux 5.4, where this cleanly returns `None`).
-fn proc_sched_cpu_ms(pid: u32) -> Option<f64> {
-    let entries = std::fs::read_dir(format!("/proc/{pid}/task")).ok()?;
-    let mut total_ms = 0.0f64;
-    let mut found = false;
-    for entry in entries.flatten() {
-        let Ok(txt) = std::fs::read_to_string(entry.path().join("sched")) else {
-            continue;
-        };
-        if let Some(val) = txt
-            .lines()
-            .find_map(|l| l.strip_prefix("se.sum_exec_runtime"))
-            .and_then(|rest| rest.split_once(':'))
-            .and_then(|(_, v)| v.trim().parse::<f64>().ok())
-        {
-            total_ms += val;
-            found = true;
-        }
-    }
-    found.then_some(total_ms)
+/// RAII guard for the 1 ms `/proc/<pid>/status` RSS sampler thread in `live_window`.
+/// Ensures an early panic (for example from a failed CPU clock read or liveness check)
+/// signals shutdown and joins the sampler thread during unwind instead of leaking it.
+struct LiveRssSamplerGuard {
+    done: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<u64>>,
 }
 
-fn self_sched_cpu_ms() -> Option<f64> {
-    proc_sched_cpu_ms(std::process::id())
+impl LiveRssSamplerGuard {
+    fn spawn(pid: u32, initial_rss_kib: u64) -> Self {
+        Self::spawn_with(initial_rss_kib, move || proc_rss_kib(pid))
+    }
+
+    fn spawn_with<F>(initial_rss_kib: u64, mut sample_rss_kib: F) -> Self
+    where
+        F: FnMut() -> Option<u64> + Send + 'static,
+    {
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&done);
+        let handle = std::thread::spawn(move || {
+            let mut top = initial_rss_kib;
+            while !flag.load(Ordering::Acquire) {
+                if let Some(r) = sample_rss_kib() {
+                    top = top.max(r);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            top
+        });
+        Self {
+            done,
+            handle: Some(handle),
+        }
+    }
+
+    fn finish(mut self) -> u64 {
+        self.done.store(true, Ordering::Release);
+        self.handle
+            .take()
+            .expect("live RSS sampler handle already taken")
+            .join()
+            .expect("live RSS sampler thread panicked")
+    }
+}
+
+impl Drop for LiveRssSamplerGuard {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Whole-process nanosecond CPU time for a target PID via POSIX/Linux `clock_getcpuclockid(pid)`
+/// and `clock_gettime`. Includes every live thread AND any worker threads born and retired
+/// strictly inside the measurement window, without depending on `/proc/<pid>/task/*/sched`.
+fn capture_process_cpu_ns(pid: u32) -> std::io::Result<u64> {
+    process_cpu_ns(pid)
+}
+
+/// Whole-process nanosecond CPU time for the calling test process via `clock_getcpuclockid(0)`.
+fn capture_self_cpu_ns() -> std::io::Result<u64> {
+    self_cpu_ns()
+}
+
+/// Elapsed whole-process CPU time in milliseconds, failing closed if the clock regressed.
+fn process_cpu_window_ms(start_ns: u64, end_ns: u64) -> std::io::Result<f64> {
+    cpu_delta_ms(start_ns, end_ns)
+}
+
+/// Checks that the child `picket-edge` is still alive (not exited or zombie). Must be called
+/// **after** taking the final CPU clock reading because Linux `clock_getcpuclockid(pid)` still
+/// succeeds on an unreaped zombie.
+fn check_child_alive(child: &mut tokio::process::Child, context: &str) -> Result<(), String> {
+    match child.try_wait() {
+        Ok(None) => Ok(()),
+        Ok(Some(status)) => Err(format!(
+            "{context}: child exited during measurement window: {status}"
+        )),
+        Err(e) => Err(format!("{context}: failed to poll child liveness: {e}")),
+    }
+}
+
+/// Fail closed if the child `picket-edge` exited (including becoming an unreaped zombie) during a
+/// measurement window.
+fn assert_child_alive(child: &mut tokio::process::Child, context: &str) {
+    if let Err(msg) = check_child_alive(child, context) {
+        panic!("{msg}");
+    }
 }
 
 /// Host `/proc/stat` first line: (total_busy_ticks, steal_ticks)
@@ -216,19 +301,39 @@ fn machine_meta() -> Value {
 
 /// Prepare optional real SSD directory with matching `.picket-ssd` / `ssd-id` markers
 /// so `picket-edge` on UniFi passes storage checks (`status["ssd"]["state"] == "passing"`).
-fn prepare_edge_dirs(base: &Path, label: &str) -> (PathBuf, PathBuf, PathBuf, Option<PathBuf>) {
+/// Uses an exclusively created `TempDir` under `PLAN153_SSD_DIR` so standalone runs never touch
+/// or delete pre-existing files and always clean up on drop (including panic).
+fn prepare_edge_dirs(
+    base: &Path,
+    label: &str,
+) -> (PathBuf, PathBuf, PathBuf, Option<tempfile::TempDir>) {
+    prepare_edge_dirs_with_ssd(base, label, ssd_root_override().as_deref())
+}
+
+fn prepare_edge_dirs_with_ssd(
+    base: &Path,
+    label: &str,
+    ssd_root: Option<&Path>,
+) -> (PathBuf, PathBuf, PathBuf, Option<tempfile::TempDir>) {
     let config = base.join("edge.json");
     let data = base.join("data");
     let runtime = base.join("run");
     std::fs::create_dir_all(&data).unwrap();
     std::fs::create_dir_all(&runtime).unwrap();
-    let ssd = ssd_root_override().map(|root| {
-        let dir = root.join(format!("{label}_{}", std::process::id()));
+    let ssd = ssd_root.map(|root| {
+        std::fs::create_dir_all(root).unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix(&format!(".plan153-{label}-"))
+            .tempdir_in(root)
+            .unwrap();
         for sub in ["bundles", "spool", "verdicts"] {
-            std::fs::create_dir_all(dir.join(sub)).unwrap();
+            std::fs::create_dir_all(dir.path().join(sub)).unwrap();
         }
-        let marker = format!("plan153-{label}-{}", std::process::id());
-        std::fs::write(dir.join(".picket-ssd"), format!("{marker}\n")).unwrap();
+        let marker = format!(
+            "plan153-{label}-{}",
+            dir.path().file_name().unwrap().to_string_lossy()
+        );
+        std::fs::write(dir.path().join(".picket-ssd"), format!("{marker}\n")).unwrap();
         std::fs::write(data.join("ssd-id"), format!("{marker}\n")).unwrap();
         dir
     });
@@ -533,7 +638,6 @@ fn desired_for(budget_mib: u32, block_resp: &str, bundles: BTreeMap<String, Stri
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn plan_transition(
     b1_id: &str,
     b1_bundle: &Arc<picket_bundle::matcher::Bundle>,
@@ -576,6 +680,7 @@ fn plan_transition(
         attempt_id: None,
         cautious: false,
     };
+    let pinned = HashMap::new();
     plan_object(&Start {
         target: &target,
         old: Some(&old_des),
@@ -586,6 +691,7 @@ fn plan_transition(
         cold_ok,
         outside: 0,
         waitable: 0,
+        pinned: &pinned,
         leftover: false,
         step_by_step,
         split_staged: false,
@@ -823,12 +929,11 @@ fn prior_batch_new_blobs(
     for b in plan.batches.iter().take(fail_batch_idx) {
         for si in b.steps.clone() {
             let st = &plan.steps[si];
-            if st.phase == PlanPhase::Begin {
-                if let Some(ov) = &target_head.overrides {
-                    if !old_blobs.contains_key(&ov.blob) {
-                        out.insert(ov.blob.clone());
-                    }
-                }
+            if st.phase == PlanPhase::Begin
+                && let Some(ov) = &target_head.overrides
+                && !old_blobs.contains_key(&ov.blob)
+            {
+                out.insert(ov.blob.clone());
             }
             match &st.kind {
                 Some(StepKind::Hot(sh)) => {
@@ -1030,28 +1135,23 @@ async fn load_udp(
         let mut rows = Vec::new();
         let mut b = [0u8; 4096];
         let stop = tokio::time::Instant::now() + Duration::from_secs(14);
-        loop {
-            match tokio::time::timeout_at(stop, s.recv(&mut b)).await {
-                Ok(Ok(n)) => {
-                    let id = u16::from_be_bytes(b[..2].try_into().unwrap()) as usize;
-                    if id >= N {
-                        continue;
-                    }
-                    let slot = times.lock().unwrap()[id].take();
-                    if let Some((t, want)) = slot {
-                        let m = parse(&b[..n]);
-                        rows.push((
-                            id,
-                            t.duration_since(clock_origin).as_micros() as u64,
-                            t.elapsed().as_nanos() as u64,
-                            m.rcode != want,
-                        ));
-                    }
-                    if rows.len() == N {
-                        break;
-                    }
-                }
-                _ => break,
+        while let Ok(Ok(n)) = tokio::time::timeout_at(stop, s.recv(&mut b)).await {
+            let id = u16::from_be_bytes(b[..2].try_into().unwrap()) as usize;
+            if id >= N {
+                continue;
+            }
+            let slot = times.lock().unwrap()[id].take();
+            if let Some((t, want)) = slot {
+                let m = parse(&b[..n]);
+                rows.push((
+                    id,
+                    t.duration_since(clock_origin).as_micros() as u64,
+                    t.elapsed().as_nanos() as u64,
+                    m.rcode != want,
+                ));
+            }
+            if rows.len() == N {
+                break;
             }
         }
         rows
@@ -1350,7 +1450,7 @@ async fn live_window() {
             let (config, data, runtime, ssd) = prepare_edge_dirs(d.path(), variant);
             let socket = runtime.join("edge.sock");
             let extra = match &ssd {
-                Some(s) => json!({"ssd_dir": s}),
+                Some(s) => json!({"ssd_dir": s.path()}),
                 None => json!({}),
             };
             support::write_edge_json(&config, Some(&core), extra);
@@ -1510,23 +1610,14 @@ async fn live_window() {
             tokio::time::sleep(Duration::from_millis(3500)).await;
 
             // Sample RSS at 1 ms resolution during the update window.
-            let done = Arc::new(AtomicBool::new(false));
-            let flag = Arc::clone(&done);
             let activation_start_rss_kib = proc_rss_kib(pid).unwrap();
-            let sampler = std::thread::spawn(move || {
-                let mut top = activation_start_rss_kib;
-                while !flag.load(Ordering::Relaxed) {
-                    if let Some(r) = proc_rss_kib(pid) {
-                        top = top.max(r);
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                top
-            });
+            let sampler = LiveRssSamplerGuard::spawn(pid, activation_start_rss_kib);
 
             let host0 = host_cpu_ticks();
             let cpu0 = proc_values(pid);
-            let sched0 = proc_sched_cpu_ms(pid);
+            let proc_cpu0_ns = capture_process_cpu_ns(pid).unwrap_or_else(|e| {
+                panic!("{variant} rep {rep}: start process CPU clock read failed: {e}")
+            });
             let at = Instant::now();
             let window_start_us = clock_origin.elapsed().as_micros() as u64;
             let after_status = if let Some(ref id2) = id2_opt {
@@ -1539,11 +1630,13 @@ async fn live_window() {
             };
             let window_end_us = clock_origin.elapsed().as_micros() as u64;
             let elapsed = at.elapsed();
-            let sched1 = proc_sched_cpu_ms(pid);
+            let proc_cpu1_ns = capture_process_cpu_ns(pid).unwrap_or_else(|e| {
+                panic!("{variant} rep {rep}: end process CPU clock read failed: {e}")
+            });
             let cpu1 = proc_values(pid);
+            assert_child_alive(&mut child, &format!("{variant} rep {rep}"));
             let host1 = host_cpu_ticks();
-            done.store(true, Ordering::Relaxed);
-            let peak_rss_kib = sampler.join().unwrap().max(cpu0.0).max(cpu1.0);
+            let peak_rss_kib = sampler.finish().max(cpu0.0).max(cpu1.0);
 
             let after_multi_batches = multi_batch_count(&after_status);
             let delta_multi_batches = after_multi_batches.saturating_sub(before_multi_batches);
@@ -1590,10 +1683,10 @@ async fn live_window() {
             let elapsed_s = elapsed.as_secs_f64().max(1e-6);
             let foreign_cores = foreign_ticks as f64 / hz / elapsed_s;
             let steal_cores = steal_ticks as f64 / hz / elapsed_s;
-            let window_sched_cpu_ms = match (sched0, sched1) {
-                (Some(a), Some(b)) if b >= a => Some(b - a),
-                _ => None,
-            };
+            let window_sched_cpu_ms =
+                Some(process_cpu_window_ms(proc_cpu0_ns, proc_cpu1_ns).unwrap_or_else(|e| {
+                    panic!("{variant} rep {rep}: process CPU clock delta failed: {e}")
+                }));
 
             let reserve_bytes = (u64::from(budget_mib) * MIB) * 2 / 100;
             let delta_rss_bytes = peak_rss_kib.saturating_sub(activation_start_rss_kib) * 1024;
@@ -1611,6 +1704,7 @@ async fn live_window() {
                 plan_peak_above_start,
                 excess_rss_vs_act_plan,
                 reserve_covers_act,
+                rss_obs_relation,
                 planned_batches_val,
             ) = if let Some(pl) = plan_opt {
                 let (md, mp, pas, _, sc, hj) = plan_summary_json(pl);
@@ -1626,11 +1720,12 @@ async fn live_window() {
                     Some(mp),
                     Some(pas),
                     Some(ex),
-                    Some(ex <= pl.reserve as i64),
+                    live_rss_reserve_verdict(ex, pl.reserve),
+                    Some(live_rss_observed_relation(ex, pl.reserve)),
                     Some(planned_batches_json(pl)),
                 )
             } else {
-                (None, None, None, None, None, None, None, None, None, None, None, None)
+                (None, None, None, None, None, None, None, None, None, None, None, None, None)
             };
 
             let row = json!({
@@ -1659,10 +1754,14 @@ async fn live_window() {
                 "delta_rss_kib": peak_rss_kib.saturating_sub(activation_start_rss_kib),
                 "delta_rss_bytes": delta_rss_bytes,
                 "excess_rss_vs_activation_plan_peak_bytes": excess_rss_vs_act_plan,
+                "rss_measurement_kind": "proc_status_1ms_sampled_observed",
+                "rss_observed_relation_to_reserve": rss_obs_relation,
+                "rss_verdict_note": "unbounded_proc_rss_endpoint_error_no_definitive_verdict",
                 "reserve_covers_activation_rss_excess": reserve_covers_act,
                 "update_ms": elapsed.as_secs_f64() * 1000.0,
                 "window_cpu_ms": edge_cpu_ticks as f64 / hz * 1000.0,
                 "window_sched_cpu_ms": window_sched_cpu_ms,
+                "window_cpu_clock": "clock_getcpuclockid",
                 "edge_write_bytes": cpu1.2.saturating_sub(cpu0.2),
                 "window_samples": window_ns.len(),
                 "window_p99_us": window_p99_us,
@@ -1680,9 +1779,7 @@ async fn live_window() {
                 s.objects.clear();
                 s.by_id.clear();
             });
-            if let Some(s) = ssd {
-                let _ = std::fs::remove_dir_all(s);
-            }
+            drop(ssd);
         }
     }
 
@@ -1758,12 +1855,11 @@ async fn rich_activation_cpu() {
             let rich_bytes = &blobs2_ref[rich_id];
 
             // Standalone uninstrumented RichSegment::from_bytes timing (15 repeats, batched for
-            // microsecond-accurate CPU and wall timing on both fast and slow fixtures).
-            let has_sched = self_sched_cpu_ms().is_some();
+            // nanosecond-accurate whole-process CPU and wall timing on both fast and slow fixtures).
             let batch_iters: usize = if rich_bytes.len() > 500_000 {
                 5
             } else if rich_bytes.len() > 10_000 {
-                if has_sched { 30 } else { 60 }
+                30
             } else {
                 2000
             };
@@ -1773,7 +1869,9 @@ async fn rich_activation_cpu() {
             let mut rich_rules = 0usize;
             let mut rich_charged = 0usize;
             for _ in 0..15 {
-                let sc0 = self_sched_cpu_ms();
+                let sc0 = capture_self_cpu_ns().unwrap_or_else(|e| {
+                    panic!("{fixture} {upd_kind}: start self process CPU clock failed: {e}")
+                });
                 let pc0 = proc_values(std::process::id()).1;
                 let t0 = Instant::now();
                 for _ in 0..batch_iters {
@@ -1784,14 +1882,15 @@ async fn rich_activation_cpu() {
                 }
                 let dt = t0.elapsed().as_secs_f64() * 1000.0 / batch_iters as f64;
                 let pc1 = proc_values(std::process::id()).1;
-                let sc1 = self_sched_cpu_ms();
+                let sc1 = capture_self_cpu_ns().unwrap_or_else(|e| {
+                    panic!("{fixture} {upd_kind}: end self process CPU clock failed: {e}")
+                });
                 parse_wall_ms.push(dt);
                 parse_proc_cpu_ms.push((pc1.saturating_sub(pc0)) as f64 / hz * 1000.0 / batch_iters as f64);
-                if let (Some(a), Some(b)) = (sc0, sc1) {
-                    if b >= a {
-                        parse_sched_cpu_ms.push((b - a) / batch_iters as f64);
-                    }
-                }
+                let delta = process_cpu_window_ms(sc0, sc1).unwrap_or_else(|e| {
+                    panic!("{fixture} {upd_kind}: self process CPU delta failed: {e}")
+                });
+                parse_sched_cpu_ms.push(delta / batch_iters as f64);
             }
 
             // End-to-end edge activation CPU (NO DNS traffic, uninstrumented child picket-edge!)
@@ -1809,7 +1908,7 @@ async fn rich_activation_cpu() {
                     prepare_edge_dirs(d.path(), &format!("rich_{fixture}_{upd_kind}_{rep}"));
                 let socket = runtime.join("edge.sock");
                 let extra = match &ssd {
-                    Some(s) => json!({"ssd_dir": s}),
+                    Some(s) => json!({"ssd_dir": s.path()}),
                     None => json!({}),
                 };
                 support::write_edge_json(&config, Some(&core), extra);
@@ -1839,7 +1938,9 @@ async fn rich_activation_cpu() {
                 wait_applied(&socket, &o1, "b", &id1).await;
 
                 // Measure pure activation of v1 -> v2 (changed rich.json) with zero DNS traffic.
-                let sc0 = proc_sched_cpu_ms(pid);
+                let sc0 = capture_process_cpu_ns(pid).unwrap_or_else(|e| {
+                    panic!("{fixture} {upd_kind} rep {rep}: start process CPU clock failed: {e}")
+                });
                 let c0 = proc_values(pid).1;
                 let t0 = Instant::now();
                 let o2 = core.set_config(&cfg(&id2));
@@ -1847,23 +1948,23 @@ async fn rich_activation_cpu() {
                 wait_applied(&socket, &o2, "b", &id2).await;
                 let wall = t0.elapsed().as_secs_f64() * 1000.0;
                 let c1 = proc_values(pid).1;
-                let sc1 = proc_sched_cpu_ms(pid);
+                let sc1 = capture_process_cpu_ns(pid).unwrap_or_else(|e| {
+                    panic!("{fixture} {upd_kind} rep {rep}: end process CPU clock failed: {e}")
+                });
+                assert_child_alive(&mut child, &format!("{fixture} {upd_kind} rep {rep}"));
                 act_wall_ms.push(wall);
                 act_cpu_ms.push((c1 - c0) as f64 / hz * 1000.0);
-                if let (Some(a), Some(b)) = (sc0, sc1) {
-                    if b >= a {
-                        act_sched_cpu_ms.push(b - a);
-                    }
-                }
+                let delta = process_cpu_window_ms(sc0, sc1).unwrap_or_else(|e| {
+                    panic!("{fixture} {upd_kind} rep {rep}: process CPU delta failed: {e}")
+                });
+                act_sched_cpu_ms.push(delta);
 
                 let _ = child.kill().await;
                 core.with(|s| {
                     s.objects.clear();
                     s.by_id.clear();
                 });
-                if let Some(s) = ssd {
-                    let _ = std::fs::remove_dir_all(s);
-                }
+                drop(ssd);
             }
 
             let med = |xs: &[f64]| {
@@ -1899,13 +2000,14 @@ async fn rich_activation_cpu() {
                 "parse_wall_pct_of_activation_proc_cpu_10ms_ticks": if a_cpu_med > 0.0 { Some(p_wall_med / a_cpu_med * 100.0) } else { None },
                 "parse_proc_cpu_pct_of_activation_proc_cpu_10ms_ticks": if a_cpu_med > 0.0 && p_proc_med > 0.0 { Some(p_proc_med / a_cpu_med * 100.0) } else { None },
                 "parse_pct_of_activation_sched_cpu": match (
-                    p_sched_med.filter(|&v| v > 0.0).or(Some(p_wall_med)),
+                    p_sched_med.filter(|&v| v > 0.0),
                     a_sched_med,
                 ) {
                     (Some(p), Some(a)) if a > 0.0 => Some(p / a * 100.0),
                     _ => None,
                 },
-                "timing_note": "standalone parse_and_drop loop vs child activation; sched_cpu uses us-precision /proc/task/sched when present, proc_cpu uses 10ms jiffies",
+                "cpu_clock": "clock_getcpuclockid",
+                "timing_note": "standalone parse_and_drop loop vs child activation; sched_cpu uses ns-precision whole-process clock_getcpuclockid (includes live and mid-window retired threads), proc_cpu uses 10ms jiffies",
             }));
         }
     }
@@ -2059,7 +2161,7 @@ async fn overrides_batches_and_revert() {
                         prepare_edge_dirs(d.path(), &format!("rev_{label}_{rep}"));
                     let socket = runtime.join("edge.sock");
                     let extra = match &ssd {
-                        Some(s) => json!({"ssd_dir": s}),
+                        Some(s) => json!({"ssd_dir": s.path()}),
                         None => json!({}),
                     };
                     support::write_edge_json(&config, Some(&core), extra);
@@ -2117,8 +2219,8 @@ async fn overrides_batches_and_revert() {
                         assert!(s.objects.remove(&fail_key).is_some(), "missing {fail_key}");
                     });
 
-                    // Unconditional old-object set: EVERY blob in b1, EVERY companion blob, AND
-                    // the old head (ZERO exclusions!).
+                    // Unconditional old-object set: EVERY blob in b1, EVERY companion blob, the
+                    // old target head, AND EVERY old companion head (ZERO exclusions!).
                     let mut all_old_keys: BTreeSet<String> = b1
                         .blobs
                         .keys()
@@ -2130,6 +2232,17 @@ async fn overrides_batches_and_revert() {
                         }
                     }
                     all_old_keys.insert(format!("bundles/b/heads/{id1}.json"));
+                    for (cname, cid) in &comp_ids {
+                        all_old_keys.insert(format!("bundles/{cname}/heads/{cid}.json"));
+                    }
+                    core.with(|s| {
+                        for k in &all_old_keys {
+                            assert!(
+                                s.objects.contains_key(k),
+                                "{label}: old object key missing from mock core: {k}"
+                            );
+                        }
+                    });
 
                     let gets_before: BTreeMap<String, u32> = core.with(|s| {
                         s.object_gets
@@ -2237,9 +2350,7 @@ async fn overrides_batches_and_revert() {
                         s.objects.clear();
                         s.by_id.clear();
                     });
-                    if let Some(s) = ssd {
-                        let _ = std::fs::remove_dir_all(s);
-                    }
+                    drop(ssd);
                 }
 
                 let layer_ram = plan
@@ -2272,6 +2383,7 @@ async fn overrides_batches_and_revert() {
                     "target_cold_shards": target_head.cold_shards.len(),
                     "v1_overrides": b1.head.overrides,
                     "v2_overrides": target_head.overrides,
+                    "old_companion_heads_checked": comps.len(),
                     "unconditional_old_object_fetches_during_revert": core_fallback_fetches_total,
                     "failed_blob_404_gets": failed_blob_404_gets_vec,
                     "target_new_blobs_200_distinct": target_new_200_distinct_vec,
@@ -2328,7 +2440,7 @@ async fn activations_counts_campaign() {
         let (config, data, runtime, ssd) = prepare_edge_dirs(d.path(), "counts_routine");
         let socket = runtime.join("edge.sock");
         let extra = match &ssd {
-            Some(s) => json!({"ssd_dir": s}),
+            Some(s) => json!({"ssd_dir": s.path()}),
             None => json!({}),
         };
         support::write_edge_json(&config, Some(&core), extra);
@@ -2460,9 +2572,7 @@ async fn activations_counts_campaign() {
             s.objects.clear();
             s.by_id.clear();
         });
-        if let Some(s) = ssd {
-            let _ = std::fs::remove_dir_all(s);
-        }
+        drop(ssd);
         scrub_status(&st_final)
     };
 
@@ -2477,7 +2587,7 @@ async fn activations_counts_campaign() {
         let (config, data, runtime, ssd) = prepare_edge_dirs(d.path(), "counts_faults");
         let socket = runtime.join("edge.sock");
         let extra = match &ssd {
-            Some(s) => json!({"ssd_dir": s}),
+            Some(s) => json!({"ssd_dir": s.path()}),
             None => json!({}),
         };
         support::write_edge_json(&config, Some(&core), extra);
@@ -2587,9 +2697,7 @@ async fn activations_counts_campaign() {
             s.objects.clear();
             s.by_id.clear();
         });
-        if let Some(s) = ssd {
-            let _ = std::fs::remove_dir_all(s);
-        }
+        drop(ssd);
         scrub_status(&st_final)
     };
 
@@ -2601,5 +2709,868 @@ async fn activations_counts_campaign() {
             "routine_boot": routine_counts,
             "injected_fault_boot": fault_counts,
         })
+    );
+}
+
+const LIVE_WORKER_CTL_SOCK_ENV: &str = "PLAN153_LIVE_WORKER_CTL_SOCK";
+const LIVE_WORKER_FAULT_ENV: &str = "PLAN153_LIVE_WORKER_FAULT";
+
+struct SyncWorkerChildGuard {
+    child: Option<std::process::Child>,
+    grace: Duration,
+}
+
+impl SyncWorkerChildGuard {
+    fn new(child: std::process::Child, grace: Duration) -> Self {
+        Self {
+            child: Some(child),
+            grace,
+        }
+    }
+
+    fn id(&self) -> u32 {
+        self.child.as_ref().expect("worker child already reaped").id()
+    }
+
+    fn is_live_owned(&self) -> bool {
+        self.child.is_some()
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match self.child.as_mut() {
+            Some(c) => {
+                let status = c.try_wait()?;
+                if status.is_some() {
+                    self.child = None;
+                }
+                Ok(status)
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Waits up to `timeout` for the child to exit cleanly, retaining ownership of `self.child`
+    /// on timeout or polling error so `Drop` still kills and reaps the child.
+    fn wait_exit_bounded(&mut self, timeout: Duration) -> Result<std::process::ExitStatus, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.try_wait() {
+                Ok(Some(status)) => return Ok(status),
+                Ok(None) => {
+                    if self.child.is_none() {
+                        return Err("worker child already reaped".into());
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(format!(
+                            "timed out after {timeout:?} waiting for worker child exit"
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => return Err(format!("poll worker child exit: {e}")),
+            }
+        }
+    }
+
+    fn reap(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let deadline = Instant::now() + self.grace;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                _ => {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort kill and reap of test worker child on guard drop"
+                    )]
+                    {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                    return;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for SyncWorkerChildGuard {
+    fn drop(&mut self) {
+        self.reap();
+    }
+}
+
+struct SyncWorkerChildHandle {
+    _dir: tempfile::TempDir,
+    child: SyncWorkerChildGuard,
+    reader: std::io::BufReader<std::os::unix::net::UnixStream>,
+    writer: std::os::unix::net::UnixStream,
+}
+
+impl SyncWorkerChildHandle {
+    fn spawn(
+        fault_mode: Option<&str>,
+        accept_timeout: Duration,
+        io_timeout: Duration,
+    ) -> Result<Self, (Option<u32>, String)> {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixListener;
+        use std::process::{Command, Stdio};
+
+        let dir = tempfile::tempdir()
+            .map_err(|e| (None, format!("create worker control tempdir: {e}")))?;
+        let sock_path = dir.path().join("worker.sock");
+        let listener = UnixListener::bind(&sock_path)
+            .map_err(|e| (None, format!("bind worker control socket: {e}")))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| (None, format!("configure worker control listener: {e}")))?;
+
+        let mut cmd = Command::new(
+            std::env::current_exe().map_err(|e| (None, format!("resolve current_exe: {e}")))?,
+        );
+        cmd.args([
+            "--exact",
+            "mid_window_worker_child_helper",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(LIVE_WORKER_CTL_SOCK_ENV, &sock_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+        if let Some(mode) = fault_mode {
+            cmd.env(LIVE_WORKER_FAULT_ENV, mode);
+        } else {
+            cmd.env_remove(LIVE_WORKER_FAULT_ENV);
+        }
+
+        let mut child = SyncWorkerChildGuard::new(
+            cmd.spawn()
+                .map_err(|e| (None, format!("spawn worker child helper: {e}")))?,
+            Duration::from_millis(50),
+        );
+        let pid = Some(child.id());
+
+        let deadline = Instant::now() + accept_timeout;
+        let stream = loop {
+            match listener.accept() {
+                Ok((s, _)) => break s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if let Some(status) = child
+                        .try_wait()
+                        .map_err(|e| (pid, format!("poll worker child: {e}")))?
+                    {
+                        return Err((
+                            pid,
+                            format!("worker child exited before connecting: {status}"),
+                        ));
+                    }
+                    if Instant::now() >= deadline {
+                        return Err((pid, "timed out waiting for worker child to connect".into()));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => return Err((pid, format!("accept worker control socket: {e}"))),
+            }
+        };
+        stream
+            .set_nonblocking(false)
+            .map_err(|e| (pid, format!("set blocking on worker socket: {e}")))?;
+        stream
+            .set_read_timeout(Some(io_timeout))
+            .map_err(|e| (pid, format!("set worker read timeout: {e}")))?;
+        stream
+            .set_write_timeout(Some(io_timeout))
+            .map_err(|e| (pid, format!("set worker write timeout: {e}")))?;
+        let writer = stream
+            .try_clone()
+            .map_err(|e| (pid, format!("clone worker socket: {e}")))?;
+        let mut reader = BufReader::new(stream);
+
+        let mut line = String::new();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| (pid, format!("read READY from worker child: {e}")))?;
+        if n == 0 {
+            return Err((pid, "worker child closed control socket before READY".into()));
+        }
+        if line.trim() != "READY" {
+            return Err((pid, format!("unexpected READY token: {:?}", line.trim())));
+        }
+
+        Ok(Self {
+            _dir: dir,
+            child,
+            reader,
+            writer,
+        })
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn send_cmd(&mut self, cmd: &str) -> std::io::Result<()> {
+        use std::io::Write;
+        writeln!(self.writer, "{cmd}")?;
+        self.writer.flush()
+    }
+
+    fn expect_line(&mut self, expected: &str) -> Result<(), String> {
+        use std::io::BufRead;
+        let mut line = String::new();
+        let n = self
+            .reader
+            .read_line(&mut line)
+            .map_err(|e| format!("read {expected} from worker child: {e}"))?;
+        if n == 0 {
+            return Err(format!("worker child closed control socket before {expected}"));
+        }
+        if line.trim() != expected {
+            return Err(format!(
+                "expected {expected:?} from worker child, got {:?}",
+                line.trim()
+            ));
+        }
+        Ok(())
+    }
+}
+
+struct AsyncWorkerChildGuard {
+    child: Option<tokio::process::Child>,
+}
+
+impl AsyncWorkerChildGuard {
+    fn new(child: tokio::process::Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn child_mut(&mut self) -> &mut tokio::process::Child {
+        self.child.as_mut().expect("async worker child already taken")
+    }
+}
+
+impl Drop for AsyncWorkerChildGuard {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort kill of async test worker child on guard drop"
+        )]
+        let _ = child.start_kill();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    }
+}
+
+struct AsyncWorkerChildHandle {
+    _dir: tempfile::TempDir,
+    child: AsyncWorkerChildGuard,
+    pid: u32,
+    reader: tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>,
+    writer: tokio::net::unix::OwnedWriteHalf,
+}
+
+impl AsyncWorkerChildHandle {
+    async fn spawn(
+        fault_mode: Option<&str>,
+        accept_timeout: Duration,
+        io_timeout: Duration,
+    ) -> Result<Self, (Option<u32>, String)> {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let dir = tempfile::tempdir()
+            .map_err(|e| (None, format!("create async worker control tempdir: {e}")))?;
+        let sock_path = dir.path().join("worker-async.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path)
+            .map_err(|e| (None, format!("bind async worker control socket: {e}")))?;
+
+        let mut cmd = tokio::process::Command::new(
+            std::env::current_exe().map_err(|e| (None, format!("resolve current_exe: {e}")))?,
+        );
+        cmd.args([
+            "--exact",
+            "mid_window_worker_child_helper",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(LIVE_WORKER_CTL_SOCK_ENV, &sock_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit());
+        if let Some(mode) = fault_mode {
+            cmd.env(LIVE_WORKER_FAULT_ENV, mode);
+        } else {
+            cmd.env_remove(LIVE_WORKER_FAULT_ENV);
+        }
+
+        let mut child = AsyncWorkerChildGuard::new(
+            cmd.spawn()
+                .map_err(|e| (None, format!("spawn async worker child helper: {e}")))?,
+        );
+        let pid = child.child_mut().id();
+
+        let deadline = Instant::now() + accept_timeout;
+        let stream = loop {
+            if let Some(status) = child
+                .child_mut()
+                .try_wait()
+                .map_err(|e| (pid, format!("poll async worker child: {e}")))?
+            {
+                return Err((
+                    pid,
+                    format!("worker child exited before connecting: {status}"),
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err((pid, "timed out waiting for worker child to connect".into()));
+            }
+            let slice = remaining.min(Duration::from_millis(25));
+            match tokio::time::timeout(slice, listener.accept()).await {
+                Ok(Ok((s, _))) => break s,
+                Ok(Err(e)) => return Err((pid, format!("accept async worker control socket: {e}"))),
+                Err(_) => continue,
+            }
+        };
+
+        let (read_half, write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+        let mut line = String::new();
+        let n = tokio::time::timeout(io_timeout, reader.read_line(&mut line))
+            .await
+            .map_err(|_| (pid, "timed out waiting for READY from worker child".into()))?
+            .map_err(|e| (pid, format!("read READY from worker child: {e}")))?;
+        if n == 0 {
+            return Err((pid, "worker child closed control socket before READY".into()));
+        }
+        if line.trim() != "READY" {
+            return Err((pid, format!("unexpected READY token: {:?}", line.trim())));
+        }
+
+        Ok(Self {
+            _dir: dir,
+            child,
+            pid: pid.ok_or_else(|| (None, "async worker child missing pid".to_string()))?,
+            reader,
+            writer: write_half,
+        })
+    }
+
+    async fn send_cmd(&mut self, cmd: &str, timeout: Duration) -> Result<(), String> {
+        use tokio::io::AsyncWriteExt;
+        let payload = format!("{cmd}\n");
+        tokio::time::timeout(timeout, self.writer.write_all(payload.as_bytes()))
+            .await
+            .map_err(|_| format!("timed out sending {cmd:?} to worker child"))?
+            .map_err(|e| format!("write {cmd:?} to worker child: {e}"))?;
+        tokio::time::timeout(timeout, self.writer.flush())
+            .await
+            .map_err(|_| format!("timed out flushing {cmd:?} to worker child"))?
+            .map_err(|e| format!("flush {cmd:?} to worker child: {e}"))
+    }
+
+    async fn expect_line(&mut self, expected: &str, timeout: Duration) -> Result<(), String> {
+        use tokio::io::AsyncBufReadExt;
+        let mut line = String::new();
+        let n = tokio::time::timeout(timeout, self.reader.read_line(&mut line))
+            .await
+            .map_err(|_| format!("timed out waiting for {expected} from worker child"))?
+            .map_err(|e| format!("read {expected} from worker child: {e}"))?;
+        if n == 0 {
+            return Err(format!("worker child closed control socket before {expected}"));
+        }
+        if line.trim() != expected {
+            return Err(format!(
+                "expected {expected:?} from worker child, got {:?}",
+                line.trim()
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+#[ignore = "child helper invoked by process_cpu_clock_captures_mid_window_retired_worker_and_fails_closed"]
+fn mid_window_worker_child_helper() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let sock_path = std::env::var_os(LIVE_WORKER_CTL_SOCK_ENV)
+        .expect("PLAN153_LIVE_WORKER_CTL_SOCK must be set by parent test");
+    let fault_mode = std::env::var(LIVE_WORKER_FAULT_ENV).ok();
+    match fault_mode.as_deref() {
+        Some("exit_early") => std::process::exit(42),
+        Some("drop_after_connect") => {
+            let s = UnixStream::connect(&sock_path).unwrap();
+            drop(s);
+            // Keep the child alive after closing the control socket so the parent tests
+            // EOF-while-alive and guard-driven kill/reap rather than racing process exit.
+            std::thread::sleep(Duration::from_secs(30));
+            return;
+        }
+        Some("stall_before_ready") => {
+            let _s = UnixStream::connect(&sock_path).unwrap();
+            std::thread::sleep(Duration::from_secs(30));
+            return;
+        }
+        Some("stall_after_bye") | None => {}
+        Some(other) => panic!("unknown worker fault mode: {other}"),
+    }
+
+    let list_self_tids = || -> BTreeSet<u32> {
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_str().unwrap().parse::<u32>().unwrap())
+            .collect()
+    };
+    let stream = UnixStream::connect(&sock_path).expect("connect to parent worker control socket");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+
+    writeln!(writer, "READY").unwrap();
+    writer.flush().unwrap();
+
+    line.clear();
+    let n = reader.read_line(&mut line).unwrap();
+    assert!(n > 0 && line.trim() == "GO", "expected GO command, got {line:?}");
+
+    if fault_mode.as_deref() != Some("stall_after_bye") {
+        let tids_before = list_self_tids();
+        let worker = std::thread::spawn(|| {
+            // Drive the burn loop against this thread's CPU clock (`CLOCK_THREAD_CPUTIME_ID`)
+            // rather than wall time so retired-thread CPU controls remain reliable under heavy
+            // host CPU contention.
+            let start_cpu = thread_cpu_ns().expect("read thread CPU clock");
+            let wall_deadline = Instant::now() + Duration::from_secs(15);
+            let mut acc = 1u64;
+            loop {
+                for _ in 0..10_000 {
+                    acc = acc.wrapping_mul(6364136223846793005).wrapping_add(1);
+                }
+                std::hint::black_box(acc);
+                let elapsed_cpu = thread_cpu_ns()
+                    .expect("read thread CPU clock")
+                    .saturating_sub(start_cpu);
+                if elapsed_cpu >= 80_000_000 {
+                    break;
+                }
+                assert!(
+                    Instant::now() < wall_deadline,
+                    "retired worker failed to accrue 80 ms CPU within 15 s wall cap (accrued {elapsed_cpu} ns)"
+                );
+            }
+        });
+        worker.join().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while list_self_tids() != tids_before && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    writeln!(writer, "DONE").unwrap();
+    writer.flush().unwrap();
+
+    line.clear();
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "best-effort wait for parent BYE or socket EOF before helper exit"
+    )]
+    let _ = reader.read_line(&mut line);
+    if fault_mode.as_deref() == Some("stall_after_bye") {
+        // Hang intentionally after receiving `BYE` to verify bounded synchronous exit wait and
+        // retained cleanup ownership on timeout.
+        std::thread::sleep(Duration::from_secs(30));
+    }
+}
+
+#[test]
+fn process_cpu_clock_captures_mid_window_retired_worker_and_fails_closed() {
+    // Zero PID, non-encodable/aliased PIDs, and non-monotonic clock deltas must fail closed.
+    assert_eq!(
+        capture_process_cpu_ns(0).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    let max_encodable = i32::MAX as u32 >> 3;
+    for alias in [
+        max_encodable + 1,
+        (1u32 << 29) - 1,
+        std::process::id() + (1u32 << 29),
+    ] {
+        assert_eq!(
+            capture_process_cpu_ns(alias).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput,
+            "expected InvalidInput for aliased/out-of-range pid {alias:#x}"
+        );
+    }
+    assert_eq!(
+        capture_process_cpu_ns(max_encodable).unwrap_err().raw_os_error(),
+        Some(3)
+    );
+    assert!(process_cpu_window_ms(500, 499).is_err());
+
+    let list_pid_tids = |pid: u32| -> BTreeSet<u32> {
+        std::fs::read_dir(format!("/proc/{pid}/task"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_str().unwrap().parse::<u32>().unwrap())
+            .collect()
+    };
+
+    let mut worker =
+        SyncWorkerChildHandle::spawn(None, Duration::from_secs(20), Duration::from_secs(20))
+            .expect("spawn and handshake sync worker child");
+    let pid = worker.pid();
+
+    let tids_before = list_pid_tids(pid);
+    let c0 = capture_process_cpu_ns(pid).unwrap();
+    worker.send_cmd("GO").unwrap();
+    worker.expect_line("DONE").unwrap();
+
+    let tids_after = list_pid_tids(pid);
+    let c1 = capture_process_cpu_ns(pid).unwrap();
+    let delta_ms = process_cpu_window_ms(c0, c1).unwrap();
+
+    // Endpoint TID sets match identically, yet `clock_getcpuclockid(pid)` captures the short-lived
+    // worker thread born and retired strictly inside the window.
+    assert_eq!(tids_before, tids_after);
+    assert!(
+        delta_ms >= 40.0,
+        "whole-process CPU clock missed mid-window retired worker CPU: delta_ms={delta_ms:.3}"
+    );
+
+    worker.send_cmd("BYE").unwrap();
+    let status = worker
+        .child
+        .wait_exit_bounded(Duration::from_secs(5))
+        .expect("worker child must exit promptly after BYE");
+    assert!(status.success(), "worker child exited with {status}");
+
+    // After child exits and is reaped, reading its CPU clock must fail closed (`ESRCH`).
+    assert_eq!(capture_process_cpu_ns(pid).unwrap_err().raw_os_error(), Some(3));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn final_boundary_child_exit_is_caught_after_cpu_read() {
+    let mut worker =
+        AsyncWorkerChildHandle::spawn(None, Duration::from_secs(20), Duration::from_secs(20))
+            .await
+            .expect("spawn and handshake async worker child");
+    let pid = worker.pid;
+
+    let c0 = capture_process_cpu_ns(pid).unwrap();
+    check_child_alive(worker.child.child_mut(), "start_boundary")
+        .expect("child must be alive at start");
+
+    // Drive the worker and then tell the child to exit on the final boundary without reaping it
+    // first, reproducing a child crashing/exiting right before the end CPU read.
+    worker
+        .send_cmd("GO", Duration::from_secs(20))
+        .await
+        .unwrap();
+    worker
+        .expect_line("DONE", Duration::from_secs(20))
+        .await
+        .unwrap();
+    worker
+        .send_cmd("BYE", Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    // Wait until the process enters unreaped zombie state (`State: Z`).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_zombie = false;
+    while Instant::now() < deadline {
+        if let Ok(status_txt) = std::fs::read_to_string(format!("/proc/{pid}/status"))
+            && status_txt.lines().any(|l| l.starts_with("State:\tZ"))
+        {
+            saw_zombie = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(saw_zombie, "child did not reach unreaped zombie state");
+
+    // Kernel CPU clock still succeeds on the unreaped zombie, so the post-read liveness check is
+    // what catches the final-boundary exit and prevents accepting a dead child's sample.
+    let c1 = capture_process_cpu_ns(pid).expect("kernel clock still reads unreaped zombie");
+    assert!(c1 >= c0);
+    let err = check_child_alive(worker.child.child_mut(), "final_boundary")
+        .expect_err("post-read liveness check must reject child that exited at final boundary");
+    assert!(
+        err.contains("child exited during measurement window"),
+        "unexpected error: {err}"
+    );
+
+    // `check_child_alive`'s `try_wait()` reaped the zombie, so subsequent CPU reads fail with ESRCH.
+    assert_eq!(capture_process_cpu_ns(pid).unwrap_err().raw_os_error(), Some(3));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mid_window_worker_handshake_failure_and_timeout_reap_child() {
+    for (fault, io_to, expected_substr) in [
+        ("exit_early", Duration::from_secs(2), "exited before connecting"),
+        (
+            "drop_after_connect",
+            Duration::from_secs(2),
+            "closed control socket before READY",
+        ),
+        (
+            "stall_before_ready",
+            Duration::from_millis(200),
+            "READY from worker child",
+        ),
+    ] {
+        let Err((sync_pid, sync_err)) =
+            SyncWorkerChildHandle::spawn(Some(fault), Duration::from_secs(5), io_to)
+        else {
+            panic!("expected sync handshake failure for fault={fault}");
+        };
+        assert!(
+            sync_err.contains(expected_substr),
+            "sync fault={fault}: unexpected error {sync_err:?}"
+        );
+        let sync_pid = sync_pid.expect("sync worker should have spawned");
+        assert_eq!(
+            capture_process_cpu_ns(sync_pid).unwrap_err().raw_os_error(),
+            Some(3),
+            "sync fault={fault}: guard must kill and reap worker pid {sync_pid}"
+        );
+
+        let Err((async_pid, async_err)) =
+            AsyncWorkerChildHandle::spawn(Some(fault), Duration::from_secs(5), io_to).await
+        else {
+            panic!("expected async handshake failure for fault={fault}");
+        };
+        assert!(
+            async_err.contains(expected_substr),
+            "async fault={fault}: unexpected error {async_err:?}"
+        );
+        let async_pid = async_pid.expect("async worker should have spawned");
+        assert_eq!(
+            capture_process_cpu_ns(async_pid).unwrap_err().raw_os_error(),
+            Some(3),
+            "async fault={fault}: guard must kill and reap worker pid {async_pid}"
+        );
+    }
+}
+
+#[test]
+fn sync_worker_post_bye_stall_times_out_and_reaps_child() {
+    let mut worker = SyncWorkerChildHandle::spawn(
+        Some("stall_after_bye"),
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    )
+    .expect("spawn stall_after_bye sync worker child");
+    let pid = worker.pid();
+    worker.send_cmd("GO").unwrap();
+    worker.expect_line("DONE").unwrap();
+    worker.send_cmd("BYE").unwrap();
+
+    let t0 = Instant::now();
+    let err = worker
+        .child
+        .wait_exit_bounded(Duration::from_millis(200))
+        .expect_err("stalled post-BYE sync worker must time out");
+    let elapsed = t0.elapsed();
+    assert!(
+        err.contains("timed out"),
+        "expected timeout error after post-BYE stall, got {err:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(180) && elapsed < Duration::from_secs(5),
+        "post-BYE wait_exit_bounded did not honor short timeout budget: elapsed={elapsed:?}"
+    );
+    assert!(
+        worker.child.is_live_owned(),
+        "SyncWorkerChildGuard must retain child ownership after wait_exit_bounded timeout"
+    );
+    assert!(
+        capture_process_cpu_ns(pid).is_ok(),
+        "stalled child pid {pid} should remain owned until guard drop"
+    );
+
+    drop(worker);
+    assert_eq!(
+        capture_process_cpu_ns(pid).unwrap_err().raw_os_error(),
+        Some(3),
+        "dropping guard after post-BYE timeout must kill and reap pid {pid}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn regression_live_child_process_cpu_clock_and_ssd_scratch_isolation() {
+    let lines_v1: Vec<String> = (0..120u32)
+        .map(|i| format!("||live-reg-v1-{i:04}.plan153.example^"))
+        .collect();
+    let lines_v2: Vec<String> = (0..120u32)
+        .map(|i| format!("||live-reg-v2-{i:04}.plan153.example^"))
+        .collect();
+    let refs1: Vec<&str> = lines_v1.iter().map(String::as_str).collect();
+    let refs2: Vec<&str> = lines_v2.iter().map(String::as_str).collect();
+    let b1 = build_sharded("b", &refs1, None, 64);
+    let (h2, blobs2, _, _) = incremental(
+        &b1.head,
+        &b1.blobs,
+        &b1.hot_keys,
+        &b1.cold_keys,
+        &refs2,
+        None,
+        1,
+    );
+
+    let up = FakeUpstream::plain(|m, _| {
+        Act::Answer(Ans::records(vec![a(&m.qname, "192.0.2.1", 0)]))
+    })
+    .await;
+    let core = support::MockCore::start().await;
+    let d = tempfile::tempdir().unwrap();
+    let (config, data, runtime, ssd) = prepare_edge_dirs(d.path(), "live_reg");
+    let socket = runtime.join("edge.sock");
+    let extra = match &ssd {
+        Some(s) => json!({"ssd_dir": s.path()}),
+        None => json!({}),
+    };
+    support::write_edge_json(&config, Some(&core), extra);
+    let port = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    let id2 = publish(&core, &h2, &blobs2);
+    let cfg = |id: &str| {
+        json!({
+            "edge": {"id": "e-01", "name": "reg", "platform": if ssd.is_some() { "unifi" } else { "debian" }},
+            "listeners": [{"id": "lan-dns", "proto": "dns", "bind": format!("127.0.0.1:{port}")}],
+            "default_profile": "default",
+            "profiles": {"default": {"upstream_group": "g", "block": ["b"], "block_response": {"type": "nxdomain", "ttl": 10}}},
+            "upstreams": {"up1": plain_upstream(&up, "udp")},
+            "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
+            "bundles": {"b": id},
+            "logging": {"spool_after_s": 1},
+            "memory": {"bundle_budget_mib": 64, "overlay_budget_mib": 16}
+        })
+    };
+
+    let o1 = core.set_config(&cfg(&id1));
+    let mut child = spawn_edge(&config, &data, &runtime, &d.path().join("edge.log"));
+    let pid = child.id().unwrap();
+    wait_applied(&socket, &o1, "b", &id1).await;
+
+    let sc0 = capture_process_cpu_ns(pid).expect("start child process CPU clock");
+    let o2 = core.set_config(&cfg(&id2));
+    core.changed(&o2);
+    wait_applied(&socket, &o2, "b", &id2).await;
+    let sc1 = capture_process_cpu_ns(pid).expect("end child process CPU clock");
+    assert_child_alive(&mut child, "live_reg");
+    let ms = process_cpu_window_ms(sc0, sc1).expect("process CPU clock delta");
+    eprintln!("live child process CPU clock delta={ms:.3}ms");
+    assert!(ms > 0.0, "expected positive CPU time during live activation, got {ms}");
+
+    let _ = child.kill().await;
+    drop(ssd);
+
+    // Verify `prepare_edge_dirs_with_ssd` creates an exclusive subdir under `ssd_root` without
+    // touching pre-existing sibling files and cleans up only its own subdir on drop.
+    let ssd_parent = tempfile::tempdir().unwrap();
+    let keep_file = ssd_parent.path().join("keep.txt");
+    std::fs::write(&keep_file, b"keep-me").unwrap();
+    let probe_base = tempfile::tempdir().unwrap();
+    let created_ssd = {
+        let (_, _, _, probe_ssd) =
+            prepare_edge_dirs_with_ssd(probe_base.path(), "iso", Some(ssd_parent.path()));
+        let dir = probe_ssd.expect("ssd tempdir must be created");
+        assert!(dir.path().starts_with(ssd_parent.path()));
+        assert!(dir.path().join(".picket-ssd").is_file());
+        dir.path().to_path_buf()
+    };
+    assert!(!created_ssd.exists(), "ssd tempdir must be removed on drop");
+    assert_eq!(std::fs::read(&keep_file).unwrap(), b"keep-me");
+}
+
+#[test]
+fn live_rss_sampling_emits_no_definitive_reserve_verdict() {
+    // 1 ms `/proc/<pid>/status` polling can both understate brief peaks and overstate activation
+    // growth, so neither within-reserve nor above-reserve observations emit `Some(true)`/`Some(false)`.
+    assert_eq!(live_rss_reserve_verdict(-500, 100), None);
+    assert_eq!(live_rss_reserve_verdict(100, 100), None);
+    assert_eq!(live_rss_reserve_verdict(101, 100), None);
+    assert_eq!(live_rss_observed_relation(-500, 100), "observed_within_reserve");
+    assert_eq!(live_rss_observed_relation(100, 100), "observed_within_reserve");
+    assert_eq!(live_rss_observed_relation(101, 100), "observed_above_reserve");
+}
+
+#[test]
+fn live_rss_sampler_guard_stops_and_joins_on_unwind() {
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    // Normal completion path returns the highest observed RSS sample.
+    let samples = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let samples_bg = Arc::clone(&samples);
+    let guard = LiveRssSamplerGuard::spawn_with(100, move || {
+        let n = samples_bg.fetch_add(1, Ordering::AcqRel);
+        Some(100 + (n as u64).min(5) * 10)
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while samples.load(Ordering::Acquire) < 3 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let peak = guard.finish();
+    assert!(peak >= 120, "expected peak >= 120 KiB, got {peak}");
+
+    // Unwind path (e.g., panic during CPU clock read) must signal and join the sampler thread.
+    let exited = Arc::new(AtomicBool::new(false));
+    let exited_bg = Arc::clone(&exited);
+    let ticked = Arc::new(AtomicBool::new(false));
+    let ticked_bg = Arc::clone(&ticked);
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let drop_witness = DropFlag(exited_bg);
+        let _guard = LiveRssSamplerGuard::spawn_with(50, move || {
+            let _keep = &drop_witness;
+            ticked_bg.store(true, Ordering::Release);
+            Some(64)
+        });
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while !ticked.load(Ordering::Acquire) && Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("simulated process CPU clock read failure");
+    }));
+    assert!(unwind.is_err(), "expected simulated panic to unwind");
+    assert!(
+        exited.load(Ordering::Acquire),
+        "LiveRssSamplerGuard::drop must stop and join the sampler thread before unwind finishes"
     );
 }
