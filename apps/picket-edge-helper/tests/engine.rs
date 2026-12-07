@@ -4030,8 +4030,8 @@ fn static_sync_shares_pass_wide_delete_retry_budget_across_all_sets() {
     r.always_reachable = filler.clone();
     r.always_reachable
         .extend((0..n).map(|i| format!("10.40.{i}.0/24")));
-    r.exempt_sources = filler.clone();
-    r.exempt_sources.extend((0..n).map(|i| format!("10.41.{i}.0/24")));
+    r.exempt = filler.clone();
+    r.exempt.extend((0..n).map(|i| format!("10.41.{i}.0/24")));
     assert!(g.apply(&r).rules_ok);
 
     {
@@ -4046,8 +4046,8 @@ fn static_sync_shares_pass_wide_delete_retry_budget_across_all_sets() {
     r.always_reachable = filler.clone();
     r.always_reachable
         .extend((0..n).map(|i| format!("10.40.{i}.0/25")));
-    r.exempt_sources = filler;
-    r.exempt_sources.extend((0..n).map(|i| format!("10.41.{i}.0/25")));
+    r.exempt = filler;
+    r.exempt.extend((0..n).map(|i| format!("10.41.{i}.0/25")));
     let bounded = g.apply(&r);
     assert!(!bounded.rules_ok, "{bounded:?}");
     // Total failed delete attempts across BOTH sets must share the single 6-retry / 30 s budget:
