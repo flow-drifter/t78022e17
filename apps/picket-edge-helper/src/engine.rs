@@ -648,6 +648,7 @@ struct InitialDeps {
     add_has_overlap: Vec<bool>,
 }
 
+#[derive(Clone, Copy)]
 enum CompletableTarget {
     Del(usize),
     AncAdd(usize),
