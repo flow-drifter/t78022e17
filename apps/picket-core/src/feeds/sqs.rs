@@ -104,6 +104,12 @@ pub enum PausePoint {
     /// schedule's.
     AfterProviderCommit,
     BeforeGithubDiscoveryRoute,
+    /// An import into a new manual feed has created the feed and not yet stored its file.
+    ImportCreatedFeed,
+    /// A provider import passed its read-side checks and is about to compress its staged file.
+    ImportBeforeCompression,
+    /// The publication task owns the prepared upload and will schedule a committed import.
+    ImportPublishing,
     DeleteComplete,
     PollDecision,
     ReceiveBackoff,
