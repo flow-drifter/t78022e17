@@ -18,12 +18,17 @@ const LIFETIME_S = 12 * 3_600;
 /** When the demo's session began; null while signed out. */
 const began = new WeakMap<DemoState, number | null>();
 
+/**
+ * The demo session's view. Its `id` (core's non-secret session identifier) follows the session: the
+ * same for as long as it lasts, another for the next one (a sign-in, or a renewal at the lifetime).
+ */
 const view = (since: number) => ({
   user: "admin",
   provider: "local",
   created_at: iso(since),
   expires_at: iso(since + LIFETIME_S * 1000),
   idle_timeout_s: IDLE_S,
+  id: `demo-session-${since.toString(36)}`,
 });
 
 /** The demo's API behind its session: `inner` answers every request a signed-in browser makes. */
