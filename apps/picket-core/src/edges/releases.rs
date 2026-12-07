@@ -89,8 +89,9 @@ pub struct Releases {
     /// store before its row names it.
     registered: tokio::sync::Mutex<Option<String>>,
     /// The last registration failed only to store a verified file (an I/O failure, such as a
-    /// directory sync): nothing was offered, and [`Self::retry_while_storage_fails`] registers
-    /// again.
+    /// directory sync), or did not commit: nothing was offered, and
+    /// [`Self::retry_while_storage_fails`] registers again. Set while a registration runs, and
+    /// cleared only by one that commits a publication or a check's refusal.
     storage_failed: std::sync::atomic::AtomicBool,
 }
 
@@ -122,7 +123,7 @@ impl Releases {
         &self.dir
     }
 
-    /// Whether the last registration failed only to store verified files.
+    /// Whether the last registration failed only to store verified files, or did not commit.
     pub fn storage_failed(&self) -> bool {
         self.storage_failed.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -206,9 +207,11 @@ impl Releases {
         })
         .await?;
         // Fail closed either way; a storage failure alone is retried (no check refused the files).
+        // Recovery stays pending until this registration's transaction commits: a database
+        // failure below leaves the flag set, so the retry runs again.
         let storage_failed = failures.is_empty() && !copied.is_empty() && copied.iter().all(|(io, _)| *io);
         self.storage_failed
-            .store(storage_failed, std::sync::atomic::Ordering::SeqCst);
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         failures.extend(copied.into_iter().map(|(_, m)| m));
         let registered = if failures.is_empty() {
             files
@@ -276,6 +279,10 @@ impl Releases {
                 Ok::<_, anyhow::Error>(ch)
             })
             .await?;
+        // Committed: what it decided stands (published, or refused by a check), unless only
+        // storage failed.
+        self.storage_failed
+            .store(storage_failed, std::sync::atomic::Ordering::SeqCst);
         state.alerts.announce(ch);
         if resolve {
             tracing::info!(version, arches = ?registered.keys().collect::<Vec<_>>(), "edge release registered");

@@ -853,7 +853,8 @@ async fn a_damaged_cached_release_blob_is_repaired_from_the_verified_tarball() {
 
 /// #140 review: a release that fails only to be stored (a directory of the store that can't be
 /// written or synced) is withdrawn like any failure, but marked for another registration, which
-/// offers it again once storage recovers. A failure a check decides is not retried. Skipped when
+/// offers it again once storage recovers; a registration whose transaction fails keeps it
+/// marked. A failure a check decides is not retried. Skipped when
 /// the process can open a directory it made unreadable (root).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_storage_failure_is_retried_until_the_release_is_offered_again() {
@@ -885,6 +886,15 @@ async fn a_storage_failure_is_retried_until_the_release_is_offered_again() {
     assert!(releases.register(&c.state).await.unwrap().is_none(), "withdrawn, fail closed");
     assert!(releases.storage_failed(), "marked for another registration");
     std::fs::set_permissions(&prefix, std::fs::Permissions::from_mode(0o750)).unwrap();
+    // Storage recovered, but the registration's transaction fails (another connection holds
+    // the write lock): recovery stays pending, so the retry runs again.
+    {
+        let blocker = rusqlite::Connection::open(c.state.data_dir.join("core.db")).unwrap();
+        blocker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        assert!(releases.register(&c.state).await.is_err(), "the transaction can't commit");
+        assert!(releases.storage_failed(), "still pending");
+        blocker.execute_batch("ROLLBACK").unwrap();
+    }
     assert!(releases.register(&c.state).await.unwrap().is_some(), "offered again");
     assert!(!releases.storage_failed());
 
