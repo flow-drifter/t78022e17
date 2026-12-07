@@ -3412,8 +3412,8 @@ pub async fn run(args: RunArgs) -> Result<()> {
     verify_run_binding(&meta, &retained, false)?;
 
     let stage_dir = args.out.join(format!(".staging-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&stage_dir);
-    std::fs::create_dir_all(&stage_dir)?;
+    let _ = tokio::fs::remove_dir_all(&stage_dir).await;
+    tokio::fs::create_dir_all(&stage_dir).await?;
     let _stage_guard = RemoveDirOnDrop(stage_dir.clone());
     let mut staged_runs: Vec<(usize, RunResult)> = Vec::new();
 
@@ -3442,7 +3442,7 @@ pub async fn run(args: RunArgs) -> Result<()> {
                         format!(", {} error(s)", r.errors.len())
                     }
                 );
-                std::fs::write(stage_dir.join(format!("run-{rep}.json")), serde_json::to_vec(&r)?)?;
+                tokio::fs::write(stage_dir.join(format!("run-{rep}.json")), serde_json::to_vec(&r)?).await?;
                 staged_runs.push((rep, r));
             }
             Err(e) => {
@@ -3464,7 +3464,7 @@ pub async fn run(args: RunArgs) -> Result<()> {
     verify_run_binding(&meta, &combined, false)?;
     for (rep, _) in &staged_runs {
         let fname = format!("run-{rep}.json");
-        std::fs::rename(stage_dir.join(&fname), args.out.join(&fname))?;
+        tokio::fs::rename(stage_dir.join(&fname), args.out.join(&fname)).await?;
     }
     let s = summary_of(meta, &combined);
     write_summary(&args.out, &s, &combined)?;
