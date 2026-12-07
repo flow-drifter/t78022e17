@@ -7,6 +7,7 @@ import { QueryClient, QueryClientProvider, type InfiniteData } from "@tanstack/r
 import { resync } from "@/api/events";
 import { PAGED_EVENT_GAP_MS, RESYNC_CONTINUE_GAP_MS, usePagedList } from "@/api/queries/paged";
 import { getHeadMeta, spliceVerifiedTail } from "@/api/queries/paged-plan";
+import { getQueryFailedHead } from "@/api/queries/paged-state";
 
 type Item = { id: string; score: number };
 type Page = { items: Item[]; next_cursor: string | null };
@@ -1382,7 +1383,7 @@ describe("capped authoritative reconnect continuations without polling", () => {
       });
       expect(lateRes?.isRefetchError).toBe(false);
       expect(idsOf(lateRes?.data)).toEqual(["20", "19", "18", "17", "16"]);
-      expect(idsOf(m.result.current.data)).toEqual(["20", "19", "18", "17", "16"]);
+      await waitFor(() => expect(idsOf(m.result.current.data)).toEqual(["20", "19", "18", "17", "16"]));
 
       // Failed bounded refetch with cached data reports isRefetchError: true without issuing a second refetch.
       phase = "fail-head";
@@ -1466,6 +1467,91 @@ describe("capped authoritative reconnect continuations without polling", () => {
       expect(idsOf(qc.getQueryData<InfiniteData<Page>>(keyA))).toContain("a2");
       expect(srcB.cursors).toHaveLength(bCallsBefore);
       expect(idsOf(m.result.current.data)).toEqual(["b6", "b5"]);
+      m.unmount();
+    }
+
+    // 7. When observer 1 starts a held refetch on A and switches to B while observer 2's pagination on A
+    // fails, the settled refetch result reads A's live pagination-error flags rather than stale ctx.target.
+    {
+      const srcA = createScoredSource(makeItems(["p6", 6], ["p5", 5], ["p4", 4], ["p3", 3], ["p2", 2], ["p1", 1]), 2);
+      const srcB = createScoredSource(makeItems(["q4", 4], ["q3", 3]), 2);
+      const keyA = ["live-pagination-flags", "A"];
+      const keyB = ["live-pagination-flags", "B"];
+      const obs1 = renderHook(
+        ({ active }: { active: "A" | "B" }) => usePagedList(active === "A" ? srcA.opts(keyA) : srcB.opts(keyB)),
+        { initialProps: { active: "A" as "A" | "B" }, wrapper },
+      );
+      const obs2 = renderHook(() => usePagedList(srcA.opts(keyA)), { wrapper });
+      await waitFor(() => expect(idsOf(obs1.result.current.data)).toEqual(["p6", "p5"]));
+      await act(() => obs1.result.current.fetchNextPage());
+      await waitFor(() => expect(idsOf(obs1.result.current.data)).toEqual(["p6", "p5", "p4", "p3"]));
+
+      const heldHeadA = srcA.hold("HEAD");
+      const refetchA = obs1.result.current.refetch;
+      let pendingA!: ReturnType<typeof refetchA>;
+      act(() => {
+        pendingA = refetchA();
+      });
+      await waitFor(() => expect(heldHeadA.signal).toBeDefined());
+
+      // Observer 1 switches to B while A's held refetch is still pending; observer 2 fails pagination on A.
+      obs1.rerender({ active: "B" });
+      await waitFor(() => expect(idsOf(obs1.result.current.data)).toEqual(["q4", "q3"]));
+      srcA.setFailCursor("p3");
+      await act(() => obs2.result.current.fetchNextPage());
+      await waitFor(() => expect(obs2.result.current.isFetchNextPageError).toBe(true));
+
+      let settledA: Awaited<ReturnType<typeof refetchA>> | undefined;
+      await act(async () => {
+        heldHeadA.release();
+        settledA = await pendingA;
+      });
+      const infA = settledA as unknown as typeof obs2.result.current;
+      expect(infA.isError).toBe(true);
+      expect(infA.isFetchNextPageError).toBe(true);
+      expect(infA.isFetchPreviousPageError).toBe(false);
+      expect(infA.isRefetchError).toBe(false);
+      expect(infA.error?.message).toBe("cursor p3 failed");
+      obs1.unmount();
+      obs2.unmount();
+    }
+
+    // 8. Failed custom head reads live in weak per-query state and are released when an inactive key is evicted.
+    {
+      const srcA = createScoredSource(makeItems(["e6", 6], ["e5", 5], ["e4", 4], ["e3", 3]), 2);
+      const srcB = createScoredSource(makeItems(["f4", 4], ["f3", 3]), 2);
+      const keyA = ["evict-failed-head", "A"];
+      const keyB = ["evict-failed-head", "B"];
+      const m = renderHook(
+        ({ active }: { active: "A" | "B" }) => usePagedList(active === "A" ? srcA.opts(keyA) : srcB.opts(keyB)),
+        { initialProps: { active: "A" as "A" | "B" }, wrapper },
+      );
+      await waitFor(() => expect(idsOf(m.result.current.data)).toEqual(["e6", "e5"]));
+      await act(() => m.result.current.fetchNextPage());
+      await waitFor(() => expect(idsOf(m.result.current.data)).toEqual(["e6", "e5", "e4", "e3"]));
+
+      srcA.setFailAll("head-boom");
+      let errResA: Awaited<ReturnType<typeof m.result.current.refetch>> | undefined;
+      await act(async () => {
+        errResA = await m.result.current.refetch();
+      });
+      expect(errResA?.isError).toBe(true);
+      expect(errResA?.isRefetchError).toBe(true);
+      expect(errResA?.error?.message).toBe("head-boom");
+      const queryA = qc.getQueryCache().find({ queryKey: keyA });
+      expect(queryA).toBeDefined();
+      expect(getQueryFailedHead(queryA)?.error.message).toBe("head-boom");
+
+      // Switch to key B: error lookup stays intact while queryA remains cached, then releases on cache eviction.
+      m.rerender({ active: "B" });
+      await waitFor(() => expect(idsOf(m.result.current.data)).toEqual(["f4", "f3"]));
+      expect(getQueryFailedHead(queryA)?.error.message).toBe("head-boom");
+
+      act(() => {
+        qc.removeQueries({ queryKey: keyA, exact: true });
+      });
+      expect(qc.getQueryCache().find({ queryKey: keyA })).toBeUndefined();
+      expect(getQueryFailedHead(queryA)).toBeUndefined();
       m.unmount();
     }
 

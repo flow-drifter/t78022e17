@@ -60,11 +60,10 @@ export interface PagedQueryState {
   inFlightRefetch?: RefetchCycle;
   authoritativeCommit?: AuthoritativeCommit;
   seenIndex?: PaginationSeenIndex;
+  failedHead?: FailedHeadRead;
 }
 
 export interface FailedHeadRead {
-  hash: string;
-  query: object;
   updateCount: number;
   errorCount: number;
   error: Error;
@@ -74,7 +73,7 @@ export interface PagedObserverEntry {
   onEvent: () => void;
   onResync: () => boolean;
   onContinueResync: () => boolean;
-  setFailed: React.Dispatch<React.SetStateAction<FailedHeadRead | null>>;
+  notifyFailed: () => void;
   setResyncing: React.Dispatch<React.SetStateAction<boolean>>;
 }
 
@@ -236,10 +235,22 @@ export function observerSnapshot<T>(observers: Iterable<T>): T[] {
   return Array.from(observers);
 }
 
-export function notifyObserversFailed(qc: QueryClient, hash: string, failed: FailedHeadRead | null): void {
+export function notifyObserversFailed(qc: QueryClient, hash: string): void {
   const entries = pagedObservers.get(qc)?.get(hash);
   if (!entries) return;
-  for (const entry of observerSnapshot(entries)) entry.setFailed(failed);
+  for (const entry of observerSnapshot(entries)) entry.notifyFailed();
+}
+
+export function setQueryFailedHead(qc: QueryClient, hash: string, query: object, failed: FailedHeadRead | null): void {
+  const state = failed ? getQueryState(query) : queryStates.get(query);
+  if (!state) return;
+  if (!failed && state.failedHead === undefined) return;
+  state.failedHead = failed ?? undefined;
+  notifyObserversFailed(qc, hash);
+}
+
+export function getQueryFailedHead(query: object | undefined): FailedHeadRead | undefined {
+  return query ? queryStates.get(query)?.failedHead : undefined;
 }
 
 export function notifyObserversResyncing(qc: QueryClient, hash: string, pending: boolean): void {
@@ -248,20 +259,12 @@ export function notifyObserversResyncing(qc: QueryClient, hash: string, pending:
   for (const entry of observerSnapshot(entries)) entry.setResyncing(pending);
 }
 
-export function clearObserversFailedBefore(qc: QueryClient, hash: string, query: object, completed: number): void {
-  const entries = pagedObservers.get(qc)?.get(hash);
-  if (!entries) return;
-  for (const entry of observerSnapshot(entries)) {
-    entry.setFailed((previous) => (previous?.query === query && previous.updateCount < completed ? null : previous));
-  }
-}
-
 export function clearMountedErrors(qc: QueryClient): void {
   const byHash = pagedObservers.get(qc);
   if (!byHash) return;
   for (const entries of observerSnapshot(byHash.values())) {
     for (const entry of observerSnapshot(entries)) {
-      entry.setFailed(null);
+      entry.notifyFailed();
       entry.setResyncing(false);
     }
   }
@@ -330,6 +333,10 @@ function handleCacheUpdate(
     if (state) {
       state.inFlightRefetch = undefined;
       state.authoritativeCommit = undefined;
+      if (state.failedHead) {
+        state.failedHead = undefined;
+        notifyObserversFailed(qc, query.queryHash);
+      }
     }
     return;
   }
@@ -355,7 +362,10 @@ function handleCacheUpdate(
     void qc.invalidateQueries({ queryKey: query.queryKey, exact: true, refetchType: "none" });
   }
   notifyObserversResyncing(qc, query.queryHash, hasPendingGap(query));
-  clearObserversFailedBefore(qc, query.queryHash, query, query.state.dataUpdateCount);
+  if (state?.failedHead && state.failedHead.updateCount < query.state.dataUpdateCount) {
+    state.failedHead = undefined;
+    notifyObserversFailed(qc, query.queryHash);
+  }
   if (
     !action.manual &&
     state &&
@@ -401,6 +411,10 @@ export function ensureClientCacheSync(qc: QueryClient): void {
         removedState.seenIndex = undefined;
         removedState.inFlightRefetch = undefined;
         removedState.authoritativeCommit = undefined;
+        if (removedState.failedHead) {
+          removedState.failedHead = undefined;
+          notifyObserversFailed(qc, event.query.queryHash);
+        }
       }
       const first = (event.query.state.data as Partial<InfiniteData<unknown>> | undefined)?.pages?.[0];
       forgetHeadMeta(first);
@@ -436,6 +450,7 @@ export function fenceReplacementCache(qc: QueryClient): void {
     state.inFlightRefetch = undefined;
     state.authoritativeCommit = undefined;
     state.seenIndex = undefined;
+    state.failedHead = undefined;
     // Cancel in-flight fetches without revert BEFORE clearing data/error so a subsequent
     // cancelQueries({ silent: true }) (which defaults revert: true) cannot restore old state.
     void query.cancel({ silent: true, revert: false });
