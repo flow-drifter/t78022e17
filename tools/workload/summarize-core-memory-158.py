@@ -32,7 +32,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 # Named structural rules so diagnostics never print matched private text and source contains no
 # private metadata, usernames, model names, or internal identifiers.
@@ -360,15 +360,15 @@ SUMMARY_RUNTIME_RE = re.compile(r"total\s+runtime\s*:\s*(\d+(?:\.\d+)?)\s*s", re
 SUMMARY_CALLS_RE = re.compile(r"calls\s+to\s+allocation\s+functions\s*:\s*(\d+)", re.IGNORECASE)
 SUMMARY_TEMP_RE = re.compile(r"temporary\s+memory\s+allocations\s*:\s*(\d+)", re.IGNORECASE)
 SUMMARY_PEAK_RE = re.compile(
-    r"peak\s+heap\s+memory\s+consumption\s*:\s*(\d+(?:\.\d+)?)\s*([A-Za-z]{1,3})",
+    r"peak\s+heap\s+memory\s+consumption\s*:\s*(\d+(?:\.\d+)?)\s*([a-z]{1,3})",
     re.IGNORECASE,
 )
 SUMMARY_PEAK_RSS_RE = re.compile(
-    r"peak\s+RSS[^:]*:\s*(\d+(?:\.\d+)?)\s*([A-Za-z]{1,3})",
+    r"peak\s+RSS[^:]*:\s*(\d+(?:\.\d+)?)\s*([a-z]{1,3})",
     re.IGNORECASE,
 )
 SUMMARY_LEAKED_RE = re.compile(
-    r"total\s+memory\s+leaked\s*:\s*(\d+(?:\.\d+)?)\s*([A-Za-z]{1,3})",
+    r"total\s+memory\s+leaked\s*:\s*(\d+(?:\.\d+)?)\s*([a-z]{1,3})",
     re.IGNORECASE,
 )
 CANONICAL_SIZE_UNITS = {
@@ -424,18 +424,18 @@ SUMMARY_SECTION_HEADERS = {
 SUMMARY_SITE_HEADER_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "peak_memory",
-        re.compile(r"^(\d+(?:\.\d+)?)\s*([A-Za-z]{1,3}) peak memory consumed over (\d+) calls? from\b", re.IGNORECASE),
+        re.compile(r"^(\d+(?:\.\d+)?)\s*([a-z]{1,3}) peak memory consumed over (\d+) calls? from\b", re.IGNORECASE),
     ),
     (
         "most_calls",
         re.compile(
-            r"^(\d+) calls? to allocation functions? with (\d+(?:\.\d+)?)\s*([A-Za-z]{1,3}) peak consumption from\b",
+            r"^(\d+) calls? to allocation functions? with (\d+(?:\.\d+)?)\s*([a-z]{1,3}) peak consumption from\b",
             re.IGNORECASE,
         ),
     ),
     (
         "leaks",
-        re.compile(r"^(\d+(?:\.\d+)?)\s*([A-Za-z]{1,3}) leaked over (\d+) calls? from\b", re.IGNORECASE),
+        re.compile(r"^(\d+(?:\.\d+)?)\s*([a-z]{1,3}) leaked over (\d+) calls? from\b", re.IGNORECASE),
     ),
     (
         "temporary",
@@ -1411,7 +1411,24 @@ def massif_int(value: str) -> int:
     return int(value)
 
 
-MASSIF_NODE_RE = re.compile(r"^([ \t]*)n(\d+):[ \t]+(\d+)[ \t]+(.+)$")
+def _parse_massif_node_line(raw_line: str) -> tuple[int, int, str] | None:
+    stripped = raw_line.lstrip(" \t")
+    indent = len(raw_line) - len(stripped)
+    if not stripped.startswith("n"):
+        return None
+    head, sep, rest = stripped.partition(":")
+    if not sep or not head[1:].isdigit() or not rest or rest[0] not in " \t":
+        return None
+    after_colon = rest.lstrip(" \t")
+    num_end = 0
+    while num_end < len(after_colon) and after_colon[num_end].isdigit():
+        num_end += 1
+    if num_end == 0 or num_end >= len(after_colon) or after_colon[num_end] not in " \t":
+        return None
+    desc = after_colon[num_end:].lstrip(" \t").strip()
+    if not desc:
+        return None
+    return indent, int(after_colon[:num_end]), desc
 
 
 def _finalize_massif_snap(cur: dict[str, Any]) -> dict[str, Any]:
@@ -1434,12 +1451,10 @@ def _finalize_massif_snap(cur: dict[str, Any]) -> dict[str, Any]:
 
 
 def _record_massif_node(raw_line: str, cur: dict[str, Any]) -> None:
-    mn = MASSIF_NODE_RE.match(raw_line)
-    if not mn:
+    parsed = _parse_massif_node_line(raw_line)
+    if parsed is None:
         return
-    indent = len(mn.group(1))
-    node_bytes = massif_int(mn.group(3))
-    desc = mn.group(4).strip()
+    indent, node_bytes, desc = parsed
     if (
         indent == 1
         and node_bytes > 0
@@ -2443,7 +2458,7 @@ def _validate_smaps_categories(
         errors.append(f"{ctx}: smaps has no categories")
         return None
     clean_cats: dict[str, dict[str, int]] = {}
-    sums = {k: 0 for k in ("mappings", "size_kib", "rss_kib", "pss_kib", "private_dirty_kib", "anonymous_kib")}
+    sums = dict.fromkeys(("mappings", "size_kib", "rss_kib", "pss_kib", "private_dirty_kib", "anonymous_kib"), 0)
     for cname, ct in sorted(cats.items()):
         if cname not in SMAPS_CATEGORIES:
             errors.append(f"{ctx}: unknown smaps category")
@@ -3401,7 +3416,7 @@ def _sum_check_window_bounds(
             errors.append(f"{ctx}: settled window exceeds configured upper bound")
     if ws_run is not None and we_run is not None:
         clock_span = we_run - ws_run
-        if not (ws_run < we_run) or clock_span < min_duration_s:
+        if ws_run >= we_run or clock_span < min_duration_s:
             errors.append(f"{ctx}: invalid or too-short settled window clock span")
         elif clock_span > max_duration_s:
             errors.append(f"{ctx}: settled window clock span exceeds configured upper bound")
@@ -3505,119 +3520,150 @@ def _sum_crosscheck_smaps(
     return ok
 
 
+class _SumRunCtx(NamedTuple):
+    out_dir: Path
+    args: argparse.Namespace
+    settle_s: float
+    min_duration_s: float
+    min_samples: int
+    machine_kv: dict[str, str]
+    artifact_hashes: dict[str, str]
+    summary: dict[str, Any]
+    publish_files: dict[Path, str]
+    errors: list[str]
+    privacy_errors: list[str]
+
+
+class _SumProfileSpec(NamedTuple):
+    profile: str
+    expected_n: int
+    expect_restart: bool
+    commit_pairs: list[tuple[str, str]]
+
+
+class _SumCommitSpec(NamedTuple):
+    pdir: Path
+    profile: str
+    short: str
+    full_sha: str
+    expected_n: int
+    expect_restart: bool
+    state: dict[str, Any]
+
+
+class _SumRepeatMetrics(NamedTuple):
+    hv: float
+    rep_contended: list[dict[str, Any]]
+    iv: int
+    qs: int
+    sf: int
+    lr: int
+    sd_rc: int
+    ws_run: float
+    we_run: float
+    dur: float
+    nsamp: int
+    rss_v: dict[str, float | None]
+    clean_smaps: dict[str, Any]
+
+
 def _sum_build_public_repeat(
+    ctx: _SumRunCtx,
+    cspec: _SumCommitSpec,
     rep: int,
-    profile: str,
-    full_sha: str,
-    short: str,
-    expect_restart: bool,
-    settle_s: float,
-    artifact_hashes: dict[str, str],
-    hv: float,
-    rep_contended: list[dict[str, Any]],
-    iv: int,
-    qs: int,
-    sf: int,
-    lr: int,
-    sd_rc: int,
-    ws_run: float,
-    we_run: float,
-    dur: float,
-    nsamp: int,
-    rss_v: dict[str, float | None],
-    clean_smaps: dict[str, Any],
+    metrics: _SumRepeatMetrics,
 ) -> dict[str, Any]:
     return {
         "repeat": rep,
-        "profile": profile,
-        "commit": full_sha,
-        "label": short,
-        "core_sha256": artifact_hashes.get(f"{short}/{CORE_EXE_NAME}"),
-        "edge_sha256": artifact_hashes.get(f"{short}/picket-edge"),
-        "run_core_hwm_mib": round(hv, 3),
-        "contended_phases": rep_contended,
+        "profile": cspec.profile,
+        "commit": cspec.full_sha,
+        "label": cspec.short,
+        "core_sha256": ctx.artifact_hashes.get(f"{cspec.short}/{CORE_EXE_NAME}"),
+        "edge_sha256": ctx.artifact_hashes.get(f"{cspec.short}/picket-edge"),
+        "run_core_hwm_mib": round(metrics.hv, 3),
+        "contended_phases": metrics.rep_contended,
         "settled_core": {
             "condition": "drained (quiet confirmed and post-load edge heartbeat received)",
             "drain_quiet_met": True,
             "drain_heartbeat_seen": True,
             "drain_deadline_hit": False,
-            "drain_quiet_samples": qs,
-            "drain_scrape_failures": sf,
-            "drain_log_resets": lr,
-            "restarted": expect_restart,
+            "drain_quiet_samples": metrics.qs,
+            "drain_scrape_failures": metrics.sf,
+            "drain_log_resets": metrics.lr,
+            "restarted": cspec.expect_restart,
             "shutdown_graceful": True,
             "shutdown_forced": False,
-            "shutdown_exit_code": sd_rc,
+            "shutdown_exit_code": metrics.sd_rc,
             "core_exe_name": CORE_EXE_NAME,
             "pids_seen": 1,
             "pid_matches_expected": True,
             "core_start_clock_verified": True,
-            "sample_interval_ms": iv,
-            "target_duration_s": settle_s,
-            "duration_s": round(dur, 3),
-            "window_start_since_core_start_s": round(ws_run, 3),
-            "window_end_since_core_start_s": round(we_run, 3),
-            "samples": nsamp,
-            **{k: round(float(rss_v[k]), 3) for k in rss_v if rss_v[k] is not None},
-            "smaps": clean_smaps,
+            "sample_interval_ms": metrics.iv,
+            "target_duration_s": ctx.settle_s,
+            "duration_s": round(metrics.dur, 3),
+            "window_start_since_core_start_s": round(metrics.ws_run, 3),
+            "window_end_since_core_start_s": round(metrics.we_run, 3),
+            "samples": metrics.nsamp,
+            **{k: round(float(metrics.rss_v[k]), 3) for k in metrics.rss_v if metrics.rss_v[k] is not None},
+            "smaps": metrics.clean_smaps,
         },
     }
 
 
 def _sum_process_repeat(
+    ctx: _SumRunCtx,
+    cspec: _SumCommitSpec,
     rep: int,
-    out_dir: Path,
-    profile: str,
-    short: str,
-    full_sha: str,
-    harness_sha: str,
-    expect_restart: bool,
-    settle_s: float,
-    min_duration_s: float,
-    min_samples: int,
     summary_meta: dict[str, Any] | None,
-    machine_kv: dict[str, str],
-    artifact_hashes: dict[str, str],
     acc: dict[str, Any],
-    publish_files: dict[Path, str],
-    errors: list[str],
-    privacy_errors: list[str],
 ) -> None:
-    rel = Path(profile) / short / f"run-{rep}.json"
-    rp = out_dir / rel
-    ctx = f"{profile}/{short}/run-{rep}"
+    rel = Path(cspec.profile) / cspec.short / f"run-{rep}.json"
+    rp = ctx.out_dir / rel
+    rctx = f"{cspec.profile}/{cspec.short}/run-{rep}"
     if not rp.is_file():
-        errors.append(f"{ctx}: missing repeat file")
+        ctx.errors.append(f"{rctx}: missing repeat file")
         return
     raw_rp_text = rp.read_text(encoding="utf-8", errors="replace")
-    privacy_errors.extend(check_privacy_text(raw_rp_text, str(rel)))
+    ctx.privacy_errors.extend(check_privacy_text(raw_rp_text, str(rel)))
     try:
         d = json.loads(raw_rp_text, parse_constant=_reject_nonfinite)
     except Exception:
-        errors.append(f"{ctx}: invalid JSON")
+        ctx.errors.append(f"{rctx}: invalid JSON")
         return
     if not isinstance(d, dict):
-        errors.append(f"{ctx}: invalid JSON root")
+        ctx.errors.append(f"{rctx}: invalid JSON root")
         return
-    _sum_check_repeat_envelope(d, rep, ctx, errors)
+    _sum_check_repeat_envelope(d, rep, rctx, ctx.errors)
     _validate_repeat_meta_binding(
-        d, summary_meta, machine_kv, artifact_hashes, short, full_sha, harness_sha, profile, expect_restart, ctx, errors
+        d,
+        summary_meta,
+        ctx.machine_kv,
+        ctx.artifact_hashes,
+        cspec.short,
+        cspec.full_sha,
+        ctx.args.harness_sha,
+        cspec.profile,
+        cspec.expect_restart,
+        rctx,
+        ctx.errors,
     )
-    hv, rep_contended = _sum_extract_phases(d, rep, ctx, errors, acc["contended"])
+    hv, rep_contended = _sum_extract_phases(d, rep, rctx, ctx.errors, acc["contended"])
     if hv is not None:
         acc["hwm"].append(hv)
     sc = d.get("settled_core")
     if not isinstance(sc, dict):
-        errors.append(f"{ctx}: missing settled_core")
+        ctx.errors.append(f"{rctx}: missing settled_core")
         return
-    iv = _sum_check_interval(sc, acc, ctx, errors)
-    qs, sf, lr, sd_rc = _sum_check_drain_and_shutdown(sc, ctx, errors)
-    _sum_check_pid_and_identity(sc, expect_restart, ctx, errors)
-    ws_run, we_run, dur, nsamp = _sum_check_window_bounds(sc, settle_s, min_duration_s, min_samples, iv, ctx, errors)
-    rss_v, order_ok = _sum_extract_and_check_rss(sc, hv, ctx, errors)
-    clean_smaps = validate_and_select_smaps(sc.get("smaps"), ctx, errors)
+    iv = _sum_check_interval(sc, acc, rctx, ctx.errors)
+    qs, sf, lr, sd_rc = _sum_check_drain_and_shutdown(sc, rctx, ctx.errors)
+    _sum_check_pid_and_identity(sc, cspec.expect_restart, rctx, ctx.errors)
+    ws_run, we_run, dur, nsamp = _sum_check_window_bounds(
+        sc, ctx.settle_s, ctx.min_duration_s, ctx.min_samples, iv, rctx, ctx.errors
+    )
+    rss_v, order_ok = _sum_extract_and_check_rss(sc, hv, rctx, ctx.errors)
+    clean_smaps = validate_and_select_smaps(sc.get("smaps"), rctx, ctx.errors)
     if clean_smaps is not None:
-        order_ok &= _sum_crosscheck_smaps(clean_smaps, rss_v, ctx, errors)
+        order_ok &= _sum_crosscheck_smaps(clean_smaps, rss_v, rctx, ctx.errors)
         acc["repeat_smaps"].append(clean_smaps)
         if not acc["top_sample"]:
             acc["top_sample"] = clean_smaps["top_mappings"]
@@ -3630,11 +3676,23 @@ def _sum_process_repeat(
         assert hv is not None and iv is not None and qs is not None and sf is not None and lr is not None
         assert ws_run is not None and we_run is not None and dur is not None and nsamp is not None and clean_smaps is not None
         _sum_record_valid_repeat(acc, dur, nsamp, rss_v)
-        pub_rep = _sum_build_public_repeat(
-            rep, profile, full_sha, short, expect_restart, settle_s, artifact_hashes,
-            hv, rep_contended, iv, qs, sf, lr, sd_rc, ws_run, we_run, dur, nsamp, rss_v, clean_smaps,
+        metrics = _SumRepeatMetrics(
+            hv=hv,
+            rep_contended=rep_contended,
+            iv=iv,
+            qs=qs,
+            sf=sf,
+            lr=lr,
+            sd_rc=sd_rc,
+            ws_run=ws_run,
+            we_run=we_run,
+            dur=dur,
+            nsamp=nsamp,
+            rss_v=rss_v,
+            clean_smaps=clean_smaps,
         )
-        publish_files[rel] = json.dumps(pub_rep, indent=2) + "\n"
+        pub_rep = _sum_build_public_repeat(ctx, cspec, rep, metrics)
+        ctx.publish_files[rel] = json.dumps(pub_rep, indent=2) + "\n"
 
 
 def _sum_check_repeat_envelope(d: dict[str, Any], rep: int, ctx: str, errors: list[str]) -> None:
@@ -3708,39 +3766,32 @@ def _sum_build_recomputed_summary(
     return {"meta": clean_meta, "runs": expected_n, "contended": acc["contended"], "metrics": recomputed_metrics}
 
 
-def _sum_process_commit(
-    out_dir: Path,
-    pdir: Path,
-    profile: str,
-    short: str,
-    full_sha: str,
-    args: argparse.Namespace,
-    expected_n: int,
-    expect_restart: bool,
-    settle_s: float,
-    min_duration_s: float,
-    min_samples: int,
-    machine_kv: dict[str, str],
-    artifact_hashes: dict[str, str],
-    state: dict[str, Any],
-    publish_files: dict[Path, str],
-    errors: list[str],
-    privacy_errors: list[str],
-) -> None:
-    cdir = pdir / short
+def _sum_process_commit(ctx: _SumRunCtx, cspec: _SumCommitSpec) -> None:
+    cdir = cspec.pdir / cspec.short
     if not cdir.is_dir():
-        errors.append(f"{profile}/{short}: missing commit results directory")
+        ctx.errors.append(f"{cspec.profile}/{cspec.short}: missing commit results directory")
         return
     parsed_summary, clean_meta = validate_commit_summary_files(
-        out_dir, profile, short, full_sha, args.harness_sha, expected_n,
-        expect_restart, machine_kv, artifact_hashes, errors, privacy_errors,
+        ctx.out_dir,
+        cspec.profile,
+        cspec.short,
+        cspec.full_sha,
+        ctx.args.harness_sha,
+        cspec.expected_n,
+        cspec.expect_restart,
+        ctx.machine_kv,
+        ctx.artifact_hashes,
+        ctx.errors,
+        ctx.privacy_errors,
     )
     summary_meta = parsed_summary.get("meta") if isinstance(parsed_summary, dict) else None
-    _sum_check_commit_binding(summary_meta, profile, short, args.target_sha[:7], state, errors)
-    expected_run_files = {f"run-{r}.json" for r in range(1, expected_n + 1)}
+    _sum_check_commit_binding(
+        summary_meta, cspec.profile, cspec.short, ctx.args.target_sha[:7], cspec.state, ctx.errors
+    )
+    expected_run_files = {f"run-{r}.json" for r in range(1, cspec.expected_n + 1)}
     actual_run_files = {p.name for p in cdir.glob("run-*.json") if p.is_file()}
     if actual_run_files - expected_run_files:
-        errors.append(f"{profile}/{short}: unexpected extra repeat files present")
+        ctx.errors.append(f"{cspec.profile}/{cspec.short}: unexpected extra repeat files present")
 
     acc: dict[str, Any] = {
         "hwm": [], "settle_hwm": [], "rss_med": [], "rss_min": [], "rss_max": [],
@@ -3748,16 +3799,14 @@ def _sum_process_commit(
         "settle_dur": [], "settle_samples": [], "repeat_smaps": [], "top_sample": [],
         "contended": [], "interval_ms": None,
     }
-    for rep in range(1, expected_n + 1):
-        _sum_process_repeat(
-            rep, out_dir, profile, short, full_sha, args.harness_sha, expect_restart,
-            settle_s, min_duration_s, min_samples,
-            summary_meta if isinstance(summary_meta, dict) else None,
-            machine_kv, artifact_hashes, acc, publish_files, errors, privacy_errors,
+    meta_dict = summary_meta if isinstance(summary_meta, dict) else None
+    for rep in range(1, cspec.expected_n + 1):
+        _sum_process_repeat(ctx, cspec, rep, meta_dict, acc)
+    cspec.state["repeat_smaps_by_short"][cspec.short] = acc["repeat_smaps"]
+    if len(acc["rss_med"]) != cspec.expected_n or len(acc["hwm"]) != cspec.expected_n:
+        ctx.errors.append(
+            f"{cspec.profile}/{cspec.short}: incomplete valid settled repeat count ({len(acc['rss_med'])}/{cspec.expected_n})"
         )
-    state["repeat_smaps_by_short"][short] = acc["repeat_smaps"]
-    if len(acc["rss_med"]) != expected_n or len(acc["hwm"]) != expected_n:
-        errors.append(f"{profile}/{short}: incomplete valid settled repeat count ({len(acc['rss_med'])}/{expected_n})")
     else:
         _check_summary_aggregate_matches(
             parsed_summary,
@@ -3768,16 +3817,16 @@ def _sum_process_commit(
                 METRIC_SETTLE_ANON_MED: acc["anon_med"],
                 METRIC_SETTLE_FILE_MED: acc["file_med"],
             },
-            f"{profile}/{short}",
-            errors,
+            f"{cspec.profile}/{cspec.short}",
+            ctx.errors,
         )
-        recomputed_summary = _sum_build_recomputed_summary(clean_meta, expected_n, acc)
-        state["recomputed_commit_summaries"][short] = recomputed_summary
-        publish_files[Path(profile) / short / "summary.json"] = json.dumps(recomputed_summary, indent=2) + "\n"
-        publish_files[Path(profile) / short / "summary.md"] = _render_canonical_summary_md(
-            profile, short, full_sha, recomputed_summary
+        recomputed_summary = _sum_build_recomputed_summary(clean_meta, cspec.expected_n, acc)
+        cspec.state["recomputed_commit_summaries"][cspec.short] = recomputed_summary
+        ctx.publish_files[Path(cspec.profile) / cspec.short / "summary.json"] = json.dumps(recomputed_summary, indent=2) + "\n"
+        ctx.publish_files[Path(cspec.profile) / cspec.short / "summary.md"] = _render_canonical_summary_md(
+            cspec.profile, cspec.short, cspec.full_sha, recomputed_summary
         )
-    state["profile_entries"][short] = _sum_build_profile_entry(expected_n, acc)
+    cspec.state["profile_entries"][cspec.short] = _sum_build_profile_entry(cspec.expected_n, acc)
 
 
 def _sum_check_commit_binding(
@@ -3838,38 +3887,22 @@ def _sum_populate_profile_smaps(
         entry["smaps_anon_mib"] = {cname: _smaps_cat_series(sm_list, cname, "anonymous_kib") for cname in cats}
 
 
-def _sum_process_profile(
-    out_dir: Path,
-    profile: str,
-    expected_n: int,
-    expect_restart: bool,
-    commit_pairs: list[tuple[str, str]],
-    args: argparse.Namespace,
-    settle_s: float,
-    min_duration_s: float,
-    min_samples: int,
-    machine_kv: dict[str, str],
-    artifact_hashes: dict[str, str],
-    summary: dict[str, Any],
-    publish_files: dict[Path, str],
-    errors: list[str],
-    privacy_errors: list[str],
-) -> dict[str, Any] | None:
-    pdir = out_dir / profile
+def _sum_process_profile(ctx: _SumRunCtx, spec: _SumProfileSpec) -> dict[str, Any] | None:
+    pdir = ctx.out_dir / spec.profile
     if not pdir.is_dir():
-        errors.append(f"{profile}: missing profile directory")
+        ctx.errors.append(f"{spec.profile}: missing profile directory")
         return None
-    base_short, target_short = args.base_sha[:7], args.target_sha[:7]
-    if len(commit_pairs) == 2:
-        cmp_rel = Path(profile) / f"compare-{base_short}-{target_short}.md"
-        cmp_path = out_dir / cmp_rel
+    base_short, target_short = ctx.args.base_sha[:7], ctx.args.target_sha[:7]
+    if len(spec.commit_pairs) == 2:
+        cmp_rel = Path(spec.profile) / f"compare-{base_short}-{target_short}.md"
+        cmp_path = ctx.out_dir / cmp_rel
         if not cmp_path.is_file():
-            errors.append(f"{profile}: missing comparison file {cmp_rel}")
+            ctx.errors.append(f"{spec.profile}: missing comparison file {cmp_rel}")
         else:
             cmp_text = cmp_path.read_text(encoding="utf-8", errors="replace")
-            privacy_errors.extend(check_privacy_text(cmp_text, str(cmp_rel)))
+            ctx.privacy_errors.extend(check_privacy_text(cmp_text, str(cmp_rel)))
             if not cmp_text.strip() or base_short not in cmp_text or target_short not in cmp_text:
-                errors.append(f"{profile}: comparison file lacks expected commit labels")
+                ctx.errors.append(f"{spec.profile}: comparison file lacks expected commit labels")
     state: dict[str, Any] = {
         "profile_baseline_binding": None,
         "recomputed_commit_summaries": {},
@@ -3877,18 +3910,23 @@ def _sum_process_profile(
         "profile_entries": {},
         "standard_target_meta": None,
     }
-    for short, full_sha in commit_pairs:
-        _sum_process_commit(
-            out_dir, pdir, profile, short, full_sha, args, expected_n, expect_restart,
-            settle_s, min_duration_s, min_samples, machine_kv, artifact_hashes,
-            state, publish_files, errors, privacy_errors,
+    for short, full_sha in spec.commit_pairs:
+        cspec = _SumCommitSpec(
+            pdir=pdir,
+            profile=spec.profile,
+            short=short,
+            full_sha=full_sha,
+            expected_n=spec.expected_n,
+            expect_restart=spec.expect_restart,
+            state=state,
         )
-    _sum_populate_profile_smaps(state["profile_entries"], state["repeat_smaps_by_short"], expected_n)
-    summary["profiles"][profile] = state["profile_entries"]
+        _sum_process_commit(ctx, cspec)
+    _sum_populate_profile_smaps(state["profile_entries"], state["repeat_smaps_by_short"], spec.expected_n)
+    ctx.summary["profiles"][spec.profile] = state["profile_entries"]
     rcs = state["recomputed_commit_summaries"]
-    if len(commit_pairs) == 2 and base_short in rcs and target_short in rcs:
-        publish_files[Path(profile) / f"compare-{base_short}-{target_short}.md"] = _render_canonical_compare_md(
-            profile, base_short, target_short, rcs[base_short], rcs[target_short]
+    if len(spec.commit_pairs) == 2 and base_short in rcs and target_short in rcs:
+        ctx.publish_files[Path(spec.profile) / f"compare-{base_short}-{target_short}.md"] = _render_canonical_compare_md(
+            spec.profile, base_short, target_short, rcs[base_short], rcs[target_short]
         )
     return state["standard_target_meta"]
 
@@ -4102,7 +4140,7 @@ def _sum_check_ht_clock_and_samples(
 ) -> None:
     if ws is not None and we is not None:
         ht_span = we - ws
-        if not (ws < we) or not (min_duration_s <= ht_span <= max_dur_ht):
+        if ws >= we or not (min_duration_s <= ht_span <= max_dur_ht):
             errors.append("heaptrack: invalid or out-of-bounds settled window clock span")
         elif ht_dur is not None and abs(ht_span - ht_dur) > max(0.5, 0.1 * ht_dur):
             errors.append("heaptrack: settled window clock span disagrees with duration_s")
@@ -4553,6 +4591,19 @@ def cmd_summarize(args: argparse.Namespace) -> int:
         "validation_errors": [],
     }
 
+    run_ctx = _SumRunCtx(
+        out_dir=out_dir,
+        args=args,
+        settle_s=settle_s,
+        min_duration_s=min_duration_s,
+        min_samples=min_samples,
+        machine_kv=machine_kv,
+        artifact_hashes=artifact_hashes,
+        summary=summary,
+        publish_files=publish_files,
+        errors=errors,
+        privacy_errors=privacy_errors,
+    )
     standard_target_meta: dict[str, Any] | None = None
     for profile, expected_n, expect_restart in (
         ("standard", int(args.standard_repeats), True),
@@ -4561,9 +4612,13 @@ def cmd_summarize(args: argparse.Namespace) -> int:
         if expected_n <= 0:
             continue
         meta_found = _sum_process_profile(
-            out_dir, profile, expected_n, expect_restart, commit_pairs, args,
-            settle_s, min_duration_s, min_samples, machine_kv, artifact_hashes,
-            summary, publish_files, errors, privacy_errors,
+            run_ctx,
+            _SumProfileSpec(
+                profile=profile,
+                expected_n=expected_n,
+                expect_restart=expect_restart,
+                commit_pairs=commit_pairs,
+            ),
         )
         if meta_found is not None:
             standard_target_meta = meta_found

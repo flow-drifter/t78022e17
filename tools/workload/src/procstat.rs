@@ -550,7 +550,10 @@ fn classify_smaps(perms: &str, path: &str, core_bin: &str, core_bin_name: &str) 
     }
     let is_core_bin = (!core_bin.is_empty() && clean == core_bin)
         || (!core_bin_name.is_empty()
-            && std::path::Path::new(clean).file_name().and_then(|n| n.to_str()) == Some(core_bin_name));
+            && std::path::Path::new(clean)
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                == Some(core_bin_name));
     if is_core_bin {
         return if is_exec {
             "binary_text"
@@ -591,7 +594,10 @@ fn sanitize_smaps_path(path: &str, core_bin: &str, core_bin_name: &str, work_pre
     }
     if (!core_bin.is_empty() && clean == core_bin)
         || (!core_bin_name.is_empty()
-            && std::path::Path::new(clean).file_name().and_then(|n| n.to_str()) == Some(core_bin_name))
+            && std::path::Path::new(clean)
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                == Some(core_bin_name))
     {
         return format!("<core-bin>{suffix}");
     }
@@ -611,7 +617,7 @@ fn sanitize_smaps_path(path: &str, core_bin: &str, core_bin_name: &str, work_pre
     }
     let base = std::path::Path::new(clean)
         .file_name()
-        .and_then(|n| n.to_str())
+        .and_then(std::ffi::OsStr::to_str)
         .unwrap_or("unknown");
     format!("<file>/{base}{suffix}")
 }
@@ -620,7 +626,7 @@ fn sanitize_smaps_path(path: &str, core_bin: &str, core_bin_name: &str, work_pre
 pub fn parse_smaps(raw: &str, core_bin: &str, work_prefix: &str) -> SmapsSummary {
     let core_bin_name = std::path::Path::new(core_bin)
         .file_name()
-        .and_then(|n| n.to_str())
+        .and_then(std::ffi::OsStr::to_str)
         .unwrap_or("");
     let mut summary = SmapsSummary::default();
     let mut all_mappings: Vec<SmapsMapping> = Vec::new();
@@ -723,7 +729,7 @@ pub fn read_smaps(pid: u32, core_bin: &std::path::Path, work_dir: &std::path::Pa
 /// Sanitized executable basename for `pid` from `/proc/<pid>/exe` (fallback `/proc/<pid>/comm`).
 pub fn proc_exe_name(pid: u32) -> Option<String> {
     if let Ok(link) = std::fs::read_link(format!("/proc/{pid}/exe"))
-        && let Some(name) = link.file_name().and_then(|n| n.to_str())
+        && let Some(name) = link.file_name().and_then(std::ffi::OsStr::to_str)
     {
         return Some(name.strip_suffix(" (deleted)").unwrap_or(name).to_string());
     }
@@ -750,7 +756,7 @@ pub fn pid_is_live_exe(pid: u32, target_exe: &str) -> bool {
 
 fn pid_matches_exe(pid: u32, target_exe: &str) -> bool {
     if let Ok(link) = std::fs::read_link(format!("/proc/{pid}/exe"))
-        && let Some(name) = link.file_name().and_then(|n| n.to_str())
+        && let Some(name) = link.file_name().and_then(std::ffi::OsStr::to_str)
         && name.strip_suffix(" (deleted)").unwrap_or(name) == target_exe
     {
         return true;
