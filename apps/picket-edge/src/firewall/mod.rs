@@ -331,6 +331,9 @@ struct Op {
     /// A grant's precise deadline ([`FwClient::mono_ms`]; 0: none): the allow's own end, to the
     /// millisecond, which [`FwClient::rebase`] rounds down from rather than from `until`.
     deadline_ms: u64,
+    /// A `delete` in the place of an `ensure` that expired in the queue (its `until` that
+    /// `ensure`'s): whether it goes out is decided when it would ([`FwClient::cleanup_needed`]).
+    cleanup: bool,
 }
 
 /// What an answer's `ensure` records once acked.
@@ -881,10 +884,10 @@ fn departed_dns_cleared(cur: Option<shadow::Entry>, confirmed: Option<u64>) -> (
 
 /// The allow (expiry, device) [`FwClient::put_back`] gives a key back, and the mark it then holds
 /// again: the predecessor's device's, if the address is still its own or no device's the table
-/// confirms; at the latest end among its allows as committed that cover the very key (history is
-/// no claim), or, for a predecessor that is a staged write still in progress, as it was, with its
-/// mark, and for one a grant made on its own wrote that still stands, as it was. None once its
-/// end has come.
+/// confirms; for a predecessor that is a staged write still in progress, as it was, with its mark;
+/// otherwise at the latest end among its allows as committed that cover the very key (history is
+/// no claim), or, where none does, as a grant made on its own that still stands wrote it (one
+/// that finished under a later stage included). None once its end has come.
 fn predecessor_allow(
     sh: &Shadow,
     run: &Run,
@@ -902,12 +905,14 @@ fn predecessor_allow(
                 back = Back::Staged(m);
                 Some((exp, o))
             }
-            // A grant made on its own that stands: as it was, while it lasts.
+            // What the device's allows as committed give it, where they cover the key.
+            _ if claims.contains_key(&(run.key, o)) => claims.get(&(run.key, o)).map(|&end| (end, o)),
+            // Otherwise a grant made on its own that stands: as it was, while it lasts.
             Some(m) if sh.standalone_mark(&run.key) == Some(m) => {
                 back = Back::Standing(m);
                 Some((exp, o))
             }
-            _ => claims.get(&(run.key, o)).map(|&end| (end, o)),
+            _ => None,
         })
         .filter(|&(exp, _)| exp > now);
     (restore, back)
@@ -1424,6 +1429,7 @@ impl FwClient {
             epoch: 0,
             until: 0,
             deadline_ms: 0,
+            cleanup: false,
         }
     }
 
@@ -2992,9 +2998,9 @@ impl FwClient {
                         true,
                         deadline_ms,
                     );
-                    self.settle_departed_in(&mut sh, &mut out, device, &[k], false);
+                    self.settle_departed_in(&mut sh, &mut out, device, &[k], false, deadline_ms);
                 }
-                None => self.settle_departed_in(&mut sh, &mut out, device, &[k], true),
+                None => self.settle_departed_in(&mut sh, &mut out, device, &[k], true, 0),
             }
         }
         out.finish();
@@ -3025,7 +3031,7 @@ impl FwClient {
         let mut out = Outbox::new(self);
         {
             let mut sh = self.shadow();
-            self.settle_departed_in(&mut sh, &mut out, device, keys, end);
+            self.settle_departed_in(&mut sh, &mut out, device, keys, end, 0);
         }
         out.finish();
     }
@@ -3038,6 +3044,7 @@ impl FwClient {
         device: &str,
         keys: &[FwKey],
         end: bool,
+        deadline_ms: u64,
     ) {
         let send = self.needed();
         let owner = owner_of(device);
@@ -3089,7 +3096,9 @@ impl FwClient {
                     out.delete(*k);
                 }
             } else if send {
-                out.ensure(sh, *k, new, now);
+                // What is left is the allow: its precise end, where the caller knows it, is the
+                // `ensure`'s deadline ([`Op::deadline_ms`]).
+                out.ensure_until(sh, *k, new, now, deadline_ms);
             }
         }
     }
@@ -3128,7 +3137,7 @@ impl FwClient {
                 .collect();
             // With the confirmed owner's cleanup, in the same step: the DNS permission there of
             // a device the address left goes with the allow ([`Self::release_allow`]).
-            self.settle_departed_in(&mut sh, &mut out, device, &moved, true);
+            self.settle_departed_in(&mut sh, &mut out, device, &moved, true, 0);
             moved
         };
         out.finish();
@@ -4302,6 +4311,22 @@ impl FwClient {
                 // second left isn't sent (it would put back, for a moment at least, an entry that
                 // has ended): it fails. The clock is read again after any such failure, so what
                 // the others go out with is reckoned just before they do.
+                // A `delete` in the place of an expired `ensure` goes out only where nothing covers
+                // its key now ([`Self::cleanup_needed`]).
+                if k == OpKind::Delete {
+                    let mut sent = Vec::with_capacity(batch.len());
+                    for op in batch {
+                        if op.cleanup && !self.cleanup_needed(&op) {
+                            self.complete(op, &OpResult::Ok);
+                        } else {
+                            sent.push(op);
+                        }
+                    }
+                    batch = sent;
+                    if batch.is_empty() {
+                        continue;
+                    }
+                }
                 if k == OpKind::Ensure {
                     let (now_sent, after) = self.rebase(batch);
                     // What follows an expired `ensure` (its cleanup `delete` first) goes out after
@@ -4384,8 +4409,8 @@ impl FwClient {
     /// The `ensure`s of a batch about to go out, each with the whole seconds left to its deadline
     /// ([`Op::until`], [`Op::deadline_ms`]) on the clock read last, up to the first with less than
     /// a second left, which fails (see [`Self::run_fast`]); the ops after it are handed back, to go
-    /// out after it, with the `delete` that takes its place where the map no longer holds its key
-    /// live ([`Self::expired_cleanup`]) first. A deadline `until` (in [`Self::now_s`] seconds) lasts
+    /// out after it, with the `delete` that takes its place first (whether it goes out is decided
+    /// when it would, [`Self::cleanup_needed`]). A deadline `until` (in [`Self::now_s`] seconds) lasts
     /// to the end of the second before it: an `ensure` sent in the second its timeout was worked
     /// out goes with that timeout, one sent seconds later with as many less.
     fn rebase(&self, mut batch: Vec<Op>) -> (Vec<Op>, VecDeque<Op>) {
@@ -4409,31 +4434,43 @@ impl FwClient {
             };
             let mut tail = batch.split_off(i);
             let expired = tail.remove(0);
-            let k = expired.key;
+            let (k, until) = (expired.key, expired.until);
             self.complete(expired, &OpResult::Failed("expired before it was sent".into()));
             for op in tail.into_iter().rev() {
                 after.push_front(op);
             }
-            if let Some(delete) = self.expired_cleanup(k) {
-                after.push_front(delete);
-            }
+            // In its place, ahead of every op queued after it: a `delete`, whether it goes out
+            // decided when it would, once the ops before it have been answered.
+            let mut delete = Self::op(OpKind::Delete, k, 1, None);
+            delete.cleanup = true;
+            delete.until = until;
+            after.push_front(delete);
             // The clock is read again: completing the expired one can have waited.
         }
     }
 
-    /// The `delete` that takes the place of an `ensure` for `k` that expired in the queue
-    /// ([`Self::rebase`]), where the map holds no live entry for the key: the kernel mustn't keep
-    /// what it had (the `ensure` may have been the one to narrow it). It goes where the `ensure`
-    /// was, ahead of every op queued after it, a newer `ensure` for the key included (a DNS
-    /// answer's, whose entry isn't live in the map until its ack), which then sets the entry.
-    /// Where the map holds the key live, a later change made it so and queued its own `ensure`.
-    /// Read under the shadow lock, as every change to the map is made.
-    fn expired_cleanup(&self, k: FwKey) -> Option<Op> {
+    /// Whether the `delete` that took the place of an `ensure` that expired in the queue
+    /// ([`Self::rebase`], `op.until` that `ensure`'s expiry) goes out, decided when it would: after
+    /// every op queued before it has been answered (a DNS answer's `ensure` for the key acked just
+    /// before it included), and ahead of every op queued after it. Under the shadow lock. The key
+    /// keeps its kernel entry where something still covers it: a live DNS permission, or a newer
+    /// write of its allow (a later change queued its own `ensure`). Otherwise the `delete` goes
+    /// out, and the expired write's allow, which the map rounded up to the second, ends with it
+    /// there too: nothing that covers the key would otherwise be left to replace the kernel's
+    /// longer entry.
+    fn cleanup_needed(&self, op: &Op) -> bool {
         let now = self.now_s();
-        let sh = self.shadow();
-        sh.live(&k, now)
-            .is_none()
-            .then(|| Self::op(OpKind::Delete, k, 1, None))
+        let mut sh = self.shadow();
+        let Some(e) = sh.get(&op.key).copied() else {
+            return true;
+        };
+        let dns = e.dns_exp > now;
+        let newer = e.allow_exp > now && e.allow_exp != op.until;
+        if dns || newer {
+            return false;
+        }
+        sh.remove(&op.key);
+        true
     }
 
     /// Prunes the shadow map and keeps `helper_unreachable` current.
@@ -8583,7 +8620,8 @@ mod tests {
 
     /// A settlement's `ensure` goes out with the whole seconds left to the allow's precise end
     /// (#134): 1.1 s left when settled, and 200 ms spent behind a slow batch, less than a second
-    /// is left and it isn't sent.
+    /// is left and it isn't sent. Nothing covers the key then, though the map rounded the allow's
+    /// expiry up to the second, so a `delete` takes its place and the map lets the allow go.
     #[tokio::test]
     async fn a_settlements_ensure_goes_out_with_what_is_left_of_the_allow() {
         let f = fake(Duration::ZERO);
@@ -8623,6 +8661,14 @@ mod tests {
             ensures.iter().all(|&t| t > 1),
             "less than a second left: not sent: {ensures:?}"
         );
+        // Nothing covers the key then (the map's expiry was rounded up to the second): a `delete`
+        // takes the place of the `ensure`, and the map lets the allow go.
+        assert!(
+            ops_on(&f, &k)[sent..].iter().any(|(e, _)| !e),
+            "{:?}",
+            ops_on(&f, &k)
+        );
+        assert!(c.live_exp(&k).is_none());
     }
 
     /// A grant's precise deadline comes from the monotonic clock read before its time left is
@@ -8647,6 +8693,170 @@ mod tests {
             "the deadline is the allow's end: less than a second left"
         );
         assert!(ops_on(&f, &k).iter().all(|(e, _)| !e));
+    }
+
+    /// A grant made on its own that finished while a later stage sat on its key (staged before it
+    /// finished) is put back by that stage's undo, as it was, though no allow as committed covers
+    /// the key (#134).
+    #[tokio::test]
+    async fn a_grant_that_finished_under_a_later_stage_comes_back_with_its_undo() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready_and_quiet(&c).await;
+        let a = "02:00:00:00:00:0a";
+        let k = pkey("192.168.1.181", "100.101.5.1");
+        let xs = [k.src.unwrap()];
+        let pause = Arc::new(Notify::new());
+        f.st().pause_ensure = Some(Arc::clone(&pause));
+        let (r, g) = tokio::join!(c.grant_allow(a, &xs, k.dst, 600), async {
+            assert!(until(Duration::from_secs(5), || !ops_on(&f, &k).is_empty()).await);
+            let first = c.shadow().allow_mark(&k);
+            let (g, ()) = tokio::join!(c.grant_staged(a, &xs, k.dst, 900), async {
+                assert!(until(Duration::from_secs(5), || c.shadow().allow_mark(&k) != first).await);
+                pause.notify_one();
+            });
+            (first, g.unwrap())
+        });
+        r.unwrap();
+        let (first, g) = g;
+        let standing = g.staged[0].old.unwrap();
+        assert_eq!(g.staged[0].old_mark, first);
+        c.undo_grants(&[g]);
+        let e = c.shadow().get(&k).copied().unwrap();
+        assert_eq!(
+            (e.allow_owner, e.allow_exp),
+            (standing.allow_owner, standing.allow_exp)
+        );
+    }
+
+    /// A settlement that drops a departed device's longer DNS permission sends the allow's `ensure`
+    /// with the allow's precise end as its deadline (#134): 1.1 s left, 200 ms behind a slow batch,
+    /// it isn't sent; nothing covers the key then, so a `delete` takes its place.
+    #[tokio::test]
+    async fn a_departed_permissions_drop_goes_out_with_the_allows_precise_end() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready_and_quiet(&c).await;
+        let (a, b) = ([0x02, 0, 0, 0, 0, 0x0a], [0x02, 0, 0, 0, 0, 0x0b]);
+        let (a_text, other) = (crate::neighbours::format_mac(&a), "02:00:00:00:00:0c");
+        let (k, first) = (
+            pkey("192.168.1.182", "100.101.6.1"),
+            pkey("192.168.1.183", "100.101.6.2"),
+        );
+        let x = k.src.unwrap();
+        // b's DNS permission (longer), then the address is a's (the table only) and a's allow.
+        c.neighbours.replace(&[(x, b)]);
+        assert_eq!(ensure_mac(&c, x, b, k.dst, 900).await.refusal, None);
+        let cr: &FwClient = &c;
+        assert!(until(Duration::from_secs(5), move || !cr.inflight().contains_key(&k)).await);
+        c.neighbours.replace(&[(x, a)]);
+        c.grant_allow(&a_text, &[x], k.dst, 600).await.unwrap();
+        let sent = ops_on(&f, &k).len();
+        let into = c.mono_ms() % 1000;
+        c.skew_ms.fetch_add(1010 - into, Relaxed);
+        let pause = Arc::new(Notify::new());
+        f.st().pause_ensure = Some(Arc::clone(&pause));
+        let xs = [first.src.unwrap()];
+        let (r, ()) = tokio::join!(c.grant_allow(other, &xs, first.dst, 600), async {
+            assert!(until(Duration::from_secs(5), || !ops_on(&f, &first).is_empty()).await);
+            c.settle_allow_key(&a_text, k, Some(&|| Some(Duration::from_millis(1100))));
+            c.skew_ms.fetch_add(200, Relaxed);
+            pause.notify_one();
+        });
+        r.unwrap();
+        let sentinel = pkey("192.168.1.184", "100.101.6.3");
+        c.grant_allow(other, &[sentinel.src.unwrap()], sentinel.dst, 600)
+            .await
+            .unwrap();
+        let ops = ops_on(&f, &k)[sent..].to_vec();
+        assert!(ops.iter().all(|&(e, t)| !e || t > 1), "no short ensure: {ops:?}");
+        assert!(ops.last().is_some_and(|(e, _)| !e), "the delete: {ops:?}");
+        assert!(c.live_exp(&k).is_none());
+    }
+
+    /// The `delete` in the place of an expired `ensure` is decided when it would go out, once the
+    /// ops before it have been answered (#134): a DNS answer's `ensure` for the key queued ahead of
+    /// it, acked, keeps the entry, and no `delete` follows it.
+    #[tokio::test]
+    async fn an_answer_acked_ahead_of_an_expired_ensure_keeps_its_entry() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready_and_quiet(&c).await;
+        let m = [0x02, 0, 0, 0, 0, 0x0a];
+        let (dev, other) = (crate::neighbours::format_mac(&m), "02:00:00:00:00:0b");
+        let (k, first) = (
+            pkey("192.168.1.185", "100.101.7.1"),
+            pkey("192.168.1.186", "100.101.7.2"),
+        );
+        let x = k.src.unwrap();
+        c.neighbours.replace(&[(x, m)]);
+        c.grant_allow(&dev, &[x], k.dst, 600).await.unwrap();
+        // The allow lapses in the map; an answer for the key is a new flight.
+        c.skew_ms.fetch_add(700_000, Relaxed);
+        let sent = ops_on(&f, &k).len();
+        let pause = Arc::new(Notify::new());
+        f.st().pause_ensure = Some(Arc::clone(&pause));
+        let xs = [first.src.unwrap()];
+        let (r, ()) = tokio::join!(c.grant_allow(other, &xs, first.dst, 600), async {
+            assert!(until(Duration::from_secs(5), || !ops_on(&f, &first).is_empty()).await);
+            let (o, ()) = tokio::join!(ensure_mac(&c, x, m, k.dst, 300), async {
+                assert!(until(Duration::from_secs(5), || c.inflight().contains_key(&k)).await);
+                // Then a's allow on it for 4 s, queued after the answer, expires before it goes.
+                c.retime_allow(&dev, &[k], 4);
+                c.skew_ms.fetch_add(10_000, Relaxed);
+                pause.notify_one();
+            });
+            assert_eq!(o.refusal, None);
+        });
+        r.unwrap();
+        let sentinel = pkey("192.168.1.187", "100.101.7.3");
+        c.grant_allow(other, &[sentinel.src.unwrap()], sentinel.dst, 600)
+            .await
+            .unwrap();
+        let ops = ops_on(&f, &k)[sent..].to_vec();
+        assert!(
+            ops.last().is_some_and(|&(e, t)| e && t >= 300),
+            "the answer's ensure stays: {ops:?}"
+        );
+        assert!(c.live_exp(&k).is_some());
+    }
+
+    /// The decision on a `delete` in the place of an expired `ensure`, made when it would go out
+    /// (#134): a key a live DNS permission or a newer write of its allow covers keeps its entry; one
+    /// whose allow is still the expired write's (the map rounded its expiry up), or that the map
+    /// doesn't hold, loses it, and the map lets the expired write's allow go.
+    #[tokio::test]
+    async fn an_expired_ensures_delete_goes_only_where_nothing_covers_the_key() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let key = |i: u8| pkey(&format!("192.168.1.19{i}"), "100.101.8.1");
+        let owner = owner_of("02:00:00:00:00:0a");
+        let cleanup = |k: FwKey, until: u64| {
+            let mut op = FwClient::op(OpKind::Delete, k, 1, None);
+            op.cleanup = true;
+            op.until = until;
+            op
+        };
+        let now = c.now_s();
+        let (dns, newer, same, absent) = (key(1), key(2), key(3), key(4));
+        {
+            let mut sh = c.shadow();
+            sh.upsert_dns(dns, now + 300, owner, Some(owner), now);
+            sh.upsert(newer, 0, Some(now + 60), owner, now);
+            sh.upsert(same, 0, Some(now + 1), owner, now);
+        }
+        assert!(!c.cleanup_needed(&cleanup(dns, now + 1)), "a live DNS permission");
+        assert!(
+            !c.cleanup_needed(&cleanup(newer, now + 1)),
+            "a newer write of the allow"
+        );
+        assert!(
+            c.cleanup_needed(&cleanup(same, now + 1)),
+            "the expired write's own allow"
+        );
+        assert!(c.shadow().get(&same).is_none());
+        assert!(c.cleanup_needed(&cleanup(absent, now + 1)));
     }
 
     /// A grant's `ensure`s go out with the whole seconds left to the allow's precise end when they

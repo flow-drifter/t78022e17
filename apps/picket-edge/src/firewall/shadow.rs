@@ -511,7 +511,14 @@ impl Shadow {
     /// ([`Self::standalone_mark`]), keeping its mark.
     pub fn finish_standalone(&mut self, k: &FwKey, mark: u64) {
         self.active_stages.remove(&mark);
-        if self.allow_marks.get(k) == Some(&mark) {
+        // Still its write, or one a stage in progress put on top of it (staged before it
+        // finished): it stands, and an undo of that stage puts it back. Written since by anything
+        // else (the mark gone), it doesn't.
+        let standing = self
+            .allow_marks
+            .get(k)
+            .is_some_and(|&m| m == mark || self.active_stages.contains(&m));
+        if standing {
             self.standalone.insert(*k, mark);
         }
     }
