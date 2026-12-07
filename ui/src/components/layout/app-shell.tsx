@@ -18,7 +18,7 @@ import { page } from "@/lib/page";
 import { escapeControl } from "@/lib/text";
 import { useTheme } from "@/lib/theme";
 import { cn } from "@/lib/utils";
-import { SignInDialog, SignOutButton, useSessionState, useSignOut } from "@/features/session/sign-in";
+import { IncompleteSignOutWarning, SignInDialog, SignOutButton, useSessionState } from "@/features/session/sign-in";
 import { NAV, navItemFor, type NavCount } from "./nav";
 
 /** An item's figure. `n` null is "could not be read": shown as "?", never as nothing (#130). */
@@ -279,15 +279,6 @@ export function AppShell({ children }: { children?: React.ReactNode }) {
   const { known, replaced } = useDatasetReplaced(identity.data?.dataset);
   const reread = useReadAgainOnceKnown(known, identity.isError);
   const attention = useAttention();
-  const signOut = useSignOut();
-  const retrySignOutRef = React.useRef<HTMLButtonElement>(null);
-  const retryingSignOut = React.useRef(false);
-  React.useEffect(() => {
-    if (!signOut.busy && retryingSignOut.current) {
-      retryingSignOut.current = false;
-      if (signOut.error) retrySignOutRef.current?.focus();
-    }
-  }, [signOut.busy, signOut.error]);
   return (
     <div className="flex min-h-screen">
       {/* Signed out, the page stays mounted (its drafts with it) but hidden and out of reach. */}
@@ -329,31 +320,12 @@ export function AppShell({ children }: { children?: React.ReactNode }) {
             {identity.data && <span className="hidden text-caption text-muted-foreground md:inline">core {identity.data.version}</span>}
             <ConnectionIndicator state={live} />
             <ThemeMenu />
-            <SignOutButton busy={signOut.busy} onSignOut={signOut.signOut} />
+            <SignOutButton />
           </div>
         </header>
-        {signOut.error && (
-          <div role="alert" data-slot="sign-out-error" className="flex flex-wrap items-center gap-2 border-b border-critical/50 bg-critical-surface px-5 py-2 text-body">
-            <CircleAlertIcon className="size-4 shrink-0 text-critical-foreground" aria-hidden />
-            <span>{signOut.error}</span>
-            <div className="ml-auto flex items-center gap-2">
-              <Button
-                ref={retrySignOutRef}
-                size="sm"
-                variant="outline"
-                disabled={signOut.busy}
-                onClick={() => {
-                  retryingSignOut.current = true;
-                  void signOut.signOut();
-                }}
-              >
-                {signOut.busy ? "Signing out…" : "Retry sign out"}
-              </Button>
-              <Button size="sm" variant="ghost" onClick={signOut.dismiss}>
-                Dismiss
-              </Button>
-            </div>
-          </div>
+        {/* Signed out, the sign-in dialog says it instead. */}
+        {signedIn && (
+          <IncompleteSignOutWarning className="flex flex-wrap items-center gap-2 border-b border-critical/50 bg-critical-surface px-5 py-2 text-body" />
         )}
         {update && (
           // Persistent, and never a reload by itself: the page may hold drafts.
@@ -406,10 +378,7 @@ export function AppShell({ children }: { children?: React.ReactNode }) {
           {children ?? <Outlet />}
         </main>
       </div>
-      <SignInDialog
-        signOutWarning={signOut.incompleteWarning}
-        onDismissSignOutWarning={signOut.dismiss}
-      />
+      <SignInDialog />
     </div>
   );
 }

@@ -6,10 +6,10 @@
 // connects again once signed in.
 import * as React from "react";
 import { useQueryClient, type Query, type QueryClient, type QueryFilters } from "@tanstack/react-query";
-import { API_BASE, request } from "./http";
+import { API_BASE, ApiError, request } from "./http";
 import { pagesLoaded, qk, refreshPagedLists, resyncPagedLists } from "./queries";
 import { nextOrder } from "./order";
-import { WS_SESSION_ENDED, session } from "./session";
+import { WS_SESSION_ENDED, session, withDeadline, type Confirmation, type SessionView } from "./session";
 import type { AlertEvent, AlertEventItem, DnssecEvent, FeedRunEvent, FeedRunItem, JobEvent, JobsView, LancaEvent, TempAllowEvent, UiEventFrame } from "./types";
 import { timeOrder } from "@/lib/format";
 import { advanceJobsResyncFence, applyJobsEvent, prepareJobsReplacement, reconcileJobsQuery } from "./jobs-order";
@@ -529,6 +529,29 @@ export function useUiEvent(fn: Listener) {
   }, []);
 }
 
+/**
+ * `GET session?activity=false`: core's word on this browser's session, not counted as activity.
+ * Its 401 is the confirmation's to judge (`notesSession: false`); no answer or another error is no
+ * evidence either way.
+ */
+async function confirmSession(): Promise<Confirmation> {
+  const abort = new AbortController();
+  try {
+    const read = request<SessionView>("GET", "/session", { query: { activity: false }, notesSession: false, signal: abort.signal });
+    // A whole answer (headers and body) within the deadline, or none: a stalled check must not
+    // hold up the socket's reconnect, which follows the check's outcome.
+    return { view: await withDeadline(read, sessionCheck.timeoutMs, () => new Error("the session check took too long"), () => abort.abort()) };
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 401 && (e.code === "session_expired" || e.code === "unauthenticated")) return { ended: e.code };
+    return null;
+  }
+}
+
+/** How long the page waits for core's answer to a check of its session before taking it as none (policy). */
+export const sessionCheck = { timeoutMs: 10_000 };
+
+/** A close without a close frame (RFC 6455 §7.1.5): a refused upgrade, a lost connection. */
+const WS_ABNORMAL = 1006;
 const MIN_BACKOFF = 1000;
 const MAX_BACKOFF = 30_000;
 
@@ -536,8 +559,9 @@ const MAX_BACKOFF = 30_000;
  * Keeps one event socket open while mounted and `enabled` (the page holds a session),
  * reconnecting with capped exponential backoff. After a reconnect everything is refetched, since
  * events may have been missed; on the first open, once each, what events keep fresh
- * (`keptByEvents`) and what queries.ts `READ_ON_OPEN` marks. A close with 4401 (the session
- * ended) signs the page out instead of reconnecting.
+ * (`keptByEvents`) and what queries.ts `READ_ON_OPEN` marks. A close that may mean the session
+ * ended (4401; a refused or abnormal close) asks core first: a session that is gone signs the page
+ * out instead of reconnecting.
  */
 export function useEventStream(enabled = true): ConnectionState {
   const qc = useQueryClient();
@@ -546,6 +570,19 @@ export function useEventStream(enabled = true): ConnectionState {
     setStateOnly(c);
     setConnection(c);
   }, []);
+
+  // How the page asks core about its session when an answer leaves it unclear (api/session.ts
+  // `confirm`), and where a view it gets goes: the session query, so a startup read that got no
+  // answer doesn't keep the sign-out hidden. Later reads still out land after it with their own.
+  React.useEffect(() => {
+    // This shell's own: a check it started reports to it only, and nothing once it unmounted.
+    const detach = session.setConfirmer(confirmSession);
+    const off = session.onConfirmedView((view) => qc.setQueryData(qk.session, view));
+    return () => {
+      off();
+      detach();
+    };
+  }, [qc]);
 
   React.useEffect(() => {
     if (!enabled || typeof WebSocket === "undefined") return;
@@ -563,9 +600,12 @@ export function useEventStream(enabled = true): ConnectionState {
         schedule();
         return;
       }
+      let opened = false;
       ws.onopen = () => {
+        opened = true;
         setState("open");
         backoff = MIN_BACKOFF;
+        recoverSessionView();
         if (wasOpen) resync(qc);
         else invalidateFresh(qc, { predicate: (q) => keptByEvents(q.queryKey) || q.meta?.readOnOpen === true });
         wasOpen = true;
@@ -579,20 +619,59 @@ export function useEventStream(enabled = true): ConnectionState {
       // The tests' fake socket closes without an event: a plain close.
       ws.onclose = (e: CloseEvent | undefined) => {
         setState("closed");
-        if (e?.code === WS_SESSION_ENDED) {
-          // The session the socket opened with ended, but this browser may hold a newer one (a
-          // password change made here gives it one). Ask core: a 401 signs the page out
-          // (api/errors.ts; `enabled` then turns false until the sign-in, which connects anew);
-          // any other answer reconnects.
-          request("GET", "/session").then(schedule, () => {
-            if (session.get() === "ok") schedule();
-          });
-          return;
-        }
-        schedule();
+        stopFollowUp();
+        // The session may be gone: core closed the socket because it ended (4401), or refused
+        // the upgrade, which a browser shows only as an abnormal close (1006) of a socket that
+        // never opened. A connection that broke reads the same way, so core is asked.
+        if (e?.code === WS_SESSION_ENDED || e?.code === WS_ABNORMAL || !opened) revalidate();
+        else schedule();
       };
       ws.onerror = () => {
         ws?.close();
+      };
+    };
+    // Asks core about the session (api/session.ts `confirm`: once no sign-in, password change or
+    // sign-out made here is out, without counting as activity, so an idle page retrying its socket
+    // doesn't keep its session alive). A 401 signs the page out (`enabled` then turns false until
+    // the sign-in, which connects anew); a view reconnects, and becomes what the page shows of its
+    // session; no answer (offline, core down) keeps reconnecting with the backoff. An answer that
+    // comes after this socket was retired changes nothing here.
+    const revalidate = () => {
+      void session.confirm().then((outcome) => {
+        if (stopped || outcome === "ended" || session.get() !== "ok") return;
+        schedule();
+      });
+    };
+    // Core is reachable again and took the session: when no read of it has answered (the startup
+    // read and the checks got none, offline), ask once, without counting as activity; its view
+    // becomes what the page shows (the sign-out). A read still out is waited for, at most a check's
+    // deadline (`sessionCheck`): if it settles without an answer, or is still out then, that one
+    // check follows. The wait is this connection's: it ends with it.
+    // A page that read its session asks nothing more.
+    let stopFollowUp = () => {};
+    const recoverSessionView = () => {
+      stopFollowUp();
+      const read = qc.getQueryCache().find({ queryKey: qk.session, exact: true });
+      if (read?.state.data !== undefined) return;
+      if (read?.state.fetchStatus !== "fetching") {
+        void session.confirm();
+        return;
+      }
+      const settle = () => {
+        stopFollowUp();
+        if (read.state.data === undefined && !stopped) void session.confirm();
+      };
+      const off = qc.getQueryCache().subscribe((event) => {
+        if (event.query !== read || read.state.fetchStatus === "fetching") return;
+        settle();
+      });
+      // The startup read has no deadline of its own: one that stalls is waited for no longer than
+      // a check would be, and then the session is checked once.
+      const late = setTimeout(settle, sessionCheck.timeoutMs);
+      stopFollowUp = () => {
+        off();
+        clearTimeout(late);
+        stopFollowUp = () => {};
       };
     };
     const schedule = () => {
@@ -604,6 +683,7 @@ export function useEventStream(enabled = true): ConnectionState {
     connect();
     return () => {
       stopped = true;
+      stopFollowUp();
       clearTimeout(timer);
       setConnection("closed");
       if (ws) {

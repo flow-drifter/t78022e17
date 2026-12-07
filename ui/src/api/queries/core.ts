@@ -3,6 +3,7 @@ import * as React from "react";
 import { CancelledError, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { client, request, unwrap } from "../http";
 import { ApiError } from "../errors";
+import { noteSessionView, session } from "../session";
 import { DEFAULT_DOWNLOAD_MIB, type DownloadCap } from "@/lib/import-file";
 import { fetchAllPages } from "../entities";
 import type { Issue, Page, SecretView, SettingsView } from "../types";
@@ -35,10 +36,29 @@ export function useIdentity() {
 export function useSession() {
   return useQuery({
     queryKey: qk.session,
-    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/session", { signal })),
+    queryFn: async ({ signal }) => {
+      const mark = session.mark();
+      const view = await unwrap(client.GET("/api/ui/v1/session", { signal }));
+      // Another session than before: another tab replaced the cookie (api/session.ts). A read sent
+      // with a cookie replaced since answers for that one: the view of the cookie held now stands,
+      // and with none known yet, the read is no answer (its Retry reads for the cookie held now).
+      if (noteSessionView(view, mark)) return view;
+      const now = session.view();
+      if (now) return now;
+      throw new ApiError(0, "stale_session_read", "This browser's session changed while it was read. Read it again.");
+    },
     staleTime: Infinity,
     retry: false,
   });
+}
+
+/** Session dates belong to the current cookie. A confirmed rotation retires the previous
+ * view even when the next GET fails and the query still holds its last successful response. */
+export function useSessionDetails() {
+  const query = useSession();
+  React.useSyncExternalStore((listener) => session.subscribe(listener), session.generation);
+  const view = query.data && session.view();
+  return { query, view };
 }
 
 /**

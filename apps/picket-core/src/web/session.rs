@@ -8,8 +8,8 @@
 //! log line or an export; core keeps only its BLAKE3 hash, in memory.
 //!
 //! **Lifetime.** A session ends `web.session_idle` after the last request that used it (from any
-//! tab: there is no separate user-inactivity timer, and the UI WebSocket doesn't count as
-//! activity) and `web.session_lifetime` after it began, whatever the activity. Both are read at
+//! tab: there is no separate user-inactivity timer; the UI WebSocket and a `GET session` with
+//! `activity=false`, the UI's check while its socket can't connect, don't count as activity) and `web.session_lifetime` after it began, whatever the activity. Both are read at
 //! each check, so shortening them applies at once, also to the session that saved the change.
 //! Signing out ends the session; a password change ends every session and gives the browser
 //! that made it a new one; a restart ends every session (they live only in memory). At most
@@ -26,9 +26,11 @@
 //!
 //! **Answers.** `/api/ui/v1` without a session cookie is `401 unauthenticated`; with a cookie that
 //! names no current session (ended, expired, from before a restart) it is
-//! `401 session_expired`, and the response clears the cookie. Signing in (`POST session`) and out
-//! (`DELETE session`) need no session. The UI's assets are public: they hold no data, and the
-//! page shows its sign-in form when the API answers `401`. A UI WebSocket needs a session to
+//! `401 session_expired`. That answer leaves the cookie alone: it may answer a request the
+//! browser sent before a password change or sign-in in another request replaced its cookie, and
+//! clearing it then would end the replacement. Only signing out clears it. Signing in
+//! (`POST session`) and out (`DELETE session`) need no session. The UI's assets are public: they
+//! hold no data, and the page shows its sign-in form when the API answers `401`. A UI WebSocket needs a session to
 //! upgrade; core re-checks it every 20 s and when sessions end, and closes the socket with code
 //! [`WS_SESSION_ENDED`] once it is gone.
 //!
@@ -746,12 +748,14 @@ pub fn set_cookie(tls: bool, https_page: bool, token: &str) -> HeaderValue {
     .unwrap_or_else(|_| HeaderValue::from_static(""))
 }
 
-/// `Set-Cookie` that removes the session cookie.
-pub fn clear_cookie(tls: bool) -> HeaderValue {
-    HeaderValue::from_static(if tls {
-        "__Host-picket-session=; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=0"
-    } else {
-        "picket-session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
+/// `Set-Cookie` that removes the session cookie: the name, path and attributes [`set_cookie`]
+/// gives it, `Secure` included (over TLS, or when the page is `https://` behind a proxy that ends
+/// TLS), and `Max-Age=0`.
+pub fn clear_cookie(tls: bool, https_page: bool) -> HeaderValue {
+    HeaderValue::from_static(match (tls, https_page) {
+        (true, _) => "__Host-picket-session=; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=0",
+        (false, true) => "picket-session=; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=0",
+        (false, false) => "picket-session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0",
     })
 }
 
@@ -805,18 +809,19 @@ pub fn authenticate(state: &SharedState, headers: &HeaderMap, tls: bool, touch: 
     )
 }
 
-/// The `401` for a request without a current session: `session_expired` (clearing the cookie)
-/// when it presented one, else `unauthenticated`.
-pub fn unauthenticated(tls: bool, ended: bool) -> Response {
+/// The `401` for a request without a current session: `session_expired` when it presented one,
+/// else `unauthenticated`. Neither sets a cookie: the request may have been sent before another
+/// one (a sign-in, a password change) gave the browser a new session, and a `Set-Cookie` here
+/// could land after that one's and end it. A stale cookie names nothing and is replaced at the
+/// next sign-in; signing out ([`logout`]) is what clears it.
+pub fn unauthenticated(ended: bool) -> Response {
     if ended {
-        let mut r = ApiError::new(
+        ApiError::new(
             StatusCode::UNAUTHORIZED,
             "session_expired",
             "the session ended (signed out, expired, the password changed or core restarted); sign in again",
         )
-        .into_response();
-        r.headers_mut().insert(header::SET_COOKIE, clear_cookie(tls));
-        r
+        .into_response()
     } else {
         ApiError::new(StatusCode::UNAUTHORIZED, "unauthenticated", "sign in first").into_response()
     }
@@ -897,6 +902,10 @@ pub struct SessionView {
     pub expires_at: String,
     /// `web.session_idle` in seconds: the session ends this long after its last request.
     pub idle_timeout_s: u64,
+    /// This session's identifier: not a credential (derived one way from the session's key, it
+    /// signs in as nothing and reveals nothing of the token), so a page can name the session a
+    /// sign-out is for (`DELETE session?session=`). Two sessions don't share one.
+    pub id: String,
 }
 
 impl SessionView {
@@ -912,8 +921,16 @@ impl SessionView {
                 .map(|t| crate::util::ts(&t))
                 .unwrap_or_default(),
             idle_timeout_s: limits.idle.as_secs(),
+            id: session_id(&a.key),
         }
     }
+}
+
+/// The identifier of the session with key `key` (`SessionView::id`): 128 bits derived one way
+/// from the key (itself a hash of the token), in base64url.
+pub fn session_id(key: &Key) -> String {
+    let derived = blake3::derive_key("picket-core 2026-12 UI session identifier", key);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&derived[..16])
 }
 
 /// The answer to a refused sign-in: `401 invalid_credentials`, or `429`/`503` with `Retry-After`.
@@ -1044,33 +1061,93 @@ pub async fn login(
     }
 }
 
-/// `GET session`: the session this request used (the guard has checked it).
+/// `GET session`'s query string.
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+pub struct SessionQuery {
+    /// `false`: this read doesn't count as a use of the session, so its idle time isn't renewed
+    /// (the UI's check of its session while its event socket can't connect, which an idle page
+    /// would otherwise repeat for as long as it stays open). Left out or `true`: a request like
+    /// any other.
+    pub activity: Option<bool>,
+}
+
+impl SessionQuery {
+    /// Whether a request is a `GET session` that asks not to count as activity
+    /// (`activity=false`). The guard reads it before checking the session; one whose query
+    /// string can't be read counts as activity (and the handler refuses it: `400`).
+    pub fn not_activity(method: &axum::http::Method, uri: &axum::http::Uri) -> bool {
+        method == axum::http::Method::GET
+            && uri.path() == "/api/ui/v1/session"
+            && axum::extract::Query::<Self>::try_from_uri(uri).is_ok_and(|q| q.0.activity == Some(false))
+    }
+}
+
+/// `GET session`: the session this request used (the guard has checked it, without counting it as
+/// a use when the query says `activity=false`).
 pub async fn current(
     State(s): State<SharedState>,
     auth: Option<axum::Extension<Authenticated>>,
+    super::error::ApiQuery(_): super::error::ApiQuery<SessionQuery>,
 ) -> Result<Json<SessionView>, ApiError> {
     let a =
         auth.ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "unauthenticated", "sign in first"))?;
     Ok(Json(SessionView::of(&a.0, Limits::of(&s.settings()))))
 }
 
+/// `DELETE session`'s query string.
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+pub struct SignOutQuery {
+    /// The session this sign-out is for (`SessionView::id`), when it retries one that wasn't
+    /// confirmed: core then ends only that session. When the request presents any other current
+    /// session (another tab signed in since, replacing the browser's cookie, or beside it), nothing
+    /// is ended and no cookie is set: `409 session_mismatch`. Left out: every session the request
+    /// presents.
+    pub session: Option<String>,
+}
+
 /// `DELETE session`: signs out. Ends every session the request presents (when at most
 /// [`MAX_PRESENTED`] matching cookies were sent), regardless of concurrent settings updates, and
-/// clears the cookie. When more than [`MAX_PRESENTED`] matching cookies are sent, revokes all
-/// known keys within the first [`MAX_PRESENTED`] cookies (covering every session authentication
-/// inspects) and refuses with `400 bad_request` without clearing cookies or confirming complete
-/// sign-out.
+/// clears the cookie, the only answer that does ([`unauthenticated`]). A request that presents no
+/// current session ends nothing and clears the stale cookie: whatever it was for has ended.
+///
+/// With `session` ([`SignOutQuery`]), it first checks that no presented current session is another
+/// one: `409 session_mismatch` ends nothing and sets no cookie, and `503` (when the session policy
+/// keeps changing, so whether one is current can't be told) asks for a retry.
+///
+/// When more than [`MAX_PRESENTED`] matching cookies are sent, revokes all known keys within the
+/// first [`MAX_PRESENTED`] cookies (covering every session authentication inspects) and refuses
+/// with `400 bad_request` without clearing cookies or confirming complete sign-out.
 pub async fn logout(
     State(s): State<SharedState>,
     peer: Option<axum::Extension<PeerAddr>>,
     conn: Option<axum::Extension<super::ConnTls>>,
     headers: HeaderMap,
+    super::error::ApiQuery(q): super::error::ApiQuery<SignOutQuery>,
 ) -> Response {
     let tls = conn_tls(&s, conn.as_ref().map(|c| &c.0));
     let (keys, complete) = match presented_for_logout(&headers, tls) {
         PresentedKeys::Complete(keys) => (keys, true),
         PresentedKeys::TooManyCookies(bounded) => (bounded, false),
     };
+    if let Some(id) = q.session.as_deref() {
+        // The browser presents another current session than the one named (alone, or beside it):
+        // clearing the cookie, which goes by name and path, could expire that one's. Nothing is
+        // ended and no cookie is set.
+        for key in keys.iter().filter(|k| session_id(k) != id) {
+            match s.auth.sessions.check_key_with(key, || PolicySnapshot::from_settings(s.settings()), false) {
+                Check::Valid(_) => {
+                    return ApiError::new(
+                        StatusCode::CONFLICT,
+                        "session_mismatch",
+                        "this browser holds another session than the one the sign-out names; nothing was signed out",
+                    )
+                    .into_response();
+                }
+                Check::Inconclusive => return policy_unavailable(),
+                Check::Ended => {}
+            }
+        }
+    }
     let ip = peer_ip(peer);
     let audited = s
         .auth
@@ -1083,7 +1160,8 @@ pub async fn logout(
         return too_many_session_cookies();
     }
     let mut r = StatusCode::NO_CONTENT.into_response();
-    r.headers_mut().insert(header::SET_COOKIE, clear_cookie(tls));
+    r.headers_mut()
+        .insert(header::SET_COOKIE, clear_cookie(tls, https_page(&headers)));
     r
 }
 
@@ -1255,7 +1333,18 @@ mod tests {
         h.append(header::COOKIE, "picket-session=second".parse().unwrap());
         assert_eq!(tokens(&h, true), vec!["tls".to_string()]);
         assert_eq!(tokens(&h, false), vec!["plain".to_string(), "second".to_string()]);
-        assert!(clear_cookie(true).to_str().unwrap().contains("Max-Age=0"));
+        // Clearing mirrors setting, Secure included behind a proxy that ends TLS.
+        for (tls, https) in [(true, false), (true, true), (false, false), (false, true)] {
+            let set = set_cookie(tls, https, "tok");
+            let set = set.to_str().unwrap();
+            let clear = clear_cookie(tls, https);
+            let clear = clear.to_str().unwrap();
+            assert_eq!(
+                clear,
+                format!("{}; Max-Age=0", set.replacen("=tok", "=", 1)),
+                "tls {tls}, https page {https}"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]

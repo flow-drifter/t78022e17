@@ -231,7 +231,7 @@ export function mockApi(routes: Route[] = []) {
     if (req.method === "GET" && path === "/metrics") return respond(200, { step_s: 300, series: [] });
     // The shell's startup read (features/session): a signed-in browser (web/session.rs `SessionView`).
     if (req.method === "GET" && path === "/session") {
-      return respond(200, { user: "admin", provider: "local", created_at: "2026-11-24T01:00:00.000000Z", expires_at: "2026-11-24T13:00:00.000000Z", idle_timeout_s: 3600 });
+      return respond(200, { user: "admin", provider: "local", created_at: "2026-11-24T01:00:00.000000Z", expires_at: "2026-11-24T13:00:00.000000Z", idle_timeout_s: 3600, id: "c2Vzc2lvbi1BLWlkLTAwMQ" });
     }
     return respond(404, NO_ENDPOINT);
   });

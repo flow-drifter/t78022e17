@@ -5,10 +5,10 @@ import * as React from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ApiError, errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
-import { qk, useSession } from "@/api/queries";
-import { session as sessionState } from "@/api/session";
+import { qk, useSession, useSessionDetails } from "@/api/queries";
+import { OutcomeUnknown, session as sessionState, withDeadline } from "@/api/session";
 import { Field } from "@/components/patterns/field";
-import { OutcomeNote, useOutcome } from "@/components/patterns/outcome";
+import { OutcomeNote, useOutcome, type Outcome } from "@/components/patterns/outcome";
 import { Facts, Panel } from "@/components/patterns/page";
 import { ErrorState } from "@/components/patterns/states";
 import { Button } from "@/components/ui/button";
@@ -19,8 +19,27 @@ import { formatSeconds, formatTime } from "@/lib/format";
 const MIN_LENGTH = 12;
 const MAX_BYTES = 1024;
 
+/** How long a password change waits for core's whole answer before its outcome counts as unknown (policy). */
+export const passwordChange = { timeoutMs: 30_000 };
+
+const PASSWORD_UNKNOWN =
+  "The password may or may not have changed. This browser's sign-in is being checked. If it ended, sign in with the password that works.";
+
+async function postPasswordChange(current: string, next: string, signal: AbortSignal): Promise<void> {
+  const sent = client.POST("/api/ui/v1/account/password", { body: { current, new: next }, signal });
+  try {
+    await unwrap(sent);
+  } catch (error) {
+    if (error instanceof ApiError && (error.status === 0 || error.status === 504)) throw new OutcomeUnknown(PASSWORD_UNKNOWN);
+    throw error;
+  }
+  // A proxy can return a successful HTTP page without confirming the change. Core confirms with 204.
+  if ((await sent).response.status !== 204) throw new OutcomeUnknown(PASSWORD_UNKNOWN);
+}
+
 /** Core's refusal of a password change in words (POST account/password). */
 export function passwordRefusal(e: unknown): string {
+  if (e instanceof OutcomeUnknown) return e.message;
   if (!(e instanceof ApiError)) return errorMessage(e);
   const wait = e.retryAfter ? ` Try again in ${formatSeconds(e.retryAfter)}.` : " Try again shortly.";
   switch (e.status) {
@@ -29,7 +48,7 @@ export function passwordRefusal(e: unknown): string {
     case 403:
       return "The current password is wrong. Nothing was changed. Wrong attempts count toward the limit on failed sign-ins.";
     case 409:
-      return "The password was changed somewhere else at the same moment. Yours was not applied, and that change ended every sign-in, this one too: sign in with the password that was set there.";
+      return "The password was changed somewhere else at the same moment. Yours was not applied.";
     case 413:
       return "The request was too large for core. Nothing was changed. A password can be at most 1,024 bytes.";
     case 422:
@@ -37,33 +56,48 @@ export function passwordRefusal(e: unknown): string {
     case 429:
       return `Too many failed sign-ins or password checks from this address. Nothing was changed.${wait}`;
     case 503:
-      return `Core is checking too many passwords at once. Nothing was changed.${wait}`;
+      if (e.code === "busy") return `Core is checking too many passwords at once. Nothing was changed.${wait}`;
+      return e.retryAfter === null ? e.message : `${e.message} · Retry after ${formatSeconds(e.retryAfter)}`;
     default:
       return errorMessage(e);
   }
 }
 
+function passwordOutcome(outcome: Outcome | null): Outcome | null {
+  if (outcome?.state === "running") return null;
+  if (outcome?.state !== "failed") return outcome;
+  return {
+    ...outcome,
+    text: outcome.error instanceof OutcomeUnknown ? "Password change unconfirmed" : outcome.text,
+    error: new Error(passwordRefusal(outcome.error), { cause: outcome.error }),
+  };
+}
+
 function SessionFacts() {
-  const s = useSession();
+  const { query: s, view } = useSessionDetails();
+  let details;
+  if (view) {
+    details = (
+      <Facts
+        items={[
+          ["Account", view.user],
+          ["Signed in", formatTime(view.created_at)],
+          ["Ends at the latest", formatTime(view.expires_at)],
+          ["Ends after inactivity of", formatSeconds(view.idle_timeout_s)],
+        ]}
+      />
+    );
+  } else if (s.isError) {
+    details = <ErrorState error={s.error} onRetry={() => void s.refetch()} />;
+  } else {
+    details = <Skeleton className="h-16 w-full" />;
+  }
   return (
     <Panel
       title="This browser's sign-in"
       description="It ends after its inactivity time without a request from any open tab, at its latest end however active, at sign-out, when the password changes and when picket-core restarts. The times are set under Access."
     >
-      {s.data ? (
-        <Facts
-          items={[
-            ["Account", s.data.user],
-            ["Signed in", formatTime(s.data.created_at)],
-            ["Ends at the latest", formatTime(s.data.expires_at)],
-            ["Ends after inactivity of", formatSeconds(s.data.idle_timeout_s)],
-          ]}
-        />
-      ) : s.isPending ? (
-        <Skeleton className="h-16 w-full" />
-      ) : (
-        <ErrorState error={s.error} onRetry={() => void s.refetch()} />
-      )}
+      {details}
     </Panel>
   );
 }
@@ -89,26 +123,32 @@ export function PasswordTab() {
     e.preventDefault();
     setTried(true);
     if (problems.current || problems.next || problems.repeat) return;
-    let refusal: unknown = null;
     await run(
       { doing: "Changing the password…", done: "Password changed. Every other browser was signed out; this one has a new sign-in.", failed: "The password was not changed" },
       async () => {
-        try {
-          await unwrap(client.POST("/api/ui/v1/account/password", { body: { current, new: next } }));
-        } catch (err) {
-          refusal = err;
-          throw new Error(passwordRefusal(err), { cause: err });
-        }
+        // Core ends every session, this browser's too, and answers with this browser's new one.
+        // Until that answer lands, a check of the ended one (the event socket's, a read in
+        // flight) waits for it, so the page stays signed in; a sign-out asked meanwhile is sent
+        // after it (api/session.ts).
+        await sessionState.changeCookie(() => {
+          const abort = new AbortController();
+          return withDeadline(
+            postPasswordChange(current, next, abort.signal),
+            passwordChange.timeoutMs,
+            () => new OutcomeUnknown(PASSWORD_UNKNOWN),
+            () => abort.abort(),
+          );
+        });
         setCurrent("");
         setNext("");
         setRepeat("");
         setTried(false);
       },
     );
-    // The new session's times; and after a change made elsewhere (409) every session has ended:
-    // asking for the session again is answered 401, which opens the sign-in (api/session.ts).
-    if (refusal instanceof ApiError && refusal.status === 409) sessionState.set("expired");
-    void qc.invalidateQueries({ queryKey: qk.session });
+    // A conflicting change may have given this browser a replacement session. Read the current
+    // cookie: a read still out (the startup one, say) was sent with the cookie before, so it is
+    // cancelled rather than reused (invalidating alone would wait for it when nothing is cached yet).
+    void qc.cancelQueries({ queryKey: qk.session, exact: true }).then(() => qc.refetchQueries({ queryKey: qk.session, exact: true }));
   };
   return (
     <div className="space-y-4">
@@ -137,7 +177,7 @@ export function PasswordTab() {
             <Button type="submit" disabled={busy}>
               {busy ? "Changing the password…" : "Change password"}
             </Button>
-            <OutcomeNote outcome={outcome?.state === "running" ? null : outcome} onDismiss={clear} />
+            <OutcomeNote outcome={passwordOutcome(outcome)} onDismiss={clear} />
           </form>
         )}
       </Panel>

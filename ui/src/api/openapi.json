@@ -20,7 +20,7 @@
             }
           }
         },
-        "description": "No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart); the response clears the cookie. Sign in again (`POST session`)."
+        "description": "No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`)."
       }
     },
     "schemas": {
@@ -16475,6 +16475,10 @@
             "description": "When it ends however active it is: `created_at` plus `web.session_lifetime` as set now.",
             "type": "string"
           },
+          "id": {
+            "description": "This session's identifier: not a credential (derived one way from the session's key, it\nsigns in as nothing and reveals nothing of the token), so a page can name the session a\nsign-out is for (`DELETE session?session=`). Two sessions don't share one.",
+            "type": "string"
+          },
           "idle_timeout_s": {
             "description": "`web.session_idle` in seconds: the session ends this long after its last request.",
             "format": "uint64",
@@ -16495,7 +16499,8 @@
           "provider",
           "created_at",
           "expires_at",
-          "idle_timeout_s"
+          "idle_timeout_s",
+          "id"
         ],
         "type": "object"
       },
@@ -19875,7 +19880,7 @@
     }
   },
   "info": {
-    "description": "The UI API of picket-core (api.md §7). Every operation but signing in and out needs a session: `POST session` checks the administrator's password and sets the session cookie, which the browser then sends. Mutating requests need `X-Picket-UI: 1` and, when the browser sends an Origin, the page's own. Bodies are JSON (`application/json`), except a feed's file, sent as it is (`text/plain` or `application/octet-stream`); another media type is 415.",
+    "description": "The UI API of picket-core (api.md §7). Every operation but signing in and out needs a session: `POST session` checks the administrator's password and sets the session cookie, which the browser then sends. Mutating requests need `X-Picket-UI: 1` and, when the browser sends an Origin, the page's own. Bodies are JSON (`application/json`), except a feed's file, sent as it is (`text/plain` or `application/octet-stream`); another media type is 415. Every response carries `Cache-Control: no-store`: what the API answers belongs to a session, and no cache between the browser and core may keep it.",
     "title": "Picket core UI API",
     "version": "0.1.0"
   },
@@ -30686,6 +30691,15 @@
         "operationId": "signOut",
         "parameters": [
           {
+            "description": "The session this sign-out is for (`SessionView::id`), when it retries one that wasn't\nconfirmed: core then ends only that session. When the request presents any other current\nsession (another tab signed in since, replacing the browser's cookie, or beside it), nothing\nis ended and no cookie is set: `409 session_mismatch`. Left out: every session the request\npresents.",
+            "in": "query",
+            "name": "session",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "$ref": "#/components/parameters/UiMutationHeader"
           }
         ],
@@ -30703,6 +30717,26 @@
             },
             "description": "`bad_request`: the request carried more than 32 matching session cookies; sessions within the first 32 were ended, but complete sign-out could not be confirmed."
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`session_mismatch`: the request presents a current session other than the one `session` names (another tab signed in since, replacing or beside it); nothing was signed out and no cookie was set."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`unavailable`: with `session`, a session policy update kept core from telling whether another presented session is current. Nothing was signed out; includes `Retry-After`."
+          },
           "default": {
             "content": {
               "application/json": {
@@ -30719,13 +30753,24 @@
             "ui": []
           }
         ],
-        "summary": "Sign out (needs no session): ends the session the request presents, if any, and clears its cookie",
+        "summary": "Sign out (needs no session): ends every session the request presents, if any, and clears its cookie. Only this 204 confirms the sign-out. With session, nothing is ended unless every current session presented is the one it names",
         "tags": [
           "session"
         ]
       },
       "get": {
         "operationId": "getSession",
+        "parameters": [
+          {
+            "description": "`false`: this read doesn't count as a use of the session, so its idle time isn't renewed\n(the UI's check of its session while its event socket can't connect, which an idle page\nwould otherwise repeat for as long as it stays open). Left out or `true`: a request like\nany other.",
+            "in": "query",
+            "name": "activity",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -30751,7 +30796,7 @@
             "description": "Error"
           }
         },
-        "summary": "The session this request used: who, since when, and when it ends at the latest (401 when signed out)",
+        "summary": "The session this request used: who, since when, and when it ends at the latest (401 when signed out). With activity=false the read doesn't renew the session's idle time",
         "tags": [
           "session"
         ]

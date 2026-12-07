@@ -18,22 +18,37 @@ const LIFETIME_S = 12 * 3_600;
 /** When the demo's session began; null while signed out. */
 const began = new WeakMap<DemoState, number | null>();
 
-const view = (since: number) => ({
+/**
+ * The demo session's view. Its `id` (core's non-secret session identifier) follows the session: the
+ * same for as long as it lasts, another for the next one (a sign-in, or a renewal at the lifetime).
+ */
+/** Counts the demo's sessions: each new one (a sign-in, a renewal) gets the next number for its id, even within one millisecond. */
+let sessions = 0;
+const ids = new WeakMap<DemoState, string>();
+
+/** A new session for `s` from now on: its id is stored, and stays until the next one. */
+function newSession(s: DemoState, since: number) {
+  began.set(s, since);
+  ids.set(s, `demo-session-${(++sessions).toString(36)}-${since.toString(36)}`);
+}
+
+const view = (s: DemoState, since: number) => ({
   user: "admin",
   provider: "local",
   created_at: iso(since),
   expires_at: iso(since + LIFETIME_S * 1000),
   idle_timeout_s: IDLE_S,
+  id: ids.get(s) ?? "",
 });
 
 /** The demo's API behind its session: `inner` answers every request a signed-in browser makes. */
 export function withSession(inner: Inner): Inner {
   return (s, method, rawPath, q, body, now) => {
-    if (!began.has(s)) began.set(s, s.startedAt);
+    if (!began.has(s)) newSession(s, s.startedAt);
     const session = (rawPath.replace(/\/$/, "") || "/") === "/session";
     if (session && method === "POST") {
-      began.set(s, now);
-      return { status: 200, body: view(now) };
+      newSession(s, now);
+      return { status: 200, body: view(s, now) };
     }
     if (session && method === "DELETE") {
       began.set(s, null);
@@ -44,9 +59,9 @@ export function withSession(inner: Inner): Inner {
     // A session of the demo doesn't end by itself: one that reached its lifetime begins again.
     if (now >= since + LIFETIME_S * 1000) {
       since = now;
-      began.set(s, since);
+      newSession(s, since);
     }
-    if (session && method === "GET") return { status: 200, body: view(since) };
+    if (session && method === "GET") return { status: 200, body: view(s, since) };
     return inner(s, method, rawPath, q, body, now);
   };
 }

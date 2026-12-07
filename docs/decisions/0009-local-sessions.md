@@ -66,11 +66,20 @@ there. The page never holding the token keeps it out of reach of script running 
   sets the cookie: `__Host-picket-session` (`Secure; Path=/; HttpOnly; SameSite=Strict`) over
   TLS, or `picket-session` (the same without `Secure`) with `web.tls = off`. Core reads only the
   name that matches the connection's scheme, so a cookie set over plain HTTP is never used over
-  TLS. `GET session` shows the current session. `DELETE session` ends it and clears the cookie.
+  TLS. `GET session` shows the current session. `DELETE session` ends every session the request presents and clears the cookie. Each session has an `id` (in `GET session` and
+  the sign-in's answer): 128 bits derived one way from its key, no credential. A sign-out retried
+  by the UI names it (`DELETE session?session=<id>`): core then ends only that session, and when
+  the request presents any other current one (another tab signed in since, replacing the shared
+  cookie or beside it: the cookie can't be cleared for one of them alone) it ends nothing and sets
+  no cookie (`409 session_mismatch`; `503` with `Retry-After` while a session policy update keeps
+  core from telling whether one is current). A request that presents no
+  current session gets `204` and the stale cookie cleared.
 - Behind a proxy that ends TLS, core runs with `web.tls = off` and the browser's page is
   `https://`. The `Origin` rule accepts that page, and the cookie keeps the plain name (the one
   core reads on its plain connection) but gets `Secure` whenever the sign-in's or password
-  change's `Origin` is `https://`, so the browser never sends it over plain HTTP.
+  change's `Origin` is `https://`, so the browser never sends it over plain HTTP. Signing out
+  expires it with the same name, path and attributes, `Secure` included when the sign-out's
+  `Origin` is `https://`.
 - The sign-in body is read before there is a session, so it is bounded at 8 KiB instead of the
   API's 1 MiB: stalled sign-ins can't hold much memory until their 30-second body deadline. The
   password change's body is bounded at 16 KiB. Both fit passwords at their 1024-byte limit even
@@ -87,7 +96,10 @@ there. The page never holding the token keeps it out of reach of script running 
   least the idle time, at most 30 d) are read at each check, so a change applies at once. Idle
   time counts from the last API request of any open tab. The lifetime is a hard bound. There is
   no separate user-inactivity timer: an open tab that keeps reading keeps its session until the
-  lifetime ends. The UI WebSocket doesn't count as activity, its upgrade included. Ages are read
+  lifetime ends. The UI WebSocket doesn't count as activity, its upgrade included. Nor does
+  `GET session?activity=false`, which the UI sends to check its session while its socket can't
+  connect, so an idle page retrying its socket doesn't keep the session alive. A plain
+  `GET session` counts like any other request. Ages are read
   on core's clock (`Clock::instant`), so tests drive them with a manual time.
 - Shortening the lifetime below the current session's age signs that browser out at its next
   request. The Settings page warns about this before the save (`LifetimeWarning`, from
@@ -98,8 +110,14 @@ there. The page never holding the token keeps it out of reach of script running 
   ends every session. The offline `picket-core passwd` takes the data directory lock, so it runs
   only while core is stopped, and its password applies when core starts.
 - A request without a cookie gets `401 unauthenticated`. A cookie that names no current session
-  gets `401 session_expired`, and the response clears the cookie. Neither sends
-  `WWW-Authenticate`, so the browser shows no password prompt of its own.
+  gets `401 session_expired`. Neither sets a cookie: a request the browser sent before a
+  password change or a sign-in replaced its cookie can be answered after that replacement
+  arrives, and clearing the cookie then would end the new session. An ended cookie names
+  nothing, and the next sign-in replaces it. Only `DELETE session` clears the cookie. Neither
+  answer sends `WWW-Authenticate`, so the browser shows no password prompt of its own.
+- Every `/api/ui/v1` response carries `Cache-Control: no-store`, whatever answered it (a handler,
+  the guard's refusals, a `401`): its content belongs to a session, and whether a shared cache
+  sits in front of core depends on the deployment.
 - The UI assets are public. They hold no data, and the page shows its sign-in form when the API
   answers `401`. Health, lists, the LAN CA downloads and the browser extension downloads keep
   their existing access rules.

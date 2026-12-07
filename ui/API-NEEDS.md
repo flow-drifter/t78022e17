@@ -1110,19 +1110,98 @@ end.
 
 - Any `401` whose JSON body has `error.code` `unauthenticated` or `session_expired` opens the
   sign-in over the page; once a page saw `session_expired`, a later `unauthenticated` keeps the
-  "Your session ended" wording (core clears the cookie with its first `401`). Any other `401` (a
-  wrong password at `POST /session`: `invalid_credentials`) does not.
+  "Your session ended" wording. Any other `401` (a wrong password at `POST /session`:
+  `invalid_credentials`) does not. Core's `401`s set no cookie (#131): a late `session_expired`
+  for a request sent before a sign-in or password change must not clear the cookie that
+  replaced it. The page likewise ignores a `401` for a cookie it has since replaced, and holds
+  one that arrives while such a renewal is in flight until the renewal's outcome is known
+  (`api/session.ts`).
 - The shell reads `GET /session` once at startup: a `401` asks for the password at once, a `200`
   offers sign-out.
 - Sign-in sends `POST /api/ui/v1/session` with `{"user": "admin", "password": "…"}`; a `401`
   there is shown as "That password was not accepted.", a `429`/`503` with core's message and
   `Retry-After`. After success every query is read again.
-- Sign-out sends `DELETE /api/ui/v1/session`, drops the query cache and shows the sign-in.
+- Sign-out sends `DELETE /api/ui/v1/session`; only core's `204` confirms it, and then the page
+  drops the query cache and shows the sign-in. When the request fails, its answer is lost or it is
+  anything else (a `200` page from a proxy), the page stays as it is and says the sign-out wasn't
+  confirmed (this browser may still hold the session), with *Try again* (#131). A `401` answering
+  the DELETE is the sign-out's own failure, not news about the page's session (other answers keep
+  telling that). The warning belongs to the session it was sent for: once the session ended, the
+  cookie changed here (a sign-in, a password change), or core tells of another session (another
+  tab replaced the shared cookie: another account, provider or `created_at` in a `GET /session`
+  answer, the socket's checks included), it is no longer shown. *Try again* is bound to that
+  session: clicked after it (a closing popover) or queued behind a change that replaced it,
+  nothing is sent. A fresh *Sign out* goes with whatever cookie the browser holds when its turn
+  comes. An unanswered check (offline) is no evidence of another session. The page orders what it
+  learns by when each request was sent. A replacement core shows counts from the request that
+  showed it on, so a warning about a sign-out sent after that request stands. An answer to a
+  request sent before the latest view of the session is older news. A `401` is decisive only when
+  sent with the cookie held now, after the latest view, with no sign-in, password change or
+  sign-out out. Any other `401` is checked once more with core (`GET /session?activity=false`,
+  once those are settled), and that answer decides. A check's view of the current cookie also
+  becomes the page's session view (later reads still out land after it), so a startup read that
+  got no answer doesn't keep the sign-out hidden. Checks in close succession wait for each other
+  (250 ms, doubling to 8 s, reset after a quiet spell), so asks coalesce and none is lost. Asks
+  that come while a check waits to be sent are covered by it, and a `401` after it is sent gets
+  another round. A check belongs to the shell that started it. Once that shell unmounts, the check
+  ends at once, whether it is waiting for its turn, a cookie change or core, and its answer
+  changes nothing and tells nothing. A page a `401` signed out is signed in again only by a
+  successful read of the session sent after that `401` arrived, or by a sign-in here. A `401`
+  names no session, so a read sent before it arrived proves nothing, whichever session it shows.
+  Such a read instead arranges one check of the session (`activity=false`, paced like the others),
+  sent after the `401` arrived, and that check decides. A failed or unreadable answer (an HTML
+  page, say) changes nothing, and nothing polls. A sign-out made here keeps the page signed out.
+  The cut-off is the arrival of the latest decisive `401`, whatever order the requests were sent
+  in. When the event socket connects and no read of the session has answered yet (core was out of
+  reach at startup), the page checks the session then. If that read is still out, the page waits
+  for it, and runs one check only if it settles without an answer. When the page is signed in
+  again, the view that signed it in stays its session view even if the re-read that follows gets
+  no answer. A session view that can't be read (a page, or one missing any of its fields) leaves
+  what the page knows of the session as it is. A sign-in whose answer isn't a readable session
+  view keeps the page signed out and says so; signing in again works. Settings shows the session's
+  times only for the cookie held now: after a password change whose re-read fails, the old times
+  give way to a retry. A password change also cancels a read of the session still out (sent with
+  the cookie before) and reads it again for the new cookie. When shell lifetimes overlap in one
+  page (a remount, StrictMode), the newest mounted shell does the checks, and an older one still
+  mounted takes over when it unmounts. The page's check of its session waits at most 10 s for
+  core's whole answer; past that it counts as no answer, so a broken socket still reconnects. A
+  lock's check that couldn't decide (a sign-in was out when it was answered, or its shell
+  unmounted first) goes again once it can, while the page is still signed out. A sign-out waits at
+  most 15 s for core's whole answer; past that it is unconfirmed, the page and its session stay as
+  they were, the changes queued after it go, and a late answer is ignored. Try again names the
+  session the failed sign-out was for (`DELETE /session?session=<id>`, the `id` of `GET
+  /session`), and is offered only when the page knew it: core ends only that session, and answers
+  `409 session_mismatch` without ending anything when the browser presents any other session too.
+  The page then says it wasn't signed out and checks its session. A `503` says when to try again
+  (`Retry-After`). A `400` (more session cookies than core reads: it ended the sessions of those it
+  read, not any beyond) also leaves a warning with what to do (clear the site's cookies; change the
+  password or restart core to end the rest) that outlasts the session: in the shell, in the
+  sign-in dialog, and after signing in again, until dismissed.
+- Sign-in, password change and sign-out change the session cookie. A tab sends them one at a time,
+  in the order asked. The tab applies the outcome to the page before sending the next request
+  (`api/session.ts` `changeCookie`). A password change waits up to 30 s for core's whole answer. A
+  timeout, a lost response, a gateway timeout (504), or a successful HTTP response other than
+  core's 204 leaves the outcome unknown. The tab discards its previous session view, checks the
+  current session, releases the queue, and ignores a late response. Core can still commit the
+  password change after the tab times out. That commit ends every session, including one created
+  by a sign-in between the timeout and the commit. Until the page receives its first session view
+  after a local cookie change, it cannot identify the session a sign-out used. It retires that
+  sign-out's Try again button. Sign out sends a new request. A sign-in waits up to 30 s for core's
+  whole answer. Past that, or when its answer is lost or can't be read, its outcome is unknown:
+  the dialog stays and says so, the queue goes on, and while a 401 still holds the page out one
+  check of the session follows. That check finds a session core made only if the browser received
+  its cookie (the headers arrived, the body didn't); if the cookie never arrived, the dialog stays
+  and signing in again works.
 - While signed out the page stays mounted (drafts kept) but hidden and inert, and cached
   answers no open page shows are dropped.
-- The event socket closes with 4401 when its session ends. The shell then asks `GET /session`:
-  a `401` asks for the password; a `200` (the browser that changed the password holds the new
-  session) reconnects.
+- The event socket closes with 4401 when its session ends. The shell then asks `GET /session`
+  (after any sign-in or password change made here has answered): a `401` asks for the
+  password; a `200` (the browser that changed the password holds the new session) reconnects.
+  A browser shows a refused upgrade only as an abnormal close (`1006`) of a socket that never
+  opened, so such closes are checked the same way; with no answer (offline) the socket keeps
+  reconnecting with its backoff (#131). These checks send `activity=false`, so they don't renew
+  the session's idle time: an idle page retrying its socket doesn't keep its session alive.
+- Every `/api/ui/v1` answer carries `Cache-Control: no-store` (#131).
 - `403` is shown where the action was taken as "This sign-in is not allowed to do that."
 - The password change (`POST /account/password`) is on the Settings page's Password tab.
 

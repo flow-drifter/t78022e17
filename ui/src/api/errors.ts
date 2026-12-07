@@ -1,6 +1,6 @@
 import type { components } from "./schema";
 import { isNotBuiltEndpoint, isNotBuiltSeries, unknownSeriesOf } from "./availability";
-import { noteUnauthenticated } from "./session";
+import { noteUnauthenticated, type SessionMark } from "./session";
 
 export type Issue = components["schemas"]["Issue"];
 
@@ -112,8 +112,14 @@ export function apiPath(url: string | undefined): string | undefined {
   }
 }
 
-/** Maps a failed response (status and parsed body, if any) to an ApiError. */
-export function toApiError(response: Response, body: unknown, path: string | undefined = apiPath(response.url)): ApiError {
+/**
+ * Maps a failed response (status and parsed body, if any) to an ApiError. `mark` is the session
+ * cookie the request was sent with (api/session.ts `session.mark`), so a 401 about a cookie the
+ * browser has since replaced doesn't sign the page out; `null` for a request whose 401 is its
+ * caller's to handle and says nothing about the page's session (a sign-out's: api/http.ts
+ * `notesSession`).
+ */
+export function toApiError(response: Response, body: unknown, path: string | undefined = apiPath(response.url), mark?: SessionMark | null): ApiError {
   const status = response.status;
   const retry = parseRetryAfter(response);
   const err = (body as { error?: { code?: unknown; message?: unknown; issues?: unknown; details?: unknown } } | null)?.error;
@@ -124,7 +130,7 @@ export function toApiError(response: Response, body: unknown, path: string | und
     const issues = Array.isArray(err.issues) ? (err.issues as Issue[]) : [];
     const details = err.details && typeof err.details === "object" && !Array.isArray(err.details) ? (err.details as Record<string, unknown>) : null;
     // A missing or ended session: the shell asks for the password over the page (api/session.ts).
-    if (status === 401) noteUnauthenticated(code);
+    if (status === 401 && mark !== null) noteUnauthenticated(code, mark);
     return new ApiError(status, code, message, issues, retry, path, details);
   }
   return new ApiError(status, `http_${status}`, STATUS_TEXT[status] ?? `HTTP ${status}`, [], retry, path);
