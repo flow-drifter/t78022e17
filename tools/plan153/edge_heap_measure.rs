@@ -1212,6 +1212,13 @@ fn run_in_isolated_single_test_process(test_name: &str, timeout: Duration) -> bo
         stdout.contains("running 1 test") && stdout.contains("test result: ok. 1 passed; 0 failed"),
         "isolated exact heap control test {test_name} did not execute exactly 1 passing test\n--- child stdout ---\n{stdout}\n--- child stderr ---\n{stderr}"
     );
+    // Relay campaign summary records (without duplicating child libtest headers) so non-exact
+    // `--nocapture` invocations still print `HEAP_VERIFY_SUMMARY` / `REVERT_VERIFY_SUMMARY`.
+    for line in stdout.lines() {
+        if line.starts_with("HEAP_VERIFY_SUMMARY ") || line.starts_with("REVERT_VERIFY_SUMMARY ") {
+            println!("{line}");
+        }
+    }
     true
 }
 
