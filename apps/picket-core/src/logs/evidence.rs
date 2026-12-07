@@ -88,15 +88,19 @@ pub struct EvidenceRule {
     pub ips: Vec<String>,
 }
 
-/// True when log-text `name` is `domain` or under it.
+/// True when log-text `name` is `domain` or under it. The root as a domain (`.`, issue #138: a
+/// `dnssec_bogus` alert for the root zone) is the root's own name only (log text `""`, or `.`),
+/// never every name under it; an empty domain matches nothing.
 pub fn under(name: &str, domain: &str) -> bool {
     let n = name.trim_end_matches('.');
     let d = domain.trim_end_matches('.');
-    !d.is_empty()
-        && (n.eq_ignore_ascii_case(d)
-            || (n.len() > d.len()
-                && n.as_bytes()[n.len() - d.len() - 1] == b'.'
-                && n[n.len() - d.len()..].eq_ignore_ascii_case(d)))
+    if d.is_empty() {
+        return domain == "." && n.is_empty();
+    }
+    n.eq_ignore_ascii_case(d)
+        || (n.len() > d.len()
+            && n.as_bytes()[n.len() - d.len() - 1] == b'.'
+            && n[n.len() - d.len()..].eq_ignore_ascii_case(d))
 }
 
 /// A record's device for grouping: its `device`, else its client address (core.md §9).
@@ -110,9 +114,13 @@ fn ip_text(ip: &std::net::IpAddr) -> String {
 }
 
 impl EvidenceRule {
-    /// The rule's lookup domain (`alert_evidence_rules.domain`): lowercase, without a final dot.
+    /// The rule's lookup domain (`alert_evidence_rules.domain`): lowercase, without a final dot;
+    /// the root's is `.` ([`under`]).
     pub fn lookup_domain(&self) -> String {
-        self.domain.trim_end_matches('.').to_ascii_lowercase()
+        match self.domain.trim_end_matches('.') {
+            "" if self.domain == "." => ".".into(),
+            d => d.to_ascii_lowercase(),
+        }
     }
 
     /// True when the rule looks into records' answers (names or addresses).
@@ -772,11 +780,17 @@ pub async fn backfill_step(state: &AppState, alert_id: i64) -> anyhow::Result<St
                     Ok((recs.into_iter().filter(|r| r2.matches(r)).collect(), to))
                 } else {
                     // The name filter first, then the page: every matching record is read.
-                    let d = r2.lookup_domain();
-                    let like = format!(
-                        "%.{}",
-                        d.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
-                    );
+                    // The root's records are its own name in either spelling, nothing under it.
+                    let (d, like) = match r2.lookup_domain().as_str() {
+                        "." => (String::new(), ".".to_string()),
+                        d => (
+                            d.to_string(),
+                            format!(
+                                "%.{}",
+                                d.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+                            ),
+                        ),
+                    };
                     let recs = super::record::load(
                         &p,
                         "WHERE e.rowid > ?1 AND e.rowid <= ?2 AND (e.qname = ?3 OR e.qname LIKE ?4 ESCAPE '\\')
@@ -994,9 +1008,13 @@ fn hook_deletes(state: &AppState) {
         .on_evidence_deleted(Arc::new(move || an.capture.forget_count()));
 }
 
-/// The suffixes of log-text `name` at label boundaries, the name first (lowercase).
+/// The suffixes of log-text `name` at label boundaries, the name first (lowercase); the root's
+/// is its lookup domain `.` ([`EvidenceRule::lookup_domain`]).
 fn suffixes(name: &str) -> Vec<String> {
     let name = name.trim_end_matches('.').to_ascii_lowercase();
+    if name.is_empty() {
+        return vec![".".into()];
+    }
     let mut out = Vec::new();
     let mut s = name.as_str();
     loop {
@@ -1241,6 +1259,11 @@ mod tests {
         assert!(!under("badexample.com", "example.com"));
         assert!(!under("example.com.evil", "example.com"));
         assert!(!under("x", ""));
+        // The root as a domain is the root's own name, in either spelling, and nothing else.
+        assert!(under("", "."));
+        assert!(under(".", "."));
+        assert!(!under("example.com", "."));
+        assert!(!under("", ""));
     }
 
     #[test]
@@ -1291,6 +1314,15 @@ mod tests {
             suffixes("A.b.Example."),
             vec!["a.b.example", "b.example", "example"]
         );
+        // The root's records are found under the root's lookup domain, and only they.
+        assert_eq!(suffixes(""), vec!["."]);
+        assert_eq!(suffixes("."), vec!["."]);
+        let root = EvidenceRule {
+            domain: ".".into(),
+            ..Default::default()
+        };
+        assert_eq!(root.lookup_domain(), ".");
+        assert!(!root.matches(&r), "a name under the root isn't the root");
     }
 
     #[test]

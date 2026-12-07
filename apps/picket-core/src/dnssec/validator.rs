@@ -772,8 +772,38 @@ struct Part {
     target: bool,
 }
 
-/// The parts the adapter answers ([`Adapter`]), set once the response's shape is known.
-type Derived = Arc<Mutex<Vec<Part>>>;
+/// The parts the adapter answers ([`Adapter`]), set once the response's shape is known, and the
+/// part whose lookup is running.
+type Derived = Arc<Mutex<Parts>>;
+
+/// An aliased chain's parts and the one being judged (issue #138). A part answers only its own
+/// lookup's first request: hickory's chain lookups during it (a DNSKEY or DS RRset at the same
+/// name as a part, say) go to the chain, as of now, like every other chain request.
+#[derive(Default)]
+struct Parts {
+    parts: Vec<Part>,
+    active: Option<Query>,
+}
+
+impl Parts {
+    /// Starts the lookup of `question`: the next request for it is answered by its part.
+    fn start(&mut self, question: &Query) {
+        self.active = Some(question.clone());
+    }
+
+    /// The part answering request `q` (its wire, and whether it is the chain's end): only the
+    /// running lookup's own first request.
+    fn take_for(&mut self, q: &Query) -> Option<(Vec<u8>, bool)> {
+        if !self.active.as_ref().is_some_and(|a| same_question(a, q)) {
+            return None;
+        }
+        self.active = None;
+        self.parts
+            .iter()
+            .find(|p| same_question(&p.question, q))
+            .map(|p| (p.wire.clone(), p.target))
+    }
+}
 
 /// What a response is checked as of ([`Adapter::respond`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -926,11 +956,7 @@ impl Adapter {
         {
             return self.respond(&q, l.1.clone(), true, Of::Logged);
         }
-        let part = self.derived.lock().ok().and_then(|d| {
-            d.iter()
-                .find(|p| same_question(&p.question, &q))
-                .map(|p| (p.wire.clone(), p.target))
-        });
+        let part = self.derived.lock().ok().and_then(|mut d| d.take_for(&q));
         if let Some((wire, target)) = part {
             let of = if self.logged.is_some() {
                 Of::Logged
@@ -1328,15 +1354,30 @@ fn authority_for(m: &Message, name: &Name, soa: bool) -> Vec<Record> {
     let Some(zone) = zone_for(m, name) else {
         return Vec::new();
     };
-    let signer = |owner: &Name, covered: RecordType| {
-        m.authorities.iter().find_map(|r| match &r.data {
-            RData::DNSSEC(DNSSECRData::RRSIG(g))
-                if g.input().type_covered == covered && r.name.to_lowercase() == owner.to_lowercase() =>
-            {
-                Some(g.input().signer_name.to_lowercase())
+    // The zone that signed a record: the signer of the RRSIGs over its owner and type. Two zones
+    // sign an NSEC at a delegation point (the parent's, without SOA, and the child's apex NSEC,
+    // with SOA): each NSEC goes with its own zone, whatever the order of the section.
+    let signer = |r: &Record, covered: RecordType| {
+        let owner = r.name.to_lowercase();
+        let signers: Vec<Name> = m
+            .authorities
+            .iter()
+            .filter_map(|s| match &s.data {
+                RData::DNSSEC(DNSSECRData::RRSIG(g))
+                    if g.input().type_covered == covered && s.name.to_lowercase() == owner =>
+                {
+                    Some(g.input().signer_name.to_lowercase())
+                }
+                _ => None,
+            })
+            .collect();
+        match (&r.data, signers.iter().any(|s| *s != signers[0])) {
+            (RData::DNSSEC(DNSSECRData::NSEC(n)), true) => {
+                let apex = n.type_set().contains(RecordType::SOA);
+                signers.into_iter().find(|s| (*s == owner) == apex)
             }
-            _ => None,
-        })
+            _ => signers.into_iter().next(),
+        }
     };
     m.authorities
         .iter()
@@ -1351,7 +1392,7 @@ fn authority_for(m: &Message, name: &Name, soa: bool) -> Vec<Record> {
             if covered == RecordType::SOA && !soa {
                 return false;
             }
-            match signer(&r.name, covered) {
+            match signer(r, covered) {
                 Some(s) => s == zone,
                 None => zone.zone_of(&r.name),
             }
@@ -1452,6 +1493,24 @@ fn strays(m: &Message, covered: &[(Name, RecordType)]) -> Vec<(Name, RecordType)
         }
     }
     out
+}
+
+/// Whether any CNAME or DNAME RRset among `rrsets` names more than one target (RFC 2181 §10.1,
+/// RFC 6672 §2.4: each holds a single record; the same target twice is one).
+fn ambiguous_alias(m: &Message, rrsets: &[(Name, RecordType)]) -> bool {
+    rrsets.iter().any(|(owner, rtype)| match *rtype {
+        RecordType::CNAME => cname_at(m, owner).is_err(),
+        RecordType::DNAME => {
+            let mut targets = m
+                .answers
+                .iter()
+                .filter(|r| r.name.to_lowercase() == *owner)
+                .filter_map(dname_target);
+            let first = targets.next();
+            targets.any(|t| Some(t) != first)
+        }
+        _ => false,
+    })
 }
 
 /// What decided a component's verdict, for the verdict's details: the proof errors hickory
@@ -1823,6 +1882,10 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                 Shape::Unfollowed(why) => (Looked::Unfollowed(why), Vec::new()),
                 Shape::Aliased { hops, end, covered } => {
                     let strays = strays(m, &covered);
+                    // An alias off the chain names one target too, or the answer is never Secure.
+                    if ambiguous_alias(m, &strays) {
+                        return (Looked::Contradicts(whole, AMBIGUOUS), vec![whole_diag]);
+                    }
                     if strays.len() > MAX_ALIAS_HOPS {
                         return (
                             Looked::Unfollowed("more answer RRsets off the alias chain than are judged"),
@@ -1854,12 +1917,15 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                         .map(|p| (p.question.clone(), Message::from_vec(&p.wire).ok()))
                         .collect();
                     if let Ok(mut d) = derived.lock() {
-                        *d = parts;
+                        d.parts = parts;
                     }
                     let mut results = Vec::with_capacity(asked.len());
                     let mut diags = Vec::with_capacity(asked.len());
                     for (q, message) in asked {
                         let from = sigs_seen();
+                        if let Ok(mut d) = derived.lock() {
+                            d.start(&q);
+                        }
                         results.push(handle.lookup(q, opts).first_answer().await);
                         diags.push(Diag {
                             kinds: kinds(),
@@ -2429,6 +2495,100 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    /// Issue #138: a part answers only its own lookup's first request; a chain lookup for the
+    /// same question during it (a stray DNSKEY RRset's name, say) goes to the chain.
+    #[test]
+    fn a_part_answers_only_its_own_lookup() {
+        let q = question(&n("test."), RecordType::DNSKEY);
+        let other = question(&n("a.test."), RecordType::CNAME);
+        let mut p = Parts {
+            parts: vec![Part {
+                question: q.clone(),
+                wire: vec![1],
+                target: false,
+            }],
+            active: None,
+        };
+        assert_eq!(p.take_for(&q), None, "no lookup of it running: a chain request");
+        p.start(&q);
+        assert_eq!(p.take_for(&other), None);
+        assert_eq!(p.take_for(&q), Some((vec![1], false)), "the lookup's own request");
+        assert_eq!(p.take_for(&q), None, "the chain lookup during it");
+    }
+
+    /// Issue #138: an alias off the followed chain that names more than one target makes the
+    /// answer ambiguous; the same target twice doesn't.
+    #[test]
+    fn ambiguous_aliases_off_the_chain_are_found() {
+        let (_, m) = msg(
+            "x.d.test.",
+            RecordType::A,
+            ResponseCode::NoError,
+            vec![
+                cname("s.test.", "b.test."),
+                cname("s.test.", "c.test."),
+                cname("t.test.", "b.test."),
+                cname("t.test.", "b.test."),
+                dname("u.test.", "o.test."),
+                dname("u.test.", "p.test."),
+            ],
+        );
+        assert!(ambiguous_alias(&m, &[(n("s.test."), RecordType::CNAME)]));
+        assert!(!ambiguous_alias(&m, &[(n("t.test."), RecordType::CNAME)]));
+        assert!(ambiguous_alias(&m, &[(n("u.test."), RecordType::DNAME)]));
+        assert!(!ambiguous_alias(&m, &[(n("x.d.test."), RecordType::A)]));
+    }
+
+    /// Issue #138: at a delegation point the parent's NSEC (no SOA) and the child's apex NSEC
+    /// (with SOA) share owner and type; each goes with its own zone in either order.
+    #[test]
+    fn nsec_records_at_a_delegation_stay_with_their_zones() {
+        let parent = r(
+            "c.p.test.",
+            RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(
+                n("p.test."),
+                [RecordType::NS, RecordType::DS],
+            ))),
+        );
+        let child = r(
+            "c.p.test.",
+            RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(
+                n("www.c.p.test."),
+                [RecordType::SOA, RecordType::NS, RecordType::DNSKEY],
+            ))),
+        );
+        let records = vec![
+            parent.clone(),
+            sig("c.p.test.", RecordType::NSEC, "p.test.", 3),
+            soa("c.p.test."),
+            sig("c.p.test.", RecordType::SOA, "c.p.test.", 3),
+            child.clone(),
+            sig("c.p.test.", RecordType::NSEC, "c.p.test.", 3),
+        ];
+        for reversed in [false, true] {
+            let (_, mut m) = msg("a.d.p.test.", RecordType::A, ResponseCode::NXDomain, vec![]);
+            m.authorities = records.clone();
+            if reversed {
+                m.authorities.reverse();
+            }
+            let nsecs = |rs: Vec<Record>| {
+                rs.into_iter()
+                    .filter(|r| r.record_type() == RecordType::NSEC)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                nsecs(authority_for(&m, &n("gone.c.p.test."), true)),
+                vec![child.clone()],
+                "{reversed}"
+            );
+            assert_eq!(
+                nsecs(authority_for(&m, &n("a.d.p.test."), false)),
+                vec![parent.clone()],
+                "{reversed}"
+            );
+        }
     }
 
     /// Issue #138: an alias whose RRset names more than one target can't be followed: never

@@ -656,6 +656,9 @@ pub fn coalesce_root_in(tx: &Transaction<'_>, id: i64, qtype: &str) -> rusqlite:
     let mut c = Context::parse(ctx.as_deref());
     c.materialize_legacy(qtype);
     let mut kind = Kind::parse(&kind);
+    if !others.is_empty() {
+        merge_schedules_in(tx, id, others.iter().map(|o| o.0))?;
+    }
     for (other, octx, okind) in &others {
         let mut o = Context::parse(octx.as_deref());
         o.materialize_legacy(qtype);
@@ -698,6 +701,43 @@ pub fn current_kind_in(tx: &Transaction<'_>, it: &Item) -> rusqlite::Result<Opti
         )
         .optional()?
         .map(|k| Kind::parse(&k)))
+}
+
+/// Gives item `id` the schedule of one check made of it and `others` (issue #138): it is due as
+/// soon as the earliest of them, first seen with the first, and carries the most attempts any of
+/// them used (each attempt counts against the one retry budget); it waits for a reachable member
+/// only when all of them did.
+fn merge_schedules_in(
+    tx: &Transaction<'_>,
+    id: i64,
+    others: impl Iterator<Item = i64>,
+) -> rusqlite::Result<()> {
+    let mut first_seen: Option<String> = None;
+    let mut next_at: Option<String> = None;
+    let (mut attempts, mut waiting) = (0i64, true);
+    for row in std::iter::once(id).chain(others) {
+        let Some((f, a, n, w)): Option<(String, i64, String, bool)> = tx
+            .query_row(
+                "SELECT first_seen, attempts, next_at, waiting_upstream FROM dnssec_queue WHERE id = ?1",
+                [row],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?
+        else {
+            continue;
+        };
+        first_seen = Some(first_seen.map_or(f.clone(), |x| x.min(f)));
+        next_at = Some(next_at.map_or(n.clone(), |x| x.min(n)));
+        attempts = attempts.max(a);
+        waiting &= w;
+    }
+    if let (Some(f), Some(n)) = (first_seen, next_at) {
+        tx.execute(
+            "UPDATE dnssec_queue SET first_seen = ?2, attempts = ?3, next_at = ?4, waiting_upstream = ?5 WHERE id = ?1",
+            params![id, f, attempts, n, waiting],
+        )?;
+    }
+    Ok(())
 }
 
 /// Merges the root's queued fallback and SERVFAIL items stored under both spellings, one per
@@ -855,16 +895,18 @@ mod tests {
         let tx = db.transaction().unwrap();
         tx.execute_batch(
             "CREATE TABLE dnssec_queue (id INTEGER PRIMARY KEY, answer_id TEXT, qname TEXT,
-                                        qtype TEXT, context_json TEXT, kind TEXT);",
+                                        qtype TEXT, context_json TEXT, kind TEXT, first_seen TEXT,
+                                        attempts INTEGER, next_at TEXT, waiting_upstream INTEGER);",
         )
         .unwrap();
-        for (id, qname, ctx) in [
-            (1, "", legacy("NXDOMAIN", &["c1"])),
-            (2, ".", legacy("NOERROR", &["c2"])),
+        // The survivor (id 1) waits for its retry; the other is due and has used more attempts.
+        for (id, qname, ctx, kind, first_seen, attempts, next_at) in [
+            (1, "", legacy("NXDOMAIN", &["c1"]), "servfail", "t2", 1, "t9"),
+            (2, ".", legacy("NOERROR", &["c2"]), "fallback", "t1", 3, "t3"),
         ] {
             tx.execute(
-                "INSERT INTO dnssec_queue VALUES (?1, NULL, ?2, 'A', ?3, 'fallback')",
-                params![id, qname, ctx.json()],
+                "INSERT INTO dnssec_queue VALUES (?1, NULL, ?2, 'A', ?3, ?4, ?5, ?6, ?7, 0)",
+                params![id, qname, ctx.json(), kind, first_seen, attempts, next_at],
             )
             .unwrap();
         }
@@ -886,6 +928,16 @@ mod tests {
             (["c1".to_string()].as_slice(), 1)
         );
         assert_eq!(neg.observed.len(), 1);
+        // One check: due with the earliest, first seen with the first, the most attempts, and a
+        // fallback's retries.
+        let sched: (String, i64, String, String) = tx
+            .query_row(
+                "SELECT first_seen, attempts, next_at, kind FROM dnssec_queue",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(sched, ("t1".into(), 3, "t3".into(), "fallback".into()));
     }
 
     #[test]

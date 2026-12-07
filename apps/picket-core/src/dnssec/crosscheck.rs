@@ -112,6 +112,15 @@ pub enum Check {
 }
 
 impl Check {
+    /// The check a queue row names (`negative`, else the sinkhole check).
+    fn parse(s: &str) -> Self {
+        if s == "negative" {
+            Self::Negative
+        } else {
+            Self::Sinkhole
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Negative => "negative",
@@ -196,6 +205,11 @@ pub struct Context {
     /// a negative check reports every rcode its records saw, per group.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub observed: Vec<Observed>,
+    /// Other checks owed to records that joined the item (issue #138): one row per (qname,
+    /// qtype) holds one check, so a negative check flagged for a name a sinkhole check already
+    /// waits on (or the reverse) is judged on the same answer, one query for both.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<Check>,
 }
 
 fn push(v: &mut Vec<String>, s: &str) {
@@ -225,6 +239,30 @@ impl Context {
         }
     }
 
+    /// Gives a context stored before observations were kept its first record's rcode as that
+    /// record's observation (issue #138), before anything joins or merges: the rcode the item
+    /// was flagged with is that record's, and no other record's.
+    fn materialize_legacy(&mut self) {
+        if !self.observed.is_empty() || self.rcode.is_empty() {
+            return;
+        }
+        let rcode = self.rcode.clone();
+        if let Some(first) = self.records.first_mut()
+            && first.rcode.is_none()
+        {
+            first.rcode = Some(rcode);
+            let first = first.clone();
+            Observed::add(&mut self.observed, &first);
+        }
+    }
+
+    /// Owes `check` too, when the item's own check is another.
+    fn owe(&mut self, own: Check, check: Check) {
+        if check != own && !self.also.contains(&check) {
+            self.also.push(check);
+        }
+    }
+
     /// Takes in everything another item for the same check gathered (issue #138: the root's
     /// items stored under both spellings), within the same bounds.
     fn absorb(&mut self, other: &Context) {
@@ -251,6 +289,11 @@ impl Context {
         }
         if self.addrs.is_empty() {
             self.addrs = other.addrs.clone();
+        }
+        for c in &other.also {
+            if !self.also.contains(c) {
+                self.also.push(*c);
+            }
         }
     }
 
@@ -333,19 +376,19 @@ pub fn admit_in(
 ) -> rusqlite::Result<Admitted> {
     // Both spellings of the root share one check (issue #138), rows stored with `.` included.
     let qname = super::queue::work_name(f.qname);
-    if qname.is_empty() {
-        coalesce_roots_in(tx)?;
-    }
     let other = super::queue::stored_spelling(qname);
-    let queued: Option<(String, Option<String>)> = tx
+    let queued: Option<(String, Option<String>, String)> = tx
         .query_row(
-            "SELECT qname, context_json FROM crosscheck_queue WHERE (qname = ?1 OR qname = ?3) AND qtype = ?2",
+            "SELECT qname, context_json, \"check\" FROM crosscheck_queue WHERE (qname = ?1 OR qname = ?3) AND qtype = ?2
+             ORDER BY qname LIMIT 1",
             params![qname, f.qtype, other],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    if let Some((stored, ctx)) = queued {
+    if let Some((stored, ctx, check)) = queued {
         let mut c = Context::parse(ctx.as_deref());
+        c.materialize_legacy();
+        c.owe(Check::parse(&check), f.check);
         c.join(&f.rec);
         if let Some(d) = f.carried {
             c.carry(d);
@@ -407,7 +450,9 @@ pub fn admit_in(
 /// Merges the root's items stored under both spellings (issue #138: rows from before they shared
 /// one key), one per type, into one keyed as the root is now spelled: every record and who
 /// answered, the most attempts, the earliest due and first seen, unstamped if either was; and
-/// the root's `crosscheck_seen` rows into one, at the later time. One check, one query.
+/// the root's `crosscheck_seen` rows into one, at the later time. One check, one query. A turn
+/// calls it after its sweep by age, so every row it merges was kept by the retention window;
+/// admission never needs it (both spellings join the one queued row).
 pub fn coalesce_roots_in(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
     type Row = (
         String,
@@ -453,11 +498,16 @@ pub fn coalesce_roots_in(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
         if mine.len() == 1 && first.0.is_empty() {
             continue;
         }
+        let own = Check::parse(&first.2);
         let mut c = Context::parse(first.6.as_deref());
+        c.materialize_legacy();
         let (mut first_seen, mut attempts, mut next_at, mut stamped) =
             (first.3.clone(), first.4, first.5.clone(), first.8);
         for r in mine.iter().skip(1) {
-            c.absorb(&Context::parse(r.6.as_deref()));
+            let mut o = Context::parse(r.6.as_deref());
+            o.materialize_legacy();
+            o.owe(own, Check::parse(&r.2));
+            c.absorb(&o);
             first_seen = first_seen.min(r.3.clone());
             attempts = attempts.max(r.4);
             next_at = next_at.min(r.5.clone());
@@ -1067,13 +1117,18 @@ async fn apply(state: &SharedState, results: Vec<(Item, Asked, AskedBy)>) -> any
                 )?;
                 changed.crosscheck_ended += 1;
                 if matches!(asked, Asked::Retry(..)) { counts.push(DropReason::Attempts.metric("crosscheck", now, 1.0)); }
-                let result = judge(it.check, asked, &block_page);
-                counts.push(count(it.check.as_str(), result));
-                if result == "disagree"
-                    && let Asked::Answer(a) = asked
-                {
-                    let d = Disagreement { it, answer: a, by, ctx: &ctx };
-                    new.extend(raise_disagreement(&st, &alerts, &tx, &d, total, &mut ch)?);
+                // Its own check, then any other a joining record was owed: one answer judges
+                // both (issue #138).
+                for check in std::iter::once(it.check).chain(ctx.also.iter().copied().filter(|c| *c != it.check)) {
+                    let it = &Item { check, ..it.clone() };
+                    let result = judge(check, asked, &block_page);
+                    counts.push(count(check.as_str(), result));
+                    if result == "disagree"
+                        && let Asked::Answer(a) = asked
+                    {
+                        let d = Disagreement { it, answer: a, by, ctx: &ctx };
+                        new.extend(raise_disagreement(&st, &alerts, &tx, &d, total, &mut ch)?);
+                    }
                 }
             }
             // The counts commit with the results (README §2 Restarts).
@@ -1324,6 +1379,44 @@ async fn flush_counts(state: &SharedState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #138: a queued check stored before observations were kept keeps its first record's
+    /// rcode as that record's when another group's record joins, and no other record takes it;
+    /// a sinkhole check owes a negative one flagged for its name, once.
+    #[test]
+    fn legacy_rcodes_and_owed_checks_survive_joins() {
+        let rec = |group: &str, seq: i64, rcode: Option<&str>| RecRef {
+            edge: "e1".into(),
+            seq,
+            client: format!("c{seq}"),
+            group: Some(group.into()),
+            rcode: rcode.map(str::to_string),
+            ..RecRef::default()
+        };
+        let mut c = Context {
+            rcode: "NXDOMAIN".into(),
+            ..Context::default()
+        };
+        c.join(&rec("a", 1, None));
+        c.join(&rec("a", 2, None));
+        assert!(c.observed.is_empty(), "as stored before");
+        c.materialize_legacy();
+        c.join(&rec("b", 3, Some("SERVFAIL")));
+        let seen: Vec<(Option<&str>, &str)> = c
+            .observed
+            .iter()
+            .map(|o| (o.group.as_deref(), o.rcode.as_str()))
+            .collect();
+        assert_eq!(seen, [(Some("a"), "NXDOMAIN"), (Some("b"), "SERVFAIL")]);
+        assert_eq!(
+            c.records[1].rcode, None,
+            "the second legacy record's rcode isn't known"
+        );
+        c.owe(Check::Sinkhole, Check::Negative);
+        c.owe(Check::Sinkhole, Check::Negative);
+        c.owe(Check::Sinkhole, Check::Sinkhole);
+        assert_eq!(c.also, [Check::Negative]);
+    }
 
     /// Answers every query with the root's NS RRset.
     struct RootNs;

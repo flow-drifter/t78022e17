@@ -120,6 +120,31 @@ fn dname_target(r: &Record) -> Option<Name> {
     }
 }
 
+/// One question being answered ([`World::answer_message`]): the zone that holds its name, that
+/// zone's records, and the aliases still followed.
+struct Asked<'a> {
+    z: &'a Zone,
+    all: &'a [Record],
+    qname: &'a Name,
+    qtype: RecordType,
+    hops: u8,
+}
+
+impl Asked<'_> {
+    /// Whether an alias at or above the name is followed to its target.
+    fn follows(&self) -> bool {
+        self.qtype != RecordType::CNAME && self.hops > 0
+    }
+}
+
+/// The target of the CNAME among `records`.
+fn cname_target(records: &[Record]) -> Option<Name> {
+    records.iter().find_map(|r| match &r.data {
+        RData::CNAME(c) => Some(c.0.clone()),
+        _ => None,
+    })
+}
+
 /// Data of an unknown type `code`.
 fn unknown(code: u16) -> RData {
     RData::Unknown {
@@ -145,6 +170,8 @@ impl World {
     ///   `ent.test.` (an empty non-terminal: `x.ent.test.` A); in `other.test.` (signed),
     ///   `www` A and `alias` CNAME `gone.test.`; in `past.test.`, `alias` CNAME
     ///   `gone.past.test.`;
+    /// - `pz.test.` (signed) with `*.pz` CNAME `gone.cz.pz.test.`, and its signed child
+    ///   `cz.pz.test.` with `www` A;
     /// - `bits.test.`: A, MX, TYPE1234 and TYPE65280, so its NSEC bitmap spans windows 0, 4
     ///   and 255.
     pub fn standard() -> Arc<World> {
@@ -249,6 +276,33 @@ impl World {
                     RData::CNAME(CNAME(name("gone.past.test."))),
                 ),
             ],
+        });
+        // A wildcard alias from a parent zone to a denial in its signed child, whose proof for
+        // `a.d.pz.test.` is the parent's NSEC at the delegation point, the child's apex NSEC
+        // proving the target's denial at the same owner.
+        zones.push(Zone {
+            apex: name("pz.test."),
+            key: Some(Key::generate()),
+            published: None,
+            ds_key: None,
+            window: good,
+            data_window: None,
+            records: vec![rec(
+                &name("*.pz.test."),
+                RData::CNAME(CNAME(name("gone.cz.pz.test."))),
+            )],
+        });
+        zones.push(Zone {
+            apex: name("cz.pz.test."),
+            key: Some(Key::generate()),
+            published: None,
+            ds_key: None,
+            window: good,
+            data_window: None,
+            records: vec![rec(
+                &name("www.cz.pz.test."),
+                RData::A(A(Ipv4Addr::new(192, 0, 2, 11))),
+            )],
         });
         zones.push(Zone {
             apex: name("other.test."),
@@ -467,6 +521,46 @@ impl World {
     }
 
     fn answer_message_at(&self, qname: &Name, qtype: RecordType, hops: u8) -> Message {
+        let mut m = Self::response_to(qname, qtype);
+        let z = self.zone_for(qname, qtype);
+        let all = self.rrs(z);
+        let ans = Self::rrset(z, &all, qname, qtype);
+        if !ans.is_empty() {
+            m.answers = ans;
+            return m;
+        }
+        let q = Asked {
+            z,
+            all: &all,
+            qname,
+            qtype,
+            hops,
+        };
+        let alias = if q.follows() {
+            Self::rrset(z, &all, qname, RecordType::CNAME)
+        } else {
+            vec![]
+        };
+        if let Some(target) = cname_target(&alias) {
+            return self.chained(m, alias, vec![], &target, qtype, hops);
+        }
+        // The name, or an empty non-terminal above names that exist.
+        let exists = all.iter().any(|r| qname.zone_of(&r.name));
+        if hops > 0 && !exists {
+            if let Some(m) = self.dname_answer(&q, &mut m) {
+                return m;
+            }
+            if let Some(m) = self.wildcard_answer(&q, &mut m) {
+                return m;
+            }
+        }
+        Self::deny(&q, &mut m, exists);
+        m
+    }
+
+    /// An empty response to (`qname`, `qtype`) as a validating resolver asked with DO=1, CD=1
+    /// sends it.
+    fn response_to(qname: &Name, qtype: RecordType) -> Message {
         let mut m = Message::new(0, MessageType::Response, OpCode::Query);
         m.metadata.recursion_desired = true;
         m.metadata.recursion_available = true;
@@ -476,116 +570,95 @@ impl World {
         edns.set_dnssec_ok(true);
         edns.set_max_payload(4096);
         m.edns = Some(edns);
-        let z = self.zone_for(qname, qtype);
-        let all = self.rrs(z);
-        let ans = Self::rrset(z, &all, qname, qtype);
-        if !ans.is_empty() {
-            m.answers = ans;
-            return m;
+        m
+    }
+
+    /// The answer through a DNAME above the name (RFC 6672): its signed RRset and the unsigned
+    /// CNAME synthesised from it, followed unless the question is that CNAME. `None` without one.
+    fn dname_answer(&self, q: &Asked<'_>, m: &mut Message) -> Option<Message> {
+        let (owner, target) = q
+            .all
+            .iter()
+            .filter(|r| r.name != *q.qname && r.name.zone_of(q.qname))
+            .filter_map(|r| Some((r.name.clone(), dname_target(r)?)))
+            .max_by_key(|(o, _)| o.num_labels())?;
+        let keep = q.qname.iter().count() - owner.iter().count();
+        let mut to = Name::from_labels(q.qname.iter().take(keep))
+            .unwrap()
+            .append_domain(&target)
+            .unwrap();
+        to.set_fqdn(true);
+        let mut answers = Self::rrset(q.z, q.all, &owner, RecordType::DNAME);
+        answers.push(rec(q.qname, RData::CNAME(CNAME(to.clone()))));
+        let mut m = std::mem::replace(m, Message::new(0, MessageType::Response, OpCode::Query));
+        if !q.follows() {
+            m.answers = answers;
+            return Some(m);
         }
-        let follow = qtype != RecordType::CNAME && hops > 0;
-        let alias = if follow {
-            Self::rrset(z, &all, qname, RecordType::CNAME)
-        } else {
-            vec![]
+        Some(self.chained(m, answers, vec![], &to, q.qtype, q.hops))
+    }
+
+    /// The answer from a wildcard at the closest encloser (RFC 4592), expanded with its
+    /// signature (whose labels field names the wildcard) and the NSEC proving no closer name
+    /// exists: its data of the question's type, else its CNAME followed. `None` without one.
+    fn wildcard_answer(&self, q: &Asked<'_>, m: &mut Message) -> Option<Message> {
+        let wild = self.wildcard_for(q.z, q.all, q.qname)?;
+        let expand = |t: RecordType| {
+            Self::rrset(q.z, q.all, &wild, t)
+                .into_iter()
+                .map(|mut r| {
+                    r.name = q.qname.clone();
+                    r
+                })
+                .collect::<Vec<_>>()
         };
-        if let Some(target) = alias.iter().find_map(|r| match &r.data {
-            RData::CNAME(c) => Some(c.0.clone()),
-            _ => None,
-        }) {
-            return self.chained(m, alias, vec![], &target, qtype, hops);
+        let chain = Self::nsec_chain(q.z, q.all);
+        let proof = Self::covering(&chain, q.qname)
+            .map(|(o, next, types)| Self::nsec_rrset(q.z, &o, &next, &types))
+            .unwrap_or_default();
+        let data = expand(q.qtype);
+        if !data.is_empty() {
+            let mut m = std::mem::replace(m, Message::new(0, MessageType::Response, OpCode::Query));
+            m.answers = data;
+            m.authorities = proof;
+            return Some(m);
         }
-        // The name, or an empty non-terminal above names that exist.
-        let exists = all.iter().any(|r| qname.zone_of(&r.name));
-        if hops > 0 && !exists {
-            // A DNAME above the name (RFC 6672): its signed RRset and the unsigned CNAME
-            // synthesised from it, followed unless the question is that CNAME.
-            if let Some((owner, target)) = all
-                .iter()
-                .filter(|r| r.name != *qname && r.name.zone_of(qname))
-                .filter_map(|r| Some((r.name.clone(), dname_target(r)?)))
-                .max_by_key(|(o, _)| o.num_labels())
-            {
-                let keep = qname.iter().count() - owner.iter().count();
-                let mut to = Name::from_labels(qname.iter().take(keep))
-                    .unwrap()
-                    .append_domain(&target)
-                    .unwrap();
-                to.set_fqdn(true);
-                let mut answers = Self::rrset(z, &all, &owner, RecordType::DNAME);
-                answers.push(rec(qname, RData::CNAME(CNAME(to.clone()))));
-                if !follow {
-                    m.answers = answers;
-                    return m;
-                }
-                return self.chained(m, answers, vec![], &to, qtype, hops);
-            }
-            // A wildcard at the closest encloser (RFC 4592), expanded with its signature (whose
-            // labels field names the wildcard) and the NSEC proving no closer name exists.
-            if let Some(wild) = self.wildcard_for(z, &all, qname) {
-                let expand = |t: RecordType| {
-                    Self::rrset(z, &all, &wild, t)
-                        .into_iter()
-                        .map(|mut r| {
-                            r.name = qname.clone();
-                            r
-                        })
-                        .collect::<Vec<_>>()
-                };
-                let chain = Self::nsec_chain(z, &all);
-                let proof = Self::covering(&chain, qname)
-                    .map(|(o, next, types)| Self::nsec_rrset(z, &o, &next, &types))
-                    .unwrap_or_default();
-                let data = expand(qtype);
-                if !data.is_empty() {
-                    m.answers = data;
-                    m.authorities = proof;
-                    return m;
-                }
-                let alias = expand(RecordType::CNAME);
-                if let Some(target) = alias.iter().find_map(|r| match &r.data {
-                    RData::CNAME(c) => Some(c.0.clone()),
-                    _ => None,
-                }) {
-                    return self.chained(m, alias, proof, &target, qtype, hops);
-                }
-            }
-        }
-        // Negative: the SOA, and for a signed zone the NSEC proof.
-        m.authorities = Self::rrset(z, &all, &z.apex, RecordType::SOA);
+        let alias = expand(RecordType::CNAME);
+        let target = cname_target(&alias)?;
+        let m = std::mem::replace(m, Message::new(0, MessageType::Response, OpCode::Query));
+        Some(self.chained(m, alias, proof, &target, q.qtype, q.hops))
+    }
+
+    /// The negative answer: the zone's SOA and, for a signed zone, the NSEC proof (the name's
+    /// own NSEC, an empty non-terminal's covering one, or for a name that doesn't exist the NSEC
+    /// covering it and the one covering the apex wildcard, with NXDOMAIN).
+    fn deny(q: &Asked<'_>, m: &mut Message, exists: bool) {
+        let z = q.z;
+        m.authorities = Self::rrset(z, q.all, &z.apex, RecordType::SOA);
         if z.key.is_some() {
-            let chain = Self::nsec_chain(z, &all);
+            let chain = Self::nsec_chain(z, q.all);
+            let mut proofs: Vec<(Name, Name, Vec<RecordType>)> = Vec::new();
             if exists {
-                // The name's own NSEC, or for an empty non-terminal the NSEC whose next name
-                // lies below it.
-                match chain.get(qname) {
-                    Some((next, types)) => m.authorities.extend(Self::nsec_rrset(z, qname, next, types)),
-                    None => {
-                        if let Some((o, next, types)) = Self::covering(&chain, qname) {
-                            m.authorities.extend(Self::nsec_rrset(z, &o, &next, &types));
-                        }
-                    }
+                match chain.get(q.qname) {
+                    Some((next, types)) => proofs.push((q.qname.clone(), next.clone(), types.clone())),
+                    None => proofs.extend(Self::covering(&chain, q.qname)),
                 }
             } else {
-                let mut proofs: Vec<(Name, Name, Vec<RecordType>)> = Vec::new();
-                if let Some(c) = Self::covering(&chain, qname) {
-                    proofs.push(c);
-                }
+                proofs.extend(Self::covering(&chain, q.qname));
                 let wild = z.apex.prepend_label("*").unwrap();
                 if let Some(c) = Self::covering(&chain, &wild)
                     && !proofs.iter().any(|p| p.0 == c.0)
                 {
                     proofs.push(c);
                 }
-                for (o, next, types) in proofs {
-                    m.authorities.extend(Self::nsec_rrset(z, &o, &next, &types));
-                }
+            }
+            for (o, next, types) in proofs {
+                m.authorities.extend(Self::nsec_rrset(z, &o, &next, &types));
             }
         }
         if !exists {
             m.metadata.response_code = ResponseCode::NXDomain;
         }
-        m
     }
 
     /// `m` answered with `answers` (an alias), then the answer for `target`: its records, or its
