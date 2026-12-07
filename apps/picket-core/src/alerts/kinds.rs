@@ -89,6 +89,9 @@ delayed_kinds! {
     EDGE_FW_CATCH_ALL = "edge_fw_catch_all", 120, EDGE_CONDITION;
     EDGE_HELPER_UNREACHABLE = "edge_helper_unreachable", 60, EDGE_CONDITION;
     EDGE_SSD_UNAVAILABLE = "edge_ssd_unavailable", 600, EDGE_CONDITION;
+    // A full or misconfigured logs directory, not a passing moment: a write that fails once
+    // and works again raises nothing.
+    EDGE_DIAG_OFF_SSD = "edge_diag_off_ssd", 600, EDGE_CONDITION;
     // Held for as long as lookups keep going unchecked (the edge ends it two minutes after the
     // last one): a drive's one slow moment raises nothing.
     EDGE_COLD_UNCHECKED = "edge_cold_unchecked", 300, EDGE_CONDITION;
@@ -543,6 +546,16 @@ pub const KINDS: &[KindDef] = &[
         "An edge's SSD storage is missing or unusable.",
         Waits(delayed::EDGE_SSD_UNAVAILABLE),
         edge("ssd_unavailable"),
+        NotRaised,
+    ),
+    k(
+        "edge_diag_off_ssd",
+        O,
+        H,
+        "Edge diagnostics off its SSD",
+        "An edge's SSD passes its checks, but the edge can't write its diagnostics there, so they go to the gateway's own storage (the eMMC on UniFi) instead. The detail says why: the logs directory or file has the wrong owner or permissions, the SSD is down to its free-space floor, or writes fail.",
+        Waits(delayed::EDGE_DIAG_OFF_SSD),
+        edge("diag_off_ssd"),
         NotRaised,
     ),
     k(
@@ -1319,10 +1332,10 @@ mod tests {
         }
         // #127: the 14 kinds with a stated default and the 10 that default to at once, #160's
         // `lanca_listener_other_root` (10 min), #122's `edge_secrets_unavailable` and #56's
-        // `edge_oom_killed` (at once).
+        // `edge_oom_killed` (at once), #248's `edge_diag_off_ssd` (10 min).
         let (stated, immediate): (Vec<&Delayed>, Vec<&Delayed>) =
             delayed::ALL.iter().partition(|w| w.default_s() > 0);
-        assert_eq!((stated.len(), immediate.len()), (15, 12));
+        assert_eq!((stated.len(), immediate.len()), (16, 12));
     }
 
     /// A kind resolves by its condition exactly when an edge's condition or core's watch raises

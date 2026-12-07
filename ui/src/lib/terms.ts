@@ -393,6 +393,7 @@ export const EDGE_CONDITION: Terms = {
   fw_drift: { label: "Firewall entries differ from the edge's own", help: "The edge repairs them. Until then some destinations may be wrongly let through or held back." },
   firmware_check_failed: { label: "The self-check after a firmware change failed", help: "The edge keeps running; what the new firmware changed may have broken part of its setup." },
   secrets_unavailable: { label: "The edge cannot use its secrets", help: "Its lookup providers keep the secret values they had. One that has none makes no calls until the edge can open what core sends it." },
+  diag_off_ssd: { label: "Diagnostics cannot be written to the SSD", help: "Filtering continues. The edge's diagnostics go to the gateway's own storage instead, which wears it." },
   oom_killed: { label: "The edge was killed for lack of memory", help: "It answered nothing until it restarted. After three such kills during the same configuration and bundle versions it stops trying them and keeps filtering with what it ran before." },
 };
 
@@ -579,6 +580,7 @@ export const ALERT_KIND: Record<string, string> = {
   edge_secrets_unavailable: "An edge cannot use its secrets",
   edge_oom_killed: "An edge ran out of memory",
   edge_ssd_unavailable: "An edge's disk is unavailable",
+  edge_diag_off_ssd: "An edge's diagnostics are off its SSD",
   edge_cold_unchecked: "An edge let names through unchecked",
   edge_tls_version_refused: "Device's TLS handshake refused",
   edge_unifi_conflict: "UniFi setting conflicts with Picket",

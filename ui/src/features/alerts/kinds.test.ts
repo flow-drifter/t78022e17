@@ -26,8 +26,8 @@ function readCatalogue() {
 }
 
 describe("alert kinds", () => {
-  it("all 68 kinds of core's API document have a label, and none is left over", () => {
-    expect(kinds).toHaveLength(68);
+  it("all 69 kinds of core's API document have a label, and none is left over", () => {
+    expect(kinds).toHaveLength(69);
     expect(kinds.filter((k) => !Object.hasOwn(ALERT_KIND, k))).toEqual([]);
     expect(Object.keys(ALERT_KIND).filter((k) => !kinds.includes(k))).toEqual([]);
   });

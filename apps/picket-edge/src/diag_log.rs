@@ -9,7 +9,8 @@
 //!   stderr, never dropped.
 //! - Each write opens `edge.log` (`O_APPEND | O_NOFOLLOW`), appends and closes: no file stays open
 //!   on the SSD, so UniFi can unmount it. A write that fails goes to stderr, says once why, and asks
-//!   for an SSD re-check; the file is tried again with the next line.
+//!   for an SSD re-check; the file is tried again with the next line. While lines that should
+//!   reach the SSD go to stderr, the target holds `diag_off_ssd` ([`Target::off_ssd`]).
 //! - `logs/` must be a real directory (not a symlink, which could lead off the SSD) owned by the
 //!   service's user. A line that would take the SSD below its free-space floor (the spool's rule,
 //!   [`crate::storage::ssd_space`]) deletes the oldest rotated files first, else goes to stderr.
@@ -49,6 +50,21 @@ pub trait Target: Send + Sync {
     fn clock_synced(&self) -> bool;
     /// A write to [`Target::log_dir`] failed (the drive may be going).
     fn write_failed(&self);
+    /// Lines meant for [`Target::log_dir`] go to stderr now, and why ([`off_reason`]), or no
+    /// longer do (`None`: they reach it again, or there's no directory to reach). Said on change.
+    fn off_ssd(&self, reason: Option<&'static str>);
+}
+
+/// Why a line didn't reach the log directory, `diag_off_ssd`'s detail: `floor` (the SSD is down
+/// to its free-space floor), `dir_refused` (`logs/` or `edge.log` is a symlink, someone else's,
+/// or open to others) or `write_error` (anything else).
+pub fn off_reason(e: &io::Error) -> &'static str {
+    match e.kind() {
+        io::ErrorKind::StorageFull => "floor",
+        io::ErrorKind::PermissionDenied => "dir_refused",
+        _ if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => "dir_refused",
+        _ => "write_error",
+    }
 }
 
 /// Rotation and retention.
@@ -251,19 +267,34 @@ impl Router {
     /// `fallback`.
     pub fn write_line(&self, line: &[u8], fallback: &mut dyn Write) {
         let target = lock(&self.target).as_ref().and_then(Weak::upgrade);
-        if let Some(t) = target
-            && let Some(dir) = t.log_dir()
+        let Some(t) = target else {
+            return to(fallback, line);
+        };
+        let Some(dir) = t.log_dir() else {
+            // No directory to reach (the SSD is down, which says so itself): nothing held.
+            if lock(&self.file).failing.take().is_some() {
+                t.off_ssd(None);
+            }
+            return to(fallback, line);
+        };
         {
             let mut file = lock(&self.file);
             match file.write(&dir, line, Timestamp::now(), t.clock_synced()) {
                 Ok(()) => {
-                    file.failing = false;
+                    if file.failing.take().is_some() {
+                        drop(file);
+                        t.off_ssd(None);
+                    }
                     return;
                 }
                 Err(e) => {
-                    let first = !std::mem::replace(&mut file.failing, true);
+                    let reason = off_reason(&e);
+                    let prev = file.failing.replace(reason);
                     drop(file);
-                    if first {
+                    if prev != Some(reason) {
+                        t.off_ssd(Some(reason));
+                    }
+                    if prev.is_none() {
                         let note = format!(
                             " WARN can't write diagnostics to {}: {}; they go to stderr until it works again\n",
                             dir.display(),
@@ -279,12 +310,16 @@ impl Router {
                 }
             }
         }
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "nowhere left to report a failed fallback write"
-        )]
-        let _ = fallback.write_all(line);
+        to(fallback, line);
     }
+}
+
+fn to(fallback: &mut dyn Write, line: &[u8]) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "nowhere left to report a failed fallback write"
+    )]
+    let _ = fallback.write_all(line);
 }
 
 /// `(available, floor)` bytes for the filesystem holding a path.
@@ -299,8 +334,8 @@ pub struct FileLog {
     current: Option<(PathBuf, Timestamp)>,
     /// The first write of this run has pruned.
     pruned: bool,
-    /// The last write failed.
-    failing: bool,
+    /// The last write failed, and why ([`off_reason`]).
+    failing: Option<&'static str>,
 }
 
 impl FileLog {
@@ -314,7 +349,7 @@ impl FileLog {
             space,
             current: None,
             pruned: false,
-            failing: false,
+            failing: None,
         }
     }
 
@@ -442,7 +477,10 @@ fn open_append(dir: &Path, path: &Path) -> io::Result<File> {
     // the service's diagnostics (left as it is for the operator).
     let m = f.metadata()?;
     if !m.is_file() {
-        return Err(io::Error::other("edge.log isn't a regular file"));
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "edge.log isn't a regular file",
+        ));
     }
     check_owner_mode(&m, "edge.log")?;
     Ok(f)
@@ -456,20 +494,26 @@ const LOOSE_BITS: u32 = 0o027;
 pub(crate) fn check_dir(dir: &Path) -> io::Result<()> {
     let m = fs::symlink_metadata(dir)?;
     if !m.is_dir() {
-        return Err(io::Error::other("not a directory (a symlink or a file)"));
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "not a directory (a symlink or a file)",
+        ));
     }
     check_owner_mode(&m, "the directory")
 }
 
 fn check_owner_mode(m: &fs::Metadata, what: &str) -> io::Result<()> {
     if m.uid() != rustix::process::geteuid().as_raw() {
-        return Err(io::Error::other(format!("{what} is owned by another user")));
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{what} is owned by another user"),
+        ));
     }
     if m.mode() & LOOSE_BITS != 0 {
-        return Err(io::Error::other(format!(
-            "{what} is open to others (mode {:o})",
-            m.mode() & 0o7777
-        )));
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{what} is open to others (mode {:o})", m.mode() & 0o7777),
+        ));
     }
     Ok(())
 }
@@ -718,6 +762,15 @@ mod tests {
     struct Fake {
         dir: Option<PathBuf>,
         failed: AtomicBool,
+        off: Mutex<Vec<Option<&'static str>>>,
+    }
+
+    fn fake(dir: Option<PathBuf>) -> Arc<Fake> {
+        Arc::new(Fake {
+            dir,
+            failed: AtomicBool::new(false),
+            off: Mutex::default(),
+        })
     }
 
     impl Target for Fake {
@@ -729,6 +782,9 @@ mod tests {
         }
         fn write_failed(&self) {
             self.failed.store(true, Ordering::SeqCst);
+        }
+        fn off_ssd(&self, reason: Option<&'static str>) {
+            lock(&self.off).push(reason);
         }
     }
 
@@ -742,10 +798,7 @@ mod tests {
         assert_eq!(out, b"one\n");
 
         // A directory: the file, nothing on the fallback.
-        let ok = Arc::new(Fake {
-            dir: Some(d.path().join("logs")),
-            failed: AtomicBool::new(false),
-        });
+        let ok = fake(Some(d.path().join("logs")));
         let weak: Weak<dyn Target> = Arc::downgrade(&ok) as Weak<dyn Target>;
         router.set_target(weak);
         out.clear();
@@ -760,10 +813,7 @@ mod tests {
         // A write that fails: the fallback, one note, one re-check request.
         let blocked = d.path().join("blocked");
         fs::write(&blocked, b"").unwrap();
-        let bad = Arc::new(Fake {
-            dir: Some(blocked.join("logs")),
-            failed: AtomicBool::new(false),
-        });
+        let bad = fake(Some(blocked.join("logs")));
         router.set_target(Arc::downgrade(&bad) as Weak<dyn Target>);
         out.clear();
         router.write_line(b"three\n", &mut out);
@@ -772,11 +822,46 @@ mod tests {
         assert_eq!(text.matches("can't write diagnostics").count(), 1, "{text}");
         assert!(text.ends_with("three\nfour\n"), "{text}");
         assert!(bad.failed.load(Ordering::SeqCst));
+        assert_eq!(*lock(&bad.off), [Some("write_error")], "held once");
 
         // The target gone: the fallback.
         drop(bad);
         out.clear();
         router.write_line(b"five\n", &mut out);
         assert_eq!(out, b"five\n");
+
+        // The file reachable again: lines go there and the condition clears.
+        router.set_target(Arc::downgrade(&ok) as Weak<dyn Target>);
+        out.clear();
+        router.write_line(b"six\n", &mut out);
+        assert!(out.is_empty());
+        assert_eq!(*lock(&ok.off), [None]);
+    }
+
+    #[test]
+    fn says_why_lines_are_off_the_ssd() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let dir = logs_in(&d);
+        let router = Router::new(log_with(small()));
+        let t = fake(Some(dir.clone()));
+        router.set_target(Arc::downgrade(&t) as Weak<dyn Target>);
+        let mut out = Vec::new();
+        router.write_line(b"a\n", &mut out);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        router.write_line(b"b\n", &mut out);
+        router.write_line(b"c\n", &mut out);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o750)).unwrap();
+        router.write_line(b"d\n", &mut out);
+        assert_eq!(*lock(&t.off), [Some("dir_refused"), None]);
+        // The SSD going away clears it too: its own condition says so.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        router.write_line(b"e\n", &mut out);
+        let gone = fake(None);
+        router.set_target(Arc::downgrade(&gone) as Weak<dyn Target>);
+        router.write_line(b"f\n", &mut out);
+        assert_eq!(*lock(&gone.off), [None]);
+        let floor = io::Error::new(io::ErrorKind::StorageFull, "x");
+        assert_eq!(off_reason(&floor), "floor");
     }
 }

@@ -90,6 +90,10 @@ const EFFECT: Record<string, { effect: string; next?: string }> = {
   edge_helper_disabled: { effect: "Picket's firewall rules on this edge are disabled. Names are still filtered; the destination firewall does not enforce." },
   edge_helper_unreachable: { effect: "The edge cannot reach its helper, so it cannot change firewall entries. Names are still filtered." },
   edge_ssd_unavailable: { effect: "The edge cannot use its SSD. What it keeps there is unavailable until the disk is back." },
+  edge_diag_off_ssd: {
+    effect: "The edge's SSD works, but its diagnostics cannot be written there, so they go to the gateway's own storage instead.",
+    next: "If the reason is the logs directory's owner or permissions, make it owned by the edge's service user and not open to others (mode 750, files 640).",
+  },
   edge_secrets_unavailable: {
     effect: "The edge cannot open the secrets core sent it. Its lookup providers keep the values they had; one that has none makes no calls.",
     next: "Core encrypts the secrets to the edge's key again as soon as the edge reports a new one.",

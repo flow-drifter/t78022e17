@@ -802,6 +802,17 @@ impl crate::diag_log::Target for Storage {
     fn write_failed(&self) {
         self.recheck();
     }
+
+    fn off_ssd(&self, reason: Option<&'static str>) {
+        match reason {
+            Some(r) => self.conditions.set(
+                condition_kind::DIAG_OFF_SSD,
+                None,
+                Some(serde_json::json!({ "reason": r })),
+            ),
+            None => self.conditions.clear(condition_kind::DIAG_OFF_SSD, None),
+        }
+    }
 }
 
 impl SpoolEnv for Storage {
@@ -1208,6 +1219,31 @@ mod tests {
         let nfs = parse_mountinfo("40 22 0:90 / /mnt/share rw - nfs4 192.0.2.10:/export rw\n");
         assert!(is_usable_ssd_mount(&nfs[0], Path::new("/mnt/share")));
         assert!(!is_usable_ssd_mount(&nfs[0], Path::new("/mnt/share/sub")));
+    }
+
+    #[test]
+    fn diagnostics_off_the_ssd_hold_a_condition() {
+        use crate::diag_log::Target as _;
+        let d = tempfile::tempdir().unwrap();
+        let (p, _rx) = LogProducer::new("b".into(), Arc::default());
+        let conds = Conditions::new(p);
+        let s = Storage::new(
+            HostPlatform::Unifi,
+            DataLayout::new(d.path().join("var")),
+            Some(d.path().join("volume1/.picket")),
+            MountTables {
+                host: d.path().join("none"),
+                own: d.path().join("none"),
+            },
+            Arc::clone(&conds),
+            Clock::fixed(true),
+        );
+        s.off_ssd(Some("dir_refused"));
+        let held = conds.snapshot();
+        assert_eq!(held[0].kind, condition_kind::DIAG_OFF_SSD);
+        assert_eq!(held[0].detail, Some(serde_json::json!({"reason": "dir_refused"})));
+        s.off_ssd(None);
+        assert!(!conds.is_set(condition_kind::DIAG_OFF_SSD, None));
     }
 
     #[tokio::test]

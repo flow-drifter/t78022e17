@@ -582,6 +582,13 @@ pub mod condition_kind {
     /// kernel's count of such kills grew during an activation attempt the edge didn't finish);
     /// `during`, the config of that attempt, when there was one.
     pub const OOM_KILLED: &str = "oom_killed";
+    /// The SSD passes its checks but the edge's diagnostics can't be written to
+    /// `<ssd_dir>/logs`, so they go to stderr (journald, the eMMC on UniFi) instead. Detail
+    /// `{"reason": …}`: `dir_refused` (`logs/` or `edge.log` is a symlink, someone else's, or
+    /// open to others), `floor` (the SSD is down to its free-space floor) or `write_error`.
+    /// Cleared once a line reaches the SSD again, or when the SSD stops passing
+    /// (`ssd_unavailable` says so).
+    pub const DIAG_OFF_SSD: &str = "diag_off_ssd";
 }
 
 /// Activation attempts on the same targets the edge may not live through before it refuses
