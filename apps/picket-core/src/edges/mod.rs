@@ -181,10 +181,18 @@ pub async fn start(state: &crate::state::SharedState) -> anyhow::Result<()> {
                 wait = REFRESH_RETRY_MIN;
                 continue;
             }
+            #[cfg(feature = "testkit")]
+            st.edges.hub.registry_retry_began();
             let (hub, csr) = (st.edges.hub.clone(), st.edges.csr.clone());
             match st
                 .db
-                .write(move |c| Ok::<_, anyhow::Error>(follow_registry(&hub, &csr, c)?))
+                .write(move |c| {
+                    // Again on the writer: a hold set while this waited for its turn holds it too.
+                    if hub.registry_retry_held() {
+                        return Ok(());
+                    }
+                    Ok::<_, anyhow::Error>(follow_registry(&hub, &csr, c)?)
+                })
                 .await
             {
                 Ok(()) => wait = REFRESH_RETRY_MIN,

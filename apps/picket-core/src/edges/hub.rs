@@ -485,6 +485,9 @@ pub struct Hub {
     /// Tests: the stale registry's retry is held ([`Hub::hold_registry_retry`]).
     #[cfg(feature = "testkit")]
     retry_held: AtomicBool,
+    /// Tests: told when the next retry sets out to read the registry again.
+    #[cfg(feature = "testkit")]
+    retry_began: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 impl Default for Hub {
@@ -504,6 +507,8 @@ impl Default for Hub {
             hellos_refused: AtomicU64::new(0),
             #[cfg(feature = "testkit")]
             retry_held: AtomicBool::new(false),
+            #[cfg(feature = "testkit")]
+            retry_began: Default::default(),
         }
     }
 }
@@ -743,14 +748,35 @@ impl Hub {
     }
 
     /// Tests: while held, the retry that reads a stale registry again ([`crate::edges::start`])
-    /// waits, so only the test follows core.db, at the moment it chooses.
+    /// waits, so only the test follows core.db, at the moment it chooses. A retry already on its
+    /// way checks again on the database writer, so one queued before the hold follows nothing.
     #[cfg(feature = "testkit")]
     #[doc(hidden)]
     pub fn hold_registry_retry(&self, held: bool) {
         self.retry_held.store(held, Ordering::Release);
     }
 
-    /// Whether the stale registry's retry may run now ([`Hub::hold_registry_retry`]).
+    /// Tests: the next retry of a stale registry notifies the returned `Notify` as it sets out,
+    /// its job about to be queued on the database writer.
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub fn notify_registry_retry(&self) -> Arc<tokio::sync::Notify> {
+        let n = Arc::new(tokio::sync::Notify::new());
+        if let Ok(mut g) = self.retry_began.lock() {
+            *g = Some(n.clone());
+        }
+        n
+    }
+
+    /// A retry of the stale registry sets out ([`Hub::notify_registry_retry`]).
+    #[cfg(feature = "testkit")]
+    pub(crate) fn registry_retry_began(&self) {
+        if let Some(n) = self.retry_began.lock().ok().and_then(|mut g| g.take()) {
+            n.notify_one();
+        }
+    }
+
+    /// Whether the stale registry's retry is held now ([`Hub::hold_registry_retry`]).
     pub(crate) fn registry_retry_held(&self) -> bool {
         #[cfg(feature = "testkit")]
         let held = self.retry_held.load(Ordering::Acquire);

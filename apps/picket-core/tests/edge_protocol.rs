@@ -4715,6 +4715,35 @@ async fn followed(c: &common::Core) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_registry_retry_already_on_its_way_when_held_follows_nothing() {
+    // #132 (tests): a stale registry's retry that set out before the hold, its job queued behind
+    // a busy writer, sees the hold when its turn comes and leaves the registry as it is, so a test
+    // that holds the retry has core.db followed only when it chooses.
+    let c = common::start_core(plain()).await;
+    let hub = &c.state.edges.hub;
+    let (go, held) = hold_writer(&c).await;
+    let free = c.state.db.write_queue_free();
+    let began = hub.notify_registry_retry();
+    hub.mark_registry_stale();
+    tokio::time::timeout(Duration::from_secs(10), began.notified())
+        .await
+        .expect("a retry sets out");
+    let queued = tokio::time::timeout(Duration::from_secs(10), async {
+        while c.state.db.write_queue_free() >= free {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await;
+    assert!(queued.is_ok(), "its job is queued");
+    hub.hold_registry_retry(true);
+    let_writer_go(&c, go, held).await;
+    assert!(hub.registry_stale(), "the held retry followed nothing");
+    hub.hold_registry_retry(false);
+    followed(&c).await;
+    assert!(!hub.registry_stale());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_csrs_pin_check_stalled_on_core_db_is_asked_to_retry_without_waiting_for_it() {
     // #132: a CSR's pin check reads core.db (the registry doesn't vouch for its key), and the read
     // doesn't finish: as the request arrives, or again once its body is in. Either way the edge is
