@@ -73,7 +73,11 @@ fn intent_json(s: Option<String>) -> Option<Value> {
 pub(crate) fn intent_route(stored: Option<&Value>, key: &str) -> Option<String> {
     match stored {
         None => None,
-        Some(Value::Object(o)) => o.get(key).and_then(Value::as_str).map(str::to_owned),
+        Some(Value::Object(o)) => match o.get(key) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(id)) => Some(id.clone()),
+            Some(_) => Some(UNREADABLE_ROUTE.to_owned()),
+        },
         Some(_) => Some(UNREADABLE_ROUTE.to_owned()),
     }
 }
@@ -1364,10 +1368,35 @@ mod tests {
     fn a_route_is_the_intents_and_fails_closed_when_it_cant_be_read() {
         let intent = serde_json::json!({"proxy": "relay", "dns_group": null});
         assert_eq!(intent_route(Some(&intent), "proxy").as_deref(), Some("relay"));
-        assert_eq!(intent_route(Some(&intent), "dns_group"), None, "an explicit direct route");
+        assert_eq!(
+            intent_route(Some(&intent), "dns_group"),
+            None,
+            "an explicit direct route"
+        );
         assert_eq!(intent_route(None, "proxy"), None, "no intent: direct");
+        for key in ["proxy", "dns_group"] {
+            for invalid in [
+                serde_json::json!(false),
+                0.into(),
+                serde_json::json!([]),
+                serde_json::json!({}),
+            ] {
+                let intent = serde_json::json!({ (key): invalid });
+                assert_eq!(
+                    intent_route(Some(&intent), key).as_deref(),
+                    Some(UNREADABLE_ROUTE)
+                );
+            }
+            assert_eq!(intent_route(Some(&serde_json::json!({})), key), None);
+        }
         let unreadable = intent_json(Some("{broken".into()));
-        assert_eq!(intent_route(unreadable.as_ref(), "proxy").as_deref(), Some(UNREADABLE_ROUTE));
-        assert_eq!(intent_route(unreadable.as_ref(), "dns_group").as_deref(), Some(UNREADABLE_ROUTE));
+        assert_eq!(
+            intent_route(unreadable.as_ref(), "proxy").as_deref(),
+            Some(UNREADABLE_ROUTE)
+        );
+        assert_eq!(
+            intent_route(unreadable.as_ref(), "dns_group").as_deref(),
+            Some(UNREADABLE_ROUTE)
+        );
     }
 }
