@@ -3862,20 +3862,11 @@ async fn review_regressions_upgrade_continuity_dropped_build_now_and_retry_owner
     // `h_cont_v2` (and `$.incarnation` is absent as in a pre-upgrade DB).
     save(&c, "f", "||ads.example^\n||trackers.example^\n").await;
     idle(&c).await;
-    let h_cont_v2 = c
-        .state
-        .db
-        .read(|db| Ok::<_, anyhow::Error>(picket_core::compiler::store::current_head(db, "b-cont")?))
-        .await
-        .unwrap()
-        .expect("b-cont v2 head");
+    let h_cont_v2 = build(&c, "b-cont").await.expect("b-cont v2 head");
     assert_ne!(h_cont_v1, h_cont_v2);
-    // Roll back `e1`'s in-memory published head to `h_cont_v1` by restarting after updating
-    // `edge_manifests`, or verify directly via `bundle_builds.head_id = h_cont_v2` while `e1` holds
-    // `h_cont_v1`: here `e1` currently holds `h_cont_v2`, so let's also register `e_held`? Simpler:
-    // keep `e1` on `h_cont_v1` by pinning `bundle_builds` to `h_cont_v2` and checking both
-    // `e1` (`h_cont_v2`) and a second pre-upgrade DB check with `h_cont_v1` restored below.
-    let h_cont_old = h_cont_v2.clone();
+    // `e1` still holds the older pre-upgrade head `h_cont_v1` while `bundle_builds.head_id` is
+    // the newer `h_cont_v2` (and `$.incarnation` is stripped as in a pre-upgrade DB): rendering
+    // must keep `e1` on its budget-held `h_cont_v1` while keeping newly added `e2` isolated.
     c.state
         .db
         .write(|db| {
@@ -3898,8 +3889,8 @@ async fn review_regressions_upgrade_continuity_dropped_build_now_and_retry_owner
             .manifest
             .bundles
             .get("b-cont"),
-        Some(&h_cont_old),
-        "existing edge keeps restored pre-upgrade blocking head until rebuild commits an owned head"
+        Some(&h_cont_v1),
+        "existing edge keeps budget-held pre-upgrade blocking head until rebuild commits an owned head"
     );
     assert_eq!(
         c.state
@@ -4425,10 +4416,10 @@ async fn review_regressions_all_hot_dry_run_preset_attach_and_legacy_alert_purpo
             "id": "prov-p",
             "name": "Preset Provider",
             "module": "http",
+            "enabled": false,
             "config": {"url": "https://example.invalid/list.txt"},
-            "files": [{"pattern": "response", "format": "adblock"}],
-            "exclude": [],
-            "schedule": "manual"
+            "files": [{"match": "response", "feed": {"format": "adblock"}}],
+            "exclude": []
         }))
         .send()
         .await
@@ -4467,10 +4458,10 @@ async fn review_regressions_all_hot_dry_run_preset_attach_and_legacy_alert_purpo
             "id": "prov-p",
             "name": "Preset Provider Updated",
             "module": "http",
+            "enabled": false,
             "config": {"url": "https://example.invalid/list.txt"},
-            "files": [{"pattern": "response", "format": "adblock"}],
-            "exclude": [],
-            "schedule": "manual"
+            "files": [{"match": "response", "feed": {"format": "adblock"}}],
+            "exclude": []
         }))
         .send()
         .await
