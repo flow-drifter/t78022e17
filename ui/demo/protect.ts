@@ -4,6 +4,8 @@
 // A trial counts from when it starts and never looks back, as in core.
 import type { ConfigChange, LogRecord, ProfileDef } from "../src/api/types";
 import { LISTED, iso, type DemoState } from "./seed";
+import { intents } from "./intents";
+import { profileIntentView } from "../src/test/local-core";
 
 interface Answer {
   status: number;
@@ -187,7 +189,9 @@ export function protect(s: DemoState, method: string, path: string, seg: string[
     const id = def.id ?? "";
     if (!isProfileId(id)) return refused([{ field: "id", code: "bad_profile_id", message: `"${id}" is not a profile id` }], id);
     if (s.profiles.some((x) => x.id === id)) return { status: 409, body: { error: { code: "conflict", message: `a profile with the id ${id} exists` } } };
-    const created = { ...def, system: false };
+    // The body is the profile's intent (#71): it is kept, and the profile runs with what it resolves to.
+    intents(s, "profiles").set(id, { ...(def as Record<string, unknown>), system: false });
+    const created = { ...(profileIntentView({ ...(def as Record<string, unknown>), system: false }).effective as ProfileDef), system: false };
     s.profiles.push(created);
     followTrials(p, id, [], created.trial_bundles ?? [], now);
     p.journal.unshift(change(++p.seq, now, id, { op: "create", after: created }));
@@ -198,9 +202,13 @@ export function protect(s: DemoState, method: string, path: string, seg: string[
   if (seg.length !== 2 || i < 0) return method === "PUT" || method === "DELETE" ? { status: 404, body: { error: { code: "not_found", message: "no such profile" } } } : null;
   const before = s.profiles[i];
   if (method === "PUT") {
-    const after = { ...def, id: before.id, system: before.system };
+    // The body is the profile's intent (#71): it is kept, and the profile runs with what it resolves to.
+    // Kept only once the save is taken: a refused one changes nothing, its view included.
+    const intent = { ...(def as Record<string, unknown>), id: before.id, system: before.system };
+    const after = { ...(profileIntentView(intent).effective as ProfileDef), id: before.id, system: before.system };
     const twice = (after.trial_bundles ?? []).filter((b) => (after.block ?? []).includes(b));
     if (twice.length > 0) return refused([{ field: "trial_bundles", code: "trial_in_block", message: `${twice.join(", ")} is also a block bundle of the profile` }], seg[1]);
+    intents(s, "profiles").set(before.id ?? seg[1], intent);
     const changes = diffOf(before, after);
     s.profiles[i] = after;
     if (Object.keys(changes).length > 0) {
@@ -219,6 +227,7 @@ export function protect(s: DemoState, method: string, path: string, seg: string[
     ];
     if (named.length > 0) return refused(named, seg[1]);
     s.profiles.splice(i, 1);
+    intents(s, "profiles").delete(seg[1]);
     followTrials(p, seg[1], before.trial_bundles ?? [], [], now);
     p.journal.unshift(change(++p.seq, now, seg[1], { op: "delete", before }));
     publish();

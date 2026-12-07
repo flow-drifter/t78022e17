@@ -1750,6 +1750,7 @@ mod saved_at_tests {
 
         for failing_dir in &chain {
             for missing_row in [false, true] {
+                blobs::forget_durable(dir.path());
                 if missing_row {
                     db.write({
                         let b = b3.clone();

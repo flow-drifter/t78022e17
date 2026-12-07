@@ -225,8 +225,9 @@ function CrosscheckFields({ api }: { api: SettingsFormApi }) {
   const zones = useEntities("forward-zones");
   const groups = useEntities("upstream-groups");
   const forwarding = profiles.data && zones.data && groups.data ? forwardingUpstreams(profiles.data, zones.data, groups.data) : null;
-  const part = <K extends keyof Crosscheck>(key: K, words: (v: Crosscheck[K]) => string) =>
-    JSON.stringify(cc[key]) === JSON.stringify(def[key]) ? ({ source: "default" } as const) : ({ source: "override", inherited: words(def[key]) } as const);
+  // Each field is stored on its own (#71): its provenance is core's stored keys, and its Reset
+  // sends null for it alone.
+  const part = <K extends keyof Crosscheck>(key: K, words: (v: Crosscheck[K]) => string) => api.fieldProv("crosscheck", key, words(def[key]));
   const onOff = (v: boolean) => (v ? "on" : "off");
   return (
     <FormSection title="Cross-check" description="A second opinion on answers DNSSEC cannot check. What it finds opens an alert.">
@@ -280,16 +281,16 @@ function CrosscheckFields({ api }: { api: SettingsFormApi }) {
             ) : null;
           }}
         </GroupPicker>
-        <SettingField label="Check answers that say a name does not exist" help="Answers of no such name, an error or no address are compared. This check also needs the DNSSEC audit to be on." provenance={part("negative", onOff)} onReset={() => set({ negative: def.negative })} effective={cc.negative ? "On." : "Off."}>
+        <SettingField label="Check answers that say a name does not exist" help="Answers of no such name, an error or no address are compared. This check also needs the DNSSEC audit to be on." provenance={part("negative", onOff)} onReset={() => api.resetField("crosscheck", "negative")} effective={cc.negative ? "On." : "Off."}>
           {(c) => <Switch {...c} checked={cc.negative} onCheckedChange={(negative) => set({ negative })} />}
         </SettingField>
-        <SettingField label="Check answers that point to a sinkhole or private address" help="Answers with an address such as 0.0.0.0, a private address, or one of the block page addresses an upstream names (on its page under Upstreams) are compared." provenance={part("sinkhole", onOff)} onReset={() => set({ sinkhole: def.sinkhole })} effective={cc.sinkhole ? "On." : "Off."}>
+        <SettingField label="Check answers that point to a sinkhole or private address" help="Answers with an address such as 0.0.0.0, a private address, or one of the block page addresses an upstream names (on its page under Upstreams) are compared." provenance={part("sinkhole", onOff)} onReset={() => api.resetField("crosscheck", "sinkhole")} effective={cc.sinkhole ? "On." : "Off."}>
           {(c) => <Switch {...c} checked={cc.sinkhole} onCheckedChange={(sinkhole) => set({ sinkhole })} />}
         </SettingField>
-        <SettingField label="Check the same answer again after" help="An answer already checked is not sent again within this time." provenance={part("dedupe_window", (d) => formatSeconds(parseDuration(d)))} onReset={() => set({ dedupe_window: def.dedupe_window })}>
+        <SettingField label="Check the same answer again after" help="An answer already checked is not sent again within this time." provenance={part("dedupe_window", (d) => formatSeconds(parseDuration(d)))} onReset={() => api.resetField("crosscheck", "dedupe_window")}>
           {(c) => <DurationInput {...c} value={cc.dedupe_window} onChange={(x) => set({ dedupe_window: x ?? "" })} units={["m", "h", "d"]} unitLabel="Check the same answer again after, unit" />}
         </SettingField>
-        <SettingField label="Cross-check lookup limit" help="The most lookups per minute sent to the cross-check's upstreams." provenance={part("max_per_minute", (n) => `${n} requests per minute`)} onReset={() => set({ max_per_minute: def.max_per_minute })}>
+        <SettingField label="Cross-check lookup limit" help="The most lookups per minute sent to the cross-check's upstreams." provenance={part("max_per_minute", (n) => `${n} requests per minute`)} onReset={() => api.resetField("crosscheck", "max_per_minute")}>
           {(c) => <NumberInput {...c} value={cc.max_per_minute} onChange={(n) => set({ max_per_minute: n ?? 0 })} unit="requests per minute" min={1} max={100_000} />}
         </SettingField>
       </When>

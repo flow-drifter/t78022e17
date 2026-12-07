@@ -2,7 +2,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { deepEqual } from "@/lib/merge";
 import { createEntity, deleteEntity, entityId, getEntity, listEntities, updateEntity, type EntityKind, type EntityTypes, type SaveFlags } from "../entities";
-import { StaleEntity } from "../errors";
+import { ApiError, StaleEntity } from "../errors";
 import { client, unwrap } from "../http";
 import type { Outcome } from "../types";
 import { qk } from "./keys";
@@ -60,19 +60,24 @@ export { StaleEntity };
  * only while the entity still equals it; otherwise it throws `StaleEntity` and writes nothing.
  * `check` replaces that comparison where the form was edited from something else than the
  * entity's read (a lookup provider's stored intent, #12): it runs in the queue and throws
- * `StaleEntity` itself.
+ * `StaleEntity` itself. `compose` replaces both the comparison and `body`: it runs in the queue,
+ * reads what it needs, throws `StaleEntity` itself, and answers the body to send.
  */
 export function useSaveEntity<K extends EntityKind>(kind: K) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ id, body, base, flags, check }: { id?: string; body: EntityTypes[K]; base?: EntityTypes[K]; flags?: SaveFlags; check?: () => Promise<void> }) =>
+    mutationFn: ({ id, body, base, flags, check, compose }: { id?: string; body: EntityTypes[K]; base?: EntityTypes[K]; flags?: SaveFlags; check?: () => Promise<void>; compose?: () => Promise<Composed<EntityTypes[K]>> }) =>
       id
         ? serialised(entityKey(kind, id), async () => {
             if (check) await check();
-            else if (base !== undefined) {
+            else if (base !== undefined && !compose) {
               const current = await getEntity(kind, id);
               if (!deepEqual(current, base)) throw new StaleEntity(current);
             }
+            // A save whose body depends on what core has now (#71: a profile's intent merged with
+            // a change made elsewhere) reads it here, in the entity's turn, and checks it itself;
+            // the write is conditional on that read.
+            if (compose) return composedWrite(compose, (c) => updateEntity(kind, id, c.body, { ...flags, ...(c.revision ? { base_revision: c.revision } : {}) }));
             return updateEntity(kind, id, body, flags);
           })
         : serialised(entityKey(kind, entityId(kind, body)), () => createEntity(kind, body)),
@@ -80,15 +85,51 @@ export function useSaveEntity<K extends EntityKind>(kind: K) {
   });
 }
 
+/** A body composed from a read of core's resolved view, with that view's `revision` (#71). */
+export interface Composed<T> {
+  body: T;
+  revision?: string | null;
+}
+
+/** How often a composed write reads and composes again after core refused it as stale. */
+const COMPOSE_TRIES = 5;
+
 /**
- * The kinds whose save is their intent (#70, decision record 0220): what a read-modify-write starts
+ * A write whose body is composed from a read (#71): sent conditional on the read's revision.
+ * Core refuses it (`409 intent_changed`) when something wrote the entity between the read and
+ * this write; it is then read and composed again, which asks again where the new state needs it.
+ */
+export async function composedWrite<T, R>(compose: () => Promise<Composed<T>>, put: (c: Composed<T>) => Promise<R>, tries = COMPOSE_TRIES): Promise<R> {
+  const c = await compose();
+  try {
+    return await put(c);
+  } catch (e) {
+    if (tries > 1 && e instanceof ApiError && e.status === 409 && e.code === "intent_changed") return composedWrite(compose, put, tries - 1);
+    throw e;
+  }
+}
+
+/**
+ * The kinds whose save is their intent (#70, #71, decision record 0220): what a read-modify-write starts
  * from is the stored intent (the entity's own fields and what is set on it), so a change of one of
  * its own fields (on, off, its excluded files) never turns an inherited value into one set here.
  */
-const INTENT_READ: Partial<Record<EntityKind, (id: string) => Promise<unknown>>> = {
-  feeds: (id) => unwrap(client.GET("/api/ui/v1/feeds/{id}/resolved", { params: { path: { id } } })).then((v) => v.stored),
-  "feed-providers": (id) => unwrap(client.GET("/api/ui/v1/feed-providers/{id}/resolved", { params: { path: { id } } })).then((v) => v.stored),
+const INTENT_READ: Partial<Record<EntityKind, (id: string) => Promise<{ stored: unknown; revision?: string | null }>>> = {
+  feeds: (id) => unwrap(client.GET("/api/ui/v1/feeds/{id}/resolved", { params: { path: { id } } })).then((v) => ({ stored: v.stored })),
+  "feed-providers": (id) => unwrap(client.GET("/api/ui/v1/feed-providers/{id}/resolved", { params: { path: { id } } })).then((v) => ({ stored: v.stored })),
+  // #71: a profile's identity, relationships and the behaviour it sets, with the revision a write
+  // from it is conditional on.
+  // Core refuses a view over an intent it can't read; one without an object is refused here, so a
+  // read-modify-write never drops what is set there.
+  profiles: (id) =>
+    unwrap(client.GET("/api/ui/v1/profiles/{id}/resolved", { params: { path: { id } } })).then((v) => {
+      if (v.stored === null || typeof v.stored !== "object" || Array.isArray(v.stored)) throw new Error("Core could not read what this profile sets here, so it was not changed.");
+      return { stored: v.stored, revision: v.revision };
+    }),
 };
+
+/** A change already there: nothing to write. */
+class Unchanged extends Error {}
 
 /** The result of a read-modify-write: the outcome, or null when the change was already there. */
 export async function modifyEntity<K extends EntityKind>(
@@ -99,10 +140,24 @@ export async function modifyEntity<K extends EntityKind>(
 ): Promise<Outcome | null> {
   return serialised(entityKey(kind, id), async () => {
     const intent = INTENT_READ[kind];
-    const current = intent ? ((await intent(id)) as EntityTypes[K]) : await getEntity(kind, id);
-    const next = change(current);
-    if (next === null) return null;
-    return updateEntity(kind, id, next, flags);
+    if (!intent) {
+      const next = change(await getEntity(kind, id));
+      return next === null ? null : updateEntity(kind, id, next, flags);
+    }
+    // Conditional on the read where core keeps a revision (#71): a write landing in between is
+    // read and the change made again on it, rather than written over.
+    const compose = async (): Promise<Composed<EntityTypes[K]>> => {
+      const now = await intent(id);
+      const next = change(now.stored as EntityTypes[K]);
+      if (next === null) throw new Unchanged();
+      return { body: next, revision: now.revision };
+    };
+    try {
+      return await composedWrite(compose, (c) => updateEntity(kind, id, c.body, { ...flags, ...(c.revision ? { base_revision: c.revision } : {}) }));
+    } catch (e) {
+      if (e instanceof Unchanged) return null;
+      throw e;
+    }
   });
 }
 

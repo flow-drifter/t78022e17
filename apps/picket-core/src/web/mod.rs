@@ -15,6 +15,7 @@ pub mod browser_extension;
 pub mod error;
 pub mod events;
 pub mod impact;
+pub mod local_live;
 pub mod media;
 pub mod net_live;
 pub mod openapi;

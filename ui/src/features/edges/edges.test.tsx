@@ -6,16 +6,18 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { qk } from "@/api/queries";
-import type { ChartLine, EdgeStatusView, EdgeView, ListenerDef } from "@/api/types";
+import type { ChartLine, EdgeDef, EdgeStatusView, EdgeView, ListenerDef } from "@/api/types";
 import { mutations, reply, type Call, type Route } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { clearFollows } from "@/features/rollout/follow";
+import { edgeView } from "@/test/local-core";
 import { CONFIG, EDGE, EDGE_B, EDGE_ID, LISTENER, STATUS, edgeStatus, networkCore, page, releaseState } from "@/features/network/testing";
 import { inventoryWords } from "@/features/network/interface-inventory";
 import { cpuPercent, firewallFill, spoolAge } from "./charts";
 import { KEY_RE, conditionTone, conditionWords, conditionsOf, connectionWords, detailText, eventWords, overlayDefault, verdictTotal } from "./facts";
 import { parseEdgeSearch, parseEdgesSearch, parseNewEdgeSearch } from "./search";
-import { edgeProvenance, redirectCovered, validateEdge } from "./settings";
+import { EDGE_LAYERS, edgeProvenance, redirectCovered, validateEdge, withFirewallLists, withoutUnchangedUnifi } from "./settings";
+import { mergeIntents, overlapsOf } from "@/features/lists/inherit";
 
 const T = { timeout: 8000 };
 afterEach(() => clearFollows());
@@ -117,6 +119,7 @@ describe("an edge's settings, checked before saving", () => {
   const base = { ...(EDGE as unknown as EdgeView) };
   const values = (over: Record<string, unknown> = {}) =>
     ({
+      $overrides: [],
       name: "gw",
       key: base.key ?? "",
       platform: "unifi",
@@ -174,15 +177,18 @@ describe("an edge's settings, checked before saving", () => {
     expect(validateEdge(values({ ...on, platform: "debian" }), EDGE_ID, [])).toEqual({});
   });
 
-  it("says Default or Set here, with what the document cannot tell decided for edges", () => {
-    expect(edgeProvenance("bundle_budget_mib", "384", "unifi")).toEqual({ source: "default" });
-    expect(edgeProvenance("bundle_budget_mib", "512", "unifi")).toEqual({ source: "override", inherited: "384 MiB" });
-    // The overlay budget's default is the platform's, not one number.
-    expect(edgeProvenance("overlay_budget_mib", "", "debian")).toEqual({ source: "default" });
-    expect(edgeProvenance("overlay_budget_mib", "8", "debian")).toEqual({ source: "override", inherited: "4 MiB", inheritedFrom: "The Debian default" });
-    expect(edgeProvenance("overlay_budget_mib", "8", "unifi")).toMatchObject({ inherited: "16 MiB", inheritedFrom: "The UniFi gateway default" });
-    expect(edgeProvenance("logging.ssd_spool_max_mib", "", "unifi")).toEqual({ source: "default" });
-    expect(edgeProvenance("auto_update", "false", "unifi")).toEqual({ source: "override", inherited: "on" });
+  it("says Default, From preset or Set here by the edge's intent (#71), with what it inherits", () => {
+    const at = (platform: "unifi" | "debian", $overrides: string[] = []) => ({ platform, $overrides });
+    const view = { inherited: { bundle_budget_mib: 384, auto_update: true, logging: { ssd_spool_max_mib: null } } };
+    expect(edgeProvenance("bundle_budget_mib", at("unifi"), view)).toEqual({ source: "default" });
+    // Set here, even at the value it inherits.
+    expect(edgeProvenance("bundle_budget_mib", at("unifi", ["bundle_budget_mib"]), view)).toEqual({ source: "override", inherited: "384 MiB" });
+    // The overlay budget comes from the platform, the preset layer.
+    expect(edgeProvenance("overlay_budget_mib", at("debian"), view)).toEqual({ source: "preset", preset: "Debian", id: "debian" });
+    expect(edgeProvenance("overlay_budget_mib", at("debian", ["overlay_budget_mib"]), view)).toEqual({ source: "override", inherited: "4 MiB", inheritedFrom: "The Debian default" });
+    expect(edgeProvenance("overlay_budget_mib", at("unifi", ["overlay_budget_mib"]), view)).toMatchObject({ inherited: "16 MiB", inheritedFrom: "The UniFi gateway default" });
+    expect(edgeProvenance("logging.ssd_spool_max_mib", at("unifi"), view)).toEqual({ source: "default" });
+    expect(edgeProvenance("auto_update", at("unifi", ["auto_update"]), view)).toEqual({ source: "override", inherited: "on" });
   });
 });
 
@@ -1072,15 +1078,15 @@ describe("an edge's settings", () => {
     await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
     const put = mutations(calls)[0]!;
     expect(`${put.method} ${put.path}`).toBe(`PUT /edges/${EDGE_ID}`);
-    expect(put.body).toMatchObject({
-      id: EDGE_ID,
+    // The edge's intent (#71): what it is and covers, and the settings set here only.
+    expect(put.body).toEqual({
       name: NAME,
+      key: EDGE.key,
       platform: "unifi",
       bundle_budget_mib: 512,
-      overlay_budget_mib: null,
-      firewall: { interfaces: [{ name: "br0", mode: "monitor" }], ack_wait_ms: 20 },
+      firewall: { interfaces: [{ name: "br0", mode: "monitor" }], always_reachable: [], exempt_sources: [] },
       unifi: { redirect: null },
-      logging: { query_waterfall: true, retention_h: 72, spool_max_mib: 256, ssd_spool_max_mib: null },
+      logging: { query_waterfall: true },
     });
     // What the list adds for display is not sent back.
     expect(put.body).not.toHaveProperty("status");
@@ -1110,6 +1116,261 @@ describe("an edge's settings", () => {
     expect(screen.queryByRole("region", { name: "These settings' way to the edge" })).toBeNull();
   });
 
+  it("take the platform's budget from core's view, not from this page's own numbers (#71)", async () => {
+    const user = userEvent.setup();
+    // Core says this edge's platform gives 24 MiB.
+    const view = edgeView(EDGE);
+    const served = { ...view, inherited: { ...(view.inherited as object), overlay_budget_mib: 24 } };
+    networkCore({ statuses: { [EDGE_ID]: edgeStatus() } }, [{ method: "GET", path: `/edges/${EDGE_ID}/resolved`, body: served }]);
+    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    const form = await screen.findByRole("form", { name: "Edge settings" }, T);
+    await user.click(within(form).getByRole("button", { name: /^Memory/ }));
+    const budget = within(form).getByLabelText(/^Memory for recent changes/);
+    expect(budget).toHaveAttribute("placeholder", "24");
+    expect(budget.closest("[data-slot=field]")).toHaveTextContent("24 MiB, the default");
+    await user.type(budget, "8");
+    expect(budget.closest("[data-slot=field]")).toHaveTextContent("24 MiB");
+  });
+
+  it("say on one snapshot what the memory and the log retention are: inherited, set to the platform's, set here (#71)", async () => {
+    const user = userEvent.setup();
+    // Core's view: the platform gives 24 MiB, the overlay budget is set here to null (the
+    // platform's), and core keeps query logs 48 hours. The list's read of the edge is older (72).
+    const view = edgeView(EDGE);
+    const served = {
+      ...view,
+      stored: { ...view.stored, overlay_budget_mib: null, bundle_budget_mib: 512 },
+      inherited: { ...(view.inherited as object), overlay_budget_mib: 24 },
+      effective: { ...view.effective, overlay_budget_mib: null, bundle_budget_mib: 512, logging: { ...(view.effective.logging as object), retention_h: 48 } },
+    };
+    networkCore({ statuses: { [EDGE_ID]: edgeStatus() } }, [{ method: "GET", path: `/edges/${EDGE_ID}/resolved`, body: served }]);
+    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    const form = await screen.findByRole("form", { name: "Edge settings" }, T);
+    // Collapsed: what is set here, in words; the null budget is the platform's, not "no limit".
+    const memory = within(form).getByRole("button", { name: /^Memory/ });
+    expect(memory).toHaveTextContent("Memory for recent changes 24 MiB, the default on UniFi gateway");
+    expect(memory).toHaveTextContent("Memory for bundles 512 MiB");
+    expect(memory).not.toHaveTextContent("no limit");
+    await user.click(memory);
+    const budget = within(form).getByLabelText(/^Memory for recent changes/);
+    const field = budget.closest("[data-slot=field]") as HTMLElement;
+    expect(field.querySelector("[data-provenance]")).toHaveTextContent("Set here");
+    expect(field).toHaveTextContent("24 MiB, the default");
+    expect(within(form).getByLabelText(/^Memory planned for lookup verdicts/).closest("[data-slot=field]")?.querySelector("[data-provenance]")).toHaveTextContent("Default");
+    await user.click(within(form).getByRole("button", { name: /^Query log delivery/ }));
+    expect(form).toHaveTextContent("48 hours");
+    expect(form).not.toHaveTextContent("72 hours");
+    // Only the value core runs with: not the settings' retention, which may be read at another time.
+    expect(form).not.toHaveTextContent("3d");
+  });
+
+  it("say in a closed section what is set here, a value pinned at what it would inherit apart from one changed (#71)", async () => {
+    const user = userEvent.setup();
+    // Set here: the bundle budget at its default 384, request waterfalls explicitly off, and the
+    // answer cache at 32 MiB. The rest inherits.
+    const view = edgeView(EDGE);
+    const stored = { ...view.stored, bundle_budget_mib: 384, cache: { size_mib: 32 }, logging: { ...(view.stored.logging as object), query_waterfall: false } };
+    networkCore({ statuses: { [EDGE_ID]: edgeStatus() } }, [{ method: "GET", path: `/edges/${EDGE_ID}/resolved`, body: { ...view, stored, effective: { ...view.effective, cache: { ...(view.effective.cache as object), size_mib: 32 } } } }]);
+    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    const form = await screen.findByRole("form", { name: "Edge settings" }, T);
+    const memory = within(form).getByRole("button", { name: /^Memory/ });
+    expect(memory).toHaveTextContent("Set here: Memory for bundles 384 MiB, the same as it would inherit");
+    expect(memory).not.toHaveTextContent("Memory planned for lookup verdicts");
+    const cache = within(form).getByRole("button", { name: /^Answer cache/ });
+    expect(cache).toHaveTextContent("Set here: Answer cache size 32 MiB");
+    expect(cache).not.toHaveTextContent("the same as it would inherit");
+    const delivery = within(form).getByRole("button", { name: /^Query log delivery/ });
+    expect(delivery).toHaveTextContent("Request waterfalls Off, the same as it would inherit");
+    // Nothing set here: says so.
+    expect(within(form).getByRole("button", { name: /^Limits per device/ })).toHaveTextContent("Nothing here is set on this object: everything is inherited.");
+    // Pinning a value at what it inherits, here, is set here too.
+    await user.click(within(form).getByRole("button", { name: /^Limits per device/ }));
+    const qps = within(form).getByLabelText(/^Queries a second per device/);
+    await user.clear(qps);
+    await user.type(qps, "100");
+    await user.click(within(form).getByRole("button", { name: /^Limits per device/, expanded: true }));
+    expect(within(form).getByRole("button", { name: /^Limits per device/ })).toHaveTextContent("Queries a second per device 100 queries a second, the same as it would inherit");
+  });
+
+  it("ask again when the other side's overlay budget goes from left out to null while the question is open (#71)", async () => {
+    const user = userEvent.setup();
+    // What the page starts from: the budget set here to 16.
+    const base = edgeView(EDGE);
+    let stored: Record<string, unknown> = { ...base.stored, overlay_budget_mib: 16 };
+    const { calls } = networkCore({ statuses: { [EDGE_ID]: edgeStatus() } }, [
+      { method: "GET", path: `/edges/${EDGE_ID}/resolved`, body: () => ({ ...base, stored, effective: { ...base.effective, overlay_budget_mib: stored.overlay_budget_mib ?? 16 } }) },
+    ]);
+    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    const form = await screen.findByRole("form", { name: "Edge settings" }, T);
+    await user.click(within(form).getByRole("button", { name: /^Memory/ }));
+    const budget = within(form).getByLabelText(/^Memory for recent changes/);
+    await user.clear(budget);
+    await user.type(budget, "8");
+    // Elsewhere, the budget is reset: left out.
+    stored = Object.fromEntries(Object.entries(stored).filter(([k]) => k !== "overlay_budget_mib"));
+    await user.click(within(form).getByRole("button", { name: "Save settings" }));
+    await user.click(await within(form).findByRole("button", { name: "Save mine over it" }, T));
+    const first = await screen.findByRole("alertdialog", { name: "Saving yours replaces a change made elsewhere" }, T);
+    // While it is open, the other side sets it to null: a different change, asked about again.
+    stored = { ...stored, overlay_budget_mib: null };
+    await user.click(within(first).getByRole("button", { name: "Save mine over it" }));
+    const again = await screen.findByRole("alertdialog", { name: "Saving yours replaces a change made elsewhere" }, T);
+    expect(mutations(calls)).toHaveLength(0);
+    await user.click(within(again).getByRole("button", { name: "Save mine over it" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    expect(mutations(calls)[0]!.body).toMatchObject({ overlay_budget_mib: 8 });
+  });
+
+  it("take the platform and its UniFi redirect check from one side when both sides changed one of them (#71)", () => {
+    const base = { name: "e", platform: "unifi", unifi: { redirect: false } };
+    // Mine moves the edge to Debian; elsewhere the redirect check was turned on.
+    const mine = { name: "e", platform: "debian" };
+    const theirs = { name: "e", platform: "unifi", unifi: { redirect: true } };
+    expect(overlapsOf(base, mine, theirs, EDGE_LAYERS)).toEqual(["platform", "unifi"]);
+    expect(mergeIntents(base, mine, theirs, EDGE_LAYERS)).toEqual({ name: "e", platform: "debian" });
+    // Only one side changed the pair: nothing to ask, that side's is taken.
+    expect(overlapsOf(base, { ...base, name: "f" }, theirs, EDGE_LAYERS)).toEqual([]);
+    expect(mergeIntents(base, { ...base, name: "f" }, theirs, EDGE_LAYERS)).toEqual({ name: "f", platform: "unifi", unifi: { redirect: true } });
+    // One side drops the last firewall interface, the other turns the redirect on: asked about,
+    // and saving mine takes the firewall and the redirect from mine, never one from each.
+    // Both edits are valid on their own: the redirect starts off (null) with one firewall interface.
+    const fw = { name: "e", platform: "unifi", firewall: { interfaces: [{ name: "br0", mode: "enforce" }] }, unifi: { redirect: null } };
+    const dropped = { ...fw, firewall: { interfaces: [] } };
+    const redirected = { ...fw, unifi: { redirect: { interfaces: ["br0"] } } };
+    // Either side saving over the other is asked about, and keeps its own firewall and redirect.
+    expect(overlapsOf(fw, dropped, redirected, EDGE_LAYERS)).toEqual(["firewall.interfaces", "unifi"]);
+    expect(mergeIntents(fw, dropped, redirected, EDGE_LAYERS)).toEqual(dropped);
+    expect(overlapsOf(fw, redirected, dropped, EDGE_LAYERS)).toEqual(["firewall.interfaces", "unifi"]);
+    expect(mergeIntents(fw, redirected, dropped, EDGE_LAYERS)).toEqual(redirected);
+    // Firewall lists a stored intent leaves out are the empty lists a save sends: a rename
+    // elsewhere does not make a firewall change here an overlap.
+    const sent = { name: "e", platform: "unifi", firewall: { interfaces: [], always_reachable: [], exempt_sources: [] } };
+    const acked = { ...sent, firewall: { ...sent.firewall, ack_wait_ms: 500 } };
+    const renamed = withFirewallLists({ name: "f", platform: "unifi" });
+    expect(overlapsOf(sent, acked, renamed, EDGE_LAYERS)).toEqual([]);
+    expect(mergeIntents(sent, acked, renamed, EDGE_LAYERS)).toEqual({ ...acked, name: "f" });
+    // An edge stored without `unifi`: the form's `redirect: null` is not a change elsewhere.
+    const stored = { name: "e", platform: "unifi" };
+    const def = (x: object) => x as EdgeDef;
+    const [ancestorU, mineU] = withoutUnchangedUnifi(def({ ...sent, unifi: { redirect: null } }), def({ ...acked, unifi: { redirect: null } }), stored);
+    expect(overlapsOf(ancestorU, mineU, renamed, EDGE_LAYERS)).toEqual([]);
+    expect(mergeIntents(ancestorU, mineU, renamed, EDGE_LAYERS)).not.toHaveProperty("unifi");
+    // Turned on in the draft, it is the draft's change.
+    const [, on] = withoutUnchangedUnifi(def({ ...sent, unifi: { redirect: null } }), def({ ...acked, unifi: { redirect: { interfaces: ["br0"] } } }), stored);
+    expect(on.unifi).toEqual({ redirect: { interfaces: ["br0"] } });
+  });
+
+  /** Core's view of the edge with a revision that moves on every write, and a PUT refused on an older one, as core refuses it (#71). */
+  const revisedCore = () => {
+    const base = edgeView(EDGE);
+    const st = { stored: { ...base.stored } as Record<string, unknown>, revision: 0, landing: null as null | (() => void) };
+    const view = () => ({ ...base, stored: st.stored, revision: `r${st.revision}`, effective: { ...base.effective, overlay_budget_mib: st.stored.overlay_budget_mib ?? 16, auto_update: st.stored.auto_update ?? base.effective.auto_update } });
+    const { calls } = networkCore({ statuses: { [EDGE_ID]: edgeStatus() } }, [
+      { method: "GET", path: `/edges/${EDGE_ID}/resolved`, body: view },
+      {
+        method: "PUT",
+        path: `/edges/${EDGE_ID}`,
+        body: (c: Call) => {
+          const land = st.landing;
+          st.landing = null;
+          land?.();
+          if (c.query.get("base_revision") !== `r${st.revision}`) return reply(409, { error: { code: "intent_changed", message: "this edge changed since its settings were read" } });
+          st.stored = c.body as Record<string, unknown>;
+          st.revision += 1;
+          return { id: EDGE_ID, entity: { ...EDGE, ...st.stored }, warnings: [] };
+        },
+      },
+    ]);
+    const elsewhere = (change: (s: Record<string, unknown>) => Record<string, unknown>) => {
+      st.stored = change(st.stored);
+      st.revision += 1;
+    };
+    return { calls, st, elsewhere };
+  };
+
+  it("do not write over a change that lands between the read a save composes from and its write (#71)", async () => {
+    const user = userEvent.setup();
+    const { calls, st, elsewhere } = revisedCore();
+    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    const form = await screen.findByRole("form", { name: "Edge settings" }, T);
+    await user.clear(within(form).getByLabelText(/^Name/));
+    await user.type(within(form).getByLabelText(/^Name/), "Mine");
+    st.landing = () => elsewhere((s) => ({ ...s, overlay_budget_mib: 12 }));
+    await user.click(within(form).getByRole("button", { name: "Save settings" }));
+    expect(await within(form).findByText("Not saved: this was changed elsewhere after you opened it.", undefined, T)).toBeInTheDocument();
+    expect(mutations(calls)).toHaveLength(1);
+    expect(mutations(calls)[0]!.query.get("base_revision")).toBe("r0");
+    expect(st.stored).toMatchObject({ overlay_budget_mib: 12 });
+    expect(st.stored).not.toMatchObject({ name: "Mine" });
+  });
+
+  it("compose again on what core has when a write lands under a save of mine over it (#71)", async () => {
+    const user = userEvent.setup();
+    const { calls, st, elsewhere } = revisedCore();
+    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    const form = await screen.findByRole("form", { name: "Edge settings" }, T);
+    await user.clear(within(form).getByLabelText(/^Name/));
+    await user.type(within(form).getByLabelText(/^Name/), "Mine");
+    elsewhere((s) => ({ ...s, overlay_budget_mib: 12 }));
+    await user.click(within(form).getByRole("button", { name: "Save settings" }));
+    st.landing = () => elsewhere((s) => ({ ...s, auto_update: false }));
+    await user.click(await within(form).findByRole("button", { name: "Save mine over it" }, T));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(2), T);
+    expect(st.stored).toMatchObject({ name: "Mine", overlay_budget_mib: 12, auto_update: false });
+  });
+
+  it("leave nothing waiting when the page goes while the question is open (#71)", async () => {
+    const user = userEvent.setup();
+    const base = edgeView(EDGE);
+    let stored: Record<string, unknown> = { ...base.stored };
+    const { calls } = networkCore({ statuses: { [EDGE_ID]: edgeStatus() } }, [{ method: "GET", path: `/edges/${EDGE_ID}/resolved`, body: () => ({ ...base, stored, effective: { ...base.effective, overlay_budget_mib: stored.overlay_budget_mib ?? 16 } }) }]);
+    const first = renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    let form = await screen.findByRole("form", { name: "Edge settings" }, T);
+    await user.click(within(form).getByRole("button", { name: /^Memory/ }));
+    await user.type(within(form).getByLabelText(/^Memory for recent changes/), "8");
+    stored = { ...stored, overlay_budget_mib: 12 };
+    await user.click(within(form).getByRole("button", { name: "Save settings" }));
+    await user.click(await within(form).findByRole("button", { name: "Save mine over it" }, T));
+    await screen.findByRole("alertdialog", undefined, T);
+    first.unmount();
+    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    form = await screen.findByRole("form", { name: "Edge settings" }, T);
+    await user.clear(within(form).getByLabelText(/^Name/));
+    await user.type(within(form).getByLabelText(/^Name/), "Renamed");
+    await user.click(within(form).getByRole("button", { name: "Save settings" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    expect(mutations(calls)[0]!.body).toMatchObject({ name: "Renamed", overlay_budget_mib: 12 });
+  });
+
+  it("take their values from one read of core's view, not from an older read of the edges (#71)", async () => {
+    const user = userEvent.setup();
+    // Core's view: the cache set here to 32 MiB; the edges' list read is older (8 MiB).
+    const newer = { ...EDGE, cache: { ...(EDGE.cache as object), size_mib: 32 } };
+    const { calls } = networkCore({ edges: [newer], statuses: { [EDGE_ID]: edgeStatus() } }, [{ method: "GET", path: "/edges", body: page([EDGE]) }, { method: "GET", path: `/edges/${EDGE_ID}`, body: EDGE }]);
+    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    const form = await screen.findByRole("form", { name: "Edge settings" }, T);
+    await user.clear(within(form).getByLabelText(/^Name/));
+    await user.type(within(form).getByLabelText(/^Name/), "Renamed");
+    await user.click(within(form).getByRole("button", { name: "Save settings" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    expect(mutations(calls)[0]!.body).toMatchObject({ name: "Renamed", cache: { size_mib: 32 } });
+  });
+
+  it("keep an overlay budget set here to the platform's (null) through a rename (#71)", async () => {
+    const user = userEvent.setup();
+    const view = edgeView(EDGE);
+    // Core runs it with the platform's number; the intent keeps null.
+    const served = { ...view, stored: { ...view.stored, overlay_budget_mib: null }, effective: { ...view.effective, overlay_budget_mib: 16 } };
+    const { calls } = networkCore({ statuses: { [EDGE_ID]: edgeStatus() } }, [{ method: "GET", path: `/edges/${EDGE_ID}/resolved`, body: served }]);
+    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    const form = await screen.findByRole("form", { name: "Edge settings" }, T);
+    await user.clear(within(form).getByLabelText(/^Name/));
+    await user.type(within(form).getByLabelText(/^Name/), "Renamed");
+    await user.click(within(form).getByRole("button", { name: "Save settings" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    expect(mutations(calls)[0]!.body).toMatchObject({ name: "Renamed", overlay_budget_mib: null });
+  });
+
   it("are not written over a change made elsewhere: a save asks first, whether or not the page has read the change", async () => {
     const user = userEvent.setup();
     const { calls, state } = networkCore({ statuses: { [EDGE_ID]: edgeStatus() } });
@@ -1127,7 +1388,8 @@ describe("an edge's settings", () => {
     // the draft started from, so it asks again rather than passing against the latest read.
     await waitFor(() => expect(queryClient.getQueryData<EdgeView[]>(qk.edges)?.[0]?.auto_update).toBe(false), T);
     await user.click(within(form).getByRole("button", { name: "Save settings" }));
-    await waitFor(() => expect(calls.filter((c) => c.method === "GET" && c.path === `/edges/${EDGE_ID}`).length).toBeGreaterThanOrEqual(2), T);
+    // The save reads core's view of the edge again in its turn (#71).
+    await waitFor(() => expect(calls.filter((c) => c.method === "GET" && c.path === `/edges/${EDGE_ID}/resolved`).length).toBeGreaterThanOrEqual(3), T);
     expect(mutations(calls)).toHaveLength(0);
     expect(within(form).getByText("Not saved: this was changed elsewhere after you opened it.")).toBeInTheDocument();
     await user.click(within(form).getByRole("button", { name: "Save mine over it" }));
@@ -1150,6 +1412,18 @@ describe("an edge's settings", () => {
     await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
     expect(mutations(calls)[0]!.body).toMatchObject({ name: "Mine" });
     expect(form.querySelector("[data-slot=form-conflict]")).toBeNull();
+  });
+
+  it("can still be deleted while core can't read what the edge sets (#71)", async () => {
+    const user = userEvent.setup();
+    const { calls } = networkCore({}, [{ method: "GET", path: `/edges/${EDGE_ID}/resolved`, body: () => reply(409, { error: { code: "intent_unreadable", message: "this edge's stored intent can't be read" } }) }]);
+    const { router } = renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    await user.click(await screen.findByRole("button", { name: "Delete edge" }, T));
+    const dialog = await screen.findByRole("alertdialog", { name: `Delete the edge ${NAME}?` }, T);
+    expect(await within(dialog).findByRole("list", { name: "Affected objects" }, T)).toHaveTextContent("DoH LAN");
+    await user.click(within(dialog).getByRole("button", { name: "Delete edge" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/edges"), T);
+    expect(mutations(calls).map((c) => `${c.method} ${c.path}`)).toEqual([`DELETE /edges/${EDGE_ID}`]);
   });
 
   it("deleting says which listeners lose the edge, then deletes it", async () => {

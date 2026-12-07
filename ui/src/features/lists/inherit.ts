@@ -287,6 +287,17 @@ function slotsOf(paths: string[]): Map<string, string[]> {
   return slots;
 }
 
+/** Takes the slots at or under each `together` field out of `slots`, as one slot's paths. */
+function joinSlots(slots: Map<string, string[]>, together: readonly string[]): string[] {
+  return [...slots.keys()]
+    .filter((root) => together.some((k) => under(root, k)))
+    .flatMap((root) => {
+      const paths = slots.get(root) ?? [];
+      slots.delete(root);
+      return paths;
+    });
+}
+
 /** The part of a flat intent in a slot. */
 const inSlot = (f: Record<string, [unknown]>, paths: string[]) => Object.fromEntries(paths.filter((p) => Object.hasOwn(f, p)).map((p) => [p, f[p]]));
 
@@ -304,17 +315,33 @@ export function mergeIntents(base: unknown, mine: unknown, theirs: unknown, laye
   const t = flat(theirs, layers);
   let out: Record<string, unknown> = {};
   const slots = slotsOf([...new Set([...Object.keys(b), ...Object.keys(m), ...Object.keys(t)])]);
-  const joined = (layers.together ?? []).flatMap((k) => {
-    const paths = slots.get(k) ?? [];
-    slots.delete(k);
-    return paths;
-  });
+  const joined = joinSlots(slots, layers.together ?? []);
   for (const paths of [...slots.values(), joined]) {
     const [sb, sm, st] = [inSlot(b, paths), inSlot(m, paths), inSlot(t, paths)];
     const take = sameJson(sm, sb) ? st : sm;
     for (const [p, v] of Object.entries(take)) if (v) out = put(out, p, copy(v[0]));
   }
   return out;
+}
+
+/**
+ * The slots both sides changed from `base`, each to something else: where "Save mine over it"
+ * (`mergeIntents`) replaces a change made elsewhere, for the page to say before it saves (#71).
+ * `together` counts as one slot, named by each of its fields either side changed.
+ */
+export function overlapsOf(base: unknown, mine: unknown, theirs: unknown, layers: Layers): string[] {
+  const b = flat(base, layers);
+  const m = flat(mine, layers);
+  const t = flat(theirs, layers);
+  const slots = slotsOf([...new Set([...Object.keys(b), ...Object.keys(m), ...Object.keys(t)])]);
+  const joined = joinSlots(slots, layers.together ?? []);
+  const out: string[] = [];
+  for (const paths of [...slots.values(), joined]) {
+    const [sb, sm, st] = [inSlot(b, paths), inSlot(m, paths), inSlot(t, paths)];
+    if (sameJson(sm, sb) || sameJson(st, sb) || sameJson(sm, st)) continue;
+    out.push(...paths.filter((p) => !sameJson(inSlot(m, [p]), inSlot(b, [p])) || !sameJson(inSlot(t, [p]), inSlot(b, [p]))));
+  }
+  return [...new Set(out)].sort(byPath);
 }
 
 /**

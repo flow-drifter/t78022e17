@@ -15,7 +15,10 @@ import {
   enforceTrial,
   fieldOf,
   hiddenWhy,
+  intentOf,
+  isSet,
   moved,
+  overridesOf,
   profileWarnings,
   provenanceOf,
   reachOf,
@@ -30,17 +33,19 @@ import {
   unknownLimits,
   validateProfile,
   valuesOf,
+  withOverride,
   type ProfileValues,
 } from "./model";
 
 const ctx = { creating: false, existingIds: [] };
-const base = (over: Partial<ProfileDef> = {}): ProfileValues => valuesOf({ id: "kids", name: "Kids", ...over });
+const base = (over: Partial<ProfileDef> = {}, overrides: string[] = []): ProfileValues => valuesOf({ id: "kids", name: "Kids", ...over }, overrides);
 
 describe("a profile's values", () => {
   it("fills in core's defaults, and sends back the saved profile's own keys", () => {
     const v = valuesOf({ id: "kids", name: "Kids" });
     expect(v).toMatchObject({ upstream_group: "cloudflare", query_log: "all", before_answer_budget_ms: 150, block_response: { type: "null_ip", ttl: 10, ipv4: null, ipv6: null }, ttl: { min: 0, max: 300 }, traffic_alerts: { lookup_providers: null }, admitted_sources: [{ network: "everyone" }] });
-    expect(bodyOf({ ...v, name: " Kids " }, { id: "kids", system: true })).toMatchObject({ id: "kids", name: "Kids", system: true });
+    // A save sends the profile's intent (#71): its identity and relationships, nothing it inherits.
+    expect(bodyOf({ ...v, name: " Kids " }, { id: "kids", system: true })).toEqual({ id: "kids", name: "Kids", admitted_sources: [{ network: "everyone" }], allow: [], block: [], upstream_group: "cloudflare", forward_zones: [], lookup_providers: [], trial_bundles: [] });
     // A list set to empty stays empty: it is a choice, not a missing value.
     expect(valuesOf({ traffic_alerts: { lookup_providers: [] }, admitted_sources: [] })).toMatchObject({ traffic_alerts: { lookup_providers: [] }, admitted_sources: [] });
   });
@@ -60,11 +65,33 @@ describe("a profile's values", () => {
 });
 
 describe("where a setting's value comes from", () => {
-  it("is Default or Set here by core's stated default, with the default in words", () => {
+  it("is Set here when the profile's intent sets it (#71), with what it inherits in words", () => {
     expect(provenanceOf("query_log", base())).toEqual({ source: "default" });
-    expect(provenanceOf("query_log", base({ query_log: "blocked_and_problems" }))).toEqual({ source: "override", inherited: "All queries" });
-    expect(provenanceOf("firewall.grace_s", base({ firewall: { grace_s: 30 } }))).toEqual({ source: "override", inherited: "120 seconds" });
-    expect(provenanceOf("traffic_alerts.lookup_providers", base({ traffic_alerts: { lookup_providers: [] } }))).toEqual({ source: "override", inherited: "every security lookup provider" });
+    expect(provenanceOf("query_log", base({ query_log: "blocked_and_problems" }, ["query_log"]))).toEqual({ source: "override", inherited: "All queries" });
+    expect(provenanceOf("firewall.grace_s", base({ firewall: { grace_s: 30 } }, ["firewall.grace_s"]))).toEqual({ source: "override", inherited: "120 seconds" });
+    expect(provenanceOf("traffic_alerts.lookup_providers", base({ traffic_alerts: { lookup_providers: [] } }, ["traffic_alerts.lookup_providers"]))).toEqual({ source: "override", inherited: "every security lookup provider" });
+    // A value set here that equals what it inherits is still set here; a value that differs but
+    // is not set here is what the profile inherits (a release's other default).
+    expect(provenanceOf("query_log", base({}, ["query_log"]))).toEqual({ source: "override", inherited: "All queries" });
+    expect(provenanceOf("query_log", base({ query_log: "none" }))).toEqual({ source: "default" });
+    // What Reset brings back is what core says the profile inherits.
+    const inherited = valuesOf({ query_log: "none" });
+    expect(provenanceOf("query_log", base({}, ["query_log"]), inherited)).toEqual({ source: "override", inherited: "No queries" });
+  });
+
+  it("keeps the paths a stored intent sets, a blocked reply and the TTL range whole", () => {
+    expect(overridesOf({ id: "kids", name: "Kids", block: ["b"], query_log: "none", firewall: { grace_s: 30 }, block_response: { type: "nxdomain" }, ttl: { max: 60 } })).toEqual(["block_response", "firewall.grace_s", "query_log", "ttl"]);
+    const v = base({}, ["block_response"]);
+    expect(isSet("block_response.ttl", v)).toBe(true);
+    expect(isSet("block", v)).toBe(false);
+    expect(withOverride(v, "block_response.type", false).$overrides).toEqual([]);
+    expect(withOverride(v, "ttl.min", true).$overrides).toEqual(["block_response", "ttl"]);
+    expect(withOverride(v, "upstream_group", true)).toBe(v);
+  });
+
+  it("turns a whole profile into its intent: its relationships, and the behaviour it sets only", () => {
+    const enforced = { id: "kids", name: "Kids", block: ["a", "t"], trial_bundles: [], query_log: "all", firewall: { grace_s: 120 } } as ProfileDef;
+    expect(intentOf(enforced, { id: "kids", block: ["a"], query_log: "none" })).toEqual({ id: "kids", name: "Kids", block: ["a", "t"], trial_bundles: [], query_log: "none" });
   });
 
   it("gives no provenance to a name, a reference to another object, or a list of objects", () => {
@@ -139,15 +166,21 @@ describe("the form's own checks", () => {
 describe("what a save sends", () => {
   const saved: ProfileDef = { id: "kids", name: "Kids", before_answer_budget_ms: 400, temporary_allows: { self_service: false, max_active: 7, max_duration: "2h", rate_per_hour: 3 }, firewall: { add_entries: false, grace_s: 30 }, block_response: { type: "null_ip", ttl: 20 } };
 
-  it("sends the form's values as they are when core would accept every limit", () => {
-    const v = valuesOf(saved);
-    expect(bodyOf(v, saved)).toEqual({ ...v });
+  const all = ["before_answer_budget_ms", "block_response", "firewall.add_entries", "firewall.grace_s", "temporary_allows.max_active", "temporary_allows.max_duration", "temporary_allows.rate_per_hour", "temporary_allows.self_service"];
+
+  it("sends the values set here as they are when core would accept every limit, and nothing it inherits", () => {
+    const v = valuesOf(saved, all);
+    const body = bodyOf(v, saved);
+    expect(body).toMatchObject({ before_answer_budget_ms: 400, temporary_allows: { self_service: false, max_active: 7, max_duration: "2h", rate_per_hour: 3 }, firewall: { add_entries: false, grace_s: 30 }, block_response: { type: "null_ip", ttl: 20 } });
+    expect(body).not.toHaveProperty("query_log");
+    expect(body).not.toHaveProperty("ttl");
+    expect(body.firewall).not.toHaveProperty("on_full");
     const changed: ProfileValues = { ...v, temporary_allows: { ...v.temporary_allows, max_active: 9 }, firewall: { ...v.firewall, grace_s: 0 } };
     expect(bodyOf(changed, saved)).toMatchObject({ temporary_allows: { max_active: 9 }, firewall: { grace_s: 0 } });
   });
 
   it("sends the saved value in place of an empty or out-of-range limit, never null", () => {
-    const v = valuesOf(saved);
+    const v = valuesOf(saved, all);
     const body = bodyOf(
       {
         ...v,
@@ -158,12 +191,12 @@ describe("what a save sends", () => {
       },
       saved,
     );
-    expect(body).toMatchObject({ before_answer_budget_ms: 400, block_response: { ttl: 20, ipv4: null }, temporary_allows: { self_service: false, max_active: 7, max_duration: "2h", rate_per_hour: 3 }, firewall: { add_entries: false, grace_s: 30 } });
-    expect(JSON.stringify(body)).not.toMatch(/"(before_answer_budget_ms|ttl|max_active|max_duration|rate_per_hour|grace_s|min|max)":null/);
+    expect(body).toMatchObject({ before_answer_budget_ms: 400, block_response: { ttl: 20 }, temporary_allows: { self_service: false, max_active: 7, max_duration: "2h", rate_per_hour: 3 }, firewall: { add_entries: false, grace_s: 30 } });
+    expect(JSON.stringify(body)).not.toMatch(/"(before_answer_budget_ms|ttl|max_active|max_duration|rate_per_hour|grace_s|min|max|ipv4)":null/);
   });
 
   it("sends core's default where there is no saved profile to take the value from", () => {
-    const v = valuesOf({ id: "new", name: "New" });
+    const v = valuesOf({ id: "new", name: "New" }, ["before_answer_budget_ms", "firewall.add_entries", "firewall.grace_s", "temporary_allows.max_active", "temporary_allows.max_duration", "temporary_allows.rate_per_hour", "ttl"]);
     const body = bodyOf({ ...v, before_answer_budget_ms: null, temporary_allows: { ...v.temporary_allows, max_active: null, max_duration: null, rate_per_hour: null }, firewall: { ...v.firewall, add_entries: false, grace_s: null }, ttl: { min: null, max: null } });
     expect(body).toMatchObject({ before_answer_budget_ms: 150, temporary_allows: { max_active: 50, max_duration: "1d", rate_per_hour: 20 }, firewall: { add_entries: false, grace_s: 120 }, ttl: { min: 0, max: 300 } });
   });
@@ -172,13 +205,13 @@ describe("what a save sends", () => {
 describe("confirming the firewall before answering", () => {
   it("is off unless the profile says so, and is sent as set while answers open the firewall", () => {
     expect(valuesOf({ id: "p", name: "P" }).firewall.confirm_before_answer).toBe(false);
-    const on = valuesOf({ id: "p", name: "P", firewall: { confirm_before_answer: true } });
+    const on = valuesOf({ id: "p", name: "P", firewall: { confirm_before_answer: true } }, ["firewall.confirm_before_answer"]);
     expect(on.firewall).toMatchObject({ add_entries: true, confirm_before_answer: true });
-    expect(bodyOf(on)).toMatchObject({ firewall: { add_entries: true, confirm_before_answer: true } });
+    expect(bodyOf(on)).toMatchObject({ firewall: { confirm_before_answer: true } });
   });
 
   it("is sent off once answers no longer open the firewall: core refuses it there, and the form does not show it", () => {
-    const on = valuesOf({ id: "p", name: "P", firewall: { confirm_before_answer: true } });
+    const on = valuesOf({ id: "p", name: "P", firewall: { confirm_before_answer: true } }, ["firewall.add_entries", "firewall.confirm_before_answer"]);
     const hidden: ProfileValues = { ...on, firewall: { ...on.firewall, add_entries: false } };
     expect(bodyOf(hidden)).toMatchObject({ firewall: { add_entries: false, confirm_before_answer: false } });
   });
@@ -258,6 +291,10 @@ describe("who a profile reaches, and what a change does", () => {
     expect(changeLines(saved, { ...saved, block: ["a"] })[0]).toMatch(/^Stops blocking with b/);
     expect(changeLines(saved, { ...saved, query_log: "none" })[0]).toMatch(/^Query log goes from All queries to No queries/);
     expect(changeLines(saved, { ...saved, ttl: { min: 0, max: 60 } })).toEqual(["Changes longest answer lifetime."]);
+    // The same lookup providers in another order: said, with the order it takes (#71).
+    const lp = (ids: string[]) => ids.map((provider) => ({ provider, timing: "after_answer" as const, include_bundles: [], exclude_bundles: [] }));
+    const asked = base({ lookup_providers: lp(["a", "b", "c"]) });
+    expect(changeLines(asked, { ...asked, lookup_providers: lp(["c", "a", "b"]) })).toEqual(["Lookup providers are asked in a new order: c, a, b."]);
   });
 
   it("keeps the same words while a list is reordered further, and says what the order decides", () => {

@@ -8,7 +8,12 @@
 //! replaced by a new one (`picket-core init`). An instance backup restores only into a release of
 //! its own schema version (decision record 0240); nothing carries a configuration across versions.
 //! A missing `metrics.db` is created empty: it only holds chart data, which a recovery leaves out
-//! too.
+//! too. It is built whole under another name and renamed into place ([`publish_metrics`]), so a
+//! start that stops part way never leaves a `metrics.db` without its schema. One that is
+//! demonstrably empty ([`classify_metrics`]: what an older start left when it stopped between
+//! creating the file and its schema, and nothing else) is replaced the same way rather than
+//! refused; one whose WAL or journal may hold committed rows, or any other file that isn't this
+//! release's database, is refused and left as it is.
 //!
 //! **Changing a schema:** edit [`CORE`]'s or [`METRICS`]'s SQL and bump its version. Tables are
 //! `STRICT` (a test checks it), and `tests` lists every table, so a table added or dropped shows
@@ -22,6 +27,7 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::Connection;
 
+use super::evidence::{self, HEADER_LEN, SQLITE_HEADER, side_files};
 use super::{DbOptions, open_connection};
 use crate::error::ExitError;
 
@@ -82,9 +88,12 @@ pub struct Schema {
 /// Version 28: instance backups and restart-based recovery replace the live config restore
 /// (decision record 0240), so `dataset` names the dataset the file holds, and `restore_holds`,
 /// `restore_pending` and `restore_applied` are gone.
+/// Version 29 stores a profile's and an edge's intent (`profiles.intent_json`,
+/// `edges.intent_json`): `body_json` and `settings_json` hold the effective definition, refreshed
+/// at each start (#71, decision record 0220).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 28,
+    version: 29,
     sql: CORE_SQL,
 };
 
@@ -131,11 +140,36 @@ pub fn create_fresh(opts: &DbOptions, s: &Schema) -> Result<()> {
     create(&mut conn, s)
 }
 
-/// Refuses a file whose schema version isn't `s.version` (exit 78). Never changes its schema.
+/// Refuses a file whose schema version isn't `s.version` (exit 78). Opens nothing: the version
+/// is what the files say was last committed ([`evidence::committed`]: a hot journal's first page,
+/// else the WAL's last committed first page, else the header), so refusing a file leaves it, and
+/// the WAL, SHM and journal beside it, exactly as they were, and none is created. A file of this
+/// version is opened afterwards (`Db::open`), where SQLite's own recovery (a journal rolled back,
+/// a WAL read) applies. A missing or empty file with a WAL or journal holding content is refused
+/// as ambiguous: SQLite would delete that WAL on opening a file of no pages.
 pub fn check(opts: &DbOptions, s: &Schema) -> Result<(), ExitError> {
-    let found = open_connection(opts, 2048)
-        .and_then(|c| user_version(&c))
-        .map_err(|e| ExitError::config(format!("cannot read {}: {e:#}", opts.path.display())))?;
+    check_using(opts, s, &[])
+}
+
+/// [`check`], with `extra` workspaces for recovery stand-ins ([`evidence::committed_using`]).
+fn check_using(opts: &DbOptions, s: &Schema, extra: &[std::path::PathBuf]) -> Result<(), ExitError> {
+    let path = opts.path.display();
+    // An I/O failure is retryable (exit 1); what the files say is a refusal (exit 78).
+    let found = match evidence::committed_using(&opts.path, extra)
+        .map_err(|e| ExitError::failed(format!("cannot read {path}: {e:#}")))?
+    {
+        evidence::Committed::Version(v) => v,
+        evidence::Committed::Ambiguous(why) => {
+            return Err(ExitError::config(format!(
+                "{path} {why}; it may hold committed data that opening the file would discard, so \
+                 core leaves every file as it is. Restore it from a backup, or move it and the \
+                 files beside it away"
+            )));
+        }
+        evidence::Committed::NotDatabase(why) => {
+            return Err(ExitError::config(format!("cannot read {path}: it {why}")));
+        }
+    };
     if found != s.version {
         return Err(ExitError::config(format!(
             "{} has schema version {found}; this picket-core ({}) reads version {} only and never \
@@ -150,26 +184,294 @@ pub fn check(opts: &DbOptions, s: &Schema) -> Result<(), ExitError> {
 }
 
 /// Checks `core.db` and `metrics.db` in `data_dir` before core opens them ([`check`]): a missing
-/// or other-version `core.db` exits 78, as does an other-version `metrics.db`; a missing
-/// `metrics.db` is created empty.
+/// or other-version `core.db` exits 78, as does an other-version `metrics.db`; a missing or
+/// demonstrably empty `metrics.db` is replaced by a new one ([`publish_metrics`]), and one whose
+/// files are ambiguous ([`classify_metrics`]) is refused with every file left as it is.
 pub fn check_databases(data_dir: &Path) -> Result<(), ExitError> {
     check_core(data_dir)?;
     let metrics = DbOptions::metrics(data_dir);
-    if !metrics
-        .path
-        .try_exists()
-        .map_err(|e| ExitError::config(format!("cannot check {}: {e}", metrics.path.display())))?
-    {
-        tracing::warn!(path = %metrics.path.display(), "metrics.db is missing; creating it empty");
-        crate::util::write_private_new(&metrics.path, b"")
-            .and_then(|()| create_fresh(&metrics, &METRICS))
-            .map_err(|e| ExitError::config(format!("cannot create {}: {e:#}", metrics.path.display())))?;
+    // An I/O failure reading, publishing or syncing the file is retryable (exit 1, so a
+    // supervisor starts core again); ambiguous files and other versions are refusals (exit 78).
+    let cannot = |what: &str, e: anyhow::Error| {
+        ExitError::failed(format!("cannot {what} {}: {e:#}", metrics.path.display()))
+    };
+    match classify_metrics(&metrics.path).map_err(|e| cannot("read", e))? {
+        MetricsFile::Replace(why) => {
+            tracing::warn!(path = %metrics.path.display(), "metrics.db {why}; creating it empty");
+            publish_metrics(&metrics).map_err(|e| cannot("create", e))?;
+        }
+        MetricsFile::Ambiguous(why) => {
+            return Err(ExitError::config(format!(
+                "{} {why}; it may hold committed data, so core neither replaces nor opens it. \
+                 Move the file and what is beside it away to start with an empty metrics.db",
+                metrics.path.display()
+            )));
+        }
+        MetricsFile::Database => {}
     }
-    check(&metrics, &METRICS)
+    check(&metrics, &METRICS)?;
+    barrier(&metrics.path).map_err(|e| cannot("sync", e))
+}
+
+/// What the files of `metrics.db` are at start ([`classify_metrics`]).
+#[derive(Debug, PartialEq, Eq)]
+enum MetricsFile {
+    /// Missing, or demonstrably empty (what an older start left when it stopped between
+    /// creating the file and its schema): replaced by a new one.
+    Replace(&'static str),
+    /// A WAL or journal with content beside a missing or empty file: committed rows may be in it.
+    /// Refused, nothing opened, checkpointed, renamed or removed.
+    Ambiguous(&'static str),
+    /// A database, or anything else: its version is checked ([`check`]), which refuses it unless
+    /// it is this release's, without writing to it.
+    Database,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`classify_metrics`] had SQLite inspect a candidate (tests).
+    static INSPECTED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Classifies the files of `metrics.db` at `path` as one unit, cheapest evidence first, and
+/// opens nothing that may be a database in use or hold data:
+///
+/// 1. A WAL or journal beside it with content is evidence of committed rows. With the main file
+///    missing or empty, the files are [`MetricsFile::Ambiguous`]; a lone `-shm` holds none.
+/// 2. Missing or empty with no such evidence: [`MetricsFile::Replace`].
+/// 3. The header decides the rest without SQLite: no SQLite header, a page size SQLite never
+///    writes, a schema version other than 0, a physical length other than exactly one page (an
+///    empty-looking first page can hide pages beyond it), or a WAL or journal with content: a
+///    [`MetricsFile::Database`]. A current database, with an ordinary WAL or not, ends here.
+/// 4. What is left is one page, version 0, nothing beside it: SQLite inspects it as an immutable
+///    file (no lock, journal or WAL, nothing written). It is replaced only when it passes
+///    `integrity_check` with one page, no free page, no schema object and version 0.
+fn classify_metrics(path: &Path) -> Result<MetricsFile> {
+    use std::io::Read;
+    let mut evidence = false;
+    let [wal, _shm, journal] = side_files(path);
+    for p in [&wal, &journal] {
+        match std::fs::symlink_metadata(p) {
+            Ok(m) => evidence |= !m.is_file() || m.len() > 0,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("stat {}", p.display())),
+        }
+    }
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(if evidence {
+                MetricsFile::Ambiguous("is missing but a WAL or journal with content is beside it")
+            } else {
+                MetricsFile::Replace("is missing")
+            });
+        }
+        Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
+    };
+    if !meta.is_file() {
+        return Ok(MetricsFile::Database);
+    }
+    if meta.len() == 0 {
+        return Ok(if evidence {
+            MetricsFile::Ambiguous("is empty but a WAL or journal with content is beside it")
+        } else {
+            MetricsFile::Replace("is empty")
+        });
+    }
+    if meta.len() < HEADER_LEN {
+        return Ok(MetricsFile::Database);
+    }
+    let mut head = [0u8; 100];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .with_context(|| format!("read {}", path.display()))?;
+    let Some(page_size) = evidence::page_size(u16::from_be_bytes([head[16], head[17]])) else {
+        return Ok(MetricsFile::Database);
+    };
+    let version = evidence::header_version(&head);
+    if &head[..16] != SQLITE_HEADER || version != 0 || meta.len() != page_size || evidence {
+        return Ok(MetricsFile::Database);
+    }
+    #[cfg(test)]
+    INSPECTED.with(|n| n.set(n.get() + 1));
+    let conn = Connection::open_with_flags(
+        immutable_uri(path),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_URI
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| format!("open {}", path.display()))?;
+    let inspect = || -> Result<bool> {
+        let mut st = conn.prepare("PRAGMA integrity_check")?;
+        let report: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        drop(st);
+        let pages: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+        let free: i64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+        Ok(report == ["ok"] && pages == 1 && free == 0 && is_empty(&conn)?)
+    };
+    let empty = inspect();
+    conn.close().map_err(|(_, e)| e)?;
+    // A file SQLite judges corrupt is left to the version check, which refuses it; any other
+    // SQLite failure (an I/O error) is returned, so the start is retried.
+    let empty = match empty {
+        Ok(empty) => empty,
+        Err(e)
+            if e.downcast_ref::<rusqlite::Error>()
+                .is_some_and(evidence::is_corruption) =>
+        {
+            false
+        }
+        Err(e) => return Err(e).with_context(|| format!("inspect {}", path.display())),
+    };
+    Ok(if empty {
+        MetricsFile::Replace("holds no schema")
+    } else {
+        MetricsFile::Database
+    })
+}
+
+/// A `file:` URI that opens `path` as immutable: SQLite takes no lock and reads no journal or
+/// WAL, and writes nothing. An absolute path gets an empty authority (`file://` then the path),
+/// so one that starts with `//` isn't read as naming a host.
+fn immutable_uri(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut uri = String::from(if path.is_absolute() { "file://" } else { "file:" });
+    for &b in path.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
+            uri.push(char::from(b));
+        } else {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            uri.push('%');
+            uri.push(char::from(HEX[usize::from(b >> 4)]));
+            uri.push(char::from(HEX[usize::from(b & 0xf)]));
+        }
+    }
+    uri.push_str("?immutable=1");
+    uri
+}
+
+/// Removes `path` if it is there.
+fn remove_if_present(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("remove {}", path.display())),
+    }
+}
+
+/// Builds a new `metrics.db` whole under another name in its directory (0600, schema created,
+/// WAL checkpointed into it and closed, fsynced), then renames it over `opts.path` and fsyncs
+/// the directory. A start that stops before the rename leaves the old file (missing, or holding
+/// no schema), so the next start builds it again; the build file it left is removed first. The
+/// old file holds nothing ([`classify_metrics`]), so its side files go before the rename: SQLite
+/// must not apply an old WAL to the new file.
+fn publish_metrics(opts: &DbOptions) -> Result<()> {
+    let dir = opts.path.parent().context("metrics.db has no directory")?;
+    let mut name = opts
+        .path
+        .file_name()
+        .context("metrics.db has no name")?
+        .to_owned();
+    name.push(".init");
+    let build = DbOptions {
+        path: dir.join(name),
+        ..opts.clone()
+    };
+    remove_if_present(&build.path)?;
+    for p in side_files(&build.path) {
+        remove_if_present(&p)?;
+    }
+    // Created 0600 first, whatever the umask: SQLite gives its WAL and SHM the file's mode.
+    crate::util::write_private_new(&build.path, b"")?;
+    {
+        let mut conn = open_connection(&build, build.writer_cache_kib)?;
+        create(&mut conn, &METRICS)?;
+        let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        if busy != 0 {
+            bail!("cannot checkpoint {}", build.path.display());
+        }
+        conn.close().map_err(|(_, e)| e)?;
+    }
+    // Checkpointed: whatever side file the close left holds nothing.
+    for p in side_files(&build.path) {
+        remove_if_present(&p)?;
+    }
+    std::fs::File::open(&build.path)
+        .and_then(|f| f.sync_all())
+        .with_context(|| format!("fsync {}", build.path.display()))?;
+    for p in side_files(&opts.path) {
+        remove_if_present(&p)?;
+    }
+    std::fs::rename(&build.path, &opts.path)
+        .with_context(|| format!("rename {} to {}", build.path.display(), opts.path.display()))?;
+    sync_dir(dir)
+}
+
+/// The durability barrier of an accepted `metrics.db`, at every start before the check succeeds:
+/// the file and the directory that names it are fsynced. A start whose publication renamed the
+/// file in and then failed to sync the directory leaves a file the next start accepts; this
+/// makes its entry durable before anything writes to it, and fails the start again (every start
+/// until it succeeds) when the sync keeps failing. Two fsyncs, nothing read.
+fn barrier(path: &Path) -> Result<()> {
+    std::fs::File::open(path)
+        .and_then(|f| f.sync_all())
+        .with_context(|| format!("fsync {}", path.display()))?;
+    let dir = path.parent().context("metrics.db has no directory")?;
+    sync_dir(dir)?;
+    // A symlinked file: the directory that names the file it links to, too.
+    let target = std::fs::canonicalize(path).with_context(|| format!("resolve {}", path.display()))?;
+    let target_dir = target.parent().context("metrics.db has no directory")?;
+    if std::fs::canonicalize(dir).ok().as_deref() != Some(target_dir) {
+        sync_dir(target_dir)?;
+    }
+    Ok(())
+}
+
+fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(test)]
+    sync_hook::observe(dir)?;
+    crate::util::fsync_dir(dir)
+}
+
+/// Records, per thread, the directories [`sync_dir`] fsyncs, and fails the next ones asked to.
+#[cfg(test)]
+mod sync_hook {
+    use std::cell::{Cell, RefCell};
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static SYNCED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+        static FAILS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    pub(super) fn observe(dir: &Path) -> anyhow::Result<()> {
+        if FAILS.with(|f| f.get()) > 0 {
+            FAILS.with(|f| f.set(f.get() - 1));
+            anyhow::bail!("injected fsync failure for {}", dir.display());
+        }
+        SYNCED.with(|s| s.borrow_mut().push(dir.to_path_buf()));
+        Ok(())
+    }
+
+    pub(super) fn take() -> Vec<PathBuf> {
+        SYNCED.with(|s| std::mem::take(&mut *s.borrow_mut()))
+    }
+
+    /// The next `n` directory fsyncs on this thread fail.
+    pub(super) fn fail_next(n: u32) {
+        FAILS.with(|f| f.set(n));
+    }
 }
 
 /// `core.db` alone, as [`check_databases`] checks it: what an instance backup holds.
 pub fn check_core(data_dir: &Path) -> Result<(), ExitError> {
+    check_core_using(data_dir, &[])
+}
+
+/// [`check_core`], with `extra` workspaces for recovery stand-ins, tried after the data
+/// directory's `tmp/` and the system's temporary directory: an offline backup offers the
+/// directory it writes to, so a check it can't do there doesn't stop a backup it could take.
+pub fn check_core_using(data_dir: &Path, extra: &[std::path::PathBuf]) -> Result<(), ExitError> {
     let core = DbOptions::core(data_dir);
     if !core
         .path
@@ -182,7 +484,7 @@ pub fn check_core(data_dir: &Path) -> Result<(), ExitError> {
             data_dir.display()
         )));
     }
-    check(&core, &CORE)
+    check_using(&core, &CORE, extra)
 }
 
 /// `core.db`'s tables and indexes.
@@ -205,7 +507,8 @@ CREATE TABLE edges (
     key_sha256 TEXT NOT NULL UNIQUE,
     platform TEXT NOT NULL,
     settings_json TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    intent_json TEXT
 ) STRICT;
 
 -- claimed_name: the CN of the unknown key's certificate (core.md §4: "claimed name").
@@ -252,7 +555,8 @@ CREATE TABLE profiles (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     system INTEGER NOT NULL DEFAULT 0,
-    body_json TEXT NOT NULL
+    body_json TEXT NOT NULL,
+    intent_json TEXT
 ) STRICT;
 
 CREATE TABLE upstreams (
@@ -2040,5 +2344,1349 @@ mod tests {
         assert_eq!(e.code, 78);
         assert!(e.message.contains("missing"), "{}", e.message);
         assert!(!core.path.exists(), "the check never creates core.db");
+    }
+
+    /// The files a fully initialized `metrics.db` has: its version, every table,
+    /// `auto_vacuum = INCREMENTAL`, mode 0600, and no build file left beside it.
+    fn assert_published(dir: &Path, metrics: &DbOptions) {
+        use std::os::unix::fs::PermissionsExt;
+        let c = Connection::open(&metrics.path).unwrap();
+        assert_eq!(user_version(&c).unwrap(), METRICS.version);
+        assert_eq!(tables(&c).len(), METRICS_TABLES.len());
+        let av: i64 = c.query_row("PRAGMA auto_vacuum", [], |r| r.get(0)).unwrap();
+        assert_eq!(av, 2);
+        let mode = std::fs::metadata(&metrics.path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let left: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("metrics.db.init"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// Item 10 of #140: a start that stopped while it created `metrics.db` (an empty file, or
+    /// one SQLite set up with no schema yet, or a build file never renamed) is resumed; a file
+    /// with any schema object, or one that isn't a database, is refused and left as it is.
+    #[test]
+    fn an_interrupted_metrics_db_creation_is_resumed() {
+        let d = tempfile::tempdir().unwrap();
+        let (_, metrics) = fresh(d.path());
+
+        // The file created, the schema never.
+        std::fs::remove_file(&metrics.path).unwrap();
+        crate::util::write_private_new(&metrics.path, b"").unwrap();
+        check_databases(d.path()).unwrap();
+        assert_published(d.path(), &metrics);
+
+        // The file set up by SQLite (WAL, auto_vacuum), the schema never.
+        std::fs::remove_file(&metrics.path).unwrap();
+        crate::util::write_private_new(&metrics.path, b"").unwrap();
+        drop(open_connection(&metrics, 1024).unwrap());
+        assert!(std::fs::metadata(&metrics.path).unwrap().len() > 0);
+        check_databases(d.path()).unwrap();
+        assert_published(d.path(), &metrics);
+
+        // A build stopped before its rename: its files go, the old file stays until replaced.
+        std::fs::remove_file(&metrics.path).unwrap();
+        let build = d.path().join("metrics.db.init");
+        std::fs::write(&build, b"half a database").unwrap();
+        std::fs::write(d.path().join("metrics.db.init-wal"), b"stale").unwrap();
+        check_databases(d.path()).unwrap();
+        assert_published(d.path(), &metrics);
+
+        // Any schema object at version 0: not empty, refused and left alone.
+        std::fs::remove_file(&metrics.path).unwrap();
+        crate::util::write_private_new(&metrics.path, b"").unwrap();
+        Connection::open(&metrics.path)
+            .unwrap()
+            .execute_batch("CREATE TABLE kept(x INTEGER)")
+            .unwrap();
+        let e = check_databases(d.path()).unwrap_err();
+        assert_eq!(e.code, 78);
+        let c = Connection::open(&metrics.path).unwrap();
+        assert!(c.prepare("SELECT x FROM kept").is_ok());
+        drop(c);
+
+        // Garbage SQLite might read as an empty database (one byte, or shorter than a page), and
+        // a page of garbage: refused, every byte kept.
+        for garbage in [&b"x"[..], &[0u8; 100][..], &[7u8; 4096][..]] {
+            std::fs::remove_file(&metrics.path).unwrap();
+            std::fs::write(&metrics.path, garbage).unwrap();
+            assert_eq!(check_databases(d.path()).unwrap_err().code, 78);
+            assert_eq!(std::fs::read(&metrics.path).unwrap(), garbage);
+        }
+
+        // A damaged database whose catalog reads empty (version 0, its schema page's cells
+        // gone, a data page left): refused, every byte kept.
+        std::fs::remove_file(&metrics.path).unwrap();
+        {
+            let c = Connection::open(&metrics.path).unwrap();
+            c.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1);")
+                .unwrap();
+        }
+        let mut bytes = std::fs::read(&metrics.path).unwrap();
+        bytes[103] = 0;
+        bytes[104] = 0;
+        std::fs::write(&metrics.path, &bytes).unwrap();
+        {
+            let c = Connection::open(&metrics.path).unwrap();
+            assert!(is_empty(&c).unwrap(), "the fixture's catalog reads empty");
+        }
+        assert_eq!(check_databases(d.path()).unwrap_err().code, 78);
+        assert_eq!(std::fs::read(&metrics.path).unwrap(), bytes);
+
+        // Journaling: the main file was set up with no schema, the schema is committed in the
+        // WAL beside it. SQLite reads the WAL, so the file is not empty and is kept.
+        std::fs::remove_file(&metrics.path).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let src = other.path().join("m.db");
+        crate::util::write_private_new(&src, b"").unwrap();
+        let mut writer = open_connection(
+            &DbOptions {
+                path: src.clone(),
+                ..metrics.clone()
+            },
+            1024,
+        )
+        .unwrap();
+        writer.execute_batch("PRAGMA wal_autocheckpoint = 0;").unwrap();
+        create(&mut writer, &METRICS).unwrap();
+        writer
+            .execute_batch("CREATE TABLE kept(x INTEGER) STRICT;")
+            .unwrap();
+        // Copied while the writer is open: its commits are in the WAL only.
+        std::fs::copy(&src, &metrics.path).unwrap();
+        let mut wal = src.as_os_str().to_owned();
+        wal.push("-wal");
+        std::fs::copy(&wal, side_files(&metrics.path)[0].clone()).unwrap();
+        drop(writer);
+        check_databases(d.path()).unwrap();
+        let c = Connection::open(&metrics.path).unwrap();
+        assert!(
+            c.prepare("SELECT x FROM kept").is_ok(),
+            "the WAL's schema was kept"
+        );
+        drop(c);
+
+        // Not a database: refused, left alone.
+        std::fs::remove_file(&metrics.path).unwrap();
+        std::fs::write(&metrics.path, b"not a database, just some bytes in a file....").unwrap();
+        let e = check_databases(d.path()).unwrap_err();
+        assert_eq!(e.code, 78);
+        assert_eq!(
+            std::fs::read(&metrics.path).unwrap(),
+            b"not a database, just some bytes in a file...."
+        );
+    }
+
+    /// A `metrics.db` written through a WAL that is copied, main file and WAL, while its writer
+    /// is open: what is committed is in the WAL only. `sql` runs after the file is set up (WAL,
+    /// one page); returns the main file's and the WAL's bytes.
+    fn wal_fixture(metrics: &DbOptions, sql: &str) -> (Vec<u8>, Vec<u8>) {
+        let other = tempfile::tempdir().unwrap();
+        let src = other.path().join("m.db");
+        crate::util::write_private_new(&src, b"").unwrap();
+        let writer = open_connection(
+            &DbOptions {
+                path: src.clone(),
+                ..metrics.clone()
+            },
+            1024,
+        )
+        .unwrap();
+        writer.execute_batch("PRAGMA wal_autocheckpoint = 0;").unwrap();
+        writer.execute_batch(sql).unwrap();
+        let main = std::fs::read(&src).unwrap();
+        let wal = std::fs::read(&side_files(&src)[0]).unwrap();
+        assert!(!wal.is_empty());
+        drop(writer);
+        (main, wal)
+    }
+
+    /// Replaces every file of `metrics.db` with `main` (none when `None`) and `wal`.
+    fn lay(metrics: &DbOptions, main: Option<&[u8]>, wal: &[u8]) {
+        for p in std::iter::once(metrics.path.clone()).chain(side_files(&metrics.path)) {
+            remove_if_present(&p).unwrap();
+        }
+        if let Some(main) = main {
+            std::fs::write(&metrics.path, main).unwrap();
+        }
+        std::fs::write(&side_files(&metrics.path)[0], wal).unwrap();
+    }
+
+    fn inspected() -> u32 {
+        INSPECTED.with(|n| n.replace(0))
+    }
+
+    /// The files beside `metrics.db` and their bytes, sorted, for "left as it was".
+    fn snapshot(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut out: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("metrics.db"))
+            .map(|e| {
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    std::fs::read(e.path()).unwrap(),
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// #140 review: a WAL with committed rows beside a missing or empty `metrics.db` is refused,
+    /// and nothing of it is opened, checkpointed, renamed or removed; nor is a one-page file
+    /// whose WAL holds rows but no version. A current database with an ordinary WAL passes
+    /// without SQLite inspecting it as a candidate.
+    #[test]
+    fn metrics_files_with_wal_evidence_are_kept_or_refused_untouched() {
+        let d = tempfile::tempdir().unwrap();
+        let (_, metrics) = fresh(d.path());
+        inspected();
+
+        let (main, wal) = wal_fixture(&metrics, "CREATE TABLE t(x); INSERT INTO t VALUES (1);");
+        for main in [None, Some(&b""[..])] {
+            lay(&metrics, main, &wal);
+            let before = snapshot(d.path());
+            assert_eq!(
+                classify_metrics(&metrics.path).unwrap(),
+                MetricsFile::Ambiguous(if main.is_none() {
+                    "is missing but a WAL or journal with content is beside it"
+                } else {
+                    "is empty but a WAL or journal with content is beside it"
+                })
+            );
+            let e = check_databases(d.path()).unwrap_err();
+            assert_eq!(e.code, 78);
+            assert!(e.message.contains("may hold committed data"), "{}", e.message);
+            assert_eq!(snapshot(d.path()), before, "left as it was");
+        }
+
+        // One page of version 0 with rows committed in its WAL: a database, refused by its
+        // version through a read-only connection, nothing checkpointed or removed.
+        lay(&metrics, Some(&main), &wal);
+        let before = snapshot(d.path());
+        assert_eq!(classify_metrics(&metrics.path).unwrap(), MetricsFile::Database);
+        assert_eq!(check_databases(d.path()).unwrap_err().code, 78);
+        assert_eq!(
+            snapshot(d.path()),
+            before,
+            "no checkpoint, no WAL removed, no SHM created"
+        );
+        assert_eq!(inspected(), 0);
+
+        // This release's database (its schema checkpointed into the main file) with an
+        // ordinary WAL holding rows: checked by its version, never inspected as a candidate.
+        let (main, wal) = wal_fixture(
+            &metrics,
+            &format!(
+                "{METRICS_SQL}; PRAGMA user_version = {}; PRAGMA wal_checkpoint(TRUNCATE); \
+                 CREATE TABLE rows(x); INSERT INTO rows VALUES (1), (2);",
+                METRICS.version
+            ),
+        );
+        lay(&metrics, Some(&main), &wal);
+        check_databases(d.path()).unwrap();
+        assert_eq!(inspected(), 0);
+        let c = Connection::open(&metrics.path).unwrap();
+        let n: i64 = c
+            .query_row("SELECT count(*) FROM rows", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 2);
+    }
+
+    /// #140 review: a first page that reads as an empty database can hide pages beyond it (its
+    /// header names one page, the file holds more). The physical length decides before SQLite
+    /// is asked: refused, every byte kept.
+    #[test]
+    fn an_empty_looking_first_page_with_retained_pages_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let (_, metrics) = fresh(d.path());
+        std::fs::remove_file(&metrics.path).unwrap();
+        {
+            let c = Connection::open(&metrics.path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE t(x); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n \
+                 WHERE i < 500) INSERT INTO t SELECT randomblob(100) FROM n;",
+            )
+            .unwrap();
+        }
+        let mut bytes = std::fs::read(&metrics.path).unwrap();
+        assert!(bytes.len() > 4 * 4096);
+        // Page 1's catalog emptied, and the header's page count says one page.
+        bytes[103] = 0;
+        bytes[104] = 0;
+        bytes[28..32].copy_from_slice(&1u32.to_be_bytes());
+        std::fs::write(&metrics.path, &bytes).unwrap();
+        {
+            let c = Connection::open_with_flags(&metrics.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+            let pages: i64 = c.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+            assert_eq!(pages, 1, "SQLite sees one page");
+            assert!(is_empty(&c).unwrap(), "and an empty catalog");
+        }
+        inspected();
+        assert_eq!(classify_metrics(&metrics.path).unwrap(), MetricsFile::Database);
+        assert_eq!(inspected(), 0, "excluded by its length, not inspected");
+        assert_eq!(check_databases(d.path()).unwrap_err().code, 78);
+        assert_eq!(std::fs::read(&metrics.path).unwrap(), bytes);
+    }
+
+    /// The immutable URI names the path whatever bytes it holds.
+    #[test]
+    fn the_immutable_uri_escapes_the_path() {
+        assert_eq!(
+            immutable_uri(Path::new("/a b/m?#%.db")),
+            "file:///a%20b/m%3F%23%25.db?immutable=1"
+        );
+        assert_eq!(
+            immutable_uri(Path::new("//var/lib/m.db")),
+            "file:////var/lib/m.db?immutable=1"
+        );
+        assert_eq!(immutable_uri(Path::new("m.db")), "file:m.db?immutable=1");
+        // It opens the file: a path that starts with `//` names the same file as with `/`.
+        let d = tempfile::tempdir().unwrap();
+        let (_, metrics) = fresh(d.path());
+        let doubled = format!("/{}", metrics.path.display());
+        let c = Connection::open_with_flags(
+            immutable_uri(Path::new(&doubled)),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+        )
+        .unwrap();
+        assert_eq!(user_version(&c).unwrap(), METRICS.version);
+    }
+
+    /// Every file named `<name>*` in `dir` with its bytes, sorted.
+    fn files_of(dir: &Path, name: &str) -> Vec<(String, Vec<u8>)> {
+        let mut out: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(name))
+            .map(|e| {
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    std::fs::read(e.path()).unwrap(),
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// A rollback-journal `metrics.db` of this release's schema at `version` with 9,000
+    /// committed points, copied (main file and journal) while a transaction that first sets the
+    /// version to `in_flight` and then rewrites every point spills its pages into the main file:
+    /// a genuine hot journal, its records the original pages, the first page among them. SQLite
+    /// doesn't spill the first page; a crash during the commit's write-back leaves it written,
+    /// so the copy's header gets the in-flight version as that write-back puts it there.
+    /// Returns the main file, the journal and the sum of the committed values.
+    fn hot_journal_fixture(version: u32, in_flight: u32) -> (Vec<u8>, Vec<u8>, f64) {
+        let other = tempfile::tempdir().unwrap();
+        let src = other.path().join("m.db");
+        let c = Connection::open(&src).unwrap();
+        let mode: String = c
+            .query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+        c.execute_batch(METRICS_SQL).unwrap();
+        c.execute_batch(&format!(
+            "PRAGMA user_version = {version}; \
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 9000) \
+             INSERT INTO points(series_id, ts, value) SELECT i % 7, i, i * 0.5 FROM n;"
+        ))
+        .unwrap();
+        let sum: f64 = c
+            .query_row("SELECT sum(value) FROM points", [], |r| r.get(0))
+            .unwrap();
+        c.execute_batch(&format!(
+            "PRAGMA cache_size = 8; BEGIN; PRAGMA user_version = {in_flight}; \
+             UPDATE points SET value = value + 1;"
+        ))
+        .unwrap();
+        let mut main = std::fs::read(&src).unwrap();
+        assert_eq!(
+            evidence::header_version(&main),
+            version,
+            "the first page isn't spilled"
+        );
+        assert!(main.len() > 100 * 4096, "the spill wrote the main file");
+        main[60..64].copy_from_slice(&in_flight.to_be_bytes());
+        let journal = std::fs::read(&side_files(&src)[2]).unwrap();
+        drop(c);
+        (main, journal, sum)
+    }
+
+    /// #140 review: a hot rollback journal over a supported `metrics.db` (its committed version
+    /// read from the journal's first page, though the main file's header says another) is
+    /// accepted without the check touching a file, and SQLite's recovery on opening it restores
+    /// the 9,000 committed points. One whose committed version is foreign is refused, every file
+    /// kept as it was.
+    #[test]
+    fn a_hot_journal_is_recovered_when_supported_and_kept_when_foreign() {
+        let d = tempfile::tempdir().unwrap();
+        let (_, metrics) = fresh(d.path());
+        let journal_path = side_files(&metrics.path)[2].clone();
+        let lay_journal = |main: &[u8], journal: &[u8]| {
+            for p in std::iter::once(metrics.path.clone()).chain(side_files(&metrics.path)) {
+                remove_if_present(&p).unwrap();
+            }
+            std::fs::write(&metrics.path, main).unwrap();
+            std::fs::write(&journal_path, journal).unwrap();
+        };
+
+        let (main, journal, sum) = hot_journal_fixture(METRICS.version, 7);
+        lay_journal(&main, &journal);
+        let before = files_of(d.path(), "metrics.db");
+        assert_eq!(
+            evidence::committed(&metrics.path).unwrap(),
+            evidence::Committed::Version(METRICS.version)
+        );
+        inspected();
+        check_databases(d.path()).unwrap();
+        assert_eq!(inspected(), 0);
+        assert_eq!(
+            files_of(d.path(), "metrics.db"),
+            before,
+            "the check touched nothing"
+        );
+        let c = open_connection(&metrics, 1024).unwrap();
+        assert_eq!(user_version(&c).unwrap(), METRICS.version);
+        let (n, got): (i64, f64) = c
+            .query_row("SELECT count(*), sum(value) FROM points", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((n, got), (9000, sum), "rolled back to the committed points");
+        drop(c);
+
+        let (main, journal, _) = hot_journal_fixture(99, METRICS.version);
+        lay_journal(&main, &journal);
+        let before = files_of(d.path(), "metrics.db");
+        assert_eq!(
+            evidence::committed(&metrics.path).unwrap(),
+            evidence::Committed::Version(99)
+        );
+        let e = check_databases(d.path()).unwrap_err();
+        assert_eq!(e.code, 78);
+        assert!(e.message.contains("schema version 99;"), "{}", e.message);
+        assert_eq!(
+            files_of(d.path(), "metrics.db"),
+            before,
+            "main, journal: as they were"
+        );
+    }
+
+    /// #140 review: refusing an ordinary database of another version (WAL mode, nothing beside
+    /// it) creates no WAL or SHM; with a SHM, an empty WAL and a journal that isn't hot beside
+    /// it, every one of them is kept, content and existence. A zero-byte `core.db` with a
+    /// committed WAL is refused as ambiguous and its WAL kept: SQLite would delete it.
+    #[test]
+    fn refusals_keep_every_file_as_it_was() {
+        let d = tempfile::tempdir().unwrap();
+        let (core, metrics) = fresh(d.path());
+        {
+            let c = open_connection(&metrics, 1024).unwrap();
+            c.pragma_update(None, "user_version", 99).unwrap();
+        }
+        assert!(!side_files(&metrics.path)[0].try_exists().unwrap());
+        let before = files_of(d.path(), "metrics.db");
+        assert_eq!(check_databases(d.path()).unwrap_err().code, 78);
+        assert_eq!(files_of(d.path(), "metrics.db"), before, "no WAL, no SHM created");
+
+        let [wal, shm, journal] = side_files(&metrics.path);
+        std::fs::write(&shm, vec![7u8; 32 * 1024]).unwrap();
+        std::fs::write(&wal, b"").unwrap();
+        std::fs::write(&journal, vec![0u8; 4096]).unwrap();
+        let before = files_of(d.path(), "metrics.db");
+        assert_eq!(before.len(), 4);
+        assert_eq!(check_databases(d.path()).unwrap_err().code, 78);
+        assert_eq!(files_of(d.path(), "metrics.db"), before, "SHM, WAL, journal kept");
+
+        // A zero-byte core.db with a committed WAL beside it.
+        let other = tempfile::tempdir().unwrap();
+        let src = other.path().join("c.db");
+        crate::util::write_private_new(&src, b"").unwrap();
+        let mut writer = open_connection(
+            &DbOptions {
+                path: src.clone(),
+                ..core.clone()
+            },
+            1024,
+        )
+        .unwrap();
+        writer.execute_batch("PRAGMA wal_autocheckpoint = 0;").unwrap();
+        create(&mut writer, &CORE).unwrap();
+        let committed_wal = std::fs::read(&side_files(&src)[0]).unwrap();
+        assert!(committed_wal.len() > 4096);
+        drop(writer);
+        std::fs::write(&core.path, b"").unwrap();
+        std::fs::write(&side_files(&core.path)[0], &committed_wal).unwrap();
+        let before = files_of(d.path(), "core.db");
+        assert_eq!(
+            evidence::committed(&core.path).unwrap(),
+            evidence::Committed::Ambiguous("is empty but a WAL or journal with content is beside it")
+        );
+        let e = check_databases(d.path()).unwrap_err();
+        assert_eq!(e.code, 78);
+        assert!(e.message.contains("may hold committed data"), "{}", e.message);
+        assert_eq!(files_of(d.path(), "core.db"), before, "the committed WAL is kept");
+    }
+
+    /// The clean path: this release's `core.db` and `metrics.db` are accepted without a file
+    /// created or changed, the metrics file never inspected as a candidate, and the barrier syncs
+    /// the data directory.
+    #[test]
+    fn a_clean_start_opens_nothing_and_syncs_the_metrics_entry() {
+        let d = tempfile::tempdir().unwrap();
+        fresh(d.path());
+        let before = files_of(d.path(), "");
+        inspected();
+        sync_hook::take();
+        check_databases(d.path()).unwrap();
+        assert_eq!(files_of(d.path(), ""), before);
+        assert_eq!(inspected(), 0);
+        assert_eq!(sync_hook::take(), vec![d.path().to_path_buf()]);
+    }
+
+    /// #140 review: a start that published `metrics.db` and then failed to sync the directory
+    /// fails; the next starts retry the barrier before succeeding, failing again while it fails,
+    /// and never inspect the published file as a candidate.
+    #[test]
+    fn a_failed_sync_after_publishing_is_retried_by_the_next_starts() {
+        let d = tempfile::tempdir().unwrap();
+        let (_, metrics) = fresh(d.path());
+        std::fs::remove_file(&metrics.path).unwrap();
+        inspected();
+        sync_hook::take();
+        sync_hook::fail_next(1);
+        let e = check_databases(d.path()).unwrap_err();
+        assert!(e.message.contains("injected fsync failure"), "{}", e.message);
+        assert_eq!(e.code, 1, "retryable: a supervisor starts core again");
+        assert!(
+            metrics.path.try_exists().unwrap(),
+            "renamed in before the sync failed"
+        );
+        for _ in 0..2 {
+            sync_hook::fail_next(1);
+            let e = check_databases(d.path()).unwrap_err();
+            assert!(e.message.contains("cannot sync"), "{}", e.message);
+            assert_eq!(e.code, 1, "retryable");
+        }
+        check_databases(d.path()).unwrap();
+        assert_eq!(sync_hook::take(), vec![d.path().to_path_buf()]);
+        assert_eq!(inspected(), 0, "a published file is never a candidate");
+        assert_published(d.path(), &metrics);
+    }
+
+    /// What bundled SQLite reads as committed for the database at `db`: its files copied whole
+    /// into a private directory and opened read-write there, where SQLite recovers them.
+    /// Returns the version and the number of schema objects.
+    fn sqlite_truth(db: &Path) -> (u32, i64) {
+        let t = tempfile::tempdir().unwrap();
+        let copy = t.path().join("t.db");
+        std::fs::copy(db, &copy).unwrap();
+        for (from, to) in side_files(db).iter().zip(side_files(&copy)) {
+            if from.try_exists().unwrap() {
+                std::fs::copy(from, to).unwrap();
+            }
+        }
+        let c = Connection::open(&copy).unwrap();
+        let v = user_version(&c).unwrap();
+        let n: i64 = c
+            .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
+            .unwrap();
+        (v, n)
+    }
+
+    /// `evidence::committed` agrees with bundled SQLite's recovery of `db`, and leaves every
+    /// file of it as it was. Returns the version.
+    fn agrees_with_sqlite(db: &Path) -> u32 {
+        let dir = db.parent().unwrap();
+        let name = db.file_name().unwrap().to_string_lossy().into_owned();
+        let before = files_of(dir, &name);
+        let (truth, _) = sqlite_truth(db);
+        assert_eq!(
+            evidence::committed(db).unwrap(),
+            evidence::Committed::Version(truth),
+            "{}",
+            db.display()
+        );
+        assert_eq!(files_of(dir, &name), before, "{} left as it was", db.display());
+        truth
+    }
+
+    /// Writes `main` and the side files given as this data directory's `metrics.db`.
+    fn lay_files(metrics: &DbOptions, main: &[u8], wal: Option<&[u8]>, journal: Option<&[u8]>) {
+        for p in std::iter::once(metrics.path.clone()).chain(side_files(&metrics.path)) {
+            remove_if_present(&p).unwrap();
+        }
+        std::fs::write(&metrics.path, main).unwrap();
+        let [w, _, j] = side_files(&metrics.path);
+        if let Some(wal) = wal {
+            std::fs::write(w, wal).unwrap();
+        }
+        if let Some(journal) = journal {
+            std::fs::write(j, journal).unwrap();
+        }
+    }
+
+    /// Coordinator review: a lone header of this release's version, without its first page, is
+    /// not a database; refused, left as it was.
+    #[test]
+    fn a_lone_current_version_header_is_refused_without_changing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, metrics) = fresh(dir.path());
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&metrics.path)
+            .unwrap()
+            .set_len(evidence::HEADER_LEN)
+            .unwrap();
+        let before = files_of(dir.path(), "metrics.db");
+        assert_eq!(check_databases(dir.path()).unwrap_err().code, 78);
+        assert_eq!(files_of(dir.path(), "metrics.db"), before);
+    }
+
+    /// #140 review: a hot journal of a transaction that began on a database of no pages (a first
+    /// creation, spilled): SQLite rolls it back to an empty database, version 0, whatever the
+    /// spilled main file holds. Refused, left as it was.
+    #[test]
+    fn a_hot_journal_from_an_empty_database_rolls_back_to_nothing() {
+        let other = tempfile::tempdir().unwrap();
+        let src = other.path().join("m.db");
+        let c = Connection::open(&src).unwrap();
+        c.execute_batch(&format!(
+            "PRAGMA cache_size = 8; BEGIN; {METRICS_SQL}; PRAGMA user_version = {}; \
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 9000) \
+             INSERT INTO points(series_id, ts, value) SELECT i % 7, i, i * 0.5 FROM n;",
+            METRICS.version
+        ))
+        .unwrap();
+        let main = std::fs::read(&src).unwrap();
+        let journal = std::fs::read(&side_files(&src)[2]).unwrap();
+        drop(c);
+        assert!(main.len() > 4096 && !journal.is_empty());
+
+        let d = tempfile::tempdir().unwrap();
+        let (_, metrics) = fresh(d.path());
+        lay_files(&metrics, &main, None, Some(&journal));
+        assert_eq!(
+            sqlite_truth(&metrics.path),
+            (0, 0),
+            "SQLite rolls back to nothing"
+        );
+        assert_eq!(agrees_with_sqlite(&metrics.path), 0);
+        let before = files_of(d.path(), "metrics.db");
+        assert_eq!(check_databases(d.path()).unwrap_err().code, 78);
+        assert_eq!(files_of(d.path(), "metrics.db"), before);
+    }
+
+    /// #140 review: a multi-database transaction that committed (its super-journal removed) but
+    /// whose journal for this file could not be deleted: SQLite reads the committed file
+    /// (version 99), not the stale rollback image in the journal. Refused, left as it was.
+    /// Root, which bypasses directory permissions, skips it.
+    #[test]
+    fn a_journal_whose_super_journal_is_gone_is_not_rolled_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let attached = b.path().join("m.db");
+        let c = Connection::open(a.path().join("main.db")).unwrap();
+        c.execute("ATTACH ?1 AS b", [attached.to_str().unwrap()]).unwrap();
+        c.execute_batch(&format!(
+            "CREATE TABLE main.t(x); CREATE TABLE b.t(x); PRAGMA b.user_version = {};",
+            METRICS.version
+        ))
+        .unwrap();
+        c.execute_batch(
+            "BEGIN; INSERT INTO main.t VALUES (1); INSERT INTO b.t VALUES (1); \
+             PRAGMA b.user_version = 99;",
+        )
+        .unwrap();
+        if rustix::process::geteuid().is_root() {
+            eprintln!("skipped: root bypasses directory permissions");
+            return;
+        }
+        std::fs::set_permissions(b.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(
+            std::fs::write(b.path().join("probe"), b"").is_err(),
+            "not root: read-only"
+        );
+        // The commit point is the super-journal's removal; the journal in b/ can't be deleted.
+        c.execute_batch("COMMIT").unwrap();
+        std::fs::set_permissions(b.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let main = std::fs::read(&attached).unwrap();
+        let journal = std::fs::read(&side_files(&attached)[2]).unwrap();
+        drop(c);
+        assert!(!journal.is_empty(), "a cold journal is left");
+        assert_eq!(evidence::header_version(&main), 99);
+
+        let d = tempfile::tempdir().unwrap();
+        let (_, metrics) = fresh(d.path());
+        lay_files(&metrics, &main, None, Some(&journal));
+        assert_eq!(
+            sqlite_truth(&metrics.path).0,
+            99,
+            "the committed file, not the journal's image"
+        );
+        assert_eq!(agrees_with_sqlite(&metrics.path), 99);
+        let before = files_of(d.path(), "metrics.db");
+        let e = check_databases(d.path()).unwrap_err();
+        assert!(e.message.contains("schema version 99;"), "{}", e.message);
+        assert_eq!(files_of(d.path(), "metrics.db"), before);
+    }
+
+    /// #140 review: a hot journal over a supported database whose main header is torn (a crash
+    /// in the commit's write-back of the first page): SQLite restores the first page from the
+    /// journal and the whole database. Accepted without the check touching a file; core's
+    /// open then recovers all 9,000 points.
+    #[test]
+    fn a_torn_header_with_a_hot_journal_is_recovered() {
+        let (mut main, journal, sum) = hot_journal_fixture(METRICS.version, 7);
+        main[..100].fill(0xa5);
+        let d = tempfile::tempdir().unwrap();
+        let (_, metrics) = fresh(d.path());
+        lay_files(&metrics, &main, None, Some(&journal));
+        assert_eq!(agrees_with_sqlite(&metrics.path), METRICS.version);
+        let before = files_of(d.path(), "metrics.db");
+        check_databases(d.path()).unwrap();
+        assert_eq!(
+            files_of(d.path(), "metrics.db"),
+            before,
+            "the check touched nothing"
+        );
+        let c = open_connection(&metrics, 1024).unwrap();
+        let got: (i64, f64) = c
+            .query_row("SELECT count(*), sum(value) FROM points", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(got, (9000, sum));
+    }
+
+    /// #140 review: a hot journal in several segments (synced as the transaction spilled), the
+    /// first page journaled in a later one, whose header leaves the sizes to the first: SQLite
+    /// rolls the first page back from it. Accepted, left as it was.
+    #[test]
+    fn a_first_page_in_a_later_journal_segment_is_rolled_back() {
+        let other = tempfile::tempdir().unwrap();
+        let src = other.path().join("m.db");
+        let c = Connection::open(&src).unwrap();
+        c.execute_batch(&format!(
+            "{METRICS_SQL}; PRAGMA user_version = {}; \
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000) \
+             INSERT INTO points(series_id, ts, value) SELECT i % 7, i, i * 0.5 FROM n;",
+            METRICS.version
+        ))
+        .unwrap();
+        c.execute_batch(
+            "PRAGMA cache_size = 8; BEGIN; UPDATE points SET value = value + 1 WHERE rowid <= 10000; \
+             PRAGMA user_version = 7; UPDATE points SET value = value + 1 WHERE rowid > 10000;",
+        )
+        .unwrap();
+        let mut main = std::fs::read(&src).unwrap();
+        let journal = std::fs::read(&side_files(&src)[2]).unwrap();
+        drop(c);
+        let magic = [0xd9u8, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+        let segments = (0..journal.len())
+            .step_by(512)
+            .filter(|&o| journal[o..].starts_with(&magic))
+            .count();
+        assert!(segments >= 2, "{segments} journal segment(s)");
+        main[60..64].copy_from_slice(&7u32.to_be_bytes());
+
+        let d = tempfile::tempdir().unwrap();
+        let (_, metrics) = fresh(d.path());
+        lay_files(&metrics, &main, None, Some(&journal));
+        assert_eq!(agrees_with_sqlite(&metrics.path), METRICS.version);
+        check_databases(d.path()).unwrap();
+    }
+
+    /// #140 review: a main file of one page size beside a WAL of another (written after the
+    /// database was rebuilt at 64 KiB pages): the check reads what SQLite reads.
+    #[test]
+    fn a_wal_of_another_page_size_reads_as_sqlite_reads_it() {
+        let other = tempfile::tempdir().unwrap();
+        let small = other.path().join("small.db");
+        {
+            let c = Connection::open(&small).unwrap();
+            let _: String = c
+                .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
+                .unwrap();
+            c.execute_batch(&format!(
+                "CREATE TABLE t(x); PRAGMA user_version = {};",
+                METRICS.version
+            ))
+            .unwrap();
+        }
+        let big = other.path().join("big.db");
+        let w = Connection::open(&big).unwrap();
+        w.execute_batch("PRAGMA page_size = 65536;").unwrap();
+        let _: String = w
+            .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
+            .unwrap();
+        w.execute_batch("PRAGMA wal_autocheckpoint = 0; CREATE TABLE t(x); PRAGMA user_version = 99;")
+            .unwrap();
+        let wal = std::fs::read(&side_files(&big)[0]).unwrap();
+        drop(w);
+        let main = std::fs::read(&small).unwrap();
+        assert_eq!(u16::from_be_bytes([main[16], main[17]]), 4096);
+
+        let d = tempfile::tempdir().unwrap();
+        let (_, metrics) = fresh(d.path());
+        lay_files(&metrics, &main, Some(&wal), None);
+        let truth = agrees_with_sqlite(&metrics.path);
+        let before = files_of(d.path(), "metrics.db");
+        assert_eq!(
+            check_databases(d.path()).is_ok(),
+            truth == METRICS.version,
+            "{truth}"
+        );
+        if truth != METRICS.version {
+            assert_eq!(files_of(d.path(), "metrics.db"), before);
+        }
+    }
+
+    /// The other fixtures agree with SQLite too: hot journals over supported and foreign files,
+    /// WALs with and without a version, a current file with an ordinary WAL.
+    #[test]
+    fn every_recovery_fixture_agrees_with_sqlite() {
+        let d = tempfile::tempdir().unwrap();
+        let (_, metrics) = fresh(d.path());
+        for (version, in_flight) in [(METRICS.version, 7), (99, METRICS.version)] {
+            let (main, journal, _) = hot_journal_fixture(version, in_flight);
+            lay_files(&metrics, &main, None, Some(&journal));
+            assert_eq!(agrees_with_sqlite(&metrics.path), version);
+        }
+        for sql in [
+            "CREATE TABLE t(x); INSERT INTO t VALUES (1);".to_string(),
+            format!("{METRICS_SQL}; PRAGMA user_version = {};", METRICS.version),
+            format!(
+                "{METRICS_SQL}; PRAGMA user_version = {}; PRAGMA wal_checkpoint(TRUNCATE); \
+                 CREATE TABLE rows(x); INSERT INTO rows VALUES (1);",
+                METRICS.version
+            ),
+        ] {
+            let (main, wal) = wal_fixture(&metrics, &sql);
+            lay_files(&metrics, &main, Some(&wal), None);
+            agrees_with_sqlite(&metrics.path);
+        }
+    }
+
+    /// Reads `rchar` and `wchar` of this process (`/proc/self/io`).
+    fn process_io() -> (u64, u64) {
+        let s = std::fs::read_to_string("/proc/self/io").unwrap();
+        let field = |k: &str| -> u64 {
+            s.lines()
+                .find_map(|l| l.strip_prefix(k))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        };
+        (field("rchar:"), field("wchar:"))
+    }
+
+    /// Measures the check's I/O and latency (run alone: `--ignored --nocapture`): the clean
+    /// path, a fully checkpointed WAL kept at about 58 MB, and a hot journal.
+    #[test]
+    #[ignore = "a measurement, run by hand"]
+    fn measure_the_check() {
+        let measure = |what: &str, db: &Path, runs: u32| {
+            // A refusal is not a measured check.
+            assert_eq!(
+                evidence::committed(db).unwrap(),
+                evidence::Committed::Version(METRICS.version),
+                "{what}"
+            );
+            let (r0, w0) = process_io();
+            let t0 = std::time::Instant::now();
+            for _ in 0..runs {
+                evidence::committed(db).unwrap();
+            }
+            let el = t0.elapsed() / runs;
+            let (r1, w1) = process_io();
+            eprintln!(
+                "{what}: {el:?} per check, {} bytes read, {} bytes written per check",
+                (r1 - r0) / u64::from(runs),
+                (w1 - w0) / u64::from(runs)
+            );
+        };
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("tmp")).unwrap();
+        let (_, metrics) = fresh(d.path());
+        measure("clean, no WAL", &metrics.path, 1000);
+
+        let src = d.path().join("tmp").join("src.db");
+        crate::util::write_private_new(&src, b"").unwrap();
+        let w = open_connection(
+            &DbOptions {
+                path: src.clone(),
+                ..metrics.clone()
+            },
+            1024,
+        )
+        .unwrap();
+        w.execute_batch(&format!(
+            "PRAGMA journal_size_limit = -1; PRAGMA wal_autocheckpoint = 0; {METRICS_SQL}; \
+             PRAGMA user_version = {}; CREATE TABLE fill(b BLOB);",
+            METRICS.version
+        ))
+        .unwrap();
+        for _ in 0..14 {
+            w.execute_batch(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000) \
+                 INSERT INTO fill SELECT randomblob(4000) FROM n;",
+            )
+            .unwrap();
+        }
+        let (busy, log, done): (i64, i64, i64) = w
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!((busy, log), (0, done), "fully checkpointed");
+        std::fs::copy(&src, &metrics.path).unwrap();
+        std::fs::copy(&side_files(&src)[0], &side_files(&metrics.path)[0]).unwrap();
+        drop(w);
+        let wal_len = std::fs::metadata(&side_files(&metrics.path)[0]).unwrap().len();
+        eprintln!("checkpointed WAL kept: {wal_len} bytes");
+        measure("checkpointed WAL kept", &metrics.path, 5);
+
+        let (main, journal, _) = hot_journal_fixture(METRICS.version, 7);
+        lay_files(&metrics, &main, None, Some(&journal));
+        eprintln!("hot journal: {} bytes, main {} bytes", journal.len(), main.len());
+        measure("hot journal", &metrics.path, 5);
+    }
+
+    /// CodeRabbit review: a FIFO where the WAL or journal goes is refused before anything opens
+    /// it (a read would block startup while it holds the data directory lock), and kept.
+    #[test]
+    fn a_fifo_beside_a_database_is_refused_without_blocking() {
+        use std::os::unix::fs::FileTypeExt;
+        for side in [0, 2] {
+            let d = tempfile::tempdir().unwrap();
+            let (core, _) = fresh(d.path());
+            let fifo = side_files(&core.path)[side].clone();
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                &fifo,
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::from_raw_mode(0o600),
+                0,
+            )
+            .unwrap();
+            let e = check_databases(d.path()).unwrap_err();
+            assert_eq!(e.code, 78);
+            assert!(e.message.contains("not a regular file"), "{}", e.message);
+            assert!(std::fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
+        }
+    }
+
+    /// CodeRabbit review: a symlinked database is checked with the WAL and journal SQLite uses,
+    /// those beside the file it links to; a WAL beside the link isn't SQLite's.
+    #[test]
+    fn a_symlinked_database_is_checked_where_sqlite_finds_its_wal() {
+        let d = tempfile::tempdir().unwrap();
+        let (core, metrics) = fresh(d.path());
+        let elsewhere = tempfile::tempdir().unwrap();
+        let target = elsewhere.path().join("metrics.db");
+        std::fs::rename(&metrics.path, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &metrics.path).unwrap();
+        // Ambiguous evidence beside the link only: not SQLite's, the target is read.
+        std::fs::write(&side_files(&metrics.path)[0], b"not the writer's WAL").unwrap();
+        assert_eq!(
+            evidence::committed(&metrics.path).unwrap(),
+            evidence::Committed::Version(METRICS.version)
+        );
+        check_databases(d.path()).unwrap();
+        // A WAL beside the target is: the version its committed frames say.
+        let (main, wal) = wal_fixture(&metrics, "CREATE TABLE t(x); PRAGMA user_version = 99;");
+        std::fs::write(&target, main).unwrap();
+        std::fs::write(&side_files(&target)[0], wal).unwrap();
+        assert_eq!(
+            evidence::committed(&metrics.path).unwrap(),
+            evidence::Committed::Version(99)
+        );
+        assert_eq!(check_databases(d.path()).unwrap_err().code, 78);
+        // As SQLite reads it through the link.
+        let c = Connection::open(&metrics.path).unwrap();
+        assert_eq!(user_version(&c).unwrap(), 99);
+        drop((c, core));
+    }
+
+    /// CodeRabbit review: header fields SQLite refuses to read with are refused without opening
+    /// the file: a read version past 2, payload fractions other than 64, 32, 32. A write version
+    /// past 2 (read-only to this SQLite) is not.
+    #[test]
+    fn header_fields_sqlite_refuses_are_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let (core, _) = fresh(d.path());
+        let good = std::fs::read(&core.path).unwrap();
+        for (at, value, refused) in [
+            (19, 3u8, true),
+            (21, 63, true),
+            (22, 31, true),
+            (23, 33, true),
+            (18, 3, false),
+        ] {
+            let mut bytes = good.clone();
+            bytes[at] = value;
+            std::fs::write(&core.path, &bytes).unwrap();
+            let got = evidence::committed(&core.path).unwrap();
+            assert_eq!(
+                matches!(got, evidence::Committed::NotDatabase(_)),
+                refused,
+                "byte {at} = {value}: {got:?}"
+            );
+            assert_eq!(std::fs::read(&core.path).unwrap(), bytes);
+        }
+    }
+
+    /// CodeRabbit review: a database whose valid header declares more pages than the file holds
+    /// (truncated) is refused, as SQLite refuses it, before startup publishes `metrics.db`; left
+    /// as it was.
+    #[test]
+    fn a_truncated_database_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let (core, _) = fresh(d.path());
+        let bytes = std::fs::read(&core.path).unwrap();
+        let page = u64::from(u16::from_be_bytes([bytes[16], bytes[17]]));
+        let len = bytes.len() as u64;
+        assert!(len >= 3 * page);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&core.path)
+            .unwrap()
+            .set_len(len - page)
+            .unwrap();
+        let before = files_of(d.path(), "");
+        let e = check_databases(d.path()).unwrap_err();
+        assert_eq!(e.code, 78);
+        assert!(e.message.contains("truncated"), "{}", e.message);
+        assert_eq!(files_of(d.path(), ""), before);
+    }
+
+    /// CodeRabbit review: only SQLite's verdicts on the files (corrupt, not a database) are
+    /// refusals; an I/O failure, a full disk or a file it can't open is retried.
+    #[test]
+    fn only_sqlite_corruption_is_a_refusal() {
+        use rusqlite::ffi;
+        let err = |code| rusqlite::Error::SqliteFailure(ffi::Error::new(code), None);
+        assert!(evidence::is_corruption(&err(ffi::SQLITE_CORRUPT)));
+        assert!(evidence::is_corruption(&err(ffi::SQLITE_NOTADB)));
+        for code in [
+            ffi::SQLITE_IOERR,
+            ffi::SQLITE_FULL,
+            ffi::SQLITE_CANTOPEN,
+            ffi::SQLITE_NOMEM,
+        ] {
+            assert!(!evidence::is_corruption(&err(code)), "{code}");
+        }
+    }
+
+    /// CodeRabbit review: the barrier of a symlinked `metrics.db` also syncs the directory that
+    /// names the file it links to.
+    #[test]
+    fn the_barrier_syncs_a_symlinked_files_directory() {
+        let d = tempfile::tempdir().unwrap();
+        let (_, metrics) = fresh(d.path());
+        let elsewhere = tempfile::tempdir().unwrap();
+        let target = elsewhere.path().join("metrics.db");
+        std::fs::rename(&metrics.path, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &metrics.path).unwrap();
+        sync_hook::take();
+        check_databases(d.path()).unwrap();
+        assert_eq!(
+            sync_hook::take(),
+            vec![
+                d.path().to_path_buf(),
+                std::fs::canonicalize(elsewhere.path()).unwrap()
+            ]
+        );
+    }
+
+    /// CodeRabbit review: an unusable `tmp/` beside the database (one that can't take a new
+    /// directory) doesn't stop the check of a recoverable database: the stand-ins go to the
+    /// system's temporary directory. Root, which bypasses directory permissions, skips it.
+    #[test]
+    fn an_unusable_tmp_falls_back_to_the_systems() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let (_, metrics) = fresh(d.path());
+        let tmp = d.path().join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let (main, wal) = wal_fixture(
+            &metrics,
+            &format!("{METRICS_SQL}; PRAGMA user_version = {};", METRICS.version),
+        );
+        lay_files(&metrics, &main, Some(&wal), None);
+        if rustix::process::geteuid().is_root() {
+            eprintln!("skipped: root bypasses directory permissions");
+            return;
+        }
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(
+            std::fs::create_dir(tmp.join("probe")).is_err(),
+            "not root: read-only"
+        );
+        let got = evidence::committed(&metrics.path);
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(got.unwrap(), evidence::Committed::Version(METRICS.version));
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+    }
+
+    /// CodeRabbit review: a workspace where the directory is made but the stand-ins can't all be
+    /// (a full disk, a quota) is removed, and the system's temporary directory is used.
+    #[test]
+    fn a_workspace_that_fails_part_way_falls_back_to_the_systems() {
+        let d = tempfile::tempdir().unwrap();
+        let (_, metrics) = fresh(d.path());
+        let tmp = d.path().join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let (main, wal) = wal_fixture(
+            &metrics,
+            &format!("{METRICS_SQL}; PRAGMA user_version = {};", METRICS.version),
+        );
+        lay_files(&metrics, &main, Some(&wal), None);
+        evidence::fail_hook::fail_in(Some(tmp.clone()));
+        let got = evidence::committed(&metrics.path);
+        evidence::fail_hook::fail_in(None);
+        assert_eq!(got.unwrap(), evidence::Committed::Version(METRICS.version));
+        assert_eq!(
+            std::fs::read_dir(&tmp).unwrap().count(),
+            0,
+            "the failed workspace is removed"
+        );
+    }
+
+    /// CodeRabbit review: a page whose reserved space leaves fewer than 480 usable bytes is
+    /// refused by the header gate, before a missing `metrics.db` is created.
+    #[test]
+    fn a_reserved_space_sqlite_refuses_is_refused_before_publication() {
+        let d = tempfile::tempdir().unwrap();
+        let (core, metrics) = fresh(d.path());
+        let mut bytes = std::fs::read(&core.path).unwrap();
+        bytes[16..18].copy_from_slice(&512u16.to_be_bytes());
+        bytes[20] = 255;
+        std::fs::write(&core.path, &bytes).unwrap();
+        std::fs::remove_file(&metrics.path).unwrap();
+        let got = evidence::committed(&core.path).unwrap();
+        assert!(
+            matches!(&got, evidence::Committed::NotDatabase(why) if why.contains("reserved space")),
+            "{got:?}"
+        );
+        assert_eq!(check_databases(d.path()).unwrap_err().code, 78);
+        assert!(!metrics.path.try_exists().unwrap(), "no metrics.db created");
+        // 480 usable bytes is enough.
+        bytes[20] = 32;
+        std::fs::write(&core.path, &bytes).unwrap();
+        assert!(!matches!(
+            evidence::committed(&core.path).unwrap(),
+            evidence::Committed::NotDatabase(why) if why.contains("reserved space")
+        ));
+    }
+
+    /// CodeRabbit review: a workspace where the stand-ins are made but SQLite can't recover them
+    /// (a quota reached by the WAL index, a page rolled back) is removed, and the system's
+    /// temporary directory is used.
+    #[test]
+    fn a_workspace_whose_recovery_fails_falls_back_to_the_systems() {
+        let d = tempfile::tempdir().unwrap();
+        let (_, metrics) = fresh(d.path());
+        let tmp = d.path().join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let (main, wal) = wal_fixture(
+            &metrics,
+            &format!("{METRICS_SQL}; PRAGMA user_version = {};", METRICS.version),
+        );
+        lay_files(&metrics, &main, Some(&wal), None);
+        evidence::fail_hook::fail_recovery_in(vec![tmp.clone()]);
+        let got = evidence::committed(&metrics.path);
+        evidence::fail_hook::fail_recovery_in(vec![]);
+        assert_eq!(got.unwrap(), evidence::Committed::Version(METRICS.version));
+        assert_eq!(
+            std::fs::read_dir(&tmp).unwrap().count(),
+            0,
+            "the failed workspace is removed"
+        );
+    }
+
+    /// CodeRabbit review: a data directory long enough that SQLite opens its databases but not
+    /// stand-ins in its `tmp/` (SQLite refuses a path whose length plus 8 is over 512 bytes):
+    /// the check recovers in the system's temporary directory instead of failing every start.
+    #[test]
+    fn a_data_directory_too_long_for_stand_ins_beside_it_falls_back() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = tempfile::tempdir().unwrap();
+        let mut dir = root.path().to_path_buf();
+        // A data directory of 480 bytes: `metrics.db` beside it fits, a stand-in in its `tmp/`
+        // (34 bytes longer) doesn't.
+        let target = 480;
+        while dir.as_os_str().as_bytes().len() + 101 < target {
+            dir.push("d".repeat(100));
+        }
+        let rest = target - dir.as_os_str().as_bytes().len() - 1;
+        dir.push("e".repeat(rest));
+        assert_eq!(dir.as_os_str().as_bytes().len(), target);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (_, metrics) = fresh(&dir);
+        std::fs::create_dir(dir.join("tmp")).unwrap();
+        let (main, wal) = wal_fixture(
+            &metrics,
+            &format!("{METRICS_SQL}; PRAGMA user_version = {};", METRICS.version),
+        );
+        lay_files(&metrics, &main, Some(&wal), None);
+        let stand_in_len = dir.join("tmp").join(".db-check-0123456789abcdef").join("db");
+        assert!(
+            stand_in_len.as_os_str().as_bytes().len() + 8 > 512,
+            "the fixture is long enough"
+        );
+        assert_eq!(
+            evidence::committed(&metrics.path).unwrap(),
+            evidence::Committed::Version(METRICS.version)
+        );
+        assert_eq!(std::fs::read_dir(dir.join("tmp")).unwrap().count(), 0);
+        check_databases(&dir).unwrap();
+    }
+
+    /// CodeRabbit review: an offline backup's check of a `core.db` with a committed WAL works in
+    /// the directory the backup writes to when neither usual workspace can recover it; the plain
+    /// check, which has no such directory, reports the failure as retryable.
+    #[test]
+    fn an_offline_backup_checks_in_its_own_directory_when_others_fail() {
+        let d = tempfile::tempdir().unwrap();
+        let (core, _) = fresh(d.path());
+        let tmp = d.path().join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let (main, wal) = wal_fixture(
+            &core,
+            &format!("{CORE_SQL}; PRAGMA user_version = {};", CORE.version),
+        );
+        std::fs::write(&core.path, main).unwrap();
+        std::fs::write(&side_files(&core.path)[0], wal).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        evidence::fail_hook::fail_recovery_in(vec![tmp.clone(), std::env::temp_dir()]);
+        let plain = check_core(d.path());
+        let using = check_core_using(d.path(), &[out.path().to_path_buf()]);
+        evidence::fail_hook::fail_recovery_in(vec![]);
+        assert_eq!(plain.unwrap_err().code, 1, "retryable");
+        using.unwrap();
+        assert_eq!(
+            std::fs::read_dir(out.path()).unwrap().count(),
+            0,
+            "its stand-ins are removed"
+        );
+    }
+
+    /// CodeRabbit review: the private directories an interrupted check left (its process killed
+    /// before `Drop`) are removed by the next check of the same database, in every workspace,
+    /// the system's temporary directory and a backup's output directory included; another
+    /// database's are left alone.
+    #[test]
+    fn an_interrupted_checks_private_directories_are_removed_by_the_next() {
+        let d = tempfile::tempdir().unwrap();
+        let (core, _) = fresh(d.path());
+        let tmp = d.path().join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let prefix = evidence::scratch_prefix(&evidence::lock_key(&core.path));
+        let mut left = Vec::new();
+        for base in [tmp.clone(), std::env::temp_dir(), out.path().to_path_buf()] {
+            let stale = base.join(format!("{prefix}0123456789abcdef"));
+            std::fs::create_dir(&stale).unwrap();
+            std::fs::write(stale.join("db"), b"private pages").unwrap();
+            left.push(stale);
+        }
+        let other = out.path().join(format!(
+            "{}0123456789abcdef",
+            evidence::scratch_prefix(Path::new("/elsewhere/core.db"))
+        ));
+        std::fs::create_dir(&other).unwrap();
+        evidence::committed_using(&core.path, &[out.path().to_path_buf()]).unwrap();
+        for stale in &left {
+            assert!(!stale.try_exists().unwrap(), "{} removed", stale.display());
+        }
+        assert!(other.try_exists().unwrap(), "another database's is left alone");
+    }
+
+    /// CodeRabbit review: two separately locked data directories whose `core.db` link to one
+    /// file don't share scratch names. A check under one directory's lock leaves the other's
+    /// private directory (possibly in use by that directory's check) alone, and still removes
+    /// what an interrupted check under its own lock left; the other's check removes its own.
+    #[test]
+    fn linked_databases_in_separately_locked_directories_keep_their_scratch() {
+        let target_dir = tempfile::tempdir().unwrap();
+        let (core, _) = fresh(target_dir.path());
+        let (main, wal) = wal_fixture(
+            &core,
+            &format!("{CORE_SQL}; PRAGMA user_version = {};", CORE.version),
+        );
+        std::fs::write(&core.path, main).unwrap();
+        std::fs::write(&side_files(&core.path)[0], wal).unwrap();
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a_db, b_db) = (a.path().join("core.db"), b.path().join("core.db"));
+        for link in [&a_db, &b_db] {
+            std::os::unix::fs::symlink(&core.path, link).unwrap();
+        }
+        let shared = tempfile::tempdir().unwrap();
+        let (a_prefix, b_prefix) = (
+            evidence::scratch_prefix(&evidence::lock_key(&a_db)),
+            evidence::scratch_prefix(&evidence::lock_key(&b_db)),
+        );
+        assert_ne!(a_prefix, b_prefix, "separate locks, separate names");
+        let a_live = shared.path().join(format!("{a_prefix}0123456789abcdef"));
+        let b_left = shared.path().join(format!("{b_prefix}0123456789abcdef"));
+        for dir in [&a_live, &b_left] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::write(dir.join("db"), b"private pages").unwrap();
+        }
+        // B's check, which recovers the shared WAL in a stand-in, under B's lock only.
+        assert_eq!(
+            evidence::committed_using(&b_db, &[shared.path().to_path_buf()]).unwrap(),
+            evidence::Committed::Version(CORE.version)
+        );
+        assert!(
+            a_live.join("db").try_exists().unwrap(),
+            "A's workspace is left alone"
+        );
+        assert!(
+            !b_left.try_exists().unwrap(),
+            "B's abandoned workspace is removed"
+        );
+        // A's next check removes A's own, once A's lock is its own again.
+        evidence::committed_using(&a_db, &[shared.path().to_path_buf()]).unwrap();
+        assert!(!a_live.try_exists().unwrap());
+    }
+
+    /// CodeRabbit review: the offline commands that write `core.db` (`passwd`, `edges add`)
+    /// check it with the data directory as their last workspace, so a check neither usual
+    /// workspace can serve doesn't block them; nothing is left in the data directory.
+    #[test]
+    fn offline_writers_check_in_the_data_directory_when_others_fail() {
+        let d = tempfile::tempdir().unwrap();
+        let (core, _) = fresh(d.path());
+        let tmp = d.path().join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let (main, wal) = wal_fixture(
+            &core,
+            &format!("{CORE_SQL}; PRAGMA user_version = {};", CORE.version),
+        );
+        std::fs::write(&core.path, main).unwrap();
+        std::fs::write(&side_files(&core.path)[0], wal).unwrap();
+        let before = files_of(d.path(), "core.db");
+        evidence::fail_hook::fail_recovery_in(vec![tmp.clone(), std::env::temp_dir()]);
+        let got = check_core_using(d.path(), &[d.path().to_path_buf()]);
+        evidence::fail_hook::fail_recovery_in(vec![]);
+        got.unwrap();
+        assert_eq!(files_of(d.path(), "core.db"), before, "the originals untouched");
+        let left: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".db-check-"))
+            .collect();
+        assert!(left.is_empty(), "nothing left in the data directory: {left:?}");
     }
 }
