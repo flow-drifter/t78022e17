@@ -1214,12 +1214,49 @@ fn run_in_isolated_single_test_process(test_name: &str, timeout: Duration) -> bo
     );
     // Relay campaign summary records (without duplicating child libtest headers) so non-exact
     // `--nocapture` invocations still print `HEAP_VERIFY_SUMMARY` / `REVERT_VERIFY_SUMMARY`.
-    for line in stdout.lines() {
-        if line.starts_with("HEAP_VERIFY_SUMMARY ") || line.starts_with("REVERT_VERIFY_SUMMARY ") {
-            println!("{line}");
-        }
+    for summary in stdout.lines().filter_map(summary_record) {
+        println!("{summary}");
     }
     true
+}
+
+/// The campaign summary record on one line of an isolated child's stdout, if any. libtest
+/// writes `test <name> ... ` before a test's first `println!` when output isn't captured, so a
+/// record can follow that prefix on the same line; the prefix is dropped.
+fn summary_record(line: &str) -> Option<&str> {
+    ["HEAP_VERIFY_SUMMARY ", "REVERT_VERIFY_SUMMARY "]
+        .iter()
+        .filter_map(|marker| line.find(marker))
+        .min()
+        .map(|idx| &line[idx..])
+}
+
+#[test]
+fn summary_records_are_relayed_with_or_without_a_libtest_prefix() {
+    assert_eq!(
+        summary_record("HEAP_VERIFY_SUMMARY {\"a\":1}"),
+        Some("HEAP_VERIFY_SUMMARY {\"a\":1}")
+    );
+    assert_eq!(
+        summary_record("REVERT_VERIFY_SUMMARY {\"b\":2}"),
+        Some("REVERT_VERIFY_SUMMARY {\"b\":2}")
+    );
+    assert_eq!(
+        summary_record("test verify_revert_publications ... REVERT_VERIFY_SUMMARY {\"b\":2}"),
+        Some("REVERT_VERIFY_SUMMARY {\"b\":2}")
+    );
+    assert_eq!(
+        summary_record("test verify_layers_batches_and_reserve ... HEAP_VERIFY_SUMMARY {\"a\":1}"),
+        Some("HEAP_VERIFY_SUMMARY {\"a\":1}")
+    );
+    for header in [
+        "running 1 test",
+        "test verify_revert_publications ... ok",
+        "test result: ok. 1 passed; 0 failed; 0 ignored",
+        "",
+    ] {
+        assert_eq!(summary_record(header), None, "{header:?}");
+    }
 }
 
 struct IsolatedCtl {
