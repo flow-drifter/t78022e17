@@ -249,6 +249,50 @@ pub struct FeedProviderSaveQuery {
     pub delete_unselected: Option<bool>,
 }
 
+/// `PUT clients/{id}`'s query string: optional device-ownership precondition checked in the same
+/// configuration transaction as the save.
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+pub struct ClientSaveQuery {
+    /// Refuse the save with `409` (`owner_changed`) unless this client still owns the device
+    /// identified by `for_mac` / `for_ip`, or (where either is omitted) derived from this device
+    /// key against the locked client list.
+    pub for_device: Option<String>,
+    /// Observed MAC address of the device; takes precedence over `for_device`'s configured MAC.
+    pub for_mac: Option<String>,
+    /// Observed source IP address of the device; takes precedence over `for_device`'s IP.
+    pub for_ip: Option<String>,
+}
+
+fn parse_client_owner_query(q: ClientSaveQuery) -> ApiResult<Option<crate::config::ClientOwnerExpect>> {
+    if q.for_device.is_none() && q.for_mac.is_none() && q.for_ip.is_none() {
+        return Ok(None);
+    }
+    let device = match q.for_device {
+        Some(d) => {
+            if d.is_empty() || d.len() > 256 || d.chars().any(char::is_control) {
+                return Err(ApiError::bad_request("for_device: 1 to 256 printable characters"));
+            }
+            Some(d)
+        }
+        None => None,
+    };
+    let mac = match q.for_mac {
+        Some(raw) => Some(
+            crate::net::normalize_mac(&raw).ok_or_else(|| ApiError::bad_request("for_mac: a MAC address"))?,
+        ),
+        None => None,
+    };
+    let ip = match q.for_ip {
+        Some(raw) => Some(
+            raw.parse::<std::net::IpAddr>()
+                .map(|ip| ip.to_canonical())
+                .map_err(|_| ApiError::bad_request("for_ip: an IP address"))?,
+        ),
+        None => None,
+    };
+    Ok(Some(crate::config::ClientOwnerExpect { device, mac, ip }))
+}
+
 async fn create_entity(
     state: SharedState,
     kind: EntityKind,
@@ -361,6 +405,24 @@ fn entity_routes(r: EntityRoute) -> Routes {
         );
     // The save options a kind takes, each read from its own query string.
     match kind {
+        EntityKind::Client => routes.route(
+            put.query::<ClientSaveQuery>().err(
+                "409",
+                "`owner_changed`: the device named by `for_device`/`for_mac`/`for_ip` is no longer owned by this client. Nothing changed.",
+            ),
+            move |State(s): State<SharedState>,
+                  peer: Option<axum::Extension<PeerAddr>>,
+                  ApiPath(id): ApiPath<String>,
+                  ApiQuery(q): ApiQuery<ClientSaveQuery>,
+                  ApiJson(body): ApiJson<Value>| async move {
+                let client_owner = parse_client_owner_query(q)?;
+                let opts = crate::config::SaveOpts {
+                    client_owner,
+                    ..Default::default()
+                };
+                update_entity(s, kind, actor(peer), id, opts, body).await
+            },
+        ),
         EntityKind::LookupProvider => routes.route(
             put.query::<LookupSaveQuery>(),
             move |State(s): State<SharedState>,

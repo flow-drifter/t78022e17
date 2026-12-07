@@ -13,7 +13,7 @@ use serde_json::Value;
 use super::{Cascade, Decode, Handler, parse};
 use crate::config::model::{ClientDef, EntityKind, Model};
 use crate::config::store::write_client;
-use crate::error::CoreResult;
+use crate::error::{CoreError, CoreResult};
 
 pub(crate) struct Client;
 
@@ -35,7 +35,30 @@ impl Handler for Client {
         &mut def.name
     }
 
-    fn store(m: &mut Model, id: &str, mut c: ClientDef, _cx: &mut Decode) -> CoreResult<()> {
+    fn store(m: &mut Model, id: &str, mut c: ClientDef, cx: &mut Decode) -> CoreResult<()> {
+        if cx.path_id().is_some()
+            && let Some(expect) = cx.opts.client_owner.as_ref()
+        {
+            let owner = crate::logs::protection::device_owner(
+                m,
+                expect.device.as_deref(),
+                expect.mac.as_deref(),
+                expect.ip,
+            );
+            if owner.as_deref() != Some(id) {
+                let safe_id = crate::util::sanitize_for_message(id, 128);
+                let msg = match owner {
+                    Some(other) => format!(
+                        "this device is no longer matched by client {safe_id:?} (matched by {:?} now); review the updated client list before saving. Nothing changed.",
+                        crate::util::sanitize_for_message(&other, 128)
+                    ),
+                    None => format!(
+                        "this device is no longer matched by client {safe_id:?}; review the updated client list before saving. Nothing changed."
+                    ),
+                };
+                return Err(CoreError::ConflictCode(super::CLIENT_OWNER_CHANGED, msg));
+            }
+        }
         let old_pos = m.clients.iter().find(|x| x.name == id).and_then(|x| x.position);
         let next = m
             .clients

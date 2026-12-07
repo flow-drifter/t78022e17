@@ -10,7 +10,7 @@ import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { protectionAnswer } from "@/test/devices";
 import { W5 } from "@/test/core-w5";
-import { clearFollows } from "@/features/rollout/follow";
+import { clearFollows, startFollow, useFollow } from "@/features/rollout/follow";
 import { fetchAllSeenDevices, isDeviceListPartial } from "./devices-page";
 
 const T = { timeout: 8000 };
@@ -4673,5 +4673,207 @@ describe("device identity naming vs protection supplier and default-fallback rea
     );
     expect(staleOwnerApi.calls.some((c) => c.method === "PUT" && c.path === "/clients/old-owner")).toBe(false);
     vStaleOwner.unmount();
+
+    // 7) Unseen client-name device whose configured MAC was replaced on the SAME entry rebuilds identity
+    //    from the fresh client list and still saves with `?for_device=<key>`.
+    let unseenClients: Rec[] = [
+      { name: "unseen-tab", macs: ["02:aa:bb:cc:dd:01"], source_ips: [], profile: null, tags: [], position: 0 },
+    ];
+    const unseenApi = core([
+      { method: "GET", path: "/settings", body: noDefSettings },
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: () => ({ items: unseenClients, next_cursor: null }) },
+      { method: "GET", path: "/clients/unseen-tab", body: () => unseenClients[0] },
+      {
+        method: "PUT",
+        path: "/clients/unseen-tab",
+        body: (c: Call) => {
+          unseenClients = [c.body as Rec];
+          return { id: "unseen-tab", entity: c.body, warnings: [] };
+        },
+      },
+      { method: "GET", path: "/profiles", body: { items: [defaultProf, P1], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/devices/unseen-tab/protection",
+        body: () => ({
+          device: "unseen-tab",
+          client: "unseen-tab",
+          configured: unseenClients[0]?.profile
+            ? { profile: unseenClients[0].profile, reason: "client_mac", client: "unseen-tab" }
+            : { profile: null, reason: "none", client: null },
+          observed: [],
+          complete: true,
+          range: protRange,
+        }),
+      },
+    ]);
+    const vUnseen = renderApp("/devices/unseen-tab");
+    await screen.findByRole("heading", { name: "Protection" }, T);
+    await user.click(await screen.findByRole("combobox", { name: "Profile assigned by the client entry unseen-tab" }, T));
+    await user.click(await screen.findByRole("option", { name: "Kids (p1)" }, T));
+    // Replace the MAC on the same entry before Save.
+    unseenClients = [
+      { name: "unseen-tab", macs: ["02:aa:bb:cc:dd:02"], source_ips: [], profile: null, tags: [], position: 0 },
+    ];
+    await user.click(await screen.findByRole("button", { name: "Save change" }, T));
+    await waitFor(
+      () => expect(unseenApi.calls.some((c) => c.method === "PUT" && c.path === "/clients/unseen-tab")).toBe(true),
+      T,
+    );
+    const unseenPut = unseenApi.calls.find((c) => c.method === "PUT" && c.path === "/clients/unseen-tab")!;
+    expect(unseenPut.query.get("for_device")).toBe("unseen-tab");
+    expect(unseenPut.query.get("for_mac")).toBeNull();
+    expect(unseenPut.query.get("for_ip")).toBeNull();
+    vUnseen.unmount();
+
+    // 8) Bidi control characters in the client name are escaped in both the Field label and stale-owner
+    //    error, the error stays visible when refresh leaves no matching entry, and an earlier rollout
+    //    tracker for the client entry is preserved across the refused attempt.
+    const bidiName = "bad\u202ename";
+    const escapedBidiName = "bad\\u{202e}name";
+    const macBidi = "02:aa:bb:cc:dd:e8";
+    let bidiClients: Rec[] = [
+      { name: bidiName, macs: [macBidi], source_ips: [], profile: null, tags: [], position: 0 },
+    ];
+    const bidiDev = mkSeen(bidiName, {
+      name: bidiName,
+      client: bidiName,
+      mac: macBidi,
+      macs: [macBidi],
+      addresses: ["10.22.0.5"],
+      configured: { profile: null, reason: "none", client: null },
+    });
+    startFollow(`client:${bidiName}`, { what: "Earlier committed save", since: Date.now() - 5_000 });
+    function FollowProbe({ followKey }: { followKey: string }) {
+      const f = useFollow(followKey);
+      return <div data-testid="follow-probe">{f ? f.what : "none"}</div>;
+    }
+    const bidiApi = core([
+      { method: "GET", path: "/settings", body: noDefSettings },
+      { method: "GET", path: "/devices", body: { items: [bidiDev], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: () => ({ items: bidiClients, next_cursor: null }) },
+      { method: "GET", path: `/clients/${encodeURIComponent(bidiName)}`, body: () => bidiClients[0] },
+      { method: "GET", path: "/profiles", body: { items: [defaultProf, P1], next_cursor: null } },
+      {
+        method: "GET",
+        path: `/devices/${encodeURIComponent(bidiName)}/protection`,
+        body: {
+          device: bidiName,
+          client: bidiName,
+          configured: { profile: null, reason: "none", client: null },
+          observed: [],
+          complete: true,
+          range: protRange,
+        },
+      },
+    ]);
+    const vBidi = renderApp(`/devices/${encodeURIComponent(bidiName)}`);
+    await screen.findByRole("heading", { name: "Protection" }, T);
+    const bidiCombo = await screen.findByRole(
+      "combobox",
+      { name: `Profile assigned by the client entry ${escapedBidiName}` },
+      T,
+    );
+    expect(document.body.textContent).not.toContain(bidiName);
+    await user.click(bidiCombo);
+    await user.click(await screen.findByRole("option", { name: "Kids (p1)" }, T));
+    // Remove the MAC with no replacement owner so ownership refresh leaves no entry (`p.entry === null`).
+    bidiClients = [
+      { name: bidiName, macs: [], source_ips: [], profile: null, tags: [], position: 0 },
+    ];
+    await user.click(await screen.findByRole("button", { name: "Save change" }, T));
+    await waitFor(
+      () => {
+        expect(document.body).toHaveTextContent(
+          `This device is no longer matched by the client entry ${escapedBidiName}; review the updated client list before saving.`,
+        );
+        expect(document.body).toHaveTextContent("Create client entry");
+      },
+      T,
+    );
+    expect(screen.queryByRole("combobox")).toBeNull();
+    expect(document.body.textContent).not.toContain(bidiName);
+    expect(bidiApi.calls.some((c) => c.method === "PUT")).toBe(false);
+    vBidi.unmount();
+
+    // Verify the earlier rollout tracker was preserved rather than overwritten or cleared.
+    const { render } = await import("@testing-library/react");
+    const probe = render(<FollowProbe followKey={`client:${bidiName}`} />);
+    expect(probe.getByTestId("follow-probe")).toHaveTextContent("Earlier committed save");
+    probe.unmount();
+    clearFollows();
+
+    // 9) Intervening `/24` added after preflight read triggers Core's atomic 409 owner_changed on PUT,
+    //    surfaces the escaped conflict error, and preserves any earlier rollout tracker.
+    let raceClients: Rec[] = [
+      { name: "lan16", macs: [], source_ips: ["192.168.0.0/16"], profile: null, tags: [], position: 0 },
+    ];
+    const raceDev = mkSeen("192.168.1.9", {
+      name: null,
+      client: null,
+      mac: null,
+      macs: [],
+      addresses: ["192.168.1.9"],
+      configured: { profile: null, reason: "none", client: null },
+    });
+    startFollow("client:lan16", { what: "Prior lan16 rollout", since: Date.now() - 5_000 });
+    const raceApi = core([
+      { method: "GET", path: "/settings", body: noDefSettings },
+      { method: "GET", path: "/devices", body: { items: [raceDev], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: () => ({ items: raceClients, next_cursor: null }) },
+      { method: "GET", path: "/clients/lan16", body: () => raceClients[0] },
+      {
+        method: "PUT",
+        path: "/clients/lan16",
+        refuses: true,
+        body: () => {
+          raceClients = [
+            raceClients[0]!,
+            { name: "subnet24", macs: [], source_ips: ["192.168.1.0/24"], profile: null, tags: [], position: 1 },
+          ];
+          return reply(409, {
+            error: {
+              code: "owner_changed",
+              message:
+                'this device is no longer matched by client "lan16" (matched by "subnet24" now); review the updated client list before saving. Nothing changed.',
+            },
+          });
+        },
+      },
+      { method: "GET", path: "/profiles", body: { items: [defaultProf, P1], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/devices/192.168.1.9/protection",
+        body: {
+          device: "192.168.1.9",
+          client: null,
+          configured: { profile: null, reason: "none", client: null },
+          observed: [],
+          complete: true,
+          range: protRange,
+        },
+      },
+    ]);
+    const vRace = renderApp("/devices/192.168.1.9");
+    await screen.findByRole("heading", { name: "Protection" }, T);
+    await user.click(await screen.findByRole("combobox", { name: "Profile assigned by the client entry lan16" }, T));
+    await user.click(await screen.findByRole("option", { name: "Kids (p1)" }, T));
+    await user.click(await screen.findByRole("button", { name: "Save change" }, T));
+    await waitFor(
+      () =>
+        expect(document.body).toHaveTextContent(
+          'this device is no longer matched by client "lan16" (matched by "subnet24" now); review the updated client list before saving. Nothing changed.',
+        ),
+      T,
+    );
+    const racePut = raceApi.calls.find((c) => c.method === "PUT" && c.path === "/clients/lan16")!;
+    expect(racePut.query.get("for_ip")).toBe("192.168.1.9");
+    expect(racePut.query.get("for_device")).toBeNull();
+    vRace.unmount();
+
+    const probe2 = render(<FollowProbe followKey="client:lan16" />);
+    expect(probe2.getByTestId("follow-probe")).toHaveTextContent("Prior lan16 rollout");
+    probe2.unmount();
   });
 });

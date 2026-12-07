@@ -11491,7 +11491,18 @@ export interface operations {
     };
     putClients: {
         parameters: {
-            query?: never;
+            query?: {
+                /**
+                 * @description Refuse the save with `409` (`owner_changed`) unless this client still owns the device
+                 *     identified by `for_mac` / `for_ip`, or (where either is omitted) derived from this device
+                 *     key against the locked client list.
+                 */
+                for_device?: string;
+                /** @description Observed source IP address of the device; takes precedence over `for_device`'s IP. */
+                for_ip?: string;
+                /** @description Observed MAC address of the device; takes precedence over `for_device`'s configured MAC. */
+                for_mac?: string;
+            };
             header: {
                 "X-Picket-UI": components["parameters"]["UiMutationHeader"];
             };
@@ -11516,6 +11527,15 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            /** @description `owner_changed`: the device named by `for_device`/`for_mac`/`for_ip` is no longer owned by this client. Nothing changed. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             /** @description Error */
             default: {
                 headers: {

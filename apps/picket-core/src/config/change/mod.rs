@@ -83,8 +83,21 @@ pub enum Op {
     Delete(String),
 }
 
+/// Error code (`409`) for a conditional client save whose device is no longer owned by that
+/// client inside the save's configuration transaction.
+pub const CLIENT_OWNER_CHANGED: &str = "owner_changed";
+
+/// Precondition on `PUT /clients/{id}`: the client being saved must still own this device inside
+/// the save's configuration transaction, else `409` ([`CLIENT_OWNER_CHANGED`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClientOwnerExpect {
+    pub device: Option<String>,
+    pub mac: Option<String>,
+    pub ip: Option<std::net::IpAddr>,
+}
+
 /// What a save may do beyond the change itself.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SaveOpts {
     /// Lookup providers: **Clear cached verdicts on save** (providers.md §4); only `Some(true)`
     /// clears them (#189).
@@ -92,6 +105,8 @@ pub struct SaveOpts {
     /// Feed providers: the admin confirmed deleting the feeds an edit to `files` or `exclude`
     /// stops selecting (feeds.md §1 "asks first, then deletes them").
     pub delete_unselected: bool,
+    /// Clients: refuse the save (`409 owner_changed`) unless this client still owns the device.
+    pub client_owner: Option<ClientOwnerExpect>,
 }
 
 /// What a change produced.
@@ -241,7 +256,7 @@ pub(crate) trait Handler {
     fn remove(m: &mut Model, id: &str, cascade: &mut Cascade);
 
     /// Runs after a create or replace is in the model, before validation.
-    fn after_save(_m: &mut Model, _id: &str, _opts: SaveOpts, _cascade: &mut Cascade) -> CoreResult<()> {
+    fn after_save(_m: &mut Model, _id: &str, _opts: &SaveOpts, _cascade: &mut Cascade) -> CoreResult<()> {
         Ok(())
     }
 
@@ -587,7 +602,7 @@ fn apply_kind<H: Handler>(
         }
     };
     if saves {
-        H::after_save(&mut after, &id, opts, &mut cascade)?;
+        H::after_save(&mut after, &id, &cx.opts, &mut cascade)?;
     }
 
     validate_change::<H>(tx, &before, &after, &id, saves)?;

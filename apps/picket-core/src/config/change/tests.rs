@@ -455,3 +455,137 @@ fn secrets_and_settings_have_their_own_endpoints() {
         );
     }
 }
+
+#[test]
+fn client_owner_precondition_rejects_intervening_owner_in_same_transaction() {
+    let (_dir, mut c) = db();
+    ok(
+        &mut c,
+        EntityKind::Profile,
+        Op::Create(json!({"id": "kids", "name": "Kids"})),
+    );
+    ok(
+        &mut c,
+        EntityKind::Profile,
+        Op::Create(json!({"id": "adults", "name": "Adults"})),
+    );
+    ok(
+        &mut c,
+        EntityKind::Client,
+        Op::Create(json!({"name": "lan16", "source_ips": ["192.168.0.0/16"], "profile": null})),
+    );
+    // While lan16 still owns 192.168.1.9, a conditional save succeeds.
+    let ip_opts = SaveOpts {
+        client_owner: Some(ClientOwnerExpect {
+            ip: Some("192.168.1.9".parse().unwrap()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    ok(
+        &mut c,
+        EntityKind::Client,
+        Op::Create(json!({"name": "subnet24", "source_ips": ["192.168.1.0/24"], "profile": null})),
+    );
+    // An intervening narrower /24 entry took ownership: updating lan16 with the precondition fails
+    // with 409 owner_changed and leaves lan16 unchanged.
+    let err = run(
+        &mut c,
+        EntityKind::Client,
+        Op::Update(
+            "lan16".into(),
+            json!({"name": "lan16", "source_ips": ["192.168.0.0/16"], "profile": "kids"}),
+        ),
+        ip_opts.clone(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, CoreError::ConflictCode(code, ref msg) if code == CLIENT_OWNER_CHANGED && msg.contains("subnet24")),
+        "{err}"
+    );
+    let m = crate::config::store::load_model(&c).unwrap();
+    assert_eq!(
+        m.clients.iter().find(|x| x.name == "lan16").unwrap().profile,
+        None
+    );
+
+    // Unseen client-name device: replacing the client's MAC on the same entry still owns it,
+    // while removing all MACs rejects.
+    ok(
+        &mut c,
+        EntityKind::Client,
+        Op::Create(json!({"name": "tablet", "macs": ["02:00:00:00:00:01"], "profile": null})),
+    );
+    ok(
+        &mut c,
+        EntityKind::Client,
+        Op::Update(
+            "tablet".into(),
+            json!({"name": "tablet", "macs": ["02:00:00:00:00:02"], "profile": null}),
+        ),
+    );
+    let unseen_opts = SaveOpts {
+        client_owner: Some(ClientOwnerExpect {
+            device: Some("tablet".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    run(
+        &mut c,
+        EntityKind::Client,
+        Op::Update(
+            "tablet".into(),
+            json!({"name": "tablet", "macs": ["02:00:00:00:00:02"], "profile": "kids"}),
+        ),
+        unseen_opts.clone(),
+    )
+    .unwrap();
+
+    // Seen device with an observed MAC that moved off `tablet`: explicit `mac` still rejects.
+    let observed_opts = SaveOpts {
+        client_owner: Some(ClientOwnerExpect {
+            mac: Some("02:00:00:00:00:01".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let err = run(
+        &mut c,
+        EntityKind::Client,
+        Op::Update(
+            "tablet".into(),
+            json!({"name": "tablet", "macs": ["02:00:00:00:00:02"], "profile": "adults"}),
+        ),
+        observed_opts,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, CoreError::ConflictCode(code, _) if code == CLIENT_OWNER_CHANGED),
+        "{err}"
+    );
+
+    // Clearing all MACs on an unseen client-name device makes it unowned -> rejects.
+    ok(
+        &mut c,
+        EntityKind::Client,
+        Op::Update(
+            "tablet".into(),
+            json!({"name": "tablet", "macs": [], "profile": null}),
+        ),
+    );
+    let err = run(
+        &mut c,
+        EntityKind::Client,
+        Op::Update(
+            "tablet".into(),
+            json!({"name": "tablet", "macs": [], "profile": "adults"}),
+        ),
+        unseen_opts,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, CoreError::ConflictCode(code, _) if code == CLIENT_OWNER_CHANGED),
+        "{err}"
+    );
+}

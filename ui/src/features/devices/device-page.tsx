@@ -14,16 +14,18 @@ import { Explain, Facts, PageHeader, Panel } from "@/components/patterns/page";
 import { PairBadge, PairBadges } from "@/components/patterns/pair-badge";
 import { ModeBadge } from "@/components/patterns/status";
 import { Button } from "@/components/ui/button";
-import { listEntities } from "@/api/entities";
+import { listEntities, type SaveFlags } from "@/api/entities";
+import { ApiError } from "@/api/errors";
 import { useEntities, useModifyEntity, useSettings } from "@/api/queries";
 import { client, unwrap } from "@/api/http";
 import type { ClientDef, ProfileDef, SeenDevice } from "@/api/types";
 import { formatNumber, formatRelative, formatSeconds } from "@/lib/format";
-import { parseIpExact } from "@/lib/net";
+import { formatIp, parseIpExact } from "@/lib/net";
 import { LOOKUP_TIMING, PROFILE_REASON, QUERY_LOG, label } from "@/lib/terms";
+import { escapeControl } from "@/lib/text";
 import type { components } from "@/api/schema";
-import { endFollow } from "@/features/rollout/follow";
-import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
+import { startFollow } from "@/features/rollout/follow";
+import { ConfigRollout, configBaseline, useEdgeStatuses } from "@/features/rollout/rollout";
 import { Activity } from "./activity";
 import { isDeviceListPartial, useSeenDevices } from "./devices-page";
 import { DeviceMacs, MacBadges, deviceLabel, normalizeMac, normalizeMacKey } from "./mac";
@@ -909,35 +911,127 @@ function ChangeProfileImpactSection({
   );
 }
 
+function buildUnseenDeviceIdentity(
+  deviceKey: string,
+  clients: readonly ClientDef[] | undefined,
+  configured: SeenDevice["configured"] | undefined,
+): SeenDevice {
+  const keyMac = normalizeMacKey(deviceKey);
+  const namedClient = !keyMac && clients ? clients.find((x) => x.name === deviceKey) : undefined;
+  const namedMacs: string[] = [];
+  for (const raw of namedClient?.macs ?? []) {
+    const m = normalizeMac(raw);
+    if (m && !namedMacs.includes(m)) namedMacs.push(m);
+  }
+  const macs = keyMac ? [keyMac] : namedMacs;
+  const mac = macs[0] ?? null;
+  return {
+    key: deviceKey,
+    addresses: [],
+    macs,
+    queries: 0,
+    blocked: 0,
+    mac,
+    configured: configured ?? { reason: "none" },
+  };
+}
+
 function buildProfileSaveMessages(entryName: string, next: string | null) {
+  const safeName = escapeControl(entryName);
   return {
     followMessage: next ? `Profile ${next} assigned` : "Profile assignment removed",
     doneMessage: next
-      ? `Profile ${next} assigned to the client entry ${entryName}`
-      : `The client entry ${entryName} assigns no profile now`,
+      ? `Profile ${next} assigned to the client entry ${safeName}`
+      : `The client entry ${safeName} assigns no profile now`,
   };
+}
+
+function clientOwnerSaveFlags(device: SeenDevice, isSeen: boolean, p: Protection): SaveFlags {
+  if (!isSeen) return { for_device: device.key };
+  const mac = deviceMac(device);
+  const parsedIp = lastIpOf(device);
+  const ip = parsedIp ? formatIp(parsedIp) : null;
+  if (mac !== null || ip !== null) {
+    if (p.source === "client" && mac === null && p.matchedBy === "mac") {
+      return { for_device: device.key, ...(ip ? { for_ip: ip } : {}) };
+    }
+    return { ...(mac ? { for_mac: mac } : {}), ...(ip ? { for_ip: ip } : {}) };
+  }
+  return { for_device: device.key };
 }
 
 async function verifyNamesOnlyOwnerBeforeSave(
   source: Protection["source"],
   device: SeenDevice,
+  isSeen: boolean,
   entryName: string,
   qc: ReturnType<typeof useQueryClient>,
 ): Promise<void> {
   if (source === "client") return;
   const fresh = await listEntities("clients");
-  const currentOwner = namingForCompiled(device, compileClients(fresh))?.entry.name ?? null;
+  const candidate = isSeen ? device : buildUnseenDeviceIdentity(device.key, fresh, device.configured);
+  const currentOwner = namingForCompiled(candidate, compileClients(fresh))?.entry.name ?? null;
   if (currentOwner !== entryName) {
     void qc.invalidateQueries({ queryKey: ["config", "clients"] });
     void qc.invalidateQueries({ queryKey: ["devices", device.key, "protection"] });
     throw new Error(
-      `This device is no longer matched by the client entry ${entryName}; review the updated client list before saving.`,
+      `This device is no longer matched by the client entry ${escapeControl(entryName)}; review the updated client list before saving.`,
     );
+  }
+}
+
+async function saveDeviceProfileChange({
+  source,
+  device,
+  isSeen,
+  entryName,
+  next,
+  ownerFlags,
+  followMessage,
+  statuses,
+  qc,
+  mutateAsync,
+}: {
+  source: Protection["source"];
+  device: SeenDevice;
+  isSeen: boolean;
+  entryName: string;
+  next: string | null;
+  ownerFlags: SaveFlags;
+  followMessage: string;
+  statuses: ReturnType<typeof useEdgeStatuses>;
+  qc: ReturnType<typeof useQueryClient>;
+  mutateAsync: ReturnType<typeof useModifyEntity<"clients">>["mutateAsync"];
+}) {
+  await verifyNamesOnlyOwnerBeforeSave(source, device, isSeen, entryName, qc);
+  const baseline = configBaseline(statuses);
+  const since = Date.now();
+  try {
+    const outcome = await mutateAsync({
+      id: entryName,
+      change: (c) => ({ ...c, profile: next }),
+      flags: ownerFlags,
+    });
+    if (outcome !== null) {
+      startFollow(followKey(entryName), {
+        what: followMessage,
+        since,
+        baseline,
+        ...(outcome.effects ? { effects: outcome.effects } : {}),
+      });
+    }
+    return outcome;
+  } catch (err) {
+    if (err instanceof ApiError && err.code === "owner_changed") {
+      throw new Error(escapeControl(err.message), { cause: err });
+    }
+    throw err;
   }
 }
 
 function ChangeProfile({
   device,
+  isSeen,
   p,
   clients,
   profiles,
@@ -945,6 +1039,7 @@ function ChangeProfile({
   partial,
 }: {
   device: SeenDevice;
+  isSeen: boolean;
   p: Protection;
   clients: ClientDef[];
   profiles: ProfileDef[];
@@ -983,24 +1078,46 @@ function ChangeProfile({
   );
   const compiledClientsForSlots = React.useMemo(() => compileClients(clients), [clients]);
 
-  if (!entry) return <MissingEntryNotice p={p} deviceKey={device.key} />;
+  if (!entry) {
+    return (
+      <div className="space-y-3">
+        <MissingEntryNotice p={p} deviceKey={device.key} />
+        <OutcomeNote outcome={action.outcome} onDismiss={action.clear} />
+      </div>
+    );
+  }
 
   const entryName = entry.name ?? "";
   const { followMessage, doneMessage } = buildProfileSaveMessages(entryName, next);
+  const ownerFlags = clientOwnerSaveFlags(device, isSeen, p);
   const submit = () => {
-    const key = followKey(entryName);
-    followConfigChange(key, followMessage, statuses);
     void action
-      .run({ doing: "Saving the profile…", done: doneMessage, failed: "The profile was not changed" }, async () => {
-        await verifyNamesOnlyOwnerBeforeSave(p.source, device, entryName, qc);
-        return save.mutateAsync({ id: entryName, change: (c) => ({ ...c, profile: next }) });
-      })
-      .then((ok) => (ok === undefined ? endFollow(key) : setDraft(null)));
+      .run({ doing: "Saving the profile…", done: doneMessage, failed: "The profile was not changed" }, () =>
+        saveDeviceProfileChange({
+          source: p.source,
+          device,
+          isSeen,
+          entryName,
+          next,
+          ownerFlags,
+          followMessage,
+          statuses,
+          qc,
+          mutateAsync: save.mutateAsync,
+        }),
+      )
+      .then((ok) => {
+        if (ok !== undefined) setDraft(null);
+      });
   };
   return (
     <div className="space-y-3">
       <Field
-        label={`Profile assigned by the client entry ${entryName}`}
+        label={
+          <>
+            Profile assigned by the client entry <SafeText>{entryName}</SafeText>
+          </>
+        }
         help={p.source === "client" ? undefined : "Saves on this client entry, which applies to every device it matches."}
         id="device-profile"
         className="max-w-xl"
@@ -1051,27 +1168,10 @@ export function DevicePage() {
   const prot = useProtection(deviceKey);
   // A device not in the retained log mirrors core's `identity`: a MAC key is its MAC, and a client
   // name carries every configured MAC of that entry so owner resolution, Why, and ChangeProfile see all of them.
-  const device: SeenDevice = React.useMemo(() => {
-    if (seen) return seen;
-    const keyMac = normalizeMacKey(deviceKey);
-    const namedClient = !keyMac && clients.data ? clients.data.find((x) => x.name === deviceKey) : undefined;
-    const namedMacs: string[] = [];
-    for (const raw of namedClient?.macs ?? []) {
-      const m = normalizeMac(raw);
-      if (m && !namedMacs.includes(m)) namedMacs.push(m);
-    }
-    const macs = keyMac ? [keyMac] : namedMacs;
-    const mac = macs[0] ?? null;
-    return {
-      key: deviceKey,
-      addresses: [],
-      macs,
-      queries: 0,
-      blocked: 0,
-      mac,
-      configured: prot.data?.configured ?? { reason: "none" },
-    };
-  }, [seen, deviceKey, clients.data, prot.data?.configured]);
+  const device: SeenDevice = React.useMemo(
+    () => seen ?? buildUnseenDeviceIdentity(deviceKey, clients.data, prot.data?.configured),
+    [seen, deviceKey, clients.data, prot.data?.configured],
+  );
   const coreReady = clients.data !== undefined && settings.data !== undefined && devices.data !== undefined;
   const coreFailed = clients.error ?? settings.error ?? devices.error ?? prot.error;
   const profilesLoaded = profiles.data !== undefined;
@@ -1245,6 +1345,7 @@ export function DevicePage() {
                 <ChangeProfile
                   key={device.key}
                   device={device}
+                  isSeen={Boolean(seen)}
                   p={p}
                   clients={clients.data ?? []}
                   profiles={profiles.data}

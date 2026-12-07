@@ -94,7 +94,7 @@ impl Handler for FeedProvider {
 
     /// The feeds an edit of `files` or `exclude` stops selecting are deleted with it, once
     /// confirmed (feeds.md §1), and taken out of their bundles.
-    fn after_save(m: &mut Model, id: &str, opts: SaveOpts, cascade: &mut Cascade) -> CoreResult<()> {
+    fn after_save(m: &mut Model, id: &str, opts: &SaveOpts, cascade: &mut Cascade) -> CoreResult<()> {
         let unselected = crate::feeds::select::unselected(m, id);
         if unselected.is_empty() {
             return Ok(());

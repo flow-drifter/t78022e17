@@ -32,7 +32,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::settings::Settings;
 pub use model::{EntityKind, Model};
 pub use secrets::SecretsKey;
-pub use store::{Actor, Op, Outcome, SaveOpts};
+pub use store::{Actor, CLIENT_OWNER_CHANGED, ClientOwnerExpect, Op, Outcome, SaveOpts};
 pub use validate::Issue;
 
 /// How far one subscriber of the configuration generation ([`ConfigStore::subscribe`]) has

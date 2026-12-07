@@ -1056,3 +1056,67 @@ async fn host_swap_series_have_host_scope_and_split_backings() {
     assert!(ch["series"].as_array().unwrap().is_empty(), "{ch}");
     assert!(ch["boundaries"].as_array().unwrap().is_empty(), "{ch}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conditional_client_put_enforces_device_ownership_atomically() {
+    let c = core().await;
+    let (st, v) = send(&c, Method::POST, "/profiles", json!({"id": "kids", "name": "Kids"})).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    let (st, v) = send(
+        &c,
+        Method::POST,
+        "/clients",
+        json!({"name": "lan16", "source_ips": ["192.168.0.0/16"], "profile": null}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+
+    // Bad query values are refused with 400.
+    let (st, v) = send(
+        &c,
+        Method::PUT,
+        "/clients/lan16?for_ip=not-an-ip",
+        json!({"name": "lan16", "source_ips": ["192.168.0.0/16"], "profile": "kids"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    let (st, v) = send(
+        &c,
+        Method::PUT,
+        "/clients/lan16?for_mac=not-a-mac",
+        json!({"name": "lan16", "source_ips": ["192.168.0.0/16"], "profile": "kids"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+
+    // Intervening /24 takes ownership before lan16 is updated: PUT returns 409 owner_changed.
+    let (st, v) = send(
+        &c,
+        Method::POST,
+        "/clients",
+        json!({"name": "subnet24", "source_ips": ["192.168.1.0/24"], "profile": null}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    let (st, v) = send(
+        &c,
+        Method::PUT,
+        "/clients/lan16?for_ip=192.168.1.9",
+        json!({"name": "lan16", "source_ips": ["192.168.0.0/16"], "profile": "kids"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"]["code"], "owner_changed", "{v}");
+
+    // lan16 was left untouched, while subnet24 succeeds for the same device.
+    let (_, lan16) = get(&c, "/clients/lan16").await;
+    assert_eq!(lan16["profile"], Value::Null, "{lan16}");
+    let (st, v) = send(
+        &c,
+        Method::PUT,
+        "/clients/subnet24?for_ip=192.168.1.9",
+        json!({"name": "subnet24", "source_ips": ["192.168.1.0/24"], "profile": "kids"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+}

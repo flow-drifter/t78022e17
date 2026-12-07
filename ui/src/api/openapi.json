@@ -21887,6 +21887,33 @@
             }
           },
           {
+            "description": "Refuse the save with `409` (`owner_changed`) unless this client still owns the device\nidentified by `for_mac` / `for_ip`, or (where either is omitted) derived from this device\nkey against the locked client list.",
+            "in": "query",
+            "name": "for_device",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Observed source IP address of the device; takes precedence over `for_device`'s IP.",
+            "in": "query",
+            "name": "for_ip",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Observed MAC address of the device; takes precedence over `for_device`'s configured MAC.",
+            "in": "query",
+            "name": "for_mac",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "$ref": "#/components/parameters/UiMutationHeader"
           }
         ],
@@ -21913,6 +21940,16 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`owner_changed`: the device named by `for_device`/`for_mac`/`for_ip` is no longer owned by this client. Nothing changed."
           },
           "default": {
             "content": {

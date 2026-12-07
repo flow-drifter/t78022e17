@@ -189,6 +189,29 @@ pub(crate) fn naming_client<'a>(
     .or_else(|| ip.and_then(|ip| range_clients(&model.clients, ip).into_iter().next()))
 }
 
+/// The client entry currently responsible for a device at `(mac, ip)` (or, where either is
+/// omitted, derived from `device` via [`identity`]): the client supplying its configured profile
+/// (`configured.client`), else the client naming it (`naming_client`).
+pub(crate) fn device_owner(
+    model: &Model,
+    device: Option<&str>,
+    mac: Option<&str>,
+    ip: Option<IpAddr>,
+) -> Option<String> {
+    let (derived_mac, derived_ip) = match device {
+        Some(key) => {
+            let (m, i, _) = identity(model, key, None);
+            (m, i)
+        }
+        None => (None, None),
+    };
+    let mac = mac.or(derived_mac.as_deref());
+    let ip = ip.or(derived_ip);
+    configured(model, mac, ip)
+        .client
+        .or_else(|| naming_client(model, mac, ip).map(|c| c.name.clone()))
+}
+
 /// The profile the configuration gives a plain request from a device with `mac` and `ip` now.
 pub fn configured(model: &Model, mac: Option<&str>, ip: Option<IpAddr>) -> Configured {
     let usable = |p: &Option<String>| p.as_ref().filter(|p| admits(model, p, mac, ip)).cloned();

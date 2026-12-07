@@ -119,6 +119,9 @@ export async function createEntity<K extends EntityKind>(kind: K, body: EntityTy
 export interface SaveFlags {
   clear_cached_verdicts?: boolean;
   delete_unselected?: boolean;
+  for_device?: string;
+  for_mac?: string;
+  for_ip?: string;
 }
 
 export async function updateEntity<K extends EntityKind>(
