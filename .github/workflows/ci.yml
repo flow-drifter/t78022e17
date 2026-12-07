@@ -1212,7 +1212,9 @@ jobs:
     name: UI
     needs: changes
     if: needs.changes.outputs.ui == 'true'
-    runs-on: ubuntu-latest
+    # Cloud only: the layout tests launch Chromium, which needs system libraries (libatk and
+    # others) that the self-hosted runner image doesn't have.
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     permissions: *cancel-run-permissions
     steps:
