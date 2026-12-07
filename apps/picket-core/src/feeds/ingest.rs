@@ -23,8 +23,10 @@
 //! 4. **Gates** (feeds.md §5): parse errors and entry counts before the join; then the change
 //!    ratio per type against the applied entries, from the join's counts, and for a feed with a
 //!    held run, against the held run's entries (its blob parsed and staged again with the current
-//!    parameters, and compared with this run's staged entries). A confirmation skips only the
-//!    change-ratio gate, the one confirmation is for; the parse-error and entry-count gates
+//!    parameters, and compared with this run's staged entries only after digest verification).
+//!    If the held parse fails, the candidate starts a fresh hold against the applied entries,
+//!    superseding the old hold without inheriting its confirmation time. A confirmation skips
+//!    only the change-ratio gate, the one confirmation is for; the parse-error and entry-count gates
 //!    judge it again with the current parameters. A run that is held or rejected ends here: it
 //!    has written temporary files, nothing else.
 //! 5. **Write** (bounded steps): the new entries get their ids from a range reserved now that
@@ -1716,11 +1718,14 @@ impl IngestJob {
         Ok(Phase::DiffHeld(Box::new(diff)))
     }
 
-    /// The count against the held run's entries is done: decide.
-    async fn after_count_held(&mut self, ch: Changes) -> Result<Phase> {
+    /// Decide after comparing with verified held entries, or after that parse failed (`None`).
+    /// An unavailable comparison starts a fresh hold, just like exceeding the held ratio limit.
+    async fn after_held_comparison(&mut self, ch: Option<Changes>) -> Result<Phase> {
         let mut run = self.run.take().context("no run")?;
-        let within_held = gates::change_gate(&run.params.update_gates, &ch, &run.held_totals).is_none();
-        run.vs_held = Some(ch);
+        let within_held = ch
+            .as_ref()
+            .is_some_and(|ch| gates::change_gate(&run.params.update_gates, ch, &run.held_totals).is_none());
+        run.vs_held = ch;
         let reason = run.ratio_reason.take().unwrap_or_default();
         let o = self.hold_outcome(&mut run, reason, within_held);
         self.decided(&mut run, o);
@@ -2736,9 +2741,14 @@ impl IngestJob {
             }
             Phase::ParseHeld(mut p) => {
                 // Only its entries count: its parse summary and drops are the held run's own.
-                self.phase = match parse_step(&mut p).await? {
-                    None => Phase::ParseHeld(p),
-                    Some(parsed) => Phase::CollapseHeld(Box::new(parsed.collapse)),
+                self.phase = match parse_step(&mut p).await {
+                    Ok(None) => Phase::ParseHeld(p),
+                    Ok(Some(parsed)) => Phase::CollapseHeld(Box::new(parsed.collapse)),
+                    Err(e) => {
+                        tracing::warn!(feed = %self.feed, error = %format!("{e:#}"),
+                            "held blob comparison failed; the candidate starts a fresh hold");
+                        self.after_held_comparison(None).await?
+                    }
                 };
                 Ok(Step::More)
             }
@@ -2757,7 +2767,7 @@ impl IngestJob {
                         added: counts_of(d.added),
                         removed: counts_of(d.removed),
                     };
-                    self.after_count_held(ch).await?
+                    self.after_held_comparison(Some(ch)).await?
                 } else {
                     Phase::DiffHeld(d)
                 };
