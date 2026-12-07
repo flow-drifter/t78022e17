@@ -130,12 +130,18 @@ function JobsNow() {
         <Figure label="Long jobs finished" value={<Value value={v((j) => j.heavy_completed)} format={formatCompact} />} hint="Since picket-core started." />
         <Figure label="Long jobs failed" value={<Value value={v((j) => j.heavy_failed)} format={formatCompact} />} hint="Since picket-core started." />
       </div>
-      {confirming && !q.error ? (
+      {confirming ? (
         <output data-slot="jobs-confirming" className="flex flex-wrap items-center gap-2 rounded-md border border-attention/50 bg-attention-surface px-3 py-2 text-body">
-          <span>Confirming job queues with core; live updates are held until this read completes.</span>
-          <Button size="sm" variant="outline" className="ml-auto" onClick={retryJobs}>
-            Retry
-          </Button>
+          <span>
+            {q.error
+              ? "Job queues could not be confirmed with core; live updates are held until a read succeeds."
+              : "Confirming job queues with core; live updates are held until this read completes."}
+          </span>
+          {!q.error && (
+            <Button size="sm" variant="outline" className="ml-auto" onClick={retryJobs}>
+              Retry
+            </Button>
+          )}
         </output>
       ) : null}
       {q.error ? <ErrorState error={q.error} onRetry={retryJobs} /> : null}

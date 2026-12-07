@@ -39,13 +39,9 @@ function abortPendingSignOut() {
 
 function SignOutWarningBanner({
   warning,
-  busy,
-  onRetry,
   onDismiss,
 }: {
   warning: string;
-  busy?: boolean;
-  onRetry?: () => void | Promise<void>;
   onDismiss?: () => void;
 }) {
   return (
@@ -55,18 +51,11 @@ function SignOutWarningBanner({
       className="space-y-2 rounded-md border border-critical/50 bg-critical-surface p-3 text-small"
     >
       <p>{warning}</p>
-      {(onRetry || onDismiss) && (
+      {onDismiss && (
         <div className="flex flex-wrap items-center gap-2">
-          {onRetry && (
-            <Button size="sm" variant="outline" disabled={busy} onClick={() => void onRetry()}>
-              {busy ? "Signing out…" : "Retry sign out"}
-            </Button>
-          )}
-          {onDismiss && (
-            <Button size="sm" variant="ghost" onClick={onDismiss}>
-              Dismiss
-            </Button>
-          )}
+          <Button size="sm" variant="ghost" onClick={onDismiss}>
+            Dismiss
+          </Button>
         </div>
       )}
     </div>
@@ -81,13 +70,9 @@ function SignOutWarningBanner({
  */
 export function SignInDialog({
   signOutWarning,
-  signOutBusy,
-  onRetrySignOut,
   onDismissSignOutWarning,
 }: {
   signOutWarning?: string | null;
-  signOutBusy?: boolean;
-  onRetrySignOut?: () => void | Promise<void>;
   onDismissSignOutWarning?: () => void;
 } = {}) {
   const state = useSessionState();
@@ -140,8 +125,6 @@ export function SignInDialog({
           {signOutWarning && (
             <SignOutWarningBanner
               warning={signOutWarning}
-              busy={signOutBusy}
-              onRetry={onRetrySignOut}
               onDismiss={onDismissSignOutWarning}
             />
           )}
@@ -187,7 +170,7 @@ export function signOutError(e: unknown): string {
       return `${prefix} ${e.message} (try again in ${e.retryAfter} s)`;
     }
     if (e.status === 400) {
-      return `${prefix} ${e.message}. Clear this site's cookies or try again.`;
+      return `${prefix} ${e.message}. Clearing browser cookies does not revoke sessions on core; sign in and change the admin password (or restart core) to end every remaining session.`;
     }
     return `${prefix} ${e.message}`;
   }
@@ -217,12 +200,20 @@ function classifySignOutFailure(
   return null;
 }
 
+function mergeSignOutFailure(cur: SignOutFailure | null, next: SignOutFailure, err: unknown): SignOutFailure {
+  if (cur?.incomplete && !next.incomplete) {
+    return { message: `${cur.message} Latest retry failed: ${errorMessage(err)}`, incomplete: true };
+  }
+  return next;
+}
+
 /**
  * Signs out with `DELETE /session`. Clears cached data and transitions to `signed_out` ONLY after
  * core confirms revocation; on refusal (400 partial revocation on cookie overflow, 503 policy
  * update) or network error, exposes the failure so the user can retry. Preserves 400
- * incomplete-sign-out warnings across `session_expired` transitions triggered by bounded revocation
- * until confirmed sign-out, a new sign-in, or explicit dismissal.
+ * incomplete-sign-out warnings across failed retries, `session_expired` transitions, `204` retries,
+ * and plain sign-ins until explicit dismissal because none of those actions proves credentials
+ * omitted beyond the 32-cookie bound were revoked on core.
  */
 export function useSignOut() {
   const state = useSessionState();
@@ -236,14 +227,10 @@ export function useSignOut() {
     () =>
       session.subscribe(() => {
         lifecycle.current += 1;
-        if (session.get() === "ok") {
-          setFailure(null);
-          if (pendingController.current?.signal.aborted) {
-            pendingController.current = null;
-            setBusy(false);
-          }
-        } else {
-          setFailure((cur) => (cur?.incomplete ? cur : null));
+        setFailure((cur) => (cur?.incomplete ? cur : null));
+        if (session.get() === "ok" && pendingController.current?.signal.aborted) {
+          pendingController.current = null;
+          setBusy(false);
         }
       }),
     [],
@@ -260,14 +247,14 @@ export function useSignOut() {
       await request("DELETE", "/session", { signal: controller.signal });
       if (controller.signal.aborted) return;
       if (lifecycle.current !== attemptLifecycle && session.get() === "ok") return;
-      setFailure(null);
+      setFailure((cur) => (cur?.incomplete ? cur : null));
       // What was read belongs to the session that ended.
       queryClient.clear();
       session.set("signed_out");
     } catch (err) {
       if (controller.signal.aborted) return;
       const next = classifySignOutFailure(err, attemptLifecycle, lifecycle.current, session.get());
-      if (next) setFailure(next);
+      if (next) setFailure((cur) => mergeSignOutFailure(cur, next, err));
     } finally {
       if (activeSignOutController === controller) activeSignOutController = null;
       if (pendingController.current === controller) {

@@ -15,7 +15,6 @@ import {
   applyJobsEvent,
   beginJobsHttpRead,
   endJobsHttpRead,
-  reconcileJobsQuery,
 } from "@/api/jobs-order";
 import { nextOrder } from "@/api/order";
 import type { JobsView } from "@/api/types";
@@ -1456,9 +1455,23 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
       }
       return fetchMock(req);
     });
+    let onRetryDelay: (() => void) | null = null;
+    const waitForRetryDelay = () =>
+      new Promise<void>((resolve) => {
+        onRetryDelay = resolve;
+      });
     try {
       const qc = new QueryClient({
-        defaultOptions: { queries: { retry: 1, retryDelay: 60 } },
+        defaultOptions: {
+          queries: {
+            retry: 1,
+            retryDelay: () => {
+              onRetryDelay?.();
+              onRetryDelay = null;
+              return 500;
+            },
+          },
+        },
       });
       const { result } = renderHook(
         () => {
@@ -1472,16 +1485,19 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
       await waitFor(() => expect(qc.getQueryState(qk.jobs)?.fetchStatus).toBe("idle"), T);
       const readsAtSteady = jobsRequests;
 
-      // 1. Attempt 1 returns 503; during the retry delay, Frame 2 of `epoch-b` arrives and queues
-      //    a deferred follow-up on `q.promise`. Attempt 2 succeeds with `epoch-b` seq 1 -> adopts
-      //    buffered seq 2 and MUST NOT fire a redundant 3rd GET.
+      // 1. Attempt 1 returns 503; hold the retry in a deterministic fake-timer delay so Frame 2
+      //    arrives strictly AFTER Attempt 1 cleared its in-flight marker and BEFORE Attempt 2 starts.
+      //    Attempt 2 succeeds with `epoch-b` seq 1 -> adopts buffered seq 2 and MUST NOT fire a 3rd GET.
+      vi.useFakeTimers();
       jobsReply = view("epoch-b", 1, { heavy_completed: 0, heavy_running: "bundle_build:b1" });
       plannedStatuses.push(503, 200);
+      const retryDelay1 = waitForRetryDelay();
       act(() => {
         socket().emit(job("bundle_build", "b1", "start", jobsReply));
       });
-      await waitFor(() => expect(jobsRequests).toBe(readsAtSteady + 1), T);
-      // Emit Frame 2 while TanStack Query is waiting in its 60ms retry delay.
+      await retryDelay1;
+      expect(jobsRequests).toBe(readsAtSteady + 1);
+
       act(() => {
         socket().emit(
           job("bundle_build", "b1", "end", {
@@ -1491,22 +1507,30 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
           }),
         );
       });
-      await waitFor(() => expect(result.current.data?.snapshot_epoch).toBe("epoch-b"), T);
-      await waitFor(() => expect(qc.getQueryState(qk.jobs)?.fetchStatus).toBe("idle"), T);
-      await sleep(90);
+      expect(jobsRequests).toBe(readsAtSteady + 1);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(500);
+        await vi.advanceTimersByTimeAsync(50);
+      });
+      expect(result.current.data?.snapshot_epoch).toBe("epoch-b");
+      expect(qc.getQueryState(qk.jobs)?.fetchStatus).toBe("idle");
       expect(jobsRequests).toBe(readsAtSteady + 2);
       expect(qc.getQueryData<JobsView>(qk.jobs)?.snapshot_seq).toBe(2);
 
       // 2. When BOTH Attempt 1 and Attempt 2 fail (503) while a frame queued a follow-up during
-      //    the retry delay, the deferred follow-up DOES fire after the retryer settles and adopts
-      //    `epoch-c` once core answers 200.
+      //    the controlled retry delay, the deferred follow-up DOES fire after the retryer settles
+      //    and adopts `epoch-c` once core answers 200.
       const readsBeforeExhausted = jobsRequests;
       jobsReply = view("epoch-c", 1, { heavy_completed: 0, heavy_running: "bundle_build:c1" });
       plannedStatuses.push(503, 503, 200);
+      const retryDelay2 = waitForRetryDelay();
       act(() => {
         socket().emit(job("bundle_build", "c1", "start", jobsReply));
       });
-      await waitFor(() => expect(jobsRequests).toBe(readsBeforeExhausted + 1), T);
+      await retryDelay2;
+      expect(jobsRequests).toBe(readsBeforeExhausted + 1);
+
       act(() => {
         socket().emit(
           job("bundle_build", "c1", "end", {
@@ -1516,11 +1540,19 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
           }),
         );
       });
+      expect(jobsRequests).toBe(readsBeforeExhausted + 1);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(500);
+        await vi.advanceTimersByTimeAsync(50);
+      });
+      vi.useRealTimers();
       await waitFor(() => expect(result.current.data?.snapshot_epoch).toBe("epoch-c"), T);
       await waitFor(() => expect(qc.getQueryState(qk.jobs)?.fetchStatus).toBe("idle"), T);
       expect(jobsRequests).toBe(readsBeforeExhausted + 3);
       expect(qc.getQueryData<JobsView>(qk.jobs)?.snapshot_seq).toBe(2);
     } finally {
+      vi.useRealTimers();
       vi.stubGlobal("fetch", fetchMock);
     }
   });
@@ -1652,7 +1684,7 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
     }
   });
 
-  it("settles into unordered mode on a post-fence unstamped GET /jobs while preserving retiredEpochs and surfacing confirmation when unstamped frames wait on HTTP", async () => {
+  it("settles into unordered mode on a post-observation unstamped GET /jobs, retires the prior epoch, keeps held-updates visible on read failure, and bounds unordered follow-ups", async () => {
     const legacyView = (over: Partial<JobsView> = {}): JobsView =>
       ({
         light_depth: 0,
@@ -1664,19 +1696,44 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
         heavy_running: null,
         ...over,
       }) as JobsView;
+    const legacyWsFrame = (target: string, over: Partial<JobsView> = {}) =>
+      JSON.stringify({
+        type: "job",
+        data: {
+          kind: "bundle_build",
+          target,
+          job: `bundle_build:${target}`,
+          run: `run-${target}`,
+          phase: "start",
+          ...legacyView(over),
+        },
+      });
 
     let jobsReply: JobsView = view("epoch-a", 10, { heavy_completed: 10, heavy_running: "bundle_build:old" });
-    let holdJobs = false;
+    let jobsMode: "ok" | "hold" | "500" | "stall" = "ok";
+    let stalledCount = 0;
     const jobsGates: Array<() => void> = [];
     const { fetchMock } = mockApi([{ method: "GET", path: "/jobs", body: () => jobsReply }]);
     vi.stubGlobal("fetch", async (req: Request) => {
-      if (req.method === "GET" && new URL(req.url).pathname.endsWith("/jobs") && holdJobs) {
-        const snapshot = jobsReply;
-        await new Promise<void>((r) => jobsGates.push(r));
-        return new Response(JSON.stringify(snapshot), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        });
+      if (req.method === "GET" && new URL(req.url).pathname.endsWith("/jobs")) {
+        if (jobsMode === "500") {
+          return new Response(JSON.stringify({ error: { code: "internal", message: "core down" } }), {
+            status: 500,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (jobsMode === "stall") {
+          stalledCount += 1;
+          return new Promise<Response>(() => {});
+        }
+        if (jobsMode === "hold") {
+          const snapshot = jobsReply;
+          await new Promise<void>((r) => jobsGates.push(r));
+          return new Response(JSON.stringify(snapshot), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
       }
       return fetchMock(req);
     });
@@ -1696,74 +1753,100 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
       await waitFor(() => expect(queryClient.getQueryData<JobsView>(qk.jobs)?.snapshot_epoch).toBe("epoch-b"), T);
       expect(document.querySelector('[data-slot="jobs-confirming"]')).toBeNull();
 
-      // 2. Roll back to an unstamped Core while GET /jobs stalls: an unstamped live frame cannot
-      //    overwrite ordered epoch-b, so the UI surfaces the visible confirmation banner + Retry
-      //    instead of silently stalling on outdated ordered counters.
-      holdJobs = true;
-      jobsReply = legacyView({ heavy_completed: 3, heavy_running: "bundle_build:stale-pre-fence" });
-      act(() => {
-        expect(
-          applyJobsEvent(
-            queryClient,
-            legacyView({ heavy_completed: 3, heavy_running: "bundle_build:legacy-waiting" }),
-          ),
-        ).toBe("reconcile");
-        reconcileJobsQuery(queryClient, true);
+      // 2. An unstamped GET that started BEFORE epoch-b was observed must NOT overwrite epoch-b.
+      const preBRead = 1;
+      const retained = acceptJobsHttpRead(
+        queryClient,
+        preBRead,
+        legacyView({ heavy_completed: 1, heavy_running: "bundle_build:ancient-legacy" }),
+      );
+      expect(retained.snapshot_epoch).toBe("epoch-b");
+      // Settle the pending confirmation scheduled by the pre-observation read with epoch-b.
+      await act(async () => {
+        await queryClient.refetchQueries({ queryKey: qk.jobs, exact: true });
       });
+      await waitFor(() => expect(document.querySelector('[data-slot="jobs-confirming"]')).toBeNull(), T);
+
+      // 3. When an unstamped frame arrives during an already-in-flight ordered GET (returning
+      //    epoch-b) and the queued unordered follow-up hangs, confirmation stays pending and the
+      //    15s deadline bounds the follow-up to the Retry error path.
+      jobsMode = "hold";
+      jobsReply = view("epoch-b", 3, { heavy_completed: 3, heavy_running: "bundle_build:epoch-b-3" });
+      const orderedPoll = queryClient.refetchQueries({ queryKey: qk.jobs, exact: true });
       await waitFor(() => expect(jobsGates).toHaveLength(1), T);
 
-      const banner = (await screen.findByText(/Confirming job queues with core/i, undefined, T)).closest<HTMLElement>(
-        '[data-slot="jobs-confirming"]',
-      )!;
-      expect(banner.tagName).toBe("OUTPUT");
+      vi.useFakeTimers();
+      act(() => {
+        socket().emit(legacyWsFrame("during-ordered", { heavy_completed: 3, heavy_running: "bundle_build:legacy-waiting" }));
+      });
+      expect(document.querySelector('[data-slot="jobs-confirming"]')).not.toBeNull();
 
-      // 3. Retry fences off the stalled pre-fence unstamped read and gets a fresh post-fence legacy
-      //    unstamped response: figures update AND pending confirmation clears into unordered mode.
-      holdJobs = false;
+      // Release the ordered GET while making the queued unordered follow-up stall.
+      jobsMode = "stall";
+      await act(async () => {
+        jobsGates.shift()?.();
+        await orderedPoll;
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      // Confirmation must remain pending for the queued unordered follow-up so the 15s deadline runs.
+      expect(stalledCount).toBe(1);
+      expect(document.querySelector('[data-slot="jobs-confirming"]')).not.toBeNull();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(JOBS_CONFIRM_TIMEOUT_MS);
+        await vi.advanceTimersByTimeAsync(10);
+      });
+      vi.useRealTimers();
+      expect((queryClient.getQueryState(qk.jobs)?.error as Error | null)?.message).toMatch(/Timed out confirming job queues with core/i);
+      // On confirmation failure, BOTH the error state AND the held-live-updates explanation stay visible.
+      const timeoutAlert = await screen.findByText(/Timed out confirming job queues with core/i, undefined, T);
+      const heldNotice = document.querySelector('[data-slot="jobs-confirming"]');
+      expect(heldNotice).not.toBeNull();
+      expect(heldNotice).toHaveTextContent(/live updates are held until a read succeeds/i);
+
+      // 4. Retry fails once with 500 -> held-live-updates notice STILL stays visible alongside ErrorState;
+      //    then Retry succeeds with a post-observation unstamped GET -> clears confirmation and retires epoch-b.
+      jobsMode = "500";
+      const retryBtn1 = within(timeoutAlert.closest("div")!.parentElement!).getByRole("button", { name: "Retry" });
+      await user.click(retryBtn1);
+      await screen.findByText(/core down/i, undefined, T);
+      expect(document.querySelector('[data-slot="jobs-confirming"]')).toHaveTextContent(/live updates are held until a read succeeds/i);
+
+      jobsMode = "ok";
       jobsReply = legacyView({ heavy_completed: 4, heavy_running: "bundle_build:legacy-after-rollback" });
-      await user.click(within(banner).getByRole("button", { name: "Retry" }));
-
+      await user.click(screen.getByRole("button", { name: "Retry" }));
       await waitFor(
         () => expect(within(figures).getByText("bundle_build:legacy-after-rollback")).toBeInTheDocument(),
         T,
       );
       await waitFor(() => expect(document.querySelector('[data-slot="jobs-confirming"]')).toBeNull(), T);
 
-      // Releasing the pre-fence unstamped read afterward must NOT overwrite the post-fence read.
-      await act(async () => {
-        jobsGates.shift()?.();
-      });
-      expect(within(figures).getByText("bundle_build:legacy-after-rollback")).toBeInTheDocument();
-
-      // 4. Previously retired epoch-a MUST remain excluded even in unordered mode, while unstamped
-      //    legacy frames and genuinely new stamped epochs (epoch-c) both apply cleanly.
+      // 5. BOTH previously retired epoch-a AND rolled-back epoch-b remain excluded, while unstamped
+      //    legacy WS frames and genuinely new stamped epochs (epoch-c) apply cleanly.
       act(() => {
         expect(
           applyJobsEvent(queryClient, view("epoch-a", 99, { heavy_completed: 99, heavy_running: "bundle_build:zombie-a" })),
+        ).toBe("skipped");
+        expect(
+          applyJobsEvent(queryClient, view("epoch-b", 99, { heavy_completed: 99, heavy_running: "bundle_build:zombie-b" })),
         ).toBe("skipped");
       });
       expect(within(figures).getByText("bundle_build:legacy-after-rollback")).toBeInTheDocument();
 
       act(() => {
-        expect(
-          applyJobsEvent(
-            queryClient,
-            legacyView({ heavy_completed: 5, heavy_running: "bundle_build:legacy-live" }),
-          ),
-        ).toBe("applied");
+        socket().emit(legacyWsFrame("legacy-live", { heavy_completed: 5, heavy_running: "bundle_build:legacy-live" }));
       });
       await waitFor(() => expect(within(figures).getByText("bundle_build:legacy-live")).toBeInTheDocument(), T);
 
       act(() => {
-        expect(
-          applyJobsEvent(
-            queryClient,
-            view("epoch-c", 1, { heavy_completed: 1, heavy_running: "bundle_build:upgraded-c" }),
-          ),
-        ).toBe("applied");
+        socket().emit(
+          job("bundle_build", "upgraded-c", "start", {
+            ...view("epoch-c", 1, { heavy_completed: 1, heavy_running: "bundle_build:upgraded-c" }),
+          }),
+        );
       });
       await waitFor(() => expect(within(figures).getByText("bundle_build:upgraded-c")).toBeInTheDocument(), T);
     } finally {
+      vi.useRealTimers();
       vi.stubGlobal("fetch", fetchMock);
     }
   });

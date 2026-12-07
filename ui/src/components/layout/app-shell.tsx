@@ -408,8 +408,6 @@ export function AppShell({ children }: { children?: React.ReactNode }) {
       </div>
       <SignInDialog
         signOutWarning={signOut.incompleteWarning}
-        signOutBusy={signOut.busy}
-        onRetrySignOut={signOut.signOut}
         onDismissSignOutWarning={signOut.dismiss}
       />
     </div>

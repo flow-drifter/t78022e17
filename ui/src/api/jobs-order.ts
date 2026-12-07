@@ -81,8 +81,12 @@ interface JobsTrack {
   inFlightReads: Set<number>;
   /** In-flight query promises that already have a post-settlement reconciliation queued. */
   scheduledFollowUpFor: WeakMap<Promise<unknown>, { unordered: boolean }>;
-  /** True when an unstamped job frame arrived against an ordered cache and awaits HTTP confirmation. */
-  pendingUnorderedConfirmation: boolean;
+  /**
+   * Observation order (`nextOrder()`) of the latest unstamped job frame or concurrent unstamped
+   * GET that could not apply against an ordered cache; cleared once a read started at or after
+   * this order settles (or when an unstamped read confirms unordered mode).
+   */
+  pendingUnorderedObservedAt: number | null;
   /** Subscribers notified when pending confirmation transitions between pending and settled. */
   confirmationListeners: Set<() => void>;
 }
@@ -104,7 +108,7 @@ function jobsTrack(qc: QueryClient): JobsTrack {
       pendingForeign: new Map(),
       inFlightReads: new Set(),
       scheduledFollowUpFor: new WeakMap(),
-      pendingUnorderedConfirmation: false,
+      pendingUnorderedObservedAt: null,
       confirmationListeners: new Set(),
     };
     trackByClient.set(qc, t);
@@ -125,7 +129,7 @@ function isPendingConfirmationState(track: JobsTrack): boolean {
   return (
     track.unverifiedReplacedEpoch !== null ||
     track.pendingForeign.size > 0 ||
-    track.pendingUnorderedConfirmation
+    track.pendingUnorderedObservedAt !== null
   );
 }
 
@@ -164,14 +168,27 @@ function setUnverifiedReplacedEpoch(track: JobsTrack, epoch: string | null) {
   notifyConfirmationIfChanged(track, wasPending);
 }
 
-function setPendingUnorderedConfirmation(track: JobsTrack, pending: boolean) {
+function notePendingUnordered(track: JobsTrack): number {
   const wasPending = isPendingConfirmationState(track);
-  track.pendingUnorderedConfirmation = pending;
+  const observedAt = nextOrder();
+  track.pendingUnorderedObservedAt = observedAt;
+  notifyConfirmationIfChanged(track, wasPending);
+  return observedAt;
+}
+
+function clearPendingUnorderedIfCovered(track: JobsTrack, readAt: number) {
+  if (track.pendingUnorderedObservedAt === null || readAt < track.pendingUnorderedObservedAt) return;
+  const wasPending = isPendingConfirmationState(track);
+  track.pendingUnorderedObservedAt = null;
   notifyConfirmationIfChanged(track, wasPending);
 }
 
-function resetToUnordered(track: JobsTrack) {
+function resetToUnordered(track: JobsTrack, readAt: number) {
   const wasPending = isPendingConfirmationState(track);
+  if (track.epoch !== null && readAt >= track.epochObservedAt) {
+    retireEpoch(track, track.epoch, nextOrder());
+  }
+  resolvePendingForeign(track, readAt, "");
   track.epoch = null;
   track.seq = 0;
   track.epochObservedAt = 0;
@@ -179,8 +196,8 @@ function resetToUnordered(track: JobsTrack) {
   track.unverifiedReplacedEpoch = null;
   track.pendingReplacedLatest = null;
   track.pendingForeign.clear();
-  track.pendingUnorderedConfirmation = false;
-  // Preserve `retiredEpochs` so delayed frames from already-disproven epochs stay excluded.
+  track.pendingUnorderedObservedAt = null;
+  // Preserve `retiredEpochs` (including the retired prior epoch) so delayed stamped frames stay excluded.
   notifyConfirmationIfChanged(track, wasPending);
 }
 
@@ -231,7 +248,7 @@ function hasUnsettledReconciliation(
   track: JobsTrack,
   unordered: boolean,
 ): boolean {
-  if (unordered) return true;
+  if (unordered) return track.pendingUnorderedObservedAt !== null || q.state.isInvalidated || q.state.status === "error";
   return isPendingConfirmationState(track) || q.state.isInvalidated || q.state.status === "error";
 }
 
@@ -417,10 +434,19 @@ export function acceptJobsHttpRead(qc: QueryClient, readAt: number, next: JobsVi
     return cur ?? next;
   }
 
-  // Post-fence legacy/unstamped response (e.g. rollback to an unstamped Core): explicitly settle
-  // into unordered mode so pending confirmation state clears without requiring a page reload.
+  // Post-fence legacy/unstamped response (e.g. rollback to an unstamped Core): if this read
+  // started BEFORE the current ordered epoch was observed, do not replace the newer ordered view;
+  // schedule a confirming GET instead. Once a post-observation GET returns unstamped, retire the
+  // prior epoch and settle into unordered mode without requiring a page reload.
   if (!hasJobsSnapshotOrder(next)) {
-    resetToUnordered(track);
+    if (track.epoch !== null && readAt < track.epochObservedAt) {
+      notePendingUnordered(track);
+      if (!hasCoveringInFlightRead(track, track.epochObservedAt, readAt)) {
+        scheduleAuthoritativeRead(qc, track);
+      }
+      return cur ?? next;
+    }
+    resetToUnordered(track, readAt);
     return next;
   }
 
@@ -436,7 +462,7 @@ export function acceptJobsHttpRead(qc: QueryClient, readAt: number, next: JobsVi
     const observedAt = nextOrder();
     track.retiredEpochs.delete(chosen.snapshot_epoch);
     setUnverifiedReplacedEpoch(track, null);
-    setPendingUnorderedConfirmation(track, false);
+    clearPendingUnorderedIfCovered(track, readAt);
     track.epoch = chosen.snapshot_epoch;
     track.seq = chosen.snapshot_seq;
     track.epochObservedAt = observedAt;
@@ -450,7 +476,7 @@ export function acceptJobsHttpRead(qc: QueryClient, readAt: number, next: JobsVi
     const chosen = takeNewestForConfirmedEpoch(track, next);
     track.retiredEpochs.delete(chosen.snapshot_epoch);
     setUnverifiedReplacedEpoch(track, null);
-    setPendingUnorderedConfirmation(track, false);
+    clearPendingUnorderedIfCovered(track, readAt);
     track.httpConfirmedAt = Math.max(track.httpConfirmedAt, readAt);
     resolvePendingForeign(track, readAt, chosen.snapshot_epoch);
     if (
@@ -486,7 +512,7 @@ export function acceptJobsHttpRead(qc: QueryClient, readAt: number, next: JobsVi
   retireEpoch(track, track.epoch, nowOrder);
   track.retiredEpochs.delete(chosen.snapshot_epoch);
   setUnverifiedReplacedEpoch(track, null);
-  setPendingUnorderedConfirmation(track, false);
+  clearPendingUnorderedIfCovered(track, readAt);
   track.epoch = chosen.snapshot_epoch;
   track.seq = chosen.snapshot_seq;
   track.epochObservedAt = nowOrder;
@@ -516,7 +542,7 @@ function applyUnorderedJobsEvent(
   // Surface confirmation pending so the Status page shows the warning/Retry control and bounds
   // GET /jobs while live unstamped updates are held back.
   if (isPendingConfirmationState(track) || (cur && (isInvalidated || hasJobsSnapshotOrder(cur)))) {
-    setPendingUnorderedConfirmation(track, true);
+    notePendingUnordered(track);
     return "reconcile";
   }
   qc.setQueryData<JobsView>(qk.jobs, next);
