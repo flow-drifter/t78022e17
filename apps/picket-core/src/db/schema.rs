@@ -3655,4 +3655,31 @@ mod tests {
         evidence::committed_using(&a_db, &[shared.path().to_path_buf()]).unwrap();
         assert!(!a_live.try_exists().unwrap());
     }
+
+    /// CodeRabbit review: the offline commands that write `core.db` (`passwd`, `edges add`)
+    /// check it with the data directory as their last workspace, so a check neither usual
+    /// workspace can serve doesn't block them; nothing is left in the data directory.
+    #[test]
+    fn offline_writers_check_in_the_data_directory_when_others_fail() {
+        let d = tempfile::tempdir().unwrap();
+        let (core, _) = fresh(d.path());
+        let tmp = d.path().join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let (main, wal) = wal_fixture(
+            &core,
+            &format!("{CORE_SQL}; PRAGMA user_version = {};", CORE.version),
+        );
+        std::fs::write(&core.path, main).unwrap();
+        std::fs::write(&side_files(&core.path)[0], wal).unwrap();
+        let before = files_of(d.path(), "");
+        evidence::fail_hook::fail_recovery_in(vec![tmp.clone(), std::env::temp_dir()]);
+        let got = check_core_using(d.path(), &[d.path().to_path_buf()]);
+        evidence::fail_hook::fail_recovery_in(vec![]);
+        got.unwrap();
+        assert_eq!(
+            files_of(d.path(), ""),
+            before,
+            "nothing left, the originals untouched"
+        );
+    }
 }
