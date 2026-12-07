@@ -323,6 +323,39 @@ function pruneStaleSeenIndex(state: PagedQueryState | undefined, data: unknown):
   if (!isSeenPrefix(state.seenIndex, inf?.pages, inf?.pageParams)) state.seenIndex = undefined;
 }
 
+function clearFailedHead(qc: QueryClient, hash: string, state: PagedQueryState | undefined): void {
+  if (!state?.failedHead) return;
+  state.failedHead = undefined;
+  notifyObserversFailed(qc, hash);
+}
+
+function handleCacheError(qc: QueryClient, hash: string, state: PagedQueryState | undefined): void {
+  if (!state) return;
+  state.inFlightRefetch = undefined;
+  state.authoritativeCommit = undefined;
+  clearFailedHead(qc, hash, state);
+}
+
+function syncCommitBookkeeping(
+  query: { state: { dataUpdateCount: number; fetchStatus?: string; status?: string; error?: unknown } },
+  state: PagedQueryState | undefined,
+  manual: boolean | undefined,
+): void {
+  if (manual) {
+    // Manual setQueryData writes must not clear active TanStack refetch bookkeeping; shift any
+    // armed beforeUpdateCount so a subsequent failure cannot falsely satisfy it.
+    if (state?.authoritativeCommit) {
+      state.authoritativeCommit.beforeUpdateCount = query.state.dataUpdateCount;
+    }
+    return;
+  }
+  flushAuthoritativeCommit(query);
+  if (!state) return;
+  state.inFlightRefetch = undefined;
+  state.authoritativeCommit = undefined;
+  state.lastUserSuccessCount = query.state.dataUpdateCount;
+}
+
 function handleCacheUpdate(
   qc: QueryClient,
   query: { queryHash: string; queryKey: readonly unknown[]; state: { data?: unknown; dataUpdateCount: number; fetchStatus?: string; status?: string; error?: unknown } },
@@ -330,32 +363,12 @@ function handleCacheUpdate(
 ): void {
   const state = queryStates.get(query);
   if (action.type === "error") {
-    if (state) {
-      state.inFlightRefetch = undefined;
-      state.authoritativeCommit = undefined;
-      if (state.failedHead) {
-        state.failedHead = undefined;
-        notifyObserversFailed(qc, query.queryHash);
-      }
-    }
+    handleCacheError(qc, query.queryHash, state);
     return;
   }
   if (action.type !== "success") return;
   pruneStaleSeenIndex(state, query.state.data);
-  if (action.manual) {
-    // Manual setQueryData writes must not clear active TanStack refetch bookkeeping; shift any
-    // armed beforeUpdateCount so a subsequent failure cannot falsely satisfy it.
-    if (state?.authoritativeCommit) {
-      state.authoritativeCommit.beforeUpdateCount = query.state.dataUpdateCount;
-    }
-  } else {
-    flushAuthoritativeCommit(query);
-    if (state) {
-      state.inFlightRefetch = undefined;
-      state.authoritativeCommit = undefined;
-      state.lastUserSuccessCount = query.state.dataUpdateCount;
-    }
-  }
+  syncCommitBookkeeping(query, state, action.manual);
   const resyncPending = isResyncPending(query);
   const replacementPending = isReplacementPending(query);
   if (replacementPending || resyncPending) {
@@ -363,8 +376,7 @@ function handleCacheUpdate(
   }
   notifyObserversResyncing(qc, query.queryHash, hasPendingGap(query));
   if (state?.failedHead && state.failedHead.updateCount < query.state.dataUpdateCount) {
-    state.failedHead = undefined;
-    notifyObserversFailed(qc, query.queryHash);
+    clearFailedHead(qc, query.queryHash, state);
   }
   if (
     !action.manual &&
@@ -411,10 +423,7 @@ export function ensureClientCacheSync(qc: QueryClient): void {
         removedState.seenIndex = undefined;
         removedState.inFlightRefetch = undefined;
         removedState.authoritativeCommit = undefined;
-        if (removedState.failedHead) {
-          removedState.failedHead = undefined;
-          notifyObserversFailed(qc, event.query.queryHash);
-        }
+        clearFailedHead(qc, event.query.queryHash, removedState);
       }
       const first = (event.query.state.data as Partial<InfiniteData<unknown>> | undefined)?.pages?.[0];
       forgetHeadMeta(first);
